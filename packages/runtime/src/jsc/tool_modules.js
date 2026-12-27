@@ -194,6 +194,10 @@
     if (options !== undefined && options !== null && (typeof options !== 'object' || options.paths !== undefined || Object.keys(options).length)) {
       throw moduleError('ERR_HOME_UNSUPPORTED', 'Custom CommonJS resolution options are not implemented');
     }
+    if (request.startsWith('node:')) {
+      if (isBuiltin(request) && !request.startsWith('node:internal/')) return request;
+      throw moduleError('ERR_UNKNOWN_BUILTIN_MODULE', `No such built-in module: ${request}`);
+    }
     if (isBuiltin(request)) return request;
     if (isCompatMode()) {
       const compatFile = resolveCompatExtensionPath(request, parent);
@@ -1087,9 +1091,11 @@
     const filename = Module._resolveFilename(specifier, parent, asMain);
     if (typeof filename !== 'string') throw new TypeError('Module resolution must return a filename string');
     if (isBuiltin(filename)) {
-      const cachedBuiltin = Module._cache[filename];
-      if (cachedBuiltin && Object.prototype.hasOwnProperty.call(cachedBuiltin, 'exports')) {
-        return cachedBuiltin.exports;
+      if (!filename.startsWith('node:')) {
+        const cachedBuiltin = Module._cache[filename];
+        if (cachedBuiltin && Object.prototype.hasOwnProperty.call(cachedBuiltin, 'exports')) {
+          return cachedBuiltin.exports;
+        }
       }
       return builtins[filename];
     }

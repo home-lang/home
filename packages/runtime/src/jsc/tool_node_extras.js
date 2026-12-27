@@ -1792,16 +1792,36 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   // ---- node:url legacy helpers ----
   let emittedDep0170 = false;
   const BAD_IDNA_CHARS_RE = /[#%/:?@[\\\]^|]/;
-  urlApi.parse = function parseUrl(urlStr, parseQueryString = false) {
+  const LEGACY_AUTO_ESCAPE_RE = /[<> "`'\r\n\t{}|\\^]/g;
+  const escapeLegacyUrlPart = (s) => s.replace(LEGACY_AUTO_ESCAPE_RE, (ch) => '%' + ch.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0'));
+  const wrapUrlObj = (props) => {
+    const u = typeof urlApi.Url === 'function' ? new urlApi.Url() : {};
+    return Object.assign(u, props);
+  };
+  urlApi.parse = function parseUrl(urlStr, parseQueryString = false, slashesDenoteHost = false) {
     if (typeof urlStr !== 'string') {
       argError('ERR_INVALID_ARG_TYPE', 'The "url" argument must be of type string.' + formatReceivedType(urlStr));
     }
-    // Check scheme://authority edge cases before WHATWG URL parsing
-    const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//.exec(urlStr);
+    // Check scheme://authority (and legacy http:\\host\path) edge cases before WHATWG URL parsing
+    const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):([/\\]{2})/.exec(urlStr);
+    let parseInput = urlStr;
     if (schemeMatch) {
+      const protoLower = schemeMatch[1].toLowerCase();
       const rest = urlStr.slice(schemeMatch[0].length);
-      const authEnd = rest.search(/[/?#]/);
+      const isSlashProto = protoLower === 'http' || protoLower === 'https' || protoLower === 'ws' || protoLower === 'wss' || protoLower === 'ftp' || protoLower === 'file' || protoLower === 'gopher';
+      const authEnd = rest.search(isSlashProto ? /[/?#\\<> "`'\r\n\t{}|^]/ : /[/?#]/);
       const authority = authEnd === -1 ? rest : rest.slice(0, authEnd);
+      const tail = authEnd === -1 ? '' : rest.slice(authEnd);
+      if (isSlashProto && (schemeMatch[2] !== '//' || (tail.length > 0 && !/^[/?#\\]/.test(tail)))) {
+        const normTail = tail.length > 0 && !/^[/?#\\]/.test(tail) ? '/' + tail : tail;
+        const hashIdx = normTail.indexOf('#');
+        const beforeHash = hashIdx === -1 ? normTail : normTail.slice(0, hashIdx);
+        const hashPart = hashIdx === -1 ? '' : escapeLegacyUrlPart(normTail.slice(hashIdx));
+        const qIdx = beforeHash.indexOf('?');
+        const rawPath = (qIdx === -1 ? beforeHash : beforeHash.slice(0, qIdx)).replace(/\\/g, '/');
+        const rawSearch = qIdx === -1 ? '' : beforeHash.slice(qIdx);
+        parseInput = `${protoLower}://${authority}${escapeLegacyUrlPart(rawPath)}${escapeLegacyUrlPart(rawSearch)}${hashPart}`;
+      }
       const atIdx = authority.lastIndexOf('@');
       const authPart = atIdx !== -1 ? authority.slice(0, atIdx) : null;
       const hostPort = atIdx !== -1 ? authority.slice(atIdx + 1) : authority;
@@ -1850,10 +1870,49 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         }
       }
     }
+    if (slashesDenoteHost && urlStr.startsWith('//') && !schemeMatch) {
+      const rest = urlStr.slice(2);
+      const pathIdx = rest.search(/[/?#]/);
+      const authority = pathIdx === -1 ? rest : rest.slice(0, pathIdx);
+      const tail = pathIdx === -1 ? '' : rest.slice(pathIdx);
+      const atIdx = authority.lastIndexOf('@');
+      const auth = atIdx !== -1 ? authority.slice(0, atIdx) : null;
+      const hostPort = atIdx !== -1 ? authority.slice(atIdx + 1) : authority;
+      let hostname = hostPort.toLowerCase();
+      let port = null;
+      if (hostPort.startsWith('[')) {
+        const rb = hostPort.indexOf(']');
+        if (rb !== -1) {
+          hostname = hostPort.slice(1, rb).toLowerCase();
+          if (hostPort[rb + 1] === ':') port = hostPort.slice(rb + 2) || null;
+        }
+      } else {
+        const ci = hostPort.indexOf(':');
+        if (ci !== -1) {
+          hostname = hostPort.slice(0, ci).toLowerCase();
+          port = hostPort.slice(ci + 1) || null;
+        }
+      }
+      const host = hostname ? (port ? `${hostname}:${port}` : hostname) : '';
+      const hIdx = tail.indexOf('#');
+      const beforeHash = hIdx === -1 ? tail : tail.slice(0, hIdx);
+      const hash = hIdx === -1 ? null : tail.slice(hIdx);
+      const qIdx = beforeHash.indexOf('?');
+      const pathname = (qIdx === -1 ? beforeHash : beforeHash.slice(0, qIdx)) || null;
+      const search = qIdx === -1 ? null : beforeHash.slice(qIdx);
+      const queryRaw = search ? search.slice(1) : null;
+      const pathOut = pathname === null && search === null ? null : (pathname || '') + (search || '');
+      const hrefOut = `//${auth ? auth + '@' : ''}${host}${pathname || ''}${search || ''}${hash || ''}`;
+      return wrapUrlObj({
+        protocol: null, slashes: true, auth, host, port, hostname,
+        hash, search, query: parseQueryString ? qsParse(queryRaw || '') : queryRaw,
+        pathname, path: pathOut, href: hrefOut,
+      });
+    }
     const URLCtor = urlApi.URL || globalThis.URL;
     let parsed;
     try {
-      parsed = new URLCtor(urlStr);
+      parsed = new URLCtor(parseInput);
     } catch {
       const qIdx = urlStr.indexOf('?');
       const hIdx = urlStr.indexOf('#');
@@ -1862,22 +1921,22 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       const hash = hIdx >= 0 ? urlStr.slice(hIdx) : null;
       const search = qIdx >= 0 ? urlStr.slice(qIdx, hIdx >= 0 ? hIdx : urlStr.length) : null;
       const queryRaw = search ? search.slice(1) : null;
-      return {
+      return wrapUrlObj({
         protocol: null, slashes: null, auth: null, host: null, port: null, hostname: null,
         hash, search, query: parseQueryString ? qsParse(queryRaw || '') : queryRaw,
         pathname, path: (pathname || '') + (search || ''), href: urlStr,
-      };
+      });
     }
-    const rawBeforeHash = urlStr.split('#')[0];
+    const rawBeforeHash = parseInput.split('#')[0];
     const hasBareQ = !parsed.search && rawBeforeHash.includes('?');
     const searchOut = parsed.search || (hasBareQ ? '?' : null);
     const queryRaw = parsed.search ? parsed.search.slice(1) : (hasBareQ ? '' : null);
     const auth = parsed.username ? (parsed.password ? `${parsed.username}:${parsed.password}` : parsed.username) : null;
     const pathOut = parsed.pathname + (searchOut || '');
     const hrefOut = hasBareQ ? (parsed.href.includes('#') ? parsed.href.replace('#', '?#') : parsed.href + '?') : parsed.href;
-    return {
+    return wrapUrlObj({
       protocol: parsed.protocol,
-      slashes: urlStr.includes('://'),
+      slashes: parseInput.includes('://'),
       auth,
       host: parsed.host || null,
       port: parsed.port || null,
@@ -1888,7 +1947,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       pathname: parsed.pathname,
       path: pathOut,
       href: hrefOut,
-    };
+    });
   };
   function formatReceivedType(val) {
     if (val === null) return ' Received null';
