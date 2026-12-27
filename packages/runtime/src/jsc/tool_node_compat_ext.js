@@ -729,7 +729,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof content !== 'string') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "content" argument must be of type string.', TypeError);
         }
-        const out = {};
+        const out = Object.create(null);
         const text = content.replace(/\r\n?/g, '\n');
         let i = 0;
         const len = text.length;
@@ -794,7 +794,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }
           if (key) out[key] = val;
         }
-        return Object.assign({}, out);
+        return out;
       };
     }
 
@@ -8572,6 +8572,83 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (t && typeof t.unref === 'function') t.unref();
       return ac.signal;
     };
+    if (typeof globalThis.AbortSignal.any !== 'function') {
+      globalThis.AbortSignal.any = function any(signals) {
+        if (signals === null || signals === undefined || typeof signals === 'string' || typeof signals[Symbol.iterator] !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'signals cannot be converted to sequence.', TypeError);
+        }
+        const list = [];
+        let idx = 0;
+        for (const s of signals) {
+          if (!s || typeof s !== 'object' || typeof s.aborted !== 'boolean' || typeof s.addEventListener !== 'function') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', `signals[${idx}] is not of type AbortSignal.`, TypeError);
+          }
+          list.push(s);
+          idx++;
+        }
+        for (let i = 0; i < list.length; i++) {
+          if (list[i].aborted) return globalThis.AbortSignal.abort(list[i].reason);
+        }
+        const ac = new globalThis.AbortController();
+        const handlers = [];
+        const cleanup = () => {
+          for (let i = 0; i < handlers.length; i++) {
+            try { handlers[i][0].removeEventListener('abort', handlers[i][1]); } catch {}
+          }
+          handlers.length = 0;
+        };
+        for (let i = 0; i < list.length; i++) {
+          const sig = list[i];
+          const onAbort = () => {
+            cleanup();
+            ac.abort(sig.reason);
+          };
+          handlers.push([sig, onAbort]);
+          sig.addEventListener('abort', onAbort, { once: true });
+        }
+        return ac.signal;
+      };
+    }
+  }
+
+  // events.addAbortListener(signal, listener) (Node v20.5+ / Disposable)
+  if (builtins.events && typeof builtins.events.addAbortListener !== 'function') {
+    const addAbortListener = function addAbortListener(signal, listener) {
+      if (!signal || typeof signal !== 'object' || typeof signal.aborted !== 'boolean' || typeof signal.addEventListener !== 'function') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "signal" argument must be an instance of AbortSignal.', TypeError);
+      }
+      if (typeof listener !== 'function') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "listener" argument must be of type function.', TypeError);
+      }
+      let disposed = false;
+      let remove;
+      if (signal.aborted) {
+        queueMicrotask(() => {
+          if (!disposed) {
+            try { listener.call(signal, { type: 'abort', target: signal }); } catch {}
+          }
+        });
+        remove = () => { disposed = true; };
+      } else {
+        const onAbort = (ev) => {
+          if (disposed) return;
+          disposed = true;
+          listener.call(signal, ev);
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        remove = () => {
+          if (disposed) return;
+          disposed = true;
+          try { signal.removeEventListener('abort', onAbort); } catch {}
+        };
+      }
+      return { [Symbol.dispose]: remove };
+    };
+    builtins.events.addAbortListener = addAbortListener;
+    if (builtins.events.EventEmitter) builtins.events.EventEmitter.addAbortListener = addAbortListener;
+    if (builtins['node:events'] && builtins['node:events'] !== builtins.events) {
+      builtins['node:events'].addAbortListener = addAbortListener;
+    }
   }
 
   // URL.createObjectURL / URL.revokeObjectURL / buffer.resolveObjectURL
