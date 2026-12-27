@@ -9753,11 +9753,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         globalThis.process.on('disconnect', () => {
           w._state = 'disconnected';
           w.emit('disconnect');
-          setTimeout(() => {
-            if (globalThis.process && !globalThis.process.connected && typeof globalThis.process.exit === 'function') {
+          if (!w.exitedAfterDisconnect) {
+            if (globalThis.process && typeof globalThis.process.exit === 'function') {
               globalThis.process.exit(0);
             }
-          }, 50).unref();
+          }
         });
         if (globalThis.process.connected && typeof globalThis.process.send === 'function') {
           try { globalThis.process.send({ cmd: 'HOME_CLUSTER', act: 'online' }); } catch {}

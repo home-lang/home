@@ -1073,7 +1073,14 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   }
 
   class KeyObject {
-    constructor(type) {
+    constructor(type, handle) {
+      if (type !== undefined && type !== 'secret' && type !== 'public' && type !== 'private') {
+        argError('ERR_INVALID_ARG_VALUE', `The argument 'type' is invalid. Received '${type}'`);
+      }
+      if (arguments.length >= 2 && (handle === null || typeof handle !== 'object')) {
+        const rec = handle === null ? 'null' : (typeof handle === 'string' ? `type string ('${handle}')` : `type ${typeof handle} (${String(handle)})`);
+        argError('ERR_INVALID_ARG_TYPE', `The "handle" argument must be of type object. Received ${rec}`);
+      }
       this.type = type || 'secret';
     }
     equals(other) {
@@ -1105,7 +1112,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (key && typeof key === 'object' && key._keyObject instanceof KeyObject) {
         return key._keyObject;
       }
-      argError('ERR_INVALID_ARG_TYPE', 'The "key" argument must be an instance of CryptoKey or KeyObject');
+      const rec = key === null ? 'null' : (typeof key === 'string' ? `type string ('${key}')` : `type ${typeof key} (${String(key)})`);
+      argError('ERR_INVALID_ARG_TYPE', `The "key" argument must be an instance of CryptoKey. Received ${rec}`);
     }
   }
   cryptoApi.KeyObject = KeyObject;
@@ -4286,7 +4294,11 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     return lower;
   }
   function makeCipherivInstance(algorithm, key, iv, options, isDecipher) {
-    const alg = String(algorithm || '').toLowerCase();
+    if (typeof algorithm !== 'string') {
+      const rec = algorithm === null ? 'null' : (algorithm === undefined ? 'undefined' : `type ${typeof algorithm} (${String(algorithm)})`);
+      argError('ERR_INVALID_ARG_TYPE', `The "cipher" argument must be of type string. Received ${rec}`);
+    }
+    const alg = algorithm.toLowerCase();
     const spec = CIPHER_SPECS[alg];
     if (!spec) {
       const e = new Error(`Unknown cipher: ${algorithm}`);
@@ -5590,6 +5602,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
 
   if (typeof nativeEd25519 === 'function') {
     cryptoApi.createPublicKey = function createPublicKey(input) {
+      if (input instanceof KeyObject && input.type !== 'private') {
+        argError('ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE', `Invalid key object type ${input.type}, expected private.`);
+      }
       if (input && typeof input === 'object' && input._ed25519Raw) {
         if (input.type === 'public') return input;
         const pub = nativeEd25519(1, input._ed25519Raw);
@@ -5731,6 +5746,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     };
 
     cryptoApi.createPrivateKey = function createPrivateKey(input) {
+      if (input instanceof KeyObject) {
+        argError('ERR_INVALID_ARG_TYPE', 'The "key" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, DataView, or Object. Received an instance of KeyObject');
+      }
       if (input && typeof input === 'object' && input._ed25519Raw && input.type === 'private') return input;
       if (input && typeof input === 'object' && input._x25519Raw && input.type === 'private') return input;
       if (input && typeof input === 'object' && input._ec && input.type === 'private') return input;
@@ -5928,8 +5946,16 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       });
     };
 
-    cryptoApi.sign = function sign(algorithm, data, key) {
-      const kObj = (key && (key._ed25519Raw || key._ec || key._rsa)) ? key : cryptoApi.createPrivateKey(key);
+    cryptoApi.sign = function sign(algorithm, data, key, callback) {
+      if (typeof callback === 'function') {
+        queueMicrotask(() => {
+          try { callback(null, cryptoApi.sign(algorithm, data, key)); }
+          catch (err) { callback(err); }
+        });
+        return;
+      }
+      const innerKey = (key && typeof key === 'object' && 'key' in key && key.key instanceof KeyObject) ? key.key : key;
+      const kObj = (innerKey && (innerKey._ed25519Raw || innerKey._ec || innerKey._rsa)) ? innerKey : cryptoApi.createPrivateKey(key);
       const msg = data instanceof ArrayBuffer ? Buffer.from(data) : Buffer.from(toBytes(data));
       if (kObj.asymmetricKeyType === 'ed25519' && kObj.type === 'private') {
         const sig = nativeEd25519(2, kObj._ed25519Raw, msg);
@@ -5954,8 +5980,16 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       throw new Error('Unsupported private key for crypto.sign');
     };
 
-    cryptoApi.verify = function verify(algorithm, data, key, signature) {
-      const kObj = (key && (key._ed25519Raw || key._ec || key._rsa)) ? key : cryptoApi.createPublicKey(key);
+    cryptoApi.verify = function verify(algorithm, data, key, signature, callback) {
+      if (typeof callback === 'function') {
+        queueMicrotask(() => {
+          try { callback(null, cryptoApi.verify(algorithm, data, key, signature)); }
+          catch (err) { callback(err); }
+        });
+        return;
+      }
+      const innerKey = (key && typeof key === 'object' && 'key' in key && key.key instanceof KeyObject) ? key.key : key;
+      const kObj = (innerKey && (innerKey._ed25519Raw || innerKey._ec || innerKey._rsa)) ? innerKey : cryptoApi.createPublicKey(key);
       const msg = data instanceof ArrayBuffer ? Buffer.from(data) : Buffer.from(toBytes(data));
       const sig = signature instanceof ArrayBuffer ? Buffer.from(signature) : Buffer.from(toBytes(signature));
       if (kObj.asymmetricKeyType === 'ed25519') {
