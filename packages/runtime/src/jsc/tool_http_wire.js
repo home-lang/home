@@ -1152,7 +1152,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (this._headSentToSocket) return;
       const head = this._buildHead(knownLength);
       if (this.socket && !this.socket.destroyed) {
-        this.socket.write(head);
+        this.socket.write(/^[\x00-\x7f]*$/.test(head) ? head : toBuf(head, 'latin1'));
       }
     }
 
@@ -1266,19 +1266,21 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (chunkByteLen > 0 && this._hasBody()) this._bytesWritten += chunkByteLen;
       if (!this._headSentToSocket) {
         const head = this._buildHead(chunkByteLen);
+        const headIsAscii = /^[\x00-\x7f]*$/.test(head);
         if (this.socket && !this.socket.destroyed) {
-          if (this._hasBody() && !this.chunkedEncoding && isUtf8StringChunk) {
-            // Single UTF-8 encode + single send() syscall for string responses.
+          if (this._hasBody() && !this.chunkedEncoding && isUtf8StringChunk && headIsAscii) {
+            // Single UTF-8 encode + single send() syscall for ASCII-header string responses.
             this.socket.write(head + chunk);
-          } else if (this._hasBody() && !this.chunkedEncoding && buf && buf.byteLength > 0) {
-            // Coalesce response headers + binary body into one socket write.
-            const headBytes = toBuf(head, 'utf8');
-            const combined = new Uint8Array(headBytes.byteLength + buf.byteLength);
+          } else if (this._hasBody() && !this.chunkedEncoding && (isUtf8StringChunk || (buf && buf.byteLength > 0))) {
+            // Coalesce latin1 response headers + body into one socket write.
+            const headBytes = toBuf(head, 'latin1');
+            const bodyBytes = isUtf8StringChunk ? toBuf(chunk, 'utf8') : buf;
+            const combined = new Uint8Array(headBytes.byteLength + bodyBytes.byteLength);
             combined.set(headBytes, 0);
-            combined.set(buf, headBytes.byteLength);
+            combined.set(bodyBytes, headBytes.byteLength);
             this.socket.write(combined);
           } else {
-            this.socket.write(head);
+            this.socket.write(headIsAscii ? head : toBuf(head, 'latin1'));
             if (this._hasBody()) {
               const bodyBuf = isUtf8StringChunk ? toBuf(chunk, 'utf8') : buf;
               if (bodyBuf && bodyBuf.byteLength > 0) {
@@ -1297,6 +1299,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
                 this.socket.write(tail);
               }
             }
+          }
+          if (this.socket._fd === undefined && typeof this.socket.write === 'function' && !this.socket.destroyed) {
+            this.socket.write(Buffer.alloc(0));
           }
         }
       } else if (this._hasBody() && this.socket && !this.socket.destroyed) {
