@@ -1592,6 +1592,9 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
     get timeout() {
       return this._timeoutMs > 0 ? this._timeoutMs : undefined;
     }
+    set timeout(v) {
+      this._timeoutMs = typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0;
+    }
 
     setTimeout(msecs, cb) {
       if (typeof msecs !== 'number') {

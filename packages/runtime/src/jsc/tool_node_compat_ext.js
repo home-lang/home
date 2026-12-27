@@ -26183,6 +26183,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           this.session._sendFrame(FRAME_DATA, FLAG_END_STREAM, this.id, Buffer.alloc(0));
           this._maybeClose();
         }
+        if (this._pendingWrites.length === 0 && this._closeAfterFlush && !this.closed) {
+          this._closeAfterFlush = false;
+          this.close(HTTP2_CONSTANTS.NGHTTP2_NO_ERROR);
+          return true;
+        }
         return true;
       }
       _onRemoteData(payload, endStream) {
@@ -26261,6 +26266,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (this.closed) return;
         if (code === HTTP2_CONSTANTS.NGHTTP2_NO_ERROR && this._pendingWrites.length > 0 && !this.destroyed) {
           this._flushData();
+          if (this._pendingWrites.length > 0) {
+            if (typeof cb === 'function') this.once('close', cb);
+            this._closeAfterFlush = true;
+            return;
+          }
         }
         if (typeof cb === 'function') this.once('close', cb);
         this.rstCode = code >>> 0;
