@@ -3756,6 +3756,15 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           err.code = 'ERR_CRYPTO_INVALID_AUTH_TAG';
           throw err;
         }
+        if (explicitAuthTagLength === null && spec.mode === 'gcm' && tagBuf.byteLength < 16) {
+          if (globalThis.process && typeof globalThis.process.emitWarning === 'function') {
+            globalThis.process.emitWarning(
+              'Using AES-GCM authentication tags of less than 128 bits without specifying the authTagLength option when initializing decryption is deprecated.',
+              'DeprecationWarning',
+              'DEP0182'
+            );
+          }
+        }
         authTag = tagBuf;
         return inst;
       },
@@ -5036,12 +5045,14 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (typeof options === 'function') { callback = options; options = {}; }
       if (typeof callback !== 'function') argError('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function');
       queueMicrotask(() => {
+        let pair;
         try {
-          const { publicKey, privateKey } = cryptoApi.generateKeyPairSync(type, options);
-          callback(null, publicKey, privateKey);
+          pair = cryptoApi.generateKeyPairSync(type, options);
         } catch (err) {
           callback(err);
+          return;
         }
+        callback(null, pair.publicKey, pair.privateKey);
       });
     };
 

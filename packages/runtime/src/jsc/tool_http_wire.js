@@ -1439,9 +1439,15 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         if (mode === 'eof') {
           finish();
         } else {
-          msg.aborted = true;
-          msg.emit('aborted');
-          msg.emit('close');
+          if (!msg.aborted) {
+            msg.aborted = true;
+            msg.emit('aborted');
+          }
+          if (!msg._closeEmitted) {
+            msg._closeEmitted = true;
+            msg.closed = true;
+            msg.emit('close');
+          }
         }
       },
       isDone() { return chunkState === 'done'; },

@@ -11894,7 +11894,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const fnCtorName = body.constructor && body.constructor.name;
         const isGen = fnCtorName === 'GeneratorFunction' || fnCtorName === 'AsyncGeneratorFunction';
         const isAsyncFn = fnCtorName === 'AsyncFunction';
-        if (!isGen && !isAsyncFn && body.length === 0) {
+        if (!isGen && body.length === 0) {
           const ret = body();
           if (ret === undefined || ret === null) {
             throw nodeErr('ERR_INVALID_RETURN_VALUE', 'Expected readable stream, iterable, or promise to be returned from function', TypeError);
@@ -23877,6 +23877,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return this;
       }
       priority(opts = {}) {
+        if (!Http2Stream._warnedPriority && globalThis.process && typeof globalThis.process.emitWarning === 'function') {
+          Http2Stream._warnedPriority = true;
+          globalThis.process.emitWarning(
+            'http2Stream.priority is longer supported after priority signalling was deprecated in RFC 9113',
+            'DeprecationWarning',
+            'DEP0194'
+          );
+        }
         if (opts && typeof opts === 'object') {
           if (opts.weight !== undefined && typeof opts.weight !== 'number') {
             throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.weight" property must be of type number.', TypeError);
@@ -24260,19 +24268,33 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         while (this._pendingWrites.length > 0) {
           const avail = Math.min(this.remoteWindowSize, this.session.remoteWindowSize);
           if (avail <= 0) return false; // Flow-controlled! Wait for WINDOW_UPDATE (#422)
-          const item = this._pendingWrites[0];
-          const take = Math.min(item.buf.length, avail, maxFrame);
-          const slice = item.buf.subarray(0, take);
-          const isLastSlice = take === item.buf.length;
-          if (isLastSlice) this._pendingWrites.shift();
-          else item.buf = item.buf.subarray(take);
-          this._bufferedBytes = Math.max(0, this._bufferedBytes - take);
+          const limit = Math.min(avail, maxFrame);
+          const parts = [];
+          const doneCbs = [];
+          let takeTotal = 0;
+          while (this._pendingWrites.length > 0 && takeTotal < limit) {
+            const item = this._pendingWrites[0];
+            const rem = limit - takeTotal;
+            if (item.buf.length <= rem) {
+              parts.push(item.buf);
+              takeTotal += item.buf.length;
+              this._pendingWrites.shift();
+              if (typeof item.cb === 'function') doneCbs.push(item.cb);
+            } else {
+              parts.push(item.buf.subarray(0, rem));
+              item.buf = item.buf.subarray(rem);
+              takeTotal += rem;
+              break;
+            }
+          }
+          const slice = parts.length === 1 ? parts[0] : Buffer.concat(parts, takeTotal);
+          this._bufferedBytes = Math.max(0, this._bufferedBytes - takeTotal);
           const isFinal = this._endRequested && this._pendingWrites.length === 0 && !this._waitForTrailers;
-          this.remoteWindowSize -= take;
-          this.session.remoteWindowSize -= take;
-          this._bytesWritten += take;
+          this.remoteWindowSize -= takeTotal;
+          this.session.remoteWindowSize -= takeTotal;
+          this._bytesWritten += takeTotal;
           this.session._sendFrame(FRAME_DATA, isFinal ? FLAG_END_STREAM : 0, this.id, slice);
-          if (isLastSlice && typeof item.cb === 'function') queueMicrotask(item.cb);
+          for (const cb of doneCbs) queueMicrotask(cb);
           if (isFinal) {
             this._sentEndData = true;
             this._maybeClose();
@@ -24854,6 +24876,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (o.weight !== undefined && typeof o.weight !== 'number') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.weight" property must be of type number.', TypeError);
         }
+        if ((o.weight !== undefined || o.parent !== undefined || o.exclusive !== undefined) && !Http2Session._warnedPriorityOpt && globalThis.process && typeof globalThis.process.emitWarning === 'function') {
+          Http2Session._warnedPriorityOpt = true;
+          globalThis.process.emitWarning(
+            'Priority signaling has been deprecated as of RFC 9113.',
+            'DeprecationWarning',
+            'DEP0194'
+          );
+        }
         if (o.waitForTrailers !== undefined && typeof o.waitForTrailers !== 'boolean') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.waitForTrailers" property must be of type boolean.', TypeError);
         }
@@ -25242,8 +25272,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         queueMicrotask(() => {
           this.emit('close');
           for (const s of pendingStreams) {
-            if (this.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_CLIENT && s._wasOpenAtSessionClose && s.listenerCount('error') > 0) {
-              s.emit('error', nodeErr('ERR_HTTP2_STREAM_CANCEL', 'The pending stream has been canceled'));
+            if (this.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_CLIENT && s._wasOpenAtSessionClose) {
+              if (s._responseReceived && !s._remoteEnded && s._rxFlowing) {
+                s._remoteEnded = true;
+                s.emit('end');
+              }
+              if (s.listenerCount('error') > 0) {
+                s.emit('error', nodeErr('ERR_HTTP2_STREAM_CANCEL', 'The pending stream has been canceled'));
+              }
             }
             s.emit('close');
           }
