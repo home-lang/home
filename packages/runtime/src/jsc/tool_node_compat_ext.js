@@ -1756,8 +1756,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     };
   }
   if (typeof stream.isErrored !== 'function') stream.isErrored = (s) => Boolean(s && s.errored);
-  if (typeof stream.isReadable !== 'function') stream.isReadable = (s) => Boolean(s && !s.destroyed && !s.readableEnded);
-  if (typeof stream.isWritable !== 'function') stream.isWritable = (s) => Boolean(s && !s.destroyed && !s.writableEnded);
+  if (typeof stream.isReadable !== 'function') {
+    stream.isReadable = (s) => {
+      if (!s || typeof s !== 'object') return null;
+      if (typeof s.readable === 'boolean') return Boolean(s.readable && !s.destroyed && !s.readableEnded);
+      if (typeof s.getReader === 'function') return !s.locked;
+      return null;
+    };
+  }
+  if (typeof stream.isWritable !== 'function') {
+    stream.isWritable = (s) => {
+      if (!s || typeof s !== 'object') return null;
+      if (typeof s.writable === 'boolean') return Boolean(s.writable && !s.destroyed && !s.writableEnded);
+      if (typeof s.getWriter === 'function') return !s.locked;
+      return null;
+    };
+  }
   if (typeof stream.isDestroyed !== 'function') stream.isDestroyed = (s) => Boolean(s && s.destroyed);
   if (typeof stream.isDisturbed !== 'function') stream.isDisturbed = (s) => Boolean(s && s.readableDidRead);
 
@@ -10216,7 +10230,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (!nodeReadable || typeof nodeReadable.on !== 'function') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "streamReadable" argument must be an instance of Readable.', TypeError);
       }
-      const isBytes = options && options.type === 'bytes';
+      if (options !== undefined && (options === null || typeof options !== 'object')) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+      }
+      if (options && options.type !== undefined && options.type !== 'bytes') {
+        throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'options.type' must be 'bytes'. Received '${options.type}'`, TypeError);
+      }
+      if (nodeReadable.destroyed) {
+        throw nodeErr('ERR_INVALID_STATE', 'The readable stream has already been destroyed.');
+      }
+      const isBytes = Boolean(options && options.type === 'bytes');
+      const strategy = options && options.strategy ? options.strategy : undefined;
       return new globalThis.ReadableStream({
         type: isBytes ? 'bytes' : undefined,
         start(controller) {
@@ -10226,7 +10250,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             const out = isBytes && !(chunk instanceof Uint8Array)
               ? (typeof chunk === 'string' ? new TextEncoder().encode(chunk) : new Uint8Array(chunk))
               : chunk;
-            try { controller.enqueue(out); } catch {}
+            try {
+              controller.enqueue(out);
+              if (controller.desiredSize !== null && controller.desiredSize <= 0 && typeof nodeReadable.pause === 'function') {
+                nodeReadable.pause();
+              }
+            } catch {}
           });
           nodeReadable.once('end', () => {
             if (closed) return;
@@ -10244,15 +10273,24 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             try { controller.close(); } catch {}
           });
         },
+        pull() {
+          if (typeof nodeReadable.resume === 'function') nodeReadable.resume();
+        },
         cancel(reason) {
           if (typeof nodeReadable.destroy === 'function') nodeReadable.destroy(reason);
         },
-      });
+      }, strategy);
     };
 
     Readable.fromWeb = function fromWeb(readableStream, options) {
       if (!readableStream || typeof readableStream.getReader !== 'function') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "readableStream" argument must be an instance of ReadableStream.', TypeError);
+      }
+      if (options !== undefined && (options === null || typeof options !== 'object')) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+      }
+      if (readableStream.locked) {
+        throw nodeErr('ERR_INVALID_STATE', 'ReadableStream is locked');
       }
       const reader = readableStream.getReader();
       let reading = false;
@@ -10281,6 +10319,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (!nodeWritable || typeof nodeWritable.write !== 'function') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "streamWritable" argument must be an instance of Writable.', TypeError);
       }
+      if (nodeWritable.destroyed) {
+        throw nodeErr('ERR_INVALID_STATE', 'The writable stream has already been destroyed.');
+      }
       return new globalThis.WritableStream({
         write(chunk) {
           return new Promise((resolve, reject) => {
@@ -10308,6 +10349,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (!writableStream || typeof writableStream.getWriter !== 'function') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "writableStream" argument must be an instance of WritableStream.', TypeError);
       }
+      if (options !== undefined && (options === null || typeof options !== 'object')) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+      }
+      if (writableStream.locked) {
+        throw nodeErr('ERR_INVALID_STATE', 'WritableStream is locked');
+      }
       const writer = writableStream.getWriter();
       return new Writable(Object.assign({}, options || {}, {
         write(chunk, encoding, cb) {
@@ -10321,6 +10368,24 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         },
       }));
     };
+
+    if (typeof Duplex.fromWeb !== 'function') {
+      Duplex.fromWeb = function fromWeb(pair, options) {
+        if (!pair || typeof pair !== 'object') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "pair" argument must be of type object.', TypeError);
+        }
+        const { readable, writable } = pair;
+        if (readable !== undefined && (!readable || typeof readable.getReader !== 'function')) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "pair.readable" property must be an instance of ReadableStream.', TypeError);
+        }
+        if (writable !== undefined && (!writable || typeof writable.getWriter !== 'function')) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "pair.writable" property must be an instance of WritableStream.', TypeError);
+        }
+        const r = readable ? Readable.fromWeb(readable, options) : null;
+        const w = writable ? Writable.fromWeb(writable, options) : null;
+        return Duplex.from({ readable: r || undefined, writable: w || undefined });
+      };
+    }
 
     Duplex.toWeb = function toWeb(nodeDuplex, options) {
       let readableType;
