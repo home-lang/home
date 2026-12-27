@@ -632,6 +632,10 @@ pub const Emitter = struct {
                 self.import_uses.deinit(self.gpa);
                 self.import_uses = collector.import_uses;
                 collector.import_uses = .empty;
+                // Transfer ownership of collector's qualifier strings so keys
+                // referenced by `self.import_uses` remain alive after `collector.deinit()`.
+                try self.owned_qualifiers.appendSlice(self.gpa, collector.owned_qualifiers.items);
+                collector.owned_qualifiers.clearRetainingCapacity();
                 self.kept_locals.deinit(self.gpa);
                 self.kept_locals = visited_locals;
                 visited_locals = .empty;
@@ -1044,6 +1048,51 @@ pub const Emitter = struct {
         while (i < depth) : (i += 1) try buf.appendSlice(self.gpa, self.options.indent);
     }
 
+    fn appendNormalizedBigIntLiteral(buf: *std.ArrayListUnmanaged(u8), gpa: std.mem.Allocator, digits: []const u8, negative: bool) !void {
+        const cleaned = try gpa.alloc(u8, digits.len);
+        defer gpa.free(cleaned);
+        var len: usize = 0;
+        for (digits) |c| {
+            if (c == '_') continue;
+            cleaned[len] = std.ascii.toLower(c);
+            len += 1;
+        }
+        const plain = cleaned[0..len];
+        const base: u8 = if (std.mem.startsWith(u8, plain, "0b"))
+            2
+        else if (std.mem.startsWith(u8, plain, "0o"))
+            8
+        else if (std.mem.startsWith(u8, plain, "0x"))
+            16
+        else
+            10;
+        const body = if (base == 10) plain else plain[2..];
+        var value = try std.math.big.int.Managed.init(gpa);
+        defer value.deinit();
+        if (value.setString(base, body)) |_| {
+            const is_zero = value.eqlZero();
+            if (negative and !is_zero) try buf.append(gpa, '-');
+            if (base == 16) {
+                if (is_zero) {
+                    try buf.appendSlice(gpa, "0n");
+                } else {
+                    try buf.appendSlice(gpa, plain);
+                    try buf.append(gpa, 'n');
+                }
+            } else {
+                const decimal = try value.toString(gpa, 10, .lower);
+                defer gpa.free(decimal);
+                try buf.appendSlice(gpa, decimal);
+                try buf.append(gpa, 'n');
+            }
+        } else |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            if (negative) try buf.append(gpa, '-');
+            try buf.appendSlice(gpa, plain);
+            try buf.append(gpa, 'n');
+        }
+    }
+
     fn emitSimpleLiteralInitializer(self: *Emitter, init_node: NodeId) !bool {
         if (init_node == hir_mod.none_node_id) return false;
         var buf: std.ArrayListUnmanaged(u8) = .empty;
@@ -1055,7 +1104,8 @@ pub const Emitter = struct {
             },
             .literal_number => {
                 var nbuf: [64]u8 = undefined;
-                const v = hir_mod.literalNumberOf(self.hir, init_node);
+                const raw_v = hir_mod.literalNumberOf(self.hir, init_node);
+                const v = if (raw_v == 0.0) 0.0 else raw_v;
                 const formatted = ts_checker.number_literal.format(&nbuf, v) catch return false;
                 try buf.appendSlice(self.gpa, formatted);
             },
@@ -1064,8 +1114,7 @@ pub const Emitter = struct {
             },
             .literal_bigint => {
                 const b = hir_mod.literalBigIntOf(self.hir, init_node);
-                try buf.appendSlice(self.gpa, self.interner.get(b.digits));
-                try buf.append(self.gpa, 'n');
+                try appendNormalizedBigIntLiteral(&buf, self.gpa, self.interner.get(b.digits), false);
             },
             .unary_op => {
                 const u = hir_mod.unaryOf(self.hir, init_node);
@@ -1073,16 +1122,14 @@ pub const Emitter = struct {
                 switch (self.hir.kindOf(u.operand)) {
                     .literal_number => {
                         var nbuf: [64]u8 = undefined;
-                        const v = hir_mod.literalNumberOf(self.hir, u.operand);
-                        const formatted = ts_checker.number_literal.format(&nbuf, v) catch return false;
-                        try buf.append(self.gpa, '-');
+                        const neg = -hir_mod.literalNumberOf(self.hir, u.operand);
+                        const norm = if (neg == 0.0) 0.0 else neg;
+                        const formatted = ts_checker.number_literal.format(&nbuf, norm) catch return false;
                         try buf.appendSlice(self.gpa, formatted);
                     },
                     .literal_bigint => {
                         const b = hir_mod.literalBigIntOf(self.hir, u.operand);
-                        try buf.append(self.gpa, '-');
-                        try buf.appendSlice(self.gpa, self.interner.get(b.digits));
-                        try buf.append(self.gpa, 'n');
+                        try appendNormalizedBigIntLiteral(&buf, self.gpa, self.interner.get(b.digits), true);
                     },
                     else => return false,
                 }

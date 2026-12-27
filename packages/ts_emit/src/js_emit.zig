@@ -671,7 +671,12 @@ pub fn evalConstEnumExpr(
                 .sub => .{ .number = l - r },
                 .mul => .{ .number = l * r },
                 .div => .{ .number = l / r },
-                .mod => .{ .number = @rem(l, r) },
+                .mod => .{ .number = if (std.math.isNan(l) or std.math.isNan(r) or r == 0.0 or !std.math.isFinite(l))
+                    std.math.nan(f64)
+                else if (!std.math.isFinite(r))
+                    l
+                else
+                    @rem(l, r) },
                 .pow => .{ .number = std.math.pow(f64, l, r) },
                 .bit_and => .{ .number = @floatFromInt(jsToInt32(l) & jsToInt32(r)) },
                 .bit_or => .{ .number = @floatFromInt(jsToInt32(l) | jsToInt32(r)) },
@@ -2760,6 +2765,8 @@ pub const Printer = struct {
         if (emit_use_strict) {
             try self.write("\"use strict\";");
             try self.write(self.options.newline);
+            tslib_insert_pos = self.out.items.len;
+            tslib_insert_map_idx = if (self.options.source_map) |sm| sm.mappings.items.len else 0;
         }
         if (self.options.module_kind == .commonjs and !initialize_host_imports and self.options.commonjs_module_binding == null) {
             if (self.options.es_module_interop and !self.options.no_emit_helpers and !can_import_helpers) {
@@ -2800,8 +2807,14 @@ pub const Printer = struct {
         // / ambient `declare`) doesn't leave a blank line behind — matching
         // Bun/tsc, which emit no separator for an elided statement.
         var emitted_any = false;
+        var in_directive_prologue = !initialize_host_imports and !emit_use_strict and self.options.module_kind != .commonjs;
+        var pending_directive_splice_pos = false;
         while (i < stmts.len) : (i += 1) {
             const stmt = stmts[i];
+            if (in_directive_prologue and self.hir.kindOf(stmt) != .literal_string) {
+                in_directive_prologue = false;
+                if (emitted_any) pending_directive_splice_pos = true;
+            }
             if (initialize_host_imports and self.hir.kindOf(stmt) == .import_decl and
                 !hir_mod.importOf(self.hir, stmt).is_require_equals) continue;
             // Decorator preamble: collect a run of decorator
@@ -2823,6 +2836,11 @@ pub const Printer = struct {
                     } else null;
                     if (target_class) |class_node| {
                         if (emitted_any) try self.write(self.options.newline);
+                        if (pending_directive_splice_pos) {
+                            tslib_insert_pos = self.out.items.len;
+                            tslib_insert_map_idx = if (self.options.source_map) |sm| sm.mappings.items.len else 0;
+                            pending_directive_splice_pos = false;
+                        }
                         // JSDoc anchored on the run-leading decorator.
                         try self.emitLeadingJsDoc(stmts[i]);
                         if (!self.options.experimental_decorators) {
@@ -2864,6 +2882,11 @@ pub const Printer = struct {
                     const c = hir_mod.classOf(self.hir, class_node);
                     if (c.name != hir_mod.none_node_id and self.classHasConstructorParamDecorator(class_node)) {
                         if (emitted_any) try self.write(self.options.newline);
+                        if (pending_directive_splice_pos) {
+                            tslib_insert_pos = self.out.items.len;
+                            tslib_insert_map_idx = if (self.options.source_map) |sm| sm.mappings.items.len else 0;
+                            pending_directive_splice_pos = false;
+                        }
                         try self.emitLeadingJsDoc(stmt);
                         try self.printStatement(class_node);
                         try self.write(self.options.newline);
@@ -2897,6 +2920,11 @@ pub const Printer = struct {
                     const c = hir_mod.classOf(self.hir, class_node);
                     if (c.name != hir_mod.none_node_id and self.classHasAnyMemberDecorator(class_node)) {
                         if (emitted_any) try self.write(self.options.newline);
+                        if (pending_directive_splice_pos) {
+                            tslib_insert_pos = self.out.items.len;
+                            tslib_insert_map_idx = if (self.options.source_map) |sm| sm.mappings.items.len else 0;
+                            pending_directive_splice_pos = false;
+                        }
                         try self.emitLeadingJsDoc(stmt);
                         const empty: []const NodeId = &[_]NodeId{};
                         try self.emitStage3IIFEClass(empty, class_node);
@@ -2919,7 +2947,15 @@ pub const Printer = struct {
             const save_line = self.gen_line;
             const save_col = self.gen_col;
             const save_map_len = if (self.options.source_map) |sm| sm.mappings.items.len else 0;
+            const save_tslib_pos = tslib_insert_pos;
+            const save_tslib_map = tslib_insert_map_idx;
+            const save_pending_directive = pending_directive_splice_pos;
             if (emitted_any) try self.write(self.options.newline);
+            if (pending_directive_splice_pos) {
+                tslib_insert_pos = self.out.items.len;
+                tslib_insert_map_idx = if (self.options.source_map) |sm| sm.mappings.items.len else 0;
+                pending_directive_splice_pos = false;
+            }
             try self.emitLeadingJsDoc(stmt);
             const before_stmt = self.out.items.len;
             try self.printStatement(stmt);
@@ -2929,6 +2965,9 @@ pub const Printer = struct {
                 self.out.items.len = save_len;
                 self.gen_line = save_line;
                 self.gen_col = save_col;
+                tslib_insert_pos = save_tslib_pos;
+                tslib_insert_map_idx = save_tslib_map;
+                pending_directive_splice_pos = save_pending_directive;
                 if (self.options.source_map) |sm| {
                     sm.mappings.items.len = save_map_len;
                     sm.invalidateGeneratedCursor();
@@ -11209,7 +11248,7 @@ pub const Printer = struct {
             if (enum_name) |nm| break :blk self.local_const_enums.getPtr(nm);
             break :blk null;
         } else null;
-        var auto: i64 = 0;
+        var auto: f64 = 0.0;
         for (members) |m| {
             if (self.hir.kindOf(m) != .object_property) continue;
             const op = hir_mod.objectPropertyOf(self.hir, m);
@@ -11247,12 +11286,12 @@ pub const Printer = struct {
                 } else if (has_value) {
                     try self.printExpression(op.value);
                     if (self.hir.kindOf(op.value) == .literal_number) {
-                        auto = @as(i64, @intFromFloat(hir_mod.literalNumberOf(self.hir, op.value))) + 1;
+                        auto = hir_mod.literalNumberOf(self.hir, op.value) + 1.0;
                     }
                 } else {
-                    var buf: [32]u8 = undefined;
-                    try self.write(std.fmt.bufPrint(&buf, "{d}", .{auto}) catch "0");
-                    auto += 1;
+                    var buf: [64]u8 = undefined;
+                    try self.write(formatConstEnumNumber(&buf, auto));
+                    auto += 1.0;
                 }
                 try self.write("] = ");
                 try self.writeEnumMemberName(op.key);

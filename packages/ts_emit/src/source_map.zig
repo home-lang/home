@@ -83,6 +83,7 @@ pub const SourceMap = struct {
     pub fn addSource(self: *SourceMap, name: []const u8, content: ?[]const u8) !u32 {
         const idx: u32 = @intCast(self.sources.items.len);
         try self.sources.append(self.gpa, name);
+        errdefer _ = self.sources.pop();
         try self.sources_content.append(self.gpa, content);
         return idx;
     }
@@ -142,9 +143,10 @@ pub const SourceMap = struct {
         if (self.src_cached_ptr == source.ptr and self.src_cached_len == source.len and self.src_line_starts.items.len > 0) {
             return;
         }
+        // Clear cached identity before rebuilding so OOM never marks a partial table valid.
+        self.src_cached_ptr = null;
+        self.src_cached_len = 0;
         self.src_line_starts.clearRetainingCapacity();
-        self.src_cached_ptr = source.ptr;
-        self.src_cached_len = source.len;
         try self.src_line_starts.append(self.gpa, 0);
         var i: usize = 0;
         while (i < source.len) {
@@ -157,6 +159,8 @@ pub const SourceMap = struct {
                 i += 1;
             }
         }
+        self.src_cached_ptr = source.ptr;
+        self.src_cached_len = source.len;
     }
 
     const LineCol = struct { line: u32, col: u32 };
@@ -195,11 +199,24 @@ pub const SourceMap = struct {
                 col += 1;
                 i += 1;
             } else {
-                const len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
-                const end = @min(i + len, limit);
-                const scalar = std.unicode.utf8Decode(text[i..end]) catch 0;
+                const len = std.unicode.utf8ByteSequenceLength(text[i]) catch {
+                    col += 1;
+                    i += 1;
+                    continue;
+                };
+                if (i + len > limit) {
+                    col += 1;
+                    i += 1;
+                    continue;
+                }
+                const scalar = std.unicode.utf8Decode(text[i .. i + len]) catch {
+                    // Advance by 1 byte on invalid UTF-8 so a malformed lead byte never skips `\n`.
+                    col += 1;
+                    i += 1;
+                    continue;
+                };
                 col += if (scalar > 0xffff) @as(u32, 2) else 1;
-                i = end;
+                i += len;
             }
         }
         return .{ .line = line, .col = col };
