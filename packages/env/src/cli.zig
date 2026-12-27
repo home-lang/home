@@ -69,6 +69,8 @@ pub fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) !CliOpt
             i += 1;
             if (i >= args.len) return error.MissingArgument;
             options.password = args[i];
+        } else {
+            return error.InvalidCommand;
         }
     }
 
@@ -105,7 +107,11 @@ fn cmdInit(allocator: std.mem.Allocator, io: Io, options: CliOptions, writer: *I
 
     try writer.print("Generating encryption key...\n", .{});
 
-    var key = try secure.SecureKey.generateWithIo(io);
+    var key = if (options.password) |password| blk: {
+        var salt = try secure.SecureKey.generateSaltWithIo(io);
+        defer std.crypto.secureZero(u8, &salt);
+        break :blk try secure.SecureKey.fromPasswordWithIo(allocator, io, password, &salt);
+    } else try secure.SecureKey.generateWithIo(io);
     defer key.destroy();
 
     try key.saveToFileWithIo(io, key_file);
@@ -118,8 +124,6 @@ fn cmdInit(allocator: std.mem.Allocator, io: Io, options: CliOptions, writer: *I
     try writer.print("   3. Backup this key in a secure location\n", .{});
     try writer.print("   4. Share it securely with team members who need access\n", .{});
     try writer.print("\n", .{});
-
-    _ = allocator;
 }
 
 fn cmdEncrypt(allocator: std.mem.Allocator, io: Io, options: CliOptions, writer: *Io.Writer) !void {
@@ -180,7 +184,10 @@ fn cmdDecrypt(allocator: std.mem.Allocator, io: Io, options: CliOptions, writer:
     while (iter.next()) |entry| {
         const decrypted = try secure_env.get(entry.key_ptr.*);
         if (decrypted) |value| {
-            defer allocator.free(value);
+            defer {
+                std.crypto.secureZero(u8, value);
+                allocator.free(value);
+            }
             try plain_env.set(entry.key_ptr.*, value);
             count += 1;
         }
@@ -235,7 +242,10 @@ fn cmdGet(allocator: std.mem.Allocator, io: Io, options: CliOptions, writer: *Io
 
     const value = try secure_env.get(var_name);
     if (value) |v| {
-        defer allocator.free(v);
+        defer {
+            std.crypto.secureZero(u8, v);
+            allocator.free(v);
+        }
         try writer.print("{s}\n", .{v});
     } else {
         try writer.print("Variable not found: {s}\n", .{var_name});
@@ -267,7 +277,8 @@ fn cmdList(allocator: std.mem.Allocator, io: Io, options: CliOptions, writer: *I
 fn cmdRotate(allocator: std.mem.Allocator, io: Io, options: CliOptions, writer: *Io.Writer) !void {
     const encrypted_file = options.input_file orelse ".env.encrypted";
     const old_key_file = options.key_file orelse ".env.key";
-    const new_key_file = ".env.key.new";
+    const new_key_file = try std.fmt.allocPrint(allocator, "{s}.new", .{old_key_file});
+    defer allocator.free(new_key_file);
 
     try writer.print("Loading old encryption key from: {s}\n", .{old_key_file});
     var old_key = try secure.SecureKey.fromFileWithIo(allocator, io, old_key_file);
@@ -292,7 +303,10 @@ fn cmdRotate(allocator: std.mem.Allocator, io: Io, options: CliOptions, writer: 
     while (iter.next()) |entry| {
         const decrypted = try secure_env_old.get(entry.key_ptr.*);
         if (decrypted) |value| {
-            defer allocator.free(value);
+            defer {
+                std.crypto.secureZero(u8, value);
+                allocator.free(value);
+            }
             try secure_env_new.setWithIo(io, entry.key_ptr.*, value);
             count += 1;
         }
@@ -303,11 +317,15 @@ fn cmdRotate(allocator: std.mem.Allocator, io: Io, options: CliOptions, writer: 
     // was never written to disk.
     try new_key.saveToFileWithIo(io, new_key_file);
 
-    // Save backup of old file
+    // Save backup of old file with private 0o600 permissions (matching 10 MiB load limit)
     const backup_file = try std.fmt.allocPrint(allocator, "{s}.backup", .{encrypted_file});
     defer allocator.free(backup_file);
 
-    try Io.Dir.cwd().copyFile(encrypted_file, .cwd(), backup_file, io, .{});
+    const old_bytes = try Io.Dir.cwd().readFileAlloc(io, encrypted_file, allocator, .limited(10 * 1024 * 1024));
+    defer allocator.free(old_bytes);
+    const backup_f = try Io.Dir.cwd().createFile(io, backup_file, .{ .permissions = Io.File.Permissions.fromMode(0o600) });
+    defer backup_f.close(io);
+    try backup_f.writeStreamingAll(io, old_bytes);
 
     // Save new encrypted file
     try secure_env_new.saveToFileWithIo(io, encrypted_file);

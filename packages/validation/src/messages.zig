@@ -15,9 +15,20 @@ pub const MessageProvider = struct {
             .locale = "en",
         };
 
-        // Initialize with default messages
+        // Initialize with default messages (best-effort for infallible init; use `initFallible` to propagate OOM)
         provider.loadDefaults() catch {};
 
+        return provider;
+    }
+
+    pub fn initFallible(allocator: std.mem.Allocator) !Self {
+        var provider = Self{
+            .allocator = allocator,
+            .messages = std.StringHashMap([]const u8).init(allocator),
+            .locale = "en",
+        };
+        errdefer provider.deinit();
+        try provider.loadDefaults();
         return provider;
     }
 
@@ -75,13 +86,15 @@ pub const MessageProvider = struct {
         const v = try self.allocator.dupe(u8, message);
         errdefer self.allocator.free(v);
 
-        // Remove old value if exists
+        // Reserve capacity BEFORE removing any existing entry so OOM never loses data.
+        try self.messages.ensureUnusedCapacity(1);
+
         if (self.messages.fetchRemove(k)) |removed| {
             self.allocator.free(removed.key);
             self.allocator.free(removed.value);
         }
 
-        try self.messages.put(k, v);
+        self.messages.putAssumeCapacity(k, v);
     }
 
     pub fn getMessage(self: *Self, key: []const u8) []const u8 {

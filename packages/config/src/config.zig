@@ -3,25 +3,102 @@ const builtin = @import("builtin");
 const native_os = builtin.os.tag;
 const Io = std.Io;
 
+const EnvMutex = struct {
+    inner: if (builtin.link_libc and native_os != .windows)
+        std.c.pthread_mutex_t
+    else
+        std.atomic.Value(u32) = if (builtin.link_libc and native_os != .windows)
+        std.c.PTHREAD_MUTEX_INITIALIZER
+    else
+        std.atomic.Value(u32).init(0),
+
+    pub const init: EnvMutex = .{};
+
+    pub fn lock(self: *EnvMutex) void {
+        if (builtin.link_libc and native_os != .windows) {
+            _ = std.c.pthread_mutex_lock(&self.inner);
+        } else {
+            var spins: usize = 0;
+            while (self.inner.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+                if (spins < 64) {
+                    std.atomic.spinLoopHint();
+                    spins += 1;
+                } else {
+                    std.Thread.yield() catch std.atomic.spinLoopHint();
+                }
+            }
+        }
+    }
+
+    pub fn unlock(self: *EnvMutex) void {
+        if (builtin.link_libc and native_os != .windows) {
+            _ = std.c.pthread_mutex_unlock(&self.inner);
+        } else {
+            self.inner.store(0, .release);
+        }
+    }
+};
+
+var shared_io_mutex: EnvMutex = .init;
+var shared_io_initialized: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+var shared_io_threaded: std.Io.Threaded = undefined;
+
+fn defaultThreadedIo() Io {
+    if (!shared_io_initialized.load(.acquire)) {
+        shared_io_mutex.lock();
+        defer shared_io_mutex.unlock();
+        if (!shared_io_initialized.load(.monotonic)) {
+            shared_io_threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
+            shared_io_initialized.store(true, .release);
+        }
+    }
+    return shared_io_threaded.io();
+}
+
 /// Environment variable helper
 pub const Env = struct {
     prefix: ?[]const u8 = null,
 
-    /// Get environment variable
-    pub fn get(_: Env, key: []const u8) ?[]const u8 {
-        if (comptime native_os == .linux) {
-            // On Linux without libc, std.c.getenv is unavailable
-            return null;
-        } else {
-            // Copy into a null-terminated stack buffer so we never cast an
-            // arbitrary non-sentinel slice to `[*:0]const u8` (OOB read / UB).
-            if (key.len == 0 or key.len >= 256) return null;
-            if (std.mem.indexOfScalar(u8, key, 0) != null) return null;
-            var key_buf: [256:0]u8 = undefined;
-            @memcpy(key_buf[0..key.len], key);
-            key_buf[key.len] = 0;
+    /// Thread-safe owned lookup: copies the environment variable value into
+    /// caller-owned memory while guarding POSIX getenv access.
+    pub fn getAlloc(self: Env, allocator: std.mem.Allocator, key: []const u8) !?[]u8 {
+        const val = self.get(key) orelse return null;
+        return try allocator.dupe(u8, val);
+    }
+
+    /// Get environment variable (respects optional `self.prefix` on all platforms)
+    pub fn get(self: Env, key: []const u8) ?[]const u8 {
+        if (key.len == 0) return null;
+        if (std.mem.indexOfScalar(u8, key, 0) != null) return null;
+        var key_buf: [512:0]u8 = undefined;
+        var full_len: usize = 0;
+        if (self.prefix) |pfx| {
+            if (std.mem.indexOfScalar(u8, pfx, 0) != null) return null;
+            if (pfx.len + key.len >= key_buf.len) return null;
+            @memcpy(key_buf[0..pfx.len], pfx);
+            full_len = pfx.len;
+        }
+        if (full_len + key.len >= key_buf.len) return null;
+        @memcpy(key_buf[full_len .. full_len + key.len], key);
+        full_len += key.len;
+        key_buf[full_len] = 0;
+        const full_key = key_buf[0..full_len];
+
+        if (comptime builtin.link_libc or native_os == .macos) {
             const val_ptr = std.c.getenv(&key_buf) orelse return null;
             return std.mem.span(val_ptr);
+        } else if (comptime native_os == .linux) {
+            for (std.os.environ) |entry| {
+                const slice = std.mem.span(entry);
+                if (slice.len > full_key.len and slice[full_key.len] == '=' and
+                    std.mem.eql(u8, slice[0..full_key.len], full_key))
+                {
+                    return slice[full_key.len + 1 ..];
+                }
+            }
+            return null;
+        } else {
+            return null;
         }
     }
 
@@ -102,7 +179,14 @@ pub const ConfigLoader = struct {
     };
 
     pub fn init(allocator: std.mem.Allocator) ConfigLoader {
-        return .{ .allocator = allocator };
+        return .{
+            .allocator = allocator,
+            .io = defaultThreadedIo(),
+        };
+    }
+
+    pub fn initWithIo(allocator: std.mem.Allocator, io: Io) ConfigLoader {
+        return .{ .allocator = allocator, .io = io };
     }
 
     /// Find and load the first available config file
@@ -220,16 +304,24 @@ pub const ConfigLoader = struct {
                 continue;
             }
 
-            // Skip multi-line comments
+            // Skip multi-line comments (emit a space so adjacent tokens never merge;
+            // error on unterminated `/*` rather than silently truncating trailing JSON).
             if (i + 1 < content.len and content[i] == '/' and content[i + 1] == '*') {
                 i += 2;
+                var terminated = false;
                 while (i + 1 < content.len) {
                     if (content[i] == '*' and content[i + 1] == '/') {
                         i += 2;
+                        terminated = true;
                         break;
+                    }
+                    if (content[i] == '\n') {
+                        result.appendAssumeCapacity('\n');
                     }
                     i += 1;
                 }
+                if (!terminated) return error.UnterminatedComment;
+                result.appendAssumeCapacity(' ');
                 continue;
             }
 
@@ -238,6 +330,74 @@ pub const ConfigLoader = struct {
         }
 
         return result.toOwnedSlice(self.allocator);
+    }
+
+    fn stripTomlInlineComment(line: []const u8) []const u8 {
+        var in_dq = false;
+        var in_sq = false;
+        var esc = false;
+        var idx: usize = 0;
+        while (idx < line.len) : (idx += 1) {
+            const ch = line[idx];
+            if (esc) {
+                esc = false;
+                continue;
+            }
+            if (in_dq and ch == '\\') {
+                esc = true;
+                continue;
+            }
+            if (!in_sq and ch == '"') {
+                in_dq = !in_dq;
+            } else if (!in_dq and ch == '\'') {
+                in_sq = !in_sq;
+            } else if (!in_dq and !in_sq and ch == '#') {
+                return std.mem.trim(u8, line[0..idx], " \t");
+            }
+        }
+        return line;
+    }
+
+    fn unescapeTomlBasicString(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
+        var out = std.ArrayList(u8).empty;
+        errdefer out.deinit(allocator);
+        var i: usize = 0;
+        while (i < raw.len) {
+            if (raw[i] == '\\' and i + 1 < raw.len) {
+                i += 1;
+                switch (raw[i]) {
+                    'b' => try out.append(allocator, 0x08),
+                    't' => try out.append(allocator, '\t'),
+                    'n' => try out.append(allocator, '\n'),
+                    'f' => try out.append(allocator, 0x0C),
+                    'r' => try out.append(allocator, '\r'),
+                    '"' => try out.append(allocator, '"'),
+                    '\\' => try out.append(allocator, '\\'),
+                    'u' => {
+                        if (i + 4 >= raw.len) return error.InvalidTomlEscape;
+                        const cp = std.fmt.parseInt(u21, raw[i + 1 .. i + 5], 16) catch return error.InvalidTomlEscape;
+                        var utf8_buf: [4]u8 = undefined;
+                        const n = std.unicode.utf8Encode(cp, &utf8_buf) catch return error.InvalidTomlEscape;
+                        try out.appendSlice(allocator, utf8_buf[0..n]);
+                        i += 4;
+                    },
+                    'U' => {
+                        if (i + 8 >= raw.len) return error.InvalidTomlEscape;
+                        const cp = std.fmt.parseInt(u21, raw[i + 1 .. i + 9], 16) catch return error.InvalidTomlEscape;
+                        var utf8_buf: [4]u8 = undefined;
+                        const n = std.unicode.utf8Encode(cp, &utf8_buf) catch return error.InvalidTomlEscape;
+                        try out.appendSlice(allocator, utf8_buf[0..n]);
+                        i += 8;
+                    },
+                    else => return error.InvalidTomlEscape,
+                }
+                i += 1;
+            } else {
+                try out.append(allocator, raw[i]);
+                i += 1;
+            }
+        }
+        return out.toOwnedSlice(allocator);
     }
 
     /// Parse TOML content (simplified parser)
@@ -257,24 +417,31 @@ pub const ConfigLoader = struct {
         var lines = std.mem.splitScalar(u8, content, '\n');
 
         while (lines.next()) |line| {
-            const trimmed = std.mem.trim(u8, line, " \t\r");
+            const trimmed_raw = std.mem.trim(u8, line, " \t\r");
+            if (trimmed_raw.len == 0 or trimmed_raw[0] == '#') continue;
 
-            // Skip empty lines and comments
-            if (trimmed.len == 0 or trimmed[0] == '#') continue;
+            // Strip inline `#` comments outside quotes BEFORE checking section headers (`[sec] # note`).
+            const trimmed = stripTomlInlineComment(trimmed_raw);
+            if (trimmed.len == 0) continue;
 
             // Check for section headers
             if (trimmed[0] == '[' and trimmed[trimmed.len - 1] == ']') {
-                const section = trimmed[1 .. trimmed.len - 1];
+                const section = std.mem.trim(u8, trimmed[1 .. trimmed.len - 1], " \t");
                 const new_section = try self.allocator.dupe(u8, section);
                 if (current_section) |old_sec| self.allocator.free(old_sec);
                 current_section = new_section;
                 continue;
             }
 
-            // Parse key-value pairs
-            var parts = std.mem.splitScalar(u8, trimmed, '=');
-            const key = std.mem.trim(u8, parts.next() orelse continue, " \t");
-            const value = std.mem.trim(u8, parts.rest(), " \t\"");
+            // Parse key-value pairs (ignore lines without `=`)
+            const eq_idx = std.mem.indexOfScalar(u8, trimmed, '=') orelse continue;
+            const key = std.mem.trim(u8, trimmed[0..eq_idx], " \t");
+            if (key.len == 0) continue;
+            const raw_val = std.mem.trim(u8, trimmed[eq_idx + 1 ..], " \t");
+
+            const is_double_quoted = raw_val.len >= 2 and raw_val[0] == '"' and raw_val[raw_val.len - 1] == '"';
+            const is_single_quoted = raw_val.len >= 2 and raw_val[0] == '\'' and raw_val[raw_val.len - 1] == '\'';
+            const value = if (is_double_quoted or is_single_quoted) raw_val[1 .. raw_val.len - 1] else raw_val;
 
             const full_key = if (current_section) |section|
                 try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ section, key })
@@ -282,15 +449,25 @@ pub const ConfigLoader = struct {
                 try self.allocator.dupe(u8, key);
             errdefer self.allocator.free(full_key);
 
-            // Determine value type
-            const toml_value = if (std.mem.eql(u8, value, "true"))
+            // Determine value type (quoted values always stay strings; unescape double-quoted basic strings)
+            const toml_value = if (is_double_quoted)
+                TomlValue{ .string = try unescapeTomlBasicString(self.allocator, value) }
+            else if (is_single_quoted)
+                TomlValue{ .string = try self.allocator.dupe(u8, value) }
+            else if (std.mem.eql(u8, value, "true"))
                 TomlValue{ .boolean = true }
             else if (std.mem.eql(u8, value, "false"))
                 TomlValue{ .boolean = false }
             else if (std.fmt.parseInt(i64, value, 10)) |int_val|
                 TomlValue{ .integer = int_val }
-            else |_|
-                TomlValue{ .string = try self.allocator.dupe(u8, value) };
+            else |_| blk: {
+                if (std.mem.indexOfAny(u8, value, ".eE") != null) {
+                    if (std.fmt.parseFloat(f64, value)) |flt| {
+                        break :blk TomlValue{ .float = flt };
+                    } else |_| {}
+                }
+                break :blk TomlValue{ .string = try self.allocator.dupe(u8, value) };
+            };
             errdefer if (toml_value == .string) self.allocator.free(toml_value.string);
 
             try result.ensureUnusedCapacity(1);

@@ -2,8 +2,10 @@
 // Load and manage .env files
 
 const std = @import("std");
+const builtin = @import("builtin");
 const compat = @import("compat.zig");
 const parser = @import("parser.zig");
+const PosixEnv = @import("posix_env.zig");
 const Io = std.Io;
 
 pub const LoadError = error{
@@ -111,7 +113,22 @@ pub const DotEnv = struct {
         return self.loadStandardWithIo(compat.io(), mode);
     }
 
+    fn isValidMode(mode: []const u8) bool {
+        if (mode.len == 0) return false;
+        for (mode) |c| {
+            const ok = (c >= 'a' and c <= 'z') or
+                (c >= 'A' and c <= 'Z') or
+                (c >= '0' and c <= '9') or
+                c == '_' or c == '-';
+            if (!ok) return false;
+        }
+        return true;
+    }
+
     pub fn loadStandardWithIo(self: *Self, io: Io, mode: ?[]const u8) LoadError!void {
+        if (mode) |m| {
+            if (!isValidMode(m)) return error.InvalidFormat;
+        }
         // Load in order of precedence (later files override earlier ones)
         try self.loadOptionalWithIo(io, ".env");
 
@@ -145,69 +162,27 @@ pub const DotEnv = struct {
         try self.vars.put(key_owned, value_owned);
     }
 
-    // Apply to process environment
+    // Apply to process environment (do not overwrite existing)
     pub fn applyToEnv(self: *Self) !void {
-        if (@import("builtin").os.tag == .windows) {
-            return error.NotImplemented;
+        if (comptime builtin.os.tag == .windows or !builtin.link_libc) {
+            return error.UnsupportedEnvironment;
         }
-
-        const c = struct {
-            extern "c" fn setenv([*:0]const u8, [*:0]const u8, c_int) c_int;
-        };
 
         var iter = self.vars.iterator();
         while (iter.next()) |entry| {
-            const key_z = blk: {
-                const buf = try self.allocator.allocSentinel(u8, entry.key_ptr.*.len, 0);
-                @memcpy(buf, entry.key_ptr.*);
-                break :blk buf;
-            };
-            defer self.allocator.free(key_z);
-
-            const value_z = blk: {
-                const buf = try self.allocator.allocSentinel(u8, entry.value_ptr.*.len, 0);
-                @memcpy(buf, entry.value_ptr.*);
-                break :blk buf;
-            };
-            defer self.allocator.free(value_z);
-
-            const result = c.setenv(key_z.ptr, value_z.ptr, 0); // Don't overwrite existing
-            if (result != 0) {
-                return error.SetEnvironmentVariableFailed;
-            }
+            try PosixEnv.setIfUnset(self.allocator, entry.key_ptr.*, entry.value_ptr.*);
         }
     }
 
     // Apply to process environment (overwrite existing)
     pub fn applyToEnvOverwrite(self: *Self) !void {
-        if (@import("builtin").os.tag == .windows) {
-            return error.NotImplemented;
+        if (comptime builtin.os.tag == .windows or !builtin.link_libc) {
+            return error.UnsupportedEnvironment;
         }
-
-        const c = struct {
-            extern "c" fn setenv([*:0]const u8, [*:0]const u8, c_int) c_int;
-        };
 
         var iter = self.vars.iterator();
         while (iter.next()) |entry| {
-            const key_z = blk: {
-                const buf = try self.allocator.allocSentinel(u8, entry.key_ptr.*.len, 0);
-                @memcpy(buf, entry.key_ptr.*);
-                break :blk buf;
-            };
-            defer self.allocator.free(key_z);
-
-            const value_z = blk: {
-                const buf = try self.allocator.allocSentinel(u8, entry.value_ptr.*.len, 0);
-                @memcpy(buf, entry.value_ptr.*);
-                break :blk buf;
-            };
-            defer self.allocator.free(value_z);
-
-            const result = c.setenv(key_z.ptr, value_z.ptr, 1); // Overwrite existing
-            if (result != 0) {
-                return error.SetEnvironmentVariableFailed;
-            }
+            try PosixEnv.set(self.allocator, entry.key_ptr.*, entry.value_ptr.*);
         }
     }
 

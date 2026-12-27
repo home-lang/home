@@ -25,13 +25,18 @@ pub fn parseLine(allocator: std.mem.Allocator, line: []const u8) ParseError!?Ent
         return null;
     }
 
-    // Find '=' separator
-    const eq_pos = std.mem.indexOfScalar(u8, trimmed, '=') orelse return null;
+    // Find '=' separator — non-empty, non-comment lines without '=' are invalid syntax
+    const eq_pos = std.mem.indexOfScalar(u8, trimmed, '=') orelse return error.InvalidSyntax;
 
-    const key = std.mem.trim(u8, trimmed[0..eq_pos], " \t");
-    if (key.len == 0) return null;
+    var key = std.mem.trim(u8, trimmed[0..eq_pos], " \t");
+    // Support standard shell-style `export KEY=VALUE` syntax
+    if (std.mem.startsWith(u8, key, "export ") or std.mem.startsWith(u8, key, "export\t")) {
+        key = std.mem.trim(u8, key["export".len..], " \t");
+    }
+    if (key.len == 0) return error.InvalidSyntax;
 
-    // Validate key (alphanumeric and underscore only)
+    // Validate key: must start with ASCII letter or '_' and contain only [A-Za-z0-9_]
+    if (std.ascii.isDigit(key[0])) return error.InvalidSyntax;
     for (key) |c| {
         if (!std.ascii.isAlphanumeric(c) and c != '_') {
             return error.InvalidSyntax;
@@ -62,10 +67,14 @@ fn parseValue(allocator: std.mem.Allocator, value: []const u8) ParseError![]cons
         return try parseSingleQuoted(allocator, value);
     }
 
-    // Unquoted value - trim comments
-    if (std.mem.indexOfScalar(u8, value, '#')) |comment_pos| {
-        const before_comment = std.mem.trimEnd(u8, value[0..comment_pos], " \t");
-        return try allocator.dupe(u8, before_comment);
+    // Unquoted value: only treat `#` as an inline comment when preceded by whitespace
+    // so `#` inside passwords/URLs/colors (`FOO=abc#123`) is not truncated.
+    var idx: usize = 0;
+    while (idx < value.len) : (idx += 1) {
+        if (value[idx] == '#' and (idx == 0 or value[idx - 1] == ' ' or value[idx - 1] == '\t')) {
+            const before_comment = std.mem.trimEnd(u8, value[0..idx], " \t");
+            return try allocator.dupe(u8, before_comment);
+        }
     }
 
     return try allocator.dupe(u8, value);
@@ -112,6 +121,12 @@ fn parseDoubleQuoted(allocator: std.mem.Allocator, value: []const u8) ParseError
         return error.UnterminatedString;
     }
 
+    // Reject trailing non-comment garbage after closing quote
+    const trailing = std.mem.trim(u8, value[i + 1 ..], " \t");
+    if (trailing.len > 0 and trailing[0] != '#') {
+        return error.InvalidSyntax;
+    }
+
     return try result.toOwnedSlice(allocator);
 }
 
@@ -124,6 +139,11 @@ fn parseSingleQuoted(allocator: std.mem.Allocator, value: []const u8) ParseError
     const closing_pos = std.mem.indexOfScalarPos(u8, value, 1, '\'') orelse {
         return error.UnterminatedString;
     };
+
+    const trailing = std.mem.trim(u8, value[closing_pos + 1 ..], " \t");
+    if (trailing.len > 0 and trailing[0] != '#') {
+        return error.InvalidSyntax;
+    }
 
     return try allocator.dupe(u8, value[1..closing_pos]);
 }

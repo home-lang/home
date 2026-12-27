@@ -23,7 +23,16 @@ pub fn get(allocator: std.mem.Allocator, key: []const u8) !?[]const u8 {
             else => |e| return e,
         };
     } else if (comptime builtin.os.tag == .linux and !builtin.link_libc) {
-        // On Linux without libc, std.c.getenv is unavailable
+        // On static Linux without libc, scan `std.os.environ` directly.
+        if (key.len == 0 or std.mem.indexOfAny(u8, key, "=\x00") != null) return error.InvalidEnvironmentKey;
+        for (std.os.environ) |entry| {
+            const slice = std.mem.span(entry);
+            if (slice.len > key.len and slice[key.len] == '=' and
+                std.mem.eql(u8, slice[0..key.len], key))
+            {
+                return try allocator.dupe(u8, slice[key.len + 1 ..]);
+            }
+        }
         return null;
     } else {
         // On POSIX (macOS etc.), use C getenv directly
@@ -131,8 +140,9 @@ pub const Parse = struct {
         return (try asBool(allocator, key)) orelse default;
     }
 
-    // Parse as array (comma-separated)
+    // Parse as array (delimiter-separated)
     pub fn asArray(allocator: std.mem.Allocator, key: []const u8, delimiter: []const u8) !?[][]const u8 {
+        if (delimiter.len == 0) return error.InvalidDelimiter;
         const value = try get(allocator, key) orelse return null;
         defer allocator.free(value);
 
@@ -146,23 +156,26 @@ pub const Parse = struct {
         while (iter.next()) |item| {
             const trimmed = std.mem.trim(u8, item, " \t\r\n");
             if (trimmed.len > 0) {
-                try list.append(allocator, try allocator.dupe(u8, trimmed));
+                const duped = try allocator.dupe(u8, trimmed);
+                errdefer allocator.free(duped);
+                try list.append(allocator, duped);
             }
         }
 
         return try list.toOwnedSlice(allocator);
     }
 
-    // Parse as JSON
-    pub fn asJson(comptime T: type, allocator: std.mem.Allocator, key: []const u8) !?T {
+    // Parse as JSON (returns an owned `std.json.Parsed(T)` so caller can safely
+    // access parsed strings after the raw env buffer is freed and `deinit()` cleanly).
+    pub fn asJson(comptime T: type, allocator: std.mem.Allocator, key: []const u8) !?std.json.Parsed(T) {
         const value = try get(allocator, key) orelse return null;
         defer allocator.free(value);
 
-        return try std.json.parseFromSliceLeaky(T, allocator, value, .{});
+        return try std.json.parseFromSlice(T, allocator, value, .{ .allocate = .alloc_always });
     }
 };
 
-// Expand environment variables in a string (supports ${VAR} and $VAR syntax)
+// Expand environment variables in a string (supports ${VAR}, $VAR, and $$ literal escape)
 pub fn expand(allocator: std.mem.Allocator, template: []const u8) ![]const u8 {
     var result = std.ArrayList(u8).empty;
     errdefer result.deinit(allocator);
@@ -174,6 +187,12 @@ pub fn expand(allocator: std.mem.Allocator, template: []const u8) ![]const u8 {
             if (i >= template.len) {
                 try result.append(allocator, '$');
                 break;
+            }
+            if (template[i] == '$') {
+                // `$$` escapes a literal `$`
+                try result.append(allocator, '$');
+                i += 1;
+                continue;
             }
 
             var var_name: []const u8 = undefined;
@@ -245,13 +264,39 @@ pub const Validate = struct {
         return map;
     }
 
-    // Validate environment variable matches pattern
+    fn globMatch(value: []const u8, pattern: []const u8) bool {
+        var vi: usize = 0;
+        var pi: usize = 0;
+        var star_pi: ?usize = null;
+        var star_vi: usize = 0;
+        while (vi < value.len) {
+            if (pi < pattern.len and (pattern[pi] == '?' or pattern[pi] == value[vi])) {
+                vi += 1;
+                pi += 1;
+            } else if (pi < pattern.len and pattern[pi] == '*') {
+                star_pi = pi;
+                star_vi = vi;
+                pi += 1;
+            } else if (star_pi) |sp| {
+                pi = sp + 1;
+                star_vi += 1;
+                vi = star_vi;
+            } else {
+                return false;
+            }
+        }
+        while (pi < pattern.len and pattern[pi] == '*') {
+            pi += 1;
+        }
+        return pi == pattern.len;
+    }
+
+    // Validate environment variable matches full glob pattern (`*` and `?`)
     pub fn matches(allocator: std.mem.Allocator, key: []const u8, pattern: []const u8) !bool {
         const value = try get(allocator, key) orelse return false;
         defer allocator.free(value);
 
-        // Simple glob-style pattern matching
-        return std.mem.indexOf(u8, value, pattern) != null;
+        return globMatch(value, pattern);
     }
 
     // Validate environment variable is in allowed list

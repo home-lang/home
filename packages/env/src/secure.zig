@@ -100,38 +100,46 @@ pub const SecureKey = struct {
 
     pub fn fromFileWithIo(allocator: std.mem.Allocator, io: Io, path: []const u8) !Self {
         const content = try Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1024));
-        defer allocator.free(content);
+        defer {
+            std.crypto.secureZero(u8, content);
+            allocator.free(content);
+        }
 
         const trimmed = std.mem.trim(u8, content, " \t\r\n");
         return try fromBase64(allocator, trimmed);
     }
 
-    // Save key to file (base64 encoded)
+    // Save key to file (base64 encoded, refuses to overwrite an existing key file by default)
     pub fn saveToFile(self: *const Self, path: []const u8) !void {
         return self.saveToFileWithIo(compat.io(), path);
     }
 
     pub fn saveToFileWithIo(self: *const Self, io: Io, path: []const u8) !void {
-        const file = try Io.Dir.cwd().createFile(io, path, .{ .permissions = privateFilePermissions() });
+        const file = try Io.Dir.cwd().createFile(io, path, .{
+            .exclusive = true,
+            .permissions = privateFilePermissions(),
+        });
         defer file.close(io);
 
         var buf: [128]u8 = undefined;
+        defer std.crypto.secureZero(u8, &buf);
         const encoded = std.base64.standard.Encoder.encode(&buf, &self.key);
         try file.writeStreamingAll(io, encoded);
         try file.writeStreamingAll(io, "\n");
     }
 
     // Encode key as base64
-    pub fn toBase64(self: *const Self, allocator: std.mem.Allocator) ![]const u8 {
+    pub fn toBase64(self: *const Self, allocator: std.mem.Allocator) ![]u8 {
         const encoded_len = std.base64.standard.Encoder.calcSize(key_len);
         const buf = try allocator.alloc(u8, encoded_len);
-        const result = std.base64.standard.Encoder.encode(buf, &self.key);
-        return result;
+        _ = std.base64.standard.Encoder.encode(buf, &self.key);
+        return buf;
     }
 
     // Decode key from base64
     pub fn fromBase64(_: std.mem.Allocator, encoded: []const u8) !Self {
         var key: [key_len]u8 = undefined;
+        errdefer std.crypto.secureZero(u8, &key);
         const decoder = std.base64.standard.Decoder;
 
         const decoded_len = try decoder.calcSizeForSlice(encoded);
@@ -152,11 +160,9 @@ pub const SecureKey = struct {
         return salt;
     }
 
-    // Securely zero out key from memory
+    // Securely zero out key from memory using volatile writes
     pub fn destroy(self: *Self) void {
-        @memset(&self.key, 0);
-        // Prevent compiler from optimizing away the zeroing
-        std.mem.doNotOptimizeAway(&self.key);
+        std.crypto.secureZero(u8, &self.key);
     }
 };
 
@@ -208,7 +214,10 @@ pub fn decrypt(allocator: std.mem.Allocator, encrypted: *const EncryptedValue, k
 
 pub fn decryptWithAad(allocator: std.mem.Allocator, encrypted: *const EncryptedValue, aad: []const u8, key: *const SecureKey) ![]u8 {
     const plaintext = try allocator.alloc(u8, encrypted.ciphertext.len);
-    errdefer allocator.free(plaintext);
+    errdefer {
+        std.crypto.secureZero(u8, plaintext);
+        allocator.free(plaintext);
+    }
 
     // Decrypt and verify authentication tag against `aad`
     Cipher.decrypt(plaintext, encrypted.ciphertext, encrypted.tag, aad, encrypted.nonce, key.key) catch {
@@ -328,8 +337,19 @@ pub const SecureEnv = struct {
         return self.setWithIo(compat.io(), key_name, plaintext);
     }
 
+    fn isValidEnvKey(key_name: []const u8) bool {
+        if (key_name.len == 0) return false;
+        if (std.ascii.isDigit(key_name[0])) return false;
+        for (key_name) |c| {
+            if (c == '\n' or c == '\r' or c == '=' or c == 0) return false;
+            if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
+        }
+        return true;
+    }
+
     pub fn setWithIo(self: *Self, io: Io, key_name: []const u8, plaintext: []const u8) !void {
         if (self.key == null) return error.InvalidKey;
+        if (!isValidEnvKey(key_name)) return error.InvalidKey;
 
         // Bind `key_name` as AEAD AAD so ciphertexts cannot be swapped across variables.
         var encrypted = try encryptWithAadAndIo(self.allocator, io, plaintext, key_name, &self.key.?);
@@ -366,6 +386,12 @@ pub const SecureEnv = struct {
         return self.loadFromFileWithIo(compat.io(), path);
     }
 
+    fn isValidEncryptedBase64(value: []const u8) bool {
+        if (value.len == 0) return false;
+        const decoded_len = std.base64.standard.Decoder.calcSizeForSlice(value) catch return false;
+        return decoded_len >= nonce_len + tag_len;
+    }
+
     pub fn loadFromFileWithIo(self: *Self, io: Io, path: []const u8) !void {
         const content = try Io.Dir.cwd().readFileAlloc(
             io,
@@ -380,22 +406,23 @@ pub const SecureEnv = struct {
             const trimmed = std.mem.trim(u8, line, " \t\r\n");
             if (trimmed.len == 0 or trimmed[0] == '#') continue;
 
-            const eq_pos = std.mem.indexOfScalar(u8, trimmed, '=') orelse continue;
+            const eq_pos = std.mem.indexOfScalar(u8, trimmed, '=') orelse return error.InvalidEncryptedData;
             const key_name = std.mem.trim(u8, trimmed[0..eq_pos], " \t");
             const value = std.mem.trim(u8, trimmed[eq_pos + 1 ..], " \t");
 
-            if (key_name.len > 0 and value.len > 0) {
-                const value_owned = try self.allocator.dupe(u8, value);
-                errdefer self.allocator.free(value_owned);
+            if (!isValidEnvKey(key_name)) return error.InvalidKey;
+            if (!isValidEncryptedBase64(value)) return error.InvalidEncryptedData;
 
-                if (self.vars.getPtr(key_name)) |old_value| {
-                    self.allocator.free(old_value.*);
-                    old_value.* = value_owned;
-                } else {
-                    const key_owned = try self.allocator.dupe(u8, key_name);
-                    errdefer self.allocator.free(key_owned);
-                    try self.vars.put(key_owned, value_owned);
-                }
+            const value_owned = try self.allocator.dupe(u8, value);
+            errdefer self.allocator.free(value_owned);
+
+            if (self.vars.getPtr(key_name)) |old_value| {
+                self.allocator.free(old_value.*);
+                old_value.* = value_owned;
+            } else {
+                const key_owned = try self.allocator.dupe(u8, key_name);
+                errdefer self.allocator.free(key_owned);
+                try self.vars.put(key_owned, value_owned);
             }
         }
     }
@@ -406,9 +433,7 @@ pub const SecureEnv = struct {
     }
 
     pub fn saveToFileWithIo(self: *Self, io: Io, path: []const u8) !void {
-        const file = try Io.Dir.cwd().createFile(io, path, .{ .permissions = privateFilePermissions() });
-        defer file.close(io);
-
+        // Validate and serialize completely BEFORE touching the destination file.
         var output: Io.Writer.Allocating = .init(self.allocator);
         defer output.deinit();
         const writer = &output.writer;
@@ -419,10 +444,31 @@ pub const SecureEnv = struct {
 
         var iter = self.vars.iterator();
         while (iter.next()) |entry| {
+            if (!isValidEnvKey(entry.key_ptr.*)) return error.InvalidKey;
+            if (!isValidEncryptedBase64(entry.value_ptr.*)) return error.InvalidEncryptedData;
             try writer.print("{s}={s}\n", .{ entry.key_ptr.*, entry.value_ptr.* });
         }
 
-        try file.writeStreamingAll(io, output.written());
+        // Write atomically via a unique CSPRNG 0o600 temp file and rename.
+        var rand_bytes: [8]u8 = undefined;
+        try io.randomSecure(&rand_bytes);
+        const tmp_path = try std.fmt.allocPrint(self.allocator, "{s}.{x:0>16}.tmp", .{
+            path,
+            std.mem.readInt(u64, &rand_bytes, .big),
+        });
+        defer self.allocator.free(tmp_path);
+
+        {
+            const file = try Io.Dir.cwd().createFile(io, tmp_path, .{
+                .exclusive = true,
+                .permissions = privateFilePermissions(),
+            });
+            errdefer Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+            defer file.close(io);
+            try file.writeStreamingAll(io, output.written());
+        }
+        errdefer Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+        try Io.Dir.cwd().rename(tmp_path, Io.Dir.cwd(), path, io);
     }
 };
 

@@ -25,13 +25,21 @@ pub fn get(allocator: std.mem.Allocator, key: []const u8) !?[]u8 {
     return if (std.c.getenv(name)) |value| try allocator.dupe(u8, std.mem.span(value)) else null;
 }
 pub fn set(allocator: std.mem.Allocator, key: []const u8, value: []const u8) !void {
+    try setWithOverwrite(allocator, key, value, true);
+}
+
+pub fn setIfUnset(allocator: std.mem.Allocator, key: []const u8, value: []const u8) !void {
+    try setWithOverwrite(allocator, key, value, false);
+}
+
+fn setWithOverwrite(allocator: std.mem.Allocator, key: []const u8, value: []const u8, overwrite: bool) !void {
     try supported();
     if (!keyValid(key) or std.mem.indexOfScalar(u8, value, 0) != null) return error.InvalidEnvironmentValue;
     const name = try duplicate(allocator, key);
     defer allocator.free(name);
     const bytes = try duplicate(allocator, value);
     defer allocator.free(bytes);
-    if (setenv(name, bytes, 1) != 0) return error.EnvironmentWriteFailed;
+    if (setenv(name, bytes, if (overwrite) 1 else 0) != 0) return error.EnvironmentWriteFailed;
 }
 pub fn unset(allocator: std.mem.Allocator, key: []const u8) !void {
     try supported();
