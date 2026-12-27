@@ -34710,6 +34710,99 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     // node:zlib/iter transforms backed by node:zlib
     if (builtins.zlib) {
       const zMod = builtins.zlib;
+      const validateZlibIterOpts = (syncFnName, options) => {
+        if (!options || typeof options !== 'object') return;
+        const isBrotli = syncFnName.startsWith('brotli');
+        const isZstd = syncFnName.startsWith('zstd');
+        if (options.chunkSize !== undefined) {
+          if (typeof options.chunkSize !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.chunkSize" property must be of type number.', TypeError);
+          if (!Number.isFinite(options.chunkSize) || options.chunkSize < 64) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.chunkSize" is out of range. Received ${options.chunkSize}`, RangeError);
+        }
+        if (!isBrotli && !isZstd) {
+          if (options.windowBits !== undefined) {
+            if (typeof options.windowBits !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.windowBits" property must be of type number.', TypeError);
+            if (!Number.isInteger(options.windowBits) || (options.windowBits !== 0 && (options.windowBits < 8 || options.windowBits > 15))) {
+              throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.windowBits" is out of range. Received ${options.windowBits}`, RangeError);
+            }
+          }
+          if (options.level !== undefined) {
+            if (typeof options.level !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.level" property must be of type number.', TypeError);
+            if (!Number.isInteger(options.level) || options.level < -1 || options.level > 9) {
+              throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.level" is out of range. Received ${options.level}`, RangeError);
+            }
+          }
+          if (options.memLevel !== undefined) {
+            if (typeof options.memLevel !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.memLevel" property must be of type number.', TypeError);
+            if (!Number.isInteger(options.memLevel) || options.memLevel < 1 || options.memLevel > 9) {
+              throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.memLevel" is out of range. Received ${options.memLevel}`, RangeError);
+            }
+          }
+          if (options.strategy !== undefined) {
+            if (typeof options.strategy !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.strategy" property must be of type number.', TypeError);
+            if (!Number.isInteger(options.strategy) || options.strategy < 0 || options.strategy > 4) {
+              throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.strategy" is out of range. Received ${options.strategy}`, RangeError);
+            }
+          }
+          if (options.dictionary !== undefined && !ArrayBuffer.isView(options.dictionary) && !(options.dictionary instanceof ArrayBuffer)) {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.dictionary" property must be an instance of Buffer, TypedArray, DataView, or ArrayBuffer.', TypeError);
+          }
+        }
+        if (isBrotli && options.params !== undefined) {
+          if (typeof options.params !== 'object' || options.params === null) {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.params" property must be of type object.', TypeError);
+          }
+          for (const key of Object.keys(options.params)) {
+            const kNum = Number(key);
+            if (!/^\d+$/.test(key) || !Number.isInteger(kNum) || kNum < 0 || kNum > 6) {
+              throw nodeErr('ERR_BROTLI_INVALID_PARAM', `${key} is not a valid Brotli parameter`, RangeError);
+            }
+            const v = options.params[key];
+            if (typeof v !== 'number' && typeof v !== 'boolean') {
+              throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.params[${key}]" property must be of type number or boolean.`, TypeError);
+            }
+          }
+        }
+        if (isZstd) {
+          if (options.params !== undefined) {
+            if (typeof options.params !== 'object' || options.params === null) {
+              throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.params" property must be of type object.', TypeError);
+            }
+            for (const key of Object.keys(options.params)) {
+              const kNum = Number(key);
+              if (!/^\d+$/.test(key) || !Number.isInteger(kNum) || kNum < 0 || kNum > 1000) {
+                throw nodeErr('ERR_ZSTD_INVALID_PARAM', `${key} is not a valid Zstd parameter`, RangeError);
+              }
+              const v = options.params[key];
+              if (typeof v !== 'number' && typeof v !== 'boolean') {
+                throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.params[${key}]" property must be of type number or boolean.`, TypeError);
+              }
+            }
+          }
+          if (options.pledgedSrcSize !== undefined) {
+            if (typeof options.pledgedSrcSize !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.pledgedSrcSize" property must be of type number.', TypeError);
+            if (!Number.isInteger(options.pledgedSrcSize) || options.pledgedSrcSize < 0) {
+              throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.pledgedSrcSize" is out of range. Received ${options.pledgedSrcSize}`, RangeError);
+            }
+          }
+        }
+      };
+      const invokeZlibIter = (syncFnName, inputBuf, options) => {
+        if (typeof zMod[syncFnName] !== 'function') throw new Error(`zlib.${syncFnName} is not available`);
+        try {
+          return zMod[syncFnName](inputBuf, options);
+        } catch (err) {
+          if (err && typeof err === 'object' && !err.code) {
+            if (syncFnName === 'gunzipSync' || syncFnName === 'inflateSync' || syncFnName === 'inflateRawSync') {
+              err.code = 'Z_DATA_ERROR';
+            } else if (syncFnName === 'brotliDecompressSync') {
+              err.code = 'ERR__ERROR_FORMAT_PADDING_2';
+            } else if (syncFnName === 'zstdDecompressSync') {
+              err.code = 'ZSTD_error_prefix_unknown';
+            }
+          }
+          throw err;
+        }
+      };
       const makeZlibIterTransform = (syncFnName) => function zlibIterTransform(options = {}) {
         if (options !== undefined && (typeof options !== 'object' || options === null)) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
@@ -34719,6 +34812,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             const sig = trOpts && trOpts.signal;
             if (src && typeof src[Symbol.asyncIterator] === 'function') {
               return (async function*() {
+                validateZlibIterOpts(syncFnName, options);
                 const chunks = [];
                 for await (const batch of src) {
                   if (sig && sig.aborted) throw siAbortErr(sig);
@@ -34731,12 +34825,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                 }
                 if (sig && sig.aborted) throw siAbortErr(sig);
                 const inputBuf = Buffer.concat(chunks);
-                if (typeof zMod[syncFnName] !== 'function') throw new Error(`zlib.${syncFnName} is not available`);
-                const out = zMod[syncFnName](inputBuf, options);
+                const out = invokeZlibIter(syncFnName, inputBuf, options);
                 if (out && out.byteLength > 0) yield [new Uint8Array(out.buffer, out.byteOffset, out.byteLength)];
               })();
             }
             return (function*() {
+              validateZlibIterOpts(syncFnName, options);
               const chunks = [];
               for (const batch of src) {
                 if (batch === null) break;
@@ -34747,8 +34841,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                 }
               }
               const inputBuf = Buffer.concat(chunks);
-              if (typeof zMod[syncFnName] !== 'function') throw new Error(`zlib.${syncFnName} is not available`);
-              const out = zMod[syncFnName](inputBuf, options);
+              const out = invokeZlibIter(syncFnName, inputBuf, options);
               if (out && out.byteLength > 0) yield [new Uint8Array(out.buffer, out.byteOffset, out.byteLength)];
             })();
           },
