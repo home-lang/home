@@ -20042,12 +20042,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       });
     }
     if (typeof proc.setSourceMapsEnabled !== 'function') {
-      proc.setSourceMapsEnabled = function setSourceMapsEnabled(val) {
-        if (typeof val !== 'boolean') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "val" argument must be of type boolean.', TypeError);
+      proc.setSourceMapsEnabled = function setSourceMapsEnabled(enabled) {
+        if (typeof enabled !== 'boolean') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "enabled" argument must be of type boolean.', TypeError);
         }
         if (builtins.module && typeof builtins.module.setSourceMapsSupport === 'function') {
-          builtins.module.setSourceMapsSupport(val);
+          builtins.module.setSourceMapsSupport(enabled);
         }
       };
     }
@@ -20132,16 +20132,222 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (!proc.finalization) {
       const finMap = new Map();
       proc.finalization = {
-        register(ref, callback) {
+        register(obj, callback) {
+          if (obj === null || typeof obj !== 'object') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "obj" argument must be of type object.', TypeError);
+          }
           if (typeof callback !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
-          finMap.set(ref, callback);
+          finMap.set(obj, callback);
         },
-        registerBeforeExit(ref, callback) {
+        registerBeforeExit(obj, callback) {
+          if (obj === null || typeof obj !== 'object') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "obj" argument must be of type object.', TypeError);
+          }
           if (typeof callback !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
-          finMap.set(ref, callback);
+          finMap.set(obj, callback);
         },
-        unregister(ref) { finMap.delete(ref); },
+        unregister(obj) { finMap.delete(obj); },
       };
+    }
+    if (!proc.report) {
+      let reportDir = '';
+      let reportFilename = '';
+      let reportCompact = false;
+      let reportExcludeNetwork = false;
+      let reportExcludeEnv = false;
+      let reportOnFatalError = false;
+      let reportOnSignal = false;
+      let reportOnUncaughtException = false;
+      let reportSignal = 'SIGUSR2';
+      let reportSeq = 0;
+
+      const knownSignals = (builtins.os && builtins.os.constants && builtins.os.constants.signals) || {
+        SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGILL: 4, SIGTRAP: 5, SIGABRT: 6, SIGBUS: 7,
+        SIGFPE: 8, SIGKILL: 9, SIGUSR1: 10, SIGSEGV: 11, SIGUSR2: 12, SIGPIPE: 13,
+        SIGALRM: 14, SIGTERM: 15, SIGCHLD: 17, SIGCONT: 18, SIGSTOP: 19, SIGTSTP: 20,
+        SIGTTIN: 21, SIGTTOU: 22, SIGURG: 23, SIGXCPU: 24, SIGXFSZ: 25, SIGVTALRM: 26,
+        SIGPROF: 27, SIGWINCH: 28, SIGIO: 29, SIGSYS: 31,
+      };
+
+      const buildReport = (err, targetFilename) => {
+        const osMod = builtins.os || {};
+        const now = new Date();
+        const mem = typeof proc.memoryUsage === 'function' ? proc.memoryUsage() : { rss: 0, heapTotal: 0, heapUsed: 0, external: 0, arrayBuffers: 0 };
+        const resUsage = typeof proc.resourceUsage === 'function' ? proc.resourceUsage() : {};
+        const errStack = err && typeof err.stack === 'string'
+          ? err.stack.split('\n').slice(1).map((l) => l.trim()).filter(Boolean)
+          : [];
+        const errProps = {};
+        if (err && typeof err === 'object') {
+          for (const k of Object.keys(err)) {
+            if (k !== 'name' && k !== 'message' && k !== 'stack') errProps[k] = err[k];
+          }
+        }
+        return {
+          header: {
+            reportVersion: 4,
+            event: err ? 'Exception' : 'JavaScript API',
+            trigger: 'GetReport',
+            filename: targetFilename || null,
+            dumpEventTime: now.toISOString(),
+            dumpEventTimeStamp: String(now.getTime()),
+            processId: proc.pid || 0,
+            threadId: 0,
+            cwd: typeof proc.cwd === 'function' ? proc.cwd() : '',
+            commandLine: Array.isArray(proc.argv) ? proc.argv.slice() : [],
+            nodejsVersion: proc.version || 'v22.0.0',
+            wordSize: 64,
+            arch: proc.arch || 'arm64',
+            platform: proc.platform || 'darwin',
+            componentVersions: Object.assign({}, proc.versions || {}),
+            release: Object.assign({ name: 'node' }, proc.release || {}),
+            osName: typeof osMod.type === 'function' ? osMod.type() : (proc.platform || 'Darwin'),
+            osRelease: typeof osMod.release === 'function' ? osMod.release() : '',
+            osVersion: typeof osMod.version === 'function' ? osMod.version() : '',
+            osMachine: typeof osMod.machine === 'function' ? osMod.machine() : (proc.arch || 'arm64'),
+            cpus: typeof osMod.cpus === 'function' ? osMod.cpus() : [],
+            networkInterfaces: reportExcludeNetwork ? [] : (typeof osMod.networkInterfaces === 'function' ? Object.entries(osMod.networkInterfaces()).flatMap(([name, list]) => (list || []).map((i) => Object.assign({ name }, i))) : []),
+            host: typeof osMod.hostname === 'function' ? osMod.hostname() : 'localhost',
+          },
+          javascriptStack: {
+            message: err ? (err.name && err.message !== undefined ? `${err.name}: ${err.message}` : String(err)) : 'No stack.',
+            stack: errStack,
+            errorProperties: errProps,
+          },
+          javascriptHeap: {
+            totalMemory: mem.heapTotal || 0,
+            executableMemory: 0,
+            totalCommittedMemory: mem.heapTotal || 0,
+            availableMemory: typeof proc.availableMemory === 'function' ? proc.availableMemory() : 0,
+            totalGlobalHandlesMemory: 0,
+            usedGlobalHandlesMemory: 0,
+            usedMemory: mem.heapUsed || 0,
+            memoryLimit: 0,
+            mallocedMemory: mem.external || 0,
+            externalMemory: mem.external || 0,
+            peakMallocedMemory: mem.external || 0,
+            nativeContextCount: 1,
+            detachedContextCount: 0,
+            doesZapGarbage: 0,
+            heapSpaces: {},
+          },
+          nativeStack: [],
+          resourceUsage: {
+            rss: mem.rss || 0,
+            free_memory: typeof osMod.freemem === 'function' ? osMod.freemem() : 0,
+            total_memory: typeof osMod.totalmem === 'function' ? osMod.totalmem() : 0,
+            available_memory: typeof proc.availableMemory === 'function' ? proc.availableMemory() : 0,
+            maxRss: resUsage.maxRSS || 0,
+            constrained_memory: typeof proc.constrainedMemory === 'function' ? proc.constrainedMemory() : 0,
+            userCpuSeconds: (resUsage.userCPUTime || 0) / 1e6,
+            kernelCpuSeconds: (resUsage.systemCPUTime || 0) / 1e6,
+            cpuConsumptionPercent: 0,
+            userCpuConsumptionPercent: 0,
+            kernelCpuConsumptionPercent: 0,
+            pageFaults: { IORequired: resUsage.majorPageFault || 0, IONotRequired: resUsage.minorPageFault || 0 },
+            fsActivity: { reads: resUsage.fsRead || 0, writes: resUsage.fsWrite || 0 },
+          },
+          uvthreadResourceUsage: {
+            userCpuSeconds: (resUsage.userCPUTime || 0) / 1e6,
+            kernelCpuSeconds: (resUsage.systemCPUTime || 0) / 1e6,
+            cpuConsumptionPercent: 0,
+            userCpuConsumptionPercent: 0,
+            kernelCpuConsumptionPercent: 0,
+            fsActivity: { reads: resUsage.fsRead || 0, writes: resUsage.fsWrite || 0 },
+          },
+          libuv: [],
+          workers: [],
+          environmentVariables: reportExcludeEnv ? {} : Object.assign({}, proc.env || {}),
+          userLimits: {},
+          sharedObjects: [],
+        };
+      };
+
+      const makeReportObj = {
+        writeReport(file, err) {
+          if (typeof file === 'object' && file !== null) {
+            err = file;
+            file = undefined;
+          }
+          if (file !== undefined && typeof file !== 'string') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "file" argument must be of type string.', TypeError);
+          }
+          if (err !== undefined && (err === null || typeof err !== 'object')) {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "err" argument must be of type object.', TypeError);
+          }
+          let outName = file || reportFilename;
+          if (!outName) {
+            const now = new Date();
+            const pad = (n, w = 2) => String(n).padStart(w, '0');
+            const ymd = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}`;
+            const hms = `${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+            outName = `report.${ymd}.${hms}.${proc.pid || 0}.0.${pad(++reportSeq, 3)}.json`;
+          }
+          const pathMod = builtins.path;
+          const fullPath = (reportDir && pathMod && !pathMod.isAbsolute(outName)) ? pathMod.join(reportDir, outName) : outName;
+          const reportData = buildReport(err, fullPath);
+          const json = reportCompact ? JSON.stringify(reportData) : JSON.stringify(reportData, null, 2);
+          if (builtins.fs && typeof builtins.fs.writeFileSync === 'function') {
+            builtins.fs.writeFileSync(fullPath, json + '\n', 'utf8');
+          }
+          return fullPath;
+        },
+        getReport(err) {
+          if (err !== undefined && (err === null || typeof err !== 'object')) {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "err" argument must be of type object.', TypeError);
+          }
+          return buildReport(err, null);
+        },
+        get directory() { return reportDir; },
+        set directory(val) {
+          if (typeof val !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "directory" argument must be of type string.', TypeError);
+          reportDir = val;
+        },
+        get filename() { return reportFilename; },
+        set filename(val) {
+          if (typeof val !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "filename" argument must be of type string.', TypeError);
+          reportFilename = val;
+        },
+        get compact() { return reportCompact; },
+        set compact(val) {
+          if (typeof val !== 'boolean') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "compact" argument must be of type boolean.', TypeError);
+          reportCompact = val;
+        },
+        get excludeNetwork() { return reportExcludeNetwork; },
+        set excludeNetwork(val) {
+          if (typeof val !== 'boolean') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "excludeNetwork" argument must be of type boolean.', TypeError);
+          reportExcludeNetwork = val;
+        },
+        get signal() { return reportSignal; },
+        set signal(val) {
+          if (typeof val !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "signal" argument must be of type string.', TypeError);
+          if (!Object.prototype.hasOwnProperty.call(knownSignals, val)) {
+            throw nodeErr('ERR_UNKNOWN_SIGNAL', `Unknown signal: ${val}`, TypeError);
+          }
+          reportSignal = val;
+        },
+        get reportOnFatalError() { return reportOnFatalError; },
+        set reportOnFatalError(val) {
+          if (typeof val !== 'boolean') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "reportOnFatalError" argument must be of type boolean.', TypeError);
+          reportOnFatalError = val;
+        },
+        get reportOnSignal() { return reportOnSignal; },
+        set reportOnSignal(val) {
+          if (typeof val !== 'boolean') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "reportOnSignal" argument must be of type boolean.', TypeError);
+          reportOnSignal = val;
+        },
+        get reportOnUncaughtException() { return reportOnUncaughtException; },
+        set reportOnUncaughtException(val) {
+          if (typeof val !== 'boolean') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "reportOnUncaughtException" argument must be of type boolean.', TypeError);
+          reportOnUncaughtException = val;
+        },
+        get excludeEnv() { return reportExcludeEnv; },
+        set excludeEnv(val) {
+          if (typeof val !== 'boolean') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "excludeEnv" argument must be of type boolean.', TypeError);
+          reportExcludeEnv = val;
+        },
+      };
+      proc.report = makeReportObj;
     }
   }
 

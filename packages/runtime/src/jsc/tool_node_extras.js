@@ -7363,8 +7363,35 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     if (typeof process.loadEnvFile !== 'function') {
       process.loadEnvFile = function loadEnvFile(envPath) {
         const fsMod = builtins['node:fs'] || builtins.fs;
-        const target = envPath === undefined ? '.env' : String(envPath);
+        let target;
+        if (envPath === undefined) {
+          target = '.env';
+        } else if (typeof envPath === 'string') {
+          target = envPath;
+        } else if (Buffer.isBuffer(envPath)) {
+          target = envPath.toString('utf8');
+        } else if (envPath instanceof URL) {
+          target = urlApi.fileURLToPath(envPath);
+        } else {
+          const e = new TypeError('The "path" argument must be of type string or an instance of Buffer or URL.');
+          e.code = 'ERR_INVALID_ARG_TYPE';
+          throw e;
+        }
+        if (target.includes('\0')) {
+          const e = new TypeError('The argument "path" must be a string, Uint8Array, or URL without null bytes.');
+          e.code = 'ERR_INVALID_ARG_VALUE';
+          throw e;
+        }
         const content = fsMod.readFileSync(target, 'utf8');
+        if (typeof utilApi.parseEnv === 'function') {
+          const parsed = utilApi.parseEnv(content);
+          for (const key of Object.keys(parsed)) {
+            if (!Object.prototype.hasOwnProperty.call(process.env, key)) {
+              process.env[key] = parsed[key];
+            }
+          }
+          return;
+        }
         const lines = content.split(/\r?\n/);
         for (let i = 0; i < lines.length; i++) {
           let line = lines[i].trim();
