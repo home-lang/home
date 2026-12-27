@@ -17588,7 +17588,134 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return { code: changed ? out : code, changed };
     }
 
-    function createNativeRealmEntry(name, origin, codeGen, contextImportModuleDynamically) {
+    function installAfterEvaluatePromise(realmGlobal, entry) {
+      const queue = [];
+      entry._microtaskQueue = queue;
+      entry._drainMicrotasks = function drainAfterEvalMicrotasks() {
+        while (queue.length > 0) {
+          const job = queue.shift();
+          job();
+        }
+      };
+      const enqueue = (fn) => { queue.push(fn); };
+      class AfterEvalPromise {
+        constructor(executor) {
+          if (typeof executor !== 'function') {
+            throw new TypeError('Promise resolver is not a function');
+          }
+          this._state = 0; // 0=pending, 1=fulfilled, 2=rejected
+          this._value = undefined;
+          this._reactions = [];
+          let settled = false;
+          const settle = (state, val) => {
+            if (settled) return;
+            if (state === 1 && val === this) {
+              settle(2, new TypeError('Chaining cycle detected for promise'));
+              return;
+            }
+            if (state === 1 && val !== null && (typeof val === 'object' || typeof val === 'function')) {
+              let thenFn;
+              try { thenFn = val.then; }
+              catch (err) { settle(2, err); return; }
+              if (typeof thenFn === 'function') {
+                let called = false;
+                try {
+                  thenFn.call(
+                    val,
+                    (v) => { if (!called) { called = true; settle(1, v); } },
+                    (r) => { if (!called) { called = true; settle(2, r); } }
+                  );
+                } catch (err) {
+                  if (!called) settle(2, err);
+                }
+                return;
+              }
+            }
+            settled = true;
+            this._state = state;
+            this._value = val;
+            const list = this._reactions.splice(0);
+            for (let i = 0; i < list.length; i++) enqueue(list[i]);
+          };
+          try {
+            executor((v) => settle(1, v), (r) => settle(2, r));
+          } catch (err) {
+            if (err && err.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT') throw err;
+            settle(2, err);
+          }
+        }
+        then(onFulfilled, onRejected) {
+          return new AfterEvalPromise((resolve, reject) => {
+            const run = () => {
+              const handler = this._state === 1 ? onFulfilled : onRejected;
+              if (typeof handler !== 'function') {
+                if (this._state === 1) resolve(this._value);
+                else reject(this._value);
+                return;
+              }
+              try {
+                resolve(handler(this._value));
+              } catch (err) {
+                if (err && err.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT') throw err;
+                reject(err);
+              }
+            };
+            if (this._state === 0) this._reactions.push(run);
+            else enqueue(run);
+          });
+        }
+        catch(onRejected) { return this.then(undefined, onRejected); }
+        finally(onFinally) {
+          if (typeof onFinally !== 'function') return this.then(onFinally, onFinally);
+          return this.then(
+            (v) => AfterEvalPromise.resolve(onFinally()).then(() => v),
+            (r) => AfterEvalPromise.resolve(onFinally()).then(() => { throw r; })
+          );
+        }
+        static resolve(v) {
+          if (v instanceof AfterEvalPromise) return v;
+          return new AfterEvalPromise((res) => res(v));
+        }
+        static reject(r) {
+          return new AfterEvalPromise((_, rej) => rej(r));
+        }
+        static all(iter) {
+          return new AfterEvalPromise((resolve, reject) => {
+            const arr = Array.from(iter);
+            if (arr.length === 0) { resolve([]); return; }
+            const out = new Array(arr.length);
+            let rem = arr.length;
+            arr.forEach((item, idx) => {
+              AfterEvalPromise.resolve(item).then((v) => {
+                out[idx] = v;
+                if (--rem === 0) resolve(out);
+              }, reject);
+            });
+          });
+        }
+        static race(iter) {
+          return new AfterEvalPromise((resolve, reject) => {
+            for (const item of iter) AfterEvalPromise.resolve(item).then(resolve, reject);
+          });
+        }
+        static withResolvers() {
+          let resolve, reject;
+          const promise = new AfterEvalPromise((res, rej) => { resolve = res; reject = rej; });
+          return { promise, resolve, reject };
+        }
+      }
+      Object.defineProperty(AfterEvalPromise.prototype, Symbol.toStringTag, { value: 'Promise', configurable: true });
+      try {
+        Object.defineProperty(realmGlobal, 'Promise', {
+          value: AfterEvalPromise,
+          writable: true,
+          configurable: true,
+          enumerable: false,
+        });
+      } catch {}
+    }
+
+    function createNativeRealmEntry(name, origin, codeGen, contextImportModuleDynamically, microtaskMode) {
       if (typeof nativeCreateRealm !== 'function') return null;
       const created = nativeCreateRealm(name || 'VM Context', origin || '');
       if (!created || !created.id || !created.global) return null;
@@ -17620,12 +17747,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         sandbox: null,
         contextTarget: null,
         contextImportModuleDynamically: contextImportModuleDynamically || null,
+        microtaskMode: microtaskMode || undefined,
+        _microtaskQueue: null,
+        _drainMicrotasks: null,
         name: name || 'VM Context',
         origin: origin || '',
         codeGeneration: codeGen,
         baselineKeys,
         initialValues,
       };
+      if (microtaskMode === 'afterEvaluate') {
+        installAfterEvaluatePromise(created.global, entry);
+        initialValues.set('Promise', created.global.Promise);
+      }
       if (created.global.Object && typeof created.global.Object.defineProperty === 'function') {
         const origDefProp = created.global.Object.defineProperty;
         created.global.Object.defineProperty = function defineProperty(target, prop, desc) {
@@ -17820,9 +17954,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const beforeKeys = shouldSync ? new Set(Reflect.ownKeys(sandbox)) : null;
       const protoSnapshots = shouldSync ? syncInToRealm(sandbox, entry.global) : null;
       try {
-        return runWithVmDeadline(timeoutMs || 0, (effTimeout) =>
-          nativeEvalRealm(entry.id, runCode, filename || 'evalmachine.<anonymous>', lineOffset || 0, effTimeout)
-        );
+        return runWithVmDeadline(timeoutMs || 0, (effTimeout) => {
+          const res = nativeEvalRealm(entry.id, runCode, filename || 'evalmachine.<anonymous>', lineOffset || 0, effTimeout);
+          if (entry && typeof entry._drainMicrotasks === 'function' && entry._microtaskQueue && entry._microtaskQueue.length > 0) {
+            if (effTimeout > 0) {
+              try {
+                Object.defineProperty(entry.global, '__home_vm_drain', { value: entry._drainMicrotasks, configurable: true, writable: true, enumerable: false });
+                nativeEvalRealm(entry.id, 'globalThis.__home_vm_drain()', filename || 'evalmachine.<anonymous>', lineOffset || 0, effTimeout);
+              } finally {
+                try { delete entry.global.__home_vm_drain; } catch {}
+              }
+            } else {
+              entry._drainMicrotasks();
+            }
+          }
+          return res;
+        });
       } catch (err) {
         throw formatVmThrownStack(err, codeStr, filename, lineOffset, columnOffset, displayErrors);
       } finally {
@@ -17857,6 +18004,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       let ctxName = 'VM Context';
       let ctxOrigin = '';
       let ctxImportDyn = undefined;
+      let ctxMicrotaskMode = undefined;
       if (options && typeof options === 'object') {
         if (options.name !== undefined) {
           if (typeof options.name !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.name" property must be of type string.${vmReceived(options.name)}`, TypeError);
@@ -17869,6 +18017,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (options.microtaskMode !== undefined && options.microtaskMode !== 'afterEvaluate') {
           throw nodeErr('ERR_INVALID_ARG_VALUE', 'The property "options.microtaskMode" must be "afterEvaluate".', TypeError);
         }
+        if (options.microtaskMode === 'afterEvaluate') ctxMicrotaskMode = 'afterEvaluate';
         if (options.importModuleDynamically !== undefined) {
           if (typeof options.importModuleDynamically !== 'function' && options.importModuleDynamically !== USE_MAIN_CONTEXT_DEFAULT_LOADER) {
             throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.importModuleDynamically" property must be of type function.${vmReceived(options.importModuleDynamically)}`, TypeError);
@@ -17877,7 +18026,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         codeGen = validateCodeGeneration(options.codeGeneration, 'options.codeGeneration');
       }
-      const entry = createNativeRealmEntry(ctxName, ctxOrigin, codeGen, ctxImportDyn);
+      const entry = createNativeRealmEntry(ctxName, ctxOrigin, codeGen, ctxImportDyn, ctxMicrotaskMode);
       if (isDontContextify) {
         const target = entry ? entry.global : {};
         if (entry) {
@@ -17949,7 +18098,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         throw nodeErr('ERR_INVALID_ARG_TYPE', `The "contextObject" argument must be of type object.${vmReceived(contextObject)}`, TypeError);
       }
       // #885: Create an ephemeral native realm and retire it deterministically immediately after evaluation!
-      const entry = createNativeRealmEntry(eOpts.contextName || 'VM Context', eOpts.contextOrigin || '', eOpts.contextCodeGeneration);
+      const entry = createNativeRealmEntry(eOpts.contextName || 'VM Context', eOpts.contextOrigin || '', eOpts.contextCodeGeneration, undefined, eOpts.microtaskMode);
       if (entry && typeof nativeEvalRealm === 'function') {
         const sandbox = (contextObject === undefined || contextObject === DONT_CONTEXTIFY) ? null : contextObject;
         try {
@@ -18075,7 +18224,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (contextObject !== undefined && contextObject !== DONT_CONTEXTIFY && (typeof contextObject !== 'object' || contextObject === null)) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "contextObject" argument must be of type object.${vmReceived(contextObject)}`, TypeError);
         }
-        const entry = createNativeRealmEntry(e.contextName || 'VM Context', e.contextOrigin || '', e.contextCodeGeneration);
+        const entry = createNativeRealmEntry(e.contextName || 'VM Context', e.contextOrigin || '', e.contextCodeGeneration, undefined, e.microtaskMode);
         if (entry && typeof nativeEvalRealm === 'function') {
           const sandbox = (contextObject === undefined || contextObject === DONT_CONTEXTIFY) ? null : contextObject;
           try {
@@ -19059,7 +19208,33 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const beforeKeys = shouldSyncMod ? new Set(Reflect.ownKeys(st.context)) : null;
           const protoSnaps = shouldSyncMod ? syncInToRealm(st.context, ctxEntry.global) : null;
           try {
-            runner.call(undefined, importScope, importMeta, dynamicImport, exportVals, exportGetters);
+            const runBody = () => {
+              runner.call(undefined, importScope, importMeta, dynamicImport, exportVals, exportGetters);
+              if (ctxEntry && typeof ctxEntry._drainMicrotasks === 'function') {
+                ctxEntry._drainMicrotasks();
+              }
+            };
+            if (evalOpts.timeout > 0 && ctxEntry && ctxEntry.id > 0 && typeof nativeEvalRealm === 'function') {
+              try {
+                Object.defineProperty(ctxEntry.global, '__home_vm_mod_exec', { value: runBody, configurable: true, writable: true, enumerable: false });
+                runWithVmDeadline(evalOpts.timeout, (effTimeout) =>
+                  nativeEvalRealm(ctxEntry.id, 'globalThis.__home_vm_mod_exec()', st.identifier, st.lineOffset, effTimeout)
+                );
+              } finally {
+                try { delete ctxEntry.global.__home_vm_mod_exec; } catch {}
+              }
+            } else if (evalOpts.timeout > 0 && typeof nativeRunScript === 'function') {
+              try {
+                Object.defineProperty(globalThis, '__home_vm_mod_exec', { value: runBody, configurable: true, writable: true, enumerable: false });
+                runWithVmDeadline(evalOpts.timeout, (effTimeout) =>
+                  nativeRunScript('globalThis.__home_vm_mod_exec()', st.identifier, st.lineOffset, effTimeout)
+                );
+              } finally {
+                try { delete globalThis.__home_vm_mod_exec; } catch {}
+              }
+            } else {
+              runBody();
+            }
           } finally {
             if (shouldSyncMod) syncOutFromRealm(st.context, ctxEntry.global, ctxEntry.baselineKeys, ctxEntry.initialValues, beforeKeys, protoSnaps, null);
           }
@@ -19083,7 +19258,28 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return p;
         };
         const st = requireVmModuleState(this, 'SourceTextModule');
-        if (st.status === 'evaluated') return tagResolved(undefined);
+        if (st.status === 'evaluated') {
+          const ctxEntry = st.context !== undefined ? contextMap.get(st.context) : null;
+          if (ctxEntry && typeof ctxEntry._drainMicrotasks === 'function') {
+            try {
+              if (evalOpts.timeout > 0 && ctxEntry.id > 0 && typeof nativeEvalRealm === 'function') {
+                try {
+                  Object.defineProperty(ctxEntry.global, '__home_vm_drain', { value: ctxEntry._drainMicrotasks, configurable: true, writable: true, enumerable: false });
+                  runWithVmDeadline(evalOpts.timeout, (effTimeout) =>
+                    nativeEvalRealm(ctxEntry.id, 'globalThis.__home_vm_drain()', st.identifier, st.lineOffset, effTimeout)
+                  );
+                } finally {
+                  try { delete ctxEntry.global.__home_vm_drain; } catch {}
+                }
+              } else {
+                ctxEntry._drainMicrotasks();
+              }
+            } catch (err) {
+              return tagRejected(err);
+            }
+          }
+          return tagResolved(undefined);
+        }
         if (st.status === 'errored') return tagRejected(st.error);
         if (st.status === 'evaluating' && st.evalPromise) return st.evalPromise;
         if (evalSet.has(this)) return tagResolved(undefined);
