@@ -767,6 +767,18 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         return this;
       }
 
+      if (this._destroyed) {
+        this._destroyed = false;
+        this._hadError = false;
+        this._wantEnd = false;
+        this._shutdownSent = false;
+        this._writableFinished = false;
+        this._readableEnded = false;
+        this._writeQueue = [];
+        this._writeOffset = 0;
+        this.pending = true;
+      }
+
       if (opts.path !== undefined) {
         if (typeof opts.path !== 'string') {
           throw makeNodeError('ERR_INVALID_ARG_TYPE', 'The "options.path" property must be of type string.', TypeError);

@@ -2590,6 +2590,65 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (abLen >= 0) return abLen;
       throw nodeErr('ERR_INVALID_ARG_TYPE', `The "string" argument must be of type string or an instance of Buffer or ArrayBuffer.${fmtReceived(val)}`, TypeError);
     };
+    for (const searchMethod of ['indexOf', 'lastIndexOf', 'includes']) {
+      const origSearch = Buffer.prototype[searchMethod];
+      if (typeof origSearch === 'function') {
+        Buffer.prototype[searchMethod] = function(val, byteOffset, encoding) {
+          if (!ArrayBuffer.isView(this) || !(this instanceof Uint8Array)) {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "this" argument must be an instance of Buffer or Uint8Array.${fmtReceived(this)}`, TypeError);
+          }
+          return origSearch.apply(this, arguments);
+        };
+      }
+    }
+    const origBufWrite = Buffer.prototype.write;
+    if (typeof origBufWrite === 'function') {
+      Buffer.prototype.write = function write(string, offset, length, encoding) {
+        if (!ArrayBuffer.isView(this) || !(this instanceof Uint8Array)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "this" argument must be an instance of Buffer or Uint8Array.${fmtReceived(this)}`, TypeError);
+        }
+        if (typeof string !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "string" argument must be of type string.${fmtReceived(string)}`, TypeError);
+        }
+        if (offset !== undefined && typeof offset !== 'string') {
+          if (typeof offset !== 'number') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "offset" argument must be of type number.${fmtReceived(offset)}`, TypeError);
+          }
+          if (!Number.isInteger(offset) || offset < 0 || offset > this.length) {
+            throw nodeErr('ERR_OUT_OF_RANGE', `The value of "offset" is out of range. It must be >= 0 and <= ${this.length}. Received ${offset}`, RangeError);
+          }
+          if (length !== undefined && typeof length !== 'string') {
+            if (typeof length !== 'number') {
+              throw nodeErr('ERR_INVALID_ARG_TYPE', `The "length" argument must be of type number.${fmtReceived(length)}`, TypeError);
+            }
+            if (!Number.isInteger(length) || length < 0 || length > this.length) {
+              throw nodeErr('ERR_OUT_OF_RANGE', `The value of "length" is out of range. It must be >= 0 and <= ${this.length}. Received ${length}`, RangeError);
+            }
+          }
+        }
+        return origBufWrite.apply(this, arguments);
+      };
+    }
+    for (const [mName, encName] of [
+      ['asciiWrite', 'ascii'], ['latin1Write', 'latin1'], ['utf8Write', 'utf8'],
+      ['ucs2Write', 'utf16le'], ['base64Write', 'base64'], ['base64urlWrite', 'base64url'], ['hexWrite', 'hex'],
+    ]) {
+      Buffer.prototype[mName] = function(string, offset, length) {
+        if (!ArrayBuffer.isView(this) || !(this instanceof Uint8Array)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "this" argument must be an instance of Buffer or Uint8Array.${fmtReceived(this)}`, TypeError);
+        }
+        if (typeof string !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "string" argument must be of type string.${fmtReceived(string)}`, TypeError);
+        }
+        const size = this.length;
+        const off = offset === undefined ? 0 : Math.trunc(Number(offset));
+        const len = length === undefined ? (size - off) : Math.trunc(Number(length));
+        if (Number.isNaN(off) || Number.isNaN(len) || off < 0 || len < 0 || off > size || off + len > size) {
+          throw nodeErr('ERR_BUFFER_OUT_OF_BOUNDS', 'Attempt to write outside buffer bounds', RangeError);
+        }
+        return this.write(string, off, len, encName);
+      };
+    }
   }
 
   // Normalize URL/Buffer paths, encodings, `{ flush }`, `{ bigint }`, and missing fs methods in test_mode
@@ -19483,6 +19542,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const origBufToString = globalThis.Buffer.prototype.toString;
       const isUtf8Fn = builtins.buffer && typeof builtins.buffer.isUtf8 === 'function' ? builtins.buffer.isUtf8 : null;
       const wrappedBufToString = function toString(enc, start, end) {
+        if (!ArrayBuffer.isView(this) || !(this instanceof Uint8Array)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "this" argument must be an instance of Buffer or Uint8Array.', TypeError);
+        }
+        const maxStrLen = (builtins.buffer && builtins.buffer.constants && typeof builtins.buffer.constants.MAX_STRING_LENGTH === 'number')
+          ? builtins.buffer.constants.MAX_STRING_LENGTH
+          : 0x1fffffe8;
+        const sBound = start === undefined ? 0 : Math.max(0, Math.min(this.length, Math.trunc(Number(start)) || 0));
+        const eBound = end === undefined ? this.length : Math.max(0, Math.min(this.length, Math.trunc(Number(end)) || 0));
+        if (eBound - sBound > maxStrLen) {
+          throw nodeErr('ERR_STRING_TOO_LONG', `Cannot create a string longer than 0x${maxStrLen.toString(16)} characters`, Error);
+        }
         const res = origBufToString.apply(this, arguments);
         if (res.indexOf('\ufffd') !== -1) {
           const isUtf8Enc = enc === undefined || enc === '' || (typeof enc === 'string' && (enc.toLowerCase() === 'utf8' || enc.toLowerCase() === 'utf-8'));
@@ -19690,10 +19760,31 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             if (!(this instanceof URLCtor)) {
               throw nodeErr('ERR_INVALID_THIS', `URL.${prop} can only be used on instances of URL`, TypeError);
             }
+            if (prop === 'search' && typeof v !== 'symbol') {
+              const sv = String(v);
+              if (sv.length >= 2 && sv[0] === '?' && sv[1] === '?') {
+                return origSet.call(this, '?%3F' + sv.slice(2));
+              }
+            }
             return origSet.call(this, v);
           } : undefined,
         });
       }
+    }
+    if (!URLCtor.__home_subclass_proxy) {
+      const ProxiedURL = new Proxy(URLCtor, {
+        construct(target, args, newTarget) {
+          const inst = Reflect.construct(target, args, newTarget);
+          if (newTarget && newTarget !== target && newTarget.prototype && Object.getPrototypeOf(inst) !== newTarget.prototype) {
+            Object.setPrototypeOf(inst, newTarget.prototype);
+          }
+          return inst;
+        },
+      });
+      try { Object.defineProperty(URLCtor, '__home_subclass_proxy', { value: true, configurable: true }); } catch {}
+      globalThis.URL = ProxiedURL;
+      if (builtins.url) builtins.url.URL = ProxiedURL;
+      if (builtins['node:url']) builtins['node:url'].URL = ProxiedURL;
     }
   }
 
@@ -27573,8 +27664,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             }
           }
           setImmediate(() => {
-            try { cb(null, syncFn(pinned, opts)); }
-            catch (err) { cb(err); }
+            let out;
+            try { out = syncFn(pinned, opts); }
+            catch (err) { cb(err); return; }
+            cb(null, out);
           });
         };
       }

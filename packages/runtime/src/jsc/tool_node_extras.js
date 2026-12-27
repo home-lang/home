@@ -2016,7 +2016,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     const proto = urlObj.protocol ? (urlObj.protocol.endsWith(':') ? urlObj.protocol : urlObj.protocol + ':') : '';
     const isSlashProto = /^(?:http|https|ws|wss|ftp|gopher|file):$/i.test(proto);
     const slashes = urlObj.slashes || (isSlashProto && (urlObj.host !== undefined && urlObj.host !== null || urlObj.hostname !== undefined && urlObj.hostname !== null)) ? '//' : '';
-    const auth = urlObj.auth ? urlObj.auth + '@' : '';
+    const auth = urlObj.auth ? encodeURIComponent(String(urlObj.auth)).replace(/%3A/i, ':') + '@' : '';
     const host = urlObj.host || (urlObj.hostname ? urlObj.hostname + (urlObj.port ? ':' + urlObj.port : '') : '');
     let pathname = urlObj.pathname || '';
     if (pathname && pathname[0] !== '/' && (host || slashes)) pathname = '/' + pathname;
@@ -2376,11 +2376,16 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       };
     };
   }
-  if (typeof utilApi.stripVTControlCharacters !== 'function') {
+  {
+    const origStripVT = typeof utilApi.stripVTControlCharacters === 'function' ? utilApi.stripVTControlCharacters : null;
     utilApi.stripVTControlCharacters = function stripVTControlCharacters(str) {
-      if (typeof str !== 'string') argError('ERR_INVALID_ARG_TYPE', 'The "str" argument must be of type string');
+      if (typeof str !== 'string') argError('ERR_INVALID_ARG_TYPE', 'The "str" argument must be of type string.' + formatReceivedType(str));
+      if (origStripVT) return origStripVT(str);
       return str.replace(/(?:\x1b\][\s\S]*?(?:\x07|\x1b\\|\x9c))|[\x1b\x9b][[\]()#;?]*(?:\d{1,4}(?:[;:]\d{0,4})*)?[\dA-PR-TZcf-nq-uy=><~]/g, '');
     };
+    if (builtins['node:util'] && builtins['node:util'] !== utilApi) {
+      builtins['node:util'].stripVTControlCharacters = utilApi.stripVTControlCharacters;
+    }
   }
   if (typeof utilApi.styleText !== 'function') {
     const ANSI = {
