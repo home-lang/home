@@ -97,16 +97,45 @@ pub const Observation = struct {
     /// quiet across consecutive polls.
     pub fn matchesStats(self: *const Observation, other: *const Observation) bool {
         if (self.updates.items.len != other.updates.items.len) return false;
-        for (self.updates.items) |a| {
-            var found = false;
-            for (other.updates.items) |b| {
-                if (std.mem.eql(u8, a.path, b.path)) {
-                    if (!std.meta.eql(a.value, b.value)) return false;
-                    found = true;
-                    break;
+        const n = self.updates.items.len;
+        if (n <= 16) {
+            for (self.updates.items) |a| {
+                var found = false;
+                for (other.updates.items) |b| {
+                    if (std.mem.eql(u8, a.path, b.path)) {
+                        if (!std.meta.eql(a.value, b.value)) return false;
+                        found = true;
+                        break;
+                    }
                 }
+                if (!found) return false;
             }
-            if (!found) return false;
+            return true;
+        }
+        // O(K) hash-table lookup for large branch switches / bulk FS changes.
+        var map = std.StringHashMapUnmanaged(?Stat).empty;
+        defer map.deinit(self.gpa);
+        map.ensureTotalCapacity(self.gpa, @intCast(n)) catch {
+            // Fall back to linear scan on OOM rather than reporting false mismatch.
+            for (self.updates.items) |a| {
+                var found = false;
+                for (other.updates.items) |b| {
+                    if (std.mem.eql(u8, a.path, b.path)) {
+                        if (!std.meta.eql(a.value, b.value)) return false;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) return false;
+            }
+            return true;
+        };
+        for (other.updates.items) |b| {
+            map.putAssumeCapacity(b.path, b.value);
+        }
+        for (self.updates.items) |a| {
+            const bv = map.get(a.path) orelse return false;
+            if (!std.meta.eql(a.value, bv)) return false;
         }
         return true;
     }
@@ -138,15 +167,16 @@ pub const SettleState = struct {
     /// Advance one settle poll after the initial non-empty observation.
     /// Returns true once the change batch is settled and ready to compile.
     pub fn advance(self: *SettleState, same_as_previous: bool, has_transient_truncation: bool) bool {
-        self.total_polls += 1;
+        self.total_polls +|= 1;
         if (has_transient_truncation) {
             self.quiet_streak = 0;
-            self.truncation_polls += 1;
+            self.truncation_polls +|= 1;
             return self.truncation_polls >= self.policy.truncation_grace_polls or
                 self.total_polls >= self.policy.max_settle_polls;
         }
+        self.truncation_polls = 0;
         if (same_as_previous) {
-            self.quiet_streak += 1;
+            self.quiet_streak +|= 1;
         } else {
             self.quiet_streak = 0;
         }

@@ -354,6 +354,34 @@ const CheckerResolverAdapter = struct {
         };
     }
 
+    const TypeOnlyVisitKey = struct {
+        path: []const u8,
+        name: []const u8,
+    };
+
+    const TypeOnlyVisitSet = struct {
+        items: [64]TypeOnlyVisitKey = undefined,
+        len: usize = 0,
+
+        fn contains(self: *const TypeOnlyVisitSet, path: []const u8, name: []const u8) bool {
+            for (self.items[0..self.len]) |entry| {
+                if (std.mem.eql(u8, entry.path, path) and std.mem.eql(u8, entry.name, name)) return true;
+            }
+            return false;
+        }
+
+        fn push(self: *TypeOnlyVisitSet, path: []const u8, name: []const u8) bool {
+            if (self.len >= self.items.len or self.contains(path, name)) return false;
+            self.items[self.len] = .{ .path = path, .name = name };
+            self.len += 1;
+            return true;
+        }
+
+        fn pop(self: *TypeOnlyVisitSet) void {
+            if (self.len > 0) self.len -= 1;
+        }
+    };
+
     fn moduleTypeOnlyExportInfoFromSource(
         self: *CheckerResolverAdapter,
         src: []const u8,
@@ -361,6 +389,21 @@ const CheckerResolverAdapter = struct {
         name: []const u8,
         is_tsx: bool,
     ) ?TypeOnlyExportInfo {
+        var visited: TypeOnlyVisitSet = .{};
+        return self.moduleTypeOnlyExportInfoFromSourceVisited(src, module_path, name, is_tsx, &visited);
+    }
+
+    fn moduleTypeOnlyExportInfoFromSourceVisited(
+        self: *CheckerResolverAdapter,
+        src: []const u8,
+        module_path: []const u8,
+        name: []const u8,
+        is_tsx: bool,
+        visited: *TypeOnlyVisitSet,
+    ) ?TypeOnlyExportInfo {
+        if (!visited.push(module_path, name)) return null;
+        defer visited.pop();
+
         if (ts_program.moduleExportIsTypeOnly(self.resolver.gpa, src, name, is_tsx)) |pos| {
             return .{ .path = module_path, .pos = pos };
         }
@@ -389,20 +432,21 @@ const CheckerResolverAdapter = struct {
                 const sp = hir_mod.importSpecifierOf(&compilation.hir, spec_node);
                 if (exportSpecifierExportedName(&compilation.hir, src, spec_node, sp) != exported_id) continue;
                 if (ex_module.len != 0) {
-                    if (self.moduleTypeOnlyExportInfoFromSpecifier(ex_module, module_path, compilation.interner.get(sp.imported))) |info| return info;
+                    if (self.moduleTypeOnlyExportInfoFromSpecifierVisited(ex_module, module_path, compilation.interner.get(sp.imported), visited)) |info| return info;
                     continue;
                 }
-                if (self.localImportTypeOnlyExportInfo(compilation, module_path, sp.imported)) |info| return info;
+                if (self.localImportTypeOnlyExportInfoVisited(compilation, module_path, sp.imported, visited)) |info| return info;
             }
         }
         return null;
     }
 
-    fn localImportTypeOnlyExportInfo(
+    fn localImportTypeOnlyExportInfoVisited(
         self: *CheckerResolverAdapter,
         compilation: *ts_driver.Compilation,
         module_path: []const u8,
         local_name: hir_mod.StringId,
+        visited: *TypeOnlyVisitSet,
     ) ?TypeOnlyExportInfo {
         if (compilation.hir.kindOf(compilation.root) != .block_stmt) return null;
         for (hir_mod.blockStmts(&compilation.hir, compilation.root)) |stmt| {
@@ -417,23 +461,24 @@ const CheckerResolverAdapter = struct {
                 if (imp.is_type_only or sp.is_type_only) {
                     return .{ .path = module_path, .pos = compilation.hir.spanOf(spec_node).start };
                 }
-                return self.moduleTypeOnlyExportInfoFromSpecifier(specifier, module_path, compilation.interner.get(sp.imported));
+                return self.moduleTypeOnlyExportInfoFromSpecifierVisited(specifier, module_path, compilation.interner.get(sp.imported), visited);
             }
         }
         return null;
     }
 
-    fn moduleTypeOnlyExportInfoFromSpecifier(
+    fn moduleTypeOnlyExportInfoFromSpecifierVisited(
         self: *CheckerResolverAdapter,
         specifier: []const u8,
         containing_file: []const u8,
         name: []const u8,
+        visited: *TypeOnlyVisitSet,
     ) ?TypeOnlyExportInfo {
         const r = self.resolver.resolve(specifier, containing_file) catch return null;
         const src = self.resolver.fs.readFile(self.resolver.gpa, r.path) catch return null;
         defer self.resolver.gpa.free(src);
         const is_tsx = std.mem.endsWith(u8, r.path, ".tsx") or std.mem.endsWith(u8, r.path, ".jsx");
-        return self.moduleTypeOnlyExportInfoFromSource(src, r.path, name, is_tsx);
+        return self.moduleTypeOnlyExportInfoFromSourceVisited(src, r.path, name, is_tsx, visited);
     }
 
     fn exportSpecifierExportedName(
@@ -3032,7 +3077,10 @@ fn appendDiscoveredRootPath(
             .unrelated, .coexist => index += 1,
         }
     }
-    try roots.append(gpa, owned_path);
+    roots.append(gpa, owned_path) catch |err| {
+        gpa.free(owned_path);
+        return err;
+    };
 }
 
 fn relativePathFromConfigDir(path: []const u8, config_dir: []const u8) ?[]const u8 {
@@ -55832,12 +55880,13 @@ fn runOptInTsSuiteFamily(
     const enabled = std.mem.span(enabled_raw);
     if (!std.mem.eql(u8, enabled, "1")) return;
 
-    // Opt-in surveys check thousands of fixtures. The testing allocator
-    // captures a stack trace on every allocation, which dominated survey CPU
-    // time (#908); keep leak detection but drop the per-allocation traces.
+    // Opt-in surveys check thousands of fixtures. Default to `smp_allocator` so
+    // full-corpus runs do not suffer multi-GB DebugAllocator slab fragmentation;
+    // set `HOME_TS_CONFORMANCE_LEAK_CHECK=1` to run with leak verification.
+    const want_leak_check = envBoolOne("HOME_TS_CONFORMANCE_LEAK_CHECK");
     var survey_gpa_state: std.heap.DebugAllocator(.{ .stack_trace_frames = 0 }) = .init;
-    const survey_gpa = survey_gpa_state.allocator();
-    defer if (survey_gpa_state.deinit() == .leak) std.debug.panic("TypeScript corpus survey leaked memory", .{});
+    const survey_gpa = if (want_leak_check) survey_gpa_state.allocator() else std.heap.smp_allocator;
+    defer if (want_leak_check and survey_gpa_state.deinit() == .leak) std.debug.panic("TypeScript corpus survey leaked memory", .{});
 
     const use_tsgo_testdata = envBoolOne(env_prefix ++ "_TESTDATA");
     const paths_or_null = if (use_tsgo_testdata)
@@ -55996,12 +56045,13 @@ test "conformance: opt-in full local TypeScript corpus survey" {
     const enabled = std.mem.span(enabled_raw);
     if (!std.mem.eql(u8, enabled, "1")) return;
 
-    // Opt-in surveys check thousands of fixtures. The testing allocator
-    // captures a stack trace on every allocation, which dominated survey CPU
-    // time (#908); keep leak detection but drop the per-allocation traces.
+    // Opt-in surveys check thousands of fixtures. Default to `smp_allocator` so
+    // full-corpus runs do not suffer multi-GB DebugAllocator slab fragmentation;
+    // set `HOME_TS_CONFORMANCE_LEAK_CHECK=1` to run with leak verification.
+    const want_leak_check = envBoolOne("HOME_TS_CONFORMANCE_LEAK_CHECK");
     var survey_gpa_state: std.heap.DebugAllocator(.{ .stack_trace_frames = 0 }) = .init;
-    const survey_gpa = survey_gpa_state.allocator();
-    defer if (survey_gpa_state.deinit() == .leak) std.debug.panic("TypeScript corpus survey leaked memory", .{});
+    const survey_gpa = if (want_leak_check) survey_gpa_state.allocator() else std.heap.smp_allocator;
+    defer if (want_leak_check and survey_gpa_state.deinit() == .leak) std.debug.panic("TypeScript corpus survey leaked memory", .{});
 
     // Discover via shared helper so `HOME_TS_CONFORMANCE_ROOT` works
     // for both this opt-in survey and the always-on slice gate.

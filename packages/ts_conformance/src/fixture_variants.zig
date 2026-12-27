@@ -230,9 +230,12 @@ fn appendSelections(
             if (overrides.len != 0) gpa.free(overrides);
         }
         for (current.items, 0..) |item, override_index| {
+            const name = try gpa.dupe(u8, item.name);
+            errdefer gpa.free(name);
+            const value = try gpa.dupe(u8, item.value);
             overrides[override_index] = .{
-                .name = try gpa.dupe(u8, item.name),
-                .value = try gpa.dupe(u8, item.value),
+                .name = name,
+                .value = value,
             };
             initialized += 1;
         }

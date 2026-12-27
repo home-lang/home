@@ -79,6 +79,7 @@ pub const QueryProgram = struct {
     /// Preserved from the most recent `query()` call so `recompileIfChanged`
     /// does not discard caller compiler options (e.g. strict/target/JSX).
     last_options: ts_driver.CompileOptions = .{},
+    last_options_hash: ?u64 = null,
 
     pub fn init(gpa: std.mem.Allocator, program: *ts_program.Program) QueryProgram {
         return .{
@@ -87,7 +88,68 @@ pub const QueryProgram = struct {
             .entries = .empty,
             .revision = 0,
             .last_options = .{},
+            .last_options_hash = null,
         };
+    }
+
+    fn hashAny(hasher: *std.hash.Wyhash, value: anytype) void {
+        const ValT = @TypeOf(value);
+        switch (@typeInfo(ValT)) {
+            .void, .null, .@"fn", .type, .comptime_int, .comptime_float => {},
+            .bool => hasher.update(&.{@intFromBool(value)}),
+            .int => hasher.update(std.mem.asBytes(&value)),
+            .float => hasher.update(std.mem.asBytes(&value)),
+            .@"enum" => {
+                const tag = @intFromEnum(value);
+                hasher.update(std.mem.asBytes(&tag));
+            },
+            .optional => {
+                if (value) |inner| {
+                    hasher.update(&.{1});
+                    hashAny(hasher, inner);
+                } else {
+                    hasher.update(&.{0});
+                }
+            },
+            .@"struct" => |s| {
+                inline for (s.fields) |fld| {
+                    hashAny(hasher, @field(value, fld.name));
+                }
+            },
+            .@"union" => |u| {
+                if (u.tag_type != null) {
+                    const tag = std.meta.activeTag(value);
+                    hashAny(hasher, tag);
+                    switch (value) {
+                        inline else => |payload| hashAny(hasher, payload),
+                    }
+                }
+            },
+            .array => {
+                for (value) |item| hashAny(hasher, item);
+            },
+            .pointer => |p| {
+                if (p.size == .slice) {
+                    const len = value.len;
+                    hasher.update(std.mem.asBytes(&len));
+                    if (p.child == u8) {
+                        hasher.update(value);
+                    } else {
+                        for (value) |item| hashAny(hasher, item);
+                    }
+                } else if (p.size == .one) {
+                    const addr = @intFromPtr(value);
+                    hasher.update(std.mem.asBytes(&addr));
+                }
+            },
+            else => {},
+        }
+    }
+
+    fn hashCompileOptions(options: ts_driver.CompileOptions) u64 {
+        var hasher = std.hash.Wyhash.init(0x517cc1b727220a95);
+        hashAny(&hasher, options);
+        return hasher.final();
     }
 
     pub fn deinit(self: *QueryProgram) void {
@@ -97,15 +159,34 @@ pub const QueryProgram = struct {
     }
 
     /// Run the compile query against the program. Files whose source
-    /// bytes hash unchanged AND already have a cached compilation are
-    /// skipped — the existing `*ts_driver.Compilation` is left in
-    /// place. New / dirty / never-compiled files run through the
-    /// per-file driver.
+    /// bytes hash unchanged AND already have a cached compilation under the
+    /// same `CompileOptions` are skipped. If `options` changed, all cached
+    /// entries are invalidated. If any recompiled file's `export_surface_hash`
+    /// changed, transitive dependents are invalidated and recompiled.
     pub fn query(self: *QueryProgram, options: ts_driver.CompileOptions) QueryError!QueryStats {
+        const opts_hash = hashCompileOptions(options);
+        if (self.last_options_hash) |prev_hash| {
+            if (prev_hash != opts_hash) {
+                var it = self.entries.iterator();
+                while (it.next()) |e| e.value_ptr.deinit(self.gpa);
+                self.entries.clearRetainingCapacity();
+                for (self.program.files.items) |f| {
+                    if (f.compilation) |old| {
+                        old.deinit();
+                        self.gpa.destroy(old);
+                        f.compilation = null;
+                    }
+                }
+            }
+        }
         self.last_options = options;
+        self.last_options_hash = opts_hash;
         self.revision += 1;
         var compiled: u32 = 0;
         var skipped: u32 = 0;
+
+        var changed_exports: std.ArrayListUnmanaged(ts_program.FileId) = .empty;
+        defer changed_exports.deinit(self.gpa);
 
         for (self.program.files.items) |f| {
             const h = hashSource(f.source);
@@ -115,6 +196,8 @@ pub const QueryProgram = struct {
                     continue;
                 }
             }
+
+            const prev_export_hash: ?u64 = if (self.entries.get(f.id)) |e| e.export_surface_hash else null;
 
             // Drop any stale compilation before re-running the
             // pipeline — `updateSource` does this for us, but a caller
@@ -135,28 +218,76 @@ pub const QueryProgram = struct {
                 error.EmitError => return error.EmitError,
             };
             f.compilation = c;
-            // Replace any pre-existing entry's dep list before we
-            // overwrite it (avoids leaking the prior ArrayListUnmanaged).
-            if (self.entries.getPtr(f.id)) |old| old.deinit(self.gpa);
-            try self.entries.put(self.gpa, f.id, .{
-                .source_hash = h,
-                .export_surface_hash = computeExportSurfaceHash(c),
-                .last_compile_revision = self.revision,
-                .dependencies = .empty,
-            });
+            const new_export_hash = computeExportSurfaceHash(c);
+            // Update existing entry in-place to avoid deinit + fallible `put` double-free on OOM.
+            if (self.entries.getPtr(f.id)) |existing| {
+                existing.source_hash = h;
+                existing.export_surface_hash = new_export_hash;
+                existing.last_compile_revision = self.revision;
+                existing.dependencies.clearRetainingCapacity();
+            } else {
+                try self.entries.put(self.gpa, f.id, .{
+                    .source_hash = h,
+                    .export_surface_hash = new_export_hash,
+                    .last_compile_revision = self.revision,
+                    .dependencies = .empty,
+                });
+            }
+            if (prev_export_hash) |old_eh| {
+                if (old_eh != new_export_hash) {
+                    try changed_exports.append(self.gpa, f.id);
+                }
+            }
             compiled += 1;
         }
 
+        // If any recompiled file changed its exported surface during a direct `query()`
+        // pass, invalidate its transitive dependents and recompile them immediately.
+        if (changed_exports.items.len > 0) {
+            for (changed_exports.items) |cid| {
+                try self.invalidateDependents(cid);
+            }
+            for (self.program.files.items) |f| {
+                if (f.compilation != null and self.entries.contains(f.id)) continue;
+                const h = hashSource(f.source);
+                if (f.compilation) |old| {
+                    old.deinit();
+                    self.gpa.destroy(old);
+                    f.compilation = null;
+                }
+                var per_file = options;
+                per_file.is_tsx = options.is_tsx or f.is_tsx;
+                const c = ts_driver.compileSource(self.gpa, f.source, per_file) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.LexError => return error.LexError,
+                    error.ParseError => return error.ParseError,
+                    error.BindError => return error.BindError,
+                    error.EmitError => return error.EmitError,
+                };
+                f.compilation = c;
+                const new_export_hash = computeExportSurfaceHash(c);
+                if (self.entries.getPtr(f.id)) |existing| {
+                    existing.source_hash = h;
+                    existing.export_surface_hash = new_export_hash;
+                    existing.last_compile_revision = self.revision;
+                    existing.dependencies.clearRetainingCapacity();
+                } else {
+                    try self.entries.put(self.gpa, f.id, .{
+                        .source_hash = h,
+                        .export_surface_hash = new_export_hash,
+                        .last_compile_revision = self.revision,
+                        .dependencies = .empty,
+                    });
+                }
+                compiled += 1;
+                if (skipped > 0) skipped -= 1;
+            }
+        }
+
         // Cross-file imports may need re-resolving if any file was
-        // re-compiled (its HIR is fresh). `compileAll` is a no-op for
-        // already-compiled files, so we can call it cheaply here to
-        // pick up any new imports — it internally calls
-        // resolveImports on every invocation.
+        // re-compiled (its HIR is fresh).
         if (compiled > 0) {
             try self.program.compileAll(options);
-            // Snapshot each file's import set into its cache entry.
-            // We do this *after* compileAll so resolveImports has
-            // populated `f.imports` for fresh compiles.
             try self.snapshotDependencies();
         }
 

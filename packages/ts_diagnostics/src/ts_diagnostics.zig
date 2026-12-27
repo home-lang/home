@@ -208,19 +208,23 @@ fn writeRelatedSourceFrame(
     while (scan < end) {
         const bounds = sourceLineBounds(span.source, scan);
         if (bounds.next == bounds.end or bounds.next > end) break;
+        // Keep `last_line` on the line ending at `end` when the span ends right at a newline
+        // so we don't emit an extra blank-underline line.
+        if (bounds.next == end and end > start) break;
         last_line += 1;
         if (bounds.next <= start) first_line += 1;
         scan = bounds.next;
     }
     var nbuf: [32]u8 = undefined;
-    const gutter_width = @max((try std.fmt.bufPrint(&nbuf, "{d}", .{last_line})).len, if (last_line - first_line >= 4) @as(usize, 3) else 1);
+    const elide_middle = (last_line - first_line) >= 5;
+    const gutter_width = @max((try std.fmt.bufPrint(&nbuf, "{d}", .{last_line})).len, if (elide_middle) @as(usize, 3) else 1);
     var line: usize = 1;
     var line_start: usize = 0;
     while (line <= last_line) : (line += 1) {
         const bounds = sourceLineBounds(span.source, line_start);
         defer line_start = bounds.next;
         if (line < first_line) continue;
-        if (last_line - first_line >= 4 and line > first_line + 1 and line < last_line - 1) {
+        if (elide_middle and line > first_line + 1 and line < last_line - 1) {
             if (line == first_line + 2) {
                 try buf.appendSlice(gpa, "\n    ");
                 if (color) try buf.appendSlice(gpa, "\x1b[7m");
@@ -409,15 +413,24 @@ fn lineBreakLen(source: []const u8, i: usize) usize {
     return 0;
 }
 
+/// Decode a single validated UTF-8 codepoint step at `bytes[i..]`.
+/// Invalid lead or continuation bytes advance by 1 byte / 1 UTF-16 unit so
+/// malformed UTF-8 sequences can NEVER skip past an ASCII `\n` or `\r`.
+fn nextUtf8Step(bytes: []const u8, i: usize) struct { step: usize, units: usize } {
+    const seq_len = std.unicode.utf8ByteSequenceLength(bytes[i]) catch return .{ .step = 1, .units = 1 };
+    if (i + seq_len > bytes.len) return .{ .step = 1, .units = 1 };
+    const cp = std.unicode.utf8Decode(bytes[i .. i + seq_len]) catch return .{ .step = 1, .units = 1 };
+    return .{ .step = seq_len, .units = if (cp > 0xffff) 2 else 1 };
+}
+
 /// Convert a 0-based UTF-16 code-unit column within `line` into a byte offset.
 fn utf16ColToByteOffset(line: []const u8, utf16_col: usize) usize {
     var i: usize = 0;
     var units: usize = 0;
     while (i < line.len and units < utf16_col) {
-        const seq_len = std.unicode.utf8ByteSequenceLength(line[i]) catch 1;
-        const step: usize = if (i + seq_len <= line.len) seq_len else 1;
-        units += if (step == 4) 2 else 1;
-        i += step;
+        const s = nextUtf8Step(line, i);
+        units += s.units;
+        i += s.step;
     }
     return i;
 }
@@ -427,10 +440,9 @@ fn utf16Len(slice: []const u8) usize {
     var i: usize = 0;
     var units: usize = 0;
     while (i < slice.len) {
-        const seq_len = std.unicode.utf8ByteSequenceLength(slice[i]) catch 1;
-        const step: usize = if (i + seq_len <= slice.len) seq_len else 1;
-        units += if (step == 4) 2 else 1;
-        i += step;
+        const s = nextUtf8Step(slice, i);
+        units += s.units;
+        i += s.step;
     }
     return units;
 }
@@ -485,10 +497,36 @@ fn writeBlankGutter(
     try buf.append(gpa, ' ');
 }
 
+fn sliceLineAt(src: []const u8, start_off: usize) []const u8 {
+    var i = start_off;
+    while (i < src.len and lineBreakLen(src, i) == 0) : (i += 1) {}
+    return src[start_off..i];
+}
+
+fn lineOffsetFrom(src: []const u8, base_line: u32, base_off: usize, target_line: u32) ?usize {
+    if (target_line < base_line) return lineStartOffset(src, target_line);
+    var cur_line = base_line;
+    var i = base_off;
+    while (cur_line < target_line) {
+        while (i < src.len) {
+            const brk = lineBreakLen(src, i);
+            if (brk > 0) {
+                i += brk;
+                cur_line += 1;
+                break;
+            }
+            i += 1;
+        } else return null;
+    }
+    return i;
+}
+
 fn writeExcerptLine(
     buf: *std.ArrayListUnmanaged(u8),
     gpa: std.mem.Allocator,
     src: []const u8,
+    base_line: u32,
+    base_off: usize,
     ln: u32,
     start_line: u32,
     start_col: usize,
@@ -500,7 +538,8 @@ fn writeExcerptLine(
     squiggle_ansi: []const u8,
     color: bool,
 ) !void {
-    const raw_line = extractLine(src, ln) orelse return;
+    const off = lineOffsetFrom(src, base_line, base_off, ln) orelse return;
+    const raw_line = sliceLineAt(src, off);
     const clean_line = trimTrailingCr(raw_line);
     var nbuf: [16]u8 = undefined;
     const ln_str = try std.fmt.bufPrint(&nbuf, "{d}", .{ln});
@@ -546,38 +585,40 @@ fn writeSourceExcerpt(
     var end_line: u32 = line;
     var end_col: usize = start_col + @max(@as(u32, 1), span_len);
     var single_line_len: usize = @max(@as(u32, 1), span_len);
+    const base_off = lineStartOffset(src, line) orelse return;
 
     if (span_len > 0) {
-        if (lineStartOffset(src, line)) |line_off| {
-            const line_text = extractLine(src, line) orelse "";
-            const start_byte_in_line = utf16ColToByteOffset(line_text, start_col);
-            const start_off = @min(src.len, line_off + start_byte_in_line);
-            const end_off = @min(src.len, start_off + span_len);
-            var cur_line: u32 = line;
-            var cur_col: usize = start_col;
-            var i: usize = start_off;
-            while (i < end_off) {
-                const brk = lineBreakLen(src, i);
-                if (brk > 0) {
-                    cur_line += 1;
-                    cur_col = 0;
-                    i += brk;
-                    continue;
-                }
-                const seq_len = std.unicode.utf8ByteSequenceLength(src[i]) catch 1;
-                const step: usize = if (i + seq_len <= end_off) seq_len else 1;
-                cur_col += if (step == 4) 2 else 1;
-                i += step;
+        const line_text = sliceLineAt(src, base_off);
+        const start_byte_in_line = utf16ColToByteOffset(line_text, start_col);
+        const start_off = @min(src.len, base_off + start_byte_in_line);
+        const end_off = @min(src.len, start_off + span_len);
+        var cur_line: u32 = line;
+        var cur_col: usize = start_col;
+        var prev_line_off: usize = base_off;
+        var cur_line_off: usize = base_off;
+        var i: usize = start_off;
+        while (i < end_off) {
+            const brk = lineBreakLen(src, i);
+            if (brk > 0) {
+                prev_line_off = cur_line_off;
+                cur_line += 1;
+                cur_col = 0;
+                i += brk;
+                cur_line_off = i;
+                continue;
             }
-            if (cur_line > line and cur_col == 0) {
-                cur_line -= 1;
-                cur_col = utf16Len(trimTrailingCr(extractLine(src, cur_line) orelse ""));
-            }
-            end_line = cur_line;
-            end_col = cur_col;
-            if (end_line == line) {
-                single_line_len = @max(@as(usize, 1), cur_col -| start_col);
-            }
+            const s = nextUtf8Step(src[0..end_off], i);
+            cur_col += s.units;
+            i += s.step;
+        }
+        if (cur_line > line and cur_col == 0) {
+            cur_line -= 1;
+            cur_col = utf16Len(trimTrailingCr(sliceLineAt(src, prev_line_off)));
+        }
+        end_line = cur_line;
+        end_col = cur_col;
+        if (end_line == line) {
+            single_line_len = @max(@as(usize, 1), cur_col -| start_col);
         }
     }
 
@@ -588,16 +629,16 @@ fn writeSourceExcerpt(
         decimalDigits(end_line);
 
     if (line_count > 5) {
-        try writeExcerptLine(buf, gpa, src, line, line, start_col, end_line, end_col, single_line_len, gutter_width, indent, squiggle_ansi, color);
-        try writeExcerptLine(buf, gpa, src, line + 1, line, start_col, end_line, end_col, single_line_len, gutter_width, indent, squiggle_ansi, color);
+        try writeExcerptLine(buf, gpa, src, line, base_off, line, line, start_col, end_line, end_col, single_line_len, gutter_width, indent, squiggle_ansi, color);
+        try writeExcerptLine(buf, gpa, src, line, base_off, line + 1, line, start_col, end_line, end_col, single_line_len, gutter_width, indent, squiggle_ansi, color);
         try writeRightAlignedGutter(buf, gpa, indent, "...", gutter_width, color);
         try buf.append(gpa, '\n');
-        try writeExcerptLine(buf, gpa, src, end_line - 1, line, start_col, end_line, end_col, single_line_len, gutter_width, indent, squiggle_ansi, color);
-        try writeExcerptLine(buf, gpa, src, end_line, line, start_col, end_line, end_col, single_line_len, gutter_width, indent, squiggle_ansi, color);
+        try writeExcerptLine(buf, gpa, src, line, base_off, end_line - 1, line, start_col, end_line, end_col, single_line_len, gutter_width, indent, squiggle_ansi, color);
+        try writeExcerptLine(buf, gpa, src, line, base_off, end_line, line, start_col, end_line, end_col, single_line_len, gutter_width, indent, squiggle_ansi, color);
     } else {
         var ln = line;
         while (ln <= end_line) : (ln += 1) {
-            try writeExcerptLine(buf, gpa, src, ln, line, start_col, end_line, end_col, single_line_len, gutter_width, indent, squiggle_ansi, color);
+            try writeExcerptLine(buf, gpa, src, line, base_off, ln, line, start_col, end_line, end_col, single_line_len, gutter_width, indent, squiggle_ansi, color);
         }
     }
 }
@@ -697,10 +738,9 @@ pub fn positionToLineCol(source: []const u8, pos: u32) struct { line: u32, col: 
             i += brk;
             continue;
         }
-        const seq_len = std.unicode.utf8ByteSequenceLength(source[i]) catch 1;
-        const step: usize = if (i + seq_len <= source.len) seq_len else 1;
-        col += if (step == 4) 2 else 1;
-        i += step;
+        const s = nextUtf8Step(source, i);
+        col += @intCast(s.units);
+        i += s.step;
     }
     return .{ .line = line, .col = col };
 }

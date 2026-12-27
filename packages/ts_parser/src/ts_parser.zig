@@ -389,10 +389,10 @@ pub const Parser = struct {
     /// function and method signatures retain these likely-type-annotation
     /// diagnostics; implementation signatures suppress them.
     pending_ts2842_indices: std.ArrayListUnmanaged(u32),
-    /// Parser-emitted TS18016 diagnostics for `#name in value` outside a
-    /// class. Upstream owns these in checker grammar diagnostics, so they
+    /// Source positions of parser-emitted TS18016 diagnostics for `#name in value`
+    /// outside a class. Upstream owns these in checker grammar diagnostics, so they
     /// are suppressed when the file has a true parse diagnostic.
-    pending_outside_private_brand_diag_indices: std.ArrayListUnmanaged(u32),
+    pending_outside_private_brand_positions: std.ArrayListUnmanaged(u32),
     /// Positions of strict-reserved TS1212 diagnostics for `var let`.
     /// Upstream suppresses these grammar diagnostics when the file later
     /// acquires a true parse diagnostic.
@@ -437,6 +437,10 @@ pub const Parser = struct {
     /// check slot of a conditional (which would fail the TS1338 rule)
     /// but are legitimate TS syntax — the post-parse walker skips them.
     synthetic_infer_check_nodes: std.AutoHashMapUnmanaged(NodeId, void) = .empty,
+    /// Negative-lookahead cache for `tryParseArrowAfterParen` keyed by
+    /// `(cursor, is_async, disallow_arrow_return_type, has_type_params)` so
+    /// deeply nested parenthesized expressions do not trigger O(N^2) scans.
+    failed_arrow_lookaheads: std.AutoHashMapUnmanaged(u64, void) = .empty,
     /// Stack-style counter for tuple type elements. A trailing `?`
     /// before `,`/`]` is valid tuple optionality here, not JSDoc
     /// postfix nullable syntax.
@@ -592,7 +596,7 @@ pub const Parser = struct {
             .saw_legacy_jsdoc_function_recovery = false,
             .pending_ts2463_indices = .empty,
             .pending_ts2842_indices = .empty,
-            .pending_outside_private_brand_diag_indices = .empty,
+            .pending_outside_private_brand_positions = .empty,
             .pending_var_let_strict_positions = .empty,
             .disallow_arrow_return_type = false,
             .enum_recovered_missing_close_at_eof = false,
@@ -657,9 +661,10 @@ pub const Parser = struct {
         self.label_stack.deinit(self.gpa);
         self.pending_ts2463_indices.deinit(self.gpa);
         self.pending_ts2842_indices.deinit(self.gpa);
-        self.pending_outside_private_brand_diag_indices.deinit(self.gpa);
+        self.pending_outside_private_brand_positions.deinit(self.gpa);
         self.pending_var_let_strict_positions.deinit(self.gpa);
         self.synthetic_infer_check_nodes.deinit(self.gpa);
+        self.failed_arrow_lookaheads.deinit(self.gpa);
         self.diag_arena.deinit();
     }
 
@@ -1359,10 +1364,11 @@ pub const Parser = struct {
         var buf: [64]u8 = undefined;
         const canonical = if (value == 0)
             "0"
-        else if (@floor(value) == value and
+        else if (std.math.isFinite(value) and
+            @floor(value) == value and
             @abs(value) < 1e21 and
-            value >= @as(f64, @floatFromInt(std.math.minInt(i64))) and
-            value <= @as(f64, @floatFromInt(std.math.maxInt(i64))))
+            value >= -9223372036854775808.0 and
+            value < 9223372036854775808.0)
             std.fmt.bufPrint(&buf, "{d}", .{@as(i64, @intFromFloat(value))}) catch return error.OutOfMemory
         else
             std.fmt.bufPrint(&buf, "{d}", .{value}) catch return error.OutOfMemory;
@@ -1624,7 +1630,7 @@ pub const Parser = struct {
     }
 
     fn suppressOutsidePrivateBrandGrammarWhenFileHasParseErrors(self: *Parser) void {
-        if (self.pending_outside_private_brand_diag_indices.items.len == 0) return;
+        if (self.pending_outside_private_brand_positions.items.len == 0) return;
         var has_parse_diagnostic = false;
         for (self.diagnostics.items) |d| {
             if (diagnosticIsSyntacticParseError(d)) {
@@ -1633,12 +1639,13 @@ pub const Parser = struct {
             }
         }
         if (!has_parse_diagnostic) return;
-        var i = self.pending_outside_private_brand_diag_indices.items.len;
+        var i = self.diagnostics.items.len;
         while (i > 0) {
             i -= 1;
-            const diag_index = self.pending_outside_private_brand_diag_indices.items[i];
-            if (diag_index < self.diagnostics.items.len and self.diagnostics.items[diag_index].code == 18016) {
-                _ = self.diagnostics.orderedRemove(diag_index);
+            const diagnostic = self.diagnostics.items[i];
+            if (diagnostic.code != 18016) continue;
+            if (std.mem.indexOfScalar(u32, self.pending_outside_private_brand_positions.items, diagnostic.pos) != null) {
+                _ = self.diagnostics.orderedRemove(i);
             }
         }
     }
@@ -12549,6 +12556,16 @@ pub const Parser = struct {
     }
 
     fn parseConditionalType(self: *Parser) ParseError!NodeId {
+        if (self.recursion_depth >= max_recursion_depth) {
+            const t = self.peek();
+            try self.reportCodeAt(t.span.start, t.line, 1005, "Maximum type nesting depth exceeded.");
+            if (t.kind != .eof) _ = self.advance();
+            const any_id = self.interner.intern("any") catch return error.OutOfMemory;
+            return try self.builder.addTypeRef(tokenSpan(t), any_id, &.{}, &.{});
+        }
+        self.recursion_depth += 1;
+        defer self.recursion_depth -= 1;
+
         const check = try self.parseUnionType();
         if (self.hir.kindOf(check) == .infer_type and self.peek().kind == .question) {
             const inf = hir_mod.inferTypeOf(self.hir, check);
@@ -14929,7 +14946,7 @@ pub const Parser = struct {
     }
 
     fn tryParseComputedTypeMember(self: *Parser, out: *std.ArrayListUnmanaged(NodeId), is_readonly: bool) ParseError!bool {
-        const checkpoint = self.cursor;
+        const checkpoint = SpeculativeArrowCheckpoint.capture(self);
         const start_tok = self.peek();
         if (self.peek().kind != .open_bracket) return false;
         if (self.computedTypeMemberLooksMalformedIndexSignature()) return false;
@@ -14937,11 +14954,11 @@ pub const Parser = struct {
             self.peekAt(1).kind == .identifier and self.peekAt(2).kind == .kw_in;
         _ = self.advance();
         const key_expr = self.parseExpression() catch {
-            self.cursor = checkpoint;
+            checkpoint.restore(self);
             return false;
         };
         if (self.peek().kind != .close_bracket) {
-            self.cursor = checkpoint;
+            checkpoint.restore(self);
             return false;
         }
         const close_tok = self.advance();
@@ -15224,8 +15241,11 @@ pub const Parser = struct {
                 if (current_name == member_name) {
                     if (prop.value == hir_mod.none_node_id) {
                         const value = next_numeric orelse return null;
-                        if (@floor(value) != value) return null;
-                        const text = try std.fmt.allocPrint(self.gpa, "{d}", .{@as(i64, @intFromFloat(value))});
+                        if (!std.math.isFinite(value) or @floor(value) != value) return null;
+                        const text = if (value >= -9223372036854775808.0 and value < 9223372036854775808.0)
+                            try std.fmt.allocPrint(self.gpa, "{d}", .{@as(i64, @intFromFloat(value))})
+                        else
+                            try std.fmt.allocPrint(self.gpa, "{d}", .{value});
                         defer self.gpa.free(text);
                         return self.interner.intern(text) catch return error.OutOfMemory;
                     }
@@ -16518,6 +16538,15 @@ pub const Parser = struct {
     }
 
     fn parseAssignmentExpressionWithIn(self: *Parser, allow_in: bool) ParseError!NodeId {
+        if (self.recursion_depth >= max_recursion_depth) {
+            const cur = self.peek();
+            try self.reportCodeAt(cur.span.start, cur.line, 1005, "Maximum expression nesting depth exceeded.");
+            if (cur.kind != .eof) _ = self.advance();
+            return try self.builder.addLiteralNumber(tokenSpan(cur), 0);
+        }
+        self.recursion_depth += 1;
+        defer self.recursion_depth -= 1;
+
         // Arrow function fast paths:
         //   `x => …`   — single-ident arrow
         //   `() => …`  — zero-arg
@@ -16839,7 +16868,7 @@ pub const Parser = struct {
                 .diag_len = p.diagnostics.items.len,
                 .ts2463_len = p.pending_ts2463_indices.items.len,
                 .ts2842_len = p.pending_ts2842_indices.items.len,
-                .brand_len = p.pending_outside_private_brand_diag_indices.items.len,
+                .brand_len = p.pending_outside_private_brand_positions.items.len,
                 .var_let_len = p.pending_var_let_strict_positions.items.len,
             };
         }
@@ -16858,7 +16887,7 @@ pub const Parser = struct {
             p.diagnostics.items.len = cp.diag_len;
             p.pending_ts2463_indices.items.len = cp.ts2463_len;
             p.pending_ts2842_indices.items.len = cp.ts2842_len;
-            p.pending_outside_private_brand_diag_indices.items.len = cp.brand_len;
+            p.pending_outside_private_brand_positions.items.len = cp.brand_len;
             p.pending_var_let_strict_positions.items.len = cp.var_let_len;
         }
     };
@@ -16867,6 +16896,24 @@ pub const Parser = struct {
     /// like an arrow (no `=>` after the close-paren / typed return),
     /// rewinds and returns null.
     fn tryParseArrowAfterParen(
+        self: *Parser,
+        start_tok: Token,
+        is_async: bool,
+        type_params: []const NodeId,
+    ) ParseError!?NodeId {
+        const memo_key: u64 = (@as(u64, self.cursor) << 3) |
+            (@as(u64, @intFromBool(is_async)) << 2) |
+            (@as(u64, @intFromBool(self.disallow_arrow_return_type)) << 1) |
+            @as(u64, @intFromBool(type_params.len > 0));
+        if (self.failed_arrow_lookaheads.contains(memo_key)) return null;
+        const result = try self.tryParseArrowAfterParenInner(start_tok, is_async, type_params);
+        if (result == null) {
+            self.failed_arrow_lookaheads.put(self.gpa, memo_key, {}) catch {};
+        }
+        return result;
+    }
+
+    fn tryParseArrowAfterParenInner(
         self: *Parser,
         start_tok: Token,
         is_async: bool,
@@ -21025,7 +21072,6 @@ pub const Parser = struct {
                 if (self.class_body_depth == 0 and
                     (self.strict_grammar_mode or self.peek().kind != .kw_in))
                 {
-                    const diag_index: u32 = @intCast(self.diagnostics.items.len);
                     try self.reportCodeAt(
                         t.span.start,
                         t.line,
@@ -21033,7 +21079,7 @@ pub const Parser = struct {
                         "Private identifiers are not allowed outside class bodies.",
                     );
                     if (outside_private_brand_check) {
-                        try self.pending_outside_private_brand_diag_indices.append(self.gpa, diag_index);
+                        try self.pending_outside_private_brand_positions.append(self.gpa, t.span.start);
                     }
                 } else if (self.peek().kind != .kw_in) {
                     try self.reportCodeAt(
@@ -24193,7 +24239,7 @@ fn arrayLiteralElementCanStart(kind: TokenKind) bool {
 /// the binder to still see *some* identifier rather than crashing.
 fn decodeIdentifierEscapes(gpa: std.mem.Allocator, slice: []const u8) ![]const u8 {
     var buf: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer buf.deinit(gpa);
+    defer buf.deinit(gpa);
     var i: usize = 0;
     while (i < slice.len) {
         const c = slice[i];
@@ -24211,12 +24257,13 @@ fn decodeIdentifierEscapes(gpa: std.mem.Allocator, slice: []const u8) ![]const u
                 value = value * 16 + v;
                 if (value > 0x10FFFF) return slice;
             }
-            if (j >= slice.len or slice[j] != '}') return slice;
+            if (j == i + 3 or j >= slice.len or slice[j] != '}') return slice;
+            if (value >= 0xD800 and value <= 0xDFFF) return slice;
             try appendUtf8CodePoint(gpa, &buf, value);
             i = j + 1;
             continue;
         }
-        // `\uXXXX`
+        // `\uXXXX` (including UTF-16 surrogate pairs `\uD800..\uDBFF\uDC00..\uDFFF`)
         if (i + 6 > slice.len) return slice;
         var value: u32 = 0;
         var k: usize = 0;
@@ -24224,6 +24271,21 @@ fn decodeIdentifierEscapes(gpa: std.mem.Allocator, slice: []const u8) ![]const u
             const v = hexDigitValue(slice[i + 2 + k]) orelse return slice;
             value = value * 16 + v;
         }
+        if (value >= 0xD800 and value <= 0xDBFF) {
+            if (i + 12 > slice.len or slice[i + 6] != '\\' or slice[i + 7] != 'u') return slice;
+            var low: u32 = 0;
+            var m: usize = 0;
+            while (m < 4) : (m += 1) {
+                const v = hexDigitValue(slice[i + 8 + m]) orelse return slice;
+                low = low * 16 + v;
+            }
+            if (low < 0xDC00 or low > 0xDFFF) return slice;
+            const astral: u32 = 0x10000 + ((value - 0xD800) << 10) + (low - 0xDC00);
+            try appendUtf8CodePoint(gpa, &buf, astral);
+            i += 12;
+            continue;
+        }
+        if (value >= 0xDC00 and value <= 0xDFFF) return slice;
         try appendUtf8CodePoint(gpa, &buf, value);
         i += 6;
     }
@@ -24249,23 +24311,45 @@ fn appendUtf8CodePoint(gpa: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8),
 }
 
 /// Parse a numeric literal as f64. Handles hex/oct/bin via `parseInt`
-/// + cast, decimal via `parseFloat`. Strips `_` digit separators.
+/// + cast, legacy octals (`0755`), and decimal via `parseFloat`. Strips `_` digit separators.
 fn parseNumericLiteral(slice: []const u8) f64 {
     if (slice.len >= 2 and slice[0] == '0') {
         const c = slice[1];
         if (c == 'x' or c == 'X') return parseRadix(slice[2..], 16);
         if (c == 'o' or c == 'O') return parseRadix(slice[2..], 8);
         if (c == 'b' or c == 'B') return parseRadix(slice[2..], 2);
+        // Legacy octal integer literal: `0[0-7]+` with no decimal point, exponent, or non-octal digits.
+        var all_octal = true;
+        for (slice[1..]) |ch| {
+            if (ch < '0' or ch > '7') {
+                all_octal = false;
+                break;
+            }
+        }
+        if (all_octal) return parseRadix(slice[1..], 8);
     }
-    var stripped: [64]u8 = undefined;
+    if (std.mem.indexOfScalar(u8, slice, '_') == null) {
+        return std.fmt.parseFloat(f64, slice) catch 0.0;
+    }
+    var stack_buf: [256]u8 = undefined;
+    if (slice.len <= stack_buf.len) {
+        var n: usize = 0;
+        for (slice) |c| {
+            if (c == '_') continue;
+            stack_buf[n] = c;
+            n += 1;
+        }
+        return std.fmt.parseFloat(f64, stack_buf[0..n]) catch 0.0;
+    }
+    const heap_buf = std.heap.page_allocator.alloc(u8, slice.len) catch return 0.0;
+    defer std.heap.page_allocator.free(heap_buf);
     var n: usize = 0;
     for (slice) |c| {
         if (c == '_') continue;
-        if (n >= stripped.len) break;
-        stripped[n] = c;
+        heap_buf[n] = c;
         n += 1;
     }
-    return std.fmt.parseFloat(f64, stripped[0..n]) catch 0.0;
+    return std.fmt.parseFloat(f64, heap_buf[0..n]) catch 0.0;
 }
 
 fn parseRadix(slice: []const u8, radix: u8) f64 {

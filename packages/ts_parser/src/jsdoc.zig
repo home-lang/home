@@ -176,17 +176,28 @@ fn nextInlineTagStart(line: []const u8, start: usize) ?usize {
             '{' => braces += 1,
             '}' => if (braces > 0) {
                 braces -= 1;
+                if (braces == 0) {
+                    parens = 0;
+                    brackets = 0;
+                    angles = 0;
+                }
             },
-            '(' => parens += 1,
-            ')' => if (parens > 0) {
+            '(' => if (braces > 0) {
+                parens += 1;
+            },
+            ')' => if (braces > 0 and parens > 0) {
                 parens -= 1;
             },
-            '[' => brackets += 1,
-            ']' => if (brackets > 0) {
+            '[' => if (braces > 0) {
+                brackets += 1;
+            },
+            ']' => if (braces > 0 and brackets > 0) {
                 brackets -= 1;
             },
-            '<' => angles += 1,
-            '>' => if (angles > 0) {
+            '<' => if (braces > 0) {
+                angles += 1;
+            },
+            '>' => if (braces > 0 and angles > 0 and (index == 0 or line[index - 1] != '=')) {
                 angles -= 1;
             },
             '@' => {
