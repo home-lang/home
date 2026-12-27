@@ -114,7 +114,15 @@ pub const GenericHandler = struct {
         // its declared bounds actually include `trait_name` rather than blindly passing.
         if (typ == .Generic) {
             for (typ.Generic.bounds) |b| {
-                if (std.mem.eql(u8, b, trait_name)) return true;
+                const b_name: ?[]const u8 = switch (b) {
+                    .Generic => |bg| bg.name,
+                    .Struct => |bs| bs.name,
+                    .Enum => |be| be.name,
+                    else => null,
+                };
+                if (b_name) |bn| {
+                    if (std.mem.eql(u8, bn, trait_name)) return true;
+                }
             }
             return false;
         }
@@ -348,7 +356,7 @@ pub const GenericHandler = struct {
                 try buf.appendSlice(a, p);
                 for (ix.types) |t| {
                     try buf.append(a, '_');
-                    try self.appendTypeNameDepth(buf, t, depth + 1);
+                    try self.appendTypeNameDepth(buf, t.*, depth + 1);
                 }
             },
             .Conditional => |c| {
@@ -376,12 +384,12 @@ pub const GenericHandler = struct {
                 try self.appendTypeNameDepth(buf, ia.index_type.*, depth + 1);
             },
             .Typeof => |to| {
-                const p = try std.fmt.allocPrint(a, "typeof_{d}_{s}", .{ to.expr_name.len, to.expr_name });
+                const p = try std.fmt.allocPrint(a, "typeof_{d}_{s}", .{ to.expression_name.len, to.expression_name });
                 defer a.free(p);
                 try buf.appendSlice(a, p);
             },
             .Infer => |inf| {
-                const p = try std.fmt.allocPrint(a, "infer_{d}_{s}", .{ inf.var_name.len, inf.var_name });
+                const p = try std.fmt.allocPrint(a, "infer_{d}_{s}", .{ inf.name.len, inf.name });
                 defer a.free(p);
                 try buf.appendSlice(a, p);
             },
@@ -408,6 +416,8 @@ pub const GenericHandler = struct {
                     try buf.appendSlice(a, p);
                 },
                 .boolean => |b| try buf.appendSlice(a, if (b) "litb_true" else "litb_false"),
+                .null_type => try buf.appendSlice(a, "lit_null"),
+                .undefined_type => try buf.appendSlice(a, "lit_undef"),
             },
             .TemplateLiteral => |tl| {
                 const p = try std.fmt.allocPrint(a, "tmpl_{d}", .{tl.parts.len});
@@ -758,9 +768,11 @@ pub const GenericHandler = struct {
             },
 
             .Intersection => |ix| blk: {
-                const new_types = try arena_alloc.alloc(Type, ix.types.len);
+                const new_types = try arena_alloc.alloc(*const Type, ix.types.len);
                 for (ix.types, 0..) |t, i| {
-                    new_types[i] = try self.substituteTypeDepth(t, type_params, type_args, depth + 1);
+                    const tp = try arena_alloc.create(Type);
+                    tp.* = try self.substituteTypeDepth(t.*, type_params, type_args, depth + 1);
+                    new_types[i] = tp;
                 }
                 break :blk Type{ .Intersection = .{ .types = new_types } };
             },

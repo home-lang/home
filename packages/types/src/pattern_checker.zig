@@ -48,38 +48,51 @@ pub const PatternChecker = struct {
     /// then dispatched with empty pattern arrays — meaning the dispatch
     /// functions never saw the real patterns and always reported "missing
     /// cases". This passes patterns through directly.
+    fn containsIrrefutableOrWildcard(pattern: *const ast.Pattern) bool {
+        const inner = unwrapAs(pattern);
+        return switch (inner.*) {
+            .Wildcard, .Identifier => true,
+            .Or => |alts| blk: {
+                for (alts) |alt| {
+                    if (containsIrrefutableOrWildcard(alt)) break :blk true;
+                }
+                break :blk false;
+            },
+            else => false,
+        };
+    }
+
     pub fn checkExhaustiveness(
         self: *PatternChecker,
         match_type: Type,
         patterns: []const *ast.Pattern,
         loc: ast.SourceLocation,
-    ) !bool {
-        // Bare wildcard or identifier (including wrapped in `x @ _`) is always exhaustive.
+    ) std.mem.Allocator.Error!bool {
+        // Bare wildcard or identifier (including inside `x @ _` or `Or`) is always exhaustive.
         for (patterns) |p| {
-            const inner = unwrapAs(p);
-            if (inner.* == .Wildcard or inner.* == .Identifier) return true;
+            if (containsIrrefutableOrWildcard(p)) return true;
         }
 
         return switch (match_type) {
             .Enum => |et| try self.checkEnumExhaustiveness(et, patterns, loc),
-            .Result => try self.checkResultExhaustiveness(patterns, loc),
-            .Optional => try self.checkOptionalExhaustiveness(patterns, loc),
+            .Result => |rt| try self.checkResultExhaustivenessTyped(rt.ok_type.*, rt.err_type.*, patterns, loc),
+            .Optional => |opt_inner| try self.checkOptionalExhaustivenessTyped(opt_inner.*, patterns, loc),
             .Bool => try self.checkBoolExhaustiveness(patterns, loc),
-            // For Int/Float/String the only way to be total is via a wildcard
+            .Tuple => |tt| try self.checkTupleExhaustiveness(tt.element_types, patterns, loc),
+            .I8, .I16, .I32, .I64, .U8, .U16, .U32, .U64 => try self.checkIntRangeExhaustiveness(match_type, patterns, loc),
+            // For unbounded Int/I128/U128/Float/String the only way to be total is via a wildcard
             // (handled above). Anything else is non-exhaustive.
-            .Int, .I8, .I16, .I32, .I64, .I128, .U8, .U16, .U32, .U64, .U128, .Float, .F32, .F64, .String => blk: {
+            .Int, .I128, .U128, .Float, .F32, .F64, .String => blk: {
                 try self.addError(
                     "non-exhaustive patterns: add a wildcard `_` arm to match the remaining cases",
                     loc,
                 );
                 break :blk false;
             },
-            // Tuples and structs are total if every component pattern is irrefutable.
-            // We don't yet decompose structurally, so accept anything that
-            // includes at least one irrefutable arm.
+            // Structs and other composites are total if at least one arm is irrefutable for match_type.
             else => blk: {
                 for (patterns) |p| {
-                    if (PatternMatcher.isIrrefutable(p)) break :blk true;
+                    if (PatternMatcher.isIrrefutableForType(p, match_type)) break :blk true;
                 }
                 try self.addError(
                     "non-exhaustive patterns: add a wildcard `_` arm",
@@ -90,6 +103,417 @@ pub const PatternChecker = struct {
         };
     }
 
+    const IntInterval = struct {
+        lo: i128,
+        hi: i128,
+    };
+
+    fn intTypeBounds(t: Type) ?IntInterval {
+        return switch (t) {
+            .I8 => .{ .lo = std.math.minInt(i8), .hi = std.math.maxInt(i8) },
+            .I16 => .{ .lo = std.math.minInt(i16), .hi = std.math.maxInt(i16) },
+            .I32 => .{ .lo = std.math.minInt(i32), .hi = std.math.maxInt(i32) },
+            .I64 => .{ .lo = std.math.minInt(i64), .hi = std.math.maxInt(i64) },
+            .U8 => .{ .lo = 0, .hi = std.math.maxInt(u8) },
+            .U16 => .{ .lo = 0, .hi = std.math.maxInt(u16) },
+            .U32 => .{ .lo = 0, .hi = std.math.maxInt(u32) },
+            .U64 => .{ .lo = 0, .hi = std.math.maxInt(u64) },
+            else => null,
+        };
+    }
+
+    fn evalConstIntExpr(expr: *const ast.Expr) ?i128 {
+        return switch (expr.*) {
+            .IntegerLiteral => |lit| lit.value,
+            .UnaryExpr => |u| if (u.op == .Neg) blk: {
+                const v = evalConstIntExpr(u.operand) orelse break :blk null;
+                break :blk std.math.negate(v) catch null;
+            } else null,
+            else => null,
+        };
+    }
+
+    fn collectIntIntervals(
+        self: *PatternChecker,
+        pattern: *const ast.Pattern,
+        bounds: IntInterval,
+        out: *std.ArrayList(IntInterval),
+    ) !bool {
+        const p = unwrapAs(pattern);
+        switch (p.*) {
+            .Wildcard, .Identifier => return true,
+            .IntLiteral => |v| {
+                const iv: i128 = v;
+                if (iv >= bounds.lo and iv <= bounds.hi) {
+                    try out.append(self.allocator, .{ .lo = iv, .hi = iv });
+                }
+            },
+            .Range => |r| {
+                const start_v = evalConstIntExpr(r.start) orelse return false;
+                const end_raw = evalConstIntExpr(r.end) orelse return false;
+                const end_v = if (r.inclusive) end_raw else (std.math.sub(i128, end_raw, 1) catch return false);
+                if (start_v <= end_v) {
+                    const lo = @max(start_v, bounds.lo);
+                    const hi = @min(end_v, bounds.hi);
+                    if (lo <= hi) {
+                        try out.append(self.allocator, .{ .lo = lo, .hi = hi });
+                    }
+                }
+            },
+            .Or => |alts| {
+                for (alts) |alt| {
+                    if (try self.collectIntIntervals(alt, bounds, out)) return true;
+                }
+            },
+            else => {},
+        }
+        return false;
+    }
+
+    /// Interval-union exhaustiveness check for bounded integer types (e.g. `0..=127`, `128..=255` on `u8`).
+    fn checkIntRangeExhaustiveness(
+        self: *PatternChecker,
+        match_type: Type,
+        patterns: []const *ast.Pattern,
+        loc: ast.SourceLocation,
+    ) !bool {
+        const bounds = intTypeBounds(match_type) orelse return false;
+        var intervals = std.ArrayList(IntInterval).empty;
+        defer intervals.deinit(self.allocator);
+
+        for (patterns) |pat| {
+            if (try self.collectIntIntervals(pat, bounds, &intervals)) return true;
+        }
+        if (intervals.items.len > 0) {
+            std.mem.sort(IntInterval, intervals.items, {}, struct {
+                fn lt(_: void, a: IntInterval, b: IntInterval) bool {
+                    if (a.lo != b.lo) return a.lo < b.lo;
+                    return a.hi < b.hi;
+                }
+            }.lt);
+            var covered_hi: i128 = bounds.lo - 1;
+            var all_covered = true;
+            for (intervals.items) |iv| {
+                if (iv.lo > covered_hi + 1) {
+                    all_covered = false;
+                    break;
+                }
+                if (iv.hi > covered_hi) covered_hi = iv.hi;
+                if (covered_hi >= bounds.hi) break;
+            }
+            if (all_covered and covered_hi >= bounds.hi) return true;
+        }
+        try self.addError(
+            "non-exhaustive patterns: add a wildcard `_` arm or cover the full integer range",
+            loc,
+        );
+        return false;
+    }
+
+    fn isWildcardLike(p: *const ast.Pattern) bool {
+        const inner = unwrapAs(p);
+        return inner.* == .Wildcard or inner.* == .Identifier;
+    }
+
+    fn tupleRowCoversBool(
+        self: *PatternChecker,
+        elem_types: []const Type,
+        rows: []const []const *const ast.Pattern,
+        col: usize,
+    ) std.mem.Allocator.Error!bool {
+        if (col >= elem_types.len) return rows.len > 0;
+        // Fast path: if any row has wildcards from `col..end`, covered.
+        for (rows) |row| {
+            var all_wild = true;
+            for (row[col..]) |cell| {
+                if (!isWildcardLike(cell)) {
+                    all_wild = false;
+                    break;
+                }
+            }
+            if (all_wild) return true;
+        }
+        const col_type = elem_types[col];
+        switch (col_type) {
+            .Bool => {
+                for ([_]bool{ true, false }) |bval| {
+                    var specialized = std.ArrayList([]const *const ast.Pattern).empty;
+                    defer specialized.deinit(self.allocator);
+                    for (rows) |row| {
+                        const cell = unwrapAs(row[col]);
+                        const matches = switch (cell.*) {
+                            .Wildcard, .Identifier => true,
+                            .BoolLiteral => |v| v == bval,
+                            else => false,
+                        };
+                        if (matches) try specialized.append(self.allocator, row);
+                    }
+                    if (specialized.items.len == 0) return false;
+                    if (!try self.tupleRowCoversBool(elem_types, specialized.items, col + 1)) return false;
+                }
+                return true;
+            },
+            .Enum => |et| {
+                if (et.variants.len == 0) return true;
+                for (et.variants) |variant| {
+                    var specialized = std.ArrayList([]const *const ast.Pattern).empty;
+                    defer specialized.deinit(self.allocator);
+                    for (rows) |row| {
+                        const cell = unwrapAs(row[col]);
+                        const matches = switch (cell.*) {
+                            .Wildcard, .Identifier => true,
+                            .EnumVariant => |ev| std.mem.eql(u8, ev.variant, variant.name) and
+                                (ev.payload == null or PatternMatcher.isIrrefutable(ev.payload.?)),
+                            else => false,
+                        };
+                        if (matches) try specialized.append(self.allocator, row);
+                    }
+                    if (specialized.items.len == 0) return false;
+                    if (!try self.tupleRowCoversBool(elem_types, specialized.items, col + 1)) return false;
+                }
+                return true;
+            },
+            .Optional => |inner_t| {
+                // Check Some(_) / Some(irrefutable) and None coverage
+                var some_rows = std.ArrayList([]const *const ast.Pattern).empty;
+                defer some_rows.deinit(self.allocator);
+                var none_rows = std.ArrayList([]const *const ast.Pattern).empty;
+                defer none_rows.deinit(self.allocator);
+                for (rows) |row| {
+                    const cell = unwrapAs(row[col]);
+                    switch (cell.*) {
+                        .Wildcard, .Identifier => {
+                            try some_rows.append(self.allocator, row);
+                            try none_rows.append(self.allocator, row);
+                        },
+                        .EnumVariant => |ev| {
+                            if (std.mem.eql(u8, ev.variant, "None")) {
+                                try none_rows.append(self.allocator, row);
+                            } else if (std.mem.eql(u8, ev.variant, "Some") and
+                                (ev.payload == null or PatternMatcher.isIrrefutableForType(ev.payload.?, inner_t.*)))
+                            {
+                                try some_rows.append(self.allocator, row);
+                            }
+                        },
+                        else => {},
+                    }
+                }
+                if (some_rows.items.len == 0 or none_rows.items.len == 0) return false;
+                return (try self.tupleRowCoversBool(elem_types, some_rows.items, col + 1)) and
+                    (try self.tupleRowCoversBool(elem_types, none_rows.items, col + 1));
+            },
+            .Result => |rt| {
+                var ok_rows = std.ArrayList([]const *const ast.Pattern).empty;
+                defer ok_rows.deinit(self.allocator);
+                var err_rows = std.ArrayList([]const *const ast.Pattern).empty;
+                defer err_rows.deinit(self.allocator);
+                for (rows) |row| {
+                    const cell = unwrapAs(row[col]);
+                    switch (cell.*) {
+                        .Wildcard, .Identifier => {
+                            try ok_rows.append(self.allocator, row);
+                            try err_rows.append(self.allocator, row);
+                        },
+                        .EnumVariant => |ev| {
+                            if (std.mem.eql(u8, ev.variant, "Ok") and
+                                (ev.payload == null or PatternMatcher.isIrrefutableForType(ev.payload.?, rt.ok_type.*)))
+                            {
+                                try ok_rows.append(self.allocator, row);
+                            } else if (std.mem.eql(u8, ev.variant, "Err") and
+                                (ev.payload == null or PatternMatcher.isIrrefutableForType(ev.payload.?, rt.err_type.*)))
+                            {
+                                try err_rows.append(self.allocator, row);
+                            }
+                        },
+                        else => {},
+                    }
+                }
+                if (ok_rows.items.len == 0 or err_rows.items.len == 0) return false;
+                return (try self.tupleRowCoversBool(elem_types, ok_rows.items, col + 1)) and
+                    (try self.tupleRowCoversBool(elem_types, err_rows.items, col + 1));
+            },
+            else => {
+                var default_rows = std.ArrayList([]const *const ast.Pattern).empty;
+                defer default_rows.deinit(self.allocator);
+                for (rows) |row| {
+                    if (PatternMatcher.isIrrefutableForType(row[col], col_type)) {
+                        try default_rows.append(self.allocator, row);
+                    }
+                }
+                if (default_rows.items.len == 0) return false;
+                return try self.tupleRowCoversBool(elem_types, default_rows.items, col + 1);
+            },
+        }
+    }
+
+    /// Structural Maranget matrix specialization for Tuple scrutinees.
+    fn checkTupleExhaustiveness(
+        self: *PatternChecker,
+        elem_types: []const Type,
+        patterns: []const *ast.Pattern,
+        loc: ast.SourceLocation,
+    ) !bool {
+        const tuple_ty = Type{ .Tuple = .{ .element_types = elem_types } };
+        for (patterns) |p| {
+            if (PatternMatcher.isIrrefutableForType(p, tuple_ty)) return true;
+        }
+        var rows = std.ArrayList([]const *const ast.Pattern).empty;
+        defer rows.deinit(self.allocator);
+        for (patterns) |raw_p| {
+            const p = unwrapAs(raw_p);
+            switch (p.*) {
+                .Tuple => |elems| {
+                    if (elems.len == elem_types.len) try rows.append(self.allocator, elems);
+                },
+                .Or => |alts| {
+                    for (alts) |raw_alt| {
+                        const alt = unwrapAs(raw_alt);
+                        if (alt.* == .Tuple and alt.Tuple.len == elem_types.len) {
+                            try rows.append(self.allocator, alt.Tuple);
+                        }
+                    }
+                },
+                else => {},
+            }
+        }
+        if (rows.items.len > 0 and try self.tupleRowCoversBool(elem_types, rows.items, 0)) {
+            return true;
+        }
+        try self.addError("non-exhaustive tuple patterns: add a wildcard `_` arm or cover all combinations", loc);
+        return false;
+    }
+
+    /// Optional exhaustiveness that also checks nested `Some(payload)` exhaustiveness.
+    fn checkOptionalExhaustivenessTyped(
+        self: *PatternChecker,
+        inner_type: Type,
+        patterns: []const *ast.Pattern,
+        loc: ast.SourceLocation,
+    ) std.mem.Allocator.Error!bool {
+        var has_some_irrefutable = false;
+        var has_none = false;
+        var some_payloads = std.ArrayList(*ast.Pattern).empty;
+        defer some_payloads.deinit(self.allocator);
+
+        for (patterns) |raw_pattern| {
+            const pattern = unwrapAs(raw_pattern);
+            switch (pattern.*) {
+                .Wildcard, .Identifier => return true,
+                .EnumVariant => |variant| {
+                    if (std.mem.eql(u8, variant.variant, "Some")) {
+                        if (variant.payload == null or PatternMatcher.isIrrefutable(variant.payload.?)) {
+                            has_some_irrefutable = true;
+                        } else {
+                            try some_payloads.append(self.allocator, variant.payload.?);
+                        }
+                    }
+                    if (std.mem.eql(u8, variant.variant, "None")) has_none = true;
+                },
+                .Or => |alternatives| for (alternatives) |raw_alt| {
+                    const alternative = unwrapAs(raw_alt);
+                    if (alternative.* == .Wildcard or alternative.* == .Identifier) return true;
+                    if (alternative.* != .EnumVariant) continue;
+                    if (std.mem.eql(u8, alternative.EnumVariant.variant, "Some")) {
+                        if (alternative.EnumVariant.payload == null or PatternMatcher.isIrrefutable(alternative.EnumVariant.payload.?)) {
+                            has_some_irrefutable = true;
+                        } else {
+                            try some_payloads.append(self.allocator, alternative.EnumVariant.payload.?);
+                        }
+                    }
+                    if (std.mem.eql(u8, alternative.EnumVariant.variant, "None")) has_none = true;
+                },
+                else => {},
+            }
+        }
+        var some_covered = has_some_irrefutable;
+        if (!some_covered and some_payloads.items.len > 0) {
+            var sub = PatternChecker.init(self.allocator);
+            defer sub.deinit();
+            some_covered = try sub.checkExhaustiveness(inner_type, some_payloads.items, loc);
+        }
+        if (some_covered and has_none) return true;
+        try self.addError(if (!some_covered)
+            "Match is not exhaustive: missing Optional variant 'Some' cases"
+        else
+            "Match is not exhaustive: missing Optional variant 'None'", loc);
+        return false;
+    }
+
+    /// Result exhaustiveness that also checks nested `Ok(p)` and `Err(p)` payload exhaustiveness.
+    fn checkResultExhaustivenessTyped(
+        self: *PatternChecker,
+        ok_type: Type,
+        err_type: Type,
+        patterns: []const *ast.Pattern,
+        loc: ast.SourceLocation,
+    ) std.mem.Allocator.Error!bool {
+        var has_ok_irrefutable = false;
+        var has_err_irrefutable = false;
+        var ok_payloads = std.ArrayList(*ast.Pattern).empty;
+        defer ok_payloads.deinit(self.allocator);
+        var err_payloads = std.ArrayList(*ast.Pattern).empty;
+        defer err_payloads.deinit(self.allocator);
+
+        for (patterns) |raw_pattern| {
+            const pattern = unwrapAs(raw_pattern);
+            switch (pattern.*) {
+                .Wildcard, .Identifier => return true,
+                .EnumVariant => |variant| {
+                    if (std.mem.eql(u8, variant.variant, "Ok")) {
+                        if (variant.payload == null or PatternMatcher.isIrrefutable(variant.payload.?)) {
+                            has_ok_irrefutable = true;
+                        } else {
+                            try ok_payloads.append(self.allocator, variant.payload.?);
+                        }
+                    } else if (std.mem.eql(u8, variant.variant, "Err")) {
+                        if (variant.payload == null or PatternMatcher.isIrrefutable(variant.payload.?)) {
+                            has_err_irrefutable = true;
+                        } else {
+                            try err_payloads.append(self.allocator, variant.payload.?);
+                        }
+                    }
+                },
+                .Or => |alternatives| for (alternatives) |raw_alt| {
+                    const alternative = unwrapAs(raw_alt);
+                    if (alternative.* == .Wildcard or alternative.* == .Identifier) return true;
+                    if (alternative.* != .EnumVariant) continue;
+                    if (std.mem.eql(u8, alternative.EnumVariant.variant, "Ok")) {
+                        if (alternative.EnumVariant.payload == null or PatternMatcher.isIrrefutable(alternative.EnumVariant.payload.?)) {
+                            has_ok_irrefutable = true;
+                        } else {
+                            try ok_payloads.append(self.allocator, alternative.EnumVariant.payload.?);
+                        }
+                    } else if (std.mem.eql(u8, alternative.EnumVariant.variant, "Err")) {
+                        if (alternative.EnumVariant.payload == null or PatternMatcher.isIrrefutable(alternative.EnumVariant.payload.?)) {
+                            has_err_irrefutable = true;
+                        } else {
+                            try err_payloads.append(self.allocator, alternative.EnumVariant.payload.?);
+                        }
+                    }
+                },
+                else => {},
+            }
+        }
+        var ok_covered = has_ok_irrefutable;
+        if (!ok_covered and ok_payloads.items.len > 0) {
+            var sub = PatternChecker.init(self.allocator);
+            defer sub.deinit();
+            ok_covered = try sub.checkExhaustiveness(ok_type, ok_payloads.items, loc);
+        }
+        var err_covered = has_err_irrefutable;
+        if (!err_covered and err_payloads.items.len > 0) {
+            var sub = PatternChecker.init(self.allocator);
+            defer sub.deinit();
+            err_covered = try sub.checkExhaustiveness(err_type, err_payloads.items, loc);
+        }
+        if (ok_covered and err_covered) return true;
+        try self.addError(if (!ok_covered)
+            "Match is not exhaustive: missing Result variant 'Ok' cases"
+        else
+            "Match is not exhaustive: missing Result variant 'Err' cases", loc);
+        return false;
+    }
+
     /// Check if a pattern is valid for the given type
     pub fn checkPattern(
         self: *PatternChecker,
@@ -98,7 +522,17 @@ pub const PatternChecker = struct {
         loc: ast.SourceLocation,
     ) !bool {
         return switch (pattern.*) {
-            .IntLiteral => isIntType(expected_type),
+            .IntLiteral => |v| blk: {
+                if (!isIntType(expected_type)) break :blk false;
+                if (intTypeBounds(expected_type)) |bounds| {
+                    const iv: i128 = v;
+                    if (iv < bounds.lo or iv > bounds.hi) {
+                        try self.addError("Integer literal pattern is out of range for target type", loc);
+                        break :blk false;
+                    }
+                }
+                break :blk true;
+            },
             .FloatLiteral => expected_type == .Float or expected_type == .F32 or expected_type == .F64,
             .StringLiteral => expected_type == .String,
             .BoolLiteral => expected_type == .Bool,
@@ -216,7 +650,8 @@ pub const PatternChecker = struct {
                 for (enum_type.variants) |variant| {
                     if (std.mem.eql(u8, variant_pat.variant, variant.name)) {
                         found = true;
-                        // Check payload pattern if present
+                        // Check payload pattern if present, and reject missing payloads
+                        // when the enum variant carries associated data.
                         if (variant_pat.payload) |payload_pat| {
                             if (variant.data_type == null) {
                                 try self.addError("Variant has no payload but pattern expects one", loc);
@@ -225,6 +660,9 @@ pub const PatternChecker = struct {
                             if (!try self.checkPattern(payload_pat, variant.data_type.?, loc)) {
                                 break :blk false;
                             }
+                        } else if (variant.data_type != null) {
+                            try self.addError("Variant has a payload and requires a payload pattern", loc);
+                            break :blk false;
                         }
                         break;
                     }
@@ -242,8 +680,33 @@ pub const PatternChecker = struct {
                 break :blk true;
             },
 
-            .Range => blk: {
-                if (isIntType(expected_type) or expected_type == .Float or expected_type == .F32 or expected_type == .F64) {
+            .Range => |r| blk: {
+                if (isIntType(expected_type)) {
+                    const start_v = evalConstIntExpr(r.start) orelse {
+                        try self.addError("Range pattern start must be a constant integer", loc);
+                        break :blk false;
+                    };
+                    const end_raw = evalConstIntExpr(r.end) orelse {
+                        try self.addError("Range pattern end must be a constant integer", loc);
+                        break :blk false;
+                    };
+                    const end_v = if (r.inclusive) end_raw else (std.math.sub(i128, end_raw, 1) catch {
+                        try self.addError("Range pattern end underflows", loc);
+                        break :blk false;
+                    });
+                    if (start_v > end_v) {
+                        try self.addError("Range pattern is empty (start > end)", loc);
+                        break :blk false;
+                    }
+                    if (intTypeBounds(expected_type)) |bounds| {
+                        if (start_v < bounds.lo or end_v > bounds.hi) {
+                            try self.addError("Range pattern bounds exceed target integer type", loc);
+                            break :blk false;
+                        }
+                    }
+                    break :blk true;
+                }
+                if (expected_type == .Float or expected_type == .F32 or expected_type == .F64) {
                     break :blk true;
                 }
                 try self.addError("Range pattern is only valid for numeric types", loc);
@@ -263,7 +726,8 @@ pub const PatternChecker = struct {
         };
     }
 
-    /// Check if patterns are exhaustive for an enum type
+    /// Check if patterns are exhaustive for an enum type (including recursive
+    /// exhaustiveness over enum variant payloads, e.g. `Variant(true)` + `Variant(false)`).
     pub fn checkEnumExhaustiveness(
         self: *PatternChecker,
         enum_type: Type.EnumType,
@@ -283,7 +747,6 @@ pub const PatternChecker = struct {
                     break;
                 },
                 .EnumVariant => |variant_pat| {
-                    // Only marks the variant fully covered when its payload is absent or irrefutable!
                     if (variant_pat.payload == null or PatternMatcher.isIrrefutable(variant_pat.payload.?)) {
                         try covered_variants.put(variant_pat.variant, {});
                     }
@@ -309,18 +772,43 @@ pub const PatternChecker = struct {
             return true; // Wildcard covers all cases
         }
 
-        // Check if all variants are covered
+        // Check if all variants are covered (recursing into payload patterns when present)
         for (enum_type.variants) |variant| {
-            if (!covered_variants.contains(variant.name)) {
-                const msg = try std.fmt.allocPrint(
-                    self.allocator,
-                    "Match is not exhaustive: missing variant '{s}'",
-                    .{variant.name},
-                );
-                errdefer self.allocator.free(msg);
-                try self.errors.append(self.allocator, .{ .message = msg, .loc = loc });
-                return false;
+            if (covered_variants.contains(variant.name)) continue;
+
+            if (variant.data_type) |payload_ty| {
+                var variant_payloads = std.ArrayList(*ast.Pattern).empty;
+                defer variant_payloads.deinit(self.allocator);
+                for (patterns) |raw_p| {
+                    const p = unwrapAs(raw_p);
+                    if (p.* == .EnumVariant and std.mem.eql(u8, p.EnumVariant.variant, variant.name)) {
+                        if (p.EnumVariant.payload) |pay| try variant_payloads.append(self.allocator, pay);
+                    } else if (p.* == .Or) {
+                        for (p.Or) |raw_alt| {
+                            const alt = unwrapAs(raw_alt);
+                            if (alt.* == .EnumVariant and std.mem.eql(u8, alt.EnumVariant.variant, variant.name)) {
+                                if (alt.EnumVariant.payload) |pay| try variant_payloads.append(self.allocator, pay);
+                            }
+                        }
+                    }
+                }
+                if (variant_payloads.items.len > 0) {
+                    var sub = PatternChecker.init(self.allocator);
+                    defer sub.deinit();
+                    if (try sub.checkExhaustiveness(payload_ty, variant_payloads.items, loc)) {
+                        continue;
+                    }
+                }
             }
+
+            const msg = try std.fmt.allocPrint(
+                self.allocator,
+                "Match is not exhaustive: missing variant '{s}'",
+                .{variant.name},
+            );
+            errdefer self.allocator.free(msg);
+            try self.errors.append(self.allocator, .{ .message = msg, .loc = loc });
+            return false;
         }
 
         return true;
@@ -419,7 +907,7 @@ pub const PatternChecker = struct {
         return false;
     }
 
-    /// Check if statement patterns cover both Result constructors.
+    /// Check if statement patterns cover both Result constructors with irrefutable payloads.
     pub fn checkResultExhaustiveness(
         self: *PatternChecker,
         patterns: []const *ast.Pattern,
@@ -432,15 +920,22 @@ pub const PatternChecker = struct {
             switch (pattern.*) {
                 .Wildcard, .Identifier => return true,
                 .EnumVariant => |variant| {
-                    if (std.mem.eql(u8, variant.variant, "Ok")) has_ok = true;
-                    if (std.mem.eql(u8, variant.variant, "Err")) has_err = true;
+                    const irrefutable = variant.payload == null or PatternMatcher.isIrrefutable(variant.payload.?);
+                    if (irrefutable) {
+                        if (std.mem.eql(u8, variant.variant, "Ok")) has_ok = true;
+                        if (std.mem.eql(u8, variant.variant, "Err")) has_err = true;
+                    }
                 },
                 .Or => |alternatives| for (alternatives) |raw_alt| {
                     const alternative = unwrapAs(raw_alt);
                     if (alternative.* == .Wildcard or alternative.* == .Identifier) return true;
                     if (alternative.* != .EnumVariant) continue;
-                    if (std.mem.eql(u8, alternative.EnumVariant.variant, "Ok")) has_ok = true;
-                    if (std.mem.eql(u8, alternative.EnumVariant.variant, "Err")) has_err = true;
+                    const v = alternative.EnumVariant;
+                    const irrefutable = v.payload == null or PatternMatcher.isIrrefutable(v.payload.?);
+                    if (irrefutable) {
+                        if (std.mem.eql(u8, v.variant, "Ok")) has_ok = true;
+                        if (std.mem.eql(u8, v.variant, "Err")) has_err = true;
+                    }
                 },
                 else => {},
             }
@@ -451,6 +946,43 @@ pub const PatternChecker = struct {
         else
             "Match is not exhaustive: missing Result variant 'Err'", loc);
         return false;
+    }
+
+    fn isExprPatternIrrefutable(expr: *const ast.Expr) bool {
+        return switch (expr.*) {
+            .Identifier => |id| blk: {
+                // Variant constructors like `None`/`Ok`/`Err` are refutable; bindings & `_` are irrefutable.
+                if (std.mem.eql(u8, id.name, "None") or std.mem.eql(u8, id.name, "null") or
+                    std.mem.eql(u8, id.name, "true") or std.mem.eql(u8, id.name, "false"))
+                    break :blk false;
+                break :blk true;
+            },
+            .TupleExpr => |t| blk: {
+                for (t.elements) |el| {
+                    if (!isExprPatternIrrefutable(el)) break :blk false;
+                }
+                break :blk true;
+            },
+            else => false,
+        };
+    }
+
+    fn callPatternPayloadsIrrefutable(pattern: *const ast.Expr) bool {
+        return switch (pattern.*) {
+            .CallExpr => |call| blk: {
+                for (call.args) |arg| {
+                    if (!isExprPatternIrrefutable(arg)) break :blk false;
+                }
+                break :blk true;
+            },
+            .StaticCallExpr => |call| blk: {
+                for (call.args) |arg| {
+                    if (!isExprPatternIrrefutable(arg)) break :blk false;
+                }
+                break :blk true;
+            },
+            else => true,
+        };
     }
 
     /// Check expression-form match arms. Guarded arms never contribute to
@@ -482,6 +1014,21 @@ pub const PatternChecker = struct {
                         has_none = true;
                         continue;
                     }
+                    if (std.mem.eql(u8, name, "Some")) {
+                        has_some = true;
+                        continue;
+                    }
+                    return true;
+                }
+                if (match_type == .Result) {
+                    if (std.mem.eql(u8, name, "Ok")) {
+                        has_ok = true;
+                        continue;
+                    }
+                    if (std.mem.eql(u8, name, "Err")) {
+                        has_err = true;
+                        continue;
+                    }
                     return true;
                 }
                 if (match_type == .Enum) {
@@ -500,6 +1047,7 @@ pub const PatternChecker = struct {
                 continue;
             }
             const variant_name = expressionVariantName(pattern) orelse continue;
+            if (!callPatternPayloadsIrrefutable(pattern)) continue;
             if (match_type == .Result) {
                 if (std.mem.eql(u8, variant_name, "Ok")) has_ok = true;
                 if (std.mem.eql(u8, variant_name, "Err")) has_err = true;
@@ -563,6 +1111,45 @@ pub const PatternMatcher = struct {
 
     pub fn init(allocator: std.mem.Allocator) PatternMatcher {
         return .{ .allocator = allocator };
+    }
+
+    /// Type-aware irrefutability check: ensures tuple arity and struct name match `expected_type`.
+    pub fn isIrrefutableForType(pattern: *const ast.Pattern, expected_type: Type) bool {
+        return switch (pattern.*) {
+            .Wildcard, .Identifier => true,
+            .Tuple => |tuple_patterns| blk: {
+                if (expected_type != .Tuple) break :blk false;
+                if (tuple_patterns.len != expected_type.Tuple.element_types.len) break :blk false;
+                for (tuple_patterns, expected_type.Tuple.element_types) |pat, elem_t| {
+                    if (!isIrrefutableForType(pat, elem_t)) break :blk false;
+                }
+                break :blk true;
+            },
+            .Struct => |struct_pat| blk: {
+                if (expected_type != .Struct) break :blk false;
+                if (struct_pat.name.len > 0 and !std.mem.eql(u8, struct_pat.name, expected_type.Struct.name)) break :blk false;
+                for (struct_pat.fields) |field_pat| {
+                    var matched_t: ?Type = null;
+                    for (expected_type.Struct.fields) |sf| {
+                        if (std.mem.eql(u8, sf.name, field_pat.name)) {
+                            matched_t = sf.type;
+                            break;
+                        }
+                    }
+                    const ft = matched_t orelse break :blk false;
+                    if (!isIrrefutableForType(field_pat.pattern, ft)) break :blk false;
+                }
+                break :blk true;
+            },
+            .As => |as_pat| isIrrefutableForType(as_pat.pattern, expected_type),
+            .Or => |alts| blk: {
+                for (alts) |alt| {
+                    if (isIrrefutableForType(alt, expected_type)) break :blk true;
+                }
+                break :blk false;
+            },
+            else => false,
+        };
     }
 
     /// Check if a pattern is irrefutable (always matches)
@@ -635,7 +1222,11 @@ pub const PatternMatcher = struct {
             .Range => |r1| rangesOverlap(r1, p2.Range),
             .Array => |a1| blk: {
                 const a2 = p2.Array;
+                // A fixed-length pattern cannot overlap with a pattern requiring
+                // more prefix elements than the fixed length.
                 if (a1.rest == null and a2.rest == null and a1.elements.len != a2.elements.len) break :blk false;
+                if (a1.rest == null and a1.elements.len < a2.elements.len) break :blk false;
+                if (a2.rest == null and a2.elements.len < a1.elements.len) break :blk false;
                 const min_len = @min(a1.elements.len, a2.elements.len);
                 for (0..min_len) |i| {
                     if (!patternsOverlap(a1.elements[i], a2.elements[i])) break :blk false;
@@ -684,23 +1275,34 @@ pub const PatternMatcher = struct {
         };
     }
 
-    fn rangeBounds(r: anytype) ?struct { lo: i128, hi: i128 } {
-        const s = evalIntConst(r.start) orelse return null;
-        const e = evalIntConst(r.end) orelse return null;
-        const hi = if (r.inclusive) e else (std.math.sub(i128, e, 1) catch return null);
-        if (s > hi) return null;
-        return .{ .lo = s, .hi = hi };
+    const RangeBoundsResult = union(enum) {
+        bounded: struct { lo: i128, hi: i128 },
+        empty: void,
+        unknown: void,
+    };
+
+    fn rangeBounds(r: anytype) RangeBoundsResult {
+        const s = evalIntConst(r.start) orelse return .unknown;
+        const e = evalIntConst(r.end) orelse return .unknown;
+        const hi = if (r.inclusive) e else (std.math.sub(i128, e, 1) catch return .empty);
+        if (s > hi) return .empty;
+        return .{ .bounded = .{ .lo = s, .hi = hi } };
     }
 
     fn rangeContainsInt(r: anytype, val: i128) bool {
-        const b = rangeBounds(r) orelse return true; // conservative when non-constant bounds
-        return val >= b.lo and val <= b.hi;
+        return switch (rangeBounds(r)) {
+            .empty => false,
+            .unknown => true,
+            .bounded => |b| val >= b.lo and val <= b.hi,
+        };
     }
 
     fn rangesOverlap(r1: anytype, r2: anytype) bool {
-        const b1 = rangeBounds(r1) orelse return true;
-        const b2 = rangeBounds(r2) orelse return true;
-        return b1.lo <= b2.hi and b2.lo <= b1.hi;
+        const b1 = rangeBounds(r1);
+        const b2 = rangeBounds(r2);
+        if (b1 == .empty or b2 == .empty) return false;
+        if (b1 == .unknown or b2 == .unknown) return true;
+        return b1.bounded.lo <= b2.bounded.hi and b2.bounded.lo <= b1.bounded.hi;
     }
 };
 

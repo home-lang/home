@@ -26,26 +26,30 @@ pub const KeyofType = struct {
             .Struct => |s| {
                 if (s.fields.len == 0) {
                     const result = try allocator.create(Type);
-                    result.* = Type.Void;
+                    result.* = Type.Never;
                     return result;
                 }
 
                 // Create union of string literal types for each field name
-                var variants = std.ArrayListUnmanaged(Type.UnionType.Variant){};
+                var variants = std.ArrayList(Type.UnionType.Variant).empty;
                 defer variants.deinit(allocator);
 
                 for (s.fields) |field| {
                     try variants.append(allocator, .{
                         .name = field.name,
-                        .data_type = null, // Literal type - just the name
+                        .data_type = null,
                     });
                 }
 
+                const owned_variants = try variants.toOwnedSlice(allocator);
+                errdefer allocator.free(owned_variants);
+
                 const result = try allocator.create(Type);
+                errdefer allocator.destroy(result);
                 result.* = Type{
                     .Union = .{
                         .name = "keyof",
-                        .variants = try variants.toOwnedSlice(allocator),
+                        .variants = owned_variants,
                     },
                 };
                 return result;
@@ -57,24 +61,40 @@ pub const KeyofType = struct {
                 return result;
             },
             .Tuple => |t| {
-                // keyof (A, B, C) = 0 | 1 | 2
-                var variants = std.ArrayListUnmanaged(Type.UnionType.Variant){};
-                defer variants.deinit(allocator);
+                if (t.element_types.len == 0) {
+                    const result = try allocator.create(Type);
+                    result.* = Type.Never;
+                    return result;
+                }
+
+                // keyof (A, B, C) = 0 | 1 | 2 (heap-allocate index names so they never dangle!)
+                var variants = std.ArrayList(Type.UnionType.Variant).empty;
+                errdefer {
+                    for (variants.items) |v| allocator.free(v.name);
+                    variants.deinit(allocator);
+                }
 
                 for (t.element_types, 0..) |_, i| {
-                    var name_buf: [20]u8 = undefined;
-                    const name = std.fmt.bufPrint(&name_buf, "{}", .{i}) catch "?";
+                    const name = try std.fmt.allocPrint(allocator, "{d}", .{i});
+                    errdefer allocator.free(name);
                     try variants.append(allocator, .{
                         .name = name,
                         .data_type = null,
                     });
                 }
 
+                const owned_variants = try variants.toOwnedSlice(allocator);
+                errdefer {
+                    for (owned_variants) |v| allocator.free(v.name);
+                    allocator.free(owned_variants);
+                }
+
                 const result = try allocator.create(Type);
+                errdefer allocator.destroy(result);
                 result.* = Type{
                     .Union = .{
                         .name = "keyof",
-                        .variants = try variants.toOwnedSlice(allocator),
+                        .variants = owned_variants,
                     },
                 };
                 return result;
@@ -82,7 +102,7 @@ pub const KeyofType = struct {
             else => {
                 // keyof on non-object types returns never
                 const result = try allocator.create(Type);
-                result.* = Type.Void;
+                result.* = Type.Never;
                 return result;
             },
         }

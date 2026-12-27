@@ -88,23 +88,33 @@ pub const RecursiveTypeAlias = guard_mod.RecursiveTypeAlias;
 
 /// Helper to create a union type from multiple types
 pub fn createUnionType(allocator: std.mem.Allocator, types: []*const Type) !*const Type {
-    var variants = std.ArrayList(Type.UnionType.Variant).init(allocator);
-    defer variants.deinit();
+    var variants = std.ArrayList(Type.UnionType.Variant).empty;
+    errdefer {
+        for (variants.items) |v| allocator.free(v.name);
+        variants.deinit(allocator);
+    }
 
     for (types, 0..) |ty, i| {
-        var name_buf: [20]u8 = undefined;
-        const name = std.fmt.bufPrint(&name_buf, "T{}", .{i}) catch "?";
-        try variants.append(.{
+        const name = try std.fmt.allocPrint(allocator, "T{d}", .{i});
+        errdefer allocator.free(name);
+        try variants.append(allocator, .{
             .name = name,
-            .data_type = ty,
+            .data_type = ty.*,
         });
     }
 
+    const owned_variants = try variants.toOwnedSlice(allocator);
+    errdefer {
+        for (owned_variants) |v| allocator.free(v.name);
+        allocator.free(owned_variants);
+    }
+
     const result = try allocator.create(Type);
+    errdefer allocator.destroy(result);
     result.* = Type{
         .Union = .{
             .name = "union_result",
-            .variants = try variants.toOwnedSlice(),
+            .variants = owned_variants,
         },
     };
     return result;

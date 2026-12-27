@@ -68,11 +68,16 @@ pub fn checkVariance(
     to_type: *const Type,
     is_subtype: SubtypeFn,
 ) bool {
+    if (param.constraint) |constraint| {
+        if (!is_subtype(from_type, constraint) or !is_subtype(to_type, constraint)) {
+            return false;
+        }
+    }
     return switch (param.variance) {
         .covariant => is_subtype(from_type, to_type),
         .contravariant => is_subtype(to_type, from_type),
         .invariant => from_type.equals(to_type.*),
-        .bivariant => true,
+        .bivariant => is_subtype(from_type, to_type) or is_subtype(to_type, from_type),
     };
 }
 

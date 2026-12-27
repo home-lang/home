@@ -14,7 +14,7 @@ pub const TraitChecker = struct {
         return .{
             .allocator = allocator,
             .trait_system = trait_system,
-            .errors = std.ArrayList(TraitError).init(allocator),
+            .errors = std.ArrayList(TraitError).empty,
         };
     }
 
@@ -22,7 +22,7 @@ pub const TraitChecker = struct {
         for (self.errors.items) |*err| {
             err.deinit(self.allocator);
         }
-        self.errors.deinit();
+        self.errors.deinit(self.allocator);
     }
 
     /// Check a trait declaration for validity
@@ -141,6 +141,9 @@ pub const TraitChecker = struct {
         impl_decl: *ast.ImplDecl,
         trait_def: TraitSystem.TraitDef,
     ) !void {
+        const self_type_name = try self.typeExprToString(impl_decl.for_type);
+        defer self.allocator.free(self_type_name);
+
         for (impl_decl.methods) |impl_method| {
             // Find corresponding trait method
             var trait_method: ?TraitSystem.TraitDef.MethodSignature = null;
@@ -164,18 +167,44 @@ pub const TraitChecker = struct {
                 continue;
             }
 
-            // Verify parameter types and return type match
-            try self.verifyMethodSignature(impl_method, trait_method.?, trait_def.name);
+            // Verify parameter types, return type, and async qualifier match
+            try self.verifyMethodSignature(impl_method, trait_method.?, trait_def.name, self_type_name);
         }
     }
 
-    /// Verify that implementation method signature matches trait method
+    fn typeNameMatchesWithSelf(impl_type: []const u8, trait_type: []const u8, self_type_name: []const u8) bool {
+        if (std.mem.eql(u8, impl_type, trait_type)) return true;
+        if (std.mem.eql(u8, trait_type, "Self") and std.mem.eql(u8, impl_type, self_type_name)) return true;
+        if (std.mem.eql(u8, impl_type, "Self") and std.mem.eql(u8, trait_type, self_type_name)) return true;
+        if (std.mem.startsWith(u8, trait_type, "&mut ") and std.mem.startsWith(u8, impl_type, "&mut ")) {
+            return typeNameMatchesWithSelf(impl_type[5..], trait_type[5..], self_type_name);
+        }
+        if (std.mem.startsWith(u8, trait_type, "&") and std.mem.startsWith(u8, impl_type, "&")) {
+            return typeNameMatchesWithSelf(impl_type[1..], trait_type[1..], self_type_name);
+        }
+        return false;
+    }
+
+    /// Verify that implementation method signature matches trait method signature
     fn verifyMethodSignature(
         self: *TraitChecker,
-        impl_method: *ast.TraitMethod,
-        trait_method: *ast.TraitMethod,
+        impl_method: *ast.FnDecl,
+        trait_method: TraitSystem.TraitDef.MethodSignature,
         trait_name: []const u8,
+        self_type_name: []const u8,
     ) !void {
+        if (impl_method.is_async != trait_method.is_async) {
+            try self.addError(.{
+                .kind = .MethodSignatureMismatch,
+                .message = try std.fmt.allocPrint(
+                    self.allocator,
+                    "Method '{s}' async qualifier mismatch in trait '{s}'",
+                    .{ impl_method.name, trait_name },
+                ),
+                .location = impl_method.node.loc,
+            });
+        }
+
         // Check parameter count
         if (impl_method.params.len != trait_method.params.len) {
             try self.addError(.{
@@ -185,47 +214,38 @@ pub const TraitChecker = struct {
                     "Method '{s}' parameter count mismatch: trait expects {d}, impl has {d}",
                     .{ impl_method.name, trait_method.params.len, impl_method.params.len },
                 ),
-                .location = impl_method.loc,
+                .location = impl_method.node.loc,
             });
             return;
         }
 
-        // Check each parameter type
+        // Check each parameter type (substituting Self -> self_type_name)
         for (impl_method.params, trait_method.params) |impl_param, trait_param| {
-            // For now, just check if both have type annotations
-            // Full type checking would require type resolution
-            const impl_has_type = impl_param.type_expr != null;
-            const trait_has_type = trait_param.type_expr != null;
-
-            if (impl_has_type and trait_has_type) {
-                // In a full implementation, would compare resolved types
-                // For now, we trust that the type checker will catch mismatches
-            } else if (trait_has_type and !impl_has_type) {
+            if (!typeNameMatchesWithSelf(impl_param.type_name, trait_param.type_name, self_type_name)) {
                 try self.addError(.{
                     .kind = .MethodSignatureMismatch,
                     .message = try std.fmt.allocPrint(
                         self.allocator,
-                        "Method '{s}' parameter '{s}' missing type annotation in trait '{s}'",
-                        .{ impl_method.name, impl_param.name, trait_name },
+                        "Method '{s}' parameter '{s}' type mismatch in trait '{s}': expected '{s}', found '{s}'",
+                        .{ impl_method.name, impl_param.name, trait_name, trait_param.type_name, impl_param.type_name },
                     ),
-                    .location = impl_method.loc,
+                    .location = impl_method.node.loc,
                 });
             }
         }
 
         // Check return type
-        const impl_has_return = impl_method.return_type != null;
-        const trait_has_return = trait_method.return_type != null;
-
-        if (impl_has_return != trait_has_return) {
+        const impl_ret = impl_method.return_type orelse "void";
+        const trait_ret = trait_method.return_type orelse "void";
+        if (!typeNameMatchesWithSelf(impl_ret, trait_ret, self_type_name)) {
             try self.addError(.{
                 .kind = .MethodSignatureMismatch,
                 .message = try std.fmt.allocPrint(
                     self.allocator,
-                    "Method '{s}' return type mismatch in trait '{s}'",
-                    .{ impl_method.name, trait_name },
+                    "Method '{s}' return type mismatch in trait '{s}': expected '{s}', found '{s}'",
+                    .{ impl_method.name, trait_name, trait_ret, impl_ret },
                 ),
-                .location = impl_method.loc,
+                .location = impl_method.node.loc,
             });
         }
     }
@@ -239,18 +259,15 @@ pub const TraitChecker = struct {
         // Check that all required associated types are provided
         for (trait_def.associated_types) |assoc_type| {
             if (impl_decl.associated_type_bindings.get(assoc_type.name) == null) {
-                // Check if there's a default
-                if (assoc_type.default_type == null) {
-                    try self.addError(.{
-                        .kind = .MissingAssociatedType,
-                        .message = try std.fmt.allocPrint(
-                            self.allocator,
-                            "Missing associated type '{s}' in impl of trait '{s}'",
-                            .{ assoc_type.name, trait_def.name },
-                        ),
-                        .location = impl_decl.node.loc,
-                    });
-                }
+                try self.addError(.{
+                    .kind = .MissingAssociatedType,
+                    .message = try std.fmt.allocPrint(
+                        self.allocator,
+                        "Missing associated type '{s}' in impl of trait '{s}'",
+                        .{ assoc_type.name, trait_def.name },
+                    ),
+                    .location = impl_decl.node.loc,
+                });
             }
         }
 
@@ -283,28 +300,47 @@ pub const TraitChecker = struct {
         }
     }
 
-    /// Check super trait requirements
+    /// Check super trait requirements transitively across the trait hierarchy.
     fn checkSuperTraitRequirements(
         self: *TraitChecker,
         impl_decl: *ast.ImplDecl,
         trait_def: TraitSystem.TraitDef,
     ) !void {
-        // Get the type being implemented for
         const type_name = try self.typeExprToString(impl_decl.for_type);
         defer self.allocator.free(type_name);
 
-        // Verify all super traits are also implemented
-        for (trait_def.super_traits) |super_trait| {
+        var visited = std.StringHashMap(void).init(self.allocator);
+        defer visited.deinit();
+        try visited.put(trait_def.name, {});
+
+        try self.checkSuperTraitRequirementsRec(type_name, trait_def.name, trait_def.super_traits, impl_decl.node.loc, &visited);
+    }
+
+    fn checkSuperTraitRequirementsRec(
+        self: *TraitChecker,
+        type_name: []const u8,
+        root_trait_name: []const u8,
+        super_traits: []const []const u8,
+        loc: ast.SourceLocation,
+        visited: *std.StringHashMap(void),
+    ) !void {
+        for (super_traits) |super_trait| {
+            if (visited.contains(super_trait)) continue;
+            try visited.put(super_trait, {});
+
             if (!self.trait_system.implementsTrait(type_name, super_trait)) {
                 try self.addError(.{
                     .kind = .MissingSuperTraitImpl,
                     .message = try std.fmt.allocPrint(
                         self.allocator,
                         "Type '{s}' must implement super trait '{s}' before implementing '{s}'",
-                        .{ type_name, super_trait, trait_def.name },
+                        .{ type_name, super_trait, root_trait_name },
                     ),
-                    .location = impl_decl.node.loc,
+                    .location = loc,
                 });
+            }
+            if (self.trait_system.traits.get(super_trait)) |super_def| {
+                try self.checkSuperTraitRequirementsRec(type_name, root_trait_name, super_def.super_traits, loc, visited);
             }
         }
     }
@@ -379,11 +415,14 @@ pub const TraitChecker = struct {
         var visited = std.StringHashMap(void).init(self.allocator);
         defer visited.deinit();
 
+        var completed = std.StringHashMap(void).init(self.allocator);
+        defer completed.deinit();
+
         // Seed with the trait currently being checked so self-cycles and
         // cycles involving unregistered traits are detected immediately.
         try visited.put(trait_name, {});
         for (super_traits) |super_trait| {
-            try self.checkCircularInheritanceHelper(super_trait, &visited);
+            try self.checkCircularInheritanceHelper(super_trait, &visited, &completed);
         }
     }
 
@@ -391,7 +430,9 @@ pub const TraitChecker = struct {
         self: *TraitChecker,
         trait_name: []const u8,
         visited: *std.StringHashMap(void),
+        completed: *std.StringHashMap(void),
     ) !void {
+        if (completed.contains(trait_name)) return;
         if (visited.contains(trait_name)) {
             try self.addError(.{
                 .kind = .CircularInheritance,
@@ -406,13 +447,15 @@ pub const TraitChecker = struct {
         }
 
         try visited.put(trait_name, {});
+        defer _ = visited.remove(trait_name);
 
-        const trait_def = self.trait_system.traits.get(trait_name) orelse return;
-        for (trait_def.super_traits) |super_trait| {
-            try self.checkCircularInheritanceHelper(super_trait, visited);
+        if (self.trait_system.traits.get(trait_name)) |trait_def| {
+            for (trait_def.super_traits) |super_trait| {
+                try self.checkCircularInheritanceHelper(super_trait, visited, completed);
+            }
         }
 
-        _ = visited.remove(trait_name);
+        try completed.put(trait_name, {});
     }
 
     /// Check a trait method for validity
@@ -493,13 +536,20 @@ pub const TraitChecker = struct {
             .Named => |name| try self.allocator.dupe(u8, name),
             .SelfType => try self.allocator.dupe(u8, "Self"),
             .Generic => |gen| {
+                var buf = std.ArrayList(u8).empty;
+                defer buf.deinit(self.allocator);
                 const base = try self.typeExprToString(gen.base);
                 defer self.allocator.free(base);
-                return try std.fmt.allocPrint(
-                    self.allocator,
-                    "{s}<...>",
-                    .{base},
-                );
+                try buf.appendSlice(self.allocator, base);
+                try buf.append(self.allocator, '<');
+                for (gen.args, 0..) |arg, idx| {
+                    if (idx > 0) try buf.appendSlice(self.allocator, ", ");
+                    const arg_str = try self.typeExprToString(arg);
+                    defer self.allocator.free(arg_str);
+                    try buf.appendSlice(self.allocator, arg_str);
+                }
+                try buf.append(self.allocator, '>');
+                return try buf.toOwnedSlice(self.allocator);
             },
             .Reference => |ref| {
                 const inner = try self.typeExprToString(ref.inner);
@@ -521,7 +571,7 @@ pub const TraitChecker = struct {
 
     fn addError(self: *TraitChecker, err: TraitError) !void {
         errdefer self.allocator.free(err.message);
-        try self.errors.append(err);
+        try self.errors.append(self.allocator, err);
     }
 
     pub fn hasErrors(self: *const TraitChecker) bool {

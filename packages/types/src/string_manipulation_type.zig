@@ -45,25 +45,27 @@ pub const StringManipulationType = union(enum) {
         delimiter: []const u8,
     };
 
-    /// Evaluate the string manipulation
+    /// Evaluate the string manipulation. Always returns an owned string literal
+    /// buffer (or `Type.String`) and frees `result` cleanly on OOM.
     pub fn evaluate(self: StringManipulationType, allocator: std.mem.Allocator) !*Type {
         const result = try allocator.create(Type);
+        errdefer allocator.destroy(result);
 
         switch (self) {
             .uppercase => |ty| {
                 if (std.meta.activeTag(ty.*) == .Literal and ty.Literal == .string) {
-                    var upper = try allocator.alloc(u8, ty.Literal.string.len);
+                    const upper = try allocator.alloc(u8, ty.Literal.string.len);
                     for (ty.Literal.string, 0..) |c, i| {
                         upper[i] = std.ascii.toUpper(c);
                     }
                     result.* = Type{ .Literal = .{ .string = upper } };
                     return result;
                 }
-                result.* = Type.String; // Non-literal returns string
+                result.* = Type.String;
             },
             .lowercase => |ty| {
                 if (std.meta.activeTag(ty.*) == .Literal and ty.Literal == .string) {
-                    var lower = try allocator.alloc(u8, ty.Literal.string.len);
+                    const lower = try allocator.alloc(u8, ty.Literal.string.len);
                     for (ty.Literal.string, 0..) |c, i| {
                         lower[i] = std.ascii.toLower(c);
                     }
@@ -75,32 +77,32 @@ pub const StringManipulationType = union(enum) {
             .capitalize => |ty| {
                 if (std.meta.activeTag(ty.*) == .Literal and ty.Literal == .string) {
                     const str = ty.Literal.string;
+                    const cap = try allocator.alloc(u8, str.len);
                     if (str.len > 0) {
-                        var cap = try allocator.alloc(u8, str.len);
                         cap[0] = std.ascii.toUpper(str[0]);
                         @memcpy(cap[1..], str[1..]);
-                        result.* = Type{ .Literal = .{ .string = cap } };
-                        return result;
                     }
+                    result.* = Type{ .Literal = .{ .string = cap } };
+                    return result;
                 }
                 result.* = Type.String;
             },
             .uncapitalize => |ty| {
                 if (std.meta.activeTag(ty.*) == .Literal and ty.Literal == .string) {
                     const str = ty.Literal.string;
+                    const uncap = try allocator.alloc(u8, str.len);
                     if (str.len > 0) {
-                        var uncap = try allocator.alloc(u8, str.len);
                         uncap[0] = std.ascii.toLower(str[0]);
                         @memcpy(uncap[1..], str[1..]);
-                        result.* = Type{ .Literal = .{ .string = uncap } };
-                        return result;
                     }
+                    result.* = Type{ .Literal = .{ .string = uncap } };
+                    return result;
                 }
                 result.* = Type.String;
             },
             .trim => |ty| {
                 if (std.meta.activeTag(ty.*) == .Literal and ty.Literal == .string) {
-                    const trimmed = std.mem.trim(u8, ty.Literal.string, " \t\n\r");
+                    const trimmed = try allocator.dupe(u8, std.mem.trim(u8, ty.Literal.string, " \t\n\r"));
                     result.* = Type{ .Literal = .{ .string = trimmed } };
                     return result;
                 }
@@ -108,7 +110,7 @@ pub const StringManipulationType = union(enum) {
             },
             .trim_start => |ty| {
                 if (std.meta.activeTag(ty.*) == .Literal and ty.Literal == .string) {
-                    const trimmed = std.mem.trimStart(u8, ty.Literal.string, " \t\n\r");
+                    const trimmed = try allocator.dupe(u8, std.mem.trimStart(u8, ty.Literal.string, " \t\n\r"));
                     result.* = Type{ .Literal = .{ .string = trimmed } };
                     return result;
                 }
@@ -116,7 +118,7 @@ pub const StringManipulationType = union(enum) {
             },
             .trim_end => |ty| {
                 if (std.meta.activeTag(ty.*) == .Literal and ty.Literal == .string) {
-                    const trimmed = std.mem.trimEnd(u8, ty.Literal.string, " \t\n\r");
+                    const trimmed = try allocator.dupe(u8, std.mem.trimEnd(u8, ty.Literal.string, " \t\n\r"));
                     result.* = Type{ .Literal = .{ .string = trimmed } };
                     return result;
                 }
@@ -125,10 +127,15 @@ pub const StringManipulationType = union(enum) {
             .replace => |info| {
                 if (std.meta.activeTag(info.source.*) == .Literal and info.source.Literal == .string) {
                     const str = info.source.Literal.string;
-                    // Count replacements needed
+                    if (info.search.len == 0 or info.search.len > str.len) {
+                        const copy = try allocator.dupe(u8, str);
+                        result.* = Type{ .Literal = .{ .string = copy } };
+                        return result;
+                    }
+                    // Count replacements needed without underflowing `str.len - info.search.len`
                     var count: usize = 0;
                     var i: usize = 0;
-                    while (i <= str.len - info.search.len) {
+                    while (i + info.search.len <= str.len) {
                         if (std.mem.eql(u8, str[i..][0..info.search.len], info.search)) {
                             count += 1;
                             i += info.search.len;
@@ -136,32 +143,36 @@ pub const StringManipulationType = union(enum) {
                             i += 1;
                         }
                     }
-                    if (count > 0) {
-                        const new_len = str.len - (count * info.search.len) + (count * info.replacement.len);
-                        var replaced = try allocator.alloc(u8, new_len);
-                        var src_idx: usize = 0;
-                        var dst_idx: usize = 0;
-                        while (src_idx < str.len) {
-                            if (src_idx <= str.len - info.search.len and
-                                std.mem.eql(u8, str[src_idx..][0..info.search.len], info.search))
-                            {
-                                @memcpy(replaced[dst_idx..][0..info.replacement.len], info.replacement);
-                                dst_idx += info.replacement.len;
-                                src_idx += info.search.len;
-                            } else {
-                                replaced[dst_idx] = str[src_idx];
-                                dst_idx += 1;
-                                src_idx += 1;
-                            }
-                        }
-                        result.* = Type{ .Literal = .{ .string = replaced } };
+                    if (count == 0) {
+                        const copy = try allocator.dupe(u8, str);
+                        result.* = Type{ .Literal = .{ .string = copy } };
                         return result;
                     }
+                    const removed_len = try std.math.mul(usize, count, info.search.len);
+                    const added_len = try std.math.mul(usize, count, info.replacement.len);
+                    const new_len = try std.math.add(usize, str.len - removed_len, added_len);
+                    const replaced = try allocator.alloc(u8, new_len);
+                    var src_idx: usize = 0;
+                    var dst_idx: usize = 0;
+                    while (src_idx < str.len) {
+                        if (src_idx + info.search.len <= str.len and
+                            std.mem.eql(u8, str[src_idx..][0..info.search.len], info.search))
+                        {
+                            @memcpy(replaced[dst_idx..][0..info.replacement.len], info.replacement);
+                            dst_idx += info.replacement.len;
+                            src_idx += info.search.len;
+                        } else {
+                            replaced[dst_idx] = str[src_idx];
+                            dst_idx += 1;
+                            src_idx += 1;
+                        }
+                    }
+                    result.* = Type{ .Literal = .{ .string = replaced } };
+                    return result;
                 }
                 result.* = Type.String;
             },
             .split, .join => {
-                // These produce more complex types - return string for now
                 result.* = Type.String;
             },
         }

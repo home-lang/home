@@ -14,29 +14,59 @@ pub const UtilityTypes = struct {
         return .{ .allocator = allocator };
     }
 
+    fn formatKeyedName(self: *UtilityTypes, prefix: []const u8, base: []const u8, keys: []const []const u8) ![]u8 {
+        var buf = std.ArrayList(u8).empty;
+        errdefer buf.deinit(self.allocator);
+        try buf.appendSlice(self.allocator, prefix);
+        try buf.append(self.allocator, '<');
+        try buf.appendSlice(self.allocator, base);
+        for (keys) |k| {
+            try buf.appendSlice(self.allocator, ", ");
+            try buf.appendSlice(self.allocator, k);
+        }
+        try buf.append(self.allocator, '>');
+        return buf.toOwnedSlice(self.allocator);
+    }
+
     /// Partial<T> - Make all properties optional
     pub fn partial(self: *UtilityTypes, ty: *const Type) !*Type {
         if (std.meta.activeTag(ty.*) != .Struct) return error.PartialRequiresStruct;
 
         const source = ty.Struct;
-        var new_fields = std.ArrayList(Type.StructType.Field).init(self.allocator);
-        defer new_fields.deinit();
+        var new_fields = std.ArrayList(Type.StructType.Field).empty;
+        errdefer {
+            for (new_fields.items) |f| {
+                if (f.type == .Optional) self.allocator.destroy(@constCast(f.type.Optional));
+            }
+            new_fields.deinit(self.allocator);
+        }
 
         for (source.fields) |field| {
-            // Wrap each field type in Optional.
-            // Store the Optional type directly in the field (no heap alloc needed
-            // since the inner pointer references the source struct's field type).
-            try new_fields.append(.{
+            const inner_ptr = try self.allocator.create(Type);
+            errdefer self.allocator.destroy(inner_ptr);
+            inner_ptr.* = field.type;
+            try new_fields.append(self.allocator, .{
                 .name = field.name,
-                .type = Type{ .Optional = &field.type },
+                .type = Type{ .Optional = inner_ptr },
+                .readonly = field.readonly,
             });
+        }
+
+        const name = try std.fmt.allocPrint(self.allocator, "Partial<{s}>", .{source.name});
+        errdefer self.allocator.free(name);
+        const owned_fields = try new_fields.toOwnedSlice(self.allocator);
+        errdefer {
+            for (owned_fields) |f| {
+                if (f.type == .Optional) self.allocator.destroy(@constCast(f.type.Optional));
+            }
+            self.allocator.free(owned_fields);
         }
 
         const result = try self.allocator.create(Type);
         result.* = Type{
             .Struct = .{
-                .name = source.name,
-                .fields = try new_fields.toOwnedSlice(),
+                .name = name,
+                .fields = owned_fields,
             },
         };
         return result;
@@ -47,27 +77,32 @@ pub const UtilityTypes = struct {
         if (std.meta.activeTag(ty.*) != .Struct) return error.RequiredRequiresStruct;
 
         const source = ty.Struct;
-        var new_fields = std.ArrayList(Type.StructType.Field).init(self.allocator);
-        defer new_fields.deinit();
+        var new_fields = std.ArrayList(Type.StructType.Field).empty;
+        defer new_fields.deinit(self.allocator);
 
         for (source.fields) |field| {
-            // Unwrap Optional types
             const unwrapped = if (std.meta.activeTag(field.type) == .Optional)
                 field.type.Optional.*
             else
                 field.type;
 
-            try new_fields.append(.{
+            try new_fields.append(self.allocator, .{
                 .name = field.name,
                 .type = unwrapped,
+                .readonly = field.readonly,
             });
         }
+
+        const name = try std.fmt.allocPrint(self.allocator, "Required<{s}>", .{source.name});
+        errdefer self.allocator.free(name);
+        const owned_fields = try new_fields.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(owned_fields);
 
         const result = try self.allocator.create(Type);
         result.* = Type{
             .Struct = .{
-                .name = source.name,
-                .fields = try new_fields.toOwnedSlice(),
+                .name = name,
+                .fields = owned_fields,
             },
         };
         return result;
@@ -78,23 +113,28 @@ pub const UtilityTypes = struct {
         if (std.meta.activeTag(ty.*) != .Struct) return error.PickRequiresStruct;
 
         const source = ty.Struct;
-        var new_fields = std.ArrayList(Type.StructType.Field).init(self.allocator);
-        defer new_fields.deinit();
+        var new_fields = std.ArrayList(Type.StructType.Field).empty;
+        defer new_fields.deinit(self.allocator);
 
         for (source.fields) |field| {
             for (keys) |key| {
                 if (std.mem.eql(u8, field.name, key)) {
-                    try new_fields.append(field);
+                    try new_fields.append(self.allocator, field);
                     break;
                 }
             }
         }
 
+        const name = try self.formatKeyedName("Pick", source.name, keys);
+        errdefer self.allocator.free(name);
+        const owned_fields = try new_fields.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(owned_fields);
+
         const result = try self.allocator.create(Type);
         result.* = Type{
             .Struct = .{
-                .name = source.name,
-                .fields = try new_fields.toOwnedSlice(),
+                .name = name,
+                .fields = owned_fields,
             },
         };
         return result;
@@ -105,39 +145,42 @@ pub const UtilityTypes = struct {
         if (std.meta.activeTag(ty.*) != .Struct) return error.OmitRequiresStruct;
 
         const source = ty.Struct;
-        var new_fields = std.ArrayList(Type.StructType.Field).init(self.allocator);
-        defer new_fields.deinit();
+        var new_fields = std.ArrayList(Type.StructType.Field).empty;
+        defer new_fields.deinit(self.allocator);
 
         outer: for (source.fields) |field| {
             for (keys) |key| {
                 if (std.mem.eql(u8, field.name, key)) {
-                    continue :outer; // Skip this field
+                    continue :outer;
                 }
             }
-            try new_fields.append(field);
+            try new_fields.append(self.allocator, field);
         }
+
+        const name = try self.formatKeyedName("Omit", source.name, keys);
+        errdefer self.allocator.free(name);
+        const owned_fields = try new_fields.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(owned_fields);
 
         const result = try self.allocator.create(Type);
         result.* = Type{
             .Struct = .{
-                .name = source.name,
-                .fields = try new_fields.toOwnedSlice(),
+                .name = name,
+                .fields = owned_fields,
             },
         };
         return result;
     }
 
-    /// Readonly<T> - Make all properties readonly. For struct types this
-    /// produces a new struct with the same fields but with `readonly = true`
-    /// on each one; non-struct types are returned unchanged (matching the
-    /// behaviour of TypeScript's Readonly on non-object types).
+    /// Readonly<T> - Make all properties readonly.
     pub fn readonly(self: *UtilityTypes, ty: *const Type) !*Type {
         if (std.meta.activeTag(ty.*) != .Struct) {
             return @constCast(ty);
         }
 
         const original = ty.Struct;
-        var new_fields = try self.allocator.alloc(Type.StructType.Field, original.fields.len);
+        const new_fields = try self.allocator.alloc(Type.StructType.Field, original.fields.len);
+        errdefer self.allocator.free(new_fields);
         for (original.fields, 0..) |field, i| {
             new_fields[i] = .{
                 .name = field.name,
@@ -146,10 +189,13 @@ pub const UtilityTypes = struct {
             };
         }
 
+        const name = try std.fmt.allocPrint(self.allocator, "Readonly<{s}>", .{original.name});
+        errdefer self.allocator.free(name);
+
         const result = try self.allocator.create(Type);
         result.* = Type{
             .Struct = .{
-                .name = original.name,
+                .name = name,
                 .fields = new_fields,
             },
         };
@@ -171,39 +217,40 @@ pub const UtilityTypes = struct {
     /// Exclude<T, U> - Remove types from T that are assignable to U
     pub fn exclude(self: *UtilityTypes, ty: *const Type, excluded: *const Type, checker: anytype) !*Type {
         if (std.meta.activeTag(ty.*) != .Union) {
-            // If not a union, check if it's excluded
             if (checker.isSubtype(ty, excluded)) {
                 const result = try self.allocator.create(Type);
-                result.* = Type.Void; // never
+                result.* = Type.Never;
                 return result;
             }
             return @constCast(ty);
         }
 
-        var remaining = std.ArrayList(Type.UnionType.Variant).init(self.allocator);
-        defer remaining.deinit();
+        var remaining = std.ArrayList(Type.UnionType.Variant).empty;
+        defer remaining.deinit(self.allocator);
 
-        for (ty.Union.variants) |variant| {
-            if (variant.data_type) |data| {
+        for (ty.Union.variants) |*variant| {
+            if (variant.data_type) |*data| {
                 if (!checker.isSubtype(data, excluded)) {
-                    try remaining.append(variant);
+                    try remaining.append(self.allocator, variant.*);
                 }
             } else {
-                try remaining.append(variant);
+                try remaining.append(self.allocator, variant.*);
             }
         }
 
         if (remaining.items.len == 0) {
             const result = try self.allocator.create(Type);
-            result.* = Type.Void;
+            result.* = Type.Never;
             return result;
         }
 
+        const owned_variants = try remaining.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(owned_variants);
         const result = try self.allocator.create(Type);
         result.* = Type{
             .Union = .{
                 .name = ty.Union.name,
-                .variants = try remaining.toOwnedSlice(),
+                .variants = owned_variants,
             },
         };
         return result;
@@ -216,32 +263,34 @@ pub const UtilityTypes = struct {
                 return @constCast(ty);
             }
             const result = try self.allocator.create(Type);
-            result.* = Type.Void;
+            result.* = Type.Never;
             return result;
         }
 
-        var kept = std.ArrayList(Type.UnionType.Variant).init(self.allocator);
-        defer kept.deinit();
+        var kept = std.ArrayList(Type.UnionType.Variant).empty;
+        defer kept.deinit(self.allocator);
 
-        for (ty.Union.variants) |variant| {
-            if (variant.data_type) |data| {
+        for (ty.Union.variants) |*variant| {
+            if (variant.data_type) |*data| {
                 if (checker.isSubtype(data, extracted)) {
-                    try kept.append(variant);
+                    try kept.append(self.allocator, variant.*);
                 }
             }
         }
 
         if (kept.items.len == 0) {
             const result = try self.allocator.create(Type);
-            result.* = Type.Void;
+            result.* = Type.Never;
             return result;
         }
 
+        const owned_variants = try kept.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(owned_variants);
         const result = try self.allocator.create(Type);
         result.* = Type{
             .Union = .{
                 .name = ty.Union.name,
-                .variants = try kept.toOwnedSlice(),
+                .variants = owned_variants,
             },
         };
         return result;
@@ -249,7 +298,6 @@ pub const UtilityTypes = struct {
 
     /// NonNullable<T> - Remove null and undefined from T
     pub fn nonNullable(self: *UtilityTypes, ty: *const Type) !*Type {
-        // If Optional, unwrap it
         if (std.meta.activeTag(ty.*) == .Optional) {
             return @constCast(ty.Optional);
         }
@@ -277,13 +325,14 @@ pub const UtilityTypes = struct {
         return result;
     }
 
-    /// Awaited<T> - Unwrap Promise/Future type
+    /// Awaited<T> - Recursively unwrap Future<T> (with cycle depth cap)
     pub fn awaited(self: *UtilityTypes, ty: *const Type) !*Type {
-        // If it's a Result type, return the ok type
-        if (std.meta.activeTag(ty.*) == .Result) {
-            return @constCast(ty.Result.ok_type);
-        }
         _ = self;
-        return @constCast(ty);
+        var current: *const Type = ty;
+        var depth: usize = 0;
+        while (depth < 32 and std.meta.activeTag(current.*) == .Future) : (depth += 1) {
+            current = current.Future;
+        }
+        return @constCast(current);
     }
 };
