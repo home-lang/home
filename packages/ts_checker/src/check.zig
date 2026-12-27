@@ -38416,7 +38416,7 @@ pub const Checker = struct {
         return receiver_t != types.Primitive.none and
             !self.arrayCallbackReceiverIsArrayLike(receiver_t) and
             !(self.isIteratorObjectType(receiver_t) catch false) and
-            (try self.lookupObjectMember(receiver_t, member.name)) == null;
+            (self.typeIsAnyLike(receiver_t) or (try self.lookupObjectMember(receiver_t, member.name)) == null);
     }
 
     fn arrayCallbackParameterType(
