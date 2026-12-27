@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-27 12:57 UTC",
-  "git_sha": "4d9eff8cd",
+  "generated_at": "2026-12-27 13:12 UTC",
+  "git_sha": "979b08ebc",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1265,12 +1265,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 99,
+      "passed": 100,
       "skipped": 17,
-      "failed": 149,
-      "pass_rate_pct": 39.92,
-      "coverage_pct": 37.36,
-      "elapsed_sec": 75.3,
+      "failed": 148,
+      "pass_rate_pct": 40.32,
+      "coverage_pct": 37.74,
+      "elapsed_sec": 75.0,
       "categories": {
         "(root)": {
           "passed": 9,
@@ -1401,12 +1401,12 @@
           "coverage_pct": 28.6
         },
         "os": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 1,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "path": {
           "passed": 15,
@@ -1607,7 +1607,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 57.125 < 40",
+          "error": "Error: Expected 57.25 < 40",
           "count": 1
         },
         {
@@ -1615,7 +1615,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected thrown error (The \"modulePath\" argument must be of type string or an instance of URL. Received type symb",
+          "error": "Uncaught uncaughtException: ExpectError: Expected 'hellO\\nnOde\\nwOrld' to strictly equal 'hellO\\nnOde\\nwOrld\\n'",
           "count": 1
         },
         {
@@ -1623,7 +1623,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected '2: a\\n2: b\\n2: c\\n2: d\\n163840: l\\n229376: y\\n' to end with 'disconnected\\n'",
+          "error": "Error: Expected '2: a\\n2: b\\n2: c\\n2: d\\n163840: l\\n229376: y\\n163840: l\\n' to end with 'disconnected\\n'",
           "count": 1
         },
         {
@@ -1641,11 +1641,11 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2155,
+      "passed": 2164,
       "skipped": 104,
-      "failed": 559,
-      "pass_rate_pct": 79.4,
-      "coverage_pct": 76.47,
+      "failed": 550,
+      "pass_rate_pct": 79.73,
+      "coverage_pct": 76.79,
       "elapsed_sec": 361.1,
       "categories": {
         "abortsignal": {
@@ -1737,12 +1737,12 @@
           "coverage_pct": 0.0
         },
         "buffer": {
-          "passed": 49,
+          "passed": 50,
           "skipped": 7,
-          "failed": 8,
+          "failed": 7,
           "total": 64,
-          "pass_rate_pct": 86.0,
-          "coverage_pct": 76.6
+          "pass_rate_pct": 87.7,
+          "coverage_pct": 78.1
         },
         "c": {
           "passed": 0,
@@ -1753,12 +1753,12 @@
           "coverage_pct": 0.0
         },
         "child_process": {
-          "passed": 61,
+          "passed": 60,
           "skipped": 3,
-          "failed": 25,
+          "failed": 26,
           "total": 89,
-          "pass_rate_pct": 70.9,
-          "coverage_pct": 68.5
+          "pass_rate_pct": 69.8,
+          "coverage_pct": 67.4
         },
         "cli": {
           "passed": 2,
@@ -1817,12 +1817,12 @@
           "coverage_pct": 0.0
         },
         "crypto": {
-          "passed": 88,
+          "passed": 90,
           "skipped": 0,
-          "failed": 19,
+          "failed": 17,
           "total": 107,
-          "pass_rate_pct": 82.2,
-          "coverage_pct": 82.2
+          "pass_rate_pct": 84.1,
+          "coverage_pct": 84.1
         },
         "datetime": {
           "passed": 0,
@@ -2009,12 +2009,12 @@
           "coverage_pct": 100.0
         },
         "fs": {
-          "passed": 276,
+          "passed": 277,
           "skipped": 10,
-          "failed": 42,
+          "failed": 41,
           "total": 328,
-          "pass_rate_pct": 86.8,
-          "coverage_pct": 84.1
+          "pass_rate_pct": 87.1,
+          "coverage_pct": 84.5
         },
         "global": {
           "passed": 2,
@@ -2033,20 +2033,20 @@
           "coverage_pct": 100.0
         },
         "http": {
-          "passed": 291,
+          "passed": 294,
           "skipped": 2,
-          "failed": 64,
+          "failed": 61,
           "total": 357,
-          "pass_rate_pct": 82.0,
-          "coverage_pct": 81.5
+          "pass_rate_pct": 82.8,
+          "coverage_pct": 82.4
         },
         "http2": {
-          "passed": 179,
+          "passed": 180,
           "skipped": 2,
-          "failed": 91,
+          "failed": 90,
           "total": 272,
-          "pass_rate_pct": 66.3,
-          "coverage_pct": 65.8
+          "pass_rate_pct": 66.7,
+          "coverage_pct": 66.2
         },
         "https": {
           "passed": 56,
@@ -2329,12 +2329,12 @@
           "coverage_pct": 0.0
         },
         "readline": {
-          "passed": 14,
+          "passed": 15,
           "skipped": 0,
-          "failed": 5,
+          "failed": 4,
           "total": 19,
-          "pass_rate_pct": 73.7,
-          "coverage_pct": 73.7
+          "pass_rate_pct": 78.9,
+          "coverage_pct": 78.9
         },
         "ref": {
           "passed": 1,
@@ -2425,12 +2425,12 @@
           "coverage_pct": 100.0
         },
         "stream": {
-          "passed": 198,
+          "passed": 199,
           "skipped": 0,
-          "failed": 62,
+          "failed": 61,
           "total": 260,
-          "pass_rate_pct": 76.2,
-          "coverage_pct": 76.2
+          "pass_rate_pct": 76.5,
+          "coverage_pct": 76.5
         },
         "streams": {
           "passed": 0,
@@ -2620,34 +2620,30 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 161
+          "count": 163
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
-          "count": 77
+          "count": 75
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
-          "count": 34
+          "count": 32
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Missing expected exception.",
-          "count": 17
+          "count": 16
         },
         {
           "error": "_hadError: false,",
           "count": 12
         },
         {
-          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:",
-          "count": 9
-        },
-        {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Assertion failed (==)",
           "count": 8
         },
         {
-          "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
+          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:",
           "count": 7
         },
         {
@@ -2655,8 +2651,8 @@
           "count": 6
         },
         {
-          "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Rejected error did not match expected specification",
-          "count": 5
+          "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
+          "count": 6
         },
         {
           "error": "authorizationError: null,",
@@ -2671,7 +2667,11 @@
           "count": 4
         },
         {
-          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: function should not have been called at <anonymous>:<line>",
+          "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Rejected error did not match expected specification",
+          "count": 4
+        },
+        {
+          "error": "Uncaught uncaughtException: RangeError: evaluation step budget exceeded",
           "count": 3
         },
         {
@@ -2687,7 +2687,7 @@
           "count": 2
         },
         {
-          "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Missing expected exception.",
+          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: function should not have been called at <anonymous>:<line>",
           "count": 2
         },
         {
@@ -2710,7 +2710,7 @@
       "failed": 13,
       "pass_rate_pct": 65.79,
       "coverage_pct": 50.0,
-      "elapsed_sec": 10.2,
+      "elapsed_sec": 10.1,
       "categories": {
         "buffer": {
           "passed": 0,
