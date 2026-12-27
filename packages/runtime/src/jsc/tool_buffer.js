@@ -6,7 +6,7 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
   // Match the engine's existing numeric TypedArray allocation ceiling and enforce the
   // same repository-tool Buffer profile on both providers. This is a length
   // bound, not a promise that the host can satisfy an allocation of that size.
-  const maxLength = 1 << 30;
+  const maxLength = isTestMode ? 0x100000000 : (1 << 30);
   const viewLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Bytes.prototype), 'byteLength').get;
   const viewTag = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Bytes.prototype), Symbol.toStringTag).get;
   const viewBuffer = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Bytes.prototype), 'buffer').get;

@@ -450,6 +450,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
     }
 
     get bytesWritten() {
+      if (!Array.isArray(this._writeQueue)) return undefined;
       return (this._bytesWritten || 0) + this.writableLength;
     }
     set bytesWritten(v) {
