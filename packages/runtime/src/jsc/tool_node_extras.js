@@ -1024,7 +1024,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     }
     const keyBytes = new Uint8Array(toCryptoKeyBytes(key, 'key'));
     const algId = ALG_MAP[algorithm.toLowerCase()];
-    if (!algId) { const e = new Error(`Unsupported HMAC algorithm: ${algorithm}`); e.code = 'ERR_CRYPTO_HASH_UNKNOWN'; throw e; }
+    if (!algId) { const e = new Error(`Invalid digest: ${algorithm}`); e.code = 'ERR_CRYPTO_HASH_UNKNOWN'; throw e; }
     let chunks = [];
     let finalized = false;
     const TransformCtor = builtins.stream && builtins.stream.Transform;
@@ -1054,10 +1054,12 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       return hmacObj;
     };
     hmacObj.digest = function digest(encoding) {
-      if (finalized) { const e = new Error('Digest already called'); e.code = 'ERR_CRYPTO_HASH_FINALIZED'; throw e; }
       let enc = encoding;
       if (enc !== undefined && enc !== null && enc !== 'buffer') {
         enc = String(enc);
+      }
+      if (finalized) {
+        return (!enc || enc === 'buffer') ? Buffer.alloc(0) : '';
       }
       finalized = true;
       const raw = nativeHmac(algId, keyBytes, concatChunks(chunks));
