@@ -2221,8 +2221,10 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     urlStr = urlStr.replace(/^[\x00-\x20]+|[\x00-\x20]+$/g, '');
     // Check scheme://authority (and legacy http:\\host\path) edge cases before WHATWG URL parsing
     const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):([/\\]{2})/.exec(urlStr);
-    if (!schemeMatch && /^mailto:/i.test(urlStr)) {
-      const rest = urlStr.slice(7);
+    const authNoSlashMatch = !schemeMatch && /^(mailto|xmpp):/i.exec(urlStr);
+    if (authNoSlashMatch) {
+      const protoLower = authNoSlashMatch[1].toLowerCase() + ':';
+      const rest = urlStr.slice(protoLower.length);
       const hIdx = rest.indexOf('#');
       const beforeHash = hIdx >= 0 ? rest.slice(0, hIdx) : rest;
       const hash = hIdx >= 0 ? rest.slice(hIdx) : null;
@@ -2237,15 +2239,22 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       let pathname = null;
       if (atIdx >= 0) {
         auth = beforeQuery.slice(0, atIdx);
-        host = beforeQuery.slice(atIdx + 1).toLowerCase();
+        const afterAt = beforeQuery.slice(atIdx + 1);
+        const slashIdx = afterAt.indexOf('/');
+        if (slashIdx >= 0) {
+          host = afterAt.slice(0, slashIdx).toLowerCase();
+          pathname = afterAt.slice(slashIdx);
+        } else {
+          host = afterAt.toLowerCase();
+        }
         hostname = host;
       } else if (beforeQuery.length > 0) {
         pathname = beforeQuery;
       }
       const pathOut = (pathname === null && search === null) ? null : (pathname || '') + (search || '');
-      const hrefOut = `mailto:${auth !== null ? `${auth}@${host}` : (pathname || '')}${search || ''}${hash || ''}`;
+      const hrefOut = `${protoLower}${auth !== null ? `${auth}@${host}${pathname || ''}` : (pathname || '')}${search || ''}${hash || ''}`;
       return wrapUrlObj({
-        protocol: 'mailto:',
+        protocol: protoLower,
         slashes: null,
         auth,
         host,
@@ -2594,9 +2603,11 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         if (trailingSlash && joined.length > 0 && !joined.endsWith('/')) joined += '/';
         return fromProto + joined + toSuffix;
       }
-      if (toSchemeM && toSchemeM[1].toLowerCase() + ':' !== fromProto && !toSchemeM[2].startsWith('//')) {
+      if (toSchemeM && !toSchemeM[2].startsWith('//')) {
         const toProto = toSchemeM[1].toLowerCase() + ':';
-        if (/^(?:http|https|ws|wss|ftp|gopher):$/.test(toProto)) {
+        if (toProto === fromProto && /^(?:http|https|ws|wss|ftp|gopher|file):$/.test(toProto)) {
+          to = toSchemeM[2];
+        } else if (toProto !== fromProto && /^(?:http|https|ws|wss|ftp|gopher):$/.test(toProto)) {
           const rest = toSchemeM[2];
           if (rest === '' || rest.startsWith('#') || rest.startsWith('?')) return `${toProto}///${rest}`;
           if (rest.startsWith('/')) return `${toProto}//${rest.slice(1)}`;
@@ -7437,7 +7448,6 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
             out.push(toUnicode ? dec : lbl.toLowerCase());
             continue;
           }
-          if (forbiddenDomainRe.test(lbl)) return '';
           const mapped = mapIdnaLabel(lbl);
           if (!validIdnaLabelText(mapped)) return '';
           if (regexNonASCII.test(mapped)) {
@@ -9216,11 +9226,80 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           try { env.HOME_WORKER_ENV_DATA = JSON.stringify(Array.from(envDataMap.entries())); } catch {}
         }
 
+        const containsSab = (val, seen) => {
+          if (!val || typeof val !== 'object') return false;
+          if (typeof SharedArrayBuffer === 'function' && val instanceof SharedArrayBuffer) return true;
+          if (ArrayBuffer.isView(val) && typeof SharedArrayBuffer === 'function' && val.buffer instanceof SharedArrayBuffer) return true;
+          if (!seen) seen = new Set();
+          if (seen.has(val)) return false;
+          seen.add(val);
+          if (Array.isArray(val)) {
+            for (let i = 0; i < val.length; i++) if (containsSab(val[i], seen)) return true;
+            return false;
+          }
+          const proto = Object.getPrototypeOf(val);
+          if (proto === Object.prototype || proto === null) {
+            for (const k of Object.keys(val)) if (containsSab(val[k], seen)) return true;
+          }
+          return false;
+        };
+
         // Defer spawn to a microtask so synchronous worker.postMessage() calls
         // right after `new Worker(...)` are delivered to parentPort in the child.
         queueMicrotask(() => {
           if (this._terminated) return;
           this._started = true;
+          if (isEval && (containsSab(options.workerData) || containsSab(this._pendingMessages))) {
+            const selfWorker = this;
+            const inProcPort = new EventEmitterCls();
+            inProcPort.postMessage = function(val) {
+              if (selfWorker._terminated) return;
+              const clonedMsg = cloneMessage(val);
+              queueMicrotask(() => {
+                if (!selfWorker._terminated) selfWorker.emit('message', clonedMsg);
+              });
+            };
+            inProcPort.close = function() {};
+            inProcPort.start = function() {};
+            inProcPort.ref = function() { return this; };
+            inProcPort.unref = function() { return this; };
+            this._inProcessPort = inProcPort;
+            const pendingCopy = this._pendingMessages.slice();
+            this._pendingMessages.length = 0;
+            const wtBase = (builtins && (builtins['node:worker_threads'] || builtins.worker_threads)) || {};
+            const scopedWt = Object.assign(Object.create(null), wtBase, {
+              isMainThread: false,
+              threadId: this.threadId,
+              parentPort: inProcPort,
+              workerData: options.workerData !== undefined ? cloneMessage(options.workerData) : null,
+            });
+            const origReq = typeof globalThis.require === 'function' ? globalThis.require : null;
+            const scopedRequire = (id) => {
+              if (id === 'worker_threads' || id === 'node:worker_threads') return scopedWt;
+              if (origReq) return origReq(id);
+              if (builtins && builtins[id]) return builtins[id];
+              throw new Error(`Cannot find module '${id}'`);
+            };
+            this.emit('online');
+            try {
+              // eslint-disable-next-line no-new-func
+              const fn = new Function('require', 'process', target);
+              fn(scopedRequire, globalThis.process);
+              for (let i = 0; i < pendingCopy.length; i++) {
+                const msgItem = pendingCopy[i];
+                queueMicrotask(() => {
+                  if (!selfWorker._terminated) inProcPort.emit('message', msgItem);
+                });
+              }
+            } catch (err) {
+              this._terminated = true;
+              this._exitCode = 1;
+              this.threadId = -1;
+              this.emit('error', err);
+              this.emit('exit', 1);
+            }
+            return;
+          }
           if (this._pendingMessages.length > 0) {
             try { env.HOME_WORKER_INITIAL_MESSAGES = JSON.stringify(this._pendingMessages.map((m) => encodeWorkerVal(m))); } catch {}
             this._pendingMessages.length = 0;
@@ -9344,6 +9423,11 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         const cloned = cloneMessage(value);
         if (!this._started) {
           this._pendingMessages.push(cloned);
+        } else if (this._inProcessPort) {
+          const port = this._inProcessPort;
+          queueMicrotask(() => {
+            if (!this._terminated) port.emit('message', cloned);
+          });
         } else if (this._child && this._child.stdin && typeof this._child.stdin.write === 'function') {
           try {
             this._child.stdin.write(`${IPC_PREFIX}${encodeWorkerMsg(cloned)}\n`);
@@ -9354,6 +9438,13 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         if (this._terminated) return Promise.resolve(undefined);
         this._terminated = true;
         activeWorkers.delete(this);
+        if (this._inProcessPort) {
+          this._inProcessPort = null;
+          this._exitCode = 0;
+          this.threadId = -1;
+          queueMicrotask(() => this.emit('exit', 0));
+          return Promise.resolve(0);
+        }
         if (this._child && typeof this._child.kill === 'function') {
           try { this._child.kill('SIGKILL'); } catch {}
         }

@@ -345,17 +345,20 @@
       return bufIndexOfNative(haystack, needle, pos, reverse);
     }
 
-    BufferCtor.prototype.indexOf = function indexOf(value, byteOffset, enc) {
-      return fastBufSearch(this, value, byteOffset, enc, false);
+    const bufSearchMethods = {
+      indexOf(value, byteOffset, enc) {
+        return fastBufSearch(this, value, byteOffset, enc, false);
+      },
+      lastIndexOf(value, byteOffset, enc) {
+        return fastBufSearch(this, value, byteOffset, enc, true);
+      },
+      includes(value, byteOffset, enc) {
+        return fastBufSearch(this, value, byteOffset, enc, false) !== -1;
+      },
     };
-
-    BufferCtor.prototype.lastIndexOf = function lastIndexOf(value, byteOffset, enc) {
-      return fastBufSearch(this, value, byteOffset, enc, true);
-    };
-
-    BufferCtor.prototype.includes = function includes(value, byteOffset, enc) {
-      return fastBufSearch(this, value, byteOffset, enc, false) !== -1;
-    };
+    BufferCtor.prototype.indexOf = bufSearchMethods.indexOf;
+    BufferCtor.prototype.lastIndexOf = bufSearchMethods.lastIndexOf;
+    BufferCtor.prototype.includes = bufSearchMethods.includes;
   }
 
   // -------------------------------------------------------------------------

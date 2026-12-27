@@ -6186,7 +6186,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           });
         }
         pull(...args) {
-          this._checkOpen('read');
+          if (this._closed || this.fd < 0) {
+            throw nodeErr('ERR_INVALID_STATE', 'FileHandle is closed');
+          }
           const self = this;
           let opts = {};
           let transforms = args;
@@ -6234,7 +6236,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                   if (signal.reason !== undefined) err.cause = signal.reason;
                   throw err;
                 }
-                self._checkOpen('read');
+                if (self._closed || self.fd < 0) {
+                  throw nodeErr('ERR_INVALID_STATE', 'FileHandle is closed');
+                }
                 const toRead = Math.min(chunkSize, remaining);
                 const buf = Buffer.allocUnsafe(toRead);
                 const { bytesRead } = await self.read(buf, 0, toRead, pos);
@@ -6257,7 +6261,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return source;
         }
         pullSync(...args) {
-          this._checkOpen('read');
+          if (this._closed || this.fd < 0) {
+            throw nodeErr('ERR_INVALID_STATE', 'FileHandle is closed');
+          }
           const self = this;
           let opts = {};
           let transforms = args;
@@ -6275,7 +6281,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const source = (function* () {
             try {
               while (remaining > 0) {
-                self._checkOpen('read');
+                if (self._closed || self.fd < 0) {
+                  throw nodeErr('ERR_INVALID_STATE', 'FileHandle is closed');
+                }
                 const toRead = Math.min(chunkSize, remaining);
                 const buf = Buffer.allocUnsafe(toRead);
                 const bytesRead = fs.readSync(self._ioFd(), buf, 0, toRead, pos);
@@ -6297,10 +6305,34 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return source;
         }
         writer(opts = {}) {
-          this._checkOpen('write');
+          if (this._closed || this.fd < 0) {
+            throw nodeErr('ERR_INVALID_STATE', 'FileHandle is closed');
+          }
           if (opts !== undefined && (opts === null || typeof opts !== 'object')) {
             throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
           }
+          if (opts.autoClose !== undefined && typeof opts.autoClose !== 'boolean') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.autoClose" property must be of type boolean.', TypeError);
+          }
+          if (opts.signal !== undefined && (opts.signal === null || typeof opts.signal !== 'object' || typeof opts.signal.aborted !== 'boolean' || typeof opts.signal.addEventListener !== 'function')) {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.signal" property must be an instance of AbortSignal.', TypeError);
+          }
+          for (const numKey of ['start', 'position', 'highWaterMark']) {
+            const v = opts[numKey];
+            if (v !== undefined) {
+              if (typeof v !== 'number') {
+                throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.${numKey}" property must be of type number.`, TypeError);
+              }
+              const minVal = numKey === 'highWaterMark' ? 1 : 0;
+              if (!Number.isInteger(v) || v < minVal) {
+                throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.${numKey}" is out of range. Received ${v}`, RangeError);
+              }
+            }
+          }
+          if (this._writerLocked) {
+            throw nodeErr('ERR_INVALID_STATE', 'FileHandle is currently locked by an active writer');
+          }
+          this._writerLocked = true;
           const self = this;
           const autoClose = Boolean(opts && opts.autoClose);
           let pos = (opts && typeof opts.position === 'number') ? opts.position : (opts && typeof opts.start === 'number' ? opts.start : null);
@@ -6317,9 +6349,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const ensureWritable = () => {
             if (failed) throw failErr || nodeErr('ERR_INVALID_STATE', 'Writer has failed');
             if (closed) throw nodeErr('ERR_INVALID_STATE', 'Writer is already closed');
-            self._checkOpen('write');
+            if (self._closed || self.fd < 0) throw nodeErr('ERR_INVALID_STATE', 'FileHandle is closed');
           };
           const closeHandleSync = () => {
+            self._writerLocked = false;
             if (autoClose && !self._closed) {
               self._closed = true;
               const fd = self._nativeFd;
@@ -6371,6 +6404,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               if (failed) throw failErr || nodeErr('ERR_INVALID_STATE', 'Writer has failed');
               if (closed) return totalBytes;
               closed = true;
+              self._writerLocked = false;
               if (autoClose && !self._closed) await self.close();
               return totalBytes;
             },
@@ -6388,7 +6422,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               closeHandleSync();
             },
             async [Symbol.asyncDispose]() {
-              if (!closed && !failed) { closed = true; if (autoClose && !self._closed) await self.close(); }
+              if (!closed && !failed) { closed = true; self._writerLocked = false; if (autoClose && !self._closed) await self.close(); }
             },
             [Symbol.dispose]() {
               if (!closed && !failed) { closed = true; closeHandleSync(); }
@@ -17376,6 +17410,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         try { void created.global[lazyKey]; } catch {}
       }
       if (codeGen) applyCodeGenerationPolicy(created.global, codeGen);
+      if (typeof created.global.console === 'undefined' && typeof globalThis.console === 'object' && globalThis.console) {
+        try {
+          Object.defineProperty(created.global, 'console', {
+            value: globalThis.console,
+            writable: true,
+            configurable: true,
+            enumerable: false,
+          });
+        } catch {}
+      }
       const baselineKeys = new Set(Reflect.ownKeys(created.global));
       const initialValues = new Map();
       for (const k of baselineKeys) {
@@ -33399,6 +33443,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
       }
       const enc = (options && options.encoding !== undefined) ? options.encoding : 'utf-8';
+      if (typeof enc !== 'string') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.encoding" property must be of type string.', TypeError);
+      }
       const decoder = new TextDecoder(enc, { fatal: true });
       const u8 = bytesSync(source, options);
       return decoder.decode(u8);
@@ -33409,6 +33456,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
       }
       const enc = (options && options.encoding !== undefined) ? options.encoding : 'utf-8';
+      if (typeof enc !== 'string') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.encoding" property must be of type string.', TypeError);
+      }
       const decoder = new TextDecoder(enc, { fatal: true });
       const u8 = await bytes(source, options);
       return decoder.decode(u8);
