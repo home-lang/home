@@ -24438,6 +24438,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return out;
     };
     // #516: Pin async input buffers immediately (copy synchronously before yielding) so caller mutation never races!
+    const asyncCtorFor = {
+      gzip: 'createGzip', gunzip: 'createGunzip',
+      deflate: 'createDeflate', inflate: 'createInflate',
+      deflateRaw: 'createDeflateRaw', inflateRaw: 'createInflateRaw',
+      unzip: 'createUnzip',
+      zstdCompress: 'createZstdCompress', zstdDecompress: 'createZstdDecompress',
+    };
     for (const [asyncName, syncName] of [
       ['gzip', 'gzipSync'], ['gunzip', 'gunzipSync'],
       ['deflate', 'deflateSync'], ['inflate', 'inflateSync'],
@@ -24448,6 +24455,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     ]) {
       if (typeof zlib[syncName] === 'function') {
         const syncFn = zlib[syncName];
+        const isBrotli = asyncName === 'brotliCompress' || asyncName === 'brotliDecompress';
+        const ctorName = asyncCtorFor[asyncName];
         zlib[asyncName] = function pinnedAsyncZlib(input, optsOrCb, maybeCb) {
           const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
           const opts = typeof optsOrCb === 'function' ? undefined : optsOrCb;
@@ -24456,6 +24465,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             throw nodeErr('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function. Received ${rec}`, TypeError);
           }
           const pinned = snapshotBytes(input);
+          if (opts !== undefined) {
+            if (isBrotli) {
+              validateBrotliOpts(opts);
+            } else if (ctorName && typeof zlib[ctorName] === 'function') {
+              const probe = zlib[ctorName](opts);
+              if (probe && typeof probe.destroy === 'function') probe.destroy();
+            }
+          }
           setImmediate(() => {
             try { cb(null, syncFn(pinned, opts)); }
             catch (err) { cb(err); }
@@ -24520,7 +24537,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const b = snapshotBytes(chunk);
           this.bytesWritten += b.length;
           this._brChunks.push(b);
-          if (!this._brHeaderChecked) {
+          if (!this._brHeaderChecked && !origBrotliDecompressSync) {
             const all = this._brChunks.length === 1 ? this._brChunks[0] : Buffer.concat(this._brChunks);
             if (all.length >= 2) {
               try {
