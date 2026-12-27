@@ -13318,6 +13318,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         };
         const checkDone = () => {
           if (opts.error !== false && s.errored) { settle(s.errored); return; }
+          if (!wantR && !wantW && !(opts.readable === false && opts.writable === false)) return;
           if ((!wantR || ended) && (!wantW || finished)) settle();
         };
         const onEnd = () => { ended = true; checkDone(); };
@@ -17244,7 +17245,24 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       for (const k of baselineKeys) {
         try { initialValues.set(k, created.global[k]); } catch {}
       }
-      return { id: created.id, global: created.global, name: name || 'VM Context', origin: origin || '', codeGeneration: codeGen, baselineKeys, initialValues };
+      const entry = { id: created.id, global: created.global, sandbox: null, name: name || 'VM Context', origin: origin || '', codeGeneration: codeGen, baselineKeys, initialValues };
+      if (created.global.Object && typeof created.global.Object.defineProperty === 'function') {
+        const origDefProp = created.global.Object.defineProperty;
+        created.global.Object.defineProperty = function defineProperty(target, prop, desc) {
+          if (target === created.global && entry.sandbox && desc && typeof desc === 'object' && typeof desc.get === 'function') {
+            const origGet = desc.get;
+            const wrappedDesc = Object.assign({}, desc, {
+              get: function() {
+                const v = origGet.call(this);
+                return v === entry.sandbox ? created.global : v;
+              },
+            });
+            return origDefProp.call(this, target, prop, wrappedDesc);
+          }
+          return origDefProp.call(this, target, prop, desc);
+        };
+      }
+      return entry;
     }
 
     async function runVmDynamicImport(cb, specifier, referrer, importOpts, referrerPath) {
@@ -17351,6 +17369,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         explicitAssigned.add(am[1]);
       }
       const shouldSync = Boolean(sandbox && sandbox !== entry.global && codeStr.trim().length > 0);
+      const prevSandbox = entry.sandbox;
+      if (sandbox && sandbox !== entry.global) entry.sandbox = sandbox;
       const beforeKeys = shouldSync ? new Set(Reflect.ownKeys(sandbox)) : null;
       const protoSnapshots = shouldSync ? syncInToRealm(sandbox, entry.global) : null;
       try {
@@ -17358,6 +17378,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       } catch (err) {
         throw formatVmThrownStack(err, codeStr, filename, lineOffset, columnOffset, displayErrors);
       } finally {
+        entry.sandbox = prevSandbox;
         if (installedDynImport) {
           try { delete entry.global.__home_vm_dyn_import; } catch {}
         }
@@ -33883,13 +33904,32 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           bc._enqueueBatch(batch);
           return bc._buffer.length <= bc._hwm || bc._backpressure !== 'block';
         },
-        write(chunk) {
+        write(chunk, writeOpts) {
+          const wSig = (writeOpts && typeof writeOpts === 'object' && writeOpts.signal !== undefined)
+            ? validateSiSignal(writeOpts.signal)
+            : undefined;
+          if (wSig && wSig.aborted) return Promise.reject(siAbortErr(wSig));
           const u8 = encodeWriterChunk(chunk);
           if (bc._failed) return Promise.reject(bc._failError);
           if (bc._closed) return Promise.reject(nodeErr('ERR_INVALID_STATE', 'Broadcast writer is closed'));
           return (async () => {
             if (bc._buffer.length >= bc._hwm && bc._backpressure === 'block' && bc._consumers.size > 0) {
-              await new Promise((r) => bc._drainWaiters.push(r));
+              await new Promise((resolve, reject) => {
+                let onAbort = null;
+                const onDrain = (ok) => {
+                  if (wSig && onAbort) wSig.removeEventListener('abort', onAbort);
+                  resolve(ok);
+                };
+                if (wSig) {
+                  onAbort = () => {
+                    const idx = bc._drainWaiters.indexOf(onDrain);
+                    if (idx >= 0) bc._drainWaiters.splice(idx, 1);
+                    reject(siAbortErr(wSig));
+                  };
+                  wSig.addEventListener('abort', onAbort, { once: true });
+                }
+                bc._drainWaiters.push(onDrain);
+              });
               if (bc._failed) throw bc._failError;
               if (bc._closed) throw nodeErr('ERR_INVALID_STATE', 'Broadcast writer is closed');
             }
@@ -33901,14 +33941,33 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             bc._enqueueBatch([u8]);
           })();
         },
-        writev(chunks) {
+        writev(chunks, writeOpts) {
+          const wSig = (writeOpts && typeof writeOpts === 'object' && writeOpts.signal !== undefined)
+            ? validateSiSignal(writeOpts.signal)
+            : undefined;
+          if (wSig && wSig.aborted) return Promise.reject(siAbortErr(wSig));
           if (!Array.isArray(chunks)) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "chunks" argument must be an instance of Array.', TypeError);
           const batch = chunks.map((c) => encodeWriterChunk(c));
           if (bc._failed) return Promise.reject(bc._failError);
           if (bc._closed) return Promise.reject(nodeErr('ERR_INVALID_STATE', 'Broadcast writer is closed'));
           return (async () => {
             if (bc._buffer.length >= bc._hwm && bc._backpressure === 'block' && bc._consumers.size > 0) {
-              await new Promise((r) => bc._drainWaiters.push(r));
+              await new Promise((resolve, reject) => {
+                let onAbort = null;
+                const onDrain = (ok) => {
+                  if (wSig && onAbort) wSig.removeEventListener('abort', onAbort);
+                  resolve(ok);
+                };
+                if (wSig) {
+                  onAbort = () => {
+                    const idx = bc._drainWaiters.indexOf(onDrain);
+                    if (idx >= 0) bc._drainWaiters.splice(idx, 1);
+                    reject(siAbortErr(wSig));
+                  };
+                  wSig.addEventListener('abort', onAbort, { once: true });
+                }
+                bc._drainWaiters.push(onDrain);
+              });
               if (bc._failed) throw bc._failError;
               if (bc._closed) throw nodeErr('ERR_INVALID_STATE', 'Broadcast writer is closed');
             }
