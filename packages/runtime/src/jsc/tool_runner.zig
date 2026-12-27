@@ -1249,7 +1249,10 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             std.mem.startsWith(u8, command, "--allow-") or
             std.mem.startsWith(u8, command, "--disable-proto") or
             std.mem.startsWith(u8, command, "--input-type") or
-            std.mem.startsWith(u8, command, "--v8-pool-size"))
+            std.mem.startsWith(u8, command, "--v8-pool-size") or
+            std.mem.eql(u8, command, "--no-network-family-autoselection") or
+            std.mem.eql(u8, command, "--network-family-autoselection") or
+            std.mem.startsWith(u8, command, "--network-family-autoselection-attempt-timeout"))
         {
             try exec_argv.append(allocator, command);
         } else break;

@@ -260,7 +260,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
             try {
               entry.onPoll(mask);
             } catch (err) {
-              queueMicrotask(() => { throw err; });
+              setTimeout(() => { throw err; }, 0);
             }
           }
         }
@@ -291,6 +291,16 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
   // ---- node:net ----
   let defaultAutoSelectFamily = true;
   let defaultAutoSelectFamilyAttemptTimeout = 250;
+  if (globalThis.process && Array.isArray(globalThis.process.execArgv)) {
+    for (const arg of globalThis.process.execArgv) {
+      if (arg === '--no-network-family-autoselection') defaultAutoSelectFamily = false;
+      else if (arg === '--network-family-autoselection') defaultAutoSelectFamily = true;
+      else if (arg.startsWith('--network-family-autoselection-attempt-timeout=')) {
+        const ms = Number(arg.slice('--network-family-autoselection-attempt-timeout='.length));
+        if (Number.isInteger(ms) && ms > 0) defaultAutoSelectFamilyAttemptTimeout = ms;
+      }
+    }
+  }
 
   class NetSocket extends Duplex {
     constructor(options) {

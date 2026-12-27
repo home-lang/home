@@ -1988,6 +1988,16 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     createConnection(options, cb) {
       return net.createConnection(options, cb);
     }
+    createSocket(req, options, cb) {
+      const sock = this.createConnection(options, (err, asyncSock) => {
+        if (err) { if (typeof cb === 'function') cb(err); return; }
+        if (asyncSock && typeof cb === 'function') cb(null, asyncSock);
+      });
+      if (sock && typeof sock.on === 'function') {
+        if (typeof cb === 'function') cb(null, sock);
+      }
+      return sock;
+    }
     keepSocketAlive(socket) {
       if (socket && typeof socket.setKeepAlive === 'function') socket.setKeepAlive(true, this.keepAliveMsecs);
       if (socket && typeof socket.unref === 'function') socket.unref();
@@ -2377,6 +2387,13 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       this._attachQueuedSocket = attachSocket;
       this._openNewSocket = () => {
         if (this.destroyed || this.socket) return;
+        if (this._agent && typeof this._agent.createSocket === 'function' && this._agent.createSocket !== AgentImpl.prototype.createSocket) {
+          this._agent.createSocket(this, connOpts, (err, asyncSock) => {
+            if (err) { this.destroy(err); return; }
+            if (asyncSock && !this.socket) attachSocket(asyncSock);
+          });
+          return;
+        }
         const created = this._createConnection(connOpts, (err, asyncSock) => {
           if (err) { this.destroy(err); return; }
           if (asyncSock && !this.socket) attachSocket(asyncSock);
@@ -2926,12 +2943,6 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       }
       const emitErr = err || (this.socket && !this._responseEmitted && !this.aborted ? makeErr('ECONNRESET', 'socket hang up') : null);
       if (emitErr && !this.errored) this.errored = emitErr;
-      if (!this.socket && this._agent && this._agentKey && this._agent.requests && this._agent.requests[this._agentKey]) {
-        const q = this._agent.requests[this._agentKey];
-        const idx = q.indexOf(this);
-        if (idx >= 0) q.splice(idx, 1);
-        if (q.length === 0) delete this._agent.requests[this._agentKey];
-      }
       if (this.socket) {
         if (this._sockOnClose) { this.socket.removeListener('close', this._sockOnClose); this._sockOnClose = null; }
         if (this._sockOnErr) { this.socket.removeListener('error', this._sockOnErr); this._sockOnErr = null; }
