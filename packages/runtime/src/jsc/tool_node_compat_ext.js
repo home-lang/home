@@ -6938,7 +6938,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (cb !== undefined && typeof cb !== 'function') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function.${fmtFdRecv(cb)}`, TypeError);
         }
-        queueMicrotask(() => { try { fs.closeSync(fd); if (typeof cb === 'function') cb(null); } catch (e) { if (typeof cb === 'function') cb(e); } });
+        const sched = typeof setImmediate === 'function' ? setImmediate : queueMicrotask;
+        sched(() => { try { fs.closeSync(fd); if (typeof cb === 'function') cb(null); } catch (e) { if (typeof cb === 'function') cb(e); } });
       };
     }
     const MAX_I64 = (1n << 63n) - 1n;
@@ -13432,7 +13433,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const ab = new ArrayBuffer(toRead);
       const buf = Buffer.from(ab, 0, toRead);
       const posArg = this.pos === undefined ? null : this.pos;
+      this._reading = true;
       const onReadDone = (err, bytesRead, outBuf) => {
+        this._reading = false;
+        if (this._pendingDestroy) {
+          const pd = this._pendingDestroy;
+          this._pendingDestroy = null;
+          pd();
+          return;
+        }
         if (err) {
           if (this.autoClose) this.destroy(err);
           else this.emit('error', err);
@@ -13459,25 +13468,32 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       readFn(this.fd, buf, 0, toRead, posArg, onReadDone);
     };
     ReadStream.prototype._destroy = function _destroy(err, cb) {
-      if (this.autoClose && typeof this.fd === 'number' && !this._closing) {
-        this._closing = true;
-        const fd = this.fd;
-        if (this._handle && typeof this._handle.close === 'function') {
-          this._handle.close().then(
-            () => { this.fd = null; cb(err); },
-            (closeErr) => { this.fd = null; cb(err || closeErr); }
-          );
-          return;
-        }
-        const closeFn = (this._fs && this._fs.close) || fsMod.close;
-        closeFn(fd, (closeErr) => {
+      const doClose = () => {
+        if (this.autoClose && typeof this.fd === 'number' && !this._closing) {
+          this._closing = true;
+          const fd = this.fd;
+          if (this._handle && typeof this._handle.close === 'function') {
+            this._handle.close().then(
+              () => { this.fd = null; cb(err); },
+              (closeErr) => { this.fd = null; cb(err || closeErr); }
+            );
+            return;
+          }
+          const closeFn = (this._fs && this._fs.close) || fsMod.close;
+          closeFn(fd, (closeErr) => {
+            this.fd = null;
+            cb(err || closeErr);
+          });
+        } else {
           this.fd = null;
-          cb(err || closeErr);
-        });
-      } else {
-        this.fd = null;
-        cb(err);
+          cb(err);
+        }
+      };
+      if (this._reading) {
+        this._pendingDestroy = doClose;
+        return;
       }
+      doClose();
     };
     ReadStream.prototype.close = function close(cb) {
       if (typeof cb === 'function') {
@@ -14682,10 +14698,67 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.input" property must be of type string or an instance of Buffer, TypedArray, or DataView.', TypeError);
         }
       }
-      if (o.windowsHide !== undefined) safeOpts.windowsHide = o.windowsHide;
-      if (o.timeout !== undefined) safeOpts.timeout = o.timeout;
-      if (o.killSignal !== undefined) safeOpts.killSignal = o.killSignal;
-      if (o.maxBuffer !== undefined) {
+      if (o.windowsHide !== undefined && o.windowsHide !== null) {
+        if (typeof o.windowsHide !== 'boolean') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.windowsHide" property must be of type boolean.', TypeError);
+        }
+        safeOpts.windowsHide = o.windowsHide;
+      }
+      for (const bk of ['detached', 'windowsVerbatimArguments']) {
+        if (o[bk] !== undefined && o[bk] !== null && typeof o[bk] !== 'boolean') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.${bk}" property must be of type boolean.`, TypeError);
+        }
+      }
+      for (const ik of ['uid', 'gid']) {
+        if (o[ik] !== undefined && o[ik] !== null) {
+          const v = o[ik];
+          if (typeof v !== 'number' || !Number.isInteger(v) || v < -2147483648 || v > 4294967295) {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.${ik}" property must be a 32-bit integer.`, TypeError);
+          }
+        }
+      }
+      if (o.shell !== undefined && o.shell !== null && typeof o.shell !== 'boolean' && typeof o.shell !== 'string') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.shell" property must be of type boolean or string.', TypeError);
+      }
+      if (o.argv0 !== undefined && o.argv0 !== null && typeof o.argv0 !== 'string') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.argv0" property must be of type string.', TypeError);
+      }
+      if (o.timeout !== undefined && o.timeout !== null) {
+        const t = o.timeout;
+        if (typeof t !== 'number' || !Number.isInteger(t) || t < 0 || t > 0xffffffff) {
+          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.timeout" is out of range. Received ${t}`, RangeError);
+        }
+        safeOpts.timeout = t;
+      }
+      if (o.killSignal !== undefined && o.killSignal !== null) {
+        const ks = o.killSignal;
+        const sigTable = (builtins.os && builtins.os.constants && builtins.os.constants.signals) || {
+          SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGILL: 4, SIGTRAP: 5, SIGABRT: 6, SIGBUS: 7,
+          SIGFPE: 8, SIGKILL: 9, SIGUSR1: 10, SIGSEGV: 11, SIGUSR2: 12, SIGPIPE: 13, SIGALRM: 14,
+          SIGTERM: 15, SIGCHLD: 17, SIGCONT: 18, SIGSTOP: 19, SIGTSTP: 20, SIGTTIN: 21, SIGTTOU: 22,
+          SIGURG: 23, SIGXCPU: 24, SIGXFSZ: 25, SIGVTALRM: 26, SIGPROF: 27, SIGWINCH: 28, SIGIO: 29,
+          SIGPWR: 30, SIGSYS: 31,
+        };
+        if (typeof ks === 'string') {
+          const up = ks.toUpperCase();
+          if (!Object.prototype.hasOwnProperty.call(sigTable, up)) {
+            throw nodeErr('ERR_UNKNOWN_SIGNAL', `Unknown signal: ${ks}`, TypeError);
+          }
+          safeOpts.killSignal = up;
+        } else if (typeof ks === 'number') {
+          let found = false;
+          if (Number.isInteger(ks) && ks > 0) {
+            for (const k of Object.keys(sigTable)) {
+              if (sigTable[k] === ks) { found = true; break; }
+            }
+          }
+          if (!found) throw nodeErr('ERR_UNKNOWN_SIGNAL', `Unknown signal: ${ks}`, TypeError);
+          safeOpts.killSignal = ks;
+        } else {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.killSignal" property must be of type string or number.', TypeError);
+        }
+      }
+      if (o.maxBuffer !== undefined && o.maxBuffer !== null) {
         if (typeof o.maxBuffer !== 'number' || Number.isNaN(o.maxBuffer) || o.maxBuffer < 0) {
           throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "options.maxBuffer" is out of range.', RangeError);
         }
@@ -22196,7 +22269,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
     if (builtins.fs && builtins.fs.constants) {
       const mergedFsConst = Object.freeze(Object.assign({}, uvDirentConsts, builtins.fs.constants));
-      for (const fm of [builtins.fs, builtins['node:fs'], builtins['fs/promises'], builtins['node:fs/promises']]) {
+      const fsTargets = [
+        builtins.fs,
+        builtins['node:fs'],
+        builtins.fs.promises,
+        builtins['node:fs'] && builtins['node:fs'].promises,
+        builtins['fs/promises'],
+        builtins['node:fs/promises'],
+      ];
+      for (const fm of fsTargets) {
         if (fm) {
           try { Object.defineProperty(fm, 'constants', { value: mergedFsConst, enumerable: true, configurable: true, writable: false }); } catch {}
         }
@@ -23689,7 +23770,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       const negProto = cMaxR <= sMaxR ? sc.maxVersion : srvMax;
       const DEFAULT_TLS13_CIPHERS = ['TLS_AES_256_GCM_SHA384', 'TLS_CHACHA20_POLY1305_SHA256', 'TLS_AES_128_GCM_SHA256'];
-      const DEFAULT_TLS12_CIPHERS = ['ECDHE-RSA-AES256-GCM-SHA384', 'ECDHE-ECDSA-AES256-GCM-SHA384', 'ECDHE-RSA-AES128-GCM-SHA256', 'ECDHE-ECDSA-AES128-GCM-SHA256', 'AES256-GCM-SHA384', 'AES128-GCM-SHA256', 'AES256-SHA256', 'AES128-SHA256', 'AES256-SHA', 'AES128-SHA'];
+      const DEFAULT_TLS12_CIPHERS = [
+        'ECDHE-RSA-AES256-GCM-SHA384', 'ECDHE-ECDSA-AES256-GCM-SHA384',
+        'ECDHE-RSA-CHACHA20-POLY1305', 'ECDHE-ECDSA-CHACHA20-POLY1305',
+        'ECDHE-RSA-AES128-GCM-SHA256', 'ECDHE-ECDSA-AES128-GCM-SHA256',
+        'DHE-RSA-AES256-GCM-SHA384', 'DHE-RSA-AES128-GCM-SHA256',
+        'DHE-RSA-AES256-SHA256', 'DHE-RSA-AES128-SHA256',
+        'DHE-RSA-AES256-SHA', 'DHE-RSA-AES128-SHA',
+        'AES256-GCM-SHA384', 'AES128-GCM-SHA256',
+        'AES256-SHA256', 'AES128-SHA256', 'AES256-SHA', 'AES128-SHA',
+      ];
       const parseCipherSuiteList = (spec, isDefault) => {
         if (!spec || typeof spec !== 'string' || spec.trim() === '' || isDefault) {
           return { tls13: DEFAULT_TLS13_CIPHERS.slice(), tls12: DEFAULT_TLS12_CIPHERS.slice() };
@@ -23699,15 +23789,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         let hasGeneric = false;
         for (let i = 0; i < parts.length; i++) {
           const p = parts[i];
-          if (p[0] === '!' || p[0] === '-') { excl.add(p.slice(1)); continue; }
-          const tok = p[0] === '+' ? p.slice(1) : p;
-          if (!tok || tok.startsWith('@SECLEVEL=')) continue;
+          if (p[0] === '!' || p[0] === '-') { excl.add(p.slice(1).replace(/@SECLEVEL=\d+/i, '')); continue; }
+          const tok = (p[0] === '+' ? p.slice(1) : p).replace(/@SECLEVEL=\d+/i, '');
+          if (!tok) continue;
           if (tok.startsWith('TLS_')) pos13.push(tok);
-          else if (/^(?:DEFAULT|HIGH|ALL|MEDIUM|LOW)(?:@|$)/i.test(tok)) hasGeneric = true;
+          else if (/^(?:DEFAULT|HIGH|ALL|MEDIUM|LOW|RSA|kRSA|aRSA|ECDHE|DHE|kECDHE|kDHE|AES|AES256|AES128|SHA256|SHA384|SHA|COMPLEMENTOFDEFAULT|COMPLEMENTOFALL)$/i.test(tok)) hasGeneric = true;
           else pos12.push(tok);
         }
         const tls13 = (pos13.length > 0 ? pos13 : DEFAULT_TLS13_CIPHERS).filter((c) => !excl.has(c));
-        const tls12 = (pos12.length > 0 ? (hasGeneric ? pos12.concat(DEFAULT_TLS12_CIPHERS) : pos12) : DEFAULT_TLS12_CIPHERS).filter((c) => !excl.has(c));
+        const tls12 = (pos12.length > 0 ? (hasGeneric ? pos12.concat(DEFAULT_TLS12_CIPHERS) : pos12) : (hasGeneric || pos13.length > 0 ? DEFAULT_TLS12_CIPHERS : DEFAULT_TLS12_CIPHERS)).filter((c) => !excl.has(c));
         return { tls13, tls12 };
       };
       let negCipher = 'TLS_AES_256_GCM_SHA384';

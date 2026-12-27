@@ -3766,9 +3766,55 @@
     }
     if (typeof childProc.execFile !== 'function' || fullAppMode) {
       childProc.execFile = function execFile(file, args, options, callback) {
-        if (typeof args === 'function') { callback = args; args = []; options = {}; }
-        else if (args && !Array.isArray(args)) { callback = options; options = args; args = []; }
-        else if (typeof options === 'function') { callback = options; options = {}; }
+        if (typeof file !== 'string') {
+          throw makeCpErr('ERR_INVALID_ARG_TYPE', 'The "file" argument must be of type string.');
+        }
+        if (file.length === 0) {
+          throw makeCpErr('ERR_INVALID_ARG_VALUE', 'The argument "file" cannot be empty.');
+        }
+        if (typeof args === 'function') {
+          callback = args;
+          args = [];
+          options = {};
+        } else if (Array.isArray(args)) {
+          if (typeof options === 'function') {
+            callback = options;
+            options = {};
+          } else {
+            if (options !== undefined && options !== null && (typeof options !== 'object' || Array.isArray(options))) {
+              throw makeCpErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.');
+            }
+            if (callback !== undefined && callback !== null && typeof callback !== 'function') {
+              throw makeCpErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.');
+            }
+          }
+        } else if (args === undefined || args === null) {
+          args = [];
+          if (typeof options === 'function') {
+            callback = options;
+            options = {};
+          } else {
+            if (options !== undefined && options !== null && (typeof options !== 'object' || Array.isArray(options))) {
+              throw makeCpErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.');
+            }
+            if (callback !== undefined && callback !== null && typeof callback !== 'function') {
+              throw makeCpErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.');
+            }
+          }
+        } else if (typeof args === 'object') {
+          const maybeCb = options;
+          options = args;
+          args = [];
+          if (typeof maybeCb === 'function') {
+            callback = maybeCb;
+          } else if (maybeCb !== undefined && maybeCb !== null) {
+            throw makeCpErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.');
+          } else {
+            callback = undefined;
+          }
+        } else {
+          throw makeCpErr('ERR_INVALID_ARG_TYPE', 'The "args" argument must be an instance of Array.');
+        }
         const opts = options || {};
         const signal = opts.signal;
         if (signal !== undefined) {

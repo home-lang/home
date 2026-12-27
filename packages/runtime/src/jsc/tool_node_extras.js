@@ -2423,24 +2423,6 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     if (urlObj === null || typeof urlObj !== 'object') {
       argError('ERR_INVALID_ARG_TYPE', 'The "urlObject" argument must be one of type Object or string.' + formatReceivedType(urlObj));
     }
-    const noSlashSchemeMatch = !schemeMatch && /^([a-zA-Z][a-zA-Z0-9+.-]*):(\/(?!\/).*)$/.exec(urlStr);
-    if (noSlashSchemeMatch && /^(?:http|https|ws|wss|ftp|gopher|file)$/i.test(noSlashSchemeMatch[1])) {
-      const proto = noSlashSchemeMatch[1].toLowerCase() + ':';
-      const tail = escapeLegacyUrlPart(noSlashSchemeMatch[2]);
-      const hIdx = tail.indexOf('#');
-      const beforeHash = hIdx === -1 ? tail : tail.slice(0, hIdx);
-      const hash = hIdx === -1 ? null : tail.slice(hIdx);
-      const qIdx = beforeHash.indexOf('?');
-      const pathname = (qIdx === -1 ? beforeHash : beforeHash.slice(0, qIdx)) || null;
-      const search = qIdx === -1 ? null : beforeHash.slice(qIdx);
-      const queryRaw = search ? search.slice(1) : null;
-      const pathOut = pathname === null && search === null ? null : (pathname || '') + (search || '');
-      return wrapUrlObj({
-        protocol: proto, slashes: null, auth: null, host: null, port: null, hostname: null,
-        hash, search, query: parseQueryString ? qsParse(queryRaw || '') : queryRaw,
-        pathname, path: pathOut, href: proto + tail,
-      });
-    }
     const URLCtor = urlApi.URL || globalThis.URL;
     if (URLCtor && urlObj instanceof URLCtor) {
       if (options !== undefined && (options === null || typeof options !== 'object')) {
@@ -2493,24 +2475,6 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   urlApi.resolve = function resolveUrl(from, to) {
     if (typeof from !== 'string') argError('ERR_INVALID_ARG_TYPE', 'The "from" argument must be of type string.');
     if (typeof to !== 'string') argError('ERR_INVALID_ARG_TYPE', 'The "to" argument must be of type string.');
-    const noSlashSchemeMatch = !schemeMatch && /^([a-zA-Z][a-zA-Z0-9+.-]*):(\/(?!\/).*)$/.exec(urlStr);
-    if (noSlashSchemeMatch && /^(?:http|https|ws|wss|ftp|gopher|file)$/i.test(noSlashSchemeMatch[1])) {
-      const proto = noSlashSchemeMatch[1].toLowerCase() + ':';
-      const tail = escapeLegacyUrlPart(noSlashSchemeMatch[2]);
-      const hIdx = tail.indexOf('#');
-      const beforeHash = hIdx === -1 ? tail : tail.slice(0, hIdx);
-      const hash = hIdx === -1 ? null : tail.slice(hIdx);
-      const qIdx = beforeHash.indexOf('?');
-      const pathname = (qIdx === -1 ? beforeHash : beforeHash.slice(0, qIdx)) || null;
-      const search = qIdx === -1 ? null : beforeHash.slice(qIdx);
-      const queryRaw = search ? search.slice(1) : null;
-      const pathOut = pathname === null && search === null ? null : (pathname || '') + (search || '');
-      return wrapUrlObj({
-        protocol: proto, slashes: null, auth: null, host: null, port: null, hostname: null,
-        hash, search, query: parseQueryString ? qsParse(queryRaw || '') : queryRaw,
-        pathname, path: pathOut, href: proto + tail,
-      });
-    }
     const URLCtor = urlApi.URL || globalThis.URL;
     if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(from)) {
       return new URLCtor(to, from).href;
@@ -6369,23 +6333,91 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     function Certificate() {
       if (!(this instanceof Certificate)) return new Certificate();
     }
+    const SPKAC_MAX_LEN = 0x7fffffff;
+    const isArrayBufOrView = (v) => Buffer.isBuffer(v) || ArrayBuffer.isView(v) || (v instanceof ArrayBuffer) || (typeof SharedArrayBuffer === 'function' && v instanceof SharedArrayBuffer);
+    const readSpkacBytes = (spkac, allowString, encoding) => {
+      if (allowString && typeof spkac === 'string') {
+        const b = Buffer.from(spkac, typeof encoding === 'string' ? encoding : 'utf8');
+        if (b.byteLength > SPKAC_MAX_LEN) {
+          const e = new RangeError(`The value of "spkac" is out of range. It must be <= ${SPKAC_MAX_LEN}. Received ${b.byteLength}`);
+          e.code = 'ERR_OUT_OF_RANGE';
+          throw e;
+        }
+        return b;
+      }
+      if (!isArrayBufOrView(spkac)) {
+        argError('ERR_INVALID_ARG_TYPE', `The "spkac" argument must be ${allowString ? 'of type string or ' : ''}an instance of Buffer, TypedArray, DataView, or ArrayBuffer.${cryptoRecv(spkac)}`);
+      }
+      const byteLen = spkac.byteLength;
+      if (byteLen > SPKAC_MAX_LEN) {
+        const e = new RangeError(`The value of "spkac" is out of range. It must be <= ${SPKAC_MAX_LEN}. Received ${byteLen}`);
+        e.code = 'ERR_OUT_OF_RANGE';
+        throw e;
+      }
+      if (Buffer.isBuffer(spkac)) return spkac;
+      if (ArrayBuffer.isView(spkac)) return Buffer.from(spkac.buffer, spkac.byteOffset, spkac.byteLength);
+      return Buffer.from(spkac);
+    };
+    const derReadElem = (buf, offset) => {
+      if (offset >= buf.length) return null;
+      const tag = buf[offset];
+      if (offset + 1 >= buf.length) return null;
+      let lenByte = buf[offset + 1];
+      let len = 0;
+      let headerLen = 2;
+      if ((lenByte & 0x80) === 0) {
+        len = lenByte;
+      } else {
+        const numOctets = lenByte & 0x7f;
+        if (numOctets === 0 || numOctets > 4 || offset + 2 + numOctets > buf.length) return null;
+        for (let i = 0; i < numOctets; i++) len = (len * 256) + buf[offset + 2 + i];
+        headerLen = 2 + numOctets;
+      }
+      const valStart = offset + headerLen;
+      const end = valStart + len;
+      if (end > buf.length) return null;
+      return { tag, start: offset, valStart, end, len };
+    };
+    const parseSpkac = (rawBuf) => {
+      const b64Str = rawBuf.toString('ascii').replace(/\s+/g, '');
+      if (b64Str.length === 0 || (b64Str.length % 4) === 1 || !/^[A-Za-z0-9+/]+={0,2}$/.test(b64Str)) return null;
+      const der = Buffer.from(b64Str, 'base64');
+      if (der.length < 10) return null;
+      const outer = derReadElem(der, 0);
+      if (!outer || outer.tag !== 0x30 || outer.end !== der.length) return null;
+      const pkac = derReadElem(der, outer.valStart);
+      if (!pkac || pkac.tag !== 0x30 || pkac.end > outer.end) return null;
+      const spki = derReadElem(der, pkac.valStart);
+      if (!spki || spki.tag !== 0x30 || spki.end > pkac.end) return null;
+      const challenge = derReadElem(der, spki.end);
+      if (!challenge || challenge.tag !== 0x16 || challenge.end !== pkac.end) return null;
+      const sigAlg = derReadElem(der, pkac.end);
+      if (!sigAlg || sigAlg.tag !== 0x30 || sigAlg.end > outer.end) return null;
+      const sig = derReadElem(der, sigAlg.end);
+      if (!sig || sig.tag !== 0x03 || sig.end !== outer.end) return null;
+      return {
+        spkiDer: der.subarray(spki.start, spki.end),
+        challengeBytes: der.subarray(challenge.valStart, challenge.end),
+      };
+    };
     const verifySpkac = function verifySpkac(spkac) {
-      if (!Buffer.isBuffer(spkac) && !ArrayBuffer.isView(spkac)) {
-        argError('ERR_INVALID_ARG_TYPE', `The "spkac" argument must be an instance of Buffer, TypedArray, or DataView.${cryptoRecv(spkac)}`);
-      }
-      return false;
+      const raw = readSpkacBytes(spkac, false);
+      return parseSpkac(raw) !== null;
     };
-    const exportPublicKey = function exportPublicKey(spkac) {
-      if (typeof spkac !== 'string' && !Buffer.isBuffer(spkac) && !ArrayBuffer.isView(spkac)) {
-        argError('ERR_INVALID_ARG_TYPE', `The "spkac" argument must be of type string or an instance of Buffer, TypedArray, or DataView.${cryptoRecv(spkac)}`);
-      }
-      return Buffer.alloc(0);
+    const exportPublicKey = function exportPublicKey(spkac, encoding) {
+      const raw = readSpkacBytes(spkac, true, encoding);
+      const parsed = parseSpkac(raw);
+      if (!parsed) return '';
+      const b64 = Buffer.from(parsed.spkiDer).toString('base64');
+      const lines = [];
+      for (let i = 0; i < b64.length; i += 64) lines.push(b64.slice(i, i + 64));
+      return Buffer.from(`-----BEGIN PUBLIC KEY-----\n${lines.join('\n')}\n-----END PUBLIC KEY-----\n`, 'ascii');
     };
-    const exportChallenge = function exportChallenge(spkac) {
-      if (typeof spkac !== 'string' && !Buffer.isBuffer(spkac) && !ArrayBuffer.isView(spkac)) {
-        argError('ERR_INVALID_ARG_TYPE', `The "spkac" argument must be of type string or an instance of Buffer, TypedArray, or DataView.${cryptoRecv(spkac)}`);
-      }
-      return Buffer.alloc(0);
+    const exportChallenge = function exportChallenge(spkac, encoding) {
+      const raw = readSpkacBytes(spkac, true, encoding);
+      const parsed = parseSpkac(raw);
+      if (!parsed) return '';
+      return Buffer.from(parsed.challengeBytes);
     };
     Certificate.verifySpkac = verifySpkac;
     Certificate.exportPublicKey = exportPublicKey;
@@ -8278,7 +8310,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         } else {
           throw cpErr('ERR_INVALID_ARG_TYPE', `The "args" argument must be an instance of Array.${cpReceived(rawArgs)}`, TypeError);
         }
-        if (rawOpts !== undefined && rawOpts !== null && typeof rawOpts !== 'object') {
+        if (rawOpts !== undefined && rawOpts !== null && (typeof rawOpts !== 'object' || Array.isArray(rawOpts))) {
           throw cpErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${cpReceived(rawOpts)}`, TypeError);
         }
         const a = rawArgs.map((v, i) => {
