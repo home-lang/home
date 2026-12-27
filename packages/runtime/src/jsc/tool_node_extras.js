@@ -7362,6 +7362,12 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (ev === 'message') { this._started = true; queueMicrotask(() => this._drain()); }
       return this;
     };
+    WorkerMessagePort.prototype.addListener = WorkerMessagePort.prototype.on;
+    WorkerMessagePort.prototype.once = function once(ev, fn) {
+      EventEmitterCls.prototype.once.call(this, ev, fn);
+      if (ev === 'message') { this._started = true; queueMicrotask(() => this._drain()); }
+      return this;
+    };
     WorkerMessagePort.prototype.addListener = function addListener(ev, fn) { return this.on(ev, fn); };
     WorkerMessagePort.prototype.addEventListener = function addEventListener(ev, fn, opts) {
       if (typeof fn !== 'function') return;

@@ -943,6 +943,7 @@ pub const Host = struct {
         callback.registerCallback(self.ctx, global, "__home_app_take_signals", takeSignalsNative);
         callback.registerCallback(self.ctx, global, "__home_app_tz_local_name", tzLocalNameNative);
         callback.registerCallback(self.ctx, global, "__home_app_tz_parts", tzPartsNative);
+        callback.registerCallback(self.ctx, global, "__home_app_iconv_decode", iconvDecodeNative);
 
         // Zero-copy filesystem & OS primitives
         callback.registerCallback(self.ctx, global, "__home_app_fs_read_into", fsReadIntoNative);
@@ -3894,4 +3895,86 @@ fn tzPartsNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize,
         civ.year, civ.month, civ.day, hour, minute, second, civ.weekday,
     }) catch return api.JSValueMakeNull(cx);
     return makeJsString(cx, json);
+}
+
+const IconvApi = struct {
+    const OpenFn = *const fn ([*:0]const u8, [*:0]const u8) callconv(.c) ?*anyopaque;
+    const ConvFn = *const fn (?*anyopaque, *?[*]u8, *usize, *?[*]u8, *usize) callconv(.c) usize;
+    const CloseFn = *const fn (?*anyopaque) callconv(.c) c_int;
+    extern "c" fn dlopen(path: ?[*:0]const u8, mode: c_int) ?*anyopaque;
+    extern "c" fn dlsym(handle: ?*anyopaque, symbol: [*:0]const u8) ?*anyopaque;
+    var loaded: bool = false;
+    var open_fn: ?OpenFn = null;
+    var conv_fn: ?ConvFn = null;
+    var close_fn: ?CloseFn = null;
+
+    fn ensure() bool {
+        if (loaded) return open_fn != null and conv_fn != null and close_fn != null;
+        loaded = true;
+        if (builtin.os.tag == .windows) return false;
+        const handle = if (builtin.os.tag.isDarwin())
+            dlopen("/usr/lib/libiconv.2.dylib", 1) orelse dlopen(null, 1)
+        else
+            dlopen(null, 1);
+        if (handle == null) return false;
+        const p_open = dlsym(handle, "iconv_open") orelse return false;
+        const p_conv = dlsym(handle, "iconv") orelse return false;
+        const p_close = dlsym(handle, "iconv_close") orelse return false;
+        open_fn = @ptrCast(@alignCast(p_open));
+        conv_fn = @ptrCast(@alignCast(p_conv));
+        close_fn = @ptrCast(@alignCast(p_close));
+        return true;
+    }
+};
+
+fn iconvDecodeNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    if (argc < 2 or !IconvApi.ensure()) return api.JSValueMakeUndefined(cx);
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const enc_raw = valueToUtf8(arena, cx, argv[0]) orelse return api.JSValueMakeUndefined(cx);
+    const bytes = getTypedArraySlice(cx, argv[1]) orelse return api.JSValueMakeUndefined(cx);
+    const fatal = argc >= 3 and api.JSValueToBoolean(cx, argv[2]);
+    const stream = argc >= 4 and api.JSValueToBoolean(cx, argv[3]);
+    if (bytes.len == 0) return makeJsString(cx, "");
+
+    const enc_z = arena.dupeSentinel(u8, enc_raw, 0) catch return api.JSValueMakeUndefined(cx);
+    const cd = IconvApi.open_fn.?("UTF-8", enc_z.ptr);
+    const invalid_cd: ?*anyopaque = @ptrFromInt(std.math.maxInt(usize));
+    if (cd == null or cd == invalid_cd) return api.JSValueMakeUndefined(cx);
+    defer _ = IconvApi.close_fn.?(cd);
+
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    defer out.deinit(arena);
+    var in_ptr: ?[*]u8 = @constCast(bytes.ptr);
+    var in_left: usize = bytes.len;
+    var tmp: [4096]u8 = undefined;
+
+    while (in_left > 0) {
+        var out_ptr: ?[*]u8 = &tmp;
+        var out_left: usize = tmp.len;
+        const rc = IconvApi.conv_fn.?(cd, &in_ptr, &in_left, &out_ptr, &out_left);
+        const produced = tmp.len - out_left;
+        if (produced > 0) {
+            out.appendSlice(arena, tmp[0..produced]) catch return api.JSValueMakeNull(cx);
+        }
+        if (rc != std.math.maxInt(usize)) break;
+        const e = c._errno().*;
+        if (e == @intFromEnum(c.E.@"2BIG")) {
+            continue;
+        } else if (e == @intFromEnum(c.E.INVAL)) {
+            if (stream) break;
+            if (fatal) return api.JSValueMakeNull(cx);
+            out.appendSlice(arena, "\xef\xbf\xbd") catch return api.JSValueMakeNull(cx);
+            break;
+        } else {
+            if (fatal) return api.JSValueMakeNull(cx);
+            out.appendSlice(arena, "\xef\xbf\xbd") catch return api.JSValueMakeNull(cx);
+            if (in_ptr) |p| in_ptr = p + 1;
+            in_left -= 1;
+        }
+    }
+    return makeJsString(cx, out.items);
 }

@@ -31,6 +31,7 @@
   const takeSignals = globalThis.__home_app_take_signals;
   const tzLocalNameNative = globalThis.__home_app_tz_local_name;
   const tzPartsNative = globalThis.__home_app_tz_parts;
+  const iconvDecodeNative = globalThis.__home_app_iconv_decode;
   const fsReadInto = globalThis.__home_app_fs_read_into;
   const fsWriteFrom = globalThis.__home_app_fs_write_from;
   const fsOpendirCheck = globalThis.__home_app_fs_opendir_check;
@@ -69,7 +70,7 @@
     '__home_app_spawn_async', '__home_app_spawn_detached', '__home_app_waitpid', '__home_app_kill',
     '__home_app_fd_read_into', '__home_app_fd_write_from', '__home_app_fd_close',
     '__home_app_register_pipe_fd', '__home_app_unregister_pipe_fd', '__home_app_take_signals',
-    '__home_app_tz_local_name', '__home_app_tz_parts',
+    '__home_app_tz_local_name', '__home_app_tz_parts', '__home_app_iconv_decode',
     '__home_app_fs_read_into', '__home_app_fs_write_from', '__home_app_fs_opendir_check',
     '__home_app_fs_statfs', '__home_app_fs_rmdir', '__home_app_fs_truncate',
     '__home_app_fs_symlink', '__home_app_fs_readlink', '__home_app_fs_link', '__home_app_fs_utimes',
@@ -91,6 +92,9 @@
   }
 
   const builtins = globalThis.__home_tool_builtins || {};
+  if (typeof iconvDecodeNative === 'function') {
+    builtins._iconvDecode = iconvDecodeNative;
+  }
   const urlBuilt = builtins['node:url'] || builtins.url;
   if (urlBuilt) {
     if (typeof globalThis.URL !== 'function' && typeof urlBuilt.URL === 'function') globalThis.URL = urlBuilt.URL;
