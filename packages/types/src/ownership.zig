@@ -31,6 +31,8 @@ pub const OwnershipInfo = struct {
 
 pub const OwnershipError = error{
     UseAfterMove,
+    UseWhileMutablyBorrowed,
+    MoveWhileBorrowed,
     MultipleMutableBorrows,
     BorrowWhileMutablyBorrowed,
     MutBorrowWhileBorrowed,
@@ -40,9 +42,17 @@ pub const OwnershipError = error{
 pub const OwnershipTracker = struct {
     allocator: std.mem.Allocator,
     variables: std.StringHashMap(OwnershipInfo),
+    /// Per-scope stack of shadowed outer variables restored on `exitScope()`
+    shadowed: std.ArrayList(ShadowedVar),
     errors: std.ArrayList(OwnershipErrorInfo),
     /// Current scope depth (increments on entering blocks, decrements on exit)
     current_scope: usize,
+
+    const ShadowedVar = struct {
+        name: []u8,
+        info: OwnershipInfo,
+        shadowed_at_scope: usize,
+    };
 
     pub const OwnershipErrorInfo = struct {
         message: []const u8,
@@ -53,6 +63,7 @@ pub const OwnershipTracker = struct {
         return .{
             .allocator = allocator,
             .variables = std.StringHashMap(OwnershipInfo).init(allocator),
+            .shadowed = std.ArrayList(ShadowedVar).empty,
             .errors = std.ArrayList(OwnershipErrorInfo).empty,
             .current_scope = 0,
         };
@@ -65,6 +76,12 @@ pub const OwnershipTracker = struct {
             entry.value_ptr.borrows.deinit(self.allocator);
         }
         self.variables.deinit();
+
+        for (self.shadowed.items) |*s| {
+            self.allocator.free(s.name);
+            s.info.borrows.deinit(self.allocator);
+        }
+        self.shadowed.deinit(self.allocator);
 
         for (self.errors.items) |err_info| {
             self.allocator.free(err_info.message);
@@ -83,16 +100,30 @@ pub const OwnershipTracker = struct {
             entry.value_ptr.borrows.deinit(self.allocator);
         }
         self.variables.clearRetainingCapacity();
+        for (self.shadowed.items) |*s| {
+            self.allocator.free(s.name);
+            s.info.borrows.deinit(self.allocator);
+        }
+        self.shadowed.clearRetainingCapacity();
         self.current_scope = 0;
     }
 
     /// Register a new variable as owned
     pub fn define(self: *OwnershipTracker, name: []const u8, typ: Type, loc: ast.SourceLocation) !void {
-        // A repeated declaration replaces the facts, but the map still owns
-        // its original key. Keep the value's name tied to that same storage.
+        // When a binding shadows an outer-scope OR same-scope variable, preserve the
+        // prior OwnershipInfo (including active borrows and Moved state) in `shadowed`
+        // so active borrows are never silently dropped on re-definition.
         const entry = try self.variables.getOrPut(name);
         if (entry.found_existing) {
-            entry.value_ptr.borrows.deinit(self.allocator);
+            const saved_name = try self.allocator.dupe(u8, entry.key_ptr.*);
+            errdefer self.allocator.free(saved_name);
+            var saved_info = entry.value_ptr.*;
+            saved_info.name = saved_name;
+            try self.shadowed.append(self.allocator, .{
+                .name = saved_name,
+                .info = saved_info,
+                .shadowed_at_scope = self.current_scope,
+            });
         } else {
             errdefer _ = self.variables.remove(name);
             entry.key_ptr.* = try self.allocator.dupe(u8, name);
@@ -107,14 +138,155 @@ pub const OwnershipTracker = struct {
         };
     }
 
+    /// Snapshot ownership states and active borrows for branch isolation.
+    pub const StateSnapshot = struct {
+        pub const SavedEntry = struct {
+            state: OwnershipState,
+            location: ast.SourceLocation,
+            borrows: std.ArrayList(BorrowRecord),
+        };
+        states: std.StringHashMap(SavedEntry),
+        allocator: std.mem.Allocator,
+
+        pub fn deinit(self: *StateSnapshot) void {
+            var it = self.states.iterator();
+            while (it.next()) |entry| {
+                self.allocator.free(entry.key_ptr.*);
+                entry.value_ptr.borrows.deinit(self.allocator);
+            }
+            self.states.deinit();
+        }
+    };
+
+    pub fn snapshotStates(self: *const OwnershipTracker) !StateSnapshot {
+        var states = std.StringHashMap(StateSnapshot.SavedEntry).init(self.allocator);
+        errdefer {
+            var it = states.iterator();
+            while (it.next()) |entry| {
+                self.allocator.free(entry.key_ptr.*);
+                entry.value_ptr.borrows.deinit(self.allocator);
+            }
+            states.deinit();
+        }
+        var it = self.variables.iterator();
+        while (it.next()) |entry| {
+            const k = try self.allocator.dupe(u8, entry.key_ptr.*);
+            errdefer self.allocator.free(k);
+            var borrows_copy = std.ArrayList(BorrowRecord).empty;
+            errdefer borrows_copy.deinit(self.allocator);
+            try borrows_copy.appendSlice(self.allocator, entry.value_ptr.borrows.items);
+            try states.put(k, .{
+                .state = entry.value_ptr.state,
+                .location = entry.value_ptr.location,
+                .borrows = borrows_copy,
+            });
+        }
+        return .{ .states = states, .allocator = self.allocator };
+    }
+
+    pub fn restoreStates(self: *OwnershipTracker, snap: *const StateSnapshot) !void {
+        var it = self.variables.iterator();
+        while (it.next()) |entry| {
+            if (snap.states.get(entry.key_ptr.*)) |saved| {
+                entry.value_ptr.state = saved.state;
+                entry.value_ptr.location = saved.location;
+                entry.value_ptr.borrows.clearRetainingCapacity();
+                try entry.value_ptr.borrows.appendSlice(self.allocator, saved.borrows.items);
+            }
+        }
+    }
+
+    fn stateRank(state: OwnershipState) u8 {
+        return switch (state) {
+            .Owned => 0,
+            .Borrowed => 1,
+            .MutBorrowed => 2,
+            .Moved => 3,
+        };
+    }
+
+    /// Conservatively join another branch's ownership & borrow state into `self`
+    /// using the full lattice (`Owned < Borrowed < MutBorrowed < Moved`) and
+    /// merging active `BorrowRecord`s from both branches.
+    pub fn joinMovedFrom(self: *OwnershipTracker, other: *const StateSnapshot) !void {
+        var it = self.variables.iterator();
+        while (it.next()) |entry| {
+            if (other.states.get(entry.key_ptr.*)) |saved| {
+                if (stateRank(saved.state) > stateRank(entry.value_ptr.state)) {
+                    entry.value_ptr.state = saved.state;
+                    if (saved.state == .Moved) {
+                        entry.value_ptr.location = saved.location;
+                    }
+                }
+                for (saved.borrows.items) |sb| {
+                    var exists = false;
+                    for (entry.value_ptr.borrows.items) |eb| {
+                        if (eb.is_mutable == sb.is_mutable and
+                            eb.scope_depth == sb.scope_depth and
+                            eb.location.line == sb.location.line and
+                            eb.location.column == sb.location.column)
+                        {
+                            exists = true;
+                            break;
+                        }
+                    }
+                    if (!exists) {
+                        try entry.value_ptr.borrows.append(self.allocator, sb);
+                    }
+                }
+            }
+        }
+    }
+
     /// Enter a new scope (e.g., function, if block, loop)
     pub fn enterScope(self: *OwnershipTracker) void {
         self.current_scope += 1;
     }
 
-    /// Exit a scope, releasing borrows from this scope
+    /// Exit a scope, dropping inner-scope bindings in-place (infallibly, zero
+    /// heap allocation), restoring shadowed outer variables, and releasing
+    /// borrows created at or below this scope.
     pub fn exitScope(self: *OwnershipTracker) void {
         if (self.current_scope == 0) return;
+
+        // Remove expired inner-scope bindings in-place without allocating.
+        while (true) {
+            var victim_key: ?[]const u8 = null;
+            var scan = self.variables.iterator();
+            while (scan.next()) |entry| {
+                if (entry.value_ptr.scope_depth >= self.current_scope) {
+                    victim_key = entry.key_ptr.*;
+                    break;
+                }
+            }
+            const key = victim_key orelse break;
+            if (self.variables.fetchRemove(key)) |kv| {
+                var val = kv.value;
+                val.borrows.deinit(self.allocator);
+                self.allocator.free(kv.key);
+            }
+        }
+
+        while (self.shadowed.items.len > 0) {
+            const top = self.shadowed.items[self.shadowed.items.len - 1];
+            if (top.shadowed_at_scope < self.current_scope) break;
+            var restored = self.shadowed.pop().?;
+            const gop = self.variables.getOrPut(restored.name) catch {
+                self.allocator.free(restored.name);
+                restored.info.borrows.deinit(self.allocator);
+                continue;
+            };
+            if (gop.found_existing) {
+                gop.value_ptr.borrows.deinit(self.allocator);
+                self.allocator.free(restored.name);
+                restored.info.name = gop.key_ptr.*;
+                gop.value_ptr.* = restored.info;
+            } else {
+                gop.key_ptr.* = restored.name;
+                restored.info.name = restored.name;
+                gop.value_ptr.* = restored.info;
+            }
+        }
 
         var it = self.variables.iterator();
         while (it.next()) |entry| {
@@ -158,7 +330,7 @@ pub const OwnershipTracker = struct {
         try self.errors.append(self.allocator, .{ .message = msg, .loc = loc });
     }
 
-    /// Check if a variable can be used (not moved)
+    /// Check if a variable can be used (not moved and not exclusively mutably borrowed)
     pub fn checkUse(self: *OwnershipTracker, name: []const u8, loc: ast.SourceLocation) !void {
         const info = self.variables.get(name) orelse return;
 
@@ -167,16 +339,28 @@ pub const OwnershipTracker = struct {
             try self.recordError(msg, loc);
             return error.UseAfterMove;
         }
+        if (info.state == .MutBorrowed) {
+            const msg = try std.fmt.allocPrint(self.allocator, "Cannot use '{s}' because it is mutably borrowed", .{name});
+            try self.recordError(msg, loc);
+            return error.UseWhileMutablyBorrowed;
+        }
     }
 
-    /// Mark a variable as moved
+    /// Mark a variable as moved, enforcing active-borrow and double-move checks.
     pub fn markMoved(self: *OwnershipTracker, name: []const u8) !void {
-        if (self.variables.getPtr(name)) |info| {
-            // Only move types that are not Copy (for now, assume all are movable)
-            if (self.isMovable(info.type)) {
-                info.state = .Moved;
-            }
+        const info = self.variables.getPtr(name) orelse return;
+        if (!self.isMovable(info.type)) return;
+        if (info.state == .Moved) {
+            const msg = try std.fmt.allocPrint(self.allocator, "Use of moved value '{s}'", .{name});
+            try self.recordError(msg, info.location);
+            return error.UseAfterMove;
         }
+        if (info.state == .Borrowed or info.state == .MutBorrowed or info.borrows.items.len > 0) {
+            const msg = try std.fmt.allocPrint(self.allocator, "Cannot move '{s}' because it is borrowed", .{name});
+            try self.recordError(msg, info.location);
+            return error.MoveWhileBorrowed;
+        }
+        info.state = .Moved;
     }
 
     /// Move a variable (transfer ownership)
@@ -195,17 +379,27 @@ pub const OwnershipTracker = struct {
             return error.UseAfterMove;
         }
 
-        // Check if borrowed (cannot move while borrowed)
-        if (info.borrows.items.len > 0) {
-            const first_borrow = info.borrows.items[0];
-            const borrow_kind = if (first_borrow.is_mutable) "mutably" else "immutably";
-            const msg = try std.fmt.allocPrint(
-                self.allocator,
-                "Cannot move '{s}' because it is borrowed {s} at line {d}",
-                .{ name, borrow_kind, first_borrow.location.line },
-            );
-            try self.recordError(msg, loc);
-            return error.MutBorrowWhileBorrowed;
+        // Check if borrowed (check both state and borrow list so joined states never fail open)
+        if (info.state == .Borrowed or info.state == .MutBorrowed or info.borrows.items.len > 0) {
+            if (info.borrows.items.len > 0) {
+                const first_borrow = info.borrows.items[0];
+                const borrow_kind = if (first_borrow.is_mutable) "mutably" else "immutably";
+                const msg = try std.fmt.allocPrint(
+                    self.allocator,
+                    "Cannot move '{s}' because it is borrowed {s} at line {d}",
+                    .{ name, borrow_kind, first_borrow.location.line },
+                );
+                try self.recordError(msg, loc);
+            } else {
+                const borrow_kind = if (info.state == .MutBorrowed) "mutably" else "immutably";
+                const msg = try std.fmt.allocPrint(
+                    self.allocator,
+                    "Cannot move '{s}' because it is borrowed {s}",
+                    .{ name, borrow_kind },
+                );
+                try self.recordError(msg, loc);
+            }
+            return error.MoveWhileBorrowed;
         }
 
         // Only move types that are not Copy
@@ -216,23 +410,27 @@ pub const OwnershipTracker = struct {
     }
 
     /// Check if a type is movable (not Copy).
-    /// Primitive types and small value types are Copy (not movable).
-    /// Heap-allocated and compound types are movable and subject to ownership rules.
+    /// Primitive types, shared `&T` references, and Copy compounds are Copy.
+    /// Mutable references (`&mut T`), heap-owning types, and unknown/advanced
+    /// types are movable (affine) to preserve exclusivity and memory safety.
     fn isMovable(self: *OwnershipTracker, typ: Type) bool {
         return switch (typ) {
-            // Primitive scalar types are implicitly Copy — assigning them copies
-            // the bits, so there is no ownership transfer.
+            // Primitive scalar types are implicitly Copy.
             .Int, .I8, .I16, .I32, .I64, .I128,
             .U8, .U16, .U32, .U64, .U128,
             .Float, .F32, .F64,
             .Bool, .Void, .Never,
             => false,
 
-            // References are Copy (the pointer value is copied).
-            .Reference, .MutableReference => false,
+            // Shared references (`&T`) are Copy; exclusive mutable references
+            // (`&mut T`) are strictly affine (Move-only) to prevent aliasing!
+            .Reference => false,
+            .MutableReference => true,
 
-            // Heap-owning types: String, Array, Map, structs, unions, futures, and Result types
-            // transfer ownership on assignment.
+            // Function pointers are Copy; literals are Copy.
+            .Function, .Literal => false,
+
+            // Heap-owning types transfer ownership on assignment.
             .String, .Array, .Map, .Struct, .Union, .Future, .Result => true,
 
             // Tuples are movable iff any element type is movable.
@@ -246,6 +444,17 @@ pub const OwnershipTracker = struct {
             // Optional wraps another type — movable iff the inner type is.
             .Optional => |inner| self.isMovable(inner.*),
 
+            // Branded wraps a base type — movable iff the base type is.
+            .Branded => |b| self.isMovable(b.base_type.*),
+
+            // Intersection is movable iff any constituent type is movable.
+            .Intersection => |ix| blk: {
+                for (ix.types) |t| {
+                    if (self.isMovable(t.*)) break :blk true;
+                }
+                break :blk false;
+            },
+
             // Enums without movable payload data are Copy; with movable data they move.
             .Enum => |e| blk: {
                 for (e.variants) |v| {
@@ -256,13 +465,9 @@ pub const OwnershipTracker = struct {
                 break :blk false;
             },
 
-            // Generic / unresolved types — conservatively treat as movable so
-            // ownership violations surface early rather than being silently missed.
-            .Generic => true,
-
-            // Everything else (type variables, special forms) — default to Copy
-            // to avoid false positives in edge cases.
-            else => false,
+            // Generic / unresolved / conditional / mapped / unknown types —
+            // default conservatively to Move so ownership violations are never missed.
+            else => true,
         };
     }
 
@@ -291,18 +496,21 @@ pub const OwnershipTracker = struct {
                 info.state = .Borrowed;
             },
             .MutBorrowed => {
-                // Check if there's an active mutable borrow
+                // Fail closed even if `info.borrows` is empty (e.g., after state restoration).
+                var mut_line: usize = info.location.line;
                 for (info.borrows.items) |b| {
                     if (b.is_mutable) {
-                        const msg = try std.fmt.allocPrint(
-                            self.allocator,
-                            "Cannot borrow '{s}' as immutable while it is mutably borrowed at line {d}",
-                            .{ name, b.location.line },
-                        );
-                        try self.recordError(msg, loc);
-                        return error.BorrowWhileMutablyBorrowed;
+                        mut_line = b.location.line;
+                        break;
                     }
                 }
+                const msg = try std.fmt.allocPrint(
+                    self.allocator,
+                    "Cannot borrow '{s}' as immutable while it is mutably borrowed at line {d}",
+                    .{ name, mut_line },
+                );
+                try self.recordError(msg, loc);
+                return error.BorrowWhileMutablyBorrowed;
             },
             .Moved => {
                 const msg = try std.fmt.allocPrint(
@@ -342,18 +550,21 @@ pub const OwnershipTracker = struct {
                 return error.MutBorrowWhileBorrowed;
             },
             .MutBorrowed => {
-                // Report the existing mutable borrow
+                // Fail closed even if `info.borrows` is empty (e.g., after state restoration).
+                var mut_line: usize = info.location.line;
                 for (info.borrows.items) |b| {
                     if (b.is_mutable) {
-                        const msg = try std.fmt.allocPrint(
-                            self.allocator,
-                            "Cannot borrow '{s}' as mutable more than once (first mutable borrow at line {d})",
-                            .{ name, b.location.line },
-                        );
-                        try self.recordError(msg, loc);
-                        return error.MultipleMutableBorrows;
+                        mut_line = b.location.line;
+                        break;
                     }
                 }
+                const msg = try std.fmt.allocPrint(
+                    self.allocator,
+                    "Cannot borrow '{s}' as mutable more than once (first mutable borrow at line {d})",
+                    .{ name, mut_line },
+                );
+                try self.recordError(msg, loc);
+                return error.MultipleMutableBorrows;
             },
             .Moved => {
                 const msg = try std.fmt.allocPrint(

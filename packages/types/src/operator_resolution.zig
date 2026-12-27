@@ -144,6 +144,12 @@ pub const OperatorResolver = struct {
             .BitXor => "^",
             .LeftShift => "<<",
             .RightShift => ">>",
+            .Equal => "==",
+            .NotEqual => "!=",
+            .Less => "<",
+            .LessEq => "<=",
+            .Greater => ">",
+            .GreaterEq => ">=",
             else => "",
         };
     }
@@ -153,16 +159,15 @@ pub const OperatorResolver = struct {
         return switch (op) {
             .Neg => "-",
             .Not => "!",
+            .BitNot => "~",
+            .Deref => "*",
             else => "",
         };
     }
 
     fn isAssignmentOp(self: *OperatorResolver, op: ast.BinaryOp) bool {
         _ = self;
-        _ = op;
-        // Check if this is a compound assignment operator
-        // This would need to be extended based on AST definition
-        return false;
+        return op == .Assign;
     }
 };
 
@@ -208,7 +213,7 @@ pub const OperatorDesugarer = struct {
         ) orelse return null;
         defer {
             var res = resolution;
-            res.deinit(self.allocator);
+            res.deinit(self.resolver.allocator);
         }
 
         // Duplicate method_name so MemberExpr does not dangle after resolution.deinit()
@@ -250,7 +255,7 @@ pub const OperatorDesugarer = struct {
         ) orelse return null;
         defer {
             var res = resolution;
-            res.deinit(self.allocator);
+            res.deinit(self.resolver.allocator);
         }
 
         const method_name = try self.allocator.dupe(u8, resolution.method_name);
@@ -293,7 +298,7 @@ pub const OperatorDesugarer = struct {
         ) orelse return null;
         defer {
             var res = resolution;
-            res.deinit(self.allocator);
+            res.deinit(self.resolver.allocator);
         }
 
         const method_name = try self.allocator.dupe(u8, resolution.method_name);

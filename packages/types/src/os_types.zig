@@ -2,6 +2,7 @@
 // Type-safe wrappers for OS development
 
 const Basics = @import("basics");
+const std = @import("std");
 
 // ============================================================================
 // I/O Port Types
@@ -86,17 +87,19 @@ pub const PhysicalAddress = packed struct {
     }
 
     pub fn alignDown(self: PhysicalAddress, alignment: u64) PhysicalAddress {
-        if (alignment == 0) return self;
+        if (alignment == 0 or !std.math.isPowerOfTwo(alignment)) return self;
         return .{ .value = self.value & ~(alignment - 1) };
     }
 
-    pub fn alignUp(self: PhysicalAddress, alignment: u64) PhysicalAddress {
-        if (alignment == 0) return self;
-        return .{ .value = (self.value + (alignment - 1)) & ~(alignment - 1) };
+    pub fn alignUp(self: PhysicalAddress, alignment: u64) !PhysicalAddress {
+        if (alignment == 0 or !std.math.isPowerOfTwo(alignment)) return error.InvalidAlignment;
+        const sum = @addWithOverflow(self.value, alignment - 1);
+        if (sum[1] != 0) return error.AddressOverflow;
+        return .{ .value = sum[0] & ~(alignment - 1) };
     }
 
     pub fn isAligned(self: PhysicalAddress, alignment: u64) bool {
-        if (alignment == 0) return false;
+        if (alignment == 0 or !std.math.isPowerOfTwo(alignment)) return false;
         return (self.value & (alignment - 1)) == 0;
     }
 
@@ -124,8 +127,11 @@ pub const VirtualAddress = packed struct {
         return self.value;
     }
 
-    pub fn toPtr(self: VirtualAddress, comptime T: type) *T {
-        return @ptrFromInt(self.value);
+    pub fn toPtr(self: VirtualAddress, comptime T: type) !*T {
+        const addr = std.math.cast(usize, self.value) orelse return error.AddressOutOfRange;
+        if (addr == 0) return error.NullPointer;
+        if (@alignOf(T) > 1 and (addr % @alignOf(T)) != 0) return error.MisalignedPointer;
+        return @ptrFromInt(addr);
     }
 
     pub fn add(self: VirtualAddress, offset: u64) VirtualAddress {
@@ -133,13 +139,20 @@ pub const VirtualAddress = packed struct {
     }
 
     pub fn alignDown(self: VirtualAddress, alignment: u64) VirtualAddress {
-        if (alignment == 0) return self;
+        if (alignment == 0 or !std.math.isPowerOfTwo(alignment)) return self;
         return .{ .value = self.value & ~(alignment - 1) };
     }
 
-    pub fn alignUp(self: VirtualAddress, alignment: u64) VirtualAddress {
-        if (alignment == 0) return self;
-        return .{ .value = (self.value + (alignment - 1)) & ~(alignment - 1) };
+    pub fn alignUp(self: VirtualAddress, alignment: u64) !VirtualAddress {
+        if (alignment == 0 or !std.math.isPowerOfTwo(alignment)) return error.InvalidAlignment;
+        const sum = @addWithOverflow(self.value, alignment - 1);
+        if (sum[1] != 0) return error.AddressOverflow;
+        return .{ .value = sum[0] & ~(alignment - 1) };
+    }
+
+    pub fn isAligned(self: VirtualAddress, alignment: u64) bool {
+        if (alignment == 0 or !std.math.isPowerOfTwo(alignment)) return false;
+        return (self.value & (alignment - 1)) == 0;
     }
 
     pub fn format(
@@ -171,13 +184,14 @@ pub fn PhysicalPtr(comptime T: type) type {
             return self.address;
         }
 
-        pub fn offset(self: @This(), n: isize) @This() {
+        pub fn offset(self: @This(), n: isize) !@This() {
             const stride: u64 = @sizeOf(T);
-            const delta: u64 = @as(u64, @abs(n)) * stride;
+            const abs_n: u64 = @intCast(@abs(n));
+            const delta: u64 = try std.math.mul(u64, abs_n, stride);
             const next_addr: u64 = if (n >= 0)
-                self.address.value + delta
+                try std.math.add(u64, self.address.value, delta)
             else
-                self.address.value - delta;
+                try std.math.sub(u64, self.address.value, delta);
             return .{ .address = PhysicalAddress.init(next_addr) };
         }
     };
@@ -192,7 +206,9 @@ pub fn Volatile(comptime T: type) type {
     return struct {
         value: *volatile T,
 
-        pub fn init(addr: usize) @This() {
+        pub fn init(addr: usize) !@This() {
+            if (addr == 0) return error.NullPointer;
+            if (@alignOf(T) > 1 and (addr % @alignOf(T)) != 0) return error.MisalignedPointer;
             return .{ .value = @ptrFromInt(addr) };
         }
 
@@ -226,11 +242,13 @@ pub fn Volatile(comptime T: type) type {
 
 /// MMIO register with specific address
 pub fn MmioRegister(comptime T: type, comptime address: u64) type {
+    if (address == 0) @compileError("MmioRegister address must be non-zero");
+    if (@alignOf(T) > 1 and (address % @alignOf(T)) != 0) @compileError("MmioRegister address must be aligned to @alignOf(T)");
     return struct {
         pub const Address = address;
         pub const DataType = T;
 
-        const register = Volatile(T).init(address);
+        const register = Volatile(T){ .value = @ptrFromInt(@as(usize, @intCast(address))) };
 
         pub inline fn read() T {
             return register.read();
@@ -317,13 +335,19 @@ pub fn DmaBuffer(comptime T: type) type {
             return self.virtual_address;
         }
 
-        pub fn asSlice(self: @This()) []T {
-            const ptr: [*]T = @ptrFromInt(self.virtual_address.value);
+        pub fn asSlice(self: @This()) ![]T {
+            const addr = std.math.cast(usize, self.virtual_address.value) orelse return error.AddressOutOfRange;
+            if (addr == 0) return error.NullPointer;
+            if (@alignOf(T) > 1 and (addr % @alignOf(T)) != 0) return error.MisalignedPointer;
+            const ptr: [*]T = @ptrFromInt(addr);
             return ptr[0..self.length];
         }
 
-        pub fn asVolatileSlice(self: @This()) []volatile T {
-            const ptr: [*]volatile T = @ptrFromInt(self.virtual_address.value);
+        pub fn asVolatileSlice(self: @This()) ![]volatile T {
+            const addr = std.math.cast(usize, self.virtual_address.value) orelse return error.AddressOutOfRange;
+            if (addr == 0) return error.NullPointer;
+            if (@alignOf(T) > 1 and (addr % @alignOf(T)) != 0) return error.MisalignedPointer;
+            const ptr: [*]volatile T = @ptrFromInt(addr);
             return ptr[0..self.length];
         }
     };
@@ -333,8 +357,11 @@ pub fn DmaBuffer(comptime T: type) type {
 // Bit Field Types
 // ============================================================================
 
-/// Bit field for register manipulation
+/// Bit field for register manipulation (requires unsigned integer `T`)
 pub fn BitField(comptime T: type, comptime shift: comptime_int, comptime width: comptime_int) type {
+    if (@typeInfo(T) != .int or @typeInfo(T).int.signedness != .unsigned) {
+        @compileError("BitField requires an unsigned integer type");
+    }
     if (width <= 0 or shift < 0 or shift + width > @bitSizeOf(T)) {
         @compileError("BitField shift/width out of range for target type");
     }
@@ -448,7 +475,7 @@ test "type-safe handles" {
 
 test "volatile register operations" {
     var dummy: u32 = 0;
-    const reg = Volatile(u32).init(@intFromPtr(&dummy));
+    const reg = try Volatile(u32).init(@intFromPtr(&dummy));
 
     reg.write(0x12345678);
     try Basics.testing.expectEqual(@as(u32, 0x12345678), reg.read());

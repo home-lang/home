@@ -961,6 +961,8 @@ pub const TypeError = error{
     InvalidOperation,
     CannotInferType,
     UseAfterMove,
+    UseWhileMutablyBorrowed,
+    MoveWhileBorrowed,
     MultipleMutableBorrows,
     BorrowWhileMutablyBorrowed,
     MutBorrowWhileBorrowed,
@@ -2860,7 +2862,9 @@ pub const TypeChecker = struct {
                     // If the value is an identifier, mark it as moved (if movable)
                     if (value.* == .Identifier) {
                         const id_name = value.Identifier.name;
-                        try self.ownership_tracker.markMoved(id_name);
+                        self.ownership_tracker.markMoved(id_name) catch |err| {
+                            if (err != error.UseAfterMove and err != error.MoveWhileBorrowed) return err;
+                        };
                         try self.drop_safety_tracker.markMoved(id_name);
                     }
 
@@ -2958,7 +2962,9 @@ pub const TypeChecker = struct {
                 // Mark original value as moved if applicable
                 if (decl.value.* == .Identifier) {
                     const id_name = decl.value.Identifier.name;
-                    try self.ownership_tracker.markMoved(id_name);
+                    self.ownership_tracker.markMoved(id_name) catch |err| {
+                        if (err != error.UseAfterMove and err != error.MoveWhileBorrowed) return err;
+                    };
                 }
             },
             .FnDecl => |fn_decl| {
@@ -5111,7 +5117,7 @@ pub const TypeChecker = struct {
             .Identifier => |id| {
                 // Check ownership before use
                 self.ownership_tracker.checkUse(id.name, id.node.loc) catch |err| {
-                    if (err != error.UseAfterMove) return err;
+                    if (err != error.UseAfterMove and err != error.UseWhileMutablyBorrowed) return err;
                     // Error already added to ownership tracker, continue type checking
                 };
                 try self.drop_safety_tracker.checkAccessDuringDrop(id.name, id.node.loc);

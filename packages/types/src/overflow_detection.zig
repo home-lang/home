@@ -20,8 +20,8 @@ pub const OverflowMode = enum(u8) {
 pub const IntegerInfo = struct {
     is_signed: bool,
     bit_width: u16,
-    min_value: i128,
-    max_value: i128,
+    min_value: i256,
+    max_value: i256,
 
     pub fn fromType(typ: Type) ?IntegerInfo {
         return switch (typ) {
@@ -54,6 +54,12 @@ pub const IntegerInfo = struct {
                 .bit_width = 64,
                 .min_value = 0,
                 .max_value = std.math.maxInt(u64),
+            },
+            .U128 => .{
+                .is_signed = false,
+                .bit_width = 128,
+                .min_value = 0,
+                .max_value = std.math.maxInt(u128),
             },
             .I8 => .{
                 .is_signed = true,
@@ -90,21 +96,21 @@ pub const IntegerInfo = struct {
     }
 
     /// Check if value is in range
-    pub fn inRange(self: IntegerInfo, value: i128) bool {
+    pub fn inRange(self: IntegerInfo, value: i256) bool {
         return value >= self.min_value and value <= self.max_value;
     }
 };
 
-/// Value range for static analysis
+/// Value range for static analysis (i256 bounds accommodate full u128 and i128 ranges)
 pub const ValueRange = struct {
-    min: i128,
-    max: i128,
+    min: i256,
+    max: i256,
 
-    pub fn init(min: i128, max: i128) ValueRange {
+    pub fn init(min: i256, max: i256) ValueRange {
         return .{ .min = min, .max = max };
     }
 
-    pub fn fromConstant(value: i128) ValueRange {
+    pub fn fromConstant(value: i256) ValueRange {
         return .{ .min = value, .max = value };
     }
 
@@ -130,7 +136,7 @@ pub const ValueRange = struct {
 
     /// Check if range can overflow when multiplied
     pub fn canOverflowMul(self: ValueRange, other: ValueRange, int_info: IntegerInfo) bool {
-        const pairs = [4][2]i128{
+        const pairs = [4][2]i256{
             .{ self.min, other.min },
             .{ self.min, other.max },
             .{ self.max, other.min },
@@ -163,8 +169,8 @@ pub const ValueRange = struct {
         return false;
     }
 
-    /// Compute resulting range after addition (always ordered within int_info bounds)
-    pub fn add(self: ValueRange, other: ValueRange, int_info: IntegerInfo) ValueRange {
+    /// Compute resulting range after saturating addition
+    pub fn addSaturating(self: ValueRange, other: ValueRange, int_info: IntegerInfo) ValueRange {
         const min_res = @addWithOverflow(self.min, other.min);
         const max_res = @addWithOverflow(self.max, other.max);
         if (min_res[1] != 0 or max_res[1] != 0) return ValueRange.full(int_info);
@@ -173,8 +179,16 @@ pub const ValueRange = struct {
         return .{ .min = @min(lo, hi), .max = @max(lo, hi) };
     }
 
-    /// Compute resulting range after subtraction (always ordered within int_info bounds)
-    pub fn sub(self: ValueRange, other: ValueRange, int_info: IntegerInfo) ValueRange {
+    /// Compute resulting range after addition. Returns `ValueRange.full(int_info)`
+    /// whenever the mathematical result can overflow `int_info`, avoiding unsound
+    /// saturating clamping in non-saturating modes.
+    pub fn add(self: ValueRange, other: ValueRange, int_info: IntegerInfo) ValueRange {
+        if (self.canOverflowAdd(other, int_info)) return ValueRange.full(int_info);
+        return self.addSaturating(other, int_info);
+    }
+
+    /// Compute resulting range after saturating subtraction
+    pub fn subSaturating(self: ValueRange, other: ValueRange, int_info: IntegerInfo) ValueRange {
         const min_res = @subWithOverflow(self.min, other.max);
         const max_res = @subWithOverflow(self.max, other.min);
         if (min_res[1] != 0 or max_res[1] != 0) return ValueRange.full(int_info);
@@ -183,17 +197,24 @@ pub const ValueRange = struct {
         return .{ .min = @min(lo, hi), .max = @max(lo, hi) };
     }
 
-    /// Compute resulting range after multiplication (always ordered within int_info bounds)
-    pub fn mul(self: ValueRange, other: ValueRange, int_info: IntegerInfo) ValueRange {
-        const pairs = [4][2]i128{
+    /// Compute resulting range after subtraction. Returns `ValueRange.full(int_info)`
+    /// on potential overflow.
+    pub fn sub(self: ValueRange, other: ValueRange, int_info: IntegerInfo) ValueRange {
+        if (self.canOverflowSub(other, int_info)) return ValueRange.full(int_info);
+        return self.subSaturating(other, int_info);
+    }
+
+    /// Compute resulting range after saturating multiplication
+    pub fn mulSaturating(self: ValueRange, other: ValueRange, int_info: IntegerInfo) ValueRange {
+        const pairs = [4][2]i256{
             .{ self.min, other.min },
             .{ self.min, other.max },
             .{ self.max, other.min },
             .{ self.max, other.max },
         };
 
-        var min_prod: i128 = std.math.maxInt(i128);
-        var max_prod: i128 = std.math.minInt(i128);
+        var min_prod: i256 = std.math.maxInt(i256);
+        var max_prod: i256 = std.math.minInt(i256);
 
         for (pairs) |pair| {
             const res = @mulWithOverflow(pair[0], pair[1]);
@@ -205,6 +226,13 @@ pub const ValueRange = struct {
         const lo = std.math.clamp(min_prod, int_info.min_value, int_info.max_value);
         const hi = std.math.clamp(max_prod, int_info.min_value, int_info.max_value);
         return .{ .min = @min(lo, hi), .max = @max(lo, hi) };
+    }
+
+    /// Compute resulting range after multiplication. Returns `ValueRange.full(int_info)`
+    /// on potential overflow.
+    pub fn mul(self: ValueRange, other: ValueRange, int_info: IntegerInfo) ValueRange {
+        if (self.canOverflowMul(other, int_info)) return ValueRange.full(int_info);
+        return self.mulSaturating(other, int_info);
     }
 };
 
@@ -273,10 +301,8 @@ pub const OverflowTracker = struct {
         right: ValueRange,
         result_type: Type,
         loc: ast.SourceLocation,
-    ) !ValueRange {
-        const int_info = IntegerInfo.fromType(result_type) orelse {
-            return ValueRange.init(0, 0);
-        };
+    ) !?ValueRange {
+        const int_info = IntegerInfo.fromType(result_type) orelse return null;
 
         if (left.canOverflowAdd(right, int_info)) {
             if (self.default_mode == .CompileTime or self.default_mode == .Runtime) {
@@ -300,11 +326,12 @@ pub const OverflowTracker = struct {
                     .location = loc,
                 });
             }
+            if (self.default_mode == .Saturating) {
+                return left.addSaturating(right, int_info);
+            }
+            return ValueRange.full(int_info);
         }
 
-        if (self.default_mode == .Wrapping and left.canOverflowAdd(right, int_info)) {
-            return ValueRange.init(int_info.min_value, int_info.max_value);
-        }
         return left.add(right, int_info);
     }
 
@@ -315,10 +342,8 @@ pub const OverflowTracker = struct {
         right: ValueRange,
         result_type: Type,
         loc: ast.SourceLocation,
-    ) !ValueRange {
-        const int_info = IntegerInfo.fromType(result_type) orelse {
-            return ValueRange.init(0, 0);
-        };
+    ) !?ValueRange {
+        const int_info = IntegerInfo.fromType(result_type) orelse return null;
 
         if (left.canOverflowSub(right, int_info)) {
             if (self.default_mode == .CompileTime or self.default_mode == .Runtime) {
@@ -342,11 +367,12 @@ pub const OverflowTracker = struct {
                     .location = loc,
                 });
             }
+            if (self.default_mode == .Saturating) {
+                return left.subSaturating(right, int_info);
+            }
+            return ValueRange.full(int_info);
         }
 
-        if (self.default_mode == .Wrapping and left.canOverflowSub(right, int_info)) {
-            return ValueRange.init(int_info.min_value, int_info.max_value);
-        }
         return left.sub(right, int_info);
     }
 
@@ -357,10 +383,8 @@ pub const OverflowTracker = struct {
         right: ValueRange,
         result_type: Type,
         loc: ast.SourceLocation,
-    ) !ValueRange {
-        const int_info = IntegerInfo.fromType(result_type) orelse {
-            return ValueRange.init(0, 0);
-        };
+    ) !?ValueRange {
+        const int_info = IntegerInfo.fromType(result_type) orelse return null;
 
         if (left.canOverflowMul(right, int_info)) {
             if (self.default_mode == .CompileTime or self.default_mode == .Runtime) {
@@ -384,11 +408,12 @@ pub const OverflowTracker = struct {
                     .location = loc,
                 });
             }
+            if (self.default_mode == .Saturating) {
+                return left.mulSaturating(right, int_info);
+            }
+            return ValueRange.full(int_info);
         }
 
-        if (self.default_mode == .Wrapping and left.canOverflowMul(right, int_info)) {
-            return ValueRange.init(int_info.min_value, int_info.max_value);
-        }
         return left.mul(right, int_info);
     }
 
@@ -413,7 +438,7 @@ pub const OverflowTracker = struct {
         }
     }
 
-    /// Check division for division-by-zero and signed MIN / -1 overflow
+    /// Check division for division-by-zero and signed MIN / -1 hardware trap
     pub fn checkDivForType(
         self: *OverflowTracker,
         left: ValueRange,
@@ -423,22 +448,21 @@ pub const OverflowTracker = struct {
     ) !void {
         if (left.canOverflowDiv(right)) {
             try self.checkDiv(left, right, loc);
-            return;
         }
         const int_info = IntegerInfo.fromType(result_type) orelse return;
-        if (left.canOverflowDivForType(right, int_info)) {
-            if (self.default_mode == .CompileTime or self.default_mode == .Runtime) {
-                try self.addError(.{
-                    .kind = .Division,
-                    .message = try std.fmt.allocPrint(
-                        self.allocator,
-                        "Potential signed division overflow: [{}, {}] / [{}, {}] may exceed {s} range",
-                        .{ left.min, left.max, right.min, right.max, @tagName(result_type) },
-                    ),
-                    .location = loc,
-                    .operation = .Division,
-                });
-            }
+        // Signed MIN / -1 raises hardware #DE regardless of overflow mode, so
+        // report it across all modes even when divisor also includes 0.
+        if (int_info.is_signed and left.min <= int_info.min_value and right.min <= -1 and right.max >= -1) {
+            try self.addError(.{
+                .kind = .Division,
+                .message = try std.fmt.allocPrint(
+                    self.allocator,
+                    "Potential signed division overflow: [{}, {}] / [{}, {}] may exceed {s} range",
+                    .{ left.min, left.max, right.min, right.max, @tagName(result_type) },
+                ),
+                .location = loc,
+                .operation = .Division,
+            });
         }
     }
 
@@ -453,16 +477,27 @@ pub const OverflowTracker = struct {
         const target_info = IntegerInfo.fromType(target_type) orelse return;
 
         if (value_range.min < target_info.min_value or value_range.max > target_info.max_value) {
-            try self.addError(.{
-                .kind = .Truncation,
-                .message = try std.fmt.allocPrint(
-                    self.allocator,
-                    "Potential truncation in cast from {s} to {s}: range [{}, {}] exceeds target range",
-                    .{ @tagName(source_type), @tagName(target_type), value_range.min, value_range.max },
-                ),
-                .location = loc,
-                .operation = .Cast,
-            });
+            if (self.default_mode == .CompileTime or self.default_mode == .Runtime) {
+                try self.addError(.{
+                    .kind = .Truncation,
+                    .message = try std.fmt.allocPrint(
+                        self.allocator,
+                        "Potential truncation in cast from {s} to {s}: range [{}, {}] exceeds target range",
+                        .{ @tagName(source_type), @tagName(target_type), value_range.min, value_range.max },
+                    ),
+                    .location = loc,
+                    .operation = .Cast,
+                });
+            } else if (self.default_mode == .Unchecked) {
+                try self.addWarning(.{
+                    .message = try std.fmt.allocPrint(
+                        self.allocator,
+                        "Potential truncation in cast from {s} to {s} (unchecked mode)",
+                        .{ @tagName(source_type), @tagName(target_type) },
+                    ),
+                    .location = loc,
+                });
+            }
         }
     }
 

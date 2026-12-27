@@ -444,7 +444,7 @@ test "complex scenario - loop counter" {
     const i_range = overflow.ValueRange.init(0, 100);
     const two = overflow.ValueRange.fromConstant(2);
 
-    const result = try tracker.checkMul(i_range, two, .U8, loc);
+    const result = (try tracker.checkMul(i_range, two, .U8, loc)).?;
 
     // 100 * 2 = 200 < 255 (u8 max), should be OK
     try std.testing.expect(!tracker.hasErrors());
@@ -465,7 +465,7 @@ test "complex scenario - accumulator" {
     var i: i64 = 0;
     while (i < 50) : (i += 1) {
         const i_range = overflow.ValueRange.fromConstant(i);
-        acc_range = try tracker.checkAdd(acc_range, i_range, .I32, loc);
+        acc_range = (try tracker.checkAdd(acc_range, i_range, .I32, loc)).?;
     }
 
     // Sum of 0..49 = 1225

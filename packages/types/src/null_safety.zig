@@ -77,6 +77,8 @@ pub const NullSafetyTracker = struct {
     var_nullability: std.StringHashMap(Nullability),
     /// Null-checked variables mapped to the scope depth where the check holds
     checked_vars: std.StringHashMap(usize),
+    /// Saved nullabilities for variables modified or narrowed inside nested scopes
+    scope_saved: std.ArrayList(ScopeSavedEntry),
     /// Function signatures with nullability
     functions: std.StringHashMap(FunctionSignature),
     /// Parameter slices allocated and owned by this tracker (e.g. builtins)
@@ -88,11 +90,19 @@ pub const NullSafetyTracker = struct {
     /// Scope depth (for tracking null checks)
     scope_depth: usize,
 
+    /// Saved pre-scope nullability entries restored/merged on `exitScope()`.
+    const ScopeSavedEntry = struct {
+        var_name: []const u8,
+        prev_nullability: ?Nullability,
+        scope_depth: usize,
+    };
+
     pub fn init(allocator: std.mem.Allocator) NullSafetyTracker {
         return .{
             .allocator = allocator,
             .var_nullability = std.StringHashMap(Nullability).init(allocator),
             .checked_vars = std.StringHashMap(usize).init(allocator),
+            .scope_saved = std.ArrayList(ScopeSavedEntry).empty,
             .functions = std.StringHashMap(FunctionSignature).init(allocator),
             .owned_param_slices = std.ArrayList([]Nullability).empty,
             .errors = std.ArrayList(NullSafetyError).empty,
@@ -114,6 +124,7 @@ pub const NullSafetyTracker = struct {
         self.owned_param_slices.deinit(self.allocator);
         self.var_nullability.deinit();
         self.checked_vars.deinit();
+        self.scope_saved.deinit(self.allocator);
         self.functions.deinit();
         self.errors.deinit(self.allocator);
         self.warnings.deinit(self.allocator);
@@ -124,6 +135,7 @@ pub const NullSafetyTracker = struct {
     pub fn clearFlowFacts(self: *NullSafetyTracker) void {
         self.var_nullability.clearRetainingCapacity();
         self.checked_vars.clearRetainingCapacity();
+        self.scope_saved.clearRetainingCapacity();
         self.scope_depth = 0;
     }
 
@@ -131,10 +143,26 @@ pub const NullSafetyTracker = struct {
         return self.errors.items;
     }
 
+    fn saveForCurrentScope(self: *NullSafetyTracker, var_name: []const u8) !void {
+        if (self.scope_depth == 0) return;
+        for (self.scope_saved.items) |entry| {
+            if (entry.scope_depth == self.scope_depth and std.mem.eql(u8, entry.var_name, var_name)) {
+                return;
+            }
+        }
+        try self.scope_saved.append(self.allocator, .{
+            .var_name = var_name,
+            .prev_nullability = self.var_nullability.get(var_name),
+            .scope_depth = self.scope_depth,
+        });
+    }
+
     /// Set nullability for a variable. Any transition away from NonNull
     /// invalidates prior null-check evidence so subsequent dereferences are
-    /// re-checked.
+    /// re-checked. Inside nested scopes, saves pre-scope nullability so branch
+    /// narrowing/reassignments cannot permanently escape on `exitScope()`.
     pub fn setNullability(self: *NullSafetyTracker, var_name: []const u8, nullability: Nullability) !void {
+        try self.saveForCurrentScope(var_name);
         try self.var_nullability.put(var_name, nullability);
         if (nullability != .NonNull) {
             _ = self.checked_vars.remove(var_name);
@@ -228,26 +256,47 @@ pub const NullSafetyTracker = struct {
         self.scope_depth += 1;
     }
 
-    /// Exit current scope and expire null checks introduced at this depth
+    /// Exit current scope, expiring null checks and restoring/merging any
+    /// nullability changes introduced inside this scope so branch narrowing
+    /// or conditional reassignments never leak permanently.
     pub fn exitScope(self: *NullSafetyTracker) void {
         if (self.scope_depth == 0) return;
         const exiting_depth = self.scope_depth;
         self.scope_depth -= 1;
 
-        var expired = std.ArrayList([]const u8).empty;
-        defer expired.deinit(self.allocator);
-        var it = self.checked_vars.iterator();
-        while (it.next()) |entry| {
-            if (entry.value_ptr.* >= exiting_depth) {
-                expired.append(self.allocator, entry.key_ptr.*) catch break;
+        // Expire checked_vars introduced at exiting_depth (in-place without alloc).
+        while (true) {
+            var expired_key: ?[]const u8 = null;
+            var it = self.checked_vars.iterator();
+            while (it.next()) |entry| {
+                if (entry.value_ptr.* >= exiting_depth) {
+                    expired_key = entry.key_ptr.*;
+                    break;
+                }
+            }
+            const k = expired_key orelse break;
+            _ = self.checked_vars.remove(k);
+        }
+
+        // Restore/merge saved pre-scope nullabilities for variables touched at exiting_depth.
+        while (self.scope_saved.items.len > 0) {
+            const top = self.scope_saved.items[self.scope_saved.items.len - 1];
+            if (top.scope_depth < exiting_depth) break;
+            const saved = self.scope_saved.pop().?;
+            if (saved.prev_nullability) |prev| {
+                const post = self.var_nullability.get(saved.var_name) orelse prev;
+                // Merge pre-branch state with branch-end state when a reassignment
+                // occurred, or restore exact pre-check state (e.g. `.Null`/`.Unknown`/`.Nullable`).
+                const restored = if (prev == .Null or prev == .Unknown)
+                    prev
+                else
+                    Nullability.merge(prev, post);
+                self.var_nullability.put(saved.var_name, restored) catch {};
+            } else {
+                _ = self.var_nullability.remove(saved.var_name);
             }
         }
-        for (expired.items) |name| {
-            _ = self.checked_vars.remove(name);
-            if (self.var_nullability.getPtr(name)) |n| {
-                if (n.* == .NonNull) n.* = .Nullable;
-            }
-        }
+
         if (self.scope_depth == 0) {
             self.clearNullChecks();
         }
@@ -267,13 +316,10 @@ pub const NullSafetyTracker = struct {
             return NullableType.nullable(Type.Int);
         };
 
-        // Check argument count (preserve declared return nullability on arity mismatch)
-        if (args.len != func.param_nullability.len) {
-            return NullableType.init(func.return_type, func.return_nullability);
-        }
-
-        // Check each parameter
-        for (args, func.param_nullability, 0..) |arg_null, expected_null, i| {
+        // Check every supplied argument that corresponds to a declared parameter,
+        // even when arity differs (e.g. optional/default/variadic args).
+        const check_count = @min(args.len, func.param_nullability.len);
+        for (args[0..check_count], func.param_nullability[0..check_count], 0..) |arg_null, expected_null, i| {
             if (expected_null == .NonNull and arg_null != .NonNull) {
                 try self.addError(.{
                     .kind = .NullableArgument,
@@ -291,7 +337,8 @@ pub const NullSafetyTracker = struct {
         return NullableType.init(func.return_type, func.return_nullability);
     }
 
-    /// Check conditional with null check
+    /// Check conditional with null check (`is_null_check == true` means proven non-null;
+    /// `is_null_check == false` means false branch where value is narrowed to `.Null`).
     pub fn checkNullConditional(
         self: *NullSafetyTracker,
         var_name: []const u8,
@@ -302,6 +349,8 @@ pub const NullSafetyTracker = struct {
 
         if (is_null_check) {
             try self.recordNullCheck(var_name);
+        } else {
+            try self.setNullability(var_name, .Null);
         }
     }
 
