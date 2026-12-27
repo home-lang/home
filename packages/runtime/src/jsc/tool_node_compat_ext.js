@@ -11337,6 +11337,80 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     // 20a. Readable.prototype[Symbol.asyncIterator], .iterator(), [Symbol.asyncDispose]
     function makeReadableAsyncIterator(readable, options) {
       const destroyOnReturn = !options || options.destroyOnReturn !== false;
+      const useReadPull = readable instanceof Readable && readable.read === Readable.prototype.read && readable._fd === undefined && readable.session === undefined;
+      if (useReadPull) {
+        let ended = Boolean(readable.readableEnded);
+        let closed = Boolean(readable.closed);
+        let err = readable.errored || null;
+        let wake = null;
+        let cleaned = false;
+        const notify = () => { if (wake) { const w = wake; wake = null; w(); } };
+        const onReadable = () => notify();
+        const onEnd = () => { ended = true; notify(); };
+        const onError = (e) => { if (err === null) err = e; closed = true; notify(); };
+        const onClose = () => { closed = true; notify(); };
+        const cleanup = () => {
+          if (cleaned) return;
+          cleaned = true;
+          readable.removeListener('readable', onReadable);
+          readable.removeListener('end', onEnd);
+          readable.removeListener('error', onError);
+          readable.removeListener('close', onClose);
+          if (readable.destroyed && !readable.closed && readable.errored) {
+            readable.once('error', () => {});
+          }
+        };
+        if (!ended && !closed) {
+          readable.on('readable', onReadable);
+          readable.once('end', onEnd);
+          readable.once('error', onError);
+          readable.once('close', onClose);
+        } else {
+          cleaned = true;
+        }
+        return {
+          async next() {
+            while (true) {
+              if (err !== null || readable.errored) {
+                const e = err || readable.errored;
+                err = null;
+                cleanup();
+                throw e;
+              }
+              const value = readable.read();
+              if (value !== null) {
+                return { value, done: false };
+              }
+              if (err !== null || readable.errored) {
+                const e = err || readable.errored;
+                err = null;
+                cleanup();
+                throw e;
+              }
+              if (ended || closed || readable.readableEnded || readable.closed) {
+                cleanup();
+                return { value: undefined, done: true };
+              }
+              await new Promise((r) => { wake = r; });
+            }
+          },
+          async return(value) {
+            cleanup();
+            if (destroyOnReturn && !readable.destroyed && typeof readable.destroy === 'function') {
+              readable.destroy();
+            }
+            return { value, done: true };
+          },
+          async throw(e) {
+            cleanup();
+            if (destroyOnReturn && !readable.destroyed && typeof readable.destroy === 'function') {
+              readable.destroy(e);
+            }
+            throw e;
+          },
+          [Symbol.asyncIterator]() { return this; },
+        };
+      }
       const chunks = [];
       let ended = Boolean(readable.readableEnded);
       let closed = Boolean(readable.closed);
@@ -12465,8 +12539,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             readableObjectMode: Boolean(r.readableObjectMode),
             writableObjectMode: Boolean(w.writableObjectMode),
             read() { if (typeof r.resume === 'function') r.resume(); },
-            write(chunk, enc, cb) { w.write(chunk, enc, cb); },
-            final(cb) { w.end(cb); },
+            write(chunk, enc, cb) { if (w.destroyed) { cb(); return; } w.write(chunk, enc, cb); },
+            final(cb) { if (w.destroyed) { cb(); return; } w.end(cb); },
             destroy(err, cb) {
               if (typeof r.destroy === 'function') r.destroy(err);
               if (typeof w.destroy === 'function') w.destroy(err);
@@ -12564,7 +12638,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               output.write(res);
             }
             output.end();
-          }).catch((e) => output.destroy(e));
+          }).catch((e) => {
+            if (!d.destroyed) d.destroy(e);
+            else if (!output.destroyed) output.destroy(e);
+          });
         };
         const d = Duplex.from({ readable: output, writable: input });
         if (isAsyncFn && !isGen) {
@@ -12600,7 +12677,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       for (let i = 0; i < stages.length - 1; i++) {
         stages[i].pipe(stages[i + 1]);
-        stages[i].on('error', (e) => stages[stages.length - 1].destroy(e));
       }
       const head = stages[0];
       const tail = stages[stages.length - 1];
@@ -12611,11 +12687,34 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         readableObjectMode: Boolean(tail.readableObjectMode),
         writableObjectMode: Boolean(head.writableObjectMode),
         read() { if (isReadableTail && typeof tail.resume === 'function') tail.resume(); },
-        write(chunk, enc, cb) { if (isWritableHead) head.write(chunk, enc, cb); else cb(); },
-        final(cb) { if (isWritableHead) head.end(cb); else cb(); },
+        write(chunk, enc, cb) { if (isWritableHead && !head.destroyed) head.write(chunk, enc, cb); else cb(); },
+        final(cb) {
+          if (!isWritableHead) { cb(); return; }
+          if (!isReadableTail && tail !== head) {
+            let done = false;
+            const finishDone = (err) => {
+              if (done) return;
+              done = true;
+              tail.removeListener('finish', onTailDone);
+              tail.removeListener('end', onTailDone);
+              tail.removeListener('error', finishDone);
+              cb(err);
+            };
+            const onTailDone = () => finishDone();
+            tail.once('finish', onTailDone);
+            if (tail._isAsyncSinkFn) tail.once('end', onTailDone);
+            tail.once('error', finishDone);
+            head.end();
+          } else {
+            head.end(cb);
+          }
+        },
         destroy(err, cb) {
+          for (let i = 0; i < stages.length - 1; i++) {
+            if (typeof stages[i].unpipe === 'function') stages[i].unpipe(stages[i + 1]);
+          }
           for (let i = 0; i < stages.length; i++) {
-            if (typeof stages[i].destroy === 'function') stages[i].destroy(err);
+            if (typeof stages[i].destroy === 'function' && !stages[i].destroyed) stages[i].destroy(err);
           }
           cb(err);
         },
@@ -12627,15 +12726,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         tail.once('end', () => composed.push(null));
       } else {
         tail.once('end', () => {
-          composed.emit('finish');
+          if (!composed.writableFinished) composed.emit('finish');
           if (!composed.destroyed) composed.destroy();
         });
         tail.once('finish', () => {
           if (!composed.writableFinished) composed.emit('finish');
         });
       }
-      tail.once('error', (e) => composed.destroy(e));
-      head.once('error', (e) => composed.destroy(e));
+      const onStageErr = (e) => {
+        for (let i = 0; i < stages.length - 1; i++) {
+          if (typeof stages[i].unpipe === 'function') stages[i].unpipe(stages[i + 1]);
+        }
+        if (!composed.destroyed) composed.destroy(e);
+      };
+      for (let i = 0; i < stages.length; i++) {
+        stages[i].once('error', onStageErr);
+      }
       return composed;
     };
 
@@ -22555,11 +22661,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const pfxItems = Array.isArray(opts.pfx) ? opts.pfx : [opts.pfx];
           const keyBagOid = Buffer.from([0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x0c, 0x0a, 0x01, 0x01]);
           const shroudedKeyBagOid = Buffer.from([0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x0c, 0x0a, 0x01, 0x02]);
+          const rc2CbcOid = Buffer.from([0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x03, 0x02]);
           for (let i = 0; i < pfxItems.length; i++) {
             const rawItem = pfxItems[i];
             const val = (rawItem && typeof rawItem === 'object' && !ArrayBuffer.isView(rawItem) && rawItem.buf !== undefined) ? rawItem.buf : rawItem;
             const buf = typeof val === 'string' ? Buffer.from(val) : (ArrayBuffer.isView(val) ? Buffer.from(val.buffer, val.byteOffset, val.byteLength) : null);
             if (buf && buf.byteLength >= 4 && buf[0] === 0x30) {
+              if (buf.indexOf(rc2CbcOid) !== -1) {
+                throw nodeErr('ERR_CRYPTO_UNSUPPORTED_OPERATION', 'Unsupported PKCS12 PFX data', Error);
+              }
               if (buf.indexOf(keyBagOid) === -1 && buf.indexOf(shroudedKeyBagOid) === -1) {
                 throw new Error('Unable to load private key from PFX data');
               }
@@ -22678,6 +22788,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           ]);
           const OPENSSL_CIPHER_RE = /^(?:@SECLEVEL=\d+|(?:DEFAULT|HIGH|MEDIUM|LOW|ALL|COMPLEMENTOFDEFAULT|COMPLEMENTOFALL|STRENGTH|SUITEB128|SUITEB128ONLY|SUITEB192|SSLv3|TLSv1(?:\.[023])?)(?:@SECLEVEL=\d+)?|(?:[kae]?(?:ECDHE|ECDH|EECDH|DHE|EDH|DH[rd]?|RSA|DSS|ECDSA|PSK|ECDHEPSK|DHEPSK|RSAPSK|SRP|GOST(?:01)?|NULL|ADH|AECDH)|AES(?:128|256)?(?:GCM|CCM8?)?|CHACHA20|POLY1305|CAMELLIA(?:128|256)?|ARIA(?:128|256)?|SEED|IDEA|3DES|DES|RC4|RC2|CBC|GCM|CCM8?|EXP(?:ORT)?|MD5|SHA(?:1|256|384|512)?)(?:[-+@](?:[kae]?(?:ECDHE|ECDH|EECDH|DHE|EDH|DH[rd]?|RSA|DSS|ECDSA|PSK|SRP|NULL|ADH|AECDH)|AES(?:128|256)?(?:GCM|CCM8?)?|CHACHA20|POLY1305|CAMELLIA(?:128|256)?|ARIA(?:128|256)?|SEED|IDEA|3DES|DES|RC4|RC2|CBC|GCM|CCM8?|EXP(?:ORT)?|MD5|SHA(?:1|256|384|512)?|HIGH|MEDIUM|LOW|DEFAULT|ALL|SECLEVEL=\d+))*)$/;
           const parts = this.ciphers.split(/[:,\s]+/).filter(Boolean);
+          if (parts.length === 0) {
+            throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'options.ciphers' is invalid. Received '${this.ciphers}'`, TypeError);
+          }
           let hasPositiveMatch = false;
           for (let i = 0; i < parts.length; i++) {
             const rawPart = parts[i];
@@ -22696,6 +22809,23 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             err.library = 'SSL routines';
             err.reason = 'no cipher match';
             throw err;
+          }
+        }
+        const allowSmallKey = typeof this.ciphers === 'string' && /@SECLEVEL=0(?:\b|$)/i.test(this.ciphers);
+        if (!allowSmallKey && this.key.length > 0 && builtins.crypto && typeof builtins.crypto.createPrivateKey === 'function') {
+          for (let ki = 0; ki < this.key.length; ki++) {
+            try {
+              const ko = builtins.crypto.createPrivateKey(this.key[ki]);
+              if (ko && ko.asymmetricKeyType === 'rsa' && ko.asymmetricKeyDetails && ko.asymmetricKeyDetails.modulusLength < 1024) {
+                const err = new Error('error:0A00018F:SSL routines::ee key too small');
+                err.code = 'ERR_SSL_EE_KEY_TOO_SMALL';
+                err.library = 'SSL routines';
+                err.reason = 'ee key too small';
+                throw err;
+              }
+            } catch (e) {
+              if (e && e.code === 'ERR_SSL_EE_KEY_TOO_SMALL') throw e;
+            }
           }
         }
         this.ecdhCurve = (opts.ecdhCurve !== undefined && opts.ecdhCurve !== null) ? opts.ecdhCurve : 'auto';

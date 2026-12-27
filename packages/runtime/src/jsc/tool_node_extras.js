@@ -3739,6 +3739,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       ? (algorithm.additionalData instanceof ArrayBuffer ? new Uint8Array(algorithm.additionalData) : toBytes(algorithm.additionalData))
       : new Uint8Array(0);
     const cipherU8 = new Uint8Array(cipher.buffer, cipher.byteOffset, cipher.byteLength);
+    if (cipherU8.byteLength < tagLength / 8) {
+      throw subtleErr('The provided data is too small', 'OperationError');
+    }
     const res = (iv.byteLength === 12 && tagLength === 128 && typeof nativeAesGcm === 'function')
       ? nativeAesGcm(false, key._raw, iv, aad, cipherU8)
       : aesGcmGeneral(false, key._raw, iv, aad, cipherU8, tagLength / 8);
