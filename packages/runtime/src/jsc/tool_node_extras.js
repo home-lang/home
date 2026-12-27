@@ -1870,8 +1870,13 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         pathname, path: (pathname || '') + (search || ''), href: urlStr,
       };
     }
-    const queryRaw = parsed.search ? parsed.search.slice(1) : null;
+    const rawBeforeHash = urlStr.split('#')[0];
+    const hasBareQ = !parsed.search && rawBeforeHash.includes('?');
+    const searchOut = parsed.search || (hasBareQ ? '?' : null);
+    const queryRaw = parsed.search ? parsed.search.slice(1) : (hasBareQ ? '' : null);
     const auth = parsed.username ? (parsed.password ? `${parsed.username}:${parsed.password}` : parsed.username) : null;
+    const pathOut = parsed.pathname + (searchOut || '');
+    const hrefOut = hasBareQ ? (parsed.href.includes('#') ? parsed.href.replace('#', '?#') : parsed.href + '?') : parsed.href;
     return {
       protocol: parsed.protocol,
       slashes: urlStr.includes('://'),
@@ -1880,11 +1885,11 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       port: parsed.port || null,
       hostname: parsed.hostname || null,
       hash: parsed.hash || null,
-      search: parsed.search || null,
+      search: searchOut,
       query: parseQueryString ? qsParse(queryRaw || '') : queryRaw,
       pathname: parsed.pathname,
-      path: parsed.pathname + parsed.search,
-      href: parsed.href,
+      path: pathOut,
+      href: hrefOut,
     };
   };
   function formatReceivedType(val) {
@@ -1898,7 +1903,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     return ` Received type ${typeof val} (${String(val)})`;
   }
   urlApi.format = function formatUrl(urlObj, options) {
-    if (typeof urlObj === 'string') return urlObj;
+    if (typeof urlObj === 'string') urlObj = urlApi.parse(urlObj);
     if (urlObj === null || typeof urlObj !== 'object') {
       argError('ERR_INVALID_ARG_TYPE', 'The "urlObject" argument must be one of type Object or string.' + formatReceivedType(urlObj));
     }
@@ -1951,6 +1956,34 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     const URLCtor = urlApi.URL || globalThis.URL;
     if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(from)) {
       return new URLCtor(to, from).href;
+    }
+    if (!from.startsWith('/') && !to.startsWith('/') && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(to)) {
+      if (to === '') return from;
+      if (to.startsWith('#')) return from.split('#')[0] + to;
+      if (to.startsWith('?')) return from.split(/[?#]/)[0] + to;
+      const fromPath = from.split(/[?#]/)[0];
+      const toHashIdx = to.indexOf('#');
+      const toQueryIdx = to.indexOf('?');
+      const toSuffixIdx = toQueryIdx >= 0 && (toHashIdx < 0 || toQueryIdx < toHashIdx) ? toQueryIdx : toHashIdx;
+      const toPath = toSuffixIdx >= 0 ? to.slice(0, toSuffixIdx) : to;
+      const toSuffix = toSuffixIdx >= 0 ? to.slice(toSuffixIdx) : '';
+      const baseSegs = fromPath.split('/');
+      baseSegs.pop();
+      const relSegs = toPath.split('/');
+      const trailingSlash = toPath.endsWith('/') || toPath === '.' || toPath === '..' || toPath.endsWith('/.') || toPath.endsWith('/..');
+      const out = [];
+      for (const s of baseSegs.concat(relSegs)) {
+        if (s === '' || s === '.') continue;
+        if (s === '..') {
+          if (out.length > 0 && out[out.length - 1] !== '..') out.pop();
+          else out.push('..');
+        } else {
+          out.push(s);
+        }
+      }
+      let joined = out.join('/');
+      if (trailingSlash && joined.length > 0 && !joined.endsWith('/')) joined += '/';
+      return joined + toSuffix;
     }
     const SENTINEL = 'http://__home_rel_resolve__.invalid';
     const base = from.startsWith('/') ? `${SENTINEL}${from}` : `${SENTINEL}/${from}`;
