@@ -324,9 +324,12 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (buf === null) {
         this._ended = true;
         this.complete = true;
-        this._flushData();
-        if (this._chunks.length === 0) {
-          this._emitEnd();
+        if (this._flowing && !this._paused) {
+          this._flushData();
+        } else if (this._chunks.length === 0 && this.listenerCount('readable') > 0) {
+          queueMicrotask(() => {
+            if (!this.destroyed && !this.readableEnded) this.emit('readable');
+          });
         }
         return;
       }
@@ -411,7 +414,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           this._flowing = true;
           queueMicrotask(() => this._flushData());
         }
-      } else if (ev === 'readable' && this._chunks.length > 0) {
+      } else if (ev === 'readable' && (this._chunks.length > 0 || (this._ended && !this.readableEnded))) {
         queueMicrotask(() => this.emit('readable'));
       }
       return this;
@@ -1782,8 +1785,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       socket.on('end', () => {
         if (activeDecoder) activeDecoder.eof();
       });
+      let emittingClientErrorOnSock = false;
       socket.on('error', (err) => {
-        if (!detached && socket.listenerCount('error') <= 1) {
+        if (!emittingClientErrorOnSock && !detached && socket.listenerCount('error') <= 1) {
           handleClientError(err);
         }
       });
@@ -1794,9 +1798,18 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         } else if (!socket.destroyed) {
           if (err && err.code === 'HPE_HEADER_OVERFLOW') {
             socket.end('HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n');
-            if (socket.listenerCount('error') > 0) socket.emit('error', err);
+            if (socket.listenerCount('error') > 1) {
+              emittingClientErrorOnSock = true;
+              try { socket.emit('error', err); } finally { emittingClientErrorOnSock = false; }
+            }
           } else {
-            socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+            socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n', () => {
+              if (!socket.destroyed) socket.destroy();
+            });
+            if (err && socket.listenerCount('error') > 1) {
+              emittingClientErrorOnSock = true;
+              try { socket.emit('error', err); } finally { emittingClientErrorOnSock = false; }
+            }
           }
         }
       };
@@ -1872,7 +1885,33 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             return;
           }
           if (headEnd === -1) {
-            if (rawBuf.byteLength > 0) armHeadersTimer();
+            if (rawBuf.byteLength > 0) {
+              const firstByte = rawBuf[0];
+              if (firstByte === 0x0d || firstByte === 0x0a) {
+                const pkt = rawBuf;
+                rawBuf = EMPTY_BUF;
+                const badErr = makeErr('HPE_INVALID_METHOD', 'Parse Error: Invalid method encountered');
+                badErr.bytesParsed = 0;
+                badErr.rawPacket = pkt;
+                handleClientError(badErr);
+                return;
+              }
+              const nlIdx = rawBuf.indexOf(0x0a);
+              if (nlIdx !== -1) {
+                const peekLine = rawBuf.subarray(0, nlIdx).toString('latin1').replace(/\r$/, '');
+                const peekParts = peekLine.split(' ');
+                if (peekParts.length !== 3 || !peekParts[2].startsWith('HTTP/') || !METHODS.includes(peekParts[0])) {
+                  const pkt = rawBuf;
+                  rawBuf = EMPTY_BUF;
+                  const badErr = makeErr('HPE_INVALID_METHOD', 'Parse Error: Invalid method encountered');
+                  badErr.bytesParsed = 1;
+                  badErr.rawPacket = pkt;
+                  handleClientError(badErr);
+                  return;
+                }
+              }
+              armHeadersTimer();
+            }
             break;
           }
 
@@ -2044,6 +2083,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             responsePending = false;
             activeReq = null;
             activeRes = null;
+            if (req && !req._flowing && !req.readableEnded && !req.destroyed && req._ended && req.listenerCount('readable') === 0) {
+              req.resume();
+            }
             keepAliveAfter = res.shouldKeepAlive;
             if (!keepAliveAfter || !this.listening) {
               socket.end();
@@ -2059,6 +2101,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           };
 
           let deferredBodyErr = null;
+          let deferEmptyEnd = false;
           if (mode === 'none') {
             activeDecoder = null;
             if (
@@ -2071,7 +2114,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
               req._destroyed = true;
               req.complete = true;
             } else {
-              req._pushChunk(null);
+              deferEmptyEnd = true;
             }
           } else {
             const dec = createBodyDecoder(mode, cl, req, null);
@@ -2109,6 +2152,10 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             }
           } else {
             this.emit('request', req, res);
+          }
+
+          if (deferEmptyEnd) {
+            req._pushChunk(null);
           }
 
           if (deferredBodyErr) {
@@ -3864,11 +3911,28 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     }
   }
 
+  let emittedHttpDebugWarn = false;
+  function maybeWarnHttpDebug() {
+    if (emittedHttpDebugWarn) return;
+    const raw = globalThis.process && globalThis.process.env && globalThis.process.env.NODE_DEBUG;
+    if (typeof raw === 'string' && raw.split(/[,\s]+/).some((t) => t.toLowerCase() === 'http')) {
+      emittedHttpDebugWarn = true;
+      if (typeof globalThis.process.emitWarning === 'function') {
+        globalThis.process.emitWarning(
+          "Setting the NODE_DEBUG environment variable to 'http' can expose sensitive data (such as passwords, tokens and authentication headers) in the resulting log.",
+          'SecurityWarning'
+        );
+      }
+    }
+  }
+
   function createServer(opts, listener) {
+    maybeWarnHttpDebug();
     return new HttpServerImpl(opts, listener);
   }
 
   function request(input, options, cb) {
+    maybeWarnHttpDebug();
     return new ClientRequest(input, options, cb);
   }
 

@@ -3248,6 +3248,16 @@
       if (o.stderr !== undefined) stderrMode = o.stderr;
     }
 
+    const resolveStdioFd = (m) => {
+      if (typeof m === 'number' && Number.isInteger(m) && m >= 0) return m;
+      if (m && typeof m === 'object' && typeof m.fd === 'number' && Number.isInteger(m.fd) && m.fd >= 0) return m.fd;
+      return -1;
+    };
+    const outTargetFd = resolveStdioFd(stdoutMode);
+    if (outTargetFd >= 0) stdoutMode = 'pipe';
+    const errTargetFd = resolveStdioFd(stderrMode);
+    if (errTargetFd >= 0) stderrMode = 'pipe';
+
     const nativeOpts = {
       cwd: o.cwd ? String(o.cwd) : undefined,
       stdin: stdinMode,
@@ -3263,15 +3273,15 @@
     const wantsPipes = stdinMode === 'pipe' || stdoutMode === 'pipe' || stderrMode === 'pipe';
     if (o.detached && !wantsPipes) {
       const dpid = spawnDetachedNative(JSON.stringify(argv), JSON.stringify(nativeOpts));
-      return { detached: true, pid: dpid, stdinFd: -1, stdoutFd: -1, stderrFd: -1 };
+      return { detached: true, pid: dpid, stdinFd: -1, stdoutFd: -1, stderrFd: -1, outTargetFd: -1, errTargetFd: -1 };
     }
 
     const started = spawnAsyncNative(JSON.stringify(argv), JSON.stringify(nativeOpts));
     if (!started) throw new Error(`Failed to spawn process: ${argv[0]}`);
     if (started.error) {
-      return { error: started.error, errno: started.errno, detached: false, pid: undefined, stdinFd: -1, stdoutFd: -1, stderrFd: -1 };
+      return { error: started.error, errno: started.errno, detached: false, pid: undefined, stdinFd: -1, stdoutFd: -1, stderrFd: -1, outTargetFd: -1, errTargetFd: -1 };
     }
-    return { detached: false, pid: started.pid, stdinFd: started.stdinFd, stdoutFd: started.stdoutFd, stderrFd: started.stderrFd };
+    return { detached: false, pid: started.pid, stdinFd: started.stdinFd, stdoutFd: started.stdoutFd, stderrFd: started.stderrFd, outTargetFd, errTargetFd };
   }
 
   function makeSpawnError(code, errno, command, args) {
@@ -3639,8 +3649,32 @@
 
     ee.pid = info.pid;
     ee.stdin = info.stdinFd >= 0 ? createWritablePipe(info.stdinFd) : null;
-    ee.stdout = info.stdoutFd >= 0 ? createPipeStream(info.stdoutFd) : null;
-    ee.stderr = info.stderrFd >= 0 ? createPipeStream(info.stderrFd) : null;
+    const rawStdoutPipe = info.stdoutFd >= 0 ? createPipeStream(info.stdoutFd) : null;
+    const rawStderrPipe = info.stderrFd >= 0 ? createPipeStream(info.stderrFd) : null;
+    if (rawStdoutPipe && info.outTargetFd >= 0) {
+      const targetFd = info.outTargetFd;
+      rawStdoutPipe.on('data', (chunk) => {
+        const fsMod = builtins && builtins.fs;
+        if (fsMod && typeof fsMod.writeSync === 'function') {
+          try { fsMod.writeSync(targetFd, chunk); } catch {}
+        }
+      });
+      ee.stdout = null;
+    } else {
+      ee.stdout = rawStdoutPipe;
+    }
+    if (rawStderrPipe && info.errTargetFd >= 0) {
+      const targetFd = info.errTargetFd;
+      rawStderrPipe.on('data', (chunk) => {
+        const fsMod = builtins && builtins.fs;
+        if (fsMod && typeof fsMod.writeSync === 'function') {
+          try { fsMod.writeSync(targetFd, chunk); } catch {}
+        }
+      });
+      ee.stderr = null;
+    } else {
+      ee.stderr = rawStderrPipe;
+    }
     ee.stdio = [ee.stdin, ee.stdout, ee.stderr];
 
     if (info.detached) {
@@ -3671,8 +3705,8 @@
       _signalCode: null,
       _signalNumber: 0,
       _referenced: true,
-      _stdoutPipe: ee.stdout,
-      _stderrPipe: ee.stderr,
+      _stdoutPipe: rawStdoutPipe,
+      _stderrPipe: rawStderrPipe,
       _onExit(code, sig) {
         clearAux();
         if (sig === null && lastKillSig && code === 128 + lastKillSig.num) {

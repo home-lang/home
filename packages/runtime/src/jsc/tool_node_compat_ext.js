@@ -31199,16 +31199,26 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   // Ensure process.stdout and process.stderr expose EventEmitter and stream lifecycle methods in compat mode.
   if (typeof process !== 'undefined' && process && typeof EventEmitter === 'function') {
     const WritableCtor = builtins.stream && typeof builtins.stream.Writable === 'function' ? builtins.stream.Writable : null;
+    if (WritableCtor && !WritableCtor.__homeStdioHasInstancePatched) {
+      WritableCtor.__homeStdioHasInstancePatched = true;
+      const fnHasInstance = Function.prototype[Symbol.hasInstance];
+      try {
+        Object.defineProperty(WritableCtor, Symbol.hasInstance, {
+          configurable: true,
+          value(inst) {
+            if (this === WritableCtor && inst && (inst === process.stdout || inst === process.stderr)) return true;
+            return fnHasInstance.call(this, inst);
+          },
+        });
+      } catch {}
+    }
     for (const streamName of ['stdout', 'stderr']) {
       const st = process[streamName];
       if (st && typeof st === 'object') {
-        if (WritableCtor && !(st instanceof WritableCtor)) {
-          try { Object.setPrototypeOf(st, WritableCtor.prototype); } catch {}
-        }
-        if (st.readable === undefined || !Object.prototype.hasOwnProperty.call(st, 'readable')) {
+        if (!Object.prototype.hasOwnProperty.call(st, 'readable')) {
           try { Object.defineProperty(st, 'readable', { value: false, writable: true, configurable: true, enumerable: true }); } catch {}
         }
-        if (st.writable === undefined || !Object.prototype.hasOwnProperty.call(st, 'writable')) {
+        if (!Object.prototype.hasOwnProperty.call(st, 'writable')) {
           try { Object.defineProperty(st, 'writable', { value: true, writable: true, configurable: true, enumerable: true }); } catch {}
         }
         if (typeof st.on !== 'function') {
