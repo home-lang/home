@@ -8628,6 +8628,304 @@ pub export fn __home_rt_util_format(fmt_opt: ?*const SimpleStr, args_opt: ?*cons
     return strCopyNursery(out.items);
 }
 
+pub const AotX25519Key = struct {
+    kp: std.crypto.dh.X25519.KeyPair,
+};
+
+pub export fn __home_rt_crypto_x25519_keygen() callconv(.c) ?*AotX25519Key {
+    var seed: [32]u8 = undefined;
+    fillCsprngBytes(&seed);
+    const kp = std.crypto.dh.X25519.KeyPair.generateDeterministic(seed) catch return null;
+    const obj = std.heap.c_allocator.create(AotX25519Key) catch return null;
+    obj.* = .{ .kp = kp };
+    return obj;
+}
+
+pub export fn __home_rt_crypto_x25519_dh(priv_opt: ?*const AotX25519Key, pub_opt: ?*const AotX25519Key) callconv(.c) ?*PackedArray {
+    const priv = priv_opt orelse return __home_rt_packed_arr_new(0);
+    const pubk = pub_opt orelse return __home_rt_packed_arr_new(0);
+    const shared = std.crypto.dh.X25519.scalarmult(priv.kp.secret_key, pubk.kp.public_key) catch return __home_rt_packed_arr_new(0);
+    const arr = __home_rt_packed_arr_new(32) orelse return null;
+    for (shared) |b| _ = __home_rt_packed_arr_push(arr, b);
+    return arr;
+}
+
+pub const AotHashState = struct {
+    alg: i64,
+    is_hmac: bool,
+    key: std.ArrayListUnmanaged(u8) = .empty,
+    data: std.ArrayListUnmanaged(u8) = .empty,
+};
+
+pub export fn __home_rt_crypto_hash_new(alg: i64) callconv(.c) ?*AotHashState {
+    const st = std.heap.c_allocator.create(AotHashState) catch return null;
+    st.* = .{ .alg = alg, .is_hmac = false };
+    return st;
+}
+
+pub export fn __home_rt_crypto_hmac_new_str(alg: i64, key_opt: ?*const SimpleStr) callconv(.c) ?*AotHashState {
+    const st = std.heap.c_allocator.create(AotHashState) catch return null;
+    st.* = .{ .alg = alg, .is_hmac = true };
+    if (key_opt) |ks| st.key.appendSlice(std.heap.c_allocator, ks.slice()) catch {};
+    return st;
+}
+
+pub export fn __home_rt_crypto_hmac_new_buf(alg: i64, key_opt: ?*const PackedArray) callconv(.c) ?*AotHashState {
+    const st = std.heap.c_allocator.create(AotHashState) catch return null;
+    st.* = .{ .alg = alg, .is_hmac = true };
+    if (key_opt) |kb| {
+        const n: usize = @intCast(kb.len);
+        if (kb.data) |kd| {
+            st.key.ensureUnusedCapacity(std.heap.c_allocator, n) catch {};
+            for (0..n) |i| st.key.append(std.heap.c_allocator, @truncate(kd[i])) catch {};
+        }
+    }
+    return st;
+}
+
+pub export fn __home_rt_crypto_hash_update_str(ctx_opt: ?*AotHashState, s_opt: ?*const SimpleStr) callconv(.c) ?*AotHashState {
+    const st = ctx_opt orelse return null;
+    if (s_opt) |s| st.data.appendSlice(std.heap.c_allocator, s.slice()) catch {};
+    return st;
+}
+
+pub export fn __home_rt_crypto_hash_update_buf(ctx_opt: ?*AotHashState, buf_opt: ?*const PackedArray) callconv(.c) ?*AotHashState {
+    const st = ctx_opt orelse return null;
+    if (buf_opt) |b| {
+        const n: usize = @intCast(b.len);
+        if (b.data) |bd| {
+            st.data.ensureUnusedCapacity(std.heap.c_allocator, n) catch {};
+            for (0..n) |i| st.data.append(std.heap.c_allocator, @truncate(bd[i])) catch {};
+        }
+    }
+    return st;
+}
+
+fn computeHashStateDigest(st: *const AotHashState, out_buf: *[64]u8) []const u8 {
+    const msg = st.data.items;
+    if (st.is_hmac) {
+        const key = st.key.items;
+        return switch (st.alg) {
+            1 => blk: {
+                std.crypto.auth.hmac.sha2.HmacSha512.create(out_buf[0..64], msg, key);
+                break :blk out_buf[0..64];
+            },
+            2 => blk: {
+                std.crypto.auth.hmac.sha2.HmacSha384.create(out_buf[0..48], msg, key);
+                break :blk out_buf[0..48];
+            },
+            3 => blk: {
+                std.crypto.auth.hmac.HmacSha1.create(out_buf[0..20], msg, key);
+                break :blk out_buf[0..20];
+            },
+            4 => blk: {
+                std.crypto.auth.hmac.HmacMd5.create(out_buf[0..16], msg, key);
+                break :blk out_buf[0..16];
+            },
+            else => blk: {
+                std.crypto.auth.hmac.sha2.HmacSha256.create(out_buf[0..32], msg, key);
+                break :blk out_buf[0..32];
+            },
+        };
+    }
+    return switch (st.alg) {
+        1 => blk: {
+            std.crypto.hash.sha2.Sha512.hash(msg, out_buf[0..64], .{});
+            break :blk out_buf[0..64];
+        },
+        2 => blk: {
+            std.crypto.hash.sha2.Sha384.hash(msg, out_buf[0..48], .{});
+            break :blk out_buf[0..48];
+        },
+        3 => blk: {
+            std.crypto.hash.Sha1.hash(msg, out_buf[0..20], .{});
+            break :blk out_buf[0..20];
+        },
+        4 => blk: {
+            std.crypto.hash.Md5.hash(msg, out_buf[0..16], .{});
+            break :blk out_buf[0..16];
+        },
+        else => blk: {
+            std.crypto.hash.sha2.Sha256.hash(msg, out_buf[0..32], .{});
+            break :blk out_buf[0..32];
+        },
+    };
+}
+
+pub export fn __home_rt_crypto_hash_digest_fmt(ctx_opt: ?*const AotHashState, enc: i64) callconv(.c) ?*SimpleStr {
+    const st = ctx_opt orelse return __home_rt_str_from_lit("", 0);
+    var raw: [64]u8 = undefined;
+    const digest = computeHashStateDigest(st, &raw);
+    return formatDigestBytes(digest, enc);
+}
+
+pub export fn __home_rt_crypto_hash_digest_buf(ctx_opt: ?*const AotHashState) callconv(.c) ?*PackedArray {
+    const st = ctx_opt orelse return __home_rt_packed_arr_new(0);
+    var raw: [64]u8 = undefined;
+    const digest = computeHashStateDigest(st, &raw);
+    const arr = __home_rt_packed_arr_new(@intCast(digest.len)) orelse return null;
+    for (digest) |b| _ = __home_rt_packed_arr_push(arr, b);
+    return arr;
+}
+
+fn hexNibble(c: u8) ?u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return null;
+}
+
+pub export fn __home_rt_buf_write_enc(buf_opt: ?*PackedArray, s_opt: ?*const SimpleStr, off_raw: i64, len_raw: i64, enc: i64) callconv(.c) i64 {
+    const buf = buf_opt orelse return 0;
+    const sl = if (s_opt) |s| s.slice() else return 0;
+    const n: i64 = @intCast(buf.len);
+    if (off_raw < 0 or off_raw >= n) return 0;
+    const off: usize = @intCast(off_raw);
+    const avail: usize = @as(usize, @intCast(n)) - off;
+    const limit: usize = if (len_raw < 0) avail else @min(@as(usize, @intCast(len_raw)), avail);
+    if (limit == 0 or sl.len == 0) return 0;
+    const d = buf.data orelse return 0;
+    if (enc == 2) {
+        // hex
+        var written: usize = 0;
+        var i: usize = 0;
+        while (written < limit and i + 1 < sl.len) : (i += 2) {
+            const hi = hexNibble(sl[i]) orelse break;
+            const lo = hexNibble(sl[i + 1]) orelse break;
+            d[off + written] = (@as(u64, hi) << 4) | @as(u64, lo);
+            written += 1;
+        }
+        return @intCast(written);
+    }
+    if (enc == 3 or enc == 4) {
+        // base64 (3) / base64url (4)
+        const dec = __home_rt_u8_from_base64(s_opt, if (enc == 4) 1 else 0) orelse return 0;
+        const dn: usize = @intCast(dec.len);
+        const dd = dec.data orelse return 0;
+        const cnt = @min(dn, limit);
+        for (0..cnt) |i| d[off + i] = dd[i];
+        return @intCast(cnt);
+    }
+    if (enc == 1) {
+        // latin1 / binary / ascii: 1 byte per codepoint (low 8 bits)
+        var written: usize = 0;
+        var it = (std.unicode.Utf8View.init(sl) catch {
+            const cnt = @min(sl.len, limit);
+            for (0..cnt) |i| d[off + i] = sl[i];
+            return @intCast(cnt);
+        }).iterator();
+        while (written < limit) {
+            const cp = it.nextCodepoint() orelse break;
+            d[off + written] = @as(u8, @truncate(cp));
+            written += 1;
+        }
+        return @intCast(written);
+    }
+    // utf8: do not split multi-byte UTF-8 sequences when truncated at `limit`
+    var cnt = @min(sl.len, limit);
+    if (cnt < sl.len) {
+        while (cnt > 0 and (sl[cnt] & 0xC0) == 0x80) : (cnt -= 1) {}
+    }
+    for (0..cnt) |i| d[off + i] = sl[i];
+    return @intCast(cnt);
+}
+
+pub export fn __home_rt_util_strip_vt(s_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
+    const s = s_opt orelse return __home_rt_str_from_lit("", 0);
+    const sl = s.slice();
+    if (std.mem.indexOfScalar(u8, sl, 0x1B) == null) return @constCast(s);
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    defer out.deinit(std.heap.c_allocator);
+    var i: usize = 0;
+    while (i < sl.len) {
+        if (sl[i] == 0x1B and i + 1 < sl.len) {
+            const next = sl[i + 1];
+            if (next == '[') {
+                // CSI: ESC [ (0x30..0x3F)* (0x20..0x2F)* (0x40..0x7E)
+                var j = i + 2;
+                while (j < sl.len and sl[j] >= 0x30 and sl[j] <= 0x3F) : (j += 1) {}
+                while (j < sl.len and sl[j] >= 0x20 and sl[j] <= 0x2F) : (j += 1) {}
+                if (j < sl.len and sl[j] >= 0x40 and sl[j] <= 0x7E) {
+                    i = j + 1;
+                    continue;
+                }
+            } else if (next == ']') {
+                // OSC: ESC ] ... (BEL | ESC \)
+                var j = i + 2;
+                while (j < sl.len) : (j += 1) {
+                    if (sl[j] == 0x07) {
+                        i = j + 1;
+                        break;
+                    }
+                    if (sl[j] == 0x1B and j + 1 < sl.len and sl[j + 1] == '\\') {
+                        i = j + 2;
+                        break;
+                    }
+                } else {
+                    i = sl.len;
+                }
+                continue;
+            } else if (next >= 0x40 and next <= 0x7E) {
+                i += 2;
+                continue;
+            }
+        }
+        out.append(std.heap.c_allocator, sl[i]) catch {};
+        i += 1;
+    }
+    return strCopyNursery(out.items);
+}
+
+const MachVmStat64 = extern struct {
+    free_count: u32 = 0,
+    active_count: u32 = 0,
+    inactive_count: u32 = 0,
+    wire_count: u32 = 0,
+    zero_fill_count: u64 = 0,
+    reactivations: u64 = 0,
+    pageins: u64 = 0,
+    pageouts: u64 = 0,
+    faults: u64 = 0,
+    cow_faults: u64 = 0,
+    lookups: u64 = 0,
+    hits: u64 = 0,
+    purges: u64 = 0,
+    purgeable_count: u32 = 0,
+    speculative_count: u32 = 0,
+    decompressions: u64 = 0,
+    compressions: u64 = 0,
+    swapins: u64 = 0,
+    swapouts: u64 = 0,
+    compressor_page_count: u32 = 0,
+    throttled_count: u32 = 0,
+    external_page_count: u32 = 0,
+    internal_page_count: u32 = 0,
+    total_uncompressed_pages_in_compressor: u64 = 0,
+};
+
+extern "c" fn mach_host_self() u32;
+extern "c" fn host_statistics64(host_priv: u32, flavor: i32, info: *anyopaque, count: *u32) i32;
+
+pub export fn __home_rt_os_freemem() callconv(.c) i64 {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .macos) {
+        var page_sz: u64 = 0;
+        var psz_len: usize = @sizeOf(u64);
+        if (sysctlbyname("hw.pagesize", &page_sz, &psz_len, null, 0) != 0 or page_sz == 0) page_sz = 16384;
+        var vm: MachVmStat64 = .{};
+        var count: u32 = @sizeOf(MachVmStat64) / @sizeOf(u32);
+        if (host_statistics64(mach_host_self(), 4, &vm, &count) == 0) {
+            const avail = @as(u64, vm.free_count) * page_sz;
+            return @intCast(@min(avail, @as(u64, std.math.maxInt(i64))));
+        }
+        return 0;
+    }
+    const pages = sysconf(86); // _SC_AVPHYS_PAGES on Linux
+    const pgsz = sysconf(30); // _SC_PAGESIZE on Linux
+    if (pages > 0 and pgsz > 0) return @as(i64, @intCast(pages)) * @as(i64, @intCast(pgsz));
+    return 0;
+}
+
 // ---- 29 Feature-Gated Modular Builtin Shim Entrypoints (#109, `feature_mask.BUILTIN_SHIMS`) ----
 
 fn shimGate(rt: ?*AotRuntime, feat: fm.Feature) i64 {
@@ -9040,4 +9338,29 @@ test "AOT runtime multi-alg crypto hash/hmac, randomInt, timingSafeEqual, Uint8A
     _ = __home_rt_packed_arr_push(uargs, @intFromPtr(__home_rt_str_from_lit("3.5", 3)));
     _ = __home_rt_packed_arr_push(uargs, @intFromPtr(__home_rt_str_from_lit("extra", 5)));
     try testing.expectEqualStrings("hi home n=42 f=3.5 % extra", __home_rt_util_format(__home_rt_str_from_lit("hi %s n=%d f=%f %%", 18), uargs).?.slice());
+    // X25519 keygen/DH, stateful streaming Hash/HMAC, Buffer.write encoding, util.stripVTControlCharacters, os.freemem
+    const x_a = __home_rt_crypto_x25519_keygen().?;
+    const x_b = __home_rt_crypto_x25519_keygen().?;
+    const s_ab = __home_rt_crypto_x25519_dh(x_a, x_b).?;
+    const s_ba = __home_rt_crypto_x25519_dh(x_b, x_a).?;
+    try testing.expectEqual(@as(u64, 32), s_ab.len);
+    try testing.expectEqualStrings(__home_rt_u8_to_hex(s_ab).?.slice(), __home_rt_u8_to_hex(s_ba).?.slice());
+    const hst = __home_rt_crypto_hash_new(0).?;
+    _ = __home_rt_crypto_hash_update_str(hst, __home_rt_str_from_lit("hel", 3));
+    _ = __home_rt_crypto_hash_update_buf(hst, __home_rt_utf8_encode(__home_rt_str_from_lit("lo", 2)));
+    try testing.expectEqualStrings("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824", __home_rt_crypto_hash_digest_fmt(hst, 0).?.slice());
+    try testing.expectEqual(@as(u64, 32), __home_rt_crypto_hash_digest_buf(hst).?.len);
+    const hmst = __home_rt_crypto_hmac_new_buf(0, __home_rt_utf8_encode(__home_rt_str_from_lit("key", 3))).?;
+    _ = __home_rt_crypto_hash_update_str(hmst, __home_rt_str_from_lit("msg", 3));
+    try testing.expectEqualStrings("2d93cbc1be167bcb1637a4a23cbff01a7878f0c50ee833954ea5221bb1b8c628", __home_rt_crypto_hash_digest_fmt(hmst, 0).?.slice());
+    const wbuf = __home_rt_buf_alloc(6, 0x2e).?;
+    try testing.expectEqual(@as(i64, 2), __home_rt_buf_write_enc(wbuf, __home_rt_str_from_lit("4869", 4), 1, 4, 2));
+    try testing.expectEqual(@as(i64, 2), __home_rt_buf_write_enc(wbuf, __home_rt_str_from_lit("SGk=", 4), 3, 2, 3));
+    try testing.expectEqualStrings(".HiHi.", __home_rt_utf8_decode(wbuf).?.slice());
+    const u8buf = __home_rt_buf_alloc(4, 0x5f).?;
+    try testing.expectEqual(@as(i64, 2), __home_rt_buf_write_enc(u8buf, __home_rt_str_from_lit("hi€", 5), 0, 4, 0));
+    try testing.expectEqualStrings("hi__", __home_rt_utf8_decode(u8buf).?.slice());
+    const vt_in = "\x1b[31mhello\x1b[0m \x1b]0;title\x07world";
+    try testing.expectEqualStrings("hello world", __home_rt_util_strip_vt(__home_rt_str_from_lit(vt_in.ptr, vt_in.len)).?.slice());
+    try testing.expect(__home_rt_os_freemem() > 0);
 }
