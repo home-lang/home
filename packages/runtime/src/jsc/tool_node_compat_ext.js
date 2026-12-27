@@ -21954,8 +21954,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
 
     function getUnpackedSettings(buf) {
-      const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
-      if (b.length % 6 !== 0) throw nodeErr('ERR_HTTP2_INVALID_PACKED_SETTINGS_LENGTH', 'Packed settings length must be a multiple of 6', RangeError);
+      if (!Buffer.isBuffer(buf) && !(ArrayBuffer.isView(buf) && !(buf instanceof DataView))) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "buf" argument must be an instance of Buffer or TypedArray.', TypeError);
+      }
+      const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf.buffer, buf.byteOffset, buf.byteLength);
+      if (b.length % 6 !== 0) throw nodeErr('ERR_HTTP2_INVALID_PACKED_SETTINGS_LENGTH', 'Packed settings length must be a multiple of six', RangeError);
       const out = getDefaultSettings();
       for (let i = 0; i < b.length; i += 6) {
         const id = b.readUInt16BE(i);
@@ -21965,7 +21968,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         else if (id === 3) out.maxConcurrentStreams = val;
         else if (id === 4) out.initialWindowSize = val;
         else if (id === 5) out.maxFrameSize = val;
-        else if (id === 6) out.maxHeaderListSize = val;
+        else if (id === 6) { out.maxHeaderListSize = val; out.maxHeaderSize = val; }
+        else if (id === 8) out.enableConnectProtocol = val !== 0;
       }
       return out;
     }
@@ -23489,9 +23493,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
     function connectHttp2(authority, opts = {}, listener) {
       if (typeof opts === 'function') { listener = opts; opts = {}; }
+      if (opts !== undefined && (typeof opts !== 'object' || opts === null)) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+      }
+      opts = opts || {};
       const u = typeof authority === 'string' ? new URL(authority) : authority;
+      if (!u || typeof u !== 'object') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "authority" argument must be of type string or an instance of URL.', TypeError);
+      }
+      const proto = u.protocol || 'http:';
+      if (proto !== 'http:' && proto !== 'https:') {
+        throw nodeErr('ERR_HTTP2_UNSUPPORTED_PROTOCOL', `protocol "${proto}" is unsupported.`, Error);
+      }
       const host = u.hostname || '127.0.0.1';
-      const port = Number(u.port) || (u.protocol === 'https:' ? 443 : 80);
+      const port = Number(u.port) || (proto === 'https:' ? 443 : 80);
       const sock = typeof opts.createConnection === 'function'
         ? opts.createConnection(u, opts)
         : netMod.connect({ port, host, localAddress: opts.localAddress, localPort: opts.localPort });

@@ -6299,6 +6299,11 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       unref() { return this; }
       disconnect() { this.connected = false; }
       [Symbol.dispose]() {
+        if (this.exitCode === null && this.signalCode === null && !this.killed) {
+          try { this.kill(); } catch {}
+        }
+      }
+      [Symbol.dispose]() {
         if (!this.killed && this.exitCode === null && this.signalCode === null) {
           try { this.kill(); } catch {}
         }
@@ -6775,8 +6780,14 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
             configurable: true,
           });
           child.send = function send(message, sendHandle, options, callback) {
+            if (message === undefined) {
+              throw cpErr('ERR_MISSING_ARGS', 'The "message" argument must be specified', TypeError);
+            }
             const cb = typeof sendHandle === 'function' ? sendHandle
               : (typeof options === 'function' ? options : (typeof callback === 'function' ? callback : null));
+            if (options && typeof options === 'object' && options.keepOpen !== undefined && typeof options.keepOpen !== 'boolean') {
+              throw cpErr('ERR_INVALID_ARG_TYPE', `The "options.keepOpen" property must be of type boolean.${cpReceived(options.keepOpen)}`, TypeError);
+            }
             if (!ipcConnected) {
               const err = cpErr('ERR_IPC_CHANNEL_CLOSED', 'Channel closed', Error);
               if (cb) { queueMicrotask(() => cb(err)); return false; }
