@@ -4,12 +4,19 @@ const evaluate = @import("evaluate.zig");
 const opaques = @import("opaques.zig");
 const minified_js = @import("minified_js");
 
-fn evalBuiltin(allocator: std.mem.Allocator, ctx: *opaques.JSContextRef, source: []const u8, _: [:0]const u8) bool {
+fn evalBuiltin(allocator: std.mem.Allocator, ctx: *opaques.JSContextRef, source: []const u8, label: [:0]const u8) bool {
     // Pass null source_url so zig-js does not retain ~1.6 MB of builtin JS source
     // bytes + line tables in the realm arena for every process startup.
     const res = evaluate.evaluateUtf8Detailed(allocator, ctx, source, null, 1) catch return false;
     defer res.deinit(allocator);
-    return res.exception == null;
+    if (res.exception != null) {
+        std.debug.print("home-tool builtin bootstrap failed ({s}): {s}\n", .{
+            label,
+            res.exception_message orelse "uncaught exception",
+        });
+        return false;
+    }
+    return true;
 }
 
 fn installImpl(allocator: std.mem.Allocator, ctx: *opaques.JSContextRef, comptime is_app: bool, include_compat: bool) void {

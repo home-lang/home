@@ -4952,10 +4952,39 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             : (ArrayBuffer.isView(code) ? Buffer.from(code.buffer, code.byteOffset, code.byteLength).toString('utf8') : String(code));
           this.transformSync(s);
           const imports = this.scanImports(s);
+          const stripped = s
+            .replace(/\/\*[\s\S]*?\*\//g, ' ')
+            .replace(/(^|[^:\\])\/\/[^\n]*/g, '$1');
+          const seen = new Set();
           const exports = [];
-          const expRe = /export\s+(?:async\s+)?(?:function|const|let|var|class)\s+([A-Za-z_$][\w$]*)/g;
+          const pushExport = (name) => {
+            if (name && !seen.has(name)) {
+              seen.add(name);
+              exports.push(name);
+            }
+          };
+          const declRe = /\bexport\s+(?:declare\s+)?(?:async\s+)?(?:function\*?|const|let|var|class|enum)\s+([A-Za-z_$][\w$]*)/g;
           let m;
-          while ((m = expRe.exec(s)) !== null) exports.push(m[1]);
+          while ((m = declRe.exec(stripped)) !== null) pushExport(m[1]);
+          if (/\bexport\s+default\b/.test(stripped)) pushExport('default');
+          const nsRe = /\bexport\s+\*\s+as\s+([A-Za-z_$][\w$]*)\s+from\b/g;
+          while ((m = nsRe.exec(stripped)) !== null) pushExport(m[1]);
+          const braceRe = /\bexport\s+(type\s+)?\{([^}]*)\}/g;
+          while ((m = braceRe.exec(stripped)) !== null) {
+            if (m[1]) continue;
+            const items = m[2].split(',');
+            for (let i = 0; i < items.length; i++) {
+              const item = items[i].trim();
+              if (!item || /^type\s+/.test(item)) continue;
+              const asMatch = /\bas\s+([A-Za-z_$][\w$]*|"[^"]+"|'[^']+')\s*$/.exec(item);
+              if (asMatch) {
+                pushExport(asMatch[1].replace(/^['"]|['"]$/g, ''));
+              } else {
+                const idMatch = /^([A-Za-z_$][\w$]*)/.exec(item);
+                if (idMatch) pushExport(idMatch[1]);
+              }
+            }
+          }
           return { imports, exports };
         }
       };

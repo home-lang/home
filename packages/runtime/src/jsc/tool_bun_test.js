@@ -39,7 +39,23 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
           const row = table[i];
           const args = Array.isArray(row) ? row : [row];
           let idx = 0;
-          const title = String(name).replace(/%[sdfijop#]/g, m => m === '%#' ? String(i) : String(args[idx++]));
+          let title = String(name).replace(/%[sdfijop#]/g, m => {
+            if (m === '%#') return String(i);
+            const v = args[idx++];
+            return m === '%j' ? JSON.stringify(v) : String(v);
+          });
+          title = title.replace(/\$#/g, String(i));
+          if (row !== null && typeof row === 'object' && !Array.isArray(row)) {
+            title = title.replace(/\$([A-Za-z_$][\w$.]*)/g, (match, keyPath) => {
+              const parts = keyPath.split('.');
+              let cur = row;
+              for (let k = 0; k < parts.length; k++) {
+                if (cur === null || cur === undefined || !(parts[k] in Object(cur))) return match;
+                cur = cur[parts[k]];
+              }
+              return String(cur);
+            });
+          }
           registerFn(title, () => body(...args));
         }
       };

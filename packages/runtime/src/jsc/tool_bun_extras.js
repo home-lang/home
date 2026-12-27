@@ -94,7 +94,13 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
   function isZeroWidthCodePoint(cp) {
     return cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f) ||
       (cp >= 0x300 && cp <= 0x36f) ||
+      (cp >= 0x1ab0 && cp <= 0x1aff) ||
+      (cp >= 0x1dc0 && cp <= 0x1dff) ||
       (cp >= 0x200b && cp <= 0x200f) ||
+      (cp >= 0x20d0 && cp <= 0x20ff) ||
+      (cp >= 0xfe20 && cp <= 0xfe2f) ||
+      (cp >= 0x1f3fb && cp <= 0x1f3ff) ||
+      (cp >= 0xe0100 && cp <= 0xe01ef) ||
       cp === 0xfeff || (cp >= 0xfe00 && cp <= 0xfe0f);
   }
   bunApi.stringWidth = function stringWidth(str, opts) {
@@ -102,9 +108,18 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     const countAnsi = opts && opts.countAnsiEscapeCodes === true;
     const clean = countAnsi ? str : str.replace(ANSI_RE, '');
     let width = 0;
+    let prevZwj = false;
     for (const ch of clean) {
       const cp = ch.codePointAt(0);
+      if (cp === 0x200d) {
+        prevZwj = true;
+        continue;
+      }
       if (isZeroWidthCodePoint(cp)) continue;
+      if (prevZwj) {
+        prevZwj = false;
+        continue;
+      }
       width += isWideCodePoint(cp) ? 2 : 1;
     }
     return width;
@@ -352,8 +367,12 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
   }
 
   // Bun.Archive (POSIX USTAR / PAX / GNU LongName TAR + optional gzip)
-  const textEncArchive = new TextEncoder();
-  const textDecArchive = new TextDecoder();
+  const textEncArchive = typeof TextEncoder === 'function'
+    ? new TextEncoder()
+    : { encode(s) { return new Uint8Array(Buffer.from(String(s), 'utf8')); } };
+  const textDecArchive = typeof TextDecoder === 'function'
+    ? new TextDecoder()
+    : { decode(b) { return Buffer.from(b).toString('utf8'); } };
   function tarWriteOctal(buf, offset, length, value) {
     const str = Math.max(0, Math.floor(value)).toString(8).padStart(length - 1, '0');
     const start = str.length > length - 1 ? str.length - (length - 1) : 0;
@@ -627,6 +646,23 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
       pre: m[4] ? m[4].split('.').map(p => /^\d+$/.test(p) ? Number(p) : p) : [],
     };
   }
+  function parsePartialSemver(v) {
+    const m = /^v?(\d+)(?:\.(\d+|x|X|\*))?(?:\.(\d+|x|X|\*))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(String(v).trim());
+    if (!m) return null;
+    const hasMinor = m[2] !== undefined && m[2] !== 'x' && m[2] !== 'X' && m[2] !== '*';
+    const hasPatch = hasMinor && m[3] !== undefined && m[3] !== 'x' && m[3] !== 'X' && m[3] !== '*';
+    return {
+      major: Number(m[1]),
+      minor: hasMinor ? Number(m[2]) : 0,
+      patch: hasPatch ? Number(m[3]) : 0,
+      hasMinor,
+      hasPatch,
+      pre: m[4] ? m[4].split('.').map(p => /^\d+$/.test(p) ? Number(p) : p) : [],
+    };
+  }
+  function formatSemverObj(p) {
+    return `${p.major}.${p.minor}.${p.patch}${p.pre.length ? '-' + p.pre.join('.') : ''}`;
+  }
   function compareSemver(a, b) {
     const pa = parseSemver(a), pb = parseSemver(b);
     if (!pa || !pb) return 0;
@@ -654,34 +690,69 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     if (!token || token === '*' || token === 'x' || token === 'X') return true;
     const pv = parseSemver(ver);
     if (!pv) return false;
-    if (token.startsWith('>=')) return compareSemver(ver, token.slice(2)) >= 0;
-    if (token.startsWith('<=')) return compareSemver(ver, token.slice(2)) <= 0;
-    if (token.startsWith('>')) return compareSemver(ver, token.slice(1)) > 0;
-    if (token.startsWith('<')) return compareSemver(ver, token.slice(1)) < 0;
-    if (token.startsWith('=')) return compareSemver(ver, token.slice(1)) === 0;
+    if (token.startsWith('>=')) {
+      const p = parsePartialSemver(token.slice(2));
+      return p ? compareSemver(ver, formatSemverObj(p)) >= 0 : false;
+    }
+    if (token.startsWith('<=')) {
+      const p = parsePartialSemver(token.slice(2));
+      if (!p) return false;
+      if (!p.hasMinor) return compareSemver(ver, `${p.major + 1}.0.0`) < 0;
+      if (!p.hasPatch) return compareSemver(ver, `${p.major}.${p.minor + 1}.0`) < 0;
+      return compareSemver(ver, formatSemverObj(p)) <= 0;
+    }
+    if (token.startsWith('>')) {
+      const p = parsePartialSemver(token.slice(1));
+      if (!p) return false;
+      if (!p.hasMinor) return compareSemver(ver, `${p.major + 1}.0.0`) >= 0;
+      if (!p.hasPatch) return compareSemver(ver, `${p.major}.${p.minor + 1}.0`) >= 0;
+      return compareSemver(ver, formatSemverObj(p)) > 0;
+    }
+    if (token.startsWith('<')) {
+      const p = parsePartialSemver(token.slice(1));
+      return p ? compareSemver(ver, formatSemverObj(p)) < 0 : false;
+    }
+    if (token.startsWith('=')) {
+      const p = parsePartialSemver(token.slice(1));
+      if (!p) return false;
+      if (!p.hasMinor) return pv.major === p.major;
+      if (!p.hasPatch) return pv.major === p.major && pv.minor === p.minor;
+      return compareSemver(ver, formatSemverObj(p)) === 0;
+    }
     if (token.startsWith('^')) {
-      const base = parseSemver(token.slice(1));
+      const base = parsePartialSemver(token.slice(1));
       if (!base) return false;
-      if (compareSemver(ver, token.slice(1)) < 0) return false;
+      if (compareSemver(ver, formatSemverObj(base)) < 0) return false;
       const upper = base.major > 0 ? `${base.major + 1}.0.0`
-        : base.minor > 0 ? `0.${base.minor + 1}.0` : `0.0.${base.patch + 1}`;
+        : !base.hasMinor ? `${base.major + 1}.0.0`
+        : base.minor > 0 || !base.hasPatch ? `0.${base.minor + 1}.0`
+        : `0.0.${base.patch + 1}`;
       return compareSemver(ver, upper) < 0;
     }
     if (token.startsWith('~')) {
-      const base = parseSemver(token.slice(1));
+      const base = parsePartialSemver(token.slice(1));
       if (!base) return false;
-      if (compareSemver(ver, token.slice(1)) < 0) return false;
-      return compareSemver(ver, `${base.major}.${base.minor + 1}.0`) < 0;
+      if (compareSemver(ver, formatSemverObj(base)) < 0) return false;
+      const upper = !base.hasMinor ? `${base.major + 1}.0.0` : `${base.major}.${base.minor + 1}.0`;
+      return compareSemver(ver, upper) < 0;
     }
-    return compareSemver(ver, token) === 0;
+    const exact = parsePartialSemver(token);
+    if (!exact) return false;
+    if (!exact.hasMinor) return pv.major === exact.major;
+    if (!exact.hasPatch) return pv.major === exact.major && pv.minor === exact.minor;
+    return compareSemver(ver, formatSemverObj(exact)) === 0;
   }
   bunApi.semver = {
     order: compareSemver,
     satisfies(version, range) {
       if (!parseSemver(version)) return false;
-      return String(range).split('||').some(branch =>
-        branch.trim().split(/\s+/).every(tok => matchSingleConstraint(version, tok)),
-      );
+      const rangeStr = String(range).trim();
+      if (!rangeStr) return true;
+      return rangeStr.split('||').some(branch => {
+        const normalized = branch.trim().replace(/([<>]=?|[=^~])\s+/g, '$1');
+        if (!normalized) return true;
+        return normalized.split(/\s+/).every(tok => matchSingleConstraint(version, tok));
+      });
     },
   };
 
