@@ -379,7 +379,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         });
       }
       this.bytesRead = 0;
-      this.bytesWritten = 0;
+      this._bytesWritten = 0;
       this.localAddress = undefined;
       this.localPort = undefined;
       this.localFamily = undefined;
@@ -446,6 +446,13 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         total += this._writeQueue[i].buf.byteLength - (i === 0 ? this._writeOffset : 0);
       }
       return total;
+    }
+
+    get bytesWritten() {
+      return this._bytesWritten + this.writableLength;
+    }
+    set bytesWritten(v) {
+      this._bytesWritten = Number(v) || 0;
     }
 
     get bufferSize() {
@@ -521,7 +528,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         setNoDelay(v) { self.setNoDelay(v); },
         setKeepAlive(e, d) { self.setKeepAlive(e, d); },
       };
-      this.pending = false;
+      this.pending = Boolean(this.connecting);
       if (meta.localAddress) this.localAddress = meta.localAddress;
       if (meta.localPort !== undefined) this.localPort = meta.localPort;
       if (meta.localFamily) this.localFamily = meta.localFamily;
@@ -555,7 +562,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           return;
         }
         this.connecting = false;
-        this.pending = false;
+        this.pending = Boolean(this.connecting);
         const addrInfo = parseJson(native.sockAddr(this._fd));
         if (addrInfo) {
           if (addrInfo.localAddress) this.localAddress = addrInfo.localAddress;
@@ -654,7 +661,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           this.destroy(err);
           return;
         }
-        this.bytesWritten += n;
+        this._bytesWritten += n;
         this._writeOffset += n;
         this._resetTimeout();
         if (this._writeOffset >= head.buf.byteLength) {
@@ -687,6 +694,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       if (this._destroyed) return;
       this._destroyed = true;
       this.connecting = false;
+      this.pending = true;
       if (this._timeoutTimer !== null) {
         clearTimeout(this._timeoutTimer);
         this._timeoutTimer = null;
@@ -844,7 +852,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           queueMicrotask(() => {
             if (!this._destroyed && this.connecting) {
               this.connecting = false;
-              this.pending = false;
+              this.pending = Boolean(this.connecting);
               this.emit('connect');
               this.emit('ready');
               this._flushWrites();
@@ -863,6 +871,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           if (this._destroyed || this._aborted) return;
           if (err) {
             this.connecting = false;
+            this.emit('lookup', err, undefined, undefined, String(host));
             this.destroy(err);
             return;
           }
@@ -877,6 +886,24 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           const fam = Array.isArray(address) ? (address[0] && address[0].family) : (resolvedFamily || family);
           this.emit('lookup', null, addr, fam, String(host));
           doTcpConnect(addr || host, fam || family, null, null);
+        });
+        return this;
+      }
+
+      const isHostIpOrLocal = host === 'localhost' || host === '127.0.0.1' || host === '::1' || (typeof isIP === 'function' && isIP(host) !== 0);
+      if (!isHostIpOrLocal && builtins.dns && typeof builtins.dns.lookup === 'function') {
+        this.connecting = true;
+        const lookupOpts = { family, hints: opts.hints || 0 };
+        builtins.dns.lookup(String(host), lookupOpts, (err, address, resolvedFamily) => {
+          if (this._destroyed || this._aborted) return;
+          if (err) {
+            this.connecting = false;
+            this.emit('lookup', err, undefined, undefined, String(host));
+            this.destroy(err);
+            return;
+          }
+          this.emit('lookup', null, address, resolvedFamily || family, String(host));
+          doTcpConnect(address || host, resolvedFamily || family, null, null);
         });
         return this;
       }
@@ -1096,7 +1123,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         const res = native.writeString(this._fd, chunk);
         if (typeof res === 'number') {
           if (res >= 0) {
-            this.bytesWritten += res;
+            this._bytesWritten += res;
             if (this._timeoutMs > 0 || this._timeoutTimer !== null) this._resetTimeout();
             if (typeof cb === 'function') cb(null);
             return true;
@@ -1127,7 +1154,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         }
         const n = native.write(this._fd, buf, 0, len);
         if (n === len) {
-          this.bytesWritten += n;
+          this._bytesWritten += n;
           if (this._timeoutMs > 0 || this._timeoutTimer !== null) this._resetTimeout();
           if (typeof cb === 'function') cb(null);
           return true;
@@ -1139,7 +1166,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           return false;
         }
         if (typeof n === 'number' && n > 0) {
-          this.bytesWritten += n;
+          this._bytesWritten += n;
           if (this._timeoutMs > 0 || this._timeoutTimer !== null) this._resetTimeout();
           this._writeQueue.push({ buf, cb });
           this._writeOffset = n;
