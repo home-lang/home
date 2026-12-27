@@ -1340,7 +1340,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     if (options && typeof options.maxKeys === 'number') {
       maxKeys = options.maxKeys;
     }
-    const decode = (options && typeof options.decodeURIComponent === 'function') ? options.decodeURIComponent : qsUnescape;
+    const decode = (options && typeof options.decodeURIComponent === 'function')
+      ? options.decodeURIComponent
+      : ((typeof querystringApi === 'object' && querystringApi && typeof querystringApi.unescape === 'function') ? querystringApi.unescape : qsUnescape);
     const safeDecode = (s) => { try { return decode(s); } catch { return s; } };
     const parts = str.split(sepStr);
     const limit = (Number.isFinite(maxKeys) && maxKeys > 0) ? Math.min(parts.length, maxKeys) : parts.length;

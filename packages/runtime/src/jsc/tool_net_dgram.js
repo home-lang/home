@@ -290,7 +290,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
 
   // ---- node:net ----
   let defaultAutoSelectFamily = true;
-  let defaultAutoSelectFamilyAttemptTimeout = 2500;
+  let defaultAutoSelectFamilyAttemptTimeout = 500;
   if (globalThis.process && Array.isArray(globalThis.process.execArgv)) {
     for (const arg of globalThis.process.execArgv) {
       if (arg === '--no-network-family-autoselection') defaultAutoSelectFamily = false;

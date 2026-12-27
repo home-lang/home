@@ -7468,6 +7468,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     globalThis.process.hasUncaughtExceptionCaptureCallback = function hasUncaughtExceptionCaptureCallback() {
       return captureCb !== null;
     };
+    if (typeof globalThis.process._fatalException !== 'function') {
+      globalThis.process._fatalException = function _fatalException(err) {
+        if (typeof globalThis.process._uncaughtExceptionCaptureCb === 'function') {
+          globalThis.process._uncaughtExceptionCaptureCb(err);
+          return true;
+        }
+        if (typeof globalThis.process.listenerCount === 'function' && globalThis.process.listenerCount('uncaughtException') > 0) {
+          globalThis.process.emit('uncaughtExceptionMonitor', err, 'uncaughtException');
+          return Boolean(globalThis.process.emit('uncaughtException', err, 'uncaughtException'));
+        }
+        return false;
+      };
+    }
 
     // process.ref / process.unref (Node v22+ Symbol.for('nodejs.ref'|'nodejs.unref') + legacy .ref/.unref)
     if (typeof globalThis.process.ref !== 'function') {
@@ -12107,6 +12120,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
       }
       if (customFs) {
+        if (handleObj) {
+          throw nodeErr('ERR_METHOD_NOT_IMPLEMENTED', 'The FileHandle with fs method is not implemented', Error);
+        }
         if (typeof customFs !== 'object') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.fs" property must be of type object.', TypeError);
         if (fdNum === null && typeof customFs.open !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.fs.open" property must be of type function.', TypeError);
         if (typeof customFs.read !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.fs.read" property must be of type function.', TypeError);
@@ -12114,6 +12130,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       this.path = fdNum !== null && (filePath === null || filePath === undefined) ? undefined : normalizeFsPath(filePath);
       this.fd = fdNum;
       this._handle = handleObj;
+      if (handleObj && typeof handleObj.on === 'function') {
+        handleObj.once('close', () => {
+          this.fd = null;
+          if (!this.destroyed) this.destroy();
+        });
+      }
       this.flags = opts.flags === undefined ? 'r' : opts.flags;
       this.mode = opts.mode === undefined ? 0o666 : opts.mode;
       this.start = opts.start;
@@ -12197,9 +12219,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       const ab = new ArrayBuffer(toRead);
       const buf = Buffer.from(ab, 0, toRead);
-      const readFn = (this._fs && this._fs.read) || fsMod.read;
       const posArg = this.pos === undefined ? null : this.pos;
-      readFn(this.fd, buf, 0, toRead, posArg, (err, bytesRead, outBuf) => {
+      const onReadDone = (err, bytesRead, outBuf) => {
         if (err) {
           if (this.autoClose) this.destroy(err);
           else this.emit('error', err);
@@ -12214,7 +12235,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         } else {
           this.push(null);
         }
-      });
+      };
+      if (this._handle && typeof this._handle.read === 'function') {
+        this._handle.read(buf, 0, toRead, posArg).then(
+          (res) => onReadDone(null, res ? res.bytesRead : 0, res ? res.buffer : buf),
+          (err) => onReadDone(err)
+        );
+        return;
+      }
+      const readFn = (this._fs && this._fs.read) || fsMod.read;
+      readFn(this.fd, buf, 0, toRead, posArg, onReadDone);
     };
     ReadStream.prototype._destroy = function _destroy(err, cb) {
       if (this.autoClose && typeof this.fd === 'number' && !this._closing) {
@@ -16521,6 +16551,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         const trimmed = s.trim();
         if (!trimmed) throw nodeErr('ERR_INVALID_IP_ADDRESS', `Invalid IP address: ${s}`, TypeError);
+        let normalized = trimmed;
         if (trimmed.startsWith('[')) {
           const closeIdx = trimmed.indexOf(']');
           if (closeIdx <= 1) throw nodeErr('ERR_INVALID_IP_ADDRESS', `Invalid IP address: ${s}`, TypeError);
@@ -16528,9 +16559,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (!isIPv6Fn(host)) throw nodeErr('ERR_INVALID_IP_ADDRESS', `Invalid IP address: ${s}`, TypeError);
           const rest = trimmed.slice(closeIdx + 1);
           if (rest) {
-            if (!rest.startsWith(':') || validateServerPort(rest.slice(1)) < 0) {
+            if (!rest.startsWith(':')) {
               throw nodeErr('ERR_INVALID_IP_ADDRESS', `Invalid IP address: ${s}`, TypeError);
             }
+            const p = validateServerPort(rest.slice(1));
+            if (p < 0) throw nodeErr('ERR_INVALID_IP_ADDRESS', `Invalid IP address: ${s}`, TypeError);
+            normalized = p === 53 ? host : `[${host}]:${p}`;
+          } else {
+            normalized = host;
           }
         } else if (isIPv4Fn(trimmed) || isIPv6Fn(trimmed)) {
           // Valid plain IPv4 or IPv6
@@ -16539,8 +16575,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (colonIdx > 0) {
             const host = trimmed.slice(0, colonIdx);
             const portPart = trimmed.slice(colonIdx + 1);
-            if (isIPv4Fn(host) && validateServerPort(portPart) >= 0) {
-              // Valid IPv4:port
+            const p = isIPv4Fn(host) ? validateServerPort(portPart) : -1;
+            if (p >= 0) {
+              normalized = p === 53 ? host : `${host}:${p}`;
             } else {
               throw nodeErr('ERR_INVALID_IP_ADDRESS', `Invalid IP address: ${s}`, TypeError);
             }
@@ -16548,7 +16585,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             throw nodeErr('ERR_INVALID_IP_ADDRESS', `Invalid IP address: ${s}`, TypeError);
           }
         }
-        out.push(trimmed);
+        out.push(normalized);
       }
       return out;
     }
@@ -18321,7 +18358,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   if (builtins.net) {
     const netMod = builtins.net;
     let defaultAutoSelectFamily = true;
-    let defaultAutoSelectFamilyAttemptTimeout = 250;
+    let defaultAutoSelectFamilyAttemptTimeout = 500;
     if (typeof netMod.getDefaultAutoSelectFamily !== 'function') {
       netMod.getDefaultAutoSelectFamily = () => defaultAutoSelectFamily;
     }
