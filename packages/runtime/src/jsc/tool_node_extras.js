@@ -2800,20 +2800,138 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     return out.buffer;
   }
 
+  function subtleErr(msg, name = 'OperationError') {
+    if (typeof globalThis.DOMException === 'function') {
+      return new globalThis.DOMException(msg, name);
+    }
+    const e = new Error(msg);
+    e.name = name;
+    return e;
+  }
+
+  function normalizeWebCryptoHash(hash) {
+    const raw = typeof hash === 'string' ? hash : (hash && hash.name);
+    const up = String(raw || '').toUpperCase();
+    if (up === 'SHA-1' || up === 'SHA-256' || up === 'SHA-384' || up === 'SHA-512') return up;
+    throw subtleErr(`Unrecognized hash algorithm: ${String(raw)}`, 'NotSupportedError');
+  }
+
+  function checkKeyUsage(key, usage) {
+    if (!key || typeof key !== 'object') throw new TypeError('Invalid CryptoKey');
+    if (Array.isArray(key.usages) && !key.usages.includes(usage)) {
+      throw subtleErr(`Key does not support '${usage}' operation`, 'InvalidAccessError');
+    }
+  }
+
+  const subtleEncryptCore = (algorithm, key, plain) => {
+    const name = String(typeof algorithm === 'string' ? algorithm : algorithm && algorithm.name || '').toUpperCase();
+    if (name === 'RSA-OAEP' && key && key._rsa) {
+      const label = algorithm && algorithm.label ? Buffer.from(algorithm.label instanceof ArrayBuffer ? algorithm.label : toBytes(algorithm.label)) : undefined;
+      const out = rsaOaepEncrypt(key._rsa, plain, key.algorithm.hash, label);
+      return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+    }
+    if (name === 'AES-CBC') {
+      if (typeof nativeCipher !== 'function') throw subtleErr('Native AES-CBC unavailable', 'NotSupportedError');
+      const iv = algorithm.iv instanceof ArrayBuffer ? new Uint8Array(algorithm.iv) : toBytes(algorithm.iv);
+      if (iv.byteLength !== 16) throw subtleErr('AES-CBC IV must be 16 bytes', 'OperationError');
+      const padLen = 16 - (plain.byteLength % 16);
+      const padded = new Uint8Array(plain.byteLength + padLen);
+      padded.set(plain);
+      padded.fill(padLen, plain.byteLength);
+      const res = nativeCipher(1, true, key._raw, iv, new Uint8Array(0), padded);
+      if (!(res instanceof Uint8Array)) throw subtleErr('AES-CBC encryption failed', 'OperationError');
+      return res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength);
+    }
+    if (name === 'AES-CTR') {
+      if (typeof nativeCipher !== 'function') throw subtleErr('Native AES-CTR unavailable', 'NotSupportedError');
+      const counter = algorithm.counter instanceof ArrayBuffer ? new Uint8Array(algorithm.counter) : toBytes(algorithm.counter);
+      if (counter.byteLength !== 16) throw subtleErr('AES-CTR counter must be 16 bytes', 'OperationError');
+      const res = nativeCipher(2, true, key._raw, counter, new Uint8Array(0), new Uint8Array(plain.buffer, plain.byteOffset, plain.byteLength));
+      if (!(res instanceof Uint8Array)) throw subtleErr('AES-CTR encryption failed', 'OperationError');
+      return res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength);
+    }
+    if (name !== 'AES-GCM') throw subtleErr(`Unsupported SubtleCrypto encrypt algorithm: ${name}`, 'NotSupportedError');
+    if (typeof nativeAesGcm !== 'function') throw subtleErr('Native AES-GCM unavailable', 'NotSupportedError');
+    if (algorithm.tagLength !== undefined && ![32, 64, 96, 104, 112, 120, 128].includes(algorithm.tagLength)) {
+      throw subtleErr(`Invalid AES-GCM tagLength: ${algorithm.tagLength}`, 'OperationError');
+    }
+    const iv = algorithm.iv instanceof ArrayBuffer ? new Uint8Array(algorithm.iv) : toBytes(algorithm.iv);
+    const aad = algorithm.additionalData
+      ? (algorithm.additionalData instanceof ArrayBuffer ? new Uint8Array(algorithm.additionalData) : toBytes(algorithm.additionalData))
+      : new Uint8Array(0);
+    const res = nativeAesGcm(true, key._raw, iv, aad, plain);
+    if (!(res instanceof Uint8Array)) throw subtleErr('AES-GCM encryption failed', 'OperationError');
+    return res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength);
+  };
+
+  const subtleDecryptCore = (algorithm, key, cipher) => {
+    const name = String(typeof algorithm === 'string' ? algorithm : algorithm && algorithm.name || '').toUpperCase();
+    if (name === 'RSA-OAEP' && key && key._rsa) {
+      const label = algorithm && algorithm.label ? Buffer.from(algorithm.label instanceof ArrayBuffer ? algorithm.label : toBytes(algorithm.label)) : undefined;
+      const out = rsaOaepDecrypt(key._rsa, cipher, key.algorithm.hash, label);
+      return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+    }
+    if (name === 'AES-CBC') {
+      if (typeof nativeCipher !== 'function') throw subtleErr('Native AES-CBC unavailable', 'NotSupportedError');
+      const iv = algorithm.iv instanceof ArrayBuffer ? new Uint8Array(algorithm.iv) : toBytes(algorithm.iv);
+      if (iv.byteLength !== 16) throw subtleErr('AES-CBC IV must be 16 bytes', 'OperationError');
+      if (cipher.byteLength === 0 || (cipher.byteLength % 16) !== 0) throw subtleErr('Invalid AES-CBC ciphertext length', 'OperationError');
+      const res = nativeCipher(1, false, key._raw, iv, new Uint8Array(0), new Uint8Array(cipher.buffer, cipher.byteOffset, cipher.byteLength));
+      if (!(res instanceof Uint8Array) || res.byteLength === 0) throw subtleErr('AES-CBC decryption failed', 'OperationError');
+      const padLen = res[res.byteLength - 1];
+      if (padLen < 1 || padLen > 16 || padLen > res.byteLength) throw subtleErr('Invalid AES-CBC PKCS#7 padding', 'OperationError');
+      for (let i = res.byteLength - padLen; i < res.byteLength; i++) {
+        if (res[i] !== padLen) throw subtleErr('Invalid AES-CBC PKCS#7 padding', 'OperationError');
+      }
+      const unpaddedLen = res.byteLength - padLen;
+      return res.buffer.slice(res.byteOffset, res.byteOffset + unpaddedLen);
+    }
+    if (name === 'AES-CTR') {
+      if (typeof nativeCipher !== 'function') throw subtleErr('Native AES-CTR unavailable', 'NotSupportedError');
+      const counter = algorithm.counter instanceof ArrayBuffer ? new Uint8Array(algorithm.counter) : toBytes(algorithm.counter);
+      if (counter.byteLength !== 16) throw subtleErr('AES-CTR counter must be 16 bytes', 'OperationError');
+      const res = nativeCipher(2, false, key._raw, counter, new Uint8Array(0), new Uint8Array(cipher.buffer, cipher.byteOffset, cipher.byteLength));
+      if (!(res instanceof Uint8Array)) throw subtleErr('AES-CTR decryption failed', 'OperationError');
+      return res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength);
+    }
+    if (name !== 'AES-GCM') throw subtleErr(`Unsupported SubtleCrypto decrypt algorithm: ${name}`, 'NotSupportedError');
+    if (typeof nativeAesGcm !== 'function') throw subtleErr('Native AES-GCM unavailable', 'NotSupportedError');
+    if (algorithm.tagLength !== undefined && ![32, 64, 96, 104, 112, 120, 128].includes(algorithm.tagLength)) {
+      throw subtleErr(`Invalid AES-GCM tagLength: ${algorithm.tagLength}`, 'OperationError');
+    }
+    const iv = algorithm.iv instanceof ArrayBuffer ? new Uint8Array(algorithm.iv) : toBytes(algorithm.iv);
+    const aad = algorithm.additionalData
+      ? (algorithm.additionalData instanceof ArrayBuffer ? new Uint8Array(algorithm.additionalData) : toBytes(algorithm.additionalData))
+      : new Uint8Array(0);
+    const res = nativeAesGcm(false, key._raw, iv, aad, cipher);
+    if (!(res instanceof Uint8Array)) throw subtleErr('AES-GCM decryption failed', 'OperationError');
+    return res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength);
+  };
+
   const subtleCrypto = {
     async digest(algorithm, data) {
-      const name = typeof algorithm === 'string' ? algorithm : algorithm && algorithm.name;
+      const normHash = normalizeWebCryptoHash(algorithm);
       const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : toBytes(data);
-      const out = cryptoApi.createHash(String(name || '')).update(bytes).digest();
+      const out = cryptoApi.createHash(normHash).update(bytes).digest();
       return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
     },
     async generateKey(algorithm, extractable, keyUsages) {
       const algObj = typeof algorithm === 'string' ? { name: algorithm } : { ...algorithm };
       const algName = String(algObj.name || '').toUpperCase();
+      if (algName === 'HMAC') {
+        const normHash = normalizeWebCryptoHash(algObj.hash);
+        const defaultBits = (normHash === 'SHA-384' || normHash === 'SHA-512') ? 1024 : 512;
+        const bitLen = algObj.length !== undefined ? Number(algObj.length) : defaultBits;
+        if (!Number.isInteger(bitLen) || bitLen <= 0) {
+          throw subtleErr(`Invalid HMAC key length: ${algObj.length}`, 'OperationError');
+        }
+        const raw = cryptoApi.randomBytes(Math.ceil(bitLen / 8));
+        return makeCryptoKey('secret', Boolean(extractable), { name: 'HMAC', length: bitLen, hash: { name: normHash } }, keyUsages, { _raw: new Uint8Array(raw) });
+      }
       if (algName === 'ED25519') {
-        if (typeof nativeEd25519 !== 'function') throw new Error('Native Ed25519 unavailable');
+        if (typeof nativeEd25519 !== 'function') throw subtleErr('Native Ed25519 unavailable', 'NotSupportedError');
         const pair = nativeEd25519(0);
-        if (!(pair instanceof Uint8Array) || pair.byteLength !== 64) throw new Error('Ed25519 key generation failed');
+        if (!(pair instanceof Uint8Array) || pair.byteLength !== 64) throw subtleErr('Ed25519 key generation failed', 'OperationError');
         const seed = new Uint8Array(pair.subarray(0, 32));
         const pub = new Uint8Array(pair.subarray(32, 64));
         const usages = Array.from(keyUsages || []);
@@ -2823,9 +2941,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         };
       }
       if (algName === 'X25519') {
-        if (typeof nativeX25519 !== 'function') throw new Error('Native X25519 unavailable');
+        if (typeof nativeX25519 !== 'function') throw subtleErr('Native X25519 unavailable', 'NotSupportedError');
         const pair = nativeX25519(0);
-        if (!(pair instanceof Uint8Array) || pair.byteLength !== 64) throw new Error('X25519 key generation failed');
+        if (!(pair instanceof Uint8Array) || pair.byteLength !== 64) throw subtleErr('X25519 key generation failed', 'OperationError');
         const priv = new Uint8Array(pair.subarray(0, 32));
         const pub = new Uint8Array(pair.subarray(32, 64));
         const usages = Array.from(keyUsages || []);
@@ -2837,13 +2955,13 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (algName === 'AES-GCM' || algName === 'AES-KW' || algName === 'AES-CBC' || algName === 'AES-CTR') {
         const bitLen = Number(algObj.length || 256);
         if (bitLen !== 128 && bitLen !== 192 && bitLen !== 256) {
-          throw new Error(`Unsupported AES key length: ${bitLen}`);
+          throw subtleErr(`Unsupported AES key length: ${bitLen}`, 'OperationError');
         }
         const raw = cryptoApi.randomBytes(bitLen / 8);
         return makeCryptoKey('secret', Boolean(extractable), { name: algObj.name, length: bitLen }, keyUsages, { _raw: new Uint8Array(raw) });
       }
       if (algName === 'RSASSA-PKCS1-V1_5' || algName === 'RSA-PSS' || algName === 'RSA-OAEP') {
-        if (typeof nativeRsa !== 'function') throw new Error('Native RSA unavailable');
+        if (typeof nativeRsa !== 'function') throw subtleErr('Native RSA unavailable', 'NotSupportedError');
         const modulusLength = Number(algObj.modulusLength || 2048);
         let pubExp = 65537;
         if (algObj.publicExponent instanceof Uint8Array) {
@@ -2851,7 +2969,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           for (let i = 0; i < algObj.publicExponent.length; i++) pubExp = pubExp * 256 + algObj.publicExponent[i];
         }
         const rsa = nativeRsa(0, modulusLength, pubExp);
-        if (!rsa || !rsa.n) throw new Error('RSA key generation failed');
+        if (!rsa || !rsa.n) throw subtleErr('RSA key generation failed', 'OperationError');
         const hashObj = typeof algObj.hash === 'string' ? { name: algObj.hash } : { name: (algObj.hash && algObj.hash.name) || 'SHA-256' };
         const fullAlg = { name: algObj.name, modulusLength, publicExponent: new Uint8Array([1, 0, 1]), hash: hashObj };
         const usages = Array.from(keyUsages || []);
@@ -2864,10 +2982,10 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       }
       if (algName === 'ECDSA' && typeof nativeEcdsa === 'function') {
         const curve = resolveEcCurve(algObj.namedCurve);
-        if (!curve) throw new Error(`Unsupported EC curve: ${String(algObj.namedCurve)}`);
+        if (!curve) throw subtleErr(`Unsupported EC curve: ${String(algObj.namedCurve)}`, 'NotSupportedError');
         const pair = nativeEcdsa(0, curve.id);
         if (!(pair instanceof Uint8Array) || pair.byteLength !== curve.coordLen + 1 + 2 * curve.coordLen) {
-          throw new Error('ECDSA key generation failed');
+          throw subtleErr('ECDSA key generation failed', 'OperationError');
         }
         const priv = new Uint8Array(pair.subarray(0, curve.coordLen));
         const pub = new Uint8Array(pair.subarray(curve.coordLen));
@@ -2878,7 +2996,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           privateKey: { type: 'private', extractable: Boolean(extractable), algorithm: fullAlg, usages: usages.filter(u => u === 'sign'), _ec: { curve, priv, pub } },
         };
       }
-      throw new Error(`Unsupported SubtleCrypto generateKey algorithm: ${algName}`);
+      throw subtleErr(`Unsupported SubtleCrypto generateKey algorithm: ${algName}`, 'NotSupportedError');
     },
     async importKey(format, keyData, algorithm, extractable, keyUsages) {
       const alg = typeof algorithm === 'string' ? { name: algorithm } : { ...algorithm };
@@ -2892,18 +3010,18 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         const pubField = isEd ? '_ed25519Pub' : '_x25519Pub';
         if (format === 'raw') {
           const raw = keyData instanceof ArrayBuffer ? new Uint8Array(keyData.slice(0)) : new Uint8Array(toBytes(keyData));
-          if (raw.byteLength !== 32) throw new Error(`Invalid ${canonName} raw public key length`);
+          if (raw.byteLength !== 32) throw subtleErr(`Invalid ${canonName} raw public key length`, 'DataError');
           return makeCryptoKey('public', Boolean(extractable), { name: canonName }, keyUsages, { [rawField]: raw });
         }
         if (format === 'spki') {
           const bytes = keyData instanceof ArrayBuffer ? new Uint8Array(keyData) : new Uint8Array(toBytes(keyData));
-          if (!okpPrefixMatch(bytes, spkiPrefix)) throw new Error(`Invalid ${canonName} SPKI key`);
+          if (!okpPrefixMatch(bytes, spkiPrefix)) throw subtleErr(`Invalid ${canonName} SPKI key`, 'DataError');
           const pub = new Uint8Array(bytes.subarray(spkiPrefix.byteLength));
           return makeCryptoKey('public', Boolean(extractable), { name: canonName }, keyUsages, { [rawField]: pub });
         }
         if (format === 'pkcs8') {
           const bytes = keyData instanceof ArrayBuffer ? new Uint8Array(keyData) : new Uint8Array(toBytes(keyData));
-          if (!okpPrefixMatch(bytes, pkcs8Prefix)) throw new Error(`Invalid ${canonName} PKCS8 key`);
+          if (!okpPrefixMatch(bytes, pkcs8Prefix)) throw subtleErr(`Invalid ${canonName} PKCS8 key`, 'DataError');
           const priv = new Uint8Array(bytes.subarray(pkcs8Prefix.byteLength));
           const pub = isEd
             ? (typeof nativeEd25519 === 'function' ? nativeEd25519(1, priv) : null)
@@ -2912,13 +3030,13 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         }
         if (format === 'jwk') {
           if (!keyData || typeof keyData !== 'object' || keyData.kty !== 'OKP' || keyData.crv !== canonName || typeof keyData.x !== 'string') {
-            throw new Error(`Invalid ${canonName} JWK`);
+            throw subtleErr(`Invalid ${canonName} JWK`, 'DataError');
           }
           const pub = new Uint8Array(Buffer.from(keyData.x, 'base64url'));
-          if (pub.byteLength !== 32) throw new Error(`Invalid ${canonName} JWK x length`);
+          if (pub.byteLength !== 32) throw subtleErr(`Invalid ${canonName} JWK x length`, 'DataError');
           if (typeof keyData.d === 'string') {
             const priv = new Uint8Array(Buffer.from(keyData.d, 'base64url'));
-            if (priv.byteLength !== 32) throw new Error(`Invalid ${canonName} JWK d length`);
+            if (priv.byteLength !== 32) throw subtleErr(`Invalid ${canonName} JWK d length`, 'DataError');
             return makeCryptoKey('private', Boolean(extractable), { name: canonName }, keyUsages, { [rawField]: priv, [pubField]: pub });
           }
           return makeCryptoKey('public', Boolean(extractable), { name: canonName }, keyUsages, { [rawField]: pub });
@@ -2926,31 +3044,47 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       }
       if (format === 'raw') {
         const raw = keyData instanceof ArrayBuffer ? new Uint8Array(keyData.slice(0)) : new Uint8Array(toBytes(keyData));
-        const normalizedAlg = (algName === 'AES-GCM' || algName === 'AES-KW')
-          ? Object.assign({}, alg, { length: raw.byteLength * 8 })
-          : alg;
-        return makeCryptoKey('secret', Boolean(extractable), normalizedAlg, keyUsages, { _raw: raw });
+        if (algName === 'AES-GCM' || algName === 'AES-KW' || algName === 'AES-CBC' || algName === 'AES-CTR') {
+          if (raw.byteLength !== 16 && raw.byteLength !== 24 && raw.byteLength !== 32) {
+            throw subtleErr(`AES key data must be 128, 192, or 256 bits`, 'DataError');
+          }
+          return makeCryptoKey('secret', Boolean(extractable), Object.assign({}, alg, { length: raw.byteLength * 8 }), keyUsages, { _raw: raw });
+        }
+        if (algName === 'HMAC') {
+          const normHash = normalizeWebCryptoHash(alg.hash);
+          const bitLen = alg.length !== undefined ? Number(alg.length) : raw.byteLength * 8;
+          return makeCryptoKey('secret', Boolean(extractable), { name: 'HMAC', hash: { name: normHash }, length: bitLen }, keyUsages, { _raw: raw });
+        }
+        return makeCryptoKey('secret', Boolean(extractable), alg, keyUsages, { _raw: raw });
       }
       if (format === 'jwk' && keyData && typeof keyData === 'object' && keyData.kty === 'oct' && typeof keyData.k === 'string') {
         const raw = new Uint8Array(Buffer.from(keyData.k.replace(/-/g, '+').replace(/_/g, '/'), 'base64'));
-        const normalizedAlg = (algName === 'AES-GCM' || algName === 'AES-KW')
-          ? Object.assign({}, alg, { length: raw.byteLength * 8 })
-          : alg;
-        return makeCryptoKey('secret', Boolean(extractable), normalizedAlg, keyUsages, { _raw: raw });
+        if (algName === 'AES-GCM' || algName === 'AES-KW' || algName === 'AES-CBC' || algName === 'AES-CTR') {
+          if (raw.byteLength !== 16 && raw.byteLength !== 24 && raw.byteLength !== 32) {
+            throw subtleErr(`AES key data must be 128, 192, or 256 bits`, 'DataError');
+          }
+          return makeCryptoKey('secret', Boolean(extractable), Object.assign({}, alg, { length: raw.byteLength * 8 }), keyUsages, { _raw: raw });
+        }
+        if (algName === 'HMAC') {
+          const normHash = normalizeWebCryptoHash(alg.hash);
+          const bitLen = alg.length !== undefined ? Number(alg.length) : raw.byteLength * 8;
+          return makeCryptoKey('secret', Boolean(extractable), { name: 'HMAC', hash: { name: normHash }, length: bitLen }, keyUsages, { _raw: raw });
+        }
+        return makeCryptoKey('secret', Boolean(extractable), alg, keyUsages, { _raw: raw });
       }
       if (algName === 'RSASSA-PKCS1-V1_5' || algName === 'RSA-PSS' || algName === 'RSA-OAEP') {
         const hashObj = typeof alg.hash === 'string' ? { name: alg.hash } : { name: (alg.hash && alg.hash.name) || 'SHA-256' };
         if (format === 'spki' || format === 'pkcs8') {
           const bytes = keyData instanceof ArrayBuffer ? Buffer.from(keyData) : Buffer.from(toBytes(keyData));
           const parsed = parseRsaDer(bytes);
-          if (!parsed) throw new Error(`Invalid RSA ${format} key`);
-          if (format === 'spki' && parsed.type !== 'public') throw new Error('Expected SPKI public key');
-          if (format === 'pkcs8' && parsed.type !== 'private') throw new Error('Expected PKCS8 private key');
+          if (!parsed) throw subtleErr(`Invalid RSA ${format} key`, 'DataError');
+          if (format === 'spki' && parsed.type !== 'public') throw subtleErr('Expected SPKI public key', 'DataError');
+          if (format === 'pkcs8' && parsed.type !== 'private') throw subtleErr('Expected PKCS8 private key', 'DataError');
           const fullAlg = { name: alg.name, modulusLength: rsaModBitLen(parsed.rsa), publicExponent: hexToBytes(parsed.rsa.e), hash: hashObj };
           return makeCryptoKey(parsed.type, Boolean(extractable), fullAlg, keyUsages, { _rsa: parsed.rsa });
         }
         if (format === 'jwk') {
-          if (!keyData || typeof keyData !== 'object' || keyData.kty !== 'RSA') throw new Error('Invalid RSA JWK');
+          if (!keyData || typeof keyData !== 'object' || keyData.kty !== 'RSA') throw subtleErr('Invalid RSA JWK', 'DataError');
           const rsa = { n: b64UrlToHex(keyData.n), e: b64UrlToHex(keyData.e) };
           let keyType = 'public';
           if (keyData.d) {
@@ -2971,15 +3105,15 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         if (format === 'spki' || format === 'pkcs8') {
           const bytes = keyData instanceof ArrayBuffer ? Buffer.from(keyData) : Buffer.from(toBytes(keyData));
           const parsed = parseEcDer(bytes);
-          if (!parsed) throw new Error(`Invalid EC ${format} key`);
-          if (format === 'spki' && parsed.type !== 'public') throw new Error('Expected SPKI public key');
-          if (format === 'pkcs8' && parsed.type !== 'private') throw new Error('Expected PKCS8 private key');
+          if (!parsed) throw subtleErr(`Invalid EC ${format} key`, 'DataError');
+          if (format === 'spki' && parsed.type !== 'public') throw subtleErr('Expected SPKI public key', 'DataError');
+          if (format === 'pkcs8' && parsed.type !== 'private') throw subtleErr('Expected PKCS8 private key', 'DataError');
           const fullAlg = { name: 'ECDSA', namedCurve: parsed.curve.jwkCrv };
           return { type: parsed.type, extractable: Boolean(extractable), algorithm: fullAlg, usages: Array.from(keyUsages || []), _ec: parsed };
         }
         if (format === 'jwk') {
           const parsed = parseEcJwk(keyData);
-          if (!parsed) throw new Error('Invalid EC JWK');
+          if (!parsed) throw subtleErr('Invalid EC JWK', 'DataError');
           const fullAlg = { name: 'ECDSA', namedCurve: parsed.curve.jwkCrv };
           return { type: parsed.type, extractable: Boolean(extractable), algorithm: fullAlg, usages: Array.from(keyUsages || []), _ec: parsed };
         }
@@ -2988,11 +3122,11 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           return { type: 'public', extractable: Boolean(extractable), algorithm: { name: 'ECDSA', namedCurve: curve.jwkCrv }, usages: Array.from(keyUsages || []), _ec: { curve, pub } };
         }
       }
-      throw new Error(`Unsupported SubtleCrypto key format: ${format}`);
+      throw subtleErr(`Unsupported SubtleCrypto key format: ${format}`, 'NotSupportedError');
     },
     async exportKey(format, key) {
-      if (!key) throw new Error('Invalid key');
-      if (!key.extractable) throw new Error('Key is not extractable');
+      if (!key) throw new TypeError('Invalid key');
+      if (!key.extractable) throw subtleErr('Key is not extractable', 'InvalidAccessError');
       if (key._ed25519Raw || key._x25519Raw) {
         const isEd = Boolean(key._ed25519Raw);
         const canonName = isEd ? 'Ed25519' : 'X25519';
@@ -3003,15 +3137,15 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
             ? (key._ed25519Pub || (typeof nativeEd25519 === 'function' ? nativeEd25519(1, raw) : null))
             : (key._x25519Pub || (typeof nativeX25519 === 'function' ? nativeX25519(1, raw) : null)));
         if (format === 'raw') {
-          if (key.type !== 'public') throw new Error(`Cannot export private ${canonName} key as raw`);
+          if (key.type !== 'public') throw subtleErr(`Cannot export private ${canonName} key as raw`, 'InvalidAccessError');
           return raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
         }
         if (format === 'spki') {
-          if (key.type !== 'public') throw new Error(`Cannot export private ${canonName} key as spki`);
+          if (key.type !== 'public') throw subtleErr(`Cannot export private ${canonName} key as spki`, 'InvalidAccessError');
           return okpDer(isEd ? ED25519_SPKI_PREFIX : X25519_SPKI_PREFIX, raw);
         }
         if (format === 'pkcs8') {
-          if (key.type !== 'private') throw new Error(`Cannot export public ${canonName} key as pkcs8`);
+          if (key.type !== 'private') throw subtleErr(`Cannot export public ${canonName} key as pkcs8`, 'InvalidAccessError');
           return okpDer(isEd ? ED25519_PKCS8_PREFIX : X25519_PKCS8_PREFIX, raw);
         }
         if (format === 'jwk') {
@@ -3036,6 +3170,15 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         let jwkAlg;
         if (algName === 'AES-GCM') jwkAlg = `A${bits}GCM`;
         else if (algName === 'AES-KW') jwkAlg = `A${bits}KW`;
+        else if (algName === 'AES-CBC') jwkAlg = `A${bits}CBC`;
+        else if (algName === 'AES-CTR') jwkAlg = `A${bits}CTR`;
+        else if (algName === 'HMAC') {
+          const h = String(key.algorithm && key.algorithm.hash && (typeof key.algorithm.hash === 'string' ? key.algorithm.hash : key.algorithm.hash.name) || 'SHA-256').toUpperCase();
+          if (h === 'SHA-1') jwkAlg = 'HS1';
+          else if (h === 'SHA-256') jwkAlg = 'HS256';
+          else if (h === 'SHA-384') jwkAlg = 'HS384';
+          else if (h === 'SHA-512') jwkAlg = 'HS512';
+        }
         const jwk = { kty: 'oct', k, ext: true, key_ops: Array.from(key.usages || []) };
         if (jwkAlg) jwk.alg = jwkAlg;
         return jwk;
@@ -3043,12 +3186,12 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (key._rsa) {
         const algName = String(key.algorithm && key.algorithm.name || '').toUpperCase();
         if (format === 'spki') {
-          if (key.type !== 'public') throw new Error('Cannot export private key as spki');
+          if (key.type !== 'public') throw subtleErr('Cannot export private key as spki', 'InvalidAccessError');
           const der = encodeRsaSpki(key._rsa);
           return der.buffer.slice(der.byteOffset, der.byteOffset + der.byteLength);
         }
         if (format === 'pkcs8') {
-          if (key.type !== 'private') throw new Error('Cannot export public key as pkcs8');
+          if (key.type !== 'private') throw subtleErr('Cannot export public key as pkcs8', 'InvalidAccessError');
           const der = encodeRsaPkcs8(key._rsa);
           return der.buffer.slice(der.byteOffset, der.byteOffset + der.byteLength);
         }
@@ -3063,12 +3206,12 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       }
       if (key._ec) {
         if (format === 'spki') {
-          if (key.type !== 'public') throw new Error('Cannot export private key as spki');
+          if (key.type !== 'public') throw subtleErr('Cannot export private key as spki', 'InvalidAccessError');
           const der = encodeEcSpki(key._ec.curve, key._ec.pub);
           return der.buffer.slice(der.byteOffset, der.byteOffset + der.byteLength);
         }
         if (format === 'pkcs8') {
-          if (key.type !== 'private') throw new Error('Cannot export public key as pkcs8');
+          if (key.type !== 'private') throw subtleErr('Cannot export public key as pkcs8', 'InvalidAccessError');
           const der = encodeEcPkcs8(key._ec.curve, key._ec.priv, key._ec.pub);
           return der.buffer.slice(der.byteOffset, der.byteOffset + der.byteLength);
         }
@@ -3082,15 +3225,16 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           return key._ec.pub.buffer.slice(key._ec.pub.byteOffset, key._ec.pub.byteOffset + key._ec.pub.byteLength);
         }
       }
-      throw new Error(`Unsupported key export format: ${format}`);
+      throw subtleErr(`Unsupported key export format: ${format}`, 'NotSupportedError');
     },
     async sign(algorithm, key, data) {
+      checkKeyUsage(key, 'sign');
       const algName = (typeof algorithm === 'string' ? algorithm : algorithm && algorithm.name || '').toUpperCase();
       const bytes = data instanceof ArrayBuffer ? Buffer.from(data) : Buffer.from(toBytes(data));
       if (algName === 'ED25519' && key && key._ed25519Raw && typeof nativeEd25519 === 'function') {
-        if (key.type !== 'private') throw new Error('Ed25519 signing requires a private key');
+        if (key.type !== 'private') throw subtleErr('Ed25519 signing requires a private key', 'InvalidAccessError');
         const sig = nativeEd25519(2, key._ed25519Raw, bytes);
-        if (!(sig instanceof Uint8Array)) throw new Error('Ed25519 signing failed');
+        if (!(sig instanceof Uint8Array)) throw subtleErr('Ed25519 signing failed', 'OperationError');
         return sig.buffer.slice(sig.byteOffset, sig.byteOffset + sig.byteLength);
       }
       if (algName === 'HMAC') {
@@ -3110,18 +3254,25 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (algName === 'ECDSA' && key && key._ec && typeof nativeEcdsa === 'function') {
         const hashName = typeof algorithm === 'object' ? (typeof algorithm.hash === 'string' ? algorithm.hash : algorithm.hash && algorithm.hash.name) : 'sha256';
         const sig = nativeEcdsa(2, key._ec.curve.id, ecHashId(hashName), key._ec.priv, bytes, true);
-        if (!(sig instanceof Uint8Array)) throw new Error('ECDSA signing failed');
+        if (!(sig instanceof Uint8Array)) throw subtleErr('ECDSA signing failed', 'OperationError');
         return sig.buffer.slice(sig.byteOffset, sig.byteOffset + sig.byteLength);
       }
-      throw new Error(`Unsupported SubtleCrypto sign algorithm: ${algName}`);
+      throw subtleErr(`Unsupported SubtleCrypto sign algorithm: ${algName}`, 'NotSupportedError');
     },
     async verify(algorithm, key, signature, data) {
+      checkKeyUsage(key, 'verify');
       const algName = (typeof algorithm === 'string' ? algorithm : algorithm && algorithm.name || '').toUpperCase();
       const actual = signature instanceof ArrayBuffer ? Buffer.from(signature) : Buffer.from(toBytes(signature));
       const bytes = data instanceof ArrayBuffer ? Buffer.from(data) : Buffer.from(toBytes(data));
       if (algName === 'ED25519' && key && key._ed25519Raw && typeof nativeEd25519 === 'function') {
         const pub = key.type === 'public' ? key._ed25519Raw : (key._ed25519Pub || nativeEd25519(1, key._ed25519Raw));
         return Boolean(nativeEd25519(3, pub, bytes, actual));
+      }
+      if (algName === 'HMAC') {
+        const hashName = typeof key.algorithm.hash === 'string' ? key.algorithm.hash : key.algorithm.hash && key.algorithm.hash.name;
+        const expected = cryptoApi.createHmac(hashName || 'sha256', key._raw).update(bytes).digest();
+        if (expected.byteLength !== actual.byteLength) return false;
+        return cryptoApi.timingSafeEqual(expected, actual);
       }
       if (algName === 'RSASSA-PKCS1-V1_5' && key && key._rsa) {
         return rsaPkcs1Verify(key._rsa, bytes, actual, key.algorithm.hash);
@@ -3135,153 +3286,92 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         const pub = key._ec.pub || nativeEcdsa(1, key._ec.curve.id, key._ec.priv);
         return Boolean(nativeEcdsa(3, key._ec.curve.id, ecHashId(hashName), pub, bytes, actual, true));
       }
-      const expected = new Uint8Array(await subtleCrypto.sign(algorithm, key, data));
-      if (expected.byteLength !== actual.byteLength) return false;
-      return cryptoApi.timingSafeEqual(expected, actual);
+      throw subtleErr(`Unsupported SubtleCrypto verify algorithm: ${algName}`, 'NotSupportedError');
     },
     async deriveBits(algorithm, baseKey, length) {
+      checkKeyUsage(baseKey, 'deriveBits');
       const name = String(typeof algorithm === 'string' ? algorithm : algorithm && algorithm.name || '').toUpperCase();
       if (name === 'X25519') {
-        if (typeof nativeX25519 !== 'function') throw new Error('Native X25519 unavailable');
+        if (typeof nativeX25519 !== 'function') throw subtleErr('Native X25519 unavailable', 'NotSupportedError');
         const peer = algorithm && algorithm.public;
-        if (!baseKey || !baseKey._x25519Raw || baseKey.type !== 'private') throw new Error('X25519 deriveBits requires a private X25519 key');
-        if (!peer || !peer._x25519Raw || peer.type !== 'public') throw new Error('X25519 deriveBits requires a public X25519 peer key');
+        if (!baseKey || !baseKey._x25519Raw || baseKey.type !== 'private') throw subtleErr('X25519 deriveBits requires a private X25519 key', 'InvalidAccessError');
+        if (!peer || !peer._x25519Raw || peer.type !== 'public') throw subtleErr('X25519 deriveBits requires a public X25519 peer key', 'InvalidAccessError');
         const shared = nativeX25519(2, baseKey._x25519Raw, peer._x25519Raw);
-        if (!(shared instanceof Uint8Array)) throw new Error('X25519 shared secret derivation failed');
+        if (!(shared instanceof Uint8Array)) throw subtleErr('X25519 shared secret derivation failed', 'OperationError');
         if (length === null || length === undefined) {
           return shared.buffer.slice(shared.byteOffset, shared.byteOffset + shared.byteLength);
         }
         const byteLen = Math.ceil(Number(length) / 8);
-        if (byteLen < 0 || byteLen > 32) throw new RangeError('X25519 deriveBits length must be between 0 and 256 bits');
+        if (byteLen < 0 || byteLen > 32) throw subtleErr('X25519 deriveBits length must be between 0 and 256 bits', 'OperationError');
         return shared.buffer.slice(shared.byteOffset, shared.byteOffset + byteLen);
       }
-      const byteLen = Math.floor(length / 8);
-      const hashName = typeof algorithm.hash === 'string' ? algorithm.hash : algorithm.hash && algorithm.hash.name;
+      if (typeof length !== 'number' || !Number.isInteger(length) || length < 0 || (length % 8) !== 0) {
+        throw subtleErr(`Invalid deriveBits length: ${length}`, 'OperationError');
+      }
+      const byteLen = length / 8;
+      const hashName = normalizeWebCryptoHash(algorithm && algorithm.hash);
       if (name === 'PBKDF2') {
+        if (!Number.isInteger(algorithm.iterations) || algorithm.iterations <= 0) {
+          throw subtleErr('PBKDF2 iterations must be a positive integer', 'OperationError');
+        }
         const salt = algorithm.salt instanceof ArrayBuffer ? new Uint8Array(algorithm.salt) : toBytes(algorithm.salt);
-        const out = cryptoApi.pbkdf2Sync(baseKey._raw, salt, algorithm.iterations, byteLen, hashName || 'sha256');
+        const out = cryptoApi.pbkdf2Sync(baseKey._raw, salt, algorithm.iterations, byteLen, hashName);
         return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
       }
       if (name === 'HKDF') {
         const salt = algorithm.salt instanceof ArrayBuffer ? new Uint8Array(algorithm.salt) : toBytes(algorithm.salt);
         const info = algorithm.info instanceof ArrayBuffer ? new Uint8Array(algorithm.info) : toBytes(algorithm.info);
-        return cryptoApi.hkdfSync(hashName || 'sha256', baseKey._raw, salt, info, byteLen);
+        return cryptoApi.hkdfSync(hashName, baseKey._raw, salt, info, byteLen);
       }
-      throw new Error(`Unsupported SubtleCrypto deriveBits algorithm: ${name}`);
+      throw subtleErr(`Unsupported SubtleCrypto deriveBits algorithm: ${name}`, 'NotSupportedError');
     },
     async deriveKey(algorithm, baseKey, derivedKeyType, extractable, keyUsages) {
+      checkKeyUsage(baseKey, 'deriveKey');
       const dAlg = typeof derivedKeyType === 'string' ? { name: derivedKeyType } : { ...derivedKeyType };
       const bitLen = Number(dAlg.length || 256);
-      const bits = await subtleCrypto.deriveBits(algorithm, baseKey, bitLen);
+      const deriveKeyProxy = Object.assign({}, baseKey, { usages: ['deriveBits'] });
+      const bits = await subtleCrypto.deriveBits(algorithm, deriveKeyProxy, bitLen);
       return subtleCrypto.importKey('raw', bits, dAlg, extractable, keyUsages);
     },
     async encrypt(algorithm, key, data) {
-      const name = String(typeof algorithm === 'string' ? algorithm : algorithm && algorithm.name || '').toUpperCase();
+      checkKeyUsage(key, 'encrypt');
       const plain = data instanceof ArrayBuffer ? Buffer.from(data) : Buffer.from(toBytes(data));
-      if (name === 'RSA-OAEP' && key && key._rsa) {
-        const label = algorithm && algorithm.label ? Buffer.from(algorithm.label instanceof ArrayBuffer ? algorithm.label : toBytes(algorithm.label)) : undefined;
-        const out = rsaOaepEncrypt(key._rsa, plain, key.algorithm.hash, label);
-        return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
-      }
-      if (name === 'AES-CBC') {
-        if (typeof nativeCipher !== 'function') throw new Error('Native AES-CBC unavailable');
-        const iv = algorithm.iv instanceof ArrayBuffer ? new Uint8Array(algorithm.iv) : toBytes(algorithm.iv);
-        if (iv.byteLength !== 16) throw new Error('AES-CBC IV must be 16 bytes');
-        // PKCS#7 padding for WebCrypto AES-CBC
-        const padLen = 16 - (plain.byteLength % 16);
-        const padded = new Uint8Array(plain.byteLength + padLen);
-        padded.set(plain);
-        padded.fill(padLen, plain.byteLength);
-        const res = nativeCipher(1, true, key._raw, iv, new Uint8Array(0), padded);
-        if (!(res instanceof Uint8Array)) throw new Error('AES-CBC encryption failed');
-        return res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength);
-      }
-      if (name === 'AES-CTR') {
-        if (typeof nativeCipher !== 'function') throw new Error('Native AES-CTR unavailable');
-        const counter = algorithm.counter instanceof ArrayBuffer ? new Uint8Array(algorithm.counter) : toBytes(algorithm.counter);
-        if (counter.byteLength !== 16) throw new Error('AES-CTR counter must be 16 bytes');
-        const res = nativeCipher(2, true, key._raw, counter, new Uint8Array(0), new Uint8Array(plain.buffer, plain.byteOffset, plain.byteLength));
-        if (!(res instanceof Uint8Array)) throw new Error('AES-CTR encryption failed');
-        return res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength);
-      }
-      if (name !== 'AES-GCM') throw new Error(`Unsupported SubtleCrypto encrypt algorithm: ${name}`);
-      if (typeof nativeAesGcm !== 'function') throw new Error('Native AES-GCM unavailable');
-      const iv = algorithm.iv instanceof ArrayBuffer ? new Uint8Array(algorithm.iv) : toBytes(algorithm.iv);
-      const aad = algorithm.additionalData
-        ? (algorithm.additionalData instanceof ArrayBuffer ? new Uint8Array(algorithm.additionalData) : toBytes(algorithm.additionalData))
-        : new Uint8Array(0);
-      const res = nativeAesGcm(true, key._raw, iv, aad, plain);
-      if (!(res instanceof Uint8Array)) throw new Error('AES-GCM encryption failed');
-      return res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength);
+      return subtleEncryptCore(algorithm, key, plain);
     },
     async decrypt(algorithm, key, data) {
-      const name = String(typeof algorithm === 'string' ? algorithm : algorithm && algorithm.name || '').toUpperCase();
+      checkKeyUsage(key, 'decrypt');
       const cipher = data instanceof ArrayBuffer ? Buffer.from(data) : Buffer.from(toBytes(data));
-      if (name === 'RSA-OAEP' && key && key._rsa) {
-        const label = algorithm && algorithm.label ? Buffer.from(algorithm.label instanceof ArrayBuffer ? algorithm.label : toBytes(algorithm.label)) : undefined;
-        const out = rsaOaepDecrypt(key._rsa, cipher, key.algorithm.hash, label);
-        return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
-      }
-      if (name === 'AES-CBC') {
-        if (typeof nativeCipher !== 'function') throw new Error('Native AES-CBC unavailable');
-        const iv = algorithm.iv instanceof ArrayBuffer ? new Uint8Array(algorithm.iv) : toBytes(algorithm.iv);
-        if (iv.byteLength !== 16) throw new Error('AES-CBC IV must be 16 bytes');
-        if (cipher.byteLength === 0 || (cipher.byteLength % 16) !== 0) throw new Error('Invalid AES-CBC ciphertext length');
-        const res = nativeCipher(1, false, key._raw, iv, new Uint8Array(0), new Uint8Array(cipher.buffer, cipher.byteOffset, cipher.byteLength));
-        if (!(res instanceof Uint8Array) || res.byteLength === 0) throw new Error('AES-CBC decryption failed');
-        const padLen = res[res.byteLength - 1];
-        if (padLen < 1 || padLen > 16 || padLen > res.byteLength) throw new Error('Invalid AES-CBC PKCS#7 padding');
-        for (let i = res.byteLength - padLen; i < res.byteLength; i++) {
-          if (res[i] !== padLen) throw new Error('Invalid AES-CBC PKCS#7 padding');
-        }
-        const unpaddedLen = res.byteLength - padLen;
-        return res.buffer.slice(res.byteOffset, res.byteOffset + unpaddedLen);
-      }
-      if (name === 'AES-CTR') {
-        if (typeof nativeCipher !== 'function') throw new Error('Native AES-CTR unavailable');
-        const counter = algorithm.counter instanceof ArrayBuffer ? new Uint8Array(algorithm.counter) : toBytes(algorithm.counter);
-        if (counter.byteLength !== 16) throw new Error('AES-CTR counter must be 16 bytes');
-        const res = nativeCipher(2, false, key._raw, counter, new Uint8Array(0), new Uint8Array(cipher.buffer, cipher.byteOffset, cipher.byteLength));
-        if (!(res instanceof Uint8Array)) throw new Error('AES-CTR decryption failed');
-        return res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength);
-      }
-      if (name !== 'AES-GCM') throw new Error(`Unsupported SubtleCrypto decrypt algorithm: ${name}`);
-      if (typeof nativeAesGcm !== 'function') throw new Error('Native AES-GCM unavailable');
-      const iv = algorithm.iv instanceof ArrayBuffer ? new Uint8Array(algorithm.iv) : toBytes(algorithm.iv);
-      const aad = algorithm.additionalData
-        ? (algorithm.additionalData instanceof ArrayBuffer ? new Uint8Array(algorithm.additionalData) : toBytes(algorithm.additionalData))
-        : new Uint8Array(0);
-      const res = nativeAesGcm(false, key._raw, iv, aad, cipher);
-      if (!(res instanceof Uint8Array)) throw new Error('AES-GCM decryption failed');
-      return res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength);
+      return subtleDecryptCore(algorithm, key, cipher);
     },
     async wrapKey(format, key, wrappingKey, wrapAlgo) {
+      checkKeyUsage(wrappingKey, 'wrapKey');
       const exported = await subtleCrypto.exportKey(format, key);
       const rawBytes = format === 'jwk'
         ? Buffer.from(JSON.stringify(exported), 'utf8')
-        : (exported instanceof ArrayBuffer ? new Uint8Array(exported) : toBytes(exported));
+        : (exported instanceof ArrayBuffer ? Buffer.from(exported) : Buffer.from(toBytes(exported)));
       const algName = String(typeof wrapAlgo === 'string' ? wrapAlgo : wrapAlgo && wrapAlgo.name || '').toUpperCase();
       if (algName === 'AES-KW') {
-        if (typeof nativeAesKw !== 'function') throw new Error('Native AES-KW unavailable');
-        if (!wrappingKey || !wrappingKey._raw) throw new Error('Invalid AES-KW wrapping key');
+        if (typeof nativeAesKw !== 'function') throw subtleErr('Native AES-KW unavailable', 'NotSupportedError');
+        if (!wrappingKey || !wrappingKey._raw) throw subtleErr('Invalid AES-KW wrapping key', 'InvalidAccessError');
         const res = nativeAesKw(true, wrappingKey._raw, rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes));
-        if (!(res instanceof Uint8Array)) throw new Error('AES-KW key wrap failed');
+        if (!(res instanceof Uint8Array)) throw subtleErr('AES-KW key wrap failed', 'OperationError');
         return res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength);
       }
-      return subtleCrypto.encrypt(wrapAlgo, wrappingKey, rawBytes);
+      return subtleEncryptCore(wrapAlgo, wrappingKey, rawBytes);
     },
     async unwrapKey(format, wrappedKey, unwrappingKey, unwrapAlgo, unwrappedKeyAlgo, extractable, keyUsages) {
-      const wrappedBytes = wrappedKey instanceof ArrayBuffer ? new Uint8Array(wrappedKey) : toBytes(wrappedKey);
+      checkKeyUsage(unwrappingKey, 'unwrapKey');
+      const wrappedBytes = wrappedKey instanceof ArrayBuffer ? Buffer.from(wrappedKey) : Buffer.from(toBytes(wrappedKey));
       const algName = String(typeof unwrapAlgo === 'string' ? unwrapAlgo : unwrapAlgo && unwrapAlgo.name || '').toUpperCase();
       let plainBuf;
       if (algName === 'AES-KW') {
-        if (typeof nativeAesKw !== 'function') throw new Error('Native AES-KW unavailable');
-        if (!unwrappingKey || !unwrappingKey._raw) throw new Error('Invalid AES-KW unwrapping key');
+        if (typeof nativeAesKw !== 'function') throw subtleErr('Native AES-KW unavailable', 'NotSupportedError');
+        if (!unwrappingKey || !unwrappingKey._raw) throw subtleErr('Invalid AES-KW unwrapping key', 'InvalidAccessError');
         const res = nativeAesKw(false, unwrappingKey._raw, wrappedBytes instanceof Uint8Array ? wrappedBytes : new Uint8Array(wrappedBytes));
-        if (!(res instanceof Uint8Array)) throw new Error('AES-KW key unwrap failed');
+        if (!(res instanceof Uint8Array)) throw subtleErr('AES-KW key unwrap failed', 'OperationError');
         plainBuf = res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength);
       } else {
-        plainBuf = await subtleCrypto.decrypt(unwrapAlgo, unwrappingKey, wrappedBytes);
+        plainBuf = subtleDecryptCore(unwrapAlgo, unwrappingKey, wrappedBytes);
       }
       if (format === 'jwk') {
         const jwk = JSON.parse(Buffer.from(plainBuf).toString('utf8'));
