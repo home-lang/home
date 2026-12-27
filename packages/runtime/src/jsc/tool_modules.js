@@ -144,6 +144,49 @@
     }
     return paths;
   };
+  function findLongestRegisteredExtension(filename) {
+    const exts = Module._extensions;
+    if (!exts) return '.js';
+    const sep = lastSeparator(filename);
+    const base = sep >= 0 ? filename.slice(sep + 1) : filename;
+    let start = base.indexOf('.');
+    if (start === 0) start = base.indexOf('.', 1);
+    while (start > 0) {
+      const ext = base.slice(start);
+      if (Object.prototype.hasOwnProperty.call(exts, ext) && typeof exts[ext] === 'function') {
+        return ext;
+      }
+      start = base.indexOf('.', start + 1);
+    }
+    return '.js';
+  }
+  function statIsFile(p) {
+    const fsApi = builtins.fs;
+    if (!fsApi || typeof fsApi.statSync !== 'function') return false;
+    try {
+      const st = fsApi.statSync(p);
+      return Boolean(st && typeof st.isFile === 'function' && st.isFile());
+    } catch { return false; }
+  }
+  function resolveCompatExtensionPath(request, parent) {
+    if (!isCompatMode() || typeof request !== 'string' || request.length === 0) return null;
+    const isAbs = pathApi.isAbsolute(request);
+    const isRel = request.startsWith('./') || request.startsWith('../') || request === '.' || request === '..';
+    if (!isAbs && !isRel) return null;
+    const endsWithSep = request.endsWith('/') || (isWindows && request.endsWith('\\'));
+    const endsWithDotSeg = /(?:^|[\\/])\.\.?$/.test(request);
+    const baseDir = parentPath(parent) ? pathApi.dirname(parentPath(parent)) : (globalThis.process && typeof globalThis.process.cwd === 'function' ? globalThis.process.cwd() : '.');
+    const resolvedBase = isAbs ? pathApi.resolve(request) : pathApi.resolve(baseDir, request);
+    if (!endsWithSep && !endsWithDotSeg) {
+      if (statIsFile(resolvedBase)) return resolvedBase;
+      const exts = Module._extensions ? Object.keys(Module._extensions) : ['.js', '.json', '.node'];
+      for (let i = 0; i < exts.length; i++) {
+        const candidate = resolvedBase + exts[i];
+        if (statIsFile(candidate)) return candidate;
+      }
+    }
+    return null;
+  }
   // Keep Node's hook signature; this host has no main-only symlink policy.
   // eslint-disable-next-line pickier/no-unused-vars
   Module._resolveFilename = function(request, parent, isMain, options) {
@@ -152,8 +195,17 @@
       throw moduleError('ERR_HOME_UNSUPPORTED', 'Custom CommonJS resolution options are not implemented');
     }
     if (isBuiltin(request)) return request;
+    if (isCompatMode()) {
+      const compatFile = resolveCompatExtensionPath(request, parent);
+      if (compatFile !== null) return compatFile;
+    }
     const resolved = resolveNative(request, parentPath(parent), true);
-    if (resolved === null) throw moduleError('MODULE_NOT_FOUND', `cannot resolve module ${request} from ${parentPath(parent)}`);
+    if (resolved === null) {
+      if (isCompatMode()) {
+        throw moduleError('MODULE_NOT_FOUND', `Cannot find module '${request}'`);
+      }
+      throw moduleError('MODULE_NOT_FOUND', `cannot resolve module ${request} from ${parentPath(parent)}`);
+    }
     return resolved.path;
   };
   builtins.module = builtins['node:module'] = Module;
@@ -219,11 +271,17 @@
       return Module._resolveLookupPaths(moduleId(request), module);
     };
     localRequire.cache = Module._cache;
+    const defaultJsExt = function defaultJsExtension() {};
+    const defaultJsonExt = function defaultJsonExtension() {};
+    const defaultNodeExt = function defaultNodeExtension() {};
+    defaultJsExt.__homeDefaultExt = true;
+    defaultJsonExt.__homeDefaultExt = true;
+    defaultNodeExt.__homeDefaultExt = true;
     if (!Module._extensions) {
       Module._extensions = Object.assign(Object.create(null), {
-        '.js': function defaultJsExtension() {},
-        '.json': function defaultJsonExtension() {},
-        '.node': function defaultNodeExtension() {},
+        '.js': defaultJsExt,
+        '.json': defaultJsonExt,
+        '.node': defaultNodeExt,
       });
     }
     localRequire.extensions = Module._extensions;
@@ -1047,6 +1105,26 @@
     // current file, including a retry after a throwing or rewritten module.
     // ESM linkage/error identity remains owned by its separate module record.
     if (known && !known.payload.esModule) delete records[filename];
+    if (isCompatMode() && Module._extensions) {
+      const regExt = findLongestRegisteredExtension(filename);
+      const handler = Module._extensions[regExt];
+      if (typeof handler === 'function' && !handler.__homeDefaultExt) {
+        const mod = new Module(filename, parent);
+        mod.filename = filename;
+        mod.paths = Module._nodeModulePaths(pathApi.dirname(filename));
+        Module._cache[filename] = mod;
+        attachChild(parent, mod);
+        let threw = true;
+        try {
+          handler(mod, filename);
+          mod.loaded = true;
+          threw = false;
+        } finally {
+          if (threw) delete Module._cache[filename];
+        }
+        return mod.exports;
+      }
+    }
     const record = evaluateSync(graph(filename, parentPath(parent)), asMain, parent);
     return record.builtin ? record.exports : unwrapCjsModuleExports(record, record.module.exports);
   }
@@ -1176,7 +1254,9 @@
       ? replacement
       : { default: replacement };
     if (isEsmTarget) {
-      for (const k of Object.keys(target)) {
+      const tKeys = Object.keys(target);
+      for (let i = 0; i < tKeys.length; i++) {
+        const k = tKeys[i];
         if (k === '__esModule') continue;
         if (!(k in src)) {
           try { delete target[k]; } catch {}
@@ -1216,12 +1296,16 @@
   }
 
   function restoreMockDescriptors(target, origDescs) {
-    for (const k of Object.keys(target)) {
+    const tKeys = Object.keys(target);
+    for (let i = 0; i < tKeys.length; i++) {
+      const k = tKeys[i];
       if (!Object.prototype.hasOwnProperty.call(origDescs, k)) {
         try { delete target[k]; } catch {}
       }
     }
-    for (const k of Object.keys(origDescs)) {
+    const oKeys = Object.keys(origDescs);
+    for (let i = 0; i < oKeys.length; i++) {
+      const k = oKeys[i];
       try { Object.defineProperty(target, k, origDescs[k]); } catch {}
     }
   }
