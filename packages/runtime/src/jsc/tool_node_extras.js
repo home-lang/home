@@ -1309,15 +1309,31 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       const { start, end, asyncStart, asyncEnd, error } = this;
       function reject(err) {
         context.error = err;
-        error.publish(context);
-        asyncStart.publish(context);
-        asyncEnd.publish(context);
+        try {
+          if (asyncStart && typeof asyncStart.runStores === 'function') {
+            asyncStart.runStores(context, () => {
+              if (error) error.publish(context);
+            });
+          } else {
+            if (asyncStart) asyncStart.publish(context);
+            if (error) error.publish(context);
+          }
+        } finally {
+          if (asyncEnd) asyncEnd.publish(context);
+        }
         return Promise.reject(err);
       }
       function resolve(res) {
         context.result = res;
-        asyncStart.publish(context);
-        asyncEnd.publish(context);
+        try {
+          if (asyncStart && typeof asyncStart.runStores === 'function') {
+            asyncStart.runStores(context, () => {});
+          } else if (asyncStart) {
+            asyncStart.publish(context);
+          }
+        } finally {
+          if (asyncEnd) asyncEnd.publish(context);
+        }
         return res;
       }
       return start.runStores(context, () => {
@@ -1332,10 +1348,10 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           return p;
         } catch (err) {
           context.error = err;
-          error.publish(context);
+          if (error) error.publish(context);
           throw err;
         } finally {
-          end.publish(context);
+          if (end) end.publish(context);
         }
       });
     }
@@ -4776,6 +4792,12 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         if (options && options.close !== undefined && !Array.isArray(options.close)) {
           argError('ERR_INVALID_ARG_TYPE', 'The "options.close" property must be an instance of Array.');
         }
+        const highWatermark = options && options.highWatermark !== undefined ? options.highWatermark : Number.MAX_SAFE_INTEGER;
+        const lowWatermark = options && options.lowWatermark !== undefined ? options.lowWatermark : 1;
+        if (typeof highWatermark !== 'number') argError('ERR_INVALID_ARG_TYPE', 'The "options.highWatermark" property must be of type number.');
+        if (Number.isNaN(highWatermark) || highWatermark < 1) argError('ERR_OUT_OF_RANGE', 'The value of "options.highWatermark" is out of range.', true);
+        if (typeof lowWatermark !== 'number') argError('ERR_INVALID_ARG_TYPE', 'The "options.lowWatermark" property must be of type number.');
+        if (Number.isNaN(lowWatermark) || lowWatermark < 1) argError('ERR_OUT_OF_RANGE', 'The value of "options.lowWatermark" is out of range.', true);
         if (signal && signal.aborted) {
           throw makeOnAbortError(signal);
         }
@@ -4783,11 +4805,16 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         const unconsumedPromises = [];
         let error = null;
         let finished = false;
+        let pausedForHwm = false;
         const onEvent = (...args) => {
           if (unconsumedPromises.length > 0) {
             unconsumedPromises.shift().resolve({ value: args, done: false });
           } else {
             unconsumedEvents.push(args);
+            if (!pausedForHwm && unconsumedEvents.length >= highWatermark && typeof emitter.pause === 'function') {
+              pausedForHwm = true;
+              emitter.pause();
+            }
           }
         };
         const onError = err => {
@@ -4828,8 +4855,20 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         }
         if (signal && typeof signal.addEventListener === 'function') signal.addEventListener('abort', onAbort, { once: true });
         return {
+          [Symbol.for('nodejs.watermarkData')]: {
+            high: highWatermark,
+            low: lowWatermark,
+            get size() { return unconsumedEvents.length; },
+          },
           next() {
-            if (unconsumedEvents.length > 0) return Promise.resolve({ value: unconsumedEvents.shift(), done: false });
+            if (unconsumedEvents.length > 0) {
+              const value = unconsumedEvents.shift();
+              if (pausedForHwm && unconsumedEvents.length <= lowWatermark && typeof emitter.resume === 'function') {
+                pausedForHwm = false;
+                emitter.resume();
+              }
+              return Promise.resolve({ value, done: false });
+            }
             if (error !== null) { const e = error; error = null; return Promise.reject(e); }
             if (finished) return Promise.resolve({ value: undefined, done: true });
             return new Promise((resolve, reject) => unconsumedPromises.push({ resolve, reject }));
@@ -4844,7 +4883,10 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
             if (!err || !(err instanceof Error)) {
               argError('ERR_INVALID_ARG_TYPE', 'The "EventEmitter.AsyncIterator" property must be an instance of Error.');
             }
-            onError(err);
+            finished = true;
+            cleanup();
+            while (unconsumedPromises.length > 0) unconsumedPromises.shift().resolve({ value: undefined, done: true });
+            return Promise.reject(err);
           },
           [Symbol.asyncIterator]() { return this; },
         };
