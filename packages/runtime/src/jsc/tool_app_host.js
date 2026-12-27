@@ -3441,6 +3441,11 @@
       if (ee.pid > 0 && !record._exited) killNative(ee.pid, toSignalNumber(sig));
       return true;
     };
+    if (typeof Symbol.dispose === 'symbol') {
+      ee[Symbol.dispose] = function () {
+        if (!ee.killed) ee.kill();
+      };
+    }
     ee.unref = function () { record._referenced = false; };
     ee.ref = function () { record._referenced = true; };
     if (opts.timeout > 0) {
@@ -3574,7 +3579,7 @@
         const child = nodeSpawn(file, args || [], Object.assign({}, opts, { stdio: ['ignore', 'pipe', 'pipe'] }));
         const hasExplicitEnc = Object.prototype.hasOwnProperty.call(opts, 'encoding');
         const rawEnc = hasExplicitEnc ? opts.encoding : 'utf8';
-        const streamEnc = (typeof rawEnc === 'string' && rawEnc !== 'buffer' && rawEnc.length > 0) ? rawEnc : null;
+        const streamEnc = (typeof rawEnc === 'string' && rawEnc !== 'buffer' && rawEnc.length > 0 && typeof BufferCtor.isEncoding === 'function' && BufferCtor.isEncoding(rawEnc)) ? rawEnc : null;
         if (streamEnc) {
           if (child.stdout && typeof child.stdout.setEncoding === 'function') child.stdout.setEncoding(streamEnc);
           if (child.stderr && typeof child.stderr.setEncoding === 'function') child.stderr.setEncoding(streamEnc);

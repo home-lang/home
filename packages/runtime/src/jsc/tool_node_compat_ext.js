@@ -31805,5 +31805,32 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     });
   }
 
+  // WebCrypto getRandomValues: enforce ERR_INVALID_THIS, DOMException(TypeMismatchError, code=17), and TypedArray support.
+  if (globalThis.crypto && builtins.crypto && typeof builtins.crypto.randomFillSync === 'function') {
+    const validCryptoReceivers = new Set([globalThis.crypto, builtins.crypto]);
+    if (builtins.crypto.webcrypto) validCryptoReceivers.add(builtins.crypto.webcrypto);
+    const webGetRandomValues = function getRandomValues(typedArray) {
+      if (!validCryptoReceivers.has(this)) {
+        throw nodeErr('ERR_INVALID_THIS', 'Value of "this" must be of type Crypto', TypeError);
+      }
+      if (!ArrayBuffer.isView(typedArray)) {
+        const err = typeof DOMException === 'function'
+          ? new DOMException("The provided value is not of type '(ArrayBufferView)'", 'TypeMismatchError')
+          : Object.assign(new TypeError('Invalid typedArray for getRandomValues'), { name: 'TypeMismatchError' });
+        if (err.code !== 17) {
+          try { Object.defineProperty(err, 'code', { value: 17, configurable: true, enumerable: true, writable: true }); } catch {}
+        }
+        throw err;
+      }
+      if (typedArray.byteLength > 0) {
+        builtins.crypto.randomFillSync(new Uint8Array(typedArray.buffer, typedArray.byteOffset, typedArray.byteLength));
+      }
+      return typedArray;
+    };
+    globalThis.crypto.getRandomValues = webGetRandomValues;
+    if (builtins.crypto.webcrypto) builtins.crypto.webcrypto.getRandomValues = webGetRandomValues;
+    builtins.crypto.getRandomValues = webGetRandomValues;
+  }
+
   // Done.
 };
