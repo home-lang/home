@@ -2855,7 +2855,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           };
         }
         this.timeoutCb = this._onSockTimeout;
-        const effectiveOptTimeout = opts.timeout || (this._agent && this._agent.options && this._agent.options.timeout);
+        const effectiveOptTimeout = opts.timeout || (this._agent && this._agent !== globalAgent && this._agent.options && this._agent.options.timeout);
         if (effectiveOptTimeout && typeof s.setTimeout === 'function') {
           if (!this._onSockBaseTimeout) {
             this._onSockBaseTimeout = function onTimeout() {};
@@ -2865,7 +2865,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             s.on('timeout', this._onSockBaseTimeout);
           }
           this._sockTimeoutAttached = true;
-          s.on('timeout', this._onSockTimeout);
+          s.once('timeout', this._onSockTimeout);
           s.setTimeout(effectiveOptTimeout);
         }
         if (this._pendingTimeout !== undefined && typeof s.setTimeout === 'function') {
@@ -3534,12 +3534,12 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             if (this._responseDone) this._releaseOrCloseSocket(sock, res);
           };
 
-          if (this._sockTimeoutAttached && !this._resTimeoutAttached && sock && typeof sock.on === 'function') {
+          if (this._sockTimeoutAttached && !this._resTimeoutAttached && sock && typeof sock.once === 'function') {
             this._onResTimeout = function responseOnTimeout() {
               if (!res.destroyed) res.emit('timeout');
             };
             this._resTimeoutAttached = true;
-            sock.on('timeout', this._onResTimeout);
+            sock.once('timeout', this._onResTimeout);
           }
 
           const dec = createBodyDecoder(mode, cl, res, () => {

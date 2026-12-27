@@ -8827,7 +8827,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           else if (rest.length === 1 && rest >= 'a' && rest <= 'z') key.name = rest;
           else if (rest.length === 1 && rest >= 'A' && rest <= 'Z') { key.name = rest.toLowerCase(); key.shift = true; }
         }
-        if (s.length === 1) ch = s;
+        if (s.length === 1 || (s.length === 2 && s.codePointAt(0) > 0xffff)) ch = s;
         if (key.name !== undefined || ch !== undefined || key.meta) {
           stream.emit('keypress', ch, key);
         }
@@ -8896,7 +8896,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           : (stream._rlDecoder ? stream._rlDecoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)) : Buffer.from(chunk).toString('utf8'));
         if (!s) return;
         for (let i = 0; i < s.length; i++) {
-          const ch = s[i];
+          const cp = s.codePointAt(i);
+          const ch = cp > 0xffff ? (i++, String.fromCodePoint(cp)) : s[i];
           if (ch === '\r' && s[i + 1] === '\n') {
             feedChar('\r');
             i++;
@@ -13152,9 +13153,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             composed.end();
           }
         });
-        tail.once('finish', () => {
-          if (!composed.writableFinished) composed.emit('finish');
-        });
+        if (!isWritableHead) {
+          tail.once('finish', () => {
+            if (!composed.writableFinished) composed.emit('finish');
+          });
+        }
       }
       const onStageErr = (e) => {
         for (let i = 0; i < stages.length - 1; i++) {
@@ -20390,9 +20393,25 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     ];
     if (modMod.Module) {
       for (const p of syncModProps) modMod.Module[p] = modMod[p];
+      for (const sharedProp of ['wrapper', 'wrap', 'runMain']) {
+        Object.defineProperty(modMod.Module, sharedProp, {
+          get() { return modMod[sharedProp]; },
+          set(v) { modMod[sharedProp] = v; },
+          enumerable: true,
+          configurable: true,
+        });
+      }
     }
     if (builtins['node:module'] && builtins['node:module'] !== modMod) {
       for (const p of syncModProps) builtins['node:module'][p] = modMod[p];
+      for (const sharedProp of ['wrapper', 'wrap', 'runMain']) {
+        Object.defineProperty(builtins['node:module'], sharedProp, {
+          get() { return modMod[sharedProp]; },
+          set(v) { modMod[sharedProp] = v; },
+          enumerable: true,
+          configurable: true,
+        });
+      }
     }
   }
 
