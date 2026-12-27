@@ -23891,21 +23891,42 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               this.emit('secureConnection', rawSock);
             });
           } else if (!clientMeta) {
-            let earlyClosed = false;
-            const onEarlyClose = () => { earlyClosed = true; };
-            rawSock.once('close', onEarlyClose);
-            rawSock.once('end', onEarlyClose);
-            setImmediate(() => {
-              rawSock.removeListener('close', onEarlyClose);
-              rawSock.removeListener('end', onEarlyClose);
-              if (earlyClosed || rawSock.destroyed || rawSock._closed) {
+            let settled = false;
+            const emitEarlyReset = () => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              rawSock.removeListener('close', emitEarlyReset);
+              rawSock.removeListener('end', emitEarlyReset);
+              rawSock.removeListener('data', onFirstData);
+              const resetErr = new Error('Client network socket disconnected before secure TLS connection was established: socket hang up');
+              resetErr.code = 'ECONNRESET';
+              this.emit('tlsClientError', resetErr, rawSock);
+            };
+            const finishSecure = () => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              rawSock.removeListener('close', emitEarlyReset);
+              rawSock.removeListener('end', emitEarlyReset);
+              rawSock.removeListener('data', onFirstData);
+              if (rawSock.destroyed || rawSock._closed) {
                 const resetErr = new Error('Client network socket disconnected before secure TLS connection was established: socket hang up');
                 resetErr.code = 'ECONNRESET';
                 this.emit('tlsClientError', resetErr, rawSock);
                 return;
               }
               this.emit('secureConnection', rawSock);
-            });
+            };
+            const onFirstData = (chunk) => {
+              if (typeof rawSock.unshift === 'function') rawSock.unshift(chunk);
+              finishSecure();
+            };
+            rawSock.once('close', emitEarlyReset);
+            rawSock.once('end', emitEarlyReset);
+            rawSock.once('data', onFirstData);
+            const timer = setTimeout(finishSecure, 20);
+            if (timer && typeof timer.unref === 'function') timer.unref();
           } else {
             this.emit('secureConnection', rawSock);
           }
@@ -24375,6 +24396,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             return Math.max(base, sock._tlsPendingWriteBytes || 0);
           },
         });
+        sock.once('finish', () => { sock._tlsPendingWriteBytes = 0; });
+        sock.once('close', () => { sock._tlsPendingWriteBytes = 0; });
         sock.write = function tlsWriteTracked(chunk, encoding, cb) {
           if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
           let byteLen = 0;

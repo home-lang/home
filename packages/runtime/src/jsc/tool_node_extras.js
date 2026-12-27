@@ -6176,7 +6176,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       return { oaepHash, oaepLabel };
     };
     cryptoApi.publicEncrypt = function publicEncrypt(keyOrOpts, buffer) {
-      const kObj = (keyOrOpts && keyOrOpts._rsa) ? keyOrOpts : cryptoApi.createPublicKey(keyOrOpts);
+      const innerKey = (keyOrOpts && typeof keyOrOpts === 'object' && 'key' in keyOrOpts && keyOrOpts.key instanceof KeyObject) ? keyOrOpts.key : keyOrOpts;
+      const kObj = (innerKey && innerKey._rsa) ? innerKey : cryptoApi.createPublicKey(keyOrOpts);
       const enc = (keyOrOpts && typeof keyOrOpts === 'object' && typeof keyOrOpts.encoding === 'string') ? keyOrOpts.encoding : 'utf8';
       const data = toRsaPayloadBuf(buffer, enc);
       const padding = (keyOrOpts && typeof keyOrOpts === 'object' && keyOrOpts.padding !== undefined) ? keyOrOpts.padding : 4;
@@ -6193,7 +6194,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     };
 
     cryptoApi.privateDecrypt = function privateDecrypt(keyOrOpts, buffer) {
-      const kObj = (keyOrOpts && keyOrOpts._rsa && keyOrOpts.type === 'private') ? keyOrOpts : cryptoApi.createPrivateKey(keyOrOpts);
+      const innerKey = (keyOrOpts && typeof keyOrOpts === 'object' && 'key' in keyOrOpts && keyOrOpts.key instanceof KeyObject) ? keyOrOpts.key : keyOrOpts;
+      const kObj = (innerKey && innerKey._rsa && innerKey.type === 'private') ? innerKey : cryptoApi.createPrivateKey(keyOrOpts);
       const enc = (keyOrOpts && typeof keyOrOpts === 'object' && typeof keyOrOpts.encoding === 'string') ? keyOrOpts.encoding : 'utf8';
       const data = toRsaPayloadBuf(buffer, enc);
       const padding = (keyOrOpts && typeof keyOrOpts === 'object' && keyOrOpts.padding !== undefined) ? keyOrOpts.padding : 4;
@@ -10306,7 +10308,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         });
         return;
       }
-      const kObj = (key && (key._rsa || key.type === 'public')) ? key : cryptoApi.createPublicKey(key);
+      const innerKey = (key && typeof key === 'object' && 'key' in key && key.key instanceof KeyObject) ? key.key : key;
+      const kObj = (innerKey && (innerKey._rsa || innerKey.type === 'public')) ? innerKey : cryptoApi.createPublicKey(key);
       if (!kObj || (!kObj._rsa && kObj.asymmetricKeyType !== 'rsa')) argError('ERR_CRYPTO_INVALID_KEYTYPE', 'encapsulate requires a supported public key');
       const sharedKey = cryptoApi.randomBytes(32);
       const ciphertext = cryptoApi.publicEncrypt(kObj, sharedKey);
@@ -10322,7 +10325,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         });
         return;
       }
-      const kObj = (key && key.type === 'private' && (key._rsa || key.asymmetricKeyType === 'rsa')) ? key : cryptoApi.createPrivateKey(key);
+      const innerKey = (key && typeof key === 'object' && 'key' in key && key.key instanceof KeyObject) ? key.key : key;
+      const kObj = (innerKey && innerKey.type === 'private' && (innerKey._rsa || innerKey.asymmetricKeyType === 'rsa')) ? innerKey : cryptoApi.createPrivateKey(key);
       if (!kObj || (!kObj._rsa && kObj.asymmetricKeyType !== 'rsa')) argError('ERR_CRYPTO_INVALID_KEYTYPE', 'decapsulate requires a supported private key');
       return cryptoApi.privateDecrypt(kObj, ciphertext);
     };
