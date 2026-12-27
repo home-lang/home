@@ -402,11 +402,21 @@
     return encoding === 'buffer' ? bufferApi.Buffer.from(result, 'utf8') : result;
   }
   fs.mkdtempSync = makeTemporaryDirectory;
+  const UV_DIRENT_KIND_MAP = {
+    1: 'file',
+    2: 'directory',
+    3: 'sym_link',
+    4: 'named_pipe',
+    5: 'unix_domain_socket',
+    6: 'character_device',
+    7: 'block_device',
+  };
   class DirectoryEntry {
     constructor(name, kind, parentPath) {
       this.name = name;
       this.parentPath = parentPath;
-      directoryKinds.set(this, kind);
+      const normKind = typeof kind === 'number' ? (UV_DIRENT_KIND_MAP[kind] || 'unknown') : kind;
+      directoryKinds.set(this, normKind);
     }
     isFile() {
       return directoryKinds.get(this) === 'file';
@@ -858,7 +868,11 @@
       watcher.stop = function() {
         globalThis.clearInterval(timer);
         statWatchers.delete(key);
-        watcher.emit('stop');
+        if (globalThis.process && typeof globalThis.process.nextTick === 'function') {
+          globalThis.process.nextTick(() => watcher.emit('stop'));
+        } else {
+          queueMicrotask(() => watcher.emit('stop'));
+        }
       };
       entry = { watcher, timer };
       statWatchers.set(key, entry);

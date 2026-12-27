@@ -2769,11 +2769,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       let resolved;
       if (typeof p === 'string') {
         resolved = p;
-      } else if (p && typeof p === 'object' && p.protocol === 'file:' && typeof p.href === 'string') {
+      } else if (p && typeof p === 'object' && typeof p.protocol === 'string' && typeof p.href === 'string' && typeof p.pathname === 'string') {
+        if (p.protocol !== 'file:') {
+          throw nodeErr('ERR_INVALID_URL_SCHEME', 'The URL must be of scheme file', TypeError);
+        }
         if (/%00|\0/.test(p.pathname || p.href)) {
           throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument '${argName}' must be a string, Uint8Array, or URL without null bytes.`, TypeError);
         }
-        resolved = builtins.url.fileURLToPath(p.href);
+        resolved = builtins.url.fileURLToPath(p);
       } else if (Buffer && Buffer.isBuffer(p)) {
         resolved = p.toString('utf8');
       } else if (p instanceof Uint8Array) {
@@ -22927,6 +22930,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     class TLSSocket extends (netBase.Socket || EventEmitter) {
       constructor(socket, opts = {}) {
         super();
+        if (socket !== undefined && socket !== null) {
+          if (typeof socket !== 'object' || (typeof socket.read !== 'function' && typeof socket.write !== 'function' && !socket._handle)) {
+            throw new TypeError('The "socket" argument must be an instance of stream.Duplex or net.Socket');
+          }
+        }
         opts = opts || {};
         if (opts.SNICallback !== undefined && typeof opts.SNICallback !== 'function') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.SNICallback" property must be of type function.${tlsRecv(opts.SNICallback)}`, TypeError);
@@ -23869,8 +23877,29 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       enumerable: true,
       configurable: false,
     });
+    function translatePeerCertificate(c) {
+      if (!c) return null;
+      if (typeof c !== 'object') return c;
+      if (c.issuerCertificate != null && c.issuerCertificate !== c) {
+        c.issuerCertificate = translatePeerCertificate(c.issuerCertificate);
+      }
+      if (typeof c.infoAccess === 'string') {
+        const info = c.infoAccess;
+        const map = Object.create(null);
+        for (const line of info.split('\n')) {
+          const idx = line.indexOf(':');
+          if (idx === -1) continue;
+          const key = line.slice(0, idx);
+          const val = line.slice(idx + 1);
+          if (!map[key]) map[key] = [val];
+          else map[key].push(val);
+        }
+        c.infoAccess = map;
+      }
+      return c;
+    }
     builtins.tls = builtins['node:tls'] = tlsMod;
-    builtins._tls_common = builtins['node:_tls_common'] = { createSecureContext };
+    builtins._tls_common = builtins['node:_tls_common'] = { createSecureContext, translatePeerCertificate };
     builtins._tls_wrap = builtins['node:_tls_wrap'] = { TLSSocket, Server: TLSServer, connect: tlsConnect, createServer: tlsMod.createServer };
 
     // node:https Agent, globalAgent, Server, createServer, request, get (#875)
