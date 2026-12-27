@@ -2560,25 +2560,50 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     const origConcat = Buffer.concat;
     Buffer.concat = function concat(list, totalLength) {
       if (!Array.isArray(list)) throw nodeErr('ERR_INVALID_ARG_TYPE', `The "list" argument must be of type Array.${fmtReceived(list)}`, TypeError);
-      for (let i = 0; i < list.length; i++) {
-        if (!ArrayBuffer.isView(list[i]) || !(list[i] instanceof Uint8Array)) throw nodeErr('ERR_INVALID_ARG_TYPE', `The "list[${i}]" argument must be of type Buffer or Uint8Array.${fmtReceived(list[i])}`, TypeError);
+      const listLen = list.length;
+      const items = new Array(listLen);
+      for (let i = 0; i < listLen; i++) {
+        items[i] = list[i];
       }
+      for (let i = 0; i < listLen; i++) {
+        const it = items[i];
+        if (!ArrayBuffer.isView(it) || !(it instanceof Uint8Array)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "list[${i}]" argument must be of type Buffer or Uint8Array.${fmtReceived(it)}`, TypeError);
+        }
+        if (it.buffer && it.buffer.detached) {
+          throw new TypeError('Cannot perform Buffer.concat on a detached ArrayBuffer');
+        }
+      }
+      const maxLen = (builtins.buffer && builtins.buffer.kMaxLength) || (1 << 30);
       if (totalLength !== undefined) {
         if (typeof totalLength !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "totalLength" argument must be of type number.${fmtReceived(totalLength)}`, TypeError);
         if (totalLength < 0 || !Number.isInteger(totalLength)) throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "totalLength" is out of range.', RangeError);
-        const maxLen = (builtins.buffer && builtins.buffer.kMaxLength) || (1 << 30);
         if (totalLength > maxLen) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "totalLength" is out of range. It must be <= ${maxLen}.`, RangeError);
       }
-      if (list.length === 0) return Buffer.alloc(0);
-      if (totalLength === undefined) {
-        const maxLen = (builtins.buffer && builtins.buffer.kMaxLength) || (1 << 30);
-        let sum = 0;
-        for (let i = 0; i < list.length; i++) {
-          sum += list[i].length;
-          if (sum > maxLen) throw nodeErr('ERR_BUFFER_TOO_LARGE', `Cannot create a Buffer larger than ${maxLen} bytes`, RangeError);
+      if (listLen === 0) return Buffer.alloc(0);
+      let sum = 0;
+      for (let i = 0; i < listLen; i++) {
+        sum += items[i].byteLength;
+        if (totalLength === undefined && sum > maxLen) {
+          throw nodeErr('ERR_BUFFER_TOO_LARGE', `Cannot create a Buffer larger than ${maxLen} bytes (JavaScriptCore typed arrays are currently limited to ${maxLen} bytes)`, RangeError);
         }
       }
-      return origConcat(list, totalLength);
+      const outLen = totalLength !== undefined ? totalLength : sum;
+      if (outLen === 0) return Buffer.alloc(0);
+      const out = Buffer.alloc(outLen);
+      let offset = 0;
+      for (let i = 0; i < listLen && offset < outLen; i++) {
+        const chunk = items[i];
+        const rem = outLen - offset;
+        if (chunk.byteLength <= rem) {
+          out.set(chunk, offset);
+          offset += chunk.byteLength;
+        } else {
+          out.set(chunk.subarray(0, rem), offset);
+          offset += rem;
+        }
+      }
+      return out;
     };
     const abByteLengthGetter = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength')?.get;
     const sabByteLengthGetter = typeof SharedArrayBuffer !== 'undefined'
@@ -10103,22 +10128,42 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
     const concatArrayBuffers = function concatArrayBuffers(chunks, maxLength = Infinity, asUint8Array = false) {
       if (!Array.isArray(chunks)) throw new TypeError('chunks must be an array');
+      if (maxLength !== Infinity && (typeof maxLength !== 'number' || Number.isNaN(maxLength) || maxLength < 0)) {
+        throw new RangeError('maxLength must be a non-negative number');
+      }
+      const chunkLen = chunks.length;
+      const items = new Array(chunkLen);
+      for (let i = 0; i < chunkLen; i++) items[i] = chunks[i];
       let total = 0;
-      const views = [];
-      for (const chunk of chunks) {
+      const views = new Array(chunkLen);
+      for (let i = 0; i < chunkLen; i++) {
+        const chunk = items[i];
         let v;
-        if (chunk instanceof Uint8Array) v = chunk;
-        else if (ArrayBuffer.isView(chunk)) v = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-        else if (chunk instanceof ArrayBuffer) v = new Uint8Array(chunk);
-        else throw new TypeError('chunk must be an ArrayBuffer or ArrayBufferView');
-        views.push(v);
+        if (chunk instanceof Uint8Array) {
+          if (chunk.buffer && chunk.buffer.detached) throw new TypeError('ArrayBuffer is detached');
+          v = chunk;
+        } else if (ArrayBuffer.isView(chunk)) {
+          if (chunk.buffer && chunk.buffer.detached) throw new TypeError('ArrayBuffer is detached');
+          v = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+        } else if (chunk instanceof ArrayBuffer) {
+          if (chunk.detached) throw new TypeError('ArrayBuffer is detached');
+          v = new Uint8Array(chunk);
+        } else {
+          throw new TypeError('chunk must be an ArrayBuffer or ArrayBufferView');
+        }
+        views[i] = v;
         total += v.byteLength;
       }
+      const maxAlloc = (builtins.buffer && builtins.buffer.kMaxLength) || (1 << 30);
       const limit = Number.isFinite(maxLength) ? Math.max(0, Math.min(total, Math.floor(maxLength))) : total;
+      if (limit > maxAlloc) {
+        throw new RangeError(`Failed to allocate ${limit} bytes`);
+      }
       const out = new Uint8Array(limit);
       let off = 0;
-      for (const v of views) {
+      for (let i = 0; i < views.length; i++) {
         if (off >= limit) break;
+        const v = views[i];
         const take = Math.min(v.byteLength, limit - off);
         out.set(take === v.byteLength ? v : v.subarray(0, take), off);
         off += take;
@@ -19841,14 +19886,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
       };
     }
+    const DEFAULT_WRAPPER_0 = '(function (exports, require, module, __filename, __dirname) { ';
+    const DEFAULT_WRAPPER_1 = '\n});';
     if (!Array.isArray(modMod.wrapper)) {
-      modMod.wrapper = ['(function (exports, require, module, __filename, __dirname) { ', '\n});'];
+      modMod.wrapper = [DEFAULT_WRAPPER_0, DEFAULT_WRAPPER_1];
     }
     if (typeof modMod.wrap !== 'function') {
       modMod.wrap = function wrap(script) {
         return modMod.wrapper[0] + script + modMod.wrapper[1];
       };
     }
+    modMod._defaultWrap = modMod.wrap;
+    modMod._defaultWrapper0 = DEFAULT_WRAPPER_0;
+    modMod._defaultWrapper1 = DEFAULT_WRAPPER_1;
     if (typeof modMod.createRequire === 'function') {
       const origCreateRequire = modMod.createRequire.bind(modMod);
       modMod.createRequire = function createRequire(filename) {
@@ -20267,11 +20317,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (typeof modMod.runMain !== 'function') {
       modMod.runMain = function runMain(mainId) {
         const target = mainId !== undefined ? String(mainId) : (globalThis.process && globalThis.process.argv && globalThis.process.argv[1]);
+        if (target && globalThis.Home && typeof globalThis.Home._loadMain === 'function') {
+          return globalThis.Home._loadMain(target);
+        }
         if (target && typeof modMod.createRequire === 'function') {
           const req = modMod.createRequire(target);
           return req(target);
         }
       };
+      modMod._defaultRunMain = modMod.runMain;
     }
 
     const syncModProps = [

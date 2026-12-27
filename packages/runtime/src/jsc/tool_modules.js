@@ -663,7 +663,15 @@
       // Attribute retained function/async frames to this emitted module. The
       // encoded file URL keeps path line breaks out of the directive; the
       // suffix distinguishes generated positions from original TS locations.
-      const factorySource = `(function(${payload.metaBinding}, module, ${payload.importBinding || '__home_unused_import'}, ${payload.dynamicImportBinding || '__home_unused_dynamic_import'}, ${payload.evalDepsBinding || '__home_unused_eval_deps'}) { return ${!payload.esModule && record.asynchronous ? 'async ' : ''}function(exports, require, ${payload.moduleBinding || 'module'}, __filename, __dirname) {\n${strict}${source}\n}; })\n//# sourceURL=${metadata.url}?home-emitted`;
+      const modApi = builtins.module || builtins['node:module'];
+      const hasCustomWrap = !payload.esModule && !record.asynchronous && modApi && modApi.wrapper && (
+        modApi.wrapper[0] !== modApi._defaultWrapper0 ||
+        modApi.wrapper[1] !== modApi._defaultWrapper1 ||
+        (typeof modApi.wrap === 'function' && modApi.wrap !== modApi._defaultWrap)
+      );
+      const factorySource = hasCustomWrap
+        ? `(function(${payload.metaBinding}, module, ${payload.importBinding || '__home_unused_import'}, ${payload.dynamicImportBinding || '__home_unused_dynamic_import'}, ${payload.evalDepsBinding || '__home_unused_eval_deps'}) { var __home_mod_fn = ${typeof modApi.wrap === 'function' ? modApi.wrap('\n' + source) : (String(modApi.wrapper[0]) + '\n' + source + String(modApi.wrapper[1]))}\nreturn __home_mod_fn; })\n//# sourceURL=${metadata.url}?home-emitted`
+        : `(function(${payload.metaBinding}, module, ${payload.importBinding || '__home_unused_import'}, ${payload.dynamicImportBinding || '__home_unused_dynamic_import'}, ${payload.evalDepsBinding || '__home_unused_eval_deps'}) { return ${!payload.esModule && record.asynchronous ? 'async ' : ''}function(exports, require, ${payload.moduleBinding || 'module'}, __filename, __dirname) {\n${strict}${source}\n}; })\n//# sourceURL=${metadata.url}?home-emitted`;
       if (typeof registerSourceMap === 'function') {
         const lineOffset = payload.esModule ? 3 : 1;
         registerSourceMap(
@@ -1556,7 +1564,14 @@
   const globalModule = new Module('');
   globalModule.filename = '';
   Home.require = makeRequire(globalModule);
+  Home._loadMain = function(specifier) {
+    return load(specifier, null, true);
+  };
   Home.runModule = function(specifier) {
+    const modApi = builtins.module || builtins['node:module'];
+    if (modApi && typeof modApi.runMain === 'function' && modApi.runMain !== modApi._defaultRunMain) {
+      return modApi.runMain(specifier);
+    }
     return load(specifier, null, true);
   };
   globalThis.__home_dynamic_import = function homeDynamicImport(specifier, referrerPath, options) {

@@ -2390,6 +2390,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           }
           queue.shift();
           if (queue.length === 0) delete this.requests[k];
+          nextReq._fromDrainQueue = true;
           nextReq._openNewSocket();
         }
       }
@@ -2841,10 +2842,19 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             this.emit('timeout');
           };
         }
-        if (opts.timeout && typeof s.setTimeout === 'function') {
+        this.timeoutCb = this._onSockTimeout;
+        const effectiveOptTimeout = opts.timeout || (this._agent && this._agent.options && this._agent.options.timeout);
+        if (effectiveOptTimeout && typeof s.setTimeout === 'function') {
+          if (!this._onSockBaseTimeout) {
+            this._onSockBaseTimeout = function onTimeout() {};
+          }
+          if (!this._sockBaseTimeoutAttached) {
+            this._sockBaseTimeoutAttached = true;
+            s.on('timeout', this._onSockBaseTimeout);
+          }
           this._sockTimeoutAttached = true;
           s.on('timeout', this._onSockTimeout);
-          s.setTimeout(opts.timeout);
+          s.setTimeout(effectiveOptTimeout);
         }
         if (this._pendingTimeout !== undefined && typeof s.setTimeout === 'function') {
           const pendingMs = this._pendingTimeout;
@@ -2876,6 +2886,10 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             const optsRef = this._connOpts;
             s._homeAgentRemoveListener = () => agentRef.removeSocket(s, optsRef);
             s.once('agentRemove', s._homeAgentRemoveListener);
+          }
+          if (this._fromDrainQueue) {
+            this._fromDrainQueue = false;
+            this._agent.emit('free', s, this._connOpts);
           }
         }
         this._attachResponseParser(s);
@@ -3156,7 +3170,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (this._sockOnEnd) { sock.removeListener('end', this._sockOnEnd); this._sockOnEnd = null; }
       if (this._sockOnErr) { sock.removeListener('error', this._sockOnErr); this._sockOnErr = null; }
       if (this._sockOnClose) { sock.removeListener('close', this._sockOnClose); this._sockOnClose = null; }
+      if (this._onSockBaseTimeout && this._sockBaseTimeoutAttached) { sock.removeListener('timeout', this._onSockBaseTimeout); this._sockBaseTimeoutAttached = false; }
       if (this._onSockTimeout && this._sockTimeoutAttached) { sock.removeListener('timeout', this._onSockTimeout); this._sockTimeoutAttached = false; }
+      if (this._onResTimeout && this._resTimeoutAttached) { sock.removeListener('timeout', this._onResTimeout); this._resTimeoutAttached = false; }
       if (sock._httpMessage === this) sock._httpMessage = null;
       if ((this.writableFinished || this.writableEnded) && res && res.readableEnded) {
         this._completedCleanly = true;
@@ -3478,7 +3494,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
               if (this._sockOnEnd) { sock.removeListener('end', this._sockOnEnd); this._sockOnEnd = null; }
               if (this._sockOnErr) { sock.removeListener('error', this._sockOnErr); this._sockOnErr = null; }
               if (this._sockOnClose) { sock.removeListener('close', this._sockOnClose); this._sockOnClose = null; }
+              if (this._onSockBaseTimeout && this._sockBaseTimeoutAttached) { sock.removeListener('timeout', this._onSockBaseTimeout); this._sockBaseTimeoutAttached = false; }
               if (this._onSockTimeout && this._sockTimeoutAttached) { sock.removeListener('timeout', this._onSockTimeout); this._sockTimeoutAttached = false; }
+              if (this._onResTimeout && this._resTimeoutAttached) { sock.removeListener('timeout', this._onResTimeout); this._resTimeoutAttached = false; }
               const agent = this._agent;
               const connOpts = this._connOpts;
               if (!sock._homeIdleErrListener) {
@@ -3503,6 +3521,14 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           res._onEndCleanup = () => {
             if (this._responseDone) this._releaseOrCloseSocket(sock, res);
           };
+
+          if (this._sockTimeoutAttached && !this._resTimeoutAttached && sock && typeof sock.on === 'function') {
+            this._onResTimeout = function responseOnTimeout() {
+              if (!res.destroyed) res.emit('timeout');
+            };
+            this._resTimeoutAttached = true;
+            sock.on('timeout', this._onResTimeout);
+          }
 
           const dec = createBodyDecoder(mode, cl, res, () => {
             this._responseDone = true;
