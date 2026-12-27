@@ -2520,6 +2520,12 @@
         ref() {},
         unref() {},
       };
+      if (typeof Symbol.dispose === 'symbol') {
+        child[Symbol.dispose] = function () { if (!child.killed) child.kill(); };
+      }
+      if (typeof Symbol.asyncDispose === 'symbol') {
+        child[Symbol.asyncDispose] = async function () { if (!child.killed) child.kill(); await exited; };
+      }
       queueMicrotask(() => {
         if (typeof opts.onExit === 'function') {
           try { opts.onExit(child, res.exitCode, res.signalCode, null); } catch {}
@@ -3258,6 +3264,15 @@
           if (proc && typeof proc === 'object') {
             attachStreamHelpers(proc.stdout);
             attachStreamHelpers(proc.stderr);
+            if (typeof Symbol.dispose === 'symbol' && typeof proc[Symbol.dispose] !== 'function') {
+              proc[Symbol.dispose] = function () { if (typeof proc.kill === 'function') proc.kill(); };
+            }
+            if (typeof Symbol.asyncDispose === 'symbol' && typeof proc[Symbol.asyncDispose] !== 'function') {
+              proc[Symbol.asyncDispose] = async function () {
+                if (proc.exitCode === null && typeof proc.kill === 'function') proc.kill();
+                if (proc.exited) await proc.exited;
+              };
+            }
           }
           return proc;
         };

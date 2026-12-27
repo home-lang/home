@@ -2364,6 +2364,12 @@
       ref() {},
       unref() {},
     };
+    if (typeof Symbol.dispose === 'symbol') {
+      server[Symbol.dispose] = function () { server.stop(true); };
+    }
+    if (typeof Symbol.asyncDispose === 'symbol') {
+      server[Symbol.asyncDispose] = async function () { await server.stop(true); };
+    }
     return server;
   }
 
@@ -4747,6 +4753,17 @@
         ref() { if (record) record._referenced = true; },
         unref() { if (record) record._referenced = false; },
       };
+      if (typeof Symbol.dispose === 'symbol') {
+        proc[Symbol.dispose] = function () {
+          if (exitCode === null && signalCode === null) proc.kill();
+        };
+      }
+      if (typeof Symbol.asyncDispose === 'symbol') {
+        proc[Symbol.asyncDispose] = async function () {
+          if (exitCode === null && signalCode === null) proc.kill();
+          await exited;
+        };
+      }
 
       let record = null;
       if (info.detached) {

@@ -30668,16 +30668,50 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._buf = '';
         this.commands = Object.create(null);
         this.eval = typeof opts.eval === 'function' ? opts.eval : (code, context, filename, cb) => {
-          const src = this.replMode === REPL_MODE_STRICT ? `'use strict';\n${code}` : code;
-          try {
+          const baseSrc = this.replMode === REPL_MODE_STRICT ? `'use strict';\n${code}` : code;
+          const runEval = (expr) => {
             const vmMod = builtins.vm;
-            let result;
             if (this.useGlobal) {
-              result = vmMod && typeof vmMod.runInThisContext === 'function' ? vmMod.runInThisContext(src, { filename }) : (0, eval)(src);
-            } else if (vmMod && typeof vmMod.runInContext === 'function') {
-              result = vmMod.runInContext(src, context, { filename });
+              return vmMod && typeof vmMod.runInThisContext === 'function' ? vmMod.runInThisContext(expr, { filename }) : (0, eval)(expr);
+            }
+            if (vmMod && typeof vmMod.runInContext === 'function') {
+              return vmMod.runInContext(expr, context, { filename });
+            }
+            return (0, eval)(expr);
+          };
+          const trimmedCode = String(code || '').trim();
+          const hasDynImport = /\bimport\s*\(/.test(trimmedCode);
+          const hasTopAwait = /\bawait\b/.test(trimmedCode);
+          let src = baseSrc;
+          if (hasDynImport) {
+            const prevReplImport = globalThis.__home_repl_import;
+            globalThis.__home_repl_import = (spec) => Promise.resolve().then(() => {
+              const s = String(spec);
+              if (builtins && Object.prototype.hasOwnProperty.call(builtins, s)) return builtins[s];
+              if (builtins && Object.prototype.hasOwnProperty.call(builtins, `node:${s}`)) return builtins[`node:${s}`];
+              if (typeof globalThis.require === 'function') return globalThis.require(s);
+              throw new Error(`Cannot find module '${s}'`);
+            });
+            src = src.replace(/\bimport\s*\(/g, 'globalThis.__home_repl_import(');
+            void prevReplImport;
+          }
+          try {
+            let result;
+            if (hasTopAwait) {
+              const stripped = trimmedCode.replace(/;+\s*$/, '');
+              const asyncExpr = hasDynImport ? stripped.replace(/\bimport\s*\(/g, 'globalThis.__home_repl_import(') : stripped;
+              const wrapped = `(async () => { return (${asyncExpr}); })()`;
+              try {
+                result = runEval(wrapped);
+              } catch {
+                result = runEval(`(async () => {\n${src}\n})()`);
+              }
+              if (result && typeof result.then === 'function') {
+                result.then((v) => cb(null, v), (e) => cb(e));
+                return;
+              }
             } else {
-              result = (0, eval)(src);
+              result = runEval(src);
             }
             cb(null, result);
           } catch (err) {
