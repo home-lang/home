@@ -524,7 +524,9 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       registerFd({
         fd,
         kind: 'tcp',
-        get refd() { return self._refd; },
+        get refd() {
+          return self._refd && (!self._paused || self.connecting || self._writeQueue.length > 0 || (self._wantEnd && !self._shutdownSent));
+        },
         wantOut: () => self.connecting || self._writeQueue.length > 0 || (self._wantEnd && !self._shutdownSent),
         onPoll: (mask) => self._handlePoll(mask),
       });
@@ -876,7 +878,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
 
     on(event, listener) {
       super.on(event, listener);
-      if (event === 'data' && this._readChunks.length > 0) {
+      if (event === 'data' && this._readChunks.length > 0 && !this._paused) {
         queueMicrotask(() => this._drainReadChunksToData());
       } else if (event === 'readable' && this._readChunks.length > 0) {
         queueMicrotask(() => this.emit('readable'));
@@ -1191,11 +1193,17 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
 
     pause() {
       this._paused = true;
+      if (this._handle) this._handle.reading = false;
+      super.pause();
+      syncTimerRef();
       return this;
     }
 
     resume() {
       this._paused = false;
+      if (this._handle) this._handle.reading = true;
+      super.resume();
+      syncTimerRef();
       if (this._readChunks.length > 0 && this.listenerCount('data') > 0) {
         queueMicrotask(() => this._drainReadChunksToData());
       }
