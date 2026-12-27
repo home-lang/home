@@ -13269,13 +13269,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (start !== undefined) {
         if (typeof start !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "start" argument must be of type number.', TypeError);
         if (!Number.isInteger(start) || start < 0 || start > Number.MAX_SAFE_INTEGER) {
-          throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "start" is out of range. It must be >= 0 and <= 9007199254740991.', RangeError);
+          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "start" is out of range. It must be >= 0 and <= 9007199254740991. Received ${start}`, RangeError);
         }
       }
       if (end !== undefined && end !== Infinity) {
         if (typeof end !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "end" argument must be of type number.', TypeError);
         if (!Number.isInteger(end) || end < 0 || end > Number.MAX_SAFE_INTEGER) {
-          throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "end" is out of range. It must be >= 0 and <= 9007199254740991.', RangeError);
+          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "end" is out of range. It must be >= 0 and <= 9007199254740991. Received ${end}`, RangeError);
         }
         if (start !== undefined && start > end) {
           throw nodeErr('ERR_OUT_OF_RANGE', `The value of "start" is out of range. It must be <= "end" (here: ${end}). Received ${start}`, RangeError);
@@ -18675,15 +18675,29 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     const origBinding = globalThis.process.binding.bind(globalThis.process);
     globalThis.process.binding = function binding(name) {
       if (name === 'constants') {
+        const toNullProto = (obj) => {
+          const out = Object.create(null);
+          if (obj && typeof obj === 'object') {
+            for (const k of Object.keys(obj)) out[k] = obj[k];
+          }
+          return out;
+        };
         let baseConsts = {};
         try { baseConsts = origBinding('constants') || {}; } catch {}
-        return Object.assign({}, baseConsts, {
-          fs: (builtins.fs && builtins.fs.constants) || baseConsts.fs || {},
-          os: Object.assign({}, baseConsts.os || {}, (builtins.os && builtins.os.constants) || {}),
-          crypto: (builtins.crypto && builtins.crypto.constants) || {},
-          zlib: (builtins.zlib && builtins.zlib.constants) || {},
-          trace: {},
-        });
+        const osSrc = Object.assign({}, baseConsts.os || {}, (builtins.os && builtins.os.constants) || {});
+        const osOut = Object.create(null);
+        osOut.UV_UDP_REUSEADDR = typeof osSrc.UV_UDP_REUSEADDR === 'number' ? osSrc.UV_UDP_REUSEADDR : 4;
+        osOut.dlopen = toNullProto(osSrc.dlopen);
+        osOut.errno = toNullProto(osSrc.errno);
+        osOut.priority = toNullProto(osSrc.priority);
+        osOut.signals = toNullProto(osSrc.signals);
+        const out = Object.create(null);
+        out.crypto = toNullProto((builtins.crypto && builtins.crypto.constants) || {});
+        out.fs = toNullProto((builtins.fs && builtins.fs.constants) || baseConsts.fs || {});
+        out.os = osOut;
+        out.trace = Object.create(null);
+        out.zlib = toNullProto((builtins.zlib && builtins.zlib.constants) || {});
+        return out;
       }
       if (name === 'uv') {
         const errMap = builtins.util && typeof builtins.util.getSystemErrorMap === 'function'

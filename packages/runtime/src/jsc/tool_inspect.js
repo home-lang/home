@@ -300,6 +300,15 @@ globalThis.__home_tool_inspect_factory = function(deps) {
     const customStacks = new WeakMap();
     let inPrepare = false;
 
+    if (typeof Error.prepareStackTrace !== 'function') {
+      Error.prepareStackTrace = function prepareStackTrace(err, trace) {
+        const header = `${err && err.name ? err.name : 'Error'}${err && err.message ? `: ${err.message}` : ''}`;
+        if (!Array.isArray(trace) || trace.length === 0) return header;
+        return `${header}\n${trace.map((cs) => `    at ${cs}`).join('\n')}`;
+      };
+    }
+    const defaultPrepareStackTrace = Error.prepareStackTrace;
+
     Object.defineProperty(Error.prototype, 'stack', {
       configurable: true,
       enumerable: false,
@@ -322,7 +331,7 @@ globalThis.__home_tool_inspect_factory = function(deps) {
             mappedLines.push(rawLines[i].replace(/\?home-emitted(?=:\d+:\d+|\)|\s|$)/g, ''));
           }
         }
-        if (!inPrepare && typeof Error.prepareStackTrace === 'function') {
+        if (!inPrepare && typeof Error.prepareStackTrace === 'function' && Error.prepareStackTrace !== defaultPrepareStackTrace) {
           inPrepare = true;
           try {
             return Error.prepareStackTrace(this, callSites);

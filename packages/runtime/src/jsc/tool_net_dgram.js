@@ -2651,7 +2651,10 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       if (typeof address !== 'string') {
         throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "${argName}" argument must be of type string or an instance of SocketAddress.`, TypeError);
       }
-      const fam = type === undefined ? 'ipv4' : String(type).toLowerCase();
+      if (type !== undefined && typeof type !== 'string') {
+        throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "type" argument must be of type string.${fmtNetReceived(type)}`, TypeError);
+      }
+      const fam = type === undefined ? 'ipv4' : type.toLowerCase();
       if (fam !== 'ipv4' && fam !== 'ipv6') {
         throw makeNodeError('ERR_INVALID_ARG_VALUE', `The argument 'type' must be 'ipv4' or 'ipv6'. Received '${type}'`, TypeError);
       }
@@ -2744,7 +2747,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         return false;
       }
       get rules() {
-        return this[kBlockListRules].map((r) => r.label);
+        return this[kBlockListRules].map((r) => r.label).reverse();
       }
       toJSON() {
         return this.rules;
