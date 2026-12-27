@@ -1010,7 +1010,7 @@ pub const Host = struct {
             srv.port = 0;
         }
         if (srv.unix_path) |up| {
-            if (self.allocator.dupeZ(u8, up)) |up_z| {
+            if (self.allocator.dupeSentinel(u8, up, 0)) |up_z| {
                 _ = c.unlink(up_z.ptr);
                 self.allocator.free(up_z);
             } else |_| {}
@@ -1623,7 +1623,7 @@ fn httpServeUnixNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: 
     addr.path[unix_path.len] = 0;
 
     // Remove any stale socket file at this path before binding.
-    if (host.allocator.dupeZ(u8, unix_path)) |up_z| {
+    if (host.allocator.dupeSentinel(u8, unix_path, 0)) |up_z| {
         _ = c.unlink(up_z.ptr);
         host.allocator.free(up_z);
     } else |_| {}

@@ -2148,6 +2148,7 @@ pub const LoadError = error{
     InvalidPaths,
     InvalidHomeOptions,
     UnknownEnumValue,
+    MaxDepthExceeded,
     OutOfMemory,
     UnexpectedCharacter,
     UnexpectedEof,
