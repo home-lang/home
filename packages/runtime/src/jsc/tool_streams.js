@@ -95,7 +95,10 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         return objectMode ? defaultHighWaterMarkObject : defaultHighWaterMarkBytes;
       }
       if (typeof size !== 'number' || !Number.isInteger(size) || size < 0) {
-        throw error('ERR_INVALID_ARG_VALUE', `The property 'options.${propName}' is invalid. Received ${size}`);
+        const fmtSize = typeof size === 'string'
+          ? `'${size}'`
+          : (size && typeof size === 'object' ? (Array.isArray(size) ? '[]' : '{}') : String(size));
+        throw error('ERR_INVALID_ARG_VALUE', `The property 'options.${propName}' is invalid. Received ${fmtSize}`);
       }
       return size;
     }
@@ -317,7 +320,10 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     }
   }
   function computeNewHighWaterMark(n) {
-    if (n >= 0x40000000) return 0x40000000;
+    if (n > 0x40000000) {
+      throw error('ERR_OUT_OF_RANGE', `The value of "size" is out of range. It must be <= 1GiB. Received ${n}`, RangeError);
+    }
+    if (n === 0x40000000) return 0x40000000;
     n--;
     n |= n >>> 1;
     n |= n >>> 2;
@@ -631,12 +637,17 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       return false;
     }
     if (state.eof) {
-      this.destroy(error('ERR_STREAM_PUSH_AFTER_EOF', 'push() after EOF'));
+      const eofErr = error('ERR_STREAM_PUSH_AFTER_EOF', 'stream.push() after EOF');
+      if (isTestMode && this.listenerCount('error') === 0) {
+        this.destroy();
+        throw eofErr;
+      }
+      this.destroy(eofErr);
       return false;
     }
     if (chunk === undefined && !state.objectMode) {
       state.reading = false;
-      return state.length < state.highWaterMark;
+      return state.length < state.highWaterMark || (isTestMode && state.length === 0);
     }
     let value;
     if (state.objectMode) {

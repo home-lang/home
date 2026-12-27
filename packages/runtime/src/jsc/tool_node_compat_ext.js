@@ -12652,9 +12652,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       let acc = initial;
       let initialized = hasInitial;
+      const iter = this[Symbol.asyncIterator]();
       try {
-        for await (const chunk of this) {
+        while (true) {
           checkHelperSignal(ac.signal);
+          const next = await Promise.race([iter.next(), abortPromise]);
+          checkHelperSignal(ac.signal);
+          if (next.done) break;
+          const chunk = next.value;
           if (!initialized) {
             acc = chunk;
             initialized = true;
@@ -12665,6 +12670,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         checkHelperSignal(ac.signal);
       } catch (err) {
         if (typeof this.destroy === 'function' && !this.destroyed) this.destroy();
+        if (ac.signal.aborted && (!err || err.name !== 'AbortError')) {
+          throw makeHelperAbortErr(opts.signal);
+        }
         throw err;
       } finally {
         if (opts.signal && typeof opts.signal.removeEventListener === 'function') {
@@ -36251,7 +36259,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       'sha512-224': 28, 'sha512-256': 32, sha512_256: 32,
       'sha3-224': 28, 'sha3-256': 32, 'sha3-384': 48, 'sha3-512': 64,
       blake2b256: 32, blake2b512: 64, blake2s256: 32,
-      shake128: 16, shake256: 32,
+      shake128: 16, 'shake-128': 16, shake256: 32, 'shake-256': 32,
     };
     const makeInnerHasher = (alg, hmacKey) => (hmacKey !== undefined && hmacKey !== null
       ? builtins.crypto.createHmac(alg, hmacKey)

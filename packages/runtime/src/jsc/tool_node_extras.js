@@ -772,8 +772,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     'md4': 13, 'rsa-md4': 13,
     // Pure-JS extended algorithms (>= 100)
     'sha3-224': 101, 'sha3_224': 101,
-    'shake128': 102,
-    'shake256': 103,
+    'shake128': 102, 'shake-128': 102,
+    'shake256': 103, 'shake-256': 103,
     'sha512-224': 104, 'sha512_224': 104, 'sha512224': 104, 'sha-512-224': 104, 'sha-512/224': 104, 'sha-512_224': 104, 'sha-512224': 104, 'sha512/224': 104, 'rsa-sha512/224': 104,
     'ripemd160': 105, 'rmd160': 105, 'ripemd': 105, 'rsa-ripemd160': 105,
     'blake2b256': 106, 'blake2b-256': 106,
