@@ -659,7 +659,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
   Readable.prototype.push = function(chunk, encoding) {
     const state = readers.get(this);
     if (life(this).destroyed) {
-      if (isTestMode && chunk === null && !life(this).closed && life(this).error === null && !state.eof) {
+      if (isTestMode && (this instanceof Transform) && chunk === null && !life(this).closed && life(this).error === null && !state.eof) {
         state.reading = false;
         state.eof = true;
         state.needReadable = false;

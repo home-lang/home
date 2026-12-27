@@ -12013,40 +12013,46 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         } else {
           cleaned = true;
         }
+        let nextTail = Promise.resolve();
+        const nextPull = async () => {
+          while (true) {
+            if (err !== null || readable.errored) {
+              const e = err || readable.errored;
+              err = null;
+              cleanup();
+              throw e;
+            }
+            const value = readable.read();
+            if (value !== null) {
+              return { value, done: false };
+            }
+            if (err !== null || readable.errored) {
+              const e = err || readable.errored;
+              err = null;
+              cleanup();
+              throw e;
+            }
+            if (ended || readable.readableEnded) {
+              cleanup();
+              return { value: undefined, done: true };
+            }
+            if (closed || readable.closed) {
+              cleanup();
+              if (!prematureThrown) {
+                prematureThrown = true;
+                throw nodeErr('ERR_STREAM_PREMATURE_CLOSE', 'Premature close');
+              }
+              return { value: undefined, done: true };
+            }
+            await new Promise((r) => { waiters.push(r); });
+          }
+        };
         return {
           stream: readable,
-          async next() {
-            while (true) {
-              if (err !== null || readable.errored) {
-                const e = err || readable.errored;
-                err = null;
-                cleanup();
-                throw e;
-              }
-              const value = readable.read();
-              if (value !== null) {
-                return { value, done: false };
-              }
-              if (err !== null || readable.errored) {
-                const e = err || readable.errored;
-                err = null;
-                cleanup();
-                throw e;
-              }
-              if (ended || readable.readableEnded) {
-                cleanup();
-                return { value: undefined, done: true };
-              }
-              if (closed || readable.closed) {
-                cleanup();
-                if (!prematureThrown) {
-                  prematureThrown = true;
-                  throw nodeErr('ERR_STREAM_PREMATURE_CLOSE', 'Premature close');
-                }
-                return { value: undefined, done: true };
-              }
-              await new Promise((r) => { waiters.push(r); });
-            }
+          next() {
+            const p = nextTail.then(nextPull);
+            nextTail = p.then(() => {}, () => {});
+            return p;
           },
           async return(value) {
             cleanup();
@@ -12107,37 +12113,43 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         cleaned = true;
       }
 
+      let nextDataTail = Promise.resolve();
+      const nextData = async () => {
+        while (true) {
+          if (err !== null) {
+            const e = err;
+            err = null;
+            cleanup();
+            throw e;
+          }
+          if (chunks.length > 0) {
+            const value = chunks.shift();
+            if (chunks.length < 8 && !ended && !closed && typeof readable.resume === 'function' && readable.isPaused && readable.isPaused()) {
+              readable.resume();
+            }
+            return { value, done: false };
+          }
+          if (ended || readable.readableEnded) {
+            cleanup();
+            return { value: undefined, done: true };
+          }
+          if (closed || readable.closed) {
+            cleanup();
+            if (!prematureThrown) {
+              prematureThrown = true;
+              throw nodeErr('ERR_STREAM_PREMATURE_CLOSE', 'Premature close');
+            }
+            return { value: undefined, done: true };
+          }
+          await new Promise((r) => { waiters.push(r); });
+        }
+      };
       return {
         stream: readable,
-        async next() {
-          while (true) {
-            if (err !== null) {
-              const e = err;
-              err = null;
-              cleanup();
-              throw e;
-            }
-            if (chunks.length > 0) {
-              const value = chunks.shift();
-              if (chunks.length < 8 && !ended && !closed && typeof readable.resume === 'function' && readable.isPaused && readable.isPaused()) {
-                readable.resume();
-              }
-              return { value, done: false };
-            }
-            if (ended || readable.readableEnded) {
-              cleanup();
-              return { value: undefined, done: true };
-            }
-            if (closed || readable.closed) {
-              cleanup();
-              if (!prematureThrown) {
-                prematureThrown = true;
-                throw nodeErr('ERR_STREAM_PREMATURE_CLOSE', 'Premature close');
-              }
-              return { value: undefined, done: true };
-            }
-            await new Promise((r) => { waiters.push(r); });
-          }
+        next() {
+          const p = nextDataTail.then(nextData);
+          nextDataTail = p.then(() => {}, () => {});
+          return p;
         },
         async return(value) {
           cleanup();
@@ -19528,6 +19540,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             }
             const v8m = /^at\\s+(?:([^\\s(]+)\\s+\\()?(.*?)(?::(\\d+):(\\d+))?\\)?$/.exec(trimmed);
             if (v8m) {
+              if (!v8m[1] && v8m[2] && v8m[2].indexOf('/') === -1 && v8m[2].indexOf(':') === -1 && v8m[2].indexOf('.') === -1 && v8m[2][0] !== '<') {
+                return { fn: v8m[2], file: '<anonymous>', ln: 0, col: 0 };
+              }
               return { fn: v8m[1] || '', file: v8m[2] || '<anonymous>', ln: Number(v8m[3] || 0), col: Number(v8m[4] || 0) };
             }
             if (/^[A-Za-z_$][\\w$ .]*$/.test(trimmed)) {
@@ -29109,8 +29124,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               }
               if (prop === '_handle') {
                 const h = Reflect.get(t, '_handle', t);
-                if (h && typeof h.hasRef === 'function') return h;
-                return Object.assign(h || {}, {
+                return Object.assign(Object.create(h || Object.prototype), {
                   hasRef() { return sess._refd !== false; },
                 });
               }
@@ -29854,14 +29868,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (inFlightOut >= maxConc) {
           if (!this._pendingOutRequests) this._pendingOutRequests = [];
           this._pendingOutRequests.push(sendHeadersNow);
-        } else if (this._rawSocket && this._rawSocket.connecting) {
-          stream._slotReserved = true;
-          this._scheduledOutStreams = (this._scheduledOutStreams || 0) + 1;
-          this._rawSocket.once('connect', () => queueMicrotask(sendHeadersNow));
-        } else {
+        } else if (this._processingFrames || this._abortSignal) {
           stream._slotReserved = true;
           this._scheduledOutStreams = (this._scheduledOutStreams || 0) + 1;
           queueMicrotask(sendHeadersNow);
+        } else {
+          sendHeadersNow();
         }
         if (endStream) {
           stream._endRequested = true;
@@ -30307,8 +30319,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }
         });
       }
-      ref() { if (this._rawSocket && typeof this._rawSocket.ref === 'function') this._rawSocket.ref(); }
-      unref() { if (this._rawSocket && typeof this._rawSocket.unref === 'function') this._rawSocket.unref(); }
+      ref() {
+        this._refd = true;
+        if (this._rawSocket && typeof this._rawSocket.ref === 'function') this._rawSocket.ref();
+      }
+      unref() {
+        this._refd = false;
+        if (this._rawSocket && typeof this._rawSocket.unref === 'function') this._rawSocket.unref();
+      }
       [Symbol.asyncDispose]() {
         if (this.destroyed || this.closed) return Promise.resolve();
         return new Promise((resolve) => this.close(resolve));
@@ -30718,6 +30736,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       if (typeof listener === 'function') session.once('connect', listener);
       if (opts.signal) {
+        session._abortSignal = opts.signal;
         const sig = opts.signal;
         const onAbort = () => {
           const abortErr = new Error('The operation was aborted');

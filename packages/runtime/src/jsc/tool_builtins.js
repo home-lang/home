@@ -3243,14 +3243,20 @@
       const bufDesc = TypedArrayProto && Object.getOwnPropertyDescriptor(TypedArrayProto, 'buffer');
       if (bufDesc && typeof bufDesc.get === 'function' && bufDesc.configurable) {
         const origBufGet = bufDesc.get;
-        Object.defineProperty(TypedArrayProto, 'buffer', {
+        const trackedBufDesc = {
           configurable: true,
           enumerable: false,
           get() {
             materializedViewBuffers.add(this);
             return origBufGet.call(this);
           },
-        });
+        };
+        Object.defineProperty(TypedArrayProto, 'buffer', trackedBufDesc);
+        for (const Ctor of [Uint8Array, Uint16Array, Uint32Array, Int8Array, Int16Array, Int32Array, Float32Array, Float64Array, Uint8ClampedArray, BigInt64Array, BigUint64Array, bufferApi && bufferApi.Buffer]) {
+          if (Ctor && Ctor.prototype) {
+            try { Object.defineProperty(Ctor.prototype, 'buffer', trackedBufDesc); } catch {}
+          }
+        }
       }
     }
     const bunInternalTesting = {

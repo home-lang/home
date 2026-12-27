@@ -2758,9 +2758,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       const toSchemeM = /^([a-zA-Z][a-zA-Z0-9+.-]*):(.*)$/.exec(to);
       // Legacy RFC 2396 opaque-scheme resolution (e.g. foo:a/b, zz:abc, mailto:local, file:/a/b)
       if (!fromRest.startsWith('//')) {
-        const isFileSlash = fromProto === 'file:' && fromRest.startsWith('/');
-        const protoOut = isFileSlash ? 'file://' : fromProto;
-        if (to === '') return isFileSlash ? ('file://' + fromRest.split('#')[0]) : from.split('#')[0];
+        const protoOut = fromProto;
+        if (to === '') return from.split('#')[0];
         if (toSchemeM) {
           const toProto = toSchemeM[1].toLowerCase() + ':';
           if (toProto !== fromProto) return to;
@@ -2770,11 +2769,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         }
         if (to.startsWith('//')) return fromProto + to;
         if (to.startsWith('#')) {
-          if (isFileSlash) return 'file://' + fromRest.split('#')[0] + to;
           return from.split('#')[0] + to;
         }
         if (to.startsWith('?')) {
-          if (isFileSlash) return 'file://' + fromRest.split(/[?#]/)[0] + to;
           return from.split(/[?#]/)[0] + to;
         }
         const fromPath = fromRest.split(/[?#]/)[0];
@@ -3744,13 +3741,13 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     const maxSalt = emLen - hLen - 2;
     let sLen;
     if (saltLen === undefined || saltLen === null || Number(saltLen) === -2) {
-      sLen = Math.min(hLen, maxSalt);
+      sLen = maxSalt;
     } else if (Number(saltLen) === -1) {
       sLen = hLen;
     } else {
       sLen = Number(saltLen);
     }
-    if (sLen < 0 || emLen < hLen + sLen + 2) throw new Error('RSA-PSS encoding error');
+    if (sLen < 0 || emLen < hLen + sLen + 2) throw new Error('error:0200006E:rsa routines::data too large for key size');
     const salt = sLen > 0 ? cryptoApi.randomBytes(sLen) : Buffer.alloc(0);
     const mPrime = Buffer.concat([Buffer.alloc(8), mHash, salt]);
     const H = cryptoApi.createHash(h).update(mPrime).digest();
