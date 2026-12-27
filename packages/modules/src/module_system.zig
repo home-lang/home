@@ -194,26 +194,46 @@ pub const ModuleLoader = struct {
         return module;
     }
 
-    fn findModuleFile(self: *ModuleLoader, module_name: []const u8) ![]const u8 {
-        // Try current directory first
-        const filename = try std.fmt.allocPrint(self.allocator, "{s}.home", .{module_name});
-        defer self.allocator.free(filename);
+    fn hasExplicitHomeExtension(path: []const u8) bool {
+        const ext = std.fs.path.extension(path);
+        return std.mem.eql(u8, ext, ".home") or std.mem.eql(u8, ext, ".hm");
+    }
 
-        // Check if file exists in current directory
+    fn probeModulePath(self: *ModuleLoader, base_path: []const u8) !?[]const u8 {
+        if (base_path.len == 0) return null;
         const cwd = std.Io.Dir.cwd();
-        if (try self.openCandidate(cwd, filename)) |file| {
-            file.close(self.io);
-            return self.canonicalFilePath(filename);
+        if (hasExplicitHomeExtension(base_path)) {
+            if (try self.openCandidate(cwd, base_path)) |file| {
+                file.close(self.io);
+                return try self.canonicalFilePath(base_path);
+            }
+            return null;
+        }
+        // Probe exact path (e.g., dotted file name), then `.home`, `.hm`,
+        // `index.home`, and `index.hm` so imports like `./config.prod` work.
+        const suffixes = [_][]const u8{ "", ".home", ".hm", "/index.home", "/index.hm" };
+        for (suffixes) |suffix| {
+            const candidate = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ base_path, suffix });
+            defer self.allocator.free(candidate);
+            if (try self.openCandidate(cwd, candidate)) |file| {
+                file.close(self.io);
+                return try self.canonicalFilePath(candidate);
+            }
+        }
+        return null;
+    }
+
+    fn findModuleFile(self: *ModuleLoader, module_name: []const u8) ![]const u8 {
+        if (try self.probeModulePath(module_name)) |resolved| {
+            return resolved;
         }
 
         // Try search paths
         for (self.search_paths.items) |search_path| {
-            const path = try std.fs.path.join(self.allocator, &[_][]const u8{ search_path, filename });
-            defer self.allocator.free(path);
-
-            if (try self.openCandidate(cwd, path)) |file| {
-                file.close(self.io);
-                return self.canonicalFilePath(path);
+            const base = try std.fs.path.join(self.allocator, &[_][]const u8{ search_path, module_name });
+            defer self.allocator.free(base);
+            if (try self.probeModulePath(base)) |resolved| {
+                return resolved;
             }
         }
 
@@ -222,7 +242,7 @@ pub const ModuleLoader = struct {
 
     fn openCandidate(self: *ModuleLoader, dir: std.Io.Dir, path: []const u8) !?std.Io.File {
         return dir.openFile(self.io, path, .{}) catch |err| switch (err) {
-            error.FileNotFound, error.NotDir => null,
+            error.FileNotFound, error.NotDir, error.IsDir => null,
             else => |other| return other,
         };
     }
@@ -250,17 +270,9 @@ pub const ModuleLoader = struct {
         // canonical owner map when its request alias is published.
         try self.relative_names.ensureUnusedCapacity(1);
         const parent = std.fs.path.dirname(importer.file_path) orelse unreachable;
-        const filename = if (std.fs.path.extension(import_name).len == 0)
-            try std.fmt.allocPrint(self.allocator, "{s}.home", .{import_name})
-        else
-            try self.allocator.dupe(u8, import_name);
-        defer self.allocator.free(filename);
-        const candidate = try std.fs.path.join(self.allocator, &.{ parent, filename });
-        defer self.allocator.free(candidate);
-        const cwd = std.Io.Dir.cwd();
-        if (try self.openCandidate(cwd, candidate)) |file| {
-            file.close(self.io);
-            const canonical = try self.canonicalFilePath(candidate);
+        const base = try std.fs.path.join(self.allocator, &.{ parent, import_name });
+        defer self.allocator.free(base);
+        if (try self.probeModulePath(base)) |canonical| {
             defer self.allocator.free(canonical);
             const module = try self.loadResolvedFile(import_name, canonical);
             self.relative_names.putAssumeCapacityNoClobber(request_key, module);
@@ -270,7 +282,9 @@ pub const ModuleLoader = struct {
     }
 
     fn isRelativeImport(import_name: []const u8) bool {
-        return (import_name.len >= 2 and import_name[0] == '.' and std.fs.path.isSep(import_name[1])) or
+        return std.mem.eql(u8, import_name, ".") or
+            std.mem.eql(u8, import_name, "..") or
+            (import_name.len >= 2 and import_name[0] == '.' and std.fs.path.isSep(import_name[1])) or
             (import_name.len >= 3 and import_name[0] == '.' and import_name[1] == '.' and std.fs.path.isSep(import_name[2]));
     }
 };

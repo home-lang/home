@@ -212,23 +212,39 @@ pub const Module = struct {
     /// their `flags` OR-folded.
     pub fn augment(self: *Module, other: *const Module) !void {
         const ar = self.arena.allocator();
-        try mergeScope(self.root, other.root, ar);
+        try mergeScope(self, self.root, other.root, ar);
     }
 };
 
-fn mergeScope(into: *Scope, from: *const Scope, ar: std.mem.Allocator) !void {
-    try mergeSymbolMap(&into.values, &from.values, into, ar);
-    try mergeSymbolMap(&into.types, &from.types, into, ar);
-    try mergeSymbolMap(&into.namespaces, &from.namespaces, into, ar);
+fn mergeScope(mod: *Module, into: *Scope, from: *const Scope, ar: std.mem.Allocator) !void {
+    try mergeSymbolMap(mod, &into.values, &from.values, into, ar);
+    try mergeSymbolMap(mod, &into.types, &from.types, into, ar);
+    try mergeSymbolMap(mod, &into.namespaces, &from.namespaces, into, ar);
 }
 
-fn mergeSymbolMap(into: *SymbolMap, from: *const SymbolMap, parent_scope: *Scope, ar: std.mem.Allocator) !void {
+fn cloneScope(mod: *Module, src: *const Scope, parent: ?*Scope, ar: std.mem.Allocator) anyerror!*Scope {
+    const sc = try ar.create(Scope);
+    sc.* = .{
+        .kind = src.kind,
+        .parent = parent,
+        .introducing_node = src.introducing_node,
+        .values = .empty,
+        .types = .empty,
+        .namespaces = .empty,
+    };
+    try mod.scopes.append(ar, sc);
+    try mergeScope(mod, sc, src, ar);
+    return sc;
+}
+
+fn mergeSymbolMap(mod: *Module, into: *SymbolMap, from: *const SymbolMap, parent_scope: *Scope, ar: std.mem.Allocator) anyerror!void {
     var it = from.iterator();
     while (it.next()) |entry| {
         const name = entry.key_ptr.*;
         const src = entry.value_ptr.*;
         const gop = try into.getOrPut(ar, name);
         if (!gop.found_existing) {
+            errdefer _ = into.remove(name);
             // Deep-clone into `ar` so `into` never aliases a `*Symbol` owned
             // by `other.arena` (which would become a UAF when `other.deinit()` runs).
             const cloned = try ar.create(Symbol);
@@ -240,12 +256,23 @@ fn mergeSymbolMap(into: *SymbolMap, from: *const SymbolMap, parent_scope: *Scope
                 .parent_scope = parent_scope,
             };
             try cloned.decls.appendSlice(ar, src.decls.items);
+            if (src.members) |src_members| {
+                cloned.members = try cloneScope(mod, src_members, parent_scope, ar);
+            }
+            try mod.symbols.append(ar, cloned);
             gop.value_ptr.* = cloned;
             continue;
         }
-        // Merge: extend decls list + OR-fold flags + mark as merged.
+        // Merge: extend decls list + OR-fold flags + recursively merge members + mark as merged.
         const dst = gop.value_ptr.*;
         for (src.decls.items) |d| try dst.decls.append(ar, d);
+        if (src.members) |src_members| {
+            if (dst.members) |dst_members| {
+                try mergeScope(mod, dst_members, src_members, ar);
+            } else {
+                dst.members = try cloneScope(mod, src_members, parent_scope, ar);
+            }
+        }
         const a: u32 = @bitCast(dst.flags);
         const b: u32 = @bitCast(src.flags);
         dst.flags = @bitCast(a | b);
@@ -384,6 +411,7 @@ pub const Binder = struct {
             try gop.value_ptr.*.addDecl(ar, decl, flags);
             return gop.value_ptr.*;
         }
+        errdefer _ = map.remove(name);
         const s = try self.newSymbol(scope, name, flags, decl);
         gop.value_ptr.* = s;
         return s;
@@ -552,8 +580,8 @@ pub const Binder = struct {
             return;
         }
         _ = try self.openScope(.block, node);
+        defer self.closeScope();
         for (stmts) |s| try self.bindStatement(s);
-        self.closeScope();
     }
 
     fn bindFunctionDecl(self: *Binder, node: NodeId) !void {
@@ -605,21 +633,30 @@ pub const Binder = struct {
 
     fn bindClassDecl(self: *Binder, node: NodeId) !void {
         const c = hir_mod.classOf(self.hir, node);
+        var val_sym: ?*Symbol = null;
+        var type_sym: ?*Symbol = null;
         if (c.name != hir_mod.none_node_id and self.hir.kindOf(c.name) == .identifier) {
             const id = hir_mod.identifierOf(self.hir, c.name);
             // Class names live in *both* the value space (the
             // constructor) and the type space (the instance type).
-            _ = try self.declare(.value, id.name, .{
+            val_sym = try self.declare(.value, id.name, .{
                 .is_value = true,
                 .is_class = true,
             }, node);
-            _ = try self.declare(.type, id.name, .{
+            type_sym = try self.declare(.type, id.name, .{
                 .is_type = true,
                 .is_class = true,
             }, node);
         }
-        // Class body — open a class scope and bind members.
-        _ = try self.openScope(.class, node);
+        // Class body — reuse an existing merged member scope or open a new class scope.
+        const existing_scope: ?*Scope = (if (val_sym) |s| s.members else null) orelse
+            (if (type_sym) |s| s.members else null);
+        const class_scope = if (existing_scope) |sc| blk: {
+            try self.scope_stack.append(self.gpa, sc);
+            break :blk sc;
+        } else try self.openScope(.class, node);
+        if (val_sym) |s| s.members = class_scope;
+        if (type_sym) |s| s.members = class_scope;
         defer self.closeScope();
         const members = hir_mod.classMembers(self.hir, node);
         for (members) |m| {
@@ -716,9 +753,11 @@ pub const Binder = struct {
 
     fn bindNamespaceDecl(self: *Binder, node: NodeId) !void {
         const n = hir_mod.namespaceOf(self.hir, node);
+        var ns_sym: ?*Symbol = null;
+        var val_sym: ?*Symbol = null;
         if (self.hir.kindOf(n.name) == .identifier) {
             const id = hir_mod.identifierOf(self.hir, n.name);
-            _ = try self.declare(.namespace, id.name, .{
+            ns_sym = try self.declare(.namespace, id.name, .{
                 .is_namespace = true,
                 .is_namespace_decl = true,
             }, node);
@@ -726,12 +765,19 @@ pub const Binder = struct {
             // surfaces in the value space (per tsc semantics).
             // Conservative: always tag value too; the type checker
             // will inspect the body to refine.
-            _ = try self.declare(.value, id.name, .{
+            val_sym = try self.declare(.value, id.name, .{
                 .is_value = true,
                 .is_namespace_decl = true,
             }, node);
         }
-        _ = try self.openScope(.namespace, node);
+        const existing_scope: ?*Scope = (if (ns_sym) |s| s.members else null) orelse
+            (if (val_sym) |s| s.members else null);
+        const ns_scope = if (existing_scope) |sc| blk: {
+            try self.scope_stack.append(self.gpa, sc);
+            break :blk sc;
+        } else try self.openScope(.namespace, node);
+        if (ns_sym) |s| s.members = ns_scope;
+        if (val_sym) |s| s.members = ns_scope;
         defer self.closeScope();
         const body = hir_mod.namespaceBody(self.hir, node);
         for (body) |s| try self.bindStatement(s);
@@ -803,6 +849,14 @@ pub const Binder = struct {
             } else if (firstIdentifier(self.hir, ex.decl)) |name_node| {
                 const id = hir_mod.identifierOf(self.hir, name_node);
                 self.tagExportedName(id.name, ex.is_default);
+            } else if (ex.is_default) {
+                // Anonymous `export default function() {}` / `export default class {}`
+                const default_id = self.interner.intern("default") catch return error.OutOfMemory;
+                _ = try self.declare(.value, default_id, .{
+                    .is_value = true,
+                    .is_export = true,
+                    .is_default_export = true,
+                }, node);
             }
         } else if (ex.is_default) {
             // `export default <expr>` synthesizes a `default` binding.

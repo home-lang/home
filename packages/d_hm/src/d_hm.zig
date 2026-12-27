@@ -203,6 +203,7 @@ pub const Emitter = struct {
     }
 
     pub fn toOwnedSlice(self: *Emitter) ![]u8 {
+        self.header_written = false;
         return self.out.toOwnedSlice(self.gpa);
     }
 
@@ -790,6 +791,7 @@ pub const HirEmitter = struct {
                 .type_alias_decl => try self.emitTypeAlias(ex.decl),
                 .enum_decl => try self.emitEnumDecl(ex.decl),
                 .const_decl, .let_decl, .var_decl => try self.emitConstDecl(ex.decl),
+                .namespace_decl, .module_decl => try self.emitNamespaceAsModule(ex.decl),
                 else => {},
             }
         }
@@ -863,11 +865,12 @@ pub const HirEmitter = struct {
                 const params_start = ft.params_start;
                 const params_len = ft.params_len;
                 var i: u32 = 0;
+                var emitted: u32 = 0;
                 while (i < params_len) : (i += 1) {
-                    if (i > 0) try self.write(", ");
                     const p = self.hir.child_pool.items[params_start + i];
                     if (self.hir.kindOf(p) != .parameter) continue;
                     const pp = hir_mod.parameterOf(self.hir, p);
+                    if (emitted > 0) try self.write(", ");
                     if (pp.name != hir_mod.none_node_id) {
                         try self.emitIdentifier(pp.name);
                         try self.write(": ");
@@ -877,6 +880,7 @@ pub const HirEmitter = struct {
                     } else {
                         try self.write("unknown");
                     }
+                    emitted += 1;
                 }
                 try self.write(") -> ");
                 if (ft.return_type != hir_mod.none_node_id) {
@@ -888,20 +892,19 @@ pub const HirEmitter = struct {
             .object_type => {
                 const members = hir_mod.objectTypeMembers(self.hir, node);
                 try self.write("{");
-                if (members.len > 0) {
-                    try self.write(" ");
-                    for (members, 0..) |m, i| {
-                        if (i > 0) try self.write(", ");
-                        if (self.hir.kindOf(m) != .interface_member) continue;
-                        const im = hir_mod.interfaceMemberOf(self.hir, m);
-                        try self.write(self.interner.get(im.name));
-                        if (im.type_node != hir_mod.none_node_id) {
-                            try self.write(": ");
-                            try self.emitTypeNode(im.type_node);
-                        }
+                var emitted: usize = 0;
+                for (members) |m| {
+                    if (self.hir.kindOf(m) != .interface_member) continue;
+                    if (emitted == 0) try self.write(" ") else try self.write(", ");
+                    const im = hir_mod.interfaceMemberOf(self.hir, m);
+                    try self.write(self.interner.get(im.name));
+                    if (im.type_node != hir_mod.none_node_id) {
+                        try self.write(": ");
+                        try self.emitTypeNode(im.type_node);
                     }
-                    try self.write(" ");
+                    emitted += 1;
                 }
+                if (emitted > 0) try self.write(" ");
                 try self.write("}");
             },
             .type_literal => {
@@ -913,9 +916,10 @@ pub const HirEmitter = struct {
                         try self.writeEscapedQuotedString(self.interner.get(s.value));
                     },
                     .literal_number => {
-                        var nbuf: [32]u8 = undefined;
                         const v = hir_mod.literalNumberOf(self.hir, lt.literal);
-                        try self.write(try std.fmt.bufPrint(&nbuf, "{d}", .{v}));
+                        const num_str = try std.fmt.allocPrint(self.gpa, "{d}", .{v});
+                        defer self.gpa.free(num_str);
+                        try self.write(num_str);
                     },
                     .literal_bool => {
                         const v = hir_mod.literalBoolOf(self.hir, lt.literal);
@@ -1515,12 +1519,20 @@ pub fn mapTsTypeToHome(gpa: std.mem.Allocator, raw: []const u8) anyerror![]u8 {
                         if (p.len == 0) continue;
                         if (idx > 0) try out.appendSlice(gpa, ", ");
                         if (findTopLevelArrow(p, ":")) |colon| {
-                            const pname = std.mem.trim(u8, p[0..colon], " \t\r\n?");
+                            const raw_name = std.mem.trim(u8, p[0..colon], " \t\r\n");
+                            const is_opt = raw_name.len > 0 and raw_name[raw_name.len - 1] == '?';
+                            const pname = std.mem.trim(u8, raw_name, " \t\r\n?");
                             const pty = try mapTsTypeToHome(gpa, p[colon + 1 ..]);
                             defer gpa.free(pty);
                             try out.appendSlice(gpa, pname);
                             try out.appendSlice(gpa, ": ");
-                            try out.appendSlice(gpa, pty);
+                            if (is_opt and !std.mem.startsWith(u8, pty, "Option<")) {
+                                try out.appendSlice(gpa, "Option<");
+                                try out.appendSlice(gpa, pty);
+                                try out.append(gpa, '>');
+                            } else {
+                                try out.appendSlice(gpa, pty);
+                            }
                         } else {
                             const pty = try mapTsTypeToHome(gpa, p);
                             defer gpa.free(pty);
@@ -1570,6 +1582,19 @@ pub fn mapTsTypeToHome(gpa: std.mem.Allocator, raw: []const u8) anyerror![]u8 {
                 defer gpa.free(inner);
                 return std.fmt.allocPrint(gpa, "Option<{s}>", .{inner});
             }
+            if (has_nullish and non_nullish.items.len > 1) {
+                var inner_buf: std.ArrayListUnmanaged(u8) = .empty;
+                errdefer inner_buf.deinit(gpa);
+                for (non_nullish.items, 0..) |part, idx| {
+                    if (idx > 0) try inner_buf.appendSlice(gpa, " | ");
+                    const mapped = try mapTsTypeToHome(gpa, part);
+                    defer gpa.free(mapped);
+                    try inner_buf.appendSlice(gpa, mapped);
+                }
+                const inner = try inner_buf.toOwnedSlice(gpa);
+                defer gpa.free(inner);
+                return std.fmt.allocPrint(gpa, "Option<{s}>", .{inner});
+            }
 
             var out: std.ArrayListUnmanaged(u8) = .empty;
             errdefer out.deinit(gpa);
@@ -1614,26 +1639,28 @@ pub fn mapTsTypeToHome(gpa: std.mem.Allocator, raw: []const u8) anyerror![]u8 {
     }
 
     // Tuple `[A, B]`
-    if (t[0] == '[' and t[t.len - 1] == ']') {
+    if (t[0] == '[' and t[t.len - 1] == ']' and findMatchingDelimiter(t, 0, '[', ']') == t.len - 1) {
         const inner = std.mem.trim(u8, t[1 .. t.len - 1], " \t\r\n");
         var parts = try splitTopLevel(gpa, inner, ',');
         defer parts.deinit(gpa);
         var out: std.ArrayListUnmanaged(u8) = .empty;
         errdefer out.deinit(gpa);
         try out.append(gpa, '(');
-        for (parts.items, 0..) |part, idx| {
+        var emitted: usize = 0;
+        for (parts.items) |part| {
             if (part.len == 0) continue;
-            if (idx > 0) try out.appendSlice(gpa, ", ");
+            if (emitted > 0) try out.appendSlice(gpa, ", ");
             const mapped = try mapTsTypeToHome(gpa, part);
             defer gpa.free(mapped);
             try out.appendSlice(gpa, mapped);
+            emitted += 1;
         }
         try out.append(gpa, ')');
         return out.toOwnedSlice(gpa);
     }
 
     // Object literal `{ x: number; y: string }` or `{ x: number, y: string }`
-    if (t[0] == '{' and t[t.len - 1] == '}') {
+    if (t[0] == '{' and t[t.len - 1] == '}' and findMatchingDelimiter(t, 0, '{', '}') == t.len - 1) {
         const inner = std.mem.trim(u8, t[1 .. t.len - 1], " \t\r\n");
         if (inner.len == 0) return gpa.dupe(u8, "{}");
         var out: std.ArrayListUnmanaged(u8) = .empty;
@@ -1728,7 +1755,12 @@ pub fn looksLikeHomeDeclarations(source: []const u8) bool {
         if (i + 1 < source.len and source[i] == '/' and source[i + 1] == '*') {
             i += 2;
             while (i + 1 < source.len and !(source[i] == '*' and source[i + 1] == '/')) : (i += 1) {}
-            if (i + 1 < source.len) i += 2;
+            if (i + 1 < source.len) {
+                i += 2;
+            } else {
+                // Unterminated block comment consumes to EOF so the last byte isn't parsed as code.
+                i = source.len;
+            }
             continue;
         }
         if (i >= source.len) break;
@@ -1779,7 +1811,11 @@ fn skipWsAndComments(src: []const u8, pos: *usize) void {
         if (c == '/' and pos.* + 1 < src.len and src[pos.* + 1] == '*') {
             pos.* += 2;
             while (pos.* + 1 < src.len and !(src[pos.*] == '*' and src[pos.* + 1] == '/')) : (pos.* += 1) {}
-            if (pos.* + 1 < src.len) pos.* += 2;
+            if (pos.* + 1 < src.len) {
+                pos.* += 2;
+            } else {
+                pos.* = src.len;
+            }
             continue;
         }
         break;
@@ -1791,6 +1827,60 @@ fn readIdent(src: []const u8, pos: *usize) []const u8 {
     const start = pos.*;
     while (pos.* < src.len and isIdentChar(src[pos.*])) : (pos.* += 1) {}
     return src[start..pos.*];
+}
+
+fn scanHomeTypeExpr(src: []const u8, pos: *usize, stop_chars: []const u8) []const u8 {
+    const start = pos.*;
+    var depth: usize = 0;
+    var in_str: u8 = 0;
+    while (pos.* < src.len) : (pos.* += 1) {
+        const ch = src[pos.*];
+        if (in_str != 0) {
+            if (ch == '\\' and pos.* + 1 < src.len) {
+                pos.* += 1;
+                continue;
+            }
+            if (ch == in_str) in_str = 0;
+            continue;
+        }
+        if (ch == '"' or ch == '\'') {
+            in_str = ch;
+            continue;
+        }
+        if (ch == '/' and pos.* + 1 < src.len and src[pos.* + 1] == '/') {
+            if (depth == 0 and std.mem.indexOfScalar(u8, stop_chars, '\n') != null) break;
+            pos.* += 2;
+            while (pos.* < src.len and src[pos.*] != '\n') : (pos.* += 1) {}
+            if (pos.* >= src.len) break;
+            continue;
+        }
+        if (ch == '/' and pos.* + 1 < src.len and src[pos.* + 1] == '*') {
+            pos.* += 2;
+            while (pos.* + 1 < src.len and !(src[pos.*] == '*' and src[pos.* + 1] == '/')) : (pos.* += 1) {}
+            if (pos.* + 1 < src.len) {
+                pos.* += 1; // loop increment consumes '/'
+            } else {
+                pos.* = src.len;
+                break;
+            }
+            continue;
+        }
+        if (depth == 0 and std.mem.indexOfScalar(u8, stop_chars, ch) != null) {
+            // Do not treat `=>` as an `=` stop character.
+            if (ch == '=' and pos.* + 1 < src.len and src[pos.* + 1] == '>') {
+                pos.* += 1;
+                continue;
+            }
+            break;
+        }
+        if (ch == '<' or ch == '(' or ch == '[' or ch == '{') {
+            depth += 1;
+        } else if (ch == '>' or ch == ')' or ch == ']' or ch == '}') {
+            if (ch == '>' and pos.* > start and (src[pos.* - 1] == '-' or src[pos.* - 1] == '=')) continue;
+            if (depth > 0) depth -= 1;
+        }
+    }
+    return std.mem.trim(u8, src[start..pos.*], " \t\r\n");
 }
 
 fn skipBalancedBraces(src: []const u8, pos: *usize) void {
@@ -2072,15 +2162,7 @@ pub fn translateHomeToDts(gpa: std.mem.Allocator, source: []const u8, declaratio
                     }
                     // Field `name: Type`
                     fpos = fstart;
-                    const line_start = fpos;
-                    var depth: usize = 0;
-                    while (fpos < body.len) : (fpos += 1) {
-                        const ch = body[fpos];
-                        if (ch == '<' or ch == '(' or ch == '[' or ch == '{') depth += 1 else if (ch == '>' or ch == ')' or ch == ']' or ch == '}') {
-                            if (depth > 0) depth -= 1;
-                        } else if ((ch == ',' or ch == ';' or ch == '\n') and depth == 0) break;
-                    }
-                    const entry = std.mem.trim(u8, body[line_start..fpos], " \t\r\n");
+                    const entry = scanHomeTypeExpr(body, &fpos, ",;\n");
                     if (findTopLevelArrow(entry, ":")) |colon| {
                         var fname = std.mem.trim(u8, entry[0..colon], " \t\r\n");
                         if (std.mem.startsWith(u8, fname, "pub ")) fname = std.mem.trim(u8, fname[4..], " \t\r\n");
@@ -2147,9 +2229,8 @@ pub fn translateHomeToDts(gpa: std.mem.Allocator, source: []const u8, declaratio
             skipWsAndComments(source, &pos);
             if (pos >= source.len or source[pos] != '=') return error.InvalidDeclaration;
             pos += 1;
-            const rhs_start = pos;
-            while (pos < source.len and source[pos] != ';' and source[pos] != '\n') : (pos += 1) {}
-            const rhs_raw = std.mem.trim(u8, source[rhs_start..pos], " \t\r\n");
+            const rhs_raw = scanHomeTypeExpr(source, &pos, ";\n");
+            if (rhs_raw.len == 0) return error.InvalidDeclaration;
             if (pos < source.len and source[pos] == ';') pos += 1;
 
             if (is_exported or declaration_only) {
@@ -2172,13 +2253,15 @@ pub fn translateHomeToDts(gpa: std.mem.Allocator, source: []const u8, declaratio
             var ty_raw: []const u8 = "unknown";
             if (pos < source.len and source[pos] == ':') {
                 pos += 1;
-                const ty_start = pos;
-                while (pos < source.len and source[pos] != '=' and source[pos] != ';' and source[pos] != '\n') : (pos += 1) {}
-                ty_raw = std.mem.trim(u8, source[ty_start..pos], " \t\r\n");
+                ty_raw = scanHomeTypeExpr(source, &pos, "=;\n");
+                if (ty_raw.len == 0) return error.InvalidDeclaration;
+            } else if (declaration_only) {
+                return error.InvalidDeclaration;
             }
             if (pos < source.len and source[pos] == '=') {
                 if (declaration_only) return error.InvalidDeclaration;
-                while (pos < source.len and source[pos] != ';' and source[pos] != '\n') : (pos += 1) {}
+                pos += 1;
+                _ = scanHomeTypeExpr(source, &pos, ";\n");
             }
             if (pos < source.len and source[pos] == ';') pos += 1;
 
@@ -2226,16 +2309,18 @@ pub fn translateHomeToDts(gpa: std.mem.Allocator, source: []const u8, declaratio
                     var mret: []const u8 = "void";
                     if (mpos + 1 < body.len and body[mpos] == '-' and body[mpos + 1] == '>') {
                         mpos += 2;
-                        const rstart = mpos;
-                        while (mpos < body.len and body[mpos] != ';' and body[mpos] != '{' and body[mpos] != '\n') : (mpos += 1) {}
-                        mret = std.mem.trim(u8, body[rstart..mpos], " \t\r\n");
+                        mret = scanHomeTypeExpr(body, &mpos, ";{\n");
                     } else if (mpos < body.len and body[mpos] == ':') {
                         mpos += 1;
-                        const rstart = mpos;
-                        while (mpos < body.len and body[mpos] != ';' and body[mpos] != '{' and body[mpos] != '\n') : (mpos += 1) {}
-                        mret = std.mem.trim(u8, body[rstart..mpos], " \t\r\n");
+                        mret = scanHomeTypeExpr(body, &mpos, ";{\n");
                     }
-                    if (mpos < body.len and body[mpos] == ';') mpos += 1 else if (mpos < body.len and body[mpos] == '{') skipBalancedBraces(body, &mpos);
+                    skipWsAndComments(body, &mpos);
+                    if (mpos < body.len and body[mpos] == ';') {
+                        mpos += 1;
+                    } else if (mpos < body.len and body[mpos] == '{') {
+                        if (declaration_only) return error.InvalidDeclaration;
+                        skipBalancedBraces(body, &mpos);
+                    }
 
                     const mret_ts = mapHomeTypeToTs(gpa, mret) catch return error.OutOfMemory;
                     defer gpa.free(mret_ts);

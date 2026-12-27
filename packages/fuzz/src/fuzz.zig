@@ -57,6 +57,8 @@ pub fn Fuzzer(comptime Context: type) type {
         allocator: std.mem.Allocator,
         io: std.Io,
         started_at: std.Io.Timestamp,
+        /// Persistent PRNG so consecutive `mutate()` calls produce distinct mutations.
+        prng: std.Random.DefaultPrng,
         /// Statistics for this fuzzing session
         stats: FuzzStats,
 
@@ -74,12 +76,19 @@ pub fn Fuzzer(comptime Context: type) type {
         }
 
         pub fn initWithIo(allocator: std.mem.Allocator, context: Context, config: FuzzConfig, io: std.Io) Self {
+            const seed: u64 = if (config.seed) |s|
+                s
+            else blk: {
+                const ts = std.Io.Clock.real.now(io).toMilliseconds();
+                break :blk if (ts < 0) 0 else @intCast(ts);
+            };
             return .{
                 .context = context,
                 .config = config,
                 .allocator = allocator,
                 .io = io,
                 .started_at = std.Io.Clock.awake.now(io),
+                .prng = std.Random.DefaultPrng.init(seed),
                 .stats = .{ .start_time = std.Io.Clock.real.now(io).toMilliseconds() },
             };
         }
@@ -100,13 +109,13 @@ pub fn Fuzzer(comptime Context: type) type {
             }
 
             // Run the actual fuzzing target
-            const result = if (@hasDecl(Context, "fuzz")) blk: {
+            var result = if (@hasDecl(Context, "fuzz")) blk: {
                 const fuzz_result = self.context.fuzz(input) catch |err| {
                     self.stats.crashes += 1;
                     break :blk FuzzResult{
                         .passed = false,
                         .error_message = @errorName(err),
-                        .execution_time_ns = @intCast(start_time.durationTo(std.Io.Clock.awake.now(self.io)).toNanoseconds()),
+                        .execution_time_ns = elapsedNs(start_time, self.io),
                         .peak_memory = 0,
                     };
                 };
@@ -114,6 +123,15 @@ pub fn Fuzzer(comptime Context: type) type {
             } else {
                 @compileError("Context must implement fuzz(input: []const u8) !FuzzResult");
             };
+
+            const elapsed_ns = elapsedNs(start_time, self.io);
+            result.execution_time_ns = elapsed_ns;
+            const timeout_ns = @as(u64, self.config.timeout_ms) *| 1_000_000;
+            if (self.config.timeout_ms > 0 and elapsed_ns > timeout_ns) {
+                self.stats.timeouts += 1;
+                result.passed = false;
+                if (result.error_message == null) result.error_message = "Timeout exceeded";
+            }
 
             return result;
         }
@@ -127,17 +145,7 @@ pub fn Fuzzer(comptime Context: type) type {
 
         /// Generate a random mutation of the input
         pub fn mutate(self: *Self, input: []const u8) ![]u8 {
-            // Guard the i64→u64 cast when falling back to wall clock so
-            // a pathological negative timestamp doesn't panic.
-            const seed: u64 = if (self.config.seed) |s|
-                s
-            else blk: {
-                const ts = std.Io.Clock.real.now(self.io).toMilliseconds();
-                break :blk if (ts < 0) 0 else @intCast(ts);
-            };
-            var prng = std.Random.DefaultPrng.init(seed);
-
-            const random = prng.random();
+            const random = self.prng.random();
             var output = try self.allocator.alloc(u8, input.len);
             errdefer self.allocator.free(output);
             @memcpy(output, input);
@@ -219,6 +227,23 @@ pub fn Fuzzer(comptime Context: type) type {
     };
 }
 
+fn elapsedNs(start: std.Io.Timestamp, io: std.Io) u64 {
+    const ns = start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds();
+    if (ns <= 0) return 0;
+    const max_u64: i128 = std.math.maxInt(u64);
+    if (ns > max_u64) return std.math.maxInt(u64);
+    return @intCast(ns);
+}
+
+fn isValidCorpusBasename(name: []const u8) bool {
+    if (name.len == 0) return false;
+    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
+    for (name) |c| {
+        if (c == '/' or c == '\\' or c == 0) return false;
+    }
+    return true;
+}
+
 /// Lexer fuzzer context
 pub const LexerFuzzer = struct {
     allocator: std.mem.Allocator,
@@ -244,7 +269,7 @@ pub const LexerFuzzer = struct {
 
         return .{
             .passed = true,
-            .execution_time_ns = @intCast(start.durationTo(std.Io.Clock.awake.now(self.io)).toNanoseconds()),
+            .execution_time_ns = elapsedNs(start, self.io),
             .peak_memory = input.len * 2, // Approximate
         };
     }
@@ -281,7 +306,7 @@ pub const ParserFuzzer = struct {
 
         return .{
             .passed = true,
-            .execution_time_ns = @intCast(start.durationTo(std.Io.Clock.awake.now(self.io)).toNanoseconds()),
+            .execution_time_ns = elapsedNs(start, self.io),
             .peak_memory = input.len * 4, // Approximate
         };
     }
@@ -345,7 +370,7 @@ pub const CodecFuzzer = struct {
 
         return .{
             .passed = true,
-            .execution_time_ns = @intCast(start.durationTo(std.Io.Clock.awake.now(self.io)).toNanoseconds()),
+            .execution_time_ns = elapsedNs(start, self.io),
             .peak_memory = input.len * 10, // Approximate decoded size
         };
     }
@@ -393,7 +418,7 @@ pub const NetworkFuzzer = struct {
             return .{
                 .passed = false,
                 .error_message = @errorName(err),
-                .execution_time_ns = @intCast(start.durationTo(std.Io.Clock.awake.now(self.io)).toNanoseconds()),
+                .execution_time_ns = elapsedNs(start, self.io),
                 .peak_memory = 0,
             };
         };
@@ -556,6 +581,7 @@ pub const CorpusManager = struct {
 
     /// Save a test case to the corpus
     pub fn save(self: *CorpusManager, input: []const u8, name: []const u8) !void {
+        if (!isValidCorpusBasename(name)) return error.InvalidCorpusName;
         try self.corpus.ensureUnusedCapacity(self.allocator, 1);
         const copy = try self.allocator.dupe(u8, input);
         errdefer self.allocator.free(copy);
