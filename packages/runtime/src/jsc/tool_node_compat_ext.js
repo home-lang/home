@@ -2295,6 +2295,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     };
     globalThis.__home_stream_iter_internal = streamIter;
     if (hasStreamIterFlag) {
+      builtins['stream/iter'] = streamIter;
       builtins['node:stream/iter'] = streamIter;
     }
   }
@@ -6796,16 +6797,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof effLen !== 'number') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "length" argument must be of type number.', TypeError);
         }
-        if (!Number.isInteger(effLen) || effLen < 0 || effLen > buffer.byteLength - effOffset) {
-          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "length" is out of range. Received ${effLen}`, RangeError);
-        }
-        const validatedPos = validateFsReadPosition(effPos, effLen);
-        if (ArrayBuffer.isView(effBuf) && effBuf.byteLength === 0) {
-          if (typeof effLen === 'number' && effLen > 0) {
+        if (buffer.byteLength === 0) {
+          if (effLen > 0) {
             throw nodeErr('ERR_INVALID_ARG_VALUE', "The argument 'buffer' is empty and cannot be written.", TypeError);
           }
           return 0;
         }
+        if (!Number.isInteger(effLen) || effLen < 0 || effLen > buffer.byteLength - effOffset) {
+          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "length" is out of range. Received ${effLen}`, RangeError);
+        }
+        const validatedPos = validateFsReadPosition(effPos, effLen);
         if (typeof validatedPos === 'bigint' && validatedPos > BigInt(Number.MAX_SAFE_INTEGER)) {
           return 0;
         }
@@ -6864,13 +6865,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof length !== 'number') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "length" argument must be of type number.', TypeError);
         }
+        if (buffer.byteLength === 0 && length > 0) {
+          throw nodeErr('ERR_INVALID_ARG_VALUE', "The argument 'buffer' is empty and cannot be written.", TypeError);
+        }
         if (!Number.isInteger(length) || length < 0 || length > buffer.byteLength - offset) {
           throw nodeErr('ERR_OUT_OF_RANGE', `The value of "length" is out of range. Received ${length}`, RangeError);
         }
         validateFsReadPosition(position, length);
-        if (ArrayBuffer.isView(buffer) && buffer.byteLength === 0 && typeof length === 'number' && length > 0) {
-          throw nodeErr('ERR_INVALID_ARG_VALUE', "The argument 'buffer' is empty and cannot be written.", TypeError);
-        }
         const sched = typeof setImmediate === 'function' ? setImmediate : (fn) => setTimeout(fn, 0);
         sched(() => {
           let n;
@@ -31903,6 +31904,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     const streamIterMod = Object.assign({ Stream: StreamNamespace }, StreamNamespace);
     globalThis.__home_stream_iter_internal = streamIterMod;
     if (hasStreamIterFlag2) {
+      builtins['stream/iter'] = streamIterMod;
       builtins['node:stream/iter'] = streamIterMod;
     }
 
