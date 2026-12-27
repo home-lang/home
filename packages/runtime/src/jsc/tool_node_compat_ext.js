@@ -22069,12 +22069,43 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
     }
 
-    let defaultCACerts = [];
+    const loadSystemRootCerts = () => {
+      const fsM = builtins.fs || builtins['node:fs'];
+      const candidates = [
+        '/etc/ssl/certs/ca-certificates.crt',
+        '/etc/pki/tls/certs/ca-bundle.crt',
+        '/etc/ssl/cert.pem',
+        '/etc/ssl/ca-bundle.pem',
+      ];
+      const seen = new Set();
+      const certs = [];
+      if (fsM && typeof fsM.readFileSync === 'function') {
+        for (const p of candidates) {
+          try {
+            const raw = String(fsM.readFileSync(p, 'utf8'));
+            const re = /-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g;
+            let m;
+            while ((m = re.exec(raw)) !== null) {
+              const norm = m[0].replace(/\r\n/g, '\n').trim();
+              if (!seen.has(norm)) {
+                seen.add(norm);
+                certs.push(norm);
+              }
+            }
+            if (certs.length > 0) break;
+          } catch {}
+        }
+      }
+      return Object.freeze(certs);
+    };
+    const rootCertsFrozen = loadSystemRootCerts();
+    let defaultCACerts = null;
     function getCACertificates(type = 'default') {
       if (type !== 'default' && type !== 'system' && type !== 'bundled' && type !== 'extra') {
         throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'type' must be 'default', 'system', 'bundled', or 'extra'. Received '${type}'`, TypeError);
       }
-      if (type === 'default') return defaultCACerts.slice();
+      if (type === 'default') return defaultCACerts !== null ? defaultCACerts.slice() : rootCertsFrozen.slice();
+      if (type === 'bundled' || type === 'system') return rootCertsFrozen.slice();
       return [];
     }
     function setDefaultCACertificates(certs) {
@@ -22116,7 +22147,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           'tls_aes_128_gcm_sha256', 'tls_aes_256_gcm_sha384', 'tls_chacha20_poly1305_sha256',
         ];
       },
-      rootCertificates: Object.freeze([]),
       CLIENT_RENEG_LIMIT: 3,
       CLIENT_RENEG_WINDOW: 600,
       DEFAULT_CIPHERS: 'TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-GCM-SHA384',
@@ -22150,6 +22180,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       _parseAlpnProtocols: parseAlpnProtocols,
       _negotiateAlpn: negotiateAlpn,
     };
+    Object.defineProperty(tlsMod, 'rootCertificates', {
+      value: rootCertsFrozen,
+      writable: false,
+      enumerable: true,
+      configurable: false,
+    });
     builtins.tls = builtins['node:tls'] = tlsMod;
     builtins._tls_common = builtins['node:_tls_common'] = { createSecureContext };
     builtins._tls_wrap = builtins['node:_tls_wrap'] = { TLSSocket, Server: TLSServer, connect: tlsConnect, createServer: tlsMod.createServer };
