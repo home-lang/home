@@ -12043,13 +12043,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       try {
         if (concurrency <= 1) {
-          for await (const chunk of this) {
+          const iter = this[Symbol.asyncIterator]();
+          while (true) {
             checkHelperSignal(ac.signal);
-            if (await Promise.race([Promise.resolve().then(() => fn(chunk, { signal: ac.signal })), abortPromise])) {
+            const next = await Promise.race([iter.next(), abortPromise]);
+            checkHelperSignal(ac.signal);
+            if (next.done) break;
+            if (await Promise.race([Promise.resolve().then(() => fn(next.value, { signal: ac.signal })), abortPromise])) {
               ac.abort();
+              if (typeof this.destroy === 'function' && !this.destroyed) this.destroy();
               return true;
             }
           }
+          checkHelperSignal(ac.signal);
           return false;
         }
         const iter = this[Symbol.asyncIterator]();
@@ -12108,13 +12114,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       try {
         if (concurrency <= 1) {
-          for await (const chunk of this) {
+          const iter = this[Symbol.asyncIterator]();
+          while (true) {
             checkHelperSignal(ac.signal);
+            const next = await Promise.race([iter.next(), abortPromise]);
+            checkHelperSignal(ac.signal);
+            if (next.done) break;
+            const chunk = next.value;
             if (await Promise.race([Promise.resolve().then(() => fn(chunk, { signal: ac.signal })), abortPromise])) {
               ac.abort();
+              if (typeof this.destroy === 'function' && !this.destroyed) this.destroy();
               return chunk;
             }
           }
+          checkHelperSignal(ac.signal);
           return undefined;
         }
         const iter = this[Symbol.asyncIterator]();
@@ -12174,13 +12187,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       try {
         if (concurrency <= 1) {
-          for await (const chunk of this) {
+          const iter = this[Symbol.asyncIterator]();
+          while (true) {
             checkHelperSignal(ac.signal);
-            if (!(await Promise.race([Promise.resolve().then(() => fn(chunk, { signal: ac.signal })), abortPromise]))) {
+            const next = await Promise.race([iter.next(), abortPromise]);
+            checkHelperSignal(ac.signal);
+            if (next.done) break;
+            if (!(await Promise.race([Promise.resolve().then(() => fn(next.value, { signal: ac.signal })), abortPromise]))) {
               ac.abort();
+              if (typeof this.destroy === 'function' && !this.destroyed) this.destroy();
               return false;
             }
           }
+          checkHelperSignal(ac.signal);
           return true;
         }
         const iter = this[Symbol.asyncIterator]();
@@ -26426,6 +26445,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.pendingSettingsAck = true;
         this._remoteCustomSettings = Array.isArray(opts.remoteCustomSettings) ? new Set(opts.remoteCustomSettings.map(Number)) : null;
         this._strictSingleValueFields = opts.strictSingleValueFields !== false;
+        this._strictFieldWhitespaceValidation = opts.strictFieldWhitespaceValidation !== false;
         this._maxSendHeaderBlockLength = typeof opts.maxSendHeaderBlockLength === 'number' && opts.maxSendHeaderBlockLength >= 0 ? opts.maxSendHeaderBlockLength : Infinity;
         this._maxOutstandingPings = typeof opts.maxOutstandingPings === 'number' && opts.maxOutstandingPings >= 0 ? opts.maxOutstandingPings : 10;
         this.remoteSettings = getDefaultSettings();
@@ -26679,6 +26699,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           try { headers = decodeHeaderBlock(payload); } catch {
             this.goaway(HTTP2_CONSTANTS.NGHTTP2_COMPRESSION_ERROR);
             return;
+          }
+          if (this._strictFieldWhitespaceValidation !== false) {
+            const wsRe = /^[ \t]|[ \t]$/;
+            for (const hk of Object.keys(headers)) {
+              if (hk.startsWith(':')) continue;
+              const hv = headers[hk];
+              if (Array.isArray(hv)) {
+                const kept = hv.filter((v) => !wsRe.test(String(v)));
+                if (kept.length === 0) delete headers[hk];
+                else headers[hk] = kept;
+              } else if (wsRe.test(String(hv))) {
+                delete headers[hk];
+              }
+            }
           }
           const endStream = Boolean(flags & FLAG_END_STREAM);
           const rawHeaders = buildRawH2Pairs(headers);

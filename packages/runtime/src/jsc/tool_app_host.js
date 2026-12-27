@@ -4152,14 +4152,37 @@
         for (let i = 0; i < list.length; i++) {
           const item = list[i];
           if (!result[item.name]) result[item.name] = [];
+          const fam = item.family || 'IPv4';
           result[item.name].push({
             address: item.address,
-            netmask: item.internal ? '255.0.0.0' : '255.255.255.0',
-            family: item.family || 'IPv4',
+            netmask: fam === 'IPv6' ? (item.internal ? 'ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff' : 'ffff:ffff:ffff:ffff::') : (item.internal ? '255.0.0.0' : '255.255.255.0'),
+            family: fam,
             mac: '00:00:00:00:00:00',
             internal: Boolean(item.internal),
-            cidr: item.address + (item.internal ? '/8' : '/24'),
+            cidr: item.address + (fam === 'IPv6' ? (item.internal ? '/128' : '/64') : (item.internal ? '/8' : '/24')),
+            ...(fam === 'IPv6' ? { scopeid: 0 } : {}),
           });
+        }
+        const loName = Object.keys(result).find((n) => /^lo\d*$/.test(n));
+        if (loName && !result[loName].some((e) => e.family === 'IPv6')) {
+          let hasLoopbackV6 = process.platform === 'darwin';
+          if (process.platform === 'linux' && fs && typeof fs.readFileSync === 'function') {
+            try {
+              const v6Table = String(fs.readFileSync('/proc/net/if_inet6', 'utf8'));
+              if (/00000000000000000000000000000001\s+\S+\s+\S+\s+\S+\s+\S+\s+lo\b/.test(v6Table)) hasLoopbackV6 = true;
+            } catch {}
+          }
+          if (hasLoopbackV6) {
+            result[loName].push({
+              address: '::1',
+              netmask: 'ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff',
+              family: 'IPv6',
+              mac: '00:00:00:00:00:00',
+              internal: true,
+              cidr: '::1/128',
+              scopeid: 0,
+            });
+          }
         }
         return result;
       };
