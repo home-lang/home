@@ -2173,6 +2173,8 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             \\  let settled = false;
             \\  let failure = undefined;
             \\  let hasFailure = false;
+            \\  const _origProcess = process;
+            \\  const _entryPath = process.argv[1];
             \\  const opts = globalThis.__home_tool_test_options || {};
             \\  const discoverBunfig = globalThis.__home_tool_discover_bunfig_preloads;
             \\  delete globalThis.__home_tool_discover_bunfig_preloads;
@@ -2185,7 +2187,7 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             \\  const allPreloads = [...bunfigPreloads, ...cliPreloads];
             \\  let check = null;
             \\  const startEntry = () => {
-            \\    check = Home.startModule(process.argv[1]);
+            \\    check = Home.startModule(_entryPath);
             \\    return Promise.resolve(check && check.promise).then(() => {
             \\      if (typeof check === 'function') check();
             \\    });
@@ -2215,22 +2217,32 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             \\    }
             \\    ready = chain ? chain.then(startEntry) : startEntry();
             \\  } catch (syncErr) {
-            \\    ready = Promise.reject(syncErr);
+            \\    if (_origProcess && typeof _origProcess.listenerCount === 'function' && _origProcess.listenerCount('uncaughtException') > 0) {
+            \\      try {
+            \\        _origProcess.emit('uncaughtExceptionMonitor', syncErr, 'uncaughtException');
+            \\        _origProcess.emit('uncaughtException', syncErr, 'uncaughtException');
+            \\        ready = Promise.resolve();
+            \\      } catch (handlerErr) {
+            \\        ready = Promise.reject(handlerErr);
+            \\      }
+            \\    } else {
+            \\      ready = Promise.reject(syncErr);
+            \\    }
             \\  }
             \\  ready.then(() => runTests(opts)).then(stats => {
             \\    settled = true;
             \\    if (opts.reporter === 'junit' && typeof stats.formatJunitXml === 'function') {
-            \\      const xml = stats.formatJunitXml(process.argv[1]);
+            \\      const xml = stats.formatJunitXml(_entryPath);
             \\      if (opts.reporterOutfile) {
             \\        require('node:fs').writeFileSync(opts.reporterOutfile, xml);
             \\      } else {
             \\        console.log(xml);
             \\      }
             \\    }
-            \\    const outFile = opts.outcomeFile || (process.env && process.env.HOME_TEST_OUTCOME_FILE);
+            \\    const outFile = opts.outcomeFile || (_origProcess.env && _origProcess.env.HOME_TEST_OUTCOME_FILE);
             \\    if (outFile) {
             \\      const record = JSON.stringify({
-            \\        file: process.argv[1],
+            \\        file: _entryPath,
             \\        pass: stats.pass,
             \\        fail: stats.fail,
             \\        skip: stats.skip,
@@ -2242,15 +2254,25 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             \\      require('node:fs').appendFileSync(outFile, record);
             \\    }
             \\    if (stats.fail > 0) {
-            \\      console.error(`FAIL ${process.argv[1]} (${stats.pass} pass, ${stats.fail} fail, ${stats.skip} skip)`);
-            \\      process.exitCode = 1;
+            \\      console.error(`FAIL ${_entryPath} (${stats.pass} pass, ${stats.fail} fail, ${stats.skip} skip)`);
+            \\      _origProcess.exitCode = 1;
             \\    } else if (!opts.onlyFailures) {
             \\      const filt = stats.filtered ? `, ${stats.filtered} filtered` : '';
-            \\      console.log(`PASS ${process.argv[1]} (${stats.pass} pass, ${stats.skip} skip, ${stats.todo} todo${filt})`);
+            \\      console.log(`PASS ${_entryPath} (${stats.pass} pass, ${stats.skip} skip, ${stats.todo} todo${filt})`);
             \\    }
             \\    const totalCases = (stats.pass || 0) + (stats.fail || 0) + (stats.skip || 0) + (stats.todo || 0);
             \\    if (totalCases > 0 && typeof quiesceTestLoop === 'function') quiesceTestLoop();
             \\  }, err => {
+            \\    if (_origProcess && typeof _origProcess.listenerCount === 'function' && _origProcess.listenerCount('uncaughtException') > 0) {
+            \\      try {
+            \\        _origProcess.emit('uncaughtExceptionMonitor', err, 'uncaughtException');
+            \\        _origProcess.emit('uncaughtException', err, 'uncaughtException');
+            \\        settled = true;
+            \\        return;
+            \\      } catch (handlerErr) {
+            \\        err = handlerErr;
+            \\      }
+            \\    }
             \\    settled = true;
             \\    hasFailure = true;
             \\    failure = err;
