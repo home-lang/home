@@ -2550,8 +2550,63 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     if (typeof from !== 'string') argError('ERR_INVALID_ARG_TYPE', 'The "from" argument must be of type string.');
     if (typeof to !== 'string') argError('ERR_INVALID_ARG_TYPE', 'The "to" argument must be of type string.');
     const URLCtor = urlApi.URL || globalThis.URL;
-    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(from)) {
-      return new URLCtor(to, from).href;
+    const fromSchemeM = /^([a-zA-Z][a-zA-Z0-9+.-]*):(.*)$/.exec(from);
+    if (fromSchemeM) {
+      const fromProto = fromSchemeM[1].toLowerCase() + ':';
+      const fromRest = fromSchemeM[2];
+      const toSchemeM = /^([a-zA-Z][a-zA-Z0-9+.-]*):(.*)$/.exec(to);
+      // Legacy RFC 2396 opaque-scheme resolution (e.g. foo:a/b, zz:abc, mailto:local, file:/a/b)
+      if (!fromRest.startsWith('//')) {
+        if (to === '') return from.split('#')[0];
+        if (toSchemeM) {
+          const toProto = toSchemeM[1].toLowerCase() + ':';
+          if (toProto !== fromProto) return to;
+          const toRest = toSchemeM[2];
+          if (toRest.startsWith('//')) return toProto + toRest;
+          to = toRest;
+        }
+        if (to.startsWith('//')) return fromProto + to;
+        if (to.startsWith('#')) return from.split('#')[0] + to;
+        if (to.startsWith('?')) return from.split(/[?#]/)[0] + to;
+        const fromPath = fromRest.split(/[?#]/)[0];
+        const toHashIdx = to.indexOf('#');
+        const toQueryIdx = to.indexOf('?');
+        const toSuffixIdx = toQueryIdx >= 0 && (toHashIdx < 0 || toQueryIdx < toHashIdx) ? toQueryIdx : toHashIdx;
+        const toPath = toSuffixIdx >= 0 ? to.slice(0, toSuffixIdx) : to;
+        const toSuffix = toSuffixIdx >= 0 ? to.slice(toSuffixIdx) : '';
+        const isAbs = toPath.startsWith('/') || fromPath.startsWith('/');
+        const baseSegs = toPath.startsWith('/') ? [] : fromPath.split('/');
+        if (!toPath.startsWith('/')) baseSegs.pop();
+        const relSegs = toPath.split('/');
+        const trailingSlash = toPath.endsWith('/') || toPath === '.' || toPath === '..' || toPath.endsWith('/.') || toPath.endsWith('/..');
+        const out = [];
+        for (const s of baseSegs.concat(relSegs)) {
+          if (s === '' || s === '.') continue;
+          if (s === '..') {
+            if (out.length > 0) out.pop();
+          } else {
+            out.push(s);
+          }
+        }
+        let joined = out.join('/');
+        if (isAbs && joined.length > 0) joined = '/' + joined;
+        else if (isAbs && trailingSlash) joined = '/';
+        if (trailingSlash && joined.length > 0 && !joined.endsWith('/')) joined += '/';
+        return fromProto + joined + toSuffix;
+      }
+      if (toSchemeM && toSchemeM[1].toLowerCase() + ':' !== fromProto && !toSchemeM[2].startsWith('//')) {
+        const toProto = toSchemeM[1].toLowerCase() + ':';
+        if (/^(?:http|https|ws|wss|ftp|gopher):$/.test(toProto)) {
+          const rest = toSchemeM[2];
+          if (rest === '' || rest.startsWith('#') || rest.startsWith('?')) return `${toProto}///${rest}`;
+          if (rest.startsWith('/')) return `${toProto}//${rest.slice(1)}`;
+        }
+      }
+      try {
+        return new URLCtor(to, from).href;
+      } catch {
+        return to || from;
+      }
     }
     if (!from.startsWith('/') && !to.startsWith('/') && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(to)) {
       if (to === '') return from;
@@ -8725,6 +8780,18 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
               pendingOut.push({ payload, cb });
             }
             return true;
+          };
+          const origChildUnref = typeof child.unref === 'function' ? child.unref.bind(child) : null;
+          const origChildRef = typeof child.ref === 'function' ? child.ref.bind(child) : null;
+          child.unref = function unref() {
+            if (origChildUnref) origChildUnref();
+            if (ipcServer && typeof ipcServer.unref === 'function') ipcServer.unref();
+            if (ipcSocket && typeof ipcSocket.unref === 'function') ipcSocket.unref();
+          };
+          child.ref = function ref() {
+            if (origChildRef) origChildRef();
+            if (ipcServer && typeof ipcServer.ref === 'function') ipcServer.ref();
+            if (ipcSocket && typeof ipcSocket.ref === 'function') ipcSocket.ref();
           };
           child.disconnect = function disconnect() {
             if (!ipcConnected) {

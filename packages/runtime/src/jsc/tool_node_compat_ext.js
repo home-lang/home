@@ -17229,7 +17229,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
 
     function formatVmThrownStack(err, codeStr, filename, lineOffset, columnOffset, displayErrors) {
-      if (displayErrors === false || !err || typeof err !== 'object' || typeof err.stack !== 'string') return err;
+      if (!err || typeof err !== 'object') return err;
+      if (err.name === 'ReferenceError' && typeof err.message === 'string') {
+        const refM = /^Can't find variable: (.+)$/.exec(err.message);
+        if (refM) {
+          const v8Msg = `${refM[1]} is not defined`;
+          try { err.message = v8Msg; } catch {}
+          if (typeof err.stack === 'string') {
+            try { err.stack = err.stack.replace(`Can't find variable: ${refM[1]}`, v8Msg); } catch {}
+          }
+        }
+      }
+      if (displayErrors === false || typeof err.stack !== 'string') return err;
       const fname = filename || 'evalmachine.<anonymous>';
       if (err.stack.startsWith(`${fname}:`)) return err;
       const lOff = Number(lineOffset) || 0;
@@ -17519,6 +17530,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return vmMod.runInContext(this._execCode, contextifiedObject, { filename: this._filename });
       }
       runInNewContext(contextObject, options) {
+        if (!this || typeof this.runInContext !== 'function') {
+          throw new TypeError('this.runInContext is not a function');
+        }
         if (!scriptInstances.has(this)) {
           throw nodeErr('ERR_INVALID_THIS', 'Value of "this" must be of type Script', TypeError);
         }
