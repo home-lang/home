@@ -91,6 +91,7 @@ pub const ErrorKind = enum {
     bytecode_requires_compile,
     trim_requires_compile,
     aot_conflicts_with_no_aot,
+    kernel_conflicts_with_aot,
     pure_native_conflicts_with_eval,
     too_many_keep_features,
 };
@@ -633,6 +634,9 @@ fn parseImpl(args: []const [:0]const u8, default_compile_aot: bool) ParseResult 
     if (trim_explicit and !compile) return .{ .err = .{ .kind = .trim_requires_compile, .argument = "--trim" } };
     if (aot_explicit and no_aot) return .{ .err = .{ .kind = .aot_conflicts_with_no_aot, .argument = "--no-aot" } };
     if (pure_native and no_aot) return .{ .err = .{ .kind = .aot_conflicts_with_no_aot, .argument = "--no-aot" } };
+    if (kernel_mode and (aot or pure_native)) {
+        return .{ .err = .{ .kind = .kernel_conflicts_with_aot, .argument = if (pure_native) "--pure-native" else "--aot" } };
+    }
     if (pure_native and eval_explicit and eval_mode == .allow) {
         return .{ .err = .{ .kind = .pure_native_conflicts_with_eval, .argument = "--eval=allow" } };
     }

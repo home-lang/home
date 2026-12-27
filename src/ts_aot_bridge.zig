@@ -98,30 +98,54 @@ export fn home_ts_aot_compile(
     return 0;
 }
 
-/// Resolve `libhome-aot-rt.a` relative to the running executable first (`<exe_dir>/../lib/`,
-/// `<exe_dir>/`), falling back to CWD `zig-out/lib/libhome-aot-rt.a`. Caller owns returned slice.
-fn resolveRuntimeArchive(allocator: std.mem.Allocator, io: Io) ?[]u8 {
+/// Resolve `libhome-aot-rt.a` for `target`. For cross-compilation targets, look
+/// for target-qualified archives (`libhome-aot-rt-<triple>.a` or `<triple>/libhome-aot-rt.a`)
+/// first and never silently link a host archive into a foreign target.
+fn resolveRuntimeArchive(allocator: std.mem.Allocator, io: Io, target: ts_aot.linker_driver.TargetTriple) ?[]u8 {
+    const is_host = (target == ts_aot.linker_driver.TargetTriple.host());
+    const triple = target.zigTriple();
+    const target_rel_a = std.fmt.allocPrint(allocator, "../lib/libhome-aot-rt-{s}.a", .{triple}) catch null;
+    defer if (target_rel_a) |p| allocator.free(p);
+    const target_rel_b = std.fmt.allocPrint(allocator, "../lib/{s}/libhome-aot-rt.a", .{triple}) catch null;
+    defer if (target_rel_b) |p| allocator.free(p);
+    const cwd_target_a = std.fmt.allocPrint(allocator, "zig-out/lib/{s}/libhome-aot-rt.a", .{triple}) catch null;
+    defer if (cwd_target_a) |p| allocator.free(p);
+    const cwd_target_b = std.fmt.allocPrint(allocator, "zig-out/lib/libhome-aot-rt-{s}.a", .{triple}) catch null;
+    defer if (cwd_target_b) |p| allocator.free(p);
+
     if (std.process.executableDirPathAlloc(io, allocator)) |exe_dir| {
         defer allocator.free(exe_dir);
-        const rel_candidates = [_][]const u8{
-            "../lib/libhome-aot-rt.a",
-            "libhome-aot-rt.a",
-            "../zig-out/lib/libhome-aot-rt.a",
-        };
-        for (rel_candidates) |rel| {
+        for ([_]?[]const u8{ target_rel_a, target_rel_b }) |rel_opt| {
+            const rel = rel_opt orelse continue;
             if (std.fs.path.resolve(allocator, &.{ exe_dir, rel })) |cand| {
-                if (Io.Dir.accessAbsolute(io, cand, .{})) |_| {
-                    return cand;
-                } else |_| {
-                    allocator.free(cand);
-                }
+                if (Io.Dir.accessAbsolute(io, cand, .{})) |_| return cand else |_| allocator.free(cand);
             } else |_| {}
+        }
+        if (is_host) {
+            const rel_candidates = [_][]const u8{
+                "../lib/libhome-aot-rt.a",
+                "libhome-aot-rt.a",
+                "../zig-out/lib/libhome-aot-rt.a",
+            };
+            for (rel_candidates) |rel| {
+                if (std.fs.path.resolve(allocator, &.{ exe_dir, rel })) |cand| {
+                    if (Io.Dir.accessAbsolute(io, cand, .{})) |_| return cand else |_| allocator.free(cand);
+                } else |_| {}
+            }
         }
     } else |_| {}
 
-    if (Io.Dir.cwd().access(io, "zig-out/lib/libhome-aot-rt.a", .{})) |_| {
-        return allocator.dupe(u8, "zig-out/lib/libhome-aot-rt.a") catch null;
-    } else |_| {}
+    for ([_]?[]const u8{ cwd_target_a, cwd_target_b }) |cand_opt| {
+        const cand = cand_opt orelse continue;
+        if (Io.Dir.cwd().access(io, cand, .{})) |_| {
+            return allocator.dupe(u8, cand) catch null;
+        } else |_| {}
+    }
+    if (is_host) {
+        if (Io.Dir.cwd().access(io, "zig-out/lib/libhome-aot-rt.a", .{})) |_| {
+            return allocator.dupe(u8, "zig-out/lib/libhome-aot-rt.a") catch null;
+        } else |_| {}
+    }
     return null;
 }
 
@@ -233,13 +257,15 @@ fn compileImpl(io: Io, args: *const AotCompileArgs) !void {
         ts_aot.linker_driver.TargetTriple.parse(t) orelse return error.InvalidTargetTriple
     else
         ts_aot.linker_driver.TargetTriple.host();
-    const rt_lib_owned = resolveRuntimeArchive(c_alloc, io);
+    const rt_lib_owned = resolveRuntimeArchive(c_alloc, io, link_target);
     defer if (rt_lib_owned) |p| c_alloc.free(p);
 
     // Include trim, eval, keep, and LTO flags in cache salt so toggling build flags never serves stale `.o` files.
     var cache_salt_buf: std.ArrayListUnmanaged(u8) = .empty;
     defer cache_salt_buf.deinit(c_alloc);
-    try cache_salt_buf.writer(c_alloc).print("t={d};e={d};l={d};k=", .{ args.trim, args.eval_mode, args.lto });
+    var hdr_buf: [64]u8 = undefined;
+    const hdr = try std.fmt.bufPrint(&hdr_buf, "t={d};e={d};l={d};k=", .{ args.trim, args.eval_mode, args.lto });
+    try cache_salt_buf.appendSlice(c_alloc, hdr);
     for (keep_buf[0..keep_n]) |k| {
         try cache_salt_buf.appendSlice(c_alloc, k);
         try cache_salt_buf.append(c_alloc, ',');
@@ -258,12 +284,20 @@ fn compileImpl(io: Io, args: *const AotCompileArgs) !void {
     var macos_bin_owned: ?[]u8 = null;
     defer if (macos_bin_owned) |p| c_alloc.free(p);
     const effective_out: []const u8 = if (args.macos_app != 0) blk: {
-        const app_name = std.fs.path.stem(out_path);
-        const contents_dir = try std.fmt.allocPrint(c_alloc, "{s}.app/Contents", .{out_path});
+        const stripped_out = std.mem.trimEnd(u8, out_path, "/\\");
+        const bundle_base = if (std.mem.endsWith(u8, stripped_out, ".app"))
+            stripped_out[0 .. stripped_out.len - 4]
+        else
+            stripped_out;
+        const app_name = std.fs.path.stem(bundle_base);
+        if (app_name.len == 0 or std.mem.eql(u8, app_name, ".") or std.mem.eql(u8, app_name, "..")) {
+            return error.InvalidAppName;
+        }
+        const contents_dir = try std.fmt.allocPrint(c_alloc, "{s}.app/Contents", .{bundle_base});
         defer c_alloc.free(contents_dir);
         const macos_dir = try std.fmt.allocPrint(c_alloc, "{s}/MacOS", .{contents_dir});
         defer c_alloc.free(macos_dir);
-        Io.Dir.cwd().createDirPath(io, macos_dir) catch {};
+        try Io.Dir.cwd().createDirPath(io, macos_dir);
         const plist_path = try std.fmt.allocPrint(c_alloc, "{s}/Info.plist", .{contents_dir});
         defer c_alloc.free(plist_path);
         var escaped_name: std.ArrayListUnmanaged(u8) = .empty;

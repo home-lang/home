@@ -60,6 +60,9 @@ pub const Repl = struct {
 
         var is_multiline = false;
         var brace_count: i32 = 0;
+        var block_comment_depth: usize = 0;
+        var in_string: ?u8 = null;
+        var escaped = false;
 
         while (true) {
             // Print prompt
@@ -71,6 +74,26 @@ pub const Repl = struct {
 
             // Read line - try to take up to newline delimiter
             const line = stdin_reader.takeDelimiter('\n') catch |err| {
+                if (err == error.StreamTooLong) {
+                    // Drain the rest of the overlong line cleanly instead of crashing the REPL.
+                    while (true) {
+                        stdin_reader.tossBuffered();
+                        const rem = stdin_reader.takeDelimiter('\n') catch |drain_err| {
+                            if (drain_err == error.StreamTooLong) continue;
+                            break;
+                        };
+                        if (rem == null) break;
+                        break;
+                    }
+                    std.debug.print("{s}Error:{s} Input line too long (max {d} bytes)\n\n", .{ Color.Red.code(), Color.Reset.code(), stdin_buf.len });
+                    multi_line_len = 0;
+                    is_multiline = false;
+                    brace_count = 0;
+                    block_comment_depth = 0;
+                    in_string = null;
+                    escaped = false;
+                    continue;
+                }
                 if (err == error.EndOfStream or err == error.ReadFailed) {
                     std.debug.print("\n", .{});
                     break;
@@ -102,6 +125,12 @@ pub const Repl = struct {
                     continue;
                 }
 
+                if (std.mem.eql(u8, trimmed, ":reset") or std.mem.eql(u8, trimmed, "reset")) {
+                    self.session_defs.clearRetainingCapacity();
+                    std.debug.print("{s}REPL session state cleared.{s}\n", .{ Color.Cyan.code(), Color.Reset.code() });
+                    continue;
+                }
+
                 if (trimmed.len == 0) {
                     continue;
                 }
@@ -113,6 +142,9 @@ pub const Repl = struct {
                 multi_line_len = 0;
                 is_multiline = false;
                 brace_count = 0;
+                block_comment_depth = 0;
+                in_string = null;
+                escaped = false;
                 continue;
             }
             @memcpy(multi_line_buf[multi_line_len .. multi_line_len + line.len], line);
@@ -120,12 +152,21 @@ pub const Repl = struct {
             multi_line_buf[multi_line_len] = '\n';
             multi_line_len += 1;
 
-            // Count braces/brackets/parens outside string literals and comments
-            var in_string: ?u8 = null;
-            var escaped = false;
+            // Count braces/brackets/parens outside string literals, line comments, and block comments (`/* ... */`).
+            // `in_string` persists across lines so multi-line strings don't prematurely execute.
             var ti: usize = 0;
-            while (ti < trimmed.len) : (ti += 1) {
-                const c = trimmed[ti];
+            while (ti < line.len) : (ti += 1) {
+                const c = line[ti];
+                if (block_comment_depth > 0) {
+                    if (c == '/' and ti + 1 < line.len and line[ti + 1] == '*') {
+                        block_comment_depth += 1;
+                        ti += 1;
+                    } else if (c == '*' and ti + 1 < line.len and line[ti + 1] == '/') {
+                        block_comment_depth -= 1;
+                        ti += 1;
+                    }
+                    continue;
+                }
                 if (in_string) |quote| {
                     if (escaped) {
                         escaped = false;
@@ -136,20 +177,29 @@ pub const Repl = struct {
                     }
                     continue;
                 }
-                if (c == '/' and ti + 1 < trimmed.len and trimmed[ti + 1] == '/') {
+                if (c == '/' and ti + 1 < line.len and line[ti + 1] == '/') {
                     break; // rest of line is comment
+                }
+                if (c == '/' and ti + 1 < line.len and line[ti + 1] == '*') {
+                    block_comment_depth += 1;
+                    ti += 1;
+                    continue;
                 }
                 if (c == '"' or c == '\'') {
                     in_string = c;
                 } else if (c == '{' or c == '[' or c == '(') {
                     brace_count += 1;
                 } else if (c == '}' or c == ']' or c == ')') {
-                    brace_count -= 1;
+                    if (brace_count > 0) brace_count -= 1;
                 }
             }
+            if (in_string != null) {
+                // Escape at end-of-line only escapes the newline itself.
+                escaped = false;
+            }
 
-            // If braces are balanced, execute the code
-            if (brace_count <= 0) {
+            // If braces, strings, and block comments are balanced, execute the code
+            if (brace_count == 0 and block_comment_depth == 0 and in_string == null) {
                 const input = multi_line_buf[0..multi_line_len];
                 try self.executeInput(input);
 
@@ -157,6 +207,9 @@ pub const Repl = struct {
                 multi_line_len = 0;
                 is_multiline = false;
                 brace_count = 0;
+                block_comment_depth = 0;
+                in_string = null;
+                escaped = false;
             } else {
                 is_multiline = true;
             }
@@ -235,13 +288,77 @@ pub const Repl = struct {
         });
     }
 
+    /// Classify a single REPL input using the lexer rather than naive substring checks
+    /// so string literals like `"a = b"` are recognized as printable expressions.
+    fn classifyInput(self: *Repl, trimmed: []const u8) struct { is_declaration: bool, is_printable_expr: bool } {
+        if (trimmed.len == 0) return .{ .is_declaration = false, .is_printable_expr = false };
+        var lex = Lexer.init(self.allocator, trimmed);
+        var toks = lex.tokenize() catch return .{ .is_declaration = false, .is_printable_expr = false };
+        defer toks.deinit(self.allocator);
+
+        if (toks.items.len == 0) return .{ .is_declaration = false, .is_printable_expr = false };
+        const first = toks.items[0];
+        if (first.type == .Eof) return .{ .is_declaration = false, .is_printable_expr = false };
+
+        const is_declaration = switch (first.type) {
+            .Let, .Const, .Fn, .Pub, .Struct, .Enum, .Type, .Import => true,
+            else => false,
+        };
+        if (is_declaration) return .{ .is_declaration = true, .is_printable_expr = false };
+
+        const is_control = switch (first.type) {
+            .If, .While, .For, .Match, .Return, .Break, .Continue, .Defer, .Try, .Switch => true,
+            else => false,
+        };
+        if (is_control) return .{ .is_declaration = false, .is_printable_expr = false };
+
+        if (first.type == .Identifier and
+            (std.mem.eql(u8, first.lexeme, "print") or std.mem.eql(u8, first.lexeme, "println")) and
+            toks.items.len > 1 and toks.items[1].type == .LeftParen)
+        {
+            return .{ .is_declaration = false, .is_printable_expr = false };
+        }
+
+        if (std.mem.indexOfScalar(u8, trimmed, '\n') != null) {
+            return .{ .is_declaration = false, .is_printable_expr = false };
+        }
+
+        // Reject top-level assignments (at nesting depth 0) from auto-print wrapping,
+        // while allowing `=` inside strings, comments, or nested delimiters.
+        var depth: usize = 0;
+        for (toks.items) |tok| {
+            switch (tok.type) {
+                .LeftParen, .LeftBracket, .LeftBrace => depth += 1,
+                .RightParen, .RightBracket, .RightBrace => if (depth > 0) {
+                    depth -= 1;
+                },
+                .Equal, .PlusEqual, .MinusEqual, .StarEqual, .SlashEqual, .PercentEqual => {
+                    if (depth == 0) return .{ .is_declaration = false, .is_printable_expr = false };
+                },
+                else => {},
+            }
+        }
+        return .{ .is_declaration = false, .is_printable_expr = true };
+    }
+
     fn executeInput(self: *Repl, input: []const u8) !void {
+        const trimmed = std.mem.trim(u8, input, " \t\r\n");
+        const kind = self.classifyInput(trimmed);
+        const is_declaration = kind.is_declaration;
+
         // Build combined program from persisted definitions + current input so
-        // variables, functions, and types survive across REPL prompts.
+        // variables, functions, and types survive across REPL prompts. Auto-print
+        // bare single-line expressions (e.g. `1 + 2`, `"a = b"`, or `x * 10`).
         var combined = std.ArrayList(u8).empty;
         defer combined.deinit(self.allocator);
         try combined.appendSlice(self.allocator, self.session_defs.items);
-        try combined.appendSlice(self.allocator, input);
+        if (kind.is_printable_expr) {
+            try combined.appendSlice(self.allocator, "print((");
+            try combined.appendSlice(self.allocator, std.mem.trimEnd(u8, trimmed, ";"));
+            try combined.appendSlice(self.allocator, "))\n");
+        } else {
+            try combined.appendSlice(self.allocator, input);
+        }
         const full_source = combined.items;
 
         // Tokenize
@@ -266,6 +383,14 @@ pub const Repl = struct {
         };
         defer program.deinit(self.allocator);
 
+        if (parser.errors.items.len > 0) {
+            for (parser.errors.items) |perr| {
+                std.debug.print("{s}Parser error:{s} {s}\n", .{ Color.Red.code(), Color.Reset.code(), perr.message });
+            }
+            std.debug.print("\n", .{});
+            return;
+        }
+
         // Interpret
         const interpreter = Interpreter.init(self.allocator, program) catch |err| {
             std.debug.print("{s}Interpreter init error:{s} {}\n\n", .{ Color.Red.code(), Color.Reset.code(), err });
@@ -282,16 +407,7 @@ pub const Repl = struct {
         };
 
         // Persist declarations (let/const/fn/struct/enum/type/import) across prompts
-        const trimmed = std.mem.trim(u8, input, " \t\r\n");
-        if (std.mem.startsWith(u8, trimmed, "let ") or
-            std.mem.startsWith(u8, trimmed, "const ") or
-            std.mem.startsWith(u8, trimmed, "fn ") or
-            std.mem.startsWith(u8, trimmed, "pub ") or
-            std.mem.startsWith(u8, trimmed, "struct ") or
-            std.mem.startsWith(u8, trimmed, "enum ") or
-            std.mem.startsWith(u8, trimmed, "type ") or
-            std.mem.startsWith(u8, trimmed, "import "))
-        {
+        if (is_declaration) {
             try self.session_defs.appendSlice(self.allocator, input);
         }
     }

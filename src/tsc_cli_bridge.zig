@@ -301,7 +301,7 @@ export fn home_tsc_transpile_module(
                 if (ex.is_export_equals) continue;
                 is_esm = true;
                 const target = compilation.interner.get(ex.module);
-                if (!ex.is_type_only and target.len != 0) imports.append(c_alloc, target) catch return 1;
+                if (target.len != 0 and isRuntimeReExportDecl(&compilation.hir, statement)) imports.append(c_alloc, target) catch return 1;
             }
         }
     }
@@ -504,6 +504,18 @@ fn isRuntimeImportDecl(hir: *const hir_mod.Hir, stmt: hir_mod.NodeId) bool {
     return false;
 }
 
+fn isRuntimeReExportDecl(hir: *const hir_mod.Hir, statement: hir_mod.NodeId) bool {
+    const ex = hir_mod.exportOf(hir, statement);
+    if (ex.is_type_only) return false;
+    const named = hir_mod.exportNamed(hir, statement);
+    if (named.len == 0) return true;
+    for (named) |spec| {
+        if (spec == hir_mod.none_node_id or hir.kindOf(spec) != .import_specifier) continue;
+        if (!hir_mod.importSpecifierOf(hir, spec).is_type_only) return true;
+    }
+    return false;
+}
+
 fn collectBindingExportNames(
     hir: *const hir_mod.Hir,
     interner: anytype,
@@ -515,13 +527,38 @@ fn collectBindingExportNames(
         .identifier => {
             try appendUniqueString(export_names, interner.get(hir_mod.identifierOf(hir, node).name));
         },
-        .object_pattern, .array_pattern => {
-            for (hir_mod.patternElements(hir, node)) |el| {
-                if (el == hir_mod.none_node_id or hir.kindOf(el) != .parameter) continue;
-                const p = hir_mod.parameterOf(hir, el);
-                if (p.flags.is_computed_binding_key or p.flags.is_rename_binding_key) continue;
-                try collectBindingExportNames(hir, interner, p.name, export_names);
+        .parameter => {
+            const pp = hir_mod.parameterOf(hir, node);
+            if (pp.flags.is_computed_binding_key or pp.flags.is_rename_binding_key) return;
+            try collectBindingExportNames(hir, interner, pp.name, export_names);
+        },
+        .object_pattern => {
+            for (hir_mod.patternElements(hir, node)) |prop| {
+                if (prop == hir_mod.none_node_id) continue;
+                switch (hir.kindOf(prop)) {
+                    .spread => try collectBindingExportNames(hir, interner, hir_mod.spreadOf(hir, prop).expression, export_names),
+                    .object_property => {
+                        const op = hir_mod.objectPropertyOf(hir, prop);
+                        const target = if (op.value != hir_mod.none_node_id) op.value else op.key;
+                        try collectBindingExportNames(hir, interner, target, export_names);
+                    },
+                    .parameter => {
+                        const pp = hir_mod.parameterOf(hir, prop);
+                        if (pp.flags.is_computed_binding_key or pp.flags.is_rename_binding_key) continue;
+                        try collectBindingExportNames(hir, interner, pp.name, export_names);
+                    },
+                    else => {},
+                }
             }
+        },
+        .array_pattern => {
+            for (hir_mod.patternElements(hir, node)) |el| {
+                if (el == hir_mod.none_node_id) continue;
+                try collectBindingExportNames(hir, interner, el, export_names);
+            }
+        },
+        .spread => {
+            try collectBindingExportNames(hir, interner, hir_mod.spreadOf(hir, node).expression, export_names);
         },
         .assignment => {
             try collectBindingExportNames(hir, interner, hir_mod.assignmentOf(hir, node).target, export_names);
@@ -615,7 +652,7 @@ export fn home_tsc_transpile_bundle_module(
                 is_esm = true;
                 if (ex.is_type_only) continue;
                 const target = compilation.interner.get(ex.module);
-                if (target.len != 0) imports.append(c_alloc, target) catch return 1;
+                if (target.len != 0 and isRuntimeReExportDecl(&compilation.hir, statement)) imports.append(c_alloc, target) catch return 1;
 
                 if (ex.is_default) {
                     appendUniqueString(&export_names, "default") catch return 1;
@@ -639,7 +676,7 @@ export fn home_tsc_transpile_bundle_module(
                         },
                         .enum_decl => {
                             const e = hir_mod.enumOf(&compilation.hir, ex.decl);
-                            if (e.name != hir_mod.none_node_id and compilation.hir.kindOf(e.name) == .identifier) {
+                            if (!e.is_const and e.name != hir_mod.none_node_id and compilation.hir.kindOf(e.name) == .identifier) {
                                 appendUniqueString(&export_names, compilation.interner.get(hir_mod.identifierOf(&compilation.hir, e.name).name)) catch return 1;
                             }
                         },

@@ -88,11 +88,19 @@ pub const PackageConfig = struct {
     icon: ?[]const u8 = null,
     files: std.ArrayList(FileEntry),
     dependencies: std.ArrayList([]const u8),
+    owned_strings: std.ArrayList([]const u8) = .empty,
 
     pub const FileEntry = struct {
         source: []const u8,
         destination: []const u8,
     };
+
+    fn dupeOwned(self: *PackageConfig, allocator: std.mem.Allocator, value: []const u8) ![]const u8 {
+        const copy = try allocator.dupe(u8, value);
+        errdefer allocator.free(copy);
+        try self.owned_strings.append(allocator, copy);
+        return copy;
+    }
 
     pub fn deinit(self: *PackageConfig, allocator: std.mem.Allocator) void {
         for (self.files.items) |f| {
@@ -102,14 +110,33 @@ pub const PackageConfig = struct {
         for (self.dependencies.items) |d| {
             allocator.free(d);
         }
+        for (self.owned_strings.items) |s| {
+            allocator.free(s);
+        }
         self.files.deinit(allocator);
         self.dependencies.deinit(allocator);
+        self.owned_strings.deinit(allocator);
     }
 };
 
-/// Validate package name / version against path traversal, shell metacharacters, and XML injection.
+/// Sanitize a single-line metadata value (strips CR/LF/NUL to prevent control/desktop field injection).
+fn sanitizeSingleLineAlloc(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    for (input) |c| {
+        if (c == '\r' or c == '\n' or c == 0) {
+            try out.append(allocator, ' ');
+        } else {
+            try out.append(allocator, c);
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+/// Validate package name / version against path traversal, option injection, shell metacharacters, and XML injection.
 fn validateSafeIdentifier(val: []const u8) !void {
     if (val.len == 0) return error.InvalidPackageIdentifier;
+    if (val[0] == '-' or val[0] == '.') return error.InvalidPackageIdentifier;
     if (std.mem.eql(u8, val, ".") or std.mem.eql(u8, val, "..") or std.mem.indexOf(u8, val, "..") != null) {
         return error.InvalidPackageIdentifier;
     }
@@ -117,6 +144,12 @@ fn validateSafeIdentifier(val: []const u8) !void {
         const ok = std.ascii.isAlphanumeric(c) or c == '.' or c == '_' or c == '-' or c == '+';
         if (!ok) return error.InvalidPackageIdentifier;
     }
+}
+
+/// Validate output directory against empty paths, NUL bytes, and CLI option injection.
+fn validateSafeOutputDir(dir: []const u8) !void {
+    if (dir.len == 0 or dir[0] == '-') return error.InvalidOutputDir;
+    if (std.mem.indexOfScalar(u8, dir, 0) != null) return error.InvalidOutputDir;
 }
 
 /// Validate a staging destination relative path against path traversal.
@@ -173,6 +206,7 @@ fn parseConfig(allocator: std.mem.Allocator, content: []const u8) !PackageConfig
         .files = std.ArrayList(PackageConfig.FileEntry).empty,
         .dependencies = std.ArrayList([]const u8).empty,
     };
+    errdefer config.deinit(allocator);
 
     var lines = std.mem.splitScalar(u8, content, '\n');
     var in_package_section = false;
@@ -200,29 +234,35 @@ fn parseConfig(allocator: std.mem.Allocator, content: []const u8) !PackageConfig
 
             if (in_package_section) {
                 if (std.mem.eql(u8, key, "name")) {
-                    config.name = try allocator.dupe(u8, value);
+                    config.name = try config.dupeOwned(allocator, value);
                 } else if (std.mem.eql(u8, key, "version")) {
-                    config.version = try allocator.dupe(u8, value);
+                    config.version = try config.dupeOwned(allocator, value);
                 } else if (std.mem.eql(u8, key, "description")) {
-                    config.description = try allocator.dupe(u8, value);
+                    config.description = try config.dupeOwned(allocator, value);
                 } else if (std.mem.eql(u8, key, "author") or std.mem.eql(u8, key, "authors")) {
-                    config.author = try allocator.dupe(u8, value);
+                    config.author = try config.dupeOwned(allocator, value);
                 } else if (std.mem.eql(u8, key, "license")) {
-                    config.license = try allocator.dupe(u8, value);
+                    config.license = try config.dupeOwned(allocator, value);
                 } else if (std.mem.eql(u8, key, "homepage")) {
-                    config.homepage = try allocator.dupe(u8, value);
+                    config.homepage = try config.dupeOwned(allocator, value);
                 } else if (std.mem.eql(u8, key, "binary")) {
-                    config.binary = try allocator.dupe(u8, value);
+                    config.binary = try config.dupeOwned(allocator, value);
                 } else if (std.mem.eql(u8, key, "icon")) {
-                    config.icon = try allocator.dupe(u8, value);
+                    config.icon = try config.dupeOwned(allocator, value);
                 }
             } else if (in_files_section) {
+                const src_copy = try allocator.dupe(u8, key);
+                errdefer allocator.free(src_copy);
+                const dst_copy = try allocator.dupe(u8, value);
+                errdefer allocator.free(dst_copy);
                 try config.files.append(allocator, .{
-                    .source = try allocator.dupe(u8, key),
-                    .destination = try allocator.dupe(u8, value),
+                    .source = src_copy,
+                    .destination = dst_copy,
                 });
             } else if (in_deps_section) {
-                try config.dependencies.append(allocator, try allocator.dupe(u8, key));
+                const dep_copy = try allocator.dupe(u8, key);
+                errdefer allocator.free(dep_copy);
+                try config.dependencies.append(allocator, dep_copy);
             }
         }
     }
@@ -234,6 +274,7 @@ fn parseConfig(allocator: std.mem.Allocator, content: []const u8) !PackageConfig
 fn buildTarball(allocator: std.mem.Allocator, config: *const PackageConfig, output_dir: []const u8, io: Io) ![]const u8 {
     try validateSafeIdentifier(config.name);
     try validateSafeIdentifier(config.version);
+    try validateSafeOutputDir(output_dir);
 
     const cwd = Io.Dir.cwd();
     const pkg_name = try std.fmt.allocPrint(allocator, "{s}-{s}", .{ config.name, config.version });
@@ -270,6 +311,9 @@ fn buildTarball(allocator: std.mem.Allocator, config: *const PackageConfig, outp
         try validateSafeRelativePath(file.destination);
         const dest = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ pkg_subdir, file.destination });
         defer allocator.free(dest);
+        if (std.fs.path.dirname(dest)) |parent| {
+            try cwd.createDirPath(io, parent);
+        }
         cwd.copyFile(file.source, cwd, dest, io, .{}) catch |err| {
             std.debug.print("{s}Warning:{s} Could not copy {s}: {}\n", .{ Color.Yellow.code(), Color.Reset.code(), file.source, err });
         };
@@ -279,7 +323,8 @@ fn buildTarball(allocator: std.mem.Allocator, config: *const PackageConfig, outp
     const tar_result = try std.process.run(allocator, io, .{
         .argv = &[_][]const u8{
             "tar", "-czf",      output_path,
-            "-C",  staging_dir, pkg_name,
+            "-C",  staging_dir, "--",
+            pkg_name,
         },
     });
     defer allocator.free(tar_result.stdout);
@@ -297,6 +342,7 @@ fn buildTarball(allocator: std.mem.Allocator, config: *const PackageConfig, outp
 fn buildZip(allocator: std.mem.Allocator, config: *const PackageConfig, output_dir: []const u8, io: Io) ![]const u8 {
     try validateSafeIdentifier(config.name);
     try validateSafeIdentifier(config.version);
+    try validateSafeOutputDir(output_dir);
 
     const cwd = Io.Dir.cwd();
     const pkg_name = try std.fmt.allocPrint(allocator, "{s}-{s}", .{ config.name, config.version });
@@ -329,6 +375,9 @@ fn buildZip(allocator: std.mem.Allocator, config: *const PackageConfig, output_d
         try validateSafeRelativePath(file.destination);
         const dest = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ staging_dir, file.destination });
         defer allocator.free(dest);
+        if (std.fs.path.dirname(dest)) |parent| {
+            try cwd.createDirPath(io, parent);
+        }
         cwd.copyFile(file.source, cwd, dest, io, .{}) catch |err| {
             std.debug.print("{s}Warning:{s} Could not copy {s}: {}\n", .{ Color.Yellow.code(), Color.Reset.code(), file.source, err });
         };
@@ -337,7 +386,7 @@ fn buildZip(allocator: std.mem.Allocator, config: *const PackageConfig, output_d
     // Create zip using system zip (write to ../<pkg_name>.zip outside staging_dir!)
     const zip_result = try std.process.run(allocator, io, .{
         .argv = &[_][]const u8{
-            "zip", "-r", zip_rel_output, ".",
+            "zip", "-r", "--", zip_rel_output, ".",
         },
         .cwd = .{ .path = staging_dir },
     });
@@ -356,20 +405,22 @@ fn buildZip(allocator: std.mem.Allocator, config: *const PackageConfig, output_d
 fn buildDeb(allocator: std.mem.Allocator, config: *const PackageConfig, output_dir: []const u8, io: Io) ![]const u8 {
     try validateSafeIdentifier(config.name);
     try validateSafeIdentifier(config.version);
+    try validateSafeOutputDir(output_dir);
 
     const cwd = Io.Dir.cwd();
     const pkg_name = try std.fmt.allocPrint(allocator, "{s}_{s}_amd64", .{ config.name, config.version });
     defer allocator.free(pkg_name);
 
-    const output_path = try std.fmt.allocPrint(allocator, "{s}/{s}.deb", .{ output_dir, pkg_name });
-    errdefer allocator.free(output_path);
+    var output_path: ?[]u8 = try std.fmt.allocPrint(allocator, "{s}/{s}.deb", .{ output_dir, pkg_name });
+    errdefer if (output_path) |p| allocator.free(p);
 
     // Create package directory structure
     const pkg_dir = try std.fmt.allocPrint(allocator, "{s}/.deb-{s}", .{ output_dir, config.name });
     defer allocator.free(pkg_dir);
 
-    // Clean up any existing directory
+    // Clean up any existing directory and always reap staging dir on exit
     cwd.deleteTree(io, pkg_dir) catch {};
+    defer cwd.deleteTree(io, pkg_dir) catch {};
 
     // Create DEBIAN directory
     const debian_dir = try std.fmt.allocPrint(allocator, "{s}/DEBIAN", .{pkg_dir});
@@ -403,6 +454,11 @@ fn buildDeb(allocator: std.mem.Allocator, config: *const PackageConfig, output_d
         null;
     defer if (depends_line) |dl| allocator.free(dl);
 
+    const safe_author = try sanitizeSingleLineAlloc(allocator, config.author);
+    defer allocator.free(safe_author);
+    const safe_description = try sanitizeSingleLineAlloc(allocator, config.description);
+    defer allocator.free(safe_description);
+
     const control_content = try std.fmt.allocPrint(allocator,
         \\Package: {s}
         \\Version: {s}
@@ -415,8 +471,8 @@ fn buildDeb(allocator: std.mem.Allocator, config: *const PackageConfig, output_d
     , .{
         config.name,
         config.version,
-        config.author,
-        config.description,
+        safe_author,
+        safe_description,
         depends_line orelse "",
     });
     defer allocator.free(control_content);
@@ -432,48 +488,58 @@ fn buildDeb(allocator: std.mem.Allocator, config: *const PackageConfig, output_d
         try cwd.copyFile(binary, cwd, dest, io, .{});
         // Make executable
         const chmod_result = try std.process.run(allocator, io, .{
-            .argv = &[_][]const u8{ "chmod", "+x", dest },
+            .argv = &[_][]const u8{ "chmod", "+x", "--", dest },
         });
         defer allocator.free(chmod_result.stdout);
         defer allocator.free(chmod_result.stderr);
+        if (termFailed(chmod_result.term)) return error.ChmodFailed;
     }
 
-    // Build deb package
-    const dpkg_result = try std.process.run(allocator, io, .{
-        .argv = &[_][]const u8{ "dpkg-deb", "--build", pkg_dir, output_path },
-    });
+    // Build deb package (fall back to tarball if dpkg-deb is missing or fails)
+    const dpkg_result = std.process.run(allocator, io, .{
+        .argv = &[_][]const u8{ "dpkg-deb", "--build", "--", pkg_dir, output_path.? },
+    }) catch {
+        std.debug.print("{s}Warning:{s} dpkg-deb not available, falling back to tarball\n", .{ Color.Yellow.code(), Color.Reset.code() });
+        if (output_path) |p| {
+            allocator.free(p);
+            output_path = null;
+        }
+        return buildTarball(allocator, config, output_dir, io);
+    };
     defer allocator.free(dpkg_result.stdout);
     defer allocator.free(dpkg_result.stderr);
 
     if (termFailed(dpkg_result.term)) {
         std.debug.print("{s}Warning:{s} dpkg-deb not available, falling back to tarball\n", .{ Color.Yellow.code(), Color.Reset.code() });
-        // Clean up and fall back
-        cwd.deleteTree(io, pkg_dir) catch {};
-        allocator.free(output_path);
+        if (output_path) |p| {
+            allocator.free(p);
+            output_path = null;
+        }
         return buildTarball(allocator, config, output_dir, io);
     }
 
-    // Clean up
-    cwd.deleteTree(io, pkg_dir) catch {};
-
-    return output_path;
+    const result_path = output_path.?;
+    output_path = null;
+    return result_path;
 }
 
 /// Build a macOS DMG
 fn buildDmg(allocator: std.mem.Allocator, config: *const PackageConfig, output_dir: []const u8, io: Io) ![]const u8 {
     try validateSafeIdentifier(config.name);
     try validateSafeIdentifier(config.version);
+    try validateSafeOutputDir(output_dir);
 
     const cwd = Io.Dir.cwd();
-    const output_path = try std.fmt.allocPrint(allocator, "{s}/{s}-{s}.dmg", .{ output_dir, config.name, config.version });
-    errdefer allocator.free(output_path);
+    var output_path: ?[]u8 = try std.fmt.allocPrint(allocator, "{s}/{s}-{s}.dmg", .{ output_dir, config.name, config.version });
+    errdefer if (output_path) |p| allocator.free(p);
 
     // Create staging directory
     const staging_dir = try std.fmt.allocPrint(allocator, "{s}/.dmg-{s}", .{ output_dir, config.name });
     defer allocator.free(staging_dir);
 
-    // Clean up any existing directory
+    // Clean up any existing directory and always reap staging dir on exit
     cwd.deleteTree(io, staging_dir) catch {};
+    defer cwd.deleteTree(io, staging_dir) catch {};
     try cwd.createDirPath(io, staging_dir);
 
     // Create .app bundle structure
@@ -502,10 +568,11 @@ fn buildDmg(allocator: std.mem.Allocator, config: *const PackageConfig, output_d
         try cwd.copyFile(binary, cwd, dest, io, .{});
         // Make executable
         const chmod_result = try std.process.run(allocator, io, .{
-            .argv = &[_][]const u8{ "chmod", "+x", dest },
+            .argv = &[_][]const u8{ "chmod", "+x", "--", dest },
         });
         defer allocator.free(chmod_result.stdout);
         defer allocator.free(chmod_result.stderr);
+        if (termFailed(chmod_result.term)) return error.ChmodFailed;
     }
 
     // Create Info.plist
@@ -560,13 +627,14 @@ fn buildDmg(allocator: std.mem.Allocator, config: *const PackageConfig, output_d
     defer allocator.free(apps_link);
 
     const symlink_result = try std.process.run(allocator, io, .{
-        .argv = &[_][]const u8{ "ln", "-s", "/Applications", apps_link },
+        .argv = &[_][]const u8{ "ln", "-s", "--", "/Applications", apps_link },
     });
     defer allocator.free(symlink_result.stdout);
     defer allocator.free(symlink_result.stderr);
+    if (termFailed(symlink_result.term)) return error.SymlinkFailed;
 
     // Create DMG
-    const hdiutil_result = try std.process.run(allocator, io, .{
+    const hdiutil_result = std.process.run(allocator, io, .{
         .argv = &[_][]const u8{
             "hdiutil",
             "create",
@@ -577,39 +645,49 @@ fn buildDmg(allocator: std.mem.Allocator, config: *const PackageConfig, output_d
             "-ov",
             "-format",
             "UDZO",
-            output_path,
+            output_path.?,
         },
-    });
+    }) catch {
+        std.debug.print("{s}Warning:{s} hdiutil not available, falling back to tarball\n", .{ Color.Yellow.code(), Color.Reset.code() });
+        if (output_path) |p| {
+            allocator.free(p);
+            output_path = null;
+        }
+        return buildTarball(allocator, config, output_dir, io);
+    };
     defer allocator.free(hdiutil_result.stdout);
     defer allocator.free(hdiutil_result.stderr);
 
     if (termFailed(hdiutil_result.term)) {
         std.debug.print("{s}Warning:{s} hdiutil failed, falling back to tarball\n", .{ Color.Yellow.code(), Color.Reset.code() });
-        cwd.deleteTree(io, staging_dir) catch {};
-        allocator.free(output_path);
+        if (output_path) |p| {
+            allocator.free(p);
+            output_path = null;
+        }
         return buildTarball(allocator, config, output_dir, io);
     }
 
-    // Clean up
-    cwd.deleteTree(io, staging_dir) catch {};
-
-    return output_path;
+    const result_path = output_path.?;
+    output_path = null;
+    return result_path;
 }
 
 /// Build an AppImage
 fn buildAppImage(allocator: std.mem.Allocator, config: *const PackageConfig, output_dir: []const u8, io: Io) ![]const u8 {
     try validateSafeIdentifier(config.name);
     try validateSafeIdentifier(config.version);
+    try validateSafeOutputDir(output_dir);
 
     const cwd = Io.Dir.cwd();
-    const output_path = try std.fmt.allocPrint(allocator, "{s}/{s}-{s}.AppImage", .{ output_dir, config.name, config.version });
-    errdefer allocator.free(output_path);
+    var output_path: ?[]u8 = try std.fmt.allocPrint(allocator, "{s}/{s}-{s}.AppImage", .{ output_dir, config.name, config.version });
+    errdefer if (output_path) |p| allocator.free(p);
 
     // Create AppDir structure
     const app_dir = try std.fmt.allocPrint(allocator, "{s}/.AppDir-{s}", .{ output_dir, config.name });
     defer allocator.free(app_dir);
 
     cwd.deleteTree(io, app_dir) catch {};
+    defer cwd.deleteTree(io, app_dir) catch {};
     try cwd.createDirPath(io, app_dir);
 
     const usr_bin = try std.fmt.allocPrint(allocator, "{s}/usr/bin", .{app_dir});
@@ -626,15 +704,19 @@ fn buildAppImage(allocator: std.mem.Allocator, config: *const PackageConfig, out
         defer allocator.free(dest);
         try cwd.copyFile(binary, cwd, dest, io, .{});
         const chmod_result = try std.process.run(allocator, io, .{
-            .argv = &[_][]const u8{ "chmod", "+x", dest },
+            .argv = &[_][]const u8{ "chmod", "+x", "--", dest },
         });
         defer allocator.free(chmod_result.stdout);
         defer allocator.free(chmod_result.stderr);
+        if (termFailed(chmod_result.term)) return error.ChmodFailed;
     }
 
     // Create .desktop file
     const desktop_path = try std.fmt.allocPrint(allocator, "{s}/{s}.desktop", .{ app_dir, config.name });
     defer allocator.free(desktop_path);
+
+    const safe_comment = try sanitizeSingleLineAlloc(allocator, config.description);
+    defer allocator.free(safe_comment);
 
     const desktop_content = try std.fmt.allocPrint(allocator,
         \\[Desktop Entry]
@@ -645,7 +727,7 @@ fn buildAppImage(allocator: std.mem.Allocator, config: *const PackageConfig, out
         \\Comment={s}
         \\Categories=Utility;
         \\Terminal=false
-    , .{ config.name, config.name, config.name, config.description });
+    , .{ config.name, config.name, config.name, safe_comment });
     defer allocator.free(desktop_content);
 
     const desktop_file = try cwd.createFile(io, desktop_path, .{});
@@ -669,17 +751,21 @@ fn buildAppImage(allocator: std.mem.Allocator, config: *const PackageConfig, out
     try apprun_file.writeStreamingAll(io, apprun_content);
 
     const chmod_apprun = try std.process.run(allocator, io, .{
-        .argv = &[_][]const u8{ "chmod", "+x", apprun_path },
+        .argv = &[_][]const u8{ "chmod", "+x", "--", apprun_path },
     });
     defer allocator.free(chmod_apprun.stdout);
     defer allocator.free(chmod_apprun.stderr);
+    if (termFailed(chmod_apprun.term)) return error.ChmodFailed;
 
     // Try to use appimagetool
     const appimage_result = std.process.run(allocator, io, .{
-        .argv = &[_][]const u8{ "appimagetool", app_dir, output_path },
+        .argv = &[_][]const u8{ "appimagetool", "--", app_dir, output_path.? },
     }) catch {
         std.debug.print("{s}Warning:{s} appimagetool not available, falling back to tarball\n", .{ Color.Yellow.code(), Color.Reset.code() });
-        cwd.deleteTree(io, app_dir) catch {};
+        if (output_path) |p| {
+            allocator.free(p);
+            output_path = null;
+        }
         return buildTarball(allocator, config, output_dir, io);
     };
     defer allocator.free(appimage_result.stdout);
@@ -687,15 +773,16 @@ fn buildAppImage(allocator: std.mem.Allocator, config: *const PackageConfig, out
 
     if (termFailed(appimage_result.term)) {
         std.debug.print("{s}Warning:{s} appimagetool failed, falling back to tarball\n", .{ Color.Yellow.code(), Color.Reset.code() });
-        cwd.deleteTree(io, app_dir) catch {};
-        allocator.free(output_path);
+        if (output_path) |p| {
+            allocator.free(p);
+            output_path = null;
+        }
         return buildTarball(allocator, config, output_dir, io);
     }
 
-    // Clean up
-    cwd.deleteTree(io, app_dir) catch {};
-
-    return output_path;
+    const result_path = output_path.?;
+    output_path = null;
+    return result_path;
 }
 
 /// Build an RPM package (stub - requires rpmbuild)
@@ -856,12 +943,10 @@ pub fn packageCommand(allocator: std.mem.Allocator, args: []const [:0]const u8, 
         std.debug.print("{s}Warning:{s} No binary specified. Use --binary <file> or set 'binary' in config.\n", .{ Color.Yellow.code(), Color.Reset.code() });
     }
 
-    // Create output directory
-    cwd.createDir(io, output_dir, .default_dir) catch |err| {
-        if (err != error.PathAlreadyExists) {
-            std.debug.print("{s}Error:{s} Failed to create output directory: {}\n", .{ Color.Red.code(), Color.Reset.code(), err });
-            return err;
-        }
+    // Create output directory (supports nested paths like dist/release)
+    cwd.createDirPath(io, output_dir) catch |err| {
+        std.debug.print("{s}Error:{s} Failed to create output directory: {}\n", .{ Color.Red.code(), Color.Reset.code(), err });
+        return err;
     };
 
     std.debug.print("\n{s}Package Info:{s}\n", .{ Color.Blue.code(), Color.Reset.code() });

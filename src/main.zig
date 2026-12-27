@@ -280,6 +280,7 @@ const home_rt = if (build_options.enable_jsc) @import("home_rt") else @import("h
 const Io = std.Io;
 var g_io: Io = undefined;
 var g_environ: std.process.Environ = .empty;
+var g_environ_map: ?*const std.process.Environ.Map = null;
 
 const c_env = struct {
     extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
@@ -350,7 +351,13 @@ const TomlScript = struct {
 
 fn parseTomlScripts(allocator: std.mem.Allocator, toml_content: []const u8) !std.ArrayList(TomlScript) {
     var scripts = std.ArrayList(TomlScript).empty;
-    errdefer scripts.deinit(allocator);
+    errdefer {
+        for (scripts.items) |script| {
+            allocator.free(script.name);
+            allocator.free(script.command);
+        }
+        scripts.deinit(allocator);
+    }
 
     var in_scripts_section = false;
     var lines = std.mem.splitScalar(u8, toml_content, '\n');
@@ -397,8 +404,21 @@ fn parseTomlScripts(allocator: std.mem.Allocator, toml_content: []const u8) !std
     return scripts;
 }
 
+fn writeStdoutFmt(comptime fmt: []const u8, args: anytype) void {
+    var stack_buf: [8192]u8 = undefined;
+    const msg = std.fmt.bufPrint(&stack_buf, fmt, args) catch |err| switch (err) {
+        error.NoSpaceLeft => {
+            const alloc_msg = std.fmt.allocPrint(std.heap.page_allocator, fmt, args) catch return;
+            defer std.heap.page_allocator.free(alloc_msg);
+            writeStdout(alloc_msg) catch {};
+            return;
+        },
+    };
+    writeStdout(msg) catch {};
+}
+
 fn printUsage() void {
-    std.debug.print(
+    writeStdoutFmt(
         \\{s}Home Compiler{s} - The speed of Zig. The safety of Rust. The joy of TypeScript.
         \\
         \\{s}Usage:{s}
@@ -546,9 +566,9 @@ fn parseCommand(allocator: std.mem.Allocator, file_path: []const u8) !void {
     var lexer = Lexer.init(arena_allocator, source);
     const tokens = try lexer.tokenize();
 
-    // Print header
-    std.debug.print("{s}Parsing:{s} {s}\n", .{ Color.Blue.code(), Color.Reset.code(), file_path });
-    std.debug.print("{s}Tokens:{s} {d}\n\n", .{ Color.Blue.code(), Color.Reset.code(), tokens.items.len });
+    // Print header to stdout
+    writeStdoutFmt("{s}Parsing:{s} {s}\n", .{ Color.Blue.code(), Color.Reset.code(), file_path });
+    writeStdoutFmt("{s}Tokens:{s} {d}\n\n", .{ Color.Blue.code(), Color.Reset.code(), tokens.items.len });
 
     // Print tokens with color
     for (tokens.items) |token| {
@@ -561,7 +581,7 @@ fn parseCommand(allocator: std.mem.Allocator, file_path: []const u8) !void {
             else => Color.Reset,
         };
 
-        std.debug.print("{s}{s:<16} '{s}' ({d}:{d}){s}\n", .{
+        writeStdoutFmt("{s}{s:<16} '{s}' ({d}:{d}){s}\n", .{
             color.code(),
             @tagName(token.type),
             token.lexeme,
@@ -571,7 +591,7 @@ fn parseCommand(allocator: std.mem.Allocator, file_path: []const u8) !void {
         });
     }
 
-    std.debug.print("\n{s}Success:{s} Parsed {d} tokens\n", .{ Color.Green.code(), Color.Reset.code(), tokens.items.len });
+    writeStdoutFmt("\n{s}Success:{s} Parsed {d} tokens\n", .{ Color.Green.code(), Color.Reset.code(), tokens.items.len });
 }
 
 fn printIndent(indent: usize) void {
@@ -925,6 +945,16 @@ fn verifyFile(
                 try writeStdout(jbuf.items);
             }
         } else {
+            for (parser.errors.items) |pe| {
+                std.debug.print("{s}parse error:{s} {s} ({s}:{d}:{d})\n", .{
+                    Color.Red.code(),
+                    Color.Reset.code(),
+                    pe.message,
+                    file_path,
+                    pe.line,
+                    pe.column,
+                });
+            }
             for (type_checker.errors.items) |err_info| {
                 try printEnhancedError(file_path, source, err_info);
             }
@@ -1094,12 +1124,33 @@ fn checkFile(
     };
 
     if (!build_cli_options.checkPassed(had_parse_errors, passed)) {
+        for (parser.errors.items) |pe| {
+            std.debug.print("{s}parse error:{s} {s} ({s}:{d}:{d})\n", .{
+                Color.Red.code(),
+                Color.Reset.code(),
+                pe.message,
+                file_path,
+                pe.line,
+                pe.column,
+            });
+        }
         // Display rich type errors with enhanced formatting
         for (type_checker.errors.items) |err_info| {
             try printEnhancedError(file_path, source, err_info);
         }
         return false;
     } else {
+        if (!kernel_mode) {
+            var borrow_reporter = EnhancedReporter.init(allocator, .{});
+            defer borrow_reporter.deinit();
+            try borrow_reporter.registerSource(file_path, source);
+            var borrow_checker = BorrowCheckPass.init(allocator, &borrow_reporter);
+            defer borrow_checker.deinit();
+            borrow_checker.setSourceFile(file_path);
+            if (!try borrow_checker.check(program)) {
+                return false;
+            }
+        }
         std.debug.print("{s}Success:{s} Type checking passed ✓\n", .{ Color.Green.code(), Color.Reset.code() });
         if (emit_axioms) {
             try emitAxiomsManifest(allocator, file_path, program, axioms_path);
@@ -1271,13 +1322,18 @@ fn printEnhancedError(file_path: []const u8, source: []const u8, err_info: TypeC
 
     // Extract and display source line
     const source_line = getSourceLine(source, err_info.loc.line);
+    const num_width = @max(std.fmt.count("{d}", .{err_info.loc.line}), 3);
     if (source_line) |line| {
-        // Line gutter
-        std.debug.print("   {s}|{s}\n", .{ Color.Blue.code(), Color.Reset.code() });
+        // Line gutter (matches `" " + num_width + " |"` on the source line)
+        var g: usize = 0;
+        while (g < num_width + 2) : (g += 1) std.debug.print(" ", .{});
+        std.debug.print("{s}|{s}\n", .{ Color.Blue.code(), Color.Reset.code() });
 
-        // Source line with line number
-        std.debug.print(" {s}{d:3}{s} {s}|{s} {s}\n", .{
-            Color.Blue.code(),
+        // Source line with right-aligned line number
+        std.debug.print(" {s}", .{Color.Blue.code()});
+        var pad: usize = num_width -| std.fmt.count("{d}", .{err_info.loc.line});
+        while (pad > 0) : (pad -= 1) std.debug.print(" ", .{});
+        std.debug.print("{d}{s} {s}|{s} {s}\n", .{
             err_info.loc.line,
             Color.Reset.code(),
             Color.Blue.code(),
@@ -1285,20 +1341,31 @@ fn printEnhancedError(file_path: []const u8, source: []const u8, err_info: TypeC
             line,
         });
 
-        // Caret pointing to error
-        std.debug.print("   {s}|{s} ", .{ Color.Blue.code(), Color.Reset.code() });
+        // Caret pointing to error (1-indexed column -> col -| 1 spaces)
+        g = 0;
+        while (g < num_width + 2) : (g += 1) std.debug.print(" ", .{});
+        std.debug.print("{s}|{s} ", .{ Color.Blue.code(), Color.Reset.code() });
 
+        const caret_col = err_info.loc.column -| 1;
         var i: usize = 0;
-        while (i < err_info.loc.column) : (i += 1) {
-            std.debug.print(" ", .{});
+        while (i < caret_col) : (i += 1) {
+            if (i < line.len and line[i] == '\t') {
+                std.debug.print("\t", .{});
+            } else {
+                std.debug.print(" ", .{});
+            }
         }
         std.debug.print("{s}^{s}\n", .{ Color.Red.code(), Color.Reset.code() });
     }
 
     // Suggestion if available
     if (err_info.suggestion) |suggestion| {
-        std.debug.print("   {s}|{s}\n", .{ Color.Blue.code(), Color.Reset.code() });
-        std.debug.print("   {s}={s} help:{s} {s}\n", .{
+        var g: usize = 0;
+        while (g < num_width + 2) : (g += 1) std.debug.print(" ", .{});
+        std.debug.print("{s}|{s}\n", .{ Color.Blue.code(), Color.Reset.code() });
+        g = 0;
+        while (g < num_width + 2) : (g += 1) std.debug.print(" ", .{});
+        std.debug.print("{s}={s} help:{s} {s}\n", .{
             Color.Cyan.code(),
             Color.Reset.code(),
             Color.Reset.code(),
@@ -1351,11 +1418,11 @@ fn getSuggestion(error_message: []const u8) ?[]const u8 {
 
 fn fmtCommand(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     // fmt is an alias for lint --fix
-    // Build new args array with --fix flag
+    // Build new args array with --fix flag (comptime sentinel slice — no heap allocation/leak)
     var new_args = std.ArrayList([:0]const u8).empty;
     defer new_args.deinit(allocator);
 
-    try new_args.append(allocator, try home_rt.dupeZ(allocator, u8, "--fix"));
+    try new_args.append(allocator, "--fix");
     for (args) |arg| {
         try new_args.append(allocator, arg);
     }
@@ -1570,7 +1637,7 @@ fn readLspMessage(allocator: std.mem.Allocator, reader: *std.Io.Reader) !?[]u8 {
 
             if (std.ascii.startsWithIgnoreCase(trimmed, "Content-Length:")) {
                 const value = std.mem.trim(u8, trimmed["Content-Length:".len..], " \t");
-                content_length = try std.fmt.parseInt(usize, value, 10);
+                content_length = std.fmt.parseInt(usize, value, 10) catch return error.InvalidContentLength;
             }
         }
 
@@ -1584,7 +1651,13 @@ fn readLspMessage(allocator: std.mem.Allocator, reader: *std.Io.Reader) !?[]u8 {
 
         const body = try allocator.alloc(u8, content_length);
         errdefer allocator.free(body);
-        try reader.readSliceAll(body);
+        reader.readSliceAll(body) catch |err| switch (err) {
+            error.EndOfStream, error.ReadFailed => {
+                allocator.free(body);
+                return null;
+            },
+            else => return err,
+        };
         return body;
     }
 }
@@ -1626,7 +1699,9 @@ fn parseLspRequest(allocator: std.mem.Allocator, message: []const u8) !ParsedLsp
 
     var id_json: ?[]u8 = null;
     if (obj.get("id")) |id_value| {
-        id_json = try jsonValueToOwnedText(allocator, id_value);
+        if (id_value != .null) {
+            id_json = try jsonValueToOwnedText(allocator, id_value);
+        }
     }
     errdefer if (id_json) |value| allocator.free(value);
 
@@ -1732,7 +1807,15 @@ fn runLspStdio(allocator: std.mem.Allocator) !void {
     defer if (workspace_root) |root| allocator.free(root);
 
     while (true) {
-        const message = try readLspMessage(allocator, reader) orelse break;
+        const message = (readLspMessage(allocator, reader) catch |err| switch (err) {
+            error.InvalidContentLength, error.MessageTooLarge, error.StreamTooLong => {
+                const response = try lspErrorResponse(allocator, "null", -32700, @errorName(err));
+                defer allocator.free(response);
+                try writeLspMessage(writer, response);
+                break;
+            },
+            else => return err,
+        }) orelse break;
         defer allocator.free(message);
 
         const parsed_msg = parseLspRequest(allocator, message) catch |err| {
@@ -1765,11 +1848,13 @@ fn runLspStdio(allocator: std.mem.Allocator) !void {
 }
 
 fn decodeLspFileUri(allocator: std.mem.Allocator, uri: []const u8) ![]u8 {
-    var raw = uri;
-    if (std.mem.startsWith(u8, raw, "file://localhost/")) {
-        raw = raw["file://localhost".len..];
-    } else if (std.mem.startsWith(u8, raw, "file://")) {
-        raw = raw["file://".len..];
+    var raw: []const u8 = undefined;
+    if (std.mem.startsWith(u8, uri, "file://localhost/")) {
+        raw = uri["file://localhost".len..];
+    } else if (std.mem.startsWith(u8, uri, "file://")) {
+        raw = uri["file://".len..];
+    } else {
+        return error.InvalidFileUri;
     }
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -1780,11 +1865,14 @@ fn decodeLspFileUri(allocator: std.mem.Allocator, uri: []const u8) ![]u8 {
             const hi = std.fmt.charToDigit(raw[i + 1], 16) catch null;
             const lo = std.fmt.charToDigit(raw[i + 2], 16) catch null;
             if (hi != null and lo != null) {
-                try out.append(allocator, (hi.? << 4) | lo.?);
+                const decoded = (hi.? << 4) | lo.?;
+                if (decoded == 0) return error.InvalidFileUri;
+                try out.append(allocator, decoded);
                 i += 3;
                 continue;
             }
         }
+        if (raw[i] == 0) return error.InvalidFileUri;
         try out.append(allocator, raw[i]);
         i += 1;
     }
@@ -2152,6 +2240,9 @@ fn cleanCommand() !void {
 }
 
 fn completionsCommand(shell_name: []const u8) !void {
+    const cli_commands = "init parse ast check verify tsc explain lint fmt fix dev lsp symbols docs completions doctor clean ci api-diff size run repl build compile watch test t profile package add install remove update outdated audit x exec create pkg publish pack help";
+    const pkg_commands = "init add remove update install tools toolchain search info audit dedupe link unlink publish pack version doctor clean size tree why outdated declarations types d.hm api-diff docs run scripts login logout whoami";
+
     if (std.mem.eql(u8, shell_name, "bash")) {
         try writeStdout(
             \\_home_complete() {
@@ -2159,8 +2250,12 @@ fn completionsCommand(shell_name: []const u8) !void {
             \\  COMPREPLY=()
             \\  cur="${COMP_WORDS[COMP_CWORD]}"
             \\  prev="${COMP_WORDS[COMP_CWORD-1]}"
-            \\  commands="init parse ast check tsc explain lint fmt fix dev lsp symbols docs completions doctor clean ci api-diff size run repl build watch test t profile package pkg publish pack help"
-            \\  pkg_commands="init add remove update install tools toolchain search info audit dedupe link unlink publish pack version doctor clean size tree why outdated declarations types d.hm api-diff docs run scripts login logout whoami"
+            \\  commands="
+        ++ cli_commands ++
+            \\"
+            \\  pkg_commands="
+        ++ pkg_commands ++
+            \\"
             \\  if [[ "${COMP_WORDS[1]}" == "pkg" && ${COMP_CWORD} -eq 2 ]]; then
             \\    COMPREPLY=($(compgen -W "$pkg_commands" -- "$cur"))
             \\    return 0
@@ -2180,8 +2275,12 @@ fn completionsCommand(shell_name: []const u8) !void {
             \\#compdef home
             \\_home() {
             \\  local -a commands pkg_commands
-            \\  commands=(init parse ast check tsc explain lint fmt fix dev lsp symbols docs completions doctor clean ci api-diff size run repl build watch test t profile package pkg help)
-            \\  pkg_commands=(init add remove update install tools toolchain search info audit dedupe link unlink publish pack version doctor clean size tree why outdated declarations types d.hm api-diff docs run scripts login logout whoami)
+            \\  commands=(
+        ++ cli_commands ++
+            \\)
+            \\  pkg_commands=(
+        ++ pkg_commands ++
+            \\)
             \\  if [[ $words[2] == pkg ]]; then
             \\    _describe 'pkg command' pkg_commands
             \\  else
@@ -2196,8 +2295,12 @@ fn completionsCommand(shell_name: []const u8) !void {
 
     if (std.mem.eql(u8, shell_name, "fish")) {
         try writeStdout(
-            \\complete -c home -f -n '__fish_use_subcommand' -a 'init parse ast check tsc explain lint fmt fix dev lsp symbols docs completions doctor clean ci api-diff size run repl build watch test t profile package pkg help'
-            \\complete -c home -f -n '__fish_seen_subcommand_from pkg' -a 'init add remove update install tools toolchain search info audit dedupe link unlink publish pack version doctor clean size tree why outdated declarations types d.hm api-diff docs run scripts login logout whoami'
+            \\complete -c home -f -n '__fish_use_subcommand' -a '
+        ++ cli_commands ++
+            \\'
+            \\complete -c home -f -n '__fish_seen_subcommand_from pkg' -a '
+        ++ pkg_commands ++
+            \\'
             \\
         );
         return;
@@ -2225,11 +2328,11 @@ fn symbolsCommand(allocator: std.mem.Allocator, target: []const u8) !void {
     else
         0;
 
-    std.debug.print("{s}Symbols:{s} {s} ({d})\n", .{ Color.Blue.code(), Color.Reset.code(), target, count });
+    writeStdoutFmt("{s}Symbols:{s} {s} ({d})\n", .{ Color.Blue.code(), Color.Reset.code(), target, count });
     var lines = std.mem.splitScalar(u8, output.items, '\n');
     while (lines.next()) |line| {
         if (std.mem.startsWith(u8, line, "export ")) {
-            std.debug.print("  {s}\n", .{line["export ".len..]});
+            writeStdoutFmt("  {s}\n", .{line["export ".len..]});
         }
     }
 }
@@ -3032,12 +3135,29 @@ fn runFileViaVMOpts(
             \\const N=["assert","async_hooks","buffer","child_process","cluster","console","constants","crypto","dgram","diagnostics_channel","dns","domain","events","fs","http","http2","https","inspector","net","os","path","perf_hooks","process","punycode","querystring","readline","stream","string_decoder","sys","timers","tls","trace_events","tty","url","util","v8","vm","wasi","worker_threads","zlib"];
             \\for(const n of N){try{if(typeof globalThis[n]==="undefined")globalThis[n]=require("node:"+n);}catch{}}
         ;
-        var pre_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const pre_path = std.fmt.bufPrint(&pre_buf, "/tmp/home-eval-globals-{d}.js", .{std.c.getpid()}) catch
-            return error.NameTooLong;
-        try Io.Dir.cwd().writeFile(g_io, .{ .sub_path = pre_path, .data = boot });
-        owned_preload_path = try allocator.dupe(u8, pre_path);
-        try preload_list.append(allocator, owned_preload_path.?);
+        const tmp_base: []const u8 = if (g_environ_map) |em|
+            em.get("TMPDIR") orelse em.get("TEMP") orelse em.get("TMP") orelse "/tmp"
+        else
+            "/tmp";
+        const trimmed_tmp = std.mem.trimEnd(u8, tmp_base, "/\\");
+        var rand_bytes: [16]u8 = undefined;
+        g_io.random(&rand_bytes);
+        const hex_token = std.fmt.bytesToHex(rand_bytes, .lower);
+        const pre_path = try std.fmt.allocPrint(allocator, "{s}/home-eval-globals-{s}.js", .{
+            if (trimmed_tmp.len > 0) trimmed_tmp else "/tmp",
+            hex_token,
+        });
+        errdefer allocator.free(pre_path);
+        const pre_file = try Io.Dir.cwd().createFile(g_io, pre_path, .{
+            .exclusive = true,
+            .permissions = if (comptime native_os == .windows) .default_file else .fromMode(0o600),
+        });
+        owned_preload_path = pre_path;
+        {
+            defer pre_file.close(g_io);
+            try pre_file.writeStreamingAll(g_io, boot);
+        }
+        try preload_list.append(allocator, pre_path);
     }
     // User `--require`/`-r`/`--preload` modules (run before the entry).
     try preload_list.appendSlice(allocator, ctx.preloads);
@@ -3434,17 +3554,15 @@ fn runFileNative(allocator: std.mem.Allocator, file_path: []const u8, extra_args
         installRealmGlobals(allocator, ctx, global, argv.items);
 
         // Run the entry through the CommonJS loader (transpiles TS, binds a
-        // dir-scoped require, caches). Quote the path for a JS string literal,
-        // escaping backslash then double-quote.
-        const esc_bs: ?[]u8 = std.mem.replaceOwned(u8, allocator, abs_path, "\\", "\\\\") catch null;
-        defer if (esc_bs) |e| allocator.free(e);
-        const base_q = esc_bs orelse abs_path;
-        const esc_q: ?[]u8 = std.mem.replaceOwned(u8, allocator, base_q, "\"", "\\\"") catch null;
-        defer if (esc_q) |e| allocator.free(e);
-        const quoted = esc_q orelse base_q;
-        const bootstrap = std.fmt.allocPrint(allocator, "require(\"{s}\");", .{quoted}) catch {
-            std.process.exit(1);
-        };
+        // dir-scoped require, caches). Safely JSON-encode the path and escape
+        // JS line/paragraph separators (U+2028 / U+2029) with no unescaped fallback.
+        const json_path = try std.json.Stringify.valueAlloc(allocator, abs_path, .{});
+        defer allocator.free(json_path);
+        const safe_ls = try std.mem.replaceOwned(u8, allocator, json_path, "\xe2\x80\xa8", "\\u2028");
+        defer allocator.free(safe_ls);
+        const safe_js_str = try std.mem.replaceOwned(u8, allocator, safe_ls, "\xe2\x80\xa9", "\\u2029");
+        defer allocator.free(safe_js_str);
+        const bootstrap = try std.fmt.allocPrint(allocator, "require({s});", .{safe_js_str});
         defer allocator.free(bootstrap);
 
         const evaluation = try home_rt.jsc.evaluate.evaluateUtf8Detailed(allocator, ctx, bootstrap, abs_path, 1);
@@ -3612,7 +3730,9 @@ fn nativePackageCommandContext(args: []const [:0]const u8, comptime tag: NativeC
 
 fn buildForcesHomeCompiler(args: []const [:0]const u8) bool {
     for (args) |arg| {
-        if (std.mem.eql(u8, arg, "--kernel")) return true;
+        if (std.mem.eql(u8, arg, "--kernel") or
+            std.mem.eql(u8, arg, "--aot") or
+            std.mem.eql(u8, arg, "--pure-native")) return true;
         if (!build_options.enable_jsc and isHomeSourceFile(arg)) return true;
     }
     return false;
@@ -3726,6 +3846,18 @@ fn tryNativePackageRun(args: []const [:0]const u8, target: []const u8, comptime 
     return false;
 }
 
+fn isRunCheckFlag(arg: []const u8) bool {
+    return std.mem.eql(u8, arg, "--check") or
+        std.mem.eql(u8, arg, "--no-check") or
+        std.mem.eql(u8, arg, "--sound") or
+        std.mem.eql(u8, arg, "--home-sound") or
+        std.mem.eql(u8, arg, "--no-sound") or
+        std.mem.eql(u8, arg, "--no-home-sound") or
+        std.mem.eql(u8, arg, "--no-check-cache") or
+        std.mem.eql(u8, arg, "--explain-aot") or
+        std.mem.eql(u8, arg, "--no-cache");
+}
+
 fn parseRunCheckFlag(arg: []const u8, cli: *tsc_cli.RunCheckCliOverrides) bool {
     if (std.mem.eql(u8, arg, "--check")) {
         cli.check = true;
@@ -3743,7 +3875,7 @@ fn parseRunCheckFlag(arg: []const u8, cli: *tsc_cli.RunCheckCliOverrides) bool {
         cli.sound = false;
         return true;
     }
-    if (std.mem.eql(u8, arg, "--no-check-cache")) {
+    if (std.mem.eql(u8, arg, "--no-check-cache") or std.mem.eql(u8, arg, "--no-cache")) {
         cli.no_cache = true;
         return true;
     }
@@ -3884,6 +4016,12 @@ fn runCommand(allocator: std.mem.Allocator, file_path: []const u8, extra_args: [
     try parser.module_resolver.setSourceRoot(file_path);
 
     const program = try parser.parse();
+    if (parser.errors.items.len > 0) {
+        for (parser.errors.items) |perr| {
+            std.debug.print("{s}Parse Error:{s} {s}\n", .{ Color.Red.code(), Color.Reset.code(), perr.message });
+        }
+        return error.ParseError;
+    }
 
     // Interpret
     const interpreter = try Interpreter.init(allocator, program);
@@ -3945,6 +4083,7 @@ fn failBuildCliParse(parse_error: BuildCliParseError) noreturn {
         .bytecode_requires_compile => std.debug.print("error: '--bytecode' requires '--compile'\n", .{}),
         .trim_requires_compile => std.debug.print("error: '--trim' requires '--compile' (or 'home compile')\n", .{}),
         .aot_conflicts_with_no_aot => std.debug.print("error: '--aot' and '--no-aot' cannot be used together\n", .{}),
+        .kernel_conflicts_with_aot => std.debug.print("error: '--kernel' cannot be combined with '{s}'\n", .{parse_error.argument.?}),
         .pure_native_conflicts_with_eval => std.debug.print("error: '--pure-native' cannot be combined with '--eval=allow'\n", .{}),
         .unsupported_trim => std.debug.print("error: unsupported trim mode '{s}' (expected auto, aggressive, or off)\n", .{parse_error.argument.?}),
         .unsupported_explain => std.debug.print("error: unsupported explain mode '{s}' (expected text, json, or none)\n", .{parse_error.argument.?}),
@@ -4178,8 +4317,11 @@ fn buildCommand(allocator: std.mem.Allocator, options: BuildCliOptions) !void {
         std.debug.print("{s}Type check passed ✓{s}\n", .{ Color.Green.code(), Color.Reset.code() });
     }
 
+    var verify_report = try contract_verifier_mod.verifyProgram(allocator, file_path, program, .{});
+    defer verify_report.deinit(allocator);
+
     if (options.emit_axioms) {
-        try emitAxiomsManifest(allocator, file_path, program, options.axioms_path);
+        try emitAxiomsManifestWithVerification(allocator, file_path, program, options.axioms_path, &verify_report);
     }
 
     if (!options.kernel_mode) {
@@ -4189,6 +4331,7 @@ fn buildCommand(allocator: std.mem.Allocator, options: BuildCliOptions) !void {
 
         var borrow_checker = BorrowCheckPass.init(allocator, &enhanced_reporter);
         defer borrow_checker.deinit();
+        borrow_checker.setSourceFile(file_path);
         const borrow_check_passed = try borrow_checker.check(program);
 
         if (borrow_check_passed) {
@@ -4201,7 +4344,14 @@ fn buildCommand(allocator: std.mem.Allocator, options: BuildCliOptions) !void {
         // Optimization pass
         std.debug.print("{s}Running optimizations...{s}\n", .{ Color.Cyan.code(), Color.Reset.code() });
 
-        var pass_manager = PassManager.init(allocator, .O2); // Use O2 optimization level
+        const pm_level: PassManager.OptimizationLevel = switch (options.opt_level) {
+            .O0 => .O0,
+            .O1 => .O1,
+            .O2 => .O2,
+            .O3 => .O3,
+            .Os, .Oz => .Os,
+        };
+        var pass_manager = PassManager.init(allocator, pm_level);
         defer pass_manager.deinit();
 
         try pass_manager.configureForLevel();
@@ -4263,19 +4413,23 @@ fn buildCommand(allocator: std.mem.Allocator, options: BuildCliOptions) !void {
         const asm_code = try codegen.generate(program);
 
         if (options.emit == .obj) {
-            const tmp_asm = try std.fmt.allocPrint(allocator, "{s}.tmp.s", .{out_path});
+            var rand_bytes: [8]u8 = undefined;
+            g_io.random(&rand_bytes);
+            const suffix = std.fmt.bytesToHex(rand_bytes, .lower);
+            const tmp_asm = try std.fmt.allocPrint(allocator, "{s}.{s}.tmp.s", .{ out_path, suffix });
             defer allocator.free(tmp_asm);
             defer Io.Dir.cwd().deleteFile(g_io, tmp_asm) catch {};
-            try Io.Dir.cwd().writeFile(g_io, .{
-                .sub_path = tmp_asm,
-                .data = asm_code,
-            });
+            {
+                const tmp_file = try Io.Dir.cwd().createFile(g_io, tmp_asm, .{ .exclusive = true });
+                defer tmp_file.close(g_io);
+                try tmp_file.writeStreamingAll(g_io, asm_code);
+            }
             const zig_target = switch (kernel_arch) {
                 .x86_64 => "x86_64-freestanding",
                 .aarch64 => "aarch64-freestanding",
             };
             const asm_res = try std.process.run(allocator, g_io, .{
-                .argv = &.{ "zig", "cc", "-c", "-x", "assembler", "-target", zig_target, tmp_asm, "-o", out_path },
+                .argv = &.{ "zig", "cc", "-c", "-x", "assembler", "-target", zig_target, "-o", out_path, "--", tmp_asm },
             });
             defer allocator.free(asm_res.stdout);
             defer allocator.free(asm_res.stderr);
@@ -4305,6 +4459,14 @@ fn buildCommand(allocator: std.mem.Allocator, options: BuildCliOptions) !void {
             });
         }
     } else {
+        if (options.emit == .@"asm") {
+            std.debug.print("{s}Error:{s} '--emit=asm' is only supported in '--kernel' mode\n", .{
+                Color.Red.code(),
+                Color.Reset.code(),
+            });
+            return error.UnsupportedEmit;
+        }
+
         // Normal mode: generate executable or relocatable object (--emit=obj)
         var owned_default_out: ?[]u8 = null;
         defer if (owned_default_out) |p| allocator.free(p);
@@ -4319,12 +4481,31 @@ fn buildCommand(allocator: std.mem.Allocator, options: BuildCliOptions) !void {
                 });
                 break :blk2 if (options.emit == .obj) @as([]const u8, "a") else @as([]const u8, "a.out");
             };
+            if (options.outdir) |outdir| {
+                const base = std.fs.path.basename(stem);
+                const filename = if (options.emit == .obj)
+                    try std.fmt.allocPrint(allocator, "{s}.o", .{base})
+                else
+                    try allocator.dupe(u8, base);
+                defer allocator.free(filename);
+                owned_default_out = try std.fs.path.join(allocator, &.{ outdir, filename });
+                break :blk owned_default_out.?;
+            }
             if (options.emit == .obj) {
                 owned_default_out = try std.fmt.allocPrint(allocator, "{s}.o", .{stem});
                 break :blk owned_default_out.?;
             }
             break :blk stem;
         };
+
+        if (std.fs.path.dirname(out_path)) |parent_dir| {
+            Io.Dir.cwd().createDirPath(g_io, parent_dir) catch |err| {
+                std.debug.print("{s}Error:{s} Failed to create output directory '{s}': {}\n", .{
+                    Color.Red.code(), Color.Reset.code(), parent_dir, err,
+                });
+                return error.BuildOutputDirectoryFailed;
+            };
+        }
 
         // Resolve explicit cross-compilation target triple (issue #795),
         // falling back to the compiler's host target when `--target` is omitted.
@@ -4410,11 +4591,6 @@ fn buildCommand(allocator: std.mem.Allocator, options: BuildCliOptions) !void {
         var type_registry = TypeRegistry.init(allocator);
         defer type_registry.deinit();
 
-        // Run static contract verification to enable proof-driven check
-        // elimination (div-by-zero & checked-overflow guards) in NativeCodegen.
-        var verify_report = try contract_verifier_mod.verifyProgram(allocator, file_path, program, .{});
-        defer verify_report.deinit(allocator);
-
         var codegen = NativeCodegen.init(allocator, program, &comptime_store, &type_registry);
         defer codegen.deinit();
         codegen.target = native_target;
@@ -4454,12 +4630,15 @@ fn buildCommand(allocator: std.mem.Allocator, options: BuildCliOptions) !void {
         std.debug.print("\n{s}Success:{s} Built native executable {s}\n", .{ Color.Green.code(), Color.Reset.code(), out_path });
         std.debug.print("{s}Info:{s} Run with: ./{s}\n", .{ Color.Blue.code(), Color.Reset.code(), out_path });
 
-        // Register module with incremental compiler for future builds
-        if (inc_compiler) |*ic| {
-            if (cacheBuiltExecutable(allocator, ic, file_path, source, out_path)) |_| {
-                std.debug.print("{s}Cache updated:{s} Stored compiled executable\n", .{ Color.Cyan.code(), Color.Reset.code() });
-            } else |cache_err| {
-                std.debug.print("{s}Warning:{s} Failed to update incremental cache: {}\n", .{ Color.Yellow.code(), Color.Reset.code(), cache_err });
+        // Register module with incremental compiler for future builds (host target only;
+        // never overwrite the host cache with a cross-compiled executable).
+        if (options.target == null) {
+            if (inc_compiler) |*ic| {
+                if (cacheBuiltExecutable(allocator, ic, file_path, source, out_path)) |_| {
+                    std.debug.print("{s}Cache updated:{s} Stored compiled executable\n", .{ Color.Cyan.code(), Color.Reset.code() });
+                } else |cache_err| {
+                    std.debug.print("{s}Warning:{s} Failed to update incremental cache: {}\n", .{ Color.Yellow.code(), Color.Reset.code(), cache_err });
+                }
             }
         }
     }
@@ -4689,10 +4868,17 @@ fn runAndReportError(allocator: std.mem.Allocator, file_path: []const u8) void {
     };
     parser.source_text = source;
     parser.source_file = file_path;
+    parser.module_resolver.setSourceRoot(file_path) catch {};
     const program = parser.parse() catch |err| {
         std.debug.print("{s}Parse Error:{s} {}\n", .{ Color.Red.code(), Color.Reset.code(), err });
         return;
     };
+    if (parser.errors.items.len > 0) {
+        for (parser.errors.items) |perr| {
+            std.debug.print("{s}Parse Error:{s} {s}\n", .{ Color.Red.code(), Color.Reset.code(), perr.message });
+        }
+        return;
+    }
 
     // Interpret
     const interpreter = Interpreter.init(allocator, program) catch |err| {
@@ -4772,6 +4958,7 @@ fn discoverTestFiles(allocator: std.mem.Allocator, dir_path: []const u8, test_fi
             .file => {
                 if (isTestFile(entry.name)) {
                     const full_path = try std.fs.path.join(allocator, &.{ dir_path, entry.name });
+                    errdefer allocator.free(full_path);
                     try test_files.append(allocator, full_path);
                 }
             },
@@ -4812,6 +4999,7 @@ fn discoverMonorepoTests(allocator: std.mem.Allocator, test_files: *std.ArrayLis
         if (pkg_entry.kind == .directory) {
             // Check for tests/ subdirectory in each package
             const pkg_tests_path = try std.fs.path.join(allocator, &.{ "packages", pkg_entry.name, "tests" });
+            defer allocator.free(pkg_tests_path);
 
             if (Io.Dir.cwd().statFile(g_io, pkg_tests_path, .{})) |stat| {
                 if (stat.kind == .directory) {
@@ -4838,6 +5026,7 @@ fn discoverMonorepoTests(allocator: std.mem.Allocator, test_files: *std.ArrayLis
 
                     if (has_zig_tests) {
                         const path_copy = try allocator.dupe(u8, pkg_tests_path);
+                        errdefer allocator.free(path_copy);
                         try zig_test_dirs.append(allocator, path_copy);
                     }
 
@@ -4846,8 +5035,6 @@ fn discoverMonorepoTests(allocator: std.mem.Allocator, test_files: *std.ArrayLis
                     }
                 }
             } else |_| {}
-
-            allocator.free(pkg_tests_path);
         }
     }
 
@@ -4913,29 +5100,29 @@ fn runMonorepoTests(allocator: std.mem.Allocator, options: TestOptions) !void {
             pkg_name,
         });
 
-        // Filter home tests
-        var filtered_home = std.ArrayList([]const u8).empty;
+        // Filter home tests in-place (zero allocation, no double-free on OOM)
+        var home_write: usize = 0;
         for (home_test_files.items) |file| {
             if (std.mem.indexOf(u8, file, pkg_name) != null) {
-                try filtered_home.append(allocator, file);
+                home_test_files.items[home_write] = file;
+                home_write += 1;
             } else {
                 allocator.free(file);
             }
         }
-        home_test_files.deinit(allocator);
-        home_test_files = filtered_home;
+        home_test_files.items.len = home_write;
 
-        // Filter zig test dirs
-        var filtered_zig = std.ArrayList([]const u8).empty;
+        // Filter zig test dirs in-place (zero allocation, no double-free on OOM)
+        var zig_write: usize = 0;
         for (zig_test_dirs.items) |dir| {
             if (std.mem.indexOf(u8, dir, pkg_name) != null) {
-                try filtered_zig.append(allocator, dir);
+                zig_test_dirs.items[zig_write] = dir;
+                zig_write += 1;
             } else {
                 allocator.free(dir);
             }
         }
-        zig_test_dirs.deinit(allocator);
-        zig_test_dirs = filtered_zig;
+        zig_test_dirs.items.len = zig_write;
     }
 
     // Track results
@@ -4951,7 +5138,7 @@ fn runMonorepoTests(allocator: std.mem.Allocator, options: TestOptions) !void {
         std.debug.print("Found {d} test file(s)\n\n", .{home_test_files.items.len});
 
         for (home_test_files.items) |file_path| {
-            const result = runTestFile(allocator, file_path, options.verbose);
+            const result = runTestFile(allocator, file_path, options.verbose, options.timeout_ms);
             if (result) |test_count| {
                 passed_home_files += 1;
                 total_home_tests += test_count;
@@ -4969,8 +5156,8 @@ fn runMonorepoTests(allocator: std.mem.Allocator, options: TestOptions) !void {
         std.debug.print("\n", .{});
     }
 
-    // Run Zig unit tests (unless --home only)
-    if (!options.home_only and zig_test_dirs.items.len > 0 and !options.bail) {
+    // Run Zig unit tests (unless --home only or already bailed on a Home failure)
+    if (!options.home_only and zig_test_dirs.items.len > 0 and !(options.bail and failed_home_files > 0)) {
         std.debug.print("{s}Zig Unit Tests{s}\n", .{ Color.Magenta.code(), Color.Reset.code() });
         std.debug.print("Found {d} package(s) with tests\n\n", .{zig_test_dirs.items.len});
 
@@ -5227,7 +5414,7 @@ fn runTestSuite(allocator: std.mem.Allocator, dir_path: []const u8, options: Tes
 
     for (test_files.items) |file_path| {
         // Run each test file
-        const result = runTestFile(allocator, file_path, options.verbose);
+        const result = runTestFile(allocator, file_path, options.verbose, options.timeout_ms);
         if (result) |test_count| {
             passed_files += 1;
             total_tests += test_count;
@@ -5286,7 +5473,8 @@ fn runTestSuite(allocator: std.mem.Allocator, dir_path: []const u8, options: Tes
     }
 }
 
-fn runTestFile(allocator: std.mem.Allocator, file_path: []const u8, verbose: bool) !usize {
+fn runTestFile(allocator: std.mem.Allocator, file_path: []const u8, verbose: bool, timeout_ms: u32) !usize {
+    const test_start_ns = getMonotonicNs();
     // Read the file
     const source = Io.Dir.cwd().readFileAlloc(g_io, file_path, allocator, std.Io.Limit.unlimited) catch |err| {
         std.debug.print("{s}FAIL{s} {s}\n", .{ Color.Red.code(), Color.Reset.code(), file_path });
@@ -5366,6 +5554,14 @@ fn runTestFile(allocator: std.mem.Allocator, file_path: []const u8, verbose: boo
             return err;
         }
     };
+
+    const elapsed_ms = (getMonotonicNs() -| test_start_ns) / 1_000_000;
+    if (timeout_ms > 0 and elapsed_ms > timeout_ms) {
+        std.debug.print("{s}FAIL{s} {s}\n  Error: Test timed out after {d}ms (limit: {d}ms)\n", .{
+            Color.Red.code(), Color.Reset.code(), file_path, elapsed_ms, timeout_ms,
+        });
+        return error.TestTimeout;
+    }
 
     std.debug.print("{s}PASS{s} {s} ({d} tests)\n", .{
         Color.Green.code(),
@@ -6441,27 +6637,40 @@ fn testCommand(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
 
     while (i < args.len) : (i += 1) {
         const arg = args[i];
-        if (std.mem.eql(u8, arg, "-v") or std.mem.eql(u8, arg, "--verbose")) {
+        if (arg.len == 0) {
+            std.debug.print("{s}Error:{s} Empty test argument\n", .{ Color.Red.code(), Color.Reset.code() });
+            std.process.exit(1);
+        } else if (std.mem.eql(u8, arg, "-v") or std.mem.eql(u8, arg, "--verbose")) {
             options.verbose = true;
         } else if (std.mem.eql(u8, arg, "-b") or std.mem.eql(u8, arg, "--bail")) {
             options.bail = true;
         } else if (std.mem.eql(u8, arg, "--timeout")) {
-            if (i + 1 < args.len) {
-                i += 1;
-                options.timeout_ms = std.fmt.parseInt(u32, args[i], 10) catch 5000;
+            if (i + 1 >= args.len) {
+                std.debug.print("{s}Error:{s} '--timeout' requires a millisecond value\n", .{ Color.Red.code(), Color.Reset.code() });
+                std.process.exit(1);
             }
+            i += 1;
+            options.timeout_ms = std.fmt.parseInt(u32, args[i], 10) catch {
+                std.debug.print("{s}Error:{s} Invalid --timeout value '{s}'\n", .{ Color.Red.code(), Color.Reset.code(), args[i] });
+                std.process.exit(1);
+            };
         } else if (std.mem.eql(u8, arg, "--zig")) {
             options.zig_only = true;
         } else if (std.mem.eql(u8, arg, "--home")) {
             options.home_only = true;
         } else if (std.mem.eql(u8, arg, "-p") or std.mem.eql(u8, arg, "--package")) {
-            if (i + 1 < args.len) {
-                i += 1;
-                options.package = args[i];
+            if (i + 1 >= args.len) {
+                std.debug.print("{s}Error:{s} '{s}' requires a package name\n", .{ Color.Red.code(), Color.Reset.code(), arg });
+                std.process.exit(1);
             }
+            i += 1;
+            options.package = args[i];
         } else if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
             show_help = true;
-        } else if (arg[0] != '-') {
+        } else if (arg[0] == '-') {
+            std.debug.print("{s}Error:{s} Unknown test option '{s}'\n", .{ Color.Red.code(), Color.Reset.code(), arg });
+            std.process.exit(1);
+        } else {
             path_arg = arg;
         }
     }
@@ -6502,7 +6711,7 @@ fn testCommand(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     std.debug.print("\n{s}Home Test Suite{s}\n", .{ Color.Blue.code(), Color.Reset.code() });
     std.debug.print("{s}━━━━━━━━━━━━━━━━{s}\n\n", .{ Color.Cyan.code(), Color.Reset.code() });
 
-    const result = runTestFile(allocator, file_path, options.verbose);
+    const result = runTestFile(allocator, file_path, options.verbose, options.timeout_ms);
     if (result) |test_count| {
         std.debug.print("\n{s}━━━━━━━━━━━━━━━━{s}\n", .{ Color.Cyan.code(), Color.Reset.code() });
         std.debug.print("{s}✓ All tests passed!{s} ({d} tests)\n\n", .{ Color.Green.code(), Color.Reset.code(), test_count });
@@ -6517,6 +6726,7 @@ fn testCommand(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
 pub fn main(init: std.process.Init) !void {
     g_io = init.io;
     g_environ = init.minimal.environ;
+    g_environ_map = init.environ_map;
     // WebKit must run on process thread 0 with a CoreFoundation-owned event
     // loop. The parent therefore launches this same executable with the IPC fd
     // in the environment. Honor that private entry before output, allocators,
@@ -6582,18 +6792,28 @@ pub fn main(init: std.process.Init) !void {
     // is a no-op and deep-nested input overflows the native stack instead of
     // throwing (mirrors Bun's src/main.zig).
     home_rt.StackCheck.configureThread();
-    // Enable memory tracking in debug builds if configured
-    var debug_allocator = std.heap.DebugAllocator(.{
-        .enable_memory_limit = build_options.memory_tracking,
-        .verbose_log = build_options.memory_tracking,
-    }).init;
+    // Use DebugAllocator only in Debug builds or when `-Dtrack-memory=true`;
+    // Release binaries use `smp_allocator` to avoid per-allocation debug bookkeeping overhead.
+    const use_debug_alloc = comptime (std.ascii.eqlIgnoreCase(@tagName(builtin.mode), "debug") or build_options.memory_tracking);
+    var debug_allocator = if (use_debug_alloc)
+        std.heap.DebugAllocator(.{
+            .enable_memory_limit = build_options.memory_tracking,
+            .verbose_log = build_options.memory_tracking,
+        }).init
+    else
+        {};
     defer {
-        const leaked = debug_allocator.deinit();
-        if (leaked == .leak and build_options.memory_tracking) {
-            std.debug.print("\n{s}Warning:{s} Memory leaks detected!\n", .{ Color.Yellow.code(), Color.Reset.code() });
+        if (use_debug_alloc) {
+            const leaked = debug_allocator.deinit();
+            if (leaked == .leak and build_options.memory_tracking) {
+                std.debug.print("\n{s}Warning:{s} Memory leaks detected!\n", .{ Color.Yellow.code(), Color.Reset.code() });
+            }
         }
     }
-    const allocator = debug_allocator.allocator();
+    const allocator = if (use_debug_alloc)
+        debug_allocator.allocator()
+    else
+        std.heap.smp_allocator;
 
     var args_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer args_arena.deinit();
@@ -6637,7 +6857,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     // Check if called as 'homecheck' - automatically run test mode
-    const program_name = std.fs.path.basename(args[0]);
+    const program_name = if (args.len > 0) std.fs.path.basename(args[0]) else "home";
     // Invoked through a `tsc` / `home-tsc` symlink: behave exactly like tsc,
     // so `ln -s "$(command -v home)" tsc` is a drop-in replacement.
     if (isTscProgramName(program_name)) {
@@ -6654,7 +6874,7 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, program_name, "node") or std.mem.eql(u8, program_name, "node.exe")) {
             if (args.len >= 2 and (std.mem.eql(u8, args[1], "-v") or std.mem.eql(u8, args[1], "--version"))) {
                 const stdout_file = std.Io.File.stdout();
-                stdout_file.writeStreamingAll(g_io, "v22.0.0\n") catch {};
+                stdout_file.writeStreamingAll(g_io, "v" ++ build_options.reported_nodejs_version ++ "\n") catch {};
                 return;
             }
             if (args.len >= 2) {
@@ -6797,13 +7017,17 @@ pub fn main(init: std.process.Init) !void {
         }
         if ((std.mem.eql(u8, command, "run") or std.mem.eql(u8, command, "run-profile")) and args.len >= 3) {
             var target_is_home = false;
+            var wants_cli_run_path = false;
             for (args[2..]) |a| {
                 if (isHomeSourceFile(a)) {
                     target_is_home = true;
                     break;
                 }
+                if (isRunCheckFlag(a)) {
+                    wants_cli_run_path = true;
+                }
             }
-            if (!target_is_home) {
+            if (!target_is_home and !wants_cli_run_path) {
                 try tool_runner.runUnifiedCli(init);
                 return;
             }
@@ -6825,19 +7049,22 @@ pub fn main(init: std.process.Init) !void {
             var has_home = false;
             var has_js_ts = false;
             var wants_aot = false;
+            var wants_help = false;
             for (args[2..]) |a| {
+                if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) wants_help = true;
                 if (std.mem.eql(u8, a, "--compile")) wants_compile = true;
                 if (std.mem.eql(u8, a, "--bytecode")) wants_bytecode = true;
                 if (std.mem.eql(u8, a, "--aot") or std.mem.eql(u8, a, "--pure-native")) wants_aot = true;
                 if (isHomeSourceFile(a)) has_home = true;
                 if (std.mem.endsWith(u8, a, ".js") or std.mem.endsWith(u8, a, ".jsx") or
                     std.mem.endsWith(u8, a, ".ts") or std.mem.endsWith(u8, a, ".tsx") or
-                    std.mem.endsWith(u8, a, ".mjs") or std.mem.endsWith(u8, a, ".cjs"))
+                    std.mem.endsWith(u8, a, ".mjs") or std.mem.endsWith(u8, a, ".cjs") or
+                    std.mem.endsWith(u8, a, ".mts") or std.mem.endsWith(u8, a, ".cts"))
                 {
                     has_js_ts = true;
                 }
             }
-            if ((wants_compile or wants_bytecode or has_js_ts) and !has_home and !wants_aot) {
+            if ((wants_compile or wants_bytecode or has_js_ts) and !has_home and !wants_aot and !wants_help) {
                 try tool_runner.runUnifiedCli(init);
                 return;
             }
@@ -6919,7 +7146,10 @@ pub fn main(init: std.process.Init) !void {
         if (build_options.enable_jsc) {
             try runInlineEvalModeViaVM(allocator, args[2], args[3..], true);
         } else {
-            try evalCommand(allocator, args[2], true, &.{});
+            var extra8: std.ArrayListUnmanaged([]const u8) = .empty;
+            defer extra8.deinit(allocator);
+            for (args[3..]) |a| try extra8.append(allocator, a);
+            try evalCommand(allocator, args[2], true, extra8.items);
         }
         return;
     }
@@ -6935,7 +7165,8 @@ pub fn main(init: std.process.Init) !void {
             try home_rt.cli.ReplCommand.exec(ctx);
             return;
         }
-        failJavaScriptCoreDisabled(command);
+        try repl.start(allocator);
+        return;
     }
 
     if (std.mem.eql(u8, command, "init")) {
@@ -7194,15 +7425,19 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (std.mem.eql(u8, command, "eval")) {
-        // Collect the code argument plus an optional --print/-p flag.
+        // Collect the code argument plus an optional --print/-p flag and trailing positional args.
         var code: ?[]const u8 = null;
         var print_result = false;
+        var extra: std.ArrayListUnmanaged([:0]const u8) = .empty;
+        defer extra.deinit(allocator);
         var i: usize = 2;
         while (i < args.len) : (i += 1) {
             if (std.mem.eql(u8, args[i], "--print") or std.mem.eql(u8, args[i], "-p")) {
                 print_result = true;
             } else if (code == null) {
                 code = args[i];
+            } else {
+                try extra.append(allocator, args[i]);
             }
         }
         if (code == null) {
@@ -7211,9 +7446,12 @@ pub fn main(init: std.process.Init) !void {
             std.process.exit(1);
         }
         if (build_options.enable_jsc) {
-            try runInlineEvalModeViaVM(allocator, code.?, &.{}, print_result);
+            try runInlineEvalModeViaVM(allocator, code.?, extra.items, print_result);
         } else {
-            try evalCommand(allocator, code.?, print_result, &.{});
+            var extra8: std.ArrayListUnmanaged([]const u8) = .empty;
+            defer extra8.deinit(allocator);
+            for (extra.items) |a| try extra8.append(allocator, a);
+            try evalCommand(allocator, code.?, print_result, extra8.items);
         }
         return;
     }
@@ -7253,6 +7491,16 @@ pub fn main(init: std.process.Init) !void {
             .ok => |options| options,
             .err => |parse_error| failBuildCliParse(parse_error),
         };
+        if ((build_options_cli.aot or build_options_cli.pure_native) and
+            !build_options_cli.kernel_mode and
+            (!isHomeSourceFile(build_options_cli.entrypoint) or build_options_cli.pure_native))
+        {
+            ts_aot_cli.compile(&g_environ, build_options_cli) catch |err| {
+                std.debug.print("error: AOT build failed: {s}\n", .{@errorName(err)});
+                std.process.exit(1);
+            };
+            return;
+        }
         buildCommand(allocator, build_options_cli) catch |err| {
             const diagnostic_already_reported =
                 err == error.BuildInputReadFailed or
@@ -7904,8 +8152,25 @@ fn pkgCommand(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     std.process.exit(1);
 }
 
+fn validateInitProjectName(name: []const u8) !void {
+    if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) {
+        return error.InvalidProjectName;
+    }
+    for (name) |c| {
+        if (c == '/' or c == '\\' or c == 0 or c < 0x20 or c == 0x7f) {
+            return error.InvalidProjectName;
+        }
+    }
+}
+
 fn initCommand(allocator: std.mem.Allocator, project_name: ?[]const u8) !void {
     const name = project_name orelse "my-home-app";
+    validateInitProjectName(name) catch {
+        std.debug.print("{s}Error:{s} Invalid project name '{s}' (must be a single directory name without separators or control characters)\n", .{
+            Color.Red.code(), Color.Reset.code(), name,
+        });
+        return error.InvalidProjectName;
+    };
 
     std.debug.print("{s}Initializing Home project:{s} {s}\n\n", .{ Color.Blue.code(), Color.Reset.code(), name });
 
@@ -7950,7 +8215,7 @@ fn initCommand(allocator: std.mem.Allocator, project_name: ?[]const u8) !void {
     const package_jsonc =
         \\{{
         \\  // Home project configuration (JSONC - JSON with Comments)
-        \\  "name": "{s}",
+        \\  "name": {s},
         \\  "version": "0.1.0",
         \\  "description": "A new Home project",
         \\
@@ -7976,7 +8241,9 @@ fn initCommand(allocator: std.mem.Allocator, project_name: ?[]const u8) !void {
         \\
     ;
 
-    const package_content = try std.fmt.allocPrint(allocator, package_jsonc, .{name});
+    const escaped_name = try std.json.Stringify.valueAlloc(allocator, name, .{});
+    defer allocator.free(escaped_name);
+    const package_content = try std.fmt.allocPrint(allocator, package_jsonc, .{escaped_name});
     defer allocator.free(package_content);
 
     {
@@ -8400,10 +8667,17 @@ fn parseTomlDependencies(allocator: std.mem.Allocator, file_name: []const u8, co
         const spec = trimQuotes(trimmed[eq_pos + 1 ..]);
         if (name.len == 0 or spec.len == 0) continue;
 
+        const name_copy = try allocator.dupe(u8, name);
+        errdefer allocator.free(name_copy);
+        const spec_copy = try allocator.dupe(u8, spec);
+        errdefer allocator.free(spec_copy);
+        const src_copy = try allocator.dupe(u8, file_name);
+        errdefer allocator.free(src_copy);
+
         try deps.append(allocator, .{
-            .name = try allocator.dupe(u8, name),
-            .spec = try allocator.dupe(u8, spec),
-            .source_file = try allocator.dupe(u8, file_name),
+            .name = name_copy,
+            .spec = spec_copy,
+            .source_file = src_copy,
         });
     }
 }
@@ -8440,10 +8714,17 @@ fn parseJsonDependencies(allocator: std.mem.Allocator, file_name: []const u8, co
         const raw_spec = trimQuotes(trimmed[colon_pos + 1 ..]);
         if (raw_name.len == 0 or raw_spec.len == 0 or raw_spec[0] == '{') continue;
 
+        const name_copy = try allocator.dupe(u8, raw_name);
+        errdefer allocator.free(name_copy);
+        const spec_copy = try allocator.dupe(u8, raw_spec);
+        errdefer allocator.free(spec_copy);
+        const src_copy = try allocator.dupe(u8, file_name);
+        errdefer allocator.free(src_copy);
+
         try deps.append(allocator, .{
-            .name = try allocator.dupe(u8, raw_name),
-            .spec = try allocator.dupe(u8, raw_spec),
-            .source_file = try allocator.dupe(u8, file_name),
+            .name = name_copy,
+            .spec = spec_copy,
+            .source_file = src_copy,
         });
     }
 }
@@ -8668,17 +8949,40 @@ const DeclarationRender = struct {
     }
 };
 
+fn validateDeclPackageName(name: []const u8) !void {
+    if (name.len == 0) return error.InvalidPackageName;
+    for (name) |c| {
+        if (c == '\\' or c == 0 or c < 0x20 or c == 0x7f) return error.InvalidPackageName;
+    }
+    var slash_count: usize = 0;
+    var seg_it = std.mem.splitScalar(u8, name, '/');
+    var seg_idx: usize = 0;
+    while (seg_it.next()) |seg| : (seg_idx += 1) {
+        if (seg_idx > 0) slash_count += 1;
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) {
+            return error.InvalidPackageName;
+        }
+        if (seg_idx == 0 and slash_count == 0 and std.mem.indexOfScalar(u8, name, '/') != null) {
+            if (seg[0] != '@' or seg.len < 2) return error.InvalidPackageName;
+        }
+    }
+    if (slash_count > 1) return error.InvalidPackageName;
+}
+
 fn renderPackageDeclarations(allocator: std.mem.Allocator, package_name: []const u8, src_dir: []const u8) !DeclarationRender {
     var output = std.ArrayList(u8).empty;
     errdefer output.deinit(allocator);
+
+    const escaped_pkg = try std.json.Stringify.valueAlloc(allocator, package_name, .{});
+    defer allocator.free(escaped_pkg);
 
     try appendFmt(&output, allocator,
         \\// Generated by `home pkg declarations`.
         \\// This is Home API metadata, not a TypeScript .d.ts file.
         \\
-        \\declare package "{s}"
+        \\declare package {s}
         \\
-    , .{package_name});
+    , .{escaped_pkg});
 
     const count = try collectDeclarationsFromDir(allocator, src_dir, &output);
     return .{
@@ -8707,6 +9011,12 @@ fn pkgDeclarations(allocator: std.mem.Allocator, args: []const [:0]const u8) !vo
 
     const package_name = try detectPackageName(allocator);
     defer allocator.free(package_name);
+    validateDeclPackageName(package_name) catch {
+        std.debug.print("{s}Error:{s} Invalid package name '{s}' for declarations output\n", .{
+            Color.Red.code(), Color.Reset.code(), package_name,
+        });
+        return error.InvalidPackageName;
+    };
 
     const generated_path = if (out_path) |path|
         try allocator.dupe(u8, path)
@@ -8714,12 +9024,9 @@ fn pkgDeclarations(allocator: std.mem.Allocator, args: []const [:0]const u8) !vo
         try std.fmt.allocPrint(allocator, ".home/declarations/{s}.d.hm", .{package_name});
     defer allocator.free(generated_path);
 
-    Io.Dir.cwd().createDir(g_io, ".home", .default_dir) catch |err| {
-        if (err != error.PathAlreadyExists) return err;
-    };
-    Io.Dir.cwd().createDir(g_io, ".home/declarations", .default_dir) catch |err| {
-        if (err != error.PathAlreadyExists) return err;
-    };
+    if (std.fs.path.dirname(generated_path)) |parent_dir| {
+        try Io.Dir.cwd().createDirPath(g_io, parent_dir);
+    }
 
     const rendered = try renderPackageDeclarations(allocator, package_name, src_dir);
     defer rendered.deinit(allocator);
@@ -8930,11 +9237,13 @@ fn pkgLogin(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         }
     }
 
-    // Check for token in environment variable
+    // Check for token in environment variable (cross-platform via g_environ_map)
     if (token == null) {
-        if (comptime native_os != .windows and native_os != .linux) {
-            if (std.c.getenv("ION_TOKEN")) |env_ptr| {
-                const env_token = std.mem.span(env_ptr);
+        if (g_environ_map) |em| {
+            if (em.get("HOME_TOKEN")) |env_token| {
+                token = env_token;
+                std.debug.print("{s}Using token from HOME_TOKEN environment variable{s}\n", .{ Color.Cyan.code(), Color.Reset.code() });
+            } else if (em.get("ION_TOKEN")) |env_token| {
                 token = env_token;
                 std.debug.print("{s}Using token from ION_TOKEN environment variable{s}\n", .{ Color.Cyan.code(), Color.Reset.code() });
             }
@@ -9075,7 +9384,7 @@ fn adhocCodesign(_: std.mem.Allocator, path: []const u8) !void {
     if (builtin.os.tag != .macos) return;
 
     var child = try std.process.spawn(g_io, .{
-        .argv = &.{ "codesign", "--sign", "-", "--force", path },
+        .argv = &.{ "codesign", "--sign", "-", "--force", "--", path },
         .stdin = .ignore,
         .stdout = .ignore,
         .stderr = .ignore,

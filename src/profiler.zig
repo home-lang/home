@@ -39,8 +39,8 @@ pub const AllocationProfiler = struct {
             .freed = false,
         });
 
-        self.total_allocated += size;
-        self.current_memory += size;
+        self.total_allocated +|= size;
+        self.current_memory +|= size;
 
         if (self.current_memory > self.peak_memory) {
             self.peak_memory = self.current_memory;

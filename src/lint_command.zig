@@ -124,7 +124,6 @@ pub fn lintCommand(allocator: std.mem.Allocator, args: []const [:0]const u8, io:
                 .hint => hints += 1,
             }
         }
-        total_errors += errors;
 
         std.debug.print("\n{s}Summary:{s}\n", .{ Color.Blue.code(), Color.Reset.code() });
         if (errors > 0) {
@@ -148,6 +147,7 @@ pub fn lintCommand(allocator: std.mem.Allocator, args: []const [:0]const u8, io:
             defer allocator.free(auto_fixed);
 
             if (std.mem.eql(u8, auto_fixed, source)) {
+                total_errors += errors;
                 std.debug.print("{s}✓{s} No auto-fixable changes\n", .{ Color.Green.code(), Color.Reset.code() });
                 continue;
             }
@@ -168,31 +168,61 @@ pub fn lintCommand(allocator: std.mem.Allocator, args: []const [:0]const u8, io:
                 return error.AutoFixParseFailed;
             }
 
-            // Write atomically to a sibling temp file, then rename into place
-            const tmp_path = try std.fmt.allocPrint(allocator, "{s}.home-lint.tmp", .{path});
+            // Resolve symlinks and preserve file permissions when writing atomically
+            const target_path = Io.Dir.cwd().realPathFileAlloc(io, path, allocator) catch try allocator.dupe(u8, path);
+            defer allocator.free(target_path);
+            const target_perms: Io.File.Permissions = if (Io.Dir.cwd().statFile(io, target_path, .{})) |st|
+                st.permissions
+            else |_|
+                .default_file;
+
+            // Write atomically to a unique exclusive sibling temp file, then rename into place
+            var rand_bytes: [8]u8 = undefined;
+            io.random(&rand_bytes);
+            const suffix = std.fmt.bytesToHex(rand_bytes, .lower);
+            const tmp_path = try std.fmt.allocPrint(allocator, "{s}.home-lint-{s}.tmp", .{ target_path, suffix });
             defer allocator.free(tmp_path);
+            var tmp_created = false;
+            errdefer if (tmp_created) Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
 
             {
-                const out_file = try Io.Dir.cwd().createFile(io, tmp_path, .{});
-                errdefer Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+                const out_file = try Io.Dir.cwd().createFile(io, tmp_path, .{
+                    .exclusive = true,
+                    .permissions = target_perms,
+                });
+                tmp_created = true;
                 defer out_file.close(io);
                 try out_file.writeStreamingAll(io, auto_fixed);
             }
-            try Io.Dir.cwd().rename(tmp_path, Io.Dir.cwd(), path, io);
+            try Io.Dir.cwd().rename(tmp_path, Io.Dir.cwd(), target_path, io);
+            tmp_created = false;
+
+            // Re-lint the fixed output so exit code reflects remaining errors
+            var post_linter = Linter.init(allocator, config);
+            defer post_linter.deinit();
+            const post_diags = try post_linter.lint(auto_fixed);
+            var remaining_errors: usize = 0;
+            for (post_diags) |d| {
+                if (d.severity == .error_) remaining_errors += 1;
+            }
+            total_errors += remaining_errors;
 
             std.debug.print("{s}✓{s} Fixed atomically\n", .{ Color.Green.code(), Color.Reset.code() });
-        } else if (errors > 0 or warnings > 0) {
-            std.debug.print("\n{s}Tip:{s} Run with {s}--fix{s} to automatically fix issues\n", .{
-                Color.Cyan.code(),
-                Color.Reset.code(),
-                Color.Green.code(),
-                Color.Reset.code(),
-            });
+        } else {
+            total_errors += errors;
+            if (errors > 0 or warnings > 0) {
+                std.debug.print("\n{s}Tip:{s} Run with {s}--fix{s} to automatically fix issues\n", .{
+                    Color.Cyan.code(),
+                    Color.Reset.code(),
+                    Color.Green.code(),
+                    Color.Reset.code(),
+                });
+            }
         }
     }
 
-    // Exit with error code if there are errors
+    // Return an error so all defers run cleanly before exiting non-zero
     if (total_errors > 0) {
-        std.process.exit(1);
+        return error.LintFailed;
     }
 }
