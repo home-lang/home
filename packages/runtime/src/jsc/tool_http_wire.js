@@ -1151,6 +1151,16 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       } else if (!this._removedHeaders.has('connection')) {
         this._hdrMap.set('connection', { name: 'Connection', value: this.shouldKeepAlive ? 'keep-alive' : 'close' });
       }
+      if (this.shouldKeepAlive && !this.hasHeader('keep-alive') && !this._removedHeaders.has('keep-alive')) {
+        const srv = this._server || (this.socket && this.socket.server);
+        const kaMs = srv && typeof srv.keepAliveTimeout === 'number' ? srv.keepAliveTimeout : 0;
+        const kaSec = Math.trunc(kaMs / 1000);
+        if (kaSec > 0) {
+          const maxReq = srv && typeof srv.maxRequestsPerSocket === 'number' && srv.maxRequestsPerSocket > 0 ? srv.maxRequestsPerSocket : 0;
+          const kaVal = maxReq > 0 ? `timeout=${kaSec}, max=${maxReq}` : `timeout=${kaSec}`;
+          this._hdrMap.set('keep-alive', { name: 'Keep-Alive', value: kaVal });
+        }
+      }
       const hasBody = this._hasBody();
       const teReq = this.req && this.req.headers ? this.req.headers.te : '';
       const clientAcceptsChunked = Boolean(teReq && String(teReq).toLowerCase().includes('chunked'));
@@ -1168,6 +1178,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           if (!this._removedHeaders.has('connection')) {
             this._hdrMap.set('connection', { name: 'Connection', value: 'close' });
           }
+          this._hdrMap.delete('keep-alive');
         }
       } else if (hasBody && this.hasHeader('transfer-encoding') && String(this.getHeader('transfer-encoding')).toLowerCase().includes('chunked')) {
         this.chunkedEncoding = true;
@@ -1175,16 +1186,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         this.chunkedEncoding = false;
         this.shouldKeepAlive = false;
         this._hdrMap.set('connection', { name: 'Connection', value: 'close' });
-      }
-      if (this.shouldKeepAlive && !this.hasHeader('keep-alive') && !this._removedHeaders.has('keep-alive')) {
-        const srv = this._server || (this.socket && this.socket.server);
-        const kaMs = srv && typeof srv.keepAliveTimeout === 'number' ? srv.keepAliveTimeout : 0;
-        const kaSec = Math.trunc(kaMs / 1000);
-        if (kaSec > 0) {
-          const maxReq = srv && typeof srv.maxRequestsPerSocket === 'number' && srv.maxRequestsPerSocket > 0 ? srv.maxRequestsPerSocket : 0;
-          const kaVal = maxReq > 0 ? `timeout=${kaSec}, max=${maxReq}` : `timeout=${kaSec}`;
-          this._hdrMap.set('keep-alive', { name: 'Keep-Alive', value: kaVal });
-        }
+        this._hdrMap.delete('keep-alive');
       }
 
       let head = `HTTP/1.1 ${sc} ${msg}\r\n`;
@@ -2555,7 +2557,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (req) req.reusedSocket = true;
     }
     removeSocket(s, options) {
-      const name = this.getName(options);
+      const name = (options && options._agentKey) ? options._agentKey : this.getName(options);
       for (const map of [this.sockets, this.freeSockets]) {
         if (map[name]) {
           const idx = map[name].indexOf(s);
@@ -2581,7 +2583,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (typeof options === 'string') {
         options = { host: options, port: arguments[2], localAddress: arguments[3] };
       }
-      const name = this.getName(options);
+      const name = (options && options._agentKey) ? options._agentKey : this.getName(options);
       if (!this._canOpenSocket(name)) {
         if (!this.requests[name]) this.requests[name] = [];
         this.requests[name].push(req);
@@ -2918,7 +2920,10 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       this.strictContentLength = Boolean(opts.strictContentLength);
       this._bytesWritten = 0;
       this._connOpts = connOpts;
-      this._agentKey = this._agent ? this._agent.getName(connOpts) : null;
+      const agentNameOpts = (activeProxy && !isHttpsReq)
+        ? Object.assign({}, connOpts, { host: this.host, port: this._port })
+        : connOpts;
+      this._agentKey = this._agent ? this._agent.getName(agentNameOpts) : null;
       if (this._agentKey) connOpts._agentKey = this._agentKey;
       this._res = null;
       this.res = null;
