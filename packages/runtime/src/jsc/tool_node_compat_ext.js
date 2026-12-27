@@ -24466,6 +24466,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             }
             else if (id === 5) this.remoteSettings.maxFrameSize = val;
             else if (id === 6) this.remoteSettings.maxHeaderListSize = val;
+            else if (id === 8) {
+              if ((val !== 0 && val !== 1) || (this.remoteSettings.enableConnectProtocol === true && val === 0)) {
+                this.goaway(HTTP2_CONSTANTS.NGHTTP2_PROTOCOL_ERROR);
+                this.destroy(nodeErr('ERR_HTTP2_ERROR', 'Protocol error'));
+                return;
+              }
+              this.remoteSettings.enableConnectProtocol = val === 1;
+            }
           }
           this._sendFrame(FRAME_SETTINGS, FLAG_ACK, 0, Buffer.alloc(0));
           this.emit('remoteSettings', this.remoteSettings);
