@@ -7183,8 +7183,13 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
             }
             const cb = typeof sendHandle === 'function' ? sendHandle
               : (typeof options === 'function' ? options : (typeof callback === 'function' ? callback : null));
-            if (options && typeof options === 'object' && options.keepOpen !== undefined && typeof options.keepOpen !== 'boolean') {
-              throw cpErr('ERR_INVALID_ARG_TYPE', `The "options.keepOpen" property must be of type boolean.${cpReceived(options.keepOpen)}`, TypeError);
+            if (typeof sendHandle !== 'function' && typeof options !== 'function' && options !== undefined) {
+              if (options === null || typeof options !== 'object') {
+                throw cpErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${cpReceived(options)}`, TypeError);
+              }
+              if (options.keepOpen !== undefined && typeof options.keepOpen !== 'boolean') {
+                throw cpErr('ERR_INVALID_ARG_TYPE', `The "options.keepOpen" property must be of type boolean.${cpReceived(options.keepOpen)}`, TypeError);
+              }
             }
             if (!ipcConnected) {
               const err = cpErr('ERR_IPC_CHANNEL_CLOSED', 'Channel closed', Error);
@@ -7204,11 +7209,14 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
             return true;
           };
           child.disconnect = function disconnect() {
-            if (!ipcConnected) return;
+            if (!ipcConnected) {
+              throw cpErr('ERR_IPC_DISCONNECTED', 'IPC channel is already disconnected', Error);
+            }
             ipcConnected = false;
             if (ipcSocket) { try { ipcSocket.end(); } catch {} ipcSocket = null; }
             cleanupSock();
-            child.emit('disconnect');
+            const sched = (globalThis.process && typeof globalThis.process.nextTick === 'function') ? globalThis.process.nextTick : queueMicrotask;
+            sched(() => child.emit('disconnect'));
           };
         }
         return child;

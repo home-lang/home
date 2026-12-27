@@ -3319,10 +3319,17 @@
           }
           const cb = typeof sendHandle === 'function' ? sendHandle
             : (typeof sendOpts === 'function' ? sendOpts : (typeof callback === 'function' ? callback : null));
-          if (sendOpts && typeof sendOpts === 'object' && sendOpts.keepOpen !== undefined && typeof sendOpts.keepOpen !== 'boolean') {
-            const err = new TypeError('The "options.keepOpen" property must be of type boolean.');
-            err.code = 'ERR_INVALID_ARG_TYPE';
-            throw err;
+          if (typeof sendHandle !== 'function' && typeof sendOpts !== 'function' && sendOpts !== undefined) {
+            if (sendOpts === null || typeof sendOpts !== 'object') {
+              const err = new TypeError('The "options" argument must be of type object.');
+              err.code = 'ERR_INVALID_ARG_TYPE';
+              throw err;
+            }
+            if (sendOpts.keepOpen !== undefined && typeof sendOpts.keepOpen !== 'boolean') {
+              const err = new TypeError('The "options.keepOpen" property must be of type boolean.');
+              err.code = 'ERR_INVALID_ARG_TYPE';
+              throw err;
+            }
           }
           if (!ipcConnected) {
             const err = new Error('Channel closed');
@@ -3340,11 +3347,16 @@
           return true;
         };
         ee.disconnect = function disconnect() {
-          if (!ipcConnected) return;
+          if (!ipcConnected) {
+            const err = new Error('IPC channel is already disconnected');
+            err.code = 'ERR_IPC_DISCONNECTED';
+            throw err;
+          }
           ipcConnected = false;
           if (ipcSocket) { try { ipcSocket.end(); } catch {} ipcSocket = null; }
           cleanupIpc();
-          ee.emit('disconnect');
+          const sched = (globalThis.process && typeof globalThis.process.nextTick === 'function') ? globalThis.process.nextTick : queueMicrotask;
+          sched(() => ee.emit('disconnect'));
         };
       }
     }
@@ -3771,8 +3783,30 @@
           }
         });
         process.send = function send(message, sendHandle, options, callback) {
+          if (message === undefined) {
+            const err = new TypeError('The "message" argument must be specified');
+            err.code = 'ERR_MISSING_ARGS';
+            throw err;
+          }
+          if (typeof message === 'symbol' || typeof message === 'function' || typeof message === 'bigint') {
+            const err = new TypeError('The "message" argument must be one of type string, object, number, or boolean.');
+            err.code = 'ERR_INVALID_ARG_TYPE';
+            throw err;
+          }
           const cb = typeof sendHandle === 'function' ? sendHandle
             : (typeof options === 'function' ? options : (typeof callback === 'function' ? callback : null));
+          if (typeof sendHandle !== 'function' && typeof options !== 'function' && options !== undefined) {
+            if (options === null || typeof options !== 'object') {
+              const err = new TypeError('The "options" argument must be of type object.');
+              err.code = 'ERR_INVALID_ARG_TYPE';
+              throw err;
+            }
+            if (options.keepOpen !== undefined && typeof options.keepOpen !== 'boolean') {
+              const err = new TypeError('The "options.keepOpen" property must be of type boolean.');
+              err.code = 'ERR_INVALID_ARG_TYPE';
+              throw err;
+            }
+          }
           if (!process.connected) {
             const err = new Error('Channel closed');
             err.code = 'ERR_IPC_CHANNEL_CLOSED';
@@ -3783,10 +3817,15 @@
           return true;
         };
         process.disconnect = function disconnect() {
-          if (!process.connected) return;
+          if (!process.connected) {
+            const err = new Error('IPC channel is already disconnected');
+            err.code = 'ERR_IPC_DISCONNECTED';
+            throw err;
+          }
           process.connected = false;
           try { sock.end(); } catch {}
-          process.emit('disconnect');
+          const sched = (globalThis.process && typeof globalThis.process.nextTick === 'function') ? globalThis.process.nextTick : queueMicrotask;
+          sched(() => process.emit('disconnect'));
         };
       }
     }
