@@ -9461,12 +9461,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (typeof cp.spawn === 'function') {
       const origSpawn = cp.spawn;
       cp.spawn = function spawnCompat(command, args, options) {
-        if (args && !Array.isArray(args) && typeof args === 'object') {
+        if (args !== undefined && args !== null && !Array.isArray(args) && typeof args === 'object' && options === undefined) {
           options = args;
           args = [];
         }
-        if (options !== undefined && options !== null && typeof options !== 'object') {
-          return origSpawn.call(this, command, args || [], options);
+        if (options !== undefined && (options === null || typeof options !== 'object' || Array.isArray(options))) {
+          return origSpawn.call(this, command, args, options);
+        }
+        if (args !== undefined && args !== null && !Array.isArray(args)) {
+          return origSpawn.call(this, command, args, options);
         }
         const opts = options && typeof options === 'object' ? Object.assign({}, options) : {};
         validateCpNullBytes(command, args, opts);
@@ -9474,7 +9477,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (opts.env === undefined && globalThis.process && globalThis.process.env) {
           opts.env = Object.assign({}, globalThis.process.env);
         }
-        return origSpawn.call(this, command, args === undefined ? [] : args, opts);
+        return origSpawn.call(this, command, args === undefined || args === null ? [] : args, opts);
       };
     }
     if (typeof cp.execFile === 'function' && !cp.execFile[promisifyCustom]) {
@@ -9489,13 +9492,42 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             validateCpNullBytes(file, argsOrOptsOrCb, undefined);
             return origExecFile.call(this, file, argsOrOptsOrCb, { env: Object.assign({}, globalThis.process.env) }, optsOrCb);
           }
+          if (optsOrCb !== undefined && optsOrCb !== null && (typeof optsOrCb !== 'object' || Array.isArray(optsOrCb))) {
+            return origExecFile.call(this, file, argsOrOptsOrCb, optsOrCb, maybeCb);
+          }
+          if (maybeCb !== undefined && maybeCb !== null && typeof maybeCb !== 'function') {
+            return origExecFile.call(this, file, argsOrOptsOrCb, optsOrCb, maybeCb);
+          }
           const opts = optsOrCb && typeof optsOrCb === 'object' ? Object.assign({}, optsOrCb) : {};
           validateCpNullBytes(file, argsOrOptsOrCb, opts);
           validateCpSignalOpt(opts);
           if (opts.env === undefined && globalThis.process && globalThis.process.env) opts.env = Object.assign({}, globalThis.process.env);
           return origExecFile.call(this, file, argsOrOptsOrCb, opts, maybeCb);
         }
-        const opts = argsOrOptsOrCb && typeof argsOrOptsOrCb === 'object' ? Object.assign({}, argsOrOptsOrCb) : {};
+        if (argsOrOptsOrCb === undefined || argsOrOptsOrCb === null) {
+          if (typeof optsOrCb === 'function') {
+            validateCpNullBytes(file, [], undefined);
+            return origExecFile.call(this, file, [], { env: Object.assign({}, globalThis.process.env) }, optsOrCb);
+          }
+          if (optsOrCb !== undefined && optsOrCb !== null && (typeof optsOrCb !== 'object' || Array.isArray(optsOrCb))) {
+            return origExecFile.call(this, file, [], optsOrCb, maybeCb);
+          }
+          if (maybeCb !== undefined && maybeCb !== null && typeof maybeCb !== 'function') {
+            return origExecFile.call(this, file, [], optsOrCb, maybeCb);
+          }
+          const opts = optsOrCb && typeof optsOrCb === 'object' ? Object.assign({}, optsOrCb) : {};
+          validateCpNullBytes(file, [], opts);
+          validateCpSignalOpt(opts);
+          if (opts.env === undefined && globalThis.process && globalThis.process.env) opts.env = Object.assign({}, globalThis.process.env);
+          return origExecFile.call(this, file, [], opts, maybeCb);
+        }
+        if (typeof argsOrOptsOrCb !== 'object') {
+          return origExecFile.call(this, file, argsOrOptsOrCb, optsOrCb, maybeCb);
+        }
+        if (optsOrCb !== undefined && optsOrCb !== null && typeof optsOrCb !== 'function') {
+          return origExecFile.call(this, file, argsOrOptsOrCb, optsOrCb, maybeCb);
+        }
+        const opts = Object.assign({}, argsOrOptsOrCb);
         validateCpNullBytes(file, [], opts);
         validateCpSignalOpt(opts);
         if (opts.env === undefined && globalThis.process && globalThis.process.env) opts.env = Object.assign({}, globalThis.process.env);
@@ -20545,9 +20577,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (!hostPort || hostPort.startsWith('[')) return false;
       const colonIdx = hostPort.indexOf(':');
       const hostOnly = colonIdx !== -1 ? hostPort.slice(0, colonIdx) : hostPort;
+      if (/[\u180E\u206B\u04C0\u2183]/.test(hostOnly)) return true;
       const labels = hostOnly.replace(/[\u3002\uFF0E\uFF61]/g, '.').split('.');
+      const puny = builtins.punycode;
       for (let i = 0; i < labels.length; i++) {
-        if (/^xn--/i.test(labels[i]) && /[^\0-\x7F]/.test(labels[i])) return true;
+        const lbl = labels[i];
+        if (/^xn--/i.test(lbl)) {
+          if (/[^\0-\x7F]/.test(lbl)) return true;
+          if (puny && typeof puny.decode === 'function') {
+            try {
+              const dec = puny.decode(lbl.slice(4).toLowerCase());
+              if (/[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFC]/.test(dec) && /[a-zA-Z]/.test(dec)) return true;
+            } catch {
+              return true;
+            }
+          }
+        }
       }
       return false;
     };
@@ -24730,23 +24775,73 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       HTTP2_HEADER_ACCEPT_CHARSET: 'accept-charset',
       HTTP2_HEADER_ACCEPT_ENCODING: 'accept-encoding',
       HTTP2_HEADER_ACCEPT_LANGUAGE: 'accept-language',
+      HTTP2_HEADER_ACCEPT_RANGES: 'accept-ranges',
+      HTTP2_HEADER_ACCESS_CONTROL_ALLOW_CREDENTIALS: 'access-control-allow-credentials',
+      HTTP2_HEADER_ACCESS_CONTROL_ALLOW_HEADERS: 'access-control-allow-headers',
+      HTTP2_HEADER_ACCESS_CONTROL_ALLOW_METHODS: 'access-control-allow-methods',
+      HTTP2_HEADER_ACCESS_CONTROL_ALLOW_ORIGIN: 'access-control-allow-origin',
+      HTTP2_HEADER_ACCESS_CONTROL_EXPOSE_HEADERS: 'access-control-expose-headers',
+      HTTP2_HEADER_ACCESS_CONTROL_MAX_AGE: 'access-control-max-age',
+      HTTP2_HEADER_ACCESS_CONTROL_REQUEST_HEADERS: 'access-control-request-headers',
+      HTTP2_HEADER_ACCESS_CONTROL_REQUEST_METHOD: 'access-control-request-method',
+      HTTP2_HEADER_AGE: 'age',
+      HTTP2_HEADER_ALLOW: 'allow',
       HTTP2_HEADER_AUTHORIZATION: 'authorization',
       HTTP2_HEADER_CACHE_CONTROL: 'cache-control',
+      HTTP2_HEADER_CONNECTION: 'connection',
       HTTP2_HEADER_CONTENT_DISPOSITION: 'content-disposition',
       HTTP2_HEADER_CONTENT_ENCODING: 'content-encoding',
+      HTTP2_HEADER_CONTENT_LANGUAGE: 'content-language',
       HTTP2_HEADER_CONTENT_LENGTH: 'content-length',
+      HTTP2_HEADER_CONTENT_LOCATION: 'content-location',
+      HTTP2_HEADER_CONTENT_MD5: 'content-md5',
+      HTTP2_HEADER_CONTENT_RANGE: 'content-range',
       HTTP2_HEADER_CONTENT_TYPE: 'content-type',
       HTTP2_HEADER_COOKIE: 'cookie',
       HTTP2_HEADER_DATE: 'date',
+      HTTP2_HEADER_DNT: 'dnt',
       HTTP2_HEADER_ETAG: 'etag',
+      HTTP2_HEADER_EXPECT: 'expect',
+      HTTP2_HEADER_EXPIRES: 'expires',
+      HTTP2_HEADER_FORWARDED: 'forwarded',
+      HTTP2_HEADER_FROM: 'from',
       HTTP2_HEADER_HOST: 'host',
+      HTTP2_HEADER_HTTP2_SETTINGS: 'http2-settings',
+      HTTP2_HEADER_IF_MATCH: 'if-match',
+      HTTP2_HEADER_IF_MODIFIED_SINCE: 'if-modified-since',
+      HTTP2_HEADER_IF_NONE_MATCH: 'if-none-match',
+      HTTP2_HEADER_IF_RANGE: 'if-range',
+      HTTP2_HEADER_IF_UNMODIFIED_SINCE: 'if-unmodified-since',
+      HTTP2_HEADER_KEEP_ALIVE: 'keep-alive',
+      HTTP2_HEADER_LAST_MODIFIED: 'last-modified',
+      HTTP2_HEADER_LINK: 'link',
       HTTP2_HEADER_LOCATION: 'location',
+      HTTP2_HEADER_MAX_FORWARDS: 'max-forwards',
       HTTP2_HEADER_ORIGIN: 'origin',
+      HTTP2_HEADER_PREFER: 'prefer',
+      HTTP2_HEADER_PROXY_AUTHENTICATE: 'proxy-authenticate',
+      HTTP2_HEADER_PROXY_AUTHORIZATION: 'proxy-authorization',
+      HTTP2_HEADER_PROXY_CONNECTION: 'proxy-connection',
+      HTTP2_HEADER_RANGE: 'range',
       HTTP2_HEADER_REFERER: 'referer',
+      HTTP2_HEADER_REFRESH: 'refresh',
+      HTTP2_HEADER_RETRY_AFTER: 'retry-after',
       HTTP2_HEADER_SERVER: 'server',
       HTTP2_HEADER_SET_COOKIE: 'set-cookie',
+      HTTP2_HEADER_STRICT_TRANSPORT_SECURITY: 'strict-transport-security',
       HTTP2_HEADER_TE: 'te',
+      HTTP2_HEADER_TK: 'tk',
+      HTTP2_HEADER_TRAILER: 'trailer',
+      HTTP2_HEADER_TRANSFER_ENCODING: 'transfer-encoding',
+      HTTP2_HEADER_UPGRADE: 'upgrade',
+      HTTP2_HEADER_UPGRADE_INSECURE_REQUESTS: 'upgrade-insecure-requests',
       HTTP2_HEADER_USER_AGENT: 'user-agent',
+      HTTP2_HEADER_VARY: 'vary',
+      HTTP2_HEADER_VIA: 'via',
+      HTTP2_HEADER_WARNING: 'warning',
+      HTTP2_HEADER_WWW_AUTHENTICATE: 'www-authenticate',
+      HTTP2_HEADER_X_CONTENT_TYPE_OPTIONS: 'x-content-type-options',
+      HTTP2_HEADER_X_FRAME_OPTIONS: 'x-frame-options',
       HTTP2_METHOD_CONNECT: 'CONNECT',
       HTTP2_METHOD_DELETE: 'DELETE',
       HTTP2_METHOD_GET: 'GET',
@@ -27110,12 +27205,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (typeof opts.createConnection === 'function') {
         sock = opts.createConnection(u, opts);
       } else if (isHttps && builtins.tls && typeof builtins.tls.connect === 'function') {
+        const isIpTarget = Boolean(netMod && typeof netMod.isIP === 'function' && netMod.isIP(effectiveServername.replace(/^\[|\]$/g, '')));
         const tlsOpts = Object.assign({}, opts, netConnectOpts, {
           port,
           host,
-          servername: effectiveServername,
           ALPNProtocols: opts.ALPNProtocols || ['h2'],
         });
+        if (opts.servername !== undefined) {
+          tlsOpts.servername = opts.servername || (isIpTarget ? undefined : host);
+        } else if (!isIpTarget) {
+          tlsOpts.servername = effectiveServername;
+        }
         sock = builtins.tls.connect(tlsOpts);
         sock.once('secureConnect', () => {
           if (sock.alpnProtocol === false) sock.alpnProtocol = 'h2';

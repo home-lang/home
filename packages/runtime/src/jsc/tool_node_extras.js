@@ -7136,7 +7136,29 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     builtins.punycode = punycodeApi;
     builtins['node:punycode'] = punycodeApi;
     if (urlApi) {
-      const forbiddenDomainRe = /[\x00-\x20#%/:<>?@\[\\\]^|\x7f-\x9f]/;
+      const forbiddenDomainRe = /[\x00-\x20#%/:<>?@\[\\\]^|\x7f-\x9f\u00A0\u0378\u04C0\u05BE\u06DD\u1680\u180E\u2025\u202E\u206B\u2183\u2A74\u2FF0-\u2FFB\uFFF9-\uFFFF]|\uD83F\uDFFE|\uDB40[\uDC01\uDC20]/;
+      const ignoredIdnaRe = /[\u00AD\u034F\u2060\uFEFF]/g;
+      const rtlCharRe = /[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFC]/;
+      const viramaRe = /[\u094D\u09CD\u0A4D\u0ACD\u0B4D\u0BCD\u0C4D\u0CCD\u0D4D\u0DCA]/;
+      const validIdnaLabelText = (text) => {
+        if (forbiddenDomainRe.test(text)) return false;
+        // CheckBidi: RTL label cannot contain ASCII LTR letters
+        if (rtlCharRe.test(text) && /[a-zA-Z]/.test(text)) return false;
+        // CheckJoiners: ZWJ (U+200D) and ZWNJ (U+200C) require valid joining context
+        for (let j = 0; j < text.length; j++) {
+          const ch = text[j];
+          if (ch === '\u200D') {
+            if (j === 0 || !viramaRe.test(text[j - 1])) return false;
+          } else if (ch === '\u200C') {
+            const prev = j > 0 ? text[j - 1] : '';
+            const next = j + 1 < text.length ? text[j + 1] : '';
+            const okVirama = prev && viramaRe.test(prev);
+            const okArabic = prev && next && /[\u0620-\u06FF\u0710-\u074F]/.test(prev) && /[\u0620-\u06FF\u0710-\u074F]/.test(next);
+            if (!okVirama && !okArabic) return false;
+          }
+        }
+        return true;
+      };
       const validatePunyLabel = (lbl) => {
         if (regexNonASCII.test(lbl)) return null;
         const body = lbl.slice(4).toLowerCase();
@@ -7144,11 +7166,18 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         let dec;
         try { dec = pDecode(body); } catch { return null; }
         if (!dec || !regexNonASCII.test(dec)) return null;
-        if (forbiddenDomainRe.test(dec)) return null;
-        // Must normalize to NFC and round-trip canonically
+        if (!validIdnaLabelText(dec)) return null;
         if (dec.normalize('NFC') !== dec) return null;
         if (pEncode(dec) !== body) return null;
         return dec;
+      };
+      const mapIdnaLabel = (lbl) => {
+        return lbl
+          .replace(ignoredIdnaRe, '')
+          .replace(/\uD87E\uDC68/g, '\u36FC')
+          .replace(/\u0341/g, '\u0301')
+          .normalize('NFC')
+          .toLowerCase();
       };
       const idnaConvert = (domain, toUnicode) => {
         const s = String(domain);
@@ -7167,8 +7196,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
             out.push(toUnicode ? dec : lbl.toLowerCase());
             continue;
           }
-          const mapped = lbl.normalize('NFC').toLowerCase();
-          if (forbiddenDomainRe.test(mapped)) return '';
+          const mapped = mapIdnaLabel(lbl);
+          if (!validIdnaLabelText(mapped)) return '';
           if (regexNonASCII.test(mapped)) {
             try {
               const enc = pEncode(mapped);
