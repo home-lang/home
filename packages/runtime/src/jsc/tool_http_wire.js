@@ -2495,9 +2495,10 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (!headersIsArray && opts.auth && !this.hasHeader('authorization')) {
         this._hdrMap.set('authorization', { name: 'Authorization', value: 'Basic ' + Buffer.from(opts.auth).toString('base64') });
       }
+      this._defaultConnectionHeader = null;
       if (this._setDefaultHeaders && !this.hasHeader('connection')) {
         const useKeepAlive = Boolean(this._agent && (this._agent.keepAlive || this._agent.maxSockets < Infinity));
-        this._hdrMap.set('connection', { name: 'Connection', value: useKeepAlive ? 'keep-alive' : 'close' });
+        this._defaultConnectionHeader = useKeepAlive ? 'keep-alive' : 'close';
       }
 
       if (typeof cb === 'function') this.once('response', cb);
@@ -3263,6 +3264,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             head += `${name}: ${value}\r\n`;
           }
         }
+      }
+      if (this._defaultConnectionHeader && !this.hasHeader('connection') && !this._removedHeaders.has('connection') && !(this._rawArrayHeaders && this._rawArrayHeaders.some(([k]) => k.toLowerCase() === 'connection'))) {
+        head += `Connection: ${this._defaultConnectionHeader}\r\n`;
       }
       head += '\r\n';
       this._writeRaw(head);
