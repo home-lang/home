@@ -20522,6 +20522,21 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         };
       }
     }
+    const hasInvalidXnHost = (raw) => {
+      if (typeof raw !== 'string') return false;
+      const m = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/([^/?#]*)/.exec(raw);
+      const auth = m ? m[1] : raw;
+      const atIdx = auth.lastIndexOf('@');
+      const hostPort = atIdx !== -1 ? auth.slice(atIdx + 1) : auth;
+      if (!hostPort || hostPort.startsWith('[')) return false;
+      const colonIdx = hostPort.indexOf(':');
+      const hostOnly = colonIdx !== -1 ? hostPort.slice(0, colonIdx) : hostPort;
+      const labels = hostOnly.replace(/[\u3002\uFF0E\uFF61]/g, '.').split('.');
+      for (let i = 0; i < labels.length; i++) {
+        if (/^xn--/i.test(labels[i]) && /[^\0-\x7F]/.test(labels[i])) return true;
+      }
+      return false;
+    };
     for (const prop of ['href', 'search', 'protocol', 'username', 'password', 'host', 'hostname', 'port', 'pathname', 'hash', 'origin', 'searchParams']) {
       const desc = Object.getOwnPropertyDescriptor(urlProto, prop);
       if (desc && desc.configurable) {
@@ -20540,6 +20555,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             if (!(this instanceof URLCtor)) {
               throw nodeErr('ERR_INVALID_THIS', `URL.${prop} can only be used on instances of URL`, TypeError);
             }
+            if ((prop === 'host' || prop === 'hostname') && typeof v !== 'symbol' && hasInvalidXnHost(String(v))) {
+              return;
+            }
             if (prop === 'search' && typeof v !== 'symbol') {
               const sv = String(v);
               if (sv.length >= 2 && sv[0] === '?' && sv[1] === '?') {
@@ -20554,6 +20572,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (!URLCtor.__home_subclass_proxy) {
       const ProxiedURL = new Proxy(URLCtor, {
         construct(target, args, newTarget) {
+          if (args.length > 0 && typeof args[0] !== 'symbol' && hasInvalidXnHost(String(args[0]))) {
+            throw nodeErr('ERR_INVALID_URL', 'Invalid URL', TypeError);
+          }
           const inst = Reflect.construct(target, args, newTarget);
           if (newTarget && newTarget !== target && newTarget.prototype && Object.getPrototypeOf(inst) !== newTarget.prototype) {
             Object.setPrototypeOf(inst, newTarget.prototype);
@@ -26867,6 +26888,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const tlsClientMeta = isSecure ? (this._pendingTlsClients.shift() || null) : null;
           if (isSecure) {
             sock.encrypted = true;
+            sock.servername = (tlsClientMeta && tlsClientMeta.servername) || 'localhost';
             if (tlsClientMeta && tlsClientMeta.negotiatedAlpn !== undefined) {
               sock.alpnProtocol = tlsClientMeta.negotiatedAlpn;
             } else {
@@ -26880,6 +26902,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const startH2 = (initialChunk) => {
             if (!sock.alpnProtocol) sock.alpnProtocol = isSecure ? 'h2' : 'h2c';
             const session = new Http2Session(HTTP2_CONSTANTS.NGHTTP2_SESSION_SERVER, sock, this._h2Opts);
+            if (isSecure) {
+              session._scheme = 'https';
+              const sniHost = sock.servername || 'localhost';
+              const rPort = sock.remotePort || (typeof this.address === 'function' && this.address() ? this.address().port : 443);
+              session._originSet.add(`https://${sniHost}:${rPort}`);
+            }
             this._sessions.add(session);
             session.once('close', () => this._sessions.delete(session));
             session.on('error', (err) => {
@@ -27050,6 +27078,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const host = u.hostname || '127.0.0.1';
       const portStr = u.port ? String(u.port) : (proto === 'https:' ? '443' : '80');
       const port = Number(portStr) || (proto === 'https:' ? 443 : 80);
+      const isHttps = proto === 'https:';
+      const effectiveServername = (typeof opts.servername === 'string' && opts.servername.length > 0) ? opts.servername : host;
       const netConnectOpts = { port: portStr, host };
       if (opts.localAddress !== undefined) netConnectOpts.localAddress = opts.localAddress;
       if (opts.localPort !== undefined) netConnectOpts.localPort = opts.localPort;
@@ -27058,16 +27088,37 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (opts.hints !== undefined) netConnectOpts.hints = opts.hints;
       if (opts.autoSelectFamily !== undefined) netConnectOpts.autoSelectFamily = opts.autoSelectFamily;
       if (opts.autoSelectFamilyAttemptTimeout !== undefined) netConnectOpts.autoSelectFamilyAttemptTimeout = opts.autoSelectFamilyAttemptTimeout;
-      const sock = typeof opts.createConnection === 'function'
-        ? opts.createConnection(u, opts)
-        : netMod.connect(netConnectOpts);
-      sock.alpnProtocol = u.protocol === 'https:' ? 'h2' : 'h2c';
+      let sock;
+      if (typeof opts.createConnection === 'function') {
+        sock = opts.createConnection(u, opts);
+      } else if (isHttps && builtins.tls && typeof builtins.tls.connect === 'function') {
+        const tlsOpts = Object.assign({}, opts, netConnectOpts, {
+          port,
+          host,
+          servername: effectiveServername,
+          ALPNProtocols: opts.ALPNProtocols || ['h2'],
+        });
+        sock = builtins.tls.connect(tlsOpts);
+        sock.once('secureConnect', () => {
+          if (sock.alpnProtocol === false) sock.alpnProtocol = 'h2';
+        });
+      } else {
+        sock = netMod.connect(netConnectOpts);
+      }
+      if (!sock.alpnProtocol) sock.alpnProtocol = isHttps ? 'h2' : 'h2c';
+      if (isHttps && !sock.servername) sock.servername = effectiveServername;
       const session = new Http2Session(HTTP2_CONSTANTS.NGHTTP2_SESSION_CLIENT, sock, opts);
       session._scheme = (u.protocol || 'http:').replace(/:$/, '');
-      const authHost = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+      const authBaseHost = isHttps ? effectiveServername : host;
+      const authHost = authBaseHost.includes(':') && !authBaseHost.startsWith('[') ? `[${authBaseHost}]` : authBaseHost;
       session._authority = `${authHost}:${port}`;
-      if (u.origin && u.origin !== 'null') session._originSet.add(u.origin);
-      else session._originSet.add(`${session._scheme}://${session._authority}`);
+      if (isHttps) {
+        session._originSet.add(`https://${authHost}:${port}`);
+      } else if (u.origin && u.origin !== 'null') {
+        session._originSet.add(u.origin);
+      } else {
+        session._originSet.add(`${session._scheme}://${session._authority}`);
+      }
       if (typeof listener === 'function') session.once('connect', listener);
       if (opts.signal) {
         const sig = opts.signal;
@@ -33765,6 +33816,116 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (key !== ':status' && key !== ':path' && key !== ':authority' && key !== ':scheme' && key !== ':method' && key !== ':protocol') {
           throw nodeErr('ERR_HTTP2_INVALID_PSEUDOHEADER', `"${key}" is an invalid pseudoheader or is used incorrectly`, TypeError);
         }
+      },
+      getAuthority(headers) {
+        if (!headers || typeof headers !== 'object') return undefined;
+        if (headers[':authority'] !== undefined) return headers[':authority'];
+        return headers.host;
+      },
+      buildNgHeaderString(headers, assertValueFn, strictSingleValueFields = true) {
+        const singleValSet = new Set([
+          ':status', ':method', ':authority', ':scheme', ':path',
+          'access-control-allow-credentials', 'access-control-max-age', 'access-control-request-method',
+          'age', 'authorization', 'content-encoding', 'content-language', 'content-length',
+          'content-location', 'content-md5', 'content-range', 'content-type', 'date', 'dnt',
+          'etag', 'expires', 'from', 'host', 'if-match', 'if-modified-since', 'if-none-match',
+          'if-range', 'if-unmodified-since', 'last-modified', 'location', 'max-forwards',
+          'proxy-authorization', 'range', 'referer', 'retry-after', 'tk',
+          'upgrade-insecure-requests', 'user-agent', 'x-content-type-options',
+        ]);
+        const forbiddenConnSet = new Set([
+          'connection', 'upgrade', 'http2-settings', 'transfer-encoding', 'proxy-connection', 'keep-alive',
+        ]);
+        const sensSet = new Set();
+        const sensSym = h2 && h2.sensitiveHeaders;
+        if (sensSym && Array.isArray(headers[sensSym])) {
+          for (let i = 0; i < headers[sensSym].length; i++) {
+            sensSet.add(String(headers[sensSym][i]).toLowerCase());
+          }
+        }
+        const seenPseudo = new Set();
+        let pseudoStr = '';
+        let regularStr = '';
+        let count = 0;
+        const keys = Object.keys(headers || {});
+        for (let i = 0; i < keys.length; i++) {
+          const rawKey = keys[i];
+          if (!rawKey) continue;
+          const key = rawKey.toLowerCase();
+          const val = headers[rawKey];
+          if (val === undefined) continue;
+          if (forbiddenConnSet.has(key)) {
+            throw nodeErr('ERR_HTTP2_INVALID_CONNECTION_HEADERS', `HTTP/1 Connection specific headers are forbidden: "${key}"`, TypeError);
+          }
+          if (key === 'te') {
+            const vals = Array.isArray(val) ? val : [val];
+            const ok = vals.length > 0 && vals.every((v) => String(v).toLowerCase() === 'trailers');
+            if (!ok) {
+              throw nodeErr('ERR_HTTP2_INVALID_CONNECTION_HEADERS', 'HTTP/1 Connection specific headers are forbidden: "te"', TypeError);
+            }
+          }
+          const isPseudo = key[0] === ':';
+          if (isPseudo) {
+            if (typeof assertValueFn === 'function') assertValueFn(key);
+            if (seenPseudo.has(key)) {
+              throw nodeErr('ERR_HTTP2_HEADER_SINGLE_VALUE', `Header field "${key}" must only have a single value`, TypeError);
+            }
+            seenPseudo.add(key);
+          }
+          const isSens = sensSet.has(key);
+          const flagSuffix = isSens ? '\x01' : '\x00';
+          if (Array.isArray(val)) {
+            if (val.length === 0) continue;
+            if (val.length > 1 && strictSingleValueFields && singleValSet.has(key)) {
+              throw nodeErr('ERR_HTTP2_HEADER_SINGLE_VALUE', `Header field "${key}" must only have a single value`, TypeError);
+            }
+            for (let j = 0; j < val.length; j++) {
+              const entry = `${key}\x00${String(val[j])}\x00${flagSuffix}`;
+              if (isPseudo) pseudoStr += entry;
+              else regularStr += entry;
+              count++;
+            }
+          } else {
+            const entry = `${key}\x00${String(val)}\x00${flagSuffix}`;
+            if (isPseudo) pseudoStr += entry;
+            else regularStr += entry;
+            count++;
+          }
+        }
+        return [pseudoStr + regularStr, count];
+      },
+      toHeaderObject(rawHeaders) {
+        const singleValSet = new Set([
+          ':status', ':method', ':authority', ':scheme', ':path',
+          'access-control-allow-credentials', 'access-control-max-age', 'access-control-request-method',
+          'age', 'authorization', 'content-encoding', 'content-language', 'content-length',
+          'content-location', 'content-md5', 'content-range', 'content-type', 'date', 'dnt',
+          'etag', 'expires', 'from', 'host', 'if-match', 'if-modified-since', 'if-none-match',
+          'if-range', 'if-unmodified-since', 'last-modified', 'location', 'max-forwards',
+          'proxy-authorization', 'range', 'referer', 'retry-after', 'tk',
+          'upgrade-insecure-requests', 'user-agent', 'x-content-type-options',
+        ]);
+        const obj = Object.create(null);
+        if (!Array.isArray(rawHeaders)) return obj;
+        for (let i = 0; i + 1 < rawHeaders.length; i += 2) {
+          const key = String(rawHeaders[i]).toLowerCase();
+          const val = rawHeaders[i + 1];
+          if (key === ':status') {
+            if (obj[key] === undefined) obj[key] = Number(val) | 0;
+          } else if (key === 'set-cookie') {
+            if (obj[key] === undefined) obj[key] = [val];
+            else obj[key].push(val);
+          } else if (key === 'cookie') {
+            if (obj[key] === undefined) obj[key] = val;
+            else obj[key] += '; ' + val;
+          } else if (singleValSet.has(key)) {
+            if (obj[key] === undefined) obj[key] = val;
+          } else {
+            if (obj[key] === undefined) obj[key] = val;
+            else obj[key] += ', ' + val;
+          }
+        }
+        return obj;
       },
       assertIsObject(value, name, types) {
         if (value !== undefined && (value === null || typeof value !== 'object' || Array.isArray(value))) {

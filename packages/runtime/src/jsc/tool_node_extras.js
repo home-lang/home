@@ -7136,19 +7136,58 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     builtins.punycode = punycodeApi;
     builtins['node:punycode'] = punycodeApi;
     if (urlApi) {
+      const forbiddenDomainRe = /[\x00-\x20#%/:<>?@\[\\\]^|\x7f-\x9f]/;
+      const validatePunyLabel = (lbl) => {
+        if (regexNonASCII.test(lbl)) return null;
+        const body = lbl.slice(4).toLowerCase();
+        if (!body || /[^a-z0-9-]/.test(body)) return null;
+        let dec;
+        try { dec = pDecode(body); } catch { return null; }
+        if (!dec || !regexNonASCII.test(dec)) return null;
+        if (forbiddenDomainRe.test(dec)) return null;
+        // Must normalize to NFC and round-trip canonically
+        if (dec.normalize('NFC') !== dec) return null;
+        if (pEncode(dec) !== body) return null;
+        return dec;
+      };
+      const idnaConvert = (domain, toUnicode) => {
+        const s = String(domain);
+        if (!s) return '';
+        const labels = s.replace(regexSeparators, '.').split('.');
+        const out = [];
+        for (let i = 0; i < labels.length; i++) {
+          const lbl = labels[i];
+          if (lbl === '') {
+            out.push('');
+            continue;
+          }
+          if (/^xn--/i.test(lbl)) {
+            const dec = validatePunyLabel(lbl);
+            if (dec === null) return '';
+            out.push(toUnicode ? dec : lbl.toLowerCase());
+            continue;
+          }
+          const mapped = lbl.normalize('NFC').toLowerCase();
+          if (forbiddenDomainRe.test(mapped)) return '';
+          if (regexNonASCII.test(mapped)) {
+            try {
+              const enc = pEncode(mapped);
+              out.push(toUnicode ? mapped : ('xn--' + enc));
+            } catch {
+              return '';
+            }
+          } else {
+            out.push(mapped);
+          }
+        }
+        return out.join('.');
+      };
       if (typeof urlApi.domainToASCII !== 'function') {
         urlApi.domainToASCII = function domainToASCII(domain) {
           if (arguments.length < 1) {
             argError('ERR_MISSING_ARGS', 'The "domain" argument must be specified');
           }
-          const s = String(domain);
-          if (!s) return '';
-          try {
-            return s.replace(regexSeparators, '.').split('.').map((lbl) => {
-              const lower = lbl.toLowerCase();
-              return regexNonASCII.test(lower) ? 'xn--' + pEncode(lower) : lower;
-            }).join('.');
-          } catch { return ''; }
+          return idnaConvert(domain, false);
         };
       }
       if (typeof urlApi.domainToUnicode !== 'function') {
@@ -7156,9 +7195,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           if (arguments.length < 1) {
             argError('ERR_MISSING_ARGS', 'The "domain" argument must be specified');
           }
-          const s = String(domain);
-          if (!s) return '';
-          try { return punycodeApi.toUnicode(s); } catch { return ''; }
+          return idnaConvert(domain, true);
         };
       }
     }
