@@ -1356,25 +1356,26 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       };
     }
 
-    function wrapAsync(syncFn) {
+    function wrapAsync(syncFn, optValidator) {
       return function(input, optsOrCb, maybeCb) {
         const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
         const opts = typeof optsOrCb === 'function' ? undefined : optsOrCb;
         if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+        if (typeof optValidator === 'function') optValidator(opts);
         queueMicrotask(() => {
           try { cb(null, syncFn(input, opts)); } catch (err) { cb(err); }
         });
       };
     }
-    zlib.gzip = wrapAsync(zlib.gzipSync);
-    zlib.gunzip = wrapAsync(zlib.gunzipSync);
-    zlib.deflate = wrapAsync(zlib.deflateSync);
-    zlib.inflate = wrapAsync(zlib.inflateSync);
-    zlib.deflateRaw = wrapAsync(zlib.deflateRawSync);
-    zlib.inflateRaw = wrapAsync(zlib.inflateRawSync);
-    zlib.unzip = wrapAsync(zlib.unzipSync);
-    if (typeof zlib.zstdCompressSync === 'function') zlib.zstdCompress = wrapAsync(zlib.zstdCompressSync);
-    if (typeof zlib.zstdDecompressSync === 'function') zlib.zstdDecompress = wrapAsync(zlib.zstdDecompressSync);
+    zlib.gzip = wrapAsync(zlib.gzipSync, (o) => validateZlibOpts(o, 'gzip'));
+    zlib.gunzip = wrapAsync(zlib.gunzipSync, (o) => validateZlibOpts(o, 'inflate'));
+    zlib.deflate = wrapAsync(zlib.deflateSync, (o) => validateZlibOpts(o, 'deflate'));
+    zlib.inflate = wrapAsync(zlib.inflateSync, (o) => validateZlibOpts(o, 'inflate'));
+    zlib.deflateRaw = wrapAsync(zlib.deflateRawSync, (o) => validateZlibOpts(o, 'deflate'));
+    zlib.inflateRaw = wrapAsync(zlib.inflateRawSync, (o) => validateZlibOpts(o, 'inflate'));
+    zlib.unzip = wrapAsync(zlib.unzipSync, (o) => validateZlibOpts(o, 'inflate'));
+    if (typeof zlib.zstdCompressSync === 'function') zlib.zstdCompress = wrapAsync(zlib.zstdCompressSync, (o) => validateZstdOpts(o, false));
+    if (typeof zlib.zstdDecompressSync === 'function') zlib.zstdDecompress = wrapAsync(zlib.zstdDecompressSync, (o) => validateZstdOpts(o, true));
 
     function makeZlibDataErr(msg, errno) {
       const e = new Error(msg || 'incorrect header check');
@@ -15996,6 +15997,24 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (!Array.isArray(servers)) {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "servers" argument must be of type Array.', TypeError);
       }
+      const netMod = builtins.net;
+      const isIPv4Fn = (ip) => {
+        if (netMod && typeof netMod.isIPv4 === 'function') return netMod.isIPv4(ip);
+        const parts = ip.split('.');
+        return parts.length === 4 && parts.every((p) => /^(?:0|[1-9]\d{0,2})$/.test(p) && Number(p) <= 255);
+      };
+      const isIPv6Fn = (ip) => {
+        if (netMod && typeof netMod.isIPv6 === 'function') return netMod.isIPv6(ip);
+        return ip.includes(':') && /^[0-9a-fA-F:.]+$/.test(ip);
+      };
+      const validateServerPort = (portStr) => {
+        if (!/^\d+$/.test(portStr)) return -1;
+        const n = Number(portStr);
+        if (!Number.isInteger(n) || n < 0 || n >= 65536) {
+          throw nodeErr('ERR_SOCKET_BAD_PORT', `Port should be >= 0 and < 65536. Received type number (${n}).`, RangeError);
+        }
+        return n;
+      };
       const out = [];
       for (let i = 0; i < servers.length; i++) {
         const s = servers[i];
@@ -16004,6 +16023,33 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         const trimmed = s.trim();
         if (!trimmed) throw nodeErr('ERR_INVALID_IP_ADDRESS', `Invalid IP address: ${s}`);
+        if (trimmed.startsWith('[')) {
+          const closeIdx = trimmed.indexOf(']');
+          if (closeIdx <= 1) throw nodeErr('ERR_INVALID_IP_ADDRESS', `Invalid IP address: ${s}`);
+          const host = trimmed.slice(1, closeIdx);
+          if (!isIPv6Fn(host)) throw nodeErr('ERR_INVALID_IP_ADDRESS', `Invalid IP address: ${s}`);
+          const rest = trimmed.slice(closeIdx + 1);
+          if (rest) {
+            if (!rest.startsWith(':') || validateServerPort(rest.slice(1)) < 0) {
+              throw nodeErr('ERR_INVALID_IP_ADDRESS', `Invalid IP address: ${s}`);
+            }
+          }
+        } else if (isIPv4Fn(trimmed) || isIPv6Fn(trimmed)) {
+          // Valid plain IPv4 or IPv6
+        } else {
+          const colonIdx = trimmed.lastIndexOf(':');
+          if (colonIdx > 0) {
+            const host = trimmed.slice(0, colonIdx);
+            const portPart = trimmed.slice(colonIdx + 1);
+            if (isIPv4Fn(host) && validateServerPort(portPart) >= 0) {
+              // Valid IPv4:port
+            } else {
+              throw nodeErr('ERR_INVALID_IP_ADDRESS', `Invalid IP address: ${s}`);
+            }
+          } else {
+            throw nodeErr('ERR_INVALID_IP_ADDRESS', `Invalid IP address: ${s}`);
+          }
+        }
         out.push(trimmed);
       }
       return out;
