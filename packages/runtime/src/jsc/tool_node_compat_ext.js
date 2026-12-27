@@ -26117,7 +26117,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
       if (peerMeta && peerMeta.serverOpts && typeof peerMeta.serverOpts.pskCallback === 'function') {
         let pskErr = null;
+        let pskAlertCode = null;
+        let pskAlertMsg = null;
         let clientIdentity = '';
+        let clientPskBytes = null;
         if (typeof opts.pskCallback === 'function') {
           try {
             const cPsk = opts.pskCallback(peerMeta.serverOpts.pskIdentityHint || null);
@@ -26132,6 +26135,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                 throw nodeErr('ERR_INVALID_ARG_TYPE', `The "identity" property must be of type string.${tlsRecv(cPsk.identity)}`, TypeError);
               }
               clientIdentity = cPsk.identity;
+              clientPskBytes = Buffer.from(cPsk.psk.buffer, cPsk.psk.byteOffset, cPsk.psk.byteLength);
             }
           } catch (err) {
             const errSock = makeErrTlsSock(Object.assign({}, opts, { secureContext: sc, authorized: false }));
@@ -26144,14 +26148,23 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const sPsk = peerMeta.serverOpts.pskCallback(dummySrvSock, clientIdentity);
           if (sPsk !== undefined && sPsk !== null && !ArrayBuffer.isView(sPsk)) {
             pskErr = nodeErr('ERR_INVALID_ARG_TYPE', `The "pskCallback" return value must be an instance of Buffer, TypedArray, or DataView.${tlsRecv(sPsk)}`, TypeError);
+          } else if (sPsk === undefined || sPsk === null) {
+            pskAlertCode = 'ERR_SSL_SSL/TLS_ALERT_HANDSHAKE_FAILURE';
+            pskAlertMsg = 'SSL routines::ssl/tls alert handshake failure';
+          } else if (clientPskBytes) {
+            const srvPskBytes = Buffer.from(sPsk.buffer, sPsk.byteOffset, sPsk.byteLength);
+            if (srvPskBytes.length !== clientPskBytes.length || !srvPskBytes.equals(clientPskBytes)) {
+              pskAlertCode = 'ERR_SSL_TLSV1_ALERT_DECRYPT_ERROR';
+              pskAlertMsg = 'SSL routines::tlsv1 alert decrypt error';
+            }
           }
         } catch (err) {
           pskErr = err;
         }
-        if (pskErr) {
+        if (pskErr || pskAlertCode) {
           const errSock = makeErrTlsSock(Object.assign({}, opts, { secureContext: sc, authorized: false }));
-          const cliErr = nodeErr('ERR_SSL_SSL/TLS_ALERT_HANDSHAKE_FAILURE', 'SSL routines::ssl/tls alert handshake failure');
-          if (peerMeta.server && typeof peerMeta.server.emit === 'function') {
+          const cliErr = nodeErr(pskAlertCode || 'ERR_SSL_SSL/TLS_ALERT_HANDSHAKE_FAILURE', pskAlertMsg || 'SSL routines::ssl/tls alert handshake failure');
+          if (pskErr && peerMeta.server && typeof peerMeta.server.emit === 'function') {
             queueMicrotask(() => peerMeta.server.emit('tlsClientError', pskErr, dummySrvSock));
           }
           queueMicrotask(() => { if (!errSock.destroyed) errSock.destroy(cliErr); });
@@ -28967,7 +28980,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             }
           }
           const endStream = Boolean(flags & FLAG_END_STREAM);
-          const rawHeaders = buildRawH2Pairs(headers);
+          const rawHeaders = Array.isArray(headers[kRawH2Headers]) ? headers[kRawH2Headers] : buildRawH2Pairs(headers);
           if (this.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_SERVER) {
             const existing = this._streams.get(streamId);
             if (existing) {
@@ -30782,6 +30795,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           for (const [k, v] of Object.entries(headers)) this.setHeader(k, v);
         }
         this._writeHeadCalled = true;
+        if (this.stream && this.stream._requestHeaders && this.stream._requestHeaders[':method'] === 'HEAD') {
+          this._ensureHeaders(true);
+        }
         return this;
       }
       _ensureHeaders(endStream) {
@@ -30864,6 +30880,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             if (!this.stream.closed && !this.stream.destroyed) this.stream.sendTrailers(this._trailers);
             queueMicrotask(emitFinish);
           }
+          return this;
+        }
+        if (this.stream && this.stream._requestHeaders && this.stream._requestHeaders[':method'] === 'HEAD') {
+          if (!this.headersSent) this._ensureHeaders(true);
+          queueMicrotask(emitFinish);
           return this;
         }
         if (chunk === undefined || chunk === null) {
