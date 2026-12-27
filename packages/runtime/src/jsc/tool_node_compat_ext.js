@@ -12423,7 +12423,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           },
           destroy(err, cb) {
             const peer = getPeer();
-            if (peer && !peer.destroyed) peer.destroy(err);
+            if (peer && !peer.destroyed) {
+              if (!peer.readableEnded) peer.push(null);
+            }
             cb(err);
           },
         }));

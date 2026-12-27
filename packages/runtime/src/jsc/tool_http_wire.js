@@ -1927,6 +1927,28 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             handleClientError(makeErr('HPE_INVALID_TRANSFER_ENCODING', 'Parse Error: Invalid Transfer-Encoding'));
             return;
           }
+          if (parsed.headers['transfer-encoding'] !== undefined) {
+            const rawTeVals = parsed.headersDistinct['transfer-encoding'] || [parsed.headers['transfer-encoding']];
+            const teTokens = [];
+            for (let ti = 0; ti < rawTeVals.length; ti++) {
+              const parts = String(rawTeVals[ti]).split(',');
+              for (let pi = 0; pi < parts.length; pi++) {
+                const tok = parts[pi].trim().toLowerCase();
+                if (!tok) continue;
+                teTokens.push(tok);
+              }
+            }
+            const validTe = new Set(['chunked', 'compress', 'deflate', 'gzip', 'identity', 'x-compress', 'x-gzip']);
+            const chunkedIdx = teTokens.indexOf('chunked');
+            const badTe = teTokens.length === 0 ||
+              teTokens.some((t) => !validTe.has(t)) ||
+              (chunkedIdx !== -1 && chunkedIdx !== teTokens.length - 1) ||
+              (chunkedIdx !== -1 && teTokens.indexOf('chunked', chunkedIdx + 1) !== -1);
+            if (badTe) {
+              handleClientError(makeErr('HPE_INVALID_TRANSFER_ENCODING', 'Parse Error: Invalid Transfer-Encoding'));
+              return;
+            }
+          }
 
           this._idleSockets.delete(socket);
           clearTimers();
@@ -2020,22 +2042,14 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             }
           };
 
+          let pendingBodyDec = null;
           if (mode === 'none') {
             activeDecoder = null;
             req._pushChunk(null);
           } else {
             const dec = createBodyDecoder(mode, cl, req, null);
             activeDecoder = dec;
-            if (rawBuf.byteLength > 0) {
-              const rem = dec.feed(rawBuf);
-              if (rem && rem.error) {
-                activeDecoder = null;
-                handleClientError(rem.error);
-                return;
-              }
-              rawBuf = rem;
-              if (dec.isDone()) activeDecoder = null;
-            }
+            pendingBodyDec = dec;
           }
 
           const rawExpect = req.headers.expect;
@@ -2058,6 +2072,18 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             }
           } else {
             this.emit('request', req, res);
+          }
+
+          if (pendingBodyDec && rawBuf.byteLength > 0 && !detached && !socket.destroyed) {
+            const rem = pendingBodyDec.feed(rawBuf);
+            if (rem && rem.error) {
+              activeDecoder = null;
+              rawBuf = EMPTY_BUF;
+              handleClientError(rem.error);
+              return;
+            }
+            rawBuf = rem;
+            if (pendingBodyDec.isDone()) activeDecoder = null;
           }
 
           if (responsePending) {
