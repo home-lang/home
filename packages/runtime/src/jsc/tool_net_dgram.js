@@ -315,6 +315,15 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       this._pendingNoDelay = opts.noDelay !== undefined ? Boolean(opts.noDelay) : undefined;
       this._pendingKeepAlive = opts.keepAlive !== undefined ? Boolean(opts.keepAlive) : undefined;
       this._decoder = null;
+      this._corked = 0;
+      this._pipes = [];
+      this._needDrain = false;
+      this._readableHighWaterMark = typeof opts.readableHighWaterMark === 'number'
+        ? opts.readableHighWaterMark
+        : (typeof opts.highWaterMark === 'number' ? opts.highWaterMark : 16384);
+      this._writableHighWaterMark = typeof opts.writableHighWaterMark === 'number'
+        ? opts.writableHighWaterMark
+        : (typeof opts.highWaterMark === 'number' ? opts.highWaterMark : 16384);
 
       this._destroyed = false;
       this._readableEnded = false;
@@ -409,6 +418,22 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
 
     get writableHighWaterMark() {
       return typeof this._writableHighWaterMark === 'number' ? this._writableHighWaterMark : 16384;
+    }
+
+    get writableCorked() {
+      return this._corked;
+    }
+
+    get writableNeedDrain() {
+      return Boolean(this._needDrain || this.writableLength >= this.writableHighWaterMark);
+    }
+
+    get readableAborted() {
+      return Boolean(this._destroyed && !this._readableEnded);
+    }
+
+    get writableAborted() {
+      return Boolean(this._destroyed && !this._writableFinished);
     }
 
     _resetTimeout() {
@@ -547,7 +572,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
     }
 
     _flushWrites() {
-      if (this.destroyed || this._fd < 0 || this.connecting) return;
+      if (this.destroyed || this._fd < 0 || this.connecting || this._corked > 0) return;
       let flushedAny = false;
       while (this._writeQueue.length > 0) {
         const head = this._writeQueue[0];
@@ -583,6 +608,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         }
       }
       if (flushedAny && this._writeQueue.length === 0) {
+        this._needDrain = false;
         this.emit('drain');
       }
       if (this._wantEnd && this._writeQueue.length === 0 && !this._shutdownSent) {
@@ -799,6 +825,12 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       return this.on(event, listener);
     }
 
+    _decodeNetChunk(buf) {
+      if (!this._encoding) return buf;
+      if (this._decoder) return this._decoder.write(buf);
+      return buf.toString(this._encoding);
+    }
+
     _drainReadChunksToData() {
       if (this._paused || this._readChunks.length === 0) return;
       const chunks = this._readChunks.splice(0);
@@ -809,8 +841,8 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           this._readByteLen += buf.byteLength;
           break;
         }
-        const payload = this._encoding ? buf.toString(this._encoding) : buf;
-        this.emit('data', payload);
+        const payload = this._decodeNetChunk(buf);
+        if (payload !== '') this.emit('data', payload);
       }
     }
 
@@ -822,11 +854,104 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         const rest = combined.subarray(size);
         this._readChunks = [rest];
         this._readByteLen = rest.byteLength;
-        return this._encoding ? out.toString(this._encoding) : out;
+        return this._decodeNetChunk(out);
       }
       this._readChunks = [];
       this._readByteLen = 0;
-      return this._encoding ? combined.toString(this._encoding) : combined;
+      return this._decodeNetChunk(combined);
+    }
+
+    cork() {
+      this._corked++;
+    }
+
+    uncork() {
+      if (this._corked > 0) {
+        this._corked--;
+        if (this._corked === 0 && !this.connecting && this._fd >= 0) {
+          this._flushWrites();
+          if (this._writeQueue.length > 0) scheduleBurst();
+        }
+      }
+    }
+
+    pipe(dest, opts) {
+      if (!dest || typeof dest.write !== 'function') {
+        throw makeNodeError('ERR_INVALID_ARG_TYPE', 'The "destination" argument must be a Writable stream.', TypeError);
+      }
+      const endOnFinish = !(opts && opts.end === false);
+      const onData = (chunk) => {
+        if (dest.write(chunk) === false) {
+          this.pause();
+        }
+      };
+      const onDrain = () => this.resume();
+      const onEnd = () => {
+        if (endOnFinish && typeof dest.end === 'function') dest.end();
+      };
+      const entry = { dest, onData, onDrain, onEnd };
+      this._pipes.push(entry);
+      this.on('data', onData);
+      if (typeof dest.on === 'function') dest.on('drain', onDrain);
+      if (endOnFinish) this.once('end', onEnd);
+      if (typeof dest.emit === 'function') dest.emit('pipe', this);
+      this.resume();
+      return dest;
+    }
+
+    unpipe(dest) {
+      const detach = (entry) => {
+        this.removeListener('data', entry.onData);
+        this.removeListener('end', entry.onEnd);
+        if (typeof entry.dest.removeListener === 'function') entry.dest.removeListener('drain', entry.onDrain);
+        if (typeof entry.dest.emit === 'function') entry.dest.emit('unpipe', this, { hasUnpiped: true });
+      };
+      if (dest === undefined) {
+        for (const entry of this._pipes.splice(0)) detach(entry);
+      } else {
+        this._pipes = this._pipes.filter((entry) => {
+          if (entry.dest === dest) { detach(entry); return false; }
+          return true;
+        });
+      }
+      return this;
+    }
+
+    async *[Symbol.asyncIterator]() {
+      const q = [];
+      let done = false;
+      let err = null;
+      let wake = null;
+      const notify = () => { if (wake) { const w = wake; wake = null; w(); } };
+      const onData = (c) => { q.push(c); notify(); };
+      const onEnd = () => { done = true; notify(); };
+      const onClose = () => { done = true; notify(); };
+      const onErr = (e) => { err = e; done = true; notify(); };
+      this.on('data', onData);
+      this.once('end', onEnd);
+      this.once('close', onClose);
+      this.once('error', onErr);
+      try {
+        while (true) {
+          while (q.length > 0) yield q.shift();
+          if (err) throw err;
+          if (done) return;
+          await new Promise((r) => { wake = r; });
+        }
+      } finally {
+        this.removeListener('data', onData);
+        this.removeListener('end', onEnd);
+        this.removeListener('close', onClose);
+        this.removeListener('error', onErr);
+      }
+    }
+
+    [Symbol.asyncDispose]() {
+      if (this._destroyed) return Promise.resolve();
+      return new Promise((resolve) => {
+        this.once('close', () => resolve());
+        this.destroy();
+      });
     }
 
     write(chunk, encoding, cb) {
@@ -836,6 +961,13 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         if (typeof cb === 'function') queueMicrotask(() => cb(err));
         else queueMicrotask(() => this.emit('error', err));
         return false;
+      }
+      if (this._corked > 0) {
+        const buf = toBytes(chunk, encoding);
+        this._writeQueue.push({ buf, cb });
+        const ok = this.writableLength < this.writableHighWaterMark;
+        if (!ok) this._needDrain = true;
+        return ok;
       }
       // Ultra-fast path for UTF-8 strings: encode into native thread-local scratch
       // and send() in one C-API call with zero JS Buffer allocation!
@@ -921,6 +1053,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       }
       this._writableEnded = true;
       this._wantEnd = true;
+      if (this._corked > 0) this._corked = 0;
       if (!this.connecting && this._fd >= 0) {
         this._flushWrites();
         scheduleBurst();
@@ -1046,6 +1179,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       this._pauseOnConnect = Boolean(opts.pauseOnConnect);
       this._noDelay = Boolean(opts.noDelay);
       this._keepAlive = Boolean(opts.keepAlive);
+      this._highWaterMark = typeof opts.highWaterMark === 'number' ? opts.highWaterMark : undefined;
       this.listening = false;
       this.maxConnections = undefined;
       if (typeof listener === 'function') this.on('connection', listener);
@@ -1173,7 +1307,10 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           });
           continue;
         }
-        const sock = new NetSocket({ allowHalfOpen: this._allowHalfOpen });
+        const sock = new NetSocket({
+          allowHalfOpen: this._allowHalfOpen,
+          ...(this._highWaterMark !== undefined ? { highWaterMark: this._highWaterMark } : {}),
+        });
         sock._server = this;
         if (this._noDelay) native.setOpt(info.fd, 'noDelay', 1);
         if (this._keepAlive) native.setOpt(info.fd, 'keepAlive', 1);
@@ -2041,7 +2178,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         }
         const maxBits = parsed.family === 'ipv4' ? 32 : 128;
         if (!Number.isInteger(prefix) || prefix < 0 || prefix > maxBits) {
-          throw makeNodeError('ERR_OUT_OF_RANGE', `The value of "prefix" is out of range. It must be >= 0 && <= ${maxBits}. Received ${prefix}`, RangeError);
+          throw makeNodeError('ERR_OUT_OF_RANGE', `The value of "prefix" is out of range. It must be >= 0 and <= ${maxBits}. Received ${prefix}`, RangeError);
         }
         const shift = BigInt(maxBits - prefix);
         const allOnes = (1n << BigInt(maxBits)) - 1n;
