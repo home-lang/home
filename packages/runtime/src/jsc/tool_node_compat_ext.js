@@ -299,61 +299,63 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
       });
     }
-    async function* timersPromiseSetInterval(delay = 1, value, options) {
+    function timersPromiseSetInterval(delay = 1, value, options) {
       if (typeof delay !== 'number') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "delay" argument must be of type number.', TypeError);
       }
       const opts = validateTimersPromiseOpts(options);
       const signal = opts.signal;
-      if (signal && signal.aborted) throw makeAbortErr(signal);
-      let notYielded = 0;
-      let waitingResolve = null;
-      let waitingReject = null;
-      let aborted = false;
-      let abortError = null;
-      const timer = wrappedSetInterval(() => {
-        notYielded++;
-        if (waitingResolve) {
-          const r = waitingResolve;
-          waitingResolve = null;
-          waitingReject = null;
-          notYielded--;
-          r();
-        }
-      }, delay);
-      if (opts.ref === false && timer && typeof timer.unref === 'function') timer.unref();
-      const onAbort = () => {
-        aborted = true;
-        abortError = makeAbortErr(signal);
-        wrappedClearInterval(timer);
-        if (waitingReject) {
-          const rj = waitingReject;
-          waitingResolve = null;
-          waitingReject = null;
-          rj(abortError);
-        }
-      };
-      if (signal && typeof signal.addEventListener === 'function') {
-        signal.addEventListener('abort', onAbort, { once: true });
-      }
-      try {
-        while (!aborted) {
-          if (notYielded > 0) {
+      return (async function*() {
+        if (signal && signal.aborted) throw makeAbortErr(signal);
+        let notYielded = 0;
+        let waitingResolve = null;
+        let waitingReject = null;
+        let aborted = false;
+        let abortError = null;
+        const timer = wrappedSetInterval(() => {
+          notYielded++;
+          if (waitingResolve) {
+            const r = waitingResolve;
+            waitingResolve = null;
+            waitingReject = null;
             notYielded--;
-            yield value;
-          } else {
-            await new Promise((res, rej) => { waitingResolve = res; waitingReject = rej; });
-            if (aborted) throw abortError;
-            yield value;
+            r();
+          }
+        }, delay);
+        if (opts.ref === false && timer && typeof timer.unref === 'function') timer.unref();
+        const onAbort = () => {
+          aborted = true;
+          abortError = makeAbortErr(signal);
+          wrappedClearInterval(timer);
+          if (waitingReject) {
+            const rj = waitingReject;
+            waitingResolve = null;
+            waitingReject = null;
+            rj(abortError);
+          }
+        };
+        if (signal && typeof signal.addEventListener === 'function') {
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+        try {
+          while (!aborted) {
+            if (notYielded > 0) {
+              notYielded--;
+              yield value;
+            } else {
+              await new Promise((res, rej) => { waitingResolve = res; waitingReject = rej; });
+              if (aborted) throw abortError;
+              yield value;
+            }
+          }
+          throw abortError;
+        } finally {
+          wrappedClearInterval(timer);
+          if (signal && typeof signal.removeEventListener === 'function') {
+            signal.removeEventListener('abort', onAbort);
           }
         }
-        throw abortError;
-      } finally {
-        wrappedClearInterval(timer);
-        if (signal && typeof signal.removeEventListener === 'function') {
-          signal.removeEventListener('abort', onAbort);
-        }
-      }
+      })();
     }
     Object.defineProperty(timersPromiseSetTimeout, 'name', { value: 'setTimeout', configurable: true });
     Object.defineProperty(timersPromiseSetImmediate, 'name', { value: 'setImmediate', configurable: true });
@@ -363,12 +365,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       setImmediate: timersPromiseSetImmediate,
       setInterval: timersPromiseSetInterval,
       scheduler: {
-        wait: (delay = 0, options) => timersPromiseSetTimeout(delay, undefined, options).catch((e) => {
-          if (e && e.code === 'ABORT_ERR' && e.message === 'The operation was aborted') {
-            e.message = 'The operation was aborted.';
+        wait: (delay = 0, options) => {
+          if (typeof delay !== 'number') {
+            return Promise.reject(nodeErr('ERR_INVALID_ARG_TYPE', 'The "delay" argument must be of type number.', TypeError));
           }
-          throw e;
-        }),
+          if (delay < 0 || Number.isNaN(delay)) {
+            return Promise.reject(nodeErr('ERR_OUT_OF_RANGE', `The value of "delay" is out of range. Received ${delay}`, RangeError));
+          }
+          return timersPromiseSetTimeout(delay, undefined, options).catch((e) => {
+            if (e && e.code === 'ABORT_ERR' && e.message === 'The operation was aborted') {
+              e.message = 'The operation was aborted.';
+            }
+            throw e;
+          });
+        },
         yield: () => timersPromiseSetImmediate(undefined),
       },
     };
@@ -23148,19 +23158,35 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
     class Session extends BaseSession {
       post(method, params, callback) {
+        if (typeof method !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "method" argument must be of type string.', TypeError);
+        }
         if (typeof params === 'function') {
           callback = params;
           params = undefined;
+        }
+        if (params !== undefined && (params === null || typeof params !== 'object')) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "params" argument must be of type object.', TypeError);
+        }
+        if (callback !== undefined && typeof callback !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
         }
         const { err, result } = this._dispatchSync(method, params);
         if (typeof callback === 'function') {
           callback(err, err ? undefined : result);
         }
       }
+      [Symbol.dispose]() { this.disconnect(); }
     }
 
     class PromisesSession extends BaseSession {
       post(method, params) {
+        if (typeof method !== 'string') {
+          return Promise.reject(nodeErr('ERR_INVALID_ARG_TYPE', 'The "method" argument must be of type string.', TypeError));
+        }
+        if (params !== undefined && (params === null || typeof params !== 'object')) {
+          return Promise.reject(nodeErr('ERR_INVALID_ARG_TYPE', 'The "params" argument must be of type object.', TypeError));
+        }
         try {
           const { err, result } = this._dispatchSync(method, params);
           return err ? Promise.reject(err) : Promise.resolve(result);
@@ -23168,20 +23194,40 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return Promise.reject(err);
         }
       }
+      [Symbol.dispose]() { this.disconnect(); }
     }
 
-    function open(port = 9229, host = '127.0.0.1', _wait = false) {
-      if (openUrl !== undefined) return;
-      const p = Number(port) || 9229;
-      const h = String(host || '127.0.0.1');
-      openUrl = `ws://${h}:${p}/${Math.random().toString(16).slice(2)}`;
+    function open(port, host, wait) {
+      if (port !== undefined) {
+        if (typeof port !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "port" argument must be of type number.', TypeError);
+        if (!Number.isInteger(port) || port < 0 || port > 65535) throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "port" is out of range.', RangeError);
+      }
+      if (host !== undefined && typeof host !== 'string') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "host" argument must be of type string.', TypeError);
+      }
+      if (wait !== undefined && typeof wait !== 'boolean') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "wait" argument must be of type boolean.', TypeError);
+      }
+      if (openUrl === undefined) {
+        const p = port !== undefined ? port : 9229;
+        const h = host !== undefined ? host : '127.0.0.1';
+        openUrl = `ws://${h}:${p}/${Math.random().toString(16).slice(2)}`;
+      }
+      return { [Symbol.dispose]() { close(); } };
     }
     function close() { openUrl = undefined; }
     function url() { return openUrl; }
     function waitForDebugger() {}
+    const Network = {
+      requestWillBeSent() {},
+      responseReceived() {},
+      loadingFinished() {},
+      loadingFailed() {},
+      dataReceived() {},
+    };
 
-    const inspectorMod = { Session, open, close, url, waitForDebugger, console: inspectorConsole };
-    const inspectorPromisesMod = { Session: PromisesSession, open, close, url, waitForDebugger, console: inspectorConsole };
+    const inspectorMod = { Session, open, close, url, waitForDebugger, console: inspectorConsole, Network };
+    const inspectorPromisesMod = { Session: PromisesSession, open, close, url, waitForDebugger, console: inspectorConsole, Network };
     builtins.inspector = builtins['node:inspector'] = inspectorMod;
     builtins['inspector/promises'] = builtins['node:inspector/promises'] = inspectorPromisesMod;
   }
