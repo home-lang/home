@@ -2894,6 +2894,7 @@ pub const Program = struct {
         shared_options.compiler_type_reference_names = &.{};
         shared_options.use_case_sensitive_file_names = self.resolver.config.use_case_sensitive_file_names;
 
+        try self.awaitInferredMembers(shared_options, &declarations, program_exported_classes);
         const provider_order = try self.globalProviderOrder(&globals, program_commonjs_exports);
         defer self.gpa.free(provider_order);
         for (provider_order) |file_index| {
@@ -3288,6 +3289,7 @@ pub const Program = struct {
         shared_options.known_type_reference_names = known_type_reference_names;
         shared_options.compiler_type_reference_names = &.{};
         shared_options.use_case_sensitive_file_names = self.resolver.config.use_case_sensitive_file_names;
+        try self.awaitInferredMembers(shared_options, &declarations, program_exported_classes);
         const provider_order = try self.globalProviderOrder(&globals, program_commonjs_exports);
         defer self.gpa.free(provider_order);
         for (provider_order) |file_index| {
@@ -4156,17 +4158,91 @@ pub const Program = struct {
         var index: checked_schema.DeclarationIndex = .empty;
         for (exported_classes) |class| {
             const schema = class.schema orelse continue;
-            if (class.schema_member_projection_only or !(schema.isSupported(self.gpa) catch return error.OutOfMemory)) continue;
             const declaration = schema.declaration;
-            try index.put(arena, .{ .path = declaration.path, .position = declaration.position }, declaration);
+            const place: checked_schema.DeclarationPlace = .{ .path = declaration.path, .position = declaration.position };
+            if (index.contains(place) or !(schema.isSupported(self.gpa) catch return error.OutOfMemory)) continue;
+            try index.put(arena, place, declaration);
+            if (!declaration.contextual_only) try declarations.supported.put(arena, declaration, true);
         }
         for (declarations.types) |route| {
             if (route.projection_only or route.contextual_only) continue;
             const entry = try index.getOrPut(arena, .{ .path = route.declaration.path, .position = route.declaration.position });
-            if (!entry.found_existing) entry.value_ptr.* = route.declaration;
+            if (entry.found_existing) continue;
+            entry.value_ptr.* = route.declaration;
+            try declarations.supported.put(arena, route.declaration, true);
         }
         declarations.declarations_by_place = index;
         return &declarations.declarations_by_place.?;
+    }
+
+    fn inferredSitesOf(exported_classes: []const ts_driver.ProgramExportedClass) ?*const ts_driver.ProgramClassSchema.InferredSites {
+        for (exported_classes) |class| if (class.schema) |schema| if (schema.shared_graph) |graph| return &graph.inferred;
+        return null;
+    }
+
+    /// Hold back the class member types that only a checked owner knows. An
+    /// importer checked before its owner, in a cycle, reads them as `any`.
+    fn awaitInferredMembers(
+        self: *Program,
+        options: ts_driver.CompileOptions,
+        declarations: *declaration_graph.Graph,
+        exported_classes: []const ts_driver.ProgramExportedClass,
+    ) ProgramError!void {
+        // What can be published is decided as if every type were known.
+        _ = try self.ensureDeclarationsByPlace(declarations, exported_classes);
+        for ([_]?*const ts_driver.ProgramClassSchema.InferredSites{ inferredSitesOf(exported_classes), &declarations.inferred }) |maybe| {
+            const inferred = maybe orelse continue;
+            var owners = inferred.valueIterator();
+            while (owners.next()) |sites| for (sites.items) |site| {
+                site.expression.* = .opaque_leaf;
+            };
+        }
+        // An owner checked by an earlier run is not checked again.
+        for (self.files.items) |file| {
+            if (!needsCompilation(file, options)) try self.supplyInferredMembers(file, declarations, exported_classes);
+        }
+    }
+
+    fn supplyInferredMembers(
+        self: *Program,
+        file: *const File,
+        declarations: *declaration_graph.Graph,
+        exported_classes: []const ts_driver.ProgramExportedClass,
+    ) ProgramError!void {
+        const compilation = file.compilation orelse return;
+        if (!compilation.checked_types_ready) return;
+        const class_sites = if (inferredSitesOf(exported_classes)) |inferred| inferred.get(file.path) else null;
+        const graph_sites = declarations.inferred.get(file.path);
+        if (class_sites == null and graph_sites == null) return;
+        var declared: checked_schema.Declared = .{ .index = try self.ensureDeclarationsByPlace(declarations, exported_classes) };
+        defer declared.namespaced.deinit(self.gpa);
+        var node: hir_mod_ns.NodeId = 1;
+        while (node < compilation.hir.nodeCount()) : (node += 1) {
+            if (isNamespacedType(compilation, node)) try declared.namespaced.put(self.gpa, compilation.hir.typeOf(node), node);
+        }
+        for ([_]?std.ArrayListUnmanaged(ts_driver.ProgramClassSchema.InferredSite){ class_sites, graph_sites }) |sites| {
+            checked_schema.supplyInferredTypes(
+                declarations.arena.allocator(),
+                self.gpa,
+                file.path,
+                compilation,
+                (sites orelse continue).items,
+                &declared,
+                &declarations.supported,
+            ) catch return error.OutOfMemory;
+        }
+    }
+
+    /// Whether `node` is an interface or alias inside a namespace with a type
+    /// of its own.
+    fn isNamespacedType(compilation: *const ts_driver.Compilation, node: hir_mod_ns.NodeId) bool {
+        switch (compilation.hir.kindOf(node)) {
+            .interface_decl, .type_alias_decl => {},
+            else => return false,
+        }
+        const typ = compilation.hir.typeOf(node);
+        return typ >= ts_driver.Primitive.first_dynamic and typ < compilation.type_interner.pool.typeCount() and
+            compilation.type_interner.pool.flagsOf(typ).is_object_type and insideNamespace(&compilation.hir, node);
     }
 
     fn populateCheckedExportSchemas(
@@ -4175,6 +4251,7 @@ pub const Program = struct {
         declarations: *declaration_graph.Graph,
         exported_classes: []const ts_driver.ProgramExportedClass,
     ) ProgramError!void {
+        try self.supplyInferredMembers(file, declarations, exported_classes);
         if (declarations.values.len == 0) return;
         const compilation = file.compilation orelse return;
         if (!compilation.checked_types_ready) return;
@@ -4191,11 +4268,7 @@ pub const Program = struct {
             switch (compilation.hir.kindOf(node)) {
                 .fn_decl, .var_decl, .let_decl, .const_decl => {},
                 .interface_decl, .type_alias_decl => {
-                    const typ = compilation.hir.typeOf(node);
-                    if (typ < ts_driver.Primitive.first_dynamic or typ >= compilation.type_interner.pool.typeCount() or
-                        !compilation.type_interner.pool.flagsOf(typ).is_object_type or
-                        !insideNamespace(&compilation.hir, node)) continue;
-                    try declarations_seen.namespaced.put(self.gpa, typ, node);
+                    if (isNamespacedType(compilation, node)) try declarations_seen.namespaced.put(self.gpa, compilation.hir.typeOf(node), node);
                     continue;
                 },
                 .export_decl => {
@@ -5487,9 +5560,10 @@ pub const Program = struct {
 
     fn checkedJavaScriptExportsNeedDependencyChecking(
         self: *const Program,
-        values: []const ts_driver.ProgramExportedValue,
+        declarations: *const declaration_graph.Graph,
         classes: []const ts_driver.ProgramExportedClass,
     ) ProgramError!bool {
+        const values = declarations.values;
         if (values.len == 0 and classes.len == 0) return false;
         const imported = try self.gpa.alloc(bool, self.files.items.len);
         defer self.gpa.free(imported);
@@ -5514,6 +5588,13 @@ pub const Program = struct {
         // Class method signatures may depend on checked JSDoc parameters and
         // an inferred return. Compile an imported JS owner before its users
         // whenever its exported class actually has instance methods.
+        for ([_]?*const ts_driver.ProgramClassSchema.InferredSites{ inferredSitesOf(classes), &declarations.inferred }) |maybe| {
+            var owners = (maybe orelse continue).keyIterator();
+            while (owners.next()) |path| {
+                const owner_id = self.by_path.getContext(path.*, self.file_name_context) orelse continue;
+                if (owner_id < imported.len and imported[owner_id]) return true;
+            }
+        }
         for (classes) |class| {
             if (!jsdoc_types.isJavaScriptPath(class.declaration_path)) continue;
             const owner_id = self.by_path.getContext(class.declaration_path, self.file_name_context) orelse continue;
@@ -5764,6 +5845,7 @@ pub const Program = struct {
         shared_options.known_type_reference_names = known_type_reference_names;
         shared_options.compiler_type_reference_names = &.{};
         shared_options.use_case_sensitive_file_names = self.resolver.config.use_case_sensitive_file_names;
+        try self.awaitInferredMembers(shared_options, &declarations, program_exported_classes);
         const provider_order = try self.globalProviderOrder(&globals, program_commonjs_exports);
         defer self.gpa.free(provider_order);
         if (provider_order.len >= 4) {
@@ -5787,7 +5869,7 @@ pub const Program = struct {
             }
         }
         if (self.programCommonJsExportsNeedDependencyChecking(program_commonjs_exports) or
-            try self.checkedJavaScriptExportsNeedDependencyChecking(declarations.values, program_exported_classes))
+            try self.checkedJavaScriptExportsNeedDependencyChecking(&declarations, program_exported_classes))
         {
             try self.compileFilesInDependencyBatches(
                 shared_options,
@@ -5899,6 +5981,8 @@ pub const Program = struct {
             if (!done.*) remaining += 1;
         }
 
+        const dependency_order = try self.dependencyOrder();
+        defer self.gpa.free(dependency_order);
         var ready: std.ArrayListUnmanaged(usize) = .empty;
         defer ready.deinit(self.gpa);
         while (remaining > 0) {
@@ -5911,12 +5995,13 @@ pub const Program = struct {
                     try ready.append(self.gpa, index);
                 }
             }
-            // Cyclic components have no dependency-free member. Preserve the
-            // existing best-effort behavior by breaking one cycle edge, then
-            // resume ordinary ready-set scheduling for the remaining files.
+            // Cyclic components have no dependency-free member. Break one
+            // cycle edge, then resume ordinary ready-set scheduling for the
+            // remaining files. In dependency order the first of them belongs
+            // to a cycle, and does not merely import one.
             if (ready.items.len == 0) {
-                for (completed, 0..) |done, index| {
-                    if (!done) {
+                for (dependency_order) |index| {
+                    if (!completed[index]) {
                         try ready.append(self.gpa, index);
                         break;
                     }
@@ -20690,6 +20775,40 @@ test "Program: supported qualified interface members retain array callback conte
     const compilation = p.fileById(consumer_id).compilation.?;
     try expectCompilationLacksDiagnosticCode(compilation, 7006);
     try expectCompilationHasDiagnosticCode(compilation, 2322);
+}
+
+test "Program: an unchanged class keeps supplying its inferred members" {
+    const owner = "export class Counter { value = [0]; first() { return this.value[0]!; } }";
+    const right = "import { Counter } from './owner'; export const n: number = new Counter().first();";
+    const wrong = "import { Counter } from './owner'; export const s: string = new Counter().first();";
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    try vfs.addFile("/owner.ts", owner);
+    try vfs.addFile("/consumer.ts", right);
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+    defer resolver.deinit();
+    var checker_resolver = NamespaceImportTestResolver{ .resolver = &resolver };
+    var program = Program.init(T.allocator, &resolver);
+    defer program.deinit();
+    const consumer = try program.add("/consumer.ts", right);
+    const owner_id = try program.add("/owner.ts", owner);
+    const options: ts_driver.CompileOptions = .{
+        .strict = true,
+        .no_emit = true,
+        .external_resolver = .{ .ptr = &checker_resolver, .vtable = &NamespaceImportTestResolver.vtable },
+    };
+    try program.compileAll(options);
+    try T.expectEqual(@as(usize, 0), program.fileById(consumer).compilation.?.diagnostics.items.len);
+
+    const checked_owner = program.fileById(owner_id).compilation.?;
+    try vfs.addFile("/consumer.ts", wrong);
+    _ = try program.updateSource("/consumer.ts", wrong);
+    resolver.invalidateCaches();
+    _ = try program.recompileChanged(&.{"/consumer.ts"}, options);
+    try T.expectEqual(checked_owner, program.fileById(owner_id).compilation.?);
+    const changed = program.fileById(consumer).compilation.?.diagnostics.items;
+    try T.expectEqual(@as(usize, 1), changed.len);
+    try T.expectEqual(@as(u32, 2322), changed[0].code);
 }
 
 test "Program: partially transferable imported classes retain contextual methods" {

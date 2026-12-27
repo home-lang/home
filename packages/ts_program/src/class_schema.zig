@@ -31,6 +31,17 @@ const Context = struct {
     allow_opaque: bool = false,
     allow_contextual_projection: bool = false,
     visible_parameters: ?[]const schema.Parameter = null,
+    /// The TypeScript class whose members are being lowered. A type it leaves
+    /// out is inferred, and arrives once the owner has been checked.
+    infer_class: hir.NodeId = hir.none_node_id,
+    /// The function whose signature is being lowered as such a member.
+    infer_function: hir.NodeId = hir.none_node_id,
+
+    fn inferring(context: Context, function: hir.NodeId) Context {
+        var result = context;
+        result.infer_function = if (context.infer_class == hir.none_node_id) hir.none_node_id else function;
+        return result;
+    }
 };
 
 pub fn collect(gpa: std.mem.Allocator, resolver: *resolver_mod.Resolver, sources: []const Source, source: Source, node: hir.NodeId) !*const schema.Schema {
@@ -113,6 +124,11 @@ pub const Builder = struct {
     global_namespace_type_keys: std.AutoHashMapUnmanaged(Key, []const u8) = .empty,
     ambient_class_types: std.StringHashMapUnmanaged(AmbientClassType) = .empty,
     jsdoc_typedefs: std.ArrayListUnmanaged(JsDocTypedefEntry) = .empty,
+    /// The types left to inference. While declarations are being collected
+    /// each stands in as `any`; see `ts_program`'s `awaitInferredMembers`.
+    inferred: schema.InferredSites = .empty,
+    /// Off when nothing will supply the inferred types.
+    infers_members: bool = true,
 
     pub const JsDocTypedefEntry = struct {
         source: usize,
@@ -875,7 +891,58 @@ pub const Builder = struct {
             .locals = locals,
             .allow_opaque = context.allow_opaque,
             .allow_contextual_projection = context.allow_contextual_projection,
+            .infer_class = context.infer_class,
         };
+    }
+
+    /// The class node when `key` is a class whose checked owner can supply
+    /// the types it leaves out.
+    fn inferredClass(self: *const Builder, key: Key) hir.NodeId {
+        const source = self.sources[key.source];
+        if (!self.infers_members or source.compilation.is_declaration_file or jsdoc_types.isJavaScriptPath(source.path)) return hir.none_node_id;
+        return switch (source.compilation.hir.kindOf(key.node)) {
+            .class_decl, .class_expr => key.node,
+            else => hir.none_node_id,
+        };
+    }
+
+    /// A type the class leaves to inference, for its checked owner to supply.
+    fn inferredType(
+        self: *Builder,
+        context: Context,
+        kind: schema.InferredSite.Kind,
+        node: hir.NodeId,
+        function_parameters: []schema.Parameter,
+        function_parameter_nodes: []const hir.NodeId,
+    ) error{OutOfMemory}!*const schema.Expression {
+        if (context.infer_class == hir.none_node_id) return self.expression(.unsupported);
+        const source = self.sources[context.source];
+        const c = source.compilation;
+        const class = hir.classOf(&c.hir, context.infer_class);
+        const class_parameter_nodes = c.hir.child_pool.items[class.type_params_start..][0..class.type_params_len];
+        const class_parameters = context.declaration.parameters;
+        if (class_parameters.len != class_parameter_nodes.len) return self.expression(.unsupported);
+        const count = class_parameters.len + function_parameters.len;
+        const parameters = try self.arena.alloc(*const schema.Parameter, count);
+        const parameter_nodes = try self.arena.alloc(hir.NodeId, count);
+        for (class_parameters, parameters[0..class_parameters.len]) |*parameter, *out| out.* = parameter;
+        for (function_parameters, parameters[class_parameters.len..]) |*parameter, *out| out.* = parameter;
+        @memcpy(parameter_nodes[0..class_parameters.len], class_parameter_nodes);
+        @memcpy(parameter_nodes[class_parameters.len..], function_parameter_nodes);
+        const result = try self.arena.create(schema.Expression);
+        result.* = .{ .primitive = Primitive.any };
+        const sites = try self.inferred.getOrPut(self.arena, source.path);
+        if (!sites.found_existing) sites.value_ptr.* = .empty;
+        try sites.value_ptr.append(self.arena, .{
+            .expression = result,
+            .kind = kind,
+            .node = node,
+            .position = c.hir.spanOf(node).start,
+            .class = context.infer_class,
+            .parameters = parameters,
+            .parameter_nodes = parameter_nodes,
+        });
+        return result;
     }
 
     fn localParameter(context: Context, name: []const u8) ?*const schema.Parameter {
@@ -990,7 +1057,7 @@ pub const Builder = struct {
             },
             else => false,
         };
-        const context: Context = .{ .source = key.source, .declaration = def, .allow_opaque = allow_opaque };
+        const context: Context = .{ .source = key.source, .declaration = def, .allow_opaque = allow_opaque, .infer_class = self.inferredClass(key) };
         if (jsdoc_parameters) |parameters| {
             for (parameters, def.parameters) |parameter, *param| {
                 if (parameter.constraint) |constraint| param.constraint = try self.jsdocTypeInContext(constraint, context);
@@ -1246,7 +1313,7 @@ pub const Builder = struct {
             if (c.hir.kindOf(member) != .fn_decl and c.hir.kindOf(member) != .fn_expr and c.hir.kindOf(member) != .arrow_fn) continue;
             const function = hir.fnDeclOf(&c.hir, member);
             if (!function.flags.is_constructor or (overloads != 0 and function.body != 0)) continue;
-            var signature = try self.functionType(context, &.{}, hir.fnParams(&c.hir, member), 0, true);
+            var signature = try self.functionType(context.inferring(member), &.{}, hir.fnParams(&c.hir, member), 0, true);
             if (context.declaration.parameters.len > 0 and jsdoc_types.isJavaScriptPath(self.sources[context.source].path)) {
                 const parameter_names = try self.contextParameterNames(context);
                 if (try jsdoc_types.constructorParameters(self.gpa, c, member, parameter_names)) |jsdoc_parameters| {
@@ -1626,14 +1693,13 @@ pub const Builder = struct {
         return try members.toOwnedSlice(self.arena);
     }
 
-    /// The static methods and callable fields of a class whose parameters can
-    /// be transferred, whether or not its other static members can. A result
-    /// the source does not annotate stays `any`.
+    /// The static members of a class that can be transferred, whether or not
+    /// its other static members can.
     pub fn classStaticMemberProjection(self: *Builder, key: Key) ![]const schema.Member {
         const source = self.sources[key.source];
         if (jsdoc_types.isJavaScriptPath(source.path)) return &.{};
         const c = source.compilation;
-        const context: Context = .{ .source = key.source, .declaration = try self.declaration(key) };
+        const context: Context = .{ .source = key.source, .declaration = try self.declaration(key), .infer_class = self.inferredClass(key) };
         var members: std.ArrayListUnmanaged(schema.Member) = .empty;
         for (hir.classMembers(&c.hir, key.node)) |member| {
             var projected: schema.Member = switch (c.hir.kindOf(member)) {
@@ -1642,7 +1708,8 @@ pub const Builder = struct {
                     if (!property.is_static or property.is_computed or c.hir.kindOf(property.key) != .identifier) continue;
                     break :blk .{
                         .name = c.interner.get(hir.identifierOf(&c.hir, property.key).name),
-                        .type = (try self.functionFieldType(context, property)) orelse continue,
+                        .type = try self.classFieldType(context, member, property),
+                        .optional = property.is_optional,
                         .readonly = property.is_readonly,
                         .visibility = switch (property.visibility) {
                             .public => .public,
@@ -1653,12 +1720,24 @@ pub const Builder = struct {
                 },
                 .fn_decl, .fn_expr, .arrow_fn => blk: {
                     const function = hir.fnDeclOf(&c.hir, member);
-                    if (!function.flags.is_static or function.flags.is_getter or function.flags.is_setter or
+                    if (!function.flags.is_static or function.flags.is_setter or
                         function.name == hir.none_node_id or c.hir.kindOf(function.name) != .identifier or
                         isOverloadImplementation(c, key.node, member)) continue;
+                    if (function.flags.is_getter) {
+                        const name = c.interner.get(hir.identifierOf(&c.hir, function.name).name);
+                        const write_type = try self.pairedAccessorWriteType(context, key.node, name, true);
+                        if (write_type) |setter_type| if (!try schema.Schema.expressionSupported(setter_type, self.gpa)) continue;
+                        break :blk .{
+                            .name = name,
+                            .type = try self.getterType(context, member, function),
+                            .write_type = write_type,
+                            .readonly = write_type == null,
+                            .visibility = if (function.flags.is_private) .private else if (function.flags.is_protected) .protected else .public,
+                        };
+                    }
                     break :blk .{
                         .name = c.interner.get(hir.identifierOf(&c.hir, function.name).name),
-                        .type = try self.functionType(context, hir.fnTypeParams(&c.hir, member), hir.fnParams(&c.hir, member), function.return_type, false),
+                        .type = try self.functionType(context.inferring(member), hir.fnTypeParams(&c.hir, member), hir.fnParams(&c.hir, member), function.return_type, false),
                         .method = true,
                         .optional = function.flags.is_optional,
                         .visibility = if (function.flags.is_private) .private else if (function.flags.is_protected) .protected else .public,
@@ -1720,11 +1799,18 @@ pub const Builder = struct {
                     const name = switch (c.hir.kindOf(property.key)) {
                         .identifier => c.interner.get(hir.identifierOf(&c.hir, property.key).name),
                         .literal_string => c.interner.get(hir.literalStringOf(&c.hir, property.key).value),
-                        else => return self.expression(.unsupported),
+                        else => {
+                            if (context.infer_class == hir.none_node_id) return self.expression(.unsupported);
+                            // See the unnamed function below.
+                            try members.append(self.arena, .{ .name = "", .type = try self.expression(.unsupported) });
+                            continue;
+                        },
                     };
                     if (property.is_method) return self.expression(.unsupported);
                     if (std.mem.startsWith(u8, name, "#")) {
-                        try members.append(self.arena, .{ .name = name, .type = try self.expression(.unsupported), .visibility = .private });
+                        // Nothing outside the class can read it.
+                        const hidden = try self.expression(if (context.infer_class == hir.none_node_id) .unsupported else .{ .primitive = Primitive.any });
+                        try members.append(self.arena, .{ .name = name, .type = hidden, .visibility = .private });
                         continue;
                     }
                     // A declared JSDoc type governs a checked-JS field even
@@ -1732,9 +1818,7 @@ pub const Builder = struct {
                     // Otherwise use the owner's checked field type, not a
                     // guess from the initializer expression.
                     const field_type = (try self.classFieldJSDocType(context, member)) orelse
-                        (try self.literalFieldType(context, property)) orelse
-                        (try self.functionFieldType(context, property)) orelse
-                        try self.lower(context, property.type_annotation);
+                        try self.classFieldType(context, member, property);
                     try members.append(self.arena, .{ .name = name, .type = field_type, .optional = property.is_optional, .readonly = property.is_readonly, .visibility = switch (property.visibility) {
                         .public => .public,
                         .private => .private,
@@ -1755,7 +1839,10 @@ pub const Builder = struct {
                                 .name = name,
                                 // A parameter widens its initializer even when readonly.
                                 .type = (try self.widenedLiteralType(context, param.type_annotation, param.default_value)) orelse
-                                    try self.lower(context, param.type_annotation),
+                                    if (param.type_annotation == hir.none_node_id)
+                                        try self.inferredType(context, .parameter, param_node, &.{}, &.{})
+                                    else
+                                        try self.lower(context, param.type_annotation),
                                 .optional = param.flags.is_optional,
                                 .readonly = param.flags.is_readonly,
                                 .visibility = if (param.flags.is_private) .private else if (param.flags.is_protected) .protected else .public,
@@ -1790,14 +1877,14 @@ pub const Builder = struct {
                         const write_type = try self.pairedAccessorWriteType(context, node, name, false);
                         try members.append(self.arena, .{
                             .name = name,
-                            .type = try self.lower(context, function.return_type),
+                            .type = try self.getterType(context, member, function),
                             .write_type = write_type,
                             .readonly = write_type == null,
                             .visibility = if (function.flags.is_private) .private else if (function.flags.is_protected) .protected else .public,
                         });
                         continue;
                     }
-                    try members.append(self.arena, .{ .name = c.interner.get(hir.identifierOf(&c.hir, function.name).name), .type = try self.functionType(context, hir.fnTypeParams(&c.hir, member), params, function.return_type, false), .method = true, .optional = function.flags.is_optional, .visibility = if (function.flags.is_private) .private else if (function.flags.is_protected) .protected else .public });
+                    try members.append(self.arena, .{ .name = c.interner.get(hir.identifierOf(&c.hir, function.name).name), .type = try self.functionType(context.inferring(member), hir.fnTypeParams(&c.hir, member), params, function.return_type, false), .method = true, .optional = function.flags.is_optional, .visibility = if (function.flags.is_private or std.mem.startsWith(u8, c.interner.get(hir.identifierOf(&c.hir, function.name).name), "#")) .private else if (function.flags.is_protected) .protected else .public });
                 },
                 .index_signature => {
                     const index = hir.indexSignatureOf(&c.hir, member);
@@ -1862,6 +1949,21 @@ pub const Builder = struct {
         return self.expression(.{ .intersection = try parts.toOwnedSlice(self.arena) });
     }
 
+    /// The type of a TypeScript field, written or inferred.
+    fn classFieldType(self: *Builder, context: Context, node: hir.NodeId, property: hir.ObjectPropertyPayload) !*const schema.Expression {
+        return (try self.literalFieldType(context, property)) orelse
+            (try self.functionFieldType(context, property)) orelse
+            if (property.type_annotation == hir.none_node_id)
+                try self.inferredType(context, .value, node, &.{}, &.{})
+            else
+                try self.lower(context, property.type_annotation);
+    }
+
+    fn getterType(self: *Builder, context: Context, node: hir.NodeId, function: hir.FnDeclPayload) !*const schema.Expression {
+        if (function.return_type == hir.none_node_id) return self.inferredType(context, .result, node, &.{}, &.{});
+        return self.lower(context, function.return_type);
+    }
+
     /// The type of an unannotated field with a literal initializer: the literal
     /// itself for a readonly field, its primitive otherwise.
     fn literalFieldType(self: *Builder, context: Context, property: hir.ObjectPropertyPayload) !?*const schema.Expression {
@@ -1879,7 +1981,7 @@ pub const Builder = struct {
             else => return null,
         }
         const function = hir.fnDeclOf(&c.hir, property.value);
-        return try self.functionType(context, hir.fnTypeParams(&c.hir, property.value), hir.fnParams(&c.hir, property.value), function.return_type, false);
+        return try self.functionType(context.inferring(property.value), hir.fnTypeParams(&c.hir, property.value), hir.fnParams(&c.hir, property.value), function.return_type, false);
     }
 
     /// The primitive an unannotated declaration gets from a literal
@@ -2253,7 +2355,10 @@ pub const Builder = struct {
                 continue;
             }
             var param_type = (try self.widenedLiteralType(function_context, value.type_annotation, value.default_value)) orelse
-                try self.lowerTransferable(function_context, value.type_annotation);
+                if (value.type_annotation == hir.none_node_id and context.infer_function != hir.none_node_id)
+                    try self.inferredType(context, .parameter, node, type_parameters, type_parameter_nodes)
+                else
+                    try self.lowerTransferable(function_context, value.type_annotation);
             if (param_type.* == .reference) {
                 const reference = param_type.reference;
                 if (try self.contextualReadProjection(reference)) |read| {
@@ -2288,6 +2393,8 @@ pub const Builder = struct {
         } else null;
         var result_type = if (predicate) |value|
             try self.expression(.{ .primitive = if (value.is_asserts) Primitive.void_t else Primitive.boolean_t })
+        else if (result == hir.none_node_id and !is_construct and context.infer_function != hir.none_node_id)
+            try self.inferredType(context, .result, context.infer_function, type_parameters, type_parameter_nodes)
         else
             try self.lowerTransferable(function_context, result);
         if (result_type.* == .reference) {
@@ -4032,10 +4139,10 @@ test "class schema: private inferred fields retain independently typed sibling m
     defer graph.deinit();
     const driver_schema = try graph.class(0, "Driver");
     defer driver_schema.deinit(T.allocator);
-    try T.expect(!try driver_schema.isSupported(T.allocator));
+    try T.expect(try driver_schema.isSupported(T.allocator));
     const members = driver_schema.declaration.body.?.object;
     try T.expectEqual(@as(usize, 2), members.len);
-    try T.expect(members[0].type.* == .unsupported);
+    try T.expectEqual(Primitive.any, members[0].type.primitive);
     try T.expectEqualStrings("search", members[1].name);
     try T.expect(members[1].type.* == .function);
 }

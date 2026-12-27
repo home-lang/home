@@ -127168,7 +127168,8 @@ pub const Checker = struct {
             .key_type = if (member.key) |key| try self.lowerProgramExpression(key, declaration, args) else types.Primitive.none,
             .type = if (declaration.contextual_projection and
                 member.type.* != .function and
-                programExpressionHasDeclarationLeaf(member.type))
+                programExpressionHasDeclarationLeaf(member.type) and
+                !try ProgramClassSchema.Schema.expressionSupportedWithCache(member.type, self.gpa, &self.program_supported_declarations))
                 types.Primitive.any
             else
                 try self.lowerProgramExpression(member.type, declaration, args),
@@ -127776,7 +127777,8 @@ pub const Checker = struct {
                 if (!self.programDeclarationDefinitionIsIncomplete(declaration) and programClassReferenceIsIdentity(ref)) {
                     if (self.program_contextual_class_receivers.get(ref.declaration)) |receiver_t| return receiver_t;
                 }
-                const contextual_projection = ref.contextual_projection or declaration.contextual_projection;
+                const contextual_projection = ref.contextual_projection or
+                    (declaration.contextual_projection and !try self.programDeclarationSupported(ref.declaration));
                 if (ref.contextual_projection and ref.contextual_deferred_read) {
                     const values = try self.gpa.alloc(TypeId, ref.arguments.len);
                     defer self.gpa.free(values);
@@ -128459,10 +128461,15 @@ pub const Checker = struct {
                         error.OutOfMemory => return error.OutOfMemory,
                         error.UnsupportedProgramType => continue,
                     };
+                    const write_t = if (member.write_type) |write_type| self.lowerProgramExpression(write_type, schema.declaration, class_params.items) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.UnsupportedProgramType => continue,
+                    } else null;
                     try projected_names.put(self.gpa, member.name, {});
                     try static_members.append(self.gpa, .{
                         .name = self.string_interner.intern(member.name) catch return error.OutOfMemory,
                         .type = member_t,
+                        .write_type = write_t,
                         .is_optional = member.optional,
                         .is_readonly = member.readonly,
                         .is_method = member.method,

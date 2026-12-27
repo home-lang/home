@@ -163,6 +163,91 @@ pub fn lowerGenericSignatureInArena(
     return builder.lower(typ);
 }
 
+/// Replace the types a file's classes left to inference with the checked ones.
+/// A type that cannot be transferred becomes `any`.
+pub fn supplyInferredTypes(
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    path: []const u8,
+    compilation: *const driver.Compilation,
+    sites: []const schema.InferredSite,
+    declared: *const Declared,
+    supported: *const schema.SupportCache,
+) !void {
+    var plain: Builder = .{ .arena = arena, .path = path, .compilation = compilation, .declared = declared };
+    for (sites) |site| {
+        site.expression.* = .{ .primitive = Primitive.any };
+        const typ = inferredSiteType(compilation, site) orelse continue;
+        if (typ == Primitive.none or typ == Primitive.any) continue;
+        const lowered = if (site.parameters.len == 0)
+            try plain.lower(typ)
+        else generic: {
+            const scope = try gpa.alloc(TypeId, site.parameters.len);
+            defer gpa.free(scope);
+            for (site.parameter_nodes, scope) |node, *parameter| parameter.* = compilation.hir.typeOf(node);
+            var builder: Builder = .{
+                .arena = arena,
+                .path = path,
+                .compilation = compilation,
+                .declared = declared,
+                .scope_types = scope,
+                .scope_parameters = site.parameters,
+            };
+            break :generic try builder.lower(typ);
+        };
+        if (try schema.Schema.expressionSupportedWithCache(lowered, gpa, supported)) site.expression.* = lowered.*;
+    }
+}
+
+/// The checked type of something without a written one, as the declaration
+/// emitter picks it.
+fn inferredSiteType(compilation: *const driver.Compilation, site: schema.InferredSite) ?TypeId {
+    const tree = &compilation.hir;
+    const interner = &compilation.type_interner;
+    if (site.node >= tree.nodeCount() or tree.spanOf(site.node).start != site.position) return null;
+    const typ = tree.typeOf(site.node);
+    switch (site.kind) {
+        .result => {
+            if (typ == Primitive.none or !interner.isSignature(typ)) return null;
+            return widenedLiteral(compilation, interner.signatureReturn(typ) orelse return null);
+        },
+        .value => {
+            if (tree.kindOf(site.node) != .object_property) return null;
+            const property = hir.objectPropertyOf(tree, site.node);
+            var value = if (typ != Primitive.none) typ else tree.typeOf(property.key);
+            if (value == Primitive.none and !property.is_static and tree.kindOf(property.key) == .identifier) {
+                const instance = tree.typeOf(site.class);
+                if (instance >= Primitive.first_dynamic and interner.pool.flagsOf(instance).is_object_type)
+                    value = interner.objectMember(instance, hir.identifierOf(tree, property.key).name) orelse Primitive.none;
+            }
+            if (value == Primitive.none and property.value != hir.none_node_id) value = tree.typeOf(property.value);
+            return if (property.is_readonly) value else widenedLiteral(compilation, value);
+        },
+        .parameter => {
+            if (tree.kindOf(site.node) != .parameter) return null;
+            const parameter = hir.parameterOf(tree, site.node);
+            for ([_]TypeId{ typ, tree.typeOf(parameter.name) }) |known| {
+                if (known != Primitive.none and known != Primitive.any and known != Primitive.unknown) return widenedLiteral(compilation, known);
+            }
+            return if (parameter.default_value == hir.none_node_id) null else widenedLiteral(compilation, tree.typeOf(parameter.default_value));
+        },
+    }
+}
+
+fn widenedLiteral(compilation: *const driver.Compilation, typ: TypeId) TypeId {
+    if (typ == Primitive.true_lit or typ == Primitive.false_lit) return Primitive.boolean_t;
+    if (typ < Primitive.first_dynamic or typ >= compilation.type_interner.pool.typeCount()) return typ;
+    const flags = compilation.type_interner.pool.flagsOf(typ);
+    if (!flags.is_literal or flags.is_union or flags.is_intersection) return typ;
+    return switch (compilation.type_interner.literalOfOrNull(typ) orelse return typ) {
+        .string_lit => Primitive.string_t,
+        .number_lit => Primitive.number_t,
+        .boolean_lit => Primitive.boolean_t,
+        .bigint_lit => Primitive.bigint_t,
+        .symbol_lit => typ,
+    };
+}
+
 pub fn wholeExportTypes(
     gpa: std.mem.Allocator,
     compilation: *const driver.Compilation,
@@ -478,6 +563,10 @@ const Builder = struct {
     generic_type_ids: []const TypeId = &.{},
     generic_parameters: []schema.Parameter = &.{},
     emit_function_type_parameters: bool = false,
+    /// The type parameters around the type being lowered, and what they are
+    /// called in the schema.
+    scope_types: []const TypeId = &.{},
+    scope_parameters: []const *const schema.Parameter = &.{},
 
     fn expression(self: *Builder, value: schema.Expression) error{OutOfMemory}!*const schema.Expression {
         const result = try self.arena.create(schema.Expression);
@@ -597,9 +686,20 @@ const Builder = struct {
             }
             break :place placeOfOrigin(self.compilation.interner.get(checked.synthetic_program_class_origins.get(typ) orelse return null)) orelse return null;
         };
+        const own_class = checked.class_decl_by_instance.get(typ);
         // The rest of this file's own plain types already cross by name.
-        if (arguments.len == 0 and !declared.namespaced.contains(typ) and std.mem.eql(u8, place.path, self.path)) return null;
+        if (arguments.len == 0 and own_class == null and checked.local_named_type_decl_by_id.contains(typ) and
+            !declared.namespaced.contains(typ) and std.mem.eql(u8, place.path, self.path)) return null;
         const declaration = declared.index.get(place) orelse return null;
+        var own_parameters: std.ArrayListUnmanaged(TypeId) = .empty;
+        if (arguments.len == 0 and declaration.parameters.len != 0) if (own_class) |node| {
+            // A generic class inside itself, with its own parameters.
+            const class = hir.classOf(&self.compilation.hir, node);
+            for (self.compilation.hir.child_pool.items[class.type_params_start..][0..class.type_params_len]) |parameter|
+                try own_parameters.append(self.arena, self.compilation.hir.typeOf(parameter));
+            arguments = own_parameters.items;
+            name = checked.class_name_by_instance.get(typ);
+        };
         if (arguments.len > declaration.parameters.len) return null;
         for (declaration.parameters[arguments.len..]) |parameter| if (parameter.default == null) return null;
         if (arguments.len > 0 and !flags.is_instantiation) {
@@ -641,6 +741,18 @@ const Builder = struct {
             for (source, arguments) |argument, *out| out.* = try self.lower(argument);
             return self.expression(.{ .builtin_reference = .{ .name = kind.name(), .arguments = arguments } });
         }
+        if (self.compilation.checked_types.generator_type_info.get(typ)) |info| {
+            const checked = &self.compilation.checked_types;
+            const display = checked.alias_display_names.get(typ) orelse
+                if (checked.substituted_interface_display_names.get(typ)) |name| self.compilation.interner.get(name) else "";
+            const known = display[0 .. std.mem.indexOfScalar(u8, display, '<') orelse display.len];
+            for ([_][]const u8{ "Generator", "AsyncGenerator" }) |name| {
+                if (!std.mem.eql(u8, known, name)) continue;
+                const arguments = try self.arena.alloc(*const schema.Expression, 3);
+                for ([_]TypeId{ info.yield_type, info.return_type, info.next_type }, arguments) |argument, *out| out.* = try self.lower(argument);
+                return self.expression(.{ .builtin_reference = .{ .name = name, .arguments = arguments } });
+            }
+        }
         // A standard-library object type (`Date`, `RegExp`, `Error`) crosses by
         // name; the consumer owns its shape, as for a syntactic reference.
         // A memberless type may share a TypeId with an unrelated `{}`.
@@ -671,6 +783,9 @@ const Builder = struct {
         }
         if (flags.is_type_parameter) {
             for (self.generic_type_ids, self.generic_parameters) |source_type, *parameter| {
+                if (source_type == typ) return self.expression(.{ .parameter = parameter });
+            }
+            for (self.scope_types, self.scope_parameters) |source_type, parameter| {
                 if (source_type == typ) return self.expression(.{ .parameter = parameter });
             }
             const name = interner.typeParameterName(typ) orelse return self.unsupported();

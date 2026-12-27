@@ -45,6 +45,9 @@ pub const Graph = struct {
     ambient_modules: []const driver.ProgramAmbientModule = &.{},
     checked_values_by_path: ?std.StringHashMapUnmanaged([]usize) = null,
     declarations_by_place: ?checked_schema.DeclarationIndex = null,
+    /// The declarations above that can be instantiated as a whole.
+    supported: driver.ProgramClassSchema.SupportCache = .empty,
+    inferred: driver.ProgramClassSchema.InferredSites = .empty,
 
     pub fn init(gpa: std.mem.Allocator) Graph {
         return .{ .arena = std.heap.ArenaAllocator.init(gpa) };
@@ -1569,6 +1572,7 @@ pub fn collectGlobals(gpa: std.mem.Allocator, resolver: *resolver_mod.Resolver, 
     errdefer result.deinit();
     var builder = try schemas.Builder.init(gpa, result.arena.allocator(), resolver, sources);
     defer builder.query.deinit();
+    builder.infers_members = false;
     result.global_type_declarations = try collectGlobalTypes(gpa, result.arena.allocator(), &builder);
     return result;
 }
@@ -1907,5 +1911,6 @@ pub fn collect(gpa: std.mem.Allocator, resolver: *resolver_mod.Resolver, sources
     }
     result.values = try values.toOwnedSlice(arena);
     result.types = try types.toOwnedSlice(arena);
+    result.inferred = builder.inferred;
     return result;
 }

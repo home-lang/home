@@ -148,6 +148,7 @@ pub fn collect(gpa: std.mem.Allocator, resolver: *resolver_mod.Resolver, sources
             try out.append(gpa, class);
         }
     }
+    schemas.graph.inferred = schemas.builder.inferred;
     return out.toOwnedSlice(gpa);
 }
 

@@ -211,6 +211,34 @@ pub const Declaration = struct {
     contextual_projection: bool = false,
 };
 
+/// A type the source leaves to inference. It is an opaque leaf until its owner
+/// has been checked. The checked type then replaces it in place, so every view
+/// of the declaration sees it.
+pub const InferredSite = struct {
+    pub const Kind = enum {
+        /// What a function returns.
+        result,
+        /// A field, from its initializer.
+        value,
+        /// A parameter, from its default.
+        parameter,
+    };
+
+    expression: *Expression,
+    kind: Kind,
+    /// The function, field or parameter, and the class around it, as HIR nodes
+    /// of the owner.
+    node: u32,
+    position: u32,
+    class: u32,
+    /// The type parameters in scope, with the nodes that declare them.
+    parameters: []const *const Parameter = &.{},
+    parameter_nodes: []const u32 = &.{},
+};
+
+/// The inferred types of each owner, by its path.
+pub const InferredSites = std.StringHashMapUnmanaged(std.ArrayListUnmanaged(InferredSite));
+
 /// Whether each declaration's whole graph can be instantiated.
 pub const SupportCache = std.AutoHashMapUnmanaged(*const Declaration, bool);
 
@@ -224,6 +252,7 @@ pub const Schema = struct {
     pub const SharedGraph = struct {
         arena: std.heap.ArenaAllocator,
         references: usize = 1,
+        inferred: InferredSites = .empty,
 
         pub fn release(self: *SharedGraph, gpa: std.mem.Allocator) void {
             std.debug.assert(self.references > 0);
@@ -267,12 +296,16 @@ pub const Schema = struct {
     /// Check one prospective leaf before it is embedded in a larger schema.
     /// This uses the same identity-aware traversal as whole declarations.
     pub fn expressionSupported(expression: *const Expression, gpa: std.mem.Allocator) !bool {
+        return expressionSupportedWithCache(expression, gpa, null);
+    }
+
+    pub fn expressionSupportedWithCache(expression: *const Expression, gpa: std.mem.Allocator, cache: ?*const SupportCache) !bool {
         var pending: std.ArrayListUnmanaged(*const Expression) = .empty;
         defer pending.deinit(gpa);
         var visited: std.AutoHashMapUnmanaged(*const Expression, void) = .empty;
         defer visited.deinit(gpa);
         try pending.append(gpa, expression);
-        return pendingSupported(gpa, &pending, &visited, false, false, null);
+        return pendingSupported(gpa, &pending, &visited, false, false, cache);
     }
 
     /// Closed primitive domains and finite property literals have exact

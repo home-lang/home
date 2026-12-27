@@ -17293,6 +17293,95 @@ test "tsc_main: declarations use the names this file imports" {
     });
 }
 
+test "tsc_main: another file's class members keep their inferred types" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const files = [_][2][]const u8{
+        .{
+            "/proj/svc.ts",
+            \\export interface Plain { p: 1 }
+            \\function mk(): Plain { return { p: 1 }; }
+            \\export class Svc {
+            \\  items = new Map<string, Plain>();
+            \\  get(k: string) { return this.items.get(k); }
+            \\  self() { return this; }
+            \\  copy() { return new Svc(); }
+            \\  async load() { return mk(); }
+            \\  nested() { return { p: mk() }; }
+            \\  opts(o = { a: 1 }) { return o; }
+            \\  get first() { return this.items.size; }
+            \\  static table = new Set<string>();
+            \\  static get shared() { return new Svc(); }
+            \\  #hidden = 1;
+            \\  *gen() { yield 1; }
+            \\  [Symbol.toStringTag]() { return ''; }
+            \\}
+            \\export class Sub extends Svc { extra() { return this.get('a'); } }
+            \\export class Box<T> {
+            \\  items: T[] = [];
+            \\  last() { return this.items[0]; }
+            \\  dup() { return new Box<T>(); }
+            \\  pair<U>(u: U) { return [u, this.items] as [U, T[]]; }
+            \\}
+        },
+        .{ "/proj/holder.ts", "import { Svc } from './svc';\nexport interface Holder { s: Svc }" },
+        .{
+            "/proj/use.ts",
+            \\import { Svc, Sub, Box } from './svc';
+            \\import { Holder } from './holder';
+            \\const s = new Svc(), sub = new Sub(), box = new Box<string>();
+            \\declare const h: Holder;
+            \\export const a = s.get('');
+            \\export const b = s.self();
+            \\export const c = s.copy();
+            \\export const d = s.load();
+            \\export const e = s.nested().p;
+            \\export const f = s.opts().a;
+            \\export const g = s.first;
+            \\export const i = Svc.table;
+            \\export const j = Svc.shared.first;
+            \\export const k = s.gen();
+            \\export const l = sub.self();
+            \\export const m = sub.extra();
+            \\export const n = box.last();
+            \\export const o = box.dup();
+            \\export const p = box.pair(1);
+            \\export const q = h.s.first;
+        },
+    };
+    const out = try declarationsOfLast(arena.allocator(), "\"target\":\"es2022\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"strict\":true", &files);
+    try expectDeclarations(out, &.{
+        "const a: import(\"./svc\").Plain | undefined;",
+        "const b: Svc;",
+        "const c: Svc;",
+        "const d: Promise<import(\"./svc\").Plain>;",
+        "const e: import(\"./svc\").Plain;",
+        "const f: number;",
+        "const g: number;",
+        "const i: Set<string>;",
+        "const j: number;",
+        "const k: Generator<number, void, unknown>;",
+        "const l: Sub;",
+        "const m: import(\"./svc\").Plain | undefined;",
+        "const n: string;",
+        "const o: Box<string>;",
+        "const p: [number, string[]];",
+        "const q: number;",
+    });
+}
+
+test "tsc_main: inferred class members cross files that import each other" {
+    try expectProjectCodes(.{
+        .options = "\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"strict\":true",
+        .files = &.{
+            .{ "/proj/a.ts", "import { B } from './b';\nexport class A { b() { return new B(); } n() { return 1; } }" },
+            .{ "/proj/b.ts", "import { A } from './a';\nexport class B { a() { return new A(); } s() { return 's'; } }" },
+            .{ "/proj/use.ts", "import { A } from './a';\nexport const s: string = new A().b().s();\nexport const n: number = new A().b().a().n();\nexport const wrong: number = new A().b().s();" },
+        },
+        .codes = &.{2322},
+    });
+}
+
 test "tsc_main: another file's inferred class instances keep their own type arguments" {
     try expectProjectCodes(.{
         .options = "\"module\":\"esnext\",\"moduleResolution\":\"bundler\"",
