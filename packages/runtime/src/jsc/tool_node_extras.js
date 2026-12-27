@@ -4590,44 +4590,94 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       throw new Error('Unsupported public key for crypto.verify');
     };
 
-    cryptoApi.createSign = function createSign(algorithm) {
+    cryptoApi.createSign = function createSign(algorithm, options) {
+      if (typeof algorithm !== 'string') {
+        argError('ERR_INVALID_ARG_TYPE', `The "algorithm" argument must be of type string.${cryptoRecv(algorithm)}`);
+      }
       const alg = normalizeSignAlgorithm(algorithm);
       const chunks = [];
-      return {
-        update(data, inputEncoding) {
-          if (typeof data === 'string') chunks.push(Buffer.from(data, inputEncoding || 'utf8'));
-          else if (data instanceof ArrayBuffer) chunks.push(Buffer.from(data));
-          else chunks.push(Buffer.from(toBytes(data)));
-          return this;
-        },
-        end() { return this; },
-        sign(privateKey, outputEncoding) {
-          const msg = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
-          const sig = cryptoApi.sign(alg, msg, privateKey);
-          return outputEncoding ? sig.toString(outputEncoding) : sig;
-        },
+      const pushData = (data, inputEncoding) => {
+        if (typeof data === 'string') {
+          if (inputEncoding !== undefined && (typeof inputEncoding !== 'string' || !Buffer.isEncoding(inputEncoding))) {
+            argError('ERR_UNKNOWN_ENCODING', `Unknown encoding: ${inputEncoding}`);
+          }
+          chunks.push(Buffer.from(data, inputEncoding || 'utf8'));
+        } else if (data instanceof ArrayBuffer) {
+          chunks.push(Buffer.from(data));
+        } else {
+          chunks.push(Buffer.from(toCryptoInputBytes(data, 'data')));
+        }
       };
+      const WritableCtor = builtins.stream && builtins.stream.Writable;
+      const signStream = typeof WritableCtor === 'function'
+        ? new WritableCtor(Object.assign({}, options && typeof options === 'object' ? options : {}, {
+          write(chunk, enc, cb) {
+            try {
+              pushData(chunk, enc === 'buffer' ? undefined : enc);
+              cb();
+            } catch (e) { cb(e); }
+          },
+        }))
+        : { end() { return this; } };
+      signStream.update = function update(data, inputEncoding) {
+        pushData(data, inputEncoding);
+        return this;
+      };
+      signStream.sign = function sign(privateKey, outputEncoding) {
+        if (outputEncoding !== undefined && outputEncoding !== 'buffer' && (typeof outputEncoding !== 'string' || !Buffer.isEncoding(outputEncoding))) {
+          argError('ERR_UNKNOWN_ENCODING', `Unknown encoding: ${outputEncoding}`);
+        }
+        const msg = chunks.length === 1 ? chunks[0] : (chunks.length === 0 ? Buffer.alloc(0) : Buffer.concat(chunks));
+        const sig = cryptoApi.sign(alg, msg, privateKey);
+        return (outputEncoding && outputEncoding !== 'buffer') ? sig.toString(outputEncoding) : sig;
+      };
+      return signStream;
     };
 
-    cryptoApi.createVerify = function createVerify(algorithm) {
+    cryptoApi.createVerify = function createVerify(algorithm, options) {
+      if (typeof algorithm !== 'string') {
+        argError('ERR_INVALID_ARG_TYPE', `The "algorithm" argument must be of type string.${cryptoRecv(algorithm)}`);
+      }
       const alg = normalizeSignAlgorithm(algorithm);
       const chunks = [];
-      return {
-        update(data, inputEncoding) {
-          if (typeof data === 'string') chunks.push(Buffer.from(data, inputEncoding || 'utf8'));
-          else if (data instanceof ArrayBuffer) chunks.push(Buffer.from(data));
-          else chunks.push(Buffer.from(toBytes(data)));
-          return this;
-        },
-        end() { return this; },
-        verify(publicKey, signature, signatureEncoding) {
-          const msg = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
-          const sigBuf = typeof signature === 'string'
-            ? Buffer.from(signature, signatureEncoding || 'utf8')
-            : (signature instanceof ArrayBuffer ? Buffer.from(signature) : Buffer.from(toBytes(signature)));
-          return cryptoApi.verify(alg, msg, publicKey, sigBuf);
-        },
+      const pushData = (data, inputEncoding) => {
+        if (typeof data === 'string') {
+          if (inputEncoding !== undefined && (typeof inputEncoding !== 'string' || !Buffer.isEncoding(inputEncoding))) {
+            argError('ERR_UNKNOWN_ENCODING', `Unknown encoding: ${inputEncoding}`);
+          }
+          chunks.push(Buffer.from(data, inputEncoding || 'utf8'));
+        } else if (data instanceof ArrayBuffer) {
+          chunks.push(Buffer.from(data));
+        } else {
+          chunks.push(Buffer.from(toCryptoInputBytes(data, 'data')));
+        }
       };
+      const WritableCtor = builtins.stream && builtins.stream.Writable;
+      const verifyStream = typeof WritableCtor === 'function'
+        ? new WritableCtor(Object.assign({}, options && typeof options === 'object' ? options : {}, {
+          write(chunk, enc, cb) {
+            try {
+              pushData(chunk, enc === 'buffer' ? undefined : enc);
+              cb();
+            } catch (e) { cb(e); }
+          },
+        }))
+        : { end() { return this; } };
+      verifyStream.update = function update(data, inputEncoding) {
+        pushData(data, inputEncoding);
+        return this;
+      };
+      verifyStream.verify = function verify(publicKey, signature, signatureEncoding) {
+        if (signatureEncoding !== undefined && signatureEncoding !== 'buffer' && (typeof signatureEncoding !== 'string' || !Buffer.isEncoding(signatureEncoding))) {
+          argError('ERR_UNKNOWN_ENCODING', `Unknown encoding: ${signatureEncoding}`);
+        }
+        const msg = chunks.length === 1 ? chunks[0] : (chunks.length === 0 ? Buffer.alloc(0) : Buffer.concat(chunks));
+        const sigBuf = typeof signature === 'string'
+          ? Buffer.from(signature, (signatureEncoding && signatureEncoding !== 'buffer') ? signatureEncoding : 'utf8')
+          : (signature instanceof ArrayBuffer ? Buffer.from(signature) : Buffer.from(toCryptoInputBytes(signature, 'signature')));
+        return cryptoApi.verify(alg, msg, publicKey, sigBuf);
+      };
+      return verifyStream;
     };
 
     cryptoApi.publicEncrypt = function publicEncrypt(keyOrOpts, buffer) {
