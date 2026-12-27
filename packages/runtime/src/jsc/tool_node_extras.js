@@ -7578,6 +7578,18 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       this._started = true;
       queueMicrotask(() => this._drain());
     };
+    Object.defineProperty(WorkerMessagePort.prototype, 'onmessage', {
+      configurable: true,
+      enumerable: true,
+      get() { return this._onmessage || null; },
+      set(fn) {
+        this._onmessage = typeof fn === 'function' ? fn : null;
+        if (this._onmessage) {
+          this._started = true;
+          queueMicrotask(() => this._drain());
+        }
+      },
+    });
     WorkerMessagePort.prototype.close = function close() {
       if (this._closed) return;
       this._closed = true;
@@ -7672,6 +7684,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         this._child = null;
         this._pendingMessages = [];
         this._started = false;
+        if (globalThis.process && typeof globalThis.process.emit === 'function') {
+          globalThis.process.emit('worker', this);
+        }
 
         const isEval = Boolean(options.eval);
         const target = filename instanceof URL ? urlApi.fileURLToPath(filename.href) : String(filename);
@@ -7735,10 +7750,15 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
                   const line = stdoutBuf.slice(0, nl);
                   stdoutBuf = stdoutBuf.slice(nl + 1);
                   if (line.startsWith(IPC_PREFIX)) {
-                    try {
-                      this.emit('message', JSON.parse(line.slice(IPC_PREFIX.length)));
-                    } catch (e) {
-                      this.emit('messageerror', e);
+                    const rawPayload = line.slice(IPC_PREFIX.length);
+                    if (rawPayload === '__HOME_UNDEFINED__') {
+                      this.emit('message', undefined);
+                    } else {
+                      try {
+                        this.emit('message', JSON.parse(rawPayload));
+                      } catch (e) {
+                        this.emit('messageerror', e);
+                      }
                     }
                   } else if (this.stdout) {
                     this.stdout.push(Buffer.from(line + '\n', 'utf8'));
@@ -7749,7 +7769,12 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
               });
               child.stdout.on('end', () => {
                 if (stdoutBuf.startsWith(IPC_PREFIX)) {
-                  try { this.emit('message', JSON.parse(stdoutBuf.slice(IPC_PREFIX.length))); } catch {}
+                  const rawPayload = stdoutBuf.slice(IPC_PREFIX.length);
+                  if (rawPayload === '__HOME_UNDEFINED__') {
+                    this.emit('message', undefined);
+                  } else {
+                    try { this.emit('message', JSON.parse(rawPayload)); } catch {}
+                  }
                 } else if (this.stdout) {
                   if (stdoutBuf.length > 0) this.stdout.push(Buffer.from(stdoutBuf, 'utf8'));
                   this.stdout.push(null);
@@ -7813,6 +7838,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         }
       }
       terminate() {
+        if (this._terminated) return Promise.resolve(undefined);
         this._terminated = true;
         if (this._child && typeof this._child.kill === 'function') {
           try { this._child.kill('SIGKILL'); } catch {}
@@ -7851,7 +7877,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     if (isSubWorker) {
       parentPort = new WorkerMessagePort(kInternalPort, (msg) => {
         if (globalThis.process && globalThis.process.stdout) {
-          globalThis.process.stdout.write(`\n${IPC_PREFIX}${JSON.stringify(msg)}\n`);
+          const encoded = msg === undefined ? '__HOME_UNDEFINED__' : JSON.stringify(msg);
+          globalThis.process.stdout.write(`\n${IPC_PREFIX}${encoded}\n`);
         }
       });
       if (globalThis.process.env.HOME_WORKER_INITIAL_MESSAGES) {
