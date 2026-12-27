@@ -8396,21 +8396,28 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         this._privBuf = null;
         this._pub = null;
         this._pubBuf = null;
+        this._pubDirty = false;
         this.verifyError = 0;
       }
       generateKeys(encoding) {
+        if (this._priv !== null && this._pubBuf !== null && !this._pubDirty) {
+          return fmtDhOut(this._pubBuf, encoding);
+        }
         const len = Math.max(1, this._primeBuf.length);
-        const privBytes = cryptoApi.randomBytes(len);
-        let priv = bytesToBigInt(privBytes) % (this._prime - 2n);
-        if (priv < 2n) priv = 2n;
-        this._priv = priv;
-        this._privBuf = bigIntToBuffer(priv, len);
-        this._pub = modPowBig(this._gen, priv, this._prime);
+        if (this._priv === null) {
+          const privBytes = cryptoApi.randomBytes(len);
+          let priv = bytesToBigInt(privBytes) % (this._prime - 2n);
+          if (priv < 2n) priv = 2n;
+          this._priv = priv;
+          this._privBuf = bigIntToBuffer(priv, len);
+        }
+        this._pub = modPowBig(this._gen, this._priv, this._prime);
         this._pubBuf = bigIntToBuffer(this._pub, len);
+        this._pubDirty = false;
         return fmtDhOut(this._pubBuf, encoding);
       }
       computeSecret(otherPublicKey, inputEncoding, outputEncoding) {
-        if (this._priv === null) throw new Error('Private key is not set');
+        if (this._priv === null) throw Object.assign(new Error('Private key is not set'), { code: 'ERR_CRYPTO_INVALID_STATE' });
         const otherBuf = toDhBuf(otherPublicKey, inputEncoding);
         const otherPub = bytesToBigInt(otherBuf);
         if (otherPub <= 1n || otherPub >= this._prime - 1n) {
@@ -8423,21 +8430,23 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       getPrime(encoding) { return fmtDhOut(this._primeBuf, encoding); }
       getGenerator(encoding) { return fmtDhOut(this._genBuf, encoding); }
       getPublicKey(encoding) {
-        if (!this._pubBuf) throw new Error('No public key - did you forget to generate one?');
+        if (!this._pubBuf) throw Object.assign(new Error('No public key - did you forget to generate one?'), { code: 'ERR_CRYPTO_INVALID_STATE' });
         return fmtDhOut(this._pubBuf, encoding);
       }
       getPrivateKey(encoding) {
-        if (!this._privBuf) throw new Error('No private key - did you forget to generate one?');
+        if (!this._privBuf) throw Object.assign(new Error('No private key - did you forget to generate one?'), { code: 'ERR_CRYPTO_INVALID_STATE' });
         return fmtDhOut(this._privBuf, encoding);
       }
       setPublicKey(key, encoding) {
         this._pubBuf = toDhBuf(key, encoding);
         this._pub = bytesToBigInt(this._pubBuf);
+        this._pubDirty = false;
         return this;
       }
       setPrivateKey(key, encoding) {
         this._privBuf = toDhBuf(key, encoding);
         this._priv = bytesToBigInt(this._privBuf);
+        this._pubDirty = true;
         return this;
       }
     }

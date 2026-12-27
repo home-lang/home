@@ -2887,7 +2887,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (flag !== undefined && flag !== 'r') {
           return readWithCustomFlagSync(pathStr, flag, enc);
         }
-        const data = await origPReadFile.call(this, pathStr, rest);
+        let data;
+        if (pathStr.startsWith('/proc/') || pathStr.startsWith('/sys/')) {
+          const fd = fs.openSync(pathStr, 'r');
+          try { data = formatReadResult(readAllFromFdSync(fd), enc); }
+          finally { try { fs.closeSync(fd); } catch {} }
+          await Promise.resolve();
+          if (signal && signal.aborted) throw makeFsAbortError(signal);
+          return data;
+        }
+        data = await origPReadFile.call(this, pathStr, rest);
         if (signal && signal.aborted) throw makeFsAbortError(signal);
         if (enc && !isUtf8Enc(enc) && enc !== 'buffer') return Buffer.from(data).toString(enc);
         return data;
