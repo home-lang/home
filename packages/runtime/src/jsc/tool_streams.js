@@ -392,6 +392,11 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     const state = readers.get(stream);
     if (!state.eof || state.queue.length || !state.demand || state.endEmitted || life(stream).destroyed)
       return;
+    if (isTestMode && state.notified && stream.listenerCount('readable') > 0) {
+      state.notified = false;
+      stream.emit('readable');
+      if (life(stream).destroyed) return;
+    }
     state.endEmitted = true;
     stream.emit('end');
     const writer = writers.get(stream);
@@ -1619,13 +1624,27 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     }
     const source = this;
     const srcState = readers.get(source);
+    let unpiped = false;
     function ondata(chunk) {
-      if (typeof destination.write === 'function' && destination.write(chunk) === false) {
+      let ret;
+      try {
+        ret = typeof destination.write === 'function' ? destination.write(chunk) : true;
+      } catch (er) {
+        if (isTestMode) {
+          if (typeof destination.destroy === 'function') destination.destroy(er);
+          else onerror(er);
+          return;
+        }
+        throw er;
+      }
+      if (ret === false && !unpiped) {
         if (isTestMode && srcState) srcState.awaitDrain.add(destination);
+        if (isTestMode && typeof destination.once === 'function') destination.once('drain', ondrain);
         source.pause();
       }
     }
     function ondrain() {
+      if (unpiped) return;
       if (isTestMode && srcState) {
         srcState.awaitDrain.delete(destination);
         if (srcState.awaitDrain.size > 0) return;
@@ -1654,6 +1673,8 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       source.unpipe(destination);
     }
     function cleanup() {
+      if (unpiped) return;
+      unpiped = true;
       source.removeListener('data', ondata);
       source.removeListener('end', onend);
       if (typeof destination.removeListener === 'function') {
@@ -1670,9 +1691,13 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
           links.splice(index, 1);
         if (isTestMode && links.length === 0) {
           if (srcState) {
-            srcState.flowing = false;
-            if (!srcState.eof && !srcState.reading && srcState.length < srcState.highWaterMark) {
-              maybeReadMore(source);
+            if (source.listenerCount('data') > 0 && srcState.awaitDrain.size === 0 && srcState.flowing === false) {
+              source.resume();
+            } else if (source.listenerCount('data') === 0) {
+              srcState.flowing = false;
+              if (!srcState.eof && !srcState.reading && srcState.length < srcState.highWaterMark) {
+                maybeReadMore(source);
+              }
             }
           }
         } else if (isTestMode && srcState && srcState.awaitDrain.size === 0 && srcState.flowing === false) {
@@ -1687,7 +1712,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       pipes.set(source, []);
     pipes.get(source).push(link);
     if (typeof destination.on === 'function') {
-      destination.on('drain', ondrain);
+      if (!isTestMode) destination.on('drain', ondrain);
       destination.on('error', onerror);
       destination.once('close', onclose);
       destination.once('finish', onfinish);
@@ -1695,7 +1720,15 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     source.once('end', onend);
     source.on('data', ondata);
     if (typeof destination.emit === 'function') destination.emit('pipe', source);
-    source.resume();
+    if (isTestMode && srcState && srcState.endEmitted) {
+      onend();
+    } else if (isTestMode && destination.writableNeedDrain === true) {
+      if (srcState) srcState.awaitDrain.add(destination);
+      if (typeof destination.once === 'function') destination.once('drain', ondrain);
+      source.pause();
+    } else {
+      source.resume();
+    }
     return destination;
   };
   Readable.prototype.unpipe = function(destination) {
