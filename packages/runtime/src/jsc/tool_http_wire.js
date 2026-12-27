@@ -560,6 +560,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     }
 
     assignSocket(socket) {
+      if (this.socket) {
+        throw makeErr('ERR_HTTP_SOCKET_ASSIGNED', 'ServerResponse has already been assigned a socket');
+      }
       this.socket = socket;
       this.connection = socket;
       if (socket) socket._httpMessage = this;
@@ -801,15 +804,32 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           if (!this.socket || this.socket.destroyed || typeof this.socket.setTimeout !== 'function') return;
           if (!this._sockTimeoutAttached) {
             this._sockTimeoutAttached = true;
-            this.socket.on('timeout', this._onSockTimeout);
+            if (typeof this.socket.on === 'function') this.socket.on('timeout', this._onSockTimeout);
           }
           this.socket.setTimeout(msecs);
         };
-        if (this.socket.connecting) {
+        if (this.socket.connecting && typeof this.socket.once === 'function') {
           this.socket.once('connect', () => { if (!this.destroyed) applyTimeout(); });
         } else {
           applyTimeout();
         }
+      } else {
+        this.once('socket', (sock) => {
+          if (!this.destroyed && sock && typeof sock.setTimeout === 'function') {
+            if (!this._onSockTimeout) {
+              this._onSockTimeout = () => {
+                if (this._timeoutEmitted) return;
+                this._timeoutEmitted = true;
+                this.emit('timeout');
+              };
+            }
+            if (!this._sockTimeoutAttached) {
+              this._sockTimeoutAttached = true;
+              if (typeof sock.on === 'function') sock.on('timeout', this._onSockTimeout);
+            }
+            sock.setTimeout(msecs);
+          }
+        });
       }
       return this;
     }
@@ -3569,7 +3589,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     },
     setGlobalProxyFromEnv(proxyEnv) {
       const envObj = proxyEnv === undefined ? (globalThis.process ? globalThis.process.env : {}) : proxyEnv;
-      if (envObj === null || typeof envObj !== 'object') {
+      if (envObj === null || typeof envObj !== 'object' || Array.isArray(envObj)) {
         throw makeErr('ERR_INVALID_ARG_TYPE', 'The "proxyEnv" argument must be of type object.', TypeError);
       }
       for (const k of ['http_proxy', 'HTTP_PROXY', 'https_proxy', 'HTTPS_PROXY']) {

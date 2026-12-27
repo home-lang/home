@@ -23993,13 +23993,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
 
     // #533: Strict RFC 7540 header validation
-    function validateH2Headers(headers, isResponse) {
+    function validateH2Headers(headers, isResponse, strictSingleValue = true) {
       if (!headers || typeof headers !== 'object') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'Headers must be an object', TypeError);
       }
       const pseudo = {};
       const regular = {};
       for (const key of Object.keys(headers)) {
+        if (key === '') continue;
         const val = headers[key];
         if (val === undefined) continue;
         if (key.startsWith(':')) {
@@ -24031,6 +24032,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           throw nodeErr('ERR_HTTP2_INVALID_CONNECTION_HEADERS', 'Only "trailers" is allowed for the "te" header in HTTP/2', TypeError);
         }
         if (
+          strictSingleValue &&
           (lowerKey === 'content-length' || lowerKey === 'age' || lowerKey === 'authorization' ||
             lowerKey === 'content-type' || lowerKey === 'etag' || lowerKey === 'expires' ||
             lowerKey === 'from' || lowerKey === 'host' || lowerKey === 'if-modified-since' ||
@@ -24146,6 +24148,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         Object.defineProperty(out, '_sentHeadersPreserveCase', { value: sent, enumerable: false, configurable: true });
       } else if (headers && typeof headers === 'object') {
         for (const k of Object.keys(headers)) {
+          if (k === '') continue;
           if (headers[k] !== undefined) out[k] = headers[k];
         }
       }
@@ -24454,7 +24457,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         delete normIn._sentHeadersPreserveCase;
         const merged = Object.assign({ ':status': 200 }, normIn);
         if (headers && Array.isArray(headers[sensitiveHeaders])) merged[sensitiveHeaders] = headers[sensitiveHeaders];
-        const validated = validateH2Headers(merged, true);
+        const strictSingle = !this.session || this.session._strictSingleValueFields !== false;
+        const validated = validateH2Headers(merged, true, strictSingle);
         if (!isRawArr && opts._sendDate !== false && validated.date === undefined) validated.date = new Date().toUTCString();
         const statusCode = Number(validated[':status']);
         const reqMethod = this._requestHeaders && this._requestHeaders[':method'];
@@ -24981,6 +24985,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.localSettings = Object.assign(getDefaultSettings(), opts.settings || {});
         this._explicitSettings = opts.settings && typeof opts.settings === 'object' ? opts.settings : null;
         this._maxSettings = typeof opts.maxSettings === 'number' && opts.maxSettings >= 0 ? opts.maxSettings : 32;
+        this._strictSingleValueFields = opts.strictSingleValueFields !== false;
         this._maxSendHeaderBlockLength = typeof opts.maxSendHeaderBlockLength === 'number' && opts.maxSendHeaderBlockLength >= 0 ? opts.maxSendHeaderBlockLength : Infinity;
         this._maxOutstandingPings = typeof opts.maxOutstandingPings === 'number' && opts.maxOutstandingPings >= 0 ? opts.maxOutstandingPings : 10;
         this.remoteSettings = getDefaultSettings();
@@ -25412,7 +25417,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         for (const dk of Object.keys(defaults)) {
           if (mergedRaw[dk] === undefined) mergedRaw[dk] = defaults[dk];
         }
-        const validated = validateH2Headers(mergedRaw, false);
+        const validated = validateH2Headers(mergedRaw, false, this._strictSingleValueFields !== false);
         const rawPath = validated[':path'];
         if (typeof rawPath === 'string' && /[\x00-\x20\x7f]/.test(rawPath)) {
           const id = this._nextStreamId;
