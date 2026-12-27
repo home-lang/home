@@ -27115,6 +27115,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           normHeaders = Object.create(null);
           for (const [k, v] of Object.entries(headers)) {
             const lk = String(k).toLowerCase();
+            if (lk.startsWith(':')) {
+              throw nodeErr('ERR_HTTP2_INVALID_PSEUDOHEADER', `"${k}" is an invalid pseudoheader or is used incorrectly`);
+            }
             if (Array.isArray(v)) {
               for (const item of v) rawPairs.push(lk, String(item));
             } else if (v !== undefined) {
@@ -27129,9 +27132,30 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }
         }
         const validated = validateH2Headers(normHeaders, true);
+        const hdrBlock = encodeHeaderBlock(validated, rawPairs);
+        const maxHdrList = (this.session && this.session.remoteSettings && typeof this.session.remoteSettings.maxHeaderListSize === 'number')
+          ? this.session.remoteSettings.maxHeaderListSize
+          : 65535;
+        if (hdrBlock.length > maxHdrList) {
+          this._trailersSent = true;
+          this.rstCode = HTTP2_CONSTANTS.NGHTTP2_FRAME_SIZE_ERROR;
+          const rstPayload = Buffer.alloc(4);
+          rstPayload.writeUInt32BE(HTTP2_CONSTANTS.NGHTTP2_FRAME_SIZE_ERROR, 0);
+          this.session._sendFrame(FRAME_RST_STREAM, 0, this.id, rstPayload);
+          this.closed = true;
+          this.destroyed = true;
+          this.session._streams.delete(this.id);
+          const streamErr = nodeErr('ERR_HTTP2_STREAM_ERROR', 'Stream closed with error code NGHTTP2_FRAME_SIZE_ERROR');
+          queueMicrotask(() => {
+            this.emit('frameError', FRAME_HEADERS, HTTP2_CONSTANTS.NGHTTP2_FRAME_SIZE_ERROR, this.id);
+            if (this.listenerCount('error') > 0) this.emit('error', streamErr);
+            this.emit('close');
+          });
+          return;
+        }
         this._trailersSent = true;
         this.sentTrailers = validated;
-        this.session._sendFrame(FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, this.id, encodeHeaderBlock(validated, rawPairs));
+        this.session._sendFrame(FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, this.id, hdrBlock);
         this._endRequested = true;
         this._sentEndData = true;
         this._maybeClose();
@@ -27140,6 +27164,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof opts === 'function') { cb = opts; opts = {}; }
         if (typeof cb !== 'function') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+        }
+        if (this._isPush) {
+          throw nodeErr('ERR_HTTP2_NESTED_PUSH', 'A push stream cannot be pushed from a push stream');
         }
         if (!this.pushAllowed || !this.session || this.session.destroyed) {
           throw nodeErr('ERR_HTTP2_PUSH_DISABLED', 'HTTP/2 client has disabled push streams');
@@ -27864,6 +27891,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._maxSettings = typeof opts.maxSettings === 'number' && opts.maxSettings >= 0 ? opts.maxSettings : 32;
         this._maxOutstandingSettings = typeof opts.maxOutstandingSettings === 'number' && opts.maxOutstandingSettings >= 0 ? opts.maxOutstandingSettings : 10;
         this._maxSessionInvalidFrames = typeof opts.maxSessionInvalidFrames === 'number' && opts.maxSessionInvalidFrames >= 0 ? opts.maxSessionInvalidFrames : 1000;
+        this._maxReservedRemoteStreams = typeof opts.maxReservedRemoteStreams === 'number' && opts.maxReservedRemoteStreams >= 0 ? opts.maxReservedRemoteStreams : 200;
         this._invalidFrames = 0;
         this._processingFrames = false;
         this._pendingSettingsAckCount = 1;
@@ -28182,6 +28210,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               }
               return;
             }
+            if (headers[':status'] !== undefined) {
+              this._invalidFrames++;
+              const rstPayload = Buffer.alloc(4);
+              rstPayload.writeUInt32BE(HTTP2_CONSTANTS.NGHTTP2_PROTOCOL_ERROR, 0);
+              this._sendFrame(FRAME_RST_STREAM, 0, streamId, rstPayload);
+              if (this._invalidFrames >= this._maxSessionInvalidFrames) {
+                const tooManyErr = nodeErr('ERR_HTTP2_TOO_MANY_INVALID_FRAMES', 'Too many invalid HTTP/2 frames');
+                this.destroy(tooManyErr, HTTP2_CONSTANTS.NGHTTP2_ENHANCE_YOUR_CALM);
+              }
+              return;
+            }
             const maxPairs = this._maxHeaderListPairs || 128;
             const pairCount = rawHeaders.length >>> 1;
             const maxHdrSize = this.localSettings && typeof this.localSettings.maxHeaderListSize === 'number'
@@ -28259,6 +28298,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (type === FRAME_PUSH_PROMISE) {
           if (payload.length < 4) { this.goaway(HTTP2_CONSTANTS.NGHTTP2_FRAME_SIZE_ERROR); return; }
           const promisedId = payload.readUInt32BE(0) & 0x7fffffff;
+          let reservedCount = 0;
+          for (const s of this._streams.values()) {
+            if (s._isPush && !s.closed && !s.destroyed) reservedCount++;
+          }
+          if (reservedCount >= this._maxReservedRemoteStreams) {
+            const rstPayload = Buffer.alloc(4);
+            rstPayload.writeUInt32BE(HTTP2_CONSTANTS.NGHTTP2_CANCEL, 0);
+            this._sendFrame(FRAME_RST_STREAM, 0, promisedId, rstPayload);
+            return;
+          }
           let promisedHeaders;
           try { promisedHeaders = decodeHeaderBlock(payload.subarray(4)); } catch {
             this.goaway(HTTP2_CONSTANTS.NGHTTP2_COMPRESSION_ERROR);
@@ -28482,6 +28531,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             badStream.emit('close');
           });
           return badStream;
+        }
+        if (this._nextStreamId > 0x7fffffff || this._nextStreamId < 0) {
+          const outStream = new ClientHttp2Stream(this, undefined);
+          outStream.closed = true;
+          outStream.destroyed = true;
+          const outErr = nodeErr('ERR_HTTP2_OUT_OF_STREAMS', 'No stream ID is available because maximum stream ID has been reached');
+          queueMicrotask(() => {
+            if (outStream.listenerCount('error') > 0) outStream.emit('error', outErr);
+            outStream.emit('close');
+          });
+          return outStream;
         }
         const id = this._nextStreamId;
         this._nextStreamId += 2;
