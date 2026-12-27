@@ -23939,22 +23939,288 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     builtins['inspector/promises'] = builtins['node:inspector/promises'] = inspectorPromisesMod;
   }
   if (!builtins.repl) {
-    class REPLServer extends EventEmitter {}
+    const REPL_MODE_SLOPPY = Symbol('repl-sloppy');
+    const REPL_MODE_STRICT = Symbol('repl-strict');
+    const defaultWriter = function writer(val) {
+      if (builtins.util && typeof builtins.util.inspect === 'function') {
+        return builtins.util.inspect(val, writer.options);
+      }
+      return String(val);
+    };
+    defaultWriter.options = { showProxy: true, colors: false };
+
+    class REPLServer extends EventEmitter {
+      constructor(prompt, streamArg, evalFn, useGlobal, ignoreUndefined, replMode) {
+        super();
+        let opts = {};
+        if (prompt && typeof prompt === 'object') {
+          opts = prompt;
+        } else {
+          if (typeof prompt === 'string') opts.prompt = prompt;
+          if (streamArg) opts.input = streamArg;
+          if (typeof evalFn === 'function') opts.eval = evalFn;
+          if (useGlobal !== undefined) opts.useGlobal = useGlobal;
+          if (ignoreUndefined !== undefined) opts.ignoreUndefined = ignoreUndefined;
+          if (replMode !== undefined) opts.replMode = replMode;
+        }
+        this._prompt = opts.prompt !== undefined ? String(opts.prompt) : '> ';
+        this.input = opts.input || (globalThis.process ? globalThis.process.stdin : null);
+        this.output = opts.output || (opts.input && typeof opts.input.write === 'function' ? opts.input : (globalThis.process ? globalThis.process.stdout : null));
+        this.terminal = opts.terminal !== undefined ? Boolean(opts.terminal) : Boolean(this.output && this.output.isTTY);
+        this.useColors = opts.useColors !== undefined ? Boolean(opts.useColors) : this.terminal;
+        this.useGlobal = Boolean(opts.useGlobal);
+        this.ignoreUndefined = Boolean(opts.ignoreUndefined);
+        this.replMode = opts.replMode || REPL_MODE_SLOPPY;
+        this.breakEvalOnSigint = Boolean(opts.breakEvalOnSigint);
+        this.writer = typeof opts.writer === 'function' ? opts.writer : defaultWriter;
+        this.lines = [];
+        this.lines.level = [];
+        this.history = [];
+        this.editorMode = false;
+        this.closed = false;
+        this._buf = '';
+        this.commands = Object.create(null);
+        this.eval = typeof opts.eval === 'function' ? opts.eval : (code, context, filename, cb) => {
+          const src = this.replMode === REPL_MODE_STRICT ? `'use strict';\n${code}` : code;
+          try {
+            const vmMod = builtins.vm;
+            let result;
+            if (this.useGlobal) {
+              result = vmMod && typeof vmMod.runInThisContext === 'function' ? vmMod.runInThisContext(src, { filename }) : (0, eval)(src);
+            } else if (vmMod && typeof vmMod.runInContext === 'function') {
+              result = vmMod.runInContext(src, context, { filename });
+            } else {
+              result = (0, eval)(src);
+            }
+            cb(null, result);
+          } catch (err) {
+            cb(err);
+          }
+        };
+        this.context = this.createContext();
+        this.defineCommand('help', {
+          help: 'Print this help message',
+          action: () => {
+            const lines = Object.keys(this.commands).sort().map((k) => `.${k}    ${this.commands[k].help || ''}`);
+            if (this.output && typeof this.output.write === 'function') this.output.write(lines.join('\n') + '\n');
+            this.displayPrompt();
+          },
+        });
+        this.defineCommand('break', {
+          help: 'Sometimes you get stuck, this gets you out',
+          action: () => { this._buf = ''; this.displayPrompt(); },
+        });
+        this.defineCommand('clear', {
+          help: 'Break, and also clear the local context',
+          action: () => { this._buf = ''; this.resetContext(); this.displayPrompt(); },
+        });
+        this.defineCommand('exit', {
+          help: 'Exit the REPL',
+          action: () => { this.close(); },
+        });
+        this.defineCommand('save', {
+          help: 'Save all evaluated commands in this REPL session to a file',
+          action: (file) => {
+            if (file && builtins.fs && typeof builtins.fs.writeFileSync === 'function') {
+              try {
+                builtins.fs.writeFileSync(file.trim(), this.lines.join('\n') + '\n');
+                if (this.output && typeof this.output.write === 'function') this.output.write(`Session saved to: ${file.trim()}\n`);
+              } catch (e) {
+                if (this.output && typeof this.output.write === 'function') this.output.write(`Failed to save: ${e.message}\n`);
+              }
+            }
+            this.displayPrompt();
+          },
+        });
+        this.defineCommand('load', {
+          help: 'Load JS from a file into the REPL session',
+          action: (file) => {
+            if (file && builtins.fs && typeof builtins.fs.readFileSync === 'function') {
+              try {
+                const content = builtins.fs.readFileSync(file.trim(), 'utf8');
+                for (const l of content.split(/\r?\n/)) this._onLine(l);
+              } catch (e) {
+                if (this.output && typeof this.output.write === 'function') this.output.write(`Failed to load: ${e.message}\n`);
+              }
+            }
+            this.displayPrompt();
+          },
+        });
+
+        this._pendingChunk = '';
+        this._onInputData = (chunk) => {
+          if (this.closed) return;
+          this._pendingChunk += String(chunk);
+          let idx;
+          while ((idx = this._pendingChunk.indexOf('\n')) !== -1) {
+            const line = this._pendingChunk.slice(0, idx).replace(/\r$/, '');
+            this._pendingChunk = this._pendingChunk.slice(idx + 1);
+            this._onLine(line);
+          }
+        };
+        this._onInputEnd = () => {
+          if (this._pendingChunk.length > 0) {
+            const rem = this._pendingChunk;
+            this._pendingChunk = '';
+            this._onLine(rem);
+          }
+          this.close();
+        };
+        if (this.input && typeof this.input.on === 'function') {
+          this.input.on('data', this._onInputData);
+          this.input.on('end', this._onInputEnd);
+        }
+        this.displayPrompt();
+      }
+      createContext() {
+        if (this.useGlobal) return globalThis;
+        const vmMod = builtins.vm;
+        const ctx = vmMod && typeof vmMod.createContext === 'function' ? vmMod.createContext({}) : {};
+        ctx._ = undefined;
+        ctx._error = undefined;
+        return ctx;
+      }
+      resetContext() {
+        this.context = this.createContext();
+        this.emit('reset', this.context);
+      }
+      defineCommand(keyword, cmd) {
+        if (typeof cmd === 'function') cmd = { action: cmd };
+        else if (!cmd || typeof cmd.action !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "cmd.action" property must be of type function.', TypeError);
+        }
+        this.commands[String(keyword)] = cmd;
+      }
+      setPrompt(prompt) { this._prompt = String(prompt); }
+      getPrompt() { return this._prompt; }
+      displayPrompt(preserveCursor) {
+        void preserveCursor;
+        if (!this.closed && this.output && typeof this.output.write === 'function' && this._prompt) {
+          this.output.write(this._prompt);
+        }
+      }
+      write(data) {
+        if (!this.closed && data !== undefined && data !== null) this._onInputData(String(data));
+      }
+      pause() { if (this.input && typeof this.input.pause === 'function') this.input.pause(); return this; }
+      resume() { if (this.input && typeof this.input.resume === 'function') this.input.resume(); return this; }
+      setupHistory(historyPath, cb) {
+        if (typeof historyPath === 'function') { cb = historyPath; historyPath = ''; }
+        if (typeof cb === 'function') queueMicrotask(() => cb(null, this));
+      }
+      _onLine(line) {
+        if (this.closed) return;
+        this.emit('line', line);
+        const trimmed = line.trim();
+        if (trimmed.startsWith('.')) {
+          const spaceIdx = trimmed.indexOf(' ');
+          const cmdName = spaceIdx === -1 ? trimmed.slice(1) : trimmed.slice(1, spaceIdx);
+          const rest = spaceIdx === -1 ? '' : trimmed.slice(spaceIdx + 1).trim();
+          const cmd = this.commands[cmdName];
+          if (cmd && typeof cmd.action === 'function') {
+            cmd.action.call(this, rest);
+            return;
+          }
+          if (this.output && typeof this.output.write === 'function') this.output.write('Invalid REPL keyword\n');
+          this.displayPrompt();
+          return;
+        }
+        if (trimmed) this.lines.push(line);
+        const code = this._buf ? `${this._buf}\n${line}` : line;
+        if (!code.trim()) { this.displayPrompt(); return; }
+        this.eval(code + '\n', this.context, 'REPL', (err, value) => {
+          if (err) {
+            if (builtins.repl && builtins.repl.Recoverable && err instanceof builtins.repl.Recoverable) {
+              this._buf = code;
+              this.displayPrompt();
+              return;
+            }
+            this._buf = '';
+            try { this.context._error = err; } catch {}
+            if (this.output && typeof this.output.write === 'function') {
+              this.output.write(`Uncaught ${err && err.stack ? err.stack : String(err)}\n`);
+            }
+          } else {
+            this._buf = '';
+            try { this.context._ = value; } catch {}
+            if (!(this.ignoreUndefined && value === undefined)) {
+              if (this.output && typeof this.output.write === 'function') {
+                this.output.write(String(this.writer(value)) + '\n');
+              }
+            }
+          }
+          this.displayPrompt();
+        });
+      }
+      close() {
+        if (this.closed) return;
+        this.closed = true;
+        if (this.input && typeof this.input.removeListener === 'function') {
+          this.input.removeListener('data', this._onInputData);
+          this.input.removeListener('end', this._onInputEnd);
+        }
+        this.emit('close');
+        this.emit('exit');
+      }
+    }
     builtins.repl = builtins['node:repl'] = {
       REPLServer,
-      start() { return new REPLServer(); },
-      writer(val) { return String(val); },
-      REPL_MODE_SLOPPY: Symbol('repl-sloppy'),
-      REPL_MODE_STRICT: Symbol('repl-strict'),
+      start(prompt) { return new REPLServer(prompt); },
+      writer: defaultWriter,
+      REPL_MODE_SLOPPY,
+      REPL_MODE_STRICT,
+      builtinModules: (builtins.module && Array.isArray(builtins.module.builtinModules))
+        ? builtins.module.builtinModules.filter((m) => !m.startsWith('_'))
+        : [],
     };
   }
   if (!builtins.trace_events) {
+    const activeTracings = new Set();
+    class Tracing {
+      constructor(cats) {
+        this._categories = cats;
+        this._enabled = false;
+      }
+      get enabled() { return this._enabled; }
+      get categories() { return this._categories.join(','); }
+      enable() {
+        if (!this._enabled) {
+          this._enabled = true;
+          activeTracings.add(this);
+        }
+      }
+      disable() {
+        if (this._enabled) {
+          this._enabled = false;
+          activeTracings.delete(this);
+        }
+      }
+    }
     builtins.trace_events = builtins['node:trace_events'] = {
-      createTracing(opts = {}) {
-        const categories = Array.isArray(opts.categories) ? opts.categories.join(',') : '';
-        return { enabled: false, categories, enable() { this.enabled = true; }, disable() { this.enabled = false; } };
+      createTracing(opts) {
+        if (!opts || typeof opts !== 'object') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+        }
+        if (!Array.isArray(opts.categories)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.categories" property must be an instance of Array.', TypeError);
+        }
+        if (opts.categories.length === 0) {
+          throw nodeErr('ERR_TRACE_EVENTS_CATEGORY_REQUIRED', 'At least one category is required');
+        }
+        const cats = opts.categories.map((c) => {
+          if (typeof c !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.categories" items must be of type string.', TypeError);
+          return c;
+        });
+        return new Tracing(cats);
       },
-      getEnabledCategories() { return undefined; },
+      getEnabledCategories() {
+        if (activeTracings.size === 0) return undefined;
+        const cats = new Set();
+        for (const t of activeTracings) {
+          for (const c of t._categories) cats.add(c);
+        }
+        return Array.from(cats).join(',');
+      },
     };
   }
 
