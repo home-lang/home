@@ -419,7 +419,7 @@ const install_glue =
     \\    var p = globalThis.process;
     \\    if (origin === undefined) origin = "uncaughtException";
     \\    if (origin === "unhandledRejection") {
-    \\      try { if (p.emit("unhandledRejection", error, rejectedPromise)) return; }
+    \\      try { if (typeof p.emit === "function" && p.emit("unhandledRejection", error, rejectedPromise)) return; }
     \\      catch (handlerError) { error = handlerError; origin = "uncaughtException"; }
     \\      if (origin === "unhandledRejection" && !(error instanceof Error)) {
     \\        var text;
@@ -431,8 +431,10 @@ const install_glue =
     \\    }
     \\    var code = 1;
     \\    try {
-    \\      p.emit("uncaughtExceptionMonitor", error, origin);
-    \\      if (p.emit("uncaughtException", error, origin)) return;
+    \\      if (typeof p.emit === "function") {
+    \\        p.emit("uncaughtExceptionMonitor", error, origin);
+    \\        if (p.emit("uncaughtException", error, origin)) return;
+    \\      }
     \\    } catch (handlerError) {
     \\      error = handlerError;
     \\      code = 7;
@@ -445,7 +447,7 @@ const install_glue =
     \\      if (code !== 7) {
     \\        p.exitCode = code;
     \\        p._exiting = true;
-    \\        try { p.emit("exit", code); } catch (ignored) { void ignored; }
+    \\        try { if (typeof p.emit === "function") p.emit("exit", code); } catch (ignored) { void ignored; }
     \\        var requested = Number(p.exitCode);
     \\        if (Number.isFinite(requested)) code = Math.trunc(requested) & 255;
     \\      }

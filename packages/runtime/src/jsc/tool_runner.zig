@@ -1248,7 +1248,8 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             std.mem.startsWith(u8, command, "--tls-cipher-list") or
             std.mem.startsWith(u8, command, "--allow-") or
             std.mem.startsWith(u8, command, "--disable-proto") or
-            std.mem.startsWith(u8, command, "--input-type"))
+            std.mem.startsWith(u8, command, "--input-type") or
+            std.mem.startsWith(u8, command, "--v8-pool-size"))
         {
             try exec_argv.append(allocator, command);
         } else break;
@@ -1298,14 +1299,21 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             (std.mem.indexOf(u8, emitted, "await ") != null or
             std.mem.indexOf(u8, emitted, "await(") != null or
             std.mem.indexOf(u8, emitted, "await\n") != null);
+        const eval_prelude =
+            "for (const _m of ['assert','async_hooks','buffer','child_process','cluster','constants','crypto','dgram','diagnostics_channel','dns','domain','events','fs','http','http2','https','inspector','module','net','os','path','perf_hooks','punycode','querystring','readline','repl','stream','string_decoder','timers','tls','tty','url','util','v8','vm','wasi','worker_threads','zlib']) {" ++
+            " if (!(_m in globalThis)) Object.defineProperty(globalThis, _m, { configurable: true, enumerable: false, get() { const v = require('node:' + _m); Object.defineProperty(globalThis, _m, { value: v, writable: true, configurable: true, enumerable: false }); return v; } });" ++
+            " }\n";
         var wrapped_eval: ?[]u8 = null;
         defer if (wrapped_eval) |w| allocator.free(w);
         const eval_source = if (needs_top_level_await) blk: {
             wrapped_eval = try std.fmt.allocPrint(
                 allocator,
-                "(async () => {{\n{s}\n}})().catch((e) => {{ console.error(e); if (typeof process !== 'undefined') process.exitCode = 1; }});\n",
-                .{emitted},
+                "{s}(async () => {{\n{s}\n}})().catch((e) => {{ console.error(e); if (typeof process !== 'undefined') process.exitCode = 1; }});\n",
+                .{ eval_prelude, emitted },
             );
+            break :blk wrapped_eval.?;
+        } else if (!is_explicit_eval) blk: {
+            wrapped_eval = try std.fmt.allocPrint(allocator, "{s}{s}", .{ eval_prelude, emitted });
             break :blk wrapped_eval.?;
         } else emitted;
         const argv = [_][]const u8{ "home", "eval" };
