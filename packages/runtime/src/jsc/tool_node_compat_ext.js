@@ -8024,6 +8024,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.exitedAfterDisconnect = undefined;
         this._state = 'none';
       }
+      get state() {
+        return this._state;
+      }
       isDead() {
         return !this.process || this.process.exitCode !== null || this.process.signalCode !== null;
       }
@@ -8031,7 +8034,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return Boolean(this.process && this.process.connected);
       }
       send(message, sendHandle, options, callback) {
-        if (!this.process || typeof this.process.send !== 'function') return false;
+        let cb = callback;
+        if (typeof sendHandle === 'function') cb = sendHandle;
+        else if (typeof options === 'function') cb = options;
+        if (!this.process || !this.process.connected || typeof this.process.send !== 'function') {
+          if (typeof cb === 'function') {
+            const err = nodeErr('ERR_IPC_CHANNEL_CLOSED', 'Channel closed');
+            process.nextTick(() => cb(err));
+          }
+          return false;
+        }
         const args = [message];
         if (arguments.length >= 2 && sendHandle !== undefined) args.push(sendHandle);
         if (arguments.length >= 3 && options !== undefined) args.push(options);
@@ -8089,7 +8101,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     clusterMod.Worker = ClusterWorker;
     clusterMod.SCHED_NONE = 1;
     clusterMod.SCHED_RR = 2;
-    clusterMod.schedulingPolicy = clusterMod.SCHED_RR;
+    const envSched = globalThis.process && globalThis.process.env ? globalThis.process.env.NODE_CLUSTER_SCHED_POLICY : undefined;
+    clusterMod.schedulingPolicy = envSched === 'none'
+      ? clusterMod.SCHED_NONE
+      : (envSched === 'rr' ? clusterMod.SCHED_RR : clusterMod.SCHED_RR);
     clusterMod.isWorker = isWorkerMode;
     clusterMod.isPrimary = !isWorkerMode;
     clusterMod.isMaster = !isWorkerMode;
@@ -8132,6 +8147,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       let initialized = false;
       clusterMod.setupPrimary = function setupPrimary(settings) {
         const s = settings && typeof settings === 'object' ? Object.assign({}, settings) : {};
+        if (s.schedulingPolicy !== undefined && s.schedulingPolicy !== clusterMod.SCHED_NONE && s.schedulingPolicy !== clusterMod.SCHED_RR) {
+          throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'settings.schedulingPolicy' is invalid. Received ${s.schedulingPolicy}`, TypeError);
+        }
+        if (s.inspectPort !== undefined && typeof s.inspectPort !== 'function') {
+          if (typeof s.inspectPort !== 'number') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "settings.inspectPort" property must be of type number or function.', TypeError);
+          }
+          if (!Number.isInteger(s.inspectPort) || s.inspectPort < 0 || s.inspectPort > 65535) {
+            throw nodeErr('ERR_OUT_OF_RANGE', `The value of "settings.inspectPort" is out of range. Received ${s.inspectPort}`, RangeError);
+          }
+        }
         if (Array.isArray(s.args)) s.args = s.args.slice();
         if (Array.isArray(s.execArgv)) s.execArgv = s.execArgv.slice();
         const defaults = {
@@ -8189,6 +8215,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (msg && typeof msg === 'object' && (msg.cmd === 'HOME_CLUSTER' || msg.cmd === 'NODE_CLUSTER')) {
             if (msg.act === 'online') emitOnline();
             else if (msg.act === 'suicide') worker.exitedAfterDisconnect = true;
+            else if (msg.act === 'listening') {
+              worker._state = 'listening';
+              worker.emit('listening', msg.address);
+              clusterMod.emit('listening', worker, msg.address);
+            }
             return;
           }
           worker.emit('message', msg, handle);
