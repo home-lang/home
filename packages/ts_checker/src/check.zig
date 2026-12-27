@@ -130847,7 +130847,9 @@ pub const Checker = struct {
                         }
                         if (self.class_instance_types.contains(class_name)) {
                             const type_arg_nodes = hir_mod.callTypeArgs(self.hir, node);
-                            if (type_arg_nodes.len == 0 and !self.class_constructor_sigs.contains(class_name)) {
+                            // `ret` already carries type arguments inferred
+                            // through an inherited constructor's parameters.
+                            if (type_arg_nodes.len == 0 and args.len == 0 and !self.class_constructor_sigs.contains(class_name)) {
                                 if (try self.instantiateGenericClassForNew(class_name, type_arg_nodes)) |generic_inst| {
                                     break :blk generic_inst;
                                 }
@@ -230672,6 +230674,25 @@ test "checker: typeof narrowing is operand order independent" {
     s.checker.setStrictFlags(.{ .strict_null_checks = true });
     try s.checker.checkSourceFile(s.root);
     try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.type_not_assignable));
+}
+
+test "checker: a generic subclass infers through its inherited constructor" {
+    const s = try newSetup(
+        \\class Base<T> { constructor(public v: T) {} }
+        \\class Sub<U> extends Base<U> {}
+        \\new Sub(1).v.toFixed();
+        \\const wrong: string = new Sub(1).v;
+        \\namespace N { export class Base2<T> { constructor(public v: T) {} static of() { return 1; } } }
+        \\class Qualified extends N.Base2<number> {}
+        \\new Qualified(1).v.toFixed(); Qualified.of().toFixed();
+        \\new Qualified("x");
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.type_not_assignable));
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.argument_type_mismatch));
+    try T.expectEqual(@as(usize, 2), s.checker.diagnostics.items.len);
 }
 
 test "checker: an unknown typeof name narrows to the object members" {
