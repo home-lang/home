@@ -602,7 +602,6 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       state.queue.unshift(value);
       state.length += state.objectMode ? 1 : (typeof value === 'string' ? value.length : value.byteLength);
       if (state.flowing) scheduleRead(this);
-      else notifyReadable(this);
       return state.length < state.highWaterMark;
     };
     Readable.prototype.wrap = function wrap(oldStream) {

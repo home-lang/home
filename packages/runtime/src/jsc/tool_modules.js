@@ -415,18 +415,54 @@
       return Module._resolveLookupPaths(moduleId(request), module);
     };
     localRequire.cache = Module._cache;
-    const defaultJsExt = function defaultJsExtension() {};
-    const defaultJsonExt = function defaultJsonExtension() {};
-    const defaultNodeExt = function defaultNodeExtension() {};
-    defaultJsExt.__homeDefaultExt = true;
-    defaultJsonExt.__homeDefaultExt = true;
-    defaultNodeExt.__homeDefaultExt = true;
     if (!Module._extensions) {
+      const stripBom = (s) => (s.charCodeAt(0) === 0xFEFF ? s.slice(1) : s);
+      const defaultJsExt = function defaultJsExtension(mod, filename) {
+        const content = builtins['node:fs'].readFileSync(filename, 'utf8');
+        mod._compile(stripBom(content), filename);
+      };
+      const defaultJsonExt = function defaultJsonExtension(mod, filename) {
+        const content = builtins['node:fs'].readFileSync(filename, 'utf8');
+        mod.exports = JSON.parse(stripBom(content));
+      };
+      const defaultNodeExt = function defaultNodeExtension(mod, filename) {
+        if (globalThis.process && typeof globalThis.process.dlopen === 'function') {
+          return globalThis.process.dlopen(mod, filename);
+        }
+        throw new Error(`dlopen(${filename}): native addons are not supported in this runtime`);
+      };
+      const defaultTsExt = function defaultTsExtension(mod, filename) {
+        const content = stripBom(builtins['node:fs'].readFileSync(filename, 'utf8'));
+        let compiled = content;
+        if (typeof rawTranspileVirtual === 'function') {
+          const virtPath = /\.(?:[cm]?ts|tsx)$/i.test(filename) ? filename : `${filename}.ts`;
+          const tr = rawTranspileVirtual(content, virtPath);
+          if (tr && !tr.error && typeof tr.source === 'string') {
+            if (tr.esModule) {
+              const rec = evaluateSync(graph(filename, parentPath(mod.parent)), false, mod.parent);
+              mod.exports = rec.builtin ? rec.exports : unwrapCjsModuleExports(rec, rec.module.exports);
+              return;
+            }
+            compiled = tr.source;
+          }
+        }
+        mod._compile(compiled, filename);
+      };
+      defaultJsExt.__homeDefaultExt = '.js';
+      defaultJsonExt.__homeDefaultExt = '.json';
+      defaultNodeExt.__homeDefaultExt = '.node';
+      defaultTsExt.__homeDefaultExt = '.ts';
       Module._extensions = Object.assign(Object.create(null), {
         '.js': defaultJsExt,
         '.json': defaultJsonExt,
         '.node': defaultNodeExt,
       });
+      if (isCompatMode()) {
+        Module._extensions['.ts'] = defaultTsExt;
+        Module._extensions['.cts'] = defaultTsExt;
+        Module._extensions['.mjs'] = defaultTsExt;
+        Module._extensions['.mts'] = defaultTsExt;
+      }
     }
     localRequire.extensions = Module._extensions;
     Object.defineProperty(localRequire, 'main', { get: function() {
@@ -1269,7 +1305,11 @@
     if (isCompatMode() && Module._extensions) {
       const regExt = findLongestRegisteredExtension(filename);
       const handler = Module._extensions[regExt];
-      if (typeof handler === 'function' && !handler.__homeDefaultExt) {
+      const isMatchingDefault = Boolean(handler && (
+        handler.__homeDefaultExt === regExt ||
+        (handler.__homeDefaultExt === '.ts' && (regExt === '.ts' || regExt === '.cts' || regExt === '.mjs' || regExt === '.mts'))
+      ));
+      if (typeof handler === 'function' && !isMatchingDefault) {
         const mod = new Module(filename, parent);
         mod.filename = filename;
         mod.paths = Module._nodeModulePaths(pathApi.dirname(filename));

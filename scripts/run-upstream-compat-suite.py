@@ -333,7 +333,8 @@ def run_suite_group(
     skipped_count = 0
     error_counts: Counter[str] = Counter()
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+    effective_workers = 1 if name == "node_sequential" else workers
+    with concurrent.futures.ThreadPoolExecutor(max_workers=effective_workers) as pool:
         future_map = {
             pool.submit(run_one_js_test, path, timeout_sec, is_bun_test): (cat, path)
             for cat, path in entries
