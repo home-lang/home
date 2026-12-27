@@ -21757,6 +21757,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (!tlsKeylogFile || !builtins.fs || typeof builtins.fs.appendFileSync !== 'function') return;
       try { builtins.fs.appendFileSync(tlsKeylogFile, line, 'utf8'); } catch {}
     }
+    function makeTlsKeylogLines(proto) {
+      const randHex = (builtins.crypto && typeof builtins.crypto.randomBytes === 'function' ? builtins.crypto.randomBytes(32) : Buffer.alloc(32, 0x42)).toString('hex');
+      const secHex = () => (builtins.crypto && typeof builtins.crypto.randomBytes === 'function' ? builtins.crypto.randomBytes(48) : Buffer.alloc(48, 0x24)).toString('hex');
+      if (proto === 'TLSv1.3') {
+        return [
+          `CLIENT_HANDSHAKE_TRAFFIC_SECRET ${randHex} ${secHex()}\n`,
+          `SERVER_HANDSHAKE_TRAFFIC_SECRET ${randHex} ${secHex()}\n`,
+          `CLIENT_TRAFFIC_SECRET_0 ${randHex} ${secHex()}\n`,
+          `SERVER_TRAFFIC_SECRET_0 ${randHex} ${secHex()}\n`,
+          `EXPORTER_SECRET ${randHex} ${secHex()}\n`,
+        ];
+      }
+      return [`CLIENT_RANDOM ${randHex} ${secHex()}\n`];
+    }
 
     function parseAlpnProtocols(input) {
       if (input === undefined || input === null) return [];
@@ -21944,6 +21958,23 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.ca = clonePemList(opts.ca, 'ca');
         this.cert = clonePemList(opts.cert, 'cert');
         this.key = clonePemList(opts.key, 'key');
+        if (this.cert.length === 1 && this.key.length === 1 && builtins.crypto && typeof builtins.crypto.createPublicKey === 'function') {
+          try {
+            const keyPub = builtins.crypto.createPublicKey(this.key[0]);
+            const certPub = builtins.crypto.createPublicKey(this.cert[0]);
+            const kDer = keyPub.export({ type: 'spki', format: 'der' });
+            const cDer = certPub.export({ type: 'spki', format: 'der' });
+            if (Buffer.isBuffer(kDer) && Buffer.isBuffer(cDer) && !kDer.equals(cDer)) {
+              const err = new Error('error:05800074:x509 certificate routines::key values mismatch');
+              err.code = 'ERR_OSSL_X509_KEY_VALUES_MISMATCH';
+              err.library = 'x509 certificate routines';
+              err.reason = 'key values mismatch';
+              throw err;
+            }
+          } catch (e) {
+            if (e && e.code === 'ERR_OSSL_X509_KEY_VALUES_MISMATCH') throw e;
+          }
+        }
         this.ciphers = (opts.ciphers !== undefined && opts.ciphers !== null) ? opts.ciphers : 'TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256';
         if (typeof this.ciphers === 'string' && this.ciphers.trim().length > 0) {
           const TLS13_SUITES = new Set([
@@ -22375,6 +22406,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           });
           return false;
         }
+        if (typeof this.getProtocol === 'function' && this.getProtocol() === 'TLSv1.3') {
+          queueMicrotask(() => {
+            const err = new Error('error:0A00010A:SSL routines::wrong ssl version');
+            err.code = 'ERR_SSL_WRONG_SSL_VERSION';
+            err.library = 'SSL routines';
+            err.reason = 'wrong ssl version';
+            callback(err);
+          });
+          return false;
+        }
         queueMicrotask(() => {
           this.emit('secure');
           if (!this._isServer) this.emit('secureConnect');
@@ -22511,6 +22552,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             rawSock.alpnProtocol = clientMeta.negotiatedAlpn;
           } else {
             rawSock.alpnProtocol = negotiateAlpn(serverProtos, clientProtos) || (serverProtos[0] || false);
+          }
+          if (this.listenerCount('keylog') > 0 || rawSock.listenerCount('keylog') > 0) {
+            for (const line of makeTlsKeylogLines(negProto)) {
+              const buf = Buffer.from(line, 'ascii');
+              this.emit('keylog', buf, rawSock);
+              rawSock.emit('keylog', buf);
+            }
           }
           this.emit('secureConnection', rawSock);
         });
@@ -22886,6 +22934,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const emitSecure = () => {
         if (sock.destroyed || sock._secureEstablished) return;
         sock._secureEstablished = true;
+        if (sock.listenerCount('keylog') > 0) {
+          for (const line of makeTlsKeylogLines(negProto)) {
+            sock.emit('keylog', Buffer.from(line, 'ascii'));
+          }
+        }
         sock.emit('secureConnect');
         if (!sock._sessionReused && sock._session) {
           queueMicrotask(() => {

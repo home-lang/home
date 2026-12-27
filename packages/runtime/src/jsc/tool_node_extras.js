@@ -4202,7 +4202,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
                   if (gn.tag === 0x82) {
                     const dns = Buffer.from(rawBytes).toString('utf8');
                     sanDns.push(dns);
-                    sanEntries.push(`DNS:${dns}`);
+                    const escapedDns = /[\x00-\x1f"\\,]/.test(dns) ? JSON.stringify(dns) : dns;
+                    sanEntries.push(`DNS:${escapedDns}`);
                   } else if (gn.tag === 0x87) {
                     const ip = x509FormatIp(rawBytes);
                     sanIps.push(ip);
