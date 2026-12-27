@@ -3212,6 +3212,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             const signal = validateAbortSignal(opts);
             if (signal && signal.aborted) throw makeFsAbortError(signal);
             const enc = typeof opts === 'string' ? validateEnc(opts) : (opts && typeof opts === 'object' ? validateEnc(opts.encoding) : null);
+            if (typeof p !== 'number' && !(p && typeof p === 'object' && typeof p.fd === 'number' && typeof p.writeFile === 'function')) {
+              const checkPath = toPath(p);
+              try {
+                const st = fs.statSync(checkPath);
+                if (st && typeof st.isDirectory === 'function' && st.isDirectory()) {
+                  const e = new Error(`EISDIR: illegal operation on a directory, open '${checkPath}'`);
+                  e.code = 'EISDIR';
+                  e.syscall = 'open';
+                  e.path = checkPath;
+                  e.errno = -21;
+                  throw e;
+                }
+              } catch (stErr) {
+                if (stErr && stErr.code === 'EISDIR') throw stErr;
+              }
+            }
             const resolvedData = await collectAsyncIterableWriteData(data, enc);
             if (signal && signal.aborted) throw makeFsAbortError(signal);
             const w = cleanWriteArgs(resolvedData, opts, true);
@@ -22353,11 +22369,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (opts.ecdhCurve !== undefined && opts.ecdhCurve !== null && typeof opts.ecdhCurve !== 'string') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.ecdhCurve" property must be of type string.${tlsRecv(opts.ecdhCurve)}`, TypeError);
         }
-        if (opts.privateKeyEngine !== undefined && opts.privateKeyEngine !== null && typeof opts.privateKeyEngine !== 'string') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.privateKeyEngine" property must be of type string.${tlsRecv(opts.privateKeyEngine)}`, TypeError);
-        }
-        if (opts.privateKeyIdentifier !== undefined && opts.privateKeyIdentifier !== null && typeof opts.privateKeyIdentifier !== 'string') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.privateKeyIdentifier" property must be of type string.${tlsRecv(opts.privateKeyIdentifier)}`, TypeError);
+        if (opts.privateKeyIdentifier !== undefined && opts.privateKeyIdentifier !== null) {
+          if (opts.privateKeyEngine === undefined || opts.privateKeyEngine === null) {
+            throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'options.privateKeyEngine' is invalid. Received ${opts.privateKeyEngine}`, TypeError);
+          }
+          if (typeof opts.privateKeyEngine !== 'string') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.privateKeyEngine" property must be of type string, null, or undefined.${tlsRecv(opts.privateKeyEngine)}`, TypeError);
+          }
+          if (typeof opts.privateKeyIdentifier !== 'string') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.privateKeyIdentifier" property must be of type string, null, or undefined.${tlsRecv(opts.privateKeyIdentifier)}`, TypeError);
+          }
         }
         if (opts.sessionTimeout !== undefined && opts.sessionTimeout !== null) {
           if (typeof opts.sessionTimeout !== 'number') {

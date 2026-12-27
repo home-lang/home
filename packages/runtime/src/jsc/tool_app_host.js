@@ -4630,7 +4630,7 @@
       stdinStream.readable = true;
       stdinStream._isRealHomeStdin = true;
       stdinStream._started = false;
-      stdinStream.isTTY = Boolean(globalThis.process.stdin && globalThis.process.stdin.isTTY);
+      stdinStream.isTTY = (globalThis.process.stdin && globalThis.process.stdin.isTTY) ? true : undefined;
       stdinStream.setRawMode = function () { return stdinStream; };
       stdinStream.ref = function () { return stdinStream; };
       stdinStream.unref = function () { return stdinStream; };

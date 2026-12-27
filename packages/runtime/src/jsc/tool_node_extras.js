@@ -6993,15 +6993,21 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         const peers = bcRegistry.get(s.name);
         if (!peers) return;
         const snapshot = Array.from(peers);
-        const cloned = typeof globalThis.structuredClone === 'function' ? globalThis.structuredClone(data) : data;
+        const cloneOne = () => {
+          if (data && typeof data === 'object' && typeof data[Symbol.for('home.cloneBlockList')] === 'function') {
+            return data[Symbol.for('home.cloneBlockList')]();
+          }
+          return typeof globalThis.structuredClone === 'function' ? globalThis.structuredClone(data) : data;
+        };
         for (const peer of snapshot) {
           const ps = bcState.get(peer);
           if (peer === this || !ps || ps.closed) continue;
+          const peerData = cloneOne();
           queueMicrotask(() => {
             if (ps.closed) return;
             const ev = typeof globalThis.MessageEvent === 'function'
-              ? new globalThis.MessageEvent('message', { data: cloned, origin: '', source: null })
-              : Object.assign(new Event('message'), { data: cloned, origin: '', source: null });
+              ? new globalThis.MessageEvent('message', { data: peerData, origin: '', source: null })
+              : Object.assign(new Event('message'), { data: peerData, origin: '', source: null });
             try { Object.defineProperty(ev, 'target', { value: peer, configurable: true }); } catch {}
             try { Object.defineProperty(ev, 'currentTarget', { value: peer, configurable: true }); } catch {}
             if (typeof ps.onmessage === 'function') ps.onmessage(ev);

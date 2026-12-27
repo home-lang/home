@@ -2639,6 +2639,11 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       static isBlockList(value) {
         return Boolean(value && typeof value === 'object' && Array.isArray(value[kBlockListRules]));
       }
+      [Symbol.for('home.cloneBlockList')]() {
+        const cloned = new BlockList();
+        cloned[kBlockListRules] = this[kBlockListRules].slice();
+        return cloned;
+      }
       addAddress(address, type = 'ipv4') {
         const parsed = resolveBlockListAddr(address, SocketAddressCtor && address instanceof SocketAddressCtor ? undefined : type, 'address');
         this[kBlockListRules].push({
