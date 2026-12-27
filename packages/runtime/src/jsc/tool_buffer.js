@@ -359,23 +359,33 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
       }
       fail('ERR_INVALID_ARG_TYPE', 'Buffer.concat requires Uint8Array entries', TypeError);
     }
+    const items = new Array(list.length);
     for (let i = 0; i < list.length; i++) {
-      if (!byteView(list[i])) {
+      const item = list[i];
+      if (!byteView(item)) {
         if (isTestMode) {
-          const item = list[i];
           const fmt = item === null ? ' Received null' : item === undefined ? ' Received undefined' : typeof item === 'string' ? ` Received type string ('${item}')` : typeof item === 'object' ? ` Received an instance of ${item.constructor && item.constructor.name || 'Object'}` : ` Received type ${typeof item} (${String(item)})`;
           fail('ERR_INVALID_ARG_TYPE', `The "list[${i}]" argument must be of type Buffer or Uint8Array.${fmt}`, TypeError);
         }
         fail('ERR_INVALID_ARG_TYPE', 'Buffer.concat requires Uint8Array entries', TypeError);
       }
+      items[i] = item;
     }
-    if (isTestMode && list.length === 0) return Buffer.alloc(0);
-    const size = length === undefined ? list.reduce(function(sum, item) {
-      return sum + item.length;
-    }, 0) : rangeIndex(length);
+    if (isTestMode && items.length === 0) return Buffer.alloc(0);
+    let size;
+    if (length === undefined) {
+      size = 0;
+      for (let i = 0; i < items.length; i++) size += items[i].length;
+    } else {
+      size = rangeIndex(length);
+    }
+    if (size > maxLength) {
+      fail('ERR_OUT_OF_RANGE', `JavaScriptCore typed arrays are currently limited to ${maxLength} bytes`, RangeError);
+    }
     const output = Buffer.alloc(size);
     let offset = 0;
-    for (const item of list) {
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
       if (item.length === 0) continue;
       const count = Math.min(item.length, size - offset);
       if (count <= 0) break;

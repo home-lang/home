@@ -83,10 +83,11 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     if (isViewA) {
       if (a.byteLength !== b.byteLength) return false;
       if (strictMode && a.constructor !== b.constructor) return false;
-      if (!strictMode && (a instanceof Float32Array || a instanceof Float64Array)) {
+      const isFloatView = a instanceof Float32Array || a instanceof Float64Array || (typeof Float16Array === 'function' && a instanceof Float16Array);
+      if (isFloatView) {
         if (a.length !== b.length) return false;
         for (let i = 0; i < a.length; i++) {
-          if (a[i] !== b[i] && !(Number.isNaN(a[i]) && Number.isNaN(b[i]))) return false;
+          if (strictMode ? !Object.is(a[i], b[i]) : a[i] !== b[i]) return false;
         }
       } else {
         const ua = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);

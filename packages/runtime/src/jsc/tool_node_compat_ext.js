@@ -31350,12 +31350,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return new Uint8Array(await this.arrayBuffer());
         };
       }
-      if (!builtins.buffer.Blob) builtins.buffer.Blob = globalThis.Blob;
-      if (builtins['node:buffer'] && !builtins['node:buffer'].Blob) builtins['node:buffer'].Blob = globalThis.Blob;
+      builtins.buffer.Blob = globalThis.Blob;
+      if (builtins['node:buffer']) builtins['node:buffer'].Blob = globalThis.Blob;
     }
     if (typeof globalThis.File === 'function') {
-      if (!builtins.buffer.File) builtins.buffer.File = globalThis.File;
-      if (builtins['node:buffer'] && !builtins['node:buffer'].File) builtins['node:buffer'].File = globalThis.File;
+      builtins.buffer.File = globalThis.File;
+      if (builtins['node:buffer']) builtins['node:buffer'].File = globalThis.File;
     }
   }
 
