@@ -181,7 +181,7 @@
     const listeners = curEvents ? curEvents[key] : undefined;
     if (!listeners || listeners.length === 0) {
       if (key === 'error') {
-        if (a1 instanceof Error) throw a1;
+        if (a1 instanceof Error || (typeof Error.isError === 'function' && Error.isError(a1))) throw a1;
         let msg = 'Unhandled error event';
         if (isTestMode) {
           if (argc < 2 || a1 === undefined) {

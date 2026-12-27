@@ -1706,7 +1706,7 @@ globalThis.__home_tool_inspect_factory = function(deps) {
       }
       if (code === 'o' || code === 'O') {
         const oOpts = code === 'o'
-          ? Object.assign({}, opts, { showHidden: true, showProxy: true })
+          ? Object.assign({ depth: 4 }, opts, { showHidden: true, showProxy: true })
           : opts;
         out += inspectorFn(args[next++], oOpts);
         i++;
@@ -1731,11 +1731,16 @@ globalThis.__home_tool_inspect_factory = function(deps) {
   }
 
   function formatUtilWithOptions(inspectOptions, ...args) {
-    return formatWithInspector(utilInspect, inspectOptions || {}, args, false);
+    if (typeof inspectOptions !== 'object' || inspectOptions === null) {
+      const err = new TypeError('The "inspectOptions" argument must be of type object.');
+      err.code = 'ERR_INVALID_ARG_TYPE';
+      throw err;
+    }
+    return formatWithInspector(utilInspect, inspectOptions, args, true);
   }
 
   function formatUtil(...args) {
-    return formatWithInspector(utilInspect, {}, args, false);
+    return formatWithInspector(utilInspect, {}, args, true);
   }
 
   // =========================================================================
