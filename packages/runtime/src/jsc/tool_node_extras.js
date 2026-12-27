@@ -2733,7 +2733,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     }
     const proto = urlObj.protocol ? (urlObj.protocol.endsWith(':') ? urlObj.protocol : urlObj.protocol + ':') : '';
     const isSlashProto = /^(?:http|https|ws|wss|ftp|gopher|file):$/i.test(proto);
-    const slashes = urlObj.slashes || (isSlashProto && (proto.toLowerCase() === 'file:' || (urlObj.host !== undefined && urlObj.host !== null) || (urlObj.hostname !== undefined && urlObj.hostname !== null))) ? '//' : '';
+    const slashes = urlObj.slashes || (isSlashProto && ((proto.toLowerCase() === 'file:' && urlObj.slashes !== null && urlObj.slashes !== false) || (urlObj.host !== undefined && urlObj.host !== null) || (urlObj.hostname !== undefined && urlObj.hostname !== null))) ? '//' : '';
     const auth = urlObj.auth ? encodeURIComponent(String(urlObj.auth)).replace(/%3A/i, ':') + '@' : '';
     let fmtHostname = urlObj.hostname || '';
     if (fmtHostname.includes(':') && !fmtHostname.startsWith('[')) fmtHostname = `[${fmtHostname}]`;
@@ -10082,9 +10082,16 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     }
 
     const isSubWorker = isSubWorkerInit;
+    let workerDataDecoded = false;
     let parsedWorkerData = null;
-    if (isSubWorker && globalThis.process.env.HOME_WORKER_DATA) {
-      try { parsedWorkerData = decodeWorkerVal(JSON.parse(globalThis.process.env.HOME_WORKER_DATA)); } catch {}
+    function getParsedWorkerData() {
+      if (!workerDataDecoded) {
+        workerDataDecoded = true;
+        if (isSubWorker && globalThis.process.env.HOME_WORKER_DATA) {
+          try { parsedWorkerData = decodeWorkerVal(JSON.parse(globalThis.process.env.HOME_WORKER_DATA)); } catch {}
+        }
+      }
+      return parsedWorkerData;
     }
     if (isSubWorker && globalThis.process.env.HOME_WORKER_ENV_DATA) {
       try {
@@ -10181,7 +10188,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       threadId: isSubWorker ? Number(globalThis.process.env.HOME_WORKER_THREAD_ID) : 0,
       threadName: isSubWorker ? (globalThis.process.env.HOME_WORKER_NAME || '') : '',
       parentPort,
-      workerData: parsedWorkerData,
+      get workerData() { return getParsedWorkerData(); },
       SHARE_ENV,
       resourceLimits: {},
       MessageChannel: WorkerMessageChannel,

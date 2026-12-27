@@ -12007,6 +12007,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           cleaned = true;
         }
         return {
+          stream: readable,
           async next() {
             while (true) {
               if (err !== null || readable.errored) {
@@ -12100,6 +12101,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
 
       return {
+        stream: readable,
         async next() {
           while (true) {
             if (err !== null) {
@@ -19521,6 +19523,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             if (v8m) {
               return { fn: v8m[1] || '', file: v8m[2] || '<anonymous>', ln: Number(v8m[3] || 0), col: Number(v8m[4] || 0) };
             }
+            if (/^[A-Za-z_$][\\w$ .]*$/.test(trimmed)) {
+              const fn = (trimmed === 'global code' || trimmed === 'eval code') ? '' : trimmed;
+              return { fn, file: '<anonymous>', ln: 0, col: 0 };
+            }
             return null;
           };
           const makeSite = (p) => ({
@@ -19545,7 +19551,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               const rawLines = raw.split('\\n');
               const sites = [];
               const formatted = [];
-              const firstIsHeader = rawLines.length > 0 && rawLines[0].indexOf('@') === -1 && !rawLines[0].startsWith('    at ');
+              const errName = (this && this.name) ? String(this.name) : 'Error';
+              const firstLine = rawLines.length > 0 ? rawLines[0] : '';
+              const firstIsHeader = firstLine === errName || firstLine.startsWith(errName + ':') || /^[A-Za-z_$][\\w$]*Error(?::|$)/.test(firstLine);
               const startIdx = firstIsHeader ? 1 : 0;
               for (let i = startIdx; i < rawLines.length; i++) {
                 const p = parseLine(rawLines[i]);
@@ -28820,6 +28828,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (!this._socketProxy && this._rawSocket) {
           const sess = this;
           const raw = this._rawSocket;
+          const blockedSocketProps = new Set([
+            'destroy', 'emit', 'end', 'pause', 'read', 'resume',
+            'write', 'setEncoding', 'setKeepAlive', 'setNoDelay',
+          ]);
+          const sessionForwardedProps = new Set(['setTimeout', 'ref', 'unref']);
+          const propOverrides = Object.create(null);
           const checkBound = () => {
             if (sess.closed || sess.destroyed) {
               throw nodeErr('ERR_HTTP2_SOCKET_UNBOUND', 'The socket has been disconnected from the HTTP/2 session');
@@ -28828,12 +28842,43 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           this._socketProxy = new Proxy(raw, {
             get(t, prop) {
               checkBound();
-              if (prop === 'setTimeout') return sess.setTimeout.bind(sess);
+              if (blockedSocketProps.has(prop)) {
+                throw nodeErr('ERR_HTTP2_NO_SOCKET_MANIPULATION', 'HTTP/2 sockets should not be directly manipulated (e.g. read and written)');
+              }
+              if (prop === 'writable' || prop === 'readable') {
+                if (prop in propOverrides) return propOverrides[prop];
+                return Reflect.get(t, prop, t);
+              }
+              if (sessionForwardedProps.has(prop)) {
+                const sv = sess[prop];
+                return typeof sv === 'function' ? sv.bind(sess) : sv;
+              }
+              if (prop === '_handle') {
+                const h = Reflect.get(t, '_handle', t);
+                if (h && typeof h.hasRef === 'function') return h;
+                return Object.assign(h || {}, {
+                  hasRef() { return sess._refd !== false; },
+                });
+              }
               const v = Reflect.get(t, prop, t);
               return typeof v === 'function' ? v.bind(t) : v;
             },
             set(t, prop, val) {
               checkBound();
+              if (blockedSocketProps.has(prop)) {
+                throw nodeErr('ERR_HTTP2_NO_SOCKET_MANIPULATION', 'HTTP/2 sockets should not be directly manipulated (e.g. read and written)');
+              }
+              if (prop === 'writable' || prop === 'readable') {
+                propOverrides[prop] = Boolean(val);
+                return true;
+              }
+              if (sessionForwardedProps.has(prop)) {
+                sess[prop] = val;
+                return true;
+              }
+              if (prop === 'on' || prop === 'once') {
+                if (val === t[prop] || (typeof val === 'function' && val.name === `bound ${prop}`)) return true;
+              }
               t[prop] = val;
               return true;
             },
@@ -29555,12 +29600,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (inFlightOut >= maxConc) {
           if (!this._pendingOutRequests) this._pendingOutRequests = [];
           this._pendingOutRequests.push(sendHeadersNow);
-        } else if (this._processingFrames) {
+        } else if (this._rawSocket && this._rawSocket.connecting) {
+          stream._slotReserved = true;
+          this._scheduledOutStreams = (this._scheduledOutStreams || 0) + 1;
+          this._rawSocket.once('connect', () => queueMicrotask(sendHeadersNow));
+        } else {
           stream._slotReserved = true;
           this._scheduledOutStreams = (this._scheduledOutStreams || 0) + 1;
           queueMicrotask(sendHeadersNow);
-        } else {
-          sendHeadersNow();
         }
         if (endStream) {
           stream._endRequested = true;
