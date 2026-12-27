@@ -761,10 +761,13 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "options.host" property must be of type string.${fmtNetReceived(opts.host)}`, TypeError);
       }
       const host = opts.host || 'localhost';
-      if (opts.family !== undefined && opts.family !== 0 && opts.family !== 4 && opts.family !== 6) {
+      let rawFamily = opts.family;
+      if (rawFamily === 'IPv4') rawFamily = 4;
+      else if (rawFamily === 'IPv6') rawFamily = 6;
+      if (rawFamily !== undefined && rawFamily !== 0 && rawFamily !== 4 && rawFamily !== 6) {
         throw makeNodeError('ERR_INVALID_ARG_VALUE', `The property 'options.family' must be one of: 0, 4, 6. Received ${opts.family}`, TypeError);
       }
-      const family = opts.family === 4 || opts.family === 6 ? opts.family : 0;
+      const family = rawFamily === 4 || rawFamily === 6 ? rawFamily : 0;
       if (opts.hints !== undefined && typeof opts.hints !== 'number') {
         throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "options.hints" property must be of type number.${fmtNetReceived(opts.hints)}`, TypeError);
       }
@@ -915,12 +918,53 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       this._corked++;
     }
 
+    _writev(chunks, cb) {
+      if (!Array.isArray(chunks) || chunks.length === 0) {
+        if (typeof cb === 'function') cb(null);
+        return;
+      }
+      const bufs = [];
+      let totalLen = 0;
+      for (let i = 0; i < chunks.length; i++) {
+        const entry = chunks[i];
+        const b = toBytes(entry.chunk !== undefined ? entry.chunk : entry.buf, entry.encoding);
+        bufs.push(b);
+        totalLen += b.byteLength;
+      }
+      const combined = new Uint8Array(totalLen);
+      let off = 0;
+      for (let i = 0; i < bufs.length; i++) {
+        combined.set(bufs[i], off);
+        off += bufs[i].byteLength;
+      }
+      this._writeQueue.push({ buf: combined, cb });
+      if (!this.connecting && this._fd >= 0) {
+        this._flushWrites();
+        if (this._writeQueue.length > 0) scheduleBurst();
+      }
+    }
+
+    _flushCorkedQueue() {
+      if (this._writeQueue.length === 0) return;
+      const queued = this._writeQueue.splice(0);
+      const chunks = queued.map((item) => ({ chunk: item.buf, encoding: 'buffer' }));
+      const done = (err) => {
+        for (let i = 0; i < queued.length; i++) {
+          if (typeof queued[i].cb === 'function') queued[i].cb(err || null);
+        }
+      };
+      this._writev(chunks, done);
+    }
+
     uncork() {
       if (this._corked > 0) {
         this._corked--;
-        if (this._corked === 0 && !this.connecting && this._fd >= 0) {
-          this._flushWrites();
-          if (this._writeQueue.length > 0) scheduleBurst();
+        if (this._corked === 0) {
+          this._flushCorkedQueue();
+          if (!this.connecting && this._fd >= 0) {
+            this._flushWrites();
+            if (this._writeQueue.length > 0) scheduleBurst();
+          }
         }
       }
     }
@@ -1103,7 +1147,10 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       }
       this._writableEnded = true;
       this._wantEnd = true;
-      if (this._corked > 0) this._corked = 0;
+      if (this._corked > 0) {
+        this._corked = 0;
+        this._flushCorkedQueue();
+      }
       if (!this.connecting && this._fd >= 0) {
         this._flushWrites();
         scheduleBurst();
@@ -1236,6 +1283,14 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       this.listening = false;
       this.maxConnections = undefined;
       if (typeof listener === 'function') this.on('connection', listener);
+    }
+
+    [Symbol.for('nodejs.rejection')](err, event, ...args) {
+      if (event === 'connection' && args[0] && typeof args[0].destroy === 'function') {
+        args[0].destroy(err);
+        return;
+      }
+      this.emit('error', err);
     }
 
     listen(...args) {

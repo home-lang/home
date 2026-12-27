@@ -328,44 +328,60 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
 
     _flushData() {
       if (this._paused || !this._flowing || this.destroyed || this.aborted) return;
-      while (this._chunks.length > 0 && !this._paused && !this.destroyed && !this.aborted) {
-        const buf = this._chunks.shift();
-        const payload = this._decodeBuf(buf);
-        if (payload !== '') {
-          this.emit('data', payload);
-          for (const entry of this._pipes) entry.dest.write(payload);
+      const run = () => {
+        while (this._chunks.length > 0 && !this._paused && !this.destroyed && !this.aborted) {
+          const buf = this._chunks.shift();
+          const payload = this._decodeBuf(buf);
+          if (payload !== '') {
+            this.emit('data', payload);
+            for (const entry of this._pipes) entry.dest.write(payload);
+          }
         }
-      }
-      if (this._ended && this._chunks.length === 0 && !this.readableEnded && !this.destroyed && !this.aborted) {
-        this._emitEnd();
+        if (this._ended && this._chunks.length === 0 && !this.readableEnded && !this.destroyed && !this.aborted) {
+          this._emitEnd();
+        }
+      };
+      const ah = globalThis.__home_async_hooks_internal;
+      if (ah && this._asyncFrame !== undefined) {
+        ah.runWithScope(this._asyncId || 0, this._asyncTriggerId || 0, this, this._asyncFrame, run, this, []);
+      } else {
+        run();
       }
     }
 
     _emitEnd() {
       if (this.readableEnded) return;
-      if (this._decoder) {
-        const tail = this._decoder.end();
-        if (tail) {
-          this.emit('data', tail);
-          for (const entry of this._pipes) entry.dest.write(tail);
+      const run = () => {
+        if (this._decoder) {
+          const tail = this._decoder.end();
+          if (tail) {
+            this.emit('data', tail);
+            for (const entry of this._pipes) entry.dest.write(tail);
+          }
         }
-      }
-      this.readableEnded = true;
-      this.complete = true;
-      this.emit('end');
-      for (const entry of this._pipes) {
-        if (entry.end !== false && typeof entry.dest.end === 'function') entry.dest.end();
-      }
-      if (typeof this._onEndCleanup === 'function') {
-        const fn = this._onEndCleanup;
-        this._onEndCleanup = null;
-        fn();
-      }
-      if (!this._closeEmitted) {
-        this._closeEmitted = true;
-        this.closed = true;
-        this.destroyed = true;
-        this.emit('close');
+        this.readableEnded = true;
+        this.complete = true;
+        this.emit('end');
+        for (const entry of this._pipes) {
+          if (entry.end !== false && typeof entry.dest.end === 'function') entry.dest.end();
+        }
+        if (typeof this._onEndCleanup === 'function') {
+          const fn = this._onEndCleanup;
+          this._onEndCleanup = null;
+          fn();
+        }
+        if (!this._closeEmitted) {
+          this._closeEmitted = true;
+          this.closed = true;
+          this.destroyed = true;
+          this.emit('close');
+        }
+      };
+      const ah = globalThis.__home_async_hooks_internal;
+      if (ah && this._asyncFrame !== undefined) {
+        ah.runWithScope(this._asyncId || 0, this._asyncTriggerId || 0, this, this._asyncFrame, run, this, []);
+      } else {
+        run();
       }
     }
 
@@ -2132,6 +2148,12 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
   class ClientRequest extends OutgoingMessage {
     constructor(input, options, cb) {
       super();
+      const ah = globalThis.__home_async_hooks_internal;
+      if (ah) {
+        this._asyncFrame = ah.captureFrame();
+        this._asyncId = ah.allocId();
+        this._asyncTriggerId = ah.executionAsyncId();
+      }
       const decodeUrlAuth = (u) => {
         if (!u.username && !u.password) return undefined;
         let user = u.username || '';
@@ -2787,6 +2809,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           res.headersDistinct = parsed.headersDistinct;
           res.rawHeaders = parsed.rawHeaders;
           res.req = this;
+          res._asyncFrame = this._asyncFrame;
+          res._asyncId = this._asyncId;
+          res._asyncTriggerId = this._asyncTriggerId;
           res._onEndCleanup = () => {
             if (this._responseDone) this._releaseOrCloseSocket(sock, res);
           };
@@ -2797,7 +2822,12 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           });
           activeDecoder = dec;
           const hadResponseListener = this.listenerCount('response') > 0;
-          this.emit('response', res);
+          const ah = globalThis.__home_async_hooks_internal;
+          if (ah && this._asyncFrame !== undefined) {
+            ah.runWithScope(this._asyncId || 0, this._asyncTriggerId || 0, this, this._asyncFrame, () => this.emit('response', res), this, []);
+          } else {
+            this.emit('response', res);
+          }
           if (!hadResponseListener) {
             res.resume();
           }
