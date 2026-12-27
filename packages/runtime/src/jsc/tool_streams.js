@@ -825,7 +825,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       this.resume();
     }
     if (name === 'readable') {
-      if (isTestMode && state.flowing !== true) state.flowing = false;
+      if (isTestMode) state.flowing = false;
       if ((state.queue.length > 0 && !state.needReadable) || state.eof) notifyReadable(this);
       else if (isTestMode) {
         const self = this;
@@ -843,7 +843,17 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     EventEmitter.prototype.removeListener.call(this, name, listener);
     if (isTestMode && name === 'readable' && this.listenerCount('readable') === 0) {
       const state = readers.get(this);
-      if (state && state.flowing === false) state.flowing = null;
+      if (state && state.flowing === false) {
+        state.flowing = null;
+        if (this.listenerCount('data') > 0 && state.awaitDrain.size === 0) {
+          const self = this;
+          tick(() => {
+            if (!life(self).destroyed && self.listenerCount('readable') === 0 && self.listenerCount('data') > 0 && state.awaitDrain.size === 0 && state.flowing === null) {
+              self.resume();
+            }
+          });
+        }
+      }
     }
     return this;
   };
