@@ -12758,7 +12758,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       else if (typeof options !== 'object' || Array.isArray(options)) {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type string or an instance of Object.', TypeError);
       } else {
-        out = Object.assign({}, options);
+        out = {};
+        for (const k in options) out[k] = options[k];
       }
       if (out.encoding !== undefined && out.encoding !== null) {
         if (typeof out.encoding !== 'string' || (Buffer && typeof Buffer.isEncoding === 'function' && !Buffer.isEncoding(out.encoding))) {
@@ -13439,12 +13440,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
 
     // 21b. fs.Dir, fs.Dirent, fs.opendir, fs.opendirSync, fs.promises.opendir
+    const UV_DIRENT_TYPE_MAP = { 1: 'file', 2: 'dir', 3: 'symlink', 4: 'fifo', 5: 'socket', 6: 'char', 7: 'block' };
     const DirentCtor = fsMod.Dirent || class Dirent {
-      constructor(name, parentPath, type) {
+      constructor(name, parentPathOrType, typeOrPath) {
         this.name = name;
-        this.parentPath = parentPath;
-        this.path = parentPath;
-        this._type = type;
+        if (typeof parentPathOrType === 'number') {
+          this._type = UV_DIRENT_TYPE_MAP[parentPathOrType] || 'unknown';
+          this.parentPath = typeOrPath;
+          this.path = typeOrPath;
+        } else {
+          this.parentPath = parentPathOrType;
+          this.path = parentPathOrType;
+          this._type = typeof typeOrPath === 'number' ? (UV_DIRENT_TYPE_MAP[typeOrPath] || 'unknown') : typeOrPath;
+        }
       }
       isFile() { return this._type === 'file'; }
       isDirectory() { return this._type === 'dir'; }

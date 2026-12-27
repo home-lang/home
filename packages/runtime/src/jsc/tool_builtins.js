@@ -873,8 +873,18 @@
     return new Blob([data], { type });
   };
   fs._toUnixTimestamp = function _toUnixTimestamp(time) {
-    const t = parseUnixTime(time);
-    return t.sec + t.nsec / 1e9;
+    if (typeof time === 'string' && /^[+-]?\d+(?:\.\d+)?$/.test(time.trim())) {
+      time = Number(time);
+    }
+    if (time instanceof Date) {
+      const ms = time.getTime();
+      if (!Number.isFinite(ms)) nodeArgumentError('ERR_INVALID_ARG_TYPE', 'The "time" argument must be of type number, string, or an instance of Date.');
+      return ms / 1000;
+    }
+    if (typeof time !== 'number' || !Number.isFinite(time)) {
+      nodeArgumentError('ERR_INVALID_ARG_TYPE', 'The "time" argument must be of type number, string, or an instance of Date.');
+    }
+    return time;
   };
   fs.unwatchFile = function unwatchFile(filename, listener) {
     const key = posixPath.resolve(filePath(filename));
