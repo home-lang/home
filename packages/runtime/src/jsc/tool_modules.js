@@ -184,6 +184,12 @@
         const candidate = resolvedBase + exts[i];
         if (statIsFile(candidate)) return candidate;
       }
+    } else {
+      const exts = Module._extensions ? Object.keys(Module._extensions) : ['.js', '.json', '.node'];
+      for (let i = 0; i < exts.length; i++) {
+        const candidate = pathApi.join(resolvedBase, 'index' + exts[i]);
+        if (statIsFile(candidate)) return candidate;
+      }
     }
     return null;
   }

@@ -2282,6 +2282,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return { writer, broadcast: bc };
     }
 
+    const hasStreamIterFlag = Boolean(
+      globalThis.process && Array.isArray(globalThis.process.execArgv) &&
+      globalThis.process.execArgv.includes('--experimental-stream-iter')
+    );
     const streamIter = {
       from, fromSync, pull, pullSync, pipeTo, pipeToSync,
       bytes, bytesSync, text, textSync, arrayBuffer, arrayBufferSync,
@@ -2289,8 +2293,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       toStreamable, toAsyncStreamable,
       ondrain: () => Promise.resolve(true),
     };
-    builtins['stream/iter'] = streamIter;
-    builtins['node:stream/iter'] = streamIter;
+    globalThis.__home_stream_iter_internal = streamIter;
+    if (hasStreamIterFlag) {
+      builtins['node:stream/iter'] = streamIter;
+    }
   }
 
   // ---- 6. node:http Agent.prototype.createConnection & constants ----
@@ -5889,8 +5895,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               }
             }
           })();
-          if (transforms.length > 0 && builtins['stream/iter'] && typeof builtins['stream/iter'].pull === 'function') {
-            return builtins['stream/iter'].pull(source, ...transforms);
+          const siMod = builtins['node:stream/iter'] || globalThis.__home_stream_iter_internal;
+          if (transforms.length > 0 && siMod && typeof siMod.pull === 'function') {
+            return siMod.pull(source, ...transforms);
           }
           return source;
         }
@@ -5928,8 +5935,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               }
             }
           })();
-          if (transforms.length > 0 && builtins['stream/iter'] && typeof builtins['stream/iter'].pullSync === 'function') {
-            return builtins['stream/iter'].pullSync(source, ...transforms);
+          const siMod = builtins['node:stream/iter'] || globalThis.__home_stream_iter_internal;
+          if (transforms.length > 0 && siMod && typeof siMod.pullSync === 'function') {
+            return siMod.pullSync(source, ...transforms);
           }
           return source;
         }
@@ -18346,7 +18354,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   }
   if (builtins.module) {
     const modMod = builtins.module;
-    const prefixOnlyBuiltins = new Set(['test', 'test/reporters', 'sqlite', 'sea']);
+    const hasStreamIterBuiltin = Boolean(
+      globalThis.process && Array.isArray(globalThis.process.execArgv) &&
+      globalThis.process.execArgv.includes('--experimental-stream-iter')
+    );
+    const prefixOnlyBuiltins = new Set(hasStreamIterBuiltin ? ['test', 'test/reporters', 'sqlite', 'sea', 'stream/iter'] : ['test', 'test/reporters', 'sqlite', 'sea']);
     const standardBuiltins = [
       '_http_agent', '_http_client', '_http_common', '_http_incoming', '_http_outgoing', '_http_server',
       '_stream_duplex', '_stream_passthrough', '_stream_readable', '_stream_transform', '_stream_wrap', '_stream_writable',
@@ -18354,7 +18366,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       'console', 'constants', 'crypto', 'dgram', 'diagnostics_channel', 'dns', 'dns/promises', 'domain', 'events',
       'fs', 'fs/promises', 'http', 'http2', 'https', 'inspector', 'inspector/promises', 'module', 'net', 'os',
       'path', 'path/posix', 'path/win32', 'perf_hooks', 'process', 'punycode', 'querystring', 'readline',
-      'readline/promises', 'repl', 'stream', 'stream/consumers', 'stream/iter', 'stream/promises', 'stream/web',
+      'readline/promises', 'repl', 'stream', 'stream/consumers', 'stream/promises', 'stream/web',
       'string_decoder', 'sys', 'timers', 'timers/promises', 'tls', 'trace_events', 'tty', 'url', 'util',
       'util/types', 'v8', 'vm', 'wasi', 'worker_threads', 'zlib', 'zlib/iter',
     ];
@@ -31624,9 +31636,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       });
     }
 
+    const hasStreamIterFlag2 = Boolean(
+      globalThis.process && Array.isArray(globalThis.process.execArgv) &&
+      globalThis.process.execArgv.includes('--experimental-stream-iter')
+    );
     if (builtins.stream && builtins.stream.Readable && builtins.stream.Readable.prototype) {
       if (typeof builtins.stream.Readable.prototype[toAsyncStreamable] !== 'function') {
         builtins.stream.Readable.prototype[toAsyncStreamable] = function readableToAsyncStreamable() {
+          if (!hasStreamIterFlag2) {
+            throw nodeErr('ERR_STREAM_ITER_MISSING_FLAG', 'The --experimental-stream-iter flag is required to use Readable[Stream.toAsyncStreamable]', Error);
+          }
           const self = this;
           return {
             stream: self,
@@ -31681,7 +31700,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     });
 
     const streamIterMod = Object.assign({ Stream: StreamNamespace }, StreamNamespace);
-    builtins['stream/iter'] = builtins['node:stream/iter'] = streamIterMod;
+    globalThis.__home_stream_iter_internal = streamIterMod;
+    if (hasStreamIterFlag2) {
+      builtins['node:stream/iter'] = streamIterMod;
+    }
 
     // node:zlib/iter transforms backed by node:zlib
     if (builtins.zlib) {
