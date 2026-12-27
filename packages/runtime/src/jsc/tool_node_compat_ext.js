@@ -22871,7 +22871,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         let reqOpts;
         let callback = cb;
         if (typeof urlOrOpts === 'string' || urlOrOpts instanceof URL) {
-          const u = typeof urlOrOpts === 'string' ? new URL(urlOrOpts) : urlOrOpts;
+          let u;
+          if (typeof urlOrOpts === 'string') {
+            try {
+              u = new URL(urlOrOpts);
+            } catch {
+              throw nodeErr('ERR_INVALID_URL', 'Invalid URL', TypeError);
+            }
+            if ((u.protocol === 'http:' || u.protocol === 'https:') && !u.hostname) {
+              throw nodeErr('ERR_INVALID_URL', 'Invalid URL', TypeError);
+            }
+          } else {
+            u = urlOrOpts;
+          }
           if (typeof opts === 'function') { callback = opts; opts = {}; }
           let auth;
           if (u.username || u.password) {
@@ -23336,12 +23348,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (headers && typeof headers.cookie === 'string' && headers.cookie.length < 20) {
         sensSet.add('cookie');
       }
+      const orderedHdrs = {};
+      if (headers && typeof headers === 'object') {
+        const keys = Object.keys(headers);
+        for (let i = 0; i < keys.length; i++) {
+          if (keys[i].startsWith(':')) orderedHdrs[keys[i]] = headers[keys[i]];
+        }
+        for (let i = 0; i < keys.length; i++) {
+          if (!keys[i].startsWith(':')) orderedHdrs[keys[i]] = headers[keys[i]];
+        }
+      }
       const effRaw = Array.isArray(rawPairs) ? rawPairs : (headers && Array.isArray(headers[kRawH2Headers]) ? headers[kRawH2Headers] : null);
       if (sensSet.size > 0 || effRaw) {
-        const wire = Object.assign({}, headers);
+        const wire = Object.assign({}, orderedHdrs);
         if (sensSet.size > 0) {
           const ordered = [];
-          for (const k of Object.keys(headers)) {
+          for (const k of Object.keys(orderedHdrs)) {
             if (sensSet.has(k.toLowerCase())) ordered.push(k.toLowerCase());
           }
           wire.__h2_sensitive = ordered;
@@ -23349,7 +23371,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (effRaw) wire.__h2_raw = effRaw;
         return Buffer.from(JSON.stringify(wire), 'utf8');
       }
-      return Buffer.from(JSON.stringify(headers), 'utf8');
+      return Buffer.from(JSON.stringify(orderedHdrs), 'utf8');
     }
     function decodeHeaderBlock(buf) {
       const parsed = JSON.parse(buf.toString('utf8'));
@@ -25169,7 +25191,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       get writableFinished() { return this.writableEnded; }
       get writable() { return !this.destroyed && !this.writableEnded; }
       setHeader(name, value) {
-        if (this.headersSent) throw nodeErr('ERR_HTTP_HEADERS_SENT', 'Cannot set headers after they are sent to the client');
+        if (this.headersSent) throw nodeErr('ERR_HTTP2_HEADERS_SENT', 'Response has already been initiated.');
         if (this.destroyed || this.stream.closed || this.stream.destroyed) return this;
         if (typeof name !== 'string') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "name" argument must be of type string.${h2FmtReceived(name)}`, TypeError);
@@ -25216,12 +25238,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return Object.prototype.hasOwnProperty.call(this._headers, name.trim().toLowerCase());
       }
       removeHeader(name) {
-        if (this.headersSent) throw nodeErr('ERR_HTTP_HEADERS_SENT', 'Cannot remove headers after they are sent to the client');
+        if (this.headersSent) throw nodeErr('ERR_HTTP2_HEADERS_SENT', 'Response has already been initiated.');
         if (this.destroyed || this.stream.closed || this.stream.destroyed) return;
         if (typeof name !== 'string') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "name" argument must be of type string.${h2FmtReceived(name)}`, TypeError);
         }
-        delete this._headers[name.trim().toLowerCase()];
+        const trimmed = name.trim().toLowerCase();
+        if (trimmed === 'date') this.sendDate = false;
+        delete this._headers[trimmed];
       }
       flushHeaders() { this._ensureHeaders(false); }
       writeContinue(cb) {
