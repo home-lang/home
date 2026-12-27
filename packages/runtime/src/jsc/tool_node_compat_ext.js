@@ -10064,16 +10064,24 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (t && typeof t.unref === 'function') t.unref();
       return ac.signal;
     };
-    if (typeof globalThis.AbortSignal.any !== 'function') {
+    {
+      const fmtSigRecv = (v) => {
+        if (v === null) return ' Received null';
+        if (v === undefined) return ' Received undefined';
+        if (typeof v === 'string') return ` Received type string ('${v}')`;
+        if (typeof v === 'number' || typeof v === 'boolean') return ` Received type ${typeof v} (${v})`;
+        if (typeof v === 'object') return ` Received an instance of ${v.constructor && v.constructor.name ? v.constructor.name : 'Object'}`;
+        return ` Received type ${typeof v}`;
+      };
       globalThis.AbortSignal.any = function any(signals) {
         if (signals === null || signals === undefined || typeof signals === 'string' || typeof signals[Symbol.iterator] !== 'function') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'signals cannot be converted to sequence.', TypeError);
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "signals" argument must be an instance of Iterable.${fmtSigRecv(signals)}`, TypeError);
         }
         const list = [];
         let idx = 0;
         for (const s of signals) {
           if (!s || typeof s !== 'object' || typeof s.aborted !== 'boolean' || typeof s.addEventListener !== 'function') {
-            throw nodeErr('ERR_INVALID_ARG_TYPE', `signals[${idx}] is not of type AbortSignal.`, TypeError);
+            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "signals[${idx}]" argument must be an instance of AbortSignal.${fmtSigRecv(s)}`, TypeError);
           }
           list.push(s);
           idx++;
@@ -10082,23 +10090,32 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (list[i].aborted) return globalThis.AbortSignal.abort(list[i].reason);
         }
         const ac = new globalThis.AbortController();
-        const handlers = [];
-        const cleanup = () => {
-          for (let i = 0; i < handlers.length; i++) {
-            try { handlers[i][0].removeEventListener('abort', handlers[i][1]); } catch {}
+        const combined = ac.signal;
+        const seen = new Set();
+        const fallbackHandlers = [];
+        const cleanupFallback = () => {
+          for (let i = 0; i < fallbackHandlers.length; i++) {
+            try { fallbackHandlers[i][0].removeEventListener('abort', fallbackHandlers[i][1]); } catch {}
           }
-          handlers.length = 0;
+          fallbackHandlers.length = 0;
         };
         for (let i = 0; i < list.length; i++) {
           const sig = list[i];
-          const onAbort = () => {
-            cleanup();
-            ac.abort(sig.reason);
-          };
-          handlers.push([sig, onAbort]);
-          sig.addEventListener('abort', onAbort, { once: true });
+          if (seen.has(sig)) continue;
+          seen.add(sig);
+          if (typeof sig._abort === 'function') {
+            if (!sig._dependentSignals) sig._dependentSignals = new Set();
+            sig._dependentSignals.add(combined);
+          } else {
+            const onAbort = () => {
+              cleanupFallback();
+              ac.abort(sig.reason);
+            };
+            fallbackHandlers.push([sig, onAbort]);
+            sig.addEventListener('abort', onAbort, { once: true });
+          }
         }
-        return ac.signal;
+        return combined;
       };
     }
   }
@@ -29937,21 +29954,74 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (!sw.ReadableStreamTee && typeof globalThis.ReadableStream === 'function') {
       sw.ReadableStreamTee = (stream) => stream.tee();
     }
-    for (const [k, fallbackName] of [
-      ['ReadableStreamDefaultController', 'ReadableStreamDefaultController'],
-      ['WritableStreamDefaultController', 'WritableStreamDefaultController'],
-      ['WritableStreamDefaultWriter', 'WritableStreamDefaultWriter'],
-      ['TransformStreamDefaultController', 'TransformStreamDefaultController'],
-    ]) {
-      if (!sw[k]) {
-        sw[k] = typeof globalThis[fallbackName] === 'function'
-          ? globalThis[fallbackName]
-          : class { constructor() { throw new TypeError('Illegal constructor'); } };
+    const makeIllegalWebStreamClass = (clsName) => {
+      const fn = ({ [clsName]: class { constructor() { throw new TypeError('Illegal constructor'); } } })[clsName];
+      Object.defineProperty(fn.prototype, Symbol.toStringTag, {
+        value: clsName,
+        configurable: true,
+        enumerable: false,
+        writable: false,
+      });
+      return fn;
+    };
+    const webStreamNames = [
+      'ReadableStream',
+      'ReadableStreamDefaultReader',
+      'ReadableStreamBYOBReader',
+      'ReadableStreamBYOBRequest',
+      'ReadableByteStreamController',
+      'ReadableStreamDefaultController',
+      'TransformStream',
+      'TransformStreamDefaultController',
+      'WritableStream',
+      'WritableStreamDefaultWriter',
+      'WritableStreamDefaultController',
+      'ByteLengthQueuingStrategy',
+      'CountQueuingStrategy',
+      'TextEncoderStream',
+      'TextDecoderStream',
+      'CompressionStream',
+      'DecompressionStream',
+    ];
+    for (let i = 0; i < webStreamNames.length; i++) {
+      const name = webStreamNames[i];
+      let cls = typeof globalThis[name] === 'function' ? globalThis[name] : (typeof sw[name] === 'function' ? sw[name] : null);
+      if (!cls) cls = makeIllegalWebStreamClass(name);
+      if (typeof globalThis[name] !== 'function') globalThis[name] = cls;
+      sw[name] = cls;
+      if (cls.prototype) {
+        const desc = Object.getOwnPropertyDescriptor(cls.prototype, Symbol.toStringTag);
+        if (!desc || desc.value !== name || desc.writable !== false || desc.enumerable !== false || desc.configurable !== true) {
+          try {
+            Object.defineProperty(cls.prototype, Symbol.toStringTag, {
+              value: name,
+              configurable: true,
+              enumerable: false,
+              writable: false,
+            });
+          } catch {}
+        }
       }
     }
     if (builtins['node:stream/web'] && builtins['node:stream/web'] !== sw) {
       Object.assign(builtins['node:stream/web'], sw);
     }
+  }
+  if (typeof globalThis.BroadcastChannel === 'function' && globalThis.BroadcastChannel.prototype) {
+    const BCProto = globalThis.BroadcastChannel.prototype;
+    const origBcInspect = BCProto[Symbol.for('nodejs.util.inspect.custom')];
+    BCProto[Symbol.for('nodejs.util.inspect.custom')] = function bcCustomInspect(depth, opts) {
+      if (!(this instanceof globalThis.BroadcastChannel)) {
+        throw nodeErr('ERR_INVALID_THIS', 'Value of "this" must be of type BroadcastChannel', TypeError);
+      }
+      if (depth < 0) return 'BroadcastChannel';
+      if (typeof origBcInspect === 'function') {
+        try { return origBcInspect.call(this, depth, opts); } catch {}
+      }
+      const nameRepr = `'${String(this.name).replace(/'/g, "\\'")}'`;
+      const activeRepr = String(this._closed !== true);
+      return `BroadcastChannel { name: ${nameRepr}, active: ${activeRepr} }`;
+    };
   }
 
   // node:wasi (WASI preview1 host bindings)

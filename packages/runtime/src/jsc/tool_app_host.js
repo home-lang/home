@@ -396,17 +396,32 @@
       throwIfAborted() { if (this.aborted) throw this.reason; }
       _abort(reason) {
         if (this.aborted) return;
-        this.aborted = true;
-        if (reason !== undefined) {
-          this.reason = reason;
-        } else {
-          this.reason = new globalThis.DOMException('The operation was aborted.', 'AbortError');
+        const resolvedReason = reason !== undefined
+          ? reason
+          : new globalThis.DOMException('The operation was aborted.', 'AbortError');
+        const toDispatch = [];
+        const markQueue = [this];
+        while (markQueue.length > 0) {
+          const cur = markQueue.shift();
+          if (!cur || cur.aborted) continue;
+          cur.aborted = true;
+          cur.reason = resolvedReason;
+          toDispatch.push(cur);
+          if (cur._dependentSignals && cur._dependentSignals.size > 0) {
+            for (const dep of cur._dependentSignals) {
+              if (dep && !dep.aborted) markQueue.push(dep);
+            }
+            cur._dependentSignals.clear();
+          }
         }
-        const ev = { type: 'abort', target: this };
-        if (typeof this.onabort === 'function') {
-          try { this.onabort(ev); } catch {}
+        for (let i = 0; i < toDispatch.length; i++) {
+          const sig = toDispatch[i];
+          const ev = { type: 'abort', target: sig };
+          if (typeof sig.onabort === 'function') {
+            try { sig.onabort(ev); } catch {}
+          }
+          sig.emit('abort', ev);
         }
-        this.emit('abort', ev);
       }
       static abort(reason) {
         const s = new AbortSignal();

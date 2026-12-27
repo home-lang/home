@@ -6342,8 +6342,14 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     cryptoApi.Certificate = Certificate;
   }
 
+  class SubtleCrypto {}
+  class Crypto {}
+  if (typeof globalThis.SubtleCrypto !== 'function') globalThis.SubtleCrypto = SubtleCrypto;
+  if (typeof globalThis.Crypto !== 'function') globalThis.Crypto = Crypto;
+  Object.setPrototypeOf(subtleCrypto, globalThis.SubtleCrypto.prototype);
+
   cryptoApi.subtle = subtleCrypto;
-  cryptoApi.webcrypto = {
+  cryptoApi.webcrypto = Object.assign(Object.create(globalThis.Crypto.prototype), {
     subtle: subtleCrypto,
     CryptoKey,
     getRandomValues: cryptoApi.getRandomValues || function getRandomValues(arr) {
@@ -6352,9 +6358,15 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     },
     randomUUID: cryptoApi.randomUUID,
     randomUUIDv7: cryptoApi.randomUUIDv7,
-  };
-  if (globalThis.crypto && !globalThis.crypto.subtle) {
-    globalThis.crypto.subtle = subtleCrypto;
+  });
+  try {
+    globalThis.crypto = cryptoApi.webcrypto;
+  } catch {
+    if (globalThis.crypto) {
+      try { Object.setPrototypeOf(globalThis.crypto, globalThis.Crypto.prototype); } catch {}
+      if (!globalThis.crypto.subtle) globalThis.crypto.subtle = subtleCrypto;
+      cryptoApi.webcrypto = globalThis.crypto;
+    }
   }
 
   // ---- node:timers/promises (preserve existing builtin if already registered) ----
@@ -7340,7 +7352,11 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     const bcState = new WeakMap();
     function getBcState(ch) {
       const s = bcState.get(ch);
-      if (!s) throw new TypeError('Invalid BroadcastChannel receiver');
+      if (!s) {
+        const e = new TypeError('Value of "this" must be of type BroadcastChannel');
+        e.code = 'ERR_INVALID_THIS';
+        throw e;
+      }
       return s;
     }
     class BroadcastChannel extends globalThis.EventTarget {
@@ -7401,8 +7417,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           if (peers.size === 0) bcRegistry.delete(s.name);
         }
       }
-      [Symbol.for('nodejs.util.inspect.custom')](_depth, opts) {
+      [Symbol.for('nodejs.util.inspect.custom')](depth, opts) {
         const s = getBcState(this);
+        if (depth < 0) return 'BroadcastChannel';
         const nameRepr = `'${String(s.name).replace(/'/g, "\\'")}'`;
         const activeRepr = String(!s.closed);
         const single = `BroadcastChannel { name: ${nameRepr}, active: ${activeRepr} }`;
