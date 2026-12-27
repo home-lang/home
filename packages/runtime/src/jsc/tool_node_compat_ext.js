@@ -21411,6 +21411,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.cert = clonePemList(opts.cert, 'cert');
         this.key = clonePemList(opts.key, 'key');
         this.ciphers = (opts.ciphers !== undefined && opts.ciphers !== null) ? opts.ciphers : 'TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256';
+        if (typeof this.ciphers === 'string' && this.ciphers.trim().length > 0) {
+          if (!/(?:TLS_|AES|ECDHE|DHE|RSA|ECDSA|CHACHA|DEFAULT|HIGH|MEDIUM|LOW|ALL|COMPLEMENTOF|SHA|MD5|RC4|DES|CAMELLIA|ARIA|SEED|IDEA|PSK|SRP|NULL|@SECLEVEL|!)/i.test(this.ciphers)) {
+            throw new Error('error:0A0000B9:SSL routines::no cipher match');
+          }
+        }
         this.ecdhCurve = (opts.ecdhCurve !== undefined && opts.ecdhCurve !== null) ? opts.ecdhCurve : 'auto';
         this.dhparam = opts.dhparam || null;
         this.alpnProtocols = parseAlpnProtocols(opts.ALPNProtocols);
@@ -23307,7 +23312,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const merged = Object.assign({ ':status': 200 }, normIn);
         if (headers && Array.isArray(headers[sensitiveHeaders])) merged[sensitiveHeaders] = headers[sensitiveHeaders];
         const validated = validateH2Headers(merged, true);
-        if (!isRawArr && validated.date === undefined) validated.date = new Date().toUTCString();
+        if (!isRawArr && opts._sendDate !== false && validated.date === undefined) validated.date = new Date().toUTCString();
         const statusCode = Number(validated[':status']);
         const reqMethod = this._requestHeaders && this._requestHeaders[':method'];
         const noBody = reqMethod === 'HEAD' || statusCode === 204 || statusCode === 205 || statusCode === 304;
@@ -24730,7 +24735,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       constructor(stream) {
         super();
         this.stream = stream;
-        this.socket = stream.session.socket;
+        this._socket = stream.session.socket;
         this._statusCode = 200;
         this.headersSent = false;
         this.writableEnded = false;
@@ -24741,6 +24746,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._finishEmitted = false;
         stream.on('close', () => this.emit('close'));
       }
+      get socket() { return (this._finishEmitted || this.destroyed) ? undefined : this._socket; }
+      get connection() { return this.socket; }
+      get _header() { return this.headersSent; }
       get statusMessage() {
         if (!Http2ServerResponse._warnedStatusMessage && globalThis.process && typeof globalThis.process.emitWarning === 'function') {
           Http2ServerResponse._warnedStatusMessage = true;
@@ -24963,7 +24971,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (this.sendDate && !Object.prototype.hasOwnProperty.call(out, 'date')) {
           out.date = new Date().toUTCString();
         }
-        this.stream.respond(out, { endStream: Boolean(endStream) });
+        this.stream.respond(out, { endStream: Boolean(endStream), _sendDate: this.sendDate });
       }
       write(chunk, encoding, cb) {
         if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
