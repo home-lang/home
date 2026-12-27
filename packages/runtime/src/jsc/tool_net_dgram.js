@@ -1892,7 +1892,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         checkConnectedArgs();
         if (!this._connected) {
           targetPort = targetPort !== undefined ? validatePort(targetPort, 'port', false) : 0;
-          targetAddr = targetAddr !== undefined ? String(targetAddr) : '';
+          targetAddr = (targetAddr !== undefined && targetAddr !== null) ? String(targetAddr) : '';
         }
       } else {
         buf = toDgramBuf(msg);
@@ -1908,7 +1908,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           if (len < 0 || off + len > buf.byteLength) throw makeNodeError('ERR_BUFFER_OUT_OF_BOUNDS', '"length" is outside of buffer bounds', RangeError);
           if (!this._connected) {
             targetPort = targetPort !== undefined ? validatePort(targetPort, 'port', false) : 0;
-            targetAddr = targetAddr !== undefined ? String(targetAddr) : '';
+            targetAddr = (targetAddr !== undefined && targetAddr !== null) ? String(targetAddr) : '';
           }
         } else {
           off = 0;
@@ -1920,7 +1920,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           checkConnectedArgs();
           if (!this._connected) {
             targetPort = targetPort !== undefined ? validatePort(targetPort, 'port', false) : 0;
-            targetAddr = targetAddr !== undefined ? String(targetAddr) : '';
+            targetAddr = (targetAddr !== undefined && targetAddr !== null) ? String(targetAddr) : '';
           }
         }
       }
