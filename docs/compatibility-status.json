@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-27 18:05 UTC",
-  "git_sha": "779c96ef6",
+  "generated_at": "2026-12-27 18:38 UTC",
+  "git_sha": "fb0416fd8",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1265,12 +1265,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 110,
+      "passed": 111,
       "skipped": 16,
-      "failed": 139,
-      "pass_rate_pct": 44.18,
-      "coverage_pct": 41.51,
-      "elapsed_sec": 80.3,
+      "failed": 138,
+      "pass_rate_pct": 44.58,
+      "coverage_pct": 41.89,
+      "elapsed_sec": 78.5,
       "categories": {
         "(root)": {
           "passed": 10,
@@ -1313,12 +1313,12 @@
           "coverage_pct": 100.0
         },
         "crypto": {
-          "passed": 10,
+          "passed": 11,
           "skipped": 0,
-          "failed": 7,
+          "failed": 6,
           "total": 17,
-          "pass_rate_pct": 58.8,
-          "coverage_pct": 58.8
+          "pass_rate_pct": 64.7,
+          "coverage_pct": 64.7
         },
         "dgram": {
           "passed": 1,
@@ -1564,7 +1564,7 @@
         },
         {
           "error": "Uncaught uncaughtException: Error: Test runner did not settle before exit",
-          "count": 4
+          "count": 3
         },
         {
           "error": "Error: Inline snapshot mismatch:",
@@ -1595,11 +1595,11 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 57.25 < 40",
+          "error": "Error: Expected 1000 to be 50",
           "count": 1
         },
         {
-          "error": "Error: Expected 1000 to be 50",
+          "error": "Error: Expected 57.25 < 40",
           "count": 1
         },
         {
@@ -1607,7 +1607,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected thrown error (The \"modulePath\" argument must be of type string or an instance of URL. Received type symb",
+          "error": "Uncaught uncaughtException: ExpectError: Expected 'hellOnOde\\nwOrld\\n' to strictly equal 'hellO\\nnOde\\nwOrld\\n'",
           "count": 1
         },
         {
@@ -1615,11 +1615,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected undefined to be a function",
-          "count": 1
-        },
-        {
-          "error": "Error: Digest already called",
+          "error": "Error: Expected [",
           "count": 1
         },
         {
@@ -1627,11 +1623,15 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: ExpectError: Expected Error: Expected null to be undefined",
+          "error": "Error: Expected 55430348 >= 56426496",
           "count": 1
         },
         {
-          "error": "Error: Expected 55400857 >= 56397004",
+          "error": "Error: Expected '[]' to be '[[\"hello\"]]'",
+          "count": 1
+        },
+        {
+          "error": "Uncaught unhandledRejection: ExpectError: Expected NOT: Expected null to be null",
           "count": 1
         }
       ],
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2333,
+      "passed": 2342,
       "skipped": 95,
-      "failed": 390,
-      "pass_rate_pct": 85.68,
-      "coverage_pct": 82.79,
-      "elapsed_sec": 361.7,
+      "failed": 381,
+      "pass_rate_pct": 86.01,
+      "coverage_pct": 83.11,
+      "elapsed_sec": 353.9,
       "categories": {
         "abortsignal": {
           "passed": 0,
@@ -1753,12 +1753,12 @@
           "coverage_pct": 0.0
         },
         "child_process": {
-          "passed": 72,
+          "passed": 71,
           "skipped": 3,
-          "failed": 14,
+          "failed": 15,
           "total": 89,
-          "pass_rate_pct": 83.7,
-          "coverage_pct": 80.9
+          "pass_rate_pct": 82.6,
+          "coverage_pct": 79.8
         },
         "cli": {
           "passed": 2,
@@ -2009,12 +2009,12 @@
           "coverage_pct": 100.0
         },
         "fs": {
-          "passed": 289,
+          "passed": 290,
           "skipped": 11,
-          "failed": 28,
+          "failed": 27,
           "total": 328,
-          "pass_rate_pct": 91.2,
-          "coverage_pct": 88.1
+          "pass_rate_pct": 91.5,
+          "coverage_pct": 88.4
         },
         "global": {
           "passed": 4,
@@ -2041,12 +2041,12 @@
           "coverage_pct": 87.4
         },
         "http2": {
-          "passed": 217,
+          "passed": 218,
           "skipped": 2,
-          "failed": 53,
+          "failed": 52,
           "total": 272,
-          "pass_rate_pct": 80.4,
-          "coverage_pct": 79.8
+          "pass_rate_pct": 80.7,
+          "coverage_pct": 80.1
         },
         "https": {
           "passed": 57,
@@ -2161,12 +2161,12 @@
           "coverage_pct": 100.0
         },
         "module": {
-          "passed": 34,
+          "passed": 36,
           "skipped": 2,
-          "failed": 9,
+          "failed": 7,
           "total": 45,
-          "pass_rate_pct": 79.1,
-          "coverage_pct": 75.6
+          "pass_rate_pct": 83.7,
+          "coverage_pct": 80.0
         },
         "net": {
           "passed": 133,
@@ -2273,12 +2273,12 @@
           "coverage_pct": 0.0
         },
         "process": {
-          "passed": 78,
+          "passed": 77,
           "skipped": 1,
-          "failed": 5,
+          "failed": 6,
           "total": 84,
-          "pass_rate_pct": 94.0,
-          "coverage_pct": 92.9
+          "pass_rate_pct": 92.8,
+          "coverage_pct": 91.7
         },
         "promise": {
           "passed": 10,
@@ -2425,12 +2425,12 @@
           "coverage_pct": 100.0
         },
         "stream": {
-          "passed": 214,
+          "passed": 216,
           "skipped": 0,
-          "failed": 46,
+          "failed": 44,
           "total": 260,
-          "pass_rate_pct": 82.3,
-          "coverage_pct": 82.3
+          "pass_rate_pct": 83.1,
+          "coverage_pct": 83.1
         },
         "streams": {
           "passed": 0,
@@ -2489,12 +2489,12 @@
           "coverage_pct": 96.4
         },
         "tls": {
-          "passed": 117,
+          "passed": 118,
           "skipped": 13,
-          "failed": 21,
+          "failed": 20,
           "total": 151,
-          "pass_rate_pct": 84.8,
-          "coverage_pct": 77.5
+          "pass_rate_pct": 85.5,
+          "coverage_pct": 78.1
         },
         "tty": {
           "passed": 3,
@@ -2601,12 +2601,12 @@
           "coverage_pct": 0.0
         },
         "worker_threads": {
-          "passed": 42,
+          "passed": 46,
           "skipped": 0,
-          "failed": 13,
+          "failed": 9,
           "total": 55,
-          "pass_rate_pct": 76.4,
-          "coverage_pct": 76.4
+          "pass_rate_pct": 83.6,
+          "coverage_pct": 83.6
         },
         "zlib": {
           "passed": 38,
@@ -2620,30 +2620,22 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 148
+          "count": 146
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
-          "count": 36
+          "count": 37
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
-          "count": 23
-        },
-        {
-          "error": "at NodeAssertionError (<anonymous>:<line>)",
-          "count": 5
+          "count": 24
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Missing expected exception.",
-          "count": 5
+          "count": 6
         },
         {
-          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Assertion failed (==)",
-          "count": 5
-        },
-        {
-          "error": "_hadError: false,",
+          "error": "at NodeAssertionError (<anonymous>:<line>)",
           "count": 5
         },
         {
@@ -2655,7 +2647,15 @@
           "count": 5
         },
         {
+          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Assertion failed (==)",
+          "count": 4
+        },
+        {
           "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
+          "count": 4
+        },
+        {
+          "error": "_hadError: false,",
           "count": 4
         },
         {
@@ -2663,19 +2663,15 @@
           "count": 4
         },
         {
-          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: function should not have been called at <anonymous>:<line>",
-          "count": 3
-        },
-        {
           "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
           "count": 2
         },
         {
-          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Expected values to be ==:",
+          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: function should not have been called at <anonymous>:<line>",
           "count": 2
         },
         {
-          "error": "Uncaught uncaughtException: Error: Command failed: /root/home-compat/zig-out/bin/home /root/home-compat/packages/runtime",
+          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Expected values to be ==:",
           "count": 2
         },
         {
@@ -2691,11 +2687,15 @@
           "count": 2
         },
         {
+          "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Rejected error did not match expected specification",
+          "count": 2
+        },
+        {
           "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:",
           "count": 2
         },
         {
-          "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: function should not have been called at <anonymous>:<line>",
+          "error": "Uncaught unhandledRejection: RangeError: evaluation step budget exceeded",
           "count": 2
         }
       ],
@@ -2705,12 +2705,12 @@
     "node_sequential": {
       "name": "node_sequential",
       "total": 50,
-      "passed": 24,
+      "passed": 23,
       "skipped": 12,
-      "failed": 14,
-      "pass_rate_pct": 63.16,
-      "coverage_pct": 48.0,
-      "elapsed_sec": 10.0,
+      "failed": 15,
+      "pass_rate_pct": 60.53,
+      "coverage_pct": 46.0,
+      "elapsed_sec": 10.1,
       "categories": {
         "buffer": {
           "passed": 0,
@@ -2793,12 +2793,12 @@
           "coverage_pct": 0.0
         },
         "net": {
-          "passed": 4,
+          "passed": 5,
           "skipped": 0,
-          "failed": 6,
+          "failed": 5,
           "total": 10,
-          "pass_rate_pct": 40.0,
-          "coverage_pct": 40.0
+          "pass_rate_pct": 50.0,
+          "coverage_pct": 50.0
         },
         "perf_hooks": {
           "passed": 0,
@@ -2833,20 +2833,20 @@
           "coverage_pct": 100.0
         },
         "tls": {
-          "passed": 2,
+          "passed": 1,
           "skipped": 2,
-          "failed": 0,
+          "failed": 1,
           "total": 4,
-          "pass_rate_pct": 100.0,
-          "coverage_pct": 50.0
+          "pass_rate_pct": 50.0,
+          "coverage_pct": 25.0
         },
         "vm": {
-          "passed": 2,
+          "passed": 1,
           "skipped": 0,
-          "failed": 1,
+          "failed": 2,
           "total": 3,
-          "pass_rate_pct": 66.7,
-          "coverage_pct": 66.7
+          "pass_rate_pct": 33.3,
+          "coverage_pct": 33.3
         }
       },
       "top_errors": [
@@ -2871,11 +2871,7 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:34195",
-          "count": 1
-        },
-        {
-          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: client should not have connected at <anonymous>:<line>",
+          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:37563",
           "count": 1
         },
         {
@@ -2891,7 +2887,15 @@
           "count": 1
         },
         {
+          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: function should not have been called at <anonymous>:<line>",
+          "count": 1
+        },
+        {
           "error": "Uncaught unhandledRejection: Error: escaped timeout at 100 milliseconds!",
+          "count": 1
+        },
+        {
+          "error": "Uncaught uncaughtException: ReferenceError: Can't find variable: console",
           "count": 1
         }
       ],
