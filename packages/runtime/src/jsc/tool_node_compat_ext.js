@@ -3130,6 +3130,73 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof Symbol.dispose === 'symbol') disposable[Symbol.dispose] = remove;
         return disposable;
       }, origMkdtempDisp || {});
+      if (fs.promises && typeof fs.promises.mkdtempDisposable !== 'function') {
+        const mkdtempDisposable = async function mkdtempDisposable(prefix, options) {
+          const dir = await fs.promises.mkdtemp(prefix, options);
+          const pathApi = builtins.path;
+          const absDir = pathApi ? pathApi.resolve(Buffer.isBuffer(dir) ? dir.toString('utf8') : String(dir)) : String(dir);
+          let removed = false;
+          const remove = async function remove() {
+            if (removed) return;
+            try {
+              await fs.promises.rm(absDir, { recursive: true, force: false });
+              removed = true;
+            } catch (err) {
+              if (err && err.code === 'ENOENT') { removed = true; return; }
+              throw err;
+            }
+          };
+          const disposable = { path: dir, remove };
+          if (typeof Symbol.asyncDispose === 'symbol') disposable[Symbol.asyncDispose] = remove;
+          return disposable;
+        };
+        fs.promises.mkdtempDisposable = mkdtempDisposable;
+        if (builtins['node:fs'] && builtins['node:fs'].promises) builtins['node:fs'].promises.mkdtempDisposable = mkdtempDisposable;
+        if (builtins['node:fs/promises']) builtins['node:fs/promises'].mkdtempDisposable = mkdtempDisposable;
+        if (builtins['fs/promises']) builtins['fs/promises'].mkdtempDisposable = mkdtempDisposable;
+      }
+    }
+    if (typeof fs.watchFile === 'function') {
+      const origWatchFile = fs.watchFile;
+      const origUnwatchFile = fs.unwatchFile;
+      if (typeof fs.StatWatcher !== 'function') {
+        class StatWatcher extends EventEmitter {}
+        fs.StatWatcher = StatWatcher;
+        if (builtins['node:fs']) builtins['node:fs'].StatWatcher = StatWatcher;
+      }
+      fs.watchFile = preserveProps(function watchFile(filename, options, listener) {
+        if (typeof options === 'function') { listener = options; options = undefined; }
+        const p = toPath(filename);
+        if (options !== undefined && (options === null || typeof options !== 'object')) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+        }
+        if (options && options.bigint !== undefined && typeof options.bigint !== 'boolean') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.bigint" property must be of type boolean.', TypeError);
+        }
+        if (options && options.persistent !== undefined && typeof options.persistent !== 'boolean') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.persistent" property must be of type boolean.', TypeError);
+        }
+        if (options && options.interval !== undefined && typeof options.interval !== 'number') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.interval" property must be of type number.', TypeError);
+        }
+        if (typeof listener !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "listener" argument must be of type function.', TypeError);
+        }
+        const watcher = origWatchFile.call(this, p, options || {}, listener);
+        if (watcher && !(watcher instanceof fs.StatWatcher)) {
+          try { Object.setPrototypeOf(watcher, fs.StatWatcher.prototype); } catch {}
+        }
+        return watcher;
+      }, origWatchFile);
+      if (typeof origUnwatchFile === 'function') {
+        fs.unwatchFile = preserveProps(function unwatchFile(filename, listener) {
+          const p = toPath(filename);
+          if (listener !== undefined && typeof listener !== 'function') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "listener" argument must be of type function.', TypeError);
+          }
+          return origUnwatchFile.call(this, p, listener);
+        }, origUnwatchFile);
+      }
     }
     if (typeof fs.existsSync === 'function') {
       const origExistsSync = fs.existsSync;
