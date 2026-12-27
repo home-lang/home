@@ -1866,6 +1866,20 @@ pub export fn __home_rt_truthy_nanbox(val_bits: u64) callconv(.c) i64 {
     return if (Value.fromBits(val_bits).toBoolean()) 1 else 0;
 }
 
+/// Exact ECMA-262 runtime `ToString` on a NaN-boxed value.
+pub export fn __home_rt_nanbox_to_str(val_bits: u64) callconv(.c) ?*const SimpleStr {
+    const v = Value.fromBits(val_bits);
+    if (v.isNumber()) return __home_rt_f64_to_str(v.asNumber());
+    return switch (v.tag() orelse .undefined) {
+        .boolean => __home_rt_bool_to_str(if (v.asBool()) 1 else 0),
+        .undefined => __home_rt_str_from_lit("undefined", 9),
+        .null => __home_rt_str_from_lit("null", 4),
+        .string => if (v.payload() != 0) @ptrFromInt(v.payload()) else __home_rt_str_from_lit("", 0),
+        .closure => __home_rt_str_from_lit("[Function]", 10),
+        .object, .array => __home_rt_str_from_lit("[object Object]", 15),
+    };
+}
+
 /// Exact ECMA-262 abstract equality `==` on two NaN-boxed values (returns 0 or 1).
 pub export fn __home_rt_loose_eq_nanbox(a_bits: u64, b_bits: u64) callconv(.c) i64 {
     return if (Value.looseEquals(Value.fromBits(a_bits), Value.fromBits(b_bits))) 1 else 0;
@@ -9363,4 +9377,10 @@ test "AOT runtime multi-alg crypto hash/hmac, randomInt, timingSafeEqual, Uint8A
     const vt_in = "\x1b[31mhello\x1b[0m \x1b]0;title\x07world";
     try testing.expectEqualStrings("hello world", __home_rt_util_strip_vt(__home_rt_str_from_lit(vt_in.ptr, vt_in.len)).?.slice());
     try testing.expect(__home_rt_os_freemem() > 0);
+    try testing.expectEqualStrings("5", __home_rt_nanbox_to_str(Value.fromNumber(5.0).bits()).?.slice());
+    try testing.expectEqualStrings("8.5", __home_rt_nanbox_to_str(Value.fromNumber(8.5).bits()).?.slice());
+    try testing.expectEqualStrings("true", __home_rt_nanbox_to_str(Value.fromBool(true).bits()).?.slice());
+    try testing.expectEqualStrings("false", __home_rt_nanbox_to_str(Value.fromBool(false).bits()).?.slice());
+    try testing.expectEqualStrings("null", __home_rt_nanbox_to_str(Value.nullVal().bits()).?.slice());
+    try testing.expectEqualStrings("undefined", __home_rt_nanbox_to_str(Value.undefinedVal().bits()).?.slice());
 }

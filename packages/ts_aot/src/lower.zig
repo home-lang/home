@@ -1069,15 +1069,7 @@ const FnBuilder = struct {
         }
         const ty = inst.ty;
         if (ty == .nanbox_t) {
-            const sp = try self.f.emitCallArgs(&.{v});
-            return self.f.emit(self.cur_block, .{
-                .id = 0,
-                .op = .call_static,
-                .ty = .bool_t,
-                .symbol = try self.f.internSymbol("__home_rt_truthy_nanbox"),
-                .args_start = sp.start,
-                .args_len = sp.len,
-            });
+            return self.f.emit(self.cur_block, .{ .id = 0, .op = .unbox_bool, .ty = .bool_t, .a = v });
         }
         if (ty == .aot_obj_t or ty == .js_array_t or ty == .js_closure_t or ty == .raw_ptr_t) {
             return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_bool, .ty = .bool_t, .imm_i64 = 1 });
@@ -2131,7 +2123,10 @@ const FnBuilder = struct {
                             tv;
                     }
                     if (ti < exprs.len) {
-                        const ev = try self.lowerExpr(exprs[ti]);
+                        var ev = try self.lowerExpr(exprs[ti]);
+                        if (self.f.insts.items[ev].ty == .nanbox_t) {
+                            ev = try self.nanboxToStr(ev);
+                        }
                         if (acc) |prev| {
                             acc = try self.f.emit(self.cur_block, .{ .id = 0, .op = .str_concat, .ty = .js_string_t, .a = prev, .b = ev });
                         } else if (self.f.insts.items[ev].ty == .js_string_t) {
@@ -3079,7 +3074,9 @@ const FnBuilder = struct {
                     return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_bool, .ty = .bool_t, .imm_i64 = 0 });
                 }
                 if (bp.op == .add and (lty == .js_string_t or rty == .js_string_t)) {
-                    return self.f.emit(self.cur_block, .{ .id = 0, .op = .str_concat, .ty = .js_string_t, .a = lhs, .b = rhs });
+                    const sl = if (lty == .nanbox_t) try self.nanboxToStr(lhs) else lhs;
+                    const sr = if (rty == .nanbox_t) try self.nanboxToStr(rhs) else rhs;
+                    return self.f.emit(self.cur_block, .{ .id = 0, .op = .str_concat, .ty = .js_string_t, .a = sl, .b = sr });
                 }
                 if (lty == .js_string_t and rty == .js_string_t) {
                     if (bp.op == .eq or bp.op == .eq_strict) {
@@ -3173,6 +3170,8 @@ const FnBuilder = struct {
                     // Exact ECMA-262 32-bit bitwise ops (`ToInt32` / `ToUint32`, shift count `& 31`).
                     if (lty == .f64_t) lhs = try self.f.emit(self.cur_block, .{ .id = 0, .op = .f64_to_i64, .ty = .i64_t, .a = lhs });
                     if (rty == .f64_t) rhs = try self.f.emit(self.cur_block, .{ .id = 0, .op = .f64_to_i64, .ty = .i64_t, .a = rhs });
+                    if (lty == .nanbox_t) lhs = try self.f.emit(self.cur_block, .{ .id = 0, .op = .unbox_i64, .ty = .i64_t, .a = lhs });
+                    if (rty == .nanbox_t) rhs = try self.f.emit(self.cur_block, .{ .id = 0, .op = .unbox_i64, .ty = .i64_t, .a = rhs });
                     if (bp.op == .shr_unsigned) {
                         const lu = try self.emitToUint32(lhs);
                         const rs = try self.emitMaskShift32(rhs);
@@ -3205,14 +3204,14 @@ const FnBuilder = struct {
                     return self.emitToInt32(raw_bw);
                 }
                 // JS `/` performs IEEE-754 float64 division for numbers, and truncating integer division for BigInt!
-                const is_float = !is_bi and ((lty == .f64_t or rty == .f64_t) or (bp.op == .div));
+                const is_arith_or_ord = switch (bp.op) {
+                    .add, .sub, .mul, .div, .mod, .lt, .le, .gt, .ge => true,
+                    else => false,
+                };
+                const is_float = !is_bi and ((lty == .f64_t or rty == .f64_t) or (bp.op == .div) or (is_arith_or_ord and (lty == .nanbox_t or rty == .nanbox_t)));
                 if (is_float) {
-                    if (lty != .f64_t) {
-                        lhs = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = lhs });
-                    }
-                    if (rty != .f64_t) {
-                        rhs = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = rhs });
-                    }
+                    lhs = try self.toF64(lhs);
+                    rhs = try self.toF64(rhs);
                 }
                 const op: ir.Opcode = switch (bp.op) {
                     .add => if (is_float) .add_f64 else .add_i64,
@@ -4137,6 +4136,8 @@ const FnBuilder = struct {
                     if (is_postfix_update) prev_val = cur;
                     var r = raw_rhs;
                     if (compound_op == .add and (self.f.insts.items[cur].ty == .js_string_t or self.f.insts.items[r].ty == .js_string_t)) {
+                        if (self.f.insts.items[cur].ty == .nanbox_t) cur = try self.nanboxToStr(cur);
+                        if (self.f.insts.items[r].ty == .nanbox_t) r = try self.nanboxToStr(r);
                         break :blk try self.f.emit(self.cur_block, .{ .id = 0, .op = .str_concat, .ty = .js_string_t, .a = cur, .b = r });
                     }
                     if (compound_op == .pow) {
@@ -4166,6 +4167,8 @@ const FnBuilder = struct {
                     if (is_bitwise) {
                         if (self.f.insts.items[cur].ty == .f64_t) cur = try self.f.emit(self.cur_block, .{ .id = 0, .op = .f64_to_i64, .ty = .i64_t, .a = cur });
                         if (self.f.insts.items[r].ty == .f64_t) r = try self.f.emit(self.cur_block, .{ .id = 0, .op = .f64_to_i64, .ty = .i64_t, .a = r });
+                        if (self.f.insts.items[cur].ty == .nanbox_t) cur = try self.f.emit(self.cur_block, .{ .id = 0, .op = .unbox_i64, .ty = .i64_t, .a = cur });
+                        if (self.f.insts.items[r].ty == .nanbox_t) r = try self.f.emit(self.cur_block, .{ .id = 0, .op = .unbox_i64, .ty = .i64_t, .a = r });
                         if (compound_op == .shr_unsigned) {
                             const cu = try self.emitToUint32(cur);
                             const rs = try self.emitMaskShift32(r);
@@ -4191,10 +4194,11 @@ const FnBuilder = struct {
                         });
                         break :blk try self.emitToInt32(raw_bw);
                     }
-                    const is_float = (self.f.insts.items[cur].ty == .f64_t or self.f.insts.items[r].ty == .f64_t) or (compound_op == .div);
+                    const is_float = (self.f.insts.items[cur].ty == .f64_t or self.f.insts.items[r].ty == .f64_t or
+                        self.f.insts.items[cur].ty == .nanbox_t or self.f.insts.items[r].ty == .nanbox_t) or (compound_op == .div);
                     if (is_float) {
-                        if (self.f.insts.items[cur].ty != .f64_t) cur = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = cur });
-                        if (self.f.insts.items[r].ty != .f64_t) r = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = r });
+                        cur = try self.toF64(cur);
+                        r = try self.toF64(r);
                     }
                     const bin_op: ir.Opcode = switch (compound_op) {
                         .add => if (is_float) .add_f64 else .add_i64,
@@ -8981,6 +8985,12 @@ const FnBuilder = struct {
                         store_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = store_v });
                     } else if (cty == .i64_t and val_ty == .f64_t) {
                         store_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .f64_to_i64, .ty = .i64_t, .a = store_v });
+                    } else if (cty == .f64_t and val_ty == .nanbox_t) {
+                        store_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .unbox_f64, .ty = .f64_t, .a = store_v });
+                    } else if (cty == .i64_t and val_ty == .nanbox_t) {
+                        store_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .unbox_i64, .ty = .i64_t, .a = store_v });
+                    } else if (cty == .bool_t and val_ty == .nanbox_t) {
+                        store_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .unbox_bool, .ty = .bool_t, .a = store_v });
                     }
                     _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_field, .ty = .void_t, .a = cell, .b = store_v, .slot_index = 0 });
                     return;
@@ -8993,6 +9003,12 @@ const FnBuilder = struct {
                         store_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = store_v });
                     } else if (slot_ty == .i64_t and val_ty == .f64_t) {
                         store_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .f64_to_i64, .ty = .i64_t, .a = store_v });
+                    } else if (slot_ty == .f64_t and val_ty == .nanbox_t) {
+                        store_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .unbox_f64, .ty = .f64_t, .a = store_v });
+                    } else if (slot_ty == .i64_t and val_ty == .nanbox_t) {
+                        store_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .unbox_i64, .ty = .i64_t, .a = store_v });
+                    } else if (slot_ty == .bool_t and val_ty == .nanbox_t) {
+                        store_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .unbox_bool, .ty = .bool_t, .a = store_v });
                     }
                     _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = slot, .b = store_v });
                 } else if (!self.env.contains(vname) and self.ctx.module_globals.contains(vname)) {
@@ -9059,6 +9075,12 @@ const FnBuilder = struct {
                         store_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = store_v });
                     } else if (cty == .i64_t and val_ty == .f64_t) {
                         store_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .f64_to_i64, .ty = .i64_t, .a = store_v });
+                    } else if (cty == .f64_t and val_ty == .nanbox_t) {
+                        store_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .unbox_f64, .ty = .f64_t, .a = store_v });
+                    } else if (cty == .i64_t and val_ty == .nanbox_t) {
+                        store_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .unbox_i64, .ty = .i64_t, .a = store_v });
+                    } else if (cty == .bool_t and val_ty == .nanbox_t) {
+                        store_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .unbox_bool, .ty = .bool_t, .a = store_v });
                     }
                     _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_field, .ty = .void_t, .a = cell, .b = store_v, .slot_index = 0 });
                     return;
@@ -9071,6 +9093,12 @@ const FnBuilder = struct {
                         store_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = store_v });
                     } else if (slot_ty == .i64_t and val_ty == .f64_t) {
                         store_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .f64_to_i64, .ty = .i64_t, .a = store_v });
+                    } else if (slot_ty == .f64_t and val_ty == .nanbox_t) {
+                        store_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .unbox_f64, .ty = .f64_t, .a = store_v });
+                    } else if (slot_ty == .i64_t and val_ty == .nanbox_t) {
+                        store_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .unbox_i64, .ty = .i64_t, .a = store_v });
+                    } else if (slot_ty == .bool_t and val_ty == .nanbox_t) {
+                        store_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .unbox_bool, .ty = .bool_t, .a = store_v });
                     }
                     _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = slot, .b = store_v });
                 } else if (!self.env.contains(vname) and self.ctx.module_globals.contains(vname)) {
@@ -10261,8 +10289,23 @@ const FnBuilder = struct {
         }
     }
 
+    fn nanboxToStr(self: *FnBuilder, v: ir.ValueId) !ir.ValueId {
+        if (self.f.insts.items[v].ty != .nanbox_t) return v;
+        const sp = try self.f.emitCallArgs(&.{v});
+        return self.f.emit(self.cur_block, .{
+            .id = 0,
+            .op = .call_static,
+            .ty = .js_string_t,
+            .symbol = try self.f.internSymbol("__home_rt_nanbox_to_str"),
+            .args_start = sp.start,
+            .args_len = sp.len,
+        });
+    }
+
     fn toF64(self: *FnBuilder, v: ir.ValueId) !ir.ValueId {
-        if (self.f.insts.items[v].ty == .f64_t) return v;
+        const ty = self.f.insts.items[v].ty;
+        if (ty == .f64_t) return v;
+        if (ty == .nanbox_t) return self.f.emit(self.cur_block, .{ .id = 0, .op = .unbox_f64, .ty = .f64_t, .a = v });
         return self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = v });
     }
 
