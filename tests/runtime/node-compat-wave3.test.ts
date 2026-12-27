@@ -1677,5 +1677,16 @@ describe('Node.js compatibility wave 3', () => {
     const dhg = crypto.getDiffieHellman('modp14');
     expect('setPublicKey' in dhg).toBe(false);
     expect('setPrivateKey' in dhg).toBe(false);
+
+    // Wave F139: crypto.createHash / createHmac Transform streams & getRandomValues validation
+    const hStream = crypto.createHash('sha512');
+    const hmStream = crypto.createHmac('sha256', 'k');
+    expect(hStream instanceof stream.Transform).toBe(true);
+    expect(hmStream instanceof stream.Transform).toBe(true);
+    hStream.write('abc');
+    hStream.end();
+    expect(Buffer.isBuffer(hStream.read())).toBe(true);
+    expect(() => crypto.getRandomValues(new Float32Array(4) as any)).toThrow();
+    expect(() => crypto.getRandomValues(new Uint8Array(65537))).toThrow();
   });
 });
