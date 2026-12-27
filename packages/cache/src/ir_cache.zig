@@ -84,9 +84,14 @@ pub const IRCache = struct {
 
         // Try to load from disk
         const ir = self.loadFromDisk(cache_key) catch return null;
+        errdefer {
+            ir.deinit();
+            self.allocator.destroy(ir);
+        }
 
         // Store in memory cache
         const key_copy = try self.allocator.dupe(u8, cache_key);
+        errdefer self.allocator.free(key_copy);
         try self.cache.put(key_copy, ir);
 
         return ir;
@@ -128,25 +133,31 @@ pub const IRCache = struct {
             .allocator = self.allocator,
         };
 
-        // Store in memory cache
+        // Write to disk BEFORE inserting into the in-memory map so disk I/O errors
+        // cleanly trigger the errdefers above without leaving dangling pointers in self.cache.
+        try self.saveToDisk(cache_key, ir);
+
+        // Store in memory cache (free any displaced key and IR to prevent overwrite leaks)
         const key_copy = try self.allocator.dupe(u8, cache_key);
         errdefer self.allocator.free(key_copy);
-        try self.cache.put(key_copy, ir);
-
-        // Write to disk
-        try self.saveToDisk(cache_key, ir);
+        if (try self.cache.fetchPut(key_copy, ir)) |old| {
+            self.allocator.free(old.key);
+            old.value.deinit();
+            self.allocator.destroy(old.value);
+        }
     }
 
     fn getCacheKey(self: *IRCache, file_path: []const u8) ![]const u8 {
-        // Use basename as cache key
+        // Include path hash alongside basename so `src/a/utils.home` and `src/b/utils.home` never collide.
         const basename = std.fs.path.basename(file_path);
-        // Remove .home or .hm extension
-        if (std.mem.endsWith(u8, basename, ".home")) {
-            return std.fmt.allocPrint(self.allocator, "{s}", .{basename[0 .. basename.len - 5]});
-        } else if (std.mem.endsWith(u8, basename, ".hm")) {
-            return std.fmt.allocPrint(self.allocator, "{s}", .{basename[0 .. basename.len - 3]});
-        }
-        return std.fmt.allocPrint(self.allocator, "{s}", .{basename});
+        const stem = if (std.mem.endsWith(u8, basename, ".home"))
+            basename[0 .. basename.len - 5]
+        else if (std.mem.endsWith(u8, basename, ".hm"))
+            basename[0 .. basename.len - 3]
+        else
+            basename;
+        const path_hash = std.hash.Wyhash.hash(0, file_path);
+        return std.fmt.allocPrint(self.allocator, "{s}-{x:0>16}", .{ stem, path_hash });
     }
 
     fn getCachePath(self: *IRCache, cache_key: []const u8) ![]const u8 {
@@ -157,24 +168,41 @@ pub const IRCache = struct {
         );
     }
 
+    const irc_magic = [4]u8{ 'H', 'I', 'R', '2' };
+    const max_irc_section_bytes: usize = 64 * 1024 * 1024;
+
     fn saveToDisk(self: *IRCache, cache_key: []const u8, ir: *IR) !void {
         const io_val = self.io orelse return error.IoNotAvailable;
         const cache_path = try self.getCachePath(cache_key);
         defer self.allocator.free(cache_path);
+        const tmp_path = try std.fmt.allocPrint(self.allocator, "{s}.tmp", .{cache_path});
+        defer self.allocator.free(tmp_path);
 
-        const file = try Io.Dir.cwd().createFile(io_val, cache_path, .{});
-        defer file.close(io_val);
+        {
+            const file = try Io.Dir.cwd().createFile(io_val, tmp_path, .{});
+            defer file.close(io_val);
 
-        // Write cache file format:
-        // [source_hash: u64][timestamp: i64][ast_len: u64][type_len: u64][ast_data][type_data]
-        var header: [32]u8 = undefined;
-        std.mem.writeInt(u64, header[0..8], ir.source_hash, .little);
-        std.mem.writeInt(i64, header[8..16], ir.timestamp, .little);
-        std.mem.writeInt(u64, header[16..24], ir.ast_data.len, .little);
-        std.mem.writeInt(u64, header[24..32], ir.type_info.len, .little);
-        try file.writeStreamingAll(io_val, &header);
-        try file.writeStreamingAll(io_val, ir.ast_data);
-        try file.writeStreamingAll(io_val, ir.type_info);
+            // [magic: 4][reserved: 4][source_hash: u64][timestamp: i64][ast_len: u64][type_len: u64][checksum: u64][ast_data][type_data]
+            var h = std.hash.Wyhash.init(ir.source_hash);
+            h.update(ir.ast_data);
+            h.update(ir.type_info);
+            const checksum = h.final();
+
+            var header: [48]u8 = @splat(0);
+            @memcpy(header[0..4], &irc_magic);
+            std.mem.writeInt(u64, header[8..16], ir.source_hash, .little);
+            std.mem.writeInt(i64, header[16..24], ir.timestamp, .little);
+            std.mem.writeInt(u64, header[24..32], ir.ast_data.len, .little);
+            std.mem.writeInt(u64, header[32..40], ir.type_info.len, .little);
+            std.mem.writeInt(u64, header[40..48], checksum, .little);
+            try file.writeStreamingAll(io_val, &header);
+            try file.writeStreamingAll(io_val, ir.ast_data);
+            try file.writeStreamingAll(io_val, ir.type_info);
+        }
+        Io.Dir.cwd().rename(tmp_path, Io.Dir.cwd(), cache_path, io_val) catch |err| {
+            Io.Dir.cwd().deleteFile(io_val, tmp_path) catch {};
+            return err;
+        };
     }
 
     fn loadFromDisk(self: *IRCache, cache_key: []const u8) !*IR {
@@ -185,25 +213,37 @@ pub const IRCache = struct {
         const file = try Io.Dir.cwd().openFile(io_val, cache_path, .{});
         defer file.close(io_val);
 
-        // Read metadata (4 x u64/i64 = 32 bytes)
-        var metadata: [32]u8 = undefined;
+        var metadata: [48]u8 = undefined;
         const metadata_read = try file.readPositionalAll(io_val, &metadata, 0);
         if (metadata_read < metadata.len) return error.UnexpectedEndOfFile;
+        if (!std.mem.eql(u8, metadata[0..4], &irc_magic)) return error.InvalidCacheMagic;
 
-        const source_hash = std.mem.readInt(u64, metadata[0..8], .little);
-        const timestamp = std.mem.readInt(i64, metadata[8..16], .little);
-        const ast_len = std.mem.readInt(u64, metadata[16..24], .little);
-        const type_len = std.mem.readInt(u64, metadata[24..32], .little);
+        const source_hash = std.mem.readInt(u64, metadata[8..16], .little);
+        const timestamp = std.mem.readInt(i64, metadata[16..24], .little);
+        const ast_len_u64 = std.mem.readInt(u64, metadata[24..32], .little);
+        const type_len_u64 = std.mem.readInt(u64, metadata[32..40], .little);
+        const expected_checksum = std.mem.readInt(u64, metadata[40..48], .little);
+
+        if (ast_len_u64 > max_irc_section_bytes or type_len_u64 > max_irc_section_bytes) {
+            return error.CorruptCacheFile;
+        }
+        const ast_len: usize = @intCast(ast_len_u64);
+        const type_len: usize = @intCast(type_len_u64);
 
         const ast_data = try self.allocator.alloc(u8, ast_len);
         errdefer self.allocator.free(ast_data);
-        const ast_read = try file.readPositionalAll(io_val, ast_data, 32);
+        const ast_read = try file.readPositionalAll(io_val, ast_data, metadata.len);
         if (ast_read < ast_data.len) return error.UnexpectedEndOfFile;
 
         const type_info = try self.allocator.alloc(u8, type_len);
         errdefer self.allocator.free(type_info);
-        const type_read = try file.readPositionalAll(io_val, type_info, 32 + ast_len);
+        const type_read = try file.readPositionalAll(io_val, type_info, metadata.len + ast_len);
         if (type_read < type_info.len) return error.UnexpectedEndOfFile;
+
+        var h = std.hash.Wyhash.init(source_hash);
+        h.update(ast_data);
+        h.update(type_info);
+        if (h.final() != expected_checksum) return error.CorruptCacheFile;
 
         const ir = try self.allocator.create(IR);
         errdefer self.allocator.destroy(ir);
@@ -232,7 +272,7 @@ pub const IRCache = struct {
         var it = dir.iterate();
         while (try it.next(io_val)) |entry| {
             if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".irc")) {
-                try dir.deleteFile(entry.name);
+                try dir.deleteFile(io_val, entry.name);
             }
         }
 
@@ -319,12 +359,28 @@ pub const CompiledCache = struct {
             return true;
         }
 
-        // Check dependencies
-        if (self.dependency_graph.get(file_path)) |deps| {
-            for (deps) |dep| {
-                const dep_stat = Io.Dir.cwd().statFile(io_val, dep, .{}) catch continue;
-                if (dep_stat.mtime.nanoseconds > obj_mtime) {
-                    return true;
+        // Traverse dependency_graph transitively (with cycle protection) so any
+        // indirect dependency modification or deletion invalidates the cache.
+        var visited = std.StringHashMap(void).init(self.allocator);
+        defer visited.deinit();
+        var queue: std.ArrayList([]const u8) = .empty;
+        defer queue.deinit(self.allocator);
+
+        try visited.put(file_path, {});
+        try queue.append(self.allocator, file_path);
+
+        var head: usize = 0;
+        while (head < queue.items.len) : (head += 1) {
+            const current = queue.items[head];
+            if (self.dependency_graph.get(current)) |deps| {
+                for (deps) |dep| {
+                    if (visited.contains(dep)) continue;
+                    try visited.put(dep, {});
+                    const dep_stat = Io.Dir.cwd().statFile(io_val, dep, .{}) catch return true;
+                    if (dep_stat.mtime.nanoseconds > obj_mtime) {
+                        return true;
+                    }
+                    try queue.append(self.allocator, dep);
                 }
             }
         }
@@ -332,27 +388,35 @@ pub const CompiledCache = struct {
         return false;
     }
 
-    /// Store a complete compiled artifact and the source hash that produced it.
+    /// Store a complete compiled artifact and the source hash that produced it atomically.
     pub fn storeObject(self: *CompiledCache, file_path: []const u8, source: []const u8, object_data: []const u8) !void {
         if (object_data.len == 0) return error.EmptyObjectArtifact;
         const io_val = self.io orelse return error.IoNotAvailable;
         const obj_path = try self.getObjectPath(file_path);
         defer self.allocator.free(obj_path);
+        const obj_tmp = try std.fmt.allocPrint(self.allocator, "{s}.tmp", .{obj_path});
+        defer self.allocator.free(obj_tmp);
         const hash_path = try self.getSourceHashPath(file_path);
         defer self.allocator.free(hash_path);
+        const hash_tmp = try std.fmt.allocPrint(self.allocator, "{s}.tmp", .{hash_path});
+        defer self.allocator.free(hash_tmp);
 
         try Io.Dir.cwd().writeFile(io_val, .{
-            .sub_path = obj_path,
+            .sub_path = obj_tmp,
             .data = object_data,
         });
+        errdefer Io.Dir.cwd().deleteFile(io_val, obj_tmp) catch {};
+        try Io.Dir.cwd().rename(obj_tmp, Io.Dir.cwd(), obj_path, io_val);
         errdefer Io.Dir.cwd().deleteFile(io_val, obj_path) catch {};
 
         var encoded_hash: [8]u8 = undefined;
         std.mem.writeInt(u64, &encoded_hash, hashSource(source), .little);
         try Io.Dir.cwd().writeFile(io_val, .{
-            .sub_path = hash_path,
+            .sub_path = hash_tmp,
             .data = &encoded_hash,
         });
+        errdefer Io.Dir.cwd().deleteFile(io_val, hash_tmp) catch {};
+        try Io.Dir.cwd().rename(hash_tmp, Io.Dir.cwd(), hash_path, io_val);
     }
 
     /// Load cached object file
@@ -375,13 +439,19 @@ pub const CompiledCache = struct {
         errdefer self.allocator.free(key);
 
         var deps_copy = try self.allocator.alloc([]const u8, deps.len);
-        errdefer self.allocator.free(deps_copy);
+        var initialized: usize = 0;
+        errdefer {
+            for (deps_copy[0..initialized]) |d| self.allocator.free(d);
+            self.allocator.free(deps_copy);
+        }
 
         for (deps, 0..) |dep, i| {
             deps_copy[i] = try self.allocator.dupe(u8, dep);
+            initialized = i + 1;
         }
 
-        // Remove old entry if exists
+        // Reserve map capacity BEFORE removing old entry so OOM cannot lose state.
+        try self.dependency_graph.ensureUnusedCapacity(1);
         if (self.dependency_graph.fetchRemove(file_path)) |old| {
             self.allocator.free(old.key);
             for (old.value) |dep| {
@@ -390,7 +460,7 @@ pub const CompiledCache = struct {
             self.allocator.free(old.value);
         }
 
-        try self.dependency_graph.put(key, deps_copy);
+        self.dependency_graph.putAssumeCapacity(key, deps_copy);
     }
 
     fn getObjectPath(self: *CompiledCache, file_path: []const u8) ![]const u8 {
@@ -424,16 +494,21 @@ pub const CompiledCache = struct {
 
     /// Get list of files that need recompilation
     pub fn getFilesToRecompile(self: *CompiledCache, files: []const []const u8) ![]const []const u8 {
-        var to_recompile = std.ArrayList([]const u8).init(self.allocator);
-        errdefer to_recompile.deinit();
+        var to_recompile: std.ArrayList([]const u8) = .empty;
+        errdefer {
+            for (to_recompile.items) |f| self.allocator.free(f);
+            to_recompile.deinit(self.allocator);
+        }
 
         for (files) |file| {
             if (try self.needsRecompile(file)) {
-                try to_recompile.append(try self.allocator.dupe(u8, file));
+                const duped = try self.allocator.dupe(u8, file);
+                errdefer self.allocator.free(duped);
+                try to_recompile.append(self.allocator, duped);
             }
         }
 
-        return try to_recompile.toOwnedSlice();
+        return try to_recompile.toOwnedSlice(self.allocator);
     }
 };
 
@@ -469,7 +544,12 @@ pub const FileWatcher = struct {
     /// Add a file to watch
     pub fn watch(self: *FileWatcher, path: []const u8) !void {
         const mtime = try self.getModTime(path);
+        if (self.watch_paths.getPtr(path)) |existing| {
+            existing.* = mtime;
+            return;
+        }
         const key = try self.allocator.dupe(u8, path);
+        errdefer self.allocator.free(key);
         try self.watch_paths.put(key, mtime);
     }
 
@@ -487,15 +567,20 @@ pub const FileWatcher = struct {
 
     /// Check for changes once (non-blocking)
     pub fn checkOnce(self: *FileWatcher) ![]const []const u8 {
-        var changed = std.ArrayList([]const u8).init(self.allocator);
-        errdefer changed.deinit();
+        var changed: std.ArrayList([]const u8) = .empty;
+        errdefer {
+            for (changed.items) |p| self.allocator.free(p);
+            changed.deinit(self.allocator);
+        }
 
         var it = self.watch_paths.iterator();
         while (it.next()) |entry| {
             const current_mtime = self.getModTime(entry.key_ptr.*) catch continue;
             if (current_mtime != entry.value_ptr.*) {
                 entry.value_ptr.* = current_mtime;
-                try changed.append(try self.allocator.dupe(u8, entry.key_ptr.*));
+                const duped = try self.allocator.dupe(u8, entry.key_ptr.*);
+                errdefer self.allocator.free(duped);
+                try changed.append(self.allocator, duped);
 
                 if (self.callback) |cb| {
                     cb(entry.key_ptr.*);
@@ -503,7 +588,7 @@ pub const FileWatcher = struct {
             }
         }
 
-        return try changed.toOwnedSlice();
+        return try changed.toOwnedSlice(self.allocator);
     }
 
     fn getModTime(self: *FileWatcher, path: []const u8) !i96 {
@@ -597,7 +682,7 @@ pub const IncrementalCompiler = struct {
             if (entry.kind == .file and
                 (std.mem.endsWith(u8, entry.name, ".o") or std.mem.endsWith(u8, entry.name, ".source-hash")))
             {
-                dir.deleteFile(entry.name) catch {};
+                dir.deleteFile(io_val, entry.name) catch {};
             }
         }
     }

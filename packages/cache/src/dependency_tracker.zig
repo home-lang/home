@@ -184,7 +184,7 @@ pub const DependencyTracker = struct {
         self.invalidated.clearRetainingCapacity();
     }
 
-    /// Perform topological sort to get build order
+    /// Perform topological sort to get build order (returns `error.CircularDependency` on cycles).
     /// The caller owns the returned slice and every string in it.
     pub fn getCompilationOrder(self: *DependencyTracker) ![][]const u8 {
         var order: DependencyList = .empty;
@@ -192,12 +192,14 @@ pub const DependencyTracker = struct {
             for (order.items) |module| self.allocator.free(module);
             order.deinit(self.allocator);
         }
+        var visiting = std.StringHashMap(void).init(self.allocator);
+        defer visiting.deinit();
         var visited = std.StringHashMap(void).init(self.allocator);
         defer visited.deinit();
 
         var it = self.dependencies.iterator();
         while (it.next()) |entry| {
-            try self.visitModule(entry.key_ptr.*, &order, &visited);
+            try self.visitModule(entry.key_ptr.*, &order, &visiting, &visited);
         }
 
         return order.toOwnedSlice(self.allocator);
@@ -207,22 +209,27 @@ pub const DependencyTracker = struct {
         self: *DependencyTracker,
         module: []const u8,
         order: *DependencyList,
+        visiting: *std.StringHashMap(void),
         visited: *std.StringHashMap(void),
     ) !void {
-        // Check if already visited
+        if (visiting.contains(module)) {
+            return error.CircularDependency;
+        }
         if (visited.contains(module)) {
             return;
         }
 
-        // Mark as visited
-        try visited.put(module, {});
+        try visiting.put(module, {});
+        defer _ = visiting.remove(module);
 
         // Visit dependencies first (depth-first)
         if (self.dependencies.get(module)) |deps| {
             for (deps.items) |dep| {
-                try self.visitModule(dep, order, visited);
+                try self.visitModule(dep, order, visiting, visited);
             }
         }
+
+        try visited.put(module, {});
 
         // Add to order after dependencies
         const owned_module = try self.allocator.dupe(u8, module);

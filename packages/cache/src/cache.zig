@@ -24,11 +24,12 @@ pub const CacheEntry = struct {
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, value: []const u8, ttl_seconds: ?i64) !*CacheEntry {
         const entry = try allocator.create(CacheEntry);
+        errdefer allocator.destroy(entry);
         const now = getTimestamp(io);
 
         entry.* = .{
             .value = try allocator.dupe(u8, value),
-            .expires_at = if (ttl_seconds) |ttl| now + ttl else null,
+            .expires_at = if (ttl_seconds) |ttl| now +| ttl else null,
             .created_at = now,
             .tags = null,
             .allocator = allocator,
@@ -153,19 +154,29 @@ pub const CacheConfig = struct {
     }
 };
 
+/// Explicit TTL specification distinguishing default TTL, infinite lifetime, and explicit seconds.
+pub const Ttl = union(enum) {
+    default,
+    forever,
+    seconds: i64,
+};
+
 /// Cache driver interface
 pub const CacheDriver = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
 
     pub const VTable = struct {
+        /// Returns a caller-owned slice (must be freed with the driver's allocator) or null on miss.
         get: *const fn (ptr: *anyopaque, key: []const u8) ?[]const u8,
         set: *const fn (ptr: *anyopaque, key: []const u8, value: []const u8, ttl: ?i64) anyerror!void,
+        set_with_ttl: *const fn (ptr: *anyopaque, key: []const u8, value: []const u8, ttl: Ttl) anyerror!void,
         has: *const fn (ptr: *anyopaque, key: []const u8) bool,
         del: *const fn (ptr: *anyopaque, key: []const u8) bool,
         clear: *const fn (ptr: *anyopaque) void,
         size: *const fn (ptr: *anyopaque) usize,
         keys: *const fn (ptr: *anyopaque, pattern: ?[]const u8) []const []const u8,
+        increment: *const fn (ptr: *anyopaque, key: []const u8, by: i64) anyerror!i64,
         deinit: *const fn (ptr: *anyopaque) void,
     };
 
@@ -175,6 +186,10 @@ pub const CacheDriver = struct {
 
     pub fn set(self: *CacheDriver, key: []const u8, value: []const u8, ttl: ?i64) !void {
         return self.vtable.set(self.ptr, key, value, ttl);
+    }
+
+    pub fn setWithTtl(self: *CacheDriver, key: []const u8, value: []const u8, ttl: Ttl) !void {
+        return self.vtable.set_with_ttl(self.ptr, key, value, ttl);
     }
 
     pub fn has(self: *CacheDriver, key: []const u8) bool {
@@ -195,6 +210,10 @@ pub const CacheDriver = struct {
 
     pub fn keys(self: *CacheDriver, pattern: ?[]const u8) []const []const u8 {
         return self.vtable.keys(self.ptr, pattern);
+    }
+
+    pub fn increment(self: *CacheDriver, key: []const u8, by: i64) !i64 {
+        return self.vtable.increment(self.ptr, key, by);
     }
 
     pub fn deinit(self: *CacheDriver) void {
@@ -218,6 +237,7 @@ pub const MemoryCacheDriver = struct {
     head: ?*LRUNode, // Most recently used
     tail: ?*LRUNode, // Least recently used
     current_size: usize,
+    current_memory: usize,
     mutex: std.Io.Mutex,
 
     const Self = @This();
@@ -231,6 +251,7 @@ pub const MemoryCacheDriver = struct {
             .head = null,
             .tail = null,
             .current_size = 0,
+            .current_memory = 0,
             .mutex = .init,
         };
         return self;
@@ -242,11 +263,13 @@ pub const MemoryCacheDriver = struct {
             .vtable = &.{
                 .get = get,
                 .set = set,
+                .set_with_ttl = setWithTtl,
                 .has = has,
                 .del = del,
                 .clear = clear,
                 .size = size,
                 .keys = keys,
+                .increment = increment,
                 .deinit = deinit,
             },
         };
@@ -294,10 +317,12 @@ pub const MemoryCacheDriver = struct {
             }
 
             // Free resources
+            const freed_bytes = tail.key.len +| tail.entry.value.len;
             self.allocator.free(tail.key);
             tail.entry.deinit();
             self.allocator.destroy(tail);
             self.current_size -|= 1;
+            self.current_memory -|= freed_bytes;
         }
     }
 
@@ -334,10 +359,12 @@ pub const MemoryCacheDriver = struct {
             }
 
             // Free resources
+            const freed_bytes = node.key.len +| node.entry.value.len;
             self.allocator.free(node.key);
             node.entry.deinit();
             self.allocator.destroy(node);
             self.current_size -|= 1;
+            self.current_memory -|= freed_bytes;
             return true;
         }
         return false;
@@ -354,31 +381,59 @@ pub const MemoryCacheDriver = struct {
                 return null;
             }
             self.moveToFront(node);
-            return node.entry.value;
+            // Return a caller-owned duplicate so callers never race with eviction/del/clear
+            // and all CacheDriver implementations share uniform ownership semantics.
+            return self.allocator.dupe(u8, node.entry.value) catch return null;
         }
         return null;
     }
 
     fn set(ptr: *anyopaque, key: []const u8, value: []const u8, ttl: ?i64) anyerror!void {
+        const resolved: Ttl = if (ttl) |s| .{ .seconds = s } else .default;
+        return setWithTtl(ptr, key, value, resolved);
+    }
+
+    fn setWithTtl(ptr: *anyopaque, key: []const u8, value: []const u8, ttl: Ttl) anyerror!void {
         const self: *Self = @ptrCast(@alignCast(ptr));
         self.mutex.lockUncancelable(self.config.io);
         defer self.mutex.unlock(self.config.io);
 
-        const effective_ttl = ttl orelse self.config.default_ttl;
+        const effective_ttl: ?i64 = switch (ttl) {
+            .default => self.config.default_ttl,
+            .forever => null,
+            .seconds => |s| s,
+        };
+
+        const entry_bytes = key.len +| value.len;
+        if (self.config.max_memory) |max_mem| {
+            if (max_mem == 0 or entry_bytes > max_mem) return error.ValueTooLarge;
+        }
 
         // Check if key exists — allocate new entry BEFORE freeing old entry to avoid OOM double-free
         if (self.cache.get(key)) |existing| {
+            const old_val_len = existing.entry.value.len;
             const new_entry = try CacheEntry.init(self.allocator, self.config.io, value, effective_ttl);
             existing.entry.deinit();
             existing.entry = new_entry;
+            self.current_memory = (self.current_memory -| old_val_len) +| value.len;
             self.moveToFront(existing);
+            if (self.config.max_memory) |max_mem| {
+                while (self.current_memory > max_mem and self.tail != null and self.tail != existing) {
+                    self.evictLRU();
+                }
+            }
             return;
         }
 
-        // Evict if necessary (guard max == 0 and empty list to avoid infinite spin deadlock)
+        // Evict if necessary (enforce both max_size and max_memory)
         if (self.config.max_size) |max| {
             if (max == 0) return;
             while (self.current_size >= max and self.tail != null) {
+                self.evictLRU();
+            }
+        }
+        if (self.config.max_memory) |max_mem| {
+            while (self.current_memory +| entry_bytes > max_mem and self.tail != null) {
                 self.evictLRU();
             }
         }
@@ -407,6 +462,7 @@ pub const MemoryCacheDriver = struct {
             self.tail = node;
         }
         self.current_size += 1;
+        self.current_memory +|= entry_bytes;
     }
 
     fn has(ptr: *anyopaque, key: []const u8) bool {
@@ -443,6 +499,7 @@ pub const MemoryCacheDriver = struct {
         self.head = null;
         self.tail = null;
         self.current_size = 0;
+        self.current_memory = 0;
     }
 
     fn size(ptr: *anyopaque) usize {
@@ -452,26 +509,112 @@ pub const MemoryCacheDriver = struct {
         return self.current_size;
     }
 
+    /// Returns caller-owned duped non-expired keys (free each key and the slice with allocator).
     fn keys(ptr: *anyopaque, pattern: ?[]const u8) []const []const u8 {
         const self: *Self = @ptrCast(@alignCast(ptr));
         self.mutex.lockUncancelable(self.config.io);
         defer self.mutex.unlock(self.config.io);
 
         var result: std.ArrayList([]const u8) = .empty;
+        errdefer {
+            for (result.items) |k| self.allocator.free(k);
+            result.deinit(self.allocator);
+        }
         var it = self.cache.iterator();
 
         while (it.next()) |entry| {
-            if (pattern) |p| {
-                // Simple wildcard matching
-                if (matchPattern(entry.key_ptr.*, p)) {
-                    result.append(self.allocator, entry.key_ptr.*) catch continue;
-                }
-            } else {
-                result.append(self.allocator, entry.key_ptr.*) catch continue;
+            if (entry.value_ptr.*.entry.isExpired()) continue;
+            const matches = if (pattern) |p| matchPattern(entry.key_ptr.*, p) else true;
+            if (matches) {
+                const duped = self.allocator.dupe(u8, entry.key_ptr.*) catch {
+                    for (result.items) |k| self.allocator.free(k);
+                    result.deinit(self.allocator);
+                    return &[_][]const u8{};
+                };
+                result.append(self.allocator, duped) catch {
+                    self.allocator.free(duped);
+                    for (result.items) |k| self.allocator.free(k);
+                    result.deinit(self.allocator);
+                    return &[_][]const u8{};
+                };
             }
         }
 
-        return result.toOwnedSlice(self.allocator) catch &[_][]const u8{};
+        return result.toOwnedSlice(self.allocator) catch {
+            for (result.items) |k| self.allocator.free(k);
+            result.deinit(self.allocator);
+            return &[_][]const u8{};
+        };
+    }
+
+    /// Atomic increment preserving existing TTL with checked arithmetic.
+    fn increment(ptr: *anyopaque, key: []const u8, by: i64) anyerror!i64 {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        self.mutex.lockUncancelable(self.config.io);
+        defer self.mutex.unlock(self.config.io);
+
+        var current: i64 = 0;
+        var preserved_expires: ?i64 = null;
+        var has_existing = false;
+        if (self.cache.get(key)) |existing| {
+            if (existing.entry.isExpired()) {
+                _ = self.delInternal(key);
+            } else {
+                current = std.fmt.parseInt(i64, existing.entry.value, 10) catch 0;
+                preserved_expires = existing.entry.expires_at;
+                has_existing = true;
+            }
+        }
+
+        const new_val = try std.math.add(i64, current, by);
+        var buf: [32]u8 = undefined;
+        const val_str = try std.fmt.bufPrint(&buf, "{d}", .{new_val});
+
+        if (has_existing) {
+            const existing = self.cache.get(key).?;
+            const new_val_copy = try self.allocator.dupe(u8, val_str);
+            const old_len = existing.entry.value.len;
+            self.allocator.free(existing.entry.value);
+            existing.entry.value = new_val_copy;
+            existing.entry.expires_at = preserved_expires;
+            self.current_memory = (self.current_memory -| old_len) +| new_val_copy.len;
+            self.moveToFront(existing);
+            return new_val;
+        }
+
+        const entry_bytes = key.len +| val_str.len;
+        if (self.config.max_memory) |max_mem| {
+            if (max_mem == 0 or entry_bytes > max_mem) return error.ValueTooLarge;
+            while (self.current_memory +| entry_bytes > max_mem and self.tail != null) {
+                self.evictLRU();
+            }
+        }
+        if (self.config.max_size) |max| {
+            if (max == 0) return new_val;
+            while (self.current_size >= max and self.tail != null) {
+                self.evictLRU();
+            }
+        }
+
+        var entry = try CacheEntry.init(self.allocator, self.config.io, val_str, self.config.default_ttl);
+        errdefer entry.deinit();
+        const key_copy = try self.allocator.dupe(u8, key);
+        errdefer self.allocator.free(key_copy);
+        const node = try self.allocator.create(LRUNode);
+        errdefer self.allocator.destroy(node);
+        node.* = .{
+            .key = key_copy,
+            .entry = entry,
+            .prev = null,
+            .next = self.head,
+        };
+        try self.cache.put(node.key, node);
+        if (self.head) |head| head.prev = node;
+        self.head = node;
+        if (self.tail == null) self.tail = node;
+        self.current_size += 1;
+        self.current_memory +|= entry_bytes;
+        return new_val;
     }
 
     fn deinit(ptr: *anyopaque) void {
@@ -546,11 +689,13 @@ pub const FilesystemCacheDriver = struct {
             .vtable = &.{
                 .get = get,
                 .set = set,
+                .set_with_ttl = setWithTtl,
                 .has = has,
                 .del = del,
                 .clear = clear,
                 .size = size,
                 .keys = keys,
+                .increment = increment,
                 .deinit = deinit,
             },
         };
@@ -564,47 +709,38 @@ pub const FilesystemCacheDriver = struct {
         return try std.fmt.allocPrint(self.allocator, "{s}/{s}.cache", .{ self.directory, hex });
     }
 
-    fn get(ptr: *anyopaque, key: []const u8) ?[]const u8 {
-        const self: *Self = @ptrCast(@alignCast(ptr));
-        self.mutex.lockUncancelable(self.config.io);
-        defer self.mutex.unlock(self.config.io);
+    const fs_header_len: usize = 13; // key_len:u32, has_expiry:u8, expires_at:i64
 
+    fn readEntryLocked(self: *Self, key: []const u8) ?struct { value: []u8, expires_at: ?i64 } {
         const path = self.getCachePath(key) catch return null;
         defer self.allocator.free(path);
 
         const file = std.Io.Dir.cwd().openFile(self.config.io, path, .{}) catch return null;
         defer file.close(self.config.io);
 
-        // Read header (key_len:u32, ttl:i64, key:...)
-        var header_buf: [12]u8 = undefined;
+        var header_buf: [fs_header_len]u8 = undefined;
         const header_read = file.readPositionalAll(self.config.io, &header_buf, 0) catch return null;
         if (header_read != header_buf.len) return null;
 
         const key_len = std.mem.readInt(u32, header_buf[0..4], .little);
-        const expires_at = std.mem.readInt(i64, header_buf[4..12], .little);
+        const has_expiry = header_buf[4] != 0;
+        const expires_raw = std.mem.readInt(i64, header_buf[5..13], .little);
         if (key_len > 1024 * 1024) return null;
 
-        // Check expiration
-        if (expires_at != 0 and getTimestamp(self.config.io) >= expires_at) {
+        if (has_expiry and getTimestamp(self.config.io) >= expires_raw) {
             std.Io.Dir.cwd().deleteFile(self.config.io, path) catch {};
             return null;
         }
 
-        // Read and verify key
         const stored_key = self.allocator.alloc(u8, key_len) catch return null;
         defer self.allocator.free(stored_key);
-        const key_read = file.readPositionalAll(self.config.io, stored_key, 12) catch return null;
+        const key_read = file.readPositionalAll(self.config.io, stored_key, fs_header_len) catch return null;
         if (key_read != stored_key.len) return null;
+        if (!std.mem.eql(u8, stored_key, key)) return null;
 
-        if (!std.mem.eql(u8, stored_key, key)) {
-            return null; // Hash collision
-        }
-
-        // Read value - get file size and read remaining. The key length was
-        // bounded before allocation above; also reject u64→usize truncation.
         const stat = file.stat(self.config.io) catch return null;
         const file_size: usize = std.math.cast(usize, stat.size) orelse return null;
-        const value_start: usize = 12 + @as(usize, key_len);
+        const value_start: usize = fs_header_len + @as(usize, key_len);
         if (file_size < value_start) return null;
         const value_size = file_size - value_start;
         const value = self.allocator.alloc(u8, value_size) catch return null;
@@ -618,33 +754,87 @@ pub const FilesystemCacheDriver = struct {
                 return null;
             }
         }
-        return value;
+        return .{
+            .value = value,
+            .expires_at = if (has_expiry) expires_raw else null,
+        };
     }
 
-    fn set(ptr: *anyopaque, key: []const u8, value: []const u8, ttl: ?i64) anyerror!void {
-        const self: *Self = @ptrCast(@alignCast(ptr));
-        self.mutex.lockUncancelable(self.config.io);
-        defer self.mutex.unlock(self.config.io);
+    fn writeEntryAtomicLocked(self: *Self, key: []const u8, value: []const u8, expires_at: ?i64) !void {
+        if (key.len > std.math.maxInt(u32)) return error.KeyTooLarge;
 
         const path = try self.getCachePath(key);
         defer self.allocator.free(path);
 
-        const file = try std.Io.Dir.cwd().createFile(self.config.io, path, .{});
-        defer file.close(self.config.io);
+        var rand_bytes: [8]u8 = undefined;
+        self.config.io.random(&rand_bytes);
+        const tmp_path = try std.fmt.allocPrint(self.allocator, "{s}.{x:0>16}.tmp", .{
+            path,
+            std.mem.readInt(u64, &rand_bytes, .big),
+        });
+        defer self.allocator.free(tmp_path);
 
-        const effective_ttl = ttl orelse self.config.default_ttl;
-        const expires_at: i64 = if (effective_ttl) |t| getTimestamp(self.config.io) + t else 0;
-
-        // Write header. Reject keys that wouldn't round-trip through u32.
-        if (key.len > std.math.maxInt(u32)) return error.KeyTooLarge;
-        var header_buf: [12]u8 = undefined;
+        var header_buf: [fs_header_len]u8 = undefined;
         std.mem.writeInt(u32, header_buf[0..4], @intCast(key.len), .little);
-        std.mem.writeInt(i64, header_buf[4..12], expires_at, .little);
-        try file.writeStreamingAll(self.config.io, &header_buf);
+        header_buf[4] = if (expires_at != null) 1 else 0;
+        std.mem.writeInt(i64, header_buf[5..13], expires_at orelse 0, .little);
 
-        // Write key and value
-        try file.writeStreamingAll(self.config.io, key);
-        try file.writeStreamingAll(self.config.io, value);
+        {
+            const file = try std.Io.Dir.cwd().createFile(self.config.io, tmp_path, .{ .exclusive = true });
+            errdefer std.Io.Dir.cwd().deleteFile(self.config.io, tmp_path) catch {};
+            defer file.close(self.config.io);
+            try file.writeStreamingAll(self.config.io, &header_buf);
+            try file.writeStreamingAll(self.config.io, key);
+            try file.writeStreamingAll(self.config.io, value);
+        }
+        errdefer std.Io.Dir.cwd().deleteFile(self.config.io, tmp_path) catch {};
+        try std.Io.Dir.cwd().rename(tmp_path, std.Io.Dir.cwd(), path, self.config.io);
+    }
+
+    fn get(ptr: *anyopaque, key: []const u8) ?[]const u8 {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        self.mutex.lockUncancelable(self.config.io);
+        defer self.mutex.unlock(self.config.io);
+        const entry = self.readEntryLocked(key) orelse return null;
+        return entry.value;
+    }
+
+    fn set(ptr: *anyopaque, key: []const u8, value: []const u8, ttl: ?i64) anyerror!void {
+        const resolved: Ttl = if (ttl) |s| .{ .seconds = s } else .default;
+        return setWithTtl(ptr, key, value, resolved);
+    }
+
+    fn setWithTtl(ptr: *anyopaque, key: []const u8, value: []const u8, ttl: Ttl) anyerror!void {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        self.mutex.lockUncancelable(self.config.io);
+        defer self.mutex.unlock(self.config.io);
+
+        const effective_ttl: ?i64 = switch (ttl) {
+            .default => self.config.default_ttl,
+            .forever => null,
+            .seconds => |s| s,
+        };
+        const expires_at: ?i64 = if (effective_ttl) |t| getTimestamp(self.config.io) +| t else null;
+        try self.writeEntryAtomicLocked(key, value, expires_at);
+    }
+
+    fn increment(ptr: *anyopaque, key: []const u8, by: i64) anyerror!i64 {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        self.mutex.lockUncancelable(self.config.io);
+        defer self.mutex.unlock(self.config.io);
+
+        var current: i64 = 0;
+        var expires_at: ?i64 = if (self.config.default_ttl) |t| getTimestamp(self.config.io) +| t else null;
+        if (self.readEntryLocked(key)) |existing| {
+            defer self.allocator.free(existing.value);
+            current = std.fmt.parseInt(i64, existing.value, 10) catch 0;
+            expires_at = existing.expires_at;
+        }
+        const new_val = try std.math.add(i64, current, by);
+        var buf: [32]u8 = undefined;
+        const val_str = try std.fmt.bufPrint(&buf, "{d}", .{new_val});
+        try self.writeEntryAtomicLocked(key, val_str, expires_at);
+        return new_val;
     }
 
     fn has(ptr: *anyopaque, key: []const u8) bool {
@@ -739,7 +929,7 @@ pub const RedisCacheDriver = struct {
         read_len: usize = 0,
         tls: bool = false,
 
-        const ResponseReadError = std.mem.Allocator.Error || error{ ConnectionClosed, ResponseTooLarge, NestingTooDeep };
+        const ResponseReadError = std.mem.Allocator.Error || error{ ConnectionClosed, ResponseTooLarge, NestingTooDeep, RedisError, ProtocolError };
         const max_line_bytes: usize = 1024 * 1024;
         const max_array_len: usize = 100_000;
         const max_resp_depth: usize = 32;
@@ -796,8 +986,77 @@ pub const RedisCacheDriver = struct {
 
         pub fn commandInt(self: *Redis, args: []const []const u8) !?i64 {
             if (self.stream == null) try self.connect();
-            try self.sendCommand(args);
-            return self.readIntResponse();
+            self.sendCommand(args) catch |err| {
+                self.disconnect();
+                return err;
+            };
+            return self.readIntResponse() catch |err| {
+                if (err != error.RedisError) self.disconnect();
+                return err;
+            };
+        }
+
+        const ScanBatch = struct {
+            next_cursor: []u8,
+            keys: [][]u8,
+
+            fn deinit(self: *ScanBatch, allocator: std.mem.Allocator) void {
+                allocator.free(self.next_cursor);
+                for (self.keys) |k| allocator.free(k);
+                allocator.free(self.keys);
+            }
+        };
+
+        pub fn scanBatch(self: *Redis, cursor: []const u8, match_pattern: []const u8) !ScanBatch {
+            if (self.stream == null) try self.connect();
+            self.sendCommand(&.{ "SCAN", cursor, "MATCH", match_pattern, "COUNT", "100" }) catch |err| {
+                self.disconnect();
+                return err;
+            };
+            return self.readScanResponse() catch |err| {
+                if (err != error.RedisError) self.disconnect();
+                return err;
+            };
+        }
+
+        fn readScanResponse(self: *Redis) ResponseReadError!ScanBatch {
+            const outer = try self.readByte();
+            if (outer == '-') {
+                const err_msg = try self.readLine();
+                self.allocator.free(err_msg);
+                return error.RedisError;
+            }
+            if (outer != '*') return error.ProtocolError;
+            const outer_len = try self.readInteger();
+            if (outer_len != 2) return error.ProtocolError;
+
+            const cursor_raw = (try self.readResponseDepth(1)) orelse return error.ProtocolError;
+            const next_cursor = @constCast(cursor_raw);
+            errdefer self.allocator.free(next_cursor);
+
+            const arr_byte = try self.readByte();
+            if (arr_byte != '*') return error.ProtocolError;
+            const arr_len_i = try self.readInteger();
+            if (arr_len_i < 0) return error.ProtocolError;
+            const arr_len = std.math.cast(usize, arr_len_i) orelse return error.ResponseTooLarge;
+            if (arr_len > max_array_len) return error.ResponseTooLarge;
+
+            var list: std.ArrayList([]u8) = .empty;
+            errdefer {
+                for (list.items) |k| self.allocator.free(k);
+                list.deinit(self.allocator);
+            }
+            for (0..arr_len) |_| {
+                if (try self.readResponseDepth(2)) |item| {
+                    const owned = @constCast(item);
+                    errdefer self.allocator.free(owned);
+                    try list.append(self.allocator, owned);
+                }
+            }
+            return .{
+                .next_cursor = next_cursor,
+                .keys = try list.toOwnedSlice(self.allocator),
+            };
         }
 
         fn connectToHost(self: *Redis) !net.Stream {
@@ -814,8 +1073,14 @@ pub const RedisCacheDriver = struct {
         }
 
         fn commandConnected(self: *Redis, args: []const []const u8) !?[]const u8 {
-            try self.sendCommand(args);
-            return self.readResponse();
+            self.sendCommand(args) catch |err| {
+                self.disconnect();
+                return err;
+            };
+            return self.readResponse() catch |err| {
+                if (err != error.RedisError) self.disconnect();
+                return err;
+            };
         }
 
         fn sendCommand(self: *Redis, args: []const []const u8) !void {
@@ -842,10 +1107,10 @@ pub const RedisCacheDriver = struct {
             const byte = try self.readByte();
             return switch (byte) {
                 '+' => try self.readLine(), // Simple string
-                '-' => blk: { // Error
+                '-' => { // Error — propagate instead of silently returning null
                     const err_msg = try self.readLine();
                     self.allocator.free(err_msg);
-                    break :blk null;
+                    return error.RedisError;
                 },
                 ':' => blk: { // Integer - convert to string
                     const line = try self.readLine();
@@ -866,7 +1131,7 @@ pub const RedisCacheDriver = struct {
                     }
                     break :blk first;
                 },
-                else => null,
+                else => return error.ProtocolError,
             };
         }
 
@@ -879,10 +1144,10 @@ pub const RedisCacheDriver = struct {
                     defer self.allocator.free(line);
                     break :blk if (std.mem.eql(u8, line, "OK")) 1 else 0;
                 },
-                '-' => blk: {
+                '-' => {
                     const err = try self.readLine();
                     self.allocator.free(err);
-                    break :blk null;
+                    return error.RedisError;
                 },
                 '$' => blk: {
                     const str = try self.readBulkString();
@@ -892,7 +1157,7 @@ pub const RedisCacheDriver = struct {
                     }
                     break :blk null;
                 },
-                else => null,
+                else => return error.ProtocolError,
             };
         }
 
@@ -992,11 +1257,13 @@ pub const RedisCacheDriver = struct {
             .vtable = &.{
                 .get = get,
                 .set = set,
+                .set_with_ttl = setWithTtl,
                 .has = has,
                 .del = del,
                 .clear = clear,
                 .size = size,
                 .keys = keys,
+                .increment = increment,
                 .deinit = deinit,
             },
         };
@@ -1011,11 +1278,27 @@ pub const RedisCacheDriver = struct {
     }
 
     fn set(ptr: *anyopaque, key: []const u8, value: []const u8, ttl: ?i64) anyerror!void {
+        const resolved: Ttl = if (ttl) |s| .{ .seconds = s } else .default;
+        return setWithTtl(ptr, key, value, resolved);
+    }
+
+    fn setWithTtl(ptr: *anyopaque, key: []const u8, value: []const u8, ttl: Ttl) anyerror!void {
         const self: *Self = @ptrCast(@alignCast(ptr));
         self.mutex.lockUncancelable(self.config.io);
         defer self.mutex.unlock(self.config.io);
 
-        if (ttl) |seconds| {
+        const effective_ttl: ?i64 = switch (ttl) {
+            .default => self.config.default_ttl,
+            .forever => null,
+            .seconds => |s| s,
+        };
+
+        if (effective_ttl) |seconds| {
+            // Non-positive TTL means immediately expired: delete the key instead of failing SET EX <=0.
+            if (seconds <= 0) {
+                _ = try self.redis.commandInt(&[_][]const u8{ "DEL", key });
+                return;
+            }
             var ttl_buf: [20]u8 = undefined;
             const ttl_str = try std.fmt.bufPrint(&ttl_buf, "{d}", .{seconds});
             const result = try self.redis.command(&[_][]const u8{ "SET", key, value, "EX", ttl_str });
@@ -1024,6 +1307,16 @@ pub const RedisCacheDriver = struct {
             const result = try self.redis.command(&[_][]const u8{ "SET", key, value });
             if (result) |r| self.allocator.free(r);
         }
+    }
+
+    fn increment(ptr: *anyopaque, key: []const u8, by: i64) anyerror!i64 {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        self.mutex.lockUncancelable(self.config.io);
+        defer self.mutex.unlock(self.config.io);
+
+        var by_buf: [32]u8 = undefined;
+        const by_str = try std.fmt.bufPrint(&by_buf, "{d}", .{by});
+        return (try self.redis.commandInt(&[_][]const u8{ "INCRBY", key, by_str })) orelse error.RedisError;
     }
 
     fn has(ptr: *anyopaque, key: []const u8) bool {
@@ -1044,13 +1337,31 @@ pub const RedisCacheDriver = struct {
         return result != null and result.? > 0;
     }
 
+    /// Scoped prefix wipe using `SCAN <cursor> MATCH <prefix>:*` + `DEL` (never `FLUSHDB`).
     fn clear(ptr: *anyopaque) void {
         const self: *Self = @ptrCast(@alignCast(ptr));
         self.mutex.lockUncancelable(self.config.io);
         defer self.mutex.unlock(self.config.io);
 
-        const result = self.redis.command(&[_][]const u8{"FLUSHDB"}) catch return;
-        if (result) |r| self.allocator.free(r);
+        const match_pattern = std.fmt.allocPrint(self.allocator, "{s}:*", .{self.config.prefix}) catch return;
+        defer self.allocator.free(match_pattern);
+
+        var cursor: []u8 = self.allocator.dupe(u8, "0") catch return;
+        defer self.allocator.free(cursor);
+
+        while (true) {
+            var batch = self.redis.scanBatch(cursor, match_pattern) catch return;
+            defer batch.deinit(self.allocator);
+
+            for (batch.keys) |k| {
+                _ = self.redis.commandInt(&[_][]const u8{ "DEL", k }) catch {};
+            }
+
+            if (std.mem.eql(u8, batch.next_cursor, "0")) break;
+            const next_copy = self.allocator.dupe(u8, batch.next_cursor) catch return;
+            self.allocator.free(cursor);
+            cursor = next_copy;
+        }
     }
 
     fn size(ptr: *anyopaque) usize {
@@ -1138,28 +1449,27 @@ pub const Cache = struct {
         return self.driver.get(prefixed);
     }
 
-    /// Get a value or set it if missing
+    /// Get a value or set it if missing. Returns a caller-owned slice.
     pub fn getOrSet(self: *Self, key: []const u8, default_value: []const u8) ![]const u8 {
         if (self.get(key)) |value| {
             return value;
         }
         try self.set(key, default_value, null);
-        return default_value;
+        return try self.allocator.dupe(u8, default_value);
     }
 
-    /// Set a value with optional TTL
+    /// Set a value with optional TTL (null uses config.default_ttl)
     pub fn set(self: *Self, key: []const u8, value: []const u8, ttl: ?i64) !void {
         const prefixed = try self.prefixKey(key);
         defer self.allocator.free(prefixed);
         return self.driver.set(prefixed, value, ttl);
     }
 
-    /// Set a value that never expires
+    /// Set a value that never expires (expires_at = null, ignoring default_ttl)
     pub fn setForever(self: *Self, key: []const u8, value: []const u8) !void {
         const prefixed = try self.prefixKey(key);
         defer self.allocator.free(prefixed);
-        // Pass 0 as TTL to indicate no expiration
-        return self.driver.set(prefixed, value, null);
+        return self.driver.setWithTtl(prefixed, value, .forever);
     }
 
     /// Check if key exists
@@ -1239,26 +1549,26 @@ pub const Cache = struct {
         key: []const u8,
         callback: *const fn () anyerror![]const u8,
     ) ![]const u8 {
-        return self.remember(key, null, callback);
+        if (self.get(key)) |value| {
+            return value;
+        }
+
+        const value = try callback();
+        try self.setForever(key, value);
+        return value;
     }
 
-    /// Increment a numeric value
+    /// Atomically increment a numeric value while preserving its TTL
     pub fn increment(self: *Self, key: []const u8, by: i64) !i64 {
-        const current = self.get(key);
-        const value: i64 = if (current) |c| blk: {
-            break :blk std.fmt.parseInt(i64, c, 10) catch 0;
-        } else 0;
-
-        const new_value = value + by;
-        var buf: [32]u8 = undefined;
-        const str = try std.fmt.bufPrint(&buf, "{d}", .{new_value});
-        try self.set(key, str, null);
-        return new_value;
+        const prefixed = try self.prefixKey(key);
+        defer self.allocator.free(prefixed);
+        return self.driver.increment(prefixed, by);
     }
 
-    /// Decrement a numeric value
+    /// Atomically decrement a numeric value while preserving its TTL
     pub fn decrement(self: *Self, key: []const u8, by: i64) !i64 {
-        return self.increment(key, -by);
+        const neg = try std.math.negate(by);
+        return self.increment(key, neg);
     }
 };
 
@@ -1271,6 +1581,7 @@ test "memory cache basic operations" {
     // Set and get
     try cache.set("key1", "value1", null);
     const value = cache.get("key1");
+    defer if (value) |v| allocator.free(v);
     try std.testing.expect(value != null);
     try std.testing.expectEqualStrings("value1", value.?);
 
@@ -1308,7 +1619,7 @@ test "memory cache lru eviction" {
     try cache.set("key2", "value2", null);
 
     // Access key1 to make it recently used
-    _ = cache.get("key1");
+    if (cache.get("key1")) |v| allocator.free(v);
 
     // Add key3, should evict key2 (LRU)
     try cache.set("key3", "value3", null);

@@ -359,8 +359,18 @@ pub const IncrementalCompiler = struct {
         std.mem.sort(CacheEntry, entries.items, {}, CacheEntry.lessThan);
         for (entries.items) |entry| {
             if (total_size <= max_bytes) break;
+            // Skip modules already evicted by an earlier transitive invalidation.
+            if (!self.modules.contains(entry.path)) continue;
             try self.invalidate(entry.path);
-            total_size -|= entry.size;
+            // Recompute actual remaining artifact bytes so transitive invalidations
+            // never cause double-subtraction or under-eviction.
+            var remaining: usize = 0;
+            var rem_it = self.modules.iterator();
+            while (rem_it.next()) |rem_entry| {
+                const sz = self.artifactSize(rem_entry.value_ptr.artifacts);
+                remaining = std.math.add(usize, remaining, sz) catch std.math.maxInt(usize);
+            }
+            total_size = remaining;
         }
     }
 
