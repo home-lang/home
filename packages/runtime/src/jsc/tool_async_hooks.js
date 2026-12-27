@@ -198,9 +198,14 @@ globalThis.__home_tool_async_hooks_factory = function(getContext, swapContext) {
     static bind(fn) {
       callable(fn);
       const run = AsyncLocalStorage.snapshot();
-      return function boundSnapshot(...args) {
+      const bound = function boundSnapshot(...args) {
         return run.call(this, fn, ...args);
       };
+      try {
+        Object.defineProperty(bound, 'length', { value: fn.length, configurable: true });
+        if (fn.name) Object.defineProperty(bound, 'name', { value: fn.name, configurable: true });
+      } catch {}
+      return bound;
     }
   }
 
@@ -292,7 +297,7 @@ globalThis.__home_tool_async_hooks_factory = function(getContext, swapContext) {
     }
     static bind(fn, type, thisArg) {
       callable(fn);
-      const res = new AsyncResource(type || fn.name || 'bound-anonymous-fn');
+      const res = new AsyncResource(type !== undefined ? type : (fn.name || 'bound-anonymous-fn'));
       return res.bind(fn, thisArg);
     }
   }

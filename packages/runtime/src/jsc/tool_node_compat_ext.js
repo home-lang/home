@@ -22888,7 +22888,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "windowSize" argument must be of type number.${h2FmtReceived(windowSize)}`, TypeError);
         }
         if (!Number.isInteger(windowSize) || windowSize < 0 || windowSize > 0x7fffffff) {
-          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "windowSize" is out of range. It must be >= 0 && <= 2147483647. Received ${windowSize}`, RangeError);
+          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "windowSize" is out of range. It must be >= 0 and <= 2147483647. Received ${windowSize}`, RangeError);
         }
         this._effectiveLocalWindowSize = windowSize;
         const delta = windowSize - this.localWindowSize;
@@ -22926,7 +22926,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const altBuf = Buffer.from(alt, 'ascii');
         if (typeof originOrStream === 'number') {
           if (!Number.isInteger(originOrStream) || originOrStream <= 0 || originOrStream >= 4294967296) {
-            throw nodeErr('ERR_OUT_OF_RANGE', `The value of "originOrStream" is out of range. It must be > 0 && < 4294967296. Received ${originOrStream}`, RangeError);
+            throw nodeErr('ERR_OUT_OF_RANGE', `The value of "originOrStream" is out of range. It must be > 0 and < 4294967296. Received ${originOrStream}`, RangeError);
           }
           if (!this._streams.has(originOrStream)) return;
           if (altBuf.length > 16382) {
