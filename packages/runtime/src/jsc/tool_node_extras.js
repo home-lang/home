@@ -1930,20 +1930,55 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       bgGray: [100, 49], bgGrey: [100, 49], bgBlackBright: [100, 49],
       bgRedBright: [101, 49], bgGreenBright: [102, 49], bgYellowBright: [103, 49], bgBlueBright: [104, 49], bgMagentaBright: [105, 49], bgCyanBright: [106, 49], bgWhiteBright: [107, 49],
     };
-    utilApi.styleText = function styleText(fmt, text) {
+    utilApi.styleText = function styleText(fmt, text, options) {
       if (typeof text !== 'string') argError('ERR_INVALID_ARG_TYPE', 'The "text" argument must be of type string.');
       if (typeof fmt !== 'string' && !Array.isArray(fmt)) {
         argError('ERR_INVALID_ARG_VALUE', 'The argument \'format\' is invalid.');
       }
+      let validateStream = true;
+      let stream = globalThis.process && globalThis.process.stdout;
+      if (options !== undefined) {
+        if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+          argError('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.');
+        }
+        if (options.validateStream !== undefined) {
+          if (typeof options.validateStream !== 'boolean') {
+            argError('ERR_INVALID_ARG_TYPE', 'The "options.validateStream" property must be of type boolean.');
+          }
+          validateStream = options.validateStream;
+        }
+        if (options.stream !== undefined) {
+          if (options.stream === null || typeof options.stream !== 'object') {
+            argError('ERR_INVALID_ARG_TYPE', 'The "options.stream" property must be of type object.');
+          }
+          stream = options.stream;
+        }
+      }
       const formats = Array.isArray(fmt) ? fmt : [fmt];
-      let out = text;
-      for (let i = formats.length - 1; i >= 0; i--) {
+      for (let i = 0; i < formats.length; i++) {
         const f = formats[i];
         if (typeof f !== 'string' || !Object.prototype.hasOwnProperty.call(ANSI, f)) {
           argError('ERR_INVALID_ARG_VALUE', 'The argument \'format\' is invalid.');
         }
-        const codes = ANSI[f];
-        out = `\x1b[${codes[0]}m${out}\x1b[${codes[1]}m`;
+      }
+      if (validateStream) {
+        const env = (globalThis.process && globalThis.process.env) || {};
+        const forceColor = env.FORCE_COLOR !== undefined && env.FORCE_COLOR !== '' && env.FORCE_COLOR !== '0' && env.FORCE_COLOR !== 'false';
+        const noColor = (env.NO_COLOR !== undefined && env.NO_COLOR !== '') || (env.NODE_DISABLE_COLORS !== undefined && env.NODE_DISABLE_COLORS !== '');
+        const hasColors = stream && typeof stream.hasColors === 'function' ? stream.hasColors() : Boolean(stream && stream.isTTY);
+        if (!forceColor && (noColor || (stream && stream.isTTY === false && !hasColors))) {
+          return text;
+        }
+      }
+      let out = text;
+      for (let i = formats.length - 1; i >= 0; i--) {
+        const codes = ANSI[formats[i]];
+        const open = `\x1b[${codes[0]}m`;
+        const close = `\x1b[${codes[1]}m`;
+        if (out.includes(close)) {
+          out = out.split(close).join(close + open);
+        }
+        out = `${open}${out}${close}`;
       }
       return out;
     };

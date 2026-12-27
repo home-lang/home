@@ -19,11 +19,15 @@ globalThis.__home_tool_parse_args_factory = function(Process) {
     if (typeof value !== 'boolean') fail('ERR_INVALID_ARG_TYPE', `${name} must be a boolean`);
   }
   function parseArgs(config = {}) {
+    object(config, 'config');
     const args = config.args ?? Process.argv.slice(2);
     const options = config.options ?? {};
     const strict = config.strict ?? true, allowPositionals = config.allowPositionals ?? !strict;
     const allowNegative = config.allowNegative ?? false, wantTokens = config.tokens ?? false;
     if (!isArray(args)) fail('ERR_INVALID_ARG_TYPE', 'args must be an array');
+    for (let i = 0; i < args.length; i++) {
+      if (typeof args[i] !== 'string') fail('ERR_INVALID_ARG_TYPE', `args[${i}] must be a string`);
+    }
     boolean(strict, 'strict');
     boolean(allowPositionals, 'allowPositionals');
     boolean(allowNegative, 'allowNegative');
@@ -39,8 +43,9 @@ globalThis.__home_tool_parse_args_factory = function(Process) {
       boolean(multiple, `options.${name}.multiple`);
       if (short !== undefined) {
         if (typeof short !== 'string') fail('ERR_INVALID_ARG_TYPE', `options.${name}.short must be a string`);
-        if (short.length !== 1) fail('ERR_INVALID_ARG_VALUE', `options.${name}.short must be a single character`);
-        if (!own(aliases, short)) aliases[short] = name;
+        if (short.length !== 1 || short === '-') fail('ERR_INVALID_ARG_VALUE', `options.${name}.short must be a single character`);
+        if (own(aliases, short)) fail('ERR_INVALID_ARG_VALUE', `options.${name}.short '${short}' is already in use`);
+        aliases[short] = name;
       }
       if (fallback !== undefined) {
         if (multiple) {
@@ -58,7 +63,8 @@ globalThis.__home_tool_parse_args_factory = function(Process) {
     }
     function option(name, rawName, index, value, inlineValue) {
       const base = allowNegative && name.startsWith('no-') ? name.slice(3) : undefined;
-      const checkName = base !== undefined && own(definitions, base) && definitions[base].type === 'boolean' ? base : name;
+      const isNegatableBool = base !== undefined && own(definitions, base) && definitions[base].type === 'boolean';
+      const checkName = isNegatableBool ? base : name;
       let definition = own(definitions, checkName) ? definitions[checkName] : undefined;
       if (strict) {
         if (!definition) fail('ERR_PARSE_ARGS_UNKNOWN_OPTION', `Unknown option '${rawName}'`);
@@ -66,7 +72,7 @@ globalThis.__home_tool_parse_args_factory = function(Process) {
         if (definition.type === 'boolean' && value !== undefined) fail('ERR_PARSE_ARGS_INVALID_OPTION_VALUE', `Option '${rawName}' does not take an argument`);
         if (definition.type === 'string' && !inlineValue && value.length > 1 && value[0] === '-') fail('ERR_PARSE_ARGS_INVALID_OPTION_VALUE', `Option '${rawName}' argument is ambiguous`);
       }
-      const negative = base !== undefined && value === undefined;
+      const negative = isNegatableBool && value === undefined;
       if (negative) name = base;
       definition = own(definitions, name) ? definitions[name] : undefined;
       const parsed = value === undefined ? !negative : value;
@@ -111,7 +117,12 @@ globalThis.__home_tool_parse_args_factory = function(Process) {
     }
     // Defaults apply after parsing and only for options absent from argv. This
     // preserves explicit false/empty values and never mutates default arrays.
-    for (const name of names) if (name !== '__proto__' && !own(values, name) && definitions[name].fallback !== undefined) values[name] = definitions[name].fallback;
+    for (const name of names) {
+      if (name !== '__proto__' && !own(values, name) && definitions[name].fallback !== undefined) {
+        const fb = definitions[name].fallback;
+        values[name] = isArray(fb) ? fb.slice() : fb;
+      }
+    }
     return wantTokens ? {values, positionals, tokens} : {values, positionals};
   }
   return parseArgs;

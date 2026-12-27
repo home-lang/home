@@ -810,25 +810,73 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     const SYS_ERRS = new Map([
       [-1, ['EPERM', 'operation not permitted']],
       [-2, ['ENOENT', 'no such file or directory']],
+      [-3, ['ESRCH', 'no such process']],
+      [-4, ['EINTR', 'interrupted system call']],
+      [-5, ['EIO', 'i/o error']],
+      [-6, ['ENXIO', 'no such device or address']],
+      [-7, ['E2BIG', 'argument list too long']],
       [-9, ['EBADF', 'bad file descriptor']],
+      [-12, ['ENOMEM', 'not enough memory']],
       [-13, ['EACCES', 'permission denied']],
+      [-14, ['EFAULT', 'bad address in system call argument']],
+      [-16, ['EBUSY', 'resource busy or locked']],
       [-17, ['EEXIST', 'file already exists']],
+      [-18, ['EXDEV', 'cross-device link not permitted']],
+      [-19, ['ENODEV', 'no such device']],
       [-20, ['ENOTDIR', 'not a directory']],
       [-21, ['EISDIR', 'illegal operation on a directory']],
       [-22, ['EINVAL', 'invalid argument']],
+      [-23, ['ENFILE', 'file table overflow']],
+      [-24, ['EMFILE', 'too many open files']],
+      [-25, ['ENOTTY', 'inappropriate ioctl for device']],
+      [-27, ['EFBIG', 'file too large']],
+      [-28, ['ENOSPC', 'no space left on device']],
+      [-29, ['ESPIPE', 'invalid seek']],
+      [-30, ['EROFS', 'read-only file system']],
+      [-31, ['EMLINK', 'too many links']],
       [-32, ['EPIPE', 'broken pipe']],
+      [-33, ['EDOM', 'math argument out of domain of func']],
+      [-34, ['ERANGE', 'result too large']],
       [-35, ['EAGAIN', 'resource temporarily unavailable']],
+      [-36, ['EINPROGRESS', 'operation now in progress']],
+      [-37, ['EALREADY', 'connection already in progress']],
+      [-38, ['ENOTSOCK', 'socket operation on non-socket']],
+      [-39, ['EDESTADDRREQ', 'destination address required']],
+      [-40, ['EMSGSIZE', 'message too long']],
+      [-41, ['EPROTOTYPE', 'protocol wrong type for socket']],
+      [-42, ['ENOPROTOOPT', 'protocol not available']],
+      [-43, ['EPROTONOSUPPORT', 'protocol not supported']],
+      [-45, ['EOPNOTSUPP', 'operation not supported on socket']],
+      [-47, ['EAFNOSUPPORT', 'address family not supported']],
       [-48, ['EADDRINUSE', 'address already in use']],
+      [-49, ['EADDRNOTAVAIL', 'address not available']],
+      [-50, ['ENETDOWN', 'network is down']],
+      [-51, ['ENETUNREACH', 'network is unreachable']],
+      [-53, ['ECONNABORTED', 'software caused connection abort']],
       [-54, ['ECONNRESET', 'connection reset by peer']],
+      [-55, ['ENOBUFS', 'no buffer space available']],
+      [-56, ['EISCONN', 'socket is already connected']],
+      [-57, ['ENOTCONN', 'socket is not connected']],
       [-60, ['ETIMEDOUT', 'connection timed out']],
       [-61, ['ECONNREFUSED', 'connection refused']],
+      [-62, ['ELOOP', 'too many symbolic links encountered']],
+      [-63, ['ENAMETOOLONG', 'name too long']],
+      [-64, ['EHOSTDOWN', 'host is down']],
+      [-65, ['EHOSTUNREACH', 'host is unreachable']],
+      [-66, ['ENOTEMPTY', 'directory not empty']],
+      [-78, ['ENOSYS', 'function not implemented']],
+      [-89, ['ECANCELED', 'operation canceled']],
+      [-92, ['EILSEQ', 'illegal byte sequence']],
     ]);
     if (typeof util.getSystemErrorMap !== 'function') {
       util.getSystemErrorMap = () => new Map(SYS_ERRS);
     }
     if (typeof util.getSystemErrorName !== 'function') {
       util.getSystemErrorName = (err) => {
-        if (typeof err !== 'number' || !Number.isInteger(err) || err >= 0) {
+        if (typeof err !== 'number') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "err" argument must be of type number.', TypeError);
+        }
+        if (!Number.isInteger(err) || err >= 0) {
           throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "err" is out of range. It must be a negative integer.', RangeError);
         }
         const entry = SYS_ERRS.get(err);
@@ -837,12 +885,44 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
     if (typeof util.getSystemErrorMessage !== 'function') {
       util.getSystemErrorMessage = (err) => {
-        if (typeof err !== 'number' || !Number.isInteger(err) || err >= 0) {
+        if (typeof err !== 'number') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "err" argument must be of type number.', TypeError);
+        }
+        if (!Number.isInteger(err) || err >= 0) {
           throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "err" is out of range. It must be a negative integer.', RangeError);
         }
         const entry = SYS_ERRS.get(err);
         return entry ? entry[1] : `Unknown system error ${err}`;
       };
+    }
+    if (typeof util.diff !== 'function') {
+      util.diff = function diff(actual, expected) {
+        const a = typeof actual === 'string' ? actual.split('') : (Array.isArray(actual) ? actual : null);
+        const b = typeof expected === 'string' ? expected.split('') : (Array.isArray(expected) ? expected : null);
+        if (!a || !b) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "actual" and "expected" arguments must be strings or arrays.', TypeError);
+        }
+        const m = a.length;
+        const n = b.length;
+        const dp = Array.from({ length: m + 1 }, () => new Int32Array(n + 1));
+        for (let i = m - 1; i >= 0; i--) {
+          for (let j = n - 1; j >= 0; j--) {
+            dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+          }
+        }
+        const out = [];
+        let i = 0;
+        let j = 0;
+        while (i < m && j < n) {
+          if (a[i] === b[j]) { out.push([0, a[i]]); i++; j++; }
+          else if (dp[i + 1][j] >= dp[i][j + 1]) { out.push([1, a[i++]]); }
+          else { out.push([-1, b[j++]]); }
+        }
+        while (i < m) out.push([1, a[i++]]);
+        while (j < n) out.push([-1, b[j++]]);
+        return out;
+      };
+      if (builtins['node:util'] && builtins['node:util'] !== util) builtins['node:util'].diff = util.diff;
     }
     if (typeof util.toUSVString !== 'function') {
       util.toUSVString = (str) => {
@@ -2104,8 +2184,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return true;
       }
       for (const key of Object.keys(expected)) {
-        if (!(key in actual)) return false;
+        if (!Object.prototype.hasOwnProperty.call(actual, key)) return false;
         if (!isPartialMatch(actual[key], expected[key], seen)) return false;
+      }
+      for (const sym of Object.getOwnPropertySymbols(expected)) {
+        if (!Object.prototype.propertyIsEnumerable.call(expected, sym)) continue;
+        if (!Object.prototype.hasOwnProperty.call(actual, sym) || !Object.prototype.propertyIsEnumerable.call(actual, sym)) return false;
+        if (!isPartialMatch(actual[sym], expected[sym], seen)) return false;
       }
       return true;
     }
