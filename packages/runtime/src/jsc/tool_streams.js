@@ -48,6 +48,8 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     return objectMode ? defaultHighWaterMarkObject : defaultHighWaterMarkBytes;
   }
   function setDefaultHighWaterMark(objectMode, value) {
+    if (isTestMode && typeof value !== 'number')
+      throw error('ERR_INVALID_ARG_TYPE', 'The "value" argument must be of type number.');
     if (typeof value !== 'number' || !Number.isInteger(value) || value < 0)
       throw error('ERR_INVALID_ARG_VALUE', 'highWaterMark must be a non-negative integer');
     if (objectMode) defaultHighWaterMarkObject = value;
@@ -161,6 +163,32 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     });
     if (isTestMode && opts.construct) this._construct = opts.construct;
     if (isTestMode && typeof this._construct === 'function') startConstruct(this);
+    if (isTestMode && opts.signal !== undefined) {
+      const sig = opts.signal;
+      if (sig === null || typeof sig !== 'object' || typeof sig.aborted !== 'boolean' || typeof sig.addEventListener !== 'function') {
+        const e = new TypeError('The "signal" argument must be an instance of AbortSignal.');
+        e.code = 'ERR_INVALID_ARG_TYPE';
+        throw e;
+      }
+      const self = this;
+      const makeAbortErr = () => {
+        const err = sig.reason !== undefined
+          ? new Error('The operation was aborted', { cause: sig.reason })
+          : new Error('The operation was aborted');
+        err.name = 'AbortError';
+        err.code = 'ABORT_ERR';
+        return err;
+      };
+      const onAbort = () => self.destroy(makeAbortErr());
+      if (sig.aborted) {
+        tick(onAbort);
+      } else {
+        sig.addEventListener('abort', onAbort, { once: true });
+        self.once('close', () => {
+          try { sig.removeEventListener('abort', onAbort); } catch {}
+        });
+      }
+    }
   }
   Object.setPrototypeOf(Stream.prototype, EventEmitter.prototype);
   Object.setPrototypeOf(Stream, EventEmitter);
@@ -431,32 +459,6 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       this._read = options.read;
     if (options.destroy)
       this._destroy = options.destroy;
-    if (isTestMode && options.signal !== undefined) {
-      const sig = options.signal;
-      if (sig === null || typeof sig !== 'object' || typeof sig.aborted !== 'boolean' || typeof sig.addEventListener !== 'function') {
-        const e = new TypeError('The "signal" argument must be an instance of AbortSignal.');
-        e.code = 'ERR_INVALID_ARG_TYPE';
-        throw e;
-      }
-      const self = this;
-      const makeAbortErr = () => {
-        const err = sig.reason !== undefined
-          ? new Error('The operation was aborted', { cause: sig.reason })
-          : new Error('The operation was aborted');
-        err.name = 'AbortError';
-        err.code = 'ABORT_ERR';
-        return err;
-      };
-      const onAbort = () => self.destroy(makeAbortErr());
-      if (sig.aborted) {
-        tick(onAbort);
-      } else {
-        sig.addEventListener('abort', onAbort, { once: true });
-        self.once('close', () => {
-          try { sig.removeEventListener('abort', onAbort); } catch {}
-        });
-      }
-    }
   }
   if (isTestMode) {
     Readable.prototype.setEncoding = function setEncoding(enc) {
@@ -896,6 +898,16 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
   }
   function initWritable(stream, options) {
     const objectMode = options.objectMode === true || options.writableObjectMode === true;
+    let defaultEnc = 'utf8';
+    if (isTestMode && options.defaultEncoding !== undefined) {
+      const normDef = normalizeStreamEnc(options.defaultEncoding);
+      if (typeof options.defaultEncoding !== 'string' || (typeof Buffer.isEncoding === 'function' && !Buffer.isEncoding(normDef))) {
+        throw error('ERR_UNKNOWN_ENCODING', `Unknown encoding: ${options.defaultEncoding}`);
+      }
+      defaultEnc = normDef;
+    } else if (typeof options.defaultEncoding === 'string') {
+      defaultEnc = normalizeStreamEnc(options.defaultEncoding);
+    }
     writers.set(stream, {
       queue: [],
       length: 0,
@@ -911,7 +923,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       corked: 0,
       writableEnabled: options.writable !== false,
       decodeStrings: options.decodeStrings !== false,
-      defaultEncoding: typeof options.defaultEncoding === 'string' ? normalizeStreamEnc(options.defaultEncoding) : 'utf8',
+      defaultEncoding: defaultEnc,
     });
     if (options.write)
       stream._write = options.write;
