@@ -9561,7 +9561,78 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       this._times.delete(k);
       this.log(`${k}: ${ms.toFixed(3)}ms`);
     };
-    NodeConsole.prototype.table = function table(data) { this.log(data); };
+    NodeConsole.prototype.table = function table(tabularData, properties) {
+      if (properties !== undefined && !Array.isArray(properties)) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "properties" argument must be an instance of Array.', TypeError);
+      }
+      if (tabularData === null || typeof tabularData !== 'object') {
+        this.log(tabularData);
+        return;
+      }
+      const inspectCell = (v) => {
+        if (v === undefined) return '';
+        if (builtins.util && typeof builtins.util.inspect === 'function') {
+          return builtins.util.inspect(v, { breakLength: Infinity, maxArrayLength: 3, colors: false });
+        }
+        return typeof v === 'string' ? `'${v}'` : String(v);
+      };
+      const isMap = tabularData instanceof Map;
+      const isSet = tabularData instanceof Set;
+      const entries = [];
+      if (isMap) {
+        let idx = 0;
+        for (const [k, v] of tabularData.entries()) entries.push([String(idx++), { Key: k, Values: v }, true]);
+      } else if (isSet) {
+        let idx = 0;
+        for (const v of tabularData.values()) entries.push([String(idx++), { Values: v }, true]);
+      } else if (Array.isArray(tabularData)) {
+        for (let i = 0; i < tabularData.length; i++) entries.push([String(i), tabularData[i], false]);
+      } else {
+        for (const k of Object.keys(tabularData)) entries.push([k, tabularData[k], false]);
+      }
+      if (entries.length === 0) {
+        this.log(tabularData);
+        return;
+      }
+      const colSet = new Set();
+      let hasValuesCol = false;
+      for (const [, row] of entries) {
+        if (row !== null && typeof row === 'object') {
+          const keys = Array.isArray(row) ? row.map((_, i) => String(i)) : Object.keys(row);
+          for (const k of keys) {
+            if (!properties || properties.includes(k)) colSet.add(k);
+          }
+        } else {
+          hasValuesCol = true;
+        }
+      }
+      const cols = properties
+        ? properties.map(String)
+        : (isMap ? ['Key', 'Values'] : (isSet ? ['Values'] : Array.from(colSet)));
+      if (!properties && hasValuesCol && !cols.includes('Values')) cols.push('Values');
+      const headers = ['(index)', ...cols];
+      const rows = entries.map(([idx, row]) => {
+        const isObj = row !== null && typeof row === 'object';
+        const cells = [idx];
+        for (const c of cols) {
+          if (c === 'Values' && !isObj) cells.push(inspectCell(row));
+          else if (isObj && Object.prototype.hasOwnProperty.call(row, c)) cells.push(inspectCell(row[c]));
+          else cells.push('');
+        }
+        return cells;
+      });
+      const widths = headers.map((h, ci) => Math.max(h.length, ...rows.map((r) => r[ci].length)));
+      const border = (l, m, r) => l + widths.map((w) => '─'.repeat(w + 2)).join(m) + r;
+      const fmtRow = (cells) => '│ ' + cells.map((c, ci) => c.padEnd(widths[ci], ' ')).join(' │ ') + ' │';
+      const lines = [
+        border('┌', '┬', '┐'),
+        fmtRow(headers),
+        border('├', '┼', '┤'),
+        ...rows.map(fmtRow),
+        border('└', '┴', '┘'),
+      ];
+      this.log(lines.join('\n'));
+    };
     builtins.console.Console = NodeConsole;
     const defaultConsole = new NodeConsole(globalThis.process.stdout, globalThis.process.stderr, true);
     const consoleMethods = ['log', 'info', 'debug', 'warn', 'error', 'clear', 'dirxml', 'group', 'groupCollapsed', 'groupEnd', 'table', 'time', 'timeEnd', 'timeLog', 'count', 'countReset', 'dir', 'trace', 'assert'];
@@ -27915,6 +27986,34 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (builtins['node:buffer'] && builtins['node:buffer'] !== builtins.buffer) {
       builtins['node:buffer'].transcode = builtins.buffer.transcode;
     }
+  }
+
+  // ---- Wave F111: Buffer.copyBytesFrom(view, offset, length) ----
+  if (Buffer && typeof Buffer.copyBytesFrom !== 'function') {
+    Buffer.copyBytesFrom = function copyBytesFrom(view, offset, length) {
+      if (!ArrayBuffer.isView(view) || view instanceof DataView) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "view" argument must be an instance of TypedArray.', TypeError);
+      }
+      const viewLen = view.length;
+      let start = 0;
+      if (offset !== undefined) {
+        if (typeof offset !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "offset" argument must be of type number.', TypeError);
+        if (!Number.isInteger(offset) || offset < 0) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "offset" is out of range. Received ${offset}`, RangeError);
+        start = offset;
+      }
+      if (start >= viewLen) return Buffer.alloc(0);
+      let count = viewLen - start;
+      if (length !== undefined) {
+        if (typeof length !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "length" argument must be of type number.', TypeError);
+        if (!Number.isInteger(length) || length < 0) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "length" is out of range. Received ${length}`, RangeError);
+        count = Math.min(length, count);
+      }
+      if (count === 0) return Buffer.alloc(0);
+      const bpe = view.BYTES_PER_ELEMENT || 1;
+      const byteStart = view.byteOffset + start * bpe;
+      const byteLen = count * bpe;
+      return Buffer.from(new Uint8Array(view.buffer, byteStart, byteLen));
+    };
   }
 
   // Done.
