@@ -2469,7 +2469,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     }
     return wrapUrlObj({
       protocol: parsed.protocol,
-      slashes: hasSlashes,
+      slashes: hasSlashes ? true : null,
       auth,
       host: hostOut,
       port: portOut,
@@ -9209,7 +9209,16 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
               this.threadId = -1;
               if (!wasTerminated && this._exitCode !== 0) {
                 let err = null;
-                if (stderrBuf) {
+                if (!isEval) {
+                  const fsMod = builtins['node:fs'] || builtins.fs;
+                  const missingByStderr = stderrBuf && /(?:Script not found|Cannot find module|ModuleNotFound)/i.test(stderrBuf);
+                  const missingOnDisk = fsMod && typeof fsMod.existsSync === 'function' && !fsMod.existsSync(target);
+                  if (missingByStderr || missingOnDisk) {
+                    err = new Error(`Cannot find module '${target}'`);
+                    err.code = 'MODULE_NOT_FOUND';
+                  }
+                }
+                if (!err && stderrBuf) {
                   const m = stderrBuf.match(/(?:home-tool \([^)]+\): |Uncaught (?:uncaughtException|unhandledRejection): )(?:Uncaught )?((?:[A-Za-z_$][\w$]*)?Error): ?([^\r\n]*)/)
                     || stderrBuf.match(/(?:^|\r?\n)((?:[A-Za-z_$][\w$]*)?Error): ?([^\r\n]*)/);
                   if (m) {
@@ -9219,15 +9228,6 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
                     const Ctor = ctors[errName] || Error;
                     err = new Ctor(errMsg);
                     err.name = errName;
-                  }
-                }
-                if (!err && !isEval) {
-                  const fsMod = builtins['node:fs'] || builtins.fs;
-                  const missingByStderr = stderrBuf && /(?:Script not found|Cannot find module|ModuleNotFound)/i.test(stderrBuf);
-                  const missingOnDisk = fsMod && typeof fsMod.existsSync === 'function' && !fsMod.existsSync(target);
-                  if (missingByStderr || missingOnDisk) {
-                    err = new Error(`Cannot find module '${target}'`);
-                    err.code = 'MODULE_NOT_FOUND';
                   }
                 }
                 if (err) this.emit('error', err);
@@ -10124,7 +10124,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         this._pubDirty = false;
         this._verifyError = customVerifyError;
         Object.defineProperty(this, 'verifyError', {
-          get: DiffieHellmanImpl.prototype.__lookupGetter__ ? Object.getOwnPropertyDescriptor(DiffieHellmanImpl.prototype, 'verifyError').get : function() {
+          get: function verifyError() {
             if (!(this instanceof DiffieHellmanImpl)) {
               const e = new TypeError('Value of "this" must be of type DiffieHellman');
               e.code = 'ERR_INVALID_THIS';
@@ -10135,14 +10135,6 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           enumerable: true,
           configurable: true,
         });
-      }
-      get verifyError() {
-        if (!(this instanceof DiffieHellmanImpl)) {
-          const e = new TypeError('Value of "this" must be of type DiffieHellman');
-          e.code = 'ERR_INVALID_THIS';
-          throw e;
-        }
-        return this._verifyError;
       }
       generateKeys(encoding) {
         if (this._priv !== null && this._pubBuf !== null && !this._pubDirty) {
@@ -10209,20 +10201,19 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         this._privBuf = null;
         this._pub = null;
         this._pubBuf = null;
-        this._verifyError = 0;
+        this._verifyError = name === 'modp5' ? 8 : 0;
         Object.defineProperty(this, 'verifyError', {
-          get: Object.getOwnPropertyDescriptor(DiffieHellmanGroupImpl.prototype, 'verifyError').get,
+          get: function verifyError() {
+            if (!(this instanceof DiffieHellmanGroupImpl)) {
+              const e = new TypeError('Value of "this" must be of type DiffieHellmanGroup');
+              e.code = 'ERR_INVALID_THIS';
+              throw e;
+            }
+            return this._verifyError;
+          },
           enumerable: true,
           configurable: true,
         });
-      }
-      get verifyError() {
-        if (!(this instanceof DiffieHellmanGroupImpl)) {
-          const e = new TypeError('Value of "this" must be of type DiffieHellmanGroup');
-          e.code = 'ERR_INVALID_THIS';
-          throw e;
-        }
-        return this._verifyError;
       }
       generateKeys(encoding) { return DiffieHellmanImpl.prototype.generateKeys.call(this, encoding); }
       computeSecret(otherPublicKey, inputEncoding, outputEncoding) { return DiffieHellmanImpl.prototype.computeSecret.call(this, otherPublicKey, inputEncoding, outputEncoding); }
@@ -10248,9 +10239,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
 
     cryptoApi.DiffieHellman = DiffieHellman;
     cryptoApi.DiffieHellmanGroup = DiffieHellmanGroup;
-    cryptoApi.createDiffieHellman = (sizeOrKey, keyEncoding, generator, genEncoding) => new DiffieHellman(sizeOrKey, keyEncoding, generator, genEncoding);
-    cryptoApi.createDiffieHellmanGroup = (name) => new DiffieHellmanGroup(name);
-    cryptoApi.getDiffieHellman = (name) => new DiffieHellmanGroup(name);
+    cryptoApi.createDiffieHellman = function createDiffieHellman(sizeOrKey, keyEncoding, generator, genEncoding) { return new DiffieHellman(sizeOrKey, keyEncoding, generator, genEncoding); };
+    cryptoApi.createDiffieHellmanGroup = function createDiffieHellmanGroup(name) { return new DiffieHellmanGroup(name); };
+    cryptoApi.getDiffieHellman = function getDiffieHellman(name) { return new DiffieHellmanGroup(name); };
   }
 
   // ---- crypto.ECDH / createECDH / ECDH.convertKey (prime256v1, secp256k1, secp384r1, secp521r1) ----
@@ -10479,7 +10470,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     ECDHImpl.prototype.constructor = ECDH;
 
     cryptoApi.ECDH = ECDH;
-    cryptoApi.createECDH = (curveName) => new ECDH(curveName);
+    cryptoApi.createECDH = function createECDH(curveName) { return new ECDH(curveName); };
   }
 
   // ---- crypto.privateEncrypt / publicDecrypt, argon2Sync/argon2, Certificate, createMac/getMacs, setEngine ----

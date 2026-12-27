@@ -7918,6 +7918,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (v instanceof Date) return new Date(v.getTime());
         if (v instanceof RegExp) return new RegExp(v.source, v.flags);
         if (v instanceof ArrayBuffer) { const c = v.slice(0); visited.set(v, c); return c; }
+        if (typeof SharedArrayBuffer === 'function' && v instanceof SharedArrayBuffer) { visited.set(v, v); return v; }
         if (ArrayBuffer.isView(v)) {
           const bc = cloneVal(v.buffer);
           const vw = v instanceof Buffer ? Buffer.from(bc, v.byteOffset, v.byteLength) : new v.constructor(bc, v.byteOffset, v.byteLength / (v.BYTES_PER_ELEMENT || 1));
@@ -8719,18 +8720,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           key.name = 'enter';
         } else if (s === '\t') {
           key.name = 'tab';
-        } else if (s === '\b' || s === '\x1b\b') {
+        } else if (s === '\b' || s === '\x1b\b' || s === '\x1b\x1b\b') {
           key.name = 'backspace';
           key.meta = (s.charAt(0) === '\x1b');
-        } else if (s === '\x7f' || s === '\x1b\x7f') {
+        } else if (s === '\x7f' || s === '\x1b\x7f' || s === '\x1b\x1b\x7f') {
           key.name = 'backspace';
           key.meta = (s.charAt(0) === '\x1b');
-        } else if (s === '\x1b' || s === '\x1b\x1b') {
+        } else if (s === '\x1b' || s === '\x1b\x1b' || s === '\x1b\x1b\x1b') {
           key.name = 'escape';
-          key.meta = (s.length === 2);
-        } else if (s === ' ' || s === '\x1b ') {
+          key.meta = (s.length >= 2);
+        } else if (s === ' ' || s === '\x1b ' || s === '\x1b\x1b ') {
           key.name = 'space';
-          key.meta = (s.length === 2);
+          key.meta = (s.length >= 2);
         } else if (s.length === 1 && s <= '\x1a') {
           key.name = String.fromCharCode(s.charCodeAt(0) + 96);
           key.ctrl = true;
@@ -8748,27 +8749,35 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const segs = s.split('');
           if (segs[0] === '\x1b' && segs[1] === '\x1b') key.meta = true;
           const code = [parts[1], parts[2], parts[4], parts[6]].filter(Boolean).join('');
-          const modifier = ((parts[3] || parts[5] || 1) - 1);
-          key.ctrl = !!(modifier & 4);
-          key.meta = !!(modifier & 10) || key.meta;
-          key.shift = !!(modifier & 1);
-          key.code = code;
-          if (SHIFT_CODES.has(code)) key.shift = true;
-          if (CTRL_CODES.has(code)) key.ctrl = true;
-          key.name = CSI_KEY_NAMES[code] || 'undefined';
+          const knownName = CSI_KEY_NAMES[code];
+          if (knownName) {
+            const modifier = ((parts[3] || parts[5] || 1) - 1);
+            key.ctrl = !!(modifier & 4);
+            key.meta = !!(modifier & 10) || key.meta;
+            key.shift = !!(modifier & 1);
+            key.code = code;
+            if (SHIFT_CODES.has(code)) key.shift = true;
+            if (CTRL_CODES.has(code)) key.ctrl = true;
+            key.name = knownName;
+          } else {
+            key.code = s.slice(s.startsWith('\x1b\x1b') ? 2 : 1);
+            key.name = 'undefined';
+          }
         } else if (s.length > 1 && s[0] === '\x1b') {
           key.meta = true;
-          const rest = s.slice(1);
+          const rest = s.startsWith('\x1b\x1b') ? s.slice(2) : s.slice(1);
           if (rest === '\r') key.name = 'return';
           else if (rest === '\n') key.name = 'enter';
           else if (rest === '\t') key.name = 'tab';
           else if (rest === '\x1b') key.name = 'escape';
+          else if (rest === ' ') key.name = 'space';
+          else if (rest === '\b' || rest === '\x7f') key.name = 'backspace';
           else if (rest.length === 1 && rest <= '\x1a') { key.name = String.fromCharCode(rest.charCodeAt(0) + 96); key.ctrl = true; }
           else if (rest.length === 1 && rest >= 'a' && rest <= 'z') key.name = rest;
           else if (rest.length === 1 && rest >= 'A' && rest <= 'Z') { key.name = rest.toLowerCase(); key.shift = true; }
         }
         if (s.length === 1) ch = s;
-        if (key.name !== undefined || ch !== undefined) {
+        if (key.name !== undefined || ch !== undefined || key.meta) {
           stream.emit('keypress', ch, key);
         }
       };
@@ -8998,12 +9007,29 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const completeOn = typeof result[1] === 'string' ? result[1] : '';
           if (completions.length === 0) return;
           if (completions.length === 1) {
-            const add = completions[0].slice(completeOn.length);
-            if (add) {
-              self._pendingBuf += add;
+            const target = completions[0];
+            if (target.startsWith(completeOn)) {
+              const add = target.slice(completeOn.length);
+              if (add) {
+                self._pendingBuf += add;
+                self.line = self._pendingBuf;
+                self.cursor = self.line.length;
+                if (self.output && typeof self.output.write === 'function') self.output.write(add);
+              }
+            } else {
+              const base = completeOn.length > 0 && self._pendingBuf.endsWith(completeOn)
+                ? self._pendingBuf.slice(0, self._pendingBuf.length - completeOn.length)
+                : self._pendingBuf;
+              self._pendingBuf = base + target;
               self.line = self._pendingBuf;
               self.cursor = self.line.length;
-              if (self.output && typeof self.output.write === 'function') self.output.write(add);
+              if (self.output && typeof self.output.write === 'function') {
+                const colPos = getStringWidth(self._prompt + self.line.slice(0, self.cursor)) + 1;
+                self.output.write('\x1b[1G');
+                self.output.write('\x1b[0J');
+                self.output.write(`${self._prompt}${self.line}`);
+                self.output.write(`\x1b[${colPos}G`);
+              }
             }
             return;
           }
@@ -17086,7 +17112,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (baselineKeys.has(k) && !Object.prototype.hasOwnProperty.call(sandbox, k)) {
           // Only sync baseline intrinsic if the script explicitly overwrote or assigned it.
           const wasExplicit = explicitAssigned && explicitAssigned.has(k);
-          if (!wasExplicit && initialValues && realmGlobal[k] === initialValues.get(k)) continue;
+          if (!wasExplicit && initialValues && Object.is(realmGlobal[k], initialValues.get(k))) continue;
         }
         if (protoSnapshots && protoSnapshots.has(k) && !Object.prototype.hasOwnProperty.call(sandbox, k)) {
           const curDesc = Object.getOwnPropertyDescriptor(realmGlobal, k);
@@ -27525,6 +27551,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return;
         }
         if (type === FRAME_GOAWAY) {
+          this._goawayReceived = true;
           const lastStreamId = payload.length >= 4 ? (payload.readUInt32BE(0) & 0x7fffffff) : 0;
           const errorCode = payload.length >= 8 ? payload.readUInt32BE(4) : 0;
           const opaqueData = payload.length > 8 ? payload.subarray(8) : Buffer.alloc(0);
@@ -27784,7 +27811,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (inFlightOut >= maxConc) {
           if (!this._pendingOutRequests) this._pendingOutRequests = [];
           this._pendingOutRequests.push(sendHeadersNow);
-        } else if (this._processingFrames || (this._rawSocket && this._rawSocket.connecting)) {
+        } else if (this._processingFrames) {
           stream._slotReserved = true;
           this._scheduledOutStreams = (this._scheduledOutStreams || 0) + 1;
           queueMicrotask(sendHeadersNow);
@@ -28039,19 +28066,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (this.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_SERVER && this._rawSocket && !this._rawSocket.destroyed && !this._goawaySent) {
           try { this.goaway(HTTP2_CONSTANTS.NGHTTP2_NO_ERROR); } catch {}
         }
-        const finishNow = () => {
+        const doCloseSocket = () => {
           if (this.destroyed) return;
           if (this._rawSocket && !this._rawSocket.destroyed) this._rawSocket.end();
           this._finalizeSession();
         };
-        if (this._streams.size === 0) {
+        const finishNow = () => {
+          if (this.destroyed) return;
           if (this._pendingSettingsAckCount > 0 && this._rawSocket && !this._rawSocket.destroyed && this.listenerCount('localSettings') > 0) {
             let settled = false;
             const doneWait = () => {
               if (settled) return;
               settled = true;
               this.removeListener('localSettings', onAck);
-              finishNow();
+              doCloseSocket();
             };
             const onAck = () => {
               if (this._pendingSettingsAckCount <= 0) doneWait();
@@ -28059,7 +28087,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             this.on('localSettings', onAck);
             const t = setTimeout(doneWait, 150);
             if (t && typeof t.unref === 'function') t.unref();
-          } else if (this._processingFrames) {
+            return;
+          }
+          doCloseSocket();
+        };
+        if (this._streams.size === 0) {
+          if (this._processingFrames) {
             if (typeof setImmediate === 'function') setImmediate(finishNow);
             else setTimeout(finishNow, 0);
           } else {
@@ -28082,6 +28115,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       destroy(err, code = HTTP2_CONSTANTS.NGHTTP2_NO_ERROR) {
         if (this.destroyed) return;
+        this._clientInitiatedDestroy = true;
         if (err && typeof err === 'object') {
           this._sessErrEmitted = true;
           this.emit('error', err);
@@ -28125,6 +28159,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                   s._remoteEnded = true;
                   s.emit('end');
                 }
+              } else if (!s._remoteEnded && s._rxFlowing && !this._goawayReceived && !this._clientInitiatedDestroy) {
+                s._remoteEnded = true;
+                s.emit('end');
               } else if (!s._responseReceived && s.listenerCount('error') > 0) {
                 s.emit('error', nodeErr('ERR_HTTP2_STREAM_CANCEL', 'The pending stream has been canceled'));
               }
