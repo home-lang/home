@@ -17502,6 +17502,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         };
         try { Object.defineProperty(wrappedRealmEval, 'name', { value: 'eval', configurable: true }); } catch {}
         created.global.eval = wrappedRealmEval;
+        initialValues.set('eval', wrappedRealmEval);
       }
       return entry;
     }
