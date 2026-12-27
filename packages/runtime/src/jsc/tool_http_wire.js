@@ -543,6 +543,10 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       }
     }
 
+    _implicitHeader() {
+      throw makeErr('ERR_METHOD_NOT_IMPLEMENTED', 'The _implicitHeader() method is not implemented');
+    }
+
     write(chunk, encoding, cb) {
       if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
       if (this.destroyed) {
@@ -550,8 +554,14 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         if (typeof cb === 'function') queueMicrotask(() => cb(err));
         return false;
       }
-      if (!this.headersSent && typeof this._implicitHeader === 'function') {
+      if (!this.headersSent && !this._header) {
         this._implicitHeader();
+      }
+      if (chunk === null) {
+        throw makeErr('ERR_STREAM_NULL_VALUES', 'May not write null values to stream', TypeError);
+      }
+      if (typeof chunk !== 'string' && !ArrayBuffer.isView(chunk)) {
+        throw makeErr('ERR_INVALID_ARG_TYPE', `The "chunk" argument must be of type string, Buffer, or Uint8Array.${fmtHttpReceived(chunk)}`, TypeError);
       }
       const buf = toBuf(chunk, encoding);
       if (this.socket && typeof this.socket.write === 'function') {
@@ -635,7 +645,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     }
 
     setHeader(name, value) {
-      if (this.headersSent) throw makeErr('ERR_HTTP_HEADERS_SENT', 'Cannot set headers after they are sent to the client');
+      if (this.headersSent || this._header) throw makeErr('ERR_HTTP_HEADERS_SENT', 'Cannot set headers after they are sent to the client');
       validateHeaderName(name);
       validateHeaderValue(name, value);
       const lower = name.toLowerCase();

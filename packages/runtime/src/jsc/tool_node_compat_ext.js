@@ -23425,7 +23425,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof code !== 'number') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "code" argument must be of type number.${h2FmtReceived(code)}`, TypeError);
         }
-        if (!Number.isInteger(code) || code < 0 || code > 0xffffffff) {
+        if (!Number.isInteger(code)) {
+          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "code" is out of range. It must be an integer. Received ${code}`, RangeError);
+        }
+        if (code < 0 || code > 0xffffffff) {
           throw nodeErr('ERR_OUT_OF_RANGE', `The value of "code" is out of range. It must be >= 0 && <= 4294967295. Received ${code}`, RangeError);
         }
         if (cb !== undefined && typeof cb !== 'function') {
