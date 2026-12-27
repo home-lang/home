@@ -2693,3 +2693,213 @@ test "AOT native ARM64 E2E matches Node.js on AEAD ciphers, assert, querystring,
     ;
     try testing.expectEqualStrings(expected_stdout, aot_run.stdout);
 }
+
+test "AOT native ARM64 E2E matches Node.js on AES-CBC/CTR, Ed25519, util.format/types, neg-fp/shift-mod/range/concat-head opts, and inline NaN-boxing" {
+    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return;
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var threaded = std.Io.Threaded.init(alloc, .{ .environ = std.testing.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    Io.Dir.cwd().access(io, "zig-out/lib/libhome-aot-rt.a", .{}) catch return;
+
+    const dir = "/tmp/home_aot_cbc_ed25519_util_e2e_test";
+    Io.Dir.cwd().deleteTree(io, dir) catch {};
+    try Io.Dir.cwd().createDirPath(io, dir);
+    defer Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    const src =
+        \\import crypto from "node:crypto";
+        \\import util from "node:util";
+        \\
+        \\function cbcCtrEd25519UtilAndBox(x: number, fa: number, fb: number, s: string): string {
+        \\  const key32 = Buffer.from("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "hex");
+        \\  const key16 = Buffer.from("000102030405060708090a0b0c0d0e0f", "hex");
+        \\  const iv16 = Buffer.from("00112233445566778899aabbccddeeff", "hex");
+        \\
+        \\  const c256 = crypto.createCipheriv("aes-256-cbc", key32, iv16);
+        \\  const ct256 = Buffer.concat([c256.update(Buffer.from("hello cbc mode!")), c256.final()]);
+        \\  const d256 = crypto.createDecipheriv("aes-256-cbc", key32, iv16);
+        \\  const pt256 = Buffer.concat([d256.update(ct256), d256.final()]).toString("utf8");
+        \\
+        \\  const c128 = crypto.createCipheriv("aes-128-cbc", key16, iv16);
+        \\  const ct128 = Buffer.concat([c128.update(Buffer.from("0123456789abcdef")), c128.final()]);
+        \\  const d128 = crypto.createDecipheriv("aes-128-cbc", key16, iv16);
+        \\  const pt128 = Buffer.concat([d128.update(ct128), d128.final()]).toString("utf8");
+        \\
+        \\  const ctr256 = crypto.createCipheriv("aes-256-ctr", key32, iv16);
+        \\  const ctrCt = Buffer.concat([ctr256.update(Buffer.from("stream ctr payload 12345")), ctr256.final()]);
+        \\  const ctrD = crypto.createDecipheriv("aes-256-ctr", key32, iv16);
+        \\  const ctrPt = Buffer.concat([ctrD.update(ctrCt), ctrD.final()]).toString("utf8");
+        \\
+        \\  const ctr128 = crypto.createCipheriv("aes-128-ctr", key16, iv16);
+        \\  const ctr128Ct = Buffer.concat([ctr128.update(Buffer.from("ctr128")), ctr128.final()]);
+        \\
+        \\  const kp = crypto.generateKeyPairSync("ed25519");
+        \\  const sig = crypto.sign(null, Buffer.from("sign me"), kp.privateKey);
+        \\  const vOk = crypto.verify(null, Buffer.from("sign me"), kp.publicKey, sig) ? 1 : 0;
+        \\  const vBad = crypto.verify(null, Buffer.from("tampered"), kp.publicKey, sig) ? 1 : 0;
+        \\  const cryptoInfo = `${ct256.toString("hex")}:${pt256}|${ct128.toString("hex")}:${pt128}|${ctrCt.toString("hex")}:${ctrPt}|${ctr128Ct.toString("hex")}|${sig.length}:${vOk}:${vBad}`;
+        \\
+        \\  const slowB = Buffer.allocUnsafeSlow(4);
+        \\  const fmtS = util.format("hi %s n=%d f=%f %%", "home", 42, 3.5, "extra");
+        \\  const uTypes = `${util.types.isUint8Array(slowB) ? 1 : 0}:${util.types.isDate(new Date(0)) ? 1 : 0}:${util.types.isMap(new Map()) ? 1 : 0}:${util.types.isSet(new Set()) ? 1 : 0}:${util.types.isRegExp(/ab/) ? 1 : 0}`;
+        \\  const utilInfo = `${fmtS}|${slowB.length}|${uTypes}`;
+        \\
+        \\  const fCmp = ((-fa) < (-fb) ? 1 : 0) + ((-fa) >= (-fb) ? 2 : 0);
+        \\  const zMod = ((x << 3) % 8) + ((x * 8) % 4);
+        \\  const rCmp = ((x >= 10 && x <= 5) ? 1 : 0) + ((x >= 5 && x <= 5) ? 2 : 0);
+        \\  const sOpt = `${("prefix:" + s).indexOf("fix")}:${("prefix:" + s).charCodeAt(0)}:${s.slice(0, 5).length}`;
+        \\  let boxRes = "";
+        \\  try { throw x; } catch (e1) { boxRes += `${e1},`; }
+        \\  try { throw (x > 0); } catch (e2) { boxRes += `${e2},`; }
+        \\  try { throw (fa + fb); } catch (e3) { boxRes += `${e3}`; }
+        \\  const optInfo = `${fCmp}:${zMod}:${rCmp}:${sOpt}|${boxRes}`;
+        \\  return [cryptoInfo, utilInfo, optInfo].join("##");
+        \\}
+        \\console.log(cbcCtrEd25519UtilAndBox(5, 2.5, 6.0, "hello world"));
+        \\console.log(cbcCtrEd25519UtilAndBox(-7, 8.0, 1.5, "ab"));
+    ;
+    const entry_path = dir ++ "/cbc_ed25519_util.ts";
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = entry_path, .data = src });
+
+    const mg = @import("module_graph.zig");
+    const sema_mod = @import("sema.zig");
+    const cp_mod = @import("const_pool.zig");
+    const lower_mod = @import("lower.zig");
+
+    var graph = try mg.ModuleGraph.loadFromEntry(alloc, io, entry_path);
+    defer graph.deinit();
+    var sema = try sema_mod.ProgramSema.analyze(alloc, &graph);
+    defer sema.deinit();
+    var pool = cp_mod.ConstPool.init(alloc);
+    defer pool.deinit();
+    var mod_ir = try lower_mod.LowerContext.lowerGraph(alloc, &graph, &sema, &pool);
+    defer mod_ir.deinit();
+    _ = try opt_mod.optimizeModule(alloc, &mod_ir, .O2);
+    try mod_ir.verify();
+
+    const opts = LinkOptions{
+        .cache_dir = dir ++ "/cache",
+        .runtime_archive = "zig-out/lib/libhome-aot-rt.a",
+    };
+    var cached = try emitCachedObject(alloc, io, &mod_ir, src, entry_path, opts);
+    defer cached.deinit(alloc);
+
+    const exe_out = dir ++ "/cbc_ed25519_util_bin";
+    try linkExecutable(alloc, io, &.{cached.obj_path}, exe_out, opts);
+
+    const aot_run = try std.process.run(alloc, io, .{ .argv = &.{exe_out} });
+    defer alloc.free(aot_run.stdout);
+    defer alloc.free(aot_run.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, aot_run.term);
+
+    const expected_stdout =
+        \\ca1e058d1e4db400bcd80fdc388e93e2:hello cbc mode!|c85ddd42116e27b8e80df1f0c9d7edebef9c30d350b976c493a53abc02b0a551:0123456789abcdef|fdd6c5af300a65dc9e8e69e02a300ce6971baec37ec2b8ff:stream ctr payload 12345|0ab092e95843|64:1:0##hi home n=42 f=3.5 % extra|4|1:1:1:1:1##2:0:2:3:112:5|5,true,8.5
+        \\ca1e058d1e4db400bcd80fdc388e93e2:hello cbc mode!|c85ddd42116e27b8e80df1f0c9d7edebef9c30d350b976c493a53abc02b0a551:0123456789abcdef|fdd6c5af300a65dc9e8e69e02a300ce6971baec37ec2b8ff:stream ctr payload 12345|0ab092e95843|64:1:0##hi home n=42 f=3.5 % extra|4|1:1:1:1:1##1:0:0:3:112:2|-7,false,9.5
+        \\
+    ;
+    try testing.expectEqualStrings(expected_stdout, aot_run.stdout);
+}
+
+test "end-to-end native AOT matches Node.js on X25519 DH, stateful hash/HMAC, Buffer.write encodings, util.stripVTControlCharacters, os.freemem, and inline unbox" {
+    if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return error.SkipZigTest;
+
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+    const dir = ".zig-cache/aot_e2e_x25519_hash_unbox";
+    Io.Dir.cwd().deleteTree(io, dir) catch {};
+    defer Io.Dir.cwd().deleteTree(io, dir) catch {};
+    try Io.Dir.cwd().createDirPath(io, dir);
+
+    const src =
+        \\import crypto from "node:crypto";
+        \\import util from "node:util";
+        \\import os from "node:os";
+        \\
+        \\function x25519StreamHashWriteAndUnbox(x: number, y: number, m: number, fx: number, s: string, t: string): string {
+        \\  const alice = crypto.generateKeyPairSync("x25519");
+        \\  const { publicKey: bobPub, privateKey: bobPriv } = crypto.generateKeyPairSync("x25519");
+        \\  const sAB = crypto.diffieHellman({ privateKey: alice.privateKey, publicKey: bobPub });
+        \\  const sBA = crypto.diffieHellman({ privateKey: bobPriv, publicKey: alice.publicKey });
+        \\  const dhOk = sAB.length === 32 && sAB.equals(sBA) ? 1 : 0;
+        \\
+        \\  const h = crypto.createHash("sha256");
+        \\  h.update("hel");
+        \\  h.update(Buffer.from("lo"));
+        \\  const hHex = h.digest("hex");
+        \\
+        \\  const hRaw = crypto.createHash("sha256");
+        \\  hRaw.update(Buffer.from("hello"));
+        \\  const hBuf = hRaw.digest();
+        \\
+        \\  const hm = crypto.createHmac("sha256", Buffer.from("key"));
+        \\  hm.update("m");
+        \\  hm.update(Buffer.from("sg"));
+        \\  const hmHex = hm.digest("hex");
+        \\
+        \\  const wb = Buffer.alloc(6, 0x2e);
+        \\  const w1 = wb.write("4869", 1, 4, "hex");
+        \\  const w2 = wb.write("SGk=", 3, 2, "base64");
+        \\  const u8b = Buffer.alloc(4, 0x5f);
+        \\  const w3 = u8b.write("hi\u20ac", 0, 4, "utf8");
+        \\
+        \\  const stripped = util.stripVTControlCharacters("\x1b[31mhello\x1b[0m \x1b]0;title\x07world");
+        \\  const fmOk = os.freemem() > 0 ? 1 : 0;
+        \\
+        \\  const absZ = (Math.abs(x) === 0 ? 1 : 0) + (Math.abs(fx) < 0.0 ? 2 : 0);
+        \\  const dBit = ((x & m) ^ (y & m)) + ((x & m) | (y & m)) + ((x | m) & (y | m));
+        \\  const repOpt = `${s.repeat(3).charCodeAt(0)}:${t.repeat(2) === t.repeat(3) ? 1 : 0}`;
+        \\
+        \\  let ubSum = 0;
+        \\  try { throw x; } catch (e: any) { ubSum += (e + 1); }
+        \\  try { throw (x !== 0); } catch (e: any) { ubSum += (e ? 10 : 0); }
+        \\  try { throw (fx + 1.25); } catch (e: any) { ubSum += Math.trunc(e * 4); }
+        \\  return `${dhOk}|${hHex}:${hBuf.length}:${hBuf.toString("hex") === hHex ? 1 : 0}|${hmHex}|${w1}:${w2}:${wb.toString("utf8")}|${w3}:${u8b.toString("utf8")}|${stripped}|${fmOk}|${absZ}:${dBit}:${repOpt}|${ubSum}`;
+        \\}
+        \\console.log(x25519StreamHashWriteAndUnbox(0, 13, 0x0f, -3.5, "home", "abc"));
+        \\console.log(x25519StreamHashWriteAndUnbox(-7, 25, 0x1f, 2.25, "Z", ""));
+    ;
+    const entry_path = dir ++ "/x25519_hash_unbox.ts";
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = entry_path, .data = src });
+
+    const mg = @import("module_graph.zig");
+    const sema_mod = @import("sema.zig");
+    const cp_mod = @import("const_pool.zig");
+    const lower_mod = @import("lower.zig");
+
+    var graph = try mg.ModuleGraph.loadFromEntry(alloc, io, entry_path);
+    defer graph.deinit();
+    var sema = try sema_mod.ProgramSema.analyze(alloc, &graph);
+    defer sema.deinit();
+    var pool = cp_mod.ConstPool.init(alloc);
+    defer pool.deinit();
+    var mod_ir = try lower_mod.LowerContext.lowerGraph(alloc, &graph, &sema, &pool);
+    defer mod_ir.deinit();
+    _ = try opt_mod.optimizeModule(alloc, &mod_ir, .O2);
+    try mod_ir.verify();
+
+    const opts = LinkOptions{
+        .cache_dir = dir ++ "/cache",
+        .runtime_archive = "zig-out/lib/libhome-aot-rt.a",
+    };
+    var cached = try emitCachedObject(alloc, io, &mod_ir, src, entry_path, opts);
+    defer cached.deinit(alloc);
+
+    const exe_out = dir ++ "/x25519_hash_unbox_bin";
+    try linkExecutable(alloc, io, &.{cached.obj_path}, exe_out, opts);
+
+    const aot_run = try std.process.run(alloc, io, .{ .argv = &.{exe_out} });
+    defer alloc.free(aot_run.stdout);
+    defer alloc.free(aot_run.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, aot_run.term);
+
+    const expected_stdout =
+        \\1|2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824:32:1|2d93cbc1be167bcb1637a4a23cbff01a7878f0c50ee833954ea5221bb1b8c628|2:2:.HiHi.|2:hi__|hello world|1|1:41:104:0|-8
+        \\1|2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824:32:1|2d93cbc1be167bcb1637a4a23cbff01a7878f0c50ee833954ea5221bb1b8c628|2:2:.HiHi.|2:hi__|hello world|1|0:56:90:1|18
+        \\
+    ;
+    try testing.expectEqualStrings(expected_stdout, aot_run.stdout);
+}
