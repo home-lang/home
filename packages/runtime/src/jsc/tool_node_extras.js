@@ -2262,7 +2262,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (hostPort.startsWith('[')) {
         const closeBracket = hostPort.indexOf(']');
         const v6 = closeBracket === -1 ? hostPort.slice(1) : hostPort.slice(1, closeBracket);
-        if (closeBracket === -1 || v6.includes('\0') || /[^0-9a-fA-F:.]/.test(v6)) {
+        const afterBracket = closeBracket === -1 ? '' : hostPort.slice(closeBracket + 1);
+        const badAfter = afterBracket.length > 0 && (!afterBracket.startsWith(':') || (afterBracket.length > 1 && !/^\d+$/.test(afterBracket.slice(1))));
+        if (closeBracket === -1 || v6.includes('\0') || /[^0-9a-fA-F:.]/.test(v6) || v6.includes(':::') || v6.split('::').length > 2 || badAfter) {
           const e = new TypeError(`Invalid URL`);
           e.code = 'ERR_INVALID_URL';
           e.input = urlStr;
@@ -2401,13 +2403,17 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       hrefOut = hrefOut.replace(`${rawAuth}@`, `${fmtAuth}@`);
     }
     const hasSlashes = parseInput.includes('://');
+    let hostnameOut = clearOversizedHost ? '' : (parsed.hostname || (hasSlashes ? '' : null));
+    if (typeof hostnameOut === 'string' && hostnameOut.startsWith('[') && hostnameOut.endsWith(']')) {
+      hostnameOut = hostnameOut.slice(1, -1);
+    }
     return wrapUrlObj({
       protocol: parsed.protocol,
       slashes: hasSlashes,
       auth,
       host: clearOversizedHost ? '' : (parsed.host || (hasSlashes ? '' : null)),
       port: clearOversizedHost ? null : (parsed.port || null),
-      hostname: clearOversizedHost ? '' : (parsed.hostname || (hasSlashes ? '' : null)),
+      hostname: hostnameOut,
       hash: parsed.hash || null,
       search: searchOut,
       query: parseQueryString ? qsParse(queryRaw || '') : queryRaw,

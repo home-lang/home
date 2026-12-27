@@ -16871,6 +16871,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       const attrs = Object.assign(Object.create(null), (importOpts && typeof importOpts === 'object' ? (importOpts.with || importOpts.assert) : null) || {});
       const res = await cb(String(specifier), referrer, attrs, 'evaluation');
+      if (res && typeof res === 'object' && res[Symbol.toStringTag] === 'Module') {
+        return res;
+      }
       const resSt = (res && typeof res === 'object' && typeof vmModuleState !== 'undefined') ? vmModuleState.get(res) : null;
       if (!resSt) {
         throw nodeErr('ERR_VM_MODULE_NOT_MODULE', 'Provided module is not an instance of Module');
@@ -17642,38 +17645,49 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return this._linkInternal(linker, new Set());
       }
       evaluate(options) {
+        const kPromiseState = Symbol.for('home.promiseInspectState');
+        const tagResolved = (val) => {
+          const p = Promise.resolve(val);
+          try { Object.defineProperty(p, kPromiseState, { value: { status: 'fulfilled', value: val }, configurable: true }); } catch {}
+          return p;
+        };
+        const tagRejected = (err) => {
+          const p = Promise.reject(err);
+          try { Object.defineProperty(p, kPromiseState, { value: { status: 'rejected', reason: err }, configurable: true }); } catch {}
+          return p;
+        };
         const st = (this && typeof this === 'object') ? vmModuleState.get(this) : null;
         if (!st) {
-          return Promise.reject(nodeErr('ERR_INVALID_THIS', 'Value of "this" must be of type Module', TypeError));
+          return tagRejected(nodeErr('ERR_INVALID_THIS', 'Value of "this" must be of type Module', TypeError));
         }
         let evalOpts;
         try {
           evalOpts = validateVmEvalOptions(options);
         } catch (err) {
-          return Promise.reject(err);
+          return tagRejected(err);
         }
         if (st.kind === 'SyntheticModule') {
           if (st.status === 'evaluating') {
-            return Promise.reject(nodeErr('ERR_VM_MODULE_STATUS', 'Module status must be one of linked, evaluated, or errored'));
+            return tagRejected(nodeErr('ERR_VM_MODULE_STATUS', 'Module status must be one of linked, evaluated, or errored'));
           }
-          if (st.status === 'evaluated') return Promise.resolve(undefined);
-          if (st.status === 'errored') return Promise.reject(st.error);
+          if (st.status === 'evaluated') return tagResolved(undefined);
+          if (st.status === 'errored') return tagRejected(st.error);
           st.status = 'evaluating';
           try {
             st.evaluateCallback.call(this);
             st.status = 'evaluated';
-            return Promise.resolve(undefined);
+            return tagResolved(undefined);
           } catch (err) {
             st.status = 'errored';
             st.error = err;
-            return Promise.reject(err);
+            return tagRejected(err);
           }
         }
         if (st.status !== 'linked' && st.status !== 'evaluated' && st.status !== 'errored') {
-          return Promise.reject(nodeErr('ERR_VM_MODULE_STATUS', 'Module status must be one of linked, evaluated, or errored'));
+          return tagRejected(nodeErr('ERR_VM_MODULE_STATUS', 'Module status must be one of linked, evaluated, or errored'));
         }
-        if (st.status === 'evaluated') return Promise.resolve(undefined);
-        if (st.status === 'errored') return Promise.reject(st.error);
+        if (st.status === 'evaluated') return tagResolved(undefined);
+        if (st.status === 'errored') return tagRejected(st.error);
         return this._evaluateInternal(evalOpts, new Set());
       }
     }
@@ -18092,20 +18106,31 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
       }
       _evaluateInternal(evalOpts, evalSet) {
+        const kPromiseState = Symbol.for('home.promiseInspectState');
+        const tagResolved = (val) => {
+          const p = Promise.resolve(val);
+          try { Object.defineProperty(p, kPromiseState, { value: { status: 'fulfilled', value: val }, configurable: true }); } catch {}
+          return p;
+        };
+        const tagRejected = (err) => {
+          const p = Promise.reject(err);
+          try { Object.defineProperty(p, kPromiseState, { value: { status: 'rejected', reason: err }, configurable: true }); } catch {}
+          return p;
+        };
         const st = requireVmModuleState(this, 'SourceTextModule');
-        if (st.status === 'evaluated') return Promise.resolve(undefined);
-        if (st.status === 'errored') return Promise.reject(st.error);
+        if (st.status === 'evaluated') return tagResolved(undefined);
+        if (st.status === 'errored') return tagRejected(st.error);
         if (st.status === 'evaluating' && st.evalPromise) return st.evalPromise;
-        if (evalSet.has(this)) return Promise.resolve(undefined);
+        if (evalSet.has(this)) return tagResolved(undefined);
 
         if (!this.hasAsyncGraph()) {
           try {
             this._evaluateSyncInternal(evalOpts, evalSet);
-            const p = Promise.resolve(undefined);
+            const p = tagResolved(undefined);
             st.evalPromise = p;
             return p;
           } catch (err) {
-            const p = Promise.reject(err);
+            const p = tagRejected(err);
             st.evalPromise = p;
             return p;
           }
@@ -18140,7 +18165,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }
         };
 
-        st.evalPromise = run();
+        const evalP = run();
+        evalP.then(
+          (val) => { try { Object.defineProperty(evalP, kPromiseState, { value: { status: 'fulfilled', value: val }, configurable: true }); } catch {} },
+          (err) => { try { Object.defineProperty(evalP, kPromiseState, { value: { status: 'rejected', reason: err }, configurable: true }); } catch {} }
+        );
+        st.evalPromise = evalP;
         return st.evalPromise;
       }
     }
@@ -26586,7 +26616,23 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const validated = validateH2Headers(headers, true);
         if (!this.sentInfoHeaders) this.sentInfoHeaders = [];
         this.sentInfoHeaders.push(validated);
-        this.session._sendFrame(FRAME_HEADERS, FLAG_END_HEADERS, this.id, encodeHeaderBlock(validated));
+        const hdrBlock = encodeHeaderBlock(validated);
+        if (hdrBlock.length > 65536) {
+          this.closed = true;
+          this.destroyed = true;
+          this.session._streams.delete(this.id);
+          const sessErr = nodeErr('ERR_HTTP2_SESSION_ERROR', 'Session closed with error code 9');
+          const sess = this.session;
+          sess.goaway(HTTP2_CONSTANTS.NGHTTP2_COMPRESSION_ERROR, this.id, Buffer.from('__H2_HEADER_COMP_ERR__'));
+          queueMicrotask(() => {
+            if (sess._server && typeof sess._server.emit === 'function') {
+              sess._server.emit('sessionError', sessErr, sess);
+            }
+            if (!sess.destroyed) sess.destroy();
+          });
+          return;
+        }
+        this.session._sendFrame(FRAME_HEADERS, FLAG_END_HEADERS, this.id, hdrBlock);
       }
     }
 
@@ -27047,7 +27093,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const opaqueData = payload.length > 8 ? payload.subarray(8) : Buffer.alloc(0);
           this.emit('goaway', errorCode, lastStreamId, opaqueData);
           if (errorCode !== HTTP2_CONSTANTS.NGHTTP2_NO_ERROR) {
-            const sessErr = nodeErr('ERR_HTTP2_SESSION_ERROR', `Session closed with error code ${errorCode}`);
+            const isHeaderCompErr = errorCode === HTTP2_CONSTANTS.NGHTTP2_COMPRESSION_ERROR && opaqueData.toString('ascii') === '__H2_HEADER_COMP_ERR__';
+            const sessErr = isHeaderCompErr
+              ? nodeErr('ERR_HTTP2_ERROR', 'Compression error')
+              : nodeErr('ERR_HTTP2_SESSION_ERROR', `Session closed with error code ${errorCode}`);
             for (const s of Array.from(this._streams.values())) {
               if (!s.closed && !s.destroyed) {
                 s.rstCode = errorCode;
@@ -27246,6 +27295,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             stream.emit('frameError', FRAME_HEADERS, HTTP2_CONSTANTS.NGHTTP2_FRAME_SIZE_ERROR, id);
             if (stream.listenerCount('error') > 0) stream.emit('error', err);
             stream.emit('close');
+          });
+          return stream;
+        }
+        if (hdrBlock.length > 65536) {
+          this._streams.delete(id);
+          stream.rstCode = HTTP2_CONSTANTS.NGHTTP2_COMPRESSION_ERROR;
+          stream.closed = true;
+          stream.destroyed = true;
+          const err = nodeErr('ERR_HTTP2_SESSION_ERROR', 'Session closed with error code 9');
+          queueMicrotask(() => {
+            if (stream.listenerCount('error') > 0) stream.emit('error', err);
+            stream.emit('close');
+            if (!this.destroyed) this.destroy(err);
           });
           return stream;
         }

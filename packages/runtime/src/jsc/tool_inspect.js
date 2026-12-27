@@ -822,6 +822,15 @@ globalThis.__home_tool_inspect_factory = function(deps) {
     }
 
     if (isPromiseValue(val)) {
+      const pState = val[Symbol.for('home.promiseInspectState')];
+      if (pState && pState.status === 'fulfilled') {
+        const inner = formatBunValue(pState.value, depth - 1, indent, maxArrayLength, maxStringLength, colors, seen, custom);
+        return `Promise { ${inner} }`;
+      }
+      if (pState && pState.status === 'rejected') {
+        const inner = formatBunValue(pState.reason, depth - 1, indent, maxArrayLength, maxStringLength, colors, seen, custom);
+        return `Promise { <rejected> ${inner} }`;
+      }
       return 'Promise { <pending> }';
     }
     if (isWeakMapValue(val)) return 'WeakMap {}';
@@ -1335,7 +1344,18 @@ globalThis.__home_tool_inspect_factory = function(deps) {
       if (boxed.kind === 'Symbol') return utilStylize(`[Symbol: ${SymbolPrototypeToString.call(boxed.value)}]`, 'symbol', opts);
     }
 
-    if (isPromiseValue(val)) return 'Promise { <pending> }';
+    if (isPromiseValue(val)) {
+      const pState = val[Symbol.for('home.promiseInspectState')];
+      if (pState && pState.status === 'fulfilled') {
+        const inner = formatUtilValue(pState.value, depth - 1, indent, opts, seen);
+        return `Promise { ${inner} }`;
+      }
+      if (pState && pState.status === 'rejected') {
+        const inner = formatUtilValue(pState.reason, depth - 1, indent, opts, seen);
+        return `Promise { <rejected> ${inner} }`;
+      }
+      return 'Promise { <pending> }';
+    }
     if (isWeakMapValue(val)) return 'WeakMap { <items unknown> }';
     if (isWeakSetValue(val)) return 'WeakSet { <items unknown> }';
 
