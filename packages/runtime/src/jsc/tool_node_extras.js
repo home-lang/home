@@ -5797,28 +5797,33 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     function pDecode(input) {
       const str = String(input);
       const output = [];
-      let basic = str.lastIndexOf('-');
-      if (basic < 0) basic = 0;
+      const delim = str.lastIndexOf('-');
+      const basic = delim < 0 ? 0 : delim;
       for (let j = 0; j < basic; j++) {
         const cp = str.charCodeAt(j);
         if (cp >= 0x80) throw new RangeError('Illegal input >= 0x80 (not a basic code point)');
         output.push(cp);
       }
       let n = INITIAL_N, i = 0, bias = INITIAL_BIAS;
-      for (let idx = basic > 0 ? basic + 1 : 0; idx < str.length;) {
+      for (let idx = delim >= 0 ? delim + 1 : 0; idx < str.length;) {
         const oldi = i;
         for (let w = 1, k = BASE; ; k += BASE) {
           if (idx >= str.length) throw new RangeError('Invalid input');
           const digit = basicToDigit(str.charCodeAt(idx++));
           if (digit >= BASE) throw new RangeError('Invalid input');
+          if (digit > Math.floor((0x7fffffff - i) / w)) throw new RangeError('Overflow: input needs wider integers to process');
           i += digit * w;
           const t = k <= bias ? TMIN : (k >= bias + TMAX ? TMAX : k - bias);
           if (digit < t) break;
-          w *= (BASE - t);
+          const baseMinusT = BASE - t;
+          if (w > Math.floor(0x7fffffff / baseMinusT)) throw new RangeError('Overflow: input needs wider integers to process');
+          w *= baseMinusT;
         }
         const outLen = output.length + 1;
         bias = adapt(i - oldi, outLen, oldi === 0);
-        n += Math.floor(i / outLen);
+        const addN = Math.floor(i / outLen);
+        if (addN > 0x7fffffff - n) throw new RangeError('Overflow: input needs wider integers to process');
+        n += addN;
         i %= outLen;
         output.splice(i++, 0, n);
       }

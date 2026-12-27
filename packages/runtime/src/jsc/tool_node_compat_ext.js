@@ -7440,9 +7440,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             : (this._decoder ? this._decoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)) : Buffer.from(chunk).toString('utf8'));
           if (str) this._onString(str, true);
         };
+        const onKeypress = (s, key) => {
+          if (this.closed) return;
+          if (key && key.ctrl && (key.name === 'c' || key.name === 'u' || key.name === 'k' || key.name === 'a' || key.name === 'e')) {
+            this.write(s, key);
+            return;
+          }
+          const str = s !== undefined ? String(s) : (key && typeof key.sequence === 'string' ? key.sequence : '');
+          if (str) this._onString(str, true);
+        };
         const onEnd = () => {
           if (this.closed) return;
-          if (this._decoder) {
+          if (this._decoder && !this.terminal) {
             const tail = this._decoder.end();
             if (tail) this._onString(tail, true);
           }
@@ -7460,13 +7469,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (!this.closed) this.close();
         };
         this._onData = onData;
+        this._onKeypress = onKeypress;
         this._onEnd = onEnd;
         this._onError = onError;
         this._onClose = onClose;
 
         if (this.input && typeof this.input.on === 'function') {
-          if (this.terminal) emitKeypressEvents(this.input, this);
-          this.input.on('data', onData);
+          if (this.terminal) {
+            emitKeypressEvents(this.input, this);
+            this.input.on('keypress', onKeypress);
+          } else {
+            this.input.on('data', onData);
+          }
           this.input.on('end', onEnd);
           this.input.on('error', onError);
           this.input.on('close', onClose);
@@ -7611,23 +7625,30 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (ch === '\r') {
             const line = buf.slice(0, i);
             if (i + 1 < buf.length) {
-              if (buf[i + 1] === '\n') {
-                buf = buf.slice(i + 2);
-              } else {
-                buf = buf.slice(i + 1);
-              }
+              const tail = buf[i + 1] === '\n' ? buf.slice(i + 2) : buf.slice(i + 1);
+              this._pendingBuf = '';
               this._emitLine(line);
+              if (this.closed) return;
+              buf = this._pendingBuf + tail;
+              this._pendingBuf = '';
               i = 0;
             } else {
               this._sawReturnAt = Date.now();
-              buf = '';
+              this._pendingBuf = '';
               this._emitLine(line);
+              if (this.closed) return;
+              buf = this._pendingBuf;
+              this._pendingBuf = '';
               break;
             }
           } else if (ch === '\n') {
             const line = buf.slice(0, i);
-            buf = buf.slice(i + 1);
+            const tail = buf.slice(i + 1);
+            this._pendingBuf = '';
             this._emitLine(line);
+            if (this.closed) return;
+            buf = this._pendingBuf + tail;
+            this._pendingBuf = '';
             i = 0;
           } else {
             i++;
@@ -7741,7 +7762,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (this.terminal) this._setRawMode(false);
         this.closed = true;
         if (this.input && typeof this.input.removeListener === 'function') {
-          this.input.removeListener('data', this._onData);
+          if (this.terminal && this._onKeypress) this.input.removeListener('keypress', this._onKeypress);
+          else this.input.removeListener('data', this._onData);
           this.input.removeListener('end', this._onEnd);
           this.input.removeListener('error', this._onError);
           this.input.removeListener('close', this._onClose);
