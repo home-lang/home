@@ -2603,8 +2603,14 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           }
           if (!agent.freeSockets[key]) agent.freeSockets[key] = [];
           if (agent.freeSockets[key].length < agent.maxFreeSockets) {
+            const keep = agent.keepSocketAlive(sock);
+            if (!keep) {
+              if (agent.freeSockets[key] && agent.freeSockets[key].length === 0) delete agent.freeSockets[key];
+              sock.destroy();
+              this._emitCloseOnce();
+              return;
+            }
             agent.freeSockets[key].push(sock);
-            agent.keepSocketAlive(sock);
             sock._homeIdleErrListener = () => {
               agent.removeSocket(sock, connOpts);
               if (!sock.destroyed) sock.destroy();
