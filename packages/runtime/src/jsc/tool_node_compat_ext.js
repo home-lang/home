@@ -17726,8 +17726,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       try {
         return fn(effectiveMs);
       } catch (err) {
-        if (err && typeof err === 'object' && err.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT' && best) {
-          try { err.message = `Script execution timed out after ${best.timeoutMs}ms`; } catch {}
+        if (err && typeof err === 'object' && err.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT' && best && !err.__homeVmTimeoutStamped) {
+          try {
+            err.message = `Script execution timed out after ${best.timeoutMs}ms`;
+            Object.defineProperty(err, '__homeVmTimeoutStamped', { value: true, enumerable: false, configurable: true });
+          } catch {}
         }
         throw err;
       } finally {
@@ -18134,8 +18137,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         // eslint-disable-next-line no-new-func
         fn = (new Function('__home_vm_cf_import', `return ${fnBodySrc};`))(cfDynImporter);
       } else {
-        // eslint-disable-next-line no-new-func
-        fn = new Function(...params, execCode);
+        try {
+          // eslint-disable-next-line no-new-func
+          fn = new Function(...params, execCode);
+        } catch (compileErr) {
+          if (compileErr instanceof SyntaxError && /^\s*\}/.test(execCode)) {
+            throw new SyntaxError("Unexpected token '}'");
+          }
+          throw compileErr;
+        }
       }
       const toStrVal = `function (${paramList}) {\n${code}\n}`;
       try {
@@ -27437,6 +27447,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       _flushData() {
         const maxFrame = this.session.remoteSettings.maxFrameSize || 16384;
+        const streamHwm = (this._writableState && typeof this._writableState.highWaterMark === 'number')
+          ? this._writableState.highWaterMark
+          : (this.writableHighWaterMark || 16384);
         while (this._pendingWrites.length > 0) {
           const avail = Math.min(this.remoteWindowSize, this.session.remoteWindowSize);
           if (avail <= 0) return false; // Flow-controlled! Wait for WINDOW_UPDATE (#422)
@@ -27446,6 +27459,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           let takeTotal = 0;
           while (this._pendingWrites.length > 0 && takeTotal < limit) {
             const item = this._pendingWrites[0];
+            if (parts.length > 0 && takeTotal + item.buf.length > streamHwm) break;
             const rem = limit - takeTotal;
             if (item.buf.length <= rem) {
               parts.push(item.buf);
@@ -27613,7 +27627,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const rstErr = (this.rstCode !== HTTP2_CONSTANTS.NGHTTP2_NO_ERROR && !this._suppressLocalRstError)
           ? nodeErr('ERR_HTTP2_STREAM_ERROR', `Stream closed with error code ${nghttp2ErrorName(this.rstCode)}`)
           : null;
-        queueMicrotask(() => {
+        const schedClose = (this.session && !this.session.destroyed && typeof setImmediate === 'function')
+          ? setImmediate
+          : queueMicrotask;
+        schedClose(() => {
           this.destroyed = true;
           this._destroy(rstErr, (dErr) => {
             if (!this._remoteEnded) {

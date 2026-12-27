@@ -95,6 +95,18 @@
     'use strict';
     return load(moduleId(request), this, false);
   };
+  Module.prototype._compile = function(content, filename) {
+    const src = String(content);
+    const fname = typeof filename === 'string' && filename.length > 0 ? filename : (this.filename || '');
+    const dirname = fname ? pathApi.dirname(fname) : '.';
+    const localRequire = makeRequire(this);
+    const modApi = builtins.module || builtins['node:module'] || Module;
+    const wrapped = typeof modApi.wrap === 'function'
+      ? modApi.wrap(src)
+      : `(function (exports, require, module, __filename, __dirname) { ${src}\n});`;
+    const fn = rawEvaluate ? rawEvaluate(wrapped, `${fileURL(fname)}?home-compile`) : (0, eval)(wrapped);
+    return fn.call(this.exports, this.exports, localRequire, this, fname, dirname);
+  };
   Object.assign(Module, moduleApi);
   // Inventory the namespaces this host actually owns, rather than advertising
   // Node's unavailable modules. Prefer bare aliases; retain prefix-only names.

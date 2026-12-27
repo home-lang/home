@@ -6980,7 +6980,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           };
           const makeAbortErr = (sig) => {
             const r = sig && sig.reason;
-            if (r && typeof r === 'object' && r.name === 'AbortError') return r;
+            if (r && typeof r === 'object' && r.name === 'AbortError' && r.code === 'ABORT_ERR') return r;
             const e = new Error('The operation was aborted');
             e.name = 'AbortError';
             e.code = 'ABORT_ERR';
