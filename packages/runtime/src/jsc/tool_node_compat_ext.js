@@ -23954,7 +23954,25 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               rawSock.emit('keylog', buf);
             }
           }
-          if (clientMeta && clientMeta._fromGivenSocket) {
+          if (clientMeta && clientMeta._sniGate && !clientMeta._sniGate.settled) {
+            const gate = clientMeta._sniGate;
+            gate.serverSock = rawSock;
+            gate.waiters.push(() => {
+              if (rawSock.destroyed || rawSock._closed) return;
+              if (gate.err) {
+                if (typeof this.emit === 'function') this.emit('tlsClientError', gate.err, rawSock);
+                rawSock.destroy();
+                return;
+              }
+              if (gate.ctx) {
+                rawSock.secureContext = gate.ctx;
+                rawSock.getCertificate = () => (gate.ctx && gate.ctx.cert && gate.ctx.cert.length > 0 ? extractCertInfo(gate.ctx.cert[0]) : {});
+                rawSock.getX509Certificate = () => (gate.ctx ? extractX509Chain(gate.ctx.cert) : undefined);
+              }
+              if (clientMeta._clientSock && clientMeta._clientSock.destroyed && !clientMeta._clientSock._secureEstablished) return;
+              this.emit('secureConnection', rawSock);
+            });
+          } else if (clientMeta && clientMeta._fromGivenSocket) {
             setImmediate(() => {
               if (rawSock.destroyed || rawSock._closed) return;
               if (clientMeta._clientSock && clientMeta._clientSock.destroyed && !clientMeta._clientSock._secureEstablished) return;
@@ -24363,37 +24381,66 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
 
       let sniSelectedCtx = null;
+      let sniGate = null;
       if (peerMeta && typeof peerMeta.sniCallback === 'function') {
         let sniDone = false;
         let sniFailedErr = null;
+        let inSniSync = true;
         const handleSniResult = (sniErr, ctx) => {
           if (sniDone) return;
           sniDone = true;
           if (sniErr) {
             sniFailedErr = sniErr;
-            return;
+          } else if (ctx !== undefined && ctx !== null) {
+            if (!(ctx instanceof SecureContext)) {
+              sniFailedErr = new TypeError('Invalid SNI context');
+            } else {
+              const hasCert = Array.isArray(ctx.cert) && ctx.cert.length > 0;
+              const hasKey = Array.isArray(ctx.key) && ctx.key.length > 0;
+              const hasPfx = Boolean(ctx.pfx);
+              if (!hasCert && !hasKey && !hasPfx) {
+                sniFailedErr = new Error('no suitable signature algorithm');
+              } else {
+                sniSelectedCtx = ctx;
+              }
+            }
           }
-          if (ctx === undefined || ctx === null) {
-            return;
+          if (!inSniSync && sniGate) {
+            sniGate.settled = true;
+            sniGate.err = sniFailedErr;
+            sniGate.ctx = sniSelectedCtx;
+            if (clientMetaObj && sniSelectedCtx) clientMetaObj.sniContext = sniSelectedCtx;
+            const cSock = clientMetaObj ? clientMetaObj._clientSock : null;
+            if (sniFailedErr) {
+              const sSock = sniGate.serverSock;
+              if (!sSock && peerMeta.server && typeof peerMeta.server.emit === 'function') {
+                const errSock = makeErrTlsSock(Object.assign({}, opts, { secureContext: sc, authorized: false }));
+                peerMeta.server.emit('tlsClientError', sniFailedErr, errSock);
+              }
+              const waiters = sniGate.waiters.splice(0);
+              for (let i = 0; i < waiters.length; i++) waiters[i]();
+              if (cSock && !cSock.destroyed) {
+                const cliErr = new Error('Client network socket disconnected before secure TLS connection was established');
+                cliErr.code = 'ECONNRESET';
+                cSock.destroy(cliErr);
+              }
+              return;
+            }
+            if (cSock && cSock.destroyed) {
+              if (sniGate.serverSock && !sniGate.serverSock.destroyed) sniGate.serverSock.destroy();
+              sniGate.waiters.length = 0;
+              return;
+            }
+            const waiters = sniGate.waiters.splice(0);
+            for (let i = 0; i < waiters.length; i++) waiters[i]();
           }
-          if (!(ctx instanceof SecureContext)) {
-            sniFailedErr = new TypeError('Invalid SNI context');
-            return;
-          }
-          const hasCert = Array.isArray(ctx.cert) && ctx.cert.length > 0;
-          const hasKey = Array.isArray(ctx.key) && ctx.key.length > 0;
-          const hasPfx = Boolean(ctx.pfx);
-          if (!hasCert && !hasKey && !hasPfx) {
-            sniFailedErr = new Error('no suitable signature algorithm');
-            return;
-          }
-          sniSelectedCtx = ctx;
         };
         try {
           peerMeta.sniCallback(opts.servername || '', handleSniResult);
         } catch (err) {
           handleSniResult(err);
         }
+        inSniSync = false;
         if (sniFailedErr) {
           const errSock = makeErrTlsSock(Object.assign({}, opts, { secureContext: sc, authorized: false }));
           const cliErr = new Error('Client network socket disconnected before secure TLS connection was established');
@@ -24404,6 +24451,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           queueMicrotask(() => { if (!errSock.destroyed) errSock.destroy(cliErr); });
           return errSock;
         }
+        if (!sniDone) {
+          sniGate = { settled: false, err: null, ctx: null, serverSock: null, waiters: [] };
+        }
       }
 
       let clientMetaObj = null;
@@ -24411,6 +24461,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         clientMetaObj = {
           servername: opts.servername || null,
           sniContext: sniSelectedCtx,
+          _sniGate: sniGate,
           ca: sc.ca,
           cert: sc.cert,
           alpn: clientAlpn,
@@ -24554,6 +24605,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (typeof cb === 'function') sock.once('secureConnect', cb);
       const emitSecure = () => {
         if (sock.destroyed || sock._secureEstablished) return;
+        if (sniGate && !sniGate.settled) {
+          sniGate.waiters.push(() => {
+            if (!sniGate.err) emitSecure();
+          });
+          return;
+        }
+        if (sniGate && sniGate.err) return;
         sock._secureEstablished = true;
         if (sock.listenerCount('keylog') > 0) {
           for (const line of makeTlsKeylogLines(negProto)) {

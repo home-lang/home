@@ -59,9 +59,24 @@
     if (typeof parent.path === 'string') return pathApi.join(pathApi.resolve(parent.path), '__home_require__.js');
     return '';
   }
+  function formatInvalidRequestType(value) {
+    if (value === null) return ' Received null';
+    if (value === undefined) return ' Received undefined';
+    if (typeof value === 'function') return ` Received function ${value.name}`;
+    if (typeof value === 'object') {
+      if (value.constructor && value.constructor.name) {
+        return ` Received an instance of ${value.constructor.name}`;
+      }
+      return ' Received [Object: null prototype] {}';
+    }
+    return ` Received type ${typeof value} (${String(value)})`;
+  }
   function moduleId(request) {
     if (typeof request !== 'string') {
-      const error = new TypeError('Module id must be a string');
+      const msg = isCompatMode()
+        ? `The "request" argument must be of type string.${formatInvalidRequestType(request)}`
+        : 'Module id must be a string';
+      const error = new TypeError(msg);
       error.code = 'ERR_INVALID_ARG_TYPE';
       throw error;
     }
@@ -168,28 +183,69 @@
       return Boolean(st && typeof st.isFile === 'function' && st.isFile());
     } catch { return false; }
   }
+  function resolveCompatFileOrExt(basePath) {
+    if (statIsFile(basePath)) return basePath;
+    const exts = Module._extensions ? Object.keys(Module._extensions) : ['.js', '.json', '.node'];
+    for (let i = 0; i < exts.length; i++) {
+      const candidate = basePath + exts[i];
+      if (statIsFile(candidate)) return candidate;
+    }
+    return null;
+  }
+  function resolveCompatDirectory(dirPath) {
+    const fsApi = builtins.fs;
+    const pkgPath = pathApi.join(dirPath, 'package.json');
+    if (fsApi && typeof fsApi.readFileSync === 'function' && statIsFile(pkgPath)) {
+      try {
+        const pkg = JSON.parse(fsApi.readFileSync(pkgPath, 'utf8'));
+        if (pkg && typeof pkg.main === 'string' && pkg.main.length > 0) {
+          const mainBase = pathApi.resolve(dirPath, pkg.main);
+          const directMain = resolveCompatFileOrExt(mainBase);
+          if (directMain !== null) return directMain;
+          const exts = Module._extensions ? Object.keys(Module._extensions) : ['.js', '.json', '.node'];
+          for (let i = 0; i < exts.length; i++) {
+            const idxCandidate = pathApi.join(mainBase, 'index' + exts[i]);
+            if (statIsFile(idxCandidate)) return idxCandidate;
+          }
+        }
+      } catch {}
+    }
+    const exts = Module._extensions ? Object.keys(Module._extensions) : ['.js', '.json', '.node'];
+    for (let i = 0; i < exts.length; i++) {
+      const candidate = pathApi.join(dirPath, 'index' + exts[i]);
+      if (statIsFile(candidate)) return candidate;
+    }
+    return null;
+  }
   function resolveCompatExtensionPath(request, parent) {
     if (!isCompatMode() || typeof request !== 'string' || request.length === 0) return null;
     const isAbs = pathApi.isAbsolute(request);
-    const isRel = request.startsWith('./') || request.startsWith('../') || request === '.' || request === '..';
+    const isRel = request.startsWith('./') || request.startsWith('../') || request === '.' || request === '..' ||
+      (isWindows && (request.startsWith('.\\') || request.startsWith('..\\')));
     if (!isAbs && !isRel) return null;
     const endsWithSep = request.endsWith('/') || (isWindows && request.endsWith('\\'));
     const endsWithDotSeg = /(?:^|[\\/])\.\.?$/.test(request);
     const baseDir = parentPath(parent) ? pathApi.dirname(parentPath(parent)) : (globalThis.process && typeof globalThis.process.cwd === 'function' ? globalThis.process.cwd() : '.');
     const resolvedBase = isAbs ? pathApi.resolve(request) : pathApi.resolve(baseDir, request);
     if (!endsWithSep && !endsWithDotSeg) {
-      if (statIsFile(resolvedBase)) return resolvedBase;
-      const exts = Module._extensions ? Object.keys(Module._extensions) : ['.js', '.json', '.node'];
-      for (let i = 0; i < exts.length; i++) {
-        const candidate = resolvedBase + exts[i];
-        if (statIsFile(candidate)) return candidate;
+      const fileHit = resolveCompatFileOrExt(resolvedBase);
+      if (fileHit !== null) return fileHit;
+      return resolveCompatDirectory(resolvedBase);
+    }
+    return resolveCompatDirectory(resolvedBase);
+  }
+  function resolveCompatBareFromDirs(request, dirs) {
+    if (!isCompatMode() || !Array.isArray(dirs) || dirs.length === 0) return null;
+    const endsWithSep = request.endsWith('/') || (isWindows && request.endsWith('\\'));
+    const trimmed = endsWithSep ? request.slice(0, -1) : request;
+    for (let i = 0; i < dirs.length; i++) {
+      const base = pathApi.join(dirs[i], trimmed);
+      if (!endsWithSep) {
+        const fileHit = resolveCompatFileOrExt(base);
+        if (fileHit !== null) return fileHit;
       }
-    } else {
-      const exts = Module._extensions ? Object.keys(Module._extensions) : ['.js', '.json', '.node'];
-      for (let i = 0; i < exts.length; i++) {
-        const candidate = pathApi.join(resolvedBase, 'index' + exts[i]);
-        if (statIsFile(candidate)) return candidate;
-      }
+      const dirHit = resolveCompatDirectory(base);
+      if (dirHit !== null) return dirHit;
     }
     return null;
   }
@@ -197,6 +253,18 @@
   // eslint-disable-next-line pickier/no-unused-vars
   Module._resolveFilename = function(request, parent, isMain, options) {
     moduleId(request);
+    if (isCompatMode() && options !== undefined && options !== null) {
+      if (typeof options !== 'object') {
+        const err = new TypeError(`The "options" argument must be of type object.${formatInvalidRequestType(options)}`);
+        err.code = 'ERR_INVALID_ARG_TYPE';
+        throw err;
+      }
+      if (options.paths !== undefined && !Array.isArray(options.paths)) {
+        const err = new TypeError(`The argument 'options.paths' must be an array.${formatInvalidRequestType(options.paths)}`);
+        err.code = 'ERR_INVALID_ARG_VALUE';
+        throw err;
+      }
+    }
     const hasCustomPaths = Boolean(isCompatMode() && options && typeof options === 'object' && Array.isArray(options.paths));
     if (options !== undefined && options !== null && !hasCustomPaths && (typeof options !== 'object' || options.paths !== undefined || Object.keys(options).length)) {
       throw moduleError('ERR_HOME_UNSUPPORTED', 'Custom CommonJS resolution options are not implemented');
@@ -206,16 +274,25 @@
       throw moduleError('ERR_UNKNOWN_BUILTIN_MODULE', `No such built-in module: ${request}`);
     }
     if (isBuiltin(request)) return request;
+    const isRelOrAbs = pathApi.isAbsolute(request) || request === '.' || request === '..' ||
+      request.startsWith('./') || request.startsWith('../') ||
+      (isWindows && (request.startsWith('.\\') || request.startsWith('..\\')));
     if (hasCustomPaths) {
       for (let i = 0; i < options.paths.length; i++) {
-        const searchDir = String(options.paths[i]);
-        const syntheticParent = { filename: pathApi.join(searchDir, '__home_resolve_base__.js') };
-        const compatHit = resolveCompatExtensionPath(request, syntheticParent);
-        if (compatHit !== null) return compatHit;
-        const nativeHit = resolveNative(request, syntheticParent.filename, true);
-        if (nativeHit !== null) return nativeHit.path;
+        const searchDir = pathApi.resolve(String(options.paths[i]));
+        if (isRelOrAbs) {
+          const syntheticParent = { filename: pathApi.join(searchDir, '__home_resolve_base__.js') };
+          const compatHit = resolveCompatExtensionPath(request, syntheticParent);
+          if (compatHit !== null) return compatHit;
+          const nativeHit = resolveNative(request, syntheticParent.filename, true);
+          if (nativeHit !== null) return nativeHit.path;
+        } else {
+          const modDirs = Module._nodeModulePaths(searchDir);
+          const bareHit = resolveCompatBareFromDirs(request, modDirs);
+          if (bareHit !== null) return bareHit;
+        }
       }
-      throw moduleError('MODULE_NOT_FOUND', `Cannot find module '${request}'`);
+      throw moduleError('MODULE_NOT_FOUND', isRelOrAbs ? `Cannot find module '${request}'` : `Cannot find package '${request}'`);
     }
     if (isCompatMode()) {
       const compatFile = resolveCompatExtensionPath(request, parent);
@@ -224,7 +301,12 @@
     const resolved = resolveNative(request, parentPath(parent), true);
     if (resolved === null) {
       if (isCompatMode()) {
-        throw moduleError('MODULE_NOT_FOUND', `Cannot find module '${request}'`);
+        if (!isRelOrAbs) {
+          const bareDirs = Module._resolveLookupPaths(request, parent);
+          const bareHit = resolveCompatBareFromDirs(request, bareDirs);
+          if (bareHit !== null) return bareHit;
+        }
+        throw moduleError('MODULE_NOT_FOUND', isRelOrAbs ? `Cannot find module '${request}'` : `Cannot find package '${request}'`);
       }
       throw moduleError('MODULE_NOT_FOUND', `cannot resolve module ${request} from ${parentPath(parent)}`);
     }
@@ -287,7 +369,14 @@
       return module.require(request);
     }
     localRequire.resolve = function(request, options) {
-      return Module._resolveFilename(moduleId(request), module, false, options);
+      try {
+        return Module._resolveFilename(moduleId(request), module, false, options);
+      } catch (err) {
+        if (isCompatMode() && err && err.code === 'ERR_UNKNOWN_BUILTIN_MODULE') {
+          throw moduleError('MODULE_NOT_FOUND', `Cannot find module '${request}'`);
+        }
+        throw err;
+      }
     };
     localRequire.resolve.paths = function(request) {
       return Module._resolveLookupPaths(moduleId(request), module);

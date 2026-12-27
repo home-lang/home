@@ -882,7 +882,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       if (!life(stream).destroyed && (!isTestMode || (!state.flowing && (state.queue.length > 0 || state.eof)))) {
         if (isTestMode && stream.listenerCount('readable') > 0) state.emittedReadable = true;
         stream.emit('readable');
-        if (isTestMode && state.eof && state.queue.length === 0 && !state.endEmitted && !life(stream).destroyed && stream.listenerCount('readable') > 0) {
+        if (isTestMode && state.eof && state.queue.length === 0 && !state.endEmitted && !life(stream).destroyed && stream.listenerCount('readable') > 0 && state.highWaterMark > 0) {
           state.demand = true;
           endReadable(stream);
         }
@@ -1051,9 +1051,15 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         return;
       state.finished = true;
       if (!isTestMode) stream.emit('prefinish');
-      stream.emit('finish');
-      for (const callback of state.endCallbacks.splice(0))
-        callback();
+      if (isTestMode) {
+        for (const callback of state.endCallbacks.splice(0))
+          callback();
+        stream.emit('finish');
+      } else {
+        stream.emit('finish');
+        for (const callback of state.endCallbacks.splice(0))
+          callback();
+      }
       autoDestroy(stream);
     }
     function done(failure) {
@@ -1067,6 +1073,49 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         return;
       }
       if (isTestMode) emitPrefinish();
+      if (isTestMode && stream instanceof Transform) {
+        const tState = transforms.get(stream);
+        if (tState && !tState.flushed) {
+          tState.flushed = true;
+          if (typeof stream._flush === 'function') {
+            let flushCalled = false;
+            let inFlushCall = true;
+            try {
+              stream._flush((flushErr, output) => {
+                if (flushCalled) {
+                  stream.destroy(error('ERR_MULTIPLE_CALLBACK', 'Flush callback called twice'));
+                  return;
+                }
+                flushCalled = true;
+                if (flushErr) {
+                  stream.destroy(flushErr);
+                  return;
+                }
+                if (output !== undefined && output !== null) stream.push(output);
+                if (!inFlushCall || !inFinalCall) {
+                  stream.push(null);
+                  completeFinish();
+                } else {
+                  tick(completeFinish);
+                  stream.push(null);
+                }
+              });
+            } catch (thrown) {
+              stream.destroy(thrown || error('ERR_HOME_STREAM_ABRUPT', '_flush threw a falsy value'));
+            }
+            inFlushCall = false;
+            return;
+          }
+          if (!inFinalCall) {
+            stream.push(null);
+            completeFinish();
+          } else {
+            tick(completeFinish);
+            stream.push(null);
+          }
+          return;
+        }
+      }
       if (isTestMode && !inFinalCall) {
         completeFinish();
       } else {
@@ -1350,15 +1399,12 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       } else if (isTestMode && (life(this).destroyed || life(this).error !== null)) {
         deferCallback(callback, life(this).error || error('ERR_STREAM_DESTROYED', 'Cannot call end after a stream was destroyed'));
       } else if (isTestMode) {
-        const self = this;
         let done = false;
-        const onFinish = () => { if (!done) { done = true; callback(null); } };
-        this.once('finish', onFinish);
         state.endCallbacks.push((err) => {
-          if (!done && err) {
+          if (!done) {
             done = true;
-            self.removeListener('finish', onFinish);
-            callback(err);
+            if (err) callback(err);
+            else callback();
           }
         });
       }
@@ -1526,35 +1572,6 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       this._flush = options.flush;
     if (options.final && !isTestMode)
       unsupported('Home Transform final hooks require composition with flush');
-    if (isTestMode) {
-      this.on('prefinish', () => {
-        const tState = transforms.get(this);
-        if (!tState || tState.flushed) return;
-        tState.flushed = true;
-        if (typeof this._flush === 'function') {
-          let called = false;
-          try {
-            this._flush((failure, output) => {
-              if (called) {
-                this.destroy(error('ERR_MULTIPLE_CALLBACK', 'Flush callback called twice'));
-                return;
-              }
-              called = true;
-              if (failure) {
-                this.destroy(failure);
-                return;
-              }
-              if (output !== undefined && output !== null) this.push(output);
-              this.push(null);
-            });
-          } catch (thrown) {
-            this.destroy(thrown || error('ERR_HOME_STREAM_ABRUPT', '_flush threw a falsy value'));
-          }
-        } else {
-          this.push(null);
-        }
-      });
-    }
   }
   Object.setPrototypeOf(Transform.prototype, Duplex.prototype);
   Object.setPrototypeOf(Transform, Duplex);
