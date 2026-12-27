@@ -113,7 +113,7 @@ pub const AtomType = enum {
     }
 };
 
-/// Data type flags for 'data' atom
+/// Data type flags for 'data' atom (open enum so unknown well-known types do not panic)
 pub const DataType = enum(u32) {
     binary = 0,
     utf8 = 1,
@@ -135,6 +135,7 @@ pub const DataType = enum(u32) {
     riaa = 24,
     upc = 25,
     bmp = 27,
+    _,
 };
 
 // ============================================================================
@@ -211,47 +212,60 @@ pub const Mp4MetadataParser = struct {
         // Find moov atom
         const moov_offset = self.findAtom(0, self.data.len, "moov") orelse return;
         const moov_size = std.mem.readInt(u32, self.data[moov_offset..][0..4], .big);
+        const moov_end = std.math.add(usize, moov_offset, moov_size) catch return;
+        if (moov_size < 8 or moov_end > self.data.len) return;
 
         // Find udta within moov
-        const udta_offset = self.findAtom(moov_offset + 8, moov_offset + moov_size, "udta") orelse return;
+        const udta_offset = self.findAtom(moov_offset + 8, moov_end, "udta") orelse return;
         const udta_size = std.mem.readInt(u32, self.data[udta_offset..][0..4], .big);
+        const udta_end = std.math.add(usize, udta_offset, udta_size) catch return;
+        if (udta_size < 8 or udta_end > moov_end) return;
 
         // Find meta within udta
-        const meta_offset = self.findAtom(udta_offset + 8, udta_offset + udta_size, "meta") orelse return;
+        const meta_offset = self.findAtom(udta_offset + 8, udta_end, "meta") orelse return;
         const meta_size = std.mem.readInt(u32, self.data[meta_offset..][0..4], .big);
-
+        const meta_end = std.math.add(usize, meta_offset, meta_size) catch return;
         // meta has 4 extra bytes (version/flags) before children
+        if (meta_size < 12 or meta_end > udta_end) return;
         const meta_data_start = meta_offset + 12;
 
         // Find ilst within meta
-        const ilst_offset = self.findAtom(meta_data_start, meta_offset + meta_size, "ilst") orelse return;
+        const ilst_offset = self.findAtom(meta_data_start, meta_end, "ilst") orelse return;
         const ilst_size = std.mem.readInt(u32, self.data[ilst_offset..][0..4], .big);
+        const ilst_end = std.math.add(usize, ilst_offset, ilst_size) catch return;
+        if (ilst_size < 8 or ilst_end > meta_end) return;
 
         // Parse ilst items
-        try self.parseIlst(ilst_offset + 8, ilst_offset + ilst_size);
+        try self.parseIlst(ilst_offset + 8, ilst_end);
     }
 
     fn findAtom(self: *Mp4MetadataParser, start: usize, end: usize, atom_type: *const [4]u8) ?usize {
+        const limit = @min(end, self.data.len);
         var offset = start;
-        while (offset + 8 <= end) {
+        while (offset <= limit and limit - offset >= 8) {
             const size = std.mem.readInt(u32, self.data[offset..][0..4], .big);
             if (size < 8) break;
+            const atom_end = std.math.add(usize, offset, size) catch break;
+            if (atom_end > limit) break;
 
             if (std.mem.eql(u8, self.data[offset + 4 ..][0..4], atom_type)) {
                 return offset;
             }
 
-            offset += size;
+            offset = atom_end;
         }
         return null;
     }
 
     fn parseIlst(self: *Mp4MetadataParser, start: usize, end: usize) !void {
+        const limit = @min(end, self.data.len);
         var offset = start;
 
-        while (offset + 8 <= end) {
+        while (offset <= limit and limit - offset >= 8) {
             const size = std.mem.readInt(u32, self.data[offset..][0..4], .big);
             if (size < 8) break;
+            const item_end = std.math.add(usize, offset, size) catch break;
+            if (item_end > limit) break;
 
             var fourcc: [4]u8 = undefined;
             @memcpy(&fourcc, self.data[offset + 4 ..][0..4]);
@@ -259,26 +273,27 @@ pub const Mp4MetadataParser = struct {
             const atom_type = AtomType.fromFourCC(fourcc);
 
             // Parse data atom within this item
-            if (self.findAtom(offset + 8, offset + size, "data")) |data_offset| {
+            if (self.findAtom(offset + 8, item_end, "data")) |data_offset| {
                 const data_size = std.mem.readInt(u32, self.data[data_offset..][0..4], .big);
-                if (data_size >= 16 and data_offset + data_size <= self.data.len) {
+                const data_end = std.math.add(usize, data_offset, data_size) catch {
+                    offset = item_end;
+                    continue;
+                };
+                if (data_size >= 16 and data_end <= item_end) {
                     const data_type_raw = std.mem.readInt(u32, self.data[data_offset + 8 ..][0..4], .big);
                     const data_type: DataType = @enumFromInt(data_type_raw & 0xFF);
 
                     const value_start = data_offset + 16;
-                    const value_end = data_offset + data_size;
 
-                    if (value_end <= self.data.len) {
-                        try self.items.append(self.allocator, .{
-                            .atom_type = atom_type orelse .custom,
-                            .data_type = data_type,
-                            .data = self.data[value_start..value_end],
-                        });
-                    }
+                    try self.items.append(self.allocator, .{
+                        .atom_type = atom_type orelse .custom,
+                        .data_type = data_type,
+                        .data = self.data[value_start..data_end],
+                    });
                 }
             }
 
-            offset += size;
+            offset = item_end;
         }
     }
 

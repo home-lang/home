@@ -33,13 +33,17 @@ pub const NS_String = opaque {};
 pub const NS_Error = opaque {};
 pub const NS_Array = opaque {};
 
-// Objective-C runtime
+// Objective-C runtime & Metal C entry points
 extern "c" fn objc_getClass(name: [*:0]const u8) ?*anyopaque;
 extern "c" fn sel_registerName(str: [*:0]const u8) ?*anyopaque;
-extern "c" fn objc_msgSend() void; // Variadic
+extern "c" fn objc_msgSend() void;
+extern "c" fn MTLCreateSystemDefaultDevice() ?*MTLDevice;
 
-// Helper to call Objective-C methods
-fn msgSend(comptime ReturnType: type) fn (id: ?*anyopaque, sel: ?*anyopaque, ...) callconv(.C) ReturnType {
+// Helper to cast objc_msgSend to an exact non-variadic function pointer type.
+// On Apple Silicon (ARM64), variadic C args are passed on the stack while ObjC
+// methods receive fixed args in registers; using a typed non-variadic cast is
+// required for ARM64 ABI safety.
+fn msgSendFn(comptime FnType: type) FnType {
     return @ptrCast(&objc_msgSend);
 }
 
@@ -47,17 +51,10 @@ fn msgSend(comptime ReturnType: type) fn (id: ?*anyopaque, sel: ?*anyopaque, ...
 extern "c" fn CFRelease(cf: ?*anyopaque) void;
 
 // MTLDevice
-fn MTLCreateSystemDefaultDevice() ?*MTLDevice {
-    const class = objc_getClass("MTLDevice");
-    const sel = sel_registerName("systemDefaultDevice");
-    const create_fn = msgSend(?*MTLDevice);
-    return create_fn(class, sel);
-}
-
 fn MTLDevice_newCommandQueue(device: *MTLDevice) ?*MTLCommandQueue {
     const sel = sel_registerName("newCommandQueue");
-    const new_fn = msgSend(?*MTLCommandQueue);
-    return new_fn(device, sel);
+    const f = msgSendFn(*const fn (?*anyopaque, ?*anyopaque) callconv(.c) ?*MTLCommandQueue);
+    return f(device, sel);
 }
 
 fn MTLDevice_newBufferWithLength(
@@ -66,8 +63,8 @@ fn MTLDevice_newBufferWithLength(
     options: u64,
 ) ?*MTLBuffer {
     const sel = sel_registerName("newBufferWithLength:options:");
-    const new_fn = msgSend(?*MTLBuffer);
-    return new_fn(device, sel, length, options);
+    const f = msgSendFn(*const fn (?*anyopaque, ?*anyopaque, usize, u64) callconv(.c) ?*MTLBuffer);
+    return f(device, sel, length, options);
 }
 
 fn MTLDevice_newLibraryWithSource(
@@ -77,8 +74,8 @@ fn MTLDevice_newLibraryWithSource(
     error_ptr: ?*?*NS_Error,
 ) ?*MTLLibrary {
     const sel = sel_registerName("newLibraryWithSource:options:error:");
-    const new_fn = msgSend(?*MTLLibrary);
-    return new_fn(device, sel, source, options, error_ptr);
+    const f = msgSendFn(*const fn (?*anyopaque, ?*anyopaque, *NS_String, ?*anyopaque, ?*?*NS_Error) callconv(.c) ?*MTLLibrary);
+    return f(device, sel, source, options, error_ptr);
 }
 
 fn MTLDevice_newComputePipelineStateWithFunction(
@@ -87,40 +84,40 @@ fn MTLDevice_newComputePipelineStateWithFunction(
     error_ptr: ?*?*NS_Error,
 ) ?*MTLComputePipelineState {
     const sel = sel_registerName("newComputePipelineStateWithFunction:error:");
-    const new_fn = msgSend(?*MTLComputePipelineState);
-    return new_fn(device, sel, function, error_ptr);
+    const f = msgSendFn(*const fn (?*anyopaque, ?*anyopaque, *MTLFunction, ?*?*NS_Error) callconv(.c) ?*MTLComputePipelineState);
+    return f(device, sel, function, error_ptr);
 }
 
 fn MTLDevice_name(device: *MTLDevice) ?*NS_String {
     const sel = sel_registerName("name");
-    const get_fn = msgSend(?*NS_String);
-    return get_fn(device, sel);
+    const f = msgSendFn(*const fn (?*anyopaque, ?*anyopaque) callconv(.c) ?*NS_String);
+    return f(device, sel);
 }
 
 // MTLCommandQueue
 fn MTLCommandQueue_commandBuffer(queue: *MTLCommandQueue) ?*MTLCommandBuffer {
     const sel = sel_registerName("commandBuffer");
-    const get_fn = msgSend(?*MTLCommandBuffer);
-    return get_fn(queue, sel);
+    const f = msgSendFn(*const fn (?*anyopaque, ?*anyopaque) callconv(.c) ?*MTLCommandBuffer);
+    return f(queue, sel);
 }
 
 // MTLCommandBuffer
 fn MTLCommandBuffer_computeCommandEncoder(buffer: *MTLCommandBuffer) ?*MTLComputeCommandEncoder {
     const sel = sel_registerName("computeCommandEncoder");
-    const get_fn = msgSend(?*MTLComputeCommandEncoder);
-    return get_fn(buffer, sel);
+    const f = msgSendFn(*const fn (?*anyopaque, ?*anyopaque) callconv(.c) ?*MTLComputeCommandEncoder);
+    return f(buffer, sel);
 }
 
 fn MTLCommandBuffer_commit(buffer: *MTLCommandBuffer) void {
     const sel = sel_registerName("commit");
-    const commit_fn = msgSend(void);
-    commit_fn(buffer, sel);
+    const f = msgSendFn(*const fn (?*anyopaque, ?*anyopaque) callconv(.c) void);
+    f(buffer, sel);
 }
 
 fn MTLCommandBuffer_waitUntilCompleted(buffer: *MTLCommandBuffer) void {
     const sel = sel_registerName("waitUntilCompleted");
-    const wait_fn = msgSend(void);
-    wait_fn(buffer, sel);
+    const f = msgSendFn(*const fn (?*anyopaque, ?*anyopaque) callconv(.c) void);
+    f(buffer, sel);
 }
 
 // MTLComputeCommandEncoder
@@ -129,8 +126,8 @@ fn MTLComputeCommandEncoder_setComputePipelineState(
     state: *MTLComputePipelineState,
 ) void {
     const sel = sel_registerName("setComputePipelineState:");
-    const set_fn = msgSend(void);
-    set_fn(encoder, sel, state);
+    const f = msgSendFn(*const fn (?*anyopaque, ?*anyopaque, *MTLComputePipelineState) callconv(.c) void);
+    f(encoder, sel, state);
 }
 
 fn MTLComputeCommandEncoder_setBuffer(
@@ -140,8 +137,8 @@ fn MTLComputeCommandEncoder_setBuffer(
     index: usize,
 ) void {
     const sel = sel_registerName("setBuffer:offset:atIndex:");
-    const set_fn = msgSend(void);
-    set_fn(encoder, sel, buffer, offset, index);
+    const f = msgSendFn(*const fn (?*anyopaque, ?*anyopaque, *MTLBuffer, usize, usize) callconv(.c) void);
+    f(encoder, sel, buffer, offset, index);
 }
 
 fn MTLComputeCommandEncoder_dispatchThreadgroups(
@@ -150,48 +147,48 @@ fn MTLComputeCommandEncoder_dispatchThreadgroups(
     threads_per_threadgroup: MTLSize,
 ) void {
     const sel = sel_registerName("dispatchThreadgroups:threadsPerThreadgroup:");
-    const dispatch_fn = msgSend(void);
-    dispatch_fn(encoder, sel, threadgroups_per_grid, threads_per_threadgroup);
+    const f = msgSendFn(*const fn (?*anyopaque, ?*anyopaque, MTLSize, MTLSize) callconv(.c) void);
+    f(encoder, sel, threadgroups_per_grid, threads_per_threadgroup);
 }
 
 fn MTLComputeCommandEncoder_endEncoding(encoder: *MTLComputeCommandEncoder) void {
     const sel = sel_registerName("endEncoding");
-    const end_fn = msgSend(void);
-    end_fn(encoder, sel);
+    const f = msgSendFn(*const fn (?*anyopaque, ?*anyopaque) callconv(.c) void);
+    f(encoder, sel);
 }
 
 // MTLLibrary
 fn MTLLibrary_newFunctionWithName(library: *MTLLibrary, name: *NS_String) ?*MTLFunction {
     const sel = sel_registerName("newFunctionWithName:");
-    const new_fn = msgSend(?*MTLFunction);
-    return new_fn(library, sel, name);
+    const f = msgSendFn(*const fn (?*anyopaque, ?*anyopaque, *NS_String) callconv(.c) ?*MTLFunction);
+    return f(library, sel, name);
 }
 
 // MTLBuffer
 fn MTLBuffer_contents(buffer: *MTLBuffer) ?*anyopaque {
     const sel = sel_registerName("contents");
-    const get_fn = msgSend(?*anyopaque);
-    return get_fn(buffer, sel);
+    const f = msgSendFn(*const fn (?*anyopaque, ?*anyopaque) callconv(.c) ?*anyopaque);
+    return f(buffer, sel);
 }
 
 fn MTLBuffer_length(buffer: *MTLBuffer) usize {
     const sel = sel_registerName("length");
-    const get_fn = msgSend(usize);
-    return get_fn(buffer, sel);
+    const f = msgSendFn(*const fn (?*anyopaque, ?*anyopaque) callconv(.c) usize);
+    return f(buffer, sel);
 }
 
 // NSString
 fn NSString_stringWithUTF8String(utf8_str: [*:0]const u8) ?*NS_String {
-    const class = objc_getClass("NSString");
+    const class = objc_getClass("NSString") orelse return null;
     const sel = sel_registerName("stringWithUTF8String:");
-    const create_fn = msgSend(?*NS_String);
-    return create_fn(class, sel, utf8_str);
+    const f = msgSendFn(*const fn (?*anyopaque, ?*anyopaque, [*:0]const u8) callconv(.c) ?*NS_String);
+    return f(class, sel, utf8_str);
 }
 
 fn NSString_UTF8String(string: *NS_String) [*:0]const u8 {
     const sel = sel_registerName("UTF8String");
-    const get_fn = msgSend([*:0]const u8);
-    return get_fn(string, sel);
+    const f = msgSendFn(*const fn (?*anyopaque, ?*anyopaque) callconv(.c) [*:0]const u8);
+    return f(string, sel);
 }
 
 // MTLSize
@@ -396,6 +393,7 @@ pub const MetalDevice = struct {
         const device = MTLCreateSystemDefaultDevice() orelse {
             return error.NoMetalDevice;
         };
+        errdefer CFRelease(device);
 
         const name_ns = MTLDevice_name(device) orelse {
             return error.FailedToGetDeviceName;

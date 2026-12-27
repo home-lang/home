@@ -84,7 +84,7 @@ extern "c" fn VTCompressionSessionCreate(
         status: OSStatus,
         infoFlags: VTEncodeInfoFlags,
         sampleBuffer: CMSampleBufferRef,
-    ) callconv(.C) void,
+    ) callconv(.c) void,
     outputCallbackRefCon: ?*anyopaque,
     compressionSessionOut: *?VTCompressionSessionRef,
 ) OSStatus;
@@ -112,23 +112,27 @@ extern "c" fn VTCompressionSessionCompleteFrames(
 
 extern "c" fn VTCompressionSessionInvalidate(session: VTCompressionSessionRef) void;
 
+const VTDecompressionOutputCallback = *const fn (
+    decompressionOutputRefCon: ?*anyopaque,
+    sourceFrameRefCon: ?*anyopaque,
+    status: OSStatus,
+    infoFlags: VTDecodeInfoFlags,
+    imageBuffer: ?CVPixelBufferRef,
+    presentationTimeStamp: CMTime,
+    presentationDuration: CMTime,
+) callconv(.c) void;
+
+const VTDecompressionOutputCallbackRecord = extern struct {
+    decompressionOutputCallback: ?VTDecompressionOutputCallback,
+    decompressionOutputRefCon: ?*anyopaque,
+};
+
 extern "c" fn VTDecompressionSessionCreate(
     allocator: CFAllocatorRef,
     formatDescription: CMVideoFormatDescriptionRef,
-    decoderSpecification: CFDictionaryRef,
-    destinationImageBufferAttributes: CFDictionaryRef,
-    outputCallback: ?*const extern struct {
-        callback: *const fn (
-            decompressionOutputRefCon: ?*anyopaque,
-            sourceFrameRefCon: ?*anyopaque,
-            status: OSStatus,
-            infoFlags: VTDecodeInfoFlags,
-            imageBuffer: CVPixelBufferRef,
-            presentationTimeStamp: CMTime,
-            presentationDuration: CMTime,
-        ) callconv(.C) void,
-        decompressionOutputRefCon: ?*anyopaque,
-    },
+    decoderSpecification: ?CFDictionaryRef,
+    destinationImageBufferAttributes: ?CFDictionaryRef,
+    outputCallback: ?*const VTDecompressionOutputCallbackRecord,
     decompressionSessionOut: *?VTDecompressionSessionRef,
 ) OSStatus;
 
@@ -148,7 +152,7 @@ extern "c" fn CMSampleBufferCreate(
     allocator: CFAllocatorRef,
     dataBuffer: ?CMBlockBufferRef,
     dataReady: bool,
-    makeDataReadyCallback: ?*const fn () callconv(.C) void,
+    makeDataReadyCallback: ?*const fn () callconv(.c) void,
     makeDataReadyRefcon: ?*anyopaque,
     formatDescription: ?CMFormatDescriptionRef,
     numSamples: c_int,
@@ -222,7 +226,6 @@ extern "c" fn CVPixelBufferRelease(pixelBuffer: CVPixelBufferRef) void;
 extern "c" fn CVPixelBufferRetain(pixelBuffer: CVPixelBufferRef) CVPixelBufferRef;
 
 // Core Media functions
-extern "c" fn CMSampleBufferGetImageBuffer(sbuf: CMSampleBufferRef) CVPixelBufferRef;
 extern "c" fn CMSampleBufferGetDataBuffer(sbuf: CMSampleBufferRef) CMBlockBufferRef;
 extern "c" fn CMBlockBufferGetDataLength(theBuffer: CMBlockBufferRef) usize;
 extern "c" fn CMBlockBufferCopyDataBytes(
@@ -284,10 +287,13 @@ pub const VTDevice = struct {
     const Self = @This();
 
     pub fn init(allocator: std.mem.Allocator, device_id: []const u8, name: []const u8) !Self {
+        const dup_id = try allocator.dupe(u8, device_id);
+        errdefer allocator.free(dup_id);
+        const dup_name = try allocator.dupe(u8, name);
         return .{
             .allocator = allocator,
-            .device_id = try allocator.dupe(u8, device_id),
-            .name = try allocator.dupe(u8, name),
+            .device_id = dup_id,
+            .name = dup_name,
             .is_available = true,
         };
     }
@@ -401,6 +407,10 @@ pub const VTEncoder = struct {
             .mutex = std.Thread.Mutex{},
             .ready = false,
         };
+        errdefer {
+            callback_context.encoded_data.deinit();
+            allocator.destroy(callback_context);
+        }
 
         // Create compression session
         var session: ?VTCompressionSessionRef = null;
@@ -418,8 +428,11 @@ pub const VTEncoder = struct {
         );
 
         if (status != kVTSuccess or session == null) {
-            allocator.destroy(callback_context);
             return error.CompressionSessionCreationFailed;
+        }
+        errdefer {
+            VTCompressionSessionInvalidate(session.?);
+            CFRelease(@ptrCast(session.?));
         }
 
         var encoder = Self{
@@ -493,7 +506,10 @@ pub const VTEncoder = struct {
         const pts = CMTimeMake(@intCast(pts_value), 1_000_000);
 
         // Duration based on fps
-        const duration_us = (1_000_000 * @as(i64, self.config.fps.den)) / @as(i64, self.config.fps.num);
+        const duration_us: i64 = if (self.config.fps.num > 0)
+            @divTrunc(1_000_000 * @as(i64, self.config.fps.den), @as(i64, self.config.fps.num))
+        else
+            33_333;
         const duration = CMTimeMake(duration_us, 1_000_000);
 
         // Reset callback context
@@ -542,7 +558,10 @@ pub const VTEncoder = struct {
         const encoded_data = try self.allocator.dupe(u8, self.callback_context.encoded_data.items);
 
         self.frame_count += 1;
-        const is_keyframe = (self.frame_count % self.config.keyframe_interval) == 0;
+        const is_keyframe = if (self.config.keyframe_interval > 0)
+            (self.frame_count % self.config.keyframe_interval) == 0
+        else
+            self.frame_count == 1;
 
         return EncodedPacket{
             .data = encoded_data,
@@ -554,7 +573,7 @@ pub const VTEncoder = struct {
         };
     }
 
-    fn createPixelBufferFromFrame(self: *Self, frame: *const core.VideoFrame) !CVPixelBufferRef {
+    fn createPixelBufferFromFrame(_: *Self, frame: *const core.VideoFrame) !CVPixelBufferRef {
         var pixel_buffer: ?CVPixelBufferRef = null;
 
         const pixel_format = switch (frame.format) {
@@ -577,6 +596,7 @@ pub const VTEncoder = struct {
         }
 
         const pb = pixel_buffer.?;
+        errdefer CVPixelBufferRelease(pb);
 
         // Lock pixel buffer for writing
         _ = CVPixelBufferLockBaseAddress(pb, 0);
@@ -630,7 +650,7 @@ pub const VTEncoder = struct {
         status: OSStatus,
         _: VTEncodeInfoFlags,
         sampleBuffer: CMSampleBufferRef,
-    ) callconv(.C) void {
+    ) callconv(.c) void {
         if (status != kVTEncodeSuccess) return;
 
         const context: *EncoderCallbackContext = @ptrCast(@alignCast(outputCallbackRefCon orelse return));
@@ -678,6 +698,7 @@ pub const VTDecoder = struct {
     allocator: std.mem.Allocator,
     session: ?VTDecompressionSessionRef = null,
     format_description: ?CMFormatDescriptionRef = null,
+    callback_context: ?*DecoderCallbackContext = null,
     decoded_frame: ?*core.VideoFrame = null,
     decode_mutex: std.Thread.Mutex = .{},
 
@@ -710,6 +731,13 @@ pub const VTDecoder = struct {
         if (self.format_description) |desc| {
             CFRelease(@ptrCast(desc));
         }
+        if (self.callback_context) |ctx| {
+            if (ctx.decoded_frame) |frame| {
+                frame.deinit();
+                self.allocator.destroy(frame);
+            }
+            self.allocator.destroy(ctx);
+        }
         if (self.decoded_frame) |frame| {
             frame.deinit();
             self.allocator.destroy(frame);
@@ -717,19 +745,20 @@ pub const VTDecoder = struct {
     }
 
     fn decoderCallback(
+        decompressionOutputRefCon: ?*anyopaque,
         _: ?*anyopaque,
-        sourceFrameRefCon: ?*anyopaque,
         status: OSStatus,
         _: VTDecodeInfoFlags,
         imageBuffer: ?CVPixelBufferRef,
         _: CMTime,
         _: CMTime,
-    ) callconv(.C) void {
+    ) callconv(.c) void {
         if (status != kVTSuccess or imageBuffer == null) {
             return;
         }
 
-        const ctx: *DecoderCallbackContext = @ptrCast(@alignCast(sourceFrameRefCon.?));
+        const refcon = decompressionOutputRefCon orelse return;
+        const ctx: *DecoderCallbackContext = @ptrCast(@alignCast(refcon));
         ctx.mutex.lock();
         defer ctx.mutex.unlock();
 
@@ -747,7 +776,10 @@ pub const VTDecoder = struct {
             @intCast(width),
             @intCast(height),
             ctx.config.output_format,
-        ) catch return;
+        ) catch {
+            ctx.allocator.destroy(frame);
+            return;
+        };
 
         // Copy pixel data from CVPixelBuffer to VideoFrame
         if (ctx.config.output_format == .yuv420p) {
@@ -784,6 +816,10 @@ pub const VTDecoder = struct {
             }
         }
 
+        if (ctx.decoded_frame) |old_frame| {
+            old_frame.deinit();
+            ctx.allocator.destroy(old_frame);
+        }
         ctx.decoded_frame = frame;
     }
 
@@ -795,7 +831,8 @@ pub const VTDecoder = struct {
 
         // Create decompression session if needed
         if (self.session == null) {
-            var callback_ctx = try self.allocator.create(DecoderCallbackContext);
+            const callback_ctx = try self.allocator.create(DecoderCallbackContext);
+            errdefer self.allocator.destroy(callback_ctx);
             callback_ctx.* = .{
                 .allocator = self.allocator,
                 .decoded_frame = null,
@@ -803,25 +840,18 @@ pub const VTDecoder = struct {
                 .config = self.config,
             };
 
-            const callback: *const fn (
-                ?*anyopaque,
-                ?*anyopaque,
-                OSStatus,
-                VTDecodeInfoFlags,
-                ?CVPixelBufferRef,
-                CMTime,
-                CMTime,
-            ) callconv(.C) void = decoderCallback;
+            const callback_record = VTDecompressionOutputCallbackRecord{
+                .decompressionOutputCallback = decoderCallback,
+                .decompressionOutputRefCon = callback_ctx,
+            };
 
             var session: ?VTDecompressionSessionRef = null;
             const status = VTDecompressionSessionCreate(
                 null,
-                self.format_description.?,
+                @ptrCast(self.format_description.?),
                 null,
                 null,
-                null,
-                callback,
-                callback_ctx,
+                &callback_record,
                 &session,
             );
 
@@ -829,6 +859,7 @@ pub const VTDecoder = struct {
                 return error.DecompressionSessionCreationFailed;
             }
 
+            self.callback_context = callback_ctx;
             self.session = session;
         }
 
@@ -907,17 +938,20 @@ pub const VTDecoder = struct {
         // Wait for async decode to complete
         _ = VTDecompressionSessionWaitForAsynchronousFrames(self.session.?);
 
-        // Get decoded frame
-        self.decode_mutex.lock();
-        defer self.decode_mutex.unlock();
+        // Get decoded frame from the callback context
+        if (self.callback_context) |ctx| {
+            ctx.mutex.lock();
+            defer ctx.mutex.unlock();
 
-        const frame = self.decoded_frame;
-        self.decoded_frame = null;
+            const frame = ctx.decoded_frame;
+            ctx.decoded_frame = null;
+            return frame;
+        }
 
-        return frame;
+        return null;
     }
 
-    fn createFormatDescription(self: *Self, packet: *const EncodedPacket) !CMFormatDescriptionRef {
+    fn createFormatDescription(_: *Self, packet: *const EncodedPacket) !CMFormatDescriptionRef {
         // Parse NAL units to extract SPS/PPS
         // For H.264: look for NAL type 7 (SPS) and 8 (PPS)
         // This is a simplified version - a full parser would be more robust
@@ -1007,9 +1041,14 @@ pub const VTCapabilities = struct {
 
     pub fn listDevices(allocator: std.mem.Allocator) ![]VTDevice {
         var devices = std.ArrayList(VTDevice).init(allocator);
+        errdefer {
+            for (devices.items) |*dev| dev.deinit();
+            devices.deinit();
+        }
 
         if (isAvailable()) {
-            const device = try VTDevice.init(allocator, "default", "Apple GPU");
+            var device = try VTDevice.init(allocator, "default", "Apple GPU");
+            errdefer device.deinit();
             try devices.append(device);
         }
 
@@ -1090,6 +1129,7 @@ pub const VTSurface = struct {
         const pb = self.pixel_buffer orelse return error.NoPixelBuffer;
 
         var frame = try core.VideoFrame.init(self.allocator, self.width, self.height, self.format);
+        errdefer frame.deinit();
 
         _ = CVPixelBufferLockBaseAddress(pb, 1); // Read-only lock
         defer _ = CVPixelBufferUnlockBaseAddress(pb, 1);
