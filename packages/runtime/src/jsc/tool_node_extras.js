@@ -2221,6 +2221,44 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     urlStr = urlStr.replace(/^[\x00-\x20]+|[\x00-\x20]+$/g, '');
     // Check scheme://authority (and legacy http:\\host\path) edge cases before WHATWG URL parsing
     const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):([/\\]{2})/.exec(urlStr);
+    if (!schemeMatch && /^mailto:/i.test(urlStr)) {
+      const rest = urlStr.slice(7);
+      const hIdx = rest.indexOf('#');
+      const beforeHash = hIdx >= 0 ? rest.slice(0, hIdx) : rest;
+      const hash = hIdx >= 0 ? rest.slice(hIdx) : null;
+      const qIdx = beforeHash.indexOf('?');
+      const beforeQuery = qIdx >= 0 ? beforeHash.slice(0, qIdx) : beforeHash;
+      const search = qIdx >= 0 ? beforeHash.slice(qIdx) : null;
+      const queryRaw = search ? search.slice(1) : null;
+      const atIdx = beforeQuery.indexOf('@');
+      let auth = null;
+      let host = null;
+      let hostname = null;
+      let pathname = null;
+      if (atIdx >= 0) {
+        auth = beforeQuery.slice(0, atIdx);
+        host = beforeQuery.slice(atIdx + 1).toLowerCase();
+        hostname = host;
+      } else if (beforeQuery.length > 0) {
+        pathname = beforeQuery;
+      }
+      const pathOut = (pathname === null && search === null) ? null : (pathname || '') + (search || '');
+      const hrefOut = `mailto:${auth !== null ? `${auth}@${host}` : (pathname || '')}${search || ''}${hash || ''}`;
+      return wrapUrlObj({
+        protocol: 'mailto:',
+        slashes: null,
+        auth,
+        host,
+        port: null,
+        hostname,
+        hash,
+        search,
+        query: parseQueryString ? qsParse(queryRaw || '') : queryRaw,
+        pathname,
+        path: pathOut,
+        href: hrefOut,
+      });
+    }
     let parseInput = urlStr;
     let stripLeadingPathSlash = false;
     let clearOversizedHost = false;

@@ -16886,11 +16886,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         chain.push(p);
         p = Object.getPrototypeOf(p);
       }
+      const hasOwnSafe = (obj, k) => {
+        try { return Object.prototype.hasOwnProperty.call(obj, k); } catch { return false; }
+      };
       for (let c = chain.length - 1; c >= 0; c--) {
         const pKeys = Reflect.ownKeys(chain[c]);
         for (let i = 0; i < pKeys.length; i++) {
           const k = pKeys[i];
-          if (k === 'constructor' || k === '__home_vm_codegen' || Object.prototype.hasOwnProperty.call(sandbox, k)) continue;
+          if (k === 'constructor' || k === '__home_vm_codegen' || hasOwnSafe(sandbox, k)) continue;
           try {
             const desc = Object.getOwnPropertyDescriptor(chain[c], k);
             if (!desc) continue;
@@ -16932,22 +16935,25 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
     function syncOutFromRealm(sandbox, realmGlobal, baselineKeys, initialValues, beforeKeys, protoSnapshots, explicitAssigned) {
       if (!sandbox || typeof sandbox !== 'object' || sandbox === realmGlobal) return;
+      const hasOwnSafe = (obj, k) => {
+        try { return Object.prototype.hasOwnProperty.call(obj, k); } catch { return false; }
+      };
       const realmKeys = new Set(Reflect.ownKeys(realmGlobal));
       if (beforeKeys) {
         for (const k of beforeKeys) {
-          if (!realmKeys.has(k) && Object.prototype.hasOwnProperty.call(sandbox, k)) {
+          if (!realmKeys.has(k) && hasOwnSafe(sandbox, k)) {
             try { delete sandbox[k]; } catch {}
           }
         }
       }
       for (const k of realmKeys) {
         if (k === '__home_vm_dyn_import') continue;
-        if (baselineKeys.has(k) && !Object.prototype.hasOwnProperty.call(sandbox, k)) {
+        if (baselineKeys.has(k) && !hasOwnSafe(sandbox, k)) {
           // Only sync baseline intrinsic if the script explicitly overwrote or assigned it.
           const wasExplicit = explicitAssigned && explicitAssigned.has(k);
           if (!wasExplicit && initialValues && realmGlobal[k] === initialValues.get(k)) continue;
         }
-        if (protoSnapshots && protoSnapshots.has(k) && !Object.prototype.hasOwnProperty.call(sandbox, k)) {
+        if (protoSnapshots && protoSnapshots.has(k) && !hasOwnSafe(sandbox, k)) {
           const curDesc = Object.getOwnPropertyDescriptor(realmGlobal, k);
           const curVal = curDesc && (Object.prototype.hasOwnProperty.call(curDesc, 'value') ? curDesc.value : curDesc.get);
           if (curVal === protoSnapshots.get(k)) continue;
@@ -17013,7 +17019,33 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return res.namespace;
     }
 
-    function evalInNativeRealm(entry, sandbox, code, filename, lineOffset, timeoutMs, importModuleDynamically, referrer) {
+    function formatVmThrownStack(err, codeStr, filename, lineOffset, columnOffset, displayErrors) {
+      if (displayErrors === false || !err || typeof err !== 'object' || typeof err.stack !== 'string') return err;
+      const fname = filename || 'evalmachine.<anonymous>';
+      if (err.stack.startsWith(`${fname}:`)) return err;
+      const lOff = Number(lineOffset) || 0;
+      const cOff = Number(columnOffset) || 0;
+      let stackStr = err.stack;
+      const escapedFname = fname.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const locRe = new RegExp(`(${escapedFname}):(\\d+):(\\d+)`);
+      const m = locRe.exec(stackStr);
+      const errLineNum = m ? Number(m[2]) : (1 + lOff);
+      let errColNum = m ? Number(m[3]) : 1;
+      if (cOff > 0 && m && errLineNum === 1 + lOff) {
+        const adjustedCol = errColNum + cOff;
+        stackStr = stackStr.replace(locRe, `$1:$2:${adjustedCol}`);
+      }
+      const srcLines = String(codeStr).split('\n');
+      const srcIdx = Math.max(0, Math.min(srcLines.length - 1, errLineNum - 1 - lOff));
+      const srcLine = srcLines[srcIdx] || '';
+      const caretPad = errColNum > 1 ? ' '.repeat(Math.min(errColNum - 1, srcLine.length)) : '';
+      try {
+        err.stack = `${fname}:${errLineNum}\n${srcLine}\n${caretPad}^\n\n${stackStr}`;
+      } catch {}
+      return err;
+    }
+
+    function evalInNativeRealm(entry, sandbox, code, filename, lineOffset, timeoutMs, importModuleDynamically, referrer, columnOffset, displayErrors) {
       const codeStr = String(code);
       let runCode = codeStr;
       let installedDynImport = false;
@@ -17039,11 +17071,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (!explicitAssigned) explicitAssigned = new Set();
         explicitAssigned.add(am[1]);
       }
-      const shouldSync = Boolean(sandbox && sandbox !== entry.global);
+      const shouldSync = Boolean(sandbox && sandbox !== entry.global && codeStr.trim().length > 0);
       const beforeKeys = shouldSync ? new Set(Reflect.ownKeys(sandbox)) : null;
       const protoSnapshots = shouldSync ? syncInToRealm(sandbox, entry.global) : null;
       try {
         return nativeEvalRealm(entry.id, runCode, filename || 'evalmachine.<anonymous>', lineOffset || 0, timeoutMs || 0);
+      } catch (err) {
+        throw formatVmThrownStack(err, codeStr, filename, lineOffset, columnOffset, displayErrors);
       } finally {
         if (installedDynImport) {
           try { delete entry.global.__home_vm_dyn_import; } catch {}
@@ -17113,10 +17147,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     vmMod.runInThisContext = function runInThisContext(code, options) {
       const cOpts = parseScriptConstructOpts(options, true);
       const eOpts = (options && typeof options === 'object') ? parseScriptExecOpts(options, false) : { timeout: 0 };
-      if (typeof nativeRunScript === 'function') {
-        return nativeRunScript(String(code), cOpts.filename, cOpts.lineOffset, eOpts.timeout);
+      const dispErr = (options && typeof options === 'object') ? options.displayErrors : undefined;
+      try {
+        if (typeof nativeRunScript === 'function') {
+          return nativeRunScript(String(code), cOpts.filename, cOpts.lineOffset, eOpts.timeout);
+        }
+        return origRunInThis(String(code), { filename: cOpts.filename });
+      } catch (err) {
+        throw formatVmThrownStack(err, String(code), cOpts.filename, cOpts.lineOffset, cOpts.columnOffset, dispErr);
       }
-      return origRunInThis(String(code), { filename: cOpts.filename });
     };
 
     vmMod.runInContext = function runInContext(code, contextifiedObject, options) {
@@ -17128,9 +17167,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       const cOpts = parseScriptConstructOpts(options, true);
       const eOpts = (options && typeof options === 'object') ? parseScriptExecOpts(options, false) : { timeout: 0 };
+      const dispErr = (options && typeof options === 'object') ? options.displayErrors : undefined;
       const entry = contextMap.get(contextifiedObject);
       if (entry && entry.id > 0 && typeof nativeEvalRealm === 'function') {
-        return evalInNativeRealm(entry, contextifiedObject, code, cOpts.filename, cOpts.lineOffset, eOpts.timeout);
+        return evalInNativeRealm(entry, contextifiedObject, code, cOpts.filename, cOpts.lineOffset, eOpts.timeout, undefined, undefined, cOpts.columnOffset, dispErr);
       }
       const fn = new Function('ctx', `with (ctx) { return eval(${JSON.stringify(String(code))}); }`);
       return fn(contextifiedObject);
@@ -17139,10 +17179,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     vmMod.runInNewContext = function runInNewContext(code, contextObject, options) {
       const cOpts = parseScriptConstructOpts(options, true);
       const eOpts = (options && typeof options === 'object') ? parseScriptExecOpts(options, true) : { timeout: 0 };
+      const dispErr = (options && typeof options === 'object') ? options.displayErrors : undefined;
       if (contextObject !== undefined && contextObject !== DONT_CONTEXTIFY && contextObject !== null && typeof contextObject === 'object' && contextMap.has(contextObject)) {
         const entry = contextMap.get(contextObject);
         if (entry && entry.id > 0 && typeof nativeEvalRealm === 'function') {
-          return evalInNativeRealm(entry, contextObject, code, cOpts.filename, cOpts.lineOffset, eOpts.timeout);
+          return evalInNativeRealm(entry, contextObject, code, cOpts.filename, cOpts.lineOffset, eOpts.timeout, undefined, undefined, cOpts.columnOffset, dispErr);
         }
       }
       if (contextObject !== undefined && contextObject !== DONT_CONTEXTIFY && (typeof contextObject !== 'object' || contextObject === null)) {
@@ -17153,7 +17194,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (entry && typeof nativeEvalRealm === 'function') {
         const sandbox = (contextObject === undefined || contextObject === DONT_CONTEXTIFY) ? null : contextObject;
         try {
-          return evalInNativeRealm(entry, sandbox, code, cOpts.filename, cOpts.lineOffset, eOpts.timeout);
+          return evalInNativeRealm(entry, sandbox, code, cOpts.filename, cOpts.lineOffset, eOpts.timeout, undefined, undefined, cOpts.columnOffset, dispErr);
         } finally {
           if (typeof nativeReleaseRealm === 'function') nativeReleaseRealm(entry.id);
         }
@@ -17229,6 +17270,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             return nativeRunScript(runCode, this._filename, this._lineOffset, e.timeout);
           }
           return origRunInThis(runCode, { filename: this._filename });
+        } catch (err) {
+          throw formatVmThrownStack(err, this._code, this._filename, this._lineOffset, this._columnOffset, options && typeof options === 'object' ? options.displayErrors : undefined);
         } finally {
           if (installedHostDyn) {
             if (prevHostDyn === undefined) { try { delete globalThis.__home_vm_dyn_import; } catch {} }
@@ -21022,7 +21065,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             throw nodeErr('ERR_MISSING_ARGS', 'The "input" argument must be specified', TypeError);
           }
           if (typeof args[0] !== 'symbol' && hasInvalidXnHost(String(args[0]))) {
-            const e = nodeErr('ERR_INVALID_URL', 'Invalid URL', TypeError);
+            const e = new TypeError('Invalid URL');
+            e.code = 'ERR_INVALID_URL';
             e.input = String(args[0]);
             throw e;
           }
@@ -21031,7 +21075,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             inst = Reflect.construct(target, args, newTarget);
           } catch (err) {
             if (err instanceof TypeError) {
-              const e = nodeErr('ERR_INVALID_URL', 'Invalid URL', TypeError);
+              const e = new TypeError('Invalid URL');
+              e.code = 'ERR_INVALID_URL';
               try { e.input = String(args[0]); } catch {}
               throw e;
             }
@@ -27823,12 +27868,21 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.goaway(HTTP2_CONSTANTS.NGHTTP2_NO_ERROR);
         this.closed = true;
         this._closing = true;
+        if (this.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_SERVER && this._rawSocket && !this._rawSocket.destroyed && !this._goawaySent) {
+          try { this.goaway(HTTP2_CONSTANTS.NGHTTP2_NO_ERROR); } catch {}
+        }
         if (this._streams.size === 0) {
           if (this._rawSocket && !this._rawSocket.destroyed) this._rawSocket.end();
           this._finalizeSession();
         } else {
           const finish = () => {
             if (this.destroyed) return;
+            for (const s of this._streams.values()) {
+              if (s && s._waitForTrailers && !s._trailersSent && !s.closed && !s.destroyed) {
+                s.once('close', finish);
+                return;
+              }
+            }
             if (this._rawSocket && !this._rawSocket.destroyed) this._rawSocket.end();
             this._finalizeSession();
           };
