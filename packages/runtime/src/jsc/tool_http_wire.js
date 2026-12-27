@@ -2057,14 +2057,24 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             }
           };
 
-          let pendingBodyDec = null;
+          let deferredBodyErr = null;
           if (mode === 'none') {
             activeDecoder = null;
             req._pushChunk(null);
           } else {
             const dec = createBodyDecoder(mode, cl, req, null);
             activeDecoder = dec;
-            pendingBodyDec = dec;
+            if (rawBuf.byteLength > 0) {
+              const rem = dec.feed(rawBuf);
+              if (rem && rem.error) {
+                activeDecoder = null;
+                rawBuf = EMPTY_BUF;
+                deferredBodyErr = rem.error;
+              } else {
+                rawBuf = rem;
+                if (dec.isDone()) activeDecoder = null;
+              }
+            }
           }
 
           const rawExpect = req.headers.expect;
@@ -2089,16 +2099,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             this.emit('request', req, res);
           }
 
-          if (pendingBodyDec && rawBuf.byteLength > 0 && !detached && !socket.destroyed) {
-            const rem = pendingBodyDec.feed(rawBuf);
-            if (rem && rem.error) {
-              activeDecoder = null;
-              rawBuf = EMPTY_BUF;
-              handleClientError(rem.error);
-              return;
-            }
-            rawBuf = rem;
-            if (pendingBodyDec.isDone()) activeDecoder = null;
+          if (deferredBodyErr) {
+            handleClientError(deferredBodyErr);
+            return;
           }
 
           if (responsePending) {

@@ -27782,29 +27782,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.goaway(HTTP2_CONSTANTS.NGHTTP2_NO_ERROR);
         this.closed = true;
         this._closing = true;
-        const finish = () => {
-          if (this.destroyed || this._streams.size > 0) return;
+        if (this._streams.size === 0) {
           if (this._rawSocket && !this._rawSocket.destroyed) this._rawSocket.end();
           this._finalizeSession();
-        };
-        if (this._streams.size === 0 || this.connecting) {
-          const finishNow = () => {
+        } else {
+          const finish = () => {
             if (this.destroyed) return;
             if (this._rawSocket && !this._rawSocket.destroyed) this._rawSocket.end();
             this._finalizeSession();
           };
-          if (typeof setImmediate === 'function') setImmediate(finishNow);
-          else setTimeout(finishNow, 0);
-        } else {
-          const onStreamDone = () => {
-            if (this._streams.size === 0) {
-              if (typeof setImmediate === 'function') setImmediate(finish);
-              else setTimeout(finish, 0);
-            }
-          };
-          for (const s of this._streams.values()) {
-            s.once('close', onStreamDone);
-          }
+          if (typeof setImmediate === 'function') setImmediate(finish);
+          else setTimeout(finish, 0);
         }
       }
       destroy(err, code = HTTP2_CONSTANTS.NGHTTP2_NO_ERROR) {
