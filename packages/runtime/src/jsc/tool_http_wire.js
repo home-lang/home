@@ -669,6 +669,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       } else if (this.socket && typeof this.socket.write === 'function') {
         this.socket.write(Buffer.alloc(0));
       }
+      while (this._corked > 0) this.uncork();
       this.writableFinished = true;
       this.finished = true;
       queueMicrotask(() => {
@@ -708,6 +709,10 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     uncork() {
       if (this._corked > 0) this._corked--;
       if (this.socket && typeof this.socket.uncork === 'function') this.socket.uncork();
+    }
+
+    [Symbol.for('nodejs.rejection')](err) {
+      this.destroy(err);
     }
 
     setHeader(name, value) {
@@ -1403,6 +1408,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         }
       }
 
+      while (this._corked > 0) this.uncork();
       this.writableFinished = true;
       this.finished = true;
       this._pendingWriteBytes = 0;
@@ -3051,6 +3057,11 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         s.on('close', onClose);
         if (this._queuedBuffers && this._queuedBuffers.length > 0) {
           for (const b of this._queuedBuffers.splice(0)) s.write(b);
+          this._queuedBytes = 0;
+          if (this._needDrain) {
+            this._needDrain = false;
+            queueMicrotask(() => { if (!this.destroyed && !this.writableFinished) this.emit('drain'); });
+          }
         }
         if (wantsContinue && !this.headersSent) {
           this._sendHead(undefined);
@@ -3712,17 +3723,50 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
 
     _writeRaw(data, cb) {
       if (this.socket && !this.socket.destroyed) {
+        const beforeSockLen = typeof this.socket.writableLength === 'number' ? this.socket.writableLength : 0;
+        const wireLen = typeof data === 'string' ? data.length : (data ? data.byteLength : 0);
         const onWriteDone = (err) => {
           if (typeof cb === 'function') cb(err);
           if (err && !this.destroyed) {
             queueMicrotask(() => { if (!this.destroyed) this.destroy(err); });
           }
         };
-        return this.socket.write(data, onWriteDone);
+        const ret = this.socket.write(data, onWriteDone);
+        const afterSockLen = typeof this.socket.writableLength === 'number' ? this.socket.writableLength : 0;
+        const unaccounted = Math.max(0, wireLen - Math.max(0, afterSockLen - beforeSockLen));
+        if (unaccounted > 0) {
+          this._pendingWriteBytes = (this._pendingWriteBytes || 0) + unaccounted;
+          const needsDrain = this.writableLength >= this.writableHighWaterMark;
+          if (needsDrain) this._needDrain = true;
+          queueMicrotask(() => {
+            this._pendingWriteBytes = Math.max(0, (this._pendingWriteBytes || 0) - unaccounted);
+            if (this._needDrain && !this.destroyed && !this.writableFinished && this.writableLength < this.writableHighWaterMark) {
+              this._needDrain = false;
+              this.emit('drain');
+            }
+          });
+          if (needsDrain) return false;
+        }
+        if (!ret) {
+          this._needDrain = true;
+          this.socket.once('drain', () => {
+            if (this._needDrain && !this.destroyed && !this.writableFinished) {
+              this._needDrain = false;
+              this.emit('drain');
+            }
+          });
+        }
+        return ret;
       }
       if (!this.socket && !this.destroyed) {
-        this._queuedBuffers.push(typeof data === 'string' ? Buffer.from(data, 'latin1') : data);
+        const b = typeof data === 'string' ? Buffer.from(data, 'latin1') : data;
+        this._queuedBuffers.push(b);
+        this._queuedBytes = (this._queuedBytes || 0) + b.byteLength;
         if (typeof cb === 'function') queueMicrotask(() => cb(null));
+        if (this._queuedBytes >= this.writableHighWaterMark) {
+          this._needDrain = true;
+          return false;
+        }
         return true;
       }
       if (typeof cb === 'function') queueMicrotask(() => cb(null));

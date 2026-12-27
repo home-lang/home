@@ -35855,7 +35855,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   // ---- 26. Wave F176: process.argv[0]/argv0 parity & bun:internal-for-testing.exposedInternals ----
   if (globalThis.process) {
     const proc = globalThis.process;
-    if (proc.env && typeof proc.env.HOME_ARGV0 === 'string') {
+    const hasCustomArgv0 = Boolean(proc.env && typeof proc.env.HOME_ARGV0 === 'string');
+    if (hasCustomArgv0) {
       proc.argv0 = proc.env.HOME_ARGV0;
       delete proc.env.HOME_ARGV0;
     } else if (proc.argv0 === undefined) {
@@ -35863,6 +35864,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
     if (Array.isArray(proc.argv) && proc.argv[0] === 'home' && typeof proc.execPath === 'string' && proc.execPath.length > 0) {
       proc.argv[0] = proc.execPath;
+    }
+    if (!hasCustomArgv0 && proc.argv0 === 'home' && typeof proc.execPath === 'string' && proc.execPath.length > 0) {
+      proc.argv0 = proc.execPath;
     }
   }
   {

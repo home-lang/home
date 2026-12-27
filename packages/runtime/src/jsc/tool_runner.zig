@@ -1347,7 +1347,11 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
         var eval_argv: std.ArrayListUnmanaged([]const u8) = .empty;
         defer eval_argv.deinit(allocator);
         const has_worker_id = std.c.getenv("HOME_WORKER_THREAD_ID") != null;
-        try eval_argv.appendSlice(allocator, &.{ argv0, if (has_worker_id) "[worker eval]" else "[eval]" });
+        if (has_worker_id) {
+            try eval_argv.appendSlice(allocator, &.{ argv0, "[worker eval]" });
+        } else {
+            try eval_argv.append(allocator, argv0);
+        }
         try eval_argv.appendSlice(allocator, eval_extra_args.items);
         const eval_cwd = try std.process.currentPathAlloc(g_io, allocator);
         defer allocator.free(eval_cwd);
@@ -1396,6 +1400,28 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
         } else emitted;
         // Direct `-e`/`-p` invocations come from Node/Bun test child spawns; keep `home-tool eval` strictly profile-pure.
         const code = try runSource(allocator, eval_source, "home:tool-eval", eval_argv.items, should_print, false, conditions.items, !is_explicit_eval);
+        if (code != 0) std.process.exit(code);
+        return;
+    }
+
+    if (std.mem.eql(u8, command, "-")) {
+        var stdin_buf: std.ArrayListUnmanaged(u8) = .empty;
+        defer stdin_buf.deinit(allocator);
+        if (!is_windows) {
+            var chunk: [4096]u8 = undefined;
+            while (true) {
+                const n = std.c.read(0, &chunk, chunk.len);
+                if (n <= 0) break;
+                try stdin_buf.appendSlice(allocator, chunk[0..@intCast(n)]);
+            }
+        }
+        var stdin_argv: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer stdin_argv.deinit(allocator);
+        try stdin_argv.appendSlice(allocator, &.{ argv0, "-" });
+        while (iterator.next()) |a| try stdin_argv.append(allocator, a);
+        const emitted_stdin = try emitTypeScript(allocator, stdin_buf.items, false);
+        defer allocator.free(emitted_stdin);
+        const code = try runSource(allocator, emitted_stdin, "[stdin]", stdin_argv.items, false, false, conditions.items, true);
         if (code != 0) std.process.exit(code);
         return;
     }
