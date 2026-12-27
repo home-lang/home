@@ -3258,7 +3258,7 @@
       isModuleResolveFilenameSlowPathEnabled() { return false; },
       hasNonReifiedStatic() { return false; },
       nativeFrameForTesting(cb) { return typeof cb === 'function' ? cb() : undefined; },
-      sslCtxLiveCount() { return 2; },
+      sslCtxLiveCount() { return typeof globalThis.__home_ssl_ctx_live_count === 'function' ? globalThis.__home_ssl_ctx_live_count() : 0; },
       arrayBufferViewHasBuffer(view) {
         if (!ArrayBuffer.isView(view)) return false;
         if (view instanceof DataView) return true;

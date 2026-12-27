@@ -24781,12 +24781,47 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return ` Received an instance of ${ctor}`;
     }
 
+    let liveSslCtxCount = 0;
+    const sslCtxFinalizer = typeof FinalizationRegistry === 'function'
+      ? new FinalizationRegistry(() => { liveSslCtxCount = Math.max(0, liveSslCtxCount - 1); })
+      : null;
+    globalThis.__home_ssl_ctx_live_count = () => liveSslCtxCount;
+    const internalClientCtxCache = new Map();
+    function getMemoizedClientContext(opts) {
+      if (opts && opts.secureContext instanceof SecureContext) return opts.secureContext;
+      const key = JSON.stringify([
+        opts && opts.ca ? String(opts.ca) : '',
+        opts && opts.cert ? String(opts.cert) : '',
+        opts && opts.key ? String(opts.key) : '',
+        opts && opts.ciphers ? String(opts.ciphers) : '',
+        opts && opts.minVersion ? String(opts.minVersion) : '',
+        opts && opts.maxVersion ? String(opts.maxVersion) : '',
+        opts && opts.secureProtocol ? String(opts.secureProtocol) : '',
+        opts && opts.rejectUnauthorized === false ? 0 : 1,
+      ]);
+      const existingRef = internalClientCtxCache.get(key);
+      if (existingRef) {
+        const hit = typeof existingRef.deref === 'function' ? existingRef.deref() : existingRef;
+        if (hit) return hit;
+        internalClientCtxCache.delete(key);
+      }
+      const created = createSecureContext(opts);
+      internalClientCtxCache.set(key, typeof WeakRef === 'function' ? new WeakRef(created) : created);
+      if (internalClientCtxCache.size > 64) {
+        const firstK = internalClientCtxCache.keys().next().value;
+        internalClientCtxCache.delete(firstK);
+      }
+      return created;
+    }
+
     class SecureContext {
       constructor(opts = {}) {
         if (opts !== undefined && (typeof opts !== 'object' || opts === null)) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${tlsRecv(opts)}`, TypeError);
         }
         this.context = {};
+        liveSslCtxCount++;
+        if (sslCtxFinalizer) sslCtxFinalizer.register(this.context, 1);
         if (opts.servername !== undefined) this.servername = opts.servername;
         if (opts.ciphers !== undefined && opts.ciphers !== null && typeof opts.ciphers !== 'string') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.ciphers" property must be of type string.${tlsRecv(opts.ciphers)}`, TypeError);
@@ -25872,7 +25907,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if ('checkServerIdentity' in opts && typeof opts.checkServerIdentity !== 'function') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.checkServerIdentity" property must be of type function.${tlsRecv(opts.checkServerIdentity)}`, TypeError);
       }
-      const sc = opts.secureContext instanceof SecureContext ? opts.secureContext : createSecureContext(opts);
+      const sc = opts.secureContext instanceof SecureContext ? opts.secureContext : getMemoizedClientContext(opts);
       const clientAlpn = parseAlpnProtocols(opts.ALPNProtocols);
       const port = Number(opts.port);
       const regKey = opts.path ? opts.path : port;

@@ -10107,6 +10107,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           globalThis.process.stdout.write(`\n${IPC_PREFIX}${encodeWorkerMsg(msg)}\n`);
         }
       });
+      if (typeof globalThis.postMessage !== 'function') {
+        globalThis.postMessage = parentPort.postMessage.bind(parentPort);
+      }
       if (globalThis.process.env.HOME_WORKER_INITIAL_MESSAGES) {
         try {
           const initial = JSON.parse(globalThis.process.env.HOME_WORKER_INITIAL_MESSAGES);

@@ -1378,16 +1378,56 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     }
     const mockObj = {
       fn(original, implementation, options) {
-        const impl = typeof original === 'function'
-          ? (typeof implementation === 'function' ? implementation : original)
-          : (typeof implementation === 'function' ? implementation : undefined);
-        const fn = wrappedMock(impl);
+        if (typeof original === 'object' && original !== null) {
+          options = original;
+          original = undefined;
+          implementation = undefined;
+        } else if (typeof implementation === 'object' && implementation !== null) {
+          options = implementation;
+          implementation = undefined;
+        }
+        if (options !== undefined && (typeof options !== 'object' || options === null)) {
+          throw Object.assign(new TypeError('The "options" argument must be of type object.'), { code: 'ERR_INVALID_ARG_TYPE' });
+        }
+        let remainingTimes = Infinity;
+        if (options && options.times !== undefined) {
+          if (typeof options.times !== 'number' || !Number.isInteger(options.times) || options.times < 1) {
+            throw Object.assign(new RangeError('The value of "options.times" is out of range.'), { code: 'ERR_OUT_OF_RANGE' });
+          }
+          remainingTimes = options.times;
+        }
+        const origFn = typeof original === 'function' ? original : (() => undefined);
+        let activeImpl = typeof implementation === 'function' ? implementation : origFn;
+        const onceEntries = [];
         const calls = [];
+        let onTimesExhausted = null;
         const wrapped = function(...args) {
+          const callIndex = calls.length;
+          let targetFn = null;
+          for (let i = 0; i < onceEntries.length; i++) {
+            if (onceEntries[i].onCall === callIndex) {
+              targetFn = onceEntries.splice(i, 1)[0].fn;
+              break;
+            }
+          }
+          if (!targetFn) {
+            if (remainingTimes > 0) {
+              targetFn = activeImpl;
+              if (remainingTimes !== Infinity) {
+                remainingTimes--;
+                if (remainingTimes === 0) {
+                  activeImpl = origFn;
+                  if (typeof onTimesExhausted === 'function') onTimesExhausted();
+                }
+              }
+            } else {
+              targetFn = origFn;
+            }
+          }
           let result;
           let error;
           try {
-            result = fn.apply(this, args);
+            result = targetFn.apply(this, args);
           } catch (e) {
             error = e;
           }
@@ -1395,22 +1435,33 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
           if (error !== undefined) throw error;
           return result;
         };
+        const restoreFn = () => {
+          activeImpl = origFn;
+        };
         wrapped.mock = {
           get calls() { return calls; },
           callCount() { return calls.length; },
-          mockImplementation(next) { fn.mockImplementation(next); },
-          mockImplementationOnce(next) { fn.mockImplementationOnce(next); },
-          resetCalls() { calls.length = 0; fn.mockClear(); },
-          restore() { fn.mockRestore(); },
+          mockImplementation(next) {
+            if (typeof next !== 'function') {
+              throw Object.assign(new TypeError('The "implementation" argument must be of type function.'), { code: 'ERR_INVALID_ARG_TYPE' });
+            }
+            activeImpl = next;
+            remainingTimes = Infinity;
+          },
+          mockImplementationOnce(next, onCall) {
+            if (typeof next !== 'function') {
+              throw Object.assign(new TypeError('The "implementation" argument must be of type function.'), { code: 'ERR_INVALID_ARG_TYPE' });
+            }
+            const targetIdx = onCall === undefined ? calls.length : onCall;
+            if (typeof targetIdx !== 'number' || !Number.isInteger(targetIdx) || targetIdx < calls.length) {
+              throw Object.assign(new RangeError('The value of "onCall" is out of range.'), { code: 'ERR_OUT_OF_RANGE' });
+            }
+            onceEntries.push({ fn: next, onCall: targetIdx });
+          },
+          resetCalls() { calls.length = 0; },
+          restore() { restoreFn(); },
         };
-        if (options && typeof options.times === 'number') {
-          let left = options.times;
-          const origFn = original;
-          fn.mockImplementation(function(...a) {
-            if (left > 0) { left--; return typeof implementation === 'function' ? implementation.apply(this, a) : undefined; }
-            return typeof origFn === 'function' ? origFn.apply(this, a) : undefined;
-          });
-        }
+        wrapped._setTimesExhausted = (cb) => { onTimesExhausted = cb; };
         track(() => wrapped.mock.restore());
         return wrapped;
       },
@@ -1418,50 +1469,80 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
         if ((typeof obj !== 'object' && typeof obj !== 'function') || obj === null) {
           throw Object.assign(new TypeError('The "object" argument must be of type object or function.'), { code: 'ERR_INVALID_ARG_TYPE' });
         }
+        if (typeof implementation === 'object' && implementation !== null && options === undefined) {
+          options = implementation;
+          implementation = undefined;
+        }
+        if (options !== undefined && (typeof options !== 'object' || options === null)) {
+          throw Object.assign(new TypeError('The "options" argument must be of type object.'), { code: 'ERR_INVALID_ARG_TYPE' });
+        }
+        if (options && options.getter && options.setter) {
+          throw Object.assign(new TypeError('The property "options.setter" cannot be used with "options.getter".'), { code: 'ERR_INVALID_ARG_VALUE' });
+        }
+        if (options && options.getter) return mockObj.getter(obj, methodName, implementation, options);
+        if (options && options.setter) return mockObj.setter(obj, methodName, implementation, options);
         const desc = Object.getOwnPropertyDescriptor(obj, methodName);
         const orig = obj[methodName];
-        if (options && options.getter) return mockObj.getter(obj, methodName, implementation);
-        if (options && options.setter) return mockObj.setter(obj, methodName, implementation);
         const mocked = mockObj.fn(typeof orig === 'function' ? orig : undefined, implementation, options);
         const restore = () => {
           if (desc) Object.defineProperty(obj, methodName, desc);
           else delete obj[methodName];
         };
         mocked.mock.restore = restore;
+        if (typeof mocked._setTimesExhausted === 'function') mocked._setTimesExhausted(restore);
         obj[methodName] = mocked;
-        track(restore);
         return mocked;
       },
-      getter(obj, prop, implementation) {
+      getter(obj, prop, implementation, options) {
         if ((typeof obj !== 'object' && typeof obj !== 'function') || obj === null) {
           throw Object.assign(new TypeError('The "object" argument must be of type object or function.'), { code: 'ERR_INVALID_ARG_TYPE' });
+        }
+        if (typeof implementation === 'object' && implementation !== null && options === undefined) {
+          options = implementation;
+          implementation = undefined;
+        }
+        if (options !== undefined && (typeof options !== 'object' || options === null)) {
+          throw Object.assign(new TypeError('The "options" argument must be of type object.'), { code: 'ERR_INVALID_ARG_TYPE' });
+        }
+        if (options && (options.getter === false || options.setter === true)) {
+          throw Object.assign(new TypeError('The property "options.getter" is invalid.'), { code: 'ERR_INVALID_ARG_VALUE' });
         }
         const desc = Object.getOwnPropertyDescriptor(obj, prop);
         const origGet = desc && desc.get;
-        const mocked = mockObj.fn(origGet, implementation);
+        const mocked = mockObj.fn(origGet, implementation, options);
         const restore = () => {
           if (desc) Object.defineProperty(obj, prop, desc);
           else delete obj[prop];
         };
         mocked.mock.restore = restore;
+        if (typeof mocked._setTimesExhausted === 'function') mocked._setTimesExhausted(restore);
         Object.defineProperty(obj, prop, { get: mocked, set: desc && desc.set, configurable: true, enumerable: desc ? desc.enumerable : true });
-        track(restore);
         return mocked;
       },
-      setter(obj, prop, implementation) {
+      setter(obj, prop, implementation, options) {
         if ((typeof obj !== 'object' && typeof obj !== 'function') || obj === null) {
           throw Object.assign(new TypeError('The "object" argument must be of type object or function.'), { code: 'ERR_INVALID_ARG_TYPE' });
         }
+        if (typeof implementation === 'object' && implementation !== null && options === undefined) {
+          options = implementation;
+          implementation = undefined;
+        }
+        if (options !== undefined && (typeof options !== 'object' || options === null)) {
+          throw Object.assign(new TypeError('The "options" argument must be of type object.'), { code: 'ERR_INVALID_ARG_TYPE' });
+        }
+        if (options && (options.setter === false || options.getter === true)) {
+          throw Object.assign(new TypeError('The property "options.setter" is invalid.'), { code: 'ERR_INVALID_ARG_VALUE' });
+        }
         const desc = Object.getOwnPropertyDescriptor(obj, prop);
         const origSet = desc && desc.set;
-        const mocked = mockObj.fn(origSet, implementation);
+        const mocked = mockObj.fn(origSet, implementation, options);
         const restore = () => {
           if (desc) Object.defineProperty(obj, prop, desc);
           else delete obj[prop];
         };
         mocked.mock.restore = restore;
+        if (typeof mocked._setTimesExhausted === 'function') mocked._setTimesExhausted(restore);
         Object.defineProperty(obj, prop, { get: desc && desc.get, set: mocked, configurable: true, enumerable: desc ? desc.enumerable : true });
-        track(restore);
         return mocked;
       },
       property(obj, prop, value) {
@@ -1494,13 +1575,14 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
       },
       timers,
       restoreAll() {
-        while (disposers.length > 0) {
-          try { disposers.pop()(); } catch {}
+        for (let i = disposers.length - 1; i >= 0; i--) {
+          try { disposers[i](); } catch {}
         }
         wrappedMock.restore();
       },
       reset() {
         mockObj.restoreAll();
+        disposers.length = 0;
         jestApi.resetAllMocks();
         timers.reset();
       },
