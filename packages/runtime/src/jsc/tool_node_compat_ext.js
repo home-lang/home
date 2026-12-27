@@ -13838,11 +13838,35 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     const nativeReleaseRealm = globalThis.__home_tool_vm_release_realm;
     const nativeMeasureMemory = globalThis.__home_tool_vm_measure_memory;
 
-    const USE_MAIN_CONTEXT_DEFAULT_LOADER = Symbol('vm_dynamic_import_default_internal');
+    const USE_MAIN_CONTEXT_DEFAULT_LOADER = Symbol('vm_dynamic_import_main_context_default');
     const DONT_CONTEXTIFY = Symbol('vm_context_no_contextify');
-    vmMod.constants = Object.freeze({ USE_MAIN_CONTEXT_DEFAULT_LOADER, DONT_CONTEXTIFY });
+    vmMod.constants = Object.freeze(Object.assign(Object.create(null), {
+      USE_MAIN_CONTEXT_DEFAULT_LOADER,
+      DONT_CONTEXTIFY,
+    }));
 
+    const INT32_MIN = -2147483648;
+    const INT32_MAX = 2147483647;
     const UINT32_MAX = 0xFFFFFFFF;
+    function validateInt32(val, name) {
+      if (typeof val !== 'number') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "${name}" property must be of type number.${vmReceived(val)}`, TypeError);
+      }
+      if (!Number.isInteger(val) || val < INT32_MIN || val > INT32_MAX) {
+        throw nodeErr('ERR_OUT_OF_RANGE', `The value of "${name}" is out of range. It must be >= ${INT32_MIN} and <= ${INT32_MAX}. Received ${val}`, RangeError);
+      }
+      return val;
+    }
+    function extractSourceMapURL(code) {
+      if (typeof code !== 'string' || !code.includes('sourceMappingURL')) return undefined;
+      let match;
+      let last = undefined;
+      const re = /\/\/[#@][ \t]+sourceMappingURL=([^\s'"]+)/g;
+      while ((match = re.exec(code)) !== null) {
+        last = match[1];
+      }
+      return last;
+    }
     const contextMap = new WeakMap();
     const realmFinalizer = typeof FinalizationRegistry === 'function'
       ? new FinalizationRegistry((realmId) => {
@@ -13938,17 +13962,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (filename !== undefined && typeof filename !== 'string') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.filename" property must be of type string.${vmReceived(filename)}`, TypeError);
       }
-      if (lineOffset !== undefined && (typeof lineOffset !== 'number' || !Number.isInteger(lineOffset))) {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.lineOffset" property must be of type number.${vmReceived(lineOffset)}`, TypeError);
-      }
-      if (columnOffset !== undefined && (typeof columnOffset !== 'number' || !Number.isInteger(columnOffset))) {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.columnOffset" property must be of type number.${vmReceived(columnOffset)}`, TypeError);
-      }
+      if (lineOffset !== undefined) validateInt32(lineOffset, 'options.lineOffset');
+      if (columnOffset !== undefined) validateInt32(columnOffset, 'options.columnOffset');
       if (produceCachedData !== undefined && typeof produceCachedData !== 'boolean') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.produceCachedData" property must be of type boolean.${vmReceived(produceCachedData)}`, TypeError);
       }
       if (cachedData !== undefined && !ArrayBuffer.isView(cachedData)) {
         throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.cachedData" property must be an instance of Buffer, TypedArray, or DataView.${vmReceived(cachedData)}`, TypeError);
+      }
+      if (
+        importModuleDynamically !== undefined &&
+        typeof importModuleDynamically !== 'function' &&
+        importModuleDynamically !== USE_MAIN_CONTEXT_DEFAULT_LOADER
+      ) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.importModuleDynamically" property must be of type function.${vmReceived(importModuleDynamically)}`, TypeError);
       }
       return {
         filename: filename !== undefined ? filename : 'evalmachine.<anonymous>',
@@ -14236,6 +14263,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
     }
 
+    const scriptInstances = new WeakSet();
     class Script {
       constructor(code, options) {
         const o = parseScriptConstructOpts(options, true);
@@ -14245,7 +14273,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._columnOffset = o.columnOffset;
         this.cachedDataProduced = Boolean(o.produceCachedData);
         this.cachedDataRejected = isCachedDataRejected(o.cachedData, this._code);
-        this.sourceMapURL = undefined;
+        this.sourceMapURL = extractSourceMapURL(this._code);
         if (this.cachedDataProduced) {
           this.cachedData = Buffer.from(this._code, 'utf8');
         }
@@ -14256,8 +14284,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         } catch (err) {
           if (err instanceof SyntaxError) throw err;
         }
+        scriptInstances.add(this);
       }
       runInThisContext(options) {
+        if (!scriptInstances.has(this)) {
+          throw nodeErr('ERR_INVALID_THIS', 'Value of "this" must be of type Script', TypeError);
+        }
         const e = parseScriptExecOpts(options, false);
         if (typeof nativeRunScript === 'function') {
           return nativeRunScript(this._code, this._filename, this._lineOffset, e.timeout);
@@ -14265,6 +14297,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return origRunInThis(this._code, { filename: this._filename });
       }
       runInContext(contextifiedObject, options) {
+        if (!scriptInstances.has(this)) {
+          throw nodeErr('ERR_INVALID_THIS', 'Value of "this" must be of type Script', TypeError);
+        }
         if (contextifiedObject === null || typeof contextifiedObject !== 'object') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "contextifiedObject" argument must be of type object.${vmReceived(contextifiedObject)}`, TypeError);
         }
@@ -14279,6 +14314,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return vmMod.runInContext(this._code, contextifiedObject, { filename: this._filename });
       }
       runInNewContext(contextObject, options) {
+        if (!scriptInstances.has(this)) {
+          throw nodeErr('ERR_INVALID_THIS', 'Value of "this" must be of type Script', TypeError);
+        }
         const e = parseScriptExecOpts(options, true);
         if (contextObject !== undefined && contextObject !== DONT_CONTEXTIFY && contextObject !== null && typeof contextObject === 'object' && contextMap.has(contextObject)) {
           const entry = contextMap.get(contextObject);
@@ -14302,6 +14340,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return this.runInContext(ctx, options);
       }
       createCachedData() {
+        if (!scriptInstances.has(this)) {
+          throw nodeErr('ERR_INVALID_THIS', 'Value of "this" must be of type Script', TypeError);
+        }
         return Buffer.from(this._code, 'utf8');
       }
     }
