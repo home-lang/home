@@ -24536,7 +24536,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof opts.pskCallback === 'function') {
           try {
             const cPsk = opts.pskCallback(peerMeta.serverOpts.pskIdentityHint || null);
-            if (cPsk && typeof cPsk === 'object' && typeof cPsk.identity === 'string') clientIdentity = cPsk.identity;
+            if (cPsk !== undefined && cPsk !== null) {
+              if (typeof cPsk !== 'object') {
+                throw nodeErr('ERR_INVALID_ARG_TYPE', `The "pskCallback" return value must be of type object.${tlsRecv(cPsk)}`, TypeError);
+              }
+              if (!ArrayBuffer.isView(cPsk.psk)) {
+                throw nodeErr('ERR_INVALID_ARG_TYPE', `The "psk" property must be an instance of Buffer, TypedArray, or DataView.${tlsRecv(cPsk.psk)}`, TypeError);
+              }
+              if (typeof cPsk.identity !== 'string') {
+                throw nodeErr('ERR_INVALID_ARG_TYPE', `The "identity" property must be of type string.${tlsRecv(cPsk.identity)}`, TypeError);
+              }
+              clientIdentity = cPsk.identity;
+            }
           } catch (err) {
             const errSock = makeErrTlsSock(Object.assign({}, opts, { secureContext: sc, authorized: false }));
             queueMicrotask(() => { if (!errSock.destroyed) errSock.destroy(err); });

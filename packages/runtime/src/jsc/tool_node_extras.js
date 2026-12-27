@@ -10062,11 +10062,25 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         this._pubDirty = false;
         this._verifyError = customVerifyError;
         Object.defineProperty(this, 'verifyError', {
-          value: customVerifyError,
-          writable: false,
+          get: DiffieHellmanImpl.prototype.__lookupGetter__ ? Object.getOwnPropertyDescriptor(DiffieHellmanImpl.prototype, 'verifyError').get : function() {
+            if (!(this instanceof DiffieHellmanImpl)) {
+              const e = new TypeError('Value of "this" must be of type DiffieHellman');
+              e.code = 'ERR_INVALID_THIS';
+              throw e;
+            }
+            return this._verifyError;
+          },
           enumerable: true,
           configurable: true,
         });
+      }
+      get verifyError() {
+        if (!(this instanceof DiffieHellmanImpl)) {
+          const e = new TypeError('Value of "this" must be of type DiffieHellman');
+          e.code = 'ERR_INVALID_THIS';
+          throw e;
+        }
+        return this._verifyError;
       }
       generateKeys(encoding) {
         if (this._priv !== null && this._pubBuf !== null && !this._pubDirty) {
@@ -10135,11 +10149,18 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         this._pubBuf = null;
         this._verifyError = 0;
         Object.defineProperty(this, 'verifyError', {
-          value: 0,
-          writable: false,
+          get: Object.getOwnPropertyDescriptor(DiffieHellmanGroupImpl.prototype, 'verifyError').get,
           enumerable: true,
           configurable: true,
         });
+      }
+      get verifyError() {
+        if (!(this instanceof DiffieHellmanGroupImpl)) {
+          const e = new TypeError('Value of "this" must be of type DiffieHellmanGroup');
+          e.code = 'ERR_INVALID_THIS';
+          throw e;
+        }
+        return this._verifyError;
       }
       generateKeys(encoding) { return DiffieHellmanImpl.prototype.generateKeys.call(this, encoding); }
       computeSecret(otherPublicKey, inputEncoding, outputEncoding) { return DiffieHellmanImpl.prototype.computeSecret.call(this, otherPublicKey, inputEncoding, outputEncoding); }

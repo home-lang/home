@@ -3814,7 +3814,9 @@
           throw res.error;
         }
         if (res.status !== 0 || res.signal) {
-          const err = new Error(`Command failed: ${file} ${(args || []).join(' ')}`);
+          const stderrText = res.stderr ? (typeof res.stderr === 'string' ? res.stderr : BufferCtor.from(res.stderr).toString('utf8')) : '';
+          const msg = stderrText ? `Command failed: ${file} ${(args || []).join(' ')}\n${stderrText}` : `Command failed: ${file} ${(args || []).join(' ')}`;
+          const err = new Error(msg);
           err.status = res.status;
           err.signal = res.signal;
           err.stdout = res.stdout;

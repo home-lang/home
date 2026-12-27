@@ -297,6 +297,17 @@
     if (isCompatMode()) {
       const compatFile = resolveCompatExtensionPath(request, parent);
       if (compatFile !== null) return compatFile;
+      const preserveSymlinks = Boolean(
+        globalThis.process && (
+          (Array.isArray(globalThis.process.execArgv) && globalThis.process.execArgv.includes('--preserve-symlinks'))
+          || (globalThis.process.env && globalThis.process.env.NODE_PRESERVE_SYMLINKS === '1')
+        )
+      );
+      if (preserveSymlinks && !isRelOrAbs) {
+        const bareDirs = Module._resolveLookupPaths(request, parent);
+        const bareHit = resolveCompatBareFromDirs(request, bareDirs);
+        if (bareHit !== null) return bareHit;
+      }
     }
     const resolved = resolveNative(request, parentPath(parent), true);
     if (resolved === null) {

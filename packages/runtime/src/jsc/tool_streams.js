@@ -416,8 +416,18 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
   }
   function pumpRead(stream) {
     const state = readers.get(stream);
-    if (life(stream).destroyed)
+    if (life(stream).destroyed) {
+      if (isTestMode && state.flowing && state.queue.length && !life(stream).closed) {
+        while (state.flowing && state.queue.length) {
+          const chunk = state.queue.shift();
+          state.length -= state.objectMode ? 1 : (chunk && typeof chunk.byteLength === 'number' ? chunk.byteLength : String(chunk).length);
+          const out = (state.encoding && Buffer.isBuffer(chunk)) ? chunk.toString(state.encoding) : chunk;
+          state.didRead = true;
+          stream.emit('data', out);
+        }
+      }
       return;
+    }
     if (isTestMode && state.flowing && !state.queue.length && !state.eof)
       requestRead(stream);
     while (state.flowing && state.queue.length && !life(stream).destroyed) {
@@ -663,12 +673,6 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         }
         return state.length < state.highWaterMark;
       }
-    }
-    if (isTestMode && state.flowing && state.queue.length === 0 && !wasReading && !life(this).destroyed && this.listenerCount('data') > 0 && this.listenerCount('readable') === 0) {
-      state.needReadable = false;
-      state.didRead = true;
-      this.emit('data', value);
-      return state.length < state.highWaterMark;
     }
     state.queue.push(value);
     state.length += state.objectMode ? 1 : (typeof value === 'string' ? value.length : value.byteLength);
