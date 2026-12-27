@@ -3250,6 +3250,10 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         }
       } else {
         if (this._agent && this._agentKey) {
+          if (!this._sockFreeEmitted && this._agent.keepAlive && !this._aborted) {
+            this._sockFreeEmitted = true;
+            sock.emit('free');
+          }
           this._agent.emit('free', sock, this._connOpts);
           this._agent.removeSocket(sock, this._connOpts);
         }

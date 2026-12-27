@@ -17021,14 +17021,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         chain.push(p);
         p = Object.getPrototypeOf(p);
       }
-      const hasOwnSafe = (obj, k) => {
-        try { return Object.prototype.hasOwnProperty.call(obj, k); } catch { return false; }
-      };
       for (let c = chain.length - 1; c >= 0; c--) {
         const pKeys = Reflect.ownKeys(chain[c]);
         for (let i = 0; i < pKeys.length; i++) {
           const k = pKeys[i];
-          if (k === 'constructor' || k === '__home_vm_codegen' || hasOwnSafe(sandbox, k)) continue;
+          if (k === 'constructor' || k === '__home_vm_codegen' || Object.prototype.hasOwnProperty.call(sandbox, k)) continue;
           try {
             const desc = Object.getOwnPropertyDescriptor(chain[c], k);
             if (!desc) continue;
@@ -17070,25 +17067,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
     function syncOutFromRealm(sandbox, realmGlobal, baselineKeys, initialValues, beforeKeys, protoSnapshots, explicitAssigned) {
       if (!sandbox || typeof sandbox !== 'object' || sandbox === realmGlobal) return;
-      const hasOwnSafe = (obj, k) => {
-        try { return Object.prototype.hasOwnProperty.call(obj, k); } catch { return false; }
-      };
       const realmKeys = new Set(Reflect.ownKeys(realmGlobal));
       if (beforeKeys) {
         for (const k of beforeKeys) {
-          if (!realmKeys.has(k) && hasOwnSafe(sandbox, k)) {
+          if (!realmKeys.has(k) && Object.prototype.hasOwnProperty.call(sandbox, k)) {
             try { delete sandbox[k]; } catch {}
           }
         }
       }
       for (const k of realmKeys) {
         if (k === '__home_vm_dyn_import') continue;
-        if (baselineKeys.has(k) && !hasOwnSafe(sandbox, k)) {
+        if (baselineKeys.has(k) && !Object.prototype.hasOwnProperty.call(sandbox, k)) {
           // Only sync baseline intrinsic if the script explicitly overwrote or assigned it.
           const wasExplicit = explicitAssigned && explicitAssigned.has(k);
           if (!wasExplicit && initialValues && realmGlobal[k] === initialValues.get(k)) continue;
         }
-        if (protoSnapshots && protoSnapshots.has(k) && !hasOwnSafe(sandbox, k)) {
+        if (protoSnapshots && protoSnapshots.has(k) && !Object.prototype.hasOwnProperty.call(sandbox, k)) {
           const curDesc = Object.getOwnPropertyDescriptor(realmGlobal, k);
           const curVal = curDesc && (Object.prototype.hasOwnProperty.call(curDesc, 'value') ? curDesc.value : curDesc.get);
           if (curVal === protoSnapshots.get(k)) continue;
