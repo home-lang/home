@@ -415,6 +415,7 @@ const install_glue =
     \\    return [Number(ns / 1000000000n), Number(ns % 1000000000n)];
     \\  }
     \\  hrtime.bigint = function() { return nowNs(); };
+    \\  var unhandledWarnSeq = 0;
     \\  function uncaughtTick(error, origin, rejectedPromise) {
     \\    var p = globalThis.process;
     \\    if (origin === undefined) origin = "uncaughtException";
@@ -436,9 +437,15 @@ const install_glue =
     \\      if (origin === "unhandledRejection" && (urMode === "warn" || urMode === "warn-with-error-code")) {
     \\        try {
     \\          if (typeof p.emitWarning === "function") {
+    \\            unhandledWarnSeq++;
     \\            var wtext;
-    \\            try { wtext = String(error); } catch (ignored) { wtext = "<unprintable rejection>"; }
-    \\            p.emitWarning("Unhandled promise rejection (" + wtext + ").", "UnhandledPromiseRejectionWarning");
+    \\            try { wtext = (error instanceof Error && error.stack) ? String(error.stack) : String(error); } catch (ignored) { wtext = "<unprintable rejection>"; }
+    \\            p.emitWarning(wtext, "UnhandledPromiseRejectionWarning");
+    \\            var note = "Unhandled promise rejection. This error originated either by throwing inside of an async function without a catch block, or by rejecting a promise which was not handled with .catch()." +
+    \\              (typeof globalThis.Bun !== "undefined"
+    \\                ? " To terminate the bun process on unhandled promise rejection, use the CLI flag `--unhandled-rejections=strict`."
+    \\                : " To terminate the node process on unhandled promise rejection, use the CLI flag `--unhandled-rejections=strict` (see https://nodejs.org/api/cli.html#cli_unhandled_rejections_mode). (rejection id: " + unhandledWarnSeq + ")");
+    \\            p.emitWarning(note, "UnhandledPromiseRejectionWarning");
     \\          }
     \\        } catch (ignored) { void ignored; }
     \\        if (urMode === "warn-with-error-code") p.exitCode = 1;
