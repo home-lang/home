@@ -1376,9 +1376,14 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         return false;
       }
       if (this.writableEnded) {
-        const err = makeNodeError('ERR_STREAM_WRITE_AFTER_END', 'write after end');
-        if (typeof cb === 'function') queueMicrotask(() => cb(err));
-        else queueMicrotask(() => this.emit('error', err));
+        const err = this._readableEnded
+          ? Object.assign(new Error('This socket has been ended by the other party'), { code: 'EPIPE' })
+          : makeNodeError('ERR_STREAM_WRITE_AFTER_END', 'write after end');
+        const nt = (globalThis.process && typeof globalThis.process.nextTick === 'function') ? globalThis.process.nextTick : queueMicrotask;
+        nt(() => {
+          if (typeof cb === 'function') cb(err);
+          this.emit('error', err);
+        });
         return false;
       }
       if (this._isStdioFd && this._fd >= 0) {
@@ -2646,6 +2651,18 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       if (typeof iface !== 'string') {
         throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "interfaceAddress" argument must be of type string.${fmtNetReceived(iface)}`, TypeError);
       }
+      if (this._type === 'udp6') {
+        if (iface.length === 0) throw makeSysError('EINVAL', 'setMulticastInterface');
+        const stripped = iface.split('%')[0];
+        const isV6 = builtins.net && typeof builtins.net.isIPv6 === 'function' ? builtins.net.isIPv6(stripped) : stripped.includes(':');
+        if (!isV6) throw makeSysError('EINVAL', 'setMulticastInterface');
+        return;
+      }
+      const isV4 = builtins.net && typeof builtins.net.isIPv4 === 'function'
+        ? builtins.net.isIPv4(iface)
+        : (iface.split('.').length === 4 && iface.split('.').every((p) => /^\d+$/.test(p) && Number(p) >= 0 && Number(p) <= 255));
+      if (!isV4) throw makeSysError('EINVAL', 'setMulticastInterface');
+      if (this._isValidMulticastAddr(iface)) throw makeSysError('EADDRNOTAVAIL', 'setMulticastInterface');
     }
     _isValidIpAddr(addr) {
       if (typeof addr !== 'string' || !addr.length) return false;
