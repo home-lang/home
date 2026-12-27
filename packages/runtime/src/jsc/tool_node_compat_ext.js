@@ -17325,7 +17325,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       let runCode = codeStr;
       let installedDynImport = false;
       if (importModuleDynamically && /\bimport\s*\(/.test(codeStr)) {
-        const dynFn = (spec, importOpts) => runVmDynamicImport(importModuleDynamically, spec, referrer, importOpts, filename);
+        const RealmPromise = entry.global && typeof entry.global.Promise === 'function' ? entry.global.Promise : null;
+        const dynFn = (spec, importOpts) => {
+          const p = runVmDynamicImport(importModuleDynamically, spec, referrer, importOpts, filename);
+          return RealmPromise ? new RealmPromise((res, rej) => p.then(res, rej)) : p;
+        };
         try {
           if (Object.isExtensible(entry.global)) {
             Object.defineProperty(entry.global, '__home_vm_dyn_import', {
@@ -17648,8 +17652,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         : (hasCustomDyn ? code.replace(/\bimport\s*\(/g, '__home_vm_cf_import(') : code);
       const fnBodySrc = `(function(${paramList}) {\n${execCode}\n})`;
       let fn;
+      const cfEntry = parsingContext ? contextMap.get(parsingContext) : null;
+      const cfRealmPromise = cfEntry && cfEntry.global && typeof cfEntry.global.Promise === 'function' ? cfEntry.global.Promise : null;
       const cfDynImporter = hasCustomDyn
-        ? (spec, importOpts) => runVmDynamicImport(o.importModuleDynamically, spec, fn, importOpts, o.filename)
+        ? (spec, importOpts) => {
+            const p = runVmDynamicImport(o.importModuleDynamically, spec, fn, importOpts, o.filename);
+            return cfRealmPromise ? new cfRealmPromise((res, rej) => p.then(res, rej)) : p;
+          }
         : null;
       if (contextExtensions && contextExtensions.length > 0) {
         // Validate syntax first so SyntaxError matches plain body
@@ -18463,7 +18472,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof st.initializeImportMeta === 'function') {
           st.initializeImportMeta(importMeta, this);
         }
-        const dynamicImport = (specifier, importOpts) => runVmDynamicImport(st.importModuleDynamically, specifier, this, importOpts, st.identifier);
+        const modCtxEntry = st.context !== undefined ? contextMap.get(st.context) : null;
+        const modRealmPromise = modCtxEntry && modCtxEntry.global && typeof modCtxEntry.global.Promise === 'function' ? modCtxEntry.global.Promise : null;
+        const dynamicImport = (specifier, importOpts) => {
+          const p = runVmDynamicImport(st.importModuleDynamically, specifier, this, importOpts, st.identifier);
+          return modRealmPromise ? new modRealmPromise((res, rej) => p.then(res, rej)) : p;
+        };
         const importScope = Object.create(null);
         let hasImports = false;
         for (const imp of st.parsed.imports) {
@@ -33951,7 +33965,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               }
             }
           } catch (err) {
-            this._error = err;
+            this._error = err instanceof Error ? err : nodeErr('ERR_OPERATION_FAILED', String(err), Error);
             this._done = true;
           } finally {
             this._pulling = null;
@@ -34093,7 +34107,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             if (norm.length > 0) { this._buffer.push(norm); return; }
           }
         } catch (err) {
-          this._error = err;
+          this._error = err instanceof Error ? err : nodeErr('ERR_OPERATION_FAILED', String(err), Error);
           this._done = true;
         }
       }
