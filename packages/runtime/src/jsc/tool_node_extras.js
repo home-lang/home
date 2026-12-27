@@ -2214,14 +2214,27 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     // Check scheme://authority (and legacy http:\\host\path) edge cases before WHATWG URL parsing
     const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):([/\\]{2})/.exec(urlStr);
     let parseInput = urlStr;
+    let stripLeadingPathSlash = false;
+    let clearOversizedHost = false;
     if (schemeMatch) {
       const protoLower = schemeMatch[1].toLowerCase();
       const rest = urlStr.slice(schemeMatch[0].length);
       const isSlashProto = protoLower === 'http' || protoLower === 'https' || protoLower === 'ws' || protoLower === 'wss' || protoLower === 'ftp' || protoLower === 'file' || protoLower === 'gopher';
-      const authEnd = rest.search(isSlashProto ? /[/?#\\<> "`'\r\n\t{}|^]/ : /[/?#]/);
+      const authEnd = rest.search(isSlashProto ? /[/?#;\\<> "`'\r\n\t{}|^]/ : /[/?#]/);
       const authority = authEnd === -1 ? rest : rest.slice(0, authEnd);
       const tail = authEnd === -1 ? '' : rest.slice(authEnd);
-      if (isSlashProto && (schemeMatch[2] !== '//' || (tail.length > 0 && !/^[/?#\\]/.test(tail)))) {
+      const atIdx0 = authority.lastIndexOf('@');
+      const hostPort0 = atIdx0 !== -1 ? authority.slice(atIdx0 + 1) : authority;
+      const hostOnly0 = hostPort0.startsWith('[')
+        ? hostPort0
+        : (hostPort0.includes(':') ? hostPort0.slice(0, hostPort0.indexOf(':')) : hostPort0);
+      if (isSlashProto && hostOnly0.length > 255) {
+        clearOversizedHost = true;
+        const authPrefix = atIdx0 !== -1 ? authority.slice(0, atIdx0 + 1) : '';
+        const normTail = tail.length > 0 && !/^[/?#\\]/.test(tail) ? '/' + tail : (tail || '/');
+        parseInput = `${protoLower}://${authPrefix}placeholder.invalid${normTail}`;
+      } else if (isSlashProto && (schemeMatch[2] !== '//' || (tail.length > 0 && !/^[/?#\\]/.test(tail)))) {
+        if (tail.length > 0 && !/^[/?#\\]/.test(tail)) stripLeadingPathSlash = true;
         const normTail = tail.length > 0 && !/^[/?#\\]/.test(tail) ? '/' + tail : tail;
         const hashIdx = normTail.indexOf('#');
         const beforeHash = hashIdx === -1 ? normTail : normTail.slice(0, hashIdx);
@@ -2347,8 +2360,14 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     if (auth !== null && auth.includes('%')) {
       try { auth = decodeURIComponent(auth); } catch {}
     }
-    const pathOut = parsed.pathname + (searchOut || '');
+    const pathnameOut = stripLeadingPathSlash && parsed.pathname.startsWith('/')
+      ? parsed.pathname.slice(1)
+      : parsed.pathname;
+    const pathOut = pathnameOut + (searchOut || '');
     let hrefOut = hasBareQ ? (parsed.href.includes('#') ? parsed.href.replace('#', '?#') : parsed.href + '?') : parsed.href;
+    if (clearOversizedHost) {
+      hrefOut = hrefOut.replace('placeholder.invalid', '');
+    }
     if (auth !== null && rawAuth !== null && rawAuth !== auth && hrefOut.includes(`${rawAuth}@`)) {
       const fmtAuth = encodeURIComponent(auth).replace(/%3A/i, ':');
       hrefOut = hrefOut.replace(`${rawAuth}@`, `${fmtAuth}@`);
@@ -2357,13 +2376,13 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       protocol: parsed.protocol,
       slashes: parseInput.includes('://'),
       auth,
-      host: parsed.host || null,
-      port: parsed.port || null,
-      hostname: parsed.hostname || null,
+      host: clearOversizedHost ? '' : (parsed.host || null),
+      port: clearOversizedHost ? null : (parsed.port || null),
+      hostname: clearOversizedHost ? '' : (parsed.hostname || null),
       hash: parsed.hash || null,
       search: searchOut,
       query: parseQueryString ? qsParse(queryRaw || '') : queryRaw,
-      pathname: parsed.pathname,
+      pathname: pathnameOut,
       path: pathOut,
       href: hrefOut,
     });
@@ -3515,21 +3534,111 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   }
 
   function normalizeWebCryptoHash(hash) {
-    const raw = typeof hash === 'string' ? hash : (hash && hash.name);
-    const up = String(raw || '').toUpperCase();
+    const raw = typeof hash === 'string' ? hash : (hash && typeof hash === 'object' ? hash.name : undefined);
+    const up = typeof raw === 'string' ? raw.toUpperCase() : '';
     if (up === 'SHA-1' || up === 'SHA-256' || up === 'SHA-384' || up === 'SHA-512') return up;
-    throw subtleErr(`Unrecognized hash algorithm: ${String(raw)}`, 'NotSupportedError');
+    throw subtleErr(`Unrecognized algorithm name: ${String(raw)}`, 'NotSupportedError');
   }
 
   function checkKeyUsage(key, usage) {
     if (!key || typeof key !== 'object') throw new TypeError('Invalid CryptoKey');
     if (Array.isArray(key.usages) && !key.usages.includes(usage)) {
-      throw subtleErr(`Key does not support '${usage}' operation`, 'InvalidAccessError');
+      const opName = usage === 'encrypt' ? 'encryption' : (usage === 'decrypt' ? 'decryption' : usage);
+      throw subtleErr(`The provided CryptoKey doesn't support ${opName}`, 'InvalidAccessError');
     }
+  }
+
+  // NIST SP 800-38D GHASH + AES-GCM helper for arbitrary IV lengths and truncated tags (32..128 bits)
+  function gf128Mul(x, y) {
+    let z = 0n;
+    let v = y;
+    const R = 0xe1000000000000000000000000000000n;
+    for (let i = 127; i >= 0; i--) {
+      if ((x >> BigInt(i)) & 1n) z ^= v;
+      if (v & 1n) v = (v >> 1n) ^ R;
+      else v >>= 1n;
+    }
+    return z;
+  }
+  function u8ToU128(u8, off = 0) {
+    let v = 0n;
+    const end = Math.min(u8.byteLength, off + 16);
+    for (let i = off; i < end; i++) v = (v << 8n) | BigInt(u8[i]);
+    if (end - off < 16) v <<= BigInt((16 - (end - off)) * 8);
+    return v;
+  }
+  function u128ToU8(v) {
+    const out = new Uint8Array(16);
+    let x = v;
+    for (let i = 15; i >= 0; i--) {
+      out[i] = Number(x & 0xffn);
+      x >>= 8n;
+    }
+    return out;
+  }
+  function ghash128(hBig, aad, data) {
+    let y = 0n;
+    for (let off = 0; off < aad.byteLength; off += 16) {
+      y = gf128Mul(y ^ u8ToU128(aad, off), hBig);
+    }
+    for (let off = 0; off < data.byteLength; off += 16) {
+      y = gf128Mul(y ^ u8ToU128(data, off), hBig);
+    }
+    const lenBlock = (BigInt(aad.byteLength) * 8n << 64n) | (BigInt(data.byteLength) * 8n);
+    y = gf128Mul(y ^ lenBlock, hBig);
+    return u128ToU8(y);
+  }
+  function aesGcmGeneral(encrypt, keyRaw, iv, aad, input, tagBytes) {
+    const zero16 = new Uint8Array(16);
+    const hBuf = nativeCipher(1, true, keyRaw, zero16, new Uint8Array(0), zero16);
+    if (!(hBuf instanceof Uint8Array) || hBuf.byteLength < 16) throw subtleErr('AES-GCM failed', 'OperationError');
+    const hBig = u8ToU128(hBuf, 0);
+    let j0;
+    if (iv.byteLength === 12) {
+      j0 = new Uint8Array(16);
+      j0.set(iv, 0);
+      j0[15] = 1;
+    } else {
+      j0 = ghash128(hBig, new Uint8Array(0), iv);
+    }
+    const ctr0 = new Uint8Array(j0);
+    const cVal = ((ctr0[12] << 24) | (ctr0[13] << 16) | (ctr0[14] << 8) | ctr0[15]) >>> 0;
+    const cNext = (cVal + 1) >>> 0;
+    ctr0[12] = (cNext >>> 24) & 0xff;
+    ctr0[13] = (cNext >>> 16) & 0xff;
+    ctr0[14] = (cNext >>> 8) & 0xff;
+    ctr0[15] = cNext & 0xff;
+    const encJ0 = nativeCipher(1, true, keyRaw, zero16, new Uint8Array(0), j0);
+    if (!(encJ0 instanceof Uint8Array) || encJ0.byteLength < 16) throw subtleErr('AES-GCM failed', 'OperationError');
+    if (encrypt) {
+      const ct = input.byteLength > 0
+        ? nativeCipher(2, true, keyRaw, ctr0, new Uint8Array(0), input)
+        : new Uint8Array(0);
+      if (!(ct instanceof Uint8Array)) throw subtleErr('AES-GCM encryption failed', 'OperationError');
+      const s = ghash128(hBig, aad, ct);
+      const out = new Uint8Array(ct.byteLength + tagBytes);
+      out.set(ct, 0);
+      for (let i = 0; i < tagBytes; i++) out[ct.byteLength + i] = s[i] ^ encJ0[i];
+      return out;
+    }
+    if (input.byteLength < tagBytes) throw subtleErr('AES-GCM decryption failed', 'OperationError');
+    const ct = input.subarray(0, input.byteLength - tagBytes);
+    const givenTag = input.subarray(input.byteLength - tagBytes);
+    const s = ghash128(hBig, aad, ct);
+    let diff = 0;
+    for (let i = 0; i < tagBytes; i++) diff |= (s[i] ^ encJ0[i]) ^ givenTag[i];
+    if (diff !== 0) throw subtleErr('AES-GCM authentication failed', 'OperationError');
+    if (ct.byteLength === 0) return new Uint8Array(0);
+    const pt = nativeCipher(2, false, keyRaw, ctr0, new Uint8Array(0), ct);
+    if (!(pt instanceof Uint8Array)) throw subtleErr('AES-GCM decryption failed', 'OperationError');
+    return pt;
   }
 
   const subtleEncryptCore = (algorithm, key, plain) => {
     const name = String(typeof algorithm === 'string' ? algorithm : algorithm && algorithm.name || '').toUpperCase();
+    if (key && key.algorithm && String(key.algorithm.name || '').toUpperCase() !== name) {
+      throw subtleErr("CryptoKey doesn't match AlgorithmIdentifier", 'InvalidAccessError');
+    }
     if (name === 'RSA-OAEP' && key && key._rsa) {
       const label = algorithm && algorithm.label ? Buffer.from(algorithm.label instanceof ArrayBuffer ? algorithm.label : toBytes(algorithm.label)) : undefined;
       const out = rsaOaepEncrypt(key._rsa, plain, key.algorithm.hash, label);
@@ -3538,7 +3647,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     if (name === 'AES-CBC') {
       if (typeof nativeCipher !== 'function') throw subtleErr('Native AES-CBC unavailable', 'NotSupportedError');
       const iv = algorithm.iv instanceof ArrayBuffer ? new Uint8Array(algorithm.iv) : toBytes(algorithm.iv);
-      if (iv.byteLength !== 16) throw subtleErr('AES-CBC IV must be 16 bytes', 'OperationError');
+      if (iv.byteLength !== 16) throw subtleErr('algorithm.iv must contain exactly 16 bytes', 'OperationError');
       const padLen = 16 - (plain.byteLength % 16);
       const padded = new Uint8Array(plain.byteLength + padLen);
       padded.set(plain);
@@ -3551,26 +3660,38 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (typeof nativeCipher !== 'function') throw subtleErr('Native AES-CTR unavailable', 'NotSupportedError');
       const counter = algorithm.counter instanceof ArrayBuffer ? new Uint8Array(algorithm.counter) : toBytes(algorithm.counter);
       if (counter.byteLength !== 16) throw subtleErr('AES-CTR counter must be 16 bytes', 'OperationError');
+      const ctrLen = algorithm.length;
+      if (typeof ctrLen !== 'number' || !Number.isInteger(ctrLen) || ctrLen < 1 || ctrLen > 128) {
+        throw subtleErr('AES-CTR algorithm.length must be between 1 and 128', 'OperationError');
+      }
       const res = nativeCipher(2, true, key._raw, counter, new Uint8Array(0), new Uint8Array(plain.buffer, plain.byteOffset, plain.byteLength));
       if (!(res instanceof Uint8Array)) throw subtleErr('AES-CTR encryption failed', 'OperationError');
       return res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength);
     }
     if (name !== 'AES-GCM') throw subtleErr(`Unsupported SubtleCrypto encrypt algorithm: ${name}`, 'NotSupportedError');
-    if (typeof nativeAesGcm !== 'function') throw subtleErr('Native AES-GCM unavailable', 'NotSupportedError');
-    if (algorithm.tagLength !== undefined && ![32, 64, 96, 104, 112, 120, 128].includes(algorithm.tagLength)) {
-      throw subtleErr(`Invalid AES-GCM tagLength: ${algorithm.tagLength}`, 'OperationError');
+    if (typeof nativeAesGcm !== 'function' && typeof nativeCipher !== 'function') throw subtleErr('Native AES-GCM unavailable', 'NotSupportedError');
+    const tagLength = algorithm.tagLength === undefined ? 128 : algorithm.tagLength;
+    if (![32, 64, 96, 104, 112, 120, 128].includes(tagLength)) {
+      throw subtleErr(`${tagLength} is not a valid AES-GCM tag length`, 'OperationError');
     }
     const iv = algorithm.iv instanceof ArrayBuffer ? new Uint8Array(algorithm.iv) : toBytes(algorithm.iv);
+    if (iv.byteLength === 0) throw subtleErr('algorithm.iv must not be empty', 'OperationError');
     const aad = algorithm.additionalData
       ? (algorithm.additionalData instanceof ArrayBuffer ? new Uint8Array(algorithm.additionalData) : toBytes(algorithm.additionalData))
       : new Uint8Array(0);
-    const res = nativeAesGcm(true, key._raw, iv, aad, plain);
+    const plainU8 = new Uint8Array(plain.buffer, plain.byteOffset, plain.byteLength);
+    const res = (iv.byteLength === 12 && tagLength === 128 && typeof nativeAesGcm === 'function')
+      ? nativeAesGcm(true, key._raw, iv, aad, plainU8)
+      : aesGcmGeneral(true, key._raw, iv, aad, plainU8, tagLength / 8);
     if (!(res instanceof Uint8Array)) throw subtleErr('AES-GCM encryption failed', 'OperationError');
     return res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength);
   };
 
   const subtleDecryptCore = (algorithm, key, cipher) => {
     const name = String(typeof algorithm === 'string' ? algorithm : algorithm && algorithm.name || '').toUpperCase();
+    if (key && key.algorithm && String(key.algorithm.name || '').toUpperCase() !== name) {
+      throw subtleErr("CryptoKey doesn't match AlgorithmIdentifier", 'InvalidAccessError');
+    }
     if (name === 'RSA-OAEP' && key && key._rsa) {
       const label = algorithm && algorithm.label ? Buffer.from(algorithm.label instanceof ArrayBuffer ? algorithm.label : toBytes(algorithm.label)) : undefined;
       const out = rsaOaepDecrypt(key._rsa, cipher, key.algorithm.hash, label);
@@ -3579,7 +3700,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     if (name === 'AES-CBC') {
       if (typeof nativeCipher !== 'function') throw subtleErr('Native AES-CBC unavailable', 'NotSupportedError');
       const iv = algorithm.iv instanceof ArrayBuffer ? new Uint8Array(algorithm.iv) : toBytes(algorithm.iv);
-      if (iv.byteLength !== 16) throw subtleErr('AES-CBC IV must be 16 bytes', 'OperationError');
+      if (iv.byteLength !== 16) throw subtleErr('algorithm.iv must contain exactly 16 bytes', 'OperationError');
       if (cipher.byteLength === 0 || (cipher.byteLength % 16) !== 0) throw subtleErr('Invalid AES-CBC ciphertext length', 'OperationError');
       const res = nativeCipher(1, false, key._raw, iv, new Uint8Array(0), new Uint8Array(cipher.buffer, cipher.byteOffset, cipher.byteLength));
       if (!(res instanceof Uint8Array) || res.byteLength === 0) throw subtleErr('AES-CBC decryption failed', 'OperationError');
@@ -3595,20 +3716,29 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (typeof nativeCipher !== 'function') throw subtleErr('Native AES-CTR unavailable', 'NotSupportedError');
       const counter = algorithm.counter instanceof ArrayBuffer ? new Uint8Array(algorithm.counter) : toBytes(algorithm.counter);
       if (counter.byteLength !== 16) throw subtleErr('AES-CTR counter must be 16 bytes', 'OperationError');
+      const ctrLen = algorithm.length;
+      if (typeof ctrLen !== 'number' || !Number.isInteger(ctrLen) || ctrLen < 1 || ctrLen > 128) {
+        throw subtleErr('AES-CTR algorithm.length must be between 1 and 128', 'OperationError');
+      }
       const res = nativeCipher(2, false, key._raw, counter, new Uint8Array(0), new Uint8Array(cipher.buffer, cipher.byteOffset, cipher.byteLength));
       if (!(res instanceof Uint8Array)) throw subtleErr('AES-CTR decryption failed', 'OperationError');
       return res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength);
     }
     if (name !== 'AES-GCM') throw subtleErr(`Unsupported SubtleCrypto decrypt algorithm: ${name}`, 'NotSupportedError');
-    if (typeof nativeAesGcm !== 'function') throw subtleErr('Native AES-GCM unavailable', 'NotSupportedError');
-    if (algorithm.tagLength !== undefined && ![32, 64, 96, 104, 112, 120, 128].includes(algorithm.tagLength)) {
-      throw subtleErr(`Invalid AES-GCM tagLength: ${algorithm.tagLength}`, 'OperationError');
+    if (typeof nativeAesGcm !== 'function' && typeof nativeCipher !== 'function') throw subtleErr('Native AES-GCM unavailable', 'NotSupportedError');
+    const tagLength = algorithm.tagLength === undefined ? 128 : algorithm.tagLength;
+    if (![32, 64, 96, 104, 112, 120, 128].includes(tagLength)) {
+      throw subtleErr(`${tagLength} is not a valid AES-GCM tag length`, 'OperationError');
     }
     const iv = algorithm.iv instanceof ArrayBuffer ? new Uint8Array(algorithm.iv) : toBytes(algorithm.iv);
+    if (iv.byteLength === 0) throw subtleErr('algorithm.iv must not be empty', 'OperationError');
     const aad = algorithm.additionalData
       ? (algorithm.additionalData instanceof ArrayBuffer ? new Uint8Array(algorithm.additionalData) : toBytes(algorithm.additionalData))
       : new Uint8Array(0);
-    const res = nativeAesGcm(false, key._raw, iv, aad, cipher);
+    const cipherU8 = new Uint8Array(cipher.buffer, cipher.byteOffset, cipher.byteLength);
+    const res = (iv.byteLength === 12 && tagLength === 128 && typeof nativeAesGcm === 'function')
+      ? nativeAesGcm(false, key._raw, iv, aad, cipherU8)
+      : aesGcmGeneral(false, key._raw, iv, aad, cipherU8, tagLength / 8);
     if (!(res instanceof Uint8Array)) throw subtleErr('AES-GCM decryption failed', 'OperationError');
     return res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength);
   };
@@ -3616,7 +3746,14 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   const subtleCrypto = {
     async digest(algorithm, data) {
       const normHash = normalizeWebCryptoHash(algorithm);
-      const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : toBytes(data);
+      let bytes;
+      if (data instanceof ArrayBuffer) {
+        bytes = new Uint8Array(data);
+      } else if (ArrayBuffer.isView(data)) {
+        bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+      } else {
+        argError('ERR_INVALID_ARG_TYPE', `The "data" argument must be an instance of ArrayBuffer, Buffer, TypedArray, or DataView.${cryptoRecv(data)}`);
+      }
       const out = cryptoApi.createHash(normHash).update(bytes).digest();
       return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
     },

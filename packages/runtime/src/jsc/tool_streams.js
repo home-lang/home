@@ -1723,7 +1723,8 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     pipes.get(source).push(link);
     if (typeof destination.on === 'function') {
       if (!isTestMode) destination.on('drain', ondrain);
-      destination.on('error', onerror);
+      if (isTestMode && typeof destination.prependListener === 'function') destination.prependListener('error', onerror);
+      else destination.on('error', onerror);
       destination.once('close', onclose);
       destination.once('finish', onfinish);
     }
