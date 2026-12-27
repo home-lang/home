@@ -12215,12 +12215,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       this.path = fdNum !== null && (filePath === null || filePath === undefined) ? undefined : normalizeFsPath(filePath);
       this.fd = fdNum;
       this._handle = handleObj;
-      if (handleObj && typeof handleObj.on === 'function') {
-        handleObj.once('close', () => {
-          this.fd = null;
-          if (!this.destroyed) this.destroy();
-        });
-      }
       this.flags = opts.flags === undefined ? 'r' : opts.flags;
       this.mode = opts.mode === undefined ? 0o666 : opts.mode;
       this.start = opts.start;
@@ -12238,6 +12232,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         emitClose: opts.emitClose,
         signal: opts.signal,
       });
+      if (handleObj && typeof handleObj.on === 'function') {
+        handleObj.once('close', () => {
+          this.fd = null;
+          if (!this.destroyed) this.destroy();
+        });
+      }
     }
     Object.setPrototypeOf(ReadStream.prototype, Readable.prototype);
     Object.setPrototypeOf(ReadStream, Readable);
@@ -12277,11 +12277,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       });
     };
     ReadStream.prototype._construct = function _construct(cb) {
+      if (this.destroyed) {
+        cb();
+        return;
+      }
       if (typeof this.fd === 'number') {
         process.nextTick(() => {
           if (!this.destroyed) this.emit('ready');
           cb();
         });
+        return;
+      }
+      if (this._handle) {
+        cb();
         return;
       }
       this._constructCb = cb;
@@ -22587,7 +22595,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (!merged._agentKey) merged._agentKey = this.getName(merged);
         return connectTlsInternal(merged, cb, this);
       };
-      const httpsGlobalAgent = new HttpsAgent();
+      const httpsGlobalAgent = new HttpsAgent({ keepAlive: true, scheduling: 'lifo', timeout: 5000 });
       function HttpsServer(opts, listener) {
         if (!(this instanceof HttpsServer)) return new HttpsServer(opts, listener);
         if (typeof opts === 'function') { listener = opts; opts = {}; }
