@@ -1106,7 +1106,14 @@ const install_glue =
     \\        try {
     \\          if (typeof fn === "function") fn.call(this, event);
     \\          else if (fn && typeof fn.handleEvent === "function") fn.handleEvent(event);
-    \\        } catch (e) { void e; }
+    \\        } catch (e) {
+    \\          var _dispErr = e;
+    \\          if (typeof globalThis.process !== "undefined" && globalThis.process && typeof globalThis.process.nextTick === "function") {
+    \\            globalThis.process.nextTick(function() { throw _dispErr; });
+    \\          } else if (typeof globalThis.queueMicrotask === "function") {
+    \\            globalThis.queueMicrotask(function() { throw _dispErr; });
+    \\          }
+    \\        }
     \\        if (event._stopImmediate) break;
     \\      }
     \\    }

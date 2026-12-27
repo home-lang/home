@@ -3163,7 +3163,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (err && typeof err === 'object') {
             const callerStack = new Error().stack;
             if (typeof callerStack === 'string') {
-              const frames = callerStack.split('\n').slice(2).join('\n');
+              const frames = callerStack.split('\n').slice(1).join('\n');
               if (frames) {
                 const cur = typeof err.stack === 'string' ? err.stack : `${err.name || 'Error'}: ${err.message || ''}`;
                 if (!cur.includes(frames.split('\n')[0])) {
@@ -3224,7 +3224,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const callerStack = new Error().stack;
         const attachCallerStack = (err) => {
           if (err && typeof err === 'object' && typeof callerStack === 'string') {
-            const frames = callerStack.split('\n').slice(2).join('\n');
+            const frames = callerStack.split('\n').slice(1).join('\n');
             if (frames) {
               const cur = typeof err.stack === 'string' ? err.stack : `${err.name || 'Error'}: ${err.message || ''}`;
               if (!cur.includes(frames.split('\n')[0])) {
@@ -4179,12 +4179,24 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (typeof fs[asyncName] !== 'function' && typeof fs[syncName] === 'function') {
         fs[asyncName] = function(p, optsOrCb, maybeCb) {
           const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
-          const opts = typeof optsOrCb === 'function' ? undefined : optsOrCb;
+          let opts = typeof optsOrCb === 'function' ? undefined : optsOrCb;
           if (typeof cb !== 'function') {
             const rec = cb === undefined ? 'undefined' : (cb === null ? 'null' : `type ${typeof cb} (${String(cb)})`);
             throw nodeErr('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function. Received ${rec}`, TypeError);
           }
           const resolved = (asyncName === 'truncate' && typeof p === 'number') ? p : toPath(p);
+          if (asyncName === 'mkdir' && opts !== undefined) {
+            if (typeof opts === 'string' || typeof opts === 'number') {
+              opts = { mode: parseFsMode(opts) & 0o777 };
+            } else if (opts && typeof opts === 'object') {
+              if (opts.recursive !== undefined && typeof opts.recursive !== 'boolean') {
+                throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.recursive" property must be of type boolean.${fsRecv(opts.recursive)}`, TypeError);
+              }
+              if (opts.mode !== undefined) {
+                opts = Object.assign({}, opts, { mode: parseFsMode(opts.mode) & 0o777 });
+              }
+            }
+          }
           if (asyncName === 'truncate') {
             validateTruncateLen(opts);
           }
@@ -33508,7 +33520,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (typeof enc !== 'string') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.encoding" property must be of type string.', TypeError);
       }
-      const decoder = new TextDecoder(enc, { fatal: true });
+      let decoder;
+      try {
+        decoder = new TextDecoder(enc, { fatal: true });
+      } catch {
+        throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'options.encoding' is invalid. Received '${enc}'`, TypeError);
+      }
       const u8 = bytesSync(source, options);
       return decoder.decode(u8);
     }
@@ -33521,7 +33538,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (typeof enc !== 'string') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.encoding" property must be of type string.', TypeError);
       }
-      const decoder = new TextDecoder(enc, { fatal: true });
+      let decoder;
+      try {
+        decoder = new TextDecoder(enc, { fatal: true });
+      } catch {
+        throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'options.encoding' is invalid. Received '${enc}'`, TypeError);
+      }
       const u8 = await bytes(source, options);
       return decoder.decode(u8);
     }
@@ -33968,8 +33990,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (slots.length < hwm && pendingWrites.length === 0) return Promise.resolve(true);
           return new Promise((resolve, reject) => drainWaiters.push({ resolve, reject }));
         },
-        [Symbol.asyncDispose]() { return this.end(); },
-        [Symbol.dispose]() { this.endSync(); },
+        [Symbol.asyncDispose]() { if (!closed && !failed) this.fail(); return Promise.resolve(); },
+        [Symbol.dispose]() { if (!closed && !failed) this.fail(); },
       };
 
       const rawReadable = {
@@ -35064,8 +35086,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               }
             }
             const p = writer.write(view);
-            Promise.resolve(p).then(() => cb(), (err) => cb(err));
+            Promise.resolve(p).then(() => cb(), (err) => { this._fromWriteErr = true; cb(err); });
           } catch (err) {
+            this._fromWriteErr = true;
             cb(err);
           }
         },
@@ -35125,7 +35148,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (err && typeof writer.fail === 'function') {
             try { writer.fail(err); } catch {}
           }
-          cb(err);
+          const suppress = Boolean(this._fromWriteErr && this.listenerCount('error') === 0);
+          this._fromWriteErr = false;
+          cb(suppress ? null : err);
         },
       });
       if (typeof writer.writev !== 'function') w._writev = null;
@@ -35337,13 +35362,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         try {
           return zMod[syncFnName](inputBuf, options);
         } catch (err) {
-          if (err && typeof err === 'object' && !err.code) {
+          if (err && typeof err === 'object') {
             if (syncFnName === 'gunzipSync' || syncFnName === 'inflateSync' || syncFnName === 'inflateRawSync') {
-              err.code = 'Z_DATA_ERROR';
+              if (!err.code || err.code === 'Z_BUF_ERROR') err.code = 'Z_DATA_ERROR';
             } else if (syncFnName === 'brotliDecompressSync') {
-              err.code = 'ERR__ERROR_FORMAT_PADDING_2';
+              if (!err.code || String(err.code).startsWith('ERR_BROTLI_')) err.code = 'ERR__ERROR_FORMAT_PADDING_2';
             } else if (syncFnName === 'zstdDecompressSync') {
-              err.code = 'ZSTD_error_prefix_unknown';
+              if (!err.code || !String(err.code).startsWith('ZSTD_')) err.code = 'ZSTD_error_prefix_unknown';
             }
           }
           throw err;

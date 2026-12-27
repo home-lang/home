@@ -515,7 +515,14 @@ const install_glue =
     \\    // A rejected scheduling Promise is not an uncaught callback report.
     \\    // Terminate through the captured native function so later ticks cannot
     \\    // run and a missing JS rejection hook cannot turn this into exit zero.
-    \\    try { errWriteFn("Uncaught " + origin + ": " + String(error) + "\n"); } catch (ignored) { void ignored; }
+    \\    try {
+    \\      var _errHead = String(error);
+    \\      var _errStack = (error && typeof error.stack === "string" && error.stack.length > 0) ? error.stack : "";
+    \\      var _errOut = (_errStack && _errStack.indexOf(_errHead) === 0)
+    \\        ? ("Uncaught " + origin + ": " + _errStack + "\n")
+    \\        : ("Uncaught " + origin + ": " + _errHead + (_errStack ? "\n" + _errStack : "") + "\n");
+    \\      errWriteFn(_errOut);
+    \\    } catch (ignored) { void ignored; }
     \\    try {
     \\      if (code !== 7) {
     \\        p.exitCode = code;

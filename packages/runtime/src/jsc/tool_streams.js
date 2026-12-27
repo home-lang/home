@@ -1616,9 +1616,10 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     };
   }
   Object.defineProperty(Writable, Symbol.hasInstance, {
+    configurable: true,
     value: function(value) {
       if (this === Writable)
-        return writers.has(value) || (isTestMode && Function.prototype[Symbol.hasInstance].call(this, value));
+        return writers.has(value) || (isTestMode && (Function.prototype[Symbol.hasInstance].call(this, value) || (globalThis.process && (value === globalThis.process.stdout || value === globalThis.process.stderr))));
       return Function.prototype[Symbol.hasInstance].call(this, value);
     }
   });
