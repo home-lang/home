@@ -6623,6 +6623,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const fhTransferSet = new Set();
       const abTransferSet = new Set();
       if (transferList !== undefined && transferList !== null) {
+        if (typeof transferList === 'object' && typeof transferList[Symbol.iterator] !== 'function' && Object.prototype.hasOwnProperty.call(transferList, 'transfer')) {
+          transferList = transferList.transfer;
+        }
+      }
+      if (transferList !== undefined && transferList !== null) {
         if (typeof transferList[Symbol.iterator] !== 'function') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "transferList" argument must be an iterable.', TypeError);
         }
@@ -7134,6 +7139,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const seenTransfer = new Set();
       const fhSet = new Set();
       const abSet = new Set();
+      if (transferList !== undefined && transferList !== null) {
+        if (typeof transferList === 'object' && typeof transferList[Symbol.iterator] !== 'function' && Object.prototype.hasOwnProperty.call(transferList, 'transfer')) {
+          transferList = transferList.transfer;
+        }
+      }
       if (transferList !== undefined && transferList !== null) {
         if (typeof transferList[Symbol.iterator] !== 'function') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "transferList" argument must be an iterable.', TypeError);
@@ -11144,7 +11154,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     };
 
     // 20c. node:stream/consumers
-    async function collectConsumerBytes(src) {
+    async function collectConsumerBytes(src, strictText) {
       const parts = [];
       let total = 0;
       const pushChunk = (chunk) => {
@@ -11156,6 +11166,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           u8 = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
         } else if (chunk instanceof ArrayBuffer) {
           u8 = new Uint8Array(chunk);
+        } else if (strictText) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "chunk" argument must be of type string or an instance of Buffer or Uint8Array.', TypeError);
         } else {
           u8 = new TextEncoder().encode(String(chunk));
         }
@@ -11192,22 +11204,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
     const streamConsumers = {
       async arrayBuffer(s) {
-        const u8 = await collectConsumerBytes(s);
+        const u8 = await collectConsumerBytes(s, false);
         return u8.buffer;
       },
       async bytes(s) {
-        return await collectConsumerBytes(s);
+        return await collectConsumerBytes(s, false);
       },
       async buffer(s) {
-        const u8 = await collectConsumerBytes(s);
+        const u8 = await collectConsumerBytes(s, false);
         return Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength);
       },
       async blob(s) {
-        const u8 = await collectConsumerBytes(s);
+        const u8 = await collectConsumerBytes(s, false);
         return new Blob([u8]);
       },
       async text(s) {
-        const u8 = await collectConsumerBytes(s);
+        const u8 = await collectConsumerBytes(s, true);
         return new TextDecoder('utf-8').decode(u8);
       },
       async json(s) {
@@ -16722,12 +16734,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'family' must be one of 0, 4 or 6. Received ${options}`, TypeError);
         }
         family = options;
+      } else if (typeof options === 'string') {
+        if (options === 'IPv4') family = 4;
+        else if (options === 'IPv6') family = 6;
+        else throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'family' must be one of 0, 4 or 6. Received ${options}`, TypeError);
       } else if (typeof options === 'object') {
         if (options.family !== undefined) {
-          if (options.family !== 0 && options.family !== 4 && options.family !== 6) {
+          let f = options.family;
+          if (f === 'IPv4') f = 4;
+          else if (f === 'IPv6') f = 6;
+          if (f !== 0 && f !== 4 && f !== 6) {
             throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'options.family' must be one of: 0, 4, 6. Received ${String(options.family)}`, TypeError);
           }
-          family = options.family;
+          family = f;
         }
         if (options.hints !== undefined) {
           if (typeof options.hints !== 'number') {
@@ -25673,6 +25692,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       Event.prototype = EP;
       Object.defineProperty(EP, 'constructor', { value: Event, writable: true, configurable: true });
       Object.setPrototypeOf(Event, BaseEvent);
+      Object.defineProperties(Event, {
+        NONE: { value: 0, enumerable: true, writable: false, configurable: false },
+        CAPTURING_PHASE: { value: 1, enumerable: true, writable: false, configurable: false },
+        AT_TARGET: { value: 2, enumerable: true, writable: false, configurable: false },
+        BUBBLING_PHASE: { value: 3, enumerable: true, writable: false, configurable: false },
+      });
       Object.defineProperty(Event, '__home_event_validated', { value: true });
       globalThis.Event = Event;
     }
