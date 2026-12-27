@@ -5774,7 +5774,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof rawOff !== 'number') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "offset" argument must be of type number.', TypeError);
         }
-        if (!Number.isInteger(rawOff) || rawOff < 0 || rawOff > buffer.byteLength) {
+        if (!Number.isInteger(rawOff)) {
+          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "offset" is out of range. It must be an integer. Received ${rawOff}`, RangeError);
+        }
+        if (rawOff < 0 || rawOff > buffer.byteLength) {
           throw nodeErr('ERR_OUT_OF_RANGE', `The value of "offset" is out of range. It must be >= 0 && <= ${buffer.byteLength}. Received ${rawOff}`, RangeError);
         }
         off = rawOff;
@@ -5785,7 +5788,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof rawLen !== 'number') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "length" argument must be of type number.', TypeError);
         }
-        if (!Number.isInteger(rawLen) || rawLen < 0 || rawLen > buffer.byteLength - off || rawLen > 0x7fffffff) {
+        if (!Number.isInteger(rawLen)) {
+          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "length" is out of range. It must be an integer. Received ${rawLen}`, RangeError);
+        }
+        if (rawLen < 0 || rawLen > buffer.byteLength - off || rawLen > 0x7fffffff) {
           throw nodeErr('ERR_OUT_OF_RANGE', `The value of "length" is out of range. It must be >= 0 && <= ${Math.min(buffer.byteLength - off, 0x7fffffff)}. Received ${rawLen}`, RangeError);
         }
         len = rawLen;
@@ -5794,7 +5800,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       pos = rawPos === undefined || rawPos === null ? null : rawPos;
     } else if (typeof offsetOrOpts === 'number') {
-      if (!Number.isInteger(offsetOrOpts) || offsetOrOpts < 0 || offsetOrOpts > buffer.byteLength) {
+      if (!Number.isInteger(offsetOrOpts)) {
+        throw nodeErr('ERR_OUT_OF_RANGE', `The value of "offset" is out of range. It must be an integer. Received ${offsetOrOpts}`, RangeError);
+      }
+      if (offsetOrOpts < 0 || offsetOrOpts > buffer.byteLength) {
         throw nodeErr('ERR_OUT_OF_RANGE', `The value of "offset" is out of range. It must be >= 0 && <= ${buffer.byteLength}. Received ${offsetOrOpts}`, RangeError);
       }
       off = offsetOrOpts;
@@ -5802,7 +5811,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof length !== 'number') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "length" argument must be of type number.', TypeError);
         }
-        if (!Number.isInteger(length) || length < 0 || length > buffer.byteLength - off || length > 0x7fffffff) {
+        if (!Number.isInteger(length)) {
+          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "length" is out of range. It must be an integer. Received ${length}`, RangeError);
+        }
+        if (length < 0 || length > buffer.byteLength - off || length > 0x7fffffff) {
           throw nodeErr('ERR_OUT_OF_RANGE', `The value of "length" is out of range. It must be >= 0 && <= ${Math.min(buffer.byteLength - off, 0x7fffffff)}. Received ${length}`, RangeError);
         }
         len = length;
@@ -6924,7 +6936,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
         const resolved = checkOpenPath(p);
         const m = validateOpenFlagsAndMode(flags, mode);
-        queueMicrotask(() => { try { cb(null, m === undefined ? fs.openSync(resolved, flags) : fs.openSync(resolved, flags, m)); } catch (e) { cb(e); } });
+        queueMicrotask(() => {
+          let fd;
+          try {
+            fd = m === undefined ? fs.openSync(resolved, flags) : fs.openSync(resolved, flags, m);
+          } catch (e) {
+            cb(e);
+            return;
+          }
+          cb(null, fd);
+        });
       };
     }
     if (typeof fs.closeSync === 'function') {

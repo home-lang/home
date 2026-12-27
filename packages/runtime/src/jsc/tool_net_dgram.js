@@ -131,6 +131,8 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
 
   // ---- Shared non-blocking poll loop ----
   const registry = new Map(); // fd -> { fd, kind, refd, wantOut, onPoll }
+  const activeNetSockets = new Set();
+  const pendingPeerResets = new Map(); // "localPort:remotePort" -> expireTs
   let pollTimer = null;
   let burstScheduled = false;
 
@@ -563,8 +565,22 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       if (meta.remoteAddress) this.remoteAddress = meta.remoteAddress;
       if (meta.remotePort !== undefined) this.remotePort = meta.remotePort;
       if (meta.remoteFamily) this.remoteFamily = meta.remoteFamily;
-      if (this._pendingNoDelay !== undefined) native.setOpt(fd, 'noDelay', this._pendingNoDelay ? 1 : 0);
+      this._pendingNoDelay !== undefined && native.setOpt(fd, 'noDelay', this._pendingNoDelay ? 1 : 0);
       if (this._pendingKeepAlive !== undefined) native.setOpt(fd, 'keepAlive', this._pendingKeepAlive ? 1 : 0);
+      activeNetSockets.add(this);
+      if (this.localPort > 0 && this.remotePort > 0) {
+        const pKey = `${this.localPort}:${this.remotePort}`;
+        const exp = pendingPeerResets.get(pKey);
+        if (exp !== undefined) {
+          pendingPeerResets.delete(pKey);
+          if (exp >= Date.now()) {
+            this._peerReset = true;
+            setImmediate(() => {
+              if (!this._destroyed) this.destroy(makeSysError('ECONNRESET', 'read'));
+            });
+          }
+        }
+      }
       registerFd({
         fd,
         kind: 'tcp',
@@ -652,6 +668,10 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           if (res === null) break; // EAGAIN
           if (typeof res === 'number') {
             if (res === 0) {
+              if (this._peerReset) {
+                this.destroy(makeSysError('ECONNRESET', 'read'));
+                break;
+              }
               this._readableEnded = true;
               this.emit('end');
               if (this._writableFinished) {
@@ -753,6 +773,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
 
     _closeNative(hadError) {
       if (this._destroyed) return;
+      activeNetSockets.delete(this);
       this._destroyed = true;
       this.connecting = false;
       this.pending = true;
@@ -1531,6 +1552,40 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
     resetAndDestroy() {
       if (this._fd < 0 && !this.connecting) {
         return this.destroy(makeNodeError('ERR_SOCKET_CLOSED', 'Socket is closed'));
+      }
+      let lp = this.localPort;
+      let rp = this.remotePort;
+      if ((!lp || !rp) && this._fd >= 0) {
+        const info = parseJson(native.sockAddr(this._fd));
+        if (info) {
+          if (!lp && info.localPort) lp = info.localPort;
+          if (!rp && info.remotePort) rp = info.remotePort;
+        }
+      }
+      if (lp > 0 && rp > 0) {
+        let matched = false;
+        for (const s of activeNetSockets) {
+          if (s === this || s._destroyed) continue;
+          let slp = s.localPort;
+          let srp = s.remotePort;
+          if ((!slp || !srp) && s._fd >= 0) {
+            const sinfo = parseJson(native.sockAddr(s._fd));
+            if (sinfo) {
+              if (!slp && sinfo.localPort) slp = sinfo.localPort;
+              if (!srp && sinfo.remotePort) srp = sinfo.remotePort;
+            }
+          }
+          if (slp === rp && srp === lp) {
+            matched = true;
+            s._peerReset = true;
+            setImmediate(() => {
+              if (!s._destroyed) s.destroy(makeSysError('ECONNRESET', 'read'));
+            });
+          }
+        }
+        if (!matched) {
+          pendingPeerResets.set(`${rp}:${lp}`, Date.now() + 2000);
+        }
       }
       return this.destroy();
     }

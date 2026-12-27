@@ -292,7 +292,7 @@
           if (bareHit !== null) return bareHit;
         }
       }
-      throw moduleError('MODULE_NOT_FOUND', isRelOrAbs ? `Cannot find module '${request}'` : `Cannot find package '${request}'`);
+      throw moduleError('MODULE_NOT_FOUND', `Cannot find module '${request}'`);
     }
     if (isCompatMode()) {
       const compatFile = resolveCompatExtensionPath(request, parent);
@@ -306,7 +306,7 @@
           const bareHit = resolveCompatBareFromDirs(request, bareDirs);
           if (bareHit !== null) return bareHit;
         }
-        throw moduleError('MODULE_NOT_FOUND', isRelOrAbs ? `Cannot find module '${request}'` : `Cannot find package '${request}'`);
+        throw moduleError('MODULE_NOT_FOUND', `Cannot find module '${request}'`);
       }
       throw moduleError('MODULE_NOT_FOUND', `cannot resolve module ${request} from ${parentPath(parent)}`);
     }
@@ -374,6 +374,14 @@
       } catch (err) {
         if (isCompatMode() && err && err.code === 'ERR_UNKNOWN_BUILTIN_MODULE') {
           throw moduleError('MODULE_NOT_FOUND', `Cannot find module '${request}'`);
+        }
+        if (isCompatMode() && err && err.code === 'MODULE_NOT_FOUND' && typeof request === 'string') {
+          const isRelOrAbs = pathApi.isAbsolute(request) || request === '.' || request === '..' ||
+            request.startsWith('./') || request.startsWith('../') ||
+            (isWindows && (request.startsWith('.\\') || request.startsWith('..\\')));
+          if (!isRelOrAbs && !request.startsWith('node:')) {
+            throw moduleError('MODULE_NOT_FOUND', `Cannot find package '${request}'`);
+          }
         }
         throw err;
       }

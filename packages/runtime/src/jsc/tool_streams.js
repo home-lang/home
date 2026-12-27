@@ -1404,7 +1404,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
           if (!done) {
             done = true;
             if (err) callback(err);
-            else callback();
+            else callback(null);
           }
         });
       }
