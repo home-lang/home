@@ -4781,20 +4781,68 @@ pub const Arm64SsaBackend = struct {
                 try self.emitRaw32(0x9A806000 | (d_enc << 16) | (@as(u32, @intFromEnum(arm64.Assembler.Register.x17)) << 5) | d_enc); // csel dst, x17, dst, vs
                 try self.storeRegToVal(plan, inst.id, dst);
             },
-            .unbox_i64, .unbox_bool => {
+            .unbox_i64 => {
                 if (plan.locs[inst.id] == .none) return;
+                // Inline fast path for finite numbers with |num| < 2^63 (`exp = (ra >> 52) & 0x7FF < 0x43E`),
+                // guaranteeing non-boxed, non-NaN, non-Inf, non-overflowing `fcvtzs` with zero C call!
                 const ra = try self.loadValToReg(plan, inst.a, .x0);
+                const dst = destReg(plan, inst.id, .x0);
+                try self.emitRaw32(0xD374F810 | (@as(u32, @intFromEnum(ra)) << 5)); // ubfx x16, ra, #52, #11
+                try self.asm_buf.cmpRegImm(.x16, 0x43E);
+                const br_slow = self.asm_buf.getPosition();
+                try self.asm_buf.bcond(.hs, 0);
+                try self.emitFmovGprToFp(FP_TMP_A, ra);
+                try self.emitRaw32(0x9E780000 | (@as(u32, FP_TMP_A) << 5) | @as(u32, @intFromEnum(dst))); // fcvtzs dst, d30
+                const br_done = self.asm_buf.getPosition();
+                try self.asm_buf.b(0);
+                const slow_pos = self.asm_buf.getPosition();
+                try self.asm_buf.patchBcond(br_slow, .hs, slow_pos);
                 if (ra != .x0) try self.asm_buf.movRegReg(.x0, ra);
-                const sym = if (inst.op == .unbox_i64) "__home_rt_unbox_i64" else "__home_rt_unbox_bool";
-                _ = try self.emitCallSymbol(sym);
-                try self.storeRegToVal(plan, inst.id, .x0);
+                _ = try self.emitCallSymbol("__home_rt_unbox_i64");
+                if (dst != .x0) try self.asm_buf.movRegReg(dst, .x0);
+                try self.asm_buf.patchB(br_done, self.asm_buf.getPosition());
+                try self.storeRegToVal(plan, inst.id, dst);
+            },
+            .unbox_bool => {
+                if (plan.locs[inst.id] == .none) return;
+                // Inline fast path for boxed booleans (`(ra ^ FALSE_BITS) <= 1` yields 0/1 directly, zero C call!)
+                const ra = try self.loadValToReg(plan, inst.a, .x0);
+                const dst = destReg(plan, inst.id, .x0);
+                try self.emitRaw32(0xD2FFFF70); // movz x16, #0xFFFB, lsl #48
+                try self.emitRaw32(0xCA100010 | (@as(u32, @intFromEnum(ra)) << 5)); // eor x16, ra, x16
+                try self.asm_buf.cmpRegImm(.x16, 1);
+                const br_slow = self.asm_buf.getPosition();
+                try self.asm_buf.bcond(.hi, 0);
+                if (dst != .x16) try self.asm_buf.movRegReg(dst, .x16);
+                const br_done = self.asm_buf.getPosition();
+                try self.asm_buf.b(0);
+                const slow_pos = self.asm_buf.getPosition();
+                try self.asm_buf.patchBcond(br_slow, .hi, slow_pos);
+                if (ra != .x0) try self.asm_buf.movRegReg(.x0, ra);
+                _ = try self.emitCallSymbol("__home_rt_unbox_bool");
+                if (dst != .x0) try self.asm_buf.movRegReg(dst, .x0);
+                try self.asm_buf.patchB(br_done, self.asm_buf.getPosition());
+                try self.storeRegToVal(plan, inst.id, dst);
             },
             .unbox_f64 => {
                 if (plan.locs[inst.id] == .none) return;
+                // Inline fast path for raw IEEE-754 numbers (`(ra >>s 51) != -1`), zero C call!
                 const ra = try self.loadValToReg(plan, inst.a, .x0);
+                const dst_d = destFpReg(plan, inst.id, 0);
+                try self.emitRaw32(0x9373FC10 | (@as(u32, @intFromEnum(ra)) << 5)); // asr x16, ra, #51
+                try self.emitRaw32(0xB100061F); // cmn x16, #1
+                const br_slow = self.asm_buf.getPosition();
+                try self.asm_buf.bcond(.eq, 0);
+                try self.emitFmovGprToFp(dst_d, ra);
+                const br_done = self.asm_buf.getPosition();
+                try self.asm_buf.b(0);
+                const slow_pos = self.asm_buf.getPosition();
+                try self.asm_buf.patchBcond(br_slow, .eq, slow_pos);
                 if (ra != .x0) try self.asm_buf.movRegReg(.x0, ra);
                 _ = try self.emitCallSymbol("__home_rt_unbox_f64");
-                try self.storeFpRegToVal(plan, inst.id, 0);
+                if (dst_d != 0) try self.emitRaw32(0x1E604000 | @as(u32, dst_d)); // fmov dst_d, d0
+                try self.asm_buf.patchB(br_done, self.asm_buf.getPosition());
+                try self.storeFpRegToVal(plan, inst.id, dst_d);
             },
             .shape_guard => {
                 const ra = try self.loadValToReg(plan, inst.a, .x0);
@@ -6182,4 +6230,45 @@ test "Arm64SsaBackend inlines box_i64, box_bool, and box_f64 with zero runtime c
     try be.emitFunction(&mod.functions.items[0], &mod);
     // Zero runtime calls emitted!
     try testing.expectEqual(@as(usize, 0), be.pending_calls.items.len);
+}
+
+test "Arm64SsaBackend emits inline fast paths for unbox_i64, unbox_bool, and unbox_f64" {
+    const testing = std.testing;
+    var mod = ir.ModuleIr.init(testing.allocator);
+    defer mod.deinit();
+
+    var f = try ir.FunctionIr.init(testing.allocator, "inlineUnbox", .f64_t);
+    try f.param_types.appendSlice(testing.allocator, &.{ .nanbox_t, .nanbox_t, .nanbox_t });
+    const b0 = try f.addBlock();
+    const p0 = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .nanbox_t, .imm_i64 = 0 });
+    const p1 = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .nanbox_t, .imm_i64 = 1 });
+    const p2 = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .nanbox_t, .imm_i64 = 2 });
+    const ui = try f.emit(b0, .{ .id = 0, .op = .unbox_i64, .ty = .i64_t, .a = p0 });
+    const ub = try f.emit(b0, .{ .id = 0, .op = .unbox_bool, .ty = .bool_t, .a = p1 });
+    const uf = try f.emit(b0, .{ .id = 0, .op = .unbox_f64, .ty = .f64_t, .a = p2 });
+    const sum_i = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = ui, .b = ub });
+    const sum_f = try f.emit(b0, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = sum_i });
+    const tot = try f.emit(b0, .{ .id = 0, .op = .add_f64, .ty = .f64_t, .a = sum_f, .b = uf });
+    _ = try f.emit(b0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = tot });
+    try mod.functions.append(testing.allocator, f);
+    try mod.verify();
+
+    var be = Arm64SsaBackend.init(testing.allocator, .macho);
+    defer be.deinit();
+    try be.emitFunction(&mod.functions.items[0], &mod);
+    const words = std.mem.bytesAsSlice(u32, be.asm_buf.code.items);
+    var saw_ubfx_exp = false;
+    var saw_movz_bool = false;
+    var saw_asr_51 = false;
+    var saw_cmn_1 = false;
+    for (words) |w| {
+        if ((w & 0xFFFFFC1F) == 0xD374F810) saw_ubfx_exp = true; // ubfx x16, Rn, #52, #11
+        if (w == 0xD2FFFF70) saw_movz_bool = true; // movz x16, #0xFFFB, lsl #48
+        if ((w & 0xFFFFFC1F) == 0x9373FC10) saw_asr_51 = true; // asr x16, Rn, #51
+        if (w == 0xB100061F) saw_cmn_1 = true; // cmn x16, #1
+    }
+    try testing.expect(saw_ubfx_exp);
+    try testing.expect(saw_movz_bool);
+    try testing.expect(saw_asr_51);
+    try testing.expect(saw_cmn_1);
 }

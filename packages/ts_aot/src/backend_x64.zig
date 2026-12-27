@@ -3998,22 +3998,92 @@ pub const X64SsaBackend = struct {
                 try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex_cm, 0x0F, 0x4A, 0xC2 | (@as(u8, dst.encodeModRM()) << 3) }); // cmovp dst, r10
                 try self.storeRegToVal(plan, inst.id, dst);
             },
-            .unbox_i64, .unbox_bool => {
+            .unbox_i64 => {
                 if (plan.locs[inst.id] == .none) return;
+                // Inline fast path for finite numbers with |num| < 2^63 (`(ra >> 52) & 0x7FF < 0x43E`), zero C call!
+                const dst: x64.Register = if (plan.locs[inst.id] == .reg) plan.locs[inst.id].reg else .rax;
                 const a0 = self.argReg(0);
                 const ra = try self.loadValToReg(plan, inst.a, a0);
+                try self.asm_buf.movRegReg(.r10, ra);
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x49, 0xC1, 0xEA, 52 }); // shr r10, 52
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x41, 0x81, 0xE2, 0xFF, 0x07, 0x00, 0x00 }); // and r10d, 0x7FF
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x41, 0x81, 0xFA, 0x3E, 0x04, 0x00, 0x00 }); // cmp r10d, 0x43E
+                const br_slow = self.asm_buf.code.items.len;
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x73, 0x00 }); // jae slow
+                const fast_start = self.asm_buf.code.items.len;
+                // movq xmm0, ra: 66 REX.W(+B) 0F 6E C0|ra
+                try self.asm_buf.code.append(self.asm_buf.allocator, 0x66);
+                try self.emitRexXmm(true, false, ra.needsRexPrefix());
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x6E, 0xC0 | ra.encodeModRM() });
+                // cvttsd2si dst, xmm0: F2 REX.W(+R) 0F 2C C0|(dst<<3)
+                try self.asm_buf.code.append(self.asm_buf.allocator, 0xF2);
+                try self.emitRexXmm(true, dst.needsRexPrefix(), false);
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x2C, 0xC0 | (@as(u8, dst.encodeModRM()) << 3) });
+                const br_done = self.asm_buf.code.items.len;
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0xEB, 0x00 }); // jmp done
+                const slow_pos = self.asm_buf.code.items.len;
+                self.asm_buf.code.items[br_slow + 1] = @intCast(slow_pos - fast_start);
                 if (ra != a0) try self.asm_buf.movRegReg(a0, ra);
-                const sym = if (inst.op == .unbox_i64) "__home_rt_unbox_i64" else "__home_rt_unbox_bool";
-                _ = try self.emitCallSymbol(sym);
-                try self.storeRegToVal(plan, inst.id, .rax);
+                _ = try self.emitCallSymbol("__home_rt_unbox_i64");
+                if (dst != .rax) try self.asm_buf.movRegReg(dst, .rax);
+                const done_pos = self.asm_buf.code.items.len;
+                self.asm_buf.code.items[br_done + 1] = @intCast(done_pos - (br_done + 2));
+                try self.storeRegToVal(plan, inst.id, dst);
+            },
+            .unbox_bool => {
+                if (plan.locs[inst.id] == .none) return;
+                // Inline fast path for boxed booleans (`(ra ^ FALSE_BITS) <= 1` yields 0/1 directly, zero C call!)
+                const dst: x64.Register = if (plan.locs[inst.id] == .reg) plan.locs[inst.id].reg else .rax;
+                const a0 = self.argReg(0);
+                const ra = try self.loadValToReg(plan, inst.a, a0);
+                try self.asm_buf.movRegImm64(.r10, @bitCast(aot_rt.Value.fromBool(false).bits()));
+                try self.asm_buf.xorRegReg(.r10, ra);
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x49, 0x83, 0xFA, 0x01 }); // cmp r10, 1
+                const br_slow = self.asm_buf.code.items.len;
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x77, 0x00 }); // ja slow
+                const fast_start = self.asm_buf.code.items.len;
+                if (dst != .r10) try self.asm_buf.movRegReg(dst, .r10);
+                const br_done = self.asm_buf.code.items.len;
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0xEB, 0x00 }); // jmp done
+                const slow_pos = self.asm_buf.code.items.len;
+                self.asm_buf.code.items[br_slow + 1] = @intCast(slow_pos - fast_start);
+                if (ra != a0) try self.asm_buf.movRegReg(a0, ra);
+                _ = try self.emitCallSymbol("__home_rt_unbox_bool");
+                if (dst != .rax) try self.asm_buf.movRegReg(dst, .rax);
+                const done_pos = self.asm_buf.code.items.len;
+                self.asm_buf.code.items[br_done + 1] = @intCast(done_pos - (br_done + 2));
+                try self.storeRegToVal(plan, inst.id, dst);
             },
             .unbox_f64 => {
                 if (plan.locs[inst.id] == .none) return;
+                // Inline fast path for raw IEEE-754 numbers (`(ra >>s 51) != -1`), zero C call!
+                const dst_x: u4 = if (plan.locs[inst.id] == .xmm_reg) plan.locs[inst.id].xmm_reg else 0;
                 const a0 = self.argReg(0);
                 const ra = try self.loadValToReg(plan, inst.a, a0);
+                try self.asm_buf.movRegReg(.r10, ra);
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x49, 0xC1, 0xFA, 51 }); // sar r10, 51
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x49, 0x83, 0xFA, 0xFF }); // cmp r10, -1
+                const br_slow = self.asm_buf.code.items.len;
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x74, 0x00 }); // je slow
+                const fast_start = self.asm_buf.code.items.len;
+                // movq xmm(dst_x), ra: 66 REX.W(+R if dst_x>=8)(+B if ra) 0F 6E C0|((dst_x&7)<<3)|ra
+                try self.asm_buf.code.append(self.asm_buf.allocator, 0x66);
+                try self.emitRexXmm(true, dst_x >= 8, ra.needsRexPrefix());
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x6E, 0xC0 | (@as(u8, @truncate(dst_x & 7)) << 3) | ra.encodeModRM() });
+                const br_done = self.asm_buf.code.items.len;
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0xEB, 0x00 }); // jmp done
+                const slow_pos = self.asm_buf.code.items.len;
+                self.asm_buf.code.items[br_slow + 1] = @intCast(slow_pos - fast_start);
                 if (ra != a0) try self.asm_buf.movRegReg(a0, ra);
                 _ = try self.emitCallSymbol("__home_rt_unbox_f64");
-                try self.storeXmmToVal(plan, inst.id, 0);
+                if (dst_x != 0) {
+                    try self.asm_buf.code.append(self.asm_buf.allocator, 0xF2);
+                    if (dst_x >= 8) try self.asm_buf.code.append(self.asm_buf.allocator, 0x44);
+                    try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x10, 0xC0 | (@as(u8, @truncate(dst_x & 7)) << 3) });
+                }
+                const done_pos = self.asm_buf.code.items.len;
+                self.asm_buf.code.items[br_done + 1] = @intCast(done_pos - (br_done + 2));
+                try self.storeXmmToVal(plan, inst.id, dst_x);
             },
             .shape_guard => {
                 const a0 = self.argReg(0);
@@ -4679,4 +4749,36 @@ test "X64SsaBackend inlines box_i64, box_bool, and box_f64 with zero runtime cal
     try testing.expectEqual(@as(usize, 0), be.pending_calls.items.len);
     // Uses `cmovp` (`0F 4A`) for NaN canonicalization in `box_f64`!
     try testing.expect(std.mem.indexOf(u8, be.asm_buf.code.items, &.{ 0x0F, 0x4A }) != null);
+}
+
+test "X64SsaBackend emits inline fast paths for unbox_i64, unbox_bool, and unbox_f64" {
+    const testing = std.testing;
+    var mod = ir.ModuleIr.init(testing.allocator);
+    defer mod.deinit();
+
+    var f = try ir.FunctionIr.init(testing.allocator, "inlineUnbox", .f64_t);
+    try f.param_types.appendSlice(testing.allocator, &.{ .nanbox_t, .nanbox_t, .nanbox_t });
+    const b0 = try f.addBlock();
+    const p0 = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .nanbox_t, .imm_i64 = 0 });
+    const p1 = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .nanbox_t, .imm_i64 = 1 });
+    const p2 = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .nanbox_t, .imm_i64 = 2 });
+    const ui = try f.emit(b0, .{ .id = 0, .op = .unbox_i64, .ty = .i64_t, .a = p0 });
+    const ub = try f.emit(b0, .{ .id = 0, .op = .unbox_bool, .ty = .bool_t, .a = p1 });
+    const uf = try f.emit(b0, .{ .id = 0, .op = .unbox_f64, .ty = .f64_t, .a = p2 });
+    const sum_i = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = ui, .b = ub });
+    const sum_f = try f.emit(b0, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = sum_i });
+    const tot = try f.emit(b0, .{ .id = 0, .op = .add_f64, .ty = .f64_t, .a = sum_f, .b = uf });
+    _ = try f.emit(b0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = tot });
+    try mod.functions.append(testing.allocator, f);
+    try mod.verify();
+
+    var be = X64SsaBackend.init(testing.allocator, .sysv, .elf);
+    defer be.deinit();
+    try be.emitFunction(&mod.functions.items[0], &mod);
+    const code = be.asm_buf.code.items;
+    try testing.expect(std.mem.indexOf(u8, code, &.{ 0x49, 0xC1, 0xEA, 52 }) != null); // shr r10, 52
+    try testing.expect(std.mem.indexOf(u8, code, &.{ 0x41, 0x81, 0xFA, 0x3E, 0x04, 0x00, 0x00 }) != null); // cmp r10d, 0x43E
+    try testing.expect(std.mem.indexOf(u8, code, &.{ 0x49, 0x83, 0xFA, 0x01 }) != null); // cmp r10, 1
+    try testing.expect(std.mem.indexOf(u8, code, &.{ 0x49, 0xC1, 0xFA, 51 }) != null); // sar r10, 51
+    try testing.expect(std.mem.indexOf(u8, code, &.{ 0x49, 0x83, 0xFA, 0xFF }) != null); // cmp r10, -1
 }
