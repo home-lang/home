@@ -895,6 +895,7 @@ fn hasEvalModuleSyntax(input: []const u8) bool {
 
 var g_tsconfig_override: ?[]const u8 = null;
 var g_test_default_utc: bool = false;
+var g_exec_argv: []const []const u8 = &.{};
 
 fn runSourceImpl(
     allocator: std.mem.Allocator,
@@ -958,6 +959,14 @@ fn runSourceImpl(
     const include_compat = test_mode and !is_app;
     if (include_compat) {
         tool_runtime.sockets.install(ctx, global);
+        if (g_exec_argv.len > 0) {
+            const ea_json = try std.json.Stringify.valueAlloc(allocator, g_exec_argv, .{});
+            defer allocator.free(ea_json);
+            const ea_js = try std.fmt.allocPrint(allocator, "if (globalThis.process) globalThis.process.execArgv = {s};", .{ea_json});
+            defer allocator.free(ea_js);
+            const set_ea = try tool_runtime.evaluate.evaluateUtf8Detailed(allocator, ctx, ea_js, "home:tool-exec-argv", 1);
+            set_ea.deinit(allocator);
+        }
         const enable_test = try tool_runtime.evaluate.evaluateUtf8Detailed(allocator, ctx, "globalThis.__home_tool_test_mode = true;", "home:tool-test-mode", 1);
         enable_test.deinit(allocator);
     } else if (is_app) {
@@ -1151,6 +1160,9 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
     defer conditions.deinit(allocator);
     var env_files: std.ArrayListUnmanaged([]const u8) = .empty;
     defer env_files.deinit(allocator);
+    var exec_argv: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer exec_argv.deinit(allocator);
+    defer g_exec_argv = &.{};
     var top_no_env_file = false;
     var top_use_bun = false;
     var top_silent = false;
@@ -1205,14 +1217,44 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, command, "--smol") or
             std.mem.eql(u8, command, "--no-warnings") or
             std.mem.eql(u8, command, "--expose-gc") or
+            std.mem.eql(u8, command, "--expose_gc") or
+            std.mem.eql(u8, command, "--expose-internals") or
             std.mem.eql(u8, command, "--no-deprecation") or
-            std.mem.eql(u8, command, "--experimental-vm-modules") or
-            std.mem.startsWith(u8, command, "--max-old-space-size"))
+            std.mem.eql(u8, command, "--throw-deprecation") or
+            std.mem.eql(u8, command, "--pending-deprecation") or
+            std.mem.eql(u8, command, "--trace-warnings") or
+            std.mem.eql(u8, command, "--trace-deprecation") or
+            std.mem.eql(u8, command, "--zero-fill-buffers") or
+            std.mem.eql(u8, command, "--enable-source-maps") or
+            std.mem.eql(u8, command, "--preserve-symlinks") or
+            std.mem.eql(u8, command, "--preserve-symlinks-main") or
+            std.mem.eql(u8, command, "--use-system-ca") or
+            std.mem.eql(u8, command, "--use-openssl-ca") or
+            std.mem.eql(u8, command, "--permission") or
+            std.mem.eql(u8, command, "--no-addons") or
+            std.mem.eql(u8, command, "--disallow-code-generation-from-strings") or
+            std.mem.eql(u8, command, "--frozen-intrinsics") or
+            std.mem.eql(u8, command, "--abort-on-uncaught-exception") or
+            std.mem.eql(u8, command, "--no-global-search-paths") or
+            std.mem.eql(u8, command, "--test") or
+            std.mem.startsWith(u8, command, "--experimental-") or
+            std.mem.startsWith(u8, command, "--no-experimental-") or
+            std.mem.startsWith(u8, command, "--max-old-space-size") or
+            std.mem.startsWith(u8, command, "--max-http-header-size") or
+            std.mem.startsWith(u8, command, "--dns-result-order") or
+            std.mem.startsWith(u8, command, "--unhandled-rejections") or
+            std.mem.startsWith(u8, command, "--tls-min-v1.") or
+            std.mem.startsWith(u8, command, "--tls-max-v1.") or
+            std.mem.startsWith(u8, command, "--tls-cipher-list") or
+            std.mem.startsWith(u8, command, "--allow-") or
+            std.mem.startsWith(u8, command, "--disable-proto") or
+            std.mem.startsWith(u8, command, "--input-type"))
         {
-            // Ignore common Node/Bun runtime flags when spawned as a test subprocess.
+            try exec_argv.append(allocator, command);
         } else break;
         command = iterator.next() orelse usage();
     }
+    g_exec_argv = exec_argv.items;
 
     if (std.mem.eql(u8, command, "--version") or std.mem.eql(u8, command, "-v")) {
         const stdout = std.Io.File.stdout();
