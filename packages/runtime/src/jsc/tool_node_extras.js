@@ -953,6 +953,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     }
     let chunks = [];
     let finalized = false;
+    let streamDigest = null;
     const outputLength = options && options.outputLength !== undefined ? options.outputLength : undefined;
     const hashObj = typeof TransformCtor === 'function'
       ? new TransformCtor(Object.assign({}, options || {}, {
@@ -966,6 +967,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           try {
             if (!finalized) {
               const out = hashObj.digest();
+              streamDigest = out;
               this.push(out);
             }
             cb();
@@ -981,7 +983,14 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       return hashObj;
     };
     hashObj.digest = function digest(encoding) {
-      if (finalized) { const e = new Error('Digest already called'); e.code = 'ERR_CRYPTO_HASH_FINALIZED'; throw e; }
+      if (finalized) {
+        if (streamDigest !== null) {
+          let enc = encoding;
+          if (enc !== undefined && enc !== null && enc !== 'buffer') enc = String(enc);
+          return (!enc || enc === 'buffer') ? Buffer.from(streamDigest) : streamDigest.toString(enc);
+        }
+        const e = new Error('Digest already called'); e.code = 'ERR_CRYPTO_HASH_FINALIZED'; throw e;
+      }
       let enc = encoding;
       if (enc !== undefined && enc !== null && enc !== 'buffer') {
         enc = String(enc);
@@ -1332,6 +1341,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       maxKeys = options.maxKeys;
     }
     const decode = (options && typeof options.decodeURIComponent === 'function') ? options.decodeURIComponent : qsUnescape;
+    const safeDecode = (s) => { try { return decode(s); } catch { return s; } };
     const parts = str.split(sepStr);
     const limit = (Number.isFinite(maxKeys) && maxKeys > 0) ? Math.min(parts.length, maxKeys) : parts.length;
     let count = 0;
@@ -1343,8 +1353,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       const eqIdx = part.indexOf(eqStr);
       const rawK = eqIdx >= 0 ? part.slice(0, eqIdx) : part;
       const rawV = eqIdx >= 0 ? part.slice(eqIdx + eqStr.length) : '';
-      const k = decode(rawK);
-      const v = decode(rawV);
+      const k = safeDecode(rawK);
+      const v = safeDecode(rawV);
       if (!(k in obj)) obj[k] = v;
       else if (Array.isArray(obj[k])) obj[k].push(v);
       else obj[k] = [obj[k], v];

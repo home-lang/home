@@ -1005,12 +1005,24 @@ fn runSourceImpl(
 
     const evaluation = try tool_runtime.evaluate.evaluateUtf8Detailed(allocator, ctx, source, source_url, 1);
     defer evaluation.deinit(allocator);
-    if (evaluation.exception != null) {
-        std.debug.print("home-tool ({s}): {s}\n", .{
-            build_options.js_engine,
-            evaluation.exception_message orelse "uncaught exception",
-        });
-        return 1;
+    if (evaluation.exception) |thrown| {
+        if (tool_runtime.extern_fns.JSValueToObject(ctx, uncaught_handler, null)) |uh| {
+            const uargs = [_]?*tool_runtime.opaques.JSValue{thrown};
+            var uexc: ?*tool_runtime.opaques.JSValue = null;
+            _ = tool_runtime.extern_fns.JSObjectCallAsFunction(ctx, uh, null, 1, &uargs, &uexc);
+            if (uexc) |handler_err| {
+                const msg = try tool_runtime.evaluate.formatExceptionUtf8(allocator, ctx, handler_err);
+                defer allocator.free(msg);
+                std.debug.print("home-tool ({s}): {s}\n", .{ build_options.js_engine, msg });
+                return 1;
+            }
+        } else {
+            std.debug.print("home-tool ({s}): {s}\n", .{
+                build_options.js_engine,
+                evaluation.exception_message orelse "uncaught exception",
+            });
+            return 1;
+        }
     }
     if (evaluation.value) |value| tool_runtime.extern_fns.JSValueProtect(ctx, value);
     defer if (evaluation.value) |value| tool_runtime.extern_fns.JSValueUnprotect(ctx, value);
@@ -1023,7 +1035,7 @@ fn runSourceImpl(
         std.debug.print("home-tool ({s}): {s}\n", .{ build_options.js_engine, diagnostic });
         return 1;
     }
-    if (module_completion) {
+    if (module_completion and evaluation.exception == null) {
         // JSEvaluateScript performs the backend's microtask checkpoint. Keep
         // the returned private completion closure alive while checking that
         // the entry actually fulfilled (including rejection with undefined).
@@ -1117,7 +1129,7 @@ fn runSourceWindows(
         std.debug.print("home: {s}\n", .{diagnostic});
         return 1;
     }
-    if (module_completion) {
+    if (module_completion and evaluation.exception == null) {
         const completion = evaluation.value orelse return error.MissingModuleCompletion;
         const function = tool_runtime.extern_fns.JSValueToObject(ctx, completion, null) orelse return error.InvalidModuleCompletion;
         if (!tool_runtime.extern_fns.JSObjectIsFunction(ctx, function)) return error.InvalidModuleCompletion;
