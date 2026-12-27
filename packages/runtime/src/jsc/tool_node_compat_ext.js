@@ -23090,6 +23090,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         this.minVersion = minVersion;
         this.maxVersion = maxVersion;
+        this.secureProtocol = opts.secureProtocol || null;
         this.ca = clonePemList(opts.ca, 'ca');
         this.cert = clonePemList(opts.cert, 'cert');
         this.key = clonePemList(opts.key, 'key');
@@ -24007,17 +24008,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const cMaxR = TLS_VERSION_RANK[sc.maxVersion];
       const sMinR = TLS_VERSION_RANK[srvMin];
       const sMaxR = TLS_VERSION_RANK[srvMax];
+      const isClientSSLv23 = sc.secureProtocol === 'SSLv23_method' || sc.secureProtocol === 'SSLv23_client_method';
       if (peerMeta && (cMaxR < sMinR || sMaxR < cMinR)) {
         const clientCode = cMaxR < sMinR
           ? 'ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION'
           : (cMinR >= 4 && sMaxR <= 2
             ? 'ERR_SSL_NO_PROTOCOLS_AVAILABLE'
-            : (cMaxR >= 4 && sMaxR <= 2 ? 'ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION' : 'ERR_SSL_UNSUPPORTED_PROTOCOL'));
+            : (cMaxR >= 4 && sMaxR <= 2 && !isClientSSLv23 ? 'ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION' : 'ERR_SSL_UNSUPPORTED_PROTOCOL'));
         const serverCode = cMaxR < sMinR
           ? (sMinR >= 4 ? 'ERR_SSL_NO_PROTOCOLS_AVAILABLE' : 'ERR_SSL_UNSUPPORTED_PROTOCOL')
           : (cMinR >= 4 && sMaxR <= 2
             ? 'ERR_SSL_UNEXPECTED_MESSAGE'
-            : (cMaxR >= 4 && sMaxR <= 2 ? 'ERR_SSL_UNSUPPORTED_PROTOCOL' : 'ERR_SSL_WRONG_VERSION_NUMBER'));
+            : (cMaxR >= 4 && sMaxR <= 2 && !isClientSSLv23 ? 'ERR_SSL_UNSUPPORTED_PROTOCOL' : 'ERR_SSL_WRONG_VERSION_NUMBER'));
         const cliErr = nodeErr(clientCode, `TLS protocol version mismatch (${sc.minVersion}-${sc.maxVersion} vs ${srvMin}-${srvMax})`);
         const srvErr = nodeErr(serverCode, `TLS protocol version mismatch (${sc.minVersion}-${sc.maxVersion} vs ${srvMin}-${srvMax})`);
         const errSock = new TLSSocket(null, { secureContext: sc, authorized: false, servername: opts.servername || opts.host || null });
@@ -24261,6 +24263,36 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       sock.enableTrace = TLSSocket.prototype.enableTrace;
       sock.setKeyCert = TLSSocket.prototype.setKeyCert;
       sock.renegotiate = TLSSocket.prototype.renegotiate;
+      if (typeof sock.write === 'function' && !sock._tlsBufSizeWrapped) {
+        sock._tlsBufSizeWrapped = true;
+        sock._tlsPendingWriteBytes = 0;
+        const origTlsWrite = sock.write.bind(sock);
+        const protoBufSizeDesc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(sock), 'bufferSize');
+        Object.defineProperty(sock, 'bufferSize', {
+          configurable: true,
+          enumerable: true,
+          get() {
+            const base = protoBufSizeDesc && typeof protoBufSizeDesc.get === 'function' ? protoBufSizeDesc.get.call(sock) : 0;
+            return Math.max(base, sock._tlsPendingWriteBytes || 0);
+          },
+        });
+        sock.write = function tlsWriteTracked(chunk, encoding, cb) {
+          if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
+          let byteLen = 0;
+          if (typeof chunk === 'string') byteLen = Buffer.byteLength(chunk, encoding || 'utf8');
+          else if (ArrayBuffer.isView(chunk)) byteLen = chunk.byteLength;
+          sock._tlsPendingWriteBytes += byteLen;
+          let decremented = false;
+          const onDone = (err) => {
+            if (!decremented) {
+              decremented = true;
+              sock._tlsPendingWriteBytes = Math.max(0, sock._tlsPendingWriteBytes - byteLen);
+            }
+            if (typeof cb === 'function') cb(err);
+          };
+          return encoding !== undefined ? origTlsWrite(chunk, encoding, onDone) : origTlsWrite(chunk, onDone);
+        };
+      }
       sock.alpnProtocol = negotiatedAlpn;
       if (typeof cb === 'function') sock.once('secureConnect', cb);
       const emitSecure = () => {
@@ -29850,7 +29882,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const ct = String(e.COLORTERM || '').toLowerCase();
           if (ct === 'truecolor' || ct === '24bit') return 24;
           if (term.includes('256color') || term.includes('256')) return 8;
-          if (e.TERM_PROGRAM === 'iTerm.app') return 24;
+          if (e.TERM_PROGRAM === 'iTerm.app') {
+            const ver = parseInt(String(e.TERM_PROGRAM_VERSION || '').split('.')[0], 10);
+            return ver >= 3 ? 24 : 8;
+          }
           if (e.TERM_PROGRAM === 'Apple_Terminal') return 8;
           if (/^(?:screen|xterm|vt100|vt220|rxvt|linux|cygwin)|color|ansi|tmux/i.test(term)) return 4;
           if (e.CI) return 4;

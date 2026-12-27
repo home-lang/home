@@ -4927,8 +4927,14 @@
       stdinStream.readable = true;
       stdinStream._isRealHomeStdin = true;
       stdinStream._started = false;
-      stdinStream.isTTY = (globalThis.process.stdin && globalThis.process.stdin.isTTY) ? true : undefined;
-      stdinStream.setRawMode = function () { return stdinStream; };
+      const ttyMod = builtins['node:tty'] || builtins.tty;
+      const stdinIsTty = Boolean((globalThis.process.stdin && globalThis.process.stdin.isTTY) || (ttyMod && typeof ttyMod.isatty === 'function' && ttyMod.isatty(0)));
+      stdinStream.isTTY = stdinIsTty ? true : undefined;
+      if (stdinIsTty) stdinStream.isRaw = false;
+      stdinStream.setRawMode = function (flag) {
+        stdinStream.isRaw = Boolean(flag);
+        return stdinStream;
+      };
       stdinStream.ref = function () { return stdinStream; };
       stdinStream.unref = function () { return stdinStream; };
       const activateStdin = () => {
