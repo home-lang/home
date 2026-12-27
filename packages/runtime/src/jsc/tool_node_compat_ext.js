@@ -29083,6 +29083,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         socket.on('data', (chunk) => this._onSocketData(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
         socket.on('error', (err) => {
           if (!this.destroyed) {
+            if (err && err.code === 'EPIPE' && this.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_CLIENT) {
+              this._finalizeSession();
+              return;
+            }
             if (this.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_SERVER) {
               this.destroy(err, HTTP2_CONSTANTS.NGHTTP2_INTERNAL_ERROR);
             } else {
@@ -29220,7 +29224,24 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         try {
           while (!this.destroyed && this._rxBuf.length >= 9) {
             const len = (this._rxBuf[0] << 16) | (this._rxBuf[1] << 8) | this._rxBuf[2];
-            if (this._rxBuf.length < 9 + len) break;
+            const maxRxFrame = (this.localSettings && this.localSettings.maxFrameSize) || 16384;
+            if (this._rxBuf.length < 9 + len) {
+              if (len > maxRxFrame && this._rxBuf.length === 9 && !this._oversizedFrameTimer) {
+                this._oversizedFrameTimer = setTimeout(() => {
+                  this._oversizedFrameTimer = null;
+                  if (this.destroyed || this._rxBuf.length !== 9) return;
+                  const curLen = (this._rxBuf[0] << 16) | (this._rxBuf[1] << 8) | this._rxBuf[2];
+                  if (curLen > maxRxFrame) {
+                    this._rxBuf = Buffer.alloc(0);
+                    try { this.goaway(HTTP2_CONSTANTS.NGHTTP2_FRAME_SIZE_ERROR); } catch {}
+                    this.destroy(new NghttpError('Protocol error', 'ERR_HTTP2_ERROR'));
+                  }
+                }, 10);
+                if (this._oversizedFrameTimer && typeof this._oversizedFrameTimer.unref === 'function') this._oversizedFrameTimer.unref();
+              }
+              break;
+            }
+            if (this._oversizedFrameTimer) { clearTimeout(this._oversizedFrameTimer); this._oversizedFrameTimer = null; }
             const type = this._rxBuf[3];
             const flags = this._rxBuf[4];
             const streamId = this._rxBuf.readUInt32BE(5) & 0x7fffffff;

@@ -9861,8 +9861,12 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         queueMicrotask(() => {
           if (this._terminated) return;
           this._started = true;
-          if (isEval && (containsSab(options.workerData) || containsSab(this._pendingMessages))) {
+          const fsModSab = builtins['node:fs'] || builtins.fs;
+          const canRunInProcSab = (containsSab(options.workerData) || containsSab(this._pendingMessages))
+            && (isEval || (fsModSab && typeof fsModSab.existsSync === 'function' && fsModSab.existsSync(target)));
+          if (canRunInProcSab) {
             const selfWorker = this;
+            const kWorkerExit = Symbol('kWorkerExit');
             const inProcPort = new EventEmitterCls();
             inProcPort.postMessage = function(val) {
               if (selfWorker._terminated) return;
@@ -9885,18 +9889,33 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
               parentPort: inProcPort,
               workerData: options.workerData !== undefined ? cloneMessage(options.workerData) : null,
             });
-            const origReq = typeof globalThis.require === 'function' ? globalThis.require : null;
+            const origReq = (!isEval && builtins.module && typeof builtins.module.createRequire === 'function')
+              ? builtins.module.createRequire(target)
+              : (typeof globalThis.require === 'function' ? globalThis.require : null);
             const scopedRequire = (id) => {
               if (id === 'worker_threads' || id === 'node:worker_threads') return scopedWt;
               if (origReq) return origReq(id);
               if (builtins && builtins[id]) return builtins[id];
               throw new Error(`Cannot find module '${id}'`);
             };
+            const scopedProcess = Object.create(globalThis.process);
+            scopedProcess.exit = (code = 0) => {
+              if (!selfWorker._terminated) {
+                selfWorker._terminated = true;
+                selfWorker._exitCode = Number(code) | 0;
+                selfWorker.threadId = -1;
+                queueMicrotask(() => selfWorker.emit('exit', selfWorker._exitCode));
+              }
+              throw kWorkerExit;
+            };
             this.emit('online');
             try {
+              const rawCode = isEval ? target : String(fsModSab.readFileSync(target, 'utf8')).replace(/^#![^\n]*\n/, '');
+              const pathModSab = builtins['node:path'] || builtins.path;
+              const dirName = (!isEval && pathModSab && typeof pathModSab.dirname === 'function') ? pathModSab.dirname(target) : '';
               // eslint-disable-next-line no-new-func
-              const fn = new Function('require', 'process', target);
-              fn(scopedRequire, globalThis.process);
+              const fn = new Function('require', 'process', '__filename', '__dirname', 'postMessage', rawCode);
+              fn(scopedRequire, scopedProcess, isEval ? '[worker eval]' : target, dirName, inProcPort.postMessage.bind(inProcPort));
               for (let i = 0; i < pendingCopy.length; i++) {
                 const msgItem = pendingCopy[i];
                 queueMicrotask(() => {
@@ -9904,6 +9923,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
                 });
               }
             } catch (err) {
+              if (err === kWorkerExit) return;
               this._terminated = true;
               this._exitCode = 1;
               this.threadId = -1;
