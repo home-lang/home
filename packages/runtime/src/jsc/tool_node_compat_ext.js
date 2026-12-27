@@ -5901,6 +5901,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             if (isSrcSubdir(resolvedDestTarget, pathMod.resolve(src))) {
               throw makeCpErr('ERR_FS_CP_SYMLINK_TO_SUBDIRECTORY', src, dest, `Cannot overwrite ${resolvedDestTarget} with ${src}`);
             }
+            if (resolvedSrcTarget === pathMod.resolve(dest)) {
+              throw makeCpErr('ERR_FS_CP_EINVAL', src, dest, `src and dest cannot be the same: ${src}`);
+            }
             if (!o.force) {
               if (o.errorOnExist) throw makeCpErr('ERR_FS_CP_EEXIST', src, dest, `${dest} already exists`);
               return;
@@ -23979,6 +23982,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function.${h2FmtReceived(cb)}`, TypeError);
         }
         if (this.closed) return;
+        if (code === HTTP2_CONSTANTS.NGHTTP2_NO_ERROR && this._pendingWrites.length > 0 && !this.destroyed) {
+          this._flushData();
+        }
         if (typeof cb === 'function') this.once('close', cb);
         this.rstCode = code >>> 0;
         const payload = Buffer.alloc(4);
@@ -25454,7 +25460,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       _ensureHeaders(endStream) {
         if (this.headersSent || this.destroyed || this.stream.closed || this.stream.destroyed) return;
         this.headersSent = true;
-        const out = Object.assign({ ':status': this._statusCode }, this._headers);
+        const out = { ':status': this._statusCode };
+        for (const [k, v] of Object.entries(this._headers)) {
+          if (Array.isArray(v) && k !== 'set-cookie') {
+            out[k] = v.join(k === 'cookie' ? '; ' : ', ');
+          } else {
+            out[k] = v;
+          }
+        }
         if (this.sendDate && !Object.prototype.hasOwnProperty.call(out, 'date')) {
           out.date = new Date().toUTCString();
         }
