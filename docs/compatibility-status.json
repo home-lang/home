@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-27 10:06 UTC",
-  "git_sha": "c7c923c8f",
+  "generated_at": "2026-12-27 10:18 UTC",
+  "git_sha": "c636d1430",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1270,7 +1270,7 @@
       "failed": 173,
       "pass_rate_pct": 30.24,
       "coverage_pct": 28.3,
-      "elapsed_sec": 71.7,
+      "elapsed_sec": 70.1,
       "categories": {
         "(root)": {
           "passed": 8,
@@ -1579,10 +1579,6 @@
           "count": 3
         },
         {
-          "error": "Error: Expected {",
-          "count": 3
-        },
-        {
           "error": "Error: Failed to spawn process: null",
           "count": 2
         },
@@ -1595,11 +1591,15 @@
           "count": 2
         },
         {
-          "error": "Uncaught unhandledRejection: RangeError: Readable byte streams are not implemented",
-          "count": 1
+          "error": "Error: Expected Url {",
+          "count": 2
         },
         {
           "error": "Error: Expected 65536 to be 16",
+          "count": 1
+        },
+        {
+          "error": "Uncaught unhandledRejection: RangeError: Readable byte streams are not implemented",
           "count": 1
         },
         {
@@ -1607,7 +1607,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 57.25 < 40",
+          "error": "Error: Expected 57.125 < 40",
           "count": 1
         },
         {
@@ -1615,7 +1615,7 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: ExpectError: Expected 'hellOnOdewOrld' to strictly equal 'hellO\\nnOde\\nwOrld\\n'",
+          "error": "Error: Expected thrown error (The \"options\" argument must be of type object. Received type symbol (Symbol(t))) to match ",
           "count": 1
         },
         {
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 1970,
+      "passed": 1980,
       "skipped": 104,
-      "failed": 744,
-      "pass_rate_pct": 72.59,
-      "coverage_pct": 69.91,
-      "elapsed_sec": 366.3,
+      "failed": 734,
+      "pass_rate_pct": 72.96,
+      "coverage_pct": 70.26,
+      "elapsed_sec": 360.6,
       "categories": {
         "abortsignal": {
           "passed": 0,
@@ -1817,12 +1817,12 @@
           "coverage_pct": 0.0
         },
         "crypto": {
-          "passed": 63,
+          "passed": 65,
           "skipped": 0,
-          "failed": 44,
+          "failed": 42,
           "total": 107,
-          "pass_rate_pct": 58.9,
-          "coverage_pct": 58.9
+          "pass_rate_pct": 60.7,
+          "coverage_pct": 60.7
         },
         "datetime": {
           "passed": 0,
@@ -2009,12 +2009,12 @@
           "coverage_pct": 100.0
         },
         "fs": {
-          "passed": 256,
+          "passed": 257,
           "skipped": 10,
-          "failed": 62,
+          "failed": 61,
           "total": 328,
-          "pass_rate_pct": 80.5,
-          "coverage_pct": 78.0
+          "pass_rate_pct": 80.8,
+          "coverage_pct": 78.4
         },
         "global": {
           "passed": 2,
@@ -2033,20 +2033,20 @@
           "coverage_pct": 100.0
         },
         "http": {
-          "passed": 272,
+          "passed": 273,
           "skipped": 2,
-          "failed": 83,
+          "failed": 82,
           "total": 357,
-          "pass_rate_pct": 76.6,
-          "coverage_pct": 76.2
+          "pass_rate_pct": 76.9,
+          "coverage_pct": 76.5
         },
         "http2": {
-          "passed": 143,
+          "passed": 148,
           "skipped": 2,
-          "failed": 127,
+          "failed": 122,
           "total": 272,
-          "pass_rate_pct": 53.0,
-          "coverage_pct": 52.6
+          "pass_rate_pct": 54.8,
+          "coverage_pct": 54.4
         },
         "https": {
           "passed": 56,
@@ -2161,12 +2161,12 @@
           "coverage_pct": 100.0
         },
         "module": {
-          "passed": 31,
+          "passed": 32,
           "skipped": 2,
-          "failed": 12,
+          "failed": 11,
           "total": 45,
-          "pass_rate_pct": 72.1,
-          "coverage_pct": 68.9
+          "pass_rate_pct": 74.4,
+          "coverage_pct": 71.1
         },
         "net": {
           "passed": 98,
@@ -2620,35 +2620,35 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 170
+          "count": 169
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
-          "count": 119
+          "count": 115
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
-          "count": 50
+          "count": 51
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Missing expected exception.",
-          "count": 44
+          "count": 37
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:",
-          "count": 15
-        },
-        {
-          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Assertion failed (==)",
-          "count": 13
+          "count": 14
         },
         {
           "error": "_hadError: false,",
-          "count": 12
+          "count": 13
         },
         {
           "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
           "count": 10
+        },
+        {
+          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Assertion failed (==)",
+          "count": 9
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Expected values to be ==:",
@@ -2679,6 +2679,14 @@
           "count": 3
         },
         {
+          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Expected values to be notStrictEqual:",
+          "count": 3
+        },
+        {
+          "error": "Uncaught uncaughtException: RangeError: evaluation step budget exceeded",
+          "count": 3
+        },
+        {
           "error": "home-tool (zig-js): Error: Expected values to be strictEqual:",
           "count": 3
         },
@@ -2688,14 +2696,6 @@
         },
         {
           "error": "Uncaught uncaughtException: SyntaxError: JSON Parse error: Unexpected EOF",
-          "count": 2
-        },
-        {
-          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Expected values to be notStrictEqual:",
-          "count": 2
-        },
-        {
-          "error": "PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-crypto-keygen-async-explicit-elliptic-curve",
           "count": 2
         }
       ],
@@ -2710,7 +2710,7 @@
       "failed": 17,
       "pass_rate_pct": 55.26,
       "coverage_pct": 42.0,
-      "elapsed_sec": 9.5,
+      "elapsed_sec": 9.4,
       "categories": {
         "buffer": {
           "passed": 0,
