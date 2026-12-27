@@ -8770,6 +8770,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         } else if ((parts = META_KEY_RE.exec(s))) {
           key.meta = true;
           key.shift = /^[A-Z]$/.test(parts[1]);
+          key.name = (parts[1] >= '0' && parts[1] <= '9') ? 'number' : parts[1].toLowerCase();
         } else if ((parts = FN_KEY_RE.exec(s))) {
           const segs = s.split('');
           if (segs[0] === '\x1b' && segs[1] === '\x1b') key.meta = true;
@@ -9112,7 +9113,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               table = completions.join('\r\n');
             }
             const colPos = getStringWidth(self._prompt + self.line.slice(0, self.cursor)) + 1;
-            self.output.write(`\r\n${table}\r\n\r\n\x1b[1G\x1b[0J${self._prompt}${self.line}\x1b[${colPos}G`);
+            self.output.write(`\r\n${table}\r\n\r\n`);
+            self.output.write('\x1b[1G');
+            self.output.write('\x1b[0J');
+            self.output.write(`${self._prompt}${self.line}`);
+            self.output.write(`\x1b[${colPos}G`);
           }
         };
         try {
@@ -13013,6 +13018,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           started = true;
           Promise.resolve().then(async () => {
             const res = await body(input);
+            if (d._rejectNonUndefinedReturn && res !== undefined) {
+              throw nodeErr('ERR_INVALID_RETURN_VALUE', 'Expected undefined to be returned from async function', TypeError);
+            }
             if (res != null && (typeof res[Symbol.asyncIterator] === 'function' || typeof res[Symbol.iterator] === 'function')) {
               for await (const item of res) output.write(item);
             } else if (res !== undefined && res !== null) {
@@ -13047,7 +13055,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (streams.length === 1 && Array.isArray(streams[0])) streams = streams[0];
       if (streams.length === 0) throw nodeErr('ERR_MISSING_ARGS', 'The "streams" argument must be specified', TypeError);
       if (streams.length === 1) return Duplex.from(streams[0]);
-      const stages = streams.map(s => Duplex.from(s));
+      const stages = streams.map(s => {
+        const st = Duplex.from(s);
+        if (st && st._isAsyncSinkFn) st._rejectNonUndefinedReturn = true;
+        return st;
+      });
       for (let i = 0; i < stages.length; i++) {
         if (i < stages.length - 1 && stages[i].readable === false) {
           throw nodeErr('ERR_INVALID_ARG_VALUE', 'The argument \'streams\' is not readable', TypeError);
@@ -27154,10 +27166,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             this.closed = true;
             this.destroyed = true;
             sess._streams.delete(this.id);
-            if (sess._server && typeof sess._server.emit === 'function') {
-              sess._server.emit('sessionError', sessErr, sess);
-            }
-            if (!sess.destroyed) sess.destroy();
+            if (!sess.destroyed) sess.destroy(sessErr);
           });
           return;
         }
