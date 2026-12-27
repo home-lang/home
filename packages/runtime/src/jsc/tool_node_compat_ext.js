@@ -17459,7 +17459,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (home) {
           paths.push(`${home}/.node_modules`, `${home}/.node_libraries`);
         }
-        modMod.globalPaths = paths;
+        if (!Array.isArray(modMod.globalPaths)) modMod.globalPaths = [];
+        modMod.globalPaths.length = 0;
+        for (let i = 0; i < paths.length; i++) modMod.globalPaths.push(paths[i]);
+        if (modMod.Module && modMod.Module !== modMod) modMod.Module.globalPaths = modMod.globalPaths;
+        if (builtins['node:module'] && builtins['node:module'] !== modMod) builtins['node:module'].globalPaths = modMod.globalPaths;
       };
       modMod._initPaths();
     }
@@ -23487,12 +23491,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           });
           return deadStream;
         }
+        const inputHeaders = normalizeH2InputHeaders(headers);
         const defaults = Object.create(null);
         defaults[':method'] = 'GET';
         defaults[':path'] = '/';
         if (this._scheme) defaults[':scheme'] = this._scheme;
-        if (this._authority) defaults[':authority'] = this._authority;
-        const inputHeaders = normalizeH2InputHeaders(headers);
+        if (this._authority && inputHeaders.host === undefined && inputHeaders[':authority'] === undefined) {
+          defaults[':authority'] = this._authority;
+        }
         const mergedRaw = Object.assign(defaults, inputHeaders);
         const validated = validateH2Headers(mergedRaw, false);
         const rawPath = validated[':path'];
@@ -24017,7 +24023,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             this.rawHeaders.push(k, String(v));
           }
         }
-        this.method = headers[':method'] || 'GET';
+        this._method = headers[':method'] || 'GET';
         this.url = headers[':path'] || '/';
         this.authority = headers[':authority'] || headers.host || '';
         this.scheme = headers[':scheme'] || 'http';
@@ -24061,6 +24067,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           this.emit('close');
         });
         stream.on('error', (e) => { if (this.listenerCount('error') > 0) this.emit('error', e); });
+      }
+      get method() { return this._method; }
+      set method(val) {
+        if (typeof val !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "method" argument must be of type string.${h2FmtReceived(val)}`, TypeError);
+        }
+        if (val.trim().length === 0) {
+          throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'method' is invalid. Received '${val}'`, TypeError);
+        }
+        this._method = val;
       }
       _flushBuffered() {
         while (this._dataBuf.length > 0 && this._flowing) {
@@ -24162,10 +24178,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       flushHeaders() { this._ensureHeaders(false); }
       writeContinue(cb) {
-        if (!this.headersSent && !this.destroyed && !this.stream.closed) {
-          this.stream.additionalHeaders({ ':status': 100 });
+        if (this.headersSent || this._writeHeadCalled || this.destroyed || this.stream.closed || this.stream.destroyed) {
+          if (typeof cb === 'function') queueMicrotask(cb);
+          return false;
         }
+        this.stream.additionalHeaders({ ':status': 100 });
         if (typeof cb === 'function') queueMicrotask(cb);
+        return true;
       }
       writeEarlyHints(hints, cb) {
         if (!hints || typeof hints !== 'object' || Array.isArray(hints)) {

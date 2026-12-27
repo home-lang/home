@@ -967,6 +967,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
   Writable.prototype._write = function(chunk, encoding, callback) {
     callback(error('ERR_METHOD_NOT_IMPLEMENTED', isTestMode ? 'The _write() method is not implemented' : '_write() is not implemented'));
   };
+  if (isTestMode) Writable.prototype._writev = null;
   function finishWritable(stream) {
     const state = writers.get(stream);
     const l = life(stream);

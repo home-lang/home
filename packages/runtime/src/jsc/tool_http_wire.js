@@ -1894,7 +1894,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         }
       }
       if (options.scheduling !== undefined && options.scheduling !== 'fifo' && options.scheduling !== 'lifo') {
-        const e = new TypeError(`The argument 'scheduling' must be 'fifo' or 'lifo'. Received '${options.scheduling}'`);
+        const e = new TypeError(`The argument 'scheduling' must be one of: 'fifo', 'lifo'. Received '${options.scheduling}'`);
         e.code = 'ERR_INVALID_ARG_VALUE';
         throw e;
       }
