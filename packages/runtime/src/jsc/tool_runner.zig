@@ -1195,6 +1195,7 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
     var check_cli: RunCheckCliOverrides = .{};
     var top_no_config = false;
     var top_config_path: ?[]const u8 = null;
+    var interactive_mode = false;
     if (invoked_as_bunx) {
         var bx_argv: std.ArrayListUnmanaged([]const u8) = .empty;
         defer bx_argv.deinit(allocator);
@@ -1238,6 +1239,9 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             g_tsconfig_override = iterator.next() orelse usage();
         } else if (std.mem.startsWith(u8, command, "--tsconfig-override=")) {
             g_tsconfig_override = command["--tsconfig-override=".len..];
+        } else if (std.mem.eql(u8, command, "-i") or std.mem.eql(u8, command, "--interactive")) {
+            interactive_mode = true;
+            try exec_argv.append(allocator, command);
         } else if (std.mem.eql(u8, command, "--smol") or
             std.mem.eql(u8, command, "--no-warnings") or
             std.mem.eql(u8, command, "--expose-gc") or
@@ -1314,7 +1318,7 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             }
             try exec_argv.append(allocator, command);
         } else break;
-        command = iterator.next() orelse usage();
+        command = iterator.next() orelse if (interactive_mode) "--interactive" else usage();
     }
     g_exec_argv = exec_argv.items;
 
@@ -1422,6 +1426,20 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
         const emitted_stdin = try emitTypeScript(allocator, stdin_buf.items, false);
         defer allocator.free(emitted_stdin);
         const code = try runSource(allocator, emitted_stdin, "[stdin]", stdin_argv.items, false, false, conditions.items, true);
+        if (code != 0) std.process.exit(code);
+        return;
+    }
+
+    if (interactive_mode or std.mem.eql(u8, command, "-i") or std.mem.eql(u8, command, "--interactive")) {
+        const repl_driver_js =
+            \\const repl = require('node:repl');
+            \\const r = repl.start({ input: process.stdin, output: process.stdout, terminal: false, useGlobal: true });
+            \\r.on('exit', () => process.exit(process.exitCode || 0));
+        ;
+        var repl_argv: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer repl_argv.deinit(allocator);
+        try repl_argv.append(allocator, argv0);
+        const code = try runSource(allocator, repl_driver_js, "home:repl", repl_argv.items, false, false, conditions.items, true);
         if (code != 0) std.process.exit(code);
         return;
     }

@@ -2322,6 +2322,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     let explicitRawPort = null;
     let rawTailPath = null;
     let isIpv6SchemeHost = false;
+    let literalIpv6Hostname = null;
     if (schemeMatch) {
       const protoLower = schemeMatch[1].toLowerCase();
       const rest = urlStr.slice(schemeMatch[0].length);
@@ -2382,9 +2383,12 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (hostPort0.startsWith('[')) {
         isIpv6SchemeHost = true;
         const rb = hostPort0.indexOf(']');
-        if (rb > 0 && hostPort0[rb + 1] === ':') {
-          const rawPortStr = hostPort0.slice(rb + 2);
-          if (/^\d+$/.test(rawPortStr)) explicitRawPort = rawPortStr;
+        if (rb > 0) {
+          literalIpv6Hostname = hostPort0.slice(1, rb).toLowerCase();
+          if (hostPort0[rb + 1] === ':') {
+            const rawPortStr = hostPort0.slice(rb + 2);
+            if (/^\d+$/.test(rawPortStr)) explicitRawPort = rawPortStr;
+          }
         }
       } else if (isSlashProto && hostPort0.includes(':')) {
         const cIdx = hostPort0.indexOf(':');
@@ -2623,7 +2627,14 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     }
     let portOut = clearOversizedHost ? null : (parsed.port || explicitRawPort || null);
     let hostOut = clearOversizedHost ? '' : (parsed.host || (hasSlashes ? '' : null));
-    if (!clearOversizedHost && !parsed.port && explicitRawPort && hostOut) {
+    if (!clearOversizedHost && literalIpv6Hostname !== null) {
+      const oldHost = parsed.host;
+      hostnameOut = literalIpv6Hostname;
+      hostOut = portOut ? `[${literalIpv6Hostname}]:${portOut}` : `[${literalIpv6Hostname}]`;
+      if (oldHost && oldHost !== hostOut && hrefOut.includes(oldHost)) {
+        hrefOut = hrefOut.replace(oldHost, hostOut);
+      }
+    } else if (!clearOversizedHost && !parsed.port && explicitRawPort && hostOut) {
       hostOut = `${hostOut}:${explicitRawPort}`;
       const authPart = rawAuth !== null ? `${rawAuth}@` : '';
       const beforeHost = `${parsed.protocol}//${authPart}${parsed.host}`;
@@ -2815,9 +2826,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
             out.push(s);
           }
         }
+        if (trailingSlash) out.push('');
         let joined = out.join('/');
         if (!joined.startsWith('/')) joined = '/' + joined;
-        if (trailingSlash && !joined.endsWith('/')) joined += '/';
         return fromProto + '//' + joined + toSuffix;
       }
       if (toSchemeM && !toSchemeM[2].startsWith('//')) {

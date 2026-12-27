@@ -13239,7 +13239,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         readableObjectMode: Boolean(tail.readableObjectMode),
         writableObjectMode: Boolean(head.writableObjectMode),
         read() { if (isReadableTail && typeof tail.resume === 'function') tail.resume(); },
-        write(chunk, enc, cb) { if (isWritableHead && !head.destroyed) head.write(chunk, enc, cb); else cb(); },
+        write(chunk, enc, cb) {
+          if (isWritableHead && !head.destroyed) {
+            head.write(chunk, enc, (err) => {
+              if (err && err.code === 'ERR_STREAM_DESTROYED') {
+                setImmediate(() => { if (!composed.destroyed) cb(err); else cb(); });
+                return;
+              }
+              cb(err);
+            });
+          } else cb();
+        },
         final(cb) {
           if (!isWritableHead) { cb(); return; }
           if (!isReadableTail && tail !== head) {
@@ -13258,7 +13268,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             tail.once('error', finishDone);
             head.end();
           } else {
-            head.end(cb);
+            head.end((err) => {
+              if (err && err.code === 'ERR_STREAM_DESTROYED') {
+                setImmediate(() => { if (!composed.destroyed) cb(err); else cb(); });
+                return;
+              }
+              cb(err);
+            });
           }
         },
         destroy(err, cb) {
@@ -27473,9 +27489,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             const role = this.session.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_SERVER ? 'server' : 'client';
             const pid = (globalThis.process && globalThis.process.pid) || 0;
             this.session._debugNative(`HttpStream ${this.id} (${pid}) [Http2Session ${role} (${pid})] closed with code ${this.rstCode || 0}`);
-            if (role === 'server') {
-              this.session._debugNative(`HttpStream ${this.id} (${pid}) [Http2Session server (${pid})] tearing down stream`);
-            }
+            this.session._debugNative(`HttpStream ${this.id} (${pid}) [Http2Session ${role} (${pid})] tearing down stream`);
           }
           queueMicrotask(() => { this._closeEmitted = true; this.emit('close'); });
           if (this.session && this.session._closing && this.session._streams.size === 0) {
@@ -30535,8 +30549,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const self = this;
           const entry = { wrapper: null, removed: false, signal, onAbort: null };
           const invokeReal = (ev) => {
-            if (typeof listener === 'function') return listener.call(self, ev);
-            if (typeof listener.handleEvent === 'function') return listener.handleEvent(ev);
+            try {
+              if (typeof listener === 'function') return listener.call(self, ev);
+              if (typeof listener.handleEvent === 'function') return listener.handleEvent(ev);
+            } catch (listenerErr) {
+              const sched = (globalThis.process && typeof globalThis.process.nextTick === 'function')
+                ? globalThis.process.nextTick
+                : queueMicrotask;
+              sched(() => { throw listenerErr; });
+            }
           };
           const cleanupEntry = () => {
             if (entry.removed) return;
@@ -30546,20 +30567,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               try { entry.signal.removeEventListener('abort', entry.onAbort); } catch {}
             }
           };
-          if (passive || signal || once) {
-            entry.wrapper = function wrappedEventListener(ev) {
-              if (entry.removed || (signal && signal.aborted)) return;
-              if (once) cleanupEntry();
-              if (passive && ev && typeof ev === 'object') {
-                ev._homePassiveDepth = (ev._homePassiveDepth || 0) + 1;
-                try { return invokeReal(ev); }
-                finally { ev._homePassiveDepth--; }
-              }
-              return invokeReal(ev);
-            };
-          } else {
-            entry.wrapper = listener;
-          }
+          entry.wrapper = function wrappedEventListener(ev) {
+            if (entry.removed || (signal && signal.aborted)) return;
+            if (once) cleanupEntry();
+            if (passive && ev && typeof ev === 'object') {
+              ev._homePassiveDepth = (ev._homePassiveDepth || 0) + 1;
+              try { return invokeReal(ev); }
+              finally { ev._homePassiveDepth--; }
+            }
+            return invokeReal(ev);
+          };
           map.set(listener, entry);
           if (signal) {
             entry.onAbort = () => {
@@ -31340,20 +31357,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   if (typeof process !== 'undefined' && process && typeof EventEmitter === 'function') {
     if (!Object.prototype.hasOwnProperty.call(process, Symbol.toStringTag)) {
       try { Object.defineProperty(process, Symbol.toStringTag, { value: 'process', configurable: true }); } catch {}
-    }
-    const WritableCtor = builtins.stream && typeof builtins.stream.Writable === 'function' ? builtins.stream.Writable : null;
-    if (WritableCtor && !WritableCtor.__homeStdioHasInstancePatched) {
-      WritableCtor.__homeStdioHasInstancePatched = true;
-      const fnHasInstance = Function.prototype[Symbol.hasInstance];
-      try {
-        Object.defineProperty(WritableCtor, Symbol.hasInstance, {
-          configurable: true,
-          value(inst) {
-            if (this === WritableCtor && inst && (inst === process.stdout || inst === process.stderr)) return true;
-            return fnHasInstance.call(this, inst);
-          },
-        });
-      } catch {}
     }
     for (const streamName of ['stdout', 'stderr']) {
       const st = process[streamName];
@@ -33603,7 +33606,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       try {
         decoder = new TextDecoder(enc, { fatal: true });
       } catch {
-        throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'options.encoding' is invalid. Received '${enc}'`, TypeError);
+        throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'options.encoding' is invalid. Received '${enc}'`, RangeError);
       }
       const u8 = bytesSync(source, options);
       return decoder.decode(u8);
@@ -33621,7 +33624,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       try {
         decoder = new TextDecoder(enc, { fatal: true });
       } catch {
-        throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'options.encoding' is invalid. Received '${enc}'`, TypeError);
+        throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'options.encoding' is invalid. Received '${enc}'`, RangeError);
       }
       const u8 = await bytes(source, options);
       return decoder.decode(u8);
@@ -34040,7 +34043,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         },
         endSync() {
           if (failed) return -1;
-          if (slots.length > 0 || pendingWrites.length > 0) {
+          while (pendingWrites.length > 0) {
+            const pw = pendingWrites.shift();
+            if (pw.cleanup) pw.cleanup();
+            pw.reject(nodeErr('ERR_INVALID_STATE', 'Writer is closed'));
+          }
+          if (slots.length > 0) {
             sawEndSyncPending = true;
             return -1;
           }
