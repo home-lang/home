@@ -651,6 +651,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         this._resetTimeout();
         this._emitPendingLocalLookup();
         this._applyConnectSocketOpts();
+        this._recordNetConnectPerf();
         this.emit('connect');
         this.emit('ready');
       }
@@ -1016,6 +1017,11 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           };
         }
 
+        this._netPerfConnect = {
+          startTime: globalThis.performance && typeof globalThis.performance.now === 'function' ? globalThis.performance.now() : 0,
+          host: String(targetHost || host || 'localhost'),
+          port: Number(port),
+        };
         const alreadyConnected = !res.connecting;
         this.connecting = true;
         this._attachFd(res.fd, res);
@@ -1051,6 +1057,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
               this.pending = Boolean(this.connecting);
               this._emitPendingLocalLookup();
               this._applyConnectSocketOpts();
+              this._recordNetConnectPerf();
               this.emit('connect');
               this.emit('ready');
               this._flushWrites();
@@ -1485,6 +1492,22 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         const info = this._pendingLocalLookup;
         this._pendingLocalLookup = null;
         this.emit('lookup', null, info.address, info.family, info.host);
+      }
+    }
+
+    _recordNetConnectPerf() {
+      const p = this._netPerfConnect;
+      if (!p) return;
+      this._netPerfConnect = null;
+      if (globalThis.performance && typeof globalThis.performance._recordEntry === 'function') {
+        const now = typeof globalThis.performance.now === 'function' ? globalThis.performance.now() : p.startTime;
+        globalThis.performance._recordEntry({
+          name: 'connect',
+          entryType: 'net',
+          startTime: p.startTime,
+          duration: Math.max(0, now - p.startTime),
+          detail: { host: this.remoteAddress || p.host, port: this.remotePort || p.port },
+        });
       }
     }
 

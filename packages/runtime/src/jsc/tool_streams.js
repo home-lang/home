@@ -664,7 +664,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         return state.length < state.highWaterMark;
       }
     }
-    if (isTestMode && transforms.has(this) && state.flowing && state.queue.length === 0 && !wasReading && !life(this).destroyed) {
+    if (isTestMode && state.flowing && state.queue.length === 0 && !wasReading && !life(this).destroyed && this.listenerCount('data') > 0 && this.listenerCount('readable') === 0) {
       state.needReadable = false;
       state.didRead = true;
       this.emit('data', value);

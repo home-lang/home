@@ -1915,7 +1915,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             handleClientError(parsed.error);
             return;
           }
-          if (this.requireHostHeader && major === 1 && minor >= 1 && parsed.headers.host === undefined) {
+          if (this.requireHostHeader && major === 1 && minor >= 1 && parsed.headers.host === undefined && !parsed.headers.upgrade) {
             socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
             return;
           }
@@ -1964,6 +1964,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             return;
           }
           const req = new this._IncomingMessage(socket);
+          req._perfStart = globalThis.performance && typeof globalThis.performance.now === 'function' ? globalThis.performance.now() : 0;
           if (this._highWaterMark !== undefined) req.readableHighWaterMark = this._highWaterMark;
           req.method = method;
           req.url = url;
@@ -2025,6 +2026,20 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
 
           res._onFinished = () => {
             if (requestTimer) { clearTimeout(requestTimer); requestTimer = null; }
+            if (globalThis.performance && typeof globalThis.performance._recordEntry === 'function') {
+              const st = req._perfStart || 0;
+              const now = typeof globalThis.performance.now === 'function' ? globalThis.performance.now() : st;
+              globalThis.performance._recordEntry({
+                name: 'HttpRequest',
+                entryType: 'http',
+                startTime: st,
+                duration: Math.max(0, now - st),
+                detail: {
+                  req: { method: req.method || 'GET', url: req.url || '/', headers: req.headers || {} },
+                  res: { statusCode: res.statusCode, statusMessage: res.statusMessage || STATUS_CODES[res.statusCode] || '', headers: res.getHeaders() },
+                },
+              });
+            }
             responsePending = false;
             activeReq = null;
             activeRes = null;
@@ -3421,6 +3436,20 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           res._asyncFrame = this._asyncFrame;
           res._asyncId = this._asyncId;
           res._asyncTriggerId = this._asyncTriggerId;
+          if (globalThis.performance && typeof globalThis.performance._recordEntry === 'function') {
+            const st = this._perfStart || (typeof globalThis.performance.now === 'function' ? globalThis.performance.now() : 0);
+            const now = typeof globalThis.performance.now === 'function' ? globalThis.performance.now() : st;
+            globalThis.performance._recordEntry({
+              name: 'HttpClient',
+              entryType: 'http',
+              startTime: st,
+              duration: Math.max(0, now - st),
+              detail: {
+                req: { method: this.method || 'GET', url: this._path || '/', headers: this.getHeaders() },
+                res: { statusCode: res.statusCode, statusMessage: res.statusMessage || STATUS_CODES[res.statusCode] || '', headers: res.headers || {} },
+              },
+            });
+          }
           res._beforeEndEmit = () => {
             if (this.writableFinished || this.writableEnded) {
               this._completedCleanly = true;
