@@ -160,21 +160,27 @@ globalThis.__home_tool_timers_factory = function(schedule, control, scheduleImme
     const id = scheduleImmediate(function(uncaught) {
       state.active = false;
       state.refed = false;
+      let threw = false;
       if (ah && asyncId > 0) {
         try {
           ah.runWithScope(asyncId, triggerId, handle, context, callback, handle, args);
         } catch (error) {
+          threw = true;
           uncaught(error);
         } finally {
           emitDestroyed();
         }
-        return;
+        return threw;
       }
       const previous = hasContext ? swapContext(context) : undefined;
       try {
         try { Reflect.apply(callback, handle, args); }
-        catch (error) { uncaught(error); }
+        catch (error) {
+          threw = true;
+          uncaught(error);
+        }
       } finally { if (hasContext) swapContext(previous); }
+      return threw;
     }, true);
     if (!(id > 0)) {
       immediateStates.delete(handle);

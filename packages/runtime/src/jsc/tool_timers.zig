@@ -194,11 +194,20 @@ pub const Loop = struct {
             if (try self.checkpoint(handler)) |diagnostic| return .{ .progressed = true, .diagnostic = diagnostic };
         }
         const immediate_cutoff = self.next_id - 1;
+        var defer_immediate_checkpoint = false;
         while (self.nextImmediate(immediate_cutoff)) |index| {
             const task = self.immediates.swapRemove(index);
             defer self.release(task);
             progressed = true;
-            if (try self.invoke(task.function, handler)) |diagnostic| return .{ .progressed = true, .diagnostic = diagnostic };
+            const res = try self.invokeWithStatus(task.function, handler);
+            if (res.diagnostic) |diagnostic| return .{ .progressed = true, .diagnostic = diagnostic };
+            if (res.threw) {
+                defer_immediate_checkpoint = true;
+            } else if (!defer_immediate_checkpoint) {
+                if (try self.checkpoint(handler)) |diagnostic| return .{ .progressed = true, .diagnostic = diagnostic };
+            }
+        }
+        if (defer_immediate_checkpoint) {
             if (try self.checkpoint(handler)) |diagnostic| return .{ .progressed = true, .diagnostic = diagnostic };
         }
         var next_wait_ms: ?i32 = null;
@@ -235,7 +244,12 @@ pub const Loop = struct {
         return result;
     }
 
-    fn invoke(self: *Loop, function: *types.JSObject, handler: *types.JSValue) !?[]u8 {
+    const InvokeStatus = struct {
+        diagnostic: ?[]u8 = null,
+        threw: bool = false,
+    };
+
+    fn invokeWithStatus(self: *Loop, function: *types.JSObject, handler: *types.JSValue) !InvokeStatus {
         var exception: ?*types.JSValue = null;
         const handler_argument = [_]?*types.JSValue{handler};
         const result = api.JSObjectCallAsFunction(self.ctx, function, null, 1, &handler_argument, &exception);
@@ -246,10 +260,16 @@ pub const Loop = struct {
             const arguments = [_]?*types.JSValue{thrown};
             exception = null;
             const handled = api.JSObjectCallAsFunction(self.ctx, uncaught, null, 1, &arguments, &exception);
-            if (exception) |failure| return try evaluate.valueToUtf8(self.allocator, self.ctx, failure);
+            if (exception) |failure| return .{ .diagnostic = try evaluate.valueToUtf8(self.allocator, self.ctx, failure), .threw = true };
             if (handled == null) return error.TimerDispatchFailed;
+            return .{ .diagnostic = null, .threw = true };
         } else if (result == null) return error.TimerCallbackFailed;
-        return null;
+        return .{ .diagnostic = null, .threw = api.JSValueToBoolean(self.ctx, result.?) };
+    }
+
+    fn invoke(self: *Loop, function: *types.JSObject, handler: *types.JSValue) !?[]u8 {
+        const res = try self.invokeWithStatus(function, handler);
+        return res.diagnostic;
     }
 
     fn ensureNoopFn(self: *Loop) ?*types.JSObject {
@@ -313,11 +333,20 @@ pub const Loop = struct {
             // immediates registered by this batch (or its jobs) wait until the
             // next turn, allowing due timers to run before that next batch.
             const immediate_cutoff = self.next_id - 1;
+            var defer_immediate_checkpoint = false;
             while (self.nextImmediate(immediate_cutoff)) |index| {
                 const task = self.immediates.swapRemove(index);
                 defer self.release(task);
                 progressed = true;
-                if (try self.invoke(task.function, handler)) |diagnostic| return diagnostic;
+                const res = try self.invokeWithStatus(task.function, handler);
+                if (res.diagnostic) |diagnostic| return diagnostic;
+                if (res.threw) {
+                    defer_immediate_checkpoint = true;
+                } else if (!defer_immediate_checkpoint) {
+                    if (try self.checkpoint(handler)) |diagnostic| return diagnostic;
+                }
+            }
+            if (defer_immediate_checkpoint) {
                 if (try self.checkpoint(handler)) |diagnostic| return diagnostic;
             }
             if (!progressed) {
