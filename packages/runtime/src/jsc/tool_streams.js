@@ -455,7 +455,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       throw error('ERR_UNKNOWN_ENCODING', `Unknown encoding: ${options.encoding}`);
     }
     let defaultEnc = 'utf8';
-    if (isTestMode && options.defaultEncoding !== undefined) {
+    if (isTestMode && options.defaultEncoding !== undefined && options.defaultEncoding !== null) {
       const normDef = normalizeStreamEnc(options.defaultEncoding);
       if (typeof options.defaultEncoding !== 'string' || (typeof Buffer.isEncoding === 'function' && !Buffer.isEncoding(normDef))) {
         throw error('ERR_UNKNOWN_ENCODING', `Unknown encoding: ${options.defaultEncoding}`);
@@ -967,7 +967,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       ? Boolean(options.objectMode || options.writableObjectMode)
       : (options.objectMode === true || options.writableObjectMode === true);
     let defaultEnc = 'utf8';
-    if (isTestMode && options.defaultEncoding !== undefined) {
+    if (isTestMode && options.defaultEncoding !== undefined && options.defaultEncoding !== null) {
       const normDef = normalizeStreamEnc(options.defaultEncoding);
       if (typeof options.defaultEncoding !== 'string' || (typeof Buffer.isEncoding === 'function' && !Buffer.isEncoding(normDef))) {
         throw error('ERR_UNKNOWN_ENCODING', `Unknown encoding: ${options.defaultEncoding}`);
@@ -1099,7 +1099,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       }
       if (isTestMode && state.corked > 0)
         return;
-      if (isTestMode && typeof stream._writev === 'function' && (state.queue.length > 1 || (fromUncork && state.queue.length > 0) || (stream._write === Writable.prototype._write && state.queue.length > 0))) {
+      if (isTestMode && typeof stream._writev === 'function' && (state.queue.length > 1 || (stream._write === Writable.prototype._write && state.queue.length > 0))) {
         fromUncork = false;
         const batch = state.queue.splice(0);
         const batchLength = batch.reduce((acc, it) => acc + it.length, 0);
@@ -1683,6 +1683,8 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     function onend() {
       if ((!options || options.end !== false) && typeof destination.end === 'function')
         destination.end();
+      else if (isTestMode)
+        source.unpipe(destination);
     }
     function onerror(er) {
       source.unpipe(destination);

@@ -26385,6 +26385,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.connecting = false;
         this.alpnProtocol = socket.alpnProtocol || (socket.encrypted ? 'h2' : 'h2c');
         this.localSettings = Object.assign(getDefaultSettings(), opts.settings || {});
+        if (opts.settings && opts.settings.maxHeaderSize !== undefined && opts.settings.maxHeaderListSize === undefined) {
+          this.localSettings.maxHeaderListSize = opts.settings.maxHeaderSize;
+        } else if (opts.settings && opts.settings.maxHeaderListSize !== undefined && opts.settings.maxHeaderSize === undefined) {
+          this.localSettings.maxHeaderSize = opts.settings.maxHeaderListSize;
+        }
+        this._maxHeaderListPairs = opts.maxHeaderListPairs !== undefined
+          ? Math.max(type === HTTP2_CONSTANTS.NGHTTP2_SESSION_SERVER ? 4 : 1, Number(opts.maxHeaderListPairs) || 0)
+          : 128;
         this._explicitSettings = opts.settings && typeof opts.settings === 'object' ? opts.settings : null;
         this._maxSettings = typeof opts.maxSettings === 'number' && opts.maxSettings >= 0 ? opts.maxSettings : 32;
         this._maxOutstandingSettings = typeof opts.maxOutstandingSettings === 'number' && opts.maxOutstandingSettings >= 0 ? opts.maxOutstandingSettings : 10;
@@ -26659,6 +26667,21 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                 existing._remoteEnded = true;
                 queueMicrotask(() => { existing.emit('end'); existing._maybeClose(); });
               }
+              return;
+            }
+            const maxPairs = this._maxHeaderListPairs || 128;
+            const pairCount = rawHeaders.length >>> 1;
+            const maxHdrSize = this.localSettings && typeof this.localSettings.maxHeaderListSize === 'number'
+              ? this.localSettings.maxHeaderListSize
+              : 65535;
+            let hdrByteSize = 0;
+            for (let hi = 0; hi < rawHeaders.length; hi += 2) {
+              hdrByteSize += String(rawHeaders[hi]).length + String(rawHeaders[hi + 1]).length + 32;
+            }
+            if (pairCount > maxPairs || hdrByteSize > maxHdrSize) {
+              const rstPayload = Buffer.alloc(4);
+              rstPayload.writeUInt32BE(HTTP2_CONSTANTS.NGHTTP2_ENHANCE_YOUR_CALM, 0);
+              this._sendFrame(FRAME_RST_STREAM, 0, streamId, rstPayload);
               return;
             }
             const maxConc = this.localSettings && typeof this.localSettings.maxConcurrentStreams === 'number'
