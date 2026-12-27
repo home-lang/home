@@ -2253,15 +2253,76 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${recv}`, TypeError);
         }
         const hasMsg = options.message !== undefined;
+        const formatForDiff = (v, indent = '') => {
+          if (v instanceof Error) {
+            const name = v.name || 'Error';
+            const header = v.message ? `[${name}: ${v.message}]` : `[${name}]`;
+            const hasCause = Object.prototype.hasOwnProperty.call(v, 'cause');
+            const ownKeys = Object.keys(v).filter((k) => k !== 'name' && k !== 'message' && k !== 'stack');
+            if (!hasCause && ownKeys.length === 0) return header;
+            const innerIndent = indent + '  ';
+            const propLines = [];
+            if (hasCause) {
+              const causeStr = formatForDiff(v.cause, innerIndent);
+              propLines.push(`${innerIndent}[cause]: ${causeStr}`);
+            }
+            for (let i = 0; i < ownKeys.length; i++) {
+              const k = ownKeys[i];
+              propLines.push(`${innerIndent}${k}: ${formatForDiff(v[k], innerIndent)}`);
+            }
+            return `${header} {\n${propLines.join(',\n')}\n${indent}}`;
+          }
+          if (typeof globalThis.__home_util_inspect === 'function') {
+            try {
+              const raw = globalThis.__home_util_inspect(v, { compact: false, depth: 1000, colors: false });
+              return indent ? raw.replace(/\n/g, '\n' + indent) : raw;
+            } catch {}
+          }
+          try { return String(v); } catch { return '[Object]'; }
+        };
+        const buildDeepDiff = (act, exp, strictLabel) => {
+          const aLines = formatForDiff(act).split('\n');
+          const eLines = formatForDiff(exp).split('\n');
+          const out = [];
+          if (aLines.length === eLines.length && aLines.length > 1 && aLines[0] === eLines[0]) {
+            let prefix = 0;
+            while (prefix < aLines.length && aLines[prefix] === eLines[prefix]) {
+              out.push('  ' + aLines[prefix]);
+              prefix++;
+            }
+            let aEnd = aLines.length - 1;
+            let eEnd = eLines.length - 1;
+            const tail = [];
+            while (aEnd >= prefix && eEnd >= prefix && aLines[aEnd] === eLines[eEnd]) {
+              tail.unshift('  ' + aLines[aEnd]);
+              aEnd--;
+              eEnd--;
+            }
+            for (let i = prefix; i <= aEnd; i++) out.push('+ ' + aLines[i]);
+            for (let i = prefix; i <= eEnd; i++) out.push('- ' + eLines[i]);
+            for (let i = 0; i < tail.length; i++) out.push(tail[i]);
+          } else {
+            for (let i = 0; i < aLines.length; i++) out.push('+ ' + aLines[i]);
+            for (let i = 0; i < eLines.length; i++) out.push('- ' + eLines[i]);
+          }
+          return `Expected values to be ${strictLabel}:\n+ actual - expected\n\n${out.join('\n')}\n`;
+        };
         const safeStr = (v) => {
           if (typeof globalThis.__home_util_inspect === 'function') {
             try { return globalThis.__home_util_inspect(v); } catch {}
           }
           try { return String(v); } catch { return '[Object]'; }
         };
-        const msg = hasMsg
-          ? String(options.message)
-          : `Expected values to be ${options.operator || 'equal'}:\n${safeStr(options.actual)} ${options.operator || '!=='} ${safeStr(options.expected)}`;
+        let msg;
+        if (hasMsg) {
+          msg = String(options.message);
+        } else if (options.operator === 'deepStrictEqual') {
+          msg = buildDeepDiff(options.actual, options.expected, 'strictly deep-equal');
+        } else if (options.operator === 'deepEqual') {
+          msg = buildDeepDiff(options.actual, options.expected, 'loosely deep-equal');
+        } else {
+          msg = `Expected values to be ${options.operator || 'equal'}:\n${safeStr(options.actual)} ${options.operator || '!=='} ${safeStr(options.expected)}`;
+        }
         super(msg);
         this.name = 'AssertionError';
         this.code = 'ERR_ASSERTION';
@@ -21139,9 +21200,25 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
     if (typeof proc.nextTick === 'function') {
       const origNextTick = proc.nextTick.bind(proc);
+      const deferredNextTicks = [];
+      globalThis.__home_flush_next_ticks = function flushDeferredNextTicks(uncaughtFn) {
+        while (deferredNextTicks.length > 0) {
+          const item = deferredNextTicks.shift();
+          try {
+            Reflect.apply(item.cb, undefined, item.args);
+          } catch (err) {
+            if (typeof uncaughtFn === 'function') uncaughtFn(err);
+            else origNextTick(() => { throw err; });
+          }
+        }
+      };
       proc.nextTick = function nextTick(cb, ...args) {
         if (typeof cb !== 'function') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+        }
+        if (globalThis.__home_defer_next_ticks) {
+          deferredNextTicks.push({ cb, args });
+          return;
         }
         return origNextTick(cb, ...args);
       };

@@ -125,15 +125,100 @@ globalThis.__home_tool_timers_factory = function(schedule, control, scheduleImme
     if (!state) throw new TypeError('Invalid Immediate receiver');
     return state;
   }
+  let immediateQueue = [];
+  let immediateBatchId = 0;
+  let immediateBatchRefed = false;
+  function syncImmediateBatch() {
+    let anyActive = false;
+    let anyRefed = false;
+    for (let i = 0; i < immediateQueue.length; i++) {
+      const s = immediateQueue[i].state;
+      if (s.active) {
+        anyActive = true;
+        if (s.refed) anyRefed = true;
+      }
+    }
+    if (!anyActive) {
+      if (immediateBatchId > 0) {
+        control(false, immediateBatchId, false, true);
+        immediateBatchId = 0;
+        immediateBatchRefed = false;
+      }
+      return;
+    }
+    if (immediateBatchId === 0) {
+      immediateBatchId = scheduleImmediate(drainImmediateBatch, anyRefed);
+      immediateBatchRefed = anyRefed;
+    } else if (immediateBatchRefed !== anyRefed) {
+      control(true, immediateBatchId, anyRefed, true);
+      immediateBatchRefed = anyRefed;
+    }
+  }
+  function drainImmediateBatch(uncaught) {
+    const batch = immediateQueue;
+    immediateQueue = [];
+    immediateBatchId = 0;
+    immediateBatchRefed = false;
+    let anyThrew = false;
+    const prevDefer = globalThis.__home_defer_next_ticks;
+    globalThis.__home_defer_next_ticks = true;
+    try {
+      for (let i = 0; i < batch.length; i++) {
+        const item = batch[i];
+        if (!item.state.active) continue;
+        item.state.active = false;
+        item.state.refed = false;
+        let threw = false;
+        if (item.ah && item.asyncId > 0) {
+          try {
+            item.ah.runWithScope(item.asyncId, item.triggerId, item.handle, item.context, item.callback, item.handle, item.args);
+          } catch (error) {
+            threw = true;
+            anyThrew = true;
+            uncaught(error);
+          } finally {
+            item.emitDestroyed();
+          }
+        } else {
+          const previous = item.hasContext ? swapContext(item.context) : undefined;
+          try {
+            try { Reflect.apply(item.callback, item.handle, item.args); }
+            catch (error) {
+              threw = true;
+              anyThrew = true;
+              uncaught(error);
+            }
+          } finally {
+            if (item.hasContext) swapContext(previous);
+          }
+        }
+        if (!threw && !anyThrew && typeof globalThis.__home_flush_next_ticks === 'function') {
+          globalThis.__home_flush_next_ticks(uncaught);
+        }
+      }
+    } finally {
+      globalThis.__home_defer_next_ticks = prevDefer;
+      if (!prevDefer && typeof globalThis.__home_flush_next_ticks === 'function') {
+        globalThis.__home_flush_next_ticks(uncaught);
+      }
+    }
+    return anyThrew;
+  }
   class Immediate {
     ref() {
       const state = immediateState(this);
-      if (state.active && control(true, state.id, true, true)) state.refed = true;
+      if (state.active) {
+        state.refed = true;
+        syncImmediateBatch();
+      }
       return this;
     }
     unref() {
       const state = immediateState(this);
-      if (state.active && control(true, state.id, false, true)) state.refed = false;
+      if (state.active) {
+        state.refed = false;
+        syncImmediateBatch();
+      }
       return this;
     }
     hasRef() { return immediateState(this).refed; }
@@ -157,43 +242,22 @@ globalThis.__home_tool_timers_factory = function(schedule, control, scheduleImme
       }
     };
     state.emitDestroyed = emitDestroyed;
-    const id = scheduleImmediate(function(uncaught) {
+    immediateQueue.push({ handle, state, callback, args, hasContext, context, ah, asyncId, triggerId, emitDestroyed });
+    syncImmediateBatch();
+    if (!(immediateBatchId > 0)) {
       state.active = false;
-      state.refed = false;
-      let threw = false;
-      if (ah && asyncId > 0) {
-        try {
-          ah.runWithScope(asyncId, triggerId, handle, context, callback, handle, args);
-        } catch (error) {
-          threw = true;
-          uncaught(error);
-        } finally {
-          emitDestroyed();
-        }
-        return threw;
-      }
-      const previous = hasContext ? swapContext(context) : undefined;
-      try {
-        try { Reflect.apply(callback, handle, args); }
-        catch (error) {
-          threw = true;
-          uncaught(error);
-        }
-      } finally { if (hasContext) swapContext(previous); }
-      return threw;
-    }, true);
-    if (!(id > 0)) {
       immediateStates.delete(handle);
       throw new Error('Native immediate registration failed');
     }
-    state.id = id;
+    state.id = immediateBatchId;
     return handle;
   }
   function clearImmediate(handle) {
     const state = handle !== null && typeof handle === 'object' ? immediateStates.get(handle) : undefined;
-    if (state && state.active && control(false, state.id, false, true)) {
+    if (state && state.active) {
       state.active = false;
       state.refed = false;
+      syncImmediateBatch();
     }
   }
   const callbackImmediate = setImmediate;

@@ -70,6 +70,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     const protoA = Object.getPrototypeOf(a);
     const protoB = Object.getPrototypeOf(b);
     if (strictMode && protoA !== protoB) return false;
+    if ((a === globalThis) !== (b === globalThis)) return false;
+    if (globalThis.process && (a === globalThis.process) !== (b === globalThis.process)) return false;
 
     const tagA = Object.prototype.toString.call(a);
     const tagB = Object.prototype.toString.call(b);
@@ -439,18 +441,19 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   if (typeof globalThis.TextDecoder === 'function') utilApi.TextDecoder = globalThis.TextDecoder;
 
   // ---- Expanded node:assert & node:assert/strict ----
-  function failAssert(actual, expected, operator, message, stackStartFn) {
+  function failAssert(actual, expected, operator, message, stackStartFn, defaultMessage) {
     if (message instanceof Error) throw message;
-    const msg = typeof message === 'string' ? message : `Assertion failed (${operator})`;
+    const hasCustomMsg = typeof message === 'string';
     const Ctor = (assert && typeof assert.AssertionError === 'function') ? assert.AssertionError : AssertionError;
     const opts = Object.create(null);
     opts.actual = actual;
     opts.expected = expected;
     opts.operator = operator;
-    opts.message = msg;
+    if (hasCustomMsg) opts.message = message;
+    else if (typeof defaultMessage === 'string') opts.message = defaultMessage;
     opts.stackStartFn = stackStartFn;
     const err = new Ctor(opts);
-    if (typeof message !== 'string') err.generatedMessage = true;
+    if (!hasCustomMsg) err.generatedMessage = true;
     if (stackStartFn && typeof Error.captureStackTrace === 'function') {
       Error.captureStackTrace(err, stackStartFn);
     }
@@ -599,33 +602,28 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   }
   assert.rejects = async function rejects(asyncFn, error, message) {
     if (typeof error === 'string') { message = error; error = undefined; }
-    validateErrorSpecArg(error);
     if (typeof asyncFn !== 'function' && !isThenableObj(asyncFn)) {
       argError('ERR_INVALID_ARG_TYPE', `The "promiseFn" argument must be of type function or an instance of Promise. Received ${formatInvalidTypeVal(asyncFn)}`);
     }
-    let caught = false, thrown, promise;
+    let promise;
     if (typeof asyncFn === 'function') {
-      try {
-        promise = asyncFn();
-      } catch (e) {
-        caught = true;
-        thrown = e;
-      }
-      if (!caught && !isThenableObj(promise)) {
+      // Synchronous throws from promiseFn propagate directly as rejected promise.
+      promise = asyncFn();
+      if (!isThenableObj(promise)) {
         argError('ERR_INVALID_RETURN_VALUE', `Expected instance of Promise to be returned from the "promiseFn" function but got ${formatInvalidReturnVal(promise)}.`);
       }
     } else {
       promise = asyncFn;
     }
-    if (!caught) {
-      try {
-        await promise;
-      } catch (e) { caught = true; thrown = e; }
-    }
+    let caught = false, thrown;
+    try {
+      await promise;
+    } catch (e) { caught = true; thrown = e; }
     if (!caught) {
       const nameTag = (typeof error === 'function' && error.name) ? ` (${error.name})` : '';
-      failAssert(undefined, error, 'rejects', message || `Missing expected rejection${nameTag}.`, rejects);
+      failAssert(undefined, error, 'rejects', message, rejects, `Missing expected rejection${nameTag}.`);
     }
+    validateErrorSpecArg(error);
     if (error !== undefined) {
       if (typeof error === 'function' && !(error.prototype !== undefined && thrown instanceof error) && error !== Error && !Error.isPrototypeOf(error)) {
         const res = error(thrown);
@@ -634,13 +632,13 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           const fnName = error.name ? `"${error.name}" ` : '';
           const inspected = typeof utilApi.inspect === 'function' ? utilApi.inspect(res) : String(res);
           const caughtStr = thrown && typeof thrown === 'object' ? `${thrown.name || 'Error'}: ${thrown.message || ''}` : String(thrown);
-          failAssert(thrown, error, 'rejects', message || `The ${fnName}validation function is expected to return "true". Received ${inspected}\n\nCaught error:\n\n${caughtStr}`, rejects);
+          failAssert(thrown, error, 'rejects', message, rejects, `The ${fnName}validation function is expected to return "true". Received ${inspected}\n\nCaught error:\n\n${caughtStr}`);
         }
         return;
       }
       if (!matchesErrorSpec(thrown, error)) {
         if (message instanceof Error) throw message;
-        failAssert(thrown, error, 'rejects', message || 'Rejected error did not match expected specification', rejects);
+        failAssert(thrown, error, 'rejects', message, undefined, 'Rejected error did not match expected specification');
       }
     }
   };
@@ -653,23 +651,16 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       argError('ERR_INVALID_ARG_TYPE', `The "promiseFn" argument must be of type function or an instance of Promise. Received ${formatInvalidTypeVal(asyncFn)}`);
     }
     let promise;
-    let syncErr;
-    let hasSyncErr = false;
     if (typeof asyncFn === 'function') {
-      try {
-        promise = asyncFn();
-      } catch (e) {
-        hasSyncErr = true;
-        syncErr = e;
-      }
-      if (!hasSyncErr && !isThenableObj(promise)) {
+      // Synchronous throws from promiseFn propagate directly without invoking error matcher.
+      promise = asyncFn();
+      if (!isThenableObj(promise)) {
         argError('ERR_INVALID_RETURN_VALUE', `Expected instance of Promise to be returned from the "promiseFn" function but got ${formatInvalidReturnVal(promise)}.`);
       }
     } else {
       promise = asyncFn;
     }
     try {
-      if (hasSyncErr) throw syncErr;
       await promise;
     } catch (e) {
       if (error === undefined || matchesErrorSpec(e, error)) {
