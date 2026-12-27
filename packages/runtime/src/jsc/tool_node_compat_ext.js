@@ -11569,15 +11569,26 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
   if (builtins.url && typeof builtins.url.format === 'function') {
     const origUrlFormat = builtins.url.format;
+    const fmtUrlRecv = (v) => {
+      if (v === null) return ' Received null';
+      if (v === undefined) return ' Received undefined';
+      if (typeof v === 'function') return ` Received function ${v.name}`;
+      if (typeof v === 'object') return v.constructor && v.constructor.name ? ` Received an instance of ${v.constructor.name}` : ' Received [Object]';
+      if (typeof v === 'string') return ` Received type string ('${v.length > 28 ? v.slice(0, 25) + '...' : v}')`;
+      return ` Received type ${typeof v} (${String(v)})`;
+    };
     builtins.url.format = function format(urlObject, options) {
       if (typeof urlObject !== 'string' && (typeof urlObject !== 'object' || urlObject === null)) {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "urlObject" argument must be one of type Object or string.', TypeError);
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "urlObject" argument must be one of type Object or string.${fmtUrlRecv(urlObject)}`, TypeError);
       }
       if (options !== undefined && (typeof options !== 'object' || options === null)) {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${fmtUrlRecv(options)}`, TypeError);
       }
       return origUrlFormat.call(this, urlObject, options);
     };
+    if (builtins['node:url'] && builtins['node:url'] !== builtins.url) {
+      builtins['node:url'].format = builtins.url.format;
+    }
   }
 
   if (builtins.fs && Readable && Writable) {

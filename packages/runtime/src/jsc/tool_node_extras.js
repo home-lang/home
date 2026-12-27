@@ -1939,7 +1939,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       path: `${u.pathname || ''}${u.search || ''}`,
       href: u.href,
     };
-    if (u.port !== '' && u.port !== undefined) opts.port = Number(u.port);
+    if (u.port !== '') opts.port = Number(u.port);
     if (u.username || u.password) {
       let user = u.username || '';
       let pass = u.password || '';
