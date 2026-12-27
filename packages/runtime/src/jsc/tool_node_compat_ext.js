@@ -33026,7 +33026,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         async *[Symbol.asyncIterator]() {
           if (userSignal && userSignal.aborted) throw siAbortErr(userSignal);
           const ac = new AbortController();
-          const onUserAbort = () => ac.abort(siAbortErr(userSignal));
+          const safeAbort = (reason) => {
+            try {
+              ac.abort(reason);
+            } catch (abortErr) {
+              const sched = (globalThis.process && typeof globalThis.process.nextTick === 'function')
+                ? globalThis.process.nextTick
+                : queueMicrotask;
+              sched(() => { throw abortErr; });
+            }
+          };
+          const onUserAbort = () => safeAbort(siAbortErr(userSignal));
           if (userSignal) userSignal.addEventListener('abort', onUserAbort, { once: true });
           const baseSource = {
             async *[Symbol.asyncIterator]() {
@@ -33037,7 +33047,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                   if (norm.length > 0) yield norm;
                 }
               } catch (err) {
-                try { ac.abort(err); } catch {}
+                safeAbort(err);
                 throw err;
               }
             },
@@ -33057,12 +33067,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             finished = true;
           } catch (err) {
             if (!ac.signal.aborted) {
-              try { ac.abort(err); } catch {}
+              safeAbort(err);
             }
             throw err;
           } finally {
             if (!finished && !ac.signal.aborted) {
-              try { ac.abort(); } catch {}
+              safeAbort();
             }
             if (userSignal) userSignal.removeEventListener('abort', onUserAbort);
           }
@@ -33444,6 +33454,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const flushPendingAndDrain = () => {
         while (pendingWrites.length > 0 && slots.length < hwm && !closed && !failed && !consumerClosed) {
           const pw = pendingWrites.shift();
+          if (pw.cleanup) pw.cleanup();
           slots.push(pw.batch);
           totalBytes += pw.bytes;
           pw.resolve();
@@ -33451,7 +33462,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         if (slots.length < hwm && pendingWrites.length === 0) {
           while (drainWaiters.length > 0) {
-            drainWaiters.shift()(true);
+            drainWaiters.shift().resolve(true);
           }
         }
       };
@@ -33460,8 +33471,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         failed = true;
         closed = true;
         failError = err !== undefined ? err : new Error('Stream failed');
-        while (pendingWrites.length > 0) pendingWrites.shift().reject(failError);
-        while (drainWaiters.length > 0) drainWaiters.shift()(false);
+        while (pendingWrites.length > 0) {
+          const pw = pendingWrites.shift();
+          if (pw.cleanup) pw.cleanup();
+          pw.reject(failError);
+        }
+        while (drainWaiters.length > 0) drainWaiters.shift().reject(failError);
         wakeReader();
       };
       if (signal) {
@@ -33495,7 +33510,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return false;
       };
 
-      const enqueueAsyncBatch = (batch) => {
+      const enqueueAsyncBatch = (batch, writeOpts) => {
+        const wSig = (writeOpts && typeof writeOpts === 'object' && writeOpts.signal !== undefined)
+          ? validateSiSignal(writeOpts.signal)
+          : undefined;
+        if (wSig && wSig.aborted) return Promise.reject(siAbortErr(wSig));
         if (failed) return Promise.reject(failError);
         if (closed || consumerClosed) return Promise.reject(nodeErr('ERR_INVALID_STATE', 'Writer is closed'));
         let bBytes = 0;
@@ -33518,7 +33537,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return Promise.reject(nodeErr('ERR_INVALID_STATE', 'Backpressure queue limit exceeded', RangeError));
         }
         return new Promise((resolve, reject) => {
-          pendingWrites.push({ batch, bytes: bBytes, resolve, reject });
+          const entry = { batch, bytes: bBytes, resolve, reject, cleanup: null };
+          if (wSig) {
+            const onAbort = () => {
+              const idx = pendingWrites.indexOf(entry);
+              if (idx >= 0) pendingWrites.splice(idx, 1);
+              reject(siAbortErr(wSig));
+            };
+            entry.cleanup = () => wSig.removeEventListener('abort', onAbort);
+            wSig.addEventListener('abort', onAbort, { once: true });
+          }
+          pendingWrites.push(entry);
         });
       };
 
@@ -33539,16 +33568,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const batch = chunks.map((c) => encodeWriterChunk(c));
           return enqueueSyncBatch(batch);
         },
-        write(chunk) {
+        write(chunk, writeOpts) {
           const u8 = encodeWriterChunk(chunk);
-          return enqueueAsyncBatch([u8]);
+          return enqueueAsyncBatch([u8], writeOpts);
         },
-        writev(chunks) {
+        writev(chunks, writeOpts) {
           if (!Array.isArray(chunks)) {
             throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "chunks" argument must be an instance of Array.', TypeError);
           }
           const batch = chunks.map((c) => encodeWriterChunk(c));
-          return enqueueAsyncBatch(batch);
+          return enqueueAsyncBatch(batch, writeOpts);
         },
         endSync() {
           if (failed) return -1;
@@ -33557,7 +33586,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             return -1;
           }
           closed = true;
-          while (drainWaiters.length > 0) drainWaiters.shift()(false);
+          while (drainWaiters.length > 0) drainWaiters.shift().resolve(false);
           wakeReader();
           return totalBytes;
         },
@@ -33569,7 +33598,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             await new Promise((r) => setImmediate(r));
             if (failed) throw failError;
           }
-          while (drainWaiters.length > 0) drainWaiters.shift()(false);
+          while (drainWaiters.length > 0) drainWaiters.shift().resolve(false);
           wakeReader();
           return totalBytes;
         },
@@ -33579,38 +33608,72 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         [drainableProtocol]() {
           if (closed || failed || consumerClosed) return null;
           if (slots.length < hwm && pendingWrites.length === 0) return Promise.resolve(true);
-          return new Promise((resolve) => drainWaiters.push(resolve));
+          return new Promise((resolve, reject) => drainWaiters.push({ resolve, reject }));
         },
         [Symbol.asyncDispose]() { return this.end(); },
         [Symbol.dispose]() { this.endSync(); },
       };
 
       const rawReadable = {
-        async *[Symbol.asyncIterator]() {
-          try {
-            while (true) {
-              if (failed) throw failError;
-              if (slots.length > 0) {
-                const allChunks = [];
-                while (slots.length > 0) {
-                  const s = slots.shift();
-                  for (let i = 0; i < s.length; i++) {
-                    if (s[i].byteLength > 0) allChunks.push(s[i]);
-                  }
-                }
-                flushPendingAndDrain();
-                if (allChunks.length > 0) yield allChunks;
-                continue;
-              }
-              if (failed) throw failError;
-              if (closed) break;
-              await new Promise((r) => { readerWait = r; });
-            }
-          } finally {
+        [Symbol.asyncIterator]() {
+          let iterDone = false;
+          const closeConsumer = (throwErr) => {
+            if (iterDone) return;
+            iterDone = true;
             consumerClosed = true;
-            while (pendingWrites.length > 0) pendingWrites.shift().reject(nodeErr('ERR_INVALID_STATE', 'Consumer closed'));
-            while (drainWaiters.length > 0) drainWaiters.shift()(false);
-          }
+            const err = throwErr !== undefined ? throwErr : nodeErr('ERR_INVALID_STATE', 'Consumer closed');
+            while (pendingWrites.length > 0) {
+              const pw = pendingWrites.shift();
+              if (pw.cleanup) pw.cleanup();
+              pw.reject(err);
+            }
+            if (throwErr !== undefined) {
+              while (drainWaiters.length > 0) drainWaiters.shift().reject(throwErr);
+            } else {
+              while (drainWaiters.length > 0) drainWaiters.shift().resolve(false);
+            }
+            wakeReader();
+          };
+          return {
+            async next() {
+              while (true) {
+                if (iterDone) return { value: undefined, done: true };
+                if (failed) {
+                  closeConsumer();
+                  throw failError;
+                }
+                if (slots.length > 0) {
+                  const allChunks = [];
+                  while (slots.length > 0) {
+                    const s = slots.shift();
+                    for (let i = 0; i < s.length; i++) {
+                      if (s[i].byteLength > 0) allChunks.push(s[i]);
+                    }
+                  }
+                  flushPendingAndDrain();
+                  if (allChunks.length > 0) return { value: allChunks, done: false };
+                  continue;
+                }
+                if (failed) {
+                  closeConsumer();
+                  throw failError;
+                }
+                if (closed) {
+                  closeConsumer();
+                  return { value: undefined, done: true };
+                }
+                await new Promise((r) => { readerWait = r; });
+              }
+            },
+            async return() {
+              closeConsumer();
+              return { value: undefined, done: true };
+            },
+            async throw(err) {
+              closeConsumer(err);
+              return { value: undefined, done: true };
+            },
+          };
         },
       };
 
