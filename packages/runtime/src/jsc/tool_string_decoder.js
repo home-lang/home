@@ -152,7 +152,9 @@ globalThis.__home_tool_string_decoder_factory = function(Buffer) {
   };
   StringDecoder.prototype.text = function(input, offset) {
     clear(stateOf(this));
-    return this.write(input.slice(offset));
+    const off = offset === undefined ? 0 : (offset | 0);
+    if (off < 0 || !input || off >= input.length) return '';
+    return this.write(input.subarray ? input.subarray(off) : input.slice(off));
   };
   for (const name of ['lastNeed', 'lastTotal', 'lastChar']) {
     Object.defineProperty(StringDecoder.prototype, name, {

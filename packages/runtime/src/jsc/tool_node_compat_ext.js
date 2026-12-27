@@ -4078,7 +4078,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
         const resolved = toPath(p);
         stripNonUtf8Opt(opts);
-        queueMicrotask(() => { try { cb(null, fs.realpathSync(resolved, opts)); } catch (e) { cb(e); } });
+        queueMicrotask(() => {
+          let r;
+          try { r = fs.realpathSync(resolved, opts); } catch (e) { cb(e); return; }
+          cb(null, r);
+        });
       };
       fs.realpath.native = function realpathNative(p, optsOrCb, maybeCb) {
         const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
@@ -4086,7 +4090,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
         const resolved = toPath(p);
         stripNonUtf8Opt(opts);
-        queueMicrotask(() => { try { cb(null, (fs.realpathSync.native || fs.realpathSync)(resolved, opts)); } catch (e) { cb(e); } });
+        queueMicrotask(() => {
+          let r;
+          try { r = (fs.realpathSync.native || fs.realpathSync)(resolved, opts); } catch (e) { cb(e); return; }
+          cb(null, r);
+        });
       };
     } else if (typeof fs.realpath === 'function' && typeof fs.realpath.native !== 'function') {
       fs.realpath.native = fs.realpath;
@@ -4242,7 +4250,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         const checkedPos = checkVecPos(pos);
         if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
-        queueMicrotask(() => { try { cb(null, fs.readvSync(fd, buffers, checkedPos), buffers); } catch (e) { cb(e); } });
+        queueMicrotask(() => {
+          let n;
+          try { n = fs.readvSync(fd, buffers, checkedPos); } catch (e) { cb(e); return; }
+          cb(null, n, buffers);
+        });
       };
     }
     if (typeof fs.writevSync !== 'function' && typeof fs.writeSync === 'function') {
@@ -4280,7 +4292,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         const checkedPos = checkVecPos(pos);
         if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
-        queueMicrotask(() => { try { cb(null, fs.writevSync(fd, buffers, checkedPos), buffers); } catch (e) { cb(e); } });
+        queueMicrotask(() => {
+          let n;
+          try { n = fs.writevSync(fd, buffers, checkedPos); } catch (e) { cb(e); return; }
+          cb(null, n, buffers);
+        });
       };
     }
   }
@@ -6917,7 +6933,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
           const opts = typeof optsOrCb === 'function' ? {} : optsOrCb;
           if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
-          queueMicrotask(() => { try { cb(null, fs.globSync(pattern, opts)); } catch (e) { cb(e); } });
+          queueMicrotask(() => {
+            let res;
+            try {
+              res = fs.globSync(pattern, opts);
+            } catch (e) {
+              cb(e);
+              return;
+            }
+            cb(null, res);
+          });
         };
       }
       if (fs.promises && typeof fs.promises.glob !== 'function') {
@@ -14691,7 +14716,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
       const p = normalizeFsPath(dirPath);
       setImmediate(() => {
-        try { cb(null, openDirSyncImpl(p, options)); } catch (err) { cb(err); }
+        let dir;
+        try { dir = openDirSyncImpl(p, options); } catch (err) { cb(err); return; }
+        cb(null, dir);
       });
     };
     if (fsMod.promises) {
@@ -22496,7 +22523,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         validateRealpathEnc(opts);
         if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
         queueMicrotask(() => {
-          try { cb(null, wrappedRealpathSync(p, opts)); } catch (err) { cb(err); }
+          let rp;
+          try { rp = wrappedRealpathSync(p, opts); } catch (err) { cb(err); return; }
+          cb(null, rp);
         });
       };
       wrappedRealpath.native = wrappedRealpath;
