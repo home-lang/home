@@ -2626,7 +2626,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               } else if (val instanceof Uint8Array) {
                 needle = val;
               } else {
-                throw nodeErr('ERR_INVALID_ARG_TYPE', `The "value" argument must be of type number or string or an instance of Buffer or Uint8Array.${fmtReceived(val)}`, TypeError);
+                throw nodeErr('ERR_INVALID_ARG_TYPE', `The "value" argument must be of type number, string, Buffer, or Uint8Array.${fmtReceived(val)}`, TypeError);
               }
               const hLen = this.length - (this.length & 1);
               if (needle.length === 0) {
@@ -2668,8 +2668,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                 return -1;
               }
               if (off < 0) off = 0;
-              if (off + nLen > hLen) return isInc ? false : -1;
-              const start = off & ~1;
+              const start = (off + 1) & ~1;
+              if (start + nLen > hLen) return isInc ? false : -1;
               for (let i = start; i + nLen <= hLen; i += 2) {
                 let match = true;
                 for (let j = 0; j < nLen; j++) {
@@ -8666,7 +8666,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         };
         const onKeypress = (s, key) => {
           if (this.closed) return;
-          if (key && key.ctrl && (key.name === 'c' || key.name === 'u' || key.name === 'k' || key.name === 'a' || key.name === 'e')) {
+          if (key && (key.ctrl || key.meta || key.name === 'home' || key.name === 'end' || key.name === 'left' || key.name === 'right' || key.name === 'backspace' || key.name === 'delete')) {
             this.write(s, key);
             return;
           }
@@ -8952,6 +8952,59 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }
           if (key.ctrl && key.name === 'e') {
             this.cursor = this.line.length;
+            return;
+          }
+          if (key.name === 'home') {
+            this.cursor = 0;
+            return;
+          }
+          if (key.name === 'end') {
+            this.cursor = this.line.length;
+            return;
+          }
+          if (key.name === 'left' && !key.ctrl && !key.meta) {
+            if (this.cursor > 0) this.cursor--;
+            return;
+          }
+          if (key.name === 'right' && !key.ctrl && !key.meta) {
+            if (this.cursor < this.line.length) this.cursor++;
+            return;
+          }
+          if ((key.meta && key.name === 'f') || (key.ctrl && key.name === 'right')) {
+            const tail = this.line.slice(this.cursor);
+            const m = /^\s*(?:[a-zA-Z0-9_]+|[^a-zA-Z0-9_\s])\s*/.exec(tail);
+            if (m) this.cursor += m[0].length;
+            else this.cursor = this.line.length;
+            return;
+          }
+          if ((key.meta && key.name === 'b') || (key.ctrl && key.name === 'left')) {
+            const head = this.line.slice(0, this.cursor);
+            const m = /(?:[a-zA-Z0-9_]+|[^a-zA-Z0-9_\s])\s*$/.exec(head);
+            if (m) this.cursor -= m[0].length;
+            else this.cursor = 0;
+            return;
+          }
+          if (key.meta && key.name === 'd') {
+            const tail = this.line.slice(this.cursor);
+            const m = /^\s*(?:[a-zA-Z0-9_]+|[^a-zA-Z0-9_\s])\s*/.exec(tail);
+            const delLen = m ? m[0].length : tail.length;
+            this.line = this.line.slice(0, this.cursor) + this.line.slice(this.cursor + delLen);
+            this._pendingBuf = this.line;
+            return;
+          }
+          if (key.name === 'backspace') {
+            if (this.cursor > 0) {
+              this.line = this.line.slice(0, this.cursor - 1) + this.line.slice(this.cursor);
+              this._pendingBuf = this.line;
+              this.cursor--;
+            }
+            return;
+          }
+          if (key.name === 'delete') {
+            if (this.cursor < this.line.length) {
+              this.line = this.line.slice(0, this.cursor) + this.line.slice(this.cursor + 1);
+              this._pendingBuf = this.line;
+            }
             return;
           }
           if (key.name === 'return' || key.name === 'enter') {
