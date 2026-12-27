@@ -20689,9 +20689,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return size >= 512 && size <= 16384;
       }
       enableTrace() { this._traceEnabled = true; }
+      getSharedSigalgs() {
+        return ['RSA-PSS+SHA256', 'RSA-PSS+SHA384', 'RSA-PSS+SHA512', 'ECDSA+SHA256', 'ECDSA+SHA384', 'RSA+SHA256'];
+      }
       setKeyCert(context) {
         if (context && typeof context === 'object') {
-          this._secureContext = context instanceof SecureContext ? context : createSecureContext(context);
+          this.secureContext = context instanceof SecureContext ? context : createSecureContext(context);
         }
       }
       renegotiate(options, callback) {
@@ -21292,6 +21295,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       class HttpsAgentImpl extends HttpAgentBase {
         constructor(options) {
           super(options);
+          if (options && typeof options === 'object' && options.maxCachedSessions !== undefined) {
+            if (typeof options.maxCachedSessions !== 'number') {
+              throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.maxCachedSessions" property must be of type number.${tlsRecv(options.maxCachedSessions)}`, TypeError);
+            }
+            if (Number.isNaN(options.maxCachedSessions) || options.maxCachedSessions < 0) {
+              throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.maxCachedSessions" is out of range. Received ${options.maxCachedSessions}`, RangeError);
+            }
+          }
           this.options = Object.assign({}, options || {});
           this.defaultPort = 443;
           this.protocol = 'https:';
@@ -29120,6 +29131,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (builtins['node:buffer'] && builtins['node:buffer'] !== builtins.buffer) {
       builtins['node:buffer'].isAscii = builtins.buffer.isAscii;
       builtins['node:buffer'].isUtf8 = builtins.buffer.isUtf8;
+    }
+    if (typeof globalThis.Blob === 'function') {
+      if (typeof globalThis.Blob.prototype.bytes !== 'function') {
+        globalThis.Blob.prototype.bytes = async function bytes() {
+          return new Uint8Array(await this.arrayBuffer());
+        };
+      }
+      if (!builtins.buffer.Blob) builtins.buffer.Blob = globalThis.Blob;
+      if (builtins['node:buffer'] && !builtins['node:buffer'].Blob) builtins['node:buffer'].Blob = globalThis.Blob;
+    }
+    if (typeof globalThis.File === 'function') {
+      if (!builtins.buffer.File) builtins.buffer.File = globalThis.File;
+      if (builtins['node:buffer'] && !builtins['node:buffer'].File) builtins['node:buffer'].File = globalThis.File;
     }
   }
 
