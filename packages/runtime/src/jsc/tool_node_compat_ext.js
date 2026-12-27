@@ -22978,13 +22978,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
     class TLSSocket extends (netBase.Socket || EventEmitter) {
       constructor(socket, opts = {}) {
-        super();
-        if (socket !== undefined && socket !== null) {
+        const hasSocket = socket !== undefined && socket !== null;
+        if (hasSocket) {
           if (typeof socket !== 'object' || (typeof socket.read !== 'function' && typeof socket.write !== 'function' && !socket._handle)) {
             throw new TypeError('The "socket" argument must be an instance of stream.Duplex or net.Socket');
           }
         }
         opts = opts || {};
+        const allowHalfOpen = hasSocket ? false : Boolean(opts.allowHalfOpen);
+        super({ allowHalfOpen });
+        this.allowHalfOpen = allowHalfOpen;
         if (opts.SNICallback !== undefined && typeof opts.SNICallback !== 'function') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.SNICallback" property must be of type function.${tlsRecv(opts.SNICallback)}`, TypeError);
         }
@@ -24177,6 +24180,116 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   {
     const netMod = builtins.net;
     const HTTP2_PREFACE = Buffer.from('PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n', 'ascii');
+    class NghttpError extends Error {
+      constructor(message, code) {
+        super(message || 'HTTP/2 error');
+        this.code = code || 'ERR_HTTP2_ERROR';
+      }
+    }
+    class NativeHttp2StreamHandle {}
+    const NGHTTP2_ERR_CONSTANTS = Object.freeze({
+      NGHTTP2_ERR_INVALID_ARGUMENT: -501,
+      NGHTTP2_ERR_BUFFER_ERROR: -502,
+      NGHTTP2_ERR_UNSUPPORTED_VERSION: -503,
+      NGHTTP2_ERR_WOULDBLOCK: -504,
+      NGHTTP2_ERR_PROTO: -505,
+      NGHTTP2_ERR_INVALID_FRAME: -506,
+      NGHTTP2_ERR_EOF: -507,
+      NGHTTP2_ERR_DEFERRED: -508,
+      NGHTTP2_ERR_STREAM_ID_NOT_AVAILABLE: -509,
+      NGHTTP2_ERR_STREAM_CLOSED: -510,
+      NGHTTP2_ERR_STREAM_CLOSING: -511,
+      NGHTTP2_ERR_STREAM_SHUT_WR: -512,
+      NGHTTP2_ERR_INVALID_STREAM_ID: -513,
+      NGHTTP2_ERR_INVALID_STREAM_STATE: -514,
+      NGHTTP2_ERR_DEFERRED_DATA_EXIST: -515,
+      NGHTTP2_ERR_START_STREAM_NOT_ALLOWED: -516,
+      NGHTTP2_ERR_GOAWAY_ALREADY_SENT: -517,
+      NGHTTP2_ERR_INVALID_HEADER_BLOCK: -518,
+      NGHTTP2_ERR_INVALID_STATE: -519,
+      NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE: -521,
+      NGHTTP2_ERR_FRAME_SIZE_ERROR: -522,
+      NGHTTP2_ERR_HEADER_COMP: -523,
+      NGHTTP2_ERR_FLOW_CONTROL: -524,
+      NGHTTP2_ERR_INSUFF_BUFSIZE: -525,
+      NGHTTP2_ERR_PAUSE: -526,
+      NGHTTP2_ERR_TOO_MANY_INFLIGHT_SETTINGS: -527,
+      NGHTTP2_ERR_PUSH_DISABLED: -528,
+      NGHTTP2_ERR_DATA_EXIST: -529,
+      NGHTTP2_ERR_SESSION_CLOSING: -530,
+      NGHTTP2_ERR_HTTP_HEADER: -531,
+      NGHTTP2_ERR_HTTP_MESSAGING: -532,
+      NGHTTP2_ERR_REFUSED_STREAM: -533,
+      NGHTTP2_ERR_INTERNAL: -534,
+      NGHTTP2_ERR_CANCEL: -535,
+      NGHTTP2_ERR_SETTINGS_EXPECTED: -536,
+      NGHTTP2_ERR_NOMEM: -901,
+      NGHTTP2_ERR_CALLBACK_FAILURE: -902,
+    });
+    const NGHTTP2_ERR_STRINGS = {
+      [-501]: 'Invalid argument',
+      [-502]: 'Buffer is too small',
+      [-503]: 'The user callback function failed',
+      [-504]: 'The user callback function failed due to the temporal error',
+      [-505]: 'Protocol error',
+      [-506]: 'Invalid frame size',
+      [-507]: 'EOF',
+      [-508]: 'Deferred',
+      [-509]: 'Stream ID is not available',
+      [-510]: 'Stream was already closed or invalid',
+      [-511]: 'Stream is closing',
+      [-512]: 'The stream is already closed',
+      [-513]: 'Invalid stream ID',
+      [-514]: 'Invalid stream state',
+      [-515]: 'Deferred data exist',
+      [-516]: 'Start stream not allowed',
+      [-517]: 'GOAWAY has already been sent',
+      [-518]: 'The received frame contains the invalid header block',
+      [-519]: 'Invalid state',
+      [-521]: 'Temporal callback failure',
+      [-522]: 'Frame size error',
+      [-523]: 'Header block inflation failed',
+      [-524]: 'Flow control error',
+      [-525]: 'Insufficient buffer size',
+      [-526]: 'Pause',
+      [-527]: 'Too many inflight settings',
+      [-528]: 'Push disabled',
+      [-529]: 'Data exist',
+      [-530]: 'Session closing',
+      [-531]: 'Invalid HTTP header field was received',
+      [-532]: 'Violation in HTTP messaging rule',
+      [-533]: 'Refused stream',
+      [-534]: 'Internal error',
+      [-535]: 'Cancel',
+      [-536]: 'Settings expected',
+      [-901]: 'Out of memory',
+      [-902]: 'The user callback function failed',
+    };
+    const nghttp2ErrorStringImpl = (code) => NGHTTP2_ERR_STRINGS[Number(code)] || `Unknown error (${code})`;
+    const failWithNghttpHook = (stream, methodName) => {
+      const fn = NativeHttp2StreamHandle.prototype[methodName];
+      if (typeof fn !== 'function') return false;
+      const ret = fn.call(stream);
+      if (typeof ret === 'number' && ret < 0) {
+        const err = new NghttpError(nghttp2ErrorStringImpl(ret), 'ERR_HTTP2_ERROR');
+        if (stream.session && !stream.session.destroyed) {
+          const rstPayload = Buffer.alloc(4);
+          rstPayload.writeUInt32BE(HTTP2_CONSTANTS.NGHTTP2_INTERNAL_ERROR >>> 0, 0);
+          stream.session._sendFrame(FRAME_RST_STREAM, 0, stream.id, rstPayload);
+        }
+        stream.rstCode = HTTP2_CONSTANTS.NGHTTP2_INTERNAL_ERROR;
+        queueMicrotask(() => {
+          stream.emit('error', err);
+          if (!stream.closed && !stream.destroyed) {
+            stream.closed = true;
+            stream.destroyed = true;
+            stream.emit('close');
+          }
+        });
+        return true;
+      }
+      return false;
+    };
     const FRAME_DATA = 0x0;
     const FRAME_HEADERS = 0x1;
     const FRAME_PRIORITY = 0x2;
@@ -24905,6 +25018,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       respond(headers = {}, opts = {}) {
         if (this.destroyed || this.closed) throw nodeErr('ERR_HTTP2_INVALID_STREAM', 'The stream has been destroyed');
         if (this.headersSent) throw nodeErr('ERR_HTTP2_HEADERS_SENT', 'Response has already been initiated.');
+        if (failWithNghttpHook(this, 'respond')) return;
         const isRawArr = Array.isArray(headers);
         const normIn = normalizeH2InputHeaders(headers);
         const preservedSent = normIn._sentHeadersPreserveCase || null;
@@ -24943,6 +25057,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       respondWithFD(fd, headers, options, _ownedFd = false) {
         if (this.closed || this.destroyed) throw nodeErr('ERR_HTTP2_INVALID_STREAM', 'The stream has been destroyed');
         if (this.headersSent) throw nodeErr('ERR_HTTP2_HEADERS_SENT', 'Response has already been initiated.');
+        if (failWithNghttpHook(this, 'respond')) return;
         let fdNum = null;
         if (typeof fd === 'number') {
           if (!Number.isInteger(fd) || fd < 0) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "fd" is out of range. Received ${fd}`, RangeError);
@@ -25405,6 +25520,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       additionalHeaders(headers = {}) {
         if (this.closed || this.destroyed) throw nodeErr('ERR_HTTP2_INVALID_STREAM', 'The stream has been destroyed');
         if (this.headersSent) throw nodeErr('ERR_HTTP2_HEADERS_AFTER_RESPOND', 'Cannot specify additional headers after response initiated');
+        if (failWithNghttpHook(this, 'info')) return;
         if (headers && typeof headers === 'object') {
           for (const k of Object.keys(headers)) {
             if (k.startsWith(':') && k !== ':status') {
@@ -25523,7 +25639,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const head = this._rxBuf.subarray(0, HTTP2_PREFACE.length);
           if (!head.equals(HTTP2_PREFACE)) {
             this.goaway(HTTP2_CONSTANTS.NGHTTP2_PROTOCOL_ERROR);
-            this.destroy(nodeErr('ERR_HTTP2_ERROR', 'Invalid HTTP/2 connection preface'));
+            this.destroy(new NghttpError('Received bad client magic byte string', 'ERR_HTTP2_ERROR'));
             return;
           }
           this._rxBuf = this._rxBuf.subarray(HTTP2_PREFACE.length);
@@ -27155,6 +27271,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       Http2Stream,
       ClientHttp2Stream,
       ServerHttp2Stream,
+      [Symbol.for('::homeH2Native::')]: {
+        NghttpError,
+        NativeHttp2StreamHandle,
+        nghttp2ErrorString: nghttp2ErrorStringImpl,
+        errConstants: NGHTTP2_ERR_CONSTANTS,
+      },
       Http2ServerRequest,
       Http2ServerResponse,
       createServer(opts, onRequest) {
@@ -33102,12 +33224,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         set(v) { this.socket = v; },
       });
     }
-    class NghttpError extends Error {
+    const h2Native = h2[Symbol.for('::homeH2Native::')] || null;
+    const NghttpError = (h2Native && h2Native.NghttpError) || class NghttpError extends Error {
       constructor(message, code) {
         super(message || 'HTTP/2 error');
         this.code = code || 'ERR_HTTP2_ERROR';
       }
-    }
+    };
     const h2Util = {
       kSocket: kSocketSym,
       kAuthority: Symbol.for('nodejs.http2.authority'),
@@ -33180,56 +33303,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     exposed['internal/test/binding'] = {
       internalBinding(name) {
         if (name === 'http2') {
-          const NGHTTP2_ERR_STRINGS = {
-            [-501]: 'Invalid argument',
-            [-502]: 'Buffer is too small',
-            [-503]: 'The user callback function failed',
-            [-504]: 'The user callback function failed due to the temporal error',
-            [-505]: 'Invalid frame size',
-            [-506]: 'Header block inflation failed',
-            [-507]: 'Flow control error',
-            [-508]: 'Stream is not in half-closed state',
-            [-509]: 'Stream was already closed or invalid',
-            [-510]: 'Stream ID is too small',
-            [-511]: 'Stream ID is already in use',
-            [-512]: 'The stream is already closed',
-            [-513]: 'Invalid HTTP header field was received',
-            [-514]: 'Violation in HTTP messaging rule',
-            [-515]: 'Stream cannot be closed because it is not open',
-            [-516]: 'GOAWAY has already been received',
-            [-517]: 'GOAWAY has already been sent',
-            [-518]: 'The received frame contains the invalid header block',
-            [-519]: 'Session is closing',
-            [-520]: 'Protocol error',
-            [-521]: 'Out of memory',
-            [-522]: 'Stream is not open',
-            [-523]: 'Insufficient buffer size',
-            [-524]: 'Cancel',
-            [-525]: 'Invalid state',
-            [-526]: 'Internal error',
-            [-527]: 'The client magic is bad',
-            [-528]: 'Flooded',
-            [-529]: 'Settings expected',
-            [-530]: 'Push disabled',
-            [-531]: 'Data exist',
-            [-532]: 'Session closing',
-            [-533]: 'HTTP header',
-            [-534]: 'HTTP messaging',
-            [-535]: 'Refused stream',
-            [-536]: 'Internal error',
-            [-901]: 'Out of memory',
-            [-902]: 'The user callback function failed',
-          };
+          const allConsts = Object.assign({}, h2.constants || {}, (h2Native && h2Native.errConstants) || {});
           return {
-            constants: h2.constants || {},
+            constants: allConsts,
             getDefaultSettings: h2.getDefaultSettings,
             packSettings: h2.getPackedSettings,
             unpackSettings: h2.getUnpackedSettings,
-            nghttp2ErrorString(code) {
-              return NGHTTP2_ERR_STRINGS[Number(code)] || `Unknown error (${code})`;
-            },
+            nghttp2ErrorString: (h2Native && h2Native.nghttp2ErrorString) || ((code) => `Unknown error (${code})`),
             Http2Session: h2.Http2Session,
-            Http2Stream: class NativeHttp2StreamHandle {},
+            Http2Stream: (h2Native && h2Native.NativeHttp2StreamHandle) || class NativeHttp2StreamHandle {},
           };
         }
         if (name === 'util') {
