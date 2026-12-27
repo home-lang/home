@@ -48,6 +48,8 @@ pub const ParseError = error{
     ExpectedArraySize,
     /// Token type is not a valid binary operator
     InvalidBinaryOperator,
+    /// Expression or statement nesting exceeded MAX_RECURSION_DEPTH
+    RecursionLimitExceeded,
 };
 
 /// Operator precedence levels for expression parsing.
@@ -155,7 +157,7 @@ pub const Parser = struct {
     pending_hoisted_stmts: std.ArrayList(ast.Stmt),
 
     /// Maximum allowed recursion depth to prevent stack overflow
-    const MAX_RECURSION_DEPTH: usize = 256;
+    pub const MAX_RECURSION_DEPTH: usize = 256;
 
     /// Initialize a new parser with the given token stream
     ///

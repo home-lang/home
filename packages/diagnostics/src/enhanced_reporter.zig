@@ -114,9 +114,9 @@ pub const EnhancedReporter = struct {
 
     /// Report an enhanced diagnostic with location and source context
     pub fn report(self: *EnhancedReporter, diagnostic: EnhancedDiagnostic, file_path: []const u8) !void {
-        var buf = std.ArrayList(u8).init(self.allocator);
-        defer buf.deinit();
-        const writer = buf.writer();
+        var aw: std.Io.Writer.Allocating = .init(self.allocator);
+        defer aw.deinit();
+        const writer = &aw.writer;
 
         if (self.use_color) {
             try writer.print("{s}{s}{s}: {s}\n", .{
@@ -130,7 +130,7 @@ pub const EnhancedReporter = struct {
         }
         try self.printLocation(writer, file_path, diagnostic.location);
         try self.printSourceContext(writer, file_path, diagnostic);
-        std.debug.print("{s}", .{buf.items});
+        std.debug.print("{s}", .{aw.written()});
     }
 
     fn printLocation(self: *EnhancedReporter, writer: anytype, file_path: []const u8, location: ast.SourceLocation) !void {
@@ -149,11 +149,11 @@ pub const EnhancedReporter = struct {
         // Get the lines we need to display
         var lines = std.mem.splitScalar(u8, source, '\n');
         var current_line: usize = 1;
-        var line_contents = std.ArrayList([]const u8).init(self.allocator);
-        defer line_contents.deinit();
+        var line_contents: std.ArrayList([]const u8) = .empty;
+        defer line_contents.deinit(self.allocator);
 
         while (lines.next()) |line| : (current_line += 1) {
-            try line_contents.append(line);
+            try line_contents.append(self.allocator, line);
         }
 
         const primary_line = diagnostic.location.line;
@@ -174,7 +174,7 @@ pub const EnhancedReporter = struct {
 
             // Line number and content
             if (self.use_color) {
-                try writer.print(" {s}{d:>[2]}{s} {s}|{s} ", .{
+                try writer.print(" {[0]s}{[1]d:>[2]}{[3]s} {[4]s}|{[5]s} ", .{
                     Color.Blue.code(),
                     line_num,
                     max_line_width,
@@ -183,7 +183,7 @@ pub const EnhancedReporter = struct {
                     if (is_primary) Color.Reset.code() else Color.Dim.code(),
                 });
             } else {
-                try writer.print(" {d:>[1]} | ", .{ line_num, max_line_width });
+                try writer.print(" {[0]d:>[1]} | ", .{ line_num, max_line_width });
             }
 
             try writer.print("{s}\n", .{line_content});

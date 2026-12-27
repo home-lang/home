@@ -2511,7 +2511,7 @@ pub const Service = struct {
                     if (group.insert_byte != off) continue;
                     for (group.stub_texts) |stub| try class_text.appendSlice(gpa, stub);
                 }
-                edits[oi] = try textEditForByteRange(gpa, f.path, f.source, off, off, class_text.items);
+                edits[oi] = try textEditForByteRange(gpa, f.path, f.source, @intCast(off), @intCast(off), class_text.items);
                 initialized_edits = oi + 1;
             }
             try actions.append(gpa, .{

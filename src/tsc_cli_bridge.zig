@@ -515,28 +515,16 @@ fn collectBindingExportNames(
         .identifier => {
             try appendUniqueString(export_names, interner.get(hir_mod.identifierOf(hir, node).name));
         },
-        .object_pattern => {
-            for (hir_mod.objectPatternProps(hir, node)) |prop| {
-                if (hir.kindOf(prop) == .rest_pattern) {
-                    try collectBindingExportNames(hir, interner, hir_mod.restPatternOf(hir, prop).binding, export_names);
-                } else if (hir.kindOf(prop) == .object_property) {
-                    const op = hir_mod.objectPropertyOf(hir, prop);
-                    const target = if (op.value != hir_mod.none_node_id) op.value else op.key;
-                    try collectBindingExportNames(hir, interner, target, export_names);
-                }
+        .object_pattern, .array_pattern => {
+            for (hir_mod.patternElements(hir, node)) |el| {
+                if (el == hir_mod.none_node_id or hir.kindOf(el) != .parameter) continue;
+                const p = hir_mod.parameterOf(hir, el);
+                if (p.flags.is_computed_binding_key or p.flags.is_rename_binding_key) continue;
+                try collectBindingExportNames(hir, interner, p.name, export_names);
             }
         },
-        .array_pattern => {
-            for (hir_mod.arrayPatternElems(hir, node)) |el| {
-                if (el == hir_mod.none_node_id) continue;
-                try collectBindingExportNames(hir, interner, el, export_names);
-            }
-        },
-        .rest_pattern => {
-            try collectBindingExportNames(hir, interner, hir_mod.restPatternOf(hir, node).binding, export_names);
-        },
-        .assign_expr => {
-            try collectBindingExportNames(hir, interner, hir_mod.binaryOf(hir, node).lhs, export_names);
+        .assignment => {
+            try collectBindingExportNames(hir, interner, hir_mod.assignmentOf(hir, node).target, export_names);
         },
         else => {},
     }

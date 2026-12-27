@@ -57,6 +57,7 @@ pub const CodegenError = error{
     InvalidCallTarget,
     FrameTooLarge,
     InvalidOffset,
+    OffsetOutOfRange,
     BranchOutOfRange,
     FileSystemAccessDenied,
     ModuleNotFound,
@@ -1262,8 +1263,8 @@ pub const Aarch64NativeCodegen = struct {
         if (uninitialized) {
             const type_name = decl.type_name orelse return error.NotImplemented;
             const slot_count = declaredTypeSlotCount(type_name, &self.struct_layouts, &self.enum_layouts);
-            const bytes = std.math.mul(i32, @intCast(slot_count), 8) catch return error.FrameTooLarge;
-            const new_next = std.math.add(i32, self.next_slot, bytes) catch return error.FrameTooLarge;
+            const bytes = std.math.mul(u32, @intCast(slot_count), 8) catch return error.FrameTooLarge;
+            const new_next = std.math.add(u32, self.next_slot, bytes) catch return error.FrameTooLarge;
             if (new_next > self.frame_size) return error.FrameTooLarge;
             const base_slot = self.next_slot;
             self.next_slot = new_next;

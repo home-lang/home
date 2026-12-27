@@ -165,7 +165,7 @@ pub const ComprehensionClause = struct {
         };
     }
 
-    pub fn deinit(self: *ComprehensionClause, allocator: std.mem.Allocator) void {
+    pub fn deinit(self: *const ComprehensionClause, allocator: std.mem.Allocator) void {
         allocator.free(self.variable);
         allocator.destroy(self.iterable);
     }
