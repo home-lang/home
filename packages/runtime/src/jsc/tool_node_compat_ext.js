@@ -3363,7 +3363,40 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const sock = net.connect(port, host);
         this._sock = sock;
         let upgraded = false;
-        let buf = Buffer.alloc(0);
+        let rxChunks = [];
+        let rxLen = 0;
+        const compactRx = () => {
+          if (rxChunks.length === 0) return Buffer.alloc(0);
+          if (rxChunks.length === 1) return rxChunks[0];
+          const flat = Buffer.concat(rxChunks, rxLen);
+          rxChunks = [flat];
+          return flat;
+        };
+        const peekRxByte = (idx) => {
+          let rem = idx;
+          for (let i = 0; i < rxChunks.length; i++) {
+            const c = rxChunks[i];
+            if (rem < c.byteLength) return c[rem];
+            rem -= c.byteLength;
+          }
+          return 0;
+        };
+        const consumeRx = (n) => {
+          if (n <= 0) return;
+          if (n >= rxLen) { rxChunks = []; rxLen = 0; return; }
+          rxLen -= n;
+          let rem = n;
+          while (rem > 0 && rxChunks.length > 0) {
+            const head = rxChunks[0];
+            if (rem >= head.byteLength) {
+              rem -= head.byteLength;
+              rxChunks.shift();
+            } else {
+              rxChunks[0] = head.subarray(rem);
+              rem = 0;
+            }
+          }
+        };
 
         sock.on('connect', () => {
           const path = (u.pathname || '/') + (u.search || '');
@@ -3397,16 +3430,37 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
         let fragOpcode = 0;
         let fragChunks = [];
+        const expectedAccept = crypto.createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
 
         sock.on('data', (chunk) => {
-          buf = Buffer.concat([buf, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)]);
+          const piece = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          if (piece.byteLength > 0) {
+            rxChunks.push(piece);
+            rxLen += piece.byteLength;
+          }
           if (!upgraded) {
+            const buf = compactRx();
             const idx = buf.indexOf('\r\n\r\n');
             if (idx === -1) return;
             const head = buf.subarray(0, idx).toString('utf8');
-            buf = buf.subarray(idx + 4);
+            consumeRx(idx + 4);
             if (!head.startsWith('HTTP/1.1 101')) {
               runInWsScope(() => this._fail(new Error('WebSocket handshake failed')));
+              return;
+            }
+            const hdrLines = head.split('\r\n').slice(1);
+            let gotAccept = null;
+            for (const line of hdrLines) {
+              const colon = line.indexOf(':');
+              if (colon <= 0) continue;
+              const hk = line.slice(0, colon).trim().toLowerCase();
+              const hv = line.slice(colon + 1).trim();
+              if (hk === 'sec-websocket-accept') gotAccept = hv;
+              else if (hk === 'sec-websocket-protocol') this.protocol = hv;
+              else if (hk === 'sec-websocket-extensions') this.extensions = hv;
+            }
+            if (gotAccept !== expectedAccept) {
+              runInWsScope(() => this._fail(new Error('Invalid Sec-WebSocket-Accept header')));
               return;
             }
             upgraded = true;
@@ -3417,26 +3471,30 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               this.dispatchEvent(ev);
             });
           }
-          // Parse RFC 6455 frames
-          while (buf.byteLength >= 2) {
-            const b0 = buf[0], b1 = buf[1];
+          // Parse RFC 6455 frames in O(N) by only compacting once a complete frame has arrived
+          while (rxLen >= 2) {
+            const b0 = peekRxByte(0), b1 = peekRxByte(1);
             const fin = (b0 & 0x80) !== 0;
             const opcode = b0 & 0x0f;
             const masked = (b1 & 0x80) !== 0;
             let len = b1 & 0x7f;
             let off = 2;
             if (len === 126) {
-              if (buf.byteLength < 4) break;
-              len = (buf[2] << 8) | buf[3];
+              if (rxLen < 4) break;
+              len = (peekRxByte(2) << 8) | peekRxByte(3);
               off = 4;
             } else if (len === 127) {
-              if (buf.byteLength < 10) break;
-              len = Number(buf.readBigUInt64BE(2));
+              if (rxLen < 10) break;
+              let big = 0;
+              for (let k = 2; k < 10; k++) big = big * 256 + peekRxByte(k);
+              len = big;
               off = 10;
             }
             const maskLen = masked ? 4 : 0;
-            if (buf.byteLength < off + maskLen + len) break;
-            let payload = buf.subarray(off + maskLen, off + maskLen + len);
+            const frameTotal = off + maskLen + len;
+            if (rxLen < frameTotal) break;
+            const buf = compactRx();
+            let payload = buf.subarray(off + maskLen, frameTotal);
             if (masked) {
               const mask = buf.subarray(off, off + 4);
               const unmasked = Buffer.allocUnsafe(len);
@@ -3445,7 +3503,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             } else {
               payload = Buffer.from(payload);
             }
-            buf = buf.subarray(off + maskLen + len);
+            consumeRx(frameTotal);
             if (opcode === 0x8) {
               const code = payload.byteLength >= 2 ? ((payload[0] << 8) | payload[1]) : 1005;
               const reason = payload.byteLength > 2 ? payload.subarray(2).toString('utf8') : '';
@@ -15685,7 +15743,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       modMod.Module._nodeModulePaths = modMod._nodeModulePaths;
       modMod.Module._initPaths = modMod._initPaths;
       modMod.Module.globalPaths = modMod.globalPaths;
-      modMod.Module._stat = modMod._stat;
+      if (!Object.getOwnPropertyDescriptor(modMod.Module, '_stat') && Object.getOwnPropertyDescriptor(modMod, '_stat')) {
+        modMod.Module._stat = modMod._stat;
+      }
       modMod.Module.wrapper = modMod.wrapper;
       modMod.Module.wrap = modMod.wrap;
       if (typeof modMod.createRequire === 'function') modMod.Module.createRequire = modMod.createRequire;
@@ -26674,6 +26734,152 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       };
       builtins['zlib/iter'] = builtins['node:zlib/iter'] = zlibIterMod;
     }
+  }
+
+  // ---- Wave F91: node:crypto (generateKeyPair promisify.custom, hash, randomBytes/generatePrime range msg) & node:dgram lookup ----
+  if (builtins.crypto) {
+    const cr = builtins.crypto;
+    const promisifyCustom = (builtins.util && builtins.util.promisify && builtins.util.promisify.custom) || Symbol.for('nodejs.util.promisify.custom');
+    if (typeof cr.generateKeyPair === 'function' && !cr.generateKeyPair[promisifyCustom]) {
+      const origGenKeyPair = cr.generateKeyPair;
+      const customAsync = function generateKeyPairAsync(type, options) {
+        return new Promise((resolve, reject) => {
+          origGenKeyPair(type, options, (err, publicKey, privateKey) => {
+            if (err) reject(err);
+            else resolve({ publicKey, privateKey });
+          });
+        });
+      };
+      try {
+        Object.defineProperty(cr.generateKeyPair, promisifyCustom, {
+          value: customAsync,
+          configurable: true,
+          enumerable: false,
+          writable: true,
+        });
+      } catch {}
+    }
+    if (typeof cr.hash === 'function') {
+      const origHash = cr.hash.bind(cr);
+      const validHashEncs = new Set(['buffer', 'hex', 'base64', 'base64url', 'latin1', 'binary']);
+      cr.hash = function hash(algorithm, data, outputEncoding) {
+        if (typeof algorithm !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "algorithm" argument must be of type string.', TypeError);
+        }
+        if (typeof data !== 'string' && !ArrayBuffer.isView(data)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "data" argument must be of type string or an instance of Buffer, TypedArray, or DataView.', TypeError);
+        }
+        if (outputEncoding !== undefined && typeof outputEncoding !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "outputEncoding" argument must be of type string.', TypeError);
+        }
+        if (typeof outputEncoding === 'string' && !validHashEncs.has(outputEncoding)) {
+          throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'outputEncoding' is invalid. Received '${outputEncoding}'`, TypeError);
+        }
+        return origHash(algorithm, data, outputEncoding);
+      };
+    }
+    const normRangeAnd = (fn) => function(...args) {
+      try {
+        return fn.apply(this, args);
+      } catch (err) {
+        if (err && err.code === 'ERR_OUT_OF_RANGE' && typeof err.message === 'string') {
+          if (err.message.includes(' && <= ')) {
+            err.message = err.message.replace(' && <= ', ' and <= ');
+          }
+          if (/Received [+-]?\d+_\d+/.test(err.message)) {
+            err.message = err.message.replace(/Received ([+-]?\d+(?:_\d+)+)/, (_, n) => `Received ${n.replace(/_/g, '')}`);
+          }
+        }
+        throw err;
+      }
+    };
+    if (typeof cr.randomBytes === 'function') cr.randomBytes = normRangeAnd(cr.randomBytes.bind(cr));
+    if (typeof cr.randomInt === 'function') cr.randomInt = normRangeAnd(cr.randomInt.bind(cr));
+    for (const aliasName of ['pseudoRandomBytes', 'prng', 'rng']) {
+      const fn = typeof cr[aliasName] === 'function'
+        ? normRangeAnd(cr[aliasName].bind(cr))
+        : (typeof cr.randomBytes === 'function' ? cr.randomBytes : null);
+      if (fn) {
+        try {
+          Object.defineProperty(cr, aliasName, {
+            value: fn,
+            configurable: true,
+            enumerable: false,
+            writable: true,
+          });
+        } catch {}
+      }
+    }
+    if (typeof cr.randomFillSync === 'function') cr.randomFillSync = normRangeAnd(cr.randomFillSync.bind(cr));
+    if (typeof cr.randomFill === 'function') cr.randomFill = normRangeAnd(cr.randomFill.bind(cr));
+    if (typeof cr.generatePrimeSync === 'function') cr.generatePrimeSync = normRangeAnd(cr.generatePrimeSync.bind(cr));
+    if (typeof cr.generatePrime === 'function') cr.generatePrime = normRangeAnd(cr.generatePrime.bind(cr));
+    for (const fnName of ['createCipheriv', 'createDecipheriv']) {
+      if (typeof cr[fnName] === 'function') {
+        const origFn = cr[fnName].bind(cr);
+        cr[fnName] = function(...args) {
+          const inst = origFn(...args);
+          if (inst && typeof inst.update === 'function') {
+            const origUpdate = inst.update.bind(inst);
+            inst.update = function(...uArgs) {
+              try {
+                return origUpdate(...uArgs);
+              } catch (err) {
+                if (err && typeof err.message === 'string' && /The argument 'outputEncoding' cannot be changed/.test(err.message)) {
+                  err.message = 'Cannot change encoding';
+                }
+                throw err;
+              }
+            };
+          }
+          if (inst && typeof inst.final === 'function') {
+            const origFinal = inst.final.bind(inst);
+            inst.final = function(...fArgs) {
+              try {
+                return origFinal(...fArgs);
+              } catch (err) {
+                if (err && typeof err.message === 'string' && /The argument 'outputEncoding' cannot be changed/.test(err.message)) {
+                  err.message = 'Cannot change encoding';
+                }
+                throw err;
+              }
+            };
+          }
+          return inst;
+        };
+      }
+    }
+  }
+
+  if (builtins.dgram && typeof builtins.dgram.createSocket === 'function') {
+    const dg = builtins.dgram;
+    const origCreateSocket = dg.createSocket.bind(dg);
+    const fmtDgRecv = (val) => {
+      if (val === null) return ' Received null';
+      if (val === undefined) return ' Received undefined';
+      if (typeof val === 'string') return ` Received type string ('${val}')`;
+      if (typeof val === 'number') return ` Received type number (${val})`;
+      if (typeof val === 'boolean') return ` Received type boolean (${val})`;
+      if (typeof val === 'symbol') return ` Received type symbol (${String(val)})`;
+      if (typeof val === 'function') return ` Received function ${val.name}`;
+      return ` Received an instance of ${(val && val.constructor && val.constructor.name) || 'Object'}`;
+    };
+    dg.createSocket = function createSocket(typeOrOpts, listener) {
+      if (typeOrOpts && typeof typeOrOpts === 'object') {
+        if (typeOrOpts.lookup !== undefined && typeof typeOrOpts.lookup !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "lookup" argument must be of type function.${fmtDgRecv(typeOrOpts.lookup)}`, TypeError);
+        }
+        if (typeOrOpts.lookup === undefined && builtins.dns && typeof builtins.dns.lookup === 'function') {
+          const patched = Object.assign({}, typeOrOpts, {
+            lookup(host, opts, cb) {
+              return builtins.dns.lookup(host, opts, cb);
+            },
+          });
+          return origCreateSocket(patched, listener);
+        }
+      }
+      return origCreateSocket(typeOrOpts, listener);
+    };
   }
 
   // Done.
