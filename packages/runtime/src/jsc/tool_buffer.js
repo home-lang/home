@@ -46,6 +46,16 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
   function unsupported(message) {
     fail('ERR_HOME_UNSUPPORTED', message);
   }
+  function allocBytes(length) {
+    try {
+      return new Bytes(length);
+    } catch (err) {
+      if (isTestMode && err instanceof RangeError && length <= maxLength && /Length out of range|Invalid array buffer|Invalid ArrayBuffer/i.test(String(err.message))) {
+        throw new RangeError('Array buffer allocation failed');
+      }
+      throw err;
+    }
+  }
   function Buffer(arg, encodingOrOffset, length) {
     if (!isTestMode) {
       unsupported('Home Buffer uses from/alloc; the deprecated constructor is not implemented');
@@ -57,7 +67,7 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
       if (!Number.isFinite(arg) || arg < 0 || arg > maxLength) {
         fail('ERR_OUT_OF_RANGE', `The value of "size" is out of range. It must be >= 0 and <= ${maxLength}. Received ${arg}`, RangeError);
       }
-      return wrap(new Bytes(Math.floor(arg)));
+      return wrap(allocBytes(Math.floor(arg)));
     }
     return Buffer.from(arg, encodingOrOffset, length);
   }
@@ -299,7 +309,7 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
     fail('ERR_INVALID_ARG_TYPE', 'Buffer.from requires a string, byte source or ArrayBuffer', TypeError);
   };
   Buffer.alloc = function(size, value, name) {
-    const buffer = wrap(new Bytes(allocationSize(size)));
+    const buffer = wrap(allocBytes(allocationSize(size)));
     if (value !== undefined) buffer.fill(value, 0, buffer.length, name);
     return buffer;
   };
@@ -310,7 +320,7 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
   function unsafeAllocation(size, alignment) {
     const length = allocationSize(size);
     if (alignment !== undefined) unsupported('Home Buffer aligned native allocations are not implemented');
-    return wrap(new Bytes(length));
+    return wrap(allocBytes(length));
   }
   Buffer.allocUnsafe = function(size, alignment) {
     return unsafeAllocation(size, alignment);

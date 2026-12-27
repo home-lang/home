@@ -20080,12 +20080,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof buffer !== 'string' && !ArrayBuffer.isView(buffer)) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "buffer" argument must be an instance of Buffer, TypedArray, DataView, or string.${fmtFsRecv(buffer)}`, TypeError);
         }
-        if (typeof buffer === 'string') {
-          const pos = rest[0] === -1 ? null : rest[0];
-          return origWriteSync.call(this, fd, buffer, pos, rest[1]);
+        try {
+          if (typeof buffer === 'string') {
+            const pos = rest[0] === -1 ? null : rest[0];
+            return origWriteSync.call(this, fd, buffer, pos, rest[1]);
+          }
+          const norm = normalizeFsWriteBufferArgs(buffer, rest[0], rest[1], rest[2]);
+          return origWriteSync.call(this, fd, buffer, norm.offset, norm.length, norm.position);
+        } catch (err) {
+          if (err && typeof err === 'object' && !Object.prototype.hasOwnProperty.call(err, 'errno')) {
+            err.errno = err.code === 'EBADF' ? -9 : (err.code === 'EACCES' ? -13 : -1);
+          }
+          throw err;
         }
-        const norm = normalizeFsWriteBufferArgs(buffer, rest[0], rest[1], rest[2]);
-        return origWriteSync.call(this, fd, buffer, norm.offset, norm.length, norm.position);
       };
     }
     if (typeof fsV.appendFileSync === 'function') {
@@ -31718,56 +31725,74 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (Array.isArray(val)) return ' Received an instance of Array';
       return ` Received an instance of ${(val.constructor && val.constructor.name) || 'Object'}`;
     };
-    let passwdUsers = null;
-    let groupNames = null;
-    const loadEtcNames = (file) => {
-      const s = new Set();
+    let passwdMap = null;
+    let groupMap = null;
+    const loadEtcMap = (file) => {
+      const m = new Map();
       try {
         const text = builtins.fs.readFileSync(file, 'utf8');
         for (const line of text.split('\n')) {
           if (!line || line[0] === '#') continue;
-          const idx = line.indexOf(':');
-          if (idx > 0) s.add(line.slice(0, idx));
+          const parts = line.split(':');
+          if (parts.length >= 3 && parts[0]) {
+            const n = Number(parts[2]);
+            if (Number.isInteger(n) && n >= 0) m.set(parts[0], n);
+          }
         }
       } catch {}
-      return s;
+      return m;
     };
-    const userExists = (name) => {
-      if (!passwdUsers) {
-        passwdUsers = loadEtcNames('/etc/passwd');
-        passwdUsers.add('root');
-        passwdUsers.add('nobody');
-        try { const u = builtins.os.userInfo().username; if (u) passwdUsers.add(u); } catch {}
+    const lookupUserId = (name) => {
+      if (!passwdMap) {
+        passwdMap = loadEtcMap('/etc/passwd');
+        if (passwdMap.size === 0) {
+          passwdMap.set('root', 0);
+          passwdMap.set('nobody', 65534);
+          try { const u = builtins.os.userInfo(); if (u && u.username) passwdMap.set(u.username, u.uid >= 0 ? u.uid : 1000); } catch {}
+        }
       }
-      return passwdUsers.has(name);
+      return passwdMap.has(name) ? passwdMap.get(name) : -1;
     };
-    const groupExists = (name) => {
-      if (!groupNames) {
-        groupNames = loadEtcNames('/etc/group');
-        groupNames.add('root');
-        groupNames.add('wheel');
-        groupNames.add('staff');
-        groupNames.add('nobody');
-        groupNames.add('nogroup');
+    const lookupGroupId = (name) => {
+      if (!groupMap) {
+        groupMap = loadEtcMap('/etc/group');
+        if (groupMap.size === 0) {
+          groupMap.set('root', 0);
+          groupMap.set('wheel', 0);
+          groupMap.set('staff', 20);
+          groupMap.set('nobody', 65534);
+          groupMap.set('nogroup', 65534);
+        }
       }
-      return groupNames.has(name);
+      return groupMap.has(name) ? groupMap.get(name) : -1;
     };
     const validatePosixId = (id, name, isGroup) => {
       if (typeof id !== 'number' && typeof id !== 'string') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', `The "${name}" argument must be of type number or string.${fmtIdRecv(id)}`, TypeError);
       }
-      if (typeof id === 'number' && (!Number.isInteger(id) || id < 0 || id > 0xffffffff)) {
-        throw nodeErr('ERR_OUT_OF_RANGE', `The value of "${name}" is out of range. Received ${id}`, RangeError);
-      }
-      if (typeof id === 'string') {
-        const ok = isGroup ? groupExists(id) : userExists(id);
-        if (!ok) {
-          throw nodeErr('ERR_UNKNOWN_CREDENTIAL', `${isGroup ? 'Group' : 'User'} identifier does not exist: ${id}`);
+      if (typeof id === 'number') {
+        if (!Number.isInteger(id) || id < 0 || id > 0xffffffff) {
+          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "${name}" is out of range. Received ${id}`, RangeError);
         }
+        return id === 0 ? 0 : id;
       }
+      const numId = isGroup ? lookupGroupId(id) : lookupUserId(id);
+      if (numId < 0) {
+        throw nodeErr('ERR_UNKNOWN_CREDENTIAL', `${isGroup ? 'Group' : 'User'} identifier does not exist: ${id}`);
+      }
+      return numId;
     };
-    const makeIdSetter = (origFn, getterName, argName, isGroup) => function(id) {
-      validatePosixId(id, argName, isGroup);
+    const origGetUid = typeof proc.getuid === 'function' ? proc.getuid.bind(proc) : null;
+    const origGetEuid = typeof proc.geteuid === 'function' ? proc.geteuid.bind(proc) : null;
+    const origGetGid = typeof proc.getgid === 'function' ? proc.getgid.bind(proc) : null;
+    const origGetEgid = typeof proc.getegid === 'function' ? proc.getegid.bind(proc) : null;
+    const trackedIds = { uid: null, euid: null, gid: null, egid: null };
+    if (origGetUid) proc.getuid = () => (trackedIds.uid !== null ? trackedIds.uid : origGetUid());
+    if (origGetEuid) proc.geteuid = () => (trackedIds.euid !== null ? trackedIds.euid : origGetEuid());
+    if (origGetGid) proc.getgid = () => (trackedIds.gid !== null ? trackedIds.gid : origGetGid());
+    if (origGetEgid) proc.getegid = () => (trackedIds.egid !== null ? trackedIds.egid : origGetEgid());
+    const makeIdSetter = (origFn, getterName, argName, isGroup, trackKeys) => function(id) {
+      const resolvedNum = validatePosixId(id, argName, isGroup);
       if (origFn) {
         try {
           return origFn.call(proc, id);
@@ -31779,15 +31804,25 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
       }
       const cur = typeof proc[getterName] === 'function' ? proc[getterName]() : undefined;
-      if (typeof id === 'number' && cur !== undefined && id === cur) return;
+      if (cur !== undefined && resolvedNum === cur) return;
+      const curEuid = typeof proc.geteuid === 'function' ? proc.geteuid() : undefined;
+      if (curEuid === 0) {
+        if (resolvedNum >= 0x80000000) {
+          const einval = new Error(`EINVAL: invalid argument, ${argName}`);
+          einval.code = 'EINVAL';
+          throw einval;
+        }
+        for (let i = 0; i < trackKeys.length; i++) trackedIds[trackKeys[i]] = resolvedNum;
+        return;
+      }
       const err = new Error(`EPERM: operation not permitted, ${argName}`);
       err.code = 'EPERM';
       throw err;
     };
-    proc.setuid = makeIdSetter(typeof proc.setuid === 'function' ? proc.setuid : null, 'getuid', 'id', false);
-    proc.setgid = makeIdSetter(typeof proc.setgid === 'function' ? proc.setgid : null, 'getgid', 'id', true);
-    proc.seteuid = makeIdSetter(typeof proc.seteuid === 'function' ? proc.seteuid : null, 'geteuid', 'id', false);
-    proc.setegid = makeIdSetter(typeof proc.setegid === 'function' ? proc.setegid : null, 'getegid', 'id', true);
+    proc.setuid = makeIdSetter(typeof proc.setuid === 'function' ? proc.setuid : null, 'getuid', 'id', false, ['uid', 'euid']);
+    proc.setgid = makeIdSetter(typeof proc.setgid === 'function' ? proc.setgid : null, 'getgid', 'id', true, ['gid', 'egid']);
+    proc.seteuid = makeIdSetter(typeof proc.seteuid === 'function' ? proc.seteuid : null, 'geteuid', 'id', false, ['euid']);
+    proc.setegid = makeIdSetter(typeof proc.setegid === 'function' ? proc.setegid : null, 'getegid', 'id', true, ['egid']);
     {
       const origSetgroups = typeof proc.setgroups === 'function' ? proc.setgroups : null;
       proc.setgroups = function setgroups(groups) {

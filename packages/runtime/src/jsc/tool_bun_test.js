@@ -1157,10 +1157,16 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     }
     return Home.mockModule(specifier, resolveMockCallerPath(), factory);
   };
+  const wrappedSpyOn = function spyOn(obj, prop) {
+    const spy = baseMocks.spyOn(obj, prop);
+    createdMocks.add(spy);
+    return spy;
+  };
   wrappedMock.restore = function restore() {
     for (const m of createdMocks) {
       if (m && typeof m.mockRestore === 'function') m.mockRestore();
     }
+    createdMocks.clear();
   };
   wrappedMock.clearAllMocks = function clearAllMocks() {
     for (const m of createdMocks) {
@@ -1239,7 +1245,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
 
   const jestApi = {
     fn: wrappedMock,
-    spyOn: baseMocks.spyOn,
+    spyOn: wrappedSpyOn,
     clearAllMocks: wrappedMock.clearAllMocks,
     resetAllMocks() {
       for (const m of createdMocks) {
@@ -1671,7 +1677,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
 
   return {
     mock: wrappedMock,
-    spyOn: baseMocks.spyOn,
+    spyOn: wrappedSpyOn,
     jest: jestApi,
     vi: jestApi,
     describe,

@@ -3670,6 +3670,11 @@
           sig = lastKillSig.name;
           record._exitCode = null;
           record._signalCode = sig;
+        } else if (sig === null && cmd === process.execPath && (code === 130 || code === 143)) {
+          sig = code === 130 ? 'SIGINT' : 'SIGTERM';
+          code = null;
+          record._exitCode = null;
+          record._signalCode = sig;
         }
         ee.exitCode = code;
         ee.signalCode = sig;
