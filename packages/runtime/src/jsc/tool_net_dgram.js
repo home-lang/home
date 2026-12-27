@@ -1162,6 +1162,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       return this;
     }
 
+    get timeout() { return this._timeoutMs > 0 ? this._timeoutMs : undefined; }
     setTimeout(msecs, cb) {
       if (msecs !== undefined && typeof msecs !== 'number') {
         throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "msecs" argument must be of type number.${fmtNetReceived(msecs)}`, TypeError);

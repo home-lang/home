@@ -2226,7 +2226,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         throw makeErr('ERR_INVALID_ARG_TYPE', `The "options.createConnection" property must be of type function.${fmtHttpReceived(opts.createConnection)}`, TypeError);
       }
       if (opts.timeout !== undefined && typeof opts.timeout !== 'number') {
-        throw makeErr('ERR_INVALID_ARG_TYPE', `The "options.timeout" property must be of type number.${fmtHttpReceived(opts.timeout)}`, TypeError);
+        throw makeErr('ERR_INVALID_ARG_TYPE', `The "timeout" argument must be of type number.${fmtHttpReceived(opts.timeout)}`, TypeError);
       }
       this._createConnection = opts.createConnection || (this._agent ? this._agent.createConnection.bind(this._agent) : net.createConnection);
       this._maxHeaderSize = typeof opts.maxHeaderSize === 'number' ? opts.maxHeaderSize : httpMod.maxHeaderSize;
@@ -3028,12 +3028,18 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       const emitErr = err || (this.socket && !this._responseEmitted && !this.aborted ? makeErr('ECONNRESET', 'socket hang up') : null);
       if (emitErr && !this.errored) this.errored = emitErr;
       if (this.socket) {
-        if (this._sockOnClose) { this.socket.removeListener('close', this._sockOnClose); this._sockOnClose = null; }
-        if (this._sockOnErr) { this.socket.removeListener('error', this._sockOnErr); this._sockOnErr = null; }
-        if (this._sockOnData) { this.socket.removeListener('data', this._sockOnData); this._sockOnData = null; }
-        if (this._sockOnEnd) { this.socket.removeListener('end', this._sockOnEnd); this._sockOnEnd = null; }
-        if (this._agent && this._agentKey) this._agent.removeSocket(this.socket, this._connOpts);
-        if (!this.socket.destroyed) this.socket.destroy();
+        const sock = this.socket;
+        if (this._sockOnClose) { sock.removeListener('close', this._sockOnClose); this._sockOnClose = null; }
+        if (this._sockOnErr) { sock.removeListener('error', this._sockOnErr); this._sockOnErr = null; }
+        if (this._sockOnData) { sock.removeListener('data', this._sockOnData); this._sockOnData = null; }
+        if (this._sockOnEnd) { sock.removeListener('end', this._sockOnEnd); this._sockOnEnd = null; }
+        if (this._agent && this._agentKey) {
+          const agent = this._agent;
+          const connOpts = this._connOpts;
+          if (sock.destroyed) queueMicrotask(() => agent.removeSocket(sock, connOpts));
+          else sock.once('close', () => agent.removeSocket(sock, connOpts));
+        }
+        if (!sock.destroyed) sock.destroy();
       }
       const sched = (globalThis.process && typeof globalThis.process.nextTick === 'function') ? globalThis.process.nextTick : queueMicrotask;
       sched(() => {

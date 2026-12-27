@@ -2936,7 +2936,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (!res || res.error) {
         const code = (res && res.error) || 'EIO';
         const syscall = (res && res.syscall) || 'scandir';
-        const err = new Error(`${code}: ${syscall} '${pathStr}'`);
+        const errDescMap = {
+          ENOTDIR: 'not a directory',
+          ENOENT: 'no such file or directory',
+          EACCES: 'permission denied',
+          EPERM: 'operation not permitted',
+          EISDIR: 'illegal operation on a directory',
+        };
+        const desc = errDescMap[code];
+        const err = new Error(desc ? `${code}: ${desc}, ${syscall} '${pathStr}'` : `${code}: ${syscall} '${pathStr}'`);
         err.code = code;
         err.syscall = syscall;
         err.path = pathStr;
@@ -3019,24 +3027,28 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof opts === 'function') { cb = opts; opts = undefined; }
         if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
         const pathStr = toPath(p);
-        validateReaddirOpts(opts);
-        if (shouldUseRawReaddir(opts)) {
+        const optsSnap = (opts && typeof opts === 'object') ? Object.assign({}, opts) : opts;
+        validateReaddirOpts(optsSnap);
+        if (shouldUseRawReaddir(optsSnap)) {
           queueMicrotask(() => {
-            try { cb(null, runNativeReaddirRaw(p, opts)); }
+            try { cb(null, runNativeReaddirRaw(p, optsSnap)); }
             catch (err) { cb(err); }
           });
           return;
         }
-        return origReaddir.call(this, pathStr, opts, cb);
+        return origReaddir.call(this, pathStr, optsSnap, cb);
       }, origReaddir);
     }
     if (fs.promises && typeof fs.promises.readdir === 'function') {
       const origPReaddir = fs.promises.readdir;
-      fs.promises.readdir = async function readdir(p, opts) {
-        const pathStr = toPath(p);
-        validateReaddirOpts(opts);
-        if (shouldUseRawReaddir(opts)) return runNativeReaddirRaw(p, opts);
-        return origPReaddir.call(this, pathStr, opts);
+      fs.promises.readdir = function readdir(p, opts) {
+        const optsSnap = (opts && typeof opts === 'object') ? Object.assign({}, opts) : opts;
+        return (async () => {
+          const pathStr = toPath(p);
+          validateReaddirOpts(optsSnap);
+          if (shouldUseRawReaddir(optsSnap)) return runNativeReaddirRaw(p, optsSnap);
+          return origPReaddir.call(this, pathStr, optsSnap);
+        })();
       };
     }
 
