@@ -92,30 +92,30 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     return cachedDateStr;
   }
 
-  function validateHeaderName(name) {
+  function validateHeaderName(name, label = 'Header') {
     if (typeof name !== 'string' || !name.length) {
-      throw makeErr('ERR_INVALID_HTTP_TOKEN', `Header name must be a valid HTTP token ["${name}"]`, TypeError);
+      throw makeErr('ERR_INVALID_HTTP_TOKEN', `${label} name must be a valid HTTP token ["${name}"]`, TypeError);
     }
     for (let i = 0; i < name.length; i++) {
       const c = name.charCodeAt(i);
       if (c >= 128 || !TOKEN_CHAR[c]) {
-        throw makeErr('ERR_INVALID_HTTP_TOKEN', `Header name must be a valid HTTP token ["${name}"]`, TypeError);
+        throw makeErr('ERR_INVALID_HTTP_TOKEN', `${label} name must be a valid HTTP token ["${name}"]`, TypeError);
       }
     }
   }
 
-  function validateHeaderValue(name, value) {
+  function validateHeaderValue(name, value, label = 'header') {
     if (value === undefined) {
-      throw makeErr('ERR_HTTP_INVALID_HEADER_VALUE', `Invalid value "undefined" for header "${name}"`, TypeError);
+      throw makeErr('ERR_HTTP_INVALID_HEADER_VALUE', `Invalid value "undefined" for ${label} "${name}"`, TypeError);
     }
     if (Array.isArray(value)) {
       for (let i = 0; i < value.length; i++) {
         if (hasInvalidHeaderChar(String(value[i]))) {
-          throw makeErr('ERR_INVALID_CHAR', `Invalid character in header content ["${name}"]`, TypeError);
+          throw makeErr('ERR_INVALID_CHAR', `Invalid character in ${label} content ["${name}"]`, TypeError);
         }
       }
     } else if (hasInvalidHeaderChar(String(value))) {
-      throw makeErr('ERR_INVALID_CHAR', `Invalid character in header content ["${name}"]`, TypeError);
+      throw makeErr('ERR_INVALID_CHAR', `Invalid character in ${label} content ["${name}"]`, TypeError);
     }
   }
 
@@ -233,7 +233,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       this._closed = false;
       this._errored = null;
       this._readableEnded = false;
-      this._readableHighWaterMark = (globalThis.process && globalThis.process.platform === 'win32') ? 16 * 1024 : 64 * 1024;
+      this._readableHighWaterMark = (socket && typeof socket.readableHighWaterMark === 'number')
+        ? socket.readableHighWaterMark
+        : ((globalThis.process && globalThis.process.platform === 'win32') ? 16 * 1024 : 64 * 1024);
       this._didRead = false;
       this._chunks = [];
       this._encoding = null;
@@ -526,7 +528,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       this.finished = false;
       this._destroyed = false;
       this._closed = false;
-      this._errored = null;
+      this._errored = undefined;
       this.writableObjectMode = false;
       this.outputData = [];
       this.outputSize = 0;
@@ -757,23 +759,23 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       }
       if (Array.isArray(headers)) {
         for (let i = 0; i + 1 < headers.length; i += 2) {
-          validateHeaderName(headers[i]);
-          validateHeaderValue(headers[i], headers[i + 1]);
+          validateHeaderName(headers[i], 'Trailer');
+          validateHeaderValue(headers[i], headers[i + 1], 'trailer');
           this._trailers.push([headers[i], String(headers[i + 1])]);
         }
         return;
       }
       if (headers instanceof Map || (typeof globalThis.Headers === 'function' && headers instanceof globalThis.Headers)) {
         for (const [k, v] of headers.entries()) {
-          validateHeaderName(k);
-          validateHeaderValue(k, v);
+          validateHeaderName(k, 'Trailer');
+          validateHeaderValue(k, v, 'trailer');
           this._trailers.push([k, String(v)]);
         }
         return;
       }
       for (const [k, v] of Object.entries(headers)) {
-        validateHeaderName(k);
-        validateHeaderValue(k, v);
+        validateHeaderName(k, 'Trailer');
+        validateHeaderValue(k, v, 'trailer');
         this._trailers.push([k, String(v)]);
       }
     }
@@ -1176,6 +1178,10 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     end(chunk, encoding, cb) {
       if (typeof chunk === 'function') { cb = chunk; chunk = undefined; encoding = undefined; }
       else if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
+      if (this.destroyed) {
+        if (typeof cb === 'function') queueMicrotask(() => cb());
+        return this;
+      }
       if (chunk !== undefined && chunk !== null && typeof chunk !== 'string' && !ArrayBuffer.isView(chunk)) {
         throw makeErr('ERR_INVALID_ARG_TYPE', 'The "chunk" argument must be of type string or an instance of Buffer or Uint8Array.', TypeError);
       }
