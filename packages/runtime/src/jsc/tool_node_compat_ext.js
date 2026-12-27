@@ -27302,6 +27302,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return this;
       }
       _flushData() {
+        if (this.session && this.session.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_CLIENT && !this._headersSentToWire) {
+          return true;
+        }
         const maxFrame = this.session.remoteSettings.maxFrameSize || 16384;
         while (this._pendingWrites.length > 0) {
           const avail = Math.min(this.remoteWindowSize, this.session.remoteWindowSize);
@@ -28279,6 +28282,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             }
           });
           this._sendFrame(FRAME_HEADERS, flags, id, hdrBlock);
+          if (stream._pendingWrites.length > 0 || (stream._endRequested && !stream._sentEndData)) {
+            stream._flushData();
+          }
         };
         const maxConc = (this.remoteSettings && typeof this.remoteSettings.maxConcurrentStreams === 'number')
           ? this.remoteSettings.maxConcurrentStreams
@@ -28287,7 +28293,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (inFlightOut >= maxConc) {
           if (!this._pendingOutRequests) this._pendingOutRequests = [];
           this._pendingOutRequests.push(sendHeadersNow);
-        } else if (this._processingFrames) {
+        } else if (this._processingFrames || (this._rawSocket && this._rawSocket.connecting)) {
           stream._slotReserved = true;
           this._scheduledOutStreams = (this._scheduledOutStreams || 0) + 1;
           queueMicrotask(sendHeadersNow);
