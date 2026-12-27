@@ -12485,6 +12485,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
     }
 
+    function fmtFsRecv(val) {
+      if (val === undefined) return ' Received undefined';
+      if (val === null) return ' Received null';
+      if (typeof val === 'string') return ` Received type string ('${val}')`;
+      if (typeof val === 'number' || typeof val === 'boolean' || typeof val === 'bigint') return ` Received type ${typeof val} (${typeof val === 'bigint' ? `${val}n` : val})`;
+      if (typeof val === 'symbol') return ` Received type symbol (${String(val)})`;
+      if (typeof val === 'function') return ` Received function ${val.name}`;
+      if (Array.isArray(val)) return ' Received an instance of Array';
+      return ` Received an instance of ${(val && val.constructor && val.constructor.name) || 'Object'}`;
+    }
+
     function ReadStream(filePath, options) {
       if (!(this instanceof ReadStream)) return new ReadStream(filePath, options);
       const opts = copyFsStreamOpts(options);
@@ -12515,9 +12526,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (handleObj) {
           throw nodeErr('ERR_METHOD_NOT_IMPLEMENTED', 'The FileHandle with fs method is not implemented', Error);
         }
-        if (typeof customFs !== 'object') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.fs" property must be of type object.', TypeError);
-        if (fdNum === null && typeof customFs.open !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.fs.open" property must be of type function.', TypeError);
-        if (typeof customFs.read !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.fs.read" property must be of type function.', TypeError);
+        if (typeof customFs !== 'object') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.fs" property must be of type object.${fmtFsRecv(customFs)}`, TypeError);
+        if (fdNum === null && typeof customFs.open !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.fs.open" property must be of type function.${fmtFsRecv(customFs.open)}`, TypeError);
+        if (customFs.close !== undefined && typeof customFs.close !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.fs.close" property must be of type function.${fmtFsRecv(customFs.close)}`, TypeError);
+        if (typeof customFs.read !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.fs.read" property must be of type function.${fmtFsRecv(customFs.read)}`, TypeError);
       }
       this.path = fdNum !== null && (filePath === null || filePath === undefined) ? undefined : normalizeFsPath(filePath);
       this.fd = fdNum;
@@ -12702,9 +12714,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
       }
       if (customFs) {
-        if (typeof customFs !== 'object') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.fs" property must be of type object.', TypeError);
-        if (fdNum === null && typeof customFs.open !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.fs.open" property must be of type function.', TypeError);
-        if (typeof customFs.write !== 'function' && typeof customFs.writev !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.fs.write" property must be of type function.', TypeError);
+        if (typeof customFs !== 'object') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.fs" property must be of type object.${fmtFsRecv(customFs)}`, TypeError);
+        if (fdNum === null && typeof customFs.open !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.fs.open" property must be of type function.${fmtFsRecv(customFs.open)}`, TypeError);
+        if (customFs.close !== undefined && typeof customFs.close !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.fs.close" property must be of type function.${fmtFsRecv(customFs.close)}`, TypeError);
+        if (typeof customFs.write !== 'function' && typeof customFs.writev !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.fs.write" property must be of type function.${fmtFsRecv(customFs.write)}`, TypeError);
+        if (customFs.writev !== undefined && typeof customFs.writev !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.fs.writev" property must be of type function.${fmtFsRecv(customFs.writev)}`, TypeError);
       }
       this.path = fdNum !== null && (filePath === null || filePath === undefined) ? undefined : normalizeFsPath(filePath);
       this.fd = fdNum;
@@ -20592,13 +20606,24 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const origRen = fs28.rename;
       fs28.rename = function rename(oldPath, newPath, cb) { assertPathArg(oldPath, 'oldPath'); assertPathArg(newPath, 'newPath'); return origRen.apply(this, arguments); };
     }
+    const assertNoRmdirRecursive = (opts) => {
+      if (opts && typeof opts === 'object' && opts.recursive) {
+        throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'options.recursive' is invalid. Received ${opts.recursive}`, TypeError);
+      }
+    };
     if (typeof fs28.rmdirSync === 'function') {
       const origRmdS = fs28.rmdirSync;
-      fs28.rmdirSync = function rmdirSync(p, opts) { assertPathArg(p, 'path'); return origRmdS.apply(this, arguments); };
+      fs28.rmdirSync = function rmdirSync(p, opts) { assertPathArg(p, 'path'); assertNoRmdirRecursive(opts); return origRmdS.apply(this, arguments); };
     }
     if (typeof fs28.rmdir === 'function') {
       const origRmd = fs28.rmdir;
-      fs28.rmdir = function rmdir(p, opts, cb) { assertPathArg(p, 'path'); return origRmd.apply(this, arguments); };
+      fs28.rmdir = function rmdir(p, opts, cb) { assertPathArg(p, 'path'); assertNoRmdirRecursive(opts); return origRmd.apply(this, arguments); };
+    }
+    if (fs28.promises && typeof fs28.promises.rmdir === 'function') {
+      const origRmdP = fs28.promises.rmdir;
+      fs28.promises.rmdir = async function rmdir(p, opts) { assertPathArg(p, 'path'); assertNoRmdirRecursive(opts); return origRmdP.apply(this, arguments); };
+      if (builtins['fs/promises']) builtins['fs/promises'].rmdir = fs28.promises.rmdir;
+      if (builtins['node:fs/promises']) builtins['node:fs/promises'].rmdir = fs28.promises.rmdir;
     }
 
     // realpath buffer encoding support

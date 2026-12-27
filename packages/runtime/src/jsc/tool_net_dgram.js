@@ -1110,8 +1110,18 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       });
     }
 
+    get _connecting() {
+      return this.connecting;
+    }
+
     write(chunk, encoding, cb) {
       if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
+      if (chunk === null) {
+        throw makeNodeError('ERR_STREAM_NULL_VALUES', 'May not write null values to stream', TypeError);
+      }
+      if (typeof chunk !== 'string' && !ArrayBuffer.isView(chunk)) {
+        throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "chunk" argument must be of type string, Buffer, TypedArray, or DataView.${fmtNetReceived(chunk)}`, TypeError);
+      }
       if (this.destroyed || this.writableEnded) {
         const err = makeNodeError('ERR_STREAM_WRITE_AFTER_END', 'write after end');
         if (typeof cb === 'function') queueMicrotask(() => cb(err));
