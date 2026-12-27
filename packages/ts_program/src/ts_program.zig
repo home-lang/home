@@ -18685,9 +18685,9 @@ test "Program: recompileChanged preserves unrelated files" {
     defer resolver.deinit();
     var p = Program.init(T.allocator, &resolver);
     defer p.deinit();
-    _ = try p.add("/a.ts", "let a = 1;");
-    _ = try p.add("/b.ts", "let b = 2;");
-    _ = try p.add("/c.ts", "let c = 3;");
+    _ = try p.add("/a.ts", "export let a = 1;");
+    _ = try p.add("/b.ts", "export let b = 2;");
+    _ = try p.add("/c.ts", "export let c = 3;");
     try p.compileAll(.{});
 
     // Touch only /b.ts.
@@ -18696,7 +18696,7 @@ test "Program: recompileChanged preserves unrelated files" {
     const b_source_owner = p.fileById(1).owner;
     const c_source_owner = p.fileById(2).owner;
     const original_name = p.fileById(1).compilation.?.interner.lookup("b").?;
-    _ = try p.updateSource("/b.ts", "let b = 999;");
+    _ = try p.updateSource("/b.ts", "export let b = 999;");
     try T.expectError(error.InvalidOwner, p.owners.source(b_source_owner));
     const paths = [_][]const u8{"/b.ts"};
     const recompiled = try p.recompileChanged(&paths, .{});
@@ -18716,6 +18716,26 @@ test "Program: recompileChanged preserves unrelated files" {
     try T.expect(b.compilation.?.interner.sharesStorageWith(&a_owner.interner));
     try T.expectEqual(original_name, b.compilation.?.interner.lookup("b").?);
     try T.expectEqual(b.id, b.compilation.?.module.file_id);
+}
+
+test "Program: recompileChanged rechecks every file after a global script changes" {
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+    defer resolver.deinit();
+    var p = Program.init(T.allocator, &resolver);
+    defer p.deinit();
+    _ = try p.add("/global.ts", "var shared: number = 1;");
+    const user = try p.add("/user.ts", "const n: number = shared;");
+    try p.compileAll(.{});
+    try T.expectEqual(@as(usize, 0), p.fileById(user).compilation.?.diagnostics.items.len);
+
+    _ = try p.updateSource("/global.ts", "var shared: string = '';");
+    const paths = [_][]const u8{"/global.ts"};
+    try T.expectEqual(@as(u32, 2), try p.recompileChanged(&paths, .{}));
+    const diagnostics = p.fileById(user).compilation.?.diagnostics.items;
+    try T.expectEqual(@as(usize, 1), diagnostics.len);
+    try T.expectEqual(@as(u32, 2322), diagnostics[0].code);
 }
 
 test "Program: source revisions recompile transitive importers" {
