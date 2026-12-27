@@ -1620,15 +1620,24 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       this._recvBufSize = opts.recvBufferSize || 65536;
       this._sendBufSize = opts.sendBufferSize || 65536;
       const self = this;
+      const defaultLookup = function lookup(address, callback) {
+        const lookupFn = self._lookup || (builtins.dns && typeof builtins.dns.lookup === 'function' ? builtins.dns.lookup : null);
+        if (lookupFn) {
+          lookupFn(address, self._family, (err, ip) => callback(err, ip || address));
+        } else {
+          queueMicrotask(() => callback(null, address));
+        }
+      };
+      const defaultSocketSend = function send(buf, off, len, port, addr) {
+        return native.udpSendTo(self._fd, buf, off, len, addr, port, self._family);
+      };
       const dgramHandle = {
         get fd() { return self._closed ? -1 : self._fd; },
-        lookup(address, callback) {
-          const lookupFn = self._lookup || (builtins.dns && typeof builtins.dns.lookup === 'function' ? builtins.dns.lookup : null);
-          if (lookupFn) {
-            lookupFn(address, self._family, (err, ip) => callback(err, ip || address));
-          } else {
-            queueMicrotask(() => callback(null, address));
-          }
+        lookup: defaultLookup,
+        _defaultLookup: defaultLookup,
+        socket: {
+          send: defaultSocketSend,
+          _defaultSend: defaultSocketSend,
         },
         bind(ip, port) {
           return parseJson(native.udpBind(self._fd, ip, port, self._family, self._dgramReuseAddr));
@@ -1832,7 +1841,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       const toDgramBuf = (val) => {
         if (typeof val === 'string' || ArrayBuffer.isView(val)) return toBytes(val);
         const rec = val === undefined ? 'undefined' : (val === null ? 'null' : `type ${typeof val} (${String(val)})`);
-        throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "buffer" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received ${rec}`, TypeError);
+        throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "buffer" argument must be of type string, Buffer, TypedArray, or DataView. Received ${rec}`, TypeError);
       };
 
       if (Array.isArray(msg)) {
@@ -1905,16 +1914,53 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         }
       }
 
-      const n = native.udpSendTo(this._fd, buf, off, len, targetAddr, this._connected ? 0 : targetPort, this._family);
-      scheduleBurst();
-      if (typeof n === 'number' && n < 0) {
-        const err = makeSysError(n, 'send', { address: targetAddr, port: targetPort });
+      const handle = this[kDgramStateSymbol] && this[kDgramStateSymbol].handle;
+      const reportSendErr = (err) => {
         if (typeof callback === 'function') queueMicrotask(() => callback(err));
         else queueMicrotask(() => this.emit('error', err));
-        return;
-      }
-      if (typeof callback === 'function') {
-        queueMicrotask(() => callback(null, typeof n === 'number' ? n : len));
+      };
+      const doActualSend = (resolvedAddr) => {
+        if (this._closed || this._fd < 0) {
+          reportSendErr(makeNodeError('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running'));
+          return;
+        }
+        let n;
+        try {
+          if (handle && handle.socket && typeof handle.socket.send === 'function') {
+            n = handle.socket.send(buf, off, len, this._connected ? 0 : targetPort, resolvedAddr);
+          } else {
+            n = native.udpSendTo(this._fd, buf, off, len, resolvedAddr, this._connected ? 0 : targetPort, this._family);
+          }
+        } catch (thrown) {
+          const e = thrown && typeof thrown === 'object' ? thrown : new Error(String(thrown));
+          if (e.address === undefined) e.address = resolvedAddr;
+          if (e.port === undefined) e.port = targetPort;
+          if (e.syscall && e.code) e.message = `${e.syscall} ${e.code} ${e.address}:${e.port}`;
+          reportSendErr(e);
+          return;
+        }
+        scheduleBurst();
+        if (typeof n === 'number' && n < 0) {
+          const err = makeSysError(n, 'send', { address: resolvedAddr, port: targetPort });
+          reportSendErr(err);
+          return;
+        }
+        if (typeof callback === 'function') {
+          queueMicrotask(() => callback(null, typeof n === 'number' ? n : len));
+        }
+      };
+      const hasCustomLookup = Boolean(handle && typeof handle.lookup === 'function' && handle.lookup !== handle._defaultLookup);
+      if (!this._connected && targetAddr && (hasCustomLookup || !this._isValidIpAddr(targetAddr))) {
+        handle.lookup(targetAddr, (err, ip) => {
+          if (err) {
+            if (typeof callback === 'function') callback(err);
+            else this.emit('error', err);
+            return;
+          }
+          doActualSend(ip || targetAddr);
+        });
+      } else {
+        doActualSend(targetAddr);
       }
     }
 
@@ -1992,7 +2038,8 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
     }
     setMulticastLoopback(flag) {
       if (this._closed || this._fd < 0) throw makeNodeError('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');
-      return Boolean(flag);
+      if (!this._bound) throw makeSysError('EBADF', 'setMulticastLoopback');
+      return flag;
     }
     setMulticastInterface(iface) {
       if (this._closed || this._fd < 0) throw makeNodeError('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');
