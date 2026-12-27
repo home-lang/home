@@ -25848,6 +25848,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             }
           }
           if (wireRaw && prefixRaw.length > 0) wireRaw = prefixRaw.concat(wireRaw);
+          if (Array.isArray(validated[sensitiveHeaders])) {
+            preservedSent[sensitiveHeaders] = validated[sensitiveHeaders].slice();
+          }
           stream.sentHeaders = preservedSent;
         } else {
           stream.sentHeaders = validated;
@@ -33148,7 +33151,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               return NGHTTP2_ERR_STRINGS[Number(code)] || `Unknown error (${code})`;
             },
             Http2Session: h2.Http2Session,
-            Http2Stream: h2.Http2Stream,
+            Http2Stream: class NativeHttp2StreamHandle {},
           };
         }
         if (name === 'util') {

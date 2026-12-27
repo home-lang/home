@@ -566,6 +566,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
       toBeGreaterThanOrEqual(n) { check(actual >= n, `Expected ${fmt(actual)} >= ${fmt(n)}`); },
       toBeLessThan(n) { check(actual < n, `Expected ${fmt(actual)} < ${fmt(n)}`); },
       toBeLessThanOrEqual(n) { check(actual <= n, `Expected ${fmt(actual)} <= ${fmt(n)}`); },
+      toBeWithin(start, end) { check(typeof actual === 'number' && actual >= start && actual < end, `Expected ${fmt(actual)} to be within [${fmt(start)}, ${fmt(end)})`); },
       toBeCloseTo(n, digits = 2) {
         const diff = Math.abs(actual - n);
         const tol = Math.pow(10, -digits) / 2;
@@ -646,6 +647,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
           if (typeof expected === 'string') ok = msg.includes(expected);
           else if (expected instanceof RegExp) ok = expected.test(msg);
           else if (typeof expected === 'function') ok = err instanceof expected;
+          else if (expected && expected[ASYM]) ok = Boolean(expected.match(err));
           else if (expected instanceof Error) ok = err === expected || (err instanceof expected.constructor && msg === expected.message);
           else if (expected && typeof expected === 'object') ok = matchSubset(err, expected);
           check(ok, `Expected thrown error (${msg}) to match ${fmt(expected)}`);

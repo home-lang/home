@@ -1412,8 +1412,13 @@ globalThis.__home_tool_inspect_factory = function(deps) {
       if (ArrayIsArray(val)) return utilStylize('[Array]', 'special', opts);
       if (isMapValue(val)) return utilStylize('[Map]', 'special', opts);
       if (isSetValue(val)) return utilStylize('[Set]', 'special', opts);
+      const proto = ObjectGetPrototypeOf(val);
+      const isEmpty = ObjectKeys(val).length === 0 && ObjectGetOwnPropertySymbols(val).length === 0;
+      if (proto === null) {
+        return isEmpty ? '[Object: null prototype] {}' : '[Object: null prototype]';
+      }
       const cn = getConstructorName(val) || 'Object';
-      if (cn === 'Object' && ObjectKeys(val).length === 0 && ObjectGetOwnPropertySymbols(val).length === 0) {
+      if (cn === 'Object' && isEmpty) {
         return '{}';
       }
       return utilStylize(`[${cn}]`, 'special', opts);
