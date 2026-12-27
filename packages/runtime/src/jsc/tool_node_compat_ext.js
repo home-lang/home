@@ -2995,6 +2995,25 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }, orig);
       }
     }
+    const STAT_PREDICATES = ['isFile', 'isDirectory', 'isSymbolicLink', 'isFIFO', 'isSocket', 'isBlockDevice', 'isCharacterDevice'];
+    const normalizeStatsEnum = (st) => {
+      if (!st || typeof st !== 'object') return st;
+      for (let i = 0; i < STAT_PREDICATES.length; i++) {
+        const k = STAT_PREDICATES[i];
+        if (Object.prototype.hasOwnProperty.call(st, k)) {
+          Object.defineProperty(st, k, { value: st[k], writable: true, enumerable: false, configurable: true });
+        }
+      }
+      return st;
+    };
+    for (const name of ['statSync', 'lstatSync']) {
+      if (typeof fs[name] === 'function') {
+        const origS = fs[name];
+        fs[name] = preserveProps(function(p, opts) {
+          return normalizeStatsEnum(origS.call(this, p, opts));
+        }, origS);
+      }
+    }
     for (const name of ['stat', 'lstat']) {
       if (typeof fs[name] === 'function') {
         const orig = fs[name];
@@ -3004,11 +3023,27 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             const rec = cb === undefined ? 'undefined' : (cb === null ? 'null' : `type ${typeof cb} (${String(cb)})`);
             throw nodeErr('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function. Received ${rec}`, TypeError);
           }
+          const signal = opts && typeof opts === 'object' ? opts.signal : undefined;
+          if (signal !== undefined) {
+            if (signal === null || typeof signal !== 'object' || typeof signal.aborted !== 'boolean') {
+              throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.signal" property must be an instance of AbortSignal.', TypeError);
+            }
+            if (signal.aborted) {
+              queueMicrotask(() => cb(makeFsAbortError(signal)));
+              return;
+            }
+          }
           const wantBig = Boolean(opts && typeof opts === 'object' && opts.bigint);
-          const clean = wantBig ? Object.assign({}, opts, { bigint: false }) : opts;
+          let clean = opts;
+          if (opts && typeof opts === 'object' && (wantBig || 'signal' in opts)) {
+            clean = Object.assign({}, opts);
+            if (wantBig) clean.bigint = false;
+            delete clean.signal;
+          }
           return orig.call(this, toPath(p), clean, (err, st) => {
+            if (signal && signal.aborted) return cb(makeFsAbortError(signal));
             if (err) return cb(err);
-            cb(null, wantBig ? toBigIntStats(st) : st);
+            cb(null, normalizeStatsEnum(wantBig ? toBigIntStats(st) : st));
           });
         }, orig);
       }
@@ -3018,11 +3053,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof fs.promises[name] === 'function') {
           const orig = fs.promises[name];
           fs.promises[name] = async function(p, opts) {
+            const signal = opts && typeof opts === 'object' ? opts.signal : undefined;
+            if (signal !== undefined) {
+              if (signal === null || typeof signal !== 'object' || typeof signal.aborted !== 'boolean') {
+                throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.signal" property must be an instance of AbortSignal.', TypeError);
+              }
+              if (signal.aborted) throw makeFsAbortError(signal);
+            }
             const wantBig = Boolean(opts && typeof opts === 'object' && opts.bigint);
             const clean = opts && typeof opts === 'object' ? Object.assign({}, opts, { bigint: false }) : undefined;
-            if (clean && 'throwIfNoEntry' in clean) delete clean.throwIfNoEntry;
+            if (clean) {
+              delete clean.throwIfNoEntry;
+              delete clean.signal;
+            }
             const res = await orig.call(this, toPath(p), name === 'stat' ? undefined : clean);
-            return wantBig ? toBigIntStats(res) : res;
+            if (signal && signal.aborted) throw makeFsAbortError(signal);
+            return normalizeStatsEnum(wantBig ? toBigIntStats(res) : res);
           };
         }
       }
@@ -21689,8 +21735,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (opts.privateKeyIdentifier !== undefined && opts.privateKeyIdentifier !== null && typeof opts.privateKeyIdentifier !== 'string') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.privateKeyIdentifier" property must be of type string.${tlsRecv(opts.privateKeyIdentifier)}`, TypeError);
         }
-        if (opts.sessionTimeout !== undefined && opts.sessionTimeout !== null && typeof opts.sessionTimeout !== 'number') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.sessionTimeout" property must be of type number.${tlsRecv(opts.sessionTimeout)}`, TypeError);
+        if (opts.sessionTimeout !== undefined && opts.sessionTimeout !== null) {
+          if (typeof opts.sessionTimeout !== 'number') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.sessionTimeout" property must be of type number.${tlsRecv(opts.sessionTimeout)}`, TypeError);
+          }
+          if (!Number.isInteger(opts.sessionTimeout) || opts.sessionTimeout < 0 || opts.sessionTimeout > 2147483647) {
+            throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.sessionTimeout" is out of range. It must be >= 0 && <= 2147483647. Received ${opts.sessionTimeout}`, RangeError);
+          }
         }
         if (opts.ticketKeys !== undefined && opts.ticketKeys !== null) {
           if (!ArrayBuffer.isView(opts.ticketKeys)) {
@@ -22059,6 +22110,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       constructor(socket, opts = {}) {
         super();
         opts = opts || {};
+        if (opts.SNICallback !== undefined && typeof opts.SNICallback !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.SNICallback" property must be of type function.${tlsRecv(opts.SNICallback)}`, TypeError);
+        }
         this.encrypted = true;
         this.authorized = opts.rejectUnauthorized === false ? false : Boolean(opts.authorized !== false);
         this.authorizationError = null;
@@ -22194,6 +22248,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         opts = opts || {};
         if (opts.handshakeTimeout !== undefined && typeof opts.handshakeTimeout !== 'number') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.handshakeTimeout" property must be of type number.${tlsRecv(opts.handshakeTimeout)}`, TypeError);
+        }
+        if (opts.SNICallback !== undefined && typeof opts.SNICallback !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.SNICallback" property must be of type function.${tlsRecv(opts.SNICallback)}`, TypeError);
         }
         if (opts.ALPNCallback !== undefined && opts.ALPNProtocols !== undefined) {
           throw nodeErr('ERR_TLS_ALPN_CALLBACK_WITH_PROTOCOLS', 'The ALPNCallback and ALPNProtocols options cannot be used together', TypeError);
@@ -22331,7 +22388,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "keys" argument must be an instance of Buffer, TypedArray, or DataView.${tlsRecv(keys)}`, TypeError);
         }
         if (keys.byteLength !== 48) {
-          throw new TypeError(`Ticket keys length must be 48 bytes`);
+          throw new TypeError('Session ticket keys must be a 48-byte buffer');
         }
         this._ticketKeys = Buffer.from(keys.buffer, keys.byteOffset, keys.byteLength);
         this._ticketGeneration = (this._ticketGeneration || 1) + 1;
@@ -22904,7 +22961,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const c = certs[i];
         if (typeof c === 'string') next.push(c);
         else if (ArrayBuffer.isView(c)) next.push(Buffer.from(c.buffer, c.byteOffset, c.byteLength).toString('utf8'));
-        else throw nodeErr('ERR_INVALID_ARG_TYPE', 'Certificates must be strings or ArrayBufferViews.', TypeError);
+        else throw nodeErr('ERR_INVALID_ARG_TYPE', `The "certs[${i}]" argument must be of type string or an instance of ArrayBufferView.${tlsRecv(c)}`, TypeError);
       }
       defaultCACerts = Object.freeze(next);
     }

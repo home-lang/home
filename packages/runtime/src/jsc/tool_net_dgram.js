@@ -1251,7 +1251,22 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       return this;
     }
 
+    on(ev, fn) {
+      if (ev === 'data' && this._pauseOnConnectLocked) {
+        this._inDataListenerAttach = true;
+        try { return super.on(ev, fn); }
+        finally { this._inDataListenerAttach = false; }
+      }
+      return super.on(ev, fn);
+    }
+
+    addListener(ev, fn) {
+      return this.on(ev, fn);
+    }
+
     resume() {
+      if (this._inDataListenerAttach && this._pauseOnConnectLocked) return this;
+      this._pauseOnConnectLocked = false;
       this._paused = false;
       if (this._handle) this._handle.reading = true;
       super.resume();
@@ -1495,7 +1510,10 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         sock._server = this;
         if (this._noDelay) native.setOpt(info.fd, 'noDelay', 1);
         if (this._keepAlive) native.setOpt(info.fd, 'keepAlive', 1);
-        if (this._pauseOnConnect) sock._paused = true;
+        if (this._pauseOnConnect) {
+          sock._paused = true;
+          sock._pauseOnConnectLocked = true;
+        }
         sock._attachFd(info.fd, info);
         this._connections.add(sock);
         this.emit('connection', sock);
