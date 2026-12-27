@@ -76,22 +76,32 @@ pub const Context = struct {
     }
 
     pub fn get(self: *const Self, key: []const u8) ?Value {
-        // Support dot notation: user.name
-        if (std.mem.indexOfScalar(u8, key, '.')) |dot_idx| {
-            const first = key[0..dot_idx];
-            const rest = key[dot_idx + 1 ..];
-
-            if (self.data.get(first)) |val| {
-                if (val == .object) {
-                    if (val.object.get(rest)) |nested| {
-                        return nested;
-                    }
-                }
-            }
-        }
-
+        // Check exact key first (e.g. flat keys like "loop.index")
         if (self.data.get(key)) |val| {
             return val;
+        }
+
+        // Support multi-level dot notation: a.b.c
+        if (std.mem.indexOfScalar(u8, key, '.') != null) {
+            var it = std.mem.splitScalar(u8, key, '.');
+            const first = it.next() orelse return null;
+            if (self.data.get(first)) |root_val| {
+                // Once `first` is shadowed in the current scope, NEVER fall through to
+                // `self.parent` if a nested property is missing or `root_val` is not an object.
+                var current = root_val;
+                while (it.next()) |seg| {
+                    if (current == .object) {
+                        if (current.object.get(seg)) |nested| {
+                            current = nested;
+                        } else {
+                            return null;
+                        }
+                    } else {
+                        return null;
+                    }
+                }
+                return current;
+            }
         }
 
         if (self.parent) |p| {
@@ -114,10 +124,14 @@ pub const Context = struct {
 pub const Engine = struct {
     allocator: std.mem.Allocator,
     templates: std.StringHashMap([]const u8),
+    root_dir: ?[]const u8 = null,
     cache_enabled: bool = true,
     auto_escape: bool = true,
     max_include_depth: usize = 16,
     max_block_depth: usize = 64,
+    max_expansions: usize = 10_000,
+    max_output_bytes: usize = 16 * 1024 * 1024,
+    max_template_bytes: usize = 16 * 1024 * 1024,
 
     // Delimiters
     var_start: []const u8 = "{{",
@@ -128,6 +142,11 @@ pub const Engine = struct {
     comment_end: []const u8 = "#}",
 
     const Self = @This();
+
+    const RenderBudget = struct {
+        expansions: usize = 0,
+        output_bytes: usize = 0,
+    };
 
     pub fn init(allocator: std.mem.Allocator) Self {
         return .{
@@ -145,40 +164,96 @@ pub const Engine = struct {
         self.templates.deinit();
     }
 
-    /// Register a template by name
+    /// Register a template by name.
+    /// Duplicates name & content and reserves map capacity BEFORE removing/freeing
+    /// any previous entry so aliased keys cannot UAF and OOM never deletes existing entries.
     pub fn register(self: *Self, name: []const u8, content: []const u8) !void {
-        // Replacing a registered template should free the old key+value,
-        // otherwise StringHashMap.put keeps the old key and leaks both.
-        if (self.templates.fetchRemove(name)) |old| {
-            self.allocator.free(old.key);
-            self.allocator.free(old.value);
-        }
         const name_copy = try self.allocator.dupe(u8, name);
         errdefer self.allocator.free(name_copy);
         const content_copy = try self.allocator.dupe(u8, content);
         errdefer self.allocator.free(content_copy);
-        try self.templates.put(name_copy, content_copy);
-    }
+        try self.templates.ensureUnusedCapacity(1);
 
-    /// Load template from file
-    pub fn loadFile(self: *Self, name: []const u8, path: []const u8) !void {
-        const file = try fs.cwd().openFile(path, .{});
-        defer file.close();
-
-        const stat = try file.stat();
-        const size = std.math.cast(usize, stat.size) orelse return error.FileTooBig;
-        const content = try self.allocator.alloc(u8, size);
-        errdefer self.allocator.free(content);
-        const bytes_read = try file.preadAll(content, 0);
-        if (bytes_read != size) return error.UnexpectedEof;
-
-        if (self.templates.fetchRemove(name)) |old| {
+        if (self.templates.fetchRemove(name_copy)) |old| {
             self.allocator.free(old.key);
             self.allocator.free(old.value);
         }
+        self.templates.putAssumeCapacity(name_copy, content_copy);
+    }
+
+    fn isSafeTemplatePath(path: []const u8) bool {
+        if (path.len == 0) return false;
+        if (std.fs.path.isAbsolute(path)) return false;
+        if (path[0] == '/' or path[0] == '\\') return false;
+        if (path.len >= 2 and std.ascii.isAlphabetic(path[0]) and path[1] == ':') return false;
+        for (path) |c| {
+            if (c == 0) return false;
+        }
+        var it = std.mem.splitAny(u8, path, "/\\");
+        while (it.next()) |seg| {
+            if (std.mem.eql(u8, seg, "..")) return false;
+        }
+        return true;
+    }
+
+    fn isUnderRoot(root: []const u8, candidate: []const u8) bool {
+        if (std.mem.eql(u8, candidate, root)) return true;
+        if (!std.mem.startsWith(u8, candidate, root)) return false;
+        if (root.len == 0) return false;
+        if (std.fs.path.isSep(root[root.len - 1])) return true;
+        return candidate.len > root.len and std.fs.path.isSep(candidate[root.len]);
+    }
+
+    /// Load template from file (rejects absolute paths, path traversal, and symlink escapes outside `root_dir`).
+    pub fn loadFile(self: *Self, name: []const u8, path: []const u8) !void {
+        if (!isSafeTemplatePath(path)) return error.InvalidPath;
+
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const base_dir = self.root_dir orelse ".";
+        const canonical_root = std.Io.Dir.cwd().realPathFileAlloc(io, base_dir, self.allocator) catch return error.InvalidPath;
+        defer self.allocator.free(canonical_root);
+
+        const candidate = try std.fs.path.join(self.allocator, &.{ base_dir, path });
+        defer self.allocator.free(candidate);
+
+        const canonical_target = std.Io.Dir.cwd().realPathFileAlloc(io, candidate, self.allocator) catch |err| switch (err) {
+            error.FileNotFound => return error.FileNotFound,
+            else => return error.InvalidPath,
+        };
+        defer self.allocator.free(canonical_target);
+
+        if (!isUnderRoot(canonical_root, canonical_target)) return error.InvalidPath;
+
+        const file = try std.Io.Dir.openFileAbsolute(io, canonical_target, .{});
+        defer file.close(io);
+
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer buf.deinit(self.allocator);
+
+        var chunk: [4096]u8 = undefined;
+        var offset: u64 = 0;
+        while (true) {
+            const n = try file.readPositional(io, &.{&chunk}, offset);
+            if (n == 0) break;
+            if (buf.items.len > self.max_template_bytes or n > self.max_template_bytes - buf.items.len) {
+                return error.FileTooBig;
+            }
+            try buf.appendSlice(self.allocator, chunk[0..n]);
+            offset += n;
+        }
+
+        const content = try buf.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(content);
+
         const name_copy = try self.allocator.dupe(u8, name);
         errdefer self.allocator.free(name_copy);
-        try self.templates.put(name_copy, content);
+        try self.templates.ensureUnusedCapacity(1);
+
+        if (self.templates.fetchRemove(name_copy)) |old| {
+            self.allocator.free(old.key);
+            self.allocator.free(old.value);
+        }
+        self.templates.putAssumeCapacity(name_copy, content);
     }
 
     /// Render a template with context
@@ -189,7 +264,22 @@ pub const Engine = struct {
 
     /// Render a template string directly
     pub fn renderString(self: *Self, template: []const u8, ctx: *const Context) ![]const u8 {
-        return self.renderStringDepth(template, ctx, 0, 0);
+        var budget = RenderBudget{};
+        return self.renderStringDepth(template, ctx, 0, 0, &budget);
+    }
+
+    fn chargeOutput(self: *Self, budget: *RenderBudget, bytes: usize) !void {
+        if (bytes > self.max_output_bytes or budget.output_bytes > self.max_output_bytes - bytes) {
+            return error.MaxOutputSizeExceeded;
+        }
+        budget.output_bytes += bytes;
+    }
+
+    fn chargeExpansion(self: *Self, budget: *RenderBudget) !void {
+        if (budget.expansions >= self.max_expansions) {
+            return error.MaxExpansionsExceeded;
+        }
+        budget.expansions += 1;
     }
 
     fn renderStringDepth(
@@ -198,9 +288,17 @@ pub const Engine = struct {
         ctx: *const Context,
         include_depth: usize,
         block_depth: usize,
+        budget: *RenderBudget,
     ) anyerror![]const u8 {
+        if (self.var_start.len == 0 or self.var_end.len == 0 or
+            self.block_start.len == 0 or self.block_end.len == 0 or
+            self.comment_start.len == 0 or self.comment_end.len == 0)
+        {
+            return error.InvalidDelimiters;
+        }
         if (include_depth > self.max_include_depth) return error.MaxIncludeDepthExceeded;
         if (block_depth > self.max_block_depth) return error.MaxBlockDepthExceeded;
+        try self.chargeExpansion(budget);
 
         var result: std.ArrayListUnmanaged(u8) = .empty;
         errdefer result.deinit(self.allocator);
@@ -210,6 +308,7 @@ pub const Engine = struct {
             // Check for comment
             if (self.startsWith(template, i, self.comment_start)) {
                 const end = self.findEnd(template, i + self.comment_start.len, self.comment_end) orelse {
+                    try self.chargeOutput(budget, 1);
                     try result.append(self.allocator, template[i]);
                     i += 1;
                     continue;
@@ -221,6 +320,7 @@ pub const Engine = struct {
             // Check for block tag
             if (self.startsWith(template, i, self.block_start)) {
                 const tag_end = self.findEnd(template, i + self.block_start.len, self.block_end) orelse {
+                    try self.chargeOutput(budget, 1);
                     try result.append(self.allocator, template[i]);
                     i += 1;
                     continue;
@@ -234,6 +334,7 @@ pub const Engine = struct {
                     ctx,
                     include_depth,
                     block_depth,
+                    budget,
                 );
                 defer self.allocator.free(processed.content);
                 try result.appendSlice(self.allocator, processed.content);
@@ -241,22 +342,23 @@ pub const Engine = struct {
                 continue;
             }
 
-            // Check for variable
+            // Check for variable — stream directly into budget-checked `result`
             if (self.startsWith(template, i, self.var_start)) {
                 const end = self.findEnd(template, i + self.var_start.len, self.var_end) orelse {
+                    try self.chargeOutput(budget, 1);
                     try result.append(self.allocator, template[i]);
                     i += 1;
                     continue;
                 };
 
+                try self.chargeExpansion(budget);
                 const var_expr = std.mem.trim(u8, template[i + self.var_start.len .. end], " \t");
-                const value = try self.evaluateExpr(var_expr, ctx);
-                defer self.allocator.free(value);
-                try result.appendSlice(self.allocator, value);
+                try self.renderExprBudgeted(var_expr, ctx, budget, &result);
                 i = end + self.var_end.len;
                 continue;
             }
 
+            try self.chargeOutput(budget, 1);
             try result.append(self.allocator, template[i]);
             i += 1;
         }
@@ -276,16 +378,30 @@ pub const Engine = struct {
         return start + offset;
     }
 
-    fn evaluateExpr(self: *Self, expr: []const u8, ctx: *const Context) ![]const u8 {
+    /// Evaluate variable expression, applying transformation filters BEFORE
+    /// HTML escaping (preventing entity corruption like `&LT;`) and streaming
+    /// directly into the budget-checked output buffer (preventing 5x pre-budget OOM).
+    fn renderExprBudgeted(
+        self: *Self,
+        expr: []const u8,
+        ctx: *const Context,
+        budget: *RenderBudget,
+        out: *std.ArrayListUnmanaged(u8),
+    ) !void {
         var parts = std.mem.splitScalar(u8, expr, '|');
         const var_name = std.mem.trim(u8, parts.next() orelse "", " \t");
 
-        const value = ctx.get(var_name) orelse return try self.allocator.dupe(u8, "");
+        const value = ctx.get(var_name) orelse return;
         var current = try value.toString(self.allocator);
-        errdefer self.allocator.free(current);
+        defer self.allocator.free(current);
+
+        // Reject oversized raw value before running transformation filters
+        if (current.len > self.max_output_bytes - budget.output_bytes) {
+            return error.MaxOutputSizeExceeded;
+        }
 
         var is_raw = false;
-        var was_escaped = false;
+        var explicit_escape = false;
 
         while (parts.next()) |raw_filter| {
             const filter_name = std.mem.trim(u8, raw_filter, " \t");
@@ -293,28 +409,49 @@ pub const Engine = struct {
 
             if (std.mem.eql(u8, filter_name, "raw") or std.mem.eql(u8, filter_name, "safe")) {
                 is_raw = true;
+                explicit_escape = false;
                 continue;
             }
             if (std.mem.eql(u8, filter_name, "escape") or std.mem.eql(u8, filter_name, "e")) {
-                const escaped = try self.escapeHtml(current);
-                self.allocator.free(current);
-                current = escaped;
-                was_escaped = true;
+                explicit_escape = true;
+                is_raw = false;
                 continue;
             }
 
             const next_val = try self.applyFilter(current, filter_name);
             self.allocator.free(current);
             current = next_val;
+            if (current.len > self.max_output_bytes - budget.output_bytes) {
+                return error.MaxOutputSizeExceeded;
+            }
         }
 
-        if (self.auto_escape and !is_raw and !was_escaped) {
-            const escaped = try self.escapeHtml(current);
-            self.allocator.free(current);
-            current = escaped;
+        const should_escape = explicit_escape or (self.auto_escape and !is_raw);
+        if (should_escape) {
+            for (current) |c| {
+                const slice: []const u8 = switch (c) {
+                    '<' => "&lt;",
+                    '>' => "&gt;",
+                    '&' => "&amp;",
+                    '"' => "&quot;",
+                    '\'' => "&#39;",
+                    else => &.{c},
+                };
+                try self.chargeOutput(budget, slice.len);
+                try out.appendSlice(self.allocator, slice);
+            }
+        } else {
+            try self.chargeOutput(budget, current.len);
+            try out.appendSlice(self.allocator, current);
         }
+    }
 
-        return current;
+    fn evaluateExpr(self: *Self, expr: []const u8, ctx: *const Context) ![]const u8 {
+        var out: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer out.deinit(self.allocator);
+        var budget = RenderBudget{};
+        try self.renderExprBudgeted(expr, ctx, &budget, &out);
+        return out.toOwnedSlice(self.allocator);
     }
 
     fn applyFilter(self: *Self, value: []const u8, filter: []const u8) ![]const u8 {
@@ -382,30 +519,44 @@ pub const Engine = struct {
         ctx: *const Context,
         include_depth: usize,
         block_depth: usize,
+        budget: *RenderBudget,
     ) anyerror!BlockResult {
         // Parse tag type
-        var tokens = std.mem.tokenizeAny(u8, tag, " \t");
+        var tokens = std.mem.tokenizeAny(u8, tag, " \t\n\r");
         const keyword = tokens.next() orelse return .{ .content = try self.allocator.dupe(u8, ""), .end_pos = start };
 
         // if block
         if (std.mem.eql(u8, keyword, "if")) {
             const condition = tokens.rest();
-            return self.processIf(template, start, condition, ctx, include_depth, block_depth);
+            return self.processIf(template, start, condition, ctx, include_depth, block_depth, budget);
         }
 
         // for block
         if (std.mem.eql(u8, keyword, "for")) {
-            return self.processFor(template, start, tokens.rest(), ctx, include_depth, block_depth);
+            return self.processFor(template, start, tokens.rest(), ctx, include_depth, block_depth, budget);
         }
 
-        // include
+        // Reject stray closing/branch tags instead of silently ignoring them
+        if (std.mem.eql(u8, keyword, "endif") or
+            std.mem.eql(u8, keyword, "else") or
+            std.mem.eql(u8, keyword, "endfor"))
+        {
+            return error.UnexpectedBlockTag;
+        }
+
+        // include — require matched quotes and error on missing template
         if (std.mem.eql(u8, keyword, "include")) {
-            const template_name = std.mem.trim(u8, tokens.rest(), " \t\"'");
-            if (self.templates.get(template_name)) |included| {
-                const rendered = try self.renderStringDepth(included, ctx, include_depth + 1, block_depth);
-                return .{ .content = rendered, .end_pos = start };
+            const raw_arg = std.mem.trim(u8, tokens.rest(), " \t\r\n");
+            if (raw_arg.len < 2) return error.InvalidInclude;
+            const quote = raw_arg[0];
+            if ((quote != '"' and quote != '\'') or raw_arg[raw_arg.len - 1] != quote) {
+                return error.InvalidInclude;
             }
-            return .{ .content = try self.allocator.dupe(u8, ""), .end_pos = start };
+            const template_name = raw_arg[1 .. raw_arg.len - 1];
+            if (template_name.len == 0) return error.InvalidInclude;
+            const included = self.templates.get(template_name) orelse return error.TemplateNotFound;
+            const rendered = try self.renderStringDepth(included, ctx, include_depth + 1, block_depth, budget);
+            return .{ .content = rendered, .end_pos = start };
         }
 
         return .{ .content = try self.allocator.dupe(u8, ""), .end_pos = start };
@@ -419,27 +570,44 @@ pub const Engine = struct {
         ctx: *const Context,
         include_depth: usize,
         block_depth: usize,
+        budget: *RenderBudget,
     ) !BlockResult {
-        // Find endif
-        const endif_tag = "{% endif %}";
-        const else_tag = "{% else %}";
-
-        var end_pos = start;
-        var else_pos: ?usize = null;
+        var endif_start: usize = start;
+        var end_pos: usize = start;
+        var else_start: ?usize = null;
+        var else_body_start: usize = start;
         var depth: usize = 1;
         var i: usize = start;
 
         while (i < template.len) {
-            if (self.startsWith(template, i, "{% if")) {
-                depth += 1;
-            } else if (self.startsWith(template, i, "{% endif %}")) {
-                depth -= 1;
-                if (depth == 0) {
-                    end_pos = i + endif_tag.len;
-                    break;
+            // Skip comment spans so block keywords inside comments are ignored
+            if (self.startsWith(template, i, self.comment_start)) {
+                if (self.findEnd(template, i + self.comment_start.len, self.comment_end)) |cend| {
+                    i = cend + self.comment_end.len;
+                    continue;
                 }
-            } else if (depth == 1 and self.startsWith(template, i, else_tag)) {
-                else_pos = i;
+            }
+            if (self.startsWith(template, i, self.block_start)) {
+                if (self.findEnd(template, i + self.block_start.len, self.block_end)) |tag_end| {
+                    const inner = std.mem.trim(u8, template[i + self.block_start.len .. tag_end], " \t\n\r");
+                    var tok = std.mem.tokenizeAny(u8, inner, " \t\n\r");
+                    const kw = tok.next() orelse "";
+                    if (std.mem.eql(u8, kw, "if")) {
+                        depth += 1;
+                    } else if (std.mem.eql(u8, kw, "endif")) {
+                        depth -= 1;
+                        if (depth == 0) {
+                            endif_start = i;
+                            end_pos = tag_end + self.block_end.len;
+                            break;
+                        }
+                    } else if (depth == 1 and else_start == null and std.mem.eql(u8, kw, "else")) {
+                        else_start = i;
+                        else_body_start = tag_end + self.block_end.len;
+                    }
+                    i = tag_end + self.block_end.len;
+                    continue;
+                }
             }
             i += 1;
         }
@@ -449,15 +617,15 @@ pub const Engine = struct {
         // Evaluate condition
         const is_true = self.evaluateCondition(condition, ctx);
 
-        const true_end = else_pos orelse (end_pos - endif_tag.len);
+        const true_end = else_start orelse endif_start;
         const true_block = template[start..true_end];
 
         if (is_true) {
-            const rendered = try self.renderStringDepth(true_block, ctx, include_depth, block_depth + 1);
+            const rendered = try self.renderStringDepth(true_block, ctx, include_depth, block_depth + 1, budget);
             return .{ .content = rendered, .end_pos = end_pos };
-        } else if (else_pos) |ep| {
-            const false_block = template[ep + else_tag.len .. end_pos - endif_tag.len];
-            const rendered = try self.renderStringDepth(false_block, ctx, include_depth, block_depth + 1);
+        } else if (else_start != null) {
+            const false_block = template[else_body_start..endif_start];
+            const rendered = try self.renderStringDepth(false_block, ctx, include_depth, block_depth + 1, budget);
             return .{ .content = rendered, .end_pos = end_pos };
         }
 
@@ -466,18 +634,19 @@ pub const Engine = struct {
 
     fn evaluateCondition(self: *Self, condition: []const u8, ctx: *const Context) bool {
         _ = self;
-        const trimmed = std.mem.trim(u8, condition, " \t");
+        var rest = std.mem.trim(u8, condition, " \t\r\n");
+        var negated = false;
 
-        // Check for "not" prefix
-        if (std.mem.startsWith(u8, trimmed, "not ")) {
-            const var_name = std.mem.trim(u8, trimmed[4..], " \t");
-            const value = ctx.get(var_name) orelse return true;
-            return !value.isTruthy();
+        // Loop over arbitrary whitespace-delimited chained `not` prefixes (`not\tx`, `not not x`)
+        while (std.mem.startsWith(u8, rest, "not") and rest.len > 3 and
+            (rest[3] == ' ' or rest[3] == '\t' or rest[3] == '\r' or rest[3] == '\n'))
+        {
+            negated = !negated;
+            rest = std.mem.trim(u8, rest[3..], " \t\r\n");
         }
 
-        // Simple variable check
-        const value = ctx.get(trimmed) orelse return false;
-        return value.isTruthy();
+        const truthy = if (ctx.get(rest)) |value| value.isTruthy() else false;
+        return if (negated) !truthy else truthy;
     }
 
     fn processFor(
@@ -488,30 +657,39 @@ pub const Engine = struct {
         ctx: *const Context,
         include_depth: usize,
         block_depth: usize,
+        budget: *RenderBudget,
     ) !BlockResult {
-        // Parse "item in items"
-        var parts = std.mem.tokenizeAny(u8, loop_expr, " \t");
-        const item_name = parts.next() orelse return .{ .content = try self.allocator.dupe(u8, ""), .end_pos = start };
-        const in_keyword = parts.next() orelse return .{ .content = try self.allocator.dupe(u8, ""), .end_pos = start };
-        if (!std.mem.eql(u8, in_keyword, "in")) {
-            return .{ .content = try self.allocator.dupe(u8, ""), .end_pos = start };
-        }
-        const array_name = parts.next() orelse return .{ .content = try self.allocator.dupe(u8, ""), .end_pos = start };
-
-        // Find endfor
-        const endfor_tag = "{% endfor %}";
-        var end_pos = start;
+        // Always find the matching endfor first (respecting custom delimiters & skipping comments)
+        // so malformed loop headers still consume their block cleanly or report UnclosedBlock.
+        var endfor_start: usize = start;
+        var end_pos: usize = start;
         var depth: usize = 1;
         var i: usize = start;
 
         while (i < template.len) {
-            if (self.startsWith(template, i, "{% for")) {
-                depth += 1;
-            } else if (self.startsWith(template, i, endfor_tag)) {
-                depth -= 1;
-                if (depth == 0) {
-                    end_pos = i + endfor_tag.len;
-                    break;
+            if (self.startsWith(template, i, self.comment_start)) {
+                if (self.findEnd(template, i + self.comment_start.len, self.comment_end)) |cend| {
+                    i = cend + self.comment_end.len;
+                    continue;
+                }
+            }
+            if (self.startsWith(template, i, self.block_start)) {
+                if (self.findEnd(template, i + self.block_start.len, self.block_end)) |tag_end| {
+                    const inner = std.mem.trim(u8, template[i + self.block_start.len .. tag_end], " \t\n\r");
+                    var tok = std.mem.tokenizeAny(u8, inner, " \t\n\r");
+                    const kw = tok.next() orelse "";
+                    if (std.mem.eql(u8, kw, "for")) {
+                        depth += 1;
+                    } else if (std.mem.eql(u8, kw, "endfor")) {
+                        depth -= 1;
+                        if (depth == 0) {
+                            endfor_start = i;
+                            end_pos = tag_end + self.block_end.len;
+                            break;
+                        }
+                    }
+                    i = tag_end + self.block_end.len;
+                    continue;
                 }
             }
             i += 1;
@@ -519,7 +697,16 @@ pub const Engine = struct {
 
         if (depth != 0) return error.UnclosedBlock;
 
-        const loop_body = template[start .. end_pos - endfor_tag.len];
+        // Parse "item in items"
+        var parts = std.mem.tokenizeAny(u8, loop_expr, " \t\n\r");
+        const item_name = parts.next() orelse return .{ .content = try self.allocator.dupe(u8, ""), .end_pos = end_pos };
+        const in_keyword = parts.next() orelse return .{ .content = try self.allocator.dupe(u8, ""), .end_pos = end_pos };
+        if (!std.mem.eql(u8, in_keyword, "in")) {
+            return .{ .content = try self.allocator.dupe(u8, ""), .end_pos = end_pos };
+        }
+        const array_name = parts.next() orelse return .{ .content = try self.allocator.dupe(u8, ""), .end_pos = end_pos };
+
+        const loop_body = template[start..endfor_start];
 
         // Get array
         const array_value = ctx.get(array_name) orelse return .{ .content = try self.allocator.dupe(u8, ""), .end_pos = end_pos };
@@ -540,7 +727,7 @@ pub const Engine = struct {
             try loop_ctx.setBool("loop.first", idx == 0);
             try loop_ctx.setBool("loop.last", idx == array_value.array.len - 1);
 
-            const rendered = try self.renderStringDepth(loop_body, &loop_ctx, include_depth, block_depth + 1);
+            const rendered = try self.renderStringDepth(loop_body, &loop_ctx, include_depth, block_depth + 1, budget);
             defer self.allocator.free(rendered);
             try result.appendSlice(self.allocator, rendered);
         }

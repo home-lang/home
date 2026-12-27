@@ -75,23 +75,70 @@ pub const S3Driver = struct {
         };
     }
 
-    fn fullKey(self: *Self, path: []const u8) ![]const u8 {
-        if (self.root.len == 0) {
-            return try self.allocator.dupe(u8, path);
+    const ParsedEndpoint = struct {
+        scheme: []const u8,
+        host_header: []u8,
+        path_prefix: []u8,
+
+        fn deinit(self: *ParsedEndpoint, allocator: std.mem.Allocator) void {
+            allocator.free(self.host_header);
+            allocator.free(self.path_prefix);
         }
-        return storage.Path.join(self.allocator, &[_][]const u8{ self.root, path });
+    };
+
+    fn parseEndpoint(self: *Self) !ParsedEndpoint {
+        if (self.endpoint) |ep| {
+            if (std.mem.indexOf(u8, ep, "://") != null) {
+                const uri = std.Uri.parse(ep) catch return error.InvalidEndpoint;
+                const host_raw = if (uri.host) |h| h.percent_encoded else return error.InvalidEndpoint;
+                const host_header = if (uri.port) |p|
+                    try std.fmt.allocPrint(self.allocator, "{s}:{d}", .{ host_raw, p })
+                else
+                    try self.allocator.dupe(u8, host_raw);
+                errdefer self.allocator.free(host_header);
+                const raw_path = std.mem.trimEnd(u8, uri.path.percent_encoded, "/");
+                const path_prefix = try self.allocator.dupe(u8, raw_path);
+                return .{
+                    .scheme = uri.scheme,
+                    .host_header = host_header,
+                    .path_prefix = path_prefix,
+                };
+            }
+            return .{
+                .scheme = "https",
+                .host_header = try self.allocator.dupe(u8, std.mem.trimEnd(u8, ep, "/")),
+                .path_prefix = try self.allocator.dupe(u8, ""),
+            };
+        }
+
+        const host_header = if (self.use_path_style)
+            try std.fmt.allocPrint(self.allocator, "s3.{s}.amazonaws.com", .{self.region})
+        else
+            try std.fmt.allocPrint(self.allocator, "{s}.s3.{s}.amazonaws.com", .{ self.bucket, self.region });
+        errdefer self.allocator.free(host_header);
+        return .{
+            .scheme = "https",
+            .host_header = host_header,
+            .path_prefix = try self.allocator.dupe(u8, ""),
+        };
+    }
+
+    fn fullKey(self: *Self, path: []const u8) ![]const u8 {
+        const clean_path = std.mem.trimStart(u8, path, "/");
+        if (self.root.len == 0) {
+            return try self.allocator.dupe(u8, clean_path);
+        }
+        const clean_root = std.mem.trim(u8, self.root, "/");
+        if (clean_root.len == 0) {
+            return try self.allocator.dupe(u8, clean_path);
+        }
+        return storage.Path.join(self.allocator, &[_][]const u8{ clean_root, clean_path });
     }
 
     fn getHost(self: *Self) ![]const u8 {
-        if (self.endpoint) |ep| {
-            return try self.allocator.dupe(u8, ep);
-        }
-
-        if (self.use_path_style) {
-            return try std.fmt.allocPrint(self.allocator, "s3.{s}.amazonaws.com", .{self.region});
-        }
-
-        return try std.fmt.allocPrint(self.allocator, "{s}.s3.{s}.amazonaws.com", .{ self.bucket, self.region });
+        const ep = try self.parseEndpoint();
+        defer self.allocator.free(ep.path_prefix);
+        return ep.host_header;
     }
 
     // VTable implementations
@@ -164,18 +211,22 @@ pub const S3Driver = struct {
         const key = try self.fullKey(path);
         defer self.allocator.free(key);
 
+        const encoded_key = try uriEncodePath(self.allocator, key, false);
+        defer self.allocator.free(encoded_key);
+
         if (self.url_base) |base| {
-            return storage.Path.join(self.allocator, &[_][]const u8{ base, key });
+            const clean_base = std.mem.trimEnd(u8, base, "/");
+            return try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ clean_base, encoded_key });
         }
 
-        const host = try self.getHost();
-        defer self.allocator.free(host);
+        var ep = try self.parseEndpoint();
+        defer ep.deinit(self.allocator);
 
         if (self.use_path_style) {
-            return try std.fmt.allocPrint(self.allocator, "https://{s}/{s}/{s}", .{ host, self.bucket, key });
+            return try std.fmt.allocPrint(self.allocator, "{s}://{s}{s}/{s}/{s}", .{ ep.scheme, ep.host_header, ep.path_prefix, self.bucket, encoded_key });
         }
 
-        return try std.fmt.allocPrint(self.allocator, "https://{s}/{s}", .{ host, key });
+        return try std.fmt.allocPrint(self.allocator, "{s}://{s}{s}/{s}", .{ ep.scheme, ep.host_header, ep.path_prefix, encoded_key });
     }
 
     fn hmacSha256(key: []const u8, msg: []const u8) [32]u8 {
@@ -184,7 +235,7 @@ pub const S3Driver = struct {
         return out;
     }
 
-    fn formatAmzDate(ts: i64, amz_date_buf: *[16]u8, date_stamp_buf: *[8]u8) void {
+    fn formatAmzDate(ts: i64, amz_date_buf: *[16]u8, date_stamp_buf: *[8]u8) !void {
         const secs: u64 = if (ts >= 0) @intCast(ts) else 0;
         const epoch_secs = std.time.epoch.EpochSeconds{ .secs = secs };
         const epoch_day = epoch_secs.getEpochDay();
@@ -192,15 +243,16 @@ pub const S3Driver = struct {
         const year_day = epoch_day.calculateYearDay();
         const month_day = year_day.calculateMonthDay();
         const year: u32 = year_day.year;
+        if (year > 9999) return error.InvalidTimestamp;
         const month: u32 = month_day.month.numeric();
         const day: u32 = @as(u32, month_day.day_index) + 1;
-        _ = std.fmt.bufPrint(date_stamp_buf, "{d:0>4}{d:0>2}{d:0>2}", .{ year, month, day }) catch unreachable;
+        _ = std.fmt.bufPrint(date_stamp_buf, "{d:0>4}{d:0>2}{d:0>2}", .{ year, month, day }) catch return error.InvalidTimestamp;
         _ = std.fmt.bufPrint(amz_date_buf, "{s}T{d:0>2}{d:0>2}{d:0>2}Z", .{
             date_stamp_buf,
             day_secs.getHoursIntoDay(),
             day_secs.getMinutesIntoHour(),
             day_secs.getSecondsIntoMinute(),
-        }) catch unreachable;
+        }) catch return error.InvalidTimestamp;
     }
 
     fn uriEncodePath(allocator: std.mem.Allocator, input: []const u8, encode_slash: bool) ![]u8 {
@@ -225,8 +277,8 @@ pub const S3Driver = struct {
         const key = try self.fullKey(path);
         defer self.allocator.free(key);
 
-        const host = try self.getHost();
-        defer self.allocator.free(host);
+        var ep = try self.parseEndpoint();
+        defer ep.deinit(self.allocator);
 
         const now = getTimestamp();
         if (expiration <= now) return error.InvalidExpiration;
@@ -234,14 +286,14 @@ pub const S3Driver = struct {
 
         var amz_date: [16]u8 = undefined;
         var date_stamp: [8]u8 = undefined;
-        formatAmzDate(now, &amz_date, &date_stamp);
+        try formatAmzDate(now, &amz_date, &date_stamp);
 
         const encoded_key = try uriEncodePath(self.allocator, key, false);
         defer self.allocator.free(encoded_key);
         const canonical_uri = if (self.use_path_style)
-            try std.fmt.allocPrint(self.allocator, "/{s}/{s}", .{ self.bucket, encoded_key })
+            try std.fmt.allocPrint(self.allocator, "{s}/{s}/{s}", .{ ep.path_prefix, self.bucket, encoded_key })
         else
-            try std.fmt.allocPrint(self.allocator, "/{s}", .{encoded_key});
+            try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ ep.path_prefix, encoded_key });
         defer self.allocator.free(canonical_uri);
 
         const cred_scope = try std.fmt.allocPrint(self.allocator, "{s}/{s}/s3/aws4_request", .{ date_stamp, self.region });
@@ -261,7 +313,7 @@ pub const S3Driver = struct {
         const canonical_request = try std.fmt.allocPrint(
             self.allocator,
             "GET\n{s}\n{s}\nhost:{s}\n\nhost\nUNSIGNED-PAYLOAD",
-            .{ canonical_uri, canonical_query, host },
+            .{ canonical_uri, canonical_query, ep.host_header },
         );
         defer self.allocator.free(canonical_request);
 
@@ -287,8 +339,8 @@ pub const S3Driver = struct {
 
         return try std.fmt.allocPrint(
             self.allocator,
-            "https://{s}{s}?{s}&X-Amz-Signature={s}",
-            .{ host, canonical_uri, canonical_query, signature_hex },
+            "{s}://{s}{s}?{s}&X-Amz-Signature={s}",
+            .{ ep.scheme, ep.host_header, canonical_uri, canonical_query, signature_hex },
         );
     }
 
@@ -304,44 +356,29 @@ pub const S3Driver = struct {
         const self: *Self = @ptrCast(@alignCast(ptr));
         const key = try self.fullKey(path);
         defer self.allocator.free(key);
-
-        std.log.debug("S3: GET ACL s3://{s}/{s}", .{ self.bucket, key });
-
-        return .private;
+        return error.NotImplemented;
     }
 
     fn makeDirectory(ptr: *anyopaque, path: []const u8) anyerror!void {
         const self: *Self = @ptrCast(@alignCast(ptr));
         const key = try self.fullKey(path);
         defer self.allocator.free(key);
-
-        // S3 doesn't have real directories, but we can create a placeholder
-        const dir_marker = try std.fmt.allocPrint(self.allocator, "{s}/", .{key});
-        defer self.allocator.free(dir_marker);
-
-        std.log.debug("S3: PUT (directory) s3://{s}/{s}", .{ self.bucket, dir_marker });
+        return error.NotImplemented;
     }
 
     fn deleteDirectory(ptr: *anyopaque, path: []const u8) anyerror!void {
         const self: *Self = @ptrCast(@alignCast(ptr));
         const key = try self.fullKey(path);
         defer self.allocator.free(key);
-
-        // Would need to list all objects with prefix and delete them
-        std.log.debug("S3: DELETE (directory) s3://{s}/{s}/", .{ self.bucket, key });
+        return error.NotImplemented;
     }
 
     fn listContents(ptr: *anyopaque, path: []const u8, recursive: bool) anyerror![]storage.DirectoryEntry {
         const self: *Self = @ptrCast(@alignCast(ptr));
         const prefix = try self.fullKey(path);
         defer self.allocator.free(prefix);
-
-        const delimiter = if (recursive) "" else "/";
-
-        std.log.debug("S3: LIST s3://{s}/{s} (delimiter={s})", .{ self.bucket, prefix, delimiter });
-
-        // Would use ListObjectsV2 API
-        return &[_]storage.DirectoryEntry{};
+        _ = recursive;
+        return error.NotImplemented;
     }
 
     fn deinitFn(ptr: *anyopaque) void {

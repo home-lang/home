@@ -34,7 +34,14 @@ pub const FileMetadata = struct {
         self.allocator.free(self.path);
         if (self.mime_type) |mt| self.allocator.free(mt);
         if (self.etag) |et| self.allocator.free(et);
-        if (self.extra) |*e| e.deinit();
+        if (self.extra) |*e| {
+            var it = e.iterator();
+            while (it.next()) |entry| {
+                self.allocator.free(entry.key_ptr.*);
+                self.allocator.free(entry.value_ptr.*);
+            }
+            e.deinit();
+        }
     }
 };
 
@@ -211,12 +218,13 @@ pub const Storage = struct {
     pub fn deinit(self: *Self) void {
         var it = self.disks.iterator();
         while (it.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
             entry.value_ptr.deinit();
         }
         self.disks.deinit();
     }
 
-    /// Add a disk
+    /// Add a disk (owns key copy and reserves capacity before replacing an existing disk)
     pub fn addDisk(self: *Self, name: []const u8, config: StorageConfig) !void {
         const driver = switch (config.disk_type) {
             .local => blk: {
@@ -233,12 +241,17 @@ pub const Storage = struct {
             },
             else => return error.UnsupportedDiskType,
         };
-
         errdefer driver.deinit();
+
+        const key_copy = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(key_copy);
+        try self.disks.ensureUnusedCapacity(1);
+
         if (self.disks.fetchRemove(name)) |old| {
+            self.allocator.free(old.key);
             old.value.deinit();
         }
-        try self.disks.put(name, driver);
+        self.disks.putAssumeCapacity(key_copy, driver);
     }
 
     /// Set the default disk
@@ -351,7 +364,18 @@ pub const UploadedFile = struct {
         return self.storeAsWithIo(std.Io.Threaded.global_single_threaded.io(), storage, path, name);
     }
 
+    fn isSafeFilename(name: []const u8) bool {
+        if (name.len == 0) return false;
+        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
+        for (name) |c| {
+            if (c == '/' or c == '\\' or c == 0) return false;
+        }
+        return true;
+    }
+
     pub fn storeAsWithIo(self: *UploadedFile, io: std.Io, storage: *Storage, path: []const u8, name: []const u8) ![]const u8 {
+        if (!isSafeFilename(name)) return error.InvalidPath;
+
         const contents = try self.readTempContents(io);
         defer self.allocator.free(contents);
 
@@ -540,11 +564,10 @@ pub const MimeType = struct {
 
 /// Path utilities
 pub const Path = struct {
-    /// Normalize a path (remove . and ..)
+    /// Normalize a path (remove . and ..) with unbounded dynamic segment storage
     pub fn normalize(allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
-        // Use fixed-size buffer for parts
-        var parts_buf: [128][]const u8 = undefined;
-        var parts_count: usize = 0;
+        var parts: std.ArrayList([]const u8) = .empty;
+        defer parts.deinit(allocator);
 
         var iter = std.mem.splitScalar(u8, path, '/');
         while (iter.next()) |part| {
@@ -552,38 +575,33 @@ pub const Path = struct {
                 continue;
             }
             if (std.mem.eql(u8, part, "..")) {
-                if (parts_count > 0) {
-                    parts_count -= 1;
+                if (parts.items.len > 0) {
+                    _ = parts.pop();
                 }
                 continue;
             }
-            if (parts_count < parts_buf.len) {
-                parts_buf[parts_count] = part;
-                parts_count += 1;
-            }
+            try parts.append(allocator, part);
         }
 
-        if (parts_count == 0) {
+        if (parts.items.len == 0) {
             return try allocator.dupe(u8, "");
         }
 
-        // Calculate total length
         var total_len: usize = 0;
-        for (0..parts_count) |i| {
+        for (parts.items, 0..) |part, i| {
             if (i > 0) total_len += 1; // for '/'
-            total_len += parts_buf[i].len;
+            total_len += part.len;
         }
 
-        // Allocate and build result
         var result = try allocator.alloc(u8, total_len);
         var pos: usize = 0;
-        for (0..parts_count) |i| {
+        for (parts.items, 0..) |part, i| {
             if (i > 0) {
                 result[pos] = '/';
                 pos += 1;
             }
-            @memcpy(result[pos .. pos + parts_buf[i].len], parts_buf[i]);
-            pos += parts_buf[i].len;
+            @memcpy(result[pos .. pos + part.len], part);
+            pos += part.len;
         }
 
         return result;

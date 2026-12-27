@@ -1,17 +1,55 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const storage = @import("storage.zig");
+
+const Mutex = struct {
+    inner: if (builtin.link_libc and builtin.os.tag != .windows)
+        std.c.pthread_mutex_t
+    else
+        std.atomic.Value(u32) = if (builtin.link_libc and builtin.os.tag != .windows)
+        std.c.PTHREAD_MUTEX_INITIALIZER
+    else
+        std.atomic.Value(u32).init(0),
+
+    pub const init: Mutex = .{};
+
+    pub fn lock(self: *Mutex) void {
+        if (builtin.link_libc and builtin.os.tag != .windows) {
+            _ = std.c.pthread_mutex_lock(&self.inner);
+        } else {
+            var spins: usize = 0;
+            while (self.inner.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+                if (spins < 64) {
+                    std.atomic.spinLoopHint();
+                    spins += 1;
+                } else {
+                    std.Thread.yield() catch std.atomic.spinLoopHint();
+                }
+            }
+        }
+    }
+
+    pub fn unlock(self: *Mutex) void {
+        if (builtin.link_libc and builtin.os.tag != .windows) {
+            _ = std.c.pthread_mutex_unlock(&self.inner);
+        } else {
+            self.inner.store(0, .release);
+        }
+    }
+};
 
 /// Unix timestamp used by the in-memory file metadata.
 fn getTimestamp() i64 {
     return std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io()).toSeconds();
 }
 
-/// In-memory storage driver (useful for testing)
+/// In-memory storage driver (useful for testing, mutex-protected)
 pub const MemoryDriver = struct {
     allocator: std.mem.Allocator,
     files: std.StringHashMap(FileEntry),
     directories: std.StringHashMap(void),
     visibility_map: std.StringHashMap(storage.Visibility),
+    mutex: Mutex,
 
     const Self = @This();
 
@@ -28,6 +66,7 @@ pub const MemoryDriver = struct {
             .files = std.StringHashMap(FileEntry).init(allocator),
             .directories = std.StringHashMap(void).init(allocator),
             .visibility_map = std.StringHashMap(storage.Visibility).init(allocator),
+            .mutex = .init,
         };
         return self;
     }
@@ -68,23 +107,25 @@ pub const MemoryDriver = struct {
 
     // VTable implementations
 
-    fn put(ptr: *anyopaque, path: []const u8, contents: []const u8) anyerror!void {
-        const self: *Self = @ptrCast(@alignCast(ptr));
+    fn putLocked(self: *Self, path: []const u8, contents: []const u8) !void {
         const now = getTimestamp();
 
-        // Remove old entry if exists
-        if (self.files.fetchRemove(path)) |removed| {
-            self.allocator.free(removed.key);
-            self.allocator.free(removed.value.contents);
-        }
-
+        // Allocate & reserve BEFORE removing any existing entry so OOM never loses data
+        // and self-referential slices (e.g. copy) never UAF.
         const path_copy = try self.allocator.dupe(u8, path);
         errdefer self.allocator.free(path_copy);
 
         const contents_copy = try self.allocator.dupe(u8, contents);
         errdefer self.allocator.free(contents_copy);
 
-        try self.files.put(path_copy, .{
+        try self.files.ensureUnusedCapacity(1);
+
+        if (self.files.fetchRemove(path)) |removed| {
+            self.allocator.free(removed.key);
+            self.allocator.free(removed.value.contents);
+        }
+
+        self.files.putAssumeCapacity(path_copy, .{
             .contents = contents_copy,
             .created_at = now,
             .modified_at = now,
@@ -95,27 +136,14 @@ pub const MemoryDriver = struct {
         while (dir_path.len > 0) {
             if (!self.directories.contains(dir_path)) {
                 const dir_copy = try self.allocator.dupe(u8, dir_path);
+                errdefer self.allocator.free(dir_copy);
                 try self.directories.put(dir_copy, {});
             }
             dir_path = storage.Path.dirname(dir_path);
         }
     }
 
-    fn get(ptr: *anyopaque, path: []const u8) anyerror!?[]const u8 {
-        const self: *Self = @ptrCast(@alignCast(ptr));
-
-        const entry = self.files.get(path) orelse return null;
-        return try self.allocator.dupe(u8, entry.contents);
-    }
-
-    fn exists(ptr: *anyopaque, path: []const u8) bool {
-        const self: *Self = @ptrCast(@alignCast(ptr));
-        return self.files.contains(path);
-    }
-
-    fn deleteFn(ptr: *anyopaque, path: []const u8) anyerror!bool {
-        const self: *Self = @ptrCast(@alignCast(ptr));
-
+    fn deleteLocked(self: *Self, path: []const u8) bool {
         if (self.visibility_map.fetchRemove(path)) |vis_removed| {
             self.allocator.free(vis_removed.key);
         }
@@ -127,42 +155,91 @@ pub const MemoryDriver = struct {
         return false;
     }
 
-    fn copy(ptr: *anyopaque, source: []const u8, dest: []const u8) anyerror!void {
-        const self: *Self = @ptrCast(@alignCast(ptr));
-
+    fn copyLocked(self: *Self, source: []const u8, dest: []const u8) !void {
         const entry = self.files.get(source) orelse return error.FileNotFound;
-        try put(ptr, dest, entry.contents);
+        if (std.mem.eql(u8, source, dest)) return;
 
-        // Copy visibility if set (remove old visibility key first to prevent leak)
+        try self.putLocked(dest, entry.contents);
+
+        // Copy visibility if set (allocate & reserve before removing old key)
         if (self.visibility_map.get(source)) |vis| {
+            const dest_copy = try self.allocator.dupe(u8, dest);
+            errdefer self.allocator.free(dest_copy);
+            try self.visibility_map.ensureUnusedCapacity(1);
             if (self.visibility_map.fetchRemove(dest)) |old| {
                 self.allocator.free(old.key);
             }
-            const dest_copy = try self.allocator.dupe(u8, dest);
-            errdefer self.allocator.free(dest_copy);
-            try self.visibility_map.put(dest_copy, vis);
+            self.visibility_map.putAssumeCapacity(dest_copy, vis);
         }
     }
 
+    fn put(ptr: *anyopaque, path: []const u8, contents: []const u8) anyerror!void {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        try self.putLocked(path, contents);
+    }
+
+    fn get(ptr: *anyopaque, path: []const u8) anyerror!?[]const u8 {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        const entry = self.files.get(path) orelse return null;
+        return try self.allocator.dupe(u8, entry.contents);
+    }
+
+    fn exists(ptr: *anyopaque, path: []const u8) bool {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.files.contains(path);
+    }
+
+    fn deleteFn(ptr: *anyopaque, path: []const u8) anyerror!bool {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.deleteLocked(path);
+    }
+
+    fn copy(ptr: *anyopaque, source: []const u8, dest: []const u8) anyerror!void {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        try self.copyLocked(source, dest);
+    }
+
     fn move(ptr: *anyopaque, source: []const u8, dest: []const u8) anyerror!void {
-        try copy(ptr, source, dest);
-        _ = try deleteFn(ptr, source);
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (!self.files.contains(source)) return error.FileNotFound;
+        if (std.mem.eql(u8, source, dest)) return;
+        try self.copyLocked(source, dest);
+        _ = self.deleteLocked(source);
     }
 
     fn size(ptr: *anyopaque, path: []const u8) anyerror!u64 {
         const self: *Self = @ptrCast(@alignCast(ptr));
+        self.mutex.lock();
+        defer self.mutex.unlock();
         const entry = self.files.get(path) orelse return error.FileNotFound;
         return entry.contents.len;
     }
 
     fn lastModified(ptr: *anyopaque, path: []const u8) anyerror!i64 {
         const self: *Self = @ptrCast(@alignCast(ptr));
+        self.mutex.lock();
+        defer self.mutex.unlock();
         const entry = self.files.get(path) orelse return error.FileNotFound;
         return entry.modified_at;
     }
 
     fn metadata(ptr: *anyopaque, path: []const u8) anyerror!storage.FileMetadata {
         const self: *Self = @ptrCast(@alignCast(ptr));
+        self.mutex.lock();
+        defer self.mutex.unlock();
         const entry = self.files.get(path) orelse return error.FileNotFound;
 
         const mime = if (storage.Path.extension(path)) |ext|
@@ -172,11 +249,15 @@ pub const MemoryDriver = struct {
 
         const visibility = self.visibility_map.get(path) orelse .private;
 
+        const path_copy = try self.allocator.dupe(u8, path);
+        errdefer self.allocator.free(path_copy);
+        const mime_copy = try self.allocator.dupe(u8, mime);
+
         return storage.FileMetadata{
-            .path = try self.allocator.dupe(u8, path),
+            .path = path_copy,
             .size = entry.contents.len,
             .last_modified = entry.modified_at,
-            .mime_type = try self.allocator.dupe(u8, mime),
+            .mime_type = mime_copy,
             .visibility = visibility,
             .allocator = self.allocator,
         };
@@ -209,22 +290,28 @@ pub const MemoryDriver = struct {
 
     fn setVisibility(ptr: *anyopaque, path: []const u8, visibility: storage.Visibility) anyerror!void {
         const self: *Self = @ptrCast(@alignCast(ptr));
+        self.mutex.lock();
+        defer self.mutex.unlock();
 
         if (!self.files.contains(path)) {
             return error.FileNotFound;
         }
 
-        // Remove old visibility entry if exists
+        const path_copy = try self.allocator.dupe(u8, path);
+        errdefer self.allocator.free(path_copy);
+        try self.visibility_map.ensureUnusedCapacity(1);
+
         if (self.visibility_map.fetchRemove(path)) |removed| {
             self.allocator.free(removed.key);
         }
 
-        const path_copy = try self.allocator.dupe(u8, path);
-        try self.visibility_map.put(path_copy, visibility);
+        self.visibility_map.putAssumeCapacity(path_copy, visibility);
     }
 
     fn getVisibility(ptr: *anyopaque, path: []const u8) anyerror!storage.Visibility {
         const self: *Self = @ptrCast(@alignCast(ptr));
+        self.mutex.lock();
+        defer self.mutex.unlock();
 
         if (!self.files.contains(path)) {
             return error.FileNotFound;
@@ -235,46 +322,64 @@ pub const MemoryDriver = struct {
 
     fn makeDirectory(ptr: *anyopaque, path: []const u8) anyerror!void {
         const self: *Self = @ptrCast(@alignCast(ptr));
+        self.mutex.lock();
+        defer self.mutex.unlock();
 
         if (!self.directories.contains(path)) {
             const path_copy = try self.allocator.dupe(u8, path);
+            errdefer self.allocator.free(path_copy);
             try self.directories.put(path_copy, {});
         }
     }
 
     fn deleteDirectory(ptr: *anyopaque, path: []const u8) anyerror!void {
         const self: *Self = @ptrCast(@alignCast(ptr));
+        self.mutex.lock();
+        defer self.mutex.unlock();
 
-        // Collect keys to delete. Use a heap-backed ArrayList so directories
-        // with more than 1024 entries aren't silently truncated (which
-        // previously left dangling files pointing at a deleted directory).
+        const trimmed = std.mem.trimEnd(u8, path, "/");
+
+        // Collect file keys under this directory
         var keys_to_delete: std.ArrayList([]const u8) = .empty;
         defer keys_to_delete.deinit(self.allocator);
 
         var it = self.files.keyIterator();
         while (it.next()) |key| {
-            const is_child = std.mem.startsWith(u8, key.*, path) and
-                (path.len == 0 or std.mem.endsWith(u8, path, "/") or
-                    (key.*.len > path.len and key.*[path.len] == '/'));
+            const is_child = std.mem.startsWith(u8, key.*, trimmed) and
+                (trimmed.len == 0 or (key.*.len > trimmed.len and key.*[trimmed.len] == '/'));
             if (is_child) {
                 try keys_to_delete.append(self.allocator, key.*);
             }
         }
-        const delete_count = keys_to_delete.items.len;
 
-        // Delete collected keys
-        for (keys_to_delete.items[0..delete_count]) |key| {
-            _ = try deleteFn(ptr, key);
+        for (keys_to_delete.items) |key| {
+            _ = self.deleteLocked(key);
         }
 
-        // Delete directory itself
-        if (self.directories.fetchRemove(path)) |removed| {
-            self.allocator.free(removed.key);
+        // Remove the directory itself AND all nested subdirectories under it
+        var dirs_to_delete: std.ArrayList([]const u8) = .empty;
+        defer dirs_to_delete.deinit(self.allocator);
+        var dir_it = self.directories.keyIterator();
+        while (dir_it.next()) |dkey| {
+            const is_self_or_sub = std.mem.eql(u8, dkey.*, path) or
+                std.mem.eql(u8, dkey.*, trimmed) or
+                (std.mem.startsWith(u8, dkey.*, trimmed) and
+                (trimmed.len == 0 or (dkey.*.len > trimmed.len and dkey.*[trimmed.len] == '/')));
+            if (is_self_or_sub) {
+                try dirs_to_delete.append(self.allocator, dkey.*);
+            }
+        }
+        for (dirs_to_delete.items) |dkey| {
+            if (self.directories.fetchRemove(dkey)) |removed| {
+                self.allocator.free(removed.key);
+            }
         }
     }
 
     fn listContents(ptr: *anyopaque, path: []const u8, recursive: bool) anyerror![]storage.DirectoryEntry {
         const self: *Self = @ptrCast(@alignCast(ptr));
+        self.mutex.lock();
+        defer self.mutex.unlock();
 
         var entries: std.ArrayList(storage.DirectoryEntry) = .empty;
         errdefer {

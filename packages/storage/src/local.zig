@@ -22,7 +22,7 @@ pub const LocalDriver = struct {
         if (!std.fs.path.isAbsolute(config.root)) return error.InvalidStorageRoot;
         const self = try allocator.create(Self);
         errdefer allocator.destroy(self);
-        const root = try std.fs.path.resolveAlloc(allocator, &.{config.root});
+        const root = try std.fs.path.resolve(allocator, &.{config.root});
         errdefer allocator.free(root);
         const url_base: ?[]const u8 = if (config.url_base) |u| try allocator.dupe(u8, u) else null;
         self.* = .{
@@ -70,22 +70,59 @@ pub const LocalDriver = struct {
         while (components.next()) |component| {
             if (std.mem.eql(u8, component, "..")) return error.PathOutsideRoot;
         }
-        const full = try std.fs.path.resolveAlloc(self.allocator, &.{ self.root, path });
+        const full = try std.fs.path.resolve(self.allocator, &.{ self.root, path });
         errdefer self.allocator.free(full);
         if (!isUnderRoot(self.root, full)) return error.PathOutsideRoot;
 
-        // Symlink confinement: resolve realpath of root and of existing target or closest existing ancestor
-        const canonical_root = Io.Dir.cwd().realPathFileAlloc(self.io, self.root, self.allocator) catch return full;
+        // Symlink confinement (fail CLOSED): require root to exist and resolve cleanly.
+        const canonical_root = Io.Dir.cwd().realPathFileAlloc(self.io, self.root, self.allocator) catch return error.PathOutsideRoot;
         defer self.allocator.free(canonical_root);
 
-        var check_path: []const u8 = full;
-        while (check_path.len >= self.root.len) {
-            if (Io.Dir.cwd().realPathFileAlloc(self.io, check_path, self.allocator)) |real_p| {
-                defer self.allocator.free(real_p);
-                if (!isUnderRoot(canonical_root, real_p)) return error.PathOutsideRoot;
-                break;
+        // Walk every component from canonical_root down through `path` to catch BOTH
+        // live symlinks and dangling symlinks pointing outside `canonical_root`.
+        var current = try self.allocator.dupe(u8, canonical_root);
+        defer self.allocator.free(current);
+
+        var walk = std.mem.tokenizeAny(u8, path, if (builtin.os.tag == .windows) "/\\" else "/");
+        var link_buf: [std.fs.max_path_bytes]u8 = undefined;
+        while (walk.next()) |seg| {
+            if (std.mem.eql(u8, seg, ".")) continue;
+            const next_path = try std.fs.path.join(self.allocator, &.{ current, seg });
+            defer self.allocator.free(next_path);
+
+            // Check if `next_path` itself is a symlink (works even for dangling symlinks!)
+            if (Io.Dir.readLinkAbsolute(self.io, next_path, &link_buf)) |link_len| {
+                const target_raw = link_buf[0..link_len];
+                const resolved_target = if (std.fs.path.isAbsolute(target_raw))
+                    try std.fs.path.resolve(self.allocator, &.{target_raw})
+                else
+                    try std.fs.path.resolve(self.allocator, &.{ current, target_raw });
+                defer self.allocator.free(resolved_target);
+                if (!isUnderRoot(canonical_root, resolved_target)) return error.PathOutsideRoot;
+                // If target exists, verify its realPath as well
+                if (Io.Dir.cwd().realPathFileAlloc(self.io, next_path, self.allocator)) |real_p| {
+                    defer self.allocator.free(real_p);
+                    if (!isUnderRoot(canonical_root, real_p)) return error.PathOutsideRoot;
+                    const dup_real = try self.allocator.dupe(u8, real_p);
+                    self.allocator.free(current);
+                    current = dup_real;
+                } else |_| {
+                    // Dangling symlink whose lexical target is inside root — reject writes/reads through dangling symlinks
+                    return error.PathOutsideRoot;
+                }
             } else |_| {
-                check_path = std.fs.path.dirname(check_path) orelse break;
+                // Not a symlink (or does not exist yet). If it exists, confirm realPath stays under root.
+                if (Io.Dir.cwd().realPathFileAlloc(self.io, next_path, self.allocator)) |real_p| {
+                    defer self.allocator.free(real_p);
+                    if (!isUnderRoot(canonical_root, real_p)) return error.PathOutsideRoot;
+                    const dup_real = try self.allocator.dupe(u8, real_p);
+                    self.allocator.free(current);
+                    current = dup_real;
+                } else |_| {
+                    const dup_next = try self.allocator.dupe(u8, next_path);
+                    self.allocator.free(current);
+                    current = dup_next;
+                }
             }
         }
         return full;
@@ -174,6 +211,15 @@ pub const LocalDriver = struct {
 
     fn copy(ptr: *anyopaque, source: []const u8, dest: []const u8) anyerror!void {
         const self: *Self = @ptrCast(@alignCast(ptr));
+        const src_full = try self.fullPath(source);
+        defer self.allocator.free(src_full);
+        const dst_full = try self.fullPath(dest);
+        defer self.allocator.free(dst_full);
+
+        if (std.mem.eql(u8, src_full, dst_full)) {
+            Io.Dir.accessAbsolute(self.io, src_full, .{}) catch return error.FileNotFound;
+            return;
+        }
 
         const contents = try get(ptr, source) orelse return error.FileNotFound;
         defer self.allocator.free(contents);
@@ -182,8 +228,31 @@ pub const LocalDriver = struct {
     }
 
     fn move(ptr: *anyopaque, source: []const u8, dest: []const u8) anyerror!void {
-        try copy(ptr, source, dest);
-        _ = try deleteFn(ptr, source);
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        const src_full = try self.fullPath(source);
+        defer self.allocator.free(src_full);
+        const dst_full = try self.fullPath(dest);
+        defer self.allocator.free(dst_full);
+
+        // Same-path move is a no-op after verifying source exists (prevents permanent data loss!)
+        if (std.mem.eql(u8, src_full, dst_full)) {
+            Io.Dir.accessAbsolute(self.io, src_full, .{}) catch return error.FileNotFound;
+            return;
+        }
+
+        const dir_path = storage.Path.dirname(dst_full);
+        if (dir_path.len > 0) {
+            try makeDirectoryRecursive(self.io, dir_path, permissions(self.permissions_dir, .default_dir));
+        }
+
+        // Prefer atomic rename; fall back to copy+delete only across mount points.
+        Io.Dir.renameAbsolute(src_full, dst_full, self.io) catch |err| switch (err) {
+            error.CrossDevice => {
+                try copy(ptr, source, dest);
+                _ = try deleteFn(ptr, source);
+            },
+            else => return err,
+        };
     }
 
     fn size(ptr: *anyopaque, path: []const u8) anyerror!u64 {
@@ -381,6 +450,9 @@ fn listDirectoryContents(
 
     var iter = dir.iterate();
     while (try iter.next(io)) |entry| {
+        // Never follow symlinks when listing directory contents (prevents root escape).
+        if (entry.kind == .sym_link) continue;
+
         const entry_path = try storage.Path.join(allocator, &[_][]const u8{ relative_path, entry.name });
         var retained = false;
         defer if (!retained) allocator.free(entry_path);
