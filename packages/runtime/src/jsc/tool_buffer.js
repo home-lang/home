@@ -751,6 +751,9 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
     return count;
   };
   Buffer.prototype.equals = function(other) {
+    if (!byteView(this)) {
+      fail('ERR_INVALID_ARG_TYPE', isTestMode ? `The "this" argument must be an instance of Buffer or Uint8Array.${formatReceived(this)}` : 'Buffer.equals requires Uint8Array', TypeError);
+    }
     if (!byteView(other)) {
       fail('ERR_INVALID_ARG_TYPE', isTestMode ? `The "otherBuffer" argument must be of type Buffer or Uint8Array.${formatReceived(other)}` : 'Buffer.equals requires Uint8Array', TypeError);
     }
@@ -1029,6 +1032,7 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
       return val;
     }
     Buffer.prototype.compare = function compare(target, start, end, thisStart, thisEnd) {
+      if (!byteView(this)) fail('ERR_INVALID_ARG_TYPE', `The "this" argument must be an instance of Buffer or Uint8Array.${formatReceived(this)}`, TypeError);
       if (!byteView(target)) fail('ERR_INVALID_ARG_TYPE', `The "target" argument must be of type Buffer or Uint8Array.${formatReceived(target)}`, TypeError);
       if (start === undefined) start = 0;
       else checkCompareRange(start, 'targetStart', 0xffffffff);

@@ -218,6 +218,8 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       this.statusCode = null;
       this.statusMessage = null;
       this.destroyed = false;
+      this.closed = false;
+      this.errored = null;
       this.readableEnded = false;
       this.readableHighWaterMark = (globalThis.process && globalThis.process.platform === 'win32') ? 16 * 1024 : 64 * 1024;
       this._chunks = [];
@@ -345,6 +347,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       }
       if (!this._closeEmitted) {
         this._closeEmitted = true;
+        this.closed = true;
         this.destroyed = true;
         this.emit('close');
       }
@@ -413,12 +416,16 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       return this;
     }
     setTimeout(msecs, cb) {
-      if (this.socket && typeof this.socket.setTimeout === 'function') this.socket.setTimeout(msecs, cb);
+      if (typeof cb === 'function') this.once('timeout', cb);
+      if (this.socket && typeof this.socket.setTimeout === 'function') {
+        this.socket.setTimeout(msecs, () => this.emit('timeout'));
+      }
       return this;
     }
     destroy(err) {
       if (this.destroyed) return this;
       this.destroyed = true;
+      if (err) this.errored = err;
       if (!this.complete) this.aborted = true;
       this._abortSignal();
       if (err) queueMicrotask(() => this.emit('error', err));
@@ -426,6 +433,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       queueMicrotask(() => {
         if (!this._closeEmitted) {
           this._closeEmitted = true;
+          this.closed = true;
           this.emit('close');
         }
       });
@@ -2358,17 +2366,25 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       };
 
       let sock = null;
-      if (this._agent && this._agentKey) {
-        sock = this._agent._popFreeSocket(this._agentKey);
-        if (sock) this._agent.reuseSocket(sock, this);
-      }
-      if (sock) {
-        attachSocket(sock);
-      } else if (this._agent && this._agentKey && !this._agent._canOpenSocket(this._agentKey)) {
-        if (!this._agent.requests[this._agentKey]) this._agent.requests[this._agentKey] = [];
-        this._agent.requests[this._agentKey].push(this);
+      if (this._agent && typeof this._agent.addRequest === 'function' && this._agent.addRequest !== AgentImpl.prototype.addRequest) {
+        this._startWithAgent = (_ag, o) => {
+          if (o && o !== this._connOpts) Object.assign(this._connOpts, o);
+          this._openNewSocket();
+        };
+        this._agent.addRequest(this, connOpts);
       } else {
-        this._openNewSocket();
+        if (this._agent && this._agentKey) {
+          sock = this._agent._popFreeSocket(this._agentKey);
+          if (sock) this._agent.reuseSocket(sock, this);
+        }
+        if (sock) {
+          attachSocket(sock);
+        } else if (this._agent && this._agentKey && !this._agent._canOpenSocket(this._agentKey)) {
+          if (!this._agent.requests[this._agentKey]) this._agent.requests[this._agentKey] = [];
+          this._agent.requests[this._agentKey].push(this);
+        } else {
+          this._openNewSocket();
+        }
       }
     }
 
@@ -2388,6 +2404,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     _emitCloseOnce() {
       if (this._closeEmitted) return;
       this._closeEmitted = true;
+      this.closed = true;
       this.emit('close');
     }
 
@@ -2528,7 +2545,6 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             return;
           }
           if (headEnd === -1) {
-            if (rawBuf.byteLength > 0) armHeadersTimer();
             break;
           }
           const packetSnap = rawBuf;
@@ -2882,11 +2898,19 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     destroy(err) {
       if (this.destroyed) return this;
       this.destroyed = true;
+      if (err) this.errored = err;
       if (this._res && !this._res.destroyed) {
         this._res._abortSignal();
         this._res.destroy();
       }
       const emitErr = err || (this.socket && !this._responseEmitted && !this.aborted ? makeErr('ECONNRESET', 'socket hang up') : null);
+      if (emitErr && !this.errored) this.errored = emitErr;
+      if (!this.socket && this._agent && this._agentKey && this._agent.requests && this._agent.requests[this._agentKey]) {
+        const q = this._agent.requests[this._agentKey];
+        const idx = q.indexOf(this);
+        if (idx >= 0) q.splice(idx, 1);
+        if (q.length === 0) delete this._agent.requests[this._agentKey];
+      }
       if (this.socket) {
         if (this._sockOnClose) { this.socket.removeListener('close', this._sockOnClose); this._sockOnClose = null; }
         if (this._sockOnErr) { this.socket.removeListener('error', this._sockOnErr); this._sockOnErr = null; }
