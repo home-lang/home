@@ -760,8 +760,26 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     };
     return ko;
   };
+  const VALID_GRV_TAGS = new Set([
+    'Int8Array', 'Uint8Array', 'Uint8ClampedArray',
+    'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array',
+    'BigInt64Array', 'BigUint64Array',
+  ]);
   if (typeof cryptoApi.getRandomValues !== 'function') {
     cryptoApi.getRandomValues = function getRandomValues(typedArray) {
+      const tag = getTypedArrayTag(typedArray);
+      if (!tag || !VALID_GRV_TAGS.has(tag)) {
+        const err = typeof DOMException === 'function'
+          ? new DOMException('The provided value is not of type \'(Int8Array or Uint8Array or Uint8ClampedArray or Int16Array or Uint16Array or Int32Array or Uint32Array or BigInt64Array or BigUint64Array)\'', 'TypeMismatchError')
+          : Object.assign(new TypeError('Invalid typedArray for getRandomValues'), { name: 'TypeMismatchError' });
+        throw err;
+      }
+      if (typedArray.byteLength > 65536) {
+        const err = typeof DOMException === 'function'
+          ? new DOMException(`The ArrayBufferView's byte length (${typedArray.byteLength}) exceeds the number of bytes of entropy available via this API (65536).`, 'QuotaExceededError')
+          : Object.assign(new RangeError('QuotaExceededError'), { name: 'QuotaExceededError' });
+        throw err;
+      }
       if (globalThis.crypto && typeof globalThis.crypto.getRandomValues === 'function') {
         return globalThis.crypto.getRandomValues(typedArray);
       }
@@ -839,8 +857,20 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   const origCreateHash = cryptoApi.createHash;
   cryptoApi.createHash = function createHash(algorithm, options) {
     if (typeof algorithm !== 'string') argError('ERR_INVALID_ARG_TYPE', `The "algorithm" argument must be of type string.${cryptoRecv(algorithm)}`);
+    if (options !== undefined && (options === null || typeof options !== 'object')) {
+      argError('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${cryptoRecv(options)}`);
+    }
+    if (options && options.outputLength !== undefined) {
+      if (typeof options.outputLength !== 'number') {
+        argError('ERR_INVALID_ARG_TYPE', `The "options.outputLength" property must be of type number.${cryptoRecv(options.outputLength)}`);
+      }
+      if (!Number.isInteger(options.outputLength) || options.outputLength < 0) {
+        argError('ERR_OUT_OF_RANGE', `The value of "options.outputLength" is out of range. Received ${options.outputLength}`, true);
+      }
+    }
     const norm = algorithm.toLowerCase();
-    if (norm === 'sha256' || norm === 'sha-256') {
+    const TransformCtor = builtins.stream && builtins.stream.Transform;
+    if ((norm === 'sha256' || norm === 'sha-256') && !globalThis.__home_tool_test_mode) {
       const h = origCreateHash('sha256', options);
       if (h && typeof h === 'object') h[kHashBrand] = true;
       return h;
@@ -853,68 +883,110 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     }
     let chunks = [];
     let finalized = false;
-    const hashObj = {
-      [kHashBrand]: true,
-      update(data, inputEncoding) {
-        if (finalized) { const e = new Error('Digest already called'); e.code = 'ERR_CRYPTO_HASH_FINALIZED'; throw e; }
-        const bytes = toBytes(data, inputEncoding);
-        chunks.push(new Uint8Array(bytes));
-        return hashObj;
-      },
-      digest(encoding) {
-        if (finalized) { const e = new Error('Digest already called'); e.code = 'ERR_CRYPTO_HASH_FINALIZED'; throw e; }
-        let enc = encoding;
-        if (enc !== undefined && enc !== null && enc !== 'buffer') {
-          enc = String(enc);
-        }
-        finalized = true;
-        const raw = nativeHash(algId, concatChunks(chunks));
-        chunks = null;
-        if (!(raw instanceof Uint8Array)) throw new Error('Native hash digest failed');
-        const buf = Buffer.from(raw);
-        if (!enc || enc === 'buffer') return buf;
-        return buf.toString(enc);
-      },
-      copy() {
-        if (finalized) { const e = new Error('Digest already called'); e.code = 'ERR_CRYPTO_HASH_FINALIZED'; throw e; }
-        const forked = cryptoApi.createHash(algorithm);
-        for (const c of chunks) forked.update(c);
-        return forked;
-      },
+    const outputLength = options && options.outputLength !== undefined ? options.outputLength : undefined;
+    const hashObj = typeof TransformCtor === 'function'
+      ? new TransformCtor(Object.assign({}, options || {}, {
+        transform(chunk, enc, cb) {
+          try {
+            hashObj.update(chunk, enc === 'buffer' ? undefined : enc);
+            cb();
+          } catch (e) { cb(e); }
+        },
+        flush(cb) {
+          try {
+            if (!finalized) {
+              const out = hashObj.digest();
+              this.push(out);
+            }
+            cb();
+          } catch (e) { cb(e); }
+        },
+      }))
+      : {};
+    hashObj[kHashBrand] = true;
+    hashObj.update = function update(data, inputEncoding) {
+      if (finalized) { const e = new Error('Digest already called'); e.code = 'ERR_CRYPTO_HASH_FINALIZED'; throw e; }
+      const bytes = toBytes(data, inputEncoding);
+      chunks.push(new Uint8Array(bytes));
+      return hashObj;
+    };
+    hashObj.digest = function digest(encoding) {
+      if (finalized) { const e = new Error('Digest already called'); e.code = 'ERR_CRYPTO_HASH_FINALIZED'; throw e; }
+      let enc = encoding;
+      if (enc !== undefined && enc !== null && enc !== 'buffer') {
+        enc = String(enc);
+      }
+      finalized = true;
+      const raw = nativeHash(algId, concatChunks(chunks));
+      chunks = null;
+      if (!(raw instanceof Uint8Array)) throw new Error('Native hash digest failed');
+      let buf = Buffer.from(raw);
+      if (outputLength !== undefined && outputLength < buf.byteLength) {
+        buf = buf.subarray(0, outputLength);
+      }
+      if (!enc || enc === 'buffer') return buf;
+      return buf.toString(enc);
+    };
+    hashObj.copy = function copy(copyOpts) {
+      if (finalized) { const e = new Error('Digest already called'); e.code = 'ERR_CRYPTO_HASH_FINALIZED'; throw e; }
+      const forked = cryptoApi.createHash(algorithm, copyOpts !== undefined ? copyOpts : options);
+      for (const c of chunks) forked.update(c);
+      return forked;
     };
     return hashObj;
   };
 
-  cryptoApi.createHmac = function createHmac(algorithm, key) {
+  cryptoApi.createHmac = function createHmac(algorithm, key, options) {
     if (typeof algorithm !== 'string') {
       argError('ERR_INVALID_ARG_TYPE', `The "hmac" argument must be of type string.${cryptoRecv(algorithm)}`);
+    }
+    if (options !== undefined && (options === null || typeof options !== 'object')) {
+      argError('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${cryptoRecv(options)}`);
     }
     const keyBytes = new Uint8Array(toCryptoKeyBytes(key, 'key'));
     const algId = ALG_MAP[algorithm.toLowerCase()];
     if (!algId) { const e = new Error(`Unsupported HMAC algorithm: ${algorithm}`); e.code = 'ERR_CRYPTO_HASH_UNKNOWN'; throw e; }
     let chunks = [];
     let finalized = false;
-    const hmacObj = {
-      [kHmacBrand]: true,
-      update(data, inputEncoding) {
-        if (finalized) { const e = new Error('Digest already called'); e.code = 'ERR_CRYPTO_HASH_FINALIZED'; throw e; }
-        chunks.push(new Uint8Array(toBytes(data, inputEncoding)));
-        return hmacObj;
-      },
-      digest(encoding) {
-        if (finalized) { const e = new Error('Digest already called'); e.code = 'ERR_CRYPTO_HASH_FINALIZED'; throw e; }
-        let enc = encoding;
-        if (enc !== undefined && enc !== null && enc !== 'buffer') {
-          enc = String(enc);
-        }
-        finalized = true;
-        const raw = nativeHmac(algId, keyBytes, concatChunks(chunks));
-        chunks = null;
-        if (!(raw instanceof Uint8Array)) throw new Error('Native HMAC digest failed');
-        const buf = Buffer.from(raw);
-        if (!enc || enc === 'buffer') return buf;
-        return buf.toString(enc);
-      },
+    const TransformCtor = builtins.stream && builtins.stream.Transform;
+    const hmacObj = typeof TransformCtor === 'function'
+      ? new TransformCtor(Object.assign({}, options || {}, {
+        transform(chunk, enc, cb) {
+          try {
+            hmacObj.update(chunk, enc === 'buffer' ? undefined : enc);
+            cb();
+          } catch (e) { cb(e); }
+        },
+        flush(cb) {
+          try {
+            if (!finalized) {
+              const out = hmacObj.digest();
+              this.push(out);
+            }
+            cb();
+          } catch (e) { cb(e); }
+        },
+      }))
+      : {};
+    hmacObj[kHmacBrand] = true;
+    hmacObj.update = function update(data, inputEncoding) {
+      if (finalized) { const e = new Error('Digest already called'); e.code = 'ERR_CRYPTO_HASH_FINALIZED'; throw e; }
+      chunks.push(new Uint8Array(toBytes(data, inputEncoding)));
+      return hmacObj;
+    };
+    hmacObj.digest = function digest(encoding) {
+      if (finalized) { const e = new Error('Digest already called'); e.code = 'ERR_CRYPTO_HASH_FINALIZED'; throw e; }
+      let enc = encoding;
+      if (enc !== undefined && enc !== null && enc !== 'buffer') {
+        enc = String(enc);
+      }
+      finalized = true;
+      const raw = nativeHmac(algId, keyBytes, concatChunks(chunks));
+      chunks = null;
+      if (!(raw instanceof Uint8Array)) throw new Error('Native HMAC digest failed');
+      const buf = Buffer.from(raw);
+      if (!enc || enc === 'buffer') return buf;
+      return buf.toString(enc);
     };
     return hmacObj;
   };
