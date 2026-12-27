@@ -8445,8 +8445,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           argError('ERR_OUT_OF_RANGE', `The value of "generator" is out of range. It must be an integer. Received ${genVal}`, true);
         }
         if (genVal < 2) {
-          if (allowBadGen && genVal >= 0) {
-            return { gen: BigInt(genVal), buf: Buffer.from([genVal]) };
+          if (allowBadGen && genVal === 0) {
+            return { gen: 2n, buf: Buffer.from([2]) };
           }
           throw Object.assign(new Error('bad generator'), { code: 'ERR_OSSL_DH_BAD_GENERATOR' });
         }
@@ -8456,7 +8456,6 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       const buf = toDhBuf(genVal, typeof genEnc === 'string' ? genEnc : undefined);
       const g = bytesToBigInt(buf);
       if (g < 2n) {
-        if (allowBadGen) return { gen: g, buf };
         throw Object.assign(new Error('bad generator'), { code: 'ERR_OSSL_DH_BAD_GENERATOR' });
       }
       return { gen: g, buf };
