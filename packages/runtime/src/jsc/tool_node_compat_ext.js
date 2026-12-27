@@ -6274,24 +6274,74 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         queueMicrotask(() => { try { fs.closeSync(fd); if (typeof cb === 'function') cb(null); } catch (e) { if (typeof cb === 'function') cb(e); } });
       };
     }
+    const MAX_I64 = (1n << 63n) - 1n;
+    function validateFsReadPosition(position, length) {
+      if (position === undefined || position === null) return null;
+      if (typeof position === 'number') {
+        if (!Number.isInteger(position) || position < -1 || position > Number.MAX_SAFE_INTEGER) {
+          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "position" is out of range. Received ${position}`, RangeError);
+        }
+        return position;
+      }
+      if (typeof position === 'bigint') {
+        const maxPos = MAX_I64 - BigInt(typeof length === 'number' && length > 0 ? length : 0);
+        if (position < -1n || position > maxPos) {
+          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "position" is out of range. Received ${position}n`, RangeError);
+        }
+        return position;
+      }
+      throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "position" argument must be of type number or bigint.', TypeError);
+    }
     if (typeof fs.readSync === 'function') {
       const origReadSync0 = fs.readSync;
       fs.readSync = function readSync(fd, buffer, offset, length, position) {
-        if (ArrayBuffer.isView(buffer) && buffer.byteLength === 0) {
-          const effLen = (offset && typeof offset === 'object') ? offset.length : length;
+        let effBuf = buffer;
+        let effOffset = offset;
+        let effLen = length;
+        let effPos = position;
+        if (offset && typeof offset === 'object') {
+          effOffset = offset.offset ?? 0;
+          effLen = offset.length ?? (ArrayBuffer.isView(buffer) ? buffer.byteLength - effOffset : 0);
+          effPos = offset.position ?? null;
+        }
+        const validatedPos = validateFsReadPosition(effPos, effLen);
+        if (ArrayBuffer.isView(effBuf) && effBuf.byteLength === 0) {
           if (typeof effLen === 'number' && effLen > 0) {
             throw nodeErr('ERR_INVALID_ARG_VALUE', "The argument 'buffer' is empty and cannot be written.", TypeError);
           }
           return 0;
         }
-        return origReadSync0.apply(this, arguments);
+        if (typeof validatedPos === 'bigint' && validatedPos > BigInt(Number.MAX_SAFE_INTEGER)) {
+          return 0;
+        }
+        const numPos = typeof validatedPos === 'bigint' ? Number(validatedPos) : validatedPos;
+        try {
+          if (offset && typeof offset === 'object') {
+            return origReadSync0.call(this, fd, effBuf, effOffset, effLen, numPos);
+          }
+          return origReadSync0.call(this, fd, effBuf, effOffset, effLen, numPos);
+        } catch (err) {
+          if (err && err.code === 'EIO' && typeof numPos === 'number' && numPos > 0x7fffffff) {
+            err.code = 'EOVERFLOW';
+          }
+          throw err;
+        }
       };
     }
     if (typeof fs.read !== 'function' && typeof fs.readSync === 'function') {
       fs.read = function read(fd, buffer, offset, length, position, cb) {
-        if (typeof buffer === 'function') { cb = buffer; buffer = Buffer.alloc(16384); offset = 0; length = 16384; position = null; }
-        else if (typeof offset === 'function') { cb = offset; offset = 0; length = buffer.byteLength; position = null; }
-        else if (typeof offset === 'object' && offset !== null) {
+        if (typeof buffer === 'function') {
+          cb = buffer; buffer = Buffer.alloc(16384); offset = 0; length = 16384; position = null;
+        } else if (buffer && typeof buffer === 'object' && !ArrayBuffer.isView(buffer)) {
+          const o = buffer;
+          cb = offset;
+          buffer = o.buffer || Buffer.alloc(16384);
+          offset = o.offset ?? 0;
+          length = o.length ?? (buffer.byteLength - offset);
+          position = o.position ?? null;
+        } else if (typeof offset === 'function') {
+          cb = offset; offset = 0; length = buffer.byteLength; position = null;
+        } else if (typeof offset === 'object' && offset !== null) {
           const o = offset;
           cb = length;
           offset = o.offset ?? 0;
@@ -6299,6 +6349,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           position = o.position ?? null;
         }
         if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+        validateFsReadPosition(position, length);
         if (ArrayBuffer.isView(buffer) && buffer.byteLength === 0 && typeof length === 'number' && length > 0) {
           throw nodeErr('ERR_INVALID_ARG_VALUE', "The argument 'buffer' is empty and cannot be written.", TypeError);
         }
@@ -12122,13 +12173,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (this.autoClose && typeof this.fd === 'number' && !this._closing) {
         this._closing = true;
         const fd = this.fd;
-        this.fd = null;
         if (this._handle && typeof this._handle.close === 'function') {
-          this._handle.close().then(() => cb(err), (closeErr) => cb(err || closeErr));
+          this._handle.close().then(
+            () => { this.fd = null; cb(err); },
+            (closeErr) => { this.fd = null; cb(err || closeErr); }
+          );
           return;
         }
         const closeFn = (this._fs && this._fs.close) || fsMod.close;
-        closeFn(fd, (closeErr) => cb(err || closeErr));
+        closeFn(fd, (closeErr) => {
+          this.fd = null;
+          cb(err || closeErr);
+        });
       } else {
         this.fd = null;
         cb(err);
@@ -12288,13 +12344,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (this.autoClose && typeof this.fd === 'number' && !this._closing) {
           this._closing = true;
           const fd = this.fd;
-          this.fd = null;
           if (this._handle && typeof this._handle.close === 'function') {
-            this._handle.close().then(() => cb(finalErr), (closeErr) => cb(finalErr || closeErr));
+            this._handle.close().then(
+              () => { this.fd = null; cb(finalErr); },
+              (closeErr) => { this.fd = null; cb(finalErr || closeErr); }
+            );
             return;
           }
           const closeFn = (this._fs && this._fs.close) || fsMod.close;
-          closeFn(fd, (closeErr) => cb(finalErr || closeErr));
+          closeFn(fd, (closeErr) => {
+            this.fd = null;
+            cb(finalErr || closeErr);
+          });
         } else {
           this.fd = null;
           cb(finalErr);
