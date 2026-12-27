@@ -1638,5 +1638,34 @@ describe('Node.js compatibility wave 3', () => {
     // Wave F131: zlib async sync-validation of options
     expect(() => zlib.gzip('hi', { level: 99 }, () => {})).toThrow();
     expect(() => zlib.brotliCompress('hi', { params: { 0: 'bad' as any } }, () => {})).toThrow();
+
+    // Wave F133: HttpServer headersTimeout/requestTimeout clamping & validation
+    const srv133 = http.createServer({ requestTimeout: 1000 });
+    expect(srv133.headersTimeout).toBe(1000);
+    expect(() => http.createServer({ requestTimeout: 1000, headersTimeout: 2000 })).toThrow();
+
+    // Wave F134: FSWatcher[Symbol.dispose], fs.watch validation, Readable.from default highWaterMark
+    expect(typeof (fs as any).FSWatcher.prototype[Symbol.dispose]).toBe('function');
+    expect(() => fs.watch(__filename, { persistent: 'yes' as any })).toThrow();
+    expect(stream.Readable.from(['a'], { objectMode: false }).readableHighWaterMark).toBe(16384);
+    expect(stream.Readable.from([1, 2]).readableHighWaterMark).toBe(16);
+
+    // Wave F135: node:repl REPLServer & node:trace_events validation/tracking
+    const replMod = require('node:repl');
+    const traceEvents = require('node:trace_events');
+    const replIn = new stream.PassThrough();
+    const replOutChunks: string[] = [];
+    const replOut = new stream.Writable({
+      write(chunk, _e, cb) { replOutChunks.push(String(chunk)); cb(); },
+    });
+    const r = replMod.start({ input: replIn, output: replOut, prompt: '' });
+    r.write('2 + 3\n');
+    r.close();
+    expect(replOutChunks.join('')).toContain('5');
+    expect(() => traceEvents.createTracing({ categories: [] })).toThrow();
+    const tr = traceEvents.createTracing({ categories: ['node.perf'] });
+    tr.enable();
+    expect(traceEvents.getEnabledCategories()).toContain('node.perf');
+    tr.disable();
   });
 });
