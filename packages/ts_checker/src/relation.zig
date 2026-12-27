@@ -834,6 +834,8 @@ pub const Engine = struct {
         defer self.identity_depth -= 1;
         const left = try self.resolveRelationSurface(a);
         const right = try self.resolveRelationSurface(b);
+        if (left != a) try self.recordSurfaceOrigin(a, left);
+        if (right != b) try self.recordSurfaceOrigin(b, right);
         if (left != a or right != b) {
             try self.identity_active.put(self.gpa, raw_key, {});
             defer _ = self.identity_active.remove(raw_key);
@@ -863,6 +865,7 @@ pub const Engine = struct {
 
     fn computeIdentity(self: *Engine, a: TypeId, b: TypeId) anyerror!bool {
         if (a == b) return true;
+        if (Primitive.isAnyLike(a) and Primitive.isAnyLike(b)) return true;
         const fa = self.pool().flagsOf(a);
         const fb = self.pool().flagsOf(b);
         // Different "kind" implies non-identical.
@@ -1209,7 +1212,6 @@ pub const Engine = struct {
         if (root_t < Primitive.first_dynamic or root_t >= self.pool().typeCount()) return false;
         if (!self.interner.isDirectTypeParameter(target_tp)) return false;
         if (root_t == target_tp) return true;
-        const target_name = self.interner.typeParameterName(target_tp);
 
         var pending: std.ArrayListUnmanaged(TypeId) = .empty;
         defer pending.deinit(self.gpa);
@@ -1223,7 +1225,7 @@ pub const Engine = struct {
             const entry = try visited.getOrPut(self.gpa, current);
             if (entry.found_existing) continue;
             if (self.interner.isDirectTypeParameter(current)) {
-                if (self.interner.typeParameterName(current) == target_name) return true;
+                if (current == target_tp) return true;
                 continue;
             }
             const flags = self.pool().flagsOf(current);
@@ -1231,6 +1233,11 @@ pub const Engine = struct {
                 try pending.appendSlice(self.gpa, self.interner.unionMembers(current));
             } else if (flags.is_intersection) {
                 try pending.appendSlice(self.gpa, self.interner.intersectionMembers(current));
+            } else if (flags.is_tuple) {
+                const payload = self.pool().tuple_payloads.items[self.pool().payloadOf(current)];
+                for (self.pool().tuple_element_pool.items[payload.elems_start..][0..payload.elems_len]) |elem| {
+                    try pending.append(self.gpa, elem.type);
+                }
             } else if (flags.is_instantiation) {
                 const instantiation = self.pool().instantiation_payloads.items[self.pool().payloadOf(current)];
                 try pending.appendSlice(

@@ -295,9 +295,17 @@ pub const Schema = struct {
         active_parameters: *std.AutoHashMapUnmanaged(*const Parameter, void),
         bindings: *std.AutoHashMapUnmanaged(*const Parameter, *const Expression),
     ) !bool {
-        const entry = try visited.getOrPut(gpa, key);
-        if (entry.found_existing) return false;
-        defer _ = visited.remove(key);
+        // Only track cycle-detection on expressions evaluated with empty parameter
+        // bindings so nested non-cyclic generic key aliases (e.g. `Wrap<Wrap<string>>`)
+        // are not falsely rejected when the alias body is revisited with different bindings.
+        const track_visited = bindings.count() == 0;
+        if (track_visited) {
+            const entry = try visited.getOrPut(gpa, key);
+            if (entry.found_existing) return false;
+        }
+        defer if (track_visited) {
+            _ = visited.remove(key);
+        };
         return switch (key.*) {
             .primitive => |primitive| primitive == types.Primitive.any or
                 primitive == types.Primitive.string_t or

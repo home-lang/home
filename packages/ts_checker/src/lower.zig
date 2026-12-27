@@ -243,22 +243,25 @@ pub const Lowerer = struct {
     fn lowerTypeRef(self: *Lowerer, node: NodeId) LowerError!TypeId {
         const r = hir_mod.typeRefOf(self.hir, node);
         const name = self.string_interner.get(r.name);
-        // Primitive recognition.
-        if (std.mem.eql(u8, name, "any")) return types.Primitive.any;
-        if (std.mem.eql(u8, name, "unknown")) return types.Primitive.unknown;
-        if (std.mem.eql(u8, name, "never")) return types.Primitive.never;
-        if (std.mem.eql(u8, name, "void")) return types.Primitive.void_t;
-        if (std.mem.eql(u8, name, "null")) return types.Primitive.null_t;
-        if (std.mem.eql(u8, name, "undefined")) return types.Primitive.undefined_t;
-        if (std.mem.eql(u8, name, "string")) return types.Primitive.string_t;
-        if (std.mem.eql(u8, name, "number")) return types.Primitive.number_t;
-        if (std.mem.eql(u8, name, "boolean")) return types.Primitive.boolean_t;
-        if (std.mem.eql(u8, name, "bigint")) return types.Primitive.bigint_t;
-        if (std.mem.eql(u8, name, "symbol")) return types.Primitive.symbol_t;
-        if (std.mem.eql(u8, name, "object")) return types.Primitive.object_t;
-        if (self.sound_mode and r.qualifier_len == 0 and r.args_len == 0) {
-            if (MachineNumericKind.parse(name)) |mk| {
-                return if (mk.isBigIntSubtype()) types.Primitive.bigint_t else types.Primitive.number_t;
+        // Primitive recognition applies only to unqualified, unparameterized refs
+        // so `NS.string` or `number<T>` is not misclassified as a built-in primitive.
+        if (r.qualifier_len == 0 and r.args_len == 0) {
+            if (std.mem.eql(u8, name, "any")) return types.Primitive.any;
+            if (std.mem.eql(u8, name, "unknown")) return types.Primitive.unknown;
+            if (std.mem.eql(u8, name, "never")) return types.Primitive.never;
+            if (std.mem.eql(u8, name, "void")) return types.Primitive.void_t;
+            if (std.mem.eql(u8, name, "null")) return types.Primitive.null_t;
+            if (std.mem.eql(u8, name, "undefined")) return types.Primitive.undefined_t;
+            if (std.mem.eql(u8, name, "string")) return types.Primitive.string_t;
+            if (std.mem.eql(u8, name, "number")) return types.Primitive.number_t;
+            if (std.mem.eql(u8, name, "boolean")) return types.Primitive.boolean_t;
+            if (std.mem.eql(u8, name, "bigint")) return types.Primitive.bigint_t;
+            if (std.mem.eql(u8, name, "symbol")) return types.Primitive.symbol_t;
+            if (std.mem.eql(u8, name, "object")) return types.Primitive.object_t;
+            if (self.sound_mode) {
+                if (MachineNumericKind.parse(name)) |mk| {
+                    return if (mk.isBigIntSubtype()) types.Primitive.bigint_t else types.Primitive.number_t;
+                }
             }
         }
         if (r.qualifier_len == 0 and r.args_len == 1 and
@@ -317,10 +320,16 @@ pub const Lowerer = struct {
             var lits: std.ArrayListUnmanaged(TypeId) = .empty;
             defer lits.deinit(self.gpa);
             for (members) |m| {
-                if (self.string_interner.getOptional(m.name)) |name| {
-                    if (std.mem.startsWith(u8, name, "#")) continue;
+                if (m.key_type != types.Primitive.none) {
+                    try lits.append(self.gpa, m.key_type);
+                    continue;
                 }
-                const lit = self.interner.internStringLiteral(m.name) catch continue;
+                if (self.string_interner.getOptional(m.name)) |name| {
+                    if (std.mem.startsWith(u8, name, "#") or
+                        std.mem.eql(u8, name, "__call") or
+                        std.mem.eql(u8, name, "__construct")) continue;
+                }
+                const lit = self.interner.internStringLiteral(m.name) catch return error.OutOfMemory;
                 try lits.append(self.gpa, lit);
             }
             if (str_idx != types.Primitive.none) {

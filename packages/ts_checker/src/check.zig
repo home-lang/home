@@ -99522,7 +99522,7 @@ pub const Checker = struct {
         return switch (lit) {
             .number_lit => |bits| blk: {
                 const v: f64 = @bitCast(bits);
-                if (v < 0 or v != @floor(v)) break :blk null;
+                if (!std.math.isFinite(v) or v < 0 or v != @floor(v) or v >= 18446744073709551616.0) break :blk null;
                 break :blk @as(u64, @intFromFloat(v));
             },
             else => null,
@@ -100284,6 +100284,33 @@ pub const Checker = struct {
     fn typeHasArrayPrototype(self: *Checker, t: TypeId) bool {
         return self.array_origin_types.contains(t) or self.interner.objectIsArrayType(t) or
             self.tuple_origin_types.contains(t) or self.isActualTupleType(t);
+    }
+
+    fn reportTupleIndexOutOfBoundsText(self: *Checker, index_node: NodeId, target: TypeId, index_text: []const u8, length: u64) CheckError!void {
+        const arena = self.diag_arena.allocator();
+        var display_buf: std.ArrayListUnmanaged(u8) = .empty;
+        defer display_buf.deinit(arena);
+        const has_display = if (try self.simpleDiagnosticTypeName(target)) |name| blk: {
+            try display_buf.appendSlice(arena, name);
+            break :blk true;
+        } else self.renderTupleDisplay(&display_buf, target) catch false;
+        const msg = if (has_display)
+            try std.fmt.allocPrint(
+                arena,
+                "Tuple type '{s}' of length '{d}' has no element at index '{s}'.",
+                .{ display_buf.items, length, index_text },
+            )
+        else
+            try std.fmt.allocPrint(
+                arena,
+                "Tuple type of length '{d}' has no element at index '{s}'.",
+                .{ length, index_text },
+            );
+        try self.diagnostics.append(self.gpa, .{
+            .node = index_node,
+            .code = TsCodes.tuple_index_out_of_bounds,
+            .message = msg,
+        });
     }
 
     fn reportTupleIndexOutOfBounds(self: *Checker, index_node: NodeId, target: TypeId, index: u64, length: u64) CheckError!void {
@@ -133283,11 +133310,11 @@ pub const Checker = struct {
                     // when the index is a numeric literal expression.
                     if (self.hir.kindOf(e.index) == .literal_number) {
                         const v = hir_mod.literalNumberOf(self.hir, e.index);
-                        // Convert to integer; ignore non-integral
-                        // forms (e.g. `tup[0.5]`) and let the indexer
-                        // path handle them.
-                        const max_u64_float: f64 = @floatFromInt(std.math.maxInt(u64));
-                        if (v >= 0 and v == @floor(v) and v <= max_u64_float) {
+                        // Convert to integer; ignore non-integral or out-of-u64-range
+                        // forms (e.g. `tup[0.5]`, `tup[1e20]`) and let the indexer
+                        // path handle them. Note `@as(f64, @floatFromInt(maxInt(u64)))`
+                        // rounds up to 2^64, so strict `< 2^64` is required before `@intFromFloat`.
+                        if (std.math.isFinite(v) and v >= 0 and v == @floor(v) and v < 18446744073709551616.0) {
                             const index: u64 = @intFromFloat(v);
                             var nbuf: [12]u8 = undefined;
                             const k = std.fmt.bufPrint(&nbuf, "{d}", .{index}) catch null;
@@ -198847,12 +198874,19 @@ pub const Checker = struct {
             .number_lit => |bits| @bitCast(bits),
             else => return false,
         };
-        // Non-integral indices (`T[0.5]`) fall through to the normal
-        // index-type path rather than the fixed-arity range checks.
-        if (v != @floor(v)) return false;
+        // Non-integral or non-finite indices (`T[0.5]`, `T[Infinity]`) fall
+        // through to the normal index-type path rather than the fixed-arity range checks.
+        if (!std.math.isFinite(v) or v != @floor(v)) return false;
         if (v < 0) {
             if (self.diagnosticExists(index_node, TsCodes.tuple_negative_index)) return true;
             try self.report(index_node, TsCodes.tuple_negative_index, "A tuple type cannot be indexed with a negative value.");
+            return true;
+        }
+        if (v >= 18446744073709551616.0) {
+            if (self.diagnosticExists(index_node, TsCodes.tuple_index_out_of_bounds)) return true;
+            var nbuf: [64]u8 = undefined;
+            const idx_text = number_literal_text.format(&nbuf, v) catch "Infinity";
+            try self.reportTupleIndexOutOfBoundsText(index_node, object_t, idx_text, length);
             return true;
         }
         const idx: u64 = @intFromFloat(v);
