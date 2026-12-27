@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-27 20:16 UTC",
-  "git_sha": "eaeffdcc0",
+  "generated_at": "2026-12-27 20:47 UTC",
+  "git_sha": "45b2df4c4",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1265,12 +1265,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 112,
+      "passed": 113,
       "skipped": 16,
-      "failed": 137,
-      "pass_rate_pct": 44.98,
-      "coverage_pct": 42.26,
-      "elapsed_sec": 78.3,
+      "failed": 136,
+      "pass_rate_pct": 45.38,
+      "coverage_pct": 42.64,
+      "elapsed_sec": 81.6,
       "categories": {
         "(root)": {
           "passed": 11,
@@ -1529,12 +1529,12 @@
           "coverage_pct": 28.6
         },
         "watch": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 1,
-          "failed": 4,
+          "failed": 3,
           "total": 5,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 25.0,
+          "coverage_pct": 20.0
         },
         "worker_threads": {
           "passed": 3,
@@ -1556,7 +1556,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 42
+          "count": 44
         },
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
@@ -1564,6 +1564,10 @@
         },
         {
           "error": "Uncaught uncaughtException: Error: Test runner did not settle before exit",
+          "count": 3
+        },
+        {
+          "error": "Error: Expected function to throw",
           "count": 3
         },
         {
@@ -1575,15 +1579,11 @@
           "count": 2
         },
         {
+          "error": "Error: Expected [",
+          "count": 2
+        },
+        {
           "error": "Uncaught uncaughtException: Error: spawn node ENOENT",
-          "count": 2
-        },
-        {
-          "error": "Error: Expected function to throw",
-          "count": 2
-        },
-        {
-          "error": "Error: Expected {",
           "count": 2
         },
         {
@@ -1607,7 +1607,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected thrown error (The \"modulePath\" argument must be of type string or an instance of URL. Received type symb",
+          "error": "Error: Expected 'hellO\\nnOde\\nwOrld' to strictly equal 'hellO\\nnOde\\nwOrld\\n'",
           "count": 1
         },
         {
@@ -1615,23 +1615,23 @@
           "count": 1
         },
         {
-          "error": "Error: Expected [",
-          "count": 1
-        },
-        {
           "error": "Error: Expected 0 to be 50",
           "count": 1
         },
         {
-          "error": "Error: Expected 56034918 >= 57031065",
-          "count": 1
-        },
-        {
-          "error": "Error: Expected thrown error (Digest method not supported: ssl3-sha1) to match Error: Digest method not supported",
+          "error": "Error: Expected 56267571 >= 57263718",
           "count": 1
         },
         {
           "error": "Error: Expected '[]' to be '[[\"hello\"]]'",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected NOT: Expected null to be null",
+          "count": 1
+        },
+        {
+          "error": "TypeError: (0, __home_cjs_import_2_0.createStatsForIno) is not a function. (In '(0, __home_cjs_import_2_0.createStatsFor",
           "count": 1
         }
       ],
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2399,
+      "passed": 2414,
       "skipped": 95,
-      "failed": 324,
-      "pass_rate_pct": 88.1,
-      "coverage_pct": 85.13,
-      "elapsed_sec": 339.9,
+      "failed": 309,
+      "pass_rate_pct": 88.65,
+      "coverage_pct": 85.66,
+      "elapsed_sec": 345.6,
       "categories": {
         "abortsignal": {
           "passed": 0,
@@ -1753,12 +1753,12 @@
           "coverage_pct": 0.0
         },
         "child_process": {
-          "passed": 72,
+          "passed": 73,
           "skipped": 3,
-          "failed": 14,
+          "failed": 13,
           "total": 89,
-          "pass_rate_pct": 83.7,
-          "coverage_pct": 80.9
+          "pass_rate_pct": 84.9,
+          "coverage_pct": 82.0
         },
         "cli": {
           "passed": 2,
@@ -1817,12 +1817,12 @@
           "coverage_pct": 0.0
         },
         "crypto": {
-          "passed": 94,
+          "passed": 92,
           "skipped": 0,
-          "failed": 13,
+          "failed": 15,
           "total": 107,
-          "pass_rate_pct": 87.9,
-          "coverage_pct": 87.9
+          "pass_rate_pct": 86.0,
+          "coverage_pct": 86.0
         },
         "datetime": {
           "passed": 0,
@@ -2009,12 +2009,12 @@
           "coverage_pct": 100.0
         },
         "fs": {
-          "passed": 291,
+          "passed": 292,
           "skipped": 11,
-          "failed": 26,
+          "failed": 25,
           "total": 328,
-          "pass_rate_pct": 91.8,
-          "coverage_pct": 88.7
+          "pass_rate_pct": 92.1,
+          "coverage_pct": 89.0
         },
         "global": {
           "passed": 4,
@@ -2033,28 +2033,28 @@
           "coverage_pct": 100.0
         },
         "http": {
-          "passed": 341,
+          "passed": 343,
           "skipped": 1,
-          "failed": 15,
+          "failed": 13,
           "total": 357,
-          "pass_rate_pct": 95.8,
-          "coverage_pct": 95.5
+          "pass_rate_pct": 96.3,
+          "coverage_pct": 96.1
         },
         "http2": {
-          "passed": 223,
+          "passed": 227,
           "skipped": 2,
-          "failed": 47,
+          "failed": 43,
           "total": 272,
-          "pass_rate_pct": 82.6,
-          "coverage_pct": 82.0
+          "pass_rate_pct": 84.1,
+          "coverage_pct": 83.5
         },
         "https": {
-          "passed": 58,
+          "passed": 59,
           "skipped": 2,
-          "failed": 2,
+          "failed": 1,
           "total": 62,
-          "pass_rate_pct": 96.7,
-          "coverage_pct": 93.5
+          "pass_rate_pct": 98.3,
+          "coverage_pct": 95.2
         },
         "icu": {
           "passed": 0,
@@ -2273,12 +2273,12 @@
           "coverage_pct": 0.0
         },
         "process": {
-          "passed": 77,
+          "passed": 80,
           "skipped": 1,
-          "failed": 6,
+          "failed": 3,
           "total": 84,
-          "pass_rate_pct": 92.8,
-          "coverage_pct": 91.7
+          "pass_rate_pct": 96.4,
+          "coverage_pct": 95.2
         },
         "promise": {
           "passed": 10,
@@ -2425,12 +2425,12 @@
           "coverage_pct": 100.0
         },
         "stream": {
-          "passed": 217,
+          "passed": 220,
           "skipped": 0,
-          "failed": 43,
+          "failed": 40,
           "total": 260,
-          "pass_rate_pct": 83.5,
-          "coverage_pct": 83.5
+          "pass_rate_pct": 84.6,
+          "coverage_pct": 84.6
         },
         "streams": {
           "passed": 1,
@@ -2513,12 +2513,12 @@
           "coverage_pct": 0.0
         },
         "url": {
-          "passed": 33,
+          "passed": 34,
           "skipped": 0,
-          "failed": 5,
+          "failed": 4,
           "total": 38,
-          "pass_rate_pct": 86.8,
-          "coverage_pct": 86.8
+          "pass_rate_pct": 89.5,
+          "coverage_pct": 89.5
         },
         "utf8": {
           "passed": 1,
@@ -2545,12 +2545,12 @@
           "coverage_pct": 80.0
         },
         "vm": {
-          "passed": 81,
+          "passed": 82,
           "skipped": 0,
-          "failed": 16,
+          "failed": 15,
           "total": 97,
-          "pass_rate_pct": 83.5,
-          "coverage_pct": 83.5
+          "pass_rate_pct": 84.5,
+          "coverage_pct": 84.5
         },
         "warn": {
           "passed": 0,
@@ -2620,22 +2620,18 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 127
-        },
-        {
-          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
-          "count": 32
-        },
-        {
-          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
-          "count": 18
+          "count": 124
         },
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
-          "count": 5
+          "count": 56
         },
         {
-          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Missing expected exception.",
+          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
+          "count": 19
+        },
+        {
+          "error": "at AssertionError (<anonymous>:<line>)",
           "count": 5
         },
         {
@@ -2643,39 +2639,23 @@
           "count": 5
         },
         {
-          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Assertion failed (==)",
+          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Missing expected exception.",
           "count": 4
         },
         {
-          "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
-          "count": 4
-        },
-        {
-          "error": "authorizationError: null,",
-          "count": 4
-        },
-        {
-          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:",
+          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: function should not have been called at <anonymous>:<line>",
           "count": 3
         },
         {
-          "error": "Uncaught uncaughtException: RangeError: evaluation step budget exceeded",
-          "count": 2
-        },
-        {
-          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Expected values to be ==:",
-          "count": 2
-        },
-        {
-          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: ifError got unwanted exception: Command failed: /bin/sh -c \"",
-          "count": 2
+          "error": "authorizationError: null,",
+          "count": 3
         },
         {
           "error": "Uncaught unhandledRejection: TypeError: ShadowRealm module import is not available",
           "count": 2
         },
         {
-          "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:",
+          "error": "Uncaught unhandledRejection: RangeError: evaluation step budget exceeded",
           "count": 2
         },
         {
@@ -2691,11 +2671,31 @@
           "count": 2
         },
         {
-          "error": ",,Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
+          "error": "PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-async-hooks-worker-asyncfn-terminate-4.js (",
           "count": 1
         },
         {
-          "error": "PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-async-hooks-worker-asyncfn-terminate-4.js (",
+          "error": "Uncaught uncaughtException: Error: Invalid socket address",
+          "count": 1
+        },
+        {
+          "error": "Uncaught uncaughtException: TypeError: arrayBufferViewHasBuffer is not a function. (In 'arrayBufferViewHasBuffer(array)'",
+          "count": 1
+        },
+        {
+          "error": "PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-child-process-detached.js (0 pass, 0 skip, ",
+          "count": 1
+        },
+        {
+          "error": "PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-cluster-fork-windowsHide.js (0 pass, 0 skip",
+          "count": 1
+        },
+        {
+          "error": "PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-common-gc.js (0 pass, 0 skip, 0 todo)",
+          "count": 1
+        },
+        {
+          "error": "Uncaught uncaughtException: Error: Unsupported private key format",
           "count": 1
         }
       ],
@@ -2859,11 +2859,11 @@
           "count": 1
         },
         {
-          "error": "'Uncaught uncaughtException: Error: Failed to spawn process: /root/home-compat/zig-out/bin/home\\n' strictEqual ''",
+          "error": "at NodeAssertionError (<anonymous>:<line>)",
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Assertion failed (==)",
+          "error": "at AssertionError (<anonymous>:<line>)",
           "count": 1
         },
         {
@@ -2871,7 +2871,7 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:37219",
+          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:46571",
           "count": 1
         },
         {
