@@ -789,7 +789,23 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (typeof cb === 'function') this.once('timeout', cb);
       this._pendingTimeout = msecs;
       if (this.socket && typeof this.socket.setTimeout === 'function') {
-        this.socket.setTimeout(msecs, () => this.emit('timeout'));
+        if (!this._onSockTimeout) {
+          this._onSockTimeout = () => this.emit('timeout');
+        }
+        const applyTimeout = () => {
+          if (this.destroyed || !this.socket || typeof this.socket.setTimeout !== 'function') return;
+          if (!this._sockTimeoutAttached) {
+            this._sockTimeoutAttached = true;
+            this.socket.setTimeout(msecs, this._onSockTimeout);
+          } else {
+            this.socket.setTimeout(msecs);
+          }
+        };
+        if (this.socket.connecting) {
+          this.socket.once('connect', applyTimeout);
+        } else {
+          applyTimeout();
+        }
       }
       return this;
     }
@@ -2223,7 +2239,12 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       return net.createConnection(options, cb);
     }
     createSocket(req, options, cb) {
-      const sock = this.createConnection(options, (err, asyncSock) => {
+      const connOptions = Object.assign({}, options);
+      if (this.keepAlive) {
+        if (connOptions.keepAlive === undefined) connOptions.keepAlive = true;
+        if (connOptions.keepAliveInitialDelay === undefined) connOptions.keepAliveInitialDelay = this.keepAliveMsecs;
+      }
+      const sock = this.createConnection(connOptions, (err, asyncSock) => {
         if (err) { if (typeof cb === 'function') cb(err); return; }
         if (asyncSock && typeof cb === 'function') cb(null, asyncSock);
       });
@@ -2633,9 +2654,29 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           s.removeListener('end', s._homeIdleEndListener);
           s._homeIdleEndListener = null;
         }
-        if (opts.timeout) this.setTimeout(opts.timeout);
-        else if (this._pendingTimeout !== undefined && typeof s.setTimeout === 'function') {
-          s.setTimeout(this._pendingTimeout, () => this.emit('timeout'));
+        if (!this._onSockTimeout) {
+          this._onSockTimeout = () => this.emit('timeout');
+        }
+        if (opts.timeout && typeof s.setTimeout === 'function') {
+          this._sockTimeoutAttached = true;
+          s.setTimeout(opts.timeout, this._onSockTimeout);
+        }
+        if (this._pendingTimeout !== undefined && typeof s.setTimeout === 'function') {
+          const pendingMs = this._pendingTimeout;
+          const applyPending = () => {
+            if (this.destroyed || !this.socket || typeof this.socket.setTimeout !== 'function') return;
+            if (!this._sockTimeoutAttached) {
+              this._sockTimeoutAttached = true;
+              this.socket.setTimeout(pendingMs, this._onSockTimeout);
+            } else {
+              this.socket.setTimeout(pendingMs);
+            }
+          };
+          if (opts.timeout && s.connecting) {
+            s.once('connect', applyPending);
+          } else {
+            applyPending();
+          }
         }
         if (this._pendingNoDelay !== undefined && typeof s.setNoDelay === 'function') {
           s.setNoDelay(this._pendingNoDelay);
@@ -2818,6 +2859,10 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           if (pxSock && typeof pxSock.on === 'function') attachSocket(pxSock);
           return;
         }
+        if (this._agent && this._agent.keepAlive) {
+          if (connOpts.keepAlive === undefined) connOpts.keepAlive = true;
+          if (connOpts.keepAliveInitialDelay === undefined) connOpts.keepAliveInitialDelay = this._agent.keepAliveMsecs;
+        }
         if (this._agent && typeof this._agent.createSocket === 'function' && this._agent.createSocket !== AgentImpl.prototype.createSocket) {
           this._agent.createSocket(this, connOpts, (err, asyncSock) => {
             if (err) { this.destroy(err); return; }
@@ -2899,6 +2944,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (this._sockOnEnd) { sock.removeListener('end', this._sockOnEnd); this._sockOnEnd = null; }
       if (this._sockOnErr) { sock.removeListener('error', this._sockOnErr); this._sockOnErr = null; }
       if (this._sockOnClose) { sock.removeListener('close', this._sockOnClose); this._sockOnClose = null; }
+      if (this._onSockTimeout && this._sockTimeoutAttached) { sock.removeListener('timeout', this._onSockTimeout); this._sockTimeoutAttached = false; }
       if (sock._httpMessage === this) sock._httpMessage = null;
       if (this.writableFinished && res && res.readableEnded) {
         this._completedCleanly = true;
