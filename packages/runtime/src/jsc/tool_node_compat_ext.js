@@ -21758,6 +21758,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const key = this._tlsRegKey !== undefined ? this._tlsRegKey : getRegKey();
           if (key !== null) tlsServerRegistry.delete(key);
         });
+        this[Symbol.for('nodejs.rejection')] = (err, event, ...args) => {
+          if (event === 'secureConnection' && args[0] && typeof args[0].destroy === 'function') {
+            args[0].destroy(err);
+            return;
+          }
+          this.emit('error', err);
+        };
         this.on('connection', (rawSock) => {
           const clientMeta = this._pendingClientMeta.shift() || null;
           const sniName = clientMeta && clientMeta.servername ? clientMeta.servername : null;
@@ -22935,8 +22942,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             out[lk] = valStr;
           }
         }
-        out[kRawH2Headers] = rawPairs;
-        out._sentHeadersPreserveCase = sent;
+        Object.defineProperty(out, kRawH2Headers, { value: rawPairs, enumerable: false, configurable: true });
+        Object.defineProperty(out, '_sentHeadersPreserveCase', { value: sent, enumerable: false, configurable: true });
       } else if (headers && typeof headers === 'object') {
         for (const k of Object.keys(headers)) {
           if (headers[k] !== undefined) out[k] = headers[k];
@@ -22979,7 +22986,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       delete parsed.__h2_raw;
       const out = Object.assign(Object.create(null), parsed);
       out[sensitiveHeaders] = sens;
-      if (raw) out[kRawH2Headers] = raw;
+      if (raw) Object.defineProperty(out, kRawH2Headers, { value: raw, enumerable: false, configurable: true });
       return out;
     }
 
@@ -23642,6 +23649,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._bytesWritten += buf.length;
         this.socket.write(buf);
       }
+      [Symbol.for('nodejs.rejection')](err, event, ...args) {
+        if (event === 'stream' && args[0]) {
+          const stream = args[0];
+          if (this.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_SERVER && !stream.headersSent && !stream.closed && !stream.destroyed) {
+            stream.respond({ ':status': 500 });
+            stream.end();
+          } else if (typeof stream.destroy === 'function') {
+            stream.destroy(err);
+          }
+          return;
+        }
+        this.emit('error', err);
+      }
       _sendFrame(type, flags, streamId, payload) {
         if (this.destroyed) return;
         this._framesSent++;
@@ -23973,8 +23993,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         if (o.waitForTrailers) stream._waitForTrailers = true;
         this._streams.set(id, stream);
-        publishH2Dc('http2.client.stream.created', { stream, headers: mergedRaw });
-        publishH2Dc('http2.client.stream.start', { stream, headers: mergedRaw });
+        const dcHeaders = preservedSent || mergedRaw;
+        publishH2Dc('http2.client.stream.created', { stream, headers: dcHeaders });
+        publishH2Dc('http2.client.stream.start', { stream, headers: dcHeaders });
         const endStream = (o.endStream !== undefined ? Boolean(o.endStream) : (validated[':method'] === 'GET' || validated[':method'] === 'HEAD')) && !stream._waitForTrailers;
         const flags = FLAG_END_HEADERS | (endStream ? FLAG_END_STREAM : 0);
         this._sendFrame(FRAME_HEADERS, flags, id, encodeHeaderBlock(validated, wireRaw));
@@ -24395,6 +24416,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (event === 'request' && args[1]) {
           const res = args[1];
           if (!res.headersSent && !res.writableEnded) {
+            res._headers = {};
             res.statusCode = 500;
             res.end();
           } else if (res.stream) {
