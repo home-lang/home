@@ -2732,7 +2732,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       const toSchemeM = /^([a-zA-Z][a-zA-Z0-9+.-]*):(.*)$/.exec(to);
       // Legacy RFC 2396 opaque-scheme resolution (e.g. foo:a/b, zz:abc, mailto:local, file:/a/b)
       if (!fromRest.startsWith('//')) {
-        if (to === '') return from.split('#')[0];
+        const isFileSlash = fromProto === 'file:' && fromRest.startsWith('/');
+        const protoOut = isFileSlash ? 'file://' : fromProto;
+        if (to === '') return isFileSlash ? ('file://' + fromRest.split('#')[0]) : from.split('#')[0];
         if (toSchemeM) {
           const toProto = toSchemeM[1].toLowerCase() + ':';
           if (toProto !== fromProto) return to;
@@ -2742,10 +2744,13 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         }
         if (to.startsWith('//')) return fromProto + to;
         if (to.startsWith('#')) {
-          if (fromProto === 'file:' && fromRest.startsWith('/')) return 'file://' + fromRest.split('#')[0] + to;
+          if (isFileSlash) return 'file://' + fromRest.split('#')[0] + to;
           return from.split('#')[0] + to;
         }
-        if (to.startsWith('?')) return from.split(/[?#]/)[0] + to;
+        if (to.startsWith('?')) {
+          if (isFileSlash) return 'file://' + fromRest.split(/[?#]/)[0] + to;
+          return from.split(/[?#]/)[0] + to;
+        }
         const fromPath = fromRest.split(/[?#]/)[0];
         const toHashIdx = to.indexOf('#');
         const toQueryIdx = to.indexOf('?');
@@ -2776,7 +2781,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         if (isAbs && joined.length > 0) joined = '/' + joined;
         else if (isAbs && trailingSlash) joined = '/';
         if (trailingSlash && joined.length > 0 && !joined.endsWith('/')) joined += '/';
-        return fromProto + joined + toSuffix;
+        return protoOut + joined + toSuffix;
       }
       // Triple-slash empty-authority resolution (e.g. http:///s//a/b/c, fred:///s//a/b/c)
       if (fromRest.startsWith('///') && fromProto !== 'file:') {

@@ -740,8 +740,10 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     state.length += state.objectMode ? 1 : (typeof value === 'string' ? value.length : value.byteLength);
     state.needReadable = false;
     notifyReadable(this);
-    if (state.flowing)
+    if (state.flowing) {
       scheduleRead(this);
+      if (isTestMode && state.length < state.highWaterMark) maybeReadMore(this);
+    }
     else if (isTestMode && (state.demand || this.listenerCount('readable') > 0 || this._read !== Readable.prototype._read) && state.length < state.highWaterMark)
       maybeReadMore(this);
     return state.length < state.highWaterMark;

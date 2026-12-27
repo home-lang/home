@@ -30758,6 +30758,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         };
       }
       ETP.dispatchEvent = function dispatchEvent(ev) {
+        if (!ev || typeof ev !== 'object' || (typeof globalThis.Event === 'function' && !(ev instanceof globalThis.Event))) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', "Argument 1 ('event') to EventTarget.dispatchEvent must be an instance of Event", TypeError);
+        }
         if (ev && typeof ev === 'object') ev._eventPhase = 2;
         try { return origDispatch.call(this, ev); }
         finally { if (ev && typeof ev === 'object') ev._eventPhase = 0; }
