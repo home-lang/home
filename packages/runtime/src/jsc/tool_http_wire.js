@@ -3190,15 +3190,6 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
               }
             }
           }
-          if (this._sockMovedToFree) {
-            agent.emit('free', sock, connOpts);
-            if (sock.destroyed) {
-              agent.removeSocket(sock, connOpts);
-            }
-            agent._drainQueue(key);
-            this._emitCloseOnce();
-            return;
-          }
           if (!agent.keepAlive) {
             sock.destroy();
             agent._drainQueue(key);
@@ -3474,7 +3465,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             );
             if (
               !this._sockFreeEmitted &&
-              this._agent && (this._agent.keepAlive || hasQueued) &&
+              this._agent && !this._agent.keepAlive && hasQueued &&
               this._agentKey && sock && !sock.destroyed &&
               String(res.headers.connection || '').toLowerCase() !== 'close' &&
               (res.httpVersionMinor >= 1 || String(res.headers.connection || '').toLowerCase() === 'keep-alive')
@@ -3485,55 +3476,24 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
               if (this._sockOnClose) { sock.removeListener('close', this._sockOnClose); this._sockOnClose = null; }
               if (this._onSockTimeout && this._sockTimeoutAttached) { sock.removeListener('timeout', this._onSockTimeout); this._sockTimeoutAttached = false; }
               const agent = this._agent;
-              const key = this._agentKey;
               const connOpts = this._connOpts;
-              if (agent.keepAlive && !hasQueued) {
-                if (agent.sockets[key]) {
-                  const idx = agent.sockets[key].indexOf(sock);
-                  if (idx >= 0) agent.sockets[key].splice(idx, 1);
-                  if (agent.sockets[key].length === 0) delete agent.sockets[key];
-                }
-                if (!agent.freeSockets[key]) agent.freeSockets[key] = [];
-                if (agent.freeSockets[key].length < agent.maxFreeSockets) {
-                  const keep = agent.keepSocketAlive(sock);
-                  if (keep) {
-                    agent.freeSockets[key].push(sock);
-                    this._sockMovedToFree = true;
-                  } else {
-                    if (agent.freeSockets[key] && agent.freeSockets[key].length === 0) delete agent.freeSockets[key];
-                    sock.destroy();
-                  }
-                }
-              }
-              if (!sock.destroyed) {
-                if (!sock._homeIdleErrListener) {
-                  sock._homeIdleErrListener = () => {
-                    agent.removeSocket(sock, connOpts);
-                    if (!sock.destroyed) sock.destroy();
-                  };
-                  sock.on('error', sock._homeIdleErrListener);
-                }
-                if (!sock._homeIdleCloseListener) {
-                  sock._homeIdleCloseListener = () => agent.removeSocket(sock, connOpts);
-                  sock.once('close', sock._homeIdleCloseListener);
-                }
-                if (sock.listenerCount('end') === 0 && !sock._homeIdleEndListener) {
-                  sock._homeIdleEndListener = () => { if (!sock.destroyed) sock.destroy(); };
-                  sock.once('end', sock._homeIdleEndListener);
-                }
-                if (!sock._homeIdleTimeoutListener) {
-                  sock._homeIdleTimeoutListener = () => {
-                    agent.removeSocket(sock, connOpts);
-                    if (!sock.destroyed) sock.destroy();
-                  };
-                  sock.on('timeout', sock._homeIdleTimeoutListener);
-                }
-                this._sockFreeEmitted = true;
-                sock.emit('free');
-                if (sock.destroyed) {
+              if (!sock._homeIdleErrListener) {
+                sock._homeIdleErrListener = () => {
                   agent.removeSocket(sock, connOpts);
-                }
+                  if (!sock.destroyed) sock.destroy();
+                };
+                sock.on('error', sock._homeIdleErrListener);
               }
+              if (!sock._homeIdleCloseListener) {
+                sock._homeIdleCloseListener = () => agent.removeSocket(sock, connOpts);
+                sock.once('close', sock._homeIdleCloseListener);
+              }
+              if (sock.listenerCount('end') === 0 && !sock._homeIdleEndListener) {
+                sock._homeIdleEndListener = () => { if (!sock.destroyed) sock.destroy(); };
+                sock.once('end', sock._homeIdleEndListener);
+              }
+              this._sockFreeEmitted = true;
+              sock.emit('free');
             }
           };
           res._onEndCleanup = () => {

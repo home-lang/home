@@ -9221,7 +9221,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
                 }
                 if (!err && !isEval) {
                   const fsMod = builtins['node:fs'] || builtins.fs;
-                  const missingByStderr = stderrBuf && /(?:Script not found|No such file|ENOENT|Cannot find module|ModuleNotFound|FileNotFound)/i.test(stderrBuf);
+                  const missingByStderr = stderrBuf && /(?:Script not found|Cannot find module|ModuleNotFound)/i.test(stderrBuf);
                   const missingOnDisk = fsMod && typeof fsMod.existsSync === 'function' && !fsMod.existsSync(target);
                   if (missingByStderr || missingOnDisk) {
                     err = new Error(`Cannot find module '${target}'`);

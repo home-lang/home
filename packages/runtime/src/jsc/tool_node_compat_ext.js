@@ -11554,7 +11554,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                 cleanup();
                 return { value: undefined, done: true };
               }
-              if (closed || readable.closed || readable.destroyed) {
+              if (closed || readable.closed) {
                 cleanup();
                 if (!prematureThrown) {
                   prematureThrown = true;
@@ -11644,7 +11644,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               cleanup();
               return { value: undefined, done: true };
             }
-            if (closed || readable.closed || readable.destroyed) {
+            if (closed || readable.closed) {
               cleanup();
               if (!prematureThrown) {
                 prematureThrown = true;
@@ -12891,7 +12891,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const isWritableHead = head.writable !== false;
       const isReadableTail = tail.readable !== false && !tail._isAsyncSinkFn;
       const composed = new Duplex({
-        objectMode: Boolean(head.writableObjectMode || tail.readableObjectMode),
         readableObjectMode: Boolean(tail.readableObjectMode),
         writableObjectMode: Boolean(head.writableObjectMode),
         read() { if (isReadableTail && typeof tail.resume === 'function') tail.resume(); },
@@ -13308,8 +13307,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (typeof cb !== 'function') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
       }
-      let seq = Array.isArray(args[0]) ? args[0].slice() : args.slice();
-      if (seq.length < 2) {
+      const isSingleArrayCall = Array.isArray(args[0]) && (args.length === 1 || (args.length === 2 && isPipelineOptionsObj(args[1])));
+      let seq = isSingleArrayCall ? args[0].slice() : args.slice();
+      if (!isSingleArrayCall && seq.length < 2) {
+        throw nodeErr('ERR_MISSING_ARGS', 'The "streams" argument must be specified', TypeError);
+      }
+      if (isSingleArrayCall && seq.length === 0) {
         throw nodeErr('ERR_MISSING_ARGS', 'The "streams" argument must be specified', TypeError);
       }
       const lastIdx = seq.length - 1;
@@ -13801,13 +13804,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       this.open();
     };
     WriteStream.prototype._write = function _write(data, _encoding, cb) {
+      if (this.destroyed) {
+        cb(nodeErr('ERR_STREAM_DESTROYED', 'Cannot call write after a stream was destroyed'));
+        return;
+      }
       if (typeof this.fd !== 'number') {
         this.once('open', () => this._write(data, _encoding, cb));
         return;
       }
       const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
-      const posArg = this.pos === undefined ? null : this.pos;
       if (this._handle && typeof this._handle.write === 'function') {
+        const posArg = this.pos === undefined ? null : this.pos;
         this._handle.write(buf, 0, buf.length, posArg).then(
           (res) => {
             const bw = res && typeof res.bytesWritten === 'number' ? res.bytesWritten : buf.length;
@@ -13820,15 +13827,32 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return;
       }
       const writeFn = (this._fs && this._fs.write) || fsMod.write;
-      writeFn(this.fd, buf, 0, buf.length, posArg, (err, bytesWritten) => {
-        if (err) {
-          cb(err);
+      const attemptWrite = (offset) => {
+        if (this.destroyed) {
+          cb(nodeErr('ERR_STREAM_DESTROYED', 'Cannot call write after a stream was destroyed'));
           return;
         }
-        this.bytesWritten += bytesWritten;
-        if (this.pos !== undefined) this.pos += bytesWritten;
-        cb();
-      });
+        const posArg = this.pos === undefined ? null : this.pos;
+        writeFn(this.fd, buf, offset, buf.length - offset, posArg, (err, bytesWritten) => {
+          if (err) {
+            if (err.code === 'EAGAIN' && !this.destroyed) {
+              attemptWrite(offset);
+              return;
+            }
+            cb(err);
+            return;
+          }
+          const bw = typeof bytesWritten === 'number' ? bytesWritten : (buf.length - offset);
+          this.bytesWritten += bw;
+          if (this.pos !== undefined) this.pos += bw;
+          if (offset + bw < buf.length && bw > 0) {
+            attemptWrite(offset + bw);
+            return;
+          }
+          cb();
+        });
+      };
+      attemptWrite(0);
     };
     WriteStream.prototype._writev = function _writev(chunks, cb) {
       if (typeof this.fd !== 'number') {
@@ -26675,6 +26699,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           for (const cb of doneCbs) queueMicrotask(cb);
           if (isFinal) {
             this._sentEndData = true;
+            if (!this._finishEmitted) {
+              this._finishEmitted = true;
+              queueMicrotask(() => { if (!this.destroyed) this.emit('finish'); });
+            }
             this._maybeClose();
           }
         }
@@ -26692,6 +26720,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                   if (!this._trailersSent && !this.closed && !this.destroyed) {
                     this._sentEndData = true;
                     this.session._sendFrame(FRAME_DATA, FLAG_END_STREAM, this.id, Buffer.alloc(0));
+                    if (!this._finishEmitted) {
+                      this._finishEmitted = true;
+                      this.emit('finish');
+                    }
                     this._maybeClose();
                   }
                 }
@@ -26701,6 +26733,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }
           this._sentEndData = true;
           this.session._sendFrame(FRAME_DATA, FLAG_END_STREAM, this.id, Buffer.alloc(0));
+          if (!this._finishEmitted) {
+            this._finishEmitted = true;
+            queueMicrotask(() => { if (!this.destroyed) this.emit('finish'); });
+          }
           this._maybeClose();
         }
         if (this._pendingWrites.length === 0 && this._closeAfterFlush && !this.closed) {
