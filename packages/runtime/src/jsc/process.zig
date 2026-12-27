@@ -564,7 +564,7 @@ const install_glue =
     \\      var n = (typeof sig === "number") ? sig : SIGNALS[sig];
     \\      if (n === undefined) throw new Error("Unknown signal: " + sig);
     \\      var rc = killFn(pid | 0, n);
-    \\      if (rc !== 0) { var e = new Error("kill " + pid + " failed"); e.code = "ESRCH"; e.errno = -3; e.syscall = "kill"; throw e; }
+    \\      if (rc !== 0) { var e = new Error("kill ESRCH"); e.code = "ESRCH"; e.errno = -3; e.syscall = "kill"; throw e; }
     \\      return true;
     \\    },
     \\    report: {
@@ -656,6 +656,15 @@ pub fn install(allocator: std.mem.Allocator, ctx: *JSContextRef, global: *JSGlob
 pub fn installWithUncaughtHandler(allocator: std.mem.Allocator, ctx: *JSContextRef, global: *JSGlobalObject, argv: []const []const u8) ?*JSValue {
     const js_c_api_enabled = build_options.enable_jsc or (@hasDecl(build_options, "has_tool_runner") and build_options.has_tool_runner);
     if (comptime !js_c_api_enabled) return null;
+
+    if (comptime builtin.os.tag != .windows) {
+        const ign = std.posix.Sigaction{
+            .handler = .{ .handler = std.posix.SIG.IGN },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        };
+        std.posix.sigaction(std.posix.SIG.XFSZ, &ign, null);
+    }
 
     g_argv = argv;
     callback.registerCallback(ctx, global, "__home_process_argv", argvNative);

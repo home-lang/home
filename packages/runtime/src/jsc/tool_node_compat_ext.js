@@ -3279,11 +3279,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const orig = fs[name];
         fs[name] = preserveProps(function(p, data, opts) {
           const w = cleanWriteArgs(data, opts);
-          if (typeof p === 'number') {
-            writeAllToFdSync(validateFdInt(p), w.data);
-            return;
+          try {
+            if (typeof p === 'number') {
+              writeAllToFdSync(validateFdInt(p), w.data);
+              return;
+            }
+            return orig.call(this, toPath(p), w.data, w.opts);
+          } catch (err) {
+            if (err && typeof err === 'object' && /FileTooBig|EFBIG|file too large/i.test(String(err.message || ''))) {
+              const e = new Error('EFBIG: file too large, write');
+              e.code = 'EFBIG';
+              e.errno = -27;
+              e.syscall = 'write';
+              throw e;
+            }
+            throw err;
           }
-          return orig.call(this, toPath(p), w.data, w.opts);
         }, orig);
       }
     }

@@ -2006,6 +2006,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           ...(this._highWaterMark !== undefined ? { highWaterMark: this._highWaterMark } : {}),
         });
         sock._server = this;
+        sock.server = this;
         if (this._pauseOnConnect) {
           sock._paused = true;
           sock._pauseOnConnectLocked = true;
