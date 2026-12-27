@@ -334,9 +334,6 @@ pub const X64SsaBackend = struct {
             .call_rt,
             .get_prop_ic,
             .set_prop_ic,
-            .box_i64,
-            .box_f64,
-            .box_bool,
             .unbox_i64,
             .unbox_f64,
             .unbox_bool,
@@ -3948,26 +3945,66 @@ pub const X64SsaBackend = struct {
                 }
                 try self.emitEpilogue(plan);
             },
-            .box_i64, .box_bool, .unbox_i64, .unbox_bool => {
+            .box_i64 => {
+                if (plan.locs[inst.id] == .none) return;
+                const dst: x64.Register = if (plan.locs[inst.id] == .reg) plan.locs[inst.id].reg else .rax;
+                if (inst.a != ir.NONE_VAL and plan.locs[inst.a] == .inline_const) {
+                    const bits: u64 = @bitCast(@as(f64, @floatFromInt(plan.locs[inst.a].inline_const)));
+                    try self.emitLoadImm64(dst, @bitCast(bits), false);
+                } else {
+                    // Inline 2-instruction `cvtsi2sd xmm0, ra; movq dst, xmm0` (i64 -> f64 is never NaN, zero C call!)
+                    const ra = try self.loadValToReg(plan, inst.a, .rax);
+                    try self.asm_buf.code.append(self.asm_buf.allocator, 0xF2);
+                    try self.emitRexXmm(true, false, ra.needsRexPrefix());
+                    try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x2A, 0xC0 | ra.encodeModRM() });
+                    // movq dst, xmm0: 66 REX.W 0F 7E /r (reg=xmm0=0, rm=dst)
+                    try self.asm_buf.code.append(self.asm_buf.allocator, 0x66);
+                    try self.emitRexXmm(true, false, dst.needsRexPrefix());
+                    try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x7E, 0xC0 | dst.encodeModRM() });
+                }
+                try self.storeRegToVal(plan, inst.id, dst);
+            },
+            .box_bool => {
+                if (plan.locs[inst.id] == .none) return;
+                const dst: x64.Register = if (plan.locs[inst.id] == .reg) plan.locs[inst.id].reg else .rax;
+                if (inst.a != ir.NONE_VAL and plan.locs[inst.a] == .inline_const) {
+                    const bits = aot_rt.Value.fromBool(plan.locs[inst.a].inline_const != 0).bits();
+                    try self.asm_buf.movRegImm64(dst, @bitCast(bits));
+                } else {
+                    // Branchless zero-call NaN-box bool: `xor r10d, r10d; test ra, ra; setne r10b; mov dst, FALSE_BITS; or dst, r10`!
+                    const ra = try self.loadValToReg(plan, inst.a, .rax);
+                    try self.asm_buf.xorReg32Reg32(.r10, .r10);
+                    try self.asm_buf.testRegReg(ra, ra);
+                    try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x41, 0x0F, 0x95, 0xC2 }); // setne r10b
+                    try self.asm_buf.movRegImm64(dst, @bitCast(aot_rt.Value.fromBool(false).bits()));
+                    try self.asm_buf.orRegReg(dst, .r10);
+                }
+                try self.storeRegToVal(plan, inst.id, dst);
+            },
+            .box_f64 => {
+                if (plan.locs[inst.id] == .none) return;
+                // Branchless 4-instruction IEEE-754 NaN-canonicalizing box:
+                //   ucomisd xa, xa; movq dst, xa; mov r10, CANON_NAN; cmovp dst, r10
+                const dst: x64.Register = if (plan.locs[inst.id] == .reg) plan.locs[inst.id].reg else .rax;
+                const xa = try self.loadValToXmm(plan, inst.a, 0);
+                try self.asm_buf.code.append(self.asm_buf.allocator, 0x66);
+                try self.emitRexXmm(false, xa >= 8, xa >= 8);
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x2E, 0xC0 | (@as(u8, @truncate(xa)) << 3) | @as(u8, @truncate(xa)) }); // ucomisd xa, xa
+                try self.asm_buf.code.append(self.asm_buf.allocator, 0x66);
+                try self.emitRexXmm(true, xa >= 8, dst.needsRexPrefix());
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x0F, 0x7E, 0xC0 | (@as(u8, @truncate(xa)) << 3) | dst.encodeModRM() }); // movq dst, xa
+                try self.asm_buf.movRegImm64(.r10, @bitCast(aot_rt.nanbox.CANON_NAN));
+                const rex_cm: u8 = 0x49 | (if (dst.needsRexPrefix()) @as(u8, 0x04) else 0);
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex_cm, 0x0F, 0x4A, 0xC2 | (@as(u8, dst.encodeModRM()) << 3) }); // cmovp dst, r10
+                try self.storeRegToVal(plan, inst.id, dst);
+            },
+            .unbox_i64, .unbox_bool => {
                 if (plan.locs[inst.id] == .none) return;
                 const a0 = self.argReg(0);
                 const ra = try self.loadValToReg(plan, inst.a, a0);
                 if (ra != a0) try self.asm_buf.movRegReg(a0, ra);
-                const sym = switch (inst.op) {
-                    .box_i64 => "__home_rt_box_i64",
-                    .box_bool => "__home_rt_box_bool",
-                    .unbox_i64 => "__home_rt_unbox_i64",
-                    .unbox_bool => "__home_rt_unbox_bool",
-                    else => unreachable,
-                };
+                const sym = if (inst.op == .unbox_i64) "__home_rt_unbox_i64" else "__home_rt_unbox_bool";
                 _ = try self.emitCallSymbol(sym);
-                try self.storeRegToVal(plan, inst.id, .rax);
-            },
-            .box_f64 => {
-                if (plan.locs[inst.id] == .none) return;
-                const xa = try self.loadValToXmm(plan, inst.a, 0);
-                if (xa != 0) try self.emitMovapdXmmXmm(0, xa);
-                _ = try self.emitCallSymbol("__home_rt_box_f64");
                 try self.storeRegToVal(plan, inst.id, .rax);
             },
             .unbox_f64 => {
@@ -4613,4 +4650,33 @@ test "X64SsaBackend emits direct imm32 memory store for packed_array_push of con
     // Direct `mov qword ptr [r10 + rcx*8], 99` (`49 C7 04 CA 63 00 00 00`)!
     try testing.expect(std.mem.indexOf(u8, code, &.{ 0x49, 0xC7, 0x04, 0xCA, 0x63, 0x00, 0x00, 0x00 }) != null);
     try testing.expect(std.mem.indexOf(u8, code, &.{ 0x49, 0x89, 0x14, 0xCA }) == null);
+}
+
+test "X64SsaBackend inlines box_i64, box_bool, and box_f64 with zero runtime calls" {
+    const testing = std.testing;
+    var mod = ir.ModuleIr.init(testing.allocator);
+    defer mod.deinit();
+
+    var f = try ir.FunctionIr.init(testing.allocator, "inlineBox", .nanbox_t);
+    try f.param_types.appendSlice(testing.allocator, &.{ .i64_t, .bool_t, .f64_t });
+    const b0 = try f.addBlock();
+    const p0 = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 0 });
+    const p1 = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .bool_t, .imm_i64 = 1 });
+    const p2 = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .f64_t, .imm_i64 = 2 });
+    const bi = try f.emit(b0, .{ .id = 0, .op = .box_i64, .ty = .nanbox_t, .a = p0 });
+    const bb = try f.emit(b0, .{ .id = 0, .op = .box_bool, .ty = .nanbox_t, .a = p1 });
+    const bf = try f.emit(b0, .{ .id = 0, .op = .box_f64, .ty = .nanbox_t, .a = p2 });
+    const x1 = try f.emit(b0, .{ .id = 0, .op = .bit_xor, .ty = .i64_t, .a = bi, .b = bb });
+    const x2 = try f.emit(b0, .{ .id = 0, .op = .bit_xor, .ty = .nanbox_t, .a = x1, .b = bf });
+    _ = try f.emit(b0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = x2 });
+    try mod.functions.append(testing.allocator, f);
+    try mod.verify();
+
+    var be = X64SsaBackend.init(testing.allocator, .sysv, .elf);
+    defer be.deinit();
+    try be.emitFunction(&mod.functions.items[0], &mod);
+    // Zero runtime calls emitted!
+    try testing.expectEqual(@as(usize, 0), be.pending_calls.items.len);
+    // Uses `cmovp` (`0F 4A`) for NaN canonicalization in `box_f64`!
+    try testing.expect(std.mem.indexOf(u8, be.asm_buf.code.items, &.{ 0x0F, 0x4A }) != null);
 }

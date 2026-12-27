@@ -340,9 +340,6 @@ pub const Arm64SsaBackend = struct {
             .call_rt,
             .get_prop_ic,
             .set_prop_ic,
-            .box_i64,
-            .box_f64,
-            .box_bool,
             .unbox_i64,
             .unbox_f64,
             .unbox_bool,
@@ -4737,25 +4734,59 @@ pub const Arm64SsaBackend = struct {
                 }
                 try self.emitEpilogue(plan);
             },
-            .box_i64, .box_bool, .unbox_i64, .unbox_bool => {
+            .box_i64 => {
                 if (plan.locs[inst.id] == .none) return;
-                const ra = try self.loadValToReg(plan, inst.a, .x0);
-                if (ra != .x0) try self.asm_buf.movRegReg(.x0, ra);
-                const sym = switch (inst.op) {
-                    .box_i64 => "__home_rt_box_i64",
-                    .box_bool => "__home_rt_box_bool",
-                    .unbox_i64 => "__home_rt_unbox_i64",
-                    .unbox_bool => "__home_rt_unbox_bool",
-                    else => unreachable,
-                };
-                _ = try self.emitCallSymbol(sym);
-                try self.storeRegToVal(plan, inst.id, .x0);
+                const dst = destReg(plan, inst.id, .x16);
+                if (inst.a != ir.NONE_VAL and plan.locs[inst.a] == .inline_const) {
+                    const bits: u64 = @bitCast(@as(f64, @floatFromInt(plan.locs[inst.a].inline_const)));
+                    try self.asm_buf.movRegImm64(dst, @bitCast(bits));
+                } else {
+                    // Inline 2-instruction `scvtf d, ra; fmov dst, d` (i64 -> f64 is never NaN, zero C call!)
+                    const ra = try self.loadValToReg(plan, inst.a, .x16);
+                    try self.emitRaw32(0x9E620000 | (@as(u32, @intFromEnum(ra)) << 5) | @as(u32, FP_TMP_A));
+                    try self.emitFmovFpToGpr(dst, FP_TMP_A);
+                }
+                try self.storeRegToVal(plan, inst.id, dst);
+            },
+            .box_bool => {
+                if (plan.locs[inst.id] == .none) return;
+                const dst = destReg(plan, inst.id, .x16);
+                if (inst.a != ir.NONE_VAL and plan.locs[inst.a] == .inline_const) {
+                    const b_val = plan.locs[inst.a].inline_const != 0;
+                    if (!b_val) {
+                        try self.emitRaw32(0xD2FFFF60 | @as(u32, @intFromEnum(dst))); // movz dst, #0xFFFB, lsl #48
+                    } else {
+                        try self.asm_buf.movRegImm64(dst, @bitCast(aot_rt.Value.fromBool(true).bits()));
+                    }
+                } else {
+                    // Branchless 3-instruction `cmp ra, #0; movz dst, #0xFFFB, lsl #48; csinc dst, dst, dst, eq`!
+                    const ra = try self.loadValToReg(plan, inst.a, .x16);
+                    try self.asm_buf.cmpRegImm(ra, 0);
+                    try self.emitRaw32(0xD2FFFF60 | @as(u32, @intFromEnum(dst)));
+                    const d_enc = @as(u32, @intFromEnum(dst));
+                    try self.emitRaw32(0x9A800400 | (d_enc << 16) | (@as(u32, condBits(.eq)) << 12) | (d_enc << 5) | d_enc);
+                }
+                try self.storeRegToVal(plan, inst.id, dst);
             },
             .box_f64 => {
                 if (plan.locs[inst.id] == .none) return;
-                const da = try self.loadValToFpReg(plan, inst.a, 0);
-                if (da != 0) try self.emitFmovFpToFp(0, da);
-                _ = try self.emitCallSymbol("__home_rt_box_f64");
+                // Branchless 4-instruction IEEE-754 NaN-canonicalizing box:
+                //   fcmp da, da; fmov dst, da; movz x17, #0x7FF8, lsl #48; csel dst, x17, dst, vs
+                const dst = destReg(plan, inst.id, .x16);
+                const da = try self.loadValToFpReg(plan, inst.a, FP_TMP_A);
+                try self.emitRaw32(0x1E602000 | (@as(u32, da) << 16) | (@as(u32, da) << 5)); // fcmp da, da
+                try self.emitFmovFpToGpr(dst, da);
+                try self.emitRaw32(0xD2EFFF11); // movz x17, #0x7FF8, lsl #48 (CANON_NAN)
+                const d_enc = @as(u32, @intFromEnum(dst));
+                try self.emitRaw32(0x9A806000 | (d_enc << 16) | (@as(u32, @intFromEnum(arm64.Assembler.Register.x17)) << 5) | d_enc); // csel dst, x17, dst, vs
+                try self.storeRegToVal(plan, inst.id, dst);
+            },
+            .unbox_i64, .unbox_bool => {
+                if (plan.locs[inst.id] == .none) return;
+                const ra = try self.loadValToReg(plan, inst.a, .x0);
+                if (ra != .x0) try self.asm_buf.movRegReg(.x0, ra);
+                const sym = if (inst.op == .unbox_i64) "__home_rt_unbox_i64" else "__home_rt_unbox_bool";
+                _ = try self.emitCallSymbol(sym);
                 try self.storeRegToVal(plan, inst.id, .x0);
             },
             .unbox_f64 => {
@@ -6124,4 +6155,31 @@ test "Arm64SsaBackend emits LDP header loads and STR XZR zero push for packed ar
     try testing.expect(saw_ldp_len_cap);
     try testing.expect(saw_ldp_data_len);
     try testing.expect(saw_push_xzr);
+}
+
+test "Arm64SsaBackend inlines box_i64, box_bool, and box_f64 with zero runtime calls" {
+    const testing = std.testing;
+    var mod = ir.ModuleIr.init(testing.allocator);
+    defer mod.deinit();
+
+    var f = try ir.FunctionIr.init(testing.allocator, "inlineBox", .nanbox_t);
+    try f.param_types.appendSlice(testing.allocator, &.{ .i64_t, .bool_t, .f64_t });
+    const b0 = try f.addBlock();
+    const p0 = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 0 });
+    const p1 = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .bool_t, .imm_i64 = 1 });
+    const p2 = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .f64_t, .imm_i64 = 2 });
+    const bi = try f.emit(b0, .{ .id = 0, .op = .box_i64, .ty = .nanbox_t, .a = p0 });
+    const bb = try f.emit(b0, .{ .id = 0, .op = .box_bool, .ty = .nanbox_t, .a = p1 });
+    const bf = try f.emit(b0, .{ .id = 0, .op = .box_f64, .ty = .nanbox_t, .a = p2 });
+    const x1 = try f.emit(b0, .{ .id = 0, .op = .bit_xor, .ty = .i64_t, .a = bi, .b = bb });
+    const x2 = try f.emit(b0, .{ .id = 0, .op = .bit_xor, .ty = .nanbox_t, .a = x1, .b = bf });
+    _ = try f.emit(b0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = x2 });
+    try mod.functions.append(testing.allocator, f);
+    try mod.verify();
+
+    var be = Arm64SsaBackend.init(testing.allocator, .macho);
+    defer be.deinit();
+    try be.emitFunction(&mod.functions.items[0], &mod);
+    // Zero runtime calls emitted!
+    try testing.expectEqual(@as(usize, 0), be.pending_calls.items.len);
 }
