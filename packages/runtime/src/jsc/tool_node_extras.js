@@ -2373,7 +2373,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
 
   // ---- Buffer constants, isUtf8, isAscii, swap16/32/64, equals ----
   const kMaxLength = 0x7fffffff;
-  const kStringMaxLength = 0x1fffffe8;
+  const kStringMaxLength = 0x7fffffff;
   const bufConstants = Object.freeze({ MAX_LENGTH: kMaxLength, MAX_STRING_LENGTH: kStringMaxLength });
   if (builtins.buffer) {
     if (builtins.buffer.constants === undefined) builtins.buffer.constants = bufConstants;

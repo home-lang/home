@@ -963,6 +963,18 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       return this._decodeNetChunk(combined);
     }
 
+    unshift(chunk, encoding) {
+      if (chunk === null || chunk === undefined) return;
+      const bytes = toBytes(chunk, encoding);
+      const buf = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      if (buf.byteLength === 0) return;
+      this._readChunks.unshift(buf);
+      this._readByteLen += buf.byteLength;
+      if (!this._paused && this.listenerCount('data') > 0) {
+        queueMicrotask(() => this._drainReadChunksToData());
+      }
+    }
+
     cork() {
       this._corked++;
     }

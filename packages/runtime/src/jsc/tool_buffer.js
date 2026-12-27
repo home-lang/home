@@ -852,8 +852,8 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
   const api = { Buffer, kMaxLength: maxLength };
   Object.defineProperty(api, 'constants', { value: constants, enumerable: true });
   if (isTestMode) {
-    Object.defineProperty(constants, 'MAX_STRING_LENGTH', { value: 0x1fffffe8, enumerable: true });
-    api.kStringMaxLength = 0x1fffffe8;
+    Object.defineProperty(constants, 'MAX_STRING_LENGTH', { value: 0x7fffffff, enumerable: true });
+    api.kStringMaxLength = 0x7fffffff;
     let inspectMaxBytes = 50;
     Object.defineProperty(api, 'INSPECT_MAX_BYTES', {
       enumerable: true,

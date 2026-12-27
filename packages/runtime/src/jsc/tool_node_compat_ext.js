@@ -17804,7 +17804,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return { TTY, isTTY };
       }
       if (name === 'buffer') {
-        return { kMaxLength: 0x7fffffff, kStringMaxLength: 0x1fffffe8 };
+        return { kMaxLength: 0x7fffffff, kStringMaxLength: 0x7fffffff };
       }
       if (name === 'util') {
         const typesObj = (builtins.util && builtins.util.types) || {};
