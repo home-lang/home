@@ -1200,6 +1200,8 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       return this.destroy();
     }
 
+    _read() {}
+
     pause() {
       this._paused = true;
       if (this._handle) this._handle.reading = false;

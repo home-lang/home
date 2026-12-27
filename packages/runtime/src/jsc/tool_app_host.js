@@ -3525,7 +3525,7 @@
         }
         if (child.stdout) {
           child.stdout.on('data', (c) => {
-            const bytes = typeof c === 'string' ? BufferCtor.from(c, 'utf8') : toUint8(c);
+            const bytes = typeof c === 'string' ? BufferCtor.from(c, streamEnc || 'utf8') : toUint8(c);
             outChunks.push(bytes);
             outBytes += bytes.byteLength;
             if (outBytes > maxBuffer && !maxBufStream) {
@@ -3536,7 +3536,7 @@
         }
         if (child.stderr) {
           child.stderr.on('data', (c) => {
-            const bytes = typeof c === 'string' ? BufferCtor.from(c, 'utf8') : toUint8(c);
+            const bytes = typeof c === 'string' ? BufferCtor.from(c, streamEnc || 'utf8') : toUint8(c);
             errChunks.push(bytes);
             errBytes += bytes.byteLength;
             if (errBytes > maxBuffer && !maxBufStream) {
