@@ -784,15 +784,13 @@ globalThis.__home_tool_inspect_factory = function(deps) {
         else if (typeof val[CUSTOM_INSPECT] === 'function') fn = val[CUSTOM_INSPECT];
       } catch {}
       if (fn) {
-        try {
-          const customOpts = Object.assign({}, opts, {
-            depth: maxDepth === Infinity ? null : maxDepth - depth,
-            stylize(text, styleType) { return bunStylize(StringCtor(text), styleType, colors); },
-          });
-          const res = fn.call(val, maxDepth - depth, customOpts, bunInspect);
-          if (typeof res === 'string') return res;
-          if (res !== val) return bunInspectInternal(res, opts, depth + 1, seen);
-        } catch {}
+        const customOpts = Object.assign({}, opts, {
+          depth: maxDepth === Infinity ? null : maxDepth,
+          stylize(text, styleType) { return bunStylize(StringCtor(text), styleType, colors); },
+        });
+        const res = fn.call(val, maxDepth - depth, customOpts, utilInspect);
+        if (typeof res === 'string') return res;
+        if (res !== val) return bunInspectInternal(res, opts, depth, seen);
       }
     }
 
@@ -1279,15 +1277,13 @@ globalThis.__home_tool_inspect_factory = function(deps) {
           if (typeof inner[CUSTOM_INSPECT] === 'function') fn = inner[CUSTOM_INSPECT];
         } catch {}
         if (fn) {
-          try {
-            const customOpts = Object.assign({}, utilDefaultOptions, opts, {
-              depth: maxDepth === Infinity ? null : maxDepth - depth,
-              stylize(text, styleType) { return utilStylize(StringCtor(text), styleType, opts); },
-            });
-            const res = fn.call(val, maxDepth - depth, customOpts, utilInspect);
-            if (typeof res === 'string') return res;
-            if (res !== val) return utilInspectInternal(res, opts, depth + 1, seen, circSet, circIds);
-          } catch {}
+          const customOpts = Object.assign({}, utilDefaultOptions, opts, {
+            depth: maxDepth === Infinity ? null : maxDepth,
+            stylize(text, styleType) { return utilStylize(StringCtor(text), styleType, opts); },
+          });
+          const res = fn.call(val, maxDepth - depth, customOpts, utilInspect);
+          if (typeof res === 'string') return res;
+          if (res !== val) return utilInspectInternal(res, opts, depth, seen, circSet, circIds);
         }
       }
       return utilInspectInternal(inner, opts, depth, seen, circSet, circIds);
@@ -1303,15 +1299,13 @@ globalThis.__home_tool_inspect_factory = function(deps) {
         if (typeof val[CUSTOM_INSPECT] === 'function') fn = val[CUSTOM_INSPECT];
       } catch {}
       if (fn) {
-        try {
-          const customOpts = Object.assign({}, utilDefaultOptions, opts, {
-            depth: maxDepth === Infinity ? null : maxDepth - depth,
-            stylize(text, styleType) { return utilStylize(StringCtor(text), styleType, opts); },
-          });
-          const res = fn.call(val, maxDepth - depth, customOpts, utilInspect);
-          if (typeof res === 'string') return res;
-          if (res !== val) return utilInspectInternal(res, opts, depth + 1, seen, circSet, circIds);
-        } catch {}
+        const customOpts = Object.assign({}, utilDefaultOptions, opts, {
+          depth: maxDepth === Infinity ? null : maxDepth,
+          stylize(text, styleType) { return utilStylize(StringCtor(text), styleType, opts); },
+        });
+        const res = fn.call(val, maxDepth - depth, customOpts, utilInspect);
+        if (typeof res === 'string') return res;
+        if (res !== val) return utilInspectInternal(res, opts, depth, seen, circSet, circIds);
       }
     }
 

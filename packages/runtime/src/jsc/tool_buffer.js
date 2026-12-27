@@ -372,6 +372,11 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
       items[i] = item;
     }
     if (isTestMode && items.length === 0) return Buffer.alloc(0);
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].buffer && items[i].buffer.detached) {
+        throw new TypeError('Cannot perform Buffer.concat on a detached ArrayBuffer');
+      }
+    }
     let size;
     if (length === undefined) {
       size = 0;

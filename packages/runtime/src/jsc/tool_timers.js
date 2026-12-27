@@ -110,7 +110,7 @@ globalThis.__home_tool_timers_factory = function(schedule, control, scheduleImme
   }
   function clearTimeout(handle) {
     const state = handle !== null && typeof handle === 'object' ? states.get(handle) : undefined;
-    const id = state ? state.id : typeof handle === 'number' || typeof handle === 'string' ? +handle : NaN;
+    const id = state ? state.id : (typeof handle === 'number' ? handle : (typeof handle === 'string' && /^[1-9]\d*$/.test(handle) ? Number(handle) : NaN));
     if (Number.isSafeInteger(id) && id > 0) {
       control(false, id);
       if (state && typeof state.emitDestroyed === 'function') state.emitDestroyed();

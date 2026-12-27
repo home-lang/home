@@ -201,6 +201,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
       }
       if (isImmediate) return origClearImmediate(id);
+      if (typeof id === 'string' && !/^[1-9]\d*$/.test(id)) return;
       origClearTimeout(id);
       try { origClearInterval(id); } catch {}
     }
@@ -229,13 +230,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     globalThis.clearInterval = wrappedClearInterval;
     globalThis.setImmediate = wrappedSetImmediate;
     globalThis.clearImmediate = wrappedClearImmediate;
-    if (builtins.timers) {
-      builtins.timers.setTimeout = wrappedSetTimeout;
-      builtins.timers.clearTimeout = wrappedClearTimeout;
-      builtins.timers.setInterval = wrappedSetInterval;
-      builtins.timers.clearInterval = wrappedClearInterval;
-      builtins.timers.setImmediate = wrappedSetImmediate;
-      builtins.timers.clearImmediate = wrappedClearImmediate;
+    for (const tMod of [builtins.timers, builtins['node:timers']]) {
+      if (tMod) {
+        tMod.setTimeout = wrappedSetTimeout;
+        tMod.clearTimeout = wrappedClearTimeout;
+        tMod.setInterval = wrappedSetInterval;
+        tMod.clearInterval = wrappedClearInterval;
+        tMod.setImmediate = wrappedSetImmediate;
+        tMod.clearImmediate = wrappedClearImmediate;
+      }
     }
 
     // node:timers/promises (setTimeout, setImmediate, setInterval, scheduler)
@@ -6283,7 +6286,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       };
       const makeCpErr = (code, src, dest, msg) => {
         const e = nodeErr(code, msg);
-        e.path = src;
+        e.path = code === 'ERR_FS_CP_EEXIST' ? dest : src;
         e.dest = dest;
         return e;
       };
@@ -6733,7 +6736,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (isDir) walkDirRel(baseDir, rel, out);
         }
       };
-      const runGlobSync = (pattern, opts = {}) => {
+      function globSync(pattern, opts) {
         if (typeof pattern !== 'string' && !Array.isArray(pattern)) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "pattern" argument must be of type string or an instance of Array.', TypeError);
         }
@@ -6757,9 +6760,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }
         }
         let excludeFn = null;
+        let excludeTakesDirent = false;
         if (o.exclude !== undefined) {
           if (typeof o.exclude === 'function') {
             excludeFn = o.exclude;
+            excludeTakesDirent = Boolean(o.withFileTypes);
           } else if (Array.isArray(o.exclude)) {
             const exRegexes = o.exclude.map((p) => globToRegExp(String(p)));
             excludeFn = (name) => exRegexes.some((rx) => rx.test(name));
@@ -6768,33 +6773,53 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }
         }
         const withFileTypes = Boolean(o.withFileTypes);
+        const direntCache = new Map();
+        const makeDirent = (rel) => {
+          if (direntCache.has(rel)) return direntCache.get(rel);
+          const full = pathMod ? pathMod.join(cwd, rel) : `${cwd}/${rel}`;
+          let st = null;
+          try { st = fs.lstatSync(full); } catch {}
+          const name = pathMod ? pathMod.basename(rel) : rel;
+          const parentPath = pathMod ? pathMod.dirname(full) : cwd;
+          const d = {
+            name,
+            parentPath,
+            path: parentPath,
+            isFile: () => Boolean(st && st.isFile && st.isFile()),
+            isDirectory: () => Boolean(st && st.isDirectory && st.isDirectory()),
+            isSymbolicLink: () => Boolean(st && st.isSymbolicLink && st.isSymbolicLink()),
+            isBlockDevice: () => Boolean(st && st.isBlockDevice && st.isBlockDevice()),
+            isCharacterDevice: () => Boolean(st && st.isCharacterDevice && st.isCharacterDevice()),
+            isFIFO: () => Boolean(st && st.isFIFO && st.isFIFO()),
+            isSocket: () => Boolean(st && st.isSocket && st.isSocket()),
+          };
+          direntCache.set(rel, d);
+          return d;
+        };
+        const excludeCache = new Map();
+        const isExcluded = (rel) => {
+          if (!excludeFn) return false;
+          const parts = rel.split('/');
+          let prefix = '';
+          for (let i = 0; i < parts.length; i++) {
+            prefix = i === 0 ? parts[0] : `${prefix}/${parts[i]}`;
+            let ex = excludeCache.get(prefix);
+            if (ex === undefined) {
+              ex = Boolean(excludeFn(excludeTakesDirent ? makeDirent(prefix) : prefix));
+              excludeCache.set(prefix, ex);
+            }
+            if (ex) return true;
+          }
+          return false;
+        };
         const seen = new Set();
         const out = [];
         const addMatch = (rel) => {
           if (seen.has(rel)) return;
-          if (excludeFn && excludeFn(rel)) return;
+          if (isExcluded(rel)) return;
           seen.add(rel);
-          if (withFileTypes) {
-            const full = pathMod ? pathMod.join(cwd, rel) : `${cwd}/${rel}`;
-            let st = null;
-            try { st = fs.lstatSync(full); } catch {}
-            const name = pathMod ? pathMod.basename(rel) : rel;
-            const parentPath = pathMod ? pathMod.dirname(full) : cwd;
-            out.push({
-              name,
-              parentPath,
-              path: parentPath,
-              isFile: () => Boolean(st && st.isFile && st.isFile()),
-              isDirectory: () => Boolean(st && st.isDirectory && st.isDirectory()),
-              isSymbolicLink: () => Boolean(st && st.isSymbolicLink && st.isSymbolicLink()),
-              isBlockDevice: () => Boolean(st && st.isBlockDevice && st.isBlockDevice()),
-              isCharacterDevice: () => Boolean(st && st.isCharacterDevice && st.isCharacterDevice()),
-              isFIFO: () => Boolean(st && st.isFIFO && st.isFIFO()),
-              isSocket: () => Boolean(st && st.isSocket && st.isSocket()),
-            });
-          } else {
-            out.push(rel);
-          }
+          if (withFileTypes) out.push(makeDirent(rel));
+          else out.push(rel);
         };
         if (globalThis.Bun && typeof globalThis.Bun.Glob === 'function') {
           for (const pat of patterns) {
@@ -6812,8 +6837,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }
         }
         return out;
-      };
-      if (typeof fs.globSync !== 'function') fs.globSync = runGlobSync;
+      }
+      if (typeof fs.globSync !== 'function') fs.globSync = globSync;
       if (typeof fs.glob !== 'function') {
         fs.glob = function glob(pattern, optsOrCb, maybeCb) {
           const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
@@ -6823,7 +6848,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         };
       }
       if (fs.promises && typeof fs.promises.glob !== 'function') {
-        fs.promises.glob = async function*(pattern, opts) {
+        fs.promises.glob = async function* glob(pattern, opts) {
           for (const item of fs.globSync(pattern, opts)) yield item;
         };
       }
@@ -22143,6 +22168,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   // Additional node:process compatibility properties (getActiveResourcesInfo, openStdin, debugPort, sourceMapsEnabled, allowedNodeEnvironmentFlags)
   if (typeof globalThis.process === 'object' && globalThis.process) {
     const proc = globalThis.process;
+    if (proc.stdin && proc.stdin.isTTY === false) proc.stdin.isTTY = undefined;
+    if (proc.stdout && proc.stdout.isTTY === false) proc.stdout.isTTY = undefined;
+    if (proc.stderr && proc.stderr.isTTY === false) proc.stderr.isTTY = undefined;
     if (typeof proc.getActiveResourcesInfo !== 'function') {
       proc.getActiveResourcesInfo = function getActiveResourcesInfo() {
         const out = [];
