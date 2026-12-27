@@ -8686,74 +8686,172 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (!stream._rlDecoder && typeof SD === 'function') {
         stream._rlDecoder = new SD('utf8');
       }
-      const emitKeys = (str) => {
-        for (let i = 0; i < str.length; i++) {
-          let ch = str[i];
-          let seq = ch;
-          let meta = false;
-          if (ch === '\x1b') {
-            if (i + 2 < str.length && str[i + 1] === '[') {
-              const codeCh = str[i + 2];
-              const arrows = { A: 'up', B: 'down', C: 'right', D: 'left', H: 'home', F: 'end' };
-              if (arrows[codeCh]) {
-                const key = { sequence: str.slice(i, i + 3), name: arrows[codeCh], code: '[' + codeCh, ctrl: false, meta: false, shift: false };
-                i += 2;
-                stream.emit('keypress', undefined, key);
-                continue;
-              }
-            }
-            if (i + 1 < str.length) {
-              let escEnd = i;
-              while (escEnd + 1 < str.length && str[escEnd + 1] === '\x1b' && escEnd - i < 2) escEnd++;
-              if (escEnd - i === 2 && str[escEnd] === '\x1b') {
-                const key = { sequence: '\x1b\x1b\x1b', name: 'escape', ctrl: false, meta: true, shift: false };
-                i = escEnd;
-                stream.emit('keypress', undefined, key);
-                continue;
-              }
-              if (escEnd + 1 < str.length && str[escEnd + 1] !== '[' && str[escEnd + 1] !== 'O') {
-                meta = true;
-                const nextCh = str[escEnd + 1];
-                seq = str.slice(i, escEnd + 2);
-                ch = nextCh;
-                i = escEnd + 1;
-              } else {
-                const key = { sequence: str.slice(i, escEnd + 1), name: 'escape', ctrl: false, meta: escEnd > i, shift: false };
-                i = escEnd;
-                stream.emit('keypress', undefined, key);
-                continue;
-              }
-            } else {
-              stream.emit('keypress', undefined, { sequence: '\x1b', name: 'escape', ctrl: false, meta: false, shift: false });
-              continue;
-            }
-          }
-          const code = ch.charCodeAt(0);
-          let key = { sequence: seq, name: undefined, ctrl: false, meta, shift: false };
-          if (ch === '\r') key.name = 'return';
-          else if (ch === '\n') key.name = 'enter';
-          else if (ch === '\t') key.name = 'tab';
-          else if (ch === '\b' || ch === '\x7f') key.name = 'backspace';
-          else if (code <= 26) {
-            key.ctrl = true;
-            key.name = String.fromCharCode(code + 96);
-          } else if (ch === ' ') {
-            key.name = 'space';
-          } else if (code >= 65 && code <= 90) {
-            key.shift = true;
-            key.name = ch.toLowerCase();
-          } else if (code >= 97 && code <= 122) {
-            key.name = ch;
-          }
-          stream.emit('keypress', meta ? undefined : ch, key);
+      const escTimeout = (iface && typeof iface.escapeCodeTimeout === 'number') ? iface.escapeCodeTimeout : 500;
+      const META_KEY_RE = /^(?:\x1b)([a-zA-Z0-9])$/;
+      const FN_KEY_RE = /^(?:\x1b+)(O|N|\[|\[\[)(?:(\d+)(?:;(\d+))?([~^$])|(?:1;)?(\d+)?([a-zA-Z]))/;
+      const CSI_KEY_NAMES = {
+        OP: 'f1', OQ: 'f2', OR: 'f3', OS: 'f4',
+        '[11~': 'f1', '[12~': 'f2', '[13~': 'f3', '[14~': 'f4',
+        '[[A': 'f1', '[[B': 'f2', '[[C': 'f3', '[[D': 'f4', '[[E': 'f5',
+        '[15~': 'f5', '[17~': 'f6', '[18~': 'f7', '[19~': 'f8',
+        '[20~': 'f9', '[21~': 'f10', '[23~': 'f11', '[24~': 'f12',
+        '[A': 'up', '[B': 'down', '[C': 'right', '[D': 'left', '[E': 'clear', '[F': 'end', '[H': 'home',
+        OA: 'up', OB: 'down', OC: 'right', OD: 'left', OE: 'clear', OF: 'end', OH: 'home',
+        '[1~': 'home', '[2~': 'insert', '[3~': 'delete', '[4~': 'end', '[5~': 'pageup', '[6~': 'pagedown',
+        '[[5~': 'pageup', '[[6~': 'pagedown',
+        '[7~': 'home', '[8~': 'end',
+        '[a': 'up', '[b': 'down', '[c': 'right', '[d': 'left', '[e': 'clear',
+        '[2$': 'insert', '[3$': 'delete', '[5$': 'pageup', '[6$': 'pagedown', '[7$': 'home', '[8$': 'end',
+        Oa: 'up', Ob: 'down', Oc: 'right', Od: 'left', Oe: 'clear',
+        '[2^': 'insert', '[3^': 'delete', '[5^': 'pageup', '[6^': 'pagedown', '[7^': 'home', '[8^': 'end',
+        '[Z': 'tab', '[P': 'f1', '[Q': 'f2', '[R': 'f3', '[S': 'f4',
+      };
+      const SHIFT_CODES = new Set(['[a', '[b', '[c', '[d', '[e', '[2$', '[3$', '[5$', '[6$', '[7$', '[8$', '[Z']);
+      const CTRL_CODES = new Set(['Oa', 'Ob', 'Oc', 'Od', 'Oe', '[2^', '[3^', '[5^', '[6^', '[7^', '[8^']);
+
+      const emitOneKey = (s) => {
+        let ch;
+        const key = { sequence: s, name: undefined, ctrl: false, meta: false, shift: false };
+        let parts;
+        if (s === '\r') {
+          key.name = 'return';
+        } else if (s === '\n') {
+          key.name = 'enter';
+        } else if (s === '\t') {
+          key.name = 'tab';
+        } else if (s === '\b' || s === '\x1b\b') {
+          key.name = 'backspace';
+          key.meta = (s.charAt(0) === '\x1b');
+        } else if (s === '\x7f' || s === '\x1b\x7f') {
+          key.name = 'backspace';
+          key.meta = (s.charAt(0) === '\x1b');
+        } else if (s === '\x1b' || s === '\x1b\x1b') {
+          key.name = 'escape';
+          key.meta = (s.length === 2);
+        } else if (s === ' ' || s === '\x1b ') {
+          key.name = 'space';
+          key.meta = (s.length === 2);
+        } else if (s.length === 1 && s <= '\x1a') {
+          key.name = String.fromCharCode(s.charCodeAt(0) + 96);
+          key.ctrl = true;
+        } else if (s.length === 1 && s >= '0' && s <= '9') {
+          key.name = 'number';
+        } else if (s.length === 1 && s >= 'a' && s <= 'z') {
+          key.name = s;
+        } else if (s.length === 1 && s >= 'A' && s <= 'Z') {
+          key.name = s.toLowerCase();
+          key.shift = true;
+        } else if ((parts = META_KEY_RE.exec(s))) {
+          key.meta = true;
+          key.shift = /^[A-Z]$/.test(parts[1]);
+        } else if ((parts = FN_KEY_RE.exec(s))) {
+          const segs = s.split('');
+          if (segs[0] === '\x1b' && segs[1] === '\x1b') key.meta = true;
+          const code = [parts[1], parts[2], parts[4], parts[6]].filter(Boolean).join('');
+          const modifier = ((parts[3] || parts[5] || 1) - 1);
+          key.ctrl = !!(modifier & 4);
+          key.meta = !!(modifier & 10) || key.meta;
+          key.shift = !!(modifier & 1);
+          key.code = code;
+          if (SHIFT_CODES.has(code)) key.shift = true;
+          if (CTRL_CODES.has(code)) key.ctrl = true;
+          key.name = CSI_KEY_NAMES[code] || 'undefined';
+        } else if (s.length > 1 && s[0] === '\x1b') {
+          key.meta = true;
+          const rest = s.slice(1);
+          if (rest === '\r') key.name = 'return';
+          else if (rest === '\n') key.name = 'enter';
+          else if (rest === '\t') key.name = 'tab';
+          else if (rest === '\x1b') key.name = 'escape';
+          else if (rest.length === 1 && rest <= '\x1a') { key.name = String.fromCharCode(rest.charCodeAt(0) + 96); key.ctrl = true; }
+          else if (rest.length === 1 && rest >= 'a' && rest <= 'z') key.name = rest;
+          else if (rest.length === 1 && rest >= 'A' && rest <= 'Z') { key.name = rest.toLowerCase(); key.shift = true; }
+        }
+        if (s.length === 1) ch = s;
+        if (key.name !== undefined || ch !== undefined) {
+          stream.emit('keypress', ch, key);
         }
       };
+
+      // Streaming escape-sequence state machine (handles split chunks & escapeCodeTimeout)
+      let escBuf = '';
+      let escTimer = null;
+      const clearEscTimer = () => { if (escTimer) { clearTimeout(escTimer); escTimer = null; } };
+      const flushEscBuf = () => {
+        clearEscTimer();
+        if (!escBuf) return;
+        const pending = escBuf;
+        escBuf = '';
+        if (pending === '\x1b') {
+          stream.emit('keypress', undefined, { sequence: '\x1b', name: 'escape', ctrl: false, meta: true, shift: false });
+        } else {
+          emitOneKey(pending);
+        }
+      };
+
+      const feedChar = (ch) => {
+        clearEscTimer();
+        if (!escBuf) {
+          if (ch === '\x1b') {
+            escBuf = '\x1b';
+            escTimer = setTimeout(flushEscBuf, escTimeout);
+            if (escTimer && typeof escTimer.unref === 'function') escTimer.unref();
+            return;
+          }
+          emitOneKey(ch);
+          return;
+        }
+        escBuf += ch;
+        const afterEsc = escBuf.startsWith('\x1b\x1b') ? escBuf.slice(2) : escBuf.slice(1);
+        if (escBuf === '\x1b\x1b') {
+          escTimer = setTimeout(flushEscBuf, escTimeout);
+          if (escTimer && typeof escTimer.unref === 'function') escTimer.unref();
+          return;
+        }
+        if (afterEsc === '[' || afterEsc === 'O' || afterEsc === 'N' || afterEsc === '[[') {
+          escTimer = setTimeout(flushEscBuf, escTimeout);
+          if (escTimer && typeof escTimer.unref === 'function') escTimer.unref();
+          return;
+        }
+        if (afterEsc[0] === '[' || afterEsc[0] === 'O' || afterEsc[0] === 'N') {
+          if (/^(?:\[\[?|O|N)[\d;]*$/.test(afterEsc)) {
+            escTimer = setTimeout(flushEscBuf, escTimeout);
+            if (escTimer && typeof escTimer.unref === 'function') escTimer.unref();
+            return;
+          }
+          const seq = escBuf;
+          escBuf = '';
+          emitOneKey(seq);
+          return;
+        }
+        const seq = escBuf;
+        escBuf = '';
+        emitOneKey(seq);
+      };
+
       stream.on('data', (chunk) => {
         if (typeof stream.listenerCount === 'function' && stream.listenerCount('keypress') === 0) return;
         const s = typeof chunk === 'string'
           ? chunk
           : (stream._rlDecoder ? stream._rlDecoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)) : Buffer.from(chunk).toString('utf8'));
-        if (s) emitKeys(s);
+        if (!s) return;
+        for (let i = 0; i < s.length; i++) {
+          const ch = s[i];
+          if (ch === '\r' && s[i + 1] === '\n') {
+            feedChar('\r');
+            i++;
+          } else {
+            feedChar(ch);
+          }
+        }
+      });
+      stream.on('end', () => {
+        if (escBuf) {
+          clearEscTimer();
+          const pending = escBuf;
+          escBuf = '';
+          emitOneKey(pending);
+        }
       });
     }
 
