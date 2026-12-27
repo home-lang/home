@@ -1277,6 +1277,7 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             std.mem.startsWith(u8, command, "--tls-min-v1.") or
             std.mem.startsWith(u8, command, "--tls-max-v1.") or
             std.mem.startsWith(u8, command, "--tls-cipher-list") or
+            std.mem.startsWith(u8, command, "--tls-keylog") or
             std.mem.startsWith(u8, command, "--allow-") or
             std.mem.startsWith(u8, command, "--disable-proto") or
             std.mem.startsWith(u8, command, "--input-type") or
@@ -1319,7 +1320,8 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
         }
         var eval_argv: std.ArrayListUnmanaged([]const u8) = .empty;
         defer eval_argv.deinit(allocator);
-        try eval_argv.appendSlice(allocator, &.{ "home", "eval" });
+        const has_worker_id = std.c.getenv("HOME_WORKER_THREAD_ID") != null;
+        try eval_argv.appendSlice(allocator, &.{ argv0, if (has_worker_id) "[worker eval]" else "[eval]" });
         try eval_argv.appendSlice(allocator, eval_extra_args.items);
         const eval_cwd = try std.process.currentPathAlloc(g_io, allocator);
         defer allocator.free(eval_cwd);
