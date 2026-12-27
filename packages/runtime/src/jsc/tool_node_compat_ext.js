@@ -15292,8 +15292,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (o.shell !== undefined && o.shell !== null && typeof o.shell !== 'boolean' && typeof o.shell !== 'string') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.shell" property must be of type boolean or string.', TypeError);
       }
-      if (o.argv0 !== undefined && o.argv0 !== null && typeof o.argv0 !== 'string') {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.argv0" property must be of type string.', TypeError);
+      if (o.argv0 !== undefined && o.argv0 !== null) {
+        if (typeof o.argv0 !== 'string') {
+          const recvStr = Array.isArray(o.argv0)
+            ? ' Received an instance of Array'
+            : (typeof o.argv0 === 'object' ? ` Received an instance of ${(o.argv0.constructor && o.argv0.constructor.name) || 'Object'}` : ` Received type ${typeof o.argv0} (${String(o.argv0)})`);
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.argv0" property must be of type string.${recvStr}`, TypeError);
+        }
+        safeOpts.env = Object.assign({}, safeOpts.env || (globalThis.process ? globalThis.process.env : {}), { HOME_ARGV0: o.argv0 });
       }
       if (o.timeout !== undefined && o.timeout !== null) {
         const t = o.timeout;
@@ -28724,6 +28730,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               if (hasCompatListeners) {
                 const req = new this._Http2ServerRequest(stream, headers);
                 const res = new this._Http2ServerResponse(stream);
+                res.req = req;
+                res._origReq = req;
+                res._reqMethod = req.method;
                 if (isConnect) {
                   if (this.listenerCount('connect') > 0) {
                     this.emit('connect', req, res);
@@ -29538,7 +29547,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return this;
         }
         this._ensureHeaders(false);
-        return this.stream.end(chunk, encoding, emitFinish);
+        this.stream.end(chunk, encoding, emitFinish);
+        return this;
       }
       destroy(err) {
         if (this.destroyed) return this;
@@ -35811,7 +35821,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   // ---- 26. Wave F176: process.argv[0]/argv0 parity & bun:internal-for-testing.exposedInternals ----
   if (globalThis.process) {
     const proc = globalThis.process;
-    if (proc.argv0 === undefined) {
+    if (proc.env && typeof proc.env.HOME_ARGV0 === 'string') {
+      proc.argv0 = proc.env.HOME_ARGV0;
+      delete proc.env.HOME_ARGV0;
+    } else if (proc.argv0 === undefined) {
       proc.argv0 = (Array.isArray(proc.argv) && typeof proc.argv[0] === 'string' && proc.argv[0]) || 'home';
     }
     if (Array.isArray(proc.argv) && proc.argv[0] === 'home' && typeof proc.execPath === 'string' && proc.execPath.length > 0) {
