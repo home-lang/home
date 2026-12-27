@@ -5376,6 +5376,191 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             },
           });
         }
+        pull(...args) {
+          this._checkOpen('read');
+          const self = this;
+          let opts = {};
+          let transforms = args;
+          if (args.length > 0) {
+            const last = args[args.length - 1];
+            if (last && typeof last === 'object' && typeof last.transform !== 'function') {
+              opts = last;
+              transforms = args.slice(0, -1);
+            }
+          }
+          const chunkSize = (typeof opts.chunkSize === 'number' && opts.chunkSize > 0) ? Math.trunc(opts.chunkSize) : 16384;
+          const autoClose = Boolean(opts.autoClose);
+          const signal = opts.signal;
+          let pos = typeof opts.position === 'number' ? opts.position : (typeof opts.start === 'number' ? opts.start : null);
+          let remaining = typeof opts.length === 'number' ? opts.length : Infinity;
+          const source = (async function* () {
+            try {
+              while (remaining > 0) {
+                if (signal && signal.aborted) {
+                  const err = new Error('The operation was aborted');
+                  err.name = 'AbortError';
+                  err.code = 'ABORT_ERR';
+                  if (signal.reason !== undefined) err.cause = signal.reason;
+                  throw err;
+                }
+                self._checkOpen('read');
+                const toRead = Math.min(chunkSize, remaining);
+                const buf = Buffer.allocUnsafe(toRead);
+                const { bytesRead } = await self.read(buf, 0, toRead, pos);
+                if (bytesRead <= 0) break;
+                if (pos !== null) pos += bytesRead;
+                if (Number.isFinite(remaining)) remaining -= bytesRead;
+                yield [new Uint8Array(buf.buffer, buf.byteOffset, bytesRead)];
+              }
+            } finally {
+              if (autoClose && !self._closed) {
+                try { await self.close(); } catch {}
+              }
+            }
+          })();
+          if (transforms.length > 0 && builtins['stream/iter'] && typeof builtins['stream/iter'].pull === 'function') {
+            return builtins['stream/iter'].pull(source, ...transforms);
+          }
+          return source;
+        }
+        pullSync(...args) {
+          this._checkOpen('read');
+          const self = this;
+          let opts = {};
+          let transforms = args;
+          if (args.length > 0) {
+            const last = args[args.length - 1];
+            if (last && typeof last === 'object' && typeof last.transform !== 'function') {
+              opts = last;
+              transforms = args.slice(0, -1);
+            }
+          }
+          const chunkSize = (typeof opts.chunkSize === 'number' && opts.chunkSize > 0) ? Math.trunc(opts.chunkSize) : 16384;
+          const autoClose = Boolean(opts.autoClose);
+          let pos = typeof opts.position === 'number' ? opts.position : (typeof opts.start === 'number' ? opts.start : null);
+          let remaining = typeof opts.length === 'number' ? opts.length : Infinity;
+          const source = (function* () {
+            try {
+              while (remaining > 0) {
+                self._checkOpen('read');
+                const toRead = Math.min(chunkSize, remaining);
+                const buf = Buffer.allocUnsafe(toRead);
+                const bytesRead = fs.readSync(self._ioFd(), buf, 0, toRead, pos);
+                if (bytesRead <= 0) break;
+                if (pos !== null) pos += bytesRead;
+                if (Number.isFinite(remaining)) remaining -= bytesRead;
+                yield [new Uint8Array(buf.buffer, buf.byteOffset, bytesRead)];
+              }
+            } finally {
+              if (autoClose && !self._closed) {
+                try { self._closed = true; const fd = self._nativeFd; self._nativeFd = -1; self.fd = -1; if (fd >= 0) fs.closeSync(fd); self.emit('close'); } catch {}
+              }
+            }
+          })();
+          if (transforms.length > 0 && builtins['stream/iter'] && typeof builtins['stream/iter'].pullSync === 'function') {
+            return builtins['stream/iter'].pullSync(source, ...transforms);
+          }
+          return source;
+        }
+        writer(opts = {}) {
+          this._checkOpen('write');
+          if (opts !== undefined && (opts === null || typeof opts !== 'object')) {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+          }
+          const self = this;
+          const autoClose = Boolean(opts && opts.autoClose);
+          let pos = (opts && typeof opts.position === 'number') ? opts.position : (opts && typeof opts.start === 'number' ? opts.start : null);
+          let totalBytes = 0;
+          let closed = false;
+          let failed = false;
+          let failErr = null;
+          const toBuf = (c) => {
+            if (Buffer.isBuffer(c)) return c;
+            if (typeof c === 'string') return Buffer.from(c, 'utf8');
+            if (ArrayBuffer.isView(c)) return Buffer.from(c.buffer, c.byteOffset, c.byteLength);
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "chunk" argument must be of type string or an instance of Uint8Array.', TypeError);
+          };
+          const ensureWritable = () => {
+            if (failed) throw failErr || nodeErr('ERR_INVALID_STATE', 'Writer has failed');
+            if (closed) throw nodeErr('ERR_INVALID_STATE', 'Writer is already closed');
+            self._checkOpen('write');
+          };
+          const closeHandleSync = () => {
+            if (autoClose && !self._closed) {
+              self._closed = true;
+              const fd = self._nativeFd;
+              self._nativeFd = -1;
+              self.fd = -1;
+              if (fd >= 0) { try { fs.closeSync(fd); } catch {} }
+              self.emit('close');
+            }
+          };
+          return {
+            get desiredSize() { return (closed || failed) ? null : 1; },
+            async write(chunk) {
+              ensureWritable();
+              const buf = toBuf(chunk);
+              if (buf.byteLength === 0) return;
+              const { bytesWritten } = await self.write(buf, 0, buf.byteLength, pos);
+              if (pos !== null) pos += bytesWritten;
+              totalBytes += bytesWritten;
+            },
+            async writev(chunks) {
+              ensureWritable();
+              if (!Array.isArray(chunks)) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "chunks" argument must be an instance of Array.', TypeError);
+              const bufs = chunks.map(toBuf).filter((b) => b.byteLength > 0);
+              if (bufs.length === 0) return;
+              const { bytesWritten } = await self.writev(bufs, pos);
+              if (pos !== null) pos += bytesWritten;
+              totalBytes += bytesWritten;
+            },
+            writeSync(chunk) {
+              ensureWritable();
+              const buf = toBuf(chunk);
+              if (buf.byteLength === 0) return true;
+              const bytesWritten = fs.writeSync(self._ioFd(), buf, 0, buf.byteLength, pos);
+              if (pos !== null) pos += bytesWritten;
+              totalBytes += bytesWritten;
+              return true;
+            },
+            writevSync(chunks) {
+              ensureWritable();
+              if (!Array.isArray(chunks)) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "chunks" argument must be an instance of Array.', TypeError);
+              const bufs = chunks.map(toBuf).filter((b) => b.byteLength > 0);
+              if (bufs.length === 0) return true;
+              const bytesWritten = fs.writevSync(self._ioFd(), bufs, pos);
+              if (pos !== null) pos += bytesWritten;
+              totalBytes += bytesWritten;
+              return true;
+            },
+            async end() {
+              if (failed) throw failErr || nodeErr('ERR_INVALID_STATE', 'Writer has failed');
+              if (closed) return totalBytes;
+              closed = true;
+              if (autoClose && !self._closed) await self.close();
+              return totalBytes;
+            },
+            endSync() {
+              if (failed) throw failErr || nodeErr('ERR_INVALID_STATE', 'Writer has failed');
+              if (closed) return totalBytes;
+              closed = true;
+              closeHandleSync();
+              return totalBytes;
+            },
+            fail(reason) {
+              if (closed || failed) return;
+              failed = true;
+              failErr = reason instanceof Error ? reason : new Error(reason !== undefined ? String(reason) : 'Writer failed');
+              closeHandleSync();
+            },
+            async [Symbol.asyncDispose]() {
+              if (!closed && !failed) { closed = true; if (autoClose && !self._closed) await self.close(); }
+            },
+            [Symbol.dispose]() {
+              if (!closed && !failed) { closed = true; closeHandleSync(); }
+            },
+          };
+        }
         async close() {
           if (this._closed) return;
           const fd = this._nativeFd;
