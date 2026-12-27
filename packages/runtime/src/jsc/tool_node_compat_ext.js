@@ -23364,7 +23364,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
       };
       checkU32('headerTableSize', settings.headerTableSize);
-      checkU32('initialWindowSize', settings.initialWindowSize);
+      checkU32('initialWindowSize', settings.initialWindowSize, 0, 0x7fffffff);
       checkU32('maxFrameSize', settings.maxFrameSize, 16384, 16777215);
       checkU32('maxConcurrentStreams', settings.maxConcurrentStreams);
       checkU32('maxHeaderListSize', settings.maxHeaderListSize);
@@ -23882,23 +23882,24 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         } else if (fd && typeof fd === 'object' && typeof fd.fd === 'number') {
           fdNum = fd.fd;
         } else {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "fd" argument must be of type number or FileHandle.${h2FmtReceived(fd)}`, TypeError);
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "fd" argument must be of type number or an instance of FileHandle.${h2FmtReceived(fd)}`, TypeError);
         }
         const opts = (options && typeof options === 'object') ? Object.assign({}, options) : {};
         if (options !== undefined && options !== null && typeof options !== 'object') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
         }
+        const fmtOptVal = (v) => (builtins.util && typeof builtins.util.inspect === 'function' ? builtins.util.inspect(v) : String(v));
         if (opts.offset !== undefined && typeof opts.offset !== 'number') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.offset" property must be of type number.', TypeError);
+          throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'options.offset' is invalid. Received ${fmtOptVal(opts.offset)}`, TypeError);
         }
         if (opts.length !== undefined && typeof opts.length !== 'number') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.length" property must be of type number.', TypeError);
+          throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'options.length' is invalid. Received ${fmtOptVal(opts.length)}`, TypeError);
         }
         if (opts.statCheck !== undefined && typeof opts.statCheck !== 'function') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.statCheck" property must be of type function.', TypeError);
+          throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'options.statCheck' is invalid. Received ${fmtOptVal(opts.statCheck)}`, TypeError);
         }
         if (opts.onError !== undefined && typeof opts.onError !== 'function') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.onError" property must be of type function.', TypeError);
+          throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'options.onError' is invalid. Received ${fmtOptVal(opts.onError)}`, TypeError);
         }
         const hdrs = Object.assign({ ':status': 200 }, headers || {});
         const stCode = Number(hdrs[':status']);
@@ -24678,12 +24679,27 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const preservedSent = inputHeaders._sentHeadersPreserveCase || null;
         const inputRawPairs = inputHeaders[kRawH2Headers] || null;
         delete inputHeaders._sentHeadersPreserveCase;
+        const isConnectMethod = String(inputHeaders[':method'] || '').toUpperCase() === 'CONNECT';
+        const isExtendedConnect = isConnectMethod && inputHeaders[':protocol'] !== undefined;
+        if (isConnectMethod && !isExtendedConnect) {
+          if (inputHeaders[':authority'] === undefined) {
+            throw nodeErr('ERR_HTTP2_CONNECT_AUTHORITY', ':authority header is required for CONNECT requests');
+          }
+          if (inputHeaders[':scheme'] !== undefined) {
+            throw nodeErr('ERR_HTTP2_CONNECT_SCHEME', 'The :scheme header is forbidden for CONNECT requests');
+          }
+          if (inputHeaders[':path'] !== undefined) {
+            throw nodeErr('ERR_HTTP2_CONNECT_PATH', 'The :path header is forbidden for CONNECT requests');
+          }
+        }
         const defaults = Object.create(null);
         defaults[':method'] = 'GET';
-        defaults[':path'] = '/';
-        if (this._scheme) defaults[':scheme'] = this._scheme;
-        if (this._authority && inputHeaders.host === undefined && inputHeaders[':authority'] === undefined) {
-          defaults[':authority'] = this._authority;
+        if (!isConnectMethod || isExtendedConnect) {
+          defaults[':path'] = '/';
+          if (this._scheme) defaults[':scheme'] = this._scheme;
+          if (this._authority && inputHeaders.host === undefined && inputHeaders[':authority'] === undefined) {
+            defaults[':authority'] = this._authority;
+          }
         }
         const mergedRaw = Object.assign(defaults, inputHeaders);
         const validated = validateH2Headers(mergedRaw, false);
