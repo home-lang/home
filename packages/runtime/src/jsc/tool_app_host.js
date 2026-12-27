@@ -4324,7 +4324,11 @@
               } else {
                 parsed = JSON.parse(line);
               }
-              process.emit('message', parsed);
+              if (parsed && typeof parsed === 'object' && parsed.cmd === 'HOME_CLUSTER' && typeof process._onHomeClusterMsg === 'function') {
+                process._onHomeClusterMsg(parsed);
+              } else {
+                process.emit('message', parsed);
+              }
             } catch {}
           }
         });

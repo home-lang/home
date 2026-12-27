@@ -10024,7 +10024,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return this._state;
       }
       isDead() {
-        return !this.process || this.process.exitCode !== null || this.process.signalCode !== null;
+        if (isWorkerMode && this.process === globalThis.process) {
+          return this._state === 'dead';
+        }
+        return !this.process || this.process.exitCode != null || this.process.signalCode != null;
       }
       isConnected() {
         return Boolean(this.process && this.process.connected);
@@ -10080,13 +10083,21 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.exitedAfterDisconnect = true;
         if (this.process && this.process.connected) {
           const doDisc = () => {
+            if (isWorkerMode && typeof clusterMod._closeServersAndDisconnect === 'function') {
+              clusterMod._closeServersAndDisconnect();
+              return;
+            }
             if (this.process && this.process.connected && typeof this.process.disconnect === 'function') {
               try { this.process.disconnect(); } catch {}
             }
           };
           if (typeof this.process.send === 'function') {
-            const act = isWorkerMode ? 'suicide' : 'disconnect';
-            try { this.process.send({ cmd: 'HOME_CLUSTER', act }, doDisc); return this; } catch {}
+            if (isWorkerMode) {
+              try { this.process.send({ cmd: 'HOME_CLUSTER', act: 'suicide' }, doDisc); return this; } catch {}
+            } else {
+              // Let the worker close its servers and disconnect cleanly before tearing down IPC.
+              try { this.process.send({ cmd: 'HOME_CLUSTER', act: 'disconnect' }); return this; } catch {}
+            }
           }
           doDisc();
         }
@@ -10116,18 +10127,79 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const wid = Number(rawWorkerIdEnv) || 1;
       const w = new ClusterWorker({ id: wid, process: globalThis.process });
       w._state = 'online';
+      const workerServers = new Set();
+      let closingWorker = false;
+      const closeServersAndDisconnect = () => {
+        if (closingWorker) return;
+        closingWorker = true;
+        const finishDisconnect = () => {
+          if (globalThis.process && globalThis.process.connected && typeof globalThis.process.disconnect === 'function') {
+            try { globalThis.process.disconnect(); } catch {}
+          }
+        };
+        const servers = Array.from(workerServers);
+        if (servers.length === 0) {
+          finishDisconnect();
+          return;
+        }
+        let pending = servers.length;
+        const onOneClosed = () => {
+          if (--pending <= 0) finishDisconnect();
+        };
+        for (const srv of servers) {
+          try {
+            if (srv && typeof srv.close === 'function' && srv.listening) {
+              srv.close(onOneClosed);
+            } else {
+              onOneClosed();
+            }
+          } catch {
+            onOneClosed();
+          }
+        }
+      };
+      clusterMod._closeServersAndDisconnect = closeServersAndDisconnect;
+      clusterMod._notifyListening = (srv) => {
+        if (!srv) return;
+        workerServers.add(srv);
+        if (typeof srv.once === 'function') {
+          srv.once('close', () => workerServers.delete(srv));
+        }
+        let rawAddr = null;
+        try { rawAddr = typeof srv.address === 'function' ? srv.address() : null; } catch {}
+        let addrObj;
+        if (typeof rawAddr === 'string') {
+          addrObj = { address: rawAddr, port: undefined, addressType: -1 };
+        } else if (rawAddr && typeof rawAddr === 'object') {
+          addrObj = {
+            address: rawAddr.address || '',
+            port: typeof rawAddr.port === 'number' ? rawAddr.port : 0,
+            addressType: rawAddr.family === 'IPv6' ? 6 : 4,
+          };
+        } else {
+          addrObj = { address: '', port: 0, addressType: 4 };
+        }
+        if (globalThis.process && globalThis.process.connected && typeof globalThis.process.send === 'function') {
+          try { globalThis.process.send({ cmd: 'HOME_CLUSTER', act: 'listening', address: addrObj }); } catch {}
+        }
+      };
       if (globalThis.process && typeof globalThis.process.on === 'function') {
+        const handleClusterCtrl = (msg) => {
+          if (msg.act === 'disconnect') {
+            w.exitedAfterDisconnect = true;
+            closeServersAndDisconnect();
+          }
+        };
+        globalThis.process._onHomeClusterMsg = handleClusterCtrl;
         globalThis.process.on('message', (msg, handle) => {
           if (msg && typeof msg === 'object' && (msg.cmd === 'HOME_CLUSTER' || msg.cmd === 'NODE_CLUSTER')) {
-            if (msg.act === 'disconnect') {
-              w.exitedAfterDisconnect = true;
-              if (globalThis.process.connected && typeof globalThis.process.disconnect === 'function') {
-                try { globalThis.process.disconnect(); } catch {}
-              }
-            }
+            handleClusterCtrl(msg);
             return;
           }
           w.emit('message', msg, handle);
+        });
+        globalThis.process.on('error', (err) => {
+          w.emit('error', err);
         });
         globalThis.process.on('disconnect', () => {
           w._state = 'disconnected';

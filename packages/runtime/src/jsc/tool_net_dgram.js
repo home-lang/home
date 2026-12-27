@@ -1959,7 +1959,13 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       }
 
       const emitListening = () => {
-        if (this.listening) this.emit('listening');
+        if (this.listening) {
+          this.emit('listening');
+          const clusterMod = builtins.cluster || builtins['node:cluster'];
+          if (clusterMod && clusterMod.isWorker && typeof clusterMod._notifyListening === 'function') {
+            clusterMod._notifyListening(this);
+          }
+        }
       };
       if (typeof setImmediate === 'function') setImmediate(emitListening);
       else queueMicrotask(emitListening);
