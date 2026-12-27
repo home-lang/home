@@ -19113,6 +19113,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
     if (builtins.perf_hooks) {
       builtins.perf_hooks.performance = perf;
+      if (typeof builtins.perf_hooks.Performance !== 'function' && perf && typeof perf.constructor === 'function') {
+        builtins.perf_hooks.Performance = perf.constructor;
+      }
+      if (typeof builtins.perf_hooks.eventLoopUtilization !== 'function' && typeof perf.eventLoopUtilization === 'function') {
+        builtins.perf_hooks.eventLoopUtilization = perf.eventLoopUtilization.bind(perf);
+      }
+      if (typeof builtins.perf_hooks.timerify !== 'function' && typeof perf.timerify === 'function') {
+        builtins.perf_hooks.timerify = perf.timerify.bind(perf);
+      }
       builtins.perf_hooks.PerformanceEntry = PerfEntryBase;
       builtins.perf_hooks.PerformanceMark = globalThis.PerformanceMark;
       builtins.perf_hooks.PerformanceMeasure = PerformanceMeasure;
@@ -19137,6 +19146,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       builtins.perf_hooks.constants = Object.freeze({
         NODE_PERFORMANCE_GC_MAJOR: 4,
         NODE_PERFORMANCE_GC_MINOR: 1,
+        NODE_PERFORMANCE_GC_MINOR_MARK_SWEEP: 2,
         NODE_PERFORMANCE_GC_INCREMENTAL: 8,
         NODE_PERFORMANCE_GC_WEAKCB: 16,
         NODE_PERFORMANCE_GC_FLAGS_NO: 0,

@@ -1619,6 +1619,31 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     this._stdout = opts.stdout;
     this._stderr = opts.stderr || opts.stdout;
     this._ignoreErrors = opts.ignoreErrors !== undefined ? Boolean(opts.ignoreErrors) : (ignoreErrors !== undefined ? Boolean(ignoreErrors) : true);
+    if (opts.colorMode !== undefined && opts.colorMode !== 'auto' && typeof opts.colorMode !== 'boolean') {
+      argError('ERR_INVALID_ARG_VALUE', `The argument 'colorMode' must be one of: 'auto', true, false. Received ${String(opts.colorMode)}`);
+    }
+    this._colorMode = opts.colorMode !== undefined ? opts.colorMode : 'auto';
+    if (opts.groupIndentation !== undefined) {
+      if (typeof opts.groupIndentation !== 'number') {
+        argError('ERR_INVALID_ARG_TYPE', 'The "groupIndentation" argument must be of type number.');
+      }
+      if (!Number.isInteger(opts.groupIndentation) || opts.groupIndentation < 0 || opts.groupIndentation > 1000) {
+        const e = new RangeError(`The value of "groupIndentation" is out of range. It must be >= 0 && <= 1000. Received ${opts.groupIndentation}`);
+        e.code = 'ERR_OUT_OF_RANGE';
+        throw e;
+      }
+      this._groupIndentation = opts.groupIndentation;
+    } else {
+      this._groupIndentation = 2;
+    }
+    if (opts.inspectOptions !== undefined) {
+      if (opts.inspectOptions === null || typeof opts.inspectOptions !== 'object') {
+        argError('ERR_INVALID_ARG_TYPE', 'The "options.inspectOptions" property must be of type object.');
+      }
+      this._inspectOptions = Object.assign({}, opts.inspectOptions);
+    } else {
+      this._inspectOptions = null;
+    }
     this._times = new Map();
     this._counts = new Map();
     this._groupIndent = 0;
@@ -1628,12 +1653,23 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   function consoleWrite(stream, ignoreErrors, str) {
     try { stream.write(str + '\n'); } catch (e) { if (!ignoreErrors) throw e; }
   }
-  ConsoleCtor.prototype.log = function(...args) { consoleWrite(this._stdout, this._ignoreErrors, ' '.repeat(this._groupIndent) + format(...args)); };
+  function consoleFormatLine(self, args) {
+    const text = self._inspectOptions
+      ? (typeof utilApi.formatWithOptions === 'function' ? utilApi.formatWithOptions(self._inspectOptions, ...args) : format(...args))
+      : format(...args);
+    if (!self._groupIndent) return text;
+    const pad = ' '.repeat(self._groupIndent);
+    return text.split('\n').map((l) => pad + l).join('\n');
+  }
+  ConsoleCtor.prototype.log = function(...args) { consoleWrite(this._stdout, this._ignoreErrors, consoleFormatLine(this, args)); };
   ConsoleCtor.prototype.info = ConsoleCtor.prototype.log;
   ConsoleCtor.prototype.debug = ConsoleCtor.prototype.log;
-  ConsoleCtor.prototype.warn = function(...args) { consoleWrite(this._stderr, this._ignoreErrors, ' '.repeat(this._groupIndent) + format(...args)); };
+  ConsoleCtor.prototype.warn = function(...args) { consoleWrite(this._stderr, this._ignoreErrors, consoleFormatLine(this, args)); };
   ConsoleCtor.prototype.error = ConsoleCtor.prototype.warn;
-  ConsoleCtor.prototype.dir = function(obj, opts) { consoleWrite(this._stdout, this._ignoreErrors, inspectValue(obj, opts || {}, 0, null)); };
+  ConsoleCtor.prototype.dir = function(obj, opts) {
+    const merged = this._inspectOptions ? Object.assign({}, this._inspectOptions, opts || {}) : (opts || {});
+    consoleWrite(this._stdout, this._ignoreErrors, inspectValue(obj, merged, 0, null));
+  };
   ConsoleCtor.prototype.assert = function(expr, ...args) {
     if (!expr) consoleWrite(this._stderr, this._ignoreErrors, args.length ? 'Assertion failed: ' + format(...args) : 'Assertion failed');
   };
@@ -1662,9 +1698,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     err.name = 'Trace';
     consoleWrite(this._stderr, this._ignoreErrors, err.stack || `Trace: ${err.message}`);
   };
-  ConsoleCtor.prototype.group = function(...args) { if (args.length) this.log(...args); this._groupIndent += 2; };
+  ConsoleCtor.prototype.group = function(...args) { if (args.length) this.log(...args); this._groupIndent += (this._groupIndentation !== undefined ? this._groupIndentation : 2); };
   ConsoleCtor.prototype.groupCollapsed = ConsoleCtor.prototype.group;
-  ConsoleCtor.prototype.groupEnd = function() { this._groupIndent = Math.max(0, this._groupIndent - 2); };
+  ConsoleCtor.prototype.groupEnd = function() { this._groupIndent = Math.max(0, this._groupIndent - (this._groupIndentation !== undefined ? this._groupIndentation : 2)); };
   ConsoleCtor.prototype.clear = function() {};
   ConsoleCtor.prototype.table = function(data) { this.log(data); };
   if (globalThis.console && typeof globalThis.console.Console !== 'function') {

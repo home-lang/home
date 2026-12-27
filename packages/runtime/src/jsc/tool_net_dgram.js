@@ -1859,12 +1859,18 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
     }
     setRecvBufferSize(size) {
       if (this._closed || this._fd < 0) throw makeNodeError('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');
+      if (typeof size !== 'number' || !Number.isInteger(size) || size <= 0) {
+        throw makeNodeError('ERR_SOCKET_BAD_BUFFER_SIZE', 'Buffer size must be a positive integer', TypeError);
+      }
       if (!this._bound) throw makeNodeError('ERR_SOCKET_BUFFER_SIZE', 'Could not set recv buffer size');
       this._recvBufSize = size;
       native.setOpt(this._fd, 'recvBufSize', size);
     }
     setSendBufferSize(size) {
       if (this._closed || this._fd < 0) throw makeNodeError('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');
+      if (typeof size !== 'number' || !Number.isInteger(size) || size <= 0) {
+        throw makeNodeError('ERR_SOCKET_BAD_BUFFER_SIZE', 'Buffer size must be a positive integer', TypeError);
+      }
       if (!this._bound) throw makeNodeError('ERR_SOCKET_BUFFER_SIZE', 'Could not set send buffer size');
       this._sendBufSize = size;
       native.setOpt(this._fd, 'sendBufSize', size);
