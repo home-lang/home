@@ -294,7 +294,7 @@ pub const NetDevice = struct {
         _ = options;
         try writer.print(
             "NetDevice '{s}' {} MAC={} MTU={d}",
-            .{ self.getName(), self.mac_address, self.mtu },
+            .{ self.getName(), self.device_type, self.mac_address, self.mtu },
         );
     }
 };

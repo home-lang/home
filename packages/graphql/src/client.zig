@@ -21,11 +21,20 @@ pub const GraphQLClient = struct {
     pub const Response = struct {
         data: ?std.json.Value,
         errors: ?[]GraphQLError,
+        parsed_arena: ?std.json.Parsed(std.json.Value) = null,
         allocator: std.mem.Allocator,
 
         pub fn deinit(self: *Response) void {
+            if (self.parsed_arena) |*parsed| {
+                parsed.deinit();
+                self.parsed_arena = null;
+            }
             if (self.errors) |errors| {
+                for (errors) |*err_item| {
+                    err_item.deinit(self.allocator);
+                }
                 self.allocator.free(errors);
+                self.errors = null;
             }
         }
     };
@@ -39,6 +48,19 @@ pub const GraphQLClient = struct {
             line: usize,
             column: usize,
         };
+
+        pub fn deinit(self: *GraphQLError, allocator: std.mem.Allocator) void {
+            if (self.message.len > 0) allocator.free(self.message);
+            if (self.path) |segments| {
+                for (segments) |seg| {
+                    allocator.free(seg);
+                }
+                allocator.free(segments);
+            }
+            if (self.locations) |locs| {
+                allocator.free(locs);
+            }
+        }
     };
 
     pub fn init(allocator: std.mem.Allocator, endpoint: []const u8) !GraphQLClient {
@@ -59,19 +81,19 @@ pub const GraphQLClient = struct {
         self.headers.deinit();
     }
 
-    /// Set HTTP header
+    /// Set HTTP header (reserves capacity before removing any existing entry so OOM never loses headers)
     pub fn setHeader(self: *GraphQLClient, name: []const u8, value: []const u8) !void {
-        // Free the old entry's key+value when replacing, reuse the owned
-        // key if it already exists, and errdefer both dupes on put failure.
-        if (self.headers.fetchRemove(name)) |old| {
-            self.allocator.free(old.key);
-            self.allocator.free(old.value);
-        }
         const key = try self.allocator.dupe(u8, name);
         errdefer self.allocator.free(key);
         const val = try self.allocator.dupe(u8, value);
         errdefer self.allocator.free(val);
-        try self.headers.put(key, val);
+
+        try self.headers.ensureUnusedCapacity(1);
+        if (self.headers.fetchRemove(name)) |old| {
+            self.allocator.free(old.key);
+            self.allocator.free(old.value);
+        }
+        self.headers.putAssumeCapacity(key, val);
     }
 
     /// Execute a GraphQL query
@@ -93,27 +115,28 @@ pub const GraphQLClient = struct {
         _ = operation_name; // Reserved for future use
 
         // Build request body
-        var body = std.ArrayList(u8).init(self.allocator);
-        defer body.deinit();
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(self.allocator);
 
-        const writer = body.writer();
-        try writer.writeAll("{\"query\":");
-        try std.json.stringify(query_str, .{}, writer);
+        try body.appendSlice(self.allocator, "{\"query\":");
+        var q_out: std.Io.Writer.Allocating = .init(self.allocator);
+        defer q_out.deinit();
+        try std.json.Stringify.value(query_str, .{}, &q_out.writer);
+        try body.appendSlice(self.allocator, q_out.written());
 
         if (variables) |vars| {
-            try writer.writeAll(",\"variables\":");
-            try std.json.stringify(vars, .{}, writer);
+            try body.appendSlice(self.allocator, ",\"variables\":");
+            var v_out: std.Io.Writer.Allocating = .init(self.allocator);
+            defer v_out.deinit();
+            try std.json.Stringify.value(vars, .{}, &v_out.writer);
+            try body.appendSlice(self.allocator, v_out.written());
         }
 
-        try writer.writeAll("}");
+        try body.appendSlice(self.allocator, "}");
 
-        // Simulate HTTP request (in real implementation, use HTTP client)
-        // For testing, we'll return a mock response
-        return Response{
-            .data = null,
-            .errors = null,
-            .allocator = self.allocator,
-        };
+        // HTTP transport execution is not yet wired up; fail explicitly
+        // rather than silently returning an empty Response.
+        return error.NotImplemented;
     }
 };
 
@@ -143,18 +166,18 @@ pub const QueryBuilder = struct {
             return Field{
                 .name = name,
                 .alias = null,
-                .arguments = std.ArrayList(Argument).init(allocator),
-                .selections = std.ArrayList(Field).init(allocator),
+                .arguments = .empty,
+                .selections = .empty,
                 .allocator = allocator,
             };
         }
 
         pub fn deinit(self: *Field) void {
-            self.arguments.deinit();
+            self.arguments.deinit(self.allocator);
             for (self.selections.items) |*selection| {
                 selection.deinit();
             }
-            self.selections.deinit();
+            self.selections.deinit(self.allocator);
         }
 
         pub fn withAlias(self: *Field, alias: []const u8) *Field {
@@ -163,7 +186,7 @@ pub const QueryBuilder = struct {
         }
 
         pub fn withArg(self: *Field, name: []const u8, value: Value) !*Field {
-            try self.arguments.append(Argument{
+            try self.arguments.append(self.allocator, Argument{
                 .name = name,
                 .value = value,
             });
@@ -171,7 +194,7 @@ pub const QueryBuilder = struct {
         }
 
         pub fn select(self: *Field, field: Field) !*Field {
-            try self.selections.append(field);
+            try self.selections.append(self.allocator, field);
             return self;
         }
     };
@@ -207,7 +230,24 @@ pub const QueryBuilder = struct {
     pub const Fragment = struct {
         name: []const u8,
         type_condition: []const u8,
-        selections: []const Field,
+        selections: std.ArrayList(Field),
+        allocator: std.mem.Allocator,
+
+        pub fn init(allocator: std.mem.Allocator, name: []const u8, type_condition: []const u8) Fragment {
+            return .{
+                .name = name,
+                .type_condition = type_condition,
+                .selections = .empty,
+                .allocator = allocator,
+            };
+        }
+
+        pub fn deinit(self: *Fragment) void {
+            for (self.selections.items) |*sel| {
+                sel.deinit();
+            }
+            self.selections.deinit(self.allocator);
+        }
     };
 
     pub fn init(allocator: std.mem.Allocator, operation_type: OperationType) QueryBuilder {
@@ -215,9 +255,9 @@ pub const QueryBuilder = struct {
             .allocator = allocator,
             .operation_type = operation_type,
             .operation_name = null,
-            .fields = std.ArrayList(Field).init(allocator),
-            .variables = std.ArrayList(Variable).init(allocator),
-            .fragments = std.ArrayList(Fragment).init(allocator),
+            .fields = .empty,
+            .variables = .empty,
+            .fragments = .empty,
         };
     }
 
@@ -225,9 +265,12 @@ pub const QueryBuilder = struct {
         for (self.fields.items) |*field| {
             field.deinit();
         }
-        self.fields.deinit();
-        self.variables.deinit();
-        self.fragments.deinit();
+        self.fields.deinit(self.allocator);
+        self.variables.deinit(self.allocator);
+        for (self.fragments.items) |*fragment| {
+            fragment.deinit();
+        }
+        self.fragments.deinit(self.allocator);
     }
 
     pub fn withName(self: *QueryBuilder, name: []const u8) *QueryBuilder {
@@ -236,7 +279,7 @@ pub const QueryBuilder = struct {
     }
 
     pub fn addVariable(self: *QueryBuilder, name: []const u8, type_name: []const u8, default_value: ?Value) !*QueryBuilder {
-        try self.variables.append(Variable{
+        try self.variables.append(self.allocator, Variable{
             .name = name,
             .type_name = type_name,
             .default_value = default_value,
@@ -245,7 +288,7 @@ pub const QueryBuilder = struct {
     }
 
     pub fn addField(self: *QueryBuilder, field: Field) !*QueryBuilder {
-        try self.fields.append(field);
+        try self.fields.append(self.allocator, field);
         return self;
     }
 
@@ -262,15 +305,23 @@ pub const QueryBuilder = struct {
     }
 
     fn isValidGraphQLTypeName(type_name: []const u8) bool {
-        if (type_name.len == 0) return false;
         var s = type_name;
-        if (s[s.len - 1] == '!') s = s[0 .. s.len - 1];
-        if (s.len == 0) return false;
-        if (s[0] == '[') {
-            if (s[s.len - 1] != ']') return false;
-            return isValidGraphQLTypeName(s[1 .. s.len - 1]);
+        var depth: usize = 0;
+        while (true) {
+            if (s.len == 0) return false;
+            if (s[s.len - 1] == '!') {
+                s = s[0 .. s.len - 1];
+                if (s.len == 0) return false;
+            }
+            if (s[0] == '[') {
+                if (depth >= MAX_QUERY_DEPTH) return false;
+                if (s[s.len - 1] != ']') return false;
+                s = s[1 .. s.len - 1];
+                depth += 1;
+                continue;
+            }
+            return isValidGraphQLName(s);
         }
-        return isValidGraphQLName(s);
     }
 
     /// Build the GraphQL query string
@@ -329,7 +380,7 @@ pub const QueryBuilder = struct {
             try writer.writeAll(" on ");
             try writer.writeAll(fragment.type_condition);
             try writer.writeAll(" {\n");
-            for (fragment.selections) |field| {
+            for (fragment.selections.items) |field| {
                 try self.writeField(writer, field, 1);
             }
             try writer.writeAll("}");
@@ -389,7 +440,10 @@ pub const QueryBuilder = struct {
         if (depth > MAX_QUERY_DEPTH) return error.MaxDepthExceeded;
         switch (value) {
             .int => |v| try writer.print("{d}", .{v}),
-            .float => |v| try writer.print("{d}", .{v}),
+            .float => |v| {
+                if (!std.math.isFinite(v)) return error.InvalidFloat;
+                try writer.print("{d}", .{v});
+            },
             .string => |v| {
                 try writer.writeAll("\"");
                 for (v) |ch| {
@@ -452,18 +506,25 @@ pub const Introspection = struct {
         defer builder.deinit();
 
         var schema_field = QueryBuilder.Field.init(allocator, "__schema");
+        var schema_added = false;
+        errdefer if (!schema_added) schema_field.deinit();
+
         var types_field = QueryBuilder.Field.init(allocator, "types");
+        var types_added = false;
+        errdefer if (!types_added) types_field.deinit();
 
         const name_field = QueryBuilder.Field.init(allocator, "name");
         const kind_field = QueryBuilder.Field.init(allocator, "kind");
         const description_field = QueryBuilder.Field.init(allocator, "description");
 
-        try types_field.select(name_field);
-        try types_field.select(kind_field);
-        try types_field.select(description_field);
+        _ = try types_field.select(name_field);
+        _ = try types_field.select(kind_field);
+        _ = try types_field.select(description_field);
 
-        try schema_field.select(types_field);
-        try builder.addField(schema_field);
+        _ = try schema_field.select(types_field);
+        types_added = true;
+        _ = try builder.addField(schema_field);
+        schema_added = true;
 
         return try builder.build();
     }
@@ -476,15 +537,15 @@ test "query builder basic query" {
     defer builder.deinit();
 
     var user_field = QueryBuilder.Field.init(allocator, "user");
-    try user_field.withArg("id", QueryBuilder.Value{ .int = 123 });
+    _ = try user_field.withArg("id", QueryBuilder.Value{ .int = 123 });
 
     const id_field = QueryBuilder.Field.init(allocator, "id");
     const name_field = QueryBuilder.Field.init(allocator, "name");
 
-    try user_field.select(id_field);
-    try user_field.select(name_field);
+    _ = try user_field.select(id_field);
+    _ = try user_field.select(name_field);
 
-    try builder.addField(user_field);
+    _ = try builder.addField(user_field);
 
     const query_str = try builder.build();
     defer allocator.free(query_str);
@@ -505,12 +566,12 @@ test "query builder with variables" {
         .addVariable("userId", "ID!", null);
 
     var user_field = QueryBuilder.Field.init(allocator, "user");
-    try user_field.withArg("id", QueryBuilder.Value{ .variable = "userId" });
+    _ = try user_field.withArg("id", QueryBuilder.Value{ .variable = "userId" });
 
     const id_field = QueryBuilder.Field.init(allocator, "id");
-    try user_field.select(id_field);
+    _ = try user_field.select(id_field);
 
-    try builder.addField(user_field);
+    _ = try builder.addField(user_field);
 
     const query_str = try builder.build();
     defer allocator.free(query_str);
@@ -526,13 +587,13 @@ test "query builder mutation" {
     defer builder.deinit();
 
     var create_user_field = QueryBuilder.Field.init(allocator, "createUser");
-    try create_user_field.withArg("name", QueryBuilder.Value{ .string = "John Doe" });
-    try create_user_field.withArg("age", QueryBuilder.Value{ .int = 30 });
+    _ = try create_user_field.withArg("name", QueryBuilder.Value{ .string = "John Doe" });
+    _ = try create_user_field.withArg("age", QueryBuilder.Value{ .int = 30 });
 
     const id_field = QueryBuilder.Field.init(allocator, "id");
-    try create_user_field.select(id_field);
+    _ = try create_user_field.select(id_field);
 
-    try builder.addField(create_user_field);
+    _ = try builder.addField(create_user_field);
 
     const mutation_str = try builder.build();
     defer allocator.free(mutation_str);

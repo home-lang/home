@@ -5,6 +5,7 @@ const Basics = @import("basics");
 const protocols = @import("protocols.zig");
 const netdev = @import("netdev.zig");
 const sync = @import("sync.zig");
+const atomic = @import("atomic.zig");
 
 // ============================================================================
 // Socket Types and Constants
@@ -123,6 +124,7 @@ pub const Socket = struct {
     device: ?*netdev.NetDevice,
     allocator: Basics.Allocator,
     mutex: sync.Mutex,
+    refcount: atomic.AtomicU32,
 
     // Socket options
     options: SocketOptions,
@@ -168,10 +170,24 @@ pub const Socket = struct {
             .device = null,
             .allocator = allocator,
             .mutex = sync.Mutex.init(),
+            .refcount = atomic.AtomicU32.init(1),
             .options = .{},
             .recv_buffer = Basics.ArrayList(u8).init(allocator),
             .send_buffer = Basics.ArrayList(u8).init(allocator),
         };
+    }
+
+    pub fn ref(self: *Socket) void {
+        _ = self.refcount.fetchAdd(1, .Monotonic);
+    }
+
+    pub fn unref(self: *Socket) void {
+        if (self.refcount.fetchSub(1, .Release) == 1) {
+            _ = self.refcount.load(.Acquire);
+            const alloc = self.allocator;
+            self.deinit();
+            alloc.destroy(self);
+        }
     }
 
     pub fn deinit(self: *Socket) void {
@@ -234,7 +250,10 @@ fn getSocket(fd: i32) ?*Socket {
     if (fd < 3) return null;
     const idx = @as(usize, @intCast(fd - 3));
     if (idx < MAX_SOCKETS) {
-        return socket_table[idx];
+        if (socket_table[idx]) |sock| {
+            sock.ref();
+            return sock;
+        }
     }
     return null;
 }
@@ -274,6 +293,7 @@ pub fn socket(allocator: Basics.Allocator, family: AddressFamily, socket_type: S
 /// Bind socket to an address
 pub fn bind(fd: i32, addr: SockAddrIn) !void {
     const sock = getSocket(fd) orelse return error.BadFileDescriptor;
+    defer sock.unref();
 
     sock.mutex.lock();
     defer sock.mutex.unlock();
@@ -300,6 +320,7 @@ pub fn bind(fd: i32, addr: SockAddrIn) !void {
 /// Listen for connections (TCP only)
 pub fn listen(fd: i32, backlog: u16) !void {
     const sock = getSocket(fd) orelse return error.BadFileDescriptor;
+    defer sock.unref();
 
     sock.mutex.lock();
     defer sock.mutex.unlock();
@@ -315,34 +336,46 @@ pub fn listen(fd: i32, backlog: u16) !void {
     sock.state = .Listening;
 }
 
-/// Accept a connection (TCP only)
+/// Accept a connection (TCP only) — unlocks `sock.mutex` before blocking accept
+/// so concurrent `close()`/`getsockname()` cannot deadlock.
 pub fn accept(allocator: Basics.Allocator, fd: i32) !struct { fd: i32, addr: SockAddrIn } {
     const sock = getSocket(fd) orelse return error.BadFileDescriptor;
+    defer sock.unref();
 
-    sock.mutex.lock();
-    defer sock.mutex.unlock();
+    const snapshot = blk: {
+        sock.mutex.lock();
+        defer sock.mutex.unlock();
 
-    if (sock.socket_type != .Stream) return error.OperationNotSupported;
-    if (sock.state != .Listening) return error.InvalidArgument;
+        if (sock.socket_type != .Stream) return error.OperationNotSupported;
+        if (sock.state != .Listening) return error.InvalidArgument;
 
-    // Accept on underlying TCP socket
-    const tcp = sock.tcp_socket orelse return error.InvalidArgument;
+        const tcp = sock.tcp_socket orelse return error.InvalidArgument;
+        break :blk .{
+            .tcp = tcp,
+            .timeout_ms = sock.options.recv_timeout_ms,
+            .family = sock.family,
+            .socket_type = sock.socket_type,
+            .protocol = sock.protocol,
+            .local_addr = sock.local_addr,
+            .device = sock.device,
+        };
+    };
 
-    // Use timeout if set
-    const new_tcp = if (sock.options.recv_timeout_ms > 0)
-        try tcp.acceptTimeout(allocator, sock.options.recv_timeout_ms) orelse return error.WouldBlock
+    // Perform potentially blocking TCP accept WITHOUT holding `sock.mutex`
+    const new_tcp = if (snapshot.timeout_ms > 0)
+        try snapshot.tcp.acceptTimeout(allocator, snapshot.timeout_ms) orelse return error.WouldBlock
     else
-        try tcp.accept(allocator);
+        try snapshot.tcp.accept(allocator);
 
     // Create new socket for accepted connection atomically
     const new_sock = try allocator.create(Socket);
     errdefer allocator.destroy(new_sock);
-    new_sock.* = Socket.init(allocator, sock.family, sock.socket_type, sock.protocol, -1);
+    new_sock.* = Socket.init(allocator, snapshot.family, snapshot.socket_type, snapshot.protocol, -1);
     new_sock.tcp_socket = new_tcp;
     new_sock.state = .Connected;
-    new_sock.local_addr = sock.local_addr;
+    new_sock.local_addr = snapshot.local_addr;
     new_sock.remote_addr = SockAddrIn.init(new_tcp.remote_ip, new_tcp.remote_port);
-    new_sock.device = sock.device;
+    new_sock.device = snapshot.device;
     errdefer new_sock.deinit();
 
     const new_fd = try allocateAndRegisterSocket(new_sock);
@@ -356,6 +389,7 @@ pub fn accept(allocator: Basics.Allocator, fd: i32) !struct { fd: i32, addr: Soc
 /// Connect to a remote address
 pub fn connect(fd: i32, addr: SockAddrIn) !void {
     const sock = getSocket(fd) orelse return error.BadFileDescriptor;
+    defer sock.unref();
 
     sock.mutex.lock();
     defer sock.mutex.unlock();
@@ -397,6 +431,7 @@ pub fn connect(fd: i32, addr: SockAddrIn) !void {
 pub fn send(fd: i32, data: []const u8, flags: u32) !usize {
     _ = flags;
     const sock = getSocket(fd) orelse return error.BadFileDescriptor;
+    defer sock.unref();
 
     sock.mutex.lock();
     defer sock.mutex.unlock();
@@ -437,6 +472,7 @@ pub fn send(fd: i32, data: []const u8, flags: u32) !usize {
 pub fn sendto(fd: i32, data: []const u8, flags: u32, dest: SockAddrIn) !usize {
     _ = flags;
     const sock = getSocket(fd) orelse return error.BadFileDescriptor;
+    defer sock.unref();
 
     sock.mutex.lock();
     defer sock.mutex.unlock();
@@ -456,6 +492,7 @@ pub fn sendto(fd: i32, data: []const u8, flags: u32, dest: SockAddrIn) !usize {
 pub fn recv(fd: i32, buffer: []u8, flags: u32) !usize {
     _ = flags;
     const sock = getSocket(fd) orelse return error.BadFileDescriptor;
+    defer sock.unref();
 
     sock.mutex.lock();
     defer sock.mutex.unlock();
@@ -483,10 +520,11 @@ pub fn recv(fd: i32, buffer: []u8, flags: u32) !usize {
     return error.OperationNotSupported;
 }
 
-/// Receive data with source address (UDP)
+/// Receive data with source address (UDP); propagates `error.WouldBlock` when empty
 pub fn recvfrom(fd: i32, buffer: []u8, flags: u32) !struct { len: usize, addr: SockAddrIn } {
     _ = flags;
     const sock = getSocket(fd) orelse return error.BadFileDescriptor;
+    defer sock.unref();
 
     sock.mutex.lock();
     defer sock.mutex.unlock();
@@ -494,25 +532,19 @@ pub fn recvfrom(fd: i32, buffer: []u8, flags: u32) !struct { len: usize, addr: S
     if (sock.socket_type != .Dgram) return error.OperationNotSupported;
 
     if (sock.udp_socket) |udp| {
-        const len = udp.receive(buffer) catch |err| switch (err) {
-            error.WouldBlock => return .{ .len = 0, .addr = undefined },
-            else => return err,
-        };
-
-        // Get source address from last received packet
-        // Note: This is simplified - real implementation tracks per-packet source
+        const received = try udp.receiveFrom(buffer);
         return .{
-            .len = len,
-            .addr = SockAddrIn.init(protocols.IPv4Address.init(0, 0, 0, 0), 0),
+            .len = received.len,
+            .addr = SockAddrIn.init(received.src_ip, received.src_port),
         };
     }
 
     return error.InvalidArgument;
 }
 
-/// Close a socket
+/// Close a socket (refcounted so concurrent callers in `getSocket` never UAF)
 pub fn close(fd: i32) !void {
-    // Atomically remove from global table first so no concurrent caller can acquire it
+    // Atomically remove from global table first so no new caller can acquire it
     const sock = takeSocket(fd) orelse return error.BadFileDescriptor;
 
     sock.mutex.lock();
@@ -523,18 +555,16 @@ pub fn close(fd: i32) !void {
         }
     }
     sock.state = .Closed;
-    // Unlock BEFORE destroying sock (prevents deterministic UAF on mutex unlock)
     sock.mutex.unlock();
 
-    // Cleanup
-    const alloc = sock.allocator;
-    sock.deinit();
-    alloc.destroy(sock);
+    // Drop the table's ownership reference; frees when last active caller calls `unref()`
+    sock.unref();
 }
 
 /// Shutdown socket (half-close)
 pub fn shutdown(fd: i32, how: ShutdownHow) !void {
     const sock = getSocket(fd) orelse return error.BadFileDescriptor;
+    defer sock.unref();
 
     sock.mutex.lock();
     defer sock.mutex.unlock();
@@ -553,6 +583,7 @@ pub const ShutdownHow = enum(u32) {
 /// Set socket option
 pub fn setsockopt(fd: i32, level: SockOptLevel, optname: SockOpt, value: anytype) !void {
     const sock = getSocket(fd) orelse return error.BadFileDescriptor;
+    defer sock.unref();
 
     sock.mutex.lock();
     defer sock.mutex.unlock();
@@ -575,6 +606,7 @@ pub fn setsockopt(fd: i32, level: SockOptLevel, optname: SockOpt, value: anytype
 /// Get socket option
 pub fn getsockopt(fd: i32, level: SockOptLevel, optname: SockOpt, comptime T: type) !T {
     const sock = getSocket(fd) orelse return error.BadFileDescriptor;
+    defer sock.unref();
 
     sock.mutex.lock();
     defer sock.mutex.unlock();
@@ -597,6 +629,7 @@ pub fn getsockopt(fd: i32, level: SockOptLevel, optname: SockOpt, comptime T: ty
 /// Get local address
 pub fn getsockname(fd: i32) !SockAddrIn {
     const sock = getSocket(fd) orelse return error.BadFileDescriptor;
+    defer sock.unref();
 
     sock.mutex.lock();
     defer sock.mutex.unlock();
@@ -607,6 +640,7 @@ pub fn getsockname(fd: i32) !SockAddrIn {
 /// Get remote address
 pub fn getpeername(fd: i32) !SockAddrIn {
     const sock = getSocket(fd) orelse return error.BadFileDescriptor;
+    defer sock.unref();
 
     sock.mutex.lock();
     defer sock.mutex.unlock();
@@ -634,6 +668,7 @@ pub fn poll(fds: []PollFd, timeout_ms: i32) !u32 {
                 ready_count += 1;
                 continue;
             };
+            defer sock.unref();
 
             sock.mutex.lock();
             defer sock.mutex.unlock();

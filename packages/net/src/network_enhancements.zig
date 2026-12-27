@@ -119,35 +119,46 @@ pub const ArpResolver = struct {
         }
     }
 
-    /// Retry failed ARP requests
+    /// Retry failed ARP requests (unlocks before TX to avoid lock inversion)
     pub fn retryPending(self: *ArpResolver, dev: *netdev.NetDevice) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        var to_retry: [64]IPv4Address = undefined;
+        var retry_count: usize = 0;
 
-        const now = getMonotonicTimeMs();
-        const RETRY_TIMEOUT_MS: u64 = 1000; // 1 second
-        const MAX_RETRIES: u8 = 3;
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
 
-        var i: usize = 0;
-        while (i < self.pending_packets.items.len) {
-            var pending = &self.pending_packets.items[i];
+            const now = getMonotonicTimeMs();
+            const RETRY_TIMEOUT_MS: u64 = 1000; // 1 second
+            const MAX_RETRIES: u8 = 3;
 
-            if (now - pending.timestamp > RETRY_TIMEOUT_MS) {
-                if (pending.retries < MAX_RETRIES) {
-                    // Retry ARP request
-                    try sendArpRequest(dev, pending.target_ip, self.allocator);
-                    pending.retries += 1;
-                    pending.timestamp = now;
-                    i += 1;
+            var i: usize = 0;
+            while (i < self.pending_packets.items.len) {
+                var pending = &self.pending_packets.items[i];
+
+                if (now -| pending.timestamp > RETRY_TIMEOUT_MS) {
+                    if (pending.retries < MAX_RETRIES) {
+                        if (retry_count < to_retry.len) {
+                            to_retry[retry_count] = pending.target_ip;
+                            retry_count += 1;
+                        }
+                        pending.retries += 1;
+                        pending.timestamp = now;
+                        i += 1;
+                    } else {
+                        // Max retries reached, drop packet
+                        std.log.warn("ARP timeout for {}", .{pending.target_ip});
+                        self.allocator.free(pending.packet_data);
+                        _ = self.pending_packets.swapRemove(i);
+                    }
                 } else {
-                    // Max retries reached, drop packet
-                    std.log.warn("ARP timeout for {}", .{pending.target_ip});
-                    self.allocator.free(pending.packet_data);
-                    _ = self.pending_packets.swapRemove(i);
+                    i += 1;
                 }
-            } else {
-                i += 1;
             }
+        }
+
+        for (to_retry[0..retry_count]) |target_ip| {
+            try sendArpRequest(dev, target_ip, self.allocator);
         }
     }
 };
@@ -267,28 +278,29 @@ pub const MonotonicClock = struct {
         return (@as(u64, high) << 32) | @as(u64, low);
     }
 
-    /// Calibrate TSC frequency against wall clock
+    /// Calibrate TSC frequency against monotonic timer (immune to wall-clock jumps)
     fn calibrateTsc() !u64 {
         // Method 1: Use CPUID if available
         if (cpuidTscFreq()) |freq| {
             return freq;
         }
 
-        // Method 2: Measure against nanosleep
+        // Method 2: Measure against monotonic timer
+        var timer = try std.time.Timer.start();
         const start_ticks = rdtsc();
-        const start_time = std.time.nanoTimestamp();
 
         // Sleep for 10ms
         std.time.sleep(10 * std.time.ns_per_ms);
 
         const end_ticks = rdtsc();
-        const end_time = std.time.nanoTimestamp();
+        const elapsed_ns = timer.read();
+        if (elapsed_ns == 0) return error.CalibrationFailed;
+        const elapsed_ticks = end_ticks -| start_ticks;
+        if (elapsed_ticks == 0) return error.CalibrationFailed;
 
-        const elapsed_ns = @as(u64, @intCast(end_time - start_time));
-        const elapsed_ticks = end_ticks - start_ticks;
-
-        // Calculate frequency in Hz
-        const freq = (elapsed_ticks * 1_000_000_000) / elapsed_ns;
+        // Calculate frequency in Hz using u128 intermediate to avoid overflow
+        const freq: u64 = @intCast((@as(u128, elapsed_ticks) * 1_000_000_000) / @as(u128, elapsed_ns));
+        if (freq == 0) return error.CalibrationFailed;
 
         std.log.info("TSC calibrated: {} Hz ({}GHz)", .{
             freq,
