@@ -1480,6 +1480,10 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
   class NetServer extends EventEmitter {
     constructor(options, connectionListener) {
       super();
+      this._initNetServer(options, connectionListener);
+    }
+
+    _initNetServer(options, connectionListener) {
       let opts = {};
       let listener = connectionListener;
       if (typeof options === 'function') {
@@ -1747,6 +1751,11 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
   }
 
   function CallableNetServer(options, connectionListener) {
+    if (!new.target && this && this instanceof NetServer) {
+      EventEmitter.call(this);
+      this._initNetServer(options, connectionListener);
+      return this;
+    }
     return Reflect.construct(NetServer, [options, connectionListener], new.target || CallableNetServer);
   }
   CallableNetServer.prototype = NetServer.prototype;

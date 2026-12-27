@@ -1036,7 +1036,12 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         if (typeof this.statusMessage === 'string' && hasInvalidHeaderChar(this.statusMessage)) {
           throw makeErr('ERR_INVALID_CHAR', 'Invalid character in statusMessage', TypeError);
         }
-        headers = statusMessage;
+        if (statusMessage !== undefined) {
+          headers = statusMessage;
+        }
+        if (!this.statusMessage) {
+          this.statusMessage = STATUS_CODES[code] || 'unknown';
+        }
       }
       if (Array.isArray(headers)) {
         const seenInCall = new Set();
@@ -1526,29 +1531,38 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
   const kConnectionsCheckingInterval = Symbol.for('http.server.connectionsCheckingInterval');
 
   // ---- HttpServer extends net.Server ----
+  function parseHttpServerArgs(options, requestListener) {
+    let opts = {};
+    let listener = requestListener;
+    if (typeof options === 'function') {
+      listener = options;
+    } else if (options !== undefined && options !== null) {
+      if (typeof options !== 'object') {
+        throw makeErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${fmtHttpReceived(options)}`, TypeError);
+      }
+      opts = options;
+    }
+    const validateNonNegInt = (val, name) => {
+      if (val === undefined) return;
+      if (typeof val !== 'number') throw makeErr('ERR_INVALID_ARG_TYPE', `The "options.${name}" property must be of type number.${fmtHttpReceived(val)}`, TypeError);
+      if (!Number.isInteger(val) || val < 0) throw makeErr('ERR_OUT_OF_RANGE', `The value of "options.${name}" is out of range. Received ${val}`, RangeError);
+    };
+    validateNonNegInt(opts.keepAliveTimeout, 'keepAliveTimeout');
+    validateNonNegInt(opts.headersTimeout, 'headersTimeout');
+    validateNonNegInt(opts.requestTimeout, 'requestTimeout');
+    validateNonNegInt(opts.maxRequestsPerSocket, 'maxRequestsPerSocket');
+    validateNonNegInt(opts.connectionsCheckingInterval, 'connectionsCheckingInterval');
+    return { opts, listener };
+  }
+
   class HttpServerImpl extends net.Server {
     constructor(options, requestListener) {
-      let opts = {};
-      let listener = requestListener;
-      if (typeof options === 'function') {
-        listener = options;
-      } else if (options !== undefined && options !== null) {
-        if (typeof options !== 'object') {
-          throw makeErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${fmtHttpReceived(options)}`, TypeError);
-        }
-        opts = options;
-      }
-      const validateNonNegInt = (val, name) => {
-        if (val === undefined) return;
-        if (typeof val !== 'number') throw makeErr('ERR_INVALID_ARG_TYPE', `The "options.${name}" property must be of type number.${fmtHttpReceived(val)}`, TypeError);
-        if (!Number.isInteger(val) || val < 0) throw makeErr('ERR_OUT_OF_RANGE', `The value of "options.${name}" is out of range. Received ${val}`, RangeError);
-      };
-      validateNonNegInt(opts.keepAliveTimeout, 'keepAliveTimeout');
-      validateNonNegInt(opts.headersTimeout, 'headersTimeout');
-      validateNonNegInt(opts.requestTimeout, 'requestTimeout');
-      validateNonNegInt(opts.maxRequestsPerSocket, 'maxRequestsPerSocket');
-      validateNonNegInt(opts.connectionsCheckingInterval, 'connectionsCheckingInterval');
+      const { opts, listener } = parseHttpServerArgs(options, requestListener);
       super(Object.assign({ noDelay: opts.noDelay !== undefined ? Boolean(opts.noDelay) : true }, opts));
+      this._initHttpServer(opts, listener);
+    }
+
+    _initHttpServer(opts, listener) {
       this.noDelay = opts.noDelay !== undefined ? Boolean(opts.noDelay) : true;
       if (opts.captureRejections !== undefined) this._captureRejections = Boolean(opts.captureRejections);
       this.maxHeadersCount = null;
@@ -2052,6 +2066,12 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
   }
 
   function HttpServer(options, requestListener) {
+    if (!new.target && this && this instanceof HttpServerImpl) {
+      const { opts, listener } = parseHttpServerArgs(options, requestListener);
+      net.Server.call(this, Object.assign({ noDelay: opts.noDelay !== undefined ? Boolean(opts.noDelay) : true }, opts));
+      this._initHttpServer(opts, listener);
+      return this;
+    }
     return Reflect.construct(HttpServerImpl, [options, requestListener], new.target || HttpServer);
   }
   HttpServer.prototype = HttpServerImpl.prototype;
