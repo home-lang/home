@@ -1687,11 +1687,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       gzip: [() => builtins.zlib.gzipSync, () => builtins.zlib.gunzipSync],
       deflate: [() => builtins.zlib.deflateSync, () => builtins.zlib.inflateSync],
       'deflate-raw': [() => builtins.zlib.deflateRawSync, () => builtins.zlib.inflateRawSync],
+      brotli: [() => builtins.zlib.brotliCompressSync, () => builtins.zlib.brotliDecompressSync],
     };
     globalThis.CompressionStream = class CompressionStream extends globalThis.TransformStream {
       constructor(format) {
-        const entry = FORMATS[format];
-        if (!entry) throw new TypeError(`Unsupported compression format: ${format}`);
+        const key = String(format);
+        const entry = Object.prototype.hasOwnProperty.call(FORMATS, key) ? FORMATS[key] : null;
+        if (!entry) {
+          throw nodeErr('ERR_INVALID_ARG_VALUE', `Failed to construct 'CompressionStream': 1st argument '${key}' is not a valid enum value of type CompressionFormat.`, TypeError);
+        }
         const chunks = [];
         super({
           transform(chunk) { chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)); },
@@ -1704,8 +1708,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     };
     globalThis.DecompressionStream = class DecompressionStream extends globalThis.TransformStream {
       constructor(format) {
-        const entry = FORMATS[format];
-        if (!entry) throw new TypeError(`Unsupported decompression format: ${format}`);
+        const key = String(format);
+        const entry = Object.prototype.hasOwnProperty.call(FORMATS, key) ? FORMATS[key] : null;
+        if (!entry) {
+          throw nodeErr('ERR_INVALID_ARG_VALUE', `Failed to construct 'DecompressionStream': 1st argument '${key}' is not a valid enum value of type CompressionFormat.`, TypeError);
+        }
         const chunks = [];
         super({
           transform(chunk) { chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)); },
@@ -26249,8 +26256,44 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   }
 
   // Ensure stream/web exposes all standard WHATWG controller/writer/tee exports
+  if (typeof globalThis.ReadableStream === 'function' && typeof globalThis.ReadableStream.from !== 'function') {
+    globalThis.ReadableStream.from = function from(asyncIterable) {
+      if (asyncIterable === null || asyncIterable === undefined) {
+        throw new TypeError('ReadableStream.from requires an iterable or async iterable');
+      }
+      const asyncIterFn = asyncIterable[Symbol.asyncIterator];
+      const syncIterFn = asyncIterable[Symbol.iterator];
+      let iterator;
+      if (typeof asyncIterFn === 'function') {
+        iterator = asyncIterFn.call(asyncIterable);
+      } else if (typeof syncIterFn === 'function') {
+        iterator = syncIterFn.call(asyncIterable);
+      } else {
+        throw new TypeError('ReadableStream.from requires an iterable or async iterable');
+      }
+      if (!iterator || typeof iterator !== 'object' || typeof iterator.next !== 'function') {
+        throw new TypeError('ReadableStream.from requires an iterable or async iterable');
+      }
+      return new globalThis.ReadableStream({
+        async pull(controller) {
+          const result = await iterator.next();
+          if (result.done) {
+            controller.close();
+          } else {
+            controller.enqueue(result.value);
+          }
+        },
+        async cancel(reason) {
+          if (typeof iterator.return === 'function') {
+            await iterator.return(reason);
+          }
+        },
+      });
+    };
+  }
   if (builtins['stream/web']) {
     const sw = builtins['stream/web'];
+    if (typeof globalThis.ReadableStream === 'function') sw.ReadableStream = globalThis.ReadableStream;
     if (!sw.ReadableStreamTee && typeof globalThis.ReadableStream === 'function') {
       sw.ReadableStreamTee = (stream) => stream.tee();
     }

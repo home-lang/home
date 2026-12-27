@@ -6814,22 +6814,27 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
     },
     async buffer(stream) {
+      if (!stream || (typeof stream !== 'object' && typeof stream !== 'function')) {
+        throw new TypeError('The "stream" argument must be an instance of ReadableStream or Readable.');
+      }
       const chunks = [];
-      if (stream && typeof stream.getReader === 'function') {
+      if (typeof stream.getReader === 'function') {
         const reader = stream.getReader();
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
           chunks.push(Buffer.isBuffer(value) ? value : Buffer.from(value));
         }
-      } else if (stream && Symbol.asyncIterator in stream) {
+      } else if (Symbol.asyncIterator in stream) {
         for await (const chunk of stream) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-      } else if (stream && typeof stream.on === 'function') {
+      } else if (typeof stream.on === 'function') {
         await new Promise((resolve, reject) => {
           stream.on('data', c => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
           stream.on('end', resolve);
           stream.on('error', reject);
         });
+      } else {
+        throw new TypeError('The "stream" argument must be an instance of ReadableStream or Readable.');
       }
       return Buffer.concat(chunks);
     },
@@ -7423,8 +7428,15 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   if (typeof globalThis.ByteLengthQueuingStrategy !== 'function') {
     globalThis.ByteLengthQueuingStrategy = class ByteLengthQueuingStrategy {
       constructor(init) {
-        if (!init || typeof init !== 'object' || !('highWaterMark' in init)) {
-          throw new TypeError('ByteLengthQueuingStrategy requires { highWaterMark }');
+        if (!init || typeof init !== 'object') {
+          const e = new TypeError('The "init" argument must be of type object.');
+          e.code = 'ERR_INVALID_ARG_TYPE';
+          throw e;
+        }
+        if (!('highWaterMark' in init) || init.highWaterMark === undefined) {
+          const e = new TypeError('init.highWaterMark is required');
+          e.code = 'ERR_MISSING_OPTION';
+          throw e;
         }
         this.highWaterMark = Number(init.highWaterMark);
       }
@@ -7436,8 +7448,15 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   if (typeof globalThis.CountQueuingStrategy !== 'function') {
     globalThis.CountQueuingStrategy = class CountQueuingStrategy {
       constructor(init) {
-        if (!init || typeof init !== 'object' || !('highWaterMark' in init)) {
-          throw new TypeError('CountQueuingStrategy requires { highWaterMark }');
+        if (!init || typeof init !== 'object') {
+          const e = new TypeError('The "init" argument must be of type object.');
+          e.code = 'ERR_INVALID_ARG_TYPE';
+          throw e;
+        }
+        if (!('highWaterMark' in init) || init.highWaterMark === undefined) {
+          const e = new TypeError('init.highWaterMark is required');
+          e.code = 'ERR_MISSING_OPTION';
+          throw e;
         }
         this.highWaterMark = Number(init.highWaterMark);
       }
