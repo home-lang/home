@@ -1234,12 +1234,12 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
               return { error: makeErr('HPE_LF_EXPECTED', 'Parse Error: Invalid character in chunk size') };
             }
             const semi = rawLine.indexOf(';');
-            const hexPart = (semi === -1 ? rawLine : rawLine.slice(0, semi)).trim();
+            const hexPart = semi === -1 ? rawLine : rawLine.slice(0, semi);
             chunkBuf = chunkBuf.subarray(idx + 2);
-            if (!/^[0-9a-fA-F]+$/.test(hexPart)) {
+            if (!/^[0-9a-fA-F]+[ \t]*$/.test(hexPart)) {
               return { error: makeErr('HPE_INVALID_CHUNK_SIZE', 'Parse Error: Invalid chunk size') };
             }
-            const n = parseInt(hexPart, 16);
+            const n = parseInt(hexPart.trim(), 16);
             if (!Number.isSafeInteger(n) || n < 0) return { error: makeErr('HPE_INVALID_CHUNK_SIZE', 'Parse Error: Invalid chunk size') };
             chunkSize = n;
             chunkState = n === 0 ? 'trailers' : 'data';
@@ -1261,15 +1261,25 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
               return finish();
             }
             const endIdx = chunkBuf.indexOf('\r\n\r\n');
-            if (endIdx === -1) break;
+            if (endIdx === -1) {
+              const bareLf = chunkBuf.indexOf(0x0a);
+              if (bareLf !== -1 && (bareLf === 0 || chunkBuf[bareLf - 1] !== 0x0d)) {
+                return { error: makeErr('HPE_LF_EXPECTED', 'Parse Error: Expected LF after CR') };
+              }
+              break;
+            }
             const trailerText = chunkBuf.subarray(0, endIdx).toString('latin1');
             chunkBuf = chunkBuf.subarray(endIdx + 4);
             const parsed = parseHeaderLines(trailerText.split('\r\n'));
-            if (parsed) {
-              msg.trailers = parsed.headers;
-              msg.trailersDistinct = parsed.headersDistinct;
-              msg.rawTrailers = parsed.rawHeaders;
+            if (!parsed) {
+              return { error: makeErr('HPE_INVALID_HEADER_TOKEN', 'Parse Error: Invalid trailer header') };
             }
+            if (parsed.error) {
+              return { error: parsed.error };
+            }
+            msg.trailers = parsed.headers;
+            msg.trailersDistinct = parsed.headersDistinct;
+            msg.rawTrailers = parsed.rawHeaders;
             return finish();
           }
         }
@@ -1994,6 +2004,11 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       for (const map of [this.sockets, this.freeSockets]) {
         for (const list of Object.values(map)) {
           for (const s of list) { try { s.destroy(); } catch {} }
+        }
+      }
+      for (const list of Object.values(this.requests)) {
+        for (const r of list) {
+          try { if (r && typeof r.destroy === 'function') r.destroy(); } catch {}
         }
       }
       this.sockets = Object.create(null);
