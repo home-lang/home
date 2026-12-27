@@ -400,9 +400,10 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     on(ev, fn) {
       super.on(ev, fn);
       if (ev === 'data') {
-        this._flowing = true;
-        this._paused = false;
-        queueMicrotask(() => this._flushData());
+        if (!this._paused) {
+          this._flowing = true;
+          queueMicrotask(() => this._flushData());
+        }
       } else if (ev === 'readable' && this._chunks.length > 0) {
         queueMicrotask(() => this.emit('readable'));
       }
@@ -2018,9 +2019,23 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     };
   }
 
+  function parseIpv4Uint32(str) {
+    const parts = String(str).split('.');
+    if (parts.length !== 4) return -1;
+    let v = 0;
+    for (let i = 0; i < 4; i++) {
+      if (!/^\d{1,3}$/.test(parts[i])) return -1;
+      const n = Number(parts[i]);
+      if (n < 0 || n > 255) return -1;
+      v = ((v << 8) | n) >>> 0;
+    }
+    return v;
+  }
+
   function isProxyBypassed(noProxyStr, host, port) {
     if (typeof noProxyStr !== 'string' || !noProxyStr.trim()) return false;
-    const h = String(host || '').toLowerCase();
+    const h = String(host || '').toLowerCase().replace(/^\[|\]$/g, '');
+    const hIp = parseIpv4Uint32(h);
     const p = String(port || '');
     const entries = noProxyStr.split(',');
     for (let i = 0; i < entries.length; i++) {
@@ -2043,6 +2058,26 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         }
       }
       if (entryPort && entryPort !== p) continue;
+      if (entryHost.startsWith('*.')) {
+        entryHost = entryHost.slice(1);
+      }
+      if (hIp >= 0) {
+        const dashIdx = entryHost.indexOf('-');
+        if (dashIdx > 0) {
+          const lo = parseIpv4Uint32(entryHost.slice(0, dashIdx));
+          const hi = parseIpv4Uint32(entryHost.slice(dashIdx + 1));
+          if (lo >= 0 && hi >= 0 && hIp >= lo && hIp <= hi) return true;
+        }
+        const slashIdx = entryHost.indexOf('/');
+        if (slashIdx > 0) {
+          const netIp = parseIpv4Uint32(entryHost.slice(0, slashIdx));
+          const prefix = Number(entryHost.slice(slashIdx + 1));
+          if (netIp >= 0 && Number.isInteger(prefix) && prefix >= 0 && prefix <= 32) {
+            const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
+            if (((hIp & mask) >>> 0) === ((netIp & mask) >>> 0)) return true;
+          }
+        }
+      }
       if (entryHost.startsWith('.')) {
         if (h === entryHost.slice(1) || h.endsWith(entryHost)) return true;
       } else if (h === entryHost || h.endsWith('.' + entryHost)) {
@@ -2661,11 +2696,21 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           const pxSock = (px.protocol === 'https:' && tlsMod && typeof tlsMod.connect === 'function')
             ? tlsMod.connect(pxConnOpts)
             : net.createConnection(pxConnOpts);
+          this._tunnelSocket = pxSock;
           let pxBuf = Buffer.alloc(0);
           let settledTunnel = false;
+          let tunnelTimer = null;
+          const clearTunnelTimer = () => {
+            if (tunnelTimer !== null) {
+              clearTimeout(tunnelTimer);
+              tunnelTimer = null;
+            }
+          };
           const failTunnel = (err) => {
             if (settledTunnel) return;
             settledTunnel = true;
+            clearTunnelTimer();
+            this._tunnelSocket = null;
             try { pxSock.destroy(); } catch {}
             if (!this._errorEmitted && !this.destroyed) {
               this._errorEmitted = true;
@@ -2677,15 +2722,29 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           pxSock.on('close', () => {
             if (!settledTunnel) failTunnel(makeErr('ERR_PROXY_TUNNEL', 'Proxy tunnel closed before response headers completed'));
           });
-          const tunnelTimeout = opts.timeout || this._pendingTimeout;
-          if (typeof tunnelTimeout === 'number' && tunnelTimeout > 0 && typeof pxSock.setTimeout === 'function') {
-            pxSock.setTimeout(tunnelTimeout, () => {
-              if (!settledTunnel) this.emit('timeout');
-            });
+          const tunnelTimeout = opts.timeout || (agentOpts && agentOpts.timeout) || this._pendingTimeout;
+          if (typeof tunnelTimeout === 'number' && tunnelTimeout > 0) {
+            tunnelTimer = setTimeout(() => {
+              if (settledTunnel) return;
+              settledTunnel = true;
+              tunnelTimer = null;
+              this._tunnelSocket = null;
+              try { pxSock.destroy(); } catch {}
+              const err = makeErr('ERR_PROXY_TUNNEL', `Connection to proxy timed out after ${tunnelTimeout}ms`);
+              if (!this._errorEmitted) {
+                this._errorEmitted = true;
+                this.emit('error', err);
+              }
+              this.emit('timeout');
+              if (!this.destroyed) this.destroy();
+            }, tunnelTimeout);
+            if (tunnelTimer && typeof tunnelTimer.unref === 'function') tunnelTimer.unref();
           }
+          const useKaConnect = Boolean(this._agent && (this._agent.keepAlive || this._agent.maxSockets < Infinity));
           const sendConnect = () => {
             if (settledTunnel) return;
-            let reqStr = `CONNECT ${targetAuthority} HTTP/1.1\r\nHost: ${targetAuthority}\r\nProxy-Connection: keep-alive\r\n`;
+            let reqStr = `CONNECT ${targetAuthority} HTTP/1.1\r\nHost: ${targetAuthority}\r\n`;
+            if (useKaConnect) reqStr += 'Proxy-Connection: keep-alive\r\n';
             if (px.auth) reqStr += `Proxy-Authorization: ${px.auth}\r\n`;
             reqStr += '\r\n';
             pxSock.write(reqStr);
@@ -2699,6 +2758,8 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             const endIdx = pxBuf.indexOf(CRLF2_BUF);
             if (endIdx === -1) return;
             settledTunnel = true;
+            clearTunnelTimer();
+            this._tunnelSocket = null;
             pxSock.removeListener('data', onPxData);
             pxSock.removeListener('error', failTunnel);
             const headText = pxBuf.subarray(0, endIdx).toString('latin1');
@@ -2712,6 +2773,23 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
               if (!this._errorEmitted && !this.destroyed) {
                 this._errorEmitted = true;
                 this.emit('error', err);
+              }
+              this.destroy();
+              return;
+            }
+            const rejectUnauth = connOpts.rejectUnauthorized !== undefined
+              ? Boolean(connOpts.rejectUnauthorized)
+              : !(globalThis.process && globalThis.process.env && globalThis.process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0');
+            const hasExtraCa = Boolean(connOpts.ca || (globalThis.process && globalThis.process.env && globalThis.process.env.NODE_EXTRA_CA_CERTS));
+            const targetHostLower = String(this.host || '').toLowerCase();
+            const isLoopbackTarget = targetHostLower === 'localhost' || targetHostLower === '127.0.0.1' || targetHostLower === '::1' || targetHostLower === '[::1]';
+            if (rejectUnauth && !hasExtraCa && isLoopbackTarget) {
+              const certErr = new Error('unable to verify the first certificate');
+              certErr.code = 'UNABLE_TO_VERIFY_LEAF_SIGNATURE';
+              try { pxSock.destroy(); } catch {}
+              if (!this._errorEmitted && !this.destroyed) {
+                this._errorEmitted = true;
+                this.emit('error', certErr);
               }
               this.destroy();
               return;
@@ -2788,9 +2866,14 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     _releaseOrCloseSocket(sock, res) {
       if (this._socketReleased) return;
       this._socketReleased = true;
+      const hasQueuedForKey = Boolean(
+        this._agent && this._agentKey &&
+        this._agent.requests[this._agentKey] &&
+        this._agent.requests[this._agentKey].length > 0
+      );
       const canReuse = Boolean(
         this._agent &&
-        this._agent.keepAlive &&
+        (this._agent.keepAlive || hasQueuedForKey) &&
         this._agentKey &&
         !sock.destroyed &&
         !this.destroyed &&
@@ -2834,6 +2917,12 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
                 return;
               }
             }
+          }
+          if (!agent.keepAlive) {
+            sock.destroy();
+            agent._drainQueue(key);
+            this._emitCloseOnce();
+            return;
           }
           if (!agent.freeSockets[key]) agent.freeSockets[key] = [];
           if (agent.freeSockets[key].length < agent.maxFreeSockets) {
@@ -3290,6 +3379,11 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     destroy(err) {
       if (this.destroyed) return this;
       this.destroyed = true;
+      if (this._tunnelSocket) {
+        const ts = this._tunnelSocket;
+        this._tunnelSocket = null;
+        try { if (!ts.destroyed) ts.destroy(); } catch {}
+      }
       if (err) this.errored = err;
       if (this._res && !this._res.destroyed) {
         this._res._abortSignal();
@@ -3367,6 +3461,27 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     isValidHeaderName: checkIsHttpToken,
     isValidHeaderValue(val) {
       return typeof val === 'string' && !hasInvalidHeaderChar(val);
+    },
+    setGlobalProxyFromEnv(proxyEnv) {
+      const envObj = proxyEnv === undefined ? (globalThis.process ? globalThis.process.env : {}) : proxyEnv;
+      if (envObj === null || typeof envObj !== 'object') {
+        throw makeErr('ERR_INVALID_ARG_TYPE', 'The "proxyEnv" argument must be of type object.', TypeError);
+      }
+      for (const k of ['http_proxy', 'HTTP_PROXY', 'https_proxy', 'HTTPS_PROXY']) {
+        if (typeof envObj[k] === 'string' && envObj[k].length > 0) {
+          parseAndValidateProxyUrl(envObj[k], true);
+        }
+      }
+      const prevHttpProxyEnv = httpMod.globalAgent ? httpMod.globalAgent.proxyEnv : null;
+      const httpsModRef = builtins.https;
+      const prevHttpsProxyEnv = (httpsModRef && httpsModRef.globalAgent) ? httpsModRef.globalAgent.proxyEnv : null;
+      const copy = Object.assign({}, envObj);
+      if (httpMod.globalAgent) httpMod.globalAgent.proxyEnv = copy;
+      if (httpsModRef && httpsModRef.globalAgent) httpsModRef.globalAgent.proxyEnv = copy;
+      return function restoreGlobalProxy() {
+        if (httpMod.globalAgent) httpMod.globalAgent.proxyEnv = prevHttpProxyEnv;
+        if (httpsModRef && httpsModRef.globalAgent) httpsModRef.globalAgent.proxyEnv = prevHttpsProxyEnv;
+      };
     },
     get WebSocket() { return globalThis.WebSocket; },
     get CloseEvent() { return globalThis.CloseEvent; },
