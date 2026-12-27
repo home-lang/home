@@ -24067,8 +24067,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (!headers || typeof headers !== 'object') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'Headers must be an object', TypeError);
       }
-      const pseudo = {};
-      const regular = {};
+      const pseudo = Object.create(null);
+      const regular = Object.create(null);
       for (const key of Object.keys(headers)) {
         if (key === '') continue;
         const val = headers[key];
@@ -24264,10 +24264,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     function decodeHeaderBlock(buf) {
       const parsed = JSON.parse(buf.toString('utf8'));
       const sens = Array.isArray(parsed.__h2_sensitive) ? parsed.__h2_sensitive : [];
-      const raw = Array.isArray(parsed.__h2_raw) ? parsed.__h2_raw : null;
+      const explicitRaw = Array.isArray(parsed.__h2_raw) ? parsed.__h2_raw : null;
       delete parsed.__h2_sensitive;
       delete parsed.__h2_raw;
-      const out = Object.assign(Object.create(null), parsed);
+      const out = Object.create(null);
+      for (const k of Object.keys(parsed)) {
+        out[k] = parsed[k];
+      }
+      const raw = explicitRaw || buildRawH2Pairs(out);
       for (const k of Object.keys(out)) {
         if (k !== 'set-cookie' && !k.startsWith(':') && Array.isArray(out[k])) {
           out[k] = out[k].map(String).join(k === 'cookie' ? '; ' : ', ');
@@ -24525,7 +24529,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const preservedSent = normIn._sentHeadersPreserveCase || null;
         const rawPairs = normIn[kRawH2Headers] || null;
         delete normIn._sentHeadersPreserveCase;
-        const merged = Object.assign({ ':status': 200 }, normIn);
+        const merged = Object.assign(Object.create(null), { ':status': 200 }, normIn);
         if (headers && Array.isArray(headers[sensitiveHeaders])) merged[sensitiveHeaders] = headers[sensitiveHeaders];
         const strictSingle = !this.session || this.session._strictSingleValueFields !== false;
         const validated = validateH2Headers(merged, true, strictSingle);
@@ -24827,32 +24831,25 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const avail = Math.min(this.remoteWindowSize, this.session.remoteWindowSize);
           if (avail <= 0) return false; // Flow-controlled! Wait for WINDOW_UPDATE (#422)
           const limit = Math.min(avail, maxFrame);
-          const parts = [];
-          const doneCbs = [];
-          let takeTotal = 0;
-          while (this._pendingWrites.length > 0 && takeTotal < limit) {
-            const item = this._pendingWrites[0];
-            const rem = limit - takeTotal;
-            if (item.buf.length <= rem) {
-              parts.push(item.buf);
-              takeTotal += item.buf.length;
-              this._pendingWrites.shift();
-              if (typeof item.cb === 'function') doneCbs.push(item.cb);
-            } else {
-              parts.push(item.buf.subarray(0, rem));
-              item.buf = item.buf.subarray(rem);
-              takeTotal += rem;
-              break;
-            }
+          const item = this._pendingWrites[0];
+          let slice;
+          let doneCb = null;
+          if (item.buf.length <= limit) {
+            slice = item.buf;
+            this._pendingWrites.shift();
+            if (typeof item.cb === 'function') doneCb = item.cb;
+          } else {
+            slice = item.buf.subarray(0, limit);
+            item.buf = item.buf.subarray(limit);
           }
-          const slice = parts.length === 1 ? parts[0] : Buffer.concat(parts, takeTotal);
+          const takeTotal = slice.length;
           this._bufferedBytes = Math.max(0, this._bufferedBytes - takeTotal);
           const isFinal = this._endRequested && this._pendingWrites.length === 0 && !this._waitForTrailers;
           this.remoteWindowSize -= takeTotal;
           this.session.remoteWindowSize -= takeTotal;
           this._bytesWritten += takeTotal;
           this.session._sendFrame(FRAME_DATA, isFinal ? FLAG_END_STREAM : 0, this.id, slice);
-          for (const cb of doneCbs) queueMicrotask(cb);
+          if (doneCb) queueMicrotask(doneCb);
           if (isFinal) {
             this._sentEndData = true;
             this._maybeClose();
@@ -25319,6 +25316,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                 stream.emit('headers', headers, flags, rawHeaders);
                 return;
               }
+              if (stCode === 421 && this._originSet && stream.sentHeaders) {
+                const reqScheme = stream.sentHeaders[':scheme'] || this._scheme || 'https';
+                const reqAuth = stream.sentHeaders[':authority'] || stream.sentHeaders.host || this._authority;
+                if (reqScheme && reqAuth) this._originSet.delete(`${reqScheme}://${reqAuth}`);
+              }
               stream._responseReceived = true;
               stream.endAfterHeaders = endStream;
               publishH2Dc('http2.client.stream.finish', { stream, headers, flags });
@@ -25411,6 +25413,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return;
         }
         if (type === 0x0c) {
+          if (!this.encrypted) return;
           const origins = [];
           let off = 0;
           while (off + 2 <= payload.length) {
@@ -25490,11 +25493,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const defaults = Object.create(null);
         defaults[':method'] = 'GET';
         if (!isConnectMethod || isExtendedConnect) {
-          defaults[':path'] = '/';
-          if (this._scheme) defaults[':scheme'] = this._scheme;
           if (this._authority && inputHeaders.host === undefined && inputHeaders[':authority'] === undefined) {
             defaults[':authority'] = this._authority;
           }
+          if (this._scheme) defaults[':scheme'] = this._scheme;
+          defaults[':path'] = '/';
         }
         const mergedRaw = Object.assign(Object.create(null), inputHeaders);
         for (const dk of Object.keys(defaults)) {
