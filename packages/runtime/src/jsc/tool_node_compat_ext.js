@@ -7974,6 +7974,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       wt.MessagePort.prototype.postMessage = function postMessage(value, transferList) {
         if (transferList !== undefined && transferList !== null) {
           const { cloned, owned } = transferClone(value, transferList);
+          if (this._onSend) {
+            if (!this._closed) this._onSend(cloned);
+            return;
+          }
           if (this._closed || !this._peer || this._peer._closed) {
             for (const fh of owned) { try { fh.close(); } catch {} }
             return;
@@ -17019,6 +17023,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (!created || !created.id || !created.global) return null;
       for (const leaked of ['process', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'URL']) {
         try { delete created.global[leaked]; } catch {}
+      }
+      for (const lazyKey of ['Object', 'Array', 'Function', 'String', 'Number', 'Boolean', 'Symbol', 'Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'URIError', 'EvalError', 'Promise', 'Proxy', 'Reflect', 'Map', 'Set', 'WeakMap', 'WeakSet', 'Date', 'RegExp', 'JSON', 'Math', 'ArrayBuffer', 'Uint8Array', 'DataView', 'Intl', 'BigInt']) {
+        try { void created.global[lazyKey]; } catch {}
       }
       if (codeGen) applyCodeGenerationPolicy(created.global, codeGen);
       const baselineKeys = new Set(Reflect.ownKeys(created.global));
@@ -27642,6 +27649,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return stream;
         }
         const sendHeadersNow = () => {
+          if (stream._slotReserved) {
+            stream._slotReserved = false;
+            this._scheduledOutStreams = Math.max(0, (this._scheduledOutStreams || 0) - 1);
+          }
           if (this.destroyed || this.closed || stream.destroyed || stream.closed) return;
           stream._headersSentToWire = true;
           this._activeOutStreams = (this._activeOutStreams || 0) + 1;
@@ -27654,7 +27665,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               const maxConc = (this.remoteSettings && typeof this.remoteSettings.maxConcurrentStreams === 'number')
                 ? this.remoteSettings.maxConcurrentStreams
                 : 0xffffffff;
-              while (this._pendingOutRequests.length > 0 && (this._activeOutStreams || 0) < maxConc) {
+              while (this._pendingOutRequests.length > 0 && ((this._activeOutStreams || 0) + (this._scheduledOutStreams || 0)) < maxConc) {
                 const nextSend = this._pendingOutRequests.shift();
                 nextSend();
               }
@@ -27665,10 +27676,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const maxConc = (this.remoteSettings && typeof this.remoteSettings.maxConcurrentStreams === 'number')
           ? this.remoteSettings.maxConcurrentStreams
           : 0xffffffff;
-        if ((this._activeOutStreams || 0) >= maxConc) {
+        const inFlightOut = (this._activeOutStreams || 0) + (this._scheduledOutStreams || 0);
+        if (inFlightOut >= maxConc) {
           if (!this._pendingOutRequests) this._pendingOutRequests = [];
           this._pendingOutRequests.push(sendHeadersNow);
         } else if (this._processingFrames) {
+          stream._slotReserved = true;
+          this._scheduledOutStreams = (this._scheduledOutStreams || 0) + 1;
           queueMicrotask(sendHeadersNow);
         } else {
           sendHeadersNow();
@@ -27921,9 +27935,29 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (this.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_SERVER && this._rawSocket && !this._rawSocket.destroyed && !this._goawaySent) {
           try { this.goaway(HTTP2_CONSTANTS.NGHTTP2_NO_ERROR); } catch {}
         }
-        if (this._streams.size === 0) {
+        const finishNow = () => {
+          if (this.destroyed) return;
           if (this._rawSocket && !this._rawSocket.destroyed) this._rawSocket.end();
           this._finalizeSession();
+        };
+        if (this._streams.size === 0) {
+          if (this._pendingSettingsAckCount > 0 && this._rawSocket && !this._rawSocket.destroyed && this.listenerCount('localSettings') > 0) {
+            let settled = false;
+            const doneWait = () => {
+              if (settled) return;
+              settled = true;
+              this.removeListener('localSettings', onAck);
+              finishNow();
+            };
+            const onAck = () => {
+              if (this._pendingSettingsAckCount <= 0) doneWait();
+            };
+            this.on('localSettings', onAck);
+            const t = setTimeout(doneWait, 150);
+            if (t && typeof t.unref === 'function') t.unref();
+          } else {
+            finishNow();
+          }
         } else {
           const finish = () => {
             if (this.destroyed) return;
@@ -27933,8 +27967,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                 return;
               }
             }
-            if (this._rawSocket && !this._rawSocket.destroyed) this._rawSocket.end();
-            this._finalizeSession();
+            finishNow();
           };
           if (typeof setImmediate === 'function') setImmediate(finish);
           else setTimeout(finish, 0);

@@ -8887,6 +8887,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
 
     function cloneMessage(value) {
       assertCloneable(value);
+      if (value instanceof ArrayBuffer) return value.slice(0);
+      if (typeof SharedArrayBuffer === 'function' && value instanceof SharedArrayBuffer) return value;
       if (typeof globalThis.structuredClone === 'function') {
         try { return globalThis.structuredClone(value); } catch {}
       }
