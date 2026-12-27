@@ -13034,9 +13034,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         tail.on('data', (c) => { if (!composed.push(c) && typeof tail.pause === 'function') tail.pause(); });
         tail.once('end', () => composed.push(null));
       } else {
+        if (typeof tail.resume === 'function') tail.resume();
         tail.once('end', () => {
-          if (!composed.writableFinished) composed.emit('finish');
-          if (!composed.destroyed) composed.destroy();
+          if (!composed.readableEnded && !composed.destroyed) {
+            composed.push(null);
+            composed.resume();
+          }
+          if (!composed.writableEnded && !composed.destroyed) {
+            composed.end();
+          }
         });
         tail.once('finish', () => {
           if (!composed.writableFinished) composed.emit('finish');
@@ -17159,17 +17165,30 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const cOff = Number(columnOffset) || 0;
       let stackStr = err.stack;
       const escapedFname = fname.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const locRe = new RegExp(`(${escapedFname}):(\\d+):(\\d+)`);
-      const m = locRe.exec(stackStr);
-      const errLineNum = m ? Number(m[2]) : (1 + lOff);
-      let errColNum = m ? Number(m[3]) : 1;
-      if (cOff > 0 && m && errLineNum === 1 + lOff) {
-        const adjustedCol = errColNum + cOff;
-        stackStr = stackStr.replace(locRe, `$1:$2:${adjustedCol}`);
-      }
+      const locColRe = new RegExp(`(${escapedFname}):(\\d+):(\\d+)`);
+      const evalNoColRe = new RegExp(`at <eval> \\((${escapedFname}):(\\d+)\\)`);
+      const mCol = locColRe.exec(stackStr);
+      const mEval = !mCol ? evalNoColRe.exec(stackStr) : null;
+      const errLineNum = mCol ? Number(mCol[2]) : (mEval ? Number(mEval[2]) : (1 + lOff));
       const srcLines = String(codeStr).split('\n');
       const srcIdx = Math.max(0, Math.min(srcLines.length - 1, errLineNum - 1 - lOff));
       const srcLine = srcLines[srcIdx] || '';
+      let errColNum = mCol ? Number(mCol[3]) : 1;
+      if (!mCol) {
+        const errCallMatch = /\bnew\s+(?:[A-Za-z_$][\w$]*)?Error\s*\(/.exec(srcLine);
+        if (errCallMatch) {
+          errColNum = errCallMatch.index + errCallMatch[0].length;
+        } else {
+          const throwIdx = srcLine.indexOf('throw ');
+          errColNum = throwIdx >= 0 ? (throwIdx + 7) : 1;
+        }
+      }
+      const adjustedCol = (errLineNum === 1 + lOff && cOff > 0) ? (errColNum + cOff) : errColNum;
+      if (mCol && errLineNum === 1 + lOff && cOff > 0) {
+        stackStr = stackStr.replace(locColRe, `$1:$2:${adjustedCol}`);
+      } else if (mEval) {
+        stackStr = stackStr.replace(evalNoColRe, `at $1:$2:${adjustedCol}`);
+      }
       const caretPad = errColNum > 1 ? ' '.repeat(Math.min(errColNum - 1, srcLine.length)) : '';
       try {
         err.stack = `${fname}:${errLineNum}\n${srcLine}\n${caretPad}^\n\n${stackStr}`;
@@ -26895,7 +26914,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       _maybeClose() {
         if (this.closed) return;
-        if (this._endRequested && this._remoteEnded && this._pendingWrites.length === 0) {
+        if (this._endRequested && this._remoteEnded && this._pendingWrites.length === 0 && (!this._waitForTrailers || this._trailersSent)) {
           this.closed = true;
           this.session._streams.delete(this.id);
           recordH2PerfEntry('Http2Stream', this._startTime, {
@@ -28047,6 +28066,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             this.on('localSettings', onAck);
             const t = setTimeout(doneWait, 150);
             if (t && typeof t.unref === 'function') t.unref();
+          } else if (this._processingFrames) {
+            if (typeof setImmediate === 'function') setImmediate(finishNow);
+            else setTimeout(finishNow, 0);
           } else {
             finishNow();
           }
