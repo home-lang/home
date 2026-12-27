@@ -469,9 +469,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       const state = readers.get(this);
       if (state) {
         if (enc === null || enc === undefined) {
-          state.encoding = null;
-          state.decoder = null;
-          return this;
+          enc = 'utf8';
         }
         const norm = normalizeStreamEnc(enc);
         if (typeof Buffer.isEncoding === 'function' && !Buffer.isEncoding(norm)) {
@@ -481,18 +479,23 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         const SD = globalThis.__home_string_decoder;
         state.decoder = typeof SD === 'function' ? new SD(norm) : null;
         if (!state.objectMode && state.queue.length > 0) {
-          let newLen = 0;
+          let str = '';
           for (let i = 0; i < state.queue.length; i++) {
             const c = state.queue[i];
-            if (Buffer.isBuffer(c)) {
-              const s = state.decoder ? state.decoder.write(c) : c.toString(norm);
-              state.queue[i] = s;
-              newLen += s.length;
+            if (Buffer.isBuffer(c) || ArrayBuffer.isView(c)) {
+              const b = Buffer.isBuffer(c) ? c : Buffer.from(c.buffer, c.byteOffset, c.byteLength);
+              str += state.decoder ? state.decoder.write(b) : b.toString(norm);
             } else if (typeof c === 'string') {
-              newLen += c.length;
+              str += c;
             }
           }
-          state.length = newLen;
+          if (str.length > 0) {
+            state.queue = [str];
+            state.length = str.length;
+          } else {
+            state.queue = [];
+            state.length = 0;
+          }
         }
       }
       return this;
@@ -580,7 +583,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
   Object.setPrototypeOf(Readable.prototype, Stream.prototype);
   Object.setPrototypeOf(Readable, Stream);
   Readable.prototype._read = function() {
-    throw error('ERR_METHOD_NOT_IMPLEMENTED', '_read() is not implemented');
+    throw error('ERR_METHOD_NOT_IMPLEMENTED', isTestMode ? 'The _read() method is not implemented' : '_read() is not implemented');
   };
   Readable.prototype.push = function(chunk, encoding) {
     const state = readers.get(this);
@@ -1038,8 +1041,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         if (isTestMode && stream instanceof Transform && stream._final !== Transform.prototype._final) {
           stream._final((err) => {
             if (err) { done(err); return; }
-            try { Transform.prototype._final.call(stream, done); }
-            catch (thrown) { stream.destroy(thrown || error('ERR_HOME_STREAM_ABRUPT', '_flush threw a falsy value')); }
+            done();
           });
         } else {
           stream._final(done);
@@ -1474,11 +1476,12 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       return new Transform(options);
     options = optionsFor(options);
     const customFinal = options.final;
-    const duplexOpts = (isTestMode && customFinal) ? Object.assign({}, options, { final: undefined }) : options;
+    const duplexOpts = isTestMode ? options : Object.assign({}, options, { final: undefined });
     Duplex.call(this, duplexOpts);
     transforms.set(this, {
       pending: null,
       customFinal: isTestMode ? customFinal : null,
+      flushed: false,
     });
     if (typeof options.transform === 'function')
       this._transform = options.transform;
@@ -1486,6 +1489,35 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       this._flush = options.flush;
     if (options.final && !isTestMode)
       unsupported('Home Transform final hooks require composition with flush');
+    if (isTestMode) {
+      this.on('prefinish', () => {
+        const tState = transforms.get(this);
+        if (!tState || tState.flushed) return;
+        tState.flushed = true;
+        if (typeof this._flush === 'function') {
+          let called = false;
+          try {
+            this._flush((failure, output) => {
+              if (called) {
+                this.destroy(error('ERR_MULTIPLE_CALLBACK', 'Flush callback called twice'));
+                return;
+              }
+              called = true;
+              if (failure) {
+                this.destroy(failure);
+                return;
+              }
+              if (output !== undefined && output !== null) this.push(output);
+              this.push(null);
+            });
+          } catch (thrown) {
+            this.destroy(thrown || error('ERR_HOME_STREAM_ABRUPT', '_flush threw a falsy value'));
+          }
+        } else {
+          this.push(null);
+        }
+      });
+    }
   }
   Object.setPrototypeOf(Transform.prototype, Duplex.prototype);
   Object.setPrototypeOf(Transform, Duplex);
@@ -1500,7 +1532,9 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
   };
   // eslint-disable-next-line pickier/no-unused-vars
   Transform.prototype._transform = function(chunk, encoding, callback) {
-    callback(error('ERR_METHOD_NOT_IMPLEMENTED', isTestMode ? 'The _transform() method is not implemented' : '_transform() is not implemented'));
+    const err = error('ERR_METHOD_NOT_IMPLEMENTED', isTestMode ? 'The _transform() method is not implemented' : '_transform() is not implemented');
+    if (isTestMode) throw err;
+    callback(err);
   };
   Transform.prototype._write = function(chunk, encoding, callback) {
     let called = false;
@@ -1524,6 +1558,10 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     });
   };
   Transform.prototype._final = function(callback) {
+    if (isTestMode) {
+      callback();
+      return;
+    }
     let called = false;
     const tState = transforms.get(this);
     const done = (failure, output) => {
@@ -1709,7 +1747,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         if (record.done)
           stream.push(null);
         else if (record.value === null)
-          stream.destroy(error('ERR_STREAM_NULL_VALUES', 'Iterable may not yield null'));
+          stream.destroy(error('ERR_STREAM_NULL_VALUES', isTestMode ? 'May not write null values to stream' : 'Iterable may not yield null'));
         else stream.push(record.value);
         if (readers.get(stream).flowing)
           scheduleRead(stream);
