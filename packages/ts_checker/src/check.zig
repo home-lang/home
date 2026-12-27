@@ -153597,7 +153597,8 @@ pub const Checker = struct {
         const id = hir_mod.identifierOf(self.hir, operand);
         const type_name = (try self.staticStringValue(comparison)) orelse return true;
         const lit_str = self.string_interner.get(type_name);
-        const narrowed = typeOfTypeofString(lit_str) orelse return true;
+        // TypeScript treats an unknown type name as a host object.
+        const narrowed = typeOfTypeofString(lit_str) orelse types.Primitive.object_t;
         const target = try self.typeofNarrowType(lit_str, narrowed);
         if (!self.identifierHasNarrowableValueBinding(operand)) return true;
         const declared = self.visibleAnnotatedIdentifierType(operand) orelse
@@ -154924,6 +154925,7 @@ pub const Checker = struct {
 
     fn typeofObjectLikePositiveBranchIsNever(self: *Checker, current: TypeId, lit_str: []const u8) bool {
         if (std.mem.eql(u8, lit_str, "object") or std.mem.eql(u8, lit_str, "function")) return false;
+        if (typeOfTypeofString(lit_str) == null) return false;
         if (current == types.Primitive.object_t) return true;
         if (current >= self.interner.pool.typeCount()) return false;
         const flags = self.interner.pool.flagsOf(current);
@@ -230549,6 +230551,22 @@ test "checker: typeof narrowing is operand order independent" {
     s.checker.setStrictFlags(.{ .strict_null_checks = true });
     try s.checker.checkSourceFile(s.root);
     try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.type_not_assignable));
+}
+
+test "checker: an unknown typeof name narrows to the object members" {
+    const s = try newSetup(
+        \\class C { private p = ""; }
+        \\declare const v: string | C;
+        \\declare const o: C;
+        \\if (typeof v === "foo") { const c: C = v; } else { const text: string = v; }
+        \\if (typeof v !== "Object") { const text: string = v; } else { const c: C = v; }
+        \\if (typeof o === "foo") { const c: number = o; }
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.type_not_assignable));
+    try T.expectEqual(@as(usize, 3), checkerCountCode(s, TsCodes.no_overlap_comparison));
 }
 
 test "checker: loose typeof branch vars retain flow types and hoist scope" {
