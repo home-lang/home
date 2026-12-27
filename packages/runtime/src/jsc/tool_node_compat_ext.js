@@ -28424,8 +28424,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             offset: typeof opts.offset === 'number' ? opts.offset : 0,
             length: typeof opts.length === 'number' ? opts.length : -1,
           };
-          if (!isFile && statOpts.offset > 0) {
-            handleErr(nodeErr('ERR_HTTP2_SEND_FILE', 'Cannot specify offset for non-regular file'));
+          if (!isFile && (opts.offset !== undefined || opts.length !== undefined)) {
+            handleErr(nodeErr('ERR_HTTP2_SEND_FILE_NOSEEK', 'Offset or length can only be specified for regular files'));
             return;
           }
           if (isFile) {
@@ -28445,6 +28445,40 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             catch (err) { handleErr(err); return; }
           }
           if (this._endRequested) { closeOwned(); return; }
+          if (!isFile && stat.isFIFO && stat.isFIFO()) {
+            let sawData = false;
+            let emptyEofRetries = 0;
+            const pumpFifo = () => {
+              if (this.closed || this.destroyed) { closeOwned(); return; }
+              const buf = Buffer.alloc(16384);
+              let n;
+              try {
+                n = fsApi.readSync(fdNum, buf, 0, buf.length, null);
+              } catch (err) {
+                if (err && (err.code === 'EAGAIN' || err.code === 'EWOULDBLOCK')) {
+                  setTimeout(pumpFifo, 5);
+                  return;
+                }
+                handleErr(err);
+                return;
+              }
+              if (n > 0) {
+                sawData = true;
+                this.write(n === buf.length ? buf : buf.subarray(0, n));
+                setTimeout(pumpFifo, 2);
+                return;
+              }
+              if (!sawData && emptyEofRetries < 200) {
+                emptyEofRetries++;
+                setTimeout(pumpFifo, 5);
+                return;
+              }
+              closeOwned();
+              if (!this.closed && !this.destroyed) this.end();
+            };
+            setTimeout(pumpFifo, 2);
+            return;
+          }
           try {
             const offset = typeof statOpts.offset === 'number' && statOpts.offset > 0 ? statOpts.offset : 0;
             let remaining = (typeof statOpts.length === 'number' && statOpts.length >= 0)
@@ -28501,7 +28535,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (this.closed || this.destroyed) return;
           let fd;
           try {
-            fd = fsApi.openSync(filePath, 'r');
+            const oNonblock = (fsApi.constants && typeof fsApi.constants.O_NONBLOCK === 'number') ? fsApi.constants.O_NONBLOCK : 0;
+            const oRdonly = (fsApi.constants && typeof fsApi.constants.O_RDONLY === 'number') ? fsApi.constants.O_RDONLY : 0;
+            let openFlags = 'r';
+            if (oNonblock) {
+              try {
+                const preStat = fsApi.statSync(filePath);
+                if (preStat && typeof preStat.isFIFO === 'function' && preStat.isFIFO()) {
+                  openFlags = oRdonly | oNonblock;
+                }
+              } catch {}
+            }
+            fd = fsApi.openSync(filePath, openFlags);
           } catch (err) {
             if (typeof opts.onError === 'function') {
               try { opts.onError(err); } catch (e) { this.destroy(e); }
