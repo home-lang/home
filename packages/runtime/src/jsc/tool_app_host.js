@@ -321,8 +321,8 @@
         needle = new Uint8Array([value & 0xff]);
       } else if (typeof value === 'string') {
         needle = BufferCtor.from(value, enc || 'utf8');
-      } else if (ArrayBuffer.isView(value)) {
-        needle = value instanceof Uint8Array ? value : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+      } else if (value instanceof Uint8Array) {
+        needle = value;
       } else {
         return origIndexOf.call(haystack, value, byteOffset, enc);
       }
@@ -330,7 +330,18 @@
       if (Number.isNaN(pos)) pos = reverse ? haystack.byteLength : 0;
       pos = Math.trunc(pos);
       if (pos < 0) pos += haystack.byteLength;
-      if (pos < 0 && !reverse) pos = 0;
+      if (needle.byteLength === 0) {
+        if (pos < 0) return 0;
+        return Math.min(pos, haystack.byteLength);
+      }
+      if (reverse) {
+        if (pos < 0) return -1;
+        if (pos > haystack.byteLength - needle.byteLength) pos = haystack.byteLength - needle.byteLength;
+        if (pos < 0) return -1;
+      } else {
+        if (pos < 0) pos = 0;
+        if (pos > haystack.byteLength - needle.byteLength) return -1;
+      }
       return bufIndexOfNative(haystack, needle, pos, reverse);
     }
 

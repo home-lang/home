@@ -22163,6 +22163,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       builtins.constants = merged;
       builtins['node:constants'] = merged;
     }
+    if (builtins.fs && builtins.fs.constants) {
+      const mergedFsConst = Object.freeze(Object.assign({}, uvDirentConsts, builtins.fs.constants));
+      for (const fm of [builtins.fs, builtins['node:fs'], builtins['fs/promises'], builtins['node:fs/promises']]) {
+        if (fm) {
+          try { Object.defineProperty(fm, 'constants', { value: mergedFsConst, enumerable: true, configurable: true, writable: false }); } catch {}
+        }
+      }
+    }
   }
 
   // Additional node:process compatibility properties (getActiveResourcesInfo, openStdin, debugPort, sourceMapsEnabled, allowedNodeEnvironmentFlags)
@@ -22178,6 +22186,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (proc.stderr && proc.stderr.isTTY) out.push('TTYWrap');
         return out;
       };
+    }
+    if (typeof proc._getActiveHandles !== 'function') {
+      proc._getActiveHandles = function _getActiveHandles() { return []; };
+    }
+    if (typeof proc._getActiveRequests !== 'function') {
+      proc._getActiveRequests = function _getActiveRequests() { return []; };
     }
     if (typeof proc.openStdin !== 'function') {
       proc.openStdin = function openStdin() { return proc.stdin; };

@@ -260,8 +260,9 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
           len = Math.trunc(Number(length));
           if (Number.isNaN(len)) len = 0;
           if (len < 0 || len > total - offset) fail('ERR_BUFFER_OUT_OF_BOUNDS', '"length" is outside of buffer bounds', RangeError);
+          return wrap(new Bytes(value, offset, len));
         }
-        return wrap(new Bytes(value, offset, len));
+        return wrap(new Bytes(value, offset));
       }
       return wrap(new Bytes(value, option, length));
     }

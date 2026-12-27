@@ -1506,6 +1506,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       this._noDelay = Boolean(opts.noDelay);
       this._keepAlive = Boolean(opts.keepAlive);
       this._highWaterMark = typeof opts.highWaterMark === 'number' ? opts.highWaterMark : undefined;
+      this._blockList = opts.blockList || null;
       this.listening = false;
       this.maxConnections = undefined;
       if (typeof listener === 'function') this.on('connection', listener);
@@ -1658,6 +1659,21 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
             remoteFamily: info.remoteFamily,
           });
           continue;
+        }
+        if (this._blockList && typeof this._blockList.check === 'function' && info.remoteAddress) {
+          const fam = (info.remoteFamily === 'IPv6' || String(info.remoteAddress).includes(':')) ? 'ipv6' : 'ipv4';
+          if (this._blockList.check(info.remoteAddress, fam)) {
+            native.close(info.fd);
+            this.emit('drop', {
+              localAddress: info.localAddress,
+              localPort: info.localPort,
+              localFamily: info.localFamily,
+              remoteAddress: info.remoteAddress,
+              remotePort: info.remotePort,
+              remoteFamily: info.remoteFamily,
+            });
+            continue;
+          }
         }
         const sock = new NetSocket({
           allowHalfOpen: this._allowHalfOpen,
