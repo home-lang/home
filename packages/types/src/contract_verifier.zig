@@ -908,6 +908,17 @@ pub const FactState = struct {
                 if (bin.op == .Add or bin.op == .CheckedAdd) {
                     const l = (try self.toAffineTerm(bin.left)) orelse return null;
                     const r = (try self.toAffineTerm(bin.right)) orelse return null;
+                    // For wrapping `.Add`, only emit an affine term if the
+                    // machine type width is known and mathematical addition
+                    // cannot wrap outside `[type_iv.min, type_iv.max]`.
+                    if (bin.op == .Add) {
+                        const type_iv = self.inferExprTypeInterval(expr) orelse return null;
+                        const l_iv = (try self.evalInterval(bin.left)) orelse return null;
+                        const r_iv = (try self.evalInterval(bin.right)) orelse return null;
+                        const lo = safeAdd(l_iv.min, r_iv.min) orelse return null;
+                        const hi = safeAdd(l_iv.max, r_iv.max) orelse return null;
+                        if (lo < type_iv.min or hi > type_iv.max) return null;
+                    }
                     if (l.term == null and r.term == null) {
                         const sum = safeAdd(l.offset, r.offset) orelse return null;
                         return AffineTerm{ .term = null, .offset = sum };
@@ -923,6 +934,14 @@ pub const FactState = struct {
                 } else if (bin.op == .Sub or bin.op == .CheckedSub) {
                     const l = (try self.toAffineTerm(bin.left)) orelse return null;
                     const r = (try self.toAffineTerm(bin.right)) orelse return null;
+                    if (bin.op == .Sub) {
+                        const type_iv = self.inferExprTypeInterval(expr) orelse return null;
+                        const l_iv = (try self.evalInterval(bin.left)) orelse return null;
+                        const r_iv = (try self.evalInterval(bin.right)) orelse return null;
+                        const lo = safeSub(l_iv.min, r_iv.max) orelse return null;
+                        const hi = safeSub(l_iv.max, r_iv.min) orelse return null;
+                        if (lo < type_iv.min or hi > type_iv.max) return null;
+                    }
                     if (l.term == null and r.term == null) {
                         const diff = safeSub(l.offset, r.offset) orelse return null;
                         return AffineTerm{ .term = null, .offset = diff };
@@ -955,14 +974,69 @@ pub const FactState = struct {
                                 }
                             }
                         }
-                    } else if (re.kind == .IntCast) {
-                        return self.toAffineTerm(re.target);
                     }
                 }
                 return null;
             },
             else => return null,
         }
+    }
+
+    fn inferExprTypeInterval(self: *const FactState, expr: *const ast.Expr) ?Interval {
+        return switch (expr.*) {
+            .Identifier => |id| self.type_intervals.get(id.name),
+            .MemberExpr => |mem| if (mem.object.* == .Identifier and std.mem.eql(u8, mem.member, "len"))
+                Interval{ .min = 0, .max = std.math.maxInt(u64) }
+            else
+                null,
+            .CallExpr => |call| blk: {
+                if (call.args.len == 0 and call.callee.* == .MemberExpr) {
+                    const mem = call.callee.MemberExpr;
+                    if (mem.object.* == .Identifier and std.mem.eql(u8, mem.member, "len")) {
+                        break :blk Interval{ .min = 0, .max = std.math.maxInt(u64) };
+                    }
+                }
+                break :blk null;
+            },
+            .TypeCastExpr => |tc| intervalForTypeName(tc.target_type),
+            .ReflectExpr => |re| switch (re.kind) {
+                .As, .Truncate, .IntCast => if (re.target_type) |tt| intervalForTypeName(tt) else null,
+                else => null,
+            },
+            .UnaryExpr => |u| self.inferExprTypeInterval(u.operand),
+            .BinaryExpr => |b| blk: {
+                if (b.left.* == .IntegerLiteral and b.right.* == .IntegerLiteral) {
+                    break :blk Interval{ .min = std.math.minInt(i128), .max = std.math.maxInt(i128) };
+                }
+                const lt = self.inferExprTypeInterval(b.left);
+                const rt = self.inferExprTypeInterval(b.right);
+                if (lt != null and rt != null) {
+                    if (lt.?.min == rt.?.min and lt.?.max == rt.?.max) break :blk lt;
+                    break :blk null;
+                }
+                if (lt != null and b.right.* == .IntegerLiteral) break :blk lt;
+                if (rt != null and b.left.* == .IntegerLiteral) break :blk rt;
+                break :blk null;
+            },
+            else => null,
+        };
+    }
+
+    /// Guard wrapping binary arithmetic (`.Add`, `.Sub`, `.Mul`): only return the
+    /// mathematical interval when the expression's machine type width is known and
+    /// the mathematical result stays strictly within `[type.min, type.max]`.
+    fn guardWrappingResult(self: *const FactState, expr: *const ast.Expr, math_iv: Interval) ?Interval {
+        const type_iv = self.inferExprTypeInterval(expr) orelse return null;
+        if (math_iv.min >= type_iv.min and math_iv.max <= type_iv.max) {
+            return math_iv;
+        }
+        // Expression may wrap around its machine type; fail closed to the full
+        // machine range (or null for unbounded i128) instead of returning an
+        // out-of-range mathematical interval like [256, 256] for u8.
+        if (type_iv.min == std.math.minInt(i128) and type_iv.max == std.math.maxInt(i128)) {
+            return null;
+        }
+        return type_iv;
     }
 
     /// Evaluate the tightest provable interval for an expression.
@@ -1010,8 +1084,6 @@ pub const FactState = struct {
                                 }
                                 return target_iv;
                             }
-                        } else if (re.kind == .IntCast) {
-                            return self.evalInterval(re.target);
                         }
                         return null;
                     },
@@ -1047,7 +1119,9 @@ pub const FactState = struct {
                     const inner = (try self.evalInterval(un.operand)) orelse return null;
                     const lo = safeSub(0, inner.max) orelse return null;
                     const hi = safeSub(0, inner.min) orelse return null;
-                    return Interval{ .min = lo, .max = hi };
+                    const math_iv = Interval{ .min = lo, .max = hi };
+                    if (un.operand.* == .IntegerLiteral) return math_iv;
+                    return self.guardWrappingResult(expr, math_iv);
                 }
                 return null;
             },
@@ -1069,15 +1143,29 @@ pub const FactState = struct {
                 const l = l_opt orelse return null;
                 const r = r_opt orelse return null;
                 return switch (bin.op) {
-                    .Add, .CheckedAdd => .{
+                    .CheckedAdd => .{
                         .min = safeAdd(l.min, r.min) orelse return null,
                         .max = safeAdd(l.max, r.max) orelse return null,
                     },
-                    .Sub, .CheckedSub => .{
+                    .Add => blk: {
+                        const math_iv = Interval{
+                            .min = safeAdd(l.min, r.min) orelse break :blk null,
+                            .max = safeAdd(l.max, r.max) orelse break :blk null,
+                        };
+                        break :blk self.guardWrappingResult(expr, math_iv);
+                    },
+                    .CheckedSub => .{
                         .min = safeSub(l.min, r.max) orelse return null,
                         .max = safeSub(l.max, r.min) orelse return null,
                     },
-                    .Mul, .CheckedMul => blk: {
+                    .Sub => blk: {
+                        const math_iv = Interval{
+                            .min = safeSub(l.min, r.max) orelse break :blk null,
+                            .max = safeSub(l.max, r.min) orelse break :blk null,
+                        };
+                        break :blk self.guardWrappingResult(expr, math_iv);
+                    },
+                    .CheckedMul => blk: {
                         const p1 = safeMul(l.min, r.min) orelse return null;
                         const p2 = safeMul(l.min, r.max) orelse return null;
                         const p3 = safeMul(l.max, r.min) orelse return null;
@@ -1086,6 +1174,17 @@ pub const FactState = struct {
                             .min = @min(@min(p1, p2), @min(p3, p4)),
                             .max = @max(@max(p1, p2), @max(p3, p4)),
                         };
+                    },
+                    .Mul => blk: {
+                        const p1 = safeMul(l.min, r.min) orelse break :blk null;
+                        const p2 = safeMul(l.min, r.max) orelse break :blk null;
+                        const p3 = safeMul(l.max, r.min) orelse break :blk null;
+                        const p4 = safeMul(l.max, r.max) orelse break :blk null;
+                        const math_iv = Interval{
+                            .min = @min(@min(p1, p2), @min(p3, p4)),
+                            .max = @max(@max(p1, p2), @max(p3, p4)),
+                        };
+                        break :blk self.guardWrappingResult(expr, math_iv);
                     },
                     .Div, .IntDiv, .CheckedDiv => blk: {
                         if (l.min >= 0 and r.min >= 1) {
@@ -1123,10 +1222,11 @@ pub const FactState = struct {
                             const sh_hi: u7 = @intCast(r.max);
                             const factor_hi = @as(i128, 1) << sh_hi;
                             const max_v = safeMul(l.max, factor_hi) orelse break :blk null;
-                            break :blk .{
+                            const math_iv = Interval{
                                 .min = l.min << sh_lo,
                                 .max = max_v,
                             };
+                            break :blk self.guardWrappingResult(expr, math_iv);
                         }
                         break :blk null;
                     },
@@ -1705,6 +1805,8 @@ const Verifier = struct {
     mutable_globals: std.StringHashMap(void),
     /// Parameter & local variable names in the current function (shadow globals).
     local_names: std.StringHashMap(void),
+    /// Variables whose address or mutable borrow was taken anywhere in the current function.
+    address_taken_vars: std.StringHashMap(void),
     options: VerifyOptions,
     current_fn: ?*const ast.FnDecl = null,
     /// Tracks statically known fixed array lengths (from `[a, b, c]` literals)
@@ -1728,6 +1830,7 @@ const Verifier = struct {
             .global_type_intervals = std.StringHashMap(Interval).init(allocator),
             .mutable_globals = std.StringHashMap(void).init(allocator),
             .local_names = std.StringHashMap(void).init(allocator),
+            .address_taken_vars = std.StringHashMap(void).init(allocator),
             .options = options,
             .known_array_lens = std.StringHashMap(usize).init(allocator),
         };
@@ -1741,6 +1844,7 @@ const Verifier = struct {
         self.global_type_intervals.deinit();
         self.mutable_globals.deinit();
         self.local_names.deinit();
+        self.address_taken_vars.deinit();
         self.known_array_lens.deinit();
     }
 
@@ -1840,6 +1944,8 @@ const Verifier = struct {
         defer self.current_fn = null;
         self.known_array_lens.clearRetainingCapacity();
         self.local_names.clearRetainingCapacity();
+        self.address_taken_vars.clearRetainingCapacity();
+        try collectAddressTakenVarsInBlock(fn_decl.body, &self.address_taken_vars);
 
         var state = FactState.init(self.allocator, self.interner);
         defer state.deinit();
@@ -1950,12 +2056,36 @@ const Verifier = struct {
         }
     }
 
+    fn havocAddressTakenVars(self: *const Verifier, state: *FactState) void {
+        var at_it = self.address_taken_vars.keyIterator();
+        while (at_it.next()) |k| {
+            state.havoc(k.*);
+        }
+    }
+
     fn verifyBlock(
         self: *Verifier,
         block: *const ast.BlockStmt,
         state: *FactState,
         break_join: ?*?FactState,
     ) std.mem.Allocator.Error!FlowOutcome {
+        var saved_locals = try self.local_names.clone();
+        defer {
+            // Remove block-scoped locals that were introduced inside this block
+            // so outer mutable-global havocs are never permanently suppressed.
+            var to_remove = std.ArrayList([]const u8).empty;
+            defer to_remove.deinit(self.allocator);
+            var cur_it = self.local_names.keyIterator();
+            while (cur_it.next()) |k| {
+                if (!saved_locals.contains(k.*)) {
+                    to_remove.append(self.allocator, k.*) catch {};
+                }
+            }
+            for (to_remove.items) |k| {
+                _ = self.local_names.remove(k);
+            }
+            saved_locals.deinit();
+        }
         for (block.statements) |stmt| {
             if (state.unreachable_path) return .returned;
             const out = try self.verifyStmt(stmt, state, break_join);
@@ -2079,10 +2209,11 @@ const Verifier = struct {
                     }
                 }
 
-                // Soundly havoc every variable mutated inside the loop before
-                // checking the condition and loop body.
+                // Soundly havoc every variable mutated inside the loop and any
+                // address-taken local before checking the condition and loop body.
                 var it = modified.iterator();
                 while (it.next()) |e| state.havoc(e.key_ptr.*);
+                self.havocAddressTakenVars(state);
 
                 // If the loop condition, continue_expr, or body contains a call, havoc non-shadowed mutable globals.
                 const has_cont_call = if (w.continue_expr) |ce| exprHasCall(ce) else false;
@@ -2096,13 +2227,14 @@ const Verifier = struct {
                     }
                 }
 
-                // Sound inductive invariant synthesis (skip when continue_expr also mutates the variable).
+                // Sound inductive invariant synthesis (skip when continue_expr also mutates the variable
+                // or the variable's address/mutable-borrow was taken anywhere in the function).
                 {
                     var inv_it = pre_intervals.iterator();
                     while (inv_it.next()) |e| {
                         const vname = e.key_ptr.*;
                         if (self.mutable_globals.contains(vname) and !self.local_names.contains(vname)) continue;
-                        if (varAddressTakenInBlock(w.body, vname)) continue;
+                        if (self.address_taken_vars.contains(vname) or varAddressTakenInBlock(w.body, vname)) continue;
                         if (w.continue_expr != null) continue;
                         if (try computeInductiveLoopInterval(w.body, vname, e.value_ptr.*, state)) |inv_iv| {
                             try state.tightenInterval(vname, inv_iv);
@@ -2146,6 +2278,7 @@ const Verifier = struct {
                 try collectAssignedVarsInBlock(f.body, &modified);
                 var it = modified.iterator();
                 while (it.next()) |e| state.havoc(e.key_ptr.*);
+                self.havocAddressTakenVars(state);
 
                 if (blockHasCall(f.body)) {
                     var mg_it = self.mutable_globals.iterator();
@@ -2159,28 +2292,64 @@ const Verifier = struct {
 
                 var body_state = try state.clone();
                 defer body_state.deinit();
-                // If iterating over `lo..hi` or `lo..=hi`, seed loop variable bounds!
+                // If iterating over `lo..hi` or `lo..=hi`, seed loop variable bounds
+                // only according to the proven step direction! A negative step counts
+                // down (`end < v <= start`), and an unknown step leaves `v` havoced so
+                // countdown loops are never falsely marked unreachable.
                 if (f.iterable.* == .RangeExpr) {
                     const range = f.iterable.RangeExpr;
                     if (f.iterator.len > 0) {
                         const v = f.iterator;
                         body_state.havoc(v);
-                        if (try state.toAffineTerm(range.start)) |st| {
-                            if (st.term == null) {
-                                try body_state.tightenInterval(v, .{ .min = st.offset, .max = Interval.max_bound });
-                            } else {
-                                const neg = safeSub(0, st.offset) orelse 0;
-                                try body_state.addDiff(st.term.?, v, neg);
-                            }
-                        }
-                        if (try state.toAffineTerm(range.end)) |en| {
-                            if (en.term == null) {
-                                const hi = if (range.inclusive) en.offset else (safeSub(en.offset, 1) orelse en.offset);
-                                try body_state.tightenInterval(v, .{ .min = Interval.min_bound, .max = hi });
-                            } else {
-                                const k = if (range.inclusive) en.offset else (safeSub(en.offset, 1) orelse en.offset);
-                                try body_state.addDiff(v, en.term.?, k);
-                            }
+                        const StepDir = enum { positive, negative, unknown };
+                        const step_dir: StepDir = if (range.step) |step_expr| blk: {
+                            const siv = (try state.evalInterval(step_expr)) orelse break :blk .unknown;
+                            if (siv.min > 0) break :blk .positive;
+                            if (siv.max < 0) break :blk .negative;
+                            break :blk .unknown;
+                        } else .positive;
+
+                        switch (step_dir) {
+                            .positive => {
+                                if (try state.toAffineTerm(range.start)) |st| {
+                                    if (st.term == null) {
+                                        try body_state.tightenInterval(v, .{ .min = st.offset, .max = Interval.max_bound });
+                                    } else {
+                                        const neg = safeSub(0, st.offset) orelse 0;
+                                        try body_state.addDiff(st.term.?, v, neg);
+                                    }
+                                }
+                                if (try state.toAffineTerm(range.end)) |en| {
+                                    if (en.term == null) {
+                                        const hi = if (range.inclusive) en.offset else (safeSub(en.offset, 1) orelse en.offset);
+                                        try body_state.tightenInterval(v, .{ .min = Interval.min_bound, .max = hi });
+                                    } else {
+                                        const k = if (range.inclusive) en.offset else (safeSub(en.offset, 1) orelse en.offset);
+                                        try body_state.addDiff(v, en.term.?, k);
+                                    }
+                                }
+                            },
+                            .negative => {
+                                // Countdown: `end <= v <= start` (inclusive) or `end < v <= start` (exclusive).
+                                if (try state.toAffineTerm(range.start)) |st| {
+                                    if (st.term == null) {
+                                        try body_state.tightenInterval(v, .{ .min = Interval.min_bound, .max = st.offset });
+                                    } else {
+                                        try body_state.addDiff(v, st.term.?, st.offset);
+                                    }
+                                }
+                                if (try state.toAffineTerm(range.end)) |en| {
+                                    if (en.term == null) {
+                                        const lo = if (range.inclusive) en.offset else (safeAdd(en.offset, 1) orelse en.offset);
+                                        try body_state.tightenInterval(v, .{ .min = lo, .max = Interval.max_bound });
+                                    } else {
+                                        const k = if (range.inclusive) en.offset else (safeAdd(en.offset, 1) orelse en.offset);
+                                        const neg = safeSub(0, k) orelse 0;
+                                        try body_state.addDiff(en.term.?, v, neg);
+                                    }
+                                }
+                            },
+                            .unknown => {},
                         }
                     }
                 }
@@ -2197,6 +2366,7 @@ const Verifier = struct {
 
                 var it = modified.iterator();
                 while (it.next()) |e| state.havoc(e.key_ptr.*);
+                self.havocAddressTakenVars(state);
 
                 if (blockHasCall(dw.body) or exprHasCall(dw.condition)) {
                     var mg_it = self.mutable_globals.iterator();
@@ -2364,6 +2534,68 @@ const Verifier = struct {
                 }
                 return .normal;
             },
+            .MatchStmt => |ms| {
+                try self.verifyExpr(ms.value, state);
+                var joined: ?FactState = null;
+                defer if (joined) |*j| j.deinit();
+                var any_normal = false;
+                var all_returned = ms.arms.len > 0;
+                var all_broke = ms.arms.len > 0;
+                var has_catch_all = false;
+                for (ms.arms) |arm| {
+                    if (arm.guard == null and (arm.pattern.* == .Wildcard or arm.pattern.* == .Identifier)) {
+                        has_catch_all = true;
+                    }
+                    var arm_s = try state.clone();
+                    defer arm_s.deinit();
+                    try self.havocPatternBindings(arm.pattern, &arm_s);
+                    if (arm.guard) |g| {
+                        try self.verifyExpr(g, &arm_s);
+                        try arm_s.assumeCondition(g, false);
+                    }
+                    if (arm.body.* == .BlockExpr) {
+                        var term: FlowOutcome = .normal;
+                        for (arm.body.BlockExpr.statements) |s| {
+                            if (arm_s.unreachable_path) {
+                                term = .returned;
+                                break;
+                            }
+                            term = try self.verifyStmt(s, &arm_s, break_join);
+                            if (term != .normal) break;
+                        }
+                        if (term != .returned) all_returned = false;
+                        if (term != .broke) all_broke = false;
+                        if (term == .normal) {
+                            any_normal = true;
+                            if (joined) |*j| {
+                                try j.joinWith(&arm_s);
+                            } else {
+                                joined = try arm_s.clone();
+                            }
+                        }
+                    } else {
+                        try self.verifyExpr(arm.body, &arm_s);
+                        all_returned = false;
+                        all_broke = false;
+                        any_normal = true;
+                        if (joined) |*j| {
+                            try j.joinWith(&arm_s);
+                        } else {
+                            joined = try arm_s.clone();
+                        }
+                    }
+                }
+                if (joined) |*j| {
+                    state.deinit();
+                    state.* = try j.clone();
+                } else if (has_catch_all and all_returned) {
+                    state.unreachable_path = true;
+                    return .returned;
+                } else if (has_catch_all and all_broke) {
+                    return .broke;
+                }
+                return .normal;
+            },
             .TupleDestructureDecl => |td| {
                 try self.verifyExpr(td.value, state);
                 for (td.names) |n| {
@@ -2377,6 +2609,35 @@ const Verifier = struct {
         }
     }
 
+    fn havocPatternBindings(self: *Verifier, pattern: *const ast.Pattern, state: *FactState) std.mem.Allocator.Error!void {
+        switch (pattern.*) {
+            .Identifier => |name| {
+                try self.local_names.put(name, {});
+                state.clearTypeInterval(name);
+                state.havoc(name);
+            },
+            .Tuple => |elems| for (elems) |el| try self.havocPatternBindings(el, state),
+            .Array => |arr| {
+                for (arr.elements) |el| try self.havocPatternBindings(el, state);
+                if (arr.rest) |r| {
+                    try self.local_names.put(r, {});
+                    state.clearTypeInterval(r);
+                    state.havoc(r);
+                }
+            },
+            .Struct => |sp| for (sp.fields) |f| try self.havocPatternBindings(f.pattern, state),
+            .EnumVariant => |ev| if (ev.payload) |p| try self.havocPatternBindings(p, state),
+            .Or => |alts| for (alts) |a| try self.havocPatternBindings(a, state),
+            .As => |ap| {
+                try self.local_names.put(ap.identifier, {});
+                state.clearTypeInterval(ap.identifier);
+                state.havoc(ap.identifier);
+                try self.havocPatternBindings(ap.pattern, state);
+            },
+            else => {},
+        }
+    }
+
     fn bindVariableFact(
         self: *Verifier,
         var_name: []const u8,
@@ -2384,6 +2645,12 @@ const Verifier = struct {
         val: *const ast.Expr,
         state: *FactState,
     ) std.mem.Allocator.Error!void {
+        // Snapshot pre-havoc RHS facts BEFORE clearing/havocing `var_name` so
+        // self-shadowing `let x = callee(x)` or `let x = x + 1` never reads
+        // post-havoc state or injects vacuous `x == x + c`.
+        var pre_state = try state.clone();
+        defer pre_state.deinit();
+
         try self.local_names.put(var_name, {});
         state.clearTypeInterval(var_name);
         state.havoc(var_name);
@@ -2410,7 +2677,7 @@ const Verifier = struct {
             try self.known_array_lens.put(var_name, len);
         }
 
-        const val_iv = try state.evalInterval(val);
+        const val_iv = try pre_state.evalInterval(val);
         // Only assert exact affine/interval equality when the RHS is statically
         // proven to fit inside the variable's declared machine type without wrapping.
         // An unbounded RHS (`val_iv == null`) must NOT be assumed to fit a narrow type.
@@ -2422,7 +2689,7 @@ const Verifier = struct {
 
         // Affine relation: `let y = x + c` => `y - x == c`
         if (val_fits_type) {
-            if (try state.toAffineTerm(val)) |aff| {
+            if (try pre_state.toAffineTerm(val)) |aff| {
                 if (aff.term == null) {
                     const fits_const = if (decl_type_iv) |tiv|
                         aff.offset >= tiv.min and aff.offset <= tiv.max
@@ -2438,10 +2705,10 @@ const Verifier = struct {
                         if (safeSub(0, aff.offset)) |neg| {
                             try state.addDiff(rhs_key, var_name, neg);
                         }
-                        if (aff.offset == 0 and state.knowsNonZeroKey(rhs_key)) {
+                        if (aff.offset == 0 and pre_state.knowsNonZeroKey(rhs_key)) {
                             try state.addNonZero(var_name);
                         }
-                        if (aff.offset == 0 and state.non_null.contains(rhs_key)) {
+                        if (aff.offset == 0 and pre_state.non_null.contains(rhs_key)) {
                             try state.addNonNull(var_name);
                         }
                     }
@@ -2457,7 +2724,7 @@ const Verifier = struct {
         // function with `ensures` clauses, learn its postconditions with the
         // return binding mapped to `var_name` and params mapped to call args!
         if (val.* == .CallExpr) {
-            try self.assumeCalleeEnsures(val.CallExpr, var_name, state);
+            try self.assumeCalleeEnsures(val.CallExpr, var_name, &pre_state, state);
         }
     }
 
@@ -2482,6 +2749,9 @@ const Verifier = struct {
                     }
                 } else {
                     try self.verifyExpr(assign.target, state);
+                    // A write through a dereference/pointer/index may alias any
+                    // local whose address or mutable borrow was taken.
+                    self.havocAddressTakenVars(state);
                 }
             },
             .BinaryExpr => |bin| {
@@ -2600,8 +2870,8 @@ const Verifier = struct {
                     }
                 }
 
-                // Soundly havoc mutable module-level variables across calls (preserving
-                // their declared machine types), unless shadowed by a local or parameter.
+                // Soundly havoc mutable module-level variables and address-taken
+                // locals across calls (preserving declared machine types).
                 var mg_it = self.mutable_globals.iterator();
                 while (mg_it.next()) |e| {
                     const gname = e.key_ptr.*;
@@ -2609,6 +2879,7 @@ const Verifier = struct {
                         state.havoc(gname);
                     }
                 }
+                self.havocAddressTakenVars(state);
             },
             .IfExpr => |ie| {
                 try self.verifyExpr(ie.condition, state);
@@ -2715,6 +2986,7 @@ const Verifier = struct {
                         state.havoc(gname);
                     }
                 }
+                self.havocAddressTakenVars(state);
             },
             .SliceExpr => |sl| {
                 try self.verifyExpr(sl.array, state);
@@ -2763,6 +3035,7 @@ const Verifier = struct {
                 for (me.arms) |arm| {
                     var arm_s = try state.clone();
                     defer arm_s.deinit();
+                    try self.havocExprPatternBindings(arm.pattern, &arm_s);
                     if (arm.guard) |g| {
                         try self.verifyExpr(g, &arm_s);
                         try arm_s.assumeCondition(g, false);
@@ -2778,6 +3051,127 @@ const Verifier = struct {
                     state.deinit();
                     state.* = try j.clone();
                 }
+            },
+            .ClosureExpr => |closure| {
+                // Verify closure bodies under a fresh havoced state (closures
+                // may be invoked later after outer variables mutate), and
+                // suppress outer `current_fn` ensures checks on closure returns.
+                var closure_state = FactState.init(self.allocator, self.interner);
+                defer closure_state.deinit();
+                const saved_fn = self.current_fn;
+                self.current_fn = null;
+                defer self.current_fn = saved_fn;
+                var saved_locals = try self.local_names.clone();
+                defer {
+                    var to_remove = std.ArrayList([]const u8).empty;
+                    defer to_remove.deinit(self.allocator);
+                    var cur_it = self.local_names.keyIterator();
+                    while (cur_it.next()) |k| {
+                        if (!saved_locals.contains(k.*)) to_remove.append(self.allocator, k.*) catch {};
+                    }
+                    for (to_remove.items) |k| _ = self.local_names.remove(k);
+                    saved_locals.deinit();
+                }
+                for (closure.params) |param| {
+                    try self.local_names.put(param.name, {});
+                }
+                switch (closure.body) {
+                    .Expression => |be| try self.verifyExpr(be, &closure_state),
+                    .Block => |bb| _ = try self.verifyBlock(bb, &closure_state, null),
+                }
+            },
+            .ArrayRepeat => |rep| {
+                try self.verifyExpr(rep.value, state);
+                if (rep.count_expr) |c| try self.verifyExpr(c, state);
+            },
+            .MapLiteral => |ml| {
+                for (ml.entries) |entry| {
+                    try self.verifyExpr(entry.key, state);
+                    try self.verifyExpr(entry.value, state);
+                }
+            },
+            .InterpolatedString => |is| {
+                for (is.expressions) |*part| try self.verifyExpr(part, state);
+            },
+            .ComptimeExpr => |ce| try self.verifyExpr(ce.expression, state),
+            .SpawnExpr => |se| {
+                try self.verifyExpr(se.expression, state);
+                self.havocAddressTakenVars(state);
+            },
+            .AwaitExpr => |ae| {
+                try self.verifyExpr(ae.expression, state);
+                self.havocAddressTakenVars(state);
+            },
+            .SpreadExpr => |sp| try self.verifyExpr(sp.operand, state),
+            .TupleStructLiteral => |tsl| {
+                for (tsl.values) |v| try self.verifyExpr(v, state);
+            },
+            .AnonymousStruct => |as| {
+                for (as.fields) |f| try self.verifyExpr(f.value, state);
+            },
+            .RangeExpr => |re| {
+                try self.verifyExpr(re.start, state);
+                try self.verifyExpr(re.end, state);
+                if (re.step) |s| try self.verifyExpr(s, state);
+            },
+            .IsExpr => |ie| try self.verifyExpr(ie.value, state),
+            .ArrayComprehension => |ac| {
+                try self.verifyExpr(ac.iterable, state);
+                var sub = try state.clone();
+                defer sub.deinit();
+                sub.havoc(ac.variable);
+                if (ac.condition) |cond| try self.verifyExpr(cond, &sub);
+                try self.verifyExpr(ac.element_expr, &sub);
+            },
+            .DictComprehension => |dc| {
+                try self.verifyExpr(dc.iterable, state);
+                var sub = try state.clone();
+                defer sub.deinit();
+                sub.havoc(dc.variable);
+                if (dc.condition) |cond| try self.verifyExpr(cond, &sub);
+                try self.verifyExpr(dc.key_expr, &sub);
+                try self.verifyExpr(dc.value_expr, &sub);
+            },
+            .SetComprehension => |sc| {
+                try self.verifyExpr(sc.iterable, state);
+                var sub = try state.clone();
+                defer sub.deinit();
+                sub.havoc(sc.variable);
+                if (sc.condition) |cond| try self.verifyExpr(cond, &sub);
+                try self.verifyExpr(sc.element_expr, &sub);
+            },
+            .SplatExpr => |sp| try self.verifyExpr(sp.expr, state),
+            .IntegerLiteral,
+            .FloatLiteral,
+            .StringLiteral,
+            .CharLiteral,
+            .BooleanLiteral,
+            .NullLiteral,
+            .GenericTypeExpr,
+            => {},
+            else => {},
+        }
+    }
+
+    fn havocExprPatternBindings(self: *Verifier, pattern: *const ast.Expr, state: *FactState) std.mem.Allocator.Error!void {
+        switch (pattern.*) {
+            .Identifier => |id| {
+                if (id.name.len > 0 and !std.mem.eql(u8, id.name, "_")) {
+                    state.clearTypeInterval(id.name);
+                    state.havoc(id.name);
+                }
+            },
+            .CallExpr => |call| {
+                for (call.args) |arg| try self.havocExprPatternBindings(arg, state);
+            },
+            .TupleExpr => |tup| {
+                for (tup.elements) |el| try self.havocExprPatternBindings(el, state);
+            },
+            .ArrayLiteral => |arr| {
+                for (arr.elements) |el| try self.havocExprPatternBindings(el, state);
+            },
+            .StructLiteral => |sl| {
+                for (sl.fields) |f| try self.havocExprPatternBindings(f.value, state);
             },
             else => {},
         }
@@ -3043,10 +3437,14 @@ const Verifier = struct {
 
     /// After `let dest = callee(args...)`, soundly absorb callee's `ensures`
     /// clauses into `caller_state` (opaque boundary — never inspects callee body).
+    /// Evaluates argument mappings against `pre_state` and rejects any affine
+    /// reference to `dest_var` so self-shadowing `let x = callee(x)` can never
+    /// inject vacuous `x == x + c` contradictions.
     fn assumeCalleeEnsures(
         self: *Verifier,
         call: *const ast.CallExpr,
         dest_var: []const u8,
+        pre_state: *const FactState,
         caller_state: *FactState,
     ) std.mem.Allocator.Error!void {
         if (call.callee.* != .Identifier) return;
@@ -3054,21 +3452,39 @@ const Verifier = struct {
         if (callee.ensures_clauses.len == 0) return;
 
         // Build parameter -> actual affine mapping for simple substitution.
-        var subst = std.StringHashMap(AffineTerm).init(self.allocator);
-        defer subst.deinit();
+        var base_subst = std.StringHashMap(AffineTerm).init(self.allocator);
+        defer base_subst.deinit();
 
         const dest_key = try self.interner.intern(dest_var);
         for (callee.params, 0..) |param, idx| {
             if (idx >= call.args.len) break;
-            if (try caller_state.toAffineTerm(call.args[idx])) |aff| {
-                try subst.put(param.name, aff);
+            if (try pre_state.toAffineTerm(call.args[idx])) |aff| {
+                if (aff.term) |t| {
+                    if (std.mem.eql(u8, t, dest_key)) {
+                        // Self-shadowing arg: only substitute if pre-havoc value
+                        // was a known constant; never bind to the overwritten `dest_var`.
+                        if (try pre_state.evalInterval(call.args[idx])) |iv| {
+                            if (iv.min == iv.max) {
+                                try base_subst.put(param.name, AffineTerm{ .term = null, .offset = iv.min });
+                            }
+                        }
+                        continue;
+                    }
+                }
+                try base_subst.put(param.name, aff);
+            } else if (try pre_state.evalInterval(call.args[idx])) |iv| {
+                if (iv.min == iv.max) {
+                    try base_subst.put(param.name, AffineTerm{ .term = null, .offset = iv.min });
+                }
             }
         }
 
         for (callee.ensures_clauses) |clause| {
+            var clause_subst = try base_subst.clone();
+            defer clause_subst.deinit();
             const binder = clause.result_binding orelse "result";
-            try subst.put(binder, AffineTerm{ .term = dest_key, .offset = 0 });
-            try absorbSubstitutedCondition(clause.condition, &subst, caller_state);
+            try clause_subst.put(binder, AffineTerm{ .term = dest_key, .offset = 0 });
+            try absorbSubstitutedCondition(clause.condition, &clause_subst, caller_state);
         }
     }
 };
@@ -3305,7 +3721,8 @@ fn stmtHasCall(stmt: ast.Stmt) bool {
             (if (is.else_block) |eb| blockHasCall(eb) else false),
         .IfLetStmt => |il| exprHasCall(il.value) or blockHasCall(il.then_block) or
             (if (il.else_block) |eb| blockHasCall(eb) else false),
-        .WhileStmt => |w| exprHasCall(w.condition) or blockHasCall(w.body),
+        .WhileStmt => |w| exprHasCall(w.condition) or blockHasCall(w.body) or
+            (if (w.continue_expr) |ce| exprHasCall(ce) else false),
         .DoWhileStmt => |dw| blockHasCall(dw.body) or exprHasCall(dw.condition),
         .ForStmt => |f| exprHasCall(f.iterable) or blockHasCall(f.body),
         .SwitchStmt => |sw| blk: {
@@ -3316,6 +3733,21 @@ fn stmtHasCall(stmt: ast.Stmt) bool {
             }
             break :blk false;
         },
+        .MatchStmt => |ms| blk: {
+            if (exprHasCall(ms.value)) break :blk true;
+            for (ms.arms) |arm| {
+                if (arm.guard) |g| if (exprHasCall(g)) break :blk true;
+                if (exprHasCall(arm.body)) break :blk true;
+            }
+            break :blk false;
+        },
+        .TryStmt => |ts| blk: {
+            if (blockHasCall(ts.try_block)) break :blk true;
+            for (ts.catch_clauses) |cc| if (blockHasCall(cc.body)) break :blk true;
+            if (ts.finally_block) |fb| if (blockHasCall(fb)) break :blk true;
+            break :blk false;
+        },
+        .TupleDestructureDecl => |td| exprHasCall(td.value),
         .DeferStmt => |d| exprHasCall(d.body),
         .ExprStmt => |e| exprHasCall(e),
         .LetDecl => |ld| if (ld.value) |v| exprHasCall(v) else false,
@@ -3327,20 +3759,47 @@ fn stmtHasCall(stmt: ast.Stmt) bool {
 
 fn exprHasCall(expr: *const ast.Expr) bool {
     return switch (expr.*) {
-        .CallExpr, .StaticCallExpr, .DispatchCall => true,
+        .CallExpr, .StaticCallExpr, .DispatchCall, .SpawnExpr, .AwaitExpr => true,
         .AssignmentExpr => |a| exprHasCall(a.target) or exprHasCall(a.value),
         .BinaryExpr => |b| exprHasCall(b.left) or exprHasCall(b.right),
         .UnaryExpr => |u| exprHasCall(u.operand),
         .IndexExpr => |ix| exprHasCall(ix.array) or exprHasCall(ix.index),
+        .SliceExpr => |sl| exprHasCall(sl.array) or
+            (if (sl.start) |s| exprHasCall(s) else false) or
+            (if (sl.end) |e| exprHasCall(e) else false),
         .MemberExpr => |m| exprHasCall(m.object),
         .IfExpr => |ie| exprHasCall(ie.condition) or exprHasCall(ie.then_branch) or exprHasCall(ie.else_branch),
         .TernaryExpr => |t| exprHasCall(t.condition) or exprHasCall(t.true_val) or exprHasCall(t.false_val),
+        .PipeExpr => |pe| exprHasCall(pe.left) or exprHasCall(pe.right),
+        .NullCoalesceExpr => |nc| exprHasCall(nc.left) or exprHasCall(nc.right),
+        .ElvisExpr => |el| exprHasCall(el.left) or exprHasCall(el.right),
+        .SafeNavExpr => |sn| exprHasCall(sn.object),
+        .SafeIndexExpr => |si| exprHasCall(si.object) or exprHasCall(si.index),
+        .TryExpr => |te| exprHasCall(te.operand) or (if (te.else_branch) |eb| exprHasCall(eb) else false),
+        .ReturnExpr => |re| if (re.value) |v| exprHasCall(v) else false,
+        .MatchExpr => |me| blk: {
+            if (exprHasCall(me.value)) break :blk true;
+            for (me.arms) |arm| {
+                if (arm.guard) |g| if (exprHasCall(g)) break :blk true;
+                if (exprHasCall(arm.body)) break :blk true;
+            }
+            break :blk false;
+        },
         .TypeCastExpr => |tc| exprHasCall(tc.value),
         .ReflectExpr => |re| exprHasCall(re.target) or
             (if (re.second_arg) |a2| exprHasCall(a2) else false) or
             (if (re.third_arg) |a3| exprHasCall(a3) else false),
         .ArrayLiteral => |al| blk: {
             for (al.elements) |el| if (exprHasCall(el)) break :blk true;
+            break :blk false;
+        },
+        .ArrayRepeat => |rep| exprHasCall(rep.value) or (if (rep.count_expr) |c| exprHasCall(c) else false),
+        .MapLiteral => |ml| blk: {
+            for (ml.entries) |en| if (exprHasCall(en.key) or exprHasCall(en.value)) break :blk true;
+            break :blk false;
+        },
+        .InterpolatedString => |is| blk: {
+            for (is.expressions) |*part| if (exprHasCall(part)) break :blk true;
             break :blk false;
         },
         .TupleExpr => |te| blk: {
@@ -3359,6 +3818,134 @@ fn exprHasCall(expr: *const ast.Expr) bool {
     };
 }
 
+fn collectAddressTakenVarsInBlock(block: *const ast.BlockStmt, out: *std.StringHashMap(void)) std.mem.Allocator.Error!void {
+    for (block.statements) |stmt| try collectAddressTakenVarsInStmt(stmt, out);
+}
+
+fn collectAddressTakenVarsInStmt(stmt: ast.Stmt, out: *std.StringHashMap(void)) std.mem.Allocator.Error!void {
+    switch (stmt) {
+        .BlockStmt => |b| try collectAddressTakenVarsInBlock(b, out),
+        .IfStmt => |is| {
+            try collectAddressTakenVarsInExpr(is.condition, out);
+            try collectAddressTakenVarsInBlock(is.then_block, out);
+            if (is.else_block) |eb| try collectAddressTakenVarsInBlock(eb, out);
+        },
+        .IfLetStmt => |il| {
+            try collectAddressTakenVarsInExpr(il.value, out);
+            try collectAddressTakenVarsInBlock(il.then_block, out);
+            if (il.else_block) |eb| try collectAddressTakenVarsInBlock(eb, out);
+        },
+        .WhileStmt => |w| {
+            try collectAddressTakenVarsInExpr(w.condition, out);
+            try collectAddressTakenVarsInBlock(w.body, out);
+            if (w.continue_expr) |ce| try collectAddressTakenVarsInExpr(ce, out);
+        },
+        .DoWhileStmt => |dw| {
+            try collectAddressTakenVarsInBlock(dw.body, out);
+            try collectAddressTakenVarsInExpr(dw.condition, out);
+        },
+        .ForStmt => |f| {
+            try collectAddressTakenVarsInExpr(f.iterable, out);
+            try collectAddressTakenVarsInBlock(f.body, out);
+        },
+        .SwitchStmt => |sw| {
+            try collectAddressTakenVarsInExpr(sw.value, out);
+            for (sw.cases) |cc| {
+                for (cc.patterns) |p| try collectAddressTakenVarsInExpr(p, out);
+                for (cc.body) |bs| try collectAddressTakenVarsInStmt(bs, out);
+            }
+        },
+        .MatchStmt => |ms| {
+            try collectAddressTakenVarsInExpr(ms.value, out);
+            for (ms.arms) |arm| {
+                if (arm.guard) |g| try collectAddressTakenVarsInExpr(g, out);
+                try collectAddressTakenVarsInExpr(arm.body, out);
+            }
+        },
+        .TryStmt => |ts| {
+            try collectAddressTakenVarsInBlock(ts.try_block, out);
+            for (ts.catch_clauses) |cc| try collectAddressTakenVarsInBlock(cc.body, out);
+            if (ts.finally_block) |fb| try collectAddressTakenVarsInBlock(fb, out);
+        },
+        .TupleDestructureDecl => |td| try collectAddressTakenVarsInExpr(td.value, out),
+        .DeferStmt => |d| try collectAddressTakenVarsInExpr(d.body, out),
+        .ExprStmt => |e| try collectAddressTakenVarsInExpr(e, out),
+        .LetDecl => |ld| if (ld.value) |v| try collectAddressTakenVarsInExpr(v, out),
+        .ReturnStmt => |r| if (r.value) |v| try collectAddressTakenVarsInExpr(v, out),
+        else => {},
+    }
+}
+
+fn collectAddressTakenVarsInExpr(expr: *const ast.Expr, out: *std.StringHashMap(void)) std.mem.Allocator.Error!void {
+    switch (expr.*) {
+        .UnaryExpr => |u| {
+            if ((u.op == .AddressOf or u.op == .BorrowMut) and u.operand.* == .Identifier) {
+                try out.put(u.operand.Identifier.name, {});
+            }
+            try collectAddressTakenVarsInExpr(u.operand, out);
+        },
+        .AssignmentExpr => |a| {
+            try collectAddressTakenVarsInExpr(a.target, out);
+            try collectAddressTakenVarsInExpr(a.value, out);
+        },
+        .BinaryExpr => |b| {
+            try collectAddressTakenVarsInExpr(b.left, out);
+            try collectAddressTakenVarsInExpr(b.right, out);
+        },
+        .IndexExpr => |ix| {
+            try collectAddressTakenVarsInExpr(ix.array, out);
+            try collectAddressTakenVarsInExpr(ix.index, out);
+        },
+        .SliceExpr => |sl| {
+            try collectAddressTakenVarsInExpr(sl.array, out);
+            if (sl.start) |s| try collectAddressTakenVarsInExpr(s, out);
+            if (sl.end) |e| try collectAddressTakenVarsInExpr(e, out);
+        },
+        .MemberExpr => |m| try collectAddressTakenVarsInExpr(m.object, out),
+        .IfExpr => |ie| {
+            try collectAddressTakenVarsInExpr(ie.condition, out);
+            try collectAddressTakenVarsInExpr(ie.then_branch, out);
+            try collectAddressTakenVarsInExpr(ie.else_branch, out);
+        },
+        .TernaryExpr => |t| {
+            try collectAddressTakenVarsInExpr(t.condition, out);
+            try collectAddressTakenVarsInExpr(t.true_val, out);
+            try collectAddressTakenVarsInExpr(t.false_val, out);
+        },
+        .MatchExpr => |me| {
+            try collectAddressTakenVarsInExpr(me.value, out);
+            for (me.arms) |arm| {
+                if (arm.guard) |g| try collectAddressTakenVarsInExpr(g, out);
+                try collectAddressTakenVarsInExpr(arm.body, out);
+            }
+        },
+        .TypeCastExpr => |tc| try collectAddressTakenVarsInExpr(tc.value, out),
+        .CallExpr => |c| {
+            try collectAddressTakenVarsInExpr(c.callee, out);
+            for (c.args) |arg| try collectAddressTakenVarsInExpr(arg, out);
+            for (c.named_args) |na| try collectAddressTakenVarsInExpr(na.value, out);
+        },
+        .StaticCallExpr => |sc| {
+            for (sc.args) |arg| try collectAddressTakenVarsInExpr(arg, out);
+            for (sc.named_args) |na| try collectAddressTakenVarsInExpr(na.value, out);
+        },
+        .ArrayLiteral => |al| for (al.elements) |el| try collectAddressTakenVarsInExpr(el, out),
+        .TupleExpr => |te| for (te.elements) |el| try collectAddressTakenVarsInExpr(el, out),
+        .StructLiteral => |sl| for (sl.fields) |f| try collectAddressTakenVarsInExpr(f.value, out),
+        .BlockExpr => |be| for (be.statements) |s| try collectAddressTakenVarsInStmt(s, out),
+        .ClosureExpr => |cl| switch (cl.body) {
+            .Expression => |e| try collectAddressTakenVarsInExpr(e, out),
+            .Block => |b| try collectAddressTakenVarsInBlock(b, out),
+        },
+        .ReflectExpr => |re| {
+            try collectAddressTakenVarsInExpr(re.target, out);
+            if (re.second_arg) |a2| try collectAddressTakenVarsInExpr(a2, out);
+            if (re.third_arg) |a3| try collectAddressTakenVarsInExpr(a3, out);
+        },
+        else => {},
+    }
+}
+
 fn varAddressTakenInBlock(block: *const ast.BlockStmt, name: []const u8) bool {
     for (block.statements) |stmt| {
         if (varAddressTakenInStmt(stmt, name)) return true;
@@ -3375,7 +3962,8 @@ fn varAddressTakenInStmt(stmt: ast.Stmt, name: []const u8) bool {
         .IfLetStmt => |il| varAddressTakenInExpr(il.value, name) or
             varAddressTakenInBlock(il.then_block, name) or
             (if (il.else_block) |eb| varAddressTakenInBlock(eb, name) else false),
-        .WhileStmt => |w| varAddressTakenInExpr(w.condition, name) or varAddressTakenInBlock(w.body, name),
+        .WhileStmt => |w| varAddressTakenInExpr(w.condition, name) or varAddressTakenInBlock(w.body, name) or
+            (if (w.continue_expr) |ce| varAddressTakenInExpr(ce, name) else false),
         .DoWhileStmt => |dw| varAddressTakenInBlock(dw.body, name) or varAddressTakenInExpr(dw.condition, name),
         .ForStmt => |f| varAddressTakenInExpr(f.iterable, name) or varAddressTakenInBlock(f.body, name),
         .SwitchStmt => |sw| blk: {
@@ -3386,6 +3974,21 @@ fn varAddressTakenInStmt(stmt: ast.Stmt, name: []const u8) bool {
             }
             break :blk false;
         },
+        .MatchStmt => |ms| blk: {
+            if (varAddressTakenInExpr(ms.value, name)) break :blk true;
+            for (ms.arms) |arm| {
+                if (arm.guard) |g| if (varAddressTakenInExpr(g, name)) break :blk true;
+                if (varAddressTakenInExpr(arm.body, name)) break :blk true;
+            }
+            break :blk false;
+        },
+        .TryStmt => |ts| blk: {
+            if (varAddressTakenInBlock(ts.try_block, name)) break :blk true;
+            for (ts.catch_clauses) |cc| if (varAddressTakenInBlock(cc.body, name)) break :blk true;
+            if (ts.finally_block) |fb| if (varAddressTakenInBlock(fb, name)) break :blk true;
+            break :blk false;
+        },
+        .TupleDestructureDecl => |td| varAddressTakenInExpr(td.value, name),
         .DeferStmt => |d| varAddressTakenInExpr(d.body, name),
         .ExprStmt => |e| varAddressTakenInExpr(e, name),
         .LetDecl => |ld| if (ld.value) |v| varAddressTakenInExpr(v, name) else false,
@@ -3396,7 +3999,7 @@ fn varAddressTakenInStmt(stmt: ast.Stmt, name: []const u8) bool {
 
 fn varAddressTakenInExpr(expr: *const ast.Expr, name: []const u8) bool {
     return switch (expr.*) {
-        .UnaryExpr => |u| (u.op == .AddressOf and u.operand.* == .Identifier and std.mem.eql(u8, u.operand.Identifier.name, name)) or
+        .UnaryExpr => |u| ((u.op == .AddressOf or u.op == .BorrowMut) and u.operand.* == .Identifier and std.mem.eql(u8, u.operand.Identifier.name, name)) or
             varAddressTakenInExpr(u.operand, name),
         .AssignmentExpr => |a| varAddressTakenInExpr(a.target, name) or varAddressTakenInExpr(a.value, name),
         .BinaryExpr => |b| varAddressTakenInExpr(b.left, name) or varAddressTakenInExpr(b.right, name),
@@ -3491,12 +4094,16 @@ fn foldLoopAssignedIntervalsStmt(
         .WhileStmt => |w| {
             try foldLoopAssignedIntervalsExpr(w.condition, name, havoc_state, acc, ok);
             try foldLoopAssignedIntervalsBlock(w.body, name, havoc_state, acc, ok);
+            if (w.continue_expr) |ce| try foldLoopAssignedIntervalsExpr(ce, name, havoc_state, acc, ok);
         },
         .DoWhileStmt => |dw| {
             try foldLoopAssignedIntervalsBlock(dw.body, name, havoc_state, acc, ok);
             try foldLoopAssignedIntervalsExpr(dw.condition, name, havoc_state, acc, ok);
         },
-        .ForStmt => |f| try foldLoopAssignedIntervalsBlock(f.body, name, havoc_state, acc, ok),
+        .ForStmt => |f| {
+            try foldLoopAssignedIntervalsExpr(f.iterable, name, havoc_state, acc, ok);
+            try foldLoopAssignedIntervalsBlock(f.body, name, havoc_state, acc, ok);
+        },
         .SwitchStmt => |sw| {
             try foldLoopAssignedIntervalsExpr(sw.value, name, havoc_state, acc, ok);
             for (sw.cases) |cc| {
@@ -3504,6 +4111,19 @@ fn foldLoopAssignedIntervalsStmt(
                 for (cc.body) |bs| try foldLoopAssignedIntervalsStmt(bs, name, havoc_state, acc, ok);
             }
         },
+        .MatchStmt => |ms| {
+            try foldLoopAssignedIntervalsExpr(ms.value, name, havoc_state, acc, ok);
+            for (ms.arms) |arm| {
+                if (arm.guard) |g| try foldLoopAssignedIntervalsExpr(g, name, havoc_state, acc, ok);
+                try foldLoopAssignedIntervalsExpr(arm.body, name, havoc_state, acc, ok);
+            }
+        },
+        .TryStmt => |ts| {
+            try foldLoopAssignedIntervalsBlock(ts.try_block, name, havoc_state, acc, ok);
+            for (ts.catch_clauses) |cc| try foldLoopAssignedIntervalsBlock(cc.body, name, havoc_state, acc, ok);
+            if (ts.finally_block) |fb| try foldLoopAssignedIntervalsBlock(fb, name, havoc_state, acc, ok);
+        },
+        .TupleDestructureDecl => |td| try foldLoopAssignedIntervalsExpr(td.value, name, havoc_state, acc, ok),
         .DeferStmt => |d| try foldLoopAssignedIntervalsExpr(d.body, name, havoc_state, acc, ok),
         .ExprStmt => |e| try foldLoopAssignedIntervalsExpr(e, name, havoc_state, acc, ok),
         .LetDecl => |ld| {
@@ -3613,6 +4233,7 @@ fn collectAssignedVarsInStmt(stmt: ast.Stmt, out: *std.StringHashMap(void)) std.
         .WhileStmt => |w| {
             try collectAssignedVarsInExpr(w.condition, out);
             try collectAssignedVarsInBlock(w.body, out);
+            if (w.continue_expr) |ce| try collectAssignedVarsInExpr(ce, out);
         },
         .DoWhileStmt => |dw| {
             try collectAssignedVarsInBlock(dw.body, out);
@@ -3628,6 +4249,22 @@ fn collectAssignedVarsInStmt(stmt: ast.Stmt, out: *std.StringHashMap(void)) std.
                 for (cc.patterns) |p| try collectAssignedVarsInExpr(p, out);
                 for (cc.body) |bs| try collectAssignedVarsInStmt(bs, out);
             }
+        },
+        .MatchStmt => |ms| {
+            try collectAssignedVarsInExpr(ms.value, out);
+            for (ms.arms) |arm| {
+                if (arm.guard) |g| try collectAssignedVarsInExpr(g, out);
+                try collectAssignedVarsInExpr(arm.body, out);
+            }
+        },
+        .TryStmt => |ts| {
+            try collectAssignedVarsInBlock(ts.try_block, out);
+            for (ts.catch_clauses) |cc| try collectAssignedVarsInBlock(cc.body, out);
+            if (ts.finally_block) |fb| try collectAssignedVarsInBlock(fb, out);
+        },
+        .TupleDestructureDecl => |td| {
+            try collectAssignedVarsInExpr(td.value, out);
+            for (td.names) |n| try out.put(n, {});
         },
         .DeferStmt => |d| try collectAssignedVarsInExpr(d.body, out),
         .ExprStmt => |e| try collectAssignedVarsInExpr(e, out),
@@ -3778,6 +4415,42 @@ pub fn verifyProgram(
             },
             .ExtendDecl => |ed| {
                 for (ed.methods) |m| try verifier.verifyFunction(m);
+            },
+            .ItTestDecl => |td| {
+                if (verifier.matchesFilter(td.description)) {
+                    verifier.known_array_lens.clearRetainingCapacity();
+                    verifier.local_names.clearRetainingCapacity();
+                    verifier.address_taken_vars.clearRetainingCapacity();
+                    try collectAddressTakenVarsInBlock(td.body, &verifier.address_taken_vars);
+                    var test_state = FactState.init(allocator, &interner);
+                    defer test_state.deinit();
+                    _ = try verifier.verifyBlock(td.body, &test_state, null);
+                }
+            },
+            .TraitDecl => |tr| {
+                for (tr.methods) |m| {
+                    if (m.default_body) |body| {
+                        if (verifier.matchesFilter(m.name)) {
+                            verifier.known_array_lens.clearRetainingCapacity();
+                            verifier.local_names.clearRetainingCapacity();
+                            verifier.address_taken_vars.clearRetainingCapacity();
+                            try collectAddressTakenVarsInBlock(body, &verifier.address_taken_vars);
+                            var trait_state = FactState.init(allocator, &interner);
+                            defer trait_state.deinit();
+                            _ = try verifier.verifyBlock(body, &trait_state, null);
+                        }
+                    }
+                }
+            },
+            .LetDecl => |ld| {
+                if (ld.value) |val| {
+                    verifier.known_array_lens.clearRetainingCapacity();
+                    verifier.local_names.clearRetainingCapacity();
+                    verifier.address_taken_vars.clearRetainingCapacity();
+                    var init_state = FactState.init(allocator, &interner);
+                    defer init_state.deinit();
+                    try verifier.verifyExpr(val, &init_state);
+                }
             },
             else => {},
         }
