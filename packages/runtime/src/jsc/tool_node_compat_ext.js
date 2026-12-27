@@ -27159,6 +27159,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             this._streams.delete(streamId);
             if (code === HTTP2_CONSTANTS.NGHTTP2_NO_ERROR) {
               if (!stream._remoteEnded) {
+                stream.aborted = true;
+                stream.emit('aborted');
                 stream._remoteEnded = true;
                 stream.emit('end');
               }
@@ -27183,18 +27185,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             const sessErr = isHeaderCompErr
               ? nodeErr('ERR_HTTP2_ERROR', 'Compression error')
               : nodeErr('ERR_HTTP2_SESSION_ERROR', `Session closed with error code ${errorCode}`);
-            for (const s of Array.from(this._streams.values())) {
+            const openStreams = Array.from(this._streams.values());
+            this._streams.clear();
+            for (const s of openStreams) {
               if (!s.closed && !s.destroyed) {
                 s.rstCode = errorCode;
                 s.closed = true;
                 s.destroyed = true;
-                this._streams.delete(s.id);
                 if (s.listenerCount('error') > 0) s.emit('error', sessErr);
                 s.emit('close');
               }
             }
             if (!this.destroyed) {
               this.destroy(sessErr);
+            } else if (!this._sessErrEmitted && this.listenerCount('error') > 0) {
+              this._sessErrEmitted = true;
+              this.emit('error', sessErr);
             }
           }
           return;
@@ -27397,14 +27403,37 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           });
           return stream;
         }
-        if (this._processingFrames) {
-          queueMicrotask(() => {
-            if (!this.destroyed && !this.closed && !stream.destroyed && !stream.closed) {
-              this._sendFrame(FRAME_HEADERS, flags, id, hdrBlock);
+        const sendHeadersNow = () => {
+          if (this.destroyed || this.closed || stream.destroyed || stream.closed) return;
+          stream._headersSentToWire = true;
+          this._activeOutStreams = (this._activeOutStreams || 0) + 1;
+          stream.once('close', () => {
+            if (stream._headersSentToWire) {
+              stream._headersSentToWire = false;
+              this._activeOutStreams = Math.max(0, (this._activeOutStreams || 0) - 1);
+            }
+            if (Array.isArray(this._pendingOutRequests) && this._pendingOutRequests.length > 0 && !this.destroyed && !this.closed) {
+              const maxConc = (this.remoteSettings && typeof this.remoteSettings.maxConcurrentStreams === 'number')
+                ? this.remoteSettings.maxConcurrentStreams
+                : 0xffffffff;
+              while (this._pendingOutRequests.length > 0 && (this._activeOutStreams || 0) < maxConc) {
+                const nextSend = this._pendingOutRequests.shift();
+                nextSend();
+              }
             }
           });
-        } else {
           this._sendFrame(FRAME_HEADERS, flags, id, hdrBlock);
+        };
+        const maxConc = (this.remoteSettings && typeof this.remoteSettings.maxConcurrentStreams === 'number')
+          ? this.remoteSettings.maxConcurrentStreams
+          : 0xffffffff;
+        if ((this._activeOutStreams || 0) >= maxConc) {
+          if (!this._pendingOutRequests) this._pendingOutRequests = [];
+          this._pendingOutRequests.push(sendHeadersNow);
+        } else if (this._processingFrames) {
+          queueMicrotask(sendHeadersNow);
+        } else {
+          sendHeadersNow();
         }
         if (endStream) {
           stream._endRequested = true;
@@ -27647,22 +27676,37 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.goaway(HTTP2_CONSTANTS.NGHTTP2_NO_ERROR);
         this.closed = true;
         this._closing = true;
-        if (this._streams.size === 0) {
+        const finish = () => {
+          if (this.destroyed || this._streams.size > 0) return;
           if (this._rawSocket && !this._rawSocket.destroyed) this._rawSocket.end();
           this._finalizeSession();
-        } else {
-          const finish = () => {
+        };
+        if (this._streams.size === 0 || this.connecting) {
+          const finishNow = () => {
             if (this.destroyed) return;
             if (this._rawSocket && !this._rawSocket.destroyed) this._rawSocket.end();
             this._finalizeSession();
           };
-          if (typeof setImmediate === 'function') setImmediate(finish);
-          else setTimeout(finish, 0);
+          if (typeof setImmediate === 'function') setImmediate(finishNow);
+          else setTimeout(finishNow, 0);
+        } else {
+          const onStreamDone = () => {
+            if (this._streams.size === 0) {
+              if (typeof setImmediate === 'function') setImmediate(finish);
+              else setTimeout(finish, 0);
+            }
+          };
+          for (const s of this._streams.values()) {
+            s.once('close', onStreamDone);
+          }
         }
       }
       destroy(err, code = HTTP2_CONSTANTS.NGHTTP2_NO_ERROR) {
         if (this.destroyed) return;
-        if (err && typeof err === 'object') this.emit('error', err);
+        if (err && typeof err === 'object') {
+          this._sessErrEmitted = true;
+          this.emit('error', err);
+        }
         if (code !== HTTP2_CONSTANTS.NGHTTP2_NO_ERROR) this.goaway(code);
         if (this._rawSocket && !this._rawSocket.destroyed) this._rawSocket.destroy();
         this._finalizeSession();
@@ -27694,11 +27738,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               s.emit('aborted');
             }
             if (this.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_CLIENT && s._wasOpenAtSessionClose) {
-              if (s._responseReceived && !s._remoteEnded && s._rxFlowing) {
-                s._remoteEnded = true;
-                s.emit('end');
-              }
-              if (s.listenerCount('error') > 0) {
+              if (s._responseReceived && !s._remoteEnded) {
+                s.aborted = true;
+                s.emit('aborted');
+                if (s._rxFlowing) {
+                  s._remoteEnded = true;
+                  s.emit('end');
+                }
+              } else if (!s._responseReceived && s.listenerCount('error') > 0) {
                 s.emit('error', nodeErr('ERR_HTTP2_STREAM_CANCEL', 'The pending stream has been canceled'));
               }
             }
