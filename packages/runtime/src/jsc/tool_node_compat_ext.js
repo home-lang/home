@@ -12708,12 +12708,49 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       emit(e, ...args) { const a = this._l.get(e); if (!a || !a.length) return false; for (const f of a.slice()) f.apply(this, args); return true; }
       removeAllListeners(e) { if (e) this._l.delete(e); else this._l.clear(); return this; }
     };
+    function compileWatchIgnore(ignore) {
+      if (ignore === undefined) return null;
+      const isRe = (v) => v instanceof RegExp || (builtins.util && builtins.util.types && typeof builtins.util.types.isRegExp === 'function' && builtins.util.types.isRegExp(v));
+      const compileOne = (item, propName) => {
+        if (typeof item === 'string') {
+          if (item.length === 0) {
+            throw nodeErr('ERR_INVALID_ARG_VALUE', `The property '${propName}' cannot be an empty string.`, TypeError);
+          }
+          return (name) => {
+            if (builtins.path && typeof builtins.path.matchesGlob === 'function') {
+              return builtins.path.matchesGlob(name, item);
+            }
+            return name === item;
+          };
+        }
+        if (isRe(item)) {
+          return (name) => {
+            item.lastIndex = 0;
+            return item.test(name);
+          };
+        }
+        if (typeof item === 'function') {
+          return (name) => Boolean(item(name));
+        }
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "${propName}" property must be of type string, function, or an instance of RegExp.`, TypeError);
+      };
+      if (Array.isArray(ignore)) {
+        const matchers = ignore.map((it, idx) => compileOne(it, `options.ignore[${idx}]`));
+        return (name) => {
+          for (let i = 0; i < matchers.length; i++) if (matchers[i](name)) return true;
+          return false;
+        };
+      }
+      return compileOne(ignore, 'options.ignore');
+    }
+
     class FSWatcher extends EventEmitterBase {
       constructor(targetPath, opts) {
         super();
         this._path = targetPath;
         this._encoding = (opts && opts.encoding) || 'utf8';
         this._persistent = !(opts && opts.persistent === false);
+        this._ignoreMatcher = opts && typeof opts._ignoreMatcher === 'function' ? opts._ignoreMatcher : null;
         this._closed = false;
         this._handle = 0;
         this._timer = null;
@@ -12785,6 +12822,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       _report(eventType, name) {
         if (this._closed) return;
+        if (this._ignoreMatcher && name !== null && name !== undefined) {
+          try { if (this._ignoreMatcher(String(name))) return; } catch {}
+        }
         let outName = name;
         if (this._encoding === 'buffer') outName = Buffer.from(name, 'utf8');
         else if (this._encoding && this._encoding !== 'utf8' && this._encoding !== 'utf-8') {
@@ -12854,6 +12894,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof optsObj.encoding !== 'string' || (Buffer && typeof Buffer.isEncoding === 'function' && !Buffer.isEncoding(optsObj.encoding))) {
           throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'encoding' is invalid encoding. Received '${optsObj.encoding}'`, TypeError);
         }
+      }
+      if (optsObj.ignore !== undefined) {
+        optsObj._ignoreMatcher = compileWatchIgnore(optsObj.ignore);
       }
       const watcher = new FSWatcher(p, optsObj);
       if (typeof listener === 'function') watcher.on('change', listener);
