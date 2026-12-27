@@ -3147,13 +3147,26 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       return st;
     };
-    for (const name of ['statSync', 'lstatSync']) {
+    for (const name of ['statSync', 'lstatSync', 'fstatSync']) {
       if (typeof fs[name] === 'function') {
         const origS = fs[name];
         fs[name] = preserveProps(function(p, opts) {
           return normalizeStatsEnum(origS.call(this, p, opts));
         }, origS);
       }
+    }
+    if (typeof fs.fstat === 'function') {
+      const origFstat = fs.fstat;
+      fs.fstat = preserveProps(function fstat(fd, opts, cb) {
+        if (typeof opts === 'function') { cb = opts; opts = undefined; }
+        if (typeof cb !== 'function') return origFstat.call(this, fd, opts, cb);
+        const wantBig = Boolean(opts && typeof opts === 'object' && opts.bigint);
+        const clean = wantBig ? Object.assign({}, opts, { bigint: false }) : opts;
+        return origFstat.call(this, fd, clean, (err, st) => {
+          if (err) return cb(err);
+          cb(null, normalizeStatsEnum(wantBig ? toBigIntStats(st) : st));
+        });
+      }, origFstat);
     }
     for (const name of ['stat', 'lstat']) {
       if (typeof fs[name] === 'function') {
@@ -20684,22 +20697,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     const fs28 = builtins.fs;
     const customPromSym = Symbol.for('nodejs.util.promisify.custom');
     if (typeof fs28.read === 'function' && !fs28.read[customPromSym]) {
-      fs28.read[customPromSym] = function readPromisified(fd, bufferOrOpts, offset, length, position) {
+      fs28.read[customPromSym] = function readPromisified() {
+        const args = Array.prototype.slice.call(arguments);
         return new Promise((resolve, reject) => {
-          const cb = (err, bytesRead, buffer) => err ? reject(err) : resolve({ bytesRead, buffer });
-          if (arguments.length === 2) fs28.read(fd, bufferOrOpts, cb);
-          else fs28.read(fd, bufferOrOpts, offset, length, position, cb);
+          args.push((err, bytesRead, buffer) => err ? reject(err) : resolve({ bytesRead, buffer }));
+          fs28.read.apply(fs28, args);
         });
       };
     }
     if (typeof fs28.write === 'function' && !fs28.write[customPromSym]) {
-      fs28.write[customPromSym] = function writePromisified(fd, buffer, offset, length, position) {
+      fs28.write[customPromSym] = function writePromisified() {
+        const args = Array.prototype.slice.call(arguments);
         return new Promise((resolve, reject) => {
-          const cb = (err, bytesWritten, buf) => err ? reject(err) : resolve({ bytesWritten, buffer: buf });
-          if (arguments.length === 2) fs28.write(fd, buffer, cb);
-          else if (arguments.length === 3) fs28.write(fd, buffer, offset, cb);
-          else if (arguments.length === 4) fs28.write(fd, buffer, offset, length, cb);
-          else fs28.write(fd, buffer, offset, length, position, cb);
+          args.push((err, bytesWritten, buf) => err ? reject(err) : resolve({ bytesWritten, buffer: buf }));
+          fs28.write.apply(fs28, args);
         });
       };
     }

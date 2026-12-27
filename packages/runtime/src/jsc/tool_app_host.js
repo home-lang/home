@@ -3495,16 +3495,22 @@
         let cmd = String(command);
         let argv = (args || []).map(String);
         if (opts.shell) {
-          const shellBin = typeof opts.shell === 'string' ? opts.shell : '/bin/sh';
+          const plat = globalThis.process && globalThis.process.platform;
+          const defaultShell = plat === 'win32'
+            ? ((globalThis.process.env && (globalThis.process.env.comspec || globalThis.process.env.COMSPEC)) || 'cmd.exe')
+            : (plat === 'android' ? '/system/bin/sh' : '/bin/sh');
+          const shellBin = typeof opts.shell === 'string' ? opts.shell : defaultShell;
           const full = argv.length ? cmd + ' ' + argv.join(' ') : cmd;
           cmd = shellBin;
-          argv = ['-c', full];
+          argv = plat === 'win32' ? ['/d', '/s', '/c', full] : ['-c', full];
         }
         const nativeOpts = {
           stdio: normalizeStdioSync(opts.stdio),
         };
         if (opts.cwd !== undefined) nativeOpts.cwd = String(opts.cwd);
         if (opts.env !== undefined) nativeOpts.env = normalizeEnv(opts.env);
+        if (opts.timeout !== undefined) nativeOpts.timeout = opts.timeout;
+        if (opts.killSignal !== undefined) nativeOpts.killSignal = opts.killSignal;
         if (opts.input !== undefined && opts.input !== null) {
           nativeOpts.input = typeof opts.input === 'string' ? BufferCtor.from(opts.input, 'utf8') : toUint8(opts.input);
         }

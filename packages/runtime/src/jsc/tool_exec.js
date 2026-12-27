@@ -7,6 +7,7 @@ globalThis.__home_tool_exec_factory = function(native, Buffer, inherited) {
   const toString = Buffer.prototype.toString;
   const join = Array.prototype.join;
   const Process = process;
+  const hostIsWindows = Process.platform === 'win32';
   const maxBytes = 32 * 1024 * 1024;
   function invalid(message, code = 'ERR_INVALID_ARG_TYPE') {
     const error = new TypeError(message); error.code = code; throw error;
@@ -149,7 +150,7 @@ globalThis.__home_tool_exec_factory = function(native, Buffer, inherited) {
     }
     if (options == null) options = {};
     if (typeof options !== 'object' || Array.isArray(options)) invalid('Options must be an object');
-    if (Process.platform === 'win32') unsupported('Home spawnSync currently requires POSIX');
+    if (hostIsWindows) unsupported('Home spawnSync currently requires POSIX');
     if (args.length > 4095) unsupported('Too many subprocess arguments');
     args = args.map(value => string(value, 'Argument'));
     for (const key of Object.keys(options)) {

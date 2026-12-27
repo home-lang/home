@@ -3632,6 +3632,12 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     'aes-128-cbc': { keyLen: 16, ivLen: 16, kind: 'cbc', aead: false },
     'aes-192-cbc': { keyLen: 24, ivLen: 16, kind: 'cbc', aead: false },
     'aes-256-cbc': { keyLen: 32, ivLen: 16, kind: 'cbc', aead: false },
+    'aes128': { keyLen: 16, ivLen: 16, kind: 'cbc', aead: false },
+    'aes192': { keyLen: 24, ivLen: 16, kind: 'cbc', aead: false },
+    'aes256': { keyLen: 32, ivLen: 16, kind: 'cbc', aead: false },
+    'aes-128': { keyLen: 16, ivLen: 16, kind: 'cbc', aead: false },
+    'aes-192': { keyLen: 24, ivLen: 16, kind: 'cbc', aead: false },
+    'aes-256': { keyLen: 32, ivLen: 16, kind: 'cbc', aead: false },
     'aes-128-ecb': { keyLen: 16, ivLen: 0, kind: 'ecb', aead: false },
     'aes-192-ecb': { keyLen: 24, ivLen: 0, kind: 'ecb', aead: false },
     'aes-256-ecb': { keyLen: 32, ivLen: 0, kind: 'ecb', aead: false },
@@ -3639,6 +3645,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     'aes-192-ctr': { keyLen: 24, ivLen: 16, kind: 'ctr', aead: false },
     'aes-256-ctr': { keyLen: 32, ivLen: 16, kind: 'ctr', aead: false },
     'des-ede3-cbc': { keyLen: 24, ivLen: 8, kind: 'des3', aead: false },
+    'des3': { keyLen: 24, ivLen: 8, kind: 'des3', aead: false },
   };
   function normCipherEnc(enc) {
     if (enc === undefined || enc === null || enc === 'buffer') return null;
@@ -4995,6 +5002,15 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
 
     cryptoApi.generateKeyPairSync = function generateKeyPairSync(type, options = {}) {
       const kind = String(type).toLowerCase();
+      const wantsJwk = Boolean(
+        (options && options.publicKeyEncoding && options.publicKeyEncoding.format === 'jwk') ||
+        (options && options.privateKeyEncoding && options.privateKeyEncoding.format === 'jwk')
+      );
+      if (kind === 'dsa' && wantsJwk) {
+        const e = new Error('Unsupported JWK Key Type.');
+        e.code = 'ERR_CRYPTO_JWK_UNSUPPORTED_KEY_TYPE';
+        throw e;
+      }
       if (kind === 'ed25519') {
         const pair = nativeEd25519(0);
         if (!(pair instanceof Uint8Array) || pair.byteLength !== 64) throw new Error('Ed25519 key generation failed');
@@ -5017,6 +5033,16 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         };
       }
       if (kind === 'ec') {
+        if (wantsJwk) {
+          const nc = String((options && options.namedCurve) || '');
+          const ncLower = nc.toLowerCase();
+          const jwkCurves = new Set(['p-256', 'prime256v1', 'secp256r1', 'p-384', 'secp384r1', 'p-521', 'secp521r1', 'secp256k1']);
+          if (!jwkCurves.has(ncLower)) {
+            const e = new Error(`Unsupported JWK EC curve: ${nc}.`);
+            e.code = 'ERR_CRYPTO_JWK_UNSUPPORTED_CURVE';
+            throw e;
+          }
+        }
         if (typeof nativeEcdsa !== 'function') throw new Error('Native ECDSA unavailable');
         const curve = resolveEcCurve(options && options.namedCurve);
         if (!curve) throw new Error(`Unsupported EC namedCurve: ${String(options && options.namedCurve)}`);
