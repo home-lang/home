@@ -116,19 +116,23 @@ pub const KLV = struct {
         var key: UniversalLabel = undefined;
         @memcpy(&key, data[0..16]);
 
-        // Parse BER length
+        // Parse BER length with checked usize arithmetic
         const length_result = parseBerLength(data[16..]) orelse return null;
+        const val_len = std.math.cast(usize, length_result.value) orelse return null;
+        const value_offset = std.math.add(usize, 16, length_result.bytes_read) catch return null;
+        const total_size = std.math.add(usize, value_offset, val_len) catch return null;
 
         return KLV{
             .key = key,
             .length = length_result.value,
-            .value_offset = 16 + length_result.bytes_read,
-            .total_size = 16 + length_result.bytes_read + @as(usize, @intCast(length_result.value)),
+            .value_offset = value_offset,
+            .total_size = total_size,
         };
     }
 
     pub fn getValue(self: *const KLV, data: []const u8) ?[]const u8 {
-        const end = self.value_offset + @as(usize, @intCast(self.length));
+        const val_len = std.math.cast(usize, self.length) orelse return null;
+        const end = std.math.add(usize, self.value_offset, val_len) catch return null;
         if (end > data.len) return null;
         return data[self.value_offset..end];
     }
@@ -183,7 +187,7 @@ pub const PartitionPack = struct {
     essence_containers: []UniversalLabel,
 
     pub fn parse(data: []const u8, allocator: Allocator) ?PartitionPack {
-        if (data.len < 88) return null;
+        if (data.len < 97) return null;
 
         // Determine partition type from key byte 13
         const partition_type: PartitionType = switch (data[13]) {
@@ -194,7 +198,7 @@ pub const PartitionPack = struct {
         };
 
         // Parse partition pack values
-        const status: PartitionStatus = @enumFromInt(data[16]);
+        const status = std.enums.fromInt(PartitionStatus, data[16]) orelse return null;
         const major = std.mem.readInt(u16, data[17..19], .big);
         const minor = std.mem.readInt(u16, data[19..21], .big);
         const kag = std.mem.readInt(u32, data[21..25], .big);
@@ -440,10 +444,15 @@ pub const MxfDemuxer = struct {
 
     fn parsePartitions(self: *MxfDemuxer) void {
         var body_list = std.ArrayList(PartitionPack).init(self.allocator);
+        errdefer {
+            for (body_list.items) |*bp| bp.deinit(self.allocator);
+            body_list.deinit();
+        }
         var offset: usize = 0;
 
         while (offset < self.data.len) {
             const klv = KLV.parse(self.data[offset..]) orelse break;
+            if (klv.total_size == 0) break;
 
             // Check if this is a partition pack
             if (isPartitionPackKey(&klv.key)) {
@@ -453,20 +462,23 @@ pub const MxfDemuxer = struct {
                 @memcpy(full_data[0..16], &klv.key);
                 @memcpy(full_data[16..], value);
 
-                if (PartitionPack.parse(full_data, self.allocator)) |partition| {
+                if (PartitionPack.parse(full_data, self.allocator)) |partition_val| {
+                    var partition = partition_val;
                     switch (partition.partition_type) {
                         .header => {
                             if (self.header_partition) |*old| {
                                 old.deinit(self.allocator);
                             }
                             self.header_partition = partition;
-                            // Essence follows header metadata
-                            self.essence_offset = offset + klv.total_size +
-                                @as(usize, @intCast(partition.header_byte_count)) +
-                                @as(usize, @intCast(partition.index_byte_count));
+                            // Essence follows header metadata (checked usize arithmetic)
+                            const hdr_bytes = std.math.cast(usize, partition.header_byte_count) orelse self.data.len;
+                            const idx_bytes = std.math.cast(usize, partition.index_byte_count) orelse self.data.len;
+                            self.essence_offset = offset +| klv.total_size +| hdr_bytes +| idx_bytes;
                         },
                         .body => {
-                            body_list.append(partition) catch {};
+                            body_list.append(partition) catch {
+                                partition.deinit(self.allocator);
+                            };
                         },
                         .footer => {
                             if (self.footer_partition) |*old| {
@@ -474,15 +486,21 @@ pub const MxfDemuxer = struct {
                             }
                             self.footer_partition = partition;
                         },
-                        .unknown => {},
+                        .unknown => {
+                            partition.deinit(self.allocator);
+                        },
                     }
                 }
             }
 
-            offset += klv.total_size;
+            offset = std.math.add(usize, offset, klv.total_size) catch break;
         }
 
-        self.body_partitions = body_list.toOwnedSlice() catch &[_]PartitionPack{};
+        self.body_partitions = body_list.toOwnedSlice() catch blk: {
+            for (body_list.items) |*bp| bp.deinit(self.allocator);
+            body_list.deinit();
+            break :blk &[_]PartitionPack{};
+        };
     }
 
     fn parseMetadata(self: *MxfDemuxer) void {
@@ -520,13 +538,16 @@ pub const MxfDemuxer = struct {
     pub fn getEssenceFrame(self: *MxfDemuxer, frame_index: u64) ?[]const u8 {
         // Use index table if available
         for (self.index_segments) |segment| {
-            if (frame_index >= @as(u64, @intCast(segment.index_start_position)) and
-                frame_index < @as(u64, @intCast(segment.index_start_position + segment.index_duration)))
-            {
-                const local_index = frame_index - @as(u64, @intCast(segment.index_start_position));
+            if (segment.index_start_position < 0 or segment.index_duration < 0) continue;
+            const start_pos: u64 = @intCast(segment.index_start_position);
+            const dur: u64 = @intCast(segment.index_duration);
+            const end_pos = std.math.add(u64, start_pos, dur) catch continue;
+            if (frame_index >= start_pos and frame_index < end_pos) {
+                const local_index = frame_index - start_pos;
                 if (local_index < segment.entries.len) {
                     const entry = segment.entries[local_index];
-                    const offset = self.essence_offset + @as(usize, @intCast(entry.stream_offset));
+                    const stream_off = std.math.cast(usize, entry.stream_offset) orelse return null;
+                    const offset = std.math.add(usize, self.essence_offset, stream_off) catch return null;
 
                     // Parse KLV at offset
                     if (offset < self.data.len) {
@@ -543,10 +564,12 @@ pub const MxfDemuxer = struct {
     /// Check if frame is a keyframe
     pub fn isKeyframe(self: *MxfDemuxer, frame_index: u64) bool {
         for (self.index_segments) |segment| {
-            if (frame_index >= @as(u64, @intCast(segment.index_start_position)) and
-                frame_index < @as(u64, @intCast(segment.index_start_position + segment.index_duration)))
-            {
-                const local_index = frame_index - @as(u64, @intCast(segment.index_start_position));
+            if (segment.index_start_position < 0 or segment.index_duration < 0) continue;
+            const start_pos: u64 = @intCast(segment.index_start_position);
+            const dur: u64 = @intCast(segment.index_duration);
+            const end_pos = std.math.add(u64, start_pos, dur) catch continue;
+            if (frame_index >= start_pos and frame_index < end_pos) {
+                const local_index = frame_index - start_pos;
                 if (local_index < segment.entries.len) {
                     return segment.entries[local_index].isKeyframe();
                 }

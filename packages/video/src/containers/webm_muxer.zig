@@ -177,13 +177,18 @@ pub const WebMMuxer = struct {
     }
 
     pub fn addFrame(self: *Self, track_number: u32, timestamp: u64, data: []const u8, is_keyframe: bool) !void {
-        // Start new cluster if needed
-        if (self.clusters.items.len == 0 or
-            timestamp - self.cluster_timestamp >= self.cluster_max_duration) {
+        // Start new cluster if empty, timestamp went backwards beyond i16 range,
+        // exceeded cluster_max_duration, or exceeded i16 positive offset limit (32767).
+        const need_new_cluster = self.clusters.items.len == 0 or
+            timestamp < self.cluster_timestamp or
+            (timestamp - self.cluster_timestamp) >= self.cluster_max_duration or
+            (timestamp - self.cluster_timestamp) > std.math.maxInt(i16);
+        if (need_new_cluster) {
             try self.startNewCluster(timestamp);
         }
 
-        const timestamp_offset: i16 = @intCast(@as(i64, @intCast(timestamp)) - @as(i64, @intCast(self.cluster_timestamp)));
+        const delta_u64 = timestamp - self.cluster_timestamp;
+        const timestamp_offset: i16 = @intCast(delta_u64);
 
         const flags: u8 = if (is_keyframe) 0x80 else 0x00; // Bit 7 = keyframe
 
@@ -197,7 +202,7 @@ pub const WebMMuxer = struct {
     }
 
     fn startNewCluster(self: *Self, timestamp: u64) !void {
-        var cluster = ClusterData{
+        const cluster = ClusterData{
             .timestamp = timestamp,
             .blocks = std.ArrayList(BlockData).init(self.allocator),
         };
@@ -213,10 +218,11 @@ pub const WebMMuxer = struct {
         // Write EBML header
         try self.writeEBMLHeader(&output);
 
-        // Write Segment
-        const segment_start = output.items.len;
-        try self.writeElementID(&output, Segment.ID);
-        try self.writeVInt(&output, 0); // Unknown size (will patch if not streaming)
+        // Write Segment (8-byte unknown-size VINT `0x01FFFFFFFFFFFFFF`, patched if not append_mode)
+        try writeElementID(&output, Segment.ID);
+        const segment_size_pos = output.items.len;
+        try output.writer().writeInt(u64, 0x01FFFFFFFFFFFFFF, .big);
+        const segment_body_start = output.items.len;
 
         // Segment Info
         try self.writeSegmentInfo(&output);
@@ -229,11 +235,12 @@ pub const WebMMuxer = struct {
             try self.writeCluster(&output, cluster);
         }
 
-        // Patch segment size if not in append mode
+        // Patch exact 8-byte VINT segment size when not in streaming append mode
         if (!self.append_mode) {
-            const segment_size = output.items.len - segment_start - 8; // 4 for ID, 4 for size field (approx)
-            // Note: Would need to properly encode EBML variable-length int
-            _ = segment_size;
+            const segment_body_size: u64 = output.items.len - segment_body_start;
+            if (segment_body_size < 0x00FFFFFFFFFFFFFF) {
+                std.mem.writeInt(u64, output.items[segment_size_pos..][0..8], 0x0100000000000000 | segment_body_size, .big);
+            }
         }
 
         return output.toOwnedSlice();
@@ -321,7 +328,7 @@ pub const WebMMuxer = struct {
 
                 try writeElementID(&info_data, Info.Duration);
                 try writeVInt(&info_data, 8);
-                try info_data.writer().writeAll(std.mem.asBytes(&duration_f64));
+                try info_data.writer().writeInt(u64, @bitCast(duration_f64), .big);
             }
         }
 
@@ -408,10 +415,10 @@ pub const WebMMuxer = struct {
         var audio_data = std.ArrayList(u8).init(output.allocator);
         defer audio_data.deinit();
 
-        // SamplingFrequency
+        // SamplingFrequency (EBML floats are big-endian IEEE-754)
         try writeElementID(&audio_data, Audio.SamplingFrequency);
         try writeVInt(&audio_data, 8);
-        try audio_data.writer().writeAll(std.mem.asBytes(&track_info.sample_rate));
+        try audio_data.writer().writeInt(u64, @bitCast(track_info.sample_rate), .big);
 
         // Channels
         try writeElementID(&audio_data, Audio.Channels);
@@ -447,14 +454,19 @@ pub const WebMMuxer = struct {
     fn writeSimpleBlock(output: *std.ArrayList(u8), block: *const BlockData) !void {
         try writeElementID(output, Cluster.SimpleBlock);
 
-        // Calculate block size
-        const block_size = 1 + 2 + 1 + block.data.len; // track + timestamp + flags + data
+        // Encode track number as EBML VINT first so block_size is exact.
+        var track_vint = std.ArrayList(u8).init(output.allocator);
+        defer track_vint.deinit();
+        try writeVInt(&track_vint, block.track_number);
+
+        // Calculate block size: track_vint + timestamp(2) + flags(1) + payload
+        const block_size = track_vint.items.len + 2 + 1 + block.data.len;
         try writeVInt(output, block_size);
 
-        // Track number (variable length)
-        try output.writer().writeByte(@intCast(block.track_number));
+        // Track number (EBML VINT)
+        try output.appendSlice(track_vint.items);
 
-        // Timestamp offset (signed 16-bit)
+        // Timestamp offset (signed 16-bit big-endian)
         try output.writer().writeInt(i16, block.timestamp_offset, .big);
 
         // Flags
@@ -465,40 +477,48 @@ pub const WebMMuxer = struct {
     }
 
     fn writeElementID(output: *std.ArrayList(u8), id: u32) !void {
-        // Determine EBML element ID encoding (variable length)
-        if (id <= 0x7F) {
+        // EBML element IDs already include their VINT width marker bit; write raw bytes by width.
+        if (id <= 0xFF) {
             try output.writer().writeByte(@intCast(id));
-        } else if (id <= 0x3FFF) {
-            try output.writer().writeInt(u16, @intCast(id | 0x4000), .big);
-        } else if (id <= 0x1FFFFF) {
-            const b1: u8 = @intCast((id >> 16) | 0x20);
-            const b2: u8 = @intCast((id >> 8) & 0xFF);
-            const b3: u8 = @intCast(id & 0xFF);
-            try output.writer().writeByte(b1);
-            try output.writer().writeByte(b2);
-            try output.writer().writeByte(b3);
+        } else if (id <= 0xFFFF) {
+            try output.writer().writeInt(u16, @intCast(id), .big);
+        } else if (id <= 0xFFFFFF) {
+            try output.writer().writeByte(@intCast((id >> 16) & 0xFF));
+            try output.writer().writeByte(@intCast((id >> 8) & 0xFF));
+            try output.writer().writeByte(@intCast(id & 0xFF));
         } else {
             try output.writer().writeInt(u32, id, .big);
         }
     }
 
     fn writeVInt(output: *std.ArrayList(u8), value: usize) !void {
-        // EBML variable-length integer encoding
-        if (value < 127) {
-            try output.writer().writeByte(@as(u8, @intCast(value)) | 0x80);
-        } else if (value < 16383) {
-            try output.writer().writeByte(@as(u8, @intCast((value >> 8))) | 0x40);
-            try output.writer().writeByte(@as(u8, @intCast(value & 0xFF)));
-        } else if (value < 2097151) {
-            try output.writer().writeByte(@as(u8, @intCast((value >> 16))) | 0x20);
-            try output.writer().writeByte(@as(u8, @intCast((value >> 8) & 0xFF)));
-            try output.writer().writeByte(@as(u8, @intCast(value & 0xFF)));
+        // EBML variable-length integer encoding (1..8 bytes; all-1s data value is reserved for unknown size)
+        const v: u64 = value;
+        if (v < 0x7F) {
+            try output.writer().writeByte(@as(u8, @intCast(v)) | 0x80);
+        } else if (v < 0x3FFF) {
+            try output.writer().writeInt(u16, @as(u16, @intCast(v)) | 0x4000, .big);
+        } else if (v < 0x1FFFFF) {
+            try output.writer().writeByte(@as(u8, @intCast(v >> 16)) | 0x20);
+            try output.writer().writeByte(@intCast((v >> 8) & 0xFF));
+            try output.writer().writeByte(@intCast(v & 0xFF));
+        } else if (v < 0x0FFFFFFF) {
+            try output.writer().writeInt(u32, @as(u32, @intCast(v)) | 0x10000000, .big);
+        } else if (v < 0x07FFFFFFFF) {
+            try output.writer().writeByte(@as(u8, @intCast(v >> 32)) | 0x08);
+            try output.writer().writeInt(u32, @truncate(v), .big);
+        } else if (v < 0x03FFFFFFFFFF) {
+            try output.writer().writeByte(@as(u8, @intCast(v >> 40)) | 0x04);
+            try output.writer().writeByte(@intCast((v >> 32) & 0xFF));
+            try output.writer().writeInt(u32, @truncate(v), .big);
+        } else if (v < 0x01FFFFFFFFFFFF) {
+            try output.writer().writeByte(@as(u8, @intCast(v >> 48)) | 0x02);
+            try output.writer().writeInt(u16, @truncate(v >> 32), .big);
+            try output.writer().writeInt(u32, @truncate(v), .big);
+        } else if (v < 0x00FFFFFFFFFFFFFF) {
+            try output.writer().writeInt(u64, v | 0x0100000000000000, .big);
         } else {
-            // Full 4-byte encoding
-            try output.writer().writeByte(@as(u8, @intCast((value >> 24))) | 0x10);
-            try output.writer().writeByte(@as(u8, @intCast((value >> 16) & 0xFF)));
-            try output.writer().writeByte(@as(u8, @intCast((value >> 8) & 0xFF)));
-            try output.writer().writeByte(@as(u8, @intCast(value & 0xFF)));
+            return error.VIntOverflow;
         }
     }
 };

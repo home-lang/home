@@ -260,45 +260,46 @@ pub const Scte35Parser = struct {
             return error.UnsupportedProtocolVersion;
         }
 
+        // ANSI/SCTE 35 Table 5: encrypted_packet(1) + encryption_algorithm(6) + pts_adjustment(33) = 40 bits (5 bytes)
         const flags2 = try r.readByte();
         section.encrypted_packet = (flags2 & 0x80) != 0;
         section.encryption_algorithm = @truncate((flags2 & 0x7E) >> 1);
-
-        // Read PTS adjustment (33 bits)
-        const pts_bytes = try r.readInt(u64, .big);
-        section.pts_adjustment = @truncate((pts_bytes >> 31) & 0x1FFFFFFFF);
+        const pts_low32 = try r.readInt(u32, .big);
+        section.pts_adjustment = (@as(u33, flags2 & 0x01) << 32) | @as(u33, pts_low32);
 
         section.cw_index = try r.readByte();
 
-        const tier_bytes = try r.readInt(u16, .big);
-        section.tier = @truncate(tier_bytes & 0x0FFF);
-
-        const cmd_len_bytes = try r.readInt(u16, .big);
-        section.splice_command_length = @truncate(cmd_len_bytes & 0x0FFF);
+        // tier(12) + splice_command_length(12) = 24 bits (3 bytes)
+        const tier_cmd_b0 = try r.readByte();
+        const tier_cmd_b1 = try r.readByte();
+        const tier_cmd_b2 = try r.readByte();
+        section.tier = (@as(u12, tier_cmd_b0) << 4) | @as(u12, tier_cmd_b1 >> 4);
+        section.splice_command_length = (@as(u12, tier_cmd_b1 & 0x0F) << 8) | @as(u12, tier_cmd_b2);
 
         const cmd_type_byte = try r.readByte();
-        section.splice_command_type = @enumFromInt(cmd_type_byte);
+        section.splice_command_type = std.enums.fromInt(Scte35.CommandType, cmd_type_byte) orelse return error.InvalidCommandType;
 
-        // Parse command based on type
-        section.splice_command = try self.parseCommand(r, section.splice_command_type);
+        // Parse command based on type (passing declared command length for private_command bounds)
+        section.splice_command = try self.parseCommand(r, section.splice_command_type, section.splice_command_length);
         errdefer self.deinitCommand(&section.splice_command);
 
         section.descriptor_loop_length = try r.readInt(u16, .big);
 
-        // Parse descriptors
+        // Parse descriptors (use usize byte counter to avoid u16 overflow)
         var descriptors: std.ArrayList(Scte35.SpliceDescriptor) = .empty;
         errdefer {
             for (descriptors.items) |*desc| self.deinitDescriptor(desc);
             descriptors.deinit(self.allocator);
         }
-        var bytes_read: u16 = 0;
-        while (bytes_read < section.descriptor_loop_length) {
+        var bytes_read: usize = 0;
+        const loop_len: usize = section.descriptor_loop_length;
+        while (bytes_read < loop_len) {
             var desc = try self.parseDescriptor(r);
             descriptors.append(self.allocator, desc) catch |err| {
                 self.deinitDescriptor(&desc);
                 return err;
             };
-            bytes_read += 2 + desc.length; // tag + length + data
+            bytes_read += 2 + @as(usize, desc.length); // tag + length + data
         }
 
         section.crc_32 = try r.readInt(u32, .big);
@@ -307,14 +308,14 @@ pub const Scte35Parser = struct {
         return section;
     }
 
-    fn parseCommand(self: *Scte35Parser, r: anytype, cmd_type: Scte35.CommandType) !Scte35.SpliceCommand {
+    fn parseCommand(self: *Scte35Parser, r: anytype, cmd_type: Scte35.CommandType, cmd_len: u12) !Scte35.SpliceCommand {
         return switch (cmd_type) {
             .splice_null => .{ .splice_null = {} },
             .splice_insert => .{ .splice_insert = try self.parseSpliceInsert(r) },
             .time_signal => .{ .time_signal = try self.parseTimeSignal(r) },
             .bandwidth_reservation => .{ .bandwidth_reservation = {} },
             .splice_schedule => .{ .splice_schedule = try self.parseSpliceSchedule(r) },
-            .private_command => .{ .private_command = try self.parsePrivateCommand(r) },
+            .private_command => .{ .private_command = try self.parsePrivateCommand(r, cmd_len) },
         };
     }
 
@@ -357,6 +358,7 @@ pub const Scte35Parser = struct {
         if (!insert.program_splice_flag) {
             insert.component_count = try r.readByte();
             var components = try self.allocator.alloc(Scte35.ComponentSplice, insert.component_count);
+            errdefer self.allocator.free(components);
             for (0..insert.component_count) |i| {
                 components[i].component_tag = try r.readByte();
                 if (!insert.splice_immediate_flag) {
@@ -370,6 +372,7 @@ pub const Scte35Parser = struct {
             insert.component_count = 0;
             insert.components = &[_]Scte35.ComponentSplice{};
         }
+        errdefer if (insert.components.len > 0) self.allocator.free(insert.components);
 
         if (insert.duration_flag) {
             insert.break_duration = try self.parseBreakDuration(r);
@@ -386,12 +389,13 @@ pub const Scte35Parser = struct {
 
     fn parseSpliceTime(self: *Scte35Parser, r: anytype) !Scte35.SpliceTime {
         _ = self;
+        // ANSI/SCTE 35 Table 14: time_specified_flag(1) + reserved(6) + pts_time(33) = 40 bits (5 bytes) when specified
         const flags = try r.readByte();
         const time_specified = (flags & 0x80) != 0;
 
         if (time_specified) {
-            const pts_bytes = try r.readInt(u64, .big);
-            const pts: u33 = @truncate((pts_bytes >> 31) & 0x1FFFFFFFF);
+            const pts_low32 = try r.readInt(u32, .big);
+            const pts: u33 = (@as(u33, flags & 0x01) << 32) | @as(u33, pts_low32);
             return .{ .time_specified_flag = true, .pts_time = pts };
         } else {
             return .{ .time_specified_flag = false, .pts_time = 0 };
@@ -400,9 +404,11 @@ pub const Scte35Parser = struct {
 
     fn parseBreakDuration(self: *Scte35Parser, r: anytype) !Scte35.BreakDuration {
         _ = self;
-        const duration_bytes = try r.readInt(u64, .big);
-        const auto_return = (duration_bytes & 0x8000000000) != 0;
-        const duration: u33 = @truncate((duration_bytes >> 31) & 0x1FFFFFFFF);
+        // ANSI/SCTE 35 Table 15: auto_return(1) + reserved(6) + duration(33) = 40 bits (5 bytes)
+        const flags = try r.readByte();
+        const dur_low32 = try r.readInt(u32, .big);
+        const auto_return = (flags & 0x80) != 0;
+        const duration: u33 = (@as(u33, flags & 0x01) << 32) | @as(u33, dur_low32);
 
         return .{
             .auto_return = auto_return,
@@ -419,8 +425,16 @@ pub const Scte35Parser = struct {
     fn parseSpliceSchedule(self: *Scte35Parser, r: anytype) !Scte35.SpliceSchedule {
         const splice_count = try r.readByte();
         var events = try self.allocator.alloc(Scte35.ScheduledEvent, splice_count);
+        var initialized: usize = 0;
+        errdefer {
+            for (events[0..initialized]) |ev| {
+                if (ev.components.len > 0) self.allocator.free(ev.components);
+            }
+            self.allocator.free(events);
+        }
 
         for (0..splice_count) |i| {
+            events[i].components = &[_]Scte35.ComponentSplice{};
             events[i].splice_event_id = try r.readInt(u32, .big);
             const flags = try r.readByte();
             events[i].splice_event_cancel_indicator = (flags & 0x80) != 0;
@@ -436,6 +450,7 @@ pub const Scte35Parser = struct {
                 if (!events[i].program_splice_flag) {
                     events[i].component_count = try r.readByte();
                     var components = try self.allocator.alloc(Scte35.ComponentSplice, events[i].component_count);
+                    errdefer self.allocator.free(components);
                     for (0..events[i].component_count) |j| {
                         components[j].component_tag = try r.readByte();
                         components[j].splice_time = try self.parseSpliceTime(r);
@@ -445,6 +460,7 @@ pub const Scte35Parser = struct {
                     events[i].component_count = 0;
                     events[i].components = &[_]Scte35.ComponentSplice{};
                 }
+                errdefer if (events[i].components.len > 0) self.allocator.free(events[i].components);
 
                 if (events[i].duration_flag) {
                     events[i].break_duration = try self.parseBreakDuration(r);
@@ -468,6 +484,7 @@ pub const Scte35Parser = struct {
                 events[i].avail_num = 0;
                 events[i].avails_expected = 0;
             }
+            initialized = i + 1;
         }
 
         return .{
@@ -476,19 +493,24 @@ pub const Scte35Parser = struct {
         };
     }
 
-    fn parsePrivateCommand(self: *Scte35Parser, r: anytype) !Scte35.PrivateCommand {
+    fn parsePrivateCommand(self: *Scte35Parser, r: anytype, cmd_len: u12) !Scte35.PrivateCommand {
         const identifier = try r.readInt(u32, .big);
-        // Read remaining bytes as private data
-        var bytes: std.ArrayList(u8) = .empty;
-        errdefer bytes.deinit(self.allocator);
-        while (true) {
-            const byte = r.readByte() catch break;
-            try bytes.append(self.allocator, byte);
+        // Bound private_bytes by declared `splice_command_length` (when != 0xFFF unspecified)
+        // so we never consume the following descriptor_loop_length and CRC-32.
+        if (cmd_len != 0xFFF) {
+            if (cmd_len < 4) return error.InvalidCommandLength;
+            const payload_len: usize = @as(usize, cmd_len) - 4;
+            const buf = try self.allocator.alloc(u8, payload_len);
+            errdefer self.allocator.free(buf);
+            try r.readNoEof(buf);
+            return .{
+                .identifier = identifier,
+                .private_bytes = buf,
+            };
         }
-
         return .{
             .identifier = identifier,
-            .private_bytes = try bytes.toOwnedSlice(self.allocator),
+            .private_bytes = &[_]u8{},
         };
     }
 
@@ -497,7 +519,7 @@ pub const Scte35Parser = struct {
         const length = try r.readByte();
         const identifier = try r.readInt(u32, .big);
 
-        const tag: Scte35.DescriptorTag = @enumFromInt(tag_byte);
+        const tag = std.enums.fromInt(Scte35.DescriptorTag, tag_byte) orelse return error.InvalidDescriptorTag;
 
         const data = switch (tag) {
             .segmentation_descriptor => Scte35.DescriptorData{
@@ -513,7 +535,7 @@ pub const Scte35Parser = struct {
                 const dtmf_count = @as(u8, @truncate(preroll & 0x07));
                 const chars = try self.allocator.alloc(u8, dtmf_count);
                 errdefer self.allocator.free(chars);
-                _ = try r.readAll(chars);
+                try r.readNoEof(chars);
                 break :blk Scte35.DescriptorData{
                     .dtmf_descriptor = .{
                         .preroll = preroll >> 3,
@@ -535,7 +557,7 @@ pub const Scte35Parser = struct {
                 errdefer self.allocator.free(components);
                 for (0..audio_count) |i| {
                     components[i].component_tag = try r.readByte();
-                    _ = try r.readAll(&components[i].iso_code);
+                    try r.readNoEof(&components[i].iso_code);
                     const flags = try r.readByte();
                     components[i].bit_stream_mode = @truncate(flags >> 5);
                     components[i].num_channels = @truncate((flags >> 1) & 0x0F);
@@ -613,8 +635,10 @@ pub const Scte35Parser = struct {
             errdefer self.allocator.free(components);
             for (0..desc.component_count) |i| {
                 components[i].component_tag = try r.readByte();
-                const pts_bytes = try r.readInt(u64, .big);
-                components[i].pts_offset = @truncate((pts_bytes >> 31) & 0x1FFFFFFFF);
+                // ANSI/SCTE 35 Table 19: reserved(7) + pts_offset(33) = 40 bits (5 bytes)
+                const pts_hi = try r.readByte();
+                const pts_lo = try r.readInt(u32, .big);
+                components[i].pts_offset = (@as(u33, pts_hi & 0x01) << 32) | @as(u33, pts_lo);
             }
             desc.components = components;
         } else {
@@ -634,11 +658,11 @@ pub const Scte35Parser = struct {
 
         const upid = try self.allocator.alloc(u8, desc.segmentation_upid_length);
         errdefer self.allocator.free(upid);
-        _ = try r.readAll(upid);
+        try r.readNoEof(upid);
         desc.segmentation_upid = upid;
 
         const type_id = try r.readByte();
-        desc.segmentation_type_id = @enumFromInt(type_id);
+        desc.segmentation_type_id = std.enums.fromInt(Scte35.SegmentationType, type_id) orelse return error.InvalidSegmentationType;
 
         desc.segment_num = try r.readByte();
         desc.segments_expected = try r.readByte();

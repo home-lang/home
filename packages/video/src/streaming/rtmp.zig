@@ -234,6 +234,7 @@ pub const RtmpHandshake = struct {
 pub const ChunkStream = struct {
     chunk_stream_id: u32,
     last_header: ChunkMessageHeader = .{},
+    last_had_extended_timestamp: bool = false,
     buffer: std.ArrayList(u8),
     bytes_read: u32 = 0,
 
@@ -292,6 +293,7 @@ pub const RtmpConnection = struct {
     /// Decode RTMP chunks from stream
     pub fn decodeChunk(self: *RtmpConnection, data: []const u8) !?RtmpMessage {
         if (data.len < 1) return null;
+        if (self.peer_chunk_size == 0) return error.InvalidChunkSize;
 
         // Parse basic header
         const basic_result = ChunkBasicHeader.decode(data) orelse return null;
@@ -301,6 +303,7 @@ pub const RtmpConnection = struct {
 
         // Parse message header based on format
         var header = stream.last_header;
+        var ts_is_delta = false;
         const extended_timestamp: bool = switch (basic_result.header.format) {
             .type_0 => blk: {
                 if (offset + 11 > data.len) return null;
@@ -330,7 +333,6 @@ pub const RtmpConnection = struct {
                 const ts_delta = (@as(u32, ts_bytes[0]) << 16) |
                     (@as(u32, ts_bytes[1]) << 8) |
                     @as(u32, ts_bytes[2]);
-                header.timestamp +%= ts_delta;
                 offset += 3;
 
                 const len_bytes = data[offset .. offset + 3];
@@ -342,7 +344,12 @@ pub const RtmpConnection = struct {
                 header.message_type_id = data[offset];
                 offset += 1;
 
-                break :blk ts_delta == 0xFFFFFF;
+                if (ts_delta == 0xFFFFFF) {
+                    ts_is_delta = true;
+                    break :blk true;
+                }
+                header.timestamp +%= ts_delta;
+                break :blk false;
             },
             .type_2 => blk: {
                 if (offset + 3 > data.len) return null;
@@ -350,20 +357,30 @@ pub const RtmpConnection = struct {
                 const ts_delta = (@as(u32, ts_bytes[0]) << 16) |
                     (@as(u32, ts_bytes[1]) << 8) |
                     @as(u32, ts_bytes[2]);
-                header.timestamp +%= ts_delta;
                 offset += 3;
 
-                break :blk ts_delta == 0xFFFFFF;
+                if (ts_delta == 0xFFFFFF) {
+                    ts_is_delta = true;
+                    break :blk true;
+                }
+                header.timestamp +%= ts_delta;
+                break :blk false;
             },
-            .type_3 => false, // Use previous header
+            .type_3 => stream.last_had_extended_timestamp, // Per RTMP spec, type 3 carries ext-ts iff previous header did
         };
 
-        // Read extended timestamp if present
+        // Read extended timestamp if present (type 0 = absolute; type 1/2 = delta; type 3 = continuation repeat)
         if (extended_timestamp) {
             if (offset + 4 > data.len) return null;
-            header.timestamp = std.mem.readInt(u32, data[offset .. offset + 4], .big);
+            const ext_ts = std.mem.readInt(u32, data[offset .. offset + 4], .big);
             offset += 4;
+            if (basic_result.header.format == .type_0) {
+                header.timestamp = ext_ts;
+            } else if (ts_is_delta) {
+                header.timestamp +%= ext_ts;
+            }
         }
+        stream.last_had_extended_timestamp = extended_timestamp;
 
         // A non-continuation header starts a new message; reset any partial prior buffer
         // so `header.message_length - stream.bytes_read` can never underflow.
@@ -443,6 +460,7 @@ pub const Amf0Value = union(enum) {
     }
 
     pub fn encodeNull(out: []u8) usize {
+        if (out.len < 1) return 0;
         out[0] = @intFromEnum(Amf0Type.null);
         return 1;
     }
@@ -494,12 +512,21 @@ pub const RtmpUrl = struct {
             const app = remaining[0..app_end];
             const stream_name = remaining[app_end + 1 ..];
 
+            const scheme_dup = try allocator.dupe(u8, scheme);
+            errdefer allocator.free(scheme_dup);
+            const host_dup = try allocator.dupe(u8, host);
+            errdefer allocator.free(host_dup);
+            const app_dup = try allocator.dupe(u8, app);
+            errdefer allocator.free(app_dup);
+            const stream_dup = try allocator.dupe(u8, stream_name);
+            errdefer allocator.free(stream_dup);
+
             return RtmpUrl{
-                .scheme = try allocator.dupe(u8, scheme),
-                .host = try allocator.dupe(u8, host),
+                .scheme = scheme_dup,
+                .host = host_dup,
                 .port = port,
-                .app = try allocator.dupe(u8, app),
-                .stream_name = try allocator.dupe(u8, stream_name),
+                .app = app_dup,
+                .stream_name = stream_dup,
             };
         }
 

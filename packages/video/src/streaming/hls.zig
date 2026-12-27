@@ -327,14 +327,24 @@ pub const Playlist = struct {
             } else if (std.mem.eql(u8, attr.key, "FRAME-RATE")) {
                 variant.frame_rate = std.fmt.parseFloat(f32, attr.value) catch null;
             } else if (std.mem.eql(u8, attr.key, "CODECS")) {
+                if (variant.codecs) |old| self.allocator.free(old);
+                variant.codecs = null;
                 variant.codecs = try self.allocator.dupe(u8, attr.value);
             } else if (std.mem.eql(u8, attr.key, "AUDIO")) {
+                if (variant.audio) |old| self.allocator.free(old);
+                variant.audio = null;
                 variant.audio = try self.allocator.dupe(u8, attr.value);
             } else if (std.mem.eql(u8, attr.key, "VIDEO")) {
+                if (variant.video) |old| self.allocator.free(old);
+                variant.video = null;
                 variant.video = try self.allocator.dupe(u8, attr.value);
             } else if (std.mem.eql(u8, attr.key, "SUBTITLES")) {
+                if (variant.subtitles) |old| self.allocator.free(old);
+                variant.subtitles = null;
                 variant.subtitles = try self.allocator.dupe(u8, attr.value);
             } else if (std.mem.eql(u8, attr.key, "CLOSED-CAPTIONS")) {
+                if (variant.closed_captions) |old| self.allocator.free(old);
+                variant.closed_captions = null;
                 variant.closed_captions = try self.allocator.dupe(u8, attr.value);
             }
         }
@@ -424,6 +434,7 @@ pub const Playlist = struct {
             .key_format_versions = null,
             .allocator = self.allocator,
         };
+        errdefer key.deinit();
 
         var attr_iter = AttributeIterator.init(attrs);
         while (attr_iter.next()) |attr| {
@@ -433,12 +444,20 @@ pub const Playlist = struct {
                 else if (std.mem.eql(u8, attr.value, "SAMPLE-AES")) key.method = .sample_aes
                 else if (std.mem.eql(u8, attr.value, "SAMPLE-AES-CTR")) key.method = .sample_aes_ctr;
             } else if (std.mem.eql(u8, attr.key, "URI")) {
+                if (key.uri) |old| self.allocator.free(old);
+                key.uri = null;
                 key.uri = try self.allocator.dupe(u8, attr.value);
             } else if (std.mem.eql(u8, attr.key, "IV")) {
+                if (key.iv) |old| self.allocator.free(old);
+                key.iv = null;
                 key.iv = try self.allocator.dupe(u8, attr.value);
             } else if (std.mem.eql(u8, attr.key, "KEYFORMAT")) {
+                if (key.key_format) |old| self.allocator.free(old);
+                key.key_format = null;
                 key.key_format = try self.allocator.dupe(u8, attr.value);
             } else if (std.mem.eql(u8, attr.key, "KEYFORMATVERSIONS")) {
+                if (key.key_format_versions) |old| self.allocator.free(old);
+                key.key_format_versions = null;
                 key.key_format_versions = try self.allocator.dupe(u8, attr.value);
             }
         }

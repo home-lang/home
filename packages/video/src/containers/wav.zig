@@ -97,10 +97,11 @@ pub const WavHeader = struct {
 
     /// Get duration in seconds
     pub fn getDuration(self: Self) f64 {
+        if (self.sample_rate == 0) return 0.0;
         if (self.num_samples) |samples| {
             return @as(f64, @floatFromInt(samples)) / @as(f64, @floatFromInt(self.sample_rate));
         }
-
+        if (self.block_align == 0) return 0.0;
         const samples = self.data_size / @as(u32, self.block_align);
         return @as(f64, @floatFromInt(samples)) / @as(f64, @floatFromInt(self.sample_rate));
     }
@@ -108,6 +109,7 @@ pub const WavHeader = struct {
     /// Get total number of sample frames
     pub fn getTotalSamples(self: Self) u64 {
         if (self.num_samples) |samples| return samples;
+        if (self.block_align == 0) return 0;
         return self.data_size / @as(u32, self.block_align);
     }
 };
@@ -193,8 +195,10 @@ pub const WavReader = struct {
                 }
             }
 
-            // Move to next chunk (align to even boundary)
-            offset += 8 + ((chunk_size + 1) & ~@as(u32, 1));
+            // Move to next chunk (align to even boundary using checked usize math)
+            const aligned_size: usize = (@as(usize, chunk_size) + 1) & ~@as(usize, 1);
+            const step = std.math.add(usize, 8, aligned_size) catch break;
+            offset = std.math.add(usize, offset, step) catch break;
         }
 
         if (!found_fmt or !found_data) {
@@ -210,8 +214,17 @@ pub const WavReader = struct {
             return VideoError.InvalidSampleRate;
         }
 
-        if (header.getSampleFormat() == null) {
+        const sample_format = header.getSampleFormat() orelse {
             return VideoError.UnsupportedSampleFormat;
+        };
+
+        // Validate block_align matches sample layout and is non-zero so reads cannot divide by zero or overflow AudioFrame buffer.
+        const expected_frame_bytes = @as(usize, header.channels) * sample_format.bytesPerSample();
+        if (header.block_align == 0 or header.block_align != expected_frame_bytes) {
+            return VideoError.InvalidHeader;
+        }
+        if (header.data_offset > data.len or header.data_size > data.len - header.data_offset) {
+            header.data_size = @intCast(data.len -| header.data_offset);
         }
 
         return Self{
@@ -263,12 +276,13 @@ pub const WavReader = struct {
         );
         errdefer audio.deinit();
 
-        // Calculate byte offset
-        const bytes_per_sample = self.header.block_align;
-        const start_byte = self.header.data_offset + self.position * bytes_per_sample;
-        const bytes_to_read = @as(usize, samples_to_read) * bytes_per_sample;
+        // Calculate byte offset using checked usize arithmetic
+        const bytes_per_sample: usize = self.header.block_align;
+        const pos_bytes = std.math.mul(usize, std.math.cast(usize, self.position) orelse return VideoError.TruncatedData, bytes_per_sample) catch return VideoError.TruncatedData;
+        const start_byte = std.math.add(usize, self.header.data_offset, pos_bytes) catch return VideoError.TruncatedData;
+        const bytes_to_read = std.math.mul(usize, @as(usize, samples_to_read), bytes_per_sample) catch return VideoError.TruncatedData;
 
-        if (start_byte + bytes_to_read > self.data.len) {
+        if (bytes_to_read > audio.data.len or start_byte > self.data.len or bytes_to_read > self.data.len - start_byte) {
             return VideoError.TruncatedData;
         }
 
@@ -296,7 +310,13 @@ pub const WavReader = struct {
 
     /// Seek to timestamp
     pub fn seekToTime(self: *Self, timestamp: Timestamp) !void {
-        const sample_pos = @as(u64, @intFromFloat(timestamp.toSeconds() * @as(f64, @floatFromInt(self.header.sample_rate))));
+        const secs = timestamp.toSeconds();
+        if (!std.math.isFinite(secs) or secs < 0.0) return VideoError.SeekOutOfRange;
+        const pos_f = secs * @as(f64, @floatFromInt(self.header.sample_rate));
+        if (!std.math.isFinite(pos_f) or pos_f < 0.0 or pos_f >= 18446744073709551616.0) {
+            return VideoError.SeekOutOfRange;
+        }
+        const sample_pos: u64 = @intFromFloat(pos_f);
         try self.seek(sample_pos);
     }
 

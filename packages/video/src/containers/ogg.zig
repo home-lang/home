@@ -97,7 +97,7 @@ pub const VorbisInfo = struct {
     blocksize_1: u8,
 
     pub fn parse(data: []const u8) !VorbisInfo {
-        if (data.len < 23) return VideoError.TruncatedData;
+        if (data.len < 30) return VideoError.TruncatedData;
         if (data[0] != 1 or !std.mem.eql(u8, data[1..7], "vorbis")) {
             return VideoError.InvalidHeader;
         }
@@ -138,6 +138,7 @@ pub const OggReader = struct {
             .streams = .empty,
             .allocator = allocator,
         };
+        errdefer self.deinit();
 
         // Scan for streams
         try self.scanStreams();
@@ -207,9 +208,10 @@ pub const OggReader = struct {
 
     /// Get page body data
     pub fn getPageBody(self: *const Self) ?[]const u8 {
+        if (self.pos >= self.data.len) return null;
         const page = readPageHeader(self.data[self.pos..]) catch return null;
-        const body_start = self.pos + page.header_size;
-        const body_end = body_start + page.body_size;
+        const body_start = std.math.add(usize, self.pos, page.header_size) catch return null;
+        const body_end = std.math.add(usize, body_start, page.body_size) catch return null;
         if (body_end > self.data.len) return null;
         return self.data[body_start..body_end];
     }
@@ -296,25 +298,59 @@ pub const OggWriter = struct {
         return serial;
     }
 
-    /// Write a page
+    /// Write a page (RFC 3533: split payloads > 255*255 bytes across continuation pages,
+    /// and emit a trailing 0-length lacing entry when packet length is a multiple of 255).
     pub fn writePage(self: *Self, serial: u32, granule: u64, data: []const u8, flags: PageHeader.HeaderType) !void {
+        const MAX_SINGLE_PAGE_PAYLOAD: usize = 254 * 255; // leaves room for trailing 0 lacing byte if needed
+        if (data.len > MAX_SINGLE_PAGE_PAYLOAD) {
+            var offset: usize = 0;
+            while (offset < data.len) {
+                const is_first = (offset == 0);
+                const chunk_len = @min(MAX_SINGLE_PAGE_PAYLOAD, data.len - offset);
+                const is_last = (offset + chunk_len >= data.len);
+                var chunk_flags = flags;
+                chunk_flags.continuation = !is_first or flags.continuation;
+                chunk_flags.bos = is_first and flags.bos;
+                chunk_flags.eos = is_last and flags.eos;
+                const chunk_granule: u64 = if (is_last) granule else std.math.maxInt(u64);
+                try self.writeSinglePage(serial, chunk_granule, data[offset .. offset + chunk_len], chunk_flags, !is_last);
+                offset += chunk_len;
+            }
+            return;
+        }
+        try self.writeSinglePage(serial, granule, data, flags, false);
+    }
+
+    fn writeSinglePage(self: *Self, serial: u32, granule: u64, data: []const u8, flags: PageHeader.HeaderType, continues_next: bool) !void {
         // Calculate segment table
         var segment_count: u8 = 0;
-        var segment_table: [255]u8 = undefined;
+        var segment_table: [255]u8 = @splat(0);
         var remaining = data.len;
 
-        while (remaining > 0 and segment_count < 255) {
-            if (remaining >= 255) {
-                segment_table[segment_count] = 255;
-                remaining -= 255;
-            } else {
-                segment_table[segment_count] = @intCast(remaining);
-                remaining = 0;
+        if (remaining == 0) {
+            segment_table[0] = 0;
+            segment_count = 1;
+        } else {
+            while (remaining > 0) {
+                if (segment_count >= 255) return VideoError.InvalidInput;
+                if (remaining >= 255) {
+                    segment_table[segment_count] = 255;
+                    remaining -= 255;
+                } else {
+                    segment_table[segment_count] = @intCast(remaining);
+                    remaining = 0;
+                }
+                segment_count += 1;
             }
-            segment_count += 1;
+            // RFC 3533: a packet whose length is an exact multiple of 255 ends with a 0-byte lacing value.
+            if (!continues_next and (data.len % 255) == 0) {
+                if (segment_count >= 255) return VideoError.InvalidInput;
+                segment_table[segment_count] = 0;
+                segment_count += 1;
+            }
         }
 
-        const header_size = 27 + segment_count;
+        const header_size = 27 + @as(usize, segment_count);
 
         const page_data = try self.allocator.alloc(u8, header_size + data.len);
         errdefer self.allocator.free(page_data);

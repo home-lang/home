@@ -187,31 +187,33 @@ pub const GifReader = struct {
     }
 
     fn parseApplicationExtension(self: *GifReader) !void {
+        if (self.offset >= self.data.len) return error.TruncatedGif;
         const block_size = self.data[self.offset];
         self.offset += 1;
 
+        if (block_size > self.data.len - self.offset) return error.TruncatedGif;
+
         if (block_size == 11) {
             const identifier = self.data[self.offset .. self.offset + 8];
+            self.offset += 11;
             if (std.mem.eql(u8, identifier, "NETSCAPE")) {
-                self.offset += 11;
-                // Read loop count from data sub-block
-                const sub_block_size = self.data[self.offset];
-                if (sub_block_size == 3) {
-                    self.loop_count = std.mem.readInt(u16, self.data[self.offset + 2 ..][0..2], .little);
+                // Read loop count from data sub-block (and skip any trailing sub-blocks)
+                while (self.offset < self.data.len) {
+                    const sub_block_size = self.data[self.offset];
+                    self.offset += 1;
+                    if (sub_block_size == 0) break;
+                    if (sub_block_size > self.data.len - self.offset) return error.TruncatedGif;
+                    if (sub_block_size == 3 and self.data[self.offset] == 1) {
+                        self.loop_count = std.mem.readInt(u16, self.data[self.offset + 1 ..][0..2], .little);
+                    }
+                    self.offset += sub_block_size;
                 }
-                self.offset += sub_block_size + 1;
             } else {
-                self.offset += block_size;
                 try self.skipDataSubBlocks();
             }
         } else {
             self.offset += block_size;
             try self.skipDataSubBlocks();
-        }
-
-        // Skip block terminator
-        if (self.offset < self.data.len and self.data[self.offset] == 0) {
-            self.offset += 1;
         }
     }
 
@@ -388,6 +390,7 @@ pub const GifReader = struct {
             const block_size = self.data[self.offset];
             self.offset += 1;
             if (block_size == 0) break;
+            if (block_size > self.data.len - self.offset) return error.TruncatedGif;
             self.offset += block_size;
         }
     }
