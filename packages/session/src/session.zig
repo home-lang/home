@@ -102,14 +102,26 @@ pub const SessionData = struct {
 
     pub fn clone(self: *const SessionData, allocator: std.mem.Allocator) !SessionData {
         var new_data = std.StringHashMap(Value).init(allocator);
+        errdefer {
+            var cleanup_it = new_data.iterator();
+            while (cleanup_it.next()) |entry| {
+                allocator.free(entry.key_ptr.*);
+                if (entry.value_ptr.* == .string) {
+                    allocator.free(entry.value_ptr.string);
+                }
+            }
+            new_data.deinit();
+        }
 
         var iter = self.data.iterator();
         while (iter.next()) |entry| {
             const key = try allocator.dupe(u8, entry.key_ptr.*);
+            errdefer allocator.free(key);
             const value: Value = switch (entry.value_ptr.*) {
                 .string => |s| .{ .string = try allocator.dupe(u8, s) },
                 else => entry.value_ptr.*,
             };
+            errdefer if (value == .string) allocator.free(value.string);
             try new_data.put(key, value);
         }
 
@@ -131,10 +143,10 @@ pub const SessionConfig = struct {
     cookie_name: []const u8 = "session_id",
     cookie_path: []const u8 = "/",
     cookie_domain: ?[]const u8 = null,
-    cookie_secure: bool = false,
+    cookie_secure: bool = true,
     cookie_http_only: bool = true,
     cookie_same_site: SameSite = .lax,
-    file_path: []const u8 = "/tmp/sessions",
+    file_path: []const u8 = ".home/sessions",
     gc_probability: u32 = 1, // 1 in 100 requests trigger GC
     gc_divisor: u32 = 100,
 
@@ -227,12 +239,15 @@ pub const Session = struct {
         if (self.started) return;
 
         const now = getTimestamp();
+        const max_future_skew: i64 = 300;
         if (session_id) |id| {
             if (isValidSessionId(id)) {
                 if (try self.driver.read(id)) |loaded_raw| {
                     var loaded = loaded_raw;
-                    // Enforce session expiration on load.
-                    if (now - loaded.last_activity <= self.config.lifetime) {
+                    // Reject future timestamps beyond clock skew and enforce expiration with saturating math.
+                    const not_future = loaded.last_activity <= now +| max_future_skew;
+                    const not_expired = self.config.lifetime > 0 and (now -| loaded.last_activity) <= self.config.lifetime;
+                    if (not_future and not_expired) {
                         self.id = try self.allocator.dupe(u8, id);
                         loaded.last_activity = now;
                         self.data = loaded;
@@ -302,55 +317,52 @@ pub const Session = struct {
 
     /// Set a string value
     pub fn put(self: *Self, key: []const u8, value: []const u8) !void {
-        if (self.data) |*data| {
-            const key_copy = try self.allocator.dupe(u8, key);
-            errdefer self.allocator.free(key_copy);
-            const value_copy = try self.allocator.dupe(u8, value);
-            errdefer self.allocator.free(value_copy);
+        const data = &(self.data orelse return error.SessionNotStarted);
+        const key_copy = try self.allocator.dupe(u8, key);
+        errdefer self.allocator.free(key_copy);
+        const value_copy = try self.allocator.dupe(u8, value);
+        errdefer self.allocator.free(value_copy);
 
-            try data.data.ensureUnusedCapacity(1);
-            if (data.data.fetchRemove(key)) |old| {
-                self.allocator.free(old.key);
-                if (old.value == .string) {
-                    self.allocator.free(old.value.string);
-                }
+        try data.data.ensureUnusedCapacity(1);
+        if (data.data.fetchRemove(key)) |old| {
+            self.allocator.free(old.key);
+            if (old.value == .string) {
+                self.allocator.free(old.value.string);
             }
-            data.data.putAssumeCapacity(key_copy, .{ .string = value_copy });
         }
+        data.data.putAssumeCapacity(key_copy, .{ .string = value_copy });
     }
 
     /// Set an integer value
     pub fn putInt(self: *Self, key: []const u8, value: i64) !void {
-        if (self.data) |*data| {
-            const key_copy = try self.allocator.dupe(u8, key);
-            errdefer self.allocator.free(key_copy);
+        const data = &(self.data orelse return error.SessionNotStarted);
+        const key_copy = try self.allocator.dupe(u8, key);
+        errdefer self.allocator.free(key_copy);
 
-            try data.data.ensureUnusedCapacity(1);
-            if (data.data.fetchRemove(key)) |old| {
-                self.allocator.free(old.key);
-                if (old.value == .string) {
-                    self.allocator.free(old.value.string);
-                }
+        try data.data.ensureUnusedCapacity(1);
+        if (data.data.fetchRemove(key)) |old| {
+            self.allocator.free(old.key);
+            if (old.value == .string) {
+                self.allocator.free(old.value.string);
             }
-            data.data.putAssumeCapacity(key_copy, .{ .int = value });
         }
+        data.data.putAssumeCapacity(key_copy, .{ .int = value });
     }
 
     /// Set a boolean value
     pub fn putBool(self: *Self, key: []const u8, value: bool) !void {
-        if (self.data) |*data| {
-            const key_copy = try self.allocator.dupe(u8, key);
-            errdefer self.allocator.free(key_copy);
+        const data = &(self.data orelse return error.SessionNotStarted);
+        const key_copy = try self.allocator.dupe(u8, key);
+        errdefer self.allocator.free(key_copy);
 
-            try data.data.ensureUnusedCapacity(1);
-            if (data.data.fetchRemove(key)) |old| {
-                self.allocator.free(old.key);
-                if (old.value == .string) {
-                    self.allocator.free(old.value.string);
-                }
+        try data.data.ensureUnusedCapacity(1);
+        if (data.data.fetchRemove(key)) |old| {
+            self.allocator.free(old.key);
+            if (old.value == .string) {
+                self.allocator.free(old.value.string);
             }
-            data.data.putAssumeCapacity(key_copy, .{ .bool = value });
         }
+        data.data.putAssumeCapacity(key_copy, .{ .bool = value });
     }
 
     /// Check if a key exists
@@ -447,9 +459,27 @@ pub const Session = struct {
         return self.regenerated;
     }
 
+    fn isRfc9110TokenChar(c: u8) bool {
+        return (c >= 'a' and c <= 'z') or
+            (c >= 'A' and c <= 'Z') or
+            (c >= '0' and c <= '9') or
+            switch (c) {
+            '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~' => true,
+            else => false,
+        };
+    }
+
+    fn isValidCookieName(name: []const u8) bool {
+        if (name.len == 0) return false;
+        for (name) |c| {
+            if (!isRfc9110TokenChar(c)) return false;
+        }
+        return true;
+    }
+
     fn containsHeaderUnsafeChars(s: []const u8) bool {
         for (s) |c| {
-            if (c == '\r' or c == '\n' or c == ';' or c == 0) return true;
+            if (c < 0x20 or c == 0x7f or c == ';') return true;
         }
         return false;
     }
@@ -457,14 +487,18 @@ pub const Session = struct {
     /// Generate session cookie header value
     pub fn getCookieHeader(self: *Self) ![]const u8 {
         const id = self.id orelse return error.SessionNotStarted;
-        if (containsHeaderUnsafeChars(self.config.cookie_name) or
+        if (!isValidCookieName(self.config.cookie_name) or
             containsHeaderUnsafeChars(id) or
             containsHeaderUnsafeChars(self.config.cookie_path))
         {
             return error.InvalidCookieHeader;
         }
         if (self.config.cookie_domain) |domain| {
-            if (containsHeaderUnsafeChars(domain)) return error.InvalidCookieHeader;
+            if (domain.len == 0 or containsHeaderUnsafeChars(domain)) return error.InvalidCookieHeader;
+        }
+        // RFC 6265bis: SameSite=None MUST be paired with Secure.
+        if (self.config.cookie_same_site == .none and !self.config.cookie_secure) {
+            return error.InvalidCookieHeader;
         }
 
         var out = std.ArrayList(u8).empty;
@@ -503,11 +537,12 @@ pub const Session = struct {
     }
 
     fn maybeGc(self: *Self) !void {
-        // Random GC based on probability
-        var rand_byte: [1]u8 = undefined;
-        try compat.randomSecure(&rand_byte);
-
-        const rand = @as(u32, rand_byte[0]) % self.config.gc_divisor;
+        if (self.config.gc_divisor == 0 or self.config.gc_probability == 0) return;
+        // Draw a 32-bit CSPRNG value and map unbiasedly into [0, gc_divisor).
+        var rand_bytes: [4]u8 = undefined;
+        try compat.randomSecure(&rand_bytes);
+        const r: u32 = std.mem.readInt(u32, &rand_bytes, .big);
+        const rand: u32 = @intCast((@as(u64, r) * @as(u64, self.config.gc_divisor)) >> 32);
         if (rand < self.config.gc_probability) {
             try self.driver.gc(self.config.lifetime);
         }
@@ -527,8 +562,9 @@ pub const Csrf = struct {
 
     /// Get or generate CSRF token
     pub fn token(self: *Self) ![]const u8 {
+        if (!self.session.started or self.session.data == null) return error.SessionNotStarted;
         if (self.session.getString(self.token_key)) |existing| {
-            return existing;
+            if (existing.len > 0) return existing;
         }
 
         // Generate new token
@@ -543,16 +579,17 @@ pub const Csrf = struct {
         }
 
         try self.session.put(self.token_key, &hex);
-        return self.session.getString(self.token_key).?;
+        return self.session.getString(self.token_key) orelse error.SessionNotStarted;
     }
 
     /// Verify a CSRF token using constant-time comparison to prevent timing attacks.
     pub fn verify(self: *Self, provided_token: []const u8) bool {
         const stored = self.session.getString(self.token_key) orelse return false;
-        if (stored.len != provided_token.len) return false;
-        var diff: u8 = 0;
-        for (stored, provided_token) |a, b| diff |= a ^ b;
-        return diff == 0;
+        if (stored.len == 0 or stored.len != provided_token.len) return false;
+        if (stored.len == 64) {
+            return std.crypto.timing_safe.eql([64]u8, stored[0..64].*, provided_token[0..64].*);
+        }
+        return std.crypto.timing_safe.compare(u8, stored, provided_token, .big) == .eq;
     }
 
     /// Regenerate CSRF token
@@ -561,12 +598,24 @@ pub const Csrf = struct {
         return self.token();
     }
 
-    /// Generate hidden input HTML
+    /// Generate hidden input HTML with HTML attribute escaping
     pub fn field(self: *Self) ![]const u8 {
         const tok = try self.token();
-        var buf: [256]u8 = undefined;
-        const html = try std.fmt.bufPrint(&buf, "<input type=\"hidden\" name=\"_token\" value=\"{s}\">", .{tok});
-        return self.session.allocator.dupe(u8, html);
+        var out = std.ArrayList(u8).empty;
+        errdefer out.deinit(self.session.allocator);
+        try out.appendSlice(self.session.allocator, "<input type=\"hidden\" name=\"_token\" value=\"");
+        for (tok) |c| {
+            switch (c) {
+                '&' => try out.appendSlice(self.session.allocator, "&amp;"),
+                '"' => try out.appendSlice(self.session.allocator, "&quot;"),
+                '\'' => try out.appendSlice(self.session.allocator, "&#x27;"),
+                '<' => try out.appendSlice(self.session.allocator, "&lt;"),
+                '>' => try out.appendSlice(self.session.allocator, "&gt;"),
+                else => try out.append(self.session.allocator, c),
+            }
+        }
+        try out.appendSlice(self.session.allocator, "\">");
+        return out.toOwnedSlice(self.session.allocator);
     }
 };
 

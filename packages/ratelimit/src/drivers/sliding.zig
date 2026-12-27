@@ -1,9 +1,9 @@
 const std = @import("std");
 const ratelimit = @import("../ratelimit.zig");
 
-/// Helper to get current timestamp
+/// Helper to get monotonic timestamp in seconds
 fn getTimestamp(io: std.Io) i64 {
-    return std.Io.Clock.real.now(io).toSeconds();
+    return ratelimit.getMonotonicSeconds(io);
 }
 
 /// Sliding window rate limit store
@@ -19,7 +19,10 @@ pub const SlidingWindowStore = struct {
     const WindowEntry = struct {
         current_count: u32,
         previous_count: u32,
+        limit: u32,
         current_window_start: i64,
+        expires_at: i64,
+        last_seen: i64,
     };
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io) !*Self {
@@ -50,26 +53,45 @@ pub const SlidingWindowStore = struct {
     }
 
     const max_entries: usize = 100_000;
+    const evict_batch_size: usize = 64;
 
     fn calculateWeight(now: i64, window_start: i64, window_seconds: i64) f64 {
         if (window_seconds <= 0) return 0.0;
-        const elapsed = @max(@as(i64, 0), now - window_start);
+        const elapsed = @max(@as(i64, 0), now -| window_start);
         const progress = @as(f64, @floatFromInt(elapsed)) / @as(f64, @floatFromInt(window_seconds));
         return @max(0.0, 1.0 - progress);
     }
 
-    fn evictExpiredLocked(self: *Self, cutoff_window: i64) void {
-        var expired = std.ArrayList([]const u8).empty;
-        defer expired.deinit(self.allocator);
+    fn evictExpiredLocked(self: *Self, now: i64) void {
+        var expired: [evict_batch_size][]const u8 = undefined;
+        var expired_count: usize = 0;
+        var lru_key: ?[]const u8 = null;
+        var lru_last_seen: i64 = std.math.maxInt(i64);
+
         var iter = self.entries.iterator();
         while (iter.next()) |entry| {
-            if (entry.value_ptr.current_window_start < cutoff_window) {
-                expired.append(self.allocator, entry.key_ptr.*) catch break;
+            const val = entry.value_ptr.*;
+            if (val.expires_at <= now) {
+                expired[expired_count] = entry.key_ptr.*;
+                expired_count += 1;
+                if (expired_count == expired.len) break;
+            } else if (val.current_count < val.limit and val.last_seen < lru_last_seen) {
+                lru_last_seen = val.last_seen;
+                lru_key = entry.key_ptr.*;
             }
         }
-        for (expired.items) |k| {
-            if (self.entries.fetchRemove(k)) |removed| {
-                self.allocator.free(removed.key);
+
+        if (expired_count > 0) {
+            for (expired[0..expired_count]) |k| {
+                if (self.entries.fetchRemove(k)) |removed| {
+                    self.allocator.free(removed.key);
+                }
+            }
+        } else if (self.entries.count() >= max_entries) {
+            if (lru_key) |k| {
+                if (self.entries.fetchRemove(k)) |removed| {
+                    self.allocator.free(removed.key);
+                }
             }
         }
     }
@@ -83,11 +105,15 @@ pub const SlidingWindowStore = struct {
         defer self.mutex.unlock(self.io);
 
         const now = getTimestamp(self.io);
-        const current_window_start = now - @mod(now, window_seconds);
-        const reset_at = current_window_start + window_seconds;
+        const current_window_start = now -| @mod(now, window_seconds);
+        const mono_reset_at = current_window_start +| window_seconds;
+        const entry_expires_at = current_window_start +| (window_seconds *| 2);
+        const retry_after = @max(@as(i64, 0), mono_reset_at -| now);
+        const wall_reset_at = ratelimit.getWallSeconds(self.io) +| retry_after;
+        const effective_limit = config.effectiveLimit();
 
-        if (config.max_requests == 0) {
-            return ratelimit.RateLimitResult.deny(0, reset_at, @max(@as(i64, 0), reset_at - now));
+        if (effective_limit == 0) {
+            return ratelimit.RateLimitResult.deny(0, wall_reset_at, retry_after);
         }
 
         const existing_ptr = self.entries.getPtr(key);
@@ -95,31 +121,44 @@ pub const SlidingWindowStore = struct {
 
         if (existing_ptr) |e| {
             entry = e.*;
-            // Check if we've moved to a new window
-            if (entry.current_window_start < current_window_start - window_seconds) {
+            const prev_window_start = current_window_start -| window_seconds;
+            if (entry.expires_at <= now or entry.current_window_start < prev_window_start) {
                 entry = WindowEntry{
                     .current_count = 0,
                     .previous_count = 0,
+                    .limit = effective_limit,
                     .current_window_start = current_window_start,
+                    .expires_at = entry_expires_at,
+                    .last_seen = now,
                 };
             } else if (entry.current_window_start < current_window_start) {
                 entry = WindowEntry{
                     .current_count = 0,
                     .previous_count = entry.current_count,
+                    .limit = effective_limit,
                     .current_window_start = current_window_start,
+                    .expires_at = entry_expires_at,
+                    .last_seen = now,
                 };
+            } else {
+                entry.limit = effective_limit;
+                entry.expires_at = entry_expires_at;
+                entry.last_seen = now;
             }
         } else {
             if (self.entries.count() >= max_entries) {
-                self.evictExpiredLocked(current_window_start - window_seconds);
+                self.evictExpiredLocked(now);
                 if (self.entries.count() >= max_entries) {
-                    return ratelimit.RateLimitResult.deny(config.max_requests, reset_at, @max(@as(i64, 0), reset_at - now));
+                    return ratelimit.RateLimitResult.deny(effective_limit, wall_reset_at, retry_after);
                 }
             }
             entry = WindowEntry{
                 .current_count = 0,
                 .previous_count = 0,
+                .limit = effective_limit,
                 .current_window_start = current_window_start,
+                .expires_at = entry_expires_at,
+                .last_seen = now,
             };
         }
 
@@ -129,12 +168,11 @@ pub const SlidingWindowStore = struct {
         const estimated_count = weighted_previous + @as(f64, @floatFromInt(entry.current_count));
 
         // Check if limit exceeded
-        if (estimated_count >= @as(f64, @floatFromInt(config.max_requests))) {
-            const retry_after = @max(@as(i64, 0), reset_at - now);
+        if (estimated_count >= @as(f64, @floatFromInt(effective_limit))) {
             if (existing_ptr) |e| {
                 e.* = entry;
             }
-            return ratelimit.RateLimitResult.deny(config.max_requests, reset_at, retry_after);
+            return ratelimit.RateLimitResult.deny(effective_limit, wall_reset_at, retry_after);
         }
 
         // Increment and allow
@@ -148,10 +186,10 @@ pub const SlidingWindowStore = struct {
         }
 
         const new_estimated = weighted_previous + @as(f64, @floatFromInt(entry.current_count));
-        const remaining_float = @as(f64, @floatFromInt(config.max_requests)) - new_estimated;
+        const remaining_float = @as(f64, @floatFromInt(effective_limit)) - new_estimated;
         const remaining: u32 = if (remaining_float > 0) @intFromFloat(remaining_float) else 0;
 
-        return ratelimit.RateLimitResult.allow(remaining, config.max_requests, reset_at);
+        return ratelimit.RateLimitResult.allow(remaining, effective_limit, wall_reset_at);
     }
 
     fn reset(ptr: *anyopaque, key: []const u8) anyerror!void {
@@ -173,14 +211,17 @@ pub const SlidingWindowStore = struct {
 
         const now = getTimestamp(self.io);
         const window_seconds = config.window_seconds;
-        const current_window_start = now - @mod(now, window_seconds);
+        if (window_seconds <= 0) return error.InvalidWindow;
+        const current_window_start = now -| @mod(now, window_seconds);
+        const prev_window_start = current_window_start -| window_seconds;
+        const effective_limit = config.effectiveLimit();
 
         if (self.entries.get(key)) |entry| {
             var current = entry.current_count;
             var previous = entry.previous_count;
 
-            if (entry.current_window_start < current_window_start - window_seconds) {
-                return config.max_requests;
+            if (entry.expires_at <= now or entry.current_window_start < prev_window_start) {
+                return effective_limit;
             } else if (entry.current_window_start < current_window_start) {
                 previous = current;
                 current = 0;
@@ -190,11 +231,11 @@ pub const SlidingWindowStore = struct {
             const weighted_previous = @as(f64, @floatFromInt(previous)) * weight;
             const estimated_count = weighted_previous + @as(f64, @floatFromInt(current));
 
-            const remaining_float = @as(f64, @floatFromInt(config.max_requests)) - estimated_count;
+            const remaining_float = @as(f64, @floatFromInt(effective_limit)) - estimated_count;
             return if (remaining_float > 0) @intFromFloat(remaining_float) else 0;
         }
 
-        return config.max_requests;
+        return effective_limit;
     }
 
     fn clear(ptr: *anyopaque) anyerror!void {

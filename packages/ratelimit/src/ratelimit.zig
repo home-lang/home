@@ -6,9 +6,19 @@ pub const drivers = struct {
     pub const sliding = @import("drivers/sliding.zig");
 };
 
-/// Helper to get current timestamp in milliseconds
-fn getTimestampMs(io: std.Io) i64 {
-    return std.Io.Clock.real.now(io).toMilliseconds();
+/// Helper to get monotonic timestamp in milliseconds (immune to wall-clock jumps)
+fn getMonotonicMs(io: std.Io) i64 {
+    return std.Io.Clock.awake.now(io).toMilliseconds();
+}
+
+/// Helper to get monotonic timestamp in seconds
+pub fn getMonotonicSeconds(io: std.Io) i64 {
+    return std.Io.Clock.awake.now(io).toSeconds();
+}
+
+/// Helper to get current Unix wall-clock timestamp in seconds (for public reset_at headers only)
+pub fn getWallSeconds(io: std.Io) i64 {
+    return std.Io.Clock.real.now(io).toSeconds();
 }
 
 /// Rate limit result
@@ -70,6 +80,11 @@ pub const RateLimitConfig = struct {
         var config = self;
         config.burst = burst_count;
         return config;
+    }
+
+    /// Total allowed requests in a window including any configured burst allowance.
+    pub fn effectiveLimit(self: RateLimitConfig) u32 {
+        return self.max_requests +| (self.burst orelse 0);
     }
 };
 
@@ -147,6 +162,53 @@ pub const RateLimiter = struct {
         try self.route_configs.put(key, config);
     }
 
+    /// Build an unambiguous, collision-free bucket key from length-prefixed
+    /// segments. Falls back to a SHA-256 digest when the key exceeds `buf.len`
+    /// so oversized inputs never fail with `NoSpaceLeft`.
+    fn formatBucketKey(buf: *[512]u8, parts: []const []const u8) []const u8 {
+        var pos: usize = 0;
+        var overflow = false;
+        for (parts, 0..) |part, idx| {
+            var len_buf: [24]u8 = undefined;
+            const len_str = std.fmt.bufPrint(&len_buf, "{d}:", .{part.len}) catch {
+                overflow = true;
+                break;
+            };
+            const sep_len: usize = if (idx > 0) 1 else 0;
+            if (pos + sep_len + len_str.len + part.len > buf.len) {
+                overflow = true;
+                break;
+            }
+            if (idx > 0) {
+                buf[pos] = '|';
+                pos += 1;
+            }
+            @memcpy(buf[pos .. pos + len_str.len], len_str);
+            pos += len_str.len;
+            @memcpy(buf[pos .. pos + part.len], part);
+            pos += part.len;
+        }
+        if (!overflow) return buf[0..pos];
+
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        for (parts) |part| {
+            var len_le: [8]u8 = undefined;
+            std.mem.writeInt(u64, &len_le, part.len, .little);
+            hasher.update(&len_le);
+            hasher.update(part);
+        }
+        var digest: [32]u8 = undefined;
+        hasher.final(&digest);
+        const hex_chars = "0123456789abcdef";
+        const prefix = "sha256:";
+        @memcpy(buf[0..prefix.len], prefix);
+        for (digest, 0..) |b, i| {
+            buf[prefix.len + i * 2] = hex_chars[b >> 4];
+            buf[prefix.len + i * 2 + 1] = hex_chars[b & 0x0f];
+        }
+        return buf[0 .. prefix.len + 64];
+    }
+
     /// Check rate limit for a key (e.g., IP address, user ID)
     pub fn check(self: *Self, key: []const u8) !RateLimitResult {
         return self.checkWithConfig(key, self.default_config);
@@ -155,7 +217,7 @@ pub const RateLimiter = struct {
     /// Check rate limit with specific config
     pub fn checkWithConfig(self: *Self, key: []const u8, config: RateLimitConfig) !RateLimitResult {
         var full_key_buf: [512]u8 = undefined;
-        const full_key = try std.fmt.bufPrint(&full_key_buf, "{s}:{s}", .{ self.key_prefix, key });
+        const full_key = formatBucketKey(&full_key_buf, &.{ self.key_prefix, "k", key });
 
         return self.store.hit(full_key, config);
     }
@@ -165,7 +227,7 @@ pub const RateLimiter = struct {
         const config = self.route_configs.get(route) orelse self.default_config;
 
         var key_buf: [512]u8 = undefined;
-        const key = try std.fmt.bufPrint(&key_buf, "{s}:{s}:{s}", .{ self.key_prefix, route, identifier });
+        const key = formatBucketKey(&key_buf, &.{ self.key_prefix, "r", route, identifier });
 
         return self.store.hit(key, config);
     }
@@ -173,7 +235,7 @@ pub const RateLimiter = struct {
     /// Reset rate limit for a key
     pub fn reset(self: *Self, key: []const u8) !void {
         var full_key_buf: [512]u8 = undefined;
-        const full_key = try std.fmt.bufPrint(&full_key_buf, "{s}:{s}", .{ self.key_prefix, key });
+        const full_key = formatBucketKey(&full_key_buf, &.{ self.key_prefix, "k", key });
 
         return self.store.reset(full_key);
     }
@@ -181,7 +243,7 @@ pub const RateLimiter = struct {
     /// Get remaining requests for a key
     pub fn remaining(self: *Self, key: []const u8) !u32 {
         var full_key_buf: [512]u8 = undefined;
-        const full_key = try std.fmt.bufPrint(&full_key_buf, "{s}:{s}", .{ self.key_prefix, key });
+        const full_key = formatBucketKey(&full_key_buf, &.{ self.key_prefix, "k", key });
 
         return self.store.getRemaining(full_key, self.default_config);
     }
@@ -258,7 +320,7 @@ pub const TokenBucket = struct {
         return .{
             .io = io,
             .tokens = @floatFromInt(max_tokens),
-            .last_update = getTimestampMs(io),
+            .last_update = getMonotonicMs(io),
             .max_tokens = @floatFromInt(max_tokens),
             .refill_rate = refill_rate,
         };
@@ -276,14 +338,12 @@ pub const TokenBucket = struct {
     }
 
     pub fn refill(self: *TokenBucket) void {
-        const now = getTimestampMs(self.io);
-        // Guard against wall-clock regression (NTP step backwards) so
-        // `self.tokens` never becomes negative and `@intFromFloat` cannot UB.
+        const now = getMonotonicMs(self.io);
         if (now <= self.last_update) {
             self.last_update = now;
             return;
         }
-        const elapsed_ms = now - self.last_update;
+        const elapsed_ms = now -| self.last_update;
         const elapsed_seconds = @as(f64, @floatFromInt(elapsed_ms)) / 1000.0;
         const rate = if (std.math.isFinite(self.refill_rate) and self.refill_rate > 0.0) self.refill_rate else 0.0;
 
@@ -338,4 +398,9 @@ test "token bucket" {
 
     // Should be empty now
     try std.testing.expect(!bucket.tryConsume(1));
+}
+
+test {
+    _ = drivers.memory;
+    _ = drivers.sliding;
 }

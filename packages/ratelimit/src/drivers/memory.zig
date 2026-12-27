@@ -1,9 +1,9 @@
 const std = @import("std");
 const ratelimit = @import("../ratelimit.zig");
 
-/// Helper to get current timestamp
+/// Helper to get monotonic timestamp in seconds
 fn getTimestamp(io: std.Io) i64 {
-    return std.Io.Clock.real.now(io).toSeconds();
+    return ratelimit.getMonotonicSeconds(io);
 }
 
 /// In-memory rate limit store using fixed window
@@ -17,7 +17,10 @@ pub const MemoryStore = struct {
 
     const Entry = struct {
         count: u32,
+        limit: u32,
         window_start: i64,
+        expires_at: i64,
+        last_seen: i64,
     };
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io) !*Self {
@@ -48,19 +51,42 @@ pub const MemoryStore = struct {
     }
 
     const max_entries: usize = 100_000;
+    const evict_batch_size: usize = 64;
 
-    fn evictExpiredLocked(self: *Self, window_start: i64) void {
-        var expired = std.ArrayList([]const u8).empty;
-        defer expired.deinit(self.allocator);
+    /// Bounded stack-buffer sweep of entries whose per-entry `expires_at <= now`.
+    /// Never evicts active long-window buckets because of a shorter-window route.
+    /// If no expired entries are found and the table is full, falls back to evicting
+    /// the oldest non-saturated (LRU) entry so blocked attackers cannot reset their limit.
+    fn evictExpiredLocked(self: *Self, now: i64) void {
+        var expired: [evict_batch_size][]const u8 = undefined;
+        var expired_count: usize = 0;
+        var lru_key: ?[]const u8 = null;
+        var lru_last_seen: i64 = std.math.maxInt(i64);
+
         var iter = self.entries.iterator();
         while (iter.next()) |entry| {
-            if (entry.value_ptr.window_start < window_start) {
-                expired.append(self.allocator, entry.key_ptr.*) catch break;
+            const val = entry.value_ptr.*;
+            if (val.expires_at <= now) {
+                expired[expired_count] = entry.key_ptr.*;
+                expired_count += 1;
+                if (expired_count == expired.len) break;
+            } else if (val.count < val.limit and val.last_seen < lru_last_seen) {
+                lru_last_seen = val.last_seen;
+                lru_key = entry.key_ptr.*;
             }
         }
-        for (expired.items) |k| {
-            if (self.entries.fetchRemove(k)) |removed| {
-                self.allocator.free(removed.key);
+
+        if (expired_count > 0) {
+            for (expired[0..expired_count]) |k| {
+                if (self.entries.fetchRemove(k)) |removed| {
+                    self.allocator.free(removed.key);
+                }
+            }
+        } else if (self.entries.count() >= max_entries) {
+            if (lru_key) |k| {
+                if (self.entries.fetchRemove(k)) |removed| {
+                    self.allocator.free(removed.key);
+                }
             }
         }
     }
@@ -73,49 +99,65 @@ pub const MemoryStore = struct {
         defer self.mutex.unlock(self.io);
 
         const now = getTimestamp(self.io);
-        const window_start = now - @mod(now, config.window_seconds);
-        const reset_at = window_start + config.window_seconds;
+        const window_start = now -| @mod(now, config.window_seconds);
+        const mono_reset_at = window_start +| config.window_seconds;
+        const retry_after = @max(@as(i64, 0), mono_reset_at -| now);
+        const wall_reset_at = ratelimit.getWallSeconds(self.io) +| retry_after;
+        const effective_limit = config.effectiveLimit();
 
-        if (config.max_requests == 0) {
-            return ratelimit.RateLimitResult.deny(0, reset_at, @max(@as(i64, 0), reset_at - now));
+        if (effective_limit == 0) {
+            return ratelimit.RateLimitResult.deny(0, wall_reset_at, retry_after);
         }
 
-        // Get or create entry. When the key already exists we must NOT
-        // dupe a fresh key on every update — std.StringHashMap.put keeps
-        // the existing key, so the new dupe would leak immediately.
         if (self.entries.getPtr(key)) |entry_ptr| {
-            // Check if we're in a new window
-            if (entry_ptr.window_start < window_start) {
-                entry_ptr.* = .{ .count = 1, .window_start = window_start };
-                return ratelimit.RateLimitResult.allow(config.max_requests - 1, config.max_requests, reset_at);
+            // Check if this entry's own window has expired
+            if (entry_ptr.expires_at <= now or entry_ptr.window_start < window_start) {
+                entry_ptr.* = .{
+                    .count = 1,
+                    .limit = effective_limit,
+                    .window_start = window_start,
+                    .expires_at = mono_reset_at,
+                    .last_seen = now,
+                };
+                return ratelimit.RateLimitResult.allow(effective_limit - 1, effective_limit, wall_reset_at);
             }
 
+            entry_ptr.last_seen = now;
+            entry_ptr.limit = effective_limit;
+
             // Same window, check limit
-            if (entry_ptr.count >= config.max_requests) {
-                const retry_after = @max(@as(i64, 0), reset_at - now);
-                return ratelimit.RateLimitResult.deny(config.max_requests, reset_at, retry_after);
+            if (entry_ptr.count >= effective_limit) {
+                const entry_retry = @max(@as(i64, 0), entry_ptr.expires_at -| now);
+                const entry_wall_reset = ratelimit.getWallSeconds(self.io) +| entry_retry;
+                return ratelimit.RateLimitResult.deny(effective_limit, entry_wall_reset, entry_retry);
             }
 
             // Increment count in place.
             entry_ptr.count += 1;
 
-            const remaining = config.max_requests - entry_ptr.count;
-            return ratelimit.RateLimitResult.allow(remaining, config.max_requests, reset_at);
+            const remaining = effective_limit - entry_ptr.count;
+            return ratelimit.RateLimitResult.allow(remaining, effective_limit, wall_reset_at);
         }
 
         // Bound map growth against key-flooding memory exhaustion DoS.
         if (self.entries.count() >= max_entries) {
-            self.evictExpiredLocked(window_start);
+            self.evictExpiredLocked(now);
             if (self.entries.count() >= max_entries) {
-                return ratelimit.RateLimitResult.deny(config.max_requests, reset_at, @max(@as(i64, 0), reset_at - now));
+                return ratelimit.RateLimitResult.deny(effective_limit, wall_reset_at, retry_after);
             }
         }
 
         // First request — only now do we need to own the key.
         const new_key = try self.allocator.dupe(u8, key);
         errdefer self.allocator.free(new_key);
-        try self.entries.put(new_key, Entry{ .count = 1, .window_start = window_start });
-        return ratelimit.RateLimitResult.allow(config.max_requests - 1, config.max_requests, reset_at);
+        try self.entries.put(new_key, Entry{
+            .count = 1,
+            .limit = effective_limit,
+            .window_start = window_start,
+            .expires_at = mono_reset_at,
+            .last_seen = now,
+        });
+        return ratelimit.RateLimitResult.allow(effective_limit - 1, effective_limit, wall_reset_at);
     }
 
     fn reset(ptr: *anyopaque, key: []const u8) anyerror!void {
@@ -137,16 +179,17 @@ pub const MemoryStore = struct {
         defer self.mutex.unlock(self.io);
 
         const now = getTimestamp(self.io);
-        const window_start = now - @mod(now, config.window_seconds);
+        const window_start = now -| @mod(now, config.window_seconds);
+        const effective_limit = config.effectiveLimit();
 
         if (self.entries.get(key)) |entry| {
-            if (entry.window_start >= window_start) {
-                if (entry.count >= config.max_requests) return 0;
-                return config.max_requests - entry.count;
+            if (entry.expires_at > now and entry.window_start >= window_start) {
+                if (entry.count >= effective_limit) return 0;
+                return effective_limit - entry.count;
             }
         }
 
-        return config.max_requests;
+        return effective_limit;
     }
 
     fn clear(ptr: *anyopaque) anyerror!void {

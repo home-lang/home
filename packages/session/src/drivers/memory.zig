@@ -11,6 +11,8 @@ pub const MemoryDriver = struct {
     allocator: std.mem.Allocator,
     sessions: std.StringHashMap(StoredSession),
     mutex: std.Io.Mutex = .init,
+    lifetime: i64 = 7200,
+    max_sessions: usize = 100_000,
 
     const Self = @This();
 
@@ -20,10 +22,16 @@ pub const MemoryDriver = struct {
     };
 
     pub fn init(allocator: std.mem.Allocator) !*Self {
+        return initWithOptions(allocator, 7200, 100_000);
+    }
+
+    pub fn initWithOptions(allocator: std.mem.Allocator, lifetime: i64, max_sessions: usize) !*Self {
         const self = try allocator.create(Self);
         self.* = .{
             .allocator = allocator,
             .sessions = std.StringHashMap(StoredSession).init(allocator),
+            .lifetime = @max(@as(i64, 0), lifetime),
+            .max_sessions = max_sessions,
         };
         return self;
     }
@@ -74,6 +82,13 @@ pub const MemoryDriver = struct {
         self.mutex.lockUncancelable(compat.io());
         defer self.mutex.unlock(compat.io());
 
+        if (!self.sessions.contains(id) and self.sessions.count() >= self.max_sessions) {
+            self.gcLocked(self.lifetime);
+            if (self.sessions.count() >= self.max_sessions) {
+                return error.TooManySessions;
+            }
+        }
+
         const id_copy = try self.allocator.dupe(u8, id);
         errdefer self.allocator.free(id_copy);
         var data_copy = try data.clone(self.allocator);
@@ -86,9 +101,10 @@ pub const MemoryDriver = struct {
             old_data.deinit();
         }
 
+        const ttl = @max(@as(i64, 0), self.lifetime);
         self.sessions.putAssumeCapacity(id_copy, .{
             .data = data_copy,
-            .expires_at = getTimestamp() + 7200, // 2 hour default
+            .expires_at = getTimestamp() +| ttl,
         });
     }
 
@@ -104,35 +120,41 @@ pub const MemoryDriver = struct {
         }
     }
 
+    fn gcLocked(self: *Self, max_lifetime: i64) void {
+        const now = getTimestamp();
+        const cutoff = now -| @max(@as(i64, 0), max_lifetime);
+
+        // Loop in fixed-size stack batches until all expired sessions are reaped.
+        while (true) {
+            var expired_keys: [256][]const u8 = undefined;
+            var expired_count: usize = 0;
+
+            var iter = self.sessions.iterator();
+            while (iter.next()) |entry| {
+                if (entry.value_ptr.expires_at < now or entry.value_ptr.data.last_activity < cutoff) {
+                    expired_keys[expired_count] = entry.key_ptr.*;
+                    expired_count += 1;
+                    if (expired_count == expired_keys.len) break;
+                }
+            }
+
+            if (expired_count == 0) break;
+
+            for (expired_keys[0..expired_count]) |key| {
+                if (self.sessions.fetchRemove(key)) |removed| {
+                    self.allocator.free(removed.key);
+                    var data = removed.value.data;
+                    data.deinit();
+                }
+            }
+        }
+    }
+
     fn gc(ptr: *anyopaque, max_lifetime: i64) anyerror!void {
         const self: *Self = @ptrCast(@alignCast(ptr));
         self.mutex.lockUncancelable(compat.io());
         defer self.mutex.unlock(compat.io());
-        const now = getTimestamp();
-        const cutoff = now - max_lifetime;
-
-        // Collect expired keys
-        var expired_keys: [256][]const u8 = undefined;
-        var expired_count: usize = 0;
-
-        var iter = self.sessions.iterator();
-        while (iter.next()) |entry| {
-            if (entry.value_ptr.data.last_activity < cutoff) {
-                if (expired_count < expired_keys.len) {
-                    expired_keys[expired_count] = entry.key_ptr.*;
-                    expired_count += 1;
-                }
-            }
-        }
-
-        // Remove expired
-        for (expired_keys[0..expired_count]) |key| {
-            if (self.sessions.fetchRemove(key)) |removed| {
-                self.allocator.free(removed.key);
-                var data = removed.value.data;
-                data.deinit();
-            }
-        }
+        self.gcLocked(max_lifetime);
     }
 
     fn deinitFn(ptr: *anyopaque) void {

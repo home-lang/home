@@ -11,18 +11,27 @@ pub const CookieDriver = struct {
 
     const Self = @This();
 
+    pub const min_secret_key_len: usize = 32;
+    pub const max_cookie_encoded_bytes: usize = 8192;
+
     pub fn init(allocator: std.mem.Allocator, secret_key: []const u8) !*Self {
+        if (secret_key.len < min_secret_key_len) return error.WeakSecretKey;
+
         const self = try allocator.create(Self);
 
-        // Hash the secret key to get exactly 32 bytes
+        // Derive 32-byte AEAD key using HKDF-SHA256
+        const Hkdf = std.crypto.kdf.hkdf.HkdfSha256;
+        var prk = Hkdf.extract("home-session-cookie-v1", secret_key);
+        defer std.crypto.secureZero(u8, &prk);
         var key: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(secret_key, &key, .{});
+        Hkdf.expand(&key, "cookie-aead-key", prk);
 
         self.* = .{
             .allocator = allocator,
             .secret_key = key,
             .pending_data = null,
         };
+        std.crypto.secureZero(u8, &key);
         return self;
     }
 
@@ -30,6 +39,7 @@ pub const CookieDriver = struct {
         if (self.pending_data) |data| {
             self.allocator.free(data);
         }
+        std.crypto.secureZero(u8, &self.secret_key);
         self.allocator.destroy(self);
     }
 
@@ -87,12 +97,17 @@ pub const CookieDriver = struct {
         return out.toOwnedSlice(allocator);
     }
 
+    const AAD_PREFIX = "home-session-cookie-v1:";
+
+    fn buildAad(allocator: std.mem.Allocator, id: []const u8) ![]u8 {
+        return std.fmt.allocPrint(allocator, "{s}{s}", .{ AAD_PREFIX, id });
+    }
+
     fn read(ptr: *anyopaque, id: []const u8) anyerror!?session.SessionData {
         const self: *Self = @ptrCast(@alignCast(ptr));
-        _ = id; // Cookie driver doesn't use session ID
 
         const encrypted = self.pending_data orelse return null;
-        if (encrypted.len == 0) return null;
+        if (encrypted.len == 0 or encrypted.len > max_cookie_encoded_bytes) return null;
 
         // Decode base64
         const decoded_len = std.base64.standard.Decoder.calcSizeForSlice(encrypted) catch return null;
@@ -103,24 +118,30 @@ pub const CookieDriver = struct {
 
         if (decoded.len < 12 + 16) return null; // nonce + tag minimum
 
-        // Decrypt (using ChaCha20-Poly1305)
+        // Decrypt (using ChaCha20-Poly1305 with version + session ID AAD binding)
         const nonce: [12]u8 = decoded[0..12].*;
         const tag: [16]u8 = decoded[decoded.len - 16 ..][0..16].*;
         const ciphertext = decoded[12 .. decoded.len - 16];
 
+        const aad = try buildAad(self.allocator, id);
+        defer self.allocator.free(aad);
+
         const plaintext = try self.allocator.alloc(u8, ciphertext.len);
-        defer self.allocator.free(plaintext);
+        defer {
+            std.crypto.secureZero(u8, plaintext);
+            self.allocator.free(plaintext);
+        }
 
         std.crypto.aead.chacha_poly.ChaCha20Poly1305.decrypt(
             plaintext,
             ciphertext,
             tag,
-            "",
+            aad,
             nonce,
             self.secret_key,
         ) catch return null;
 
-        // Parse session data
+        // Parse session data using unambiguous metadata (`m:`) and data (`d:`) prefixes.
         var data = session.SessionData.init(self.allocator);
         errdefer data.deinit();
 
@@ -128,18 +149,20 @@ pub const CookieDriver = struct {
         while (lines.next()) |line| {
             if (line.len == 0) continue;
 
-            if (std.mem.startsWith(u8, line, "__created_at=")) {
-                data.created_at = std.fmt.parseInt(i64, line[13..], 10) catch 0;
+            if (std.mem.startsWith(u8, line, "m:created_at=")) {
+                data.created_at = std.fmt.parseInt(i64, line["m:created_at=".len..], 10) catch 0;
                 continue;
             }
-            if (std.mem.startsWith(u8, line, "__last_activity=")) {
-                data.last_activity = std.fmt.parseInt(i64, line[16..], 10) catch 0;
+            if (std.mem.startsWith(u8, line, "m:last_activity=")) {
+                data.last_activity = std.fmt.parseInt(i64, line["m:last_activity=".len..], 10) catch 0;
                 continue;
             }
+            if (!std.mem.startsWith(u8, line, "d:")) continue;
 
-            const eq_pos = std.mem.indexOf(u8, line, "=") orelse continue;
-            const key = line[0..eq_pos];
-            const rest = line[eq_pos + 1 ..];
+            const payload = line[2..];
+            const eq_pos = std.mem.indexOf(u8, payload, "=") orelse continue;
+            const key = payload[0..eq_pos];
+            const rest = payload[eq_pos + 1 ..];
 
             const colon_pos = std.mem.indexOf(u8, rest, ":") orelse continue;
             const type_str = rest[0..colon_pos];
@@ -161,7 +184,15 @@ pub const CookieDriver = struct {
             };
             errdefer if (value == .string) self.allocator.free(value.string);
 
-            try data.data.put(key_copy, value);
+            // Free any displaced entry on duplicate keys without leaking
+            try data.data.ensureUnusedCapacity(1);
+            if (data.data.fetchRemove(key_copy)) |old| {
+                self.allocator.free(old.key);
+                if (old.value == .string) {
+                    self.allocator.free(old.value.string);
+                }
+            }
+            data.data.putAssumeCapacity(key_copy, value);
         }
 
         return data;
@@ -169,17 +200,20 @@ pub const CookieDriver = struct {
 
     fn write(ptr: *anyopaque, id: []const u8, data: session.SessionData) anyerror!void {
         const self: *Self = @ptrCast(@alignCast(ptr));
-        _ = id;
 
-        // Serialize session data dynamically with escaping to prevent newline
-        // key-value injection and fixed-buffer truncation.
+        // Serialize session data dynamically with unambiguous `m:` / `d:` prefixes
+        // and escaping to prevent namespace collisions and newline injection.
         var plaintext_list = std.ArrayList(u8).empty;
-        defer plaintext_list.deinit(self.allocator);
+        defer {
+            std.crypto.secureZero(u8, plaintext_list.items);
+            plaintext_list.deinit(self.allocator);
+        }
 
-        try plaintext_list.print(self.allocator, "__created_at={d}\n__last_activity={d}\n", .{ data.created_at, data.last_activity });
+        try plaintext_list.print(self.allocator, "m:created_at={d}\nm:last_activity={d}\n", .{ data.created_at, data.last_activity });
 
         var iter = data.data.iterator();
         while (iter.next()) |entry| {
+            try plaintext_list.appendSlice(self.allocator, "d:");
             try appendEscapedField(self.allocator, &plaintext_list, entry.key_ptr.*);
             switch (entry.value_ptr.*) {
                 .string => |s| {
@@ -196,7 +230,10 @@ pub const CookieDriver = struct {
 
         const plaintext = plaintext_list.items;
 
-        // Encrypt
+        // Encrypt with version + session ID AAD binding
+        const aad = try buildAad(self.allocator, id);
+        defer self.allocator.free(aad);
+
         var nonce: [12]u8 = undefined;
         try compat.randomSecure(&nonce);
 
@@ -209,7 +246,7 @@ pub const CookieDriver = struct {
             ciphertext,
             &tag,
             plaintext,
-            "",
+            aad,
             nonce,
             self.secret_key,
         );
@@ -270,7 +307,7 @@ pub const CookieDriver = struct {
 test "cookie driver encryption" {
     const allocator = std.testing.allocator;
 
-    const drv = try CookieDriver.init(allocator, "my-secret-key-for-testing");
+    const drv = try CookieDriver.init(allocator, "my-secret-key-for-testing-32-bytes!!");
     defer drv.deinit();
 
     var d = drv.driver();

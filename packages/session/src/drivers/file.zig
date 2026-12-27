@@ -15,15 +15,24 @@ pub const FileDriver = struct {
 
     pub fn init(allocator: std.mem.Allocator, path: []const u8) !*Self {
         const self = try allocator.create(Self);
+        errdefer allocator.destroy(self);
+        const owned_path = try allocator.dupe(u8, path);
+        errdefer allocator.free(owned_path);
         self.* = .{
             .allocator = allocator,
-            .path = try allocator.dupe(u8, path),
+            .path = owned_path,
         };
 
-        // Ensure directory exists
-        std.Io.Dir.createDirAbsolute(compat.io(), path, .default_dir) catch |err| {
+        // Ensure directory exists with owner-only permissions (0700) so other
+        // local users cannot list session IDs.
+        const io = compat.io();
+        std.Io.Dir.createDirAbsolute(io, path, .fromMode(0o700)) catch |err| {
             if (err != error.PathAlreadyExists) return err;
         };
+        if (std.Io.Dir.openDirAbsolute(io, path, .{})) |dir| {
+            defer dir.close(io);
+            dir.setPermissions(io, .fromMode(0o700)) catch {};
+        } else |_| {}
 
         return self;
     }
@@ -96,9 +105,11 @@ pub const FileDriver = struct {
         };
         defer file.close(io);
 
-        // Read file contents
+        // Read file contents with explicit 1 MiB ceiling to prevent OOM
+        const max_session_file_bytes: usize = 1024 * 1024;
         const stat = try file.stat(io);
         if (stat.size == 0) return null;
+        if (stat.size > max_session_file_bytes) return error.FileTooBig;
 
         const size = std.math.cast(usize, stat.size) orelse return error.FileTooBig;
         const contents = try self.allocator.alloc(u8, size);
@@ -115,20 +126,22 @@ pub const FileDriver = struct {
         while (lines.next()) |line| {
             if (line.len == 0) continue;
 
-            // Check for metadata
-            if (std.mem.startsWith(u8, line, "__created_at=")) {
-                data.created_at = std.fmt.parseInt(i64, line[13..], 10) catch 0;
+            // Check for metadata (`m:`) vs user data (`d:`) to prevent namespace collisions
+            if (std.mem.startsWith(u8, line, "m:created_at=")) {
+                data.created_at = std.fmt.parseInt(i64, line["m:created_at=".len..], 10) catch 0;
                 continue;
             }
-            if (std.mem.startsWith(u8, line, "__last_activity=")) {
-                data.last_activity = std.fmt.parseInt(i64, line[16..], 10) catch 0;
+            if (std.mem.startsWith(u8, line, "m:last_activity=")) {
+                data.last_activity = std.fmt.parseInt(i64, line["m:last_activity=".len..], 10) catch 0;
                 continue;
             }
+            if (!std.mem.startsWith(u8, line, "d:")) continue;
 
             // Parse key=type:value
-            const eq_pos = std.mem.indexOf(u8, line, "=") orelse continue;
-            const key = line[0..eq_pos];
-            const rest = line[eq_pos + 1 ..];
+            const payload = line[2..];
+            const eq_pos = std.mem.indexOf(u8, payload, "=") orelse continue;
+            const key = payload[0..eq_pos];
+            const rest = payload[eq_pos + 1 ..];
 
             const colon_pos = std.mem.indexOf(u8, rest, ":") orelse continue;
             const type_str = rest[0..colon_pos];
@@ -150,6 +163,10 @@ pub const FileDriver = struct {
             };
             errdefer if (value == .string) self.allocator.free(value.string);
 
+            if (data.data.fetchRemove(key_copy)) |old| {
+                self.allocator.free(old.key);
+                if (old.value == .string) self.allocator.free(old.value.string);
+            }
             try data.data.put(key_copy, value);
         }
 
@@ -164,10 +181,11 @@ pub const FileDriver = struct {
 
         var out = std.ArrayList(u8).empty;
         defer out.deinit(self.allocator);
-        try out.print(self.allocator, "__created_at={d}\n__last_activity={d}\n", .{ data.created_at, data.last_activity });
+        try out.print(self.allocator, "m:created_at={d}\nm:last_activity={d}\n", .{ data.created_at, data.last_activity });
 
         var iter = data.data.iterator();
         while (iter.next()) |entry| {
+            try out.appendSlice(self.allocator, "d:");
             try appendEscapedField(self.allocator, &out, entry.key_ptr.*);
             switch (entry.value_ptr.*) {
                 .string => |s| {
@@ -182,20 +200,27 @@ pub const FileDriver = struct {
             }
         }
 
-        // Write atomically via temp file with owner-only permissions (0600).
-        const tmp_path = try std.fmt.allocPrint(self.allocator, "{s}.tmp", .{file_path});
+        // Write atomically via a unique CSPRNG temp file with owner-only permissions (0600)
+        // so concurrent writers to the same session never clobber each other's temp file.
+        var rand_bytes: [8]u8 = undefined;
+        compat.io().random(&rand_bytes);
+        const tmp_path = try std.fmt.allocPrint(self.allocator, "{s}.{x:0>16}.tmp", .{
+            file_path,
+            std.mem.readInt(u64, &rand_bytes, .big),
+        });
         defer self.allocator.free(tmp_path);
 
         const io = compat.io();
         {
             const file = try std.Io.Dir.createFileAbsolute(io, tmp_path, .{
-                .truncate = true,
+                .exclusive = true,
                 .permissions = .fromMode(0o600),
             });
             errdefer std.Io.Dir.deleteFileAbsolute(io, tmp_path) catch {};
             defer file.close(io);
             try file.writeStreamingAll(io, out.items);
         }
+        errdefer std.Io.Dir.deleteFileAbsolute(io, tmp_path) catch {};
         try std.Io.Dir.renameAbsolute(tmp_path, file_path, io);
     }
 

@@ -79,7 +79,9 @@ pub const Request = struct {
 
     pub fn isJson(self: *const Request) bool {
         const content_type = self.getHeader("Content-Type") orelse return false;
-        return std.mem.indexOf(u8, content_type, "application/json") != null;
+        const semi = std.mem.indexOfScalar(u8, content_type, ';') orelse content_type.len;
+        const media_type = std.mem.trim(u8, content_type[0..semi], " \t");
+        return std.ascii.eqlIgnoreCase(media_type, "application/json");
     }
 };
 
@@ -113,19 +115,97 @@ pub const Response = struct {
         return self;
     }
 
+    fn isRfc9110TokenChar(c: u8) bool {
+        return (c >= 'a' and c <= 'z') or
+            (c >= 'A' and c <= 'Z') or
+            (c >= '0' and c <= '9') or
+            switch (c) {
+            '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~' => true,
+            else => false,
+        };
+    }
+
+    fn isValidHeaderName(name: []const u8) bool {
+        if (name.len == 0) return false;
+        for (name) |c| {
+            if (!isRfc9110TokenChar(c)) return false;
+        }
+        return true;
+    }
+
+    fn isValidHeaderValue(value: []const u8) bool {
+        for (value) |c| {
+            // Reject CTLs (0x00..0x1F except HTAB 0x09, and DEL 0x7F)
+            if ((c < 0x20 and c != '\t') or c == 0x7f) return false;
+        }
+        return true;
+    }
+
+    pub fn getHeader(self: *const Response, name: []const u8) ?[]const u8 {
+        if (self.headers.get(name)) |v| return v;
+        var it = self.headers.iterator();
+        while (it.next()) |entry| {
+            if (std.ascii.eqlIgnoreCase(entry.key_ptr.*, name)) return entry.value_ptr.*;
+        }
+        return null;
+    }
+
+    pub fn removeHeader(self: *Response, name: []const u8) void {
+        if (self.headers.remove(name)) return;
+        var it = self.headers.iterator();
+        while (it.next()) |entry| {
+            if (std.ascii.eqlIgnoreCase(entry.key_ptr.*, name)) {
+                _ = self.headers.remove(entry.key_ptr.*);
+                return;
+            }
+        }
+    }
+
+    fn findExistingHeaderKey(self: *const Response, name: []const u8) ?[]const u8 {
+        if (self.headers.contains(name)) return name;
+        var it = self.headers.iterator();
+        while (it.next()) |entry| {
+            if (std.ascii.eqlIgnoreCase(entry.key_ptr.*, name)) return entry.key_ptr.*;
+        }
+        return null;
+    }
+
     pub fn setHeader(self: *Response, name: []const u8, value: []const u8) !*Response {
+        if (!isValidHeaderName(name) or !isValidHeaderValue(value)) {
+            return error.InvalidHeader;
+        }
+        if (self.findExistingHeaderKey(name)) |existing_key| {
+            if (std.mem.eql(u8, existing_key, name)) {
+                self.headers.getPtr(existing_key).?.* = value;
+                return self;
+            }
+            try self.headers.ensureUnusedCapacity(self.allocator, 1);
+            _ = self.headers.remove(existing_key);
+            self.headers.putAssumeCapacity(name, value);
+            return self;
+        }
         try self.headers.put(self.allocator, name, value);
         return self;
     }
 
     /// Store a heap-owned copy of `value` tied to the `Response` lifetime so
     /// formatted stack buffers (e.g. ETag, RequestId, joined CORS headers)
-    /// never become dangling stack pointers.
+    /// never become dangling stack pointers. Pre-reserves capacity in both
+    /// containers before mutating to prevent double-free on OOM.
     pub fn setHeaderDuped(self: *Response, name: []const u8, value: []const u8) !*Response {
+        if (!isValidHeaderName(name) or !isValidHeaderValue(value)) {
+            return error.InvalidHeader;
+        }
+        try self.owned_header_values.ensureUnusedCapacity(self.allocator, 1);
+        try self.headers.ensureUnusedCapacity(self.allocator, 1);
         const owned = try self.allocator.dupe(u8, value);
-        errdefer self.allocator.free(owned);
-        try self.owned_header_values.append(self.allocator, owned);
-        try self.headers.put(self.allocator, name, owned);
+        self.owned_header_values.appendAssumeCapacity(owned);
+        if (self.findExistingHeaderKey(name)) |existing_key| {
+            if (!std.mem.eql(u8, existing_key, name)) {
+                _ = self.headers.remove(existing_key);
+            }
+        }
+        self.headers.putAssumeCapacity(name, owned);
         return self;
     }
 
@@ -247,9 +327,14 @@ pub const Handler = struct {
 /// Middleware pipeline
 pub const Pipeline = struct {
     allocator: std.mem.Allocator,
-    middlewares: std.ArrayListUnmanaged(MiddlewareFn),
+    middlewares: std.ArrayListUnmanaged(Entry),
 
     const Self = @This();
+
+    const Entry = union(enum) {
+        func: MiddlewareFn,
+        handler: Handler,
+    };
 
     pub fn init(allocator: std.mem.Allocator) Self {
         return .{
@@ -263,7 +348,12 @@ pub const Pipeline = struct {
     }
 
     pub fn use(self: *Self, middleware: MiddlewareFn) !*Self {
-        try self.middlewares.append(self.allocator, middleware);
+        try self.middlewares.append(self.allocator, .{ .func = middleware });
+        return self;
+    }
+
+    pub fn useHandler(self: *Self, handler: Handler) !*Self {
+        try self.middlewares.append(self.allocator, .{ .handler = handler });
         return self;
     }
 
@@ -284,7 +374,7 @@ pub const Pipeline = struct {
     }
 
     const Chain = struct {
-        middlewares: []const MiddlewareFn,
+        middlewares: []const Entry,
         index: usize,
 
         fn step(ptr: *anyopaque, ctx: *Context) anyerror!void {
@@ -296,7 +386,7 @@ pub const Pipeline = struct {
             if (ctx.isAborted()) return;
             if (self.index >= self.middlewares.len) return;
 
-            const middleware = self.middlewares[self.index];
+            const entry = self.middlewares[self.index];
             self.index += 1;
 
             const next_fn = struct {
@@ -312,7 +402,10 @@ pub const Pipeline = struct {
 
             // Only advance downstream when the middleware explicitly invokes `next(ctx)`
             // so auth guards, preflight handlers, and `Recovery` wrappers actually work.
-            try middleware(ctx, next_fn);
+            switch (entry) {
+                .func => |middleware| try middleware(ctx, next_fn),
+                .handler => |h| try h.handle(ctx, next_fn),
+            }
         }
     };
 };
@@ -338,12 +431,11 @@ pub const CorsConfig = struct {
     }
 };
 
-/// CORS middleware
+/// CORS middleware (per-pipeline instance via `handler()` or comptime `middleware(cfg)` — no global mutable state)
 pub const Cors = struct {
     config: CorsConfig,
 
     const Self = @This();
-    threadlocal var active_config: CorsConfig = .{};
 
     pub fn init(config: CorsConfig) Self {
         return .{ .config = config };
@@ -353,11 +445,28 @@ pub const Cors = struct {
         try applyConfig(self.config, ctx, next);
     }
 
-    pub fn middleware(self: *const Self) MiddlewareFn {
-        active_config = self.config;
+    /// Returns a stateful per-pipeline `Handler` bound to this `Cors` instance.
+    pub fn handler(self: *const Self) Handler {
+        return .{
+            .ptr = @constCast(@ptrCast(self)),
+            .vtable = &handler_vtable,
+        };
+    }
+
+    const handler_vtable = Handler.VTable{
+        .handle = handleFn,
+    };
+
+    fn handleFn(ptr: *anyopaque, ctx: *Context, next: NextFn) anyerror!void {
+        const self: *const Self = @ptrCast(@alignCast(ptr));
+        try applyConfig(self.config, ctx, next);
+    }
+
+    /// Comptime-specialized `MiddlewareFn` bound to `cfg` without any shared global state.
+    pub fn middleware(comptime cfg: CorsConfig) MiddlewareFn {
         return struct {
             fn handle(ctx: *Context, next: NextFn) anyerror!void {
-                try applyConfig(active_config, ctx, next);
+                try applyConfig(cfg, ctx, next);
             }
         }.handle;
     }
@@ -367,12 +476,11 @@ pub const Cors = struct {
         var matched_origin: ?[]const u8 = null;
         var allow_wildcard = false;
 
+        // Never reflect arbitrary `Origin` when `allowed_origins` contains `"*"` with
+        // `allow_credentials == true` (Fetch spec forbids wildcard + credentials).
         for (cfg.allowed_origins) |allowed| {
             if (std.mem.eql(u8, allowed, "*")) {
                 allow_wildcard = true;
-                if (req_origin != null and cfg.allow_credentials) {
-                    matched_origin = req_origin;
-                }
             } else if (req_origin) |orig| {
                 if (std.mem.eql(u8, allowed, orig)) {
                     matched_origin = orig;
@@ -381,39 +489,50 @@ pub const Cors = struct {
             }
         }
 
-        if (matched_origin) |orig| {
-            _ = try ctx.response.setHeaderDuped("Access-Control-Allow-Origin", orig);
+        const is_pure_wildcard = allow_wildcard and !cfg.allow_credentials and cfg.allowed_origins.len == 1;
+        if (!is_pure_wildcard) {
             _ = try ctx.response.setHeader("Vary", "Origin");
-        } else if (allow_wildcard and !cfg.allow_credentials) {
-            _ = try ctx.response.setHeader("Access-Control-Allow-Origin", "*");
         }
 
-        if (cfg.allow_credentials and matched_origin != null) {
-            _ = try ctx.response.setHeader("Access-Control-Allow-Credentials", "true");
+        const origin_allowed = (matched_origin != null) or (allow_wildcard and !cfg.allow_credentials);
+        const is_cors_preflight = ctx.request.method == .OPTIONS and
+            req_origin != null and
+            ctx.request.getHeader("Access-Control-Request-Method") != null;
+
+        if (origin_allowed) {
+            if (matched_origin) |orig| {
+                _ = try ctx.response.setHeaderDuped("Access-Control-Allow-Origin", orig);
+                if (cfg.allow_credentials) {
+                    _ = try ctx.response.setHeader("Access-Control-Allow-Credentials", "true");
+                }
+            } else if (allow_wildcard and !cfg.allow_credentials) {
+                _ = try ctx.response.setHeader("Access-Control-Allow-Origin", "*");
+            }
+
+            if (is_cors_preflight) {
+                if (cfg.allowed_methods.len > 0) {
+                    const joined = try std.mem.join(ctx.response.allocator, ", ", cfg.allowed_methods);
+                    defer ctx.response.allocator.free(joined);
+                    _ = try ctx.response.setHeaderDuped("Access-Control-Allow-Methods", joined);
+                }
+                if (cfg.allowed_headers.len > 0) {
+                    const joined = try std.mem.join(ctx.response.allocator, ", ", cfg.allowed_headers);
+                    defer ctx.response.allocator.free(joined);
+                    _ = try ctx.response.setHeaderDuped("Access-Control-Allow-Headers", joined);
+                }
+                var age_buf: [24]u8 = undefined;
+                const age_str = std.fmt.bufPrint(&age_buf, "{d}", .{cfg.max_age}) catch "86400";
+                _ = try ctx.response.setHeaderDuped("Access-Control-Max-Age", age_str);
+            } else if (cfg.exposed_headers.len > 0) {
+                const joined = try std.mem.join(ctx.response.allocator, ", ", cfg.exposed_headers);
+                defer ctx.response.allocator.free(joined);
+                _ = try ctx.response.setHeaderDuped("Access-Control-Expose-Headers", joined);
+            }
         }
 
-        if (cfg.allowed_methods.len > 0) {
-            const joined = try std.mem.join(ctx.response.allocator, ", ", cfg.allowed_methods);
-            defer ctx.response.allocator.free(joined);
-            _ = try ctx.response.setHeaderDuped("Access-Control-Allow-Methods", joined);
-        }
-        if (cfg.allowed_headers.len > 0) {
-            const joined = try std.mem.join(ctx.response.allocator, ", ", cfg.allowed_headers);
-            defer ctx.response.allocator.free(joined);
-            _ = try ctx.response.setHeaderDuped("Access-Control-Allow-Headers", joined);
-        }
-        if (cfg.exposed_headers.len > 0) {
-            const joined = try std.mem.join(ctx.response.allocator, ", ", cfg.exposed_headers);
-            defer ctx.response.allocator.free(joined);
-            _ = try ctx.response.setHeaderDuped("Access-Control-Expose-Headers", joined);
-        }
-
-        // Handle preflight
-        if (ctx.request.method == .OPTIONS) {
-            var age_buf: [24]u8 = undefined;
-            const age_str = std.fmt.bufPrint(&age_buf, "{d}", .{cfg.max_age}) catch "86400";
-            _ = try ctx.response.setHeaderDuped("Access-Control-Max-Age", age_str);
-            _ = ctx.response.setStatus(204);
+        // Only intercept genuine CORS preflight requests (OPTIONS + Origin + Access-Control-Request-Method).
+        if (is_cors_preflight) {
+            _ = ctx.response.setStatus(if (origin_allowed) 204 else 403);
             ctx.abort();
             return;
         }
@@ -489,14 +608,20 @@ pub const ContentType = struct {
     }
 };
 
-/// Recovery middleware (panic handler)
+/// Recovery middleware (panic/error handler)
 pub const Recovery = struct {
     pub fn middleware() MiddlewareFn {
         return struct {
             fn handle(ctx: *Context, next: NextFn) anyerror!void {
                 next(ctx) catch |err| {
-                    _ = try ctx.response.internalError();
                     _ = err;
+                    // Discard any partial response body and stale framing/caching headers.
+                    ctx.response.body.clearRetainingCapacity();
+                    ctx.response.removeHeader("Content-Length");
+                    ctx.response.removeHeader("Transfer-Encoding");
+                    ctx.response.removeHeader("Content-Encoding");
+                    ctx.response.removeHeader("ETag");
+                    _ = try ctx.response.internalError();
                     return;
                 };
             }
@@ -509,16 +634,19 @@ pub const TimeoutConfig = struct {
     timeout_ms: u64 = 30000,
 };
 
-/// Method override middleware (for forms that can only POST)
+/// Method override middleware (for HTML forms that can only POST).
+/// Restricts overrides to unsafe write methods (PUT/PATCH/DELETE) so POST
+/// cannot be downgraded to GET/HEAD to bypass CSRF or Content-Type checks.
 pub const MethodOverride = struct {
     pub fn middleware() MiddlewareFn {
         return struct {
             fn handle(ctx: *Context, next: NextFn) anyerror!void {
                 if (ctx.request.method == .POST) {
-                    // Check for _method in query or header
                     if (ctx.request.getHeader("X-HTTP-Method-Override")) |method_str| {
                         if (Request.Method.fromString(method_str)) |method| {
-                            ctx.request.method = method;
+                            if (method == .PUT or method == .PATCH or method == .DELETE) {
+                                ctx.request.method = method;
+                            }
                         }
                     }
                 }
@@ -536,27 +664,65 @@ pub const CompressionConfig = struct {
     pub const Level = enum { none, fast, default, best };
 };
 
-/// ETag middleware for caching
+/// ETag middleware for caching (RFC 9110 §8.8.3 / §13.1.2)
 pub const ETag = struct {
+    fn ifNoneMatchMatches(header_val: []const u8, current_etag: []const u8) bool {
+        const trimmed_all = std.mem.trim(u8, header_val, " \t");
+        if (std.mem.eql(u8, trimmed_all, "*")) return true;
+
+        // Parse comma-separated entity-tag list respecting quoted strings.
+        var i: usize = 0;
+        while (i < trimmed_all.len) {
+            while (i < trimmed_all.len and (trimmed_all[i] == ' ' or trimmed_all[i] == '\t' or trimmed_all[i] == ',')) : (i += 1) {}
+            if (i >= trimmed_all.len) break;
+
+            const start = i;
+            var in_quotes = false;
+            while (i < trimmed_all.len) : (i += 1) {
+                const c = trimmed_all[i];
+                if (c == '"' and (i == start or trimmed_all[i - 1] != '\\')) {
+                    in_quotes = !in_quotes;
+                } else if (c == ',' and !in_quotes) {
+                    break;
+                }
+            }
+            var tag = std.mem.trim(u8, trimmed_all[start..i], " \t");
+            // RFC 9110 §13.1.2 uses weak comparison for If-None-Match: strip optional `W/` prefix.
+            if (std.mem.startsWith(u8, tag, "W/")) {
+                tag = tag[2..];
+            }
+            if (std.mem.eql(u8, tag, current_etag)) return true;
+        }
+        return false;
+    }
+
     pub fn middleware() MiddlewareFn {
         return struct {
             fn handle(ctx: *Context, next: NextFn) anyerror!void {
                 try next(ctx);
 
-                // Generate simple ETag from response body
+                // Only generate ETags and return 304 for cacheable GET/HEAD 2xx responses.
+                if (ctx.request.method != .GET and ctx.request.method != .HEAD) return;
+                if (ctx.response.status_code < 200 or ctx.response.status_code >= 300) return;
+
                 if (ctx.response.body.items.len > 0) {
-                    var hash: u64 = 0;
-                    for (ctx.response.body.items) |byte| {
-                        hash = hash *% 31 +% byte;
+                    var digest: [32]u8 = undefined;
+                    std.crypto.hash.sha2.Sha256.hash(ctx.response.body.items, &digest, .{});
+                    const hex_chars = "0123456789abcdef";
+                    var etag_buf: [34]u8 = undefined;
+                    etag_buf[0] = '"';
+                    for (digest[0..16], 0..) |b, idx| {
+                        etag_buf[1 + idx * 2] = hex_chars[b >> 4];
+                        etag_buf[1 + idx * 2 + 1] = hex_chars[b & 0x0f];
                     }
-                    var etag_buf: [32]u8 = undefined;
-                    const etag = std.fmt.bufPrint(&etag_buf, "\"{x}\"", .{hash}) catch return;
+                    etag_buf[33] = '"';
+                    const etag = etag_buf[0..34];
 
                     _ = try ctx.response.setHeaderDuped("ETag", etag);
 
-                    // Check If-None-Match
+                    // Check RFC 9110 If-None-Match list
                     if (ctx.request.getHeader("If-None-Match")) |client_etag| {
-                        if (std.mem.eql(u8, client_etag, etag)) {
+                        if (ifNoneMatchMatches(client_etag, etag)) {
                             _ = ctx.response.setStatus(304);
                             ctx.response.body.clearRetainingCapacity();
                         }
