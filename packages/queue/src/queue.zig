@@ -290,16 +290,26 @@ pub const Job = struct {
 
     pub fn create(allocator: std.mem.Allocator, name: []const u8, queue_name: []const u8, payload: []const u8) !*Self {
         const self = try allocator.create(Self);
+        errdefer allocator.destroy(self);
 
         var buf: [32]u8 = undefined;
         const job_id = @intFromPtr(self);
         const id = try std.fmt.bufPrint(&buf, "job_{x}", .{job_id});
 
+        const owned_id = try allocator.dupe(u8, id);
+        errdefer allocator.free(owned_id);
+        const owned_name = try allocator.dupe(u8, name);
+        errdefer allocator.free(owned_name);
+        const owned_queue = try allocator.dupe(u8, queue_name);
+        errdefer allocator.free(owned_queue);
+        const owned_payload = try allocator.dupe(u8, payload);
+        errdefer allocator.free(owned_payload);
+
         self.* = Self{
-            .id = try allocator.dupe(u8, id),
-            .name = try allocator.dupe(u8, name),
-            .queue_name = try allocator.dupe(u8, queue_name),
-            .payload = try allocator.dupe(u8, payload),
+            .id = owned_id,
+            .name = owned_name,
+            .queue_name = owned_queue,
+            .payload = owned_payload,
             .attempts = 0,
             .max_attempts = 3,
             .delay_until = null,
@@ -393,10 +403,11 @@ pub const Job = struct {
     }
 
     pub fn unique(self: *Self, key: []const u8) !*Self {
+        const new_key = try self.allocator.dupe(u8, key);
         if (self.unique_key) |old| {
             self.allocator.free(old);
         }
-        self.unique_key = try self.allocator.dupe(u8, key);
+        self.unique_key = new_key;
         return self;
     }
 
@@ -477,10 +488,11 @@ pub const Job = struct {
     }
 
     pub fn setError(self: *Self, message: []const u8) !void {
+        const new_msg = try self.allocator.dupe(u8, message);
         if (self.error_message) |old| {
             self.allocator.free(old);
         }
-        self.error_message = try self.allocator.dupe(u8, message);
+        self.error_message = new_msg;
     }
 };
 
@@ -500,8 +512,9 @@ pub const JobBuilder = struct {
     }
 
     pub fn onQueue(self: *Self, queue_name: []const u8) !*Self {
+        const new_queue = try self.queue_ref.allocator.dupe(u8, queue_name);
         self.queue_ref.allocator.free(self.built_job.queue_name);
-        self.built_job.queue_name = try self.queue_ref.allocator.dupe(u8, queue_name);
+        self.built_job.queue_name = new_queue;
         return self;
     }
 
@@ -823,22 +836,38 @@ pub const RedisQueueDriver = struct {
         socket: ?posix.socket_t = null,
         host: []const u8,
         port: u16,
+        username: ?[]const u8 = null,
+        password: ?[]const u8 = null,
+        use_tls: bool = false,
         read_buffer: [8192]u8 = undefined,
         read_pos: usize = 0,
         read_len: usize = 0,
 
         pub fn init(allocator: std.mem.Allocator, url: ?[]const u8) Redis {
-            // Parse redis://host:port from URL
+            // Parse redis://[user:pass@]host:port from URL (flag rediss:// so connect() fails closed)
             var host: []const u8 = "127.0.0.1";
             var port: u16 = 6379;
+            var username: ?[]const u8 = null;
+            var password: ?[]const u8 = null;
+            var use_tls = false;
 
             if (url) |u| {
                 var remaining = u;
-                if (std.mem.startsWith(u8, remaining, "redis://")) {
+                if (std.mem.startsWith(u8, remaining, "rediss://")) {
+                    use_tls = true;
+                    remaining = remaining[9..];
+                } else if (std.mem.startsWith(u8, remaining, "redis://")) {
                     remaining = remaining[8..];
                 }
-                // Skip auth
+                // Parse optional auth credentials (`[username]:password@`)
                 if (std.mem.indexOf(u8, remaining, "@")) |at| {
+                    const auth = remaining[0..at];
+                    if (std.mem.indexOfScalar(u8, auth, ':')) |colon| {
+                        if (colon > 0) username = auth[0..colon];
+                        if (colon + 1 < auth.len) password = auth[colon + 1 ..];
+                    } else if (auth.len > 0) {
+                        password = auth;
+                    }
                     remaining = remaining[at + 1 ..];
                 }
                 // Parse host:port
@@ -857,11 +886,64 @@ pub const RedisQueueDriver = struct {
                 .allocator = allocator,
                 .host = host,
                 .port = port,
+                .username = username,
+                .password = password,
+                .use_tls = use_tls,
             };
         }
 
-        pub fn connect(self: *Redis) !void {
+        fn parseStrictIpv4(host: []const u8) ?u32 {
+            var parts: [4]u8 = undefined;
+            var iter = std.mem.splitScalar(u8, host, '.');
+            var i: usize = 0;
+            while (iter.next()) |part| {
+                if (i >= 4 or part.len == 0) return null;
+                parts[i] = std.fmt.parseInt(u8, part, 10) catch return null;
+                i += 1;
+            }
+            if (i != 4) return null;
+            return @as(u32, parts[0]) | (@as(u32, parts[1]) << 8) | (@as(u32, parts[2]) << 16) | (@as(u32, parts[3]) << 24);
+        }
+
+        fn resolveIpv4(allocator: std.mem.Allocator, host: []const u8) !u32 {
+            if (host.len == 0) return error.ConnectionFailed;
+            if (std.mem.eql(u8, host, "127.0.0.1") or std.mem.eql(u8, host, "localhost")) {
+                return 0x0100007F; // 127.0.0.1 in network byte order
+            }
+            if (parseStrictIpv4(host)) |addr| return addr;
+
+            // Resolve DNS hostname via libc getaddrinfo when available; fail closed otherwise.
+            if (comptime native_os != .windows and @import("builtin").link_libc) {
+                const host_z = try allocator.allocSentinel(u8, host.len, 0);
+                defer allocator.free(host_z);
+                @memcpy(host_z, host);
+
+                var hints: std.c.addrinfo = std.mem.zeroes(std.c.addrinfo);
+                hints.family = std.c.AF.INET;
+                hints.socktype = std.c.SOCK.STREAM;
+                var res: ?*std.c.addrinfo = null;
+                if (@intFromEnum(std.c.getaddrinfo(host_z.ptr, null, &hints, &res)) != 0) {
+                    return error.ConnectionFailed;
+                }
+                defer if (res) |r| std.c.freeaddrinfo(r);
+                var cur = res;
+                while (cur) |ai| : (cur = ai.next) {
+                    if (ai.addr) |sa| {
+                        if (ai.family == std.c.AF.INET) {
+                            const sin: *const posix.sockaddr.in = @ptrCast(@alignCast(sa));
+                            return sin.addr;
+                        }
+                    }
+                }
+            }
+            return error.ConnectionFailed;
+        }
+
+        pub fn connect(self: *Redis) anyerror!void {
+            if (self.use_tls) return error.TlsNotSupported;
             if (self.socket != null) return;
+
+            const ip_addr = try resolveIpv4(self.allocator, self.host);
 
             // Create socket (cross-platform)
             const sock_fd = if (comptime native_os == .windows) blk: {
@@ -885,20 +967,6 @@ pub const RedisQueueDriver = struct {
             };
             self.socket = sock_fd;
 
-            // Parse IP address
-            var ip_addr: u32 = 0x0100007F; // 127.0.0.1 in network byte order
-            if (!std.mem.eql(u8, self.host, "127.0.0.1") and !std.mem.eql(u8, self.host, "localhost")) {
-                var parts: [4]u8 = .{ 0, 0, 0, 0 };
-                var iter = std.mem.splitScalar(u8, self.host, '.');
-                var i: usize = 0;
-                while (iter.next()) |part| {
-                    if (i >= 4) break;
-                    parts[i] = std.fmt.parseInt(u8, part, 10) catch 0;
-                    i += 1;
-                }
-                ip_addr = @as(u32, parts[0]) | (@as(u32, parts[1]) << 8) | (@as(u32, parts[2]) << 16) | (@as(u32, parts[3]) << 24);
-            }
-
             // Connect (cross-platform)
             if (comptime native_os == .windows) {
                 const ws = std.os.windows.ws2_32;
@@ -908,8 +976,7 @@ pub const RedisQueueDriver = struct {
                     .addr = ip_addr,
                 };
                 if (winsock.connect(self.socket.?, @ptrCast(&addr), @sizeOf(ws.sockaddr.in)) != 0) {
-                    _ = winsock.closesocket(self.socket.?);
-                    self.socket = null;
+                    self.disconnect();
                     return error.ConnectionFailed;
                 }
             } else if (comptime native_os == .linux) {
@@ -922,8 +989,7 @@ pub const RedisQueueDriver = struct {
                 const rc = linux.connect(self.socket.?, @ptrCast(&addr), @sizeOf(posix.sockaddr.in));
                 const signed_rc = @as(isize, @bitCast(rc));
                 if (signed_rc < 0) {
-                    _ = c.close(self.socket.?);
-                    self.socket = null;
+                    self.disconnect();
                     return error.ConnectionFailed;
                 }
             } else {
@@ -933,10 +999,21 @@ pub const RedisQueueDriver = struct {
                     .addr = ip_addr,
                 };
                 if (c.connect(self.socket.?, @ptrCast(&addr), @sizeOf(posix.sockaddr.in)) == -1) {
-                    _ = c.close(self.socket.?);
-                    self.socket = null;
+                    self.disconnect();
                     return error.ConnectionFailed;
                 }
+            }
+
+            // Authenticate when credentials were supplied in the Redis URL.
+            if (self.password) |pwd| {
+                const auth_resp = (if (self.username) |user|
+                    self.command(&[_][]const u8{ "AUTH", user, pwd })
+                else
+                    self.command(&[_][]const u8{ "AUTH", pwd })) catch |err| {
+                    self.disconnect();
+                    return err;
+                };
+                if (auth_resp) |r| self.allocator.free(r);
             }
         }
 
@@ -951,18 +1028,25 @@ pub const RedisQueueDriver = struct {
             }
         }
 
-        /// Cross-platform socket send
+        /// Cross-platform socket send — loops until all bytes are transmitted.
         fn socketSend(sock: posix.socket_t, data: []const u8) bool {
-            if (comptime native_os == .windows) {
-                return winsock.send(sock, data.ptr, @intCast(data.len), 0) != -1;
-            } else if (comptime native_os == .linux) {
-                const linux = std.os.linux;
-                const rc = linux.sendto(sock, data.ptr, data.len, 0, null, 0);
-                const signed_rc = @as(isize, @bitCast(rc));
-                return signed_rc >= 0;
-            } else {
-                return c.send(sock, data.ptr, data.len, 0) != -1;
+            var sent: usize = 0;
+            while (sent < data.len) {
+                const remaining = data[sent..];
+                const n: isize = if (comptime native_os == .windows) blk: {
+                    const rc = winsock.send(sock, remaining.ptr, @intCast(remaining.len), 0);
+                    break :blk @as(isize, rc);
+                } else if (comptime native_os == .linux) blk: {
+                    const linux = std.os.linux;
+                    const rc = linux.sendto(sock, remaining.ptr, remaining.len, 0, null, 0);
+                    break :blk @as(isize, @bitCast(rc));
+                } else blk: {
+                    break :blk c.send(sock, remaining.ptr, remaining.len, 0);
+                };
+                if (n <= 0) return false;
+                sent += @intCast(n);
             }
+            return true;
         }
 
         /// Cross-platform socket recv
@@ -1173,29 +1257,74 @@ pub const RedisQueueDriver = struct {
         return buf;
     }
 
+    fn getDelayedQueueKey(config: QueueConfig, queue_name: []const u8) [144]u8 {
+        var buf: [144]u8 = @splat(0);
+        _ = std.fmt.bufPrint(buf[0 .. buf.len - 1], "queue:{s}:{s}:delayed", .{ config.default_queue, queue_name }) catch {};
+        return buf;
+    }
+
     fn pushFn(ptr: *anyopaque, j: *Job) anyerror!void {
         const self: *Self = @ptrCast(@alignCast(ptr));
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        // Store job in local map for retrieval
+        // Store job in local map for retrieval; roll back if Redis command fails.
         try self.job_map.put(j.id, j);
+        errdefer _ = self.job_map.remove(j.id);
 
-        // Push job ID to Redis list (RPUSH for FIFO, use sorted set for priority)
+        const now = getTimestamp();
+        if (j.delay_until) |until| {
+            if (until > now) {
+                var dkey_buf = getDelayedQueueKey(self.config, j.queue_name);
+                const dkey = std.mem.sliceTo(&dkey_buf, 0);
+                var ts_buf: [24]u8 = undefined;
+                const ts_str = std.fmt.bufPrint(&ts_buf, "{d}", .{until}) catch "0";
+                _ = try self.redis.commandInt(&[_][]const u8{ "ZADD", dkey, ts_str, j.id });
+                return;
+            }
+        }
+
+        // Push ready job ID to Redis sorted set (lower score = higher priority)
         var key_buf = getQueueKey(self.config, j.queue_name);
         const key = std.mem.sliceTo(&key_buf, 0);
 
-        // Use ZADD for priority queue (lower score = higher priority)
         var score_buf: [20]u8 = undefined;
         const score_str = std.fmt.bufPrint(&score_buf, "{d}", .{j.priority}) catch "128";
 
         _ = try self.redis.commandInt(&[_][]const u8{ "ZADD", key, score_str, j.id });
     }
 
+    fn promoteDueDelayedLocked(self: *Self, queue_name: []const u8) void {
+        const now = getTimestamp();
+        var dkey_buf = getDelayedQueueKey(self.config, queue_name);
+        const dkey = std.mem.sliceTo(&dkey_buf, 0);
+        var key_buf = getQueueKey(self.config, queue_name);
+        const key = std.mem.sliceTo(&key_buf, 0);
+
+        var it = self.job_map.iterator();
+        while (it.next()) |entry| {
+            const j = entry.value_ptr.*;
+            if (!std.mem.eql(u8, j.queue_name, queue_name)) continue;
+            if (j.delay_until) |until| {
+                if (until <= now) {
+                    const removed = self.redis.commandInt(&[_][]const u8{ "ZREM", dkey, j.id }) catch 0;
+                    if (removed > 0) {
+                        j.delay_until = null;
+                        var score_buf: [20]u8 = undefined;
+                        const score_str = std.fmt.bufPrint(&score_buf, "{d}", .{j.priority}) catch "128";
+                        _ = self.redis.commandInt(&[_][]const u8{ "ZADD", key, score_str, j.id }) catch {};
+                    }
+                }
+            }
+        }
+    }
+
     fn popFn(ptr: *anyopaque, queue_name: []const u8) ?*Job {
         const self: *Self = @ptrCast(@alignCast(ptr));
         self.mutex.lock();
         defer self.mutex.unlock();
+
+        self.promoteDueDelayedLocked(queue_name);
 
         var key_buf = getQueueKey(self.config, queue_name);
         const key = std.mem.sliceTo(&key_buf, 0);
@@ -1219,9 +1348,12 @@ pub const RedisQueueDriver = struct {
 
         var key_buf = getQueueKey(self.config, queue_name);
         const key = std.mem.sliceTo(&key_buf, 0);
+        var dkey_buf = getDelayedQueueKey(self.config, queue_name);
+        const dkey = std.mem.sliceTo(&dkey_buf, 0);
 
-        const count = self.redis.commandInt(&[_][]const u8{ "ZCARD", key }) catch return 0;
-        return @intCast(@max(0, count));
+        const ready_count = self.redis.commandInt(&[_][]const u8{ "ZCARD", key }) catch 0;
+        const delayed_count = self.redis.commandInt(&[_][]const u8{ "ZCARD", dkey }) catch 0;
+        return @intCast(@max(0, ready_count) + @max(0, delayed_count));
     }
 
     fn clearFn(ptr: *anyopaque, queue_name: []const u8) void {
@@ -1231,15 +1363,25 @@ pub const RedisQueueDriver = struct {
 
         var key_buf = getQueueKey(self.config, queue_name);
         const key = std.mem.sliceTo(&key_buf, 0);
+        var dkey_buf = getDelayedQueueKey(self.config, queue_name);
+        const dkey = std.mem.sliceTo(&dkey_buf, 0);
 
-        _ = self.redis.commandInt(&[_][]const u8{ "DEL", key }) catch {};
+        _ = self.redis.commandInt(&[_][]const u8{ "DEL", key, dkey }) catch {};
 
-        // Clear local job map
+        // Only destroy & remove jobs belonging to `queue_name` (never wipe unrelated queues)
+        var to_remove: std.ArrayList([]const u8) = .empty;
+        defer to_remove.deinit(self.allocator);
         var it = self.job_map.iterator();
         while (it.next()) |entry| {
-            entry.value_ptr.*.deinit();
+            if (std.mem.eql(u8, entry.value_ptr.*.queue_name, queue_name)) {
+                to_remove.append(self.allocator, entry.key_ptr.*) catch continue;
+            }
         }
-        self.job_map.clearRetainingCapacity();
+        for (to_remove.items) |k| {
+            if (self.job_map.fetchRemove(k)) |kv| {
+                kv.value.deinit();
+            }
+        }
     }
 
     fn deinitFn(ptr: *anyopaque) void {
@@ -1299,7 +1441,7 @@ pub const DatabaseQueueDriver = struct {
             Io.Dir.cwd().createDirPath(io, self.path) catch {};
         }
 
-        pub fn push(self: *Storage, queue_name: []const u8, job_id: []const u8, priority: u8) !void {
+        pub fn push(self: *Storage, queue_name: []const u8, job_id: []const u8, priority: u8, delay_until: ?i64) !void {
             self.ensureDir();
 
             var path_buf: [512]u8 = undefined;
@@ -1318,9 +1460,10 @@ pub const DatabaseQueueDriver = struct {
             };
             defer file.close(io);
 
-            // Append job entry: priority:job_id\n
+            // Append job entry: priority:delay_until:job_id\n
             const file_len = try file.length(io);
-            const entry = try std.fmt.allocPrint(self.allocator, "{d}:{s}\n", .{ priority, job_id });
+            const delay_ts: i64 = delay_until orelse 0;
+            const entry = try std.fmt.allocPrint(self.allocator, "{d}:{d}:{s}\n", .{ priority, delay_ts, job_id });
             defer self.allocator.free(entry);
             try file.writePositionalAll(io, entry, file_len);
         }
@@ -1348,7 +1491,8 @@ pub const DatabaseQueueDriver = struct {
 
             if (content.len == 0) return null;
 
-            // Find lowest priority (highest priority job); use u16 sentinel so priority 255 works
+            // Find lowest priority among ready jobs (`delay_until <= now`); use u16 sentinel so priority 255 works
+            const now = getTimestamp();
             var lines = std.mem.splitScalar(u8, content, '\n');
             var best_line_idx: ?usize = null;
             var best_priority: u16 = 256;
@@ -1357,13 +1501,19 @@ pub const DatabaseQueueDriver = struct {
 
             while (lines.next()) |line| : (line_idx += 1) {
                 if (line.len == 0) continue;
-                if (std.mem.indexOf(u8, line, ":")) |colon| {
-                    const priority = std.fmt.parseInt(u8, line[0..colon], 10) catch continue;
-                    if (@as(u16, priority) < best_priority) {
-                        best_priority = priority;
-                        best_line_idx = line_idx;
-                        best_job_id = line[colon + 1 ..];
-                    }
+                const first_colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+                const priority = std.fmt.parseInt(u8, line[0..first_colon], 10) catch continue;
+                const rest = line[first_colon + 1 ..];
+                const job_id = if (std.mem.indexOfScalar(u8, rest, ':')) |second_colon| blk: {
+                    const delay_ts = std.fmt.parseInt(i64, rest[0..second_colon], 10) catch 0;
+                    if (delay_ts > 0 and delay_ts > now) continue;
+                    break :blk rest[second_colon + 1 ..];
+                } else rest;
+
+                if (@as(u16, priority) < best_priority) {
+                    best_priority = priority;
+                    best_line_idx = line_idx;
+                    best_job_id = job_id;
                 }
             }
 
@@ -1382,9 +1532,19 @@ pub const DatabaseQueueDriver = struct {
                 try new_content.append(self.allocator, '\n');
             }
 
-            // Write new content and truncate
-            file.writePositionalAll(io, new_content.items, 0) catch {};
-            file.setLength(io, new_content.items.len) catch {};
+            // Rewrite atomically via sibling temp file + rename so crashes never corrupt queue state
+            var tmp_path_buf: [560]u8 = undefined;
+            const tmp_path = std.fmt.bufPrint(&tmp_path_buf, "{s}.tmp", .{file_path}) catch return error.PathTooLong;
+            {
+                const tmp_file = try Io.Dir.cwd().createFile(io, tmp_path, .{ .truncate = true });
+                errdefer Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+                defer tmp_file.close(io);
+                try tmp_file.writeStreamingAll(io, new_content.items);
+            }
+            Io.Dir.rename(Io.Dir.cwd(), tmp_path, Io.Dir.cwd(), file_path, io) catch |err| {
+                Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+                return err;
+            };
 
             // Return owned copy
             return try self.allocator.dupe(u8, best_job_id.?);
@@ -1464,11 +1624,12 @@ pub const DatabaseQueueDriver = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        // Store job in local map
+        // Store job in local map; roll back if persistence fails so no dangling `*Job` remains.
         try self.job_map.put(j.id, j);
+        errdefer _ = self.job_map.remove(j.id);
 
-        // Persist to storage
-        try self.storage.push(j.queue_name, j.id, j.priority);
+        // Persist to storage including delay_until timestamp
+        try self.storage.push(j.queue_name, j.id, j.priority, j.delay_until);
     }
 
     fn popFn(ptr: *anyopaque, queue_name: []const u8) ?*Job {
@@ -1501,11 +1662,20 @@ pub const DatabaseQueueDriver = struct {
 
         self.storage.clear(queue_name);
 
+        // Only destroy & remove jobs belonging to `queue_name` (never wipe unrelated queues)
+        var to_remove: std.ArrayList([]const u8) = .empty;
+        defer to_remove.deinit(self.allocator);
         var it = self.job_map.iterator();
         while (it.next()) |entry| {
-            entry.value_ptr.*.deinit();
+            if (std.mem.eql(u8, entry.value_ptr.*.queue_name, queue_name)) {
+                to_remove.append(self.allocator, entry.key_ptr.*) catch continue;
+            }
         }
-        self.job_map.clearRetainingCapacity();
+        for (to_remove.items) |key| {
+            if (self.job_map.fetchRemove(key)) |kv| {
+                kv.value.deinit();
+            }
+        }
     }
 
     fn deinitFn(ptr: *anyopaque) void {
@@ -1648,16 +1818,32 @@ pub const Queue = struct {
 
             if (process_job.canRetry()) {
                 const delay_ms = process_job.getRetryDelay();
-                process_job.delay_until = getTimestamp() + @as(i64, @intCast(delay_ms / 1000));
-                try self.driver.push(process_job);
+                process_job.delay_until = getTimestamp() +| @as(i64, @intCast(delay_ms / 1000));
+                self.driver.push(process_job) catch |push_err| {
+                    // Retry re-push failed: move job to failed_jobs and release unique_key
+                    // so neither `*Job` nor `unique_key` is leaked.
+                    process_job.markAsFailed(push_err);
+                    self.mutex.lock();
+                    defer self.mutex.unlock();
+                    if (process_job.unique_key) |key| {
+                        self.removeUniqueKey(key);
+                    }
+                    self.failed_jobs.append(self.allocator, process_job) catch {
+                        process_job.deinit();
+                    };
+                    return push_err;
+                };
             } else {
                 process_job.markAsFailed(err);
                 self.mutex.lock();
                 defer self.mutex.unlock();
-                try self.failed_jobs.append(self.allocator, process_job);
                 if (process_job.unique_key) |key| {
                     self.removeUniqueKey(key);
                 }
+                self.failed_jobs.append(self.allocator, process_job) catch |append_err| {
+                    process_job.deinit();
+                    return append_err;
+                };
             }
 
             return err;
@@ -1685,10 +1871,11 @@ pub const Queue = struct {
         return self.failed_jobs.items.len;
     }
 
-    pub fn getFailedJobs(self: *Self) []const *Job {
+    /// Returns a caller-owned snapshot of failed job pointers (free with `allocator.free`).
+    pub fn getFailedJobs(self: *Self, allocator: std.mem.Allocator) ![]*Job {
         self.mutex.lock();
         defer self.mutex.unlock();
-        return self.failed_jobs.items;
+        return try allocator.dupe(*Job, self.failed_jobs.items);
     }
 
     pub fn clearFailed(self: *Self) void {
@@ -1701,12 +1888,29 @@ pub const Queue = struct {
         self.failed_jobs.clearRetainingCapacity();
     }
 
-    pub fn retryFailed(self: *Self) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+    fn registerUniqueKeyLocked(self: *Self, key: []const u8) !void {
+        if (self.unique_keys.contains(key)) return error.DuplicateJob;
+        const owned = try self.allocator.dupe(u8, key);
+        errdefer self.allocator.free(owned);
+        try self.unique_keys.put(owned, {});
+    }
 
-        while (self.failed_jobs.items.len > 0) {
-            const j = self.failed_jobs.items[0];
+    pub fn retryFailed(self: *Self) !void {
+        while (true) {
+            // Detach job and re-register unique_key under self.mutex, then unlock BEFORE calling driver.push.
+            const next_job: ?*Job = blk: {
+                self.mutex.lock();
+                defer self.mutex.unlock();
+                if (self.failed_jobs.items.len == 0) break :blk null;
+                const j = self.failed_jobs.items[0];
+                if (j.unique_key) |key| {
+                    try self.registerUniqueKeyLocked(key);
+                }
+                _ = self.failed_jobs.orderedRemove(0);
+                break :blk j;
+            };
+            const j = next_job orelse break;
+
             j.status = .pending;
             j.attempts = 0;
             if (j.error_message) |msg| {
@@ -1714,31 +1918,56 @@ pub const Queue = struct {
                 j.error_message = null;
             }
             j.delay_until = null;
-            try self.driver.push(j);
-            _ = self.failed_jobs.orderedRemove(0);
+
+            self.driver.push(j) catch |err| {
+                self.mutex.lock();
+                defer self.mutex.unlock();
+                if (j.unique_key) |key| self.removeUniqueKey(key);
+                j.status = .failed;
+                self.failed_jobs.insert(self.allocator, 0, j) catch {
+                    j.deinit();
+                };
+                return err;
+            };
         }
     }
 
     pub fn retryFailedById(self: *Self, id: []const u8) !bool {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-
-        for (self.failed_jobs.items, 0..) |j, i| {
-            if (std.mem.eql(u8, j.id, id)) {
-                j.status = .pending;
-                j.attempts = 0;
-                if (j.error_message) |msg| {
-                    j.allocator.free(msg);
-                    j.error_message = null;
+        const found_job: ?*Job = blk: {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            for (self.failed_jobs.items, 0..) |j, i| {
+                if (std.mem.eql(u8, j.id, id)) {
+                    if (j.unique_key) |key| {
+                        try self.registerUniqueKeyLocked(key);
+                    }
+                    _ = self.failed_jobs.swapRemove(i);
+                    break :blk j;
                 }
-                j.delay_until = null;
-                try self.driver.push(j);
-                _ = self.failed_jobs.swapRemove(i);
-                return true;
             }
-        }
+            break :blk null;
+        };
+        const j = found_job orelse return false;
 
-        return false;
+        j.status = .pending;
+        j.attempts = 0;
+        if (j.error_message) |msg| {
+            j.allocator.free(msg);
+            j.error_message = null;
+        }
+        j.delay_until = null;
+
+        self.driver.push(j) catch |err| {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            if (j.unique_key) |key| self.removeUniqueKey(key);
+            j.status = .failed;
+            self.failed_jobs.append(self.allocator, j) catch {
+                j.deinit();
+            };
+            return err;
+        };
+        return true;
     }
 
     pub fn flush(self: *Self) void {
@@ -1954,10 +2183,13 @@ pub const Batch = struct {
     }
 
     pub fn dispatch(self: *Self, q: *Queue) !void {
-        for (self.jobs.items) |j| {
+        // Transfer ownership per job immediately upon push success so a partial failure
+        // on job k > 0 never leaves jobs 0..k-1 double-owned (preventing deterministic double-free).
+        while (self.jobs.items.len > 0) {
+            const j = self.jobs.items[0];
             try q.driver.push(j);
+            _ = self.jobs.orderedRemove(0);
         }
-        self.jobs.clearRetainingCapacity();
     }
 
     pub fn isComplete(self: *Self) bool {
