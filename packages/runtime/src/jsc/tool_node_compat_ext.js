@@ -5689,7 +5689,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           try {
             if (buffer && typeof buffer === 'object' && !(buffer instanceof Uint8Array) && !ArrayBuffer.isView(buffer)) {
               const o = buffer;
-              buffer = o.buffer || Buffer.alloc(16384);
+              buffer = o.buffer !== undefined ? o.buffer : Buffer.alloc(16384);
+              if (!ArrayBuffer.isView(buffer)) {
+                throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "buffer" argument must be an instance of Buffer, TypedArray, or DataView.', TypeError);
+              }
               offset = o.offset ?? 0;
               length = o.length ?? (buffer.byteLength - offset);
               position = o.position ?? null;
@@ -6832,9 +6835,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         } else if (buffer === null || buffer === undefined || (typeof buffer === 'object' && !ArrayBuffer.isView(buffer) && !Array.isArray(buffer))) {
           const o = buffer || {};
           cb = offset;
-          buffer = o.buffer || Buffer.alloc(16384);
+          buffer = o.buffer !== undefined ? o.buffer : Buffer.alloc(16384);
           offset = o.offset ?? 0;
-          length = o.length ?? (buffer.byteLength - offset);
+          length = o.length ?? (buffer && typeof buffer.byteLength === 'number' ? buffer.byteLength - offset : 0);
           position = o.position ?? null;
         } else if (!ArrayBuffer.isView(buffer)) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "buffer" argument must be an instance of Buffer, TypedArray, or DataView.', TypeError);
@@ -7004,7 +7007,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         checkOpen('read');
         if (buffer && typeof buffer === 'object' && !(buffer instanceof Uint8Array) && !ArrayBuffer.isView(buffer)) {
           const o = buffer;
-          buffer = o.buffer || Buffer.alloc(16384);
+          buffer = o.buffer !== undefined ? o.buffer : Buffer.alloc(16384);
+          if (!ArrayBuffer.isView(buffer)) {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "buffer" argument must be an instance of Buffer, TypedArray, or DataView.', TypeError);
+          }
           offset = o.offset ?? 0;
           length = o.length ?? (buffer.byteLength - offset);
           position = o.position ?? null;
@@ -7521,7 +7527,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         checkOpen('read');
         if (buffer && typeof buffer === 'object' && !(buffer instanceof Uint8Array) && !ArrayBuffer.isView(buffer)) {
           const o = buffer;
-          buffer = o.buffer || Buffer.alloc(16384);
+          buffer = o.buffer !== undefined ? o.buffer : Buffer.alloc(16384);
+          if (!ArrayBuffer.isView(buffer)) {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "buffer" argument must be an instance of Buffer, TypedArray, or DataView.', TypeError);
+          }
           offset = o.offset ?? 0;
           length = o.length ?? (buffer.byteLength - offset);
           position = o.position ?? null;
@@ -13514,6 +13523,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     const dirStateMap = new WeakMap();
     class Dir {
       constructor(dirPath, handleOrEntries, encoding) {
+        if (arguments.length === 0 || handleOrEntries === undefined) {
+          throw nodeErr('ERR_MISSING_ARGS', 'The "handle" argument must be specified', TypeError);
+        }
         if (typeof handleOrEntries === 'number') {
           dirStateMap.set(this, { path: dirPath, handle: handleOrEntries, encoding: encoding || 'utf8', entries: null, index: 0, closed: false, busy: false });
         } else {

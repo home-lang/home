@@ -8778,8 +8778,10 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           const gInfo = validateDhGenerator(genArg, genEnc, true);
           this._gen = gInfo.gen;
           this._genBuf = gInfo.buf;
-          if (this._gen < 2n) customVerifyError |= 4;
-          if (this._prime < 5n || (this._prime % 2n) === 0n) customVerifyError |= 1;
+          if (this._gen < 2n || genArg === 0) customVerifyError |= 4;
+          if (this._prime < 5n || (this._prime % 2n) === 0n || (this._primeBuf.length <= 64 && !isProbablePrime(this._prime, 12))) {
+            customVerifyError |= 1;
+          }
         }
         this._priv = null;
         this._privBuf = null;
@@ -9051,6 +9053,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         this._curve = getEcCurve(curveName);
         this._priv = null;
         this._pub = null;
+        this._pubMatchesPriv = true;
       }
       generateKeys(encoding, format = 'uncompressed') {
         const c = this._curve;
@@ -9059,11 +9062,13 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         if (d < 1n) d = 1n;
         this._priv = d;
         this._pub = ecMul(d, [c.gx, c.gy], c);
+        this._pubMatchesPriv = true;
         const out = ecEncodePoint(this._pub, c, format);
         return fmtEcOut(out, encoding);
       }
       computeSecret(otherPublicKey, inputEncoding, outputEncoding) {
         if (this._priv === null) throw new Error('Private key is not set');
+        if (this._pubMatchesPriv === false) throw new Error('Invalid key pair');
         const c = this._curve;
         const pt = ecDecodePoint(toEcBuf(otherPublicKey, inputEncoding), c, true);
         const shared = ecMul(this._priv, pt, c);
@@ -9087,10 +9092,16 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         if (d <= 0n || d >= c.n) throw new Error('Private key is not valid for specified curve');
         this._priv = d;
         this._pub = ecMul(d, [c.gx, c.gy], c);
+        this._pubMatchesPriv = true;
         return this;
       }
       setPublicKey(key, encoding) {
-        this._pub = ecDecodePoint(toEcBuf(key, encoding), this._curve);
+        const pt = ecDecodePoint(toEcBuf(key, encoding), this._curve);
+        this._pub = pt;
+        if (this._priv !== null) {
+          const expected = ecMul(this._priv, [this._curve.gx, this._curve.gy], this._curve);
+          this._pubMatchesPriv = Boolean(expected && expected[0] === pt[0] && expected[1] === pt[1]);
+        }
         return this;
       }
       static convertKey(key, curveName, inputEncoding, outputEncoding, format = 'uncompressed') {

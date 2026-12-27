@@ -1705,6 +1705,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         link.destination.emit('unpipe', this, {
           hasUnpiped: true
         });
+        if (destination !== undefined) break;
       }
     }
     return this;
