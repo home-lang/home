@@ -3797,7 +3797,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         this._res._abortSignal();
         this._res.destroy();
       }
-      if (this._agent && this._agentKey && this._agent.requests && this._agent.requests[this._agentKey]) {
+      if (!this.aborted && this._agent && this._agentKey && this._agent.requests && this._agent.requests[this._agentKey]) {
         const q = this._agent.requests[this._agentKey];
         const qi = q.indexOf(this);
         if (qi >= 0) {

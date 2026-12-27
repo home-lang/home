@@ -8379,10 +8379,28 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
             if (cp.stdout) {
               if (res.stdout && res.stdout.length > 0) cp.stdout.push(res.stdout);
               cp.stdout.push(null);
+            } else if (res.stdout && res.stdout.length > 0 && fsMod && typeof fsMod.writeSync === 'function') {
+              const outFd = typeof stdioNorm[1] === 'number'
+                ? stdioNorm[1]
+                : (stdioNorm[1] && typeof stdioNorm[1] === 'object' && typeof stdioNorm[1].fd === 'number' ? stdioNorm[1].fd : -1);
+              if (outFd >= 0) {
+                try { fsMod.writeSync(outFd, res.stdout); } catch {}
+              } else if (stdioNorm[1] === 'inherit' && globalThis.process && globalThis.process.stdout && typeof globalThis.process.stdout.write === 'function') {
+                try { globalThis.process.stdout.write(res.stdout); } catch {}
+              }
             }
             if (cp.stderr) {
               if (res.stderr && res.stderr.length > 0) cp.stderr.push(res.stderr);
               cp.stderr.push(null);
+            } else if (res.stderr && res.stderr.length > 0 && fsMod && typeof fsMod.writeSync === 'function') {
+              const errFd = typeof stdioNorm[2] === 'number'
+                ? stdioNorm[2]
+                : (stdioNorm[2] && typeof stdioNorm[2] === 'object' && typeof stdioNorm[2].fd === 'number' ? stdioNorm[2].fd : -1);
+              if (errFd >= 0) {
+                try { fsMod.writeSync(errFd, res.stderr); } catch {}
+              } else if (stdioNorm[2] === 'inherit' && globalThis.process && globalThis.process.stderr && typeof globalThis.process.stderr.write === 'function') {
+                try { globalThis.process.stderr.write(res.stderr); } catch {}
+              }
             }
             cp.emit('exit', res.status, res.signal);
             cp.emit('close', res.status, res.signal);

@@ -1235,26 +1235,73 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
     let Gzip, Gunzip, Deflate, Inflate, DeflateRaw, InflateRaw, Unzip, ZstdCompress, ZstdDecompress;
 
-    function wrapSync(origFn, storedFn, getEngineCtor, windowBitsMode) {
+    function normalizeZlibNativeError(err, buf, mode) {
+      if (!err || typeof err !== 'object') return err;
+      if (err.code === 'Z_BUF_ERROR') {
+        if (err.errno === undefined) err.errno = -5;
+        if (!err.message || err.message.startsWith('Home ')) {
+          err.message = 'unexpected end of file';
+        }
+        return err;
+      }
+      if (err.code === 'Z_DATA_ERROR') {
+        if (err.errno === undefined) err.errno = -3;
+        if (!err.message || err.message.startsWith('Home ')) {
+          let msg = 'incorrect data check';
+          if (buf && buf.byteLength >= 3) {
+            if (mode === 'gunzip' || (mode === 'unzip' && buf[0] === 0x1f && buf[1] === 0x8b)) {
+              // Check initial or trailing gzip member headers for invalid compression method
+              let unknownMethod = false;
+              for (let i = 0; i + 2 < buf.byteLength; i++) {
+                if (buf[i] === 0x1f && buf[i + 1] === 0x8b && buf[i + 2] !== 8) {
+                  unknownMethod = true;
+                  break;
+                }
+              }
+              if (unknownMethod) msg = 'unknown compression method';
+              else if (buf[0] !== 0x1f || buf[1] !== 0x8b) msg = 'incorrect header check';
+            } else if (mode === 'inflate' || mode === 'unzip') {
+              if ((buf[0] & 0x0f) !== 8) msg = 'unknown compression method';
+              else if ((((buf[0] << 8) | buf[1]) % 31) !== 0) msg = 'incorrect header check';
+            }
+          }
+          err.message = msg;
+        }
+        return err;
+      }
+      return err;
+    }
+
+    function wrapSync(origFn, storedFn, getEngineCtor, windowBitsMode, codecName) {
       return function(input, opts) {
         const o = validateZlibOpts(opts, windowBitsMode);
         const buf = toZlibInput(input);
-        const res = (o.level === 0 && typeof storedFn === 'function') ? storedFn(buf) : origFn(buf);
+        let res;
+        try {
+          res = (o.level === 0 && typeof storedFn === 'function') ? storedFn(buf) : origFn(buf);
+        } catch (err) {
+          throw normalizeZlibNativeError(err, buf, codecName);
+        }
         return applyMaxOutput(res, o, getEngineCtor ? getEngineCtor() : null, buf.byteLength);
       };
     }
 
-    zlib.gzipSync = wrapSync(origGzipSync, encodeGzipStored, () => Gzip, 'gzip');
-    zlib.gunzipSync = wrapSync(origGunzipSync, null, () => Gunzip, 'inflate');
-    zlib.deflateSync = wrapSync(origDeflateSync, encodeZlibStored, () => Deflate, 'deflate');
-    zlib.inflateSync = wrapSync(origInflateSync, null, () => Inflate, 'inflate');
-    zlib.deflateRawSync = wrapSync(origDeflateRawSync, encodeDeflateRawStored, () => DeflateRaw, 'deflate');
-    zlib.inflateRawSync = wrapSync(origInflateRawSync, null, () => InflateRaw, 'deflate');
+    zlib.gzipSync = wrapSync(origGzipSync, encodeGzipStored, () => Gzip, 'gzip', 'gzip');
+    zlib.gunzipSync = wrapSync(origGunzipSync, null, () => Gunzip, 'inflate', 'gunzip');
+    zlib.deflateSync = wrapSync(origDeflateSync, encodeZlibStored, () => Deflate, 'deflate', 'deflate');
+    zlib.inflateSync = wrapSync(origInflateSync, null, () => Inflate, 'inflate', 'inflate');
+    zlib.deflateRawSync = wrapSync(origDeflateRawSync, encodeDeflateRawStored, () => DeflateRaw, 'deflate', 'deflateRaw');
+    zlib.inflateRawSync = wrapSync(origInflateRawSync, null, () => InflateRaw, 'deflate', 'inflateRaw');
     zlib.unzipSync = function unzipSync(input, opts) {
       const o = validateZlibOpts(opts, 'inflate');
       const buf = toZlibInput(input);
       const isGzip = buf.byteLength >= 2 && buf[0] === 0x1f && buf[1] === 0x8b;
-      const res = isGzip ? origGunzipSync(buf) : origInflateSync(buf);
+      let res;
+      try {
+        res = isGzip ? origGunzipSync(buf) : origInflateSync(buf);
+      } catch (err) {
+        throw normalizeZlibNativeError(err, buf, 'unzip');
+      }
       return applyMaxOutput(res, o, Unzip, buf.byteLength);
     };
     function encodeZstdRawFrame(buf) {
@@ -3109,7 +3156,24 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           try { return formatReadResult(readAllFromFdSync(fd), enc); }
           finally { try { fs.closeSync(fd); } catch {} }
         }
-        const raw = origReadFileSync.call(this, pathStr, rest);
+        let raw;
+        try {
+          raw = origReadFileSync.call(this, pathStr, rest);
+        } catch (err) {
+          if (err && typeof err === 'object') {
+            const callerStack = new Error().stack;
+            if (typeof callerStack === 'string') {
+              const frames = callerStack.split('\n').slice(2).join('\n');
+              if (frames) {
+                const cur = typeof err.stack === 'string' ? err.stack : `${err.name || 'Error'}: ${err.message || ''}`;
+                if (!cur.includes(frames.split('\n')[0])) {
+                  try { err.stack = cur + '\n' + frames; } catch {}
+                }
+              }
+            }
+          }
+          throw err;
+        }
         if (enc && !isUtf8Enc(enc) && enc !== 'buffer') return Buffer.from(raw).toString(enc);
         return raw;
       }, origReadFileSync);
@@ -17229,7 +17293,79 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
     }
 
-    function createNativeRealmEntry(name, origin, codeGen) {
+    function rewriteVmDynamicImport(code, replacement) {
+      if (typeof code !== 'string' || !code.includes('import')) return { code, changed: false };
+      let out = '';
+      let i = 0;
+      const len = code.length;
+      let changed = false;
+      const isIdChar = (c) => (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
+      while (i < len) {
+        const ch = code.charCodeAt(i);
+        // Single or double quoted string
+        if (ch === 39 || ch === 34) {
+          const start = i;
+          const q = ch;
+          i++;
+          while (i < len) {
+            const c2 = code.charCodeAt(i);
+            if (c2 === 92) { i += 2; continue; }
+            if (c2 === q) { i++; break; }
+            i++;
+          }
+          out += code.slice(start, i);
+          continue;
+        }
+        // Template literal (simple scan)
+        if (ch === 96) {
+          const start = i;
+          i++;
+          while (i < len) {
+            const c2 = code.charCodeAt(i);
+            if (c2 === 92) { i += 2; continue; }
+            if (c2 === 96) { i++; break; }
+            i++;
+          }
+          out += code.slice(start, i);
+          continue;
+        }
+        // Line comment
+        if (ch === 47 && i + 1 < len && code.charCodeAt(i + 1) === 47) {
+          const start = i;
+          i += 2;
+          while (i < len && code.charCodeAt(i) !== 10) i++;
+          out += code.slice(start, i);
+          continue;
+        }
+        // Block comment
+        if (ch === 47 && i + 1 < len && code.charCodeAt(i + 1) === 42) {
+          const start = i;
+          i += 2;
+          while (i + 1 < len && !(code.charCodeAt(i) === 42 && code.charCodeAt(i + 1) === 47)) i++;
+          i = Math.min(len, i + 2);
+          out += code.slice(start, i);
+          continue;
+        }
+        // Check for standalone `import(`
+        if (ch === 105 && code.startsWith('import', i)) {
+          const prevCh = i > 0 ? code.charCodeAt(i - 1) : 0;
+          if (!isIdChar(prevCh) && prevCh !== 46) {
+            let j = i + 6;
+            while (j < len && (code.charCodeAt(j) === 32 || code.charCodeAt(j) === 9 || code.charCodeAt(j) === 10 || code.charCodeAt(j) === 13)) j++;
+            if (j < len && code.charCodeAt(j) === 40) {
+              out += replacement + '(';
+              i = j + 1;
+              changed = true;
+              continue;
+            }
+          }
+        }
+        out += code[i++];
+      }
+      return { code: changed ? out : code, changed };
+    }
+
+    function createNativeRealmEntry(name, origin, codeGen, contextImportModuleDynamically) {
       if (typeof nativeCreateRealm !== 'function') return null;
       const created = nativeCreateRealm(name || 'VM Context', origin || '');
       if (!created || !created.id || !created.global) return null;
@@ -17245,7 +17381,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       for (const k of baselineKeys) {
         try { initialValues.set(k, created.global[k]); } catch {}
       }
-      const entry = { id: created.id, global: created.global, sandbox: null, name: name || 'VM Context', origin: origin || '', codeGeneration: codeGen, baselineKeys, initialValues };
+      const entry = {
+        id: created.id,
+        global: created.global,
+        sandbox: null,
+        contextTarget: null,
+        contextImportModuleDynamically: contextImportModuleDynamically || null,
+        name: name || 'VM Context',
+        origin: origin || '',
+        codeGeneration: codeGen,
+        baselineKeys,
+        initialValues,
+      };
       if (created.global.Object && typeof created.global.Object.defineProperty === 'function') {
         const origDefProp = created.global.Object.defineProperty;
         created.global.Object.defineProperty = function defineProperty(target, prop, desc) {
@@ -17261,6 +17408,42 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }
           return origDefProp.call(this, target, prop, desc);
         };
+      }
+      if (typeof created.global.eval === 'function') {
+        const origRealmEval = created.global.eval;
+        const wrappedRealmEval = function vmRealmEval(code) {
+          if (typeof code === 'string') {
+            const rw = rewriteVmDynamicImport(code, '__home_vm_eval_import');
+            if (rw.changed) {
+              const RealmPromise = created.global.Promise;
+              const ctxCb = entry.contextImportModuleDynamically;
+              const ctxRef = entry.contextTarget || entry.sandbox || created.global;
+              const dynFn = (spec, importOpts) => {
+                const p = ctxCb
+                  ? runVmDynamicImport(ctxCb, spec, ctxRef, importOpts, entry.name)
+                  : Promise.reject(nodeErr('ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING', 'A dynamic import callback was not specified.', Error));
+                return RealmPromise ? new RealmPromise((res, rej) => p.then(res, rej)) : p;
+              };
+              const hadPrev = Object.prototype.hasOwnProperty.call(created.global, '__home_vm_eval_import');
+              const prevVal = hadPrev ? created.global.__home_vm_eval_import : undefined;
+              try {
+                Object.defineProperty(created.global, '__home_vm_eval_import', {
+                  value: dynFn,
+                  writable: true,
+                  configurable: true,
+                  enumerable: false,
+                });
+                return origRealmEval(rw.code);
+              } finally {
+                if (hadPrev) { try { created.global.__home_vm_eval_import = prevVal; } catch {} }
+                else { try { delete created.global.__home_vm_eval_import; } catch {} }
+              }
+            }
+          }
+          return origRealmEval(code);
+        };
+        try { Object.defineProperty(wrappedRealmEval, 'name', { value: 'eval', configurable: true }); } catch {}
+        created.global.eval = wrappedRealmEval;
       }
       return entry;
     }
@@ -17342,24 +17525,27 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const codeStr = String(code);
       let runCode = codeStr;
       let installedDynImport = false;
-      if (importModuleDynamically && /\bimport\s*\(/.test(codeStr)) {
-        const RealmPromise = entry.global && typeof entry.global.Promise === 'function' ? entry.global.Promise : null;
-        const dynFn = (spec, importOpts) => {
-          const p = runVmDynamicImport(importModuleDynamically, spec, referrer, importOpts, filename);
-          return RealmPromise ? new RealmPromise((res, rej) => p.then(res, rej)) : p;
-        };
-        try {
-          if (Object.isExtensible(entry.global)) {
-            Object.defineProperty(entry.global, '__home_vm_dyn_import', {
-              value: dynFn,
-              writable: true,
-              configurable: true,
-              enumerable: false,
-            });
-            installedDynImport = true;
-            runCode = codeStr.replace(/\bimport\s*\(/g, '__home_vm_dyn_import(');
-          }
-        } catch {}
+      if (importModuleDynamically) {
+        const rw = rewriteVmDynamicImport(codeStr, '__home_vm_dyn_import');
+        if (rw.changed) {
+          const RealmPromise = entry.global && typeof entry.global.Promise === 'function' ? entry.global.Promise : null;
+          const dynFn = (spec, importOpts) => {
+            const p = runVmDynamicImport(importModuleDynamically, spec, referrer, importOpts, filename);
+            return RealmPromise ? new RealmPromise((res, rej) => p.then(res, rej)) : p;
+          };
+          try {
+            if (Object.isExtensible(entry.global)) {
+              Object.defineProperty(entry.global, '__home_vm_dyn_import', {
+                value: dynFn,
+                writable: true,
+                configurable: true,
+                enumerable: false,
+              });
+              installedDynImport = true;
+              runCode = rw.code;
+            }
+          } catch {}
+        }
       }
       let explicitAssigned = null;
       const assignRe = /\b(?:this|globalThis)\.([A-Za-z_$][\w$]*)\s*=(?!=)/g;
@@ -17408,6 +17594,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       let codeGen = undefined;
       let ctxName = 'VM Context';
       let ctxOrigin = '';
+      let ctxImportDyn = undefined;
       if (options && typeof options === 'object') {
         if (options.name !== undefined) {
           if (typeof options.name !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.name" property must be of type string.${vmReceived(options.name)}`, TypeError);
@@ -17420,26 +17607,34 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (options.microtaskMode !== undefined && options.microtaskMode !== 'afterEvaluate') {
           throw nodeErr('ERR_INVALID_ARG_VALUE', 'The property "options.microtaskMode" must be "afterEvaluate".', TypeError);
         }
+        if (options.importModuleDynamically !== undefined) {
+          if (typeof options.importModuleDynamically !== 'function' && options.importModuleDynamically !== USE_MAIN_CONTEXT_DEFAULT_LOADER) {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.importModuleDynamically" property must be of type function.${vmReceived(options.importModuleDynamically)}`, TypeError);
+          }
+          ctxImportDyn = options.importModuleDynamically;
+        }
         codeGen = validateCodeGeneration(options.codeGeneration, 'options.codeGeneration');
       }
-      const entry = createNativeRealmEntry(ctxName, ctxOrigin, codeGen);
+      const entry = createNativeRealmEntry(ctxName, ctxOrigin, codeGen, ctxImportDyn);
       if (isDontContextify) {
         const target = entry ? entry.global : {};
         if (entry) {
           entry.dontContextify = true;
+          entry.contextTarget = target;
           contextMap.set(target, entry);
           if (realmFinalizer) realmFinalizer.register(target, entry.id);
         } else {
-          contextMap.set(target, { id: 0, global: target, name: ctxName, origin: ctxOrigin, codeGeneration: codeGen, dontContextify: true });
+          contextMap.set(target, { id: 0, global: target, name: ctxName, origin: ctxOrigin, codeGeneration: codeGen, dontContextify: true, contextImportModuleDynamically: ctxImportDyn, contextTarget: target });
         }
         return target;
       }
       const target = contextObject === undefined ? {} : contextObject;
       if (entry) {
+        entry.contextTarget = target;
         contextMap.set(target, entry);
         if (realmFinalizer) realmFinalizer.register(target, entry.id);
       } else {
-        contextMap.set(target, { id: 0, global: target, name: ctxName, origin: ctxOrigin, codeGeneration: codeGen });
+        contextMap.set(target, { id: 0, global: target, name: ctxName, origin: ctxOrigin, codeGeneration: codeGen, contextImportModuleDynamically: ctxImportDyn, contextTarget: target });
       }
       return target;
     };
@@ -17523,8 +17718,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const o = parseScriptConstructOpts(options, true);
         this._code = String(code);
         this._importModuleDynamically = o.importModuleDynamically;
-        this._execCode = (!this._importModuleDynamically && /\bimport\s*\(/.test(this._code))
-          ? this._code.replace(/\bimport\s*\(/g, 'globalThis.__home_vm_missing_import(')
+        this._execCode = !this._importModuleDynamically
+          ? rewriteVmDynamicImport(this._code, 'globalThis.__home_vm_missing_import').code
           : this._code;
         this._filename = o.filename;
         this._lineOffset = o.lineOffset;
@@ -17552,18 +17747,21 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         let runCode = this._execCode;
         let installedHostDyn = false;
         let prevHostDyn;
-        if (this._importModuleDynamically && /\bimport\s*\(/.test(runCode)) {
-          prevHostDyn = globalThis.__home_vm_dyn_import;
-          try {
-            Object.defineProperty(globalThis, '__home_vm_dyn_import', {
-              value: (spec, importOpts) => runVmDynamicImport(this._importModuleDynamically, spec, this, importOpts, this._filename),
-              writable: true,
-              configurable: true,
-              enumerable: false,
-            });
-            installedHostDyn = true;
-            runCode = runCode.replace(/\bimport\s*\(/g, 'globalThis.__home_vm_dyn_import(');
-          } catch {}
+        if (this._importModuleDynamically) {
+          const rwHost = rewriteVmDynamicImport(runCode, 'globalThis.__home_vm_dyn_import');
+          if (rwHost.changed) {
+            prevHostDyn = globalThis.__home_vm_dyn_import;
+            try {
+              Object.defineProperty(globalThis, '__home_vm_dyn_import', {
+                value: (spec, importOpts) => runVmDynamicImport(this._importModuleDynamically, spec, this, importOpts, this._filename),
+                writable: true,
+                configurable: true,
+                enumerable: false,
+              });
+              installedHostDyn = true;
+              runCode = rwHost.code;
+            } catch {}
+          }
         }
         try {
           if (typeof nativeRunScript === 'function') {
@@ -17667,10 +17865,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
       }
       const paramList = params.join(', ');
-      const hasCustomDyn = Boolean(o.importModuleDynamically && /\bimport\s*\(/.test(code));
-      const execCode = (!o.importModuleDynamically && /\bimport\s*\(/.test(code))
-        ? code.replace(/\bimport\s*\(/g, 'globalThis.__home_vm_missing_import(')
-        : (hasCustomDyn ? code.replace(/\bimport\s*\(/g, '__home_vm_cf_import(') : code);
+      const cfRw = o.importModuleDynamically
+        ? rewriteVmDynamicImport(code, '__home_vm_cf_import')
+        : rewriteVmDynamicImport(code, 'globalThis.__home_vm_missing_import');
+      const hasCustomDyn = Boolean(o.importModuleDynamically && cfRw.changed);
+      const execCode = cfRw.code;
       const fnBodySrc = `(function(${paramList}) {\n${execCode}\n})`;
       let fn;
       const cfEntry = parsingContext ? contextMap.get(parsingContext) : null;
@@ -18016,8 +18215,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
       // import.meta -> __vmImportMeta
       transformed = transformed.replace(/\bimport\.meta\b/g, '__vmImportMeta');
-      // dynamic import(...) -> __vmDynamicImport(...)
-      transformed = transformed.replace(/\bimport\s*\(/g, '__vmDynamicImport(');
+      // dynamic import(...) -> __vmDynamicImport(...) (skipping strings and comments)
+      transformed = rewriteVmDynamicImport(transformed, '__vmDynamicImport').code;
 
       // Detect top-level await by testing whether non-async Function parses it cleanly vs async Function
       let hasTLA = false;
@@ -18584,7 +18783,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             }
           }
           const { runner, importScope, importMeta, dynamicImport, exportVals, exportGetters } = this._buildRunnerAndScopes(st, evalOpts);
-          runner.call(undefined, importScope, importMeta, dynamicImport, exportVals, exportGetters);
+          const ctxEntry = st.context !== undefined ? contextMap.get(st.context) : null;
+          const shouldSyncMod = Boolean(ctxEntry && ctxEntry.id > 0 && st.context && st.context !== ctxEntry.global);
+          const beforeKeys = shouldSyncMod ? new Set(Reflect.ownKeys(st.context)) : null;
+          const protoSnaps = shouldSyncMod ? syncInToRealm(st.context, ctxEntry.global) : null;
+          try {
+            runner.call(undefined, importScope, importMeta, dynamicImport, exportVals, exportGetters);
+          } finally {
+            if (shouldSyncMod) syncOutFromRealm(st.context, ctxEntry.global, ctxEntry.baselineKeys, ctxEntry.initialValues, beforeKeys, protoSnaps, null);
+          }
           st.status = 'evaluated';
         } catch (err) {
           st.status = 'errored';
@@ -18640,9 +18847,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               }
             }
             const { runner, importScope, importMeta, dynamicImport, exportVals, exportGetters } = this._buildRunnerAndScopes(st, evalOpts);
-            const execRet = runner.call(undefined, importScope, importMeta, dynamicImport, exportVals, exportGetters);
-            if (st.parsed.hasTopLevelAwait) {
-              await execRet;
+            const ctxEntry = st.context !== undefined ? contextMap.get(st.context) : null;
+            const shouldSyncMod = Boolean(ctxEntry && ctxEntry.id > 0 && st.context && st.context !== ctxEntry.global);
+            const beforeKeys = shouldSyncMod ? new Set(Reflect.ownKeys(st.context)) : null;
+            const protoSnaps = shouldSyncMod ? syncInToRealm(st.context, ctxEntry.global) : null;
+            try {
+              const execRet = runner.call(undefined, importScope, importMeta, dynamicImport, exportVals, exportGetters);
+              if (st.parsed.hasTopLevelAwait) {
+                await execRet;
+              }
+            } finally {
+              if (shouldSyncMod) syncOutFromRealm(st.context, ctxEntry.global, ctxEntry.baselineKeys, ctxEntry.initialValues, beforeKeys, protoSnaps, null);
             }
             st.status = 'evaluated';
           } catch (err) {
@@ -30939,9 +31154,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
   // Ensure process.stdout and process.stderr expose EventEmitter and stream lifecycle methods in compat mode.
   if (typeof process !== 'undefined' && process && typeof EventEmitter === 'function') {
+    const WritableCtor = builtins.stream && typeof builtins.stream.Writable === 'function' ? builtins.stream.Writable : null;
     for (const streamName of ['stdout', 'stderr']) {
       const st = process[streamName];
       if (st && typeof st === 'object') {
+        if (WritableCtor && !(st instanceof WritableCtor)) {
+          try { Object.setPrototypeOf(st, WritableCtor.prototype); } catch {}
+        }
+        if (st.readable === undefined || !Object.prototype.hasOwnProperty.call(st, 'readable')) {
+          try { Object.defineProperty(st, 'readable', { value: false, writable: true, configurable: true, enumerable: true }); } catch {}
+        }
+        if (st.writable === undefined || !Object.prototype.hasOwnProperty.call(st, 'writable')) {
+          try { Object.defineProperty(st, 'writable', { value: true, writable: true, configurable: true, enumerable: true }); } catch {}
+        }
         if (typeof st.on !== 'function') {
           const ee = new EventEmitter();
           for (const m of [
