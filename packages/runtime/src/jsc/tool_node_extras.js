@@ -1514,25 +1514,66 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     }
     return produce();
   };
-  cryptoApi.pseudoRandomBytes = cryptoApi.randomBytes;
+  delete cryptoApi.pseudoRandomBytes;
+  delete cryptoApi.prng;
+  delete cryptoApi.rng;
+  for (const alias of ['pseudoRandomBytes', 'prng', 'rng']) {
+    Object.defineProperty(cryptoApi, alias, {
+      value: cryptoApi.randomBytes,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+  }
 
-  cryptoApi.randomFillSync = function randomFillSync(buffer, offset = 0, size) {
+  function validateRandomFillArgs(buffer, offset, size) {
     let view;
+    let bpe = 1;
     if (ArrayBuffer.isView(buffer)) {
       view = new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+      if (typeof buffer.BYTES_PER_ELEMENT === 'number' && buffer.BYTES_PER_ELEMENT > 1) {
+        bpe = buffer.BYTES_PER_ELEMENT;
+      }
     } else if (buffer instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && buffer instanceof SharedArrayBuffer)) {
       view = new Uint8Array(buffer);
     } else {
       argError('ERR_INVALID_ARG_TYPE', `The "buffer" argument must be an instance of ArrayBuffer, Buffer, TypedArray, or DataView.${cryptoRecv(buffer)}`);
     }
-    const len = size === undefined ? view.byteLength - offset : size;
-    if (offset < 0 || len < 0 || offset + len > view.byteLength) argError('ERR_OUT_OF_RANGE', 'offset/size out of range', true);
-    const sub = view.subarray(offset, offset + len);
-    if (len > 0) {
+    const maxLen = Math.floor(view.byteLength / bpe);
+    if (offset === undefined) offset = 0;
+    if (typeof offset !== 'number') {
+      argError('ERR_INVALID_ARG_TYPE', `The "offset" argument must be of type number.${cryptoRecv(offset)}`);
+    }
+    if (Number.isNaN(offset) || offset < 0 || offset > maxLen) {
+      argError('ERR_OUT_OF_RANGE', `The value of "offset" is out of range. It must be >= 0 and <= ${maxLen}. Received ${offset}`, true);
+    }
+    const maxSize = Math.floor(K_MAX_BUFFER_LEN / bpe);
+    let len;
+    if (size === undefined) {
+      len = maxLen - offset;
+    } else {
+      if (typeof size !== 'number') {
+        argError('ERR_INVALID_ARG_TYPE', `The "size" argument must be of type number.${cryptoRecv(size)}`);
+      }
+      if (Number.isNaN(size) || size < 0 || size > maxSize) {
+        argError('ERR_OUT_OF_RANGE', `The value of "size" is out of range. It must be >= 0 and <= ${maxSize}. Received ${size}`, true);
+      }
+      if (size + offset > maxLen) {
+        argError('ERR_OUT_OF_RANGE', `The value of "size + offset" is out of range. It must be <= ${maxLen}. Received ${size + offset}`, true);
+      }
+      len = size;
+    }
+    return { view, byteOffset: Math.floor(offset) * bpe, byteLength: Math.floor(len) * bpe };
+  }
+
+  cryptoApi.randomFillSync = function randomFillSync(buffer, offset = 0, size) {
+    const { view, byteOffset, byteLength } = validateRandomFillArgs(buffer, offset, size);
+    if (byteLength > 0) {
+      const sub = view.subarray(byteOffset, byteOffset + byteLength);
       if (sub.byteOffset === 0) {
         if (!nativeRandomBytes(sub)) throw new Error('Native crypto entropy source failed');
       } else {
-        const tmp = new Uint8Array(len);
+        const tmp = new Uint8Array(byteLength);
         if (!nativeRandomBytes(tmp)) throw new Error('Native crypto entropy source failed');
         sub.set(tmp);
       }
@@ -1540,15 +1581,60 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     return buffer;
   };
 
-  cryptoApi.randomInt = function randomInt(min, max) {
-    if (arguments.length === 1) { max = min; min = 0; }
-    if (!Number.isSafeInteger(min) || !Number.isSafeInteger(max) || max <= min) argError('ERR_OUT_OF_RANGE', 'Invalid randomInt bounds', true);
+  cryptoApi.randomInt = function randomInt(min, max, callback) {
+    let minSpecified = true;
+    if (typeof max === 'function') {
+      callback = max;
+      max = min;
+      min = 0;
+      minSpecified = false;
+    } else if (arguments.length === 1) {
+      max = min;
+      min = 0;
+      minSpecified = false;
+    }
+    if (callback !== undefined && typeof callback !== 'function') {
+      argError('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function.${cryptoRecv(callback)}`);
+    }
+    if (!Number.isSafeInteger(min)) {
+      argError('ERR_INVALID_ARG_TYPE', `The "min" argument must be a safe integer.${cryptoRecv(min)}`);
+    }
+    if (!Number.isSafeInteger(max)) {
+      argError('ERR_INVALID_ARG_TYPE', `The "max" argument must be a safe integer.${cryptoRecv(max)}`);
+    }
+    if (max <= min) {
+      argError('ERR_OUT_OF_RANGE', `The value of "max" is out of range. It must be greater than the value of "min" (${min}). Received ${max}`, true);
+    }
     const range = max - min;
-    const buf = new Uint8Array(8);
-    if (!nativeRandomBytes(buf)) throw new Error('Native crypto entropy source failed');
-    let val = 0;
-    for (let i = 0; i < 6; i++) val = val * 256 + buf[i];
-    return min + (val % range);
+    const MAX_RANGE = 0xFFFF_FFFF_FFFF;
+    if (range > MAX_RANGE) {
+      if (!minSpecified) {
+        argError('ERR_OUT_OF_RANGE', `The value of "max" is out of range. It must be <= ${MAX_RANGE}. Received ${max}`, true);
+      }
+      argError('ERR_OUT_OF_RANGE', `The value of "max - min" is out of range. It must be <= ${MAX_RANGE}. Received ${range}`, true);
+    }
+    const produce = () => {
+      const buf = new Uint8Array(6);
+      const limit = MAX_RANGE - (MAX_RANGE % range);
+      for (let attempt = 0; attempt < 64; attempt++) {
+        if (!nativeRandomBytes(buf)) throw new Error('Native crypto entropy source failed');
+        let val = 0;
+        for (let i = 0; i < 6; i++) val = val * 256 + buf[i];
+        if (val < limit) return min + (val % range);
+      }
+      if (!nativeRandomBytes(buf)) throw new Error('Native crypto entropy source failed');
+      let val = 0;
+      for (let i = 0; i < 6; i++) val = val * 256 + buf[i];
+      return min + (val % range);
+    };
+    if (typeof callback === 'function') {
+      queueMicrotask(() => {
+        try { callback(null, produce()); }
+        catch (err) { callback(err); }
+      });
+      return;
+    }
+    return produce();
   };
 
   cryptoApi.getHashes = function getHashes() {
@@ -4075,6 +4161,13 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       err.reason = 'wrong final block length';
       return err;
     };
+    const makeBadDecryptErr = () => {
+      const err = new Error('error:1C800064:Provider routines::bad decrypt');
+      err.code = 'ERR_OSSL_BAD_DECRYPT';
+      err.library = 'Provider routines';
+      err.reason = 'bad decrypt';
+      return err;
+    };
     const runEcbBlocks = (encrypt, dataU8) => {
       const out = new Uint8Array(dataU8.byteLength);
       for (let off = 0; off < dataU8.byteLength; off += 16) {
@@ -4301,12 +4394,12 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
               outBuf = Buffer.alloc(0);
             } else {
               const res = runFinalBlocks(false, new Uint8Array(pending.buffer, pending.byteOffset, pending.byteLength));
-              if (!(res instanceof Uint8Array)) throw new Error('bad decrypt');
+              if (!(res instanceof Uint8Array)) throw makeBadDecryptErr();
               if (autoPadding) {
                 const pad = res[res.byteLength - 1];
-                if (pad < 1 || pad > 16 || pad > res.byteLength) throw new Error('bad decrypt');
+                if (pad < 1 || pad > 16 || pad > res.byteLength) throw makeBadDecryptErr();
                 for (let i = res.byteLength - pad; i < res.byteLength; i++) {
-                  if (res[i] !== pad) throw new Error('bad decrypt');
+                  if (res[i] !== pad) throw makeBadDecryptErr();
                 }
                 outBuf = Buffer.from(res.subarray(0, res.byteLength - pad));
               } else {
@@ -8800,12 +8893,28 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   }
   if (typeof cryptoApi.randomFill !== 'function') {
     cryptoApi.randomFill = function randomFill(buf, offset, size, callback) {
-      if (typeof offset === 'function') { callback = offset; offset = 0; size = buf.byteLength; }
-      else if (typeof size === 'function') { callback = size; size = buf.byteLength - offset; }
-      if (typeof callback !== 'function') argError('ERR_INVALID_ARG_TYPE', 'callback must be a function');
+      if (typeof offset === 'function') { callback = offset; offset = 0; size = undefined; }
+      else if (typeof size === 'function') { callback = size; size = undefined; }
+      if (typeof callback !== 'function') {
+        argError('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function.${cryptoRecv(callback)}`);
+      }
+      const { view, byteOffset, byteLength } = validateRandomFillArgs(buf, offset, size);
       queueMicrotask(() => {
-        try { callback(null, cryptoApi.randomFillSync(buf, offset, size)); }
-        catch (err) { callback(err); }
+        try {
+          if (byteLength > 0) {
+            const sub = view.subarray(byteOffset, byteOffset + byteLength);
+            if (sub.byteOffset === 0) {
+              if (!nativeRandomBytes(sub)) throw new Error('Native crypto entropy source failed');
+            } else {
+              const tmp = new Uint8Array(byteLength);
+              if (!nativeRandomBytes(tmp)) throw new Error('Native crypto entropy source failed');
+              sub.set(tmp);
+            }
+          }
+          callback(null, buf);
+        } catch (err) {
+          callback(err);
+        }
       });
     };
   }
@@ -8976,21 +9085,32 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     return true;
   }
 
-  function parseCandidateBigInt(candidate) {
+  function parseCandidateBigInt(candidate, name = 'candidate') {
     if (typeof candidate === 'bigint') {
-      if (candidate < 0n) argError('ERR_OUT_OF_RANGE', 'The value of "candidate" is out of range. It must be >= 0.', true);
+      if (candidate < 0n) argError('ERR_OUT_OF_RANGE', `The value of "${name}" is out of range. It must be >= 0. Received ${candidate}n`, true);
       return candidate;
     }
-    if (candidate instanceof ArrayBuffer) return bytesToBigInt(new Uint8Array(candidate));
-    if (ArrayBuffer.isView(candidate)) return bytesToBigInt(new Uint8Array(candidate.buffer, candidate.byteOffset, candidate.byteLength));
-    argError('ERR_INVALID_ARG_TYPE', 'The "candidate" argument must be of type bigint or an instance of ArrayBuffer, Buffer, TypedArray, or DataView.');
+    if (candidate instanceof ArrayBuffer) {
+      if (candidate.byteLength >= 67108864) {
+        const err = new Error('bignum too long');
+        err.code = 'ERR_OSSL_BN_BIGNUM_TOO_LONG';
+        throw err;
+      }
+      return bytesToBigInt(new Uint8Array(candidate));
+    }
+    if (ArrayBuffer.isView(candidate)) {
+      if (candidate.byteLength >= 67108864) {
+        const err = new Error('bignum too long');
+        err.code = 'ERR_OSSL_BN_BIGNUM_TOO_LONG';
+        throw err;
+      }
+      return bytesToBigInt(new Uint8Array(candidate.buffer, candidate.byteOffset, candidate.byteLength));
+    }
+    argError('ERR_INVALID_ARG_TYPE', `The "${name}" argument must be of type bigint or an instance of ArrayBuffer, Buffer, TypedArray, or DataView.${cryptoRecv(candidate)}`);
   }
 
   function validateCheckPrimeArgs(candidate, options) {
-    if (typeof candidate === 'bigint' && candidate < 0n) {
-      argError('ERR_OUT_OF_RANGE', 'The value of "candidate" is out of range. It must be >= 0.', true);
-    }
-    const n = parseCandidateBigInt(candidate);
+    const n = parseCandidateBigInt(candidate, 'candidate');
     let checks = 16;
     if (options !== undefined) {
       if (typeof options !== 'object' || options === null) argError('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.');
@@ -8999,12 +9119,70 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           argError('ERR_INVALID_ARG_TYPE', 'The "options.checks" property must be of type number.');
         }
         if (!Number.isInteger(options.checks) || options.checks < 0 || options.checks > 2147483647) {
-          argError('ERR_OUT_OF_RANGE', 'The value of "options.checks" is out of range.', true);
+          argError('ERR_OUT_OF_RANGE', `The value of "options.checks" is out of range. It must be >= 0 and <= 2147483647. Received ${options.checks}`, true);
         }
         checks = options.checks || 16;
       }
     }
     return { n, checks };
+  }
+
+  function validateGeneratePrimeArgs(size, options) {
+    if (typeof size !== 'number') argError('ERR_INVALID_ARG_TYPE', `The "size" argument must be of type number.${cryptoRecv(size)}`);
+    if (!Number.isInteger(size) || size < 1 || size > 2147483647) {
+      argError('ERR_OUT_OF_RANGE', `The value of "size" is out of range. It must be >= 1 and <= 2147483647. Received ${size}`, true);
+    }
+    if (options !== undefined && (typeof options !== 'object' || options === null)) {
+      argError('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${cryptoRecv(options)}`);
+    }
+    const opts = options || {};
+    if (opts.safe !== undefined && typeof opts.safe !== 'boolean') {
+      argError('ERR_INVALID_ARG_TYPE', `The "options.safe" property must be of type boolean.${cryptoRecv(opts.safe)}`);
+    }
+    if (opts.bigint !== undefined && typeof opts.bigint !== 'boolean') {
+      argError('ERR_INVALID_ARG_TYPE', `The "options.bigint" property must be of type boolean.${cryptoRecv(opts.bigint)}`);
+    }
+    const safe = Boolean(opts.safe);
+    const wantBigInt = Boolean(opts.bigint);
+    const add = opts.add !== undefined ? parseCandidateBigInt(opts.add, 'options.add') : null;
+    const rem = opts.rem !== undefined ? parseCandidateBigInt(opts.rem, 'options.rem') : null;
+    if (add !== null) {
+      const limit = 1n << BigInt(size);
+      if (add >= limit) {
+        argError('ERR_OUT_OF_RANGE', 'invalid options.add', true);
+      }
+      if (rem !== null && rem >= add) {
+        argError('ERR_OUT_OF_RANGE', 'invalid options.rem', true);
+      }
+    }
+    return { size, safe, wantBigInt, add, rem };
+  }
+
+  function generatePrimeImpl({ size, safe, wantBigInt, add, rem }) {
+    const byteLen = Math.ceil(size / 8);
+    const topBit = 1n << BigInt(size - 1);
+    const topTwoBits = size >= 2 ? (topBit | (topBit >> 1n)) : topBit;
+    const mask = (1n << BigInt(size)) - 1n;
+    for (let attempt = 0; attempt < 200000; attempt++) {
+      const raw = bytesToBigInt(cryptoApi.randomBytes(byteLen)) & mask;
+      let cand = raw | (add === null ? topTwoBits : topBit) | 1n;
+      if (safe) cand |= 2n; // safe primes > 5 are 3 mod 4
+      if (add !== null && add > 0n) {
+        const targetRem = rem !== null ? (rem % add) : (safe ? (3n % add) : (1n % add));
+        const diff = (targetRem - (cand % add) + add) % add;
+        cand += diff;
+        if ((cand & 1n) === 0n) cand += add;
+        if (cand > mask) continue;
+      }
+      if (isProbablePrime(cand, 16)) {
+        if (!safe || isProbablePrime((cand - 1n) >> 1n, 16)) {
+          if (wantBigInt) return cand;
+          const buf = bigIntToBuffer(cand, byteLen);
+          return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+        }
+      }
+    }
+    throw new Error('Failed to generate prime');
   }
 
   if (typeof cryptoApi.checkPrimeSync !== 'function') {
@@ -9017,8 +9195,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     cryptoApi.checkPrime = function checkPrime(candidate, optionsOrCb, maybeCb) {
       const cb = typeof optionsOrCb === 'function' ? optionsOrCb : maybeCb;
       const opts = typeof optionsOrCb === 'function' ? undefined : optionsOrCb;
-      if (typeof cb !== 'function') argError('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.');
       const { n, checks } = validateCheckPrimeArgs(candidate, opts);
+      if (typeof cb !== 'function') argError('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.');
       queueMicrotask(() => {
         try { cb(null, isProbablePrime(n, checks)); }
         catch (err) { cb(err); }
@@ -9028,58 +9206,19 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
 
   if (typeof cryptoApi.generatePrimeSync !== 'function') {
     cryptoApi.generatePrimeSync = function generatePrimeSync(size, options) {
-      if (typeof size !== 'number') argError('ERR_INVALID_ARG_TYPE', 'The "size" argument must be of type number.');
-      if (!Number.isInteger(size) || size < 2 || size > 4096) {
-        argError('ERR_OUT_OF_RANGE', 'The value of "size" is out of range.', true);
-      }
-      if (options !== undefined && (typeof options !== 'object' || options === null)) {
-        argError('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.');
-      }
-      const opts = options || {};
-      if (opts.safe !== undefined && typeof opts.safe !== 'boolean') {
-        argError('ERR_INVALID_ARG_TYPE', 'The "options.safe" property must be of type boolean.');
-      }
-      if (opts.bigint !== undefined && typeof opts.bigint !== 'boolean') {
-        argError('ERR_INVALID_ARG_TYPE', 'The "options.bigint" property must be of type boolean.');
-      }
-      const safe = Boolean(opts.safe);
-      const wantBigInt = Boolean(opts.bigint);
-      const add = opts.add !== undefined ? parseCandidateBigInt(opts.add) : null;
-      const rem = opts.rem !== undefined ? parseCandidateBigInt(opts.rem) : null;
-      const byteLen = Math.ceil(size / 8);
-      const topBit = 1n << BigInt(size - 1);
-      const mask = (1n << BigInt(size)) - 1n;
-      for (let attempt = 0; attempt < 200000; attempt++) {
-        const raw = bytesToBigInt(cryptoApi.randomBytes(byteLen)) & mask;
-        let cand = raw | topBit | 1n;
-        if (safe) cand |= 2n; // safe primes > 5 are 3 mod 4
-        if (add !== null && add > 0n) {
-          const targetRem = rem !== null ? (rem % add) : 1n;
-          const diff = (targetRem - (cand % add) + add) % add;
-          cand += diff;
-          if ((cand & 1n) === 0n) cand += add;
-          if (cand > mask) continue;
-        }
-        if (isProbablePrime(cand, 16)) {
-          if (!safe || isProbablePrime((cand - 1n) >> 1n, 16)) {
-            if (wantBigInt) return cand;
-            const buf = bigIntToBuffer(cand, byteLen);
-            return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
-          }
-        }
-      }
-      throw new Error('Failed to generate prime');
+      return generatePrimeImpl(validateGeneratePrimeArgs(size, options));
     };
   }
   if (typeof cryptoApi.generatePrime !== 'function') {
     cryptoApi.generatePrime = function generatePrime(size, optionsOrCb, maybeCb) {
       const cb = typeof optionsOrCb === 'function' ? optionsOrCb : maybeCb;
       const opts = typeof optionsOrCb === 'function' ? undefined : optionsOrCb;
+      const parsed = validateGeneratePrimeArgs(size, opts);
       if (typeof cb !== 'function') argError('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.');
-      queueMicrotask(() => {
-        try { cb(null, cryptoApi.generatePrimeSync(size, opts)); }
+      setTimeout(() => {
+        try { cb(null, generatePrimeImpl(parsed)); }
         catch (err) { cb(err); }
-      });
+      }, 0);
     };
   }
 
