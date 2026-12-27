@@ -1689,4 +1689,60 @@ describe('Node.js compatibility wave 3', () => {
     expect(() => crypto.getRandomValues(new Float32Array(4) as any)).toThrow();
     expect(() => crypto.getRandomValues(new Uint8Array(65537))).toThrow();
   });
+
+  test('Waves F141-F148: stream signal/defaultEncoding, fs flush/fd, tls/https/Blob, isDeepStrictEqual, formatWithOptions, EventEmitter, async_hooks, v8', async () => {
+    const v8Mod = require('node:v8');
+
+    // Wave F142: stream Writable AbortSignal & defaultEncoding / setDefaultHighWaterMark validation
+    const acW = new AbortController();
+    acW.abort('stop-w');
+    const wSig = new stream.Writable({ signal: acW.signal, write(_c, _e, cb) { cb(); } });
+    let wSigErr: any = null;
+    wSig.on('error', (e) => { wSigErr = e; });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(wSigErr?.code).toBe('ABORT_ERR');
+    expect(() => new stream.Writable({ defaultEncoding: 'bogus' as any })).toThrow();
+    expect(() => (stream as any).setDefaultHighWaterMark(false, '16')).toThrow();
+
+    // Wave F143: fs options.flush & numeric fd validation
+    expect(() => fs.writeFileSync('/tmp/__never_written_f143', 'a', { flush: 'yes' as any })).toThrow();
+    expect(() => fs.readFileSync(-1)).toThrow();
+
+    // Wave F144: TLSSocket.getSharedSigalgs, HttpsAgent maxCachedSessions validation, Blob.prototype.bytes
+    expect(typeof tls.TLSSocket.prototype.getSharedSigalgs).toBe('function');
+    expect(() => new https.Agent({ maxCachedSessions: 'bad' as any })).toThrow();
+    const b144 = new Blob(['hello']);
+    expect(Buffer.from(await b144.bytes()).toString('utf8')).toBe('hello');
+
+    // Wave F145: util.isDeepStrictEqual extra properties on Buffer/Date/RegExp & cross-realm Date
+    const bufA: any = Buffer.from('x');
+    bufA.extra = 1;
+    expect(util.isDeepStrictEqual(bufA, Buffer.from('x'))).toBe(false);
+    const dateA: any = new Date(0);
+    dateA.tag = 'a';
+    expect(util.isDeepStrictEqual(dateA, new Date(0))).toBe(false);
+    const reA: any = /abc/;
+    reA.extra = true;
+    expect(util.isDeepStrictEqual(reA, /abc/)).toBe(false);
+    expect(assertMod.deepEqual(new Number(NaN), new Number(NaN))).toBeUndefined();
+
+    // Wave F146: util.formatWithOptions validation, %c specifier, EventEmitter cross-realm Error
+    expect(() => util.formatWithOptions(null as any, 'hi')).toThrow();
+    expect(() => util.formatWithOptions('bad' as any, 'hi')).toThrow();
+    expect(util.format('%c hi', 'color:red')).toBe(' hi');
+    const crossErr = vm.runInNewContext('new Error("cross-realm")');
+    const ee146 = new events.EventEmitter();
+    expect(() => ee146.emit('error', crossErr)).toThrow(crossErr);
+
+    // Wave F147: AsyncLocalStorage.bind fn.length & AsyncResource.bind empty type
+    const boundAls = asyncHooks.AsyncLocalStorage.bind(function twoArgs(a: any, b: any) { return [a, b]; });
+    expect(boundAls.length).toBe(2);
+    expect(() => asyncHooks.AsyncResource.bind(() => {}, '')).toThrow();
+
+    // Wave F148: v8 Serializer/Deserializer validation
+    const ser = new v8Mod.Serializer();
+    expect(() => ser.transferArrayBuffer('bad' as any, new ArrayBuffer(4))).toThrow();
+    const deser = new v8Mod.Deserializer(Buffer.alloc(4));
+    expect(() => deser.readRawBytes('2' as any)).toThrow();
+  });
 });
