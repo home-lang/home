@@ -217,11 +217,12 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       this.method = null;
       this.statusCode = null;
       this.statusMessage = null;
-      this.destroyed = false;
-      this.closed = false;
-      this.errored = null;
-      this.readableEnded = false;
-      this.readableHighWaterMark = (globalThis.process && globalThis.process.platform === 'win32') ? 16 * 1024 : 64 * 1024;
+      this._destroyed = false;
+      this._closed = false;
+      this._errored = null;
+      this._readableEnded = false;
+      this._readableHighWaterMark = (globalThis.process && globalThis.process.platform === 'win32') ? 16 * 1024 : 64 * 1024;
+      this._didRead = false;
       this._chunks = [];
       this._encoding = null;
       this._decoder = null;
@@ -250,8 +251,22 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
 
     get connection() { return this.socket; }
     set connection(val) { this.socket = val; }
-    get readable() { return !this.destroyed && !this.readableEnded; }
-    get readableAborted() { return Boolean(this.aborted || (this.destroyed && !this.complete)); }
+    get destroyed() { return this._destroyed; }
+    set destroyed(v) { this._destroyed = Boolean(v); }
+    get closed() { return this._closed; }
+    set closed(v) { this._closed = Boolean(v); }
+    get errored() { return this._errored; }
+    set errored(v) { this._errored = v; }
+    get readableEnded() { return this._readableEnded; }
+    set readableEnded(v) { this._readableEnded = Boolean(v); }
+    get readableHighWaterMark() { return this._readableHighWaterMark; }
+    set readableHighWaterMark(v) { this._readableHighWaterMark = v; }
+    get readableObjectMode() { return false; }
+    get readableFlowing() { return this._flowing ? true : (this._paused ? false : null); }
+    get readableEncoding() { return this._encoding; }
+    get readableDidRead() { return this._didRead; }
+    get readable() { return !this._destroyed && !this._readableEnded; }
+    get readableAborted() { return Boolean(this.aborted || (this._destroyed && !this.complete)); }
     get readableLength() {
       let total = 0;
       for (let i = 0; i < this._chunks.length; i++) total += this._chunks[i].byteLength;
@@ -479,16 +494,22 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       this.writableEnded = false;
       this.writableFinished = false;
       this.finished = false;
-      this.destroyed = false;
-      this.closed = false;
-      this.errored = null;
+      this._destroyed = false;
+      this._closed = false;
+      this._errored = null;
       this.writableObjectMode = false;
       this.outputData = [];
       this.outputSize = 0;
       this._headerSentBytes = false;
     }
 
-    get writable() { return !this.destroyed; }
+    get destroyed() { return this._destroyed; }
+    set destroyed(v) { this._destroyed = Boolean(v); }
+    get closed() { return this._closed; }
+    set closed(v) { this._closed = Boolean(v); }
+    get errored() { return this._errored; }
+    set errored(v) { this._errored = v; }
+    get writable() { return !this._destroyed; }
     get writableAborted() { return !this.writableFinished && Boolean(this.destroyed || this.aborted); }
     get writableCorked() { return this._corked; }
     get writableNeedDrain() {
