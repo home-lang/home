@@ -121700,7 +121700,9 @@ pub const Checker = struct {
             if (constraint != current) return try self.narrowTypeByPredicate(constraint, relation_target);
         }
         if (current_flags.is_union) {
-            const raw_members = self.interner.unionMembers(current);
+            // Relating a member can intern types and move the member pool.
+            const raw_members = try self.gpa.dupe(TypeId, self.interner.unionMembers(current));
+            defer self.gpa.free(raw_members);
             var stack_kept: [16]TypeId = undefined;
             var kept_len: usize = 0;
             var heap_kept: std.ArrayListUnmanaged(TypeId) = .empty;
@@ -121789,7 +121791,8 @@ pub const Checker = struct {
                     self.interner.pool.flagsOf(relation_target).is_literal and
                     !self.interner.pool.flagsOf(relation_target).is_union and
                     !self.interner.pool.flagsOf(relation_target).is_intersection);
-            const raw_members = self.interner.unionMembers(current);
+            const raw_members = try self.gpa.dupe(TypeId, self.interner.unionMembers(current));
+            defer self.gpa.free(raw_members);
             var stack_kept: [16]TypeId = undefined;
             var kept_len: usize = 0;
             var heap_kept: std.ArrayListUnmanaged(TypeId) = .empty;
