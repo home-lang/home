@@ -25379,6 +25379,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         queueMicrotask(() => {
           this.emit('close');
           for (const s of pendingStreams) {
+            if (this.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_SERVER && s._wasOpenAtSessionClose && !s._sentEndData) {
+              s.emit('aborted');
+            }
             if (this.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_CLIENT && s._wasOpenAtSessionClose) {
               if (s._responseReceived && !s._remoteEnded && s._rxFlowing) {
                 s._remoteEnded = true;

@@ -117,9 +117,13 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
   }
 
   function toBytes(chunk, encoding) {
-    if (Buffer.isBuffer(chunk)) return chunk;
-    if (chunk instanceof Uint8Array) return chunk;
-    if (ArrayBuffer.isView(chunk)) return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    if (Buffer.isBuffer(chunk) || chunk instanceof Uint8Array) {
+      return chunk.byteOffset > 0 ? new Uint8Array(chunk) : chunk;
+    }
+    if (ArrayBuffer.isView(chunk)) {
+      const view = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+      return chunk.byteOffset > 0 ? new Uint8Array(view) : view;
+    }
     if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk);
     if (typeof chunk === 'string') return Buffer.from(chunk, encoding || 'utf8');
     throw makeNodeError('ERR_INVALID_ARG_TYPE', 'The "chunk" argument must be of type string or an instance of Buffer or Uint8Array.', TypeError);

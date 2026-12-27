@@ -1048,6 +1048,17 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       }))
       : {};
     hmacObj[kHmacBrand] = true;
+    const hmacHandle = {
+      update(self, data, enc) {
+        if (this !== hmacHandle) argError('ERR_INVALID_THIS', 'Value of "this" must be of type Hmac');
+        return hmacObj.update(data, enc);
+      },
+      digest(enc) {
+        if (this !== hmacHandle) argError('ERR_INVALID_THIS', 'Value of "this" must be of type Hmac');
+        return hmacObj.digest(enc);
+      },
+    };
+    hmacObj[Symbol('kHandle')] = hmacHandle;
     hmacObj.update = function update(data, inputEncoding) {
       if (finalized) { const e = new Error('Digest already called'); e.code = 'ERR_CRYPTO_HASH_FINALIZED'; throw e; }
       chunks.push(new Uint8Array(toBytes(data, inputEncoding)));
@@ -1932,7 +1943,11 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     const hasBareQ = !parsed.search && rawBeforeHash.includes('?');
     const searchOut = parsed.search || (hasBareQ ? '?' : null);
     const queryRaw = parsed.search ? parsed.search.slice(1) : (hasBareQ ? '' : null);
-    const auth = parsed.username ? (parsed.password ? `${parsed.username}:${parsed.password}` : parsed.username) : null;
+    const rawAuth = parsed.username ? (parsed.password ? `${parsed.username}:${parsed.password}` : parsed.username) : null;
+    let auth = rawAuth;
+    if (auth !== null && auth.includes('%')) {
+      try { auth = decodeURIComponent(auth); } catch {}
+    }
     const pathOut = parsed.pathname + (searchOut || '');
     const hrefOut = hasBareQ ? (parsed.href.includes('#') ? parsed.href.replace('#', '?#') : parsed.href + '?') : parsed.href;
     return wrapUrlObj({
@@ -2000,7 +2015,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     }
     const proto = urlObj.protocol ? (urlObj.protocol.endsWith(':') ? urlObj.protocol : urlObj.protocol + ':') : '';
     const isSlashProto = /^(?:http|https|ws|wss|ftp|gopher|file):$/i.test(proto);
-    const slashes = urlObj.slashes || (proto && (urlObj.host !== undefined && urlObj.host !== null || (isSlashProto && urlObj.hostname !== undefined && urlObj.hostname !== null))) ? '//' : '';
+    const slashes = urlObj.slashes || (isSlashProto && (urlObj.host !== undefined && urlObj.host !== null || urlObj.hostname !== undefined && urlObj.hostname !== null)) ? '//' : '';
     const auth = urlObj.auth ? urlObj.auth + '@' : '';
     const host = urlObj.host || (urlObj.hostname ? urlObj.hostname + (urlObj.port ? ':' + urlObj.port : '') : '');
     let pathname = urlObj.pathname || '';
@@ -3756,7 +3771,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           err.code = 'ERR_CRYPTO_INVALID_AUTH_TAG';
           throw err;
         }
-        if (explicitAuthTagLength === null && spec.mode === 'gcm' && tagBuf.byteLength < 16) {
+        if (explicitAuthTagLength === null && spec.kind === 'gcm' && tagBuf.byteLength < 16) {
           if (globalThis.process && typeof globalThis.process.emitWarning === 'function') {
             globalThis.process.emitWarning(
               'Using AES-GCM authentication tags of less than 128 bits without specifying the authTagLength option when initializing decryption is deprecated.',
@@ -8517,7 +8532,13 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         this._pub = null;
         this._pubBuf = null;
         this._pubDirty = false;
-        this.verifyError = customVerifyError;
+        this._verifyError = customVerifyError;
+      }
+      get verifyError() {
+        if (!(this instanceof DiffieHellmanImpl) && !(this instanceof DiffieHellmanGroupImpl)) {
+          argError('ERR_INVALID_THIS', 'Value of "this" must be of type DiffieHellman');
+        }
+        return this._verifyError;
       }
       generateKeys(encoding) {
         if (this._priv !== null && this._pubBuf !== null && !this._pubDirty) {
@@ -8584,7 +8605,13 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         this._privBuf = null;
         this._pub = null;
         this._pubBuf = null;
-        this.verifyError = 0;
+        this._verifyError = 0;
+      }
+      get verifyError() {
+        if (!(this instanceof DiffieHellmanGroupImpl)) {
+          argError('ERR_INVALID_THIS', 'Value of "this" must be of type DiffieHellmanGroup');
+        }
+        return this._verifyError;
       }
       generateKeys(encoding) { return DiffieHellmanImpl.prototype.generateKeys.call(this, encoding); }
       computeSecret(otherPublicKey, inputEncoding, outputEncoding) { return DiffieHellmanImpl.prototype.computeSecret.call(this, otherPublicKey, inputEncoding, outputEncoding); }

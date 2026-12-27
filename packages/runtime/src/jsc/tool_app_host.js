@@ -3556,8 +3556,9 @@
       childProc.execSync = function execSync(command, options) {
         const opts = options || {};
         const shellBin = typeof opts.shell === 'string' ? opts.shell : '/bin/sh';
+        const effOpts = Object.assign({}, opts, { shell: false });
         try {
-          return childProc.execFileSync(shellBin, ['-c', String(command)], opts);
+          return childProc.execFileSync(shellBin, ['-c', String(command)], effOpts);
         } catch (err) {
           if (err && typeof err.message === 'string' && err.message.startsWith('Command failed: ')) {
             err.message = `Command failed: ${String(command)}`;
@@ -3722,7 +3723,10 @@
     if (typeof childProc.exec !== 'function' || fullAppMode) {
       childProc.exec = function exec(command, options, callback) {
         if (typeof options === 'function') { callback = options; options = {}; }
-        return childProc.execFile('/bin/sh', ['-c', String(command)], options || {}, callback);
+        const opts = options || {};
+        const shellBin = typeof opts.shell === 'string' && opts.shell.length > 0 ? opts.shell : '/bin/sh';
+        const effOpts = Object.assign({}, opts, { shell: false });
+        return childProc.execFile(shellBin, ['-c', String(command)], effOpts, callback);
       };
     }
   }
