@@ -1133,8 +1133,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
 
     function applyMaxOutput(buf, opts, EngineCtor, inputLen) {
-      if (opts && typeof opts.maxOutputLength === 'number' && buf.byteLength > opts.maxOutputLength) {
-        throw nodeErr('ERR_BUFFER_TOO_LARGE', `Cannot create a Buffer larger than ${opts.maxOutputLength} bytes`, RangeError);
+      const effMaxOut = (opts && typeof opts.maxOutputLength === 'number')
+        ? opts.maxOutputLength
+        : (typeof zlib._capturedMaxLength === 'number' ? zlib._capturedMaxLength : Infinity);
+      if (buf && buf.byteLength > effMaxOut) {
+        throw nodeErr('ERR_BUFFER_TOO_LARGE', `Cannot create a Buffer larger than ${effMaxOut} bytes`, RangeError);
       }
       if (opts && opts.info) {
         let engine;
@@ -1435,7 +1438,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
         if (typeof optValidator === 'function') optValidator(opts);
         queueMicrotask(() => {
-          try { cb(null, syncFn(input, opts)); } catch (err) { cb(err); }
+          let res;
+          try { res = syncFn(input, opts); } catch (err) { cb(err); return; }
+          cb(null, res);
         });
       };
     }
@@ -1547,9 +1552,34 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           cb();
           return;
         }
+        if (this._zlibMode === 'Gzip' && all.byteLength > 1024 * 1024) {
+          const chunkSize = 1024 * 1024;
+          const effMaxOut = typeof this._zlibOpts.maxOutputLength === 'number'
+            ? this._zlibOpts.maxOutputLength
+            : (typeof zlib._capturedMaxLength === 'number' ? zlib._capturedMaxLength : Infinity);
+          for (let off = 0; off < all.byteLength; off += chunkSize) {
+            if (this.destroyed || this._closed) { cb(); return; }
+            const part = all.subarray(off, Math.min(all.byteLength, off + chunkSize));
+            const out = this._zlibSyncFn(part, { ...this._zlibOpts, info: false });
+            this.bytesRead += out.byteLength;
+            if (this.bytesRead > effMaxOut) {
+              const err = nodeErr('ERR_BUFFER_TOO_LARGE', `Cannot create a Buffer larger than ${effMaxOut} bytes`, RangeError);
+              this._closed = true;
+              cb(err);
+              return;
+            }
+            if (out.byteLength > 0) this.push(out);
+            if (this.destroyed || this._closed) { cb(); return; }
+          }
+          cb();
+          return;
+        }
         const out = this._zlibSyncFn(all, { ...this._zlibOpts, info: false });
-        if (typeof this._zlibOpts.maxOutputLength === 'number' && out.byteLength > this._zlibOpts.maxOutputLength) {
-          const err = nodeErr('ERR_BUFFER_TOO_LARGE', `Cannot create a Buffer larger than ${this._zlibOpts.maxOutputLength} bytes`, RangeError);
+        const effMaxOut = typeof this._zlibOpts.maxOutputLength === 'number'
+          ? this._zlibOpts.maxOutputLength
+          : (typeof zlib._capturedMaxLength === 'number' ? zlib._capturedMaxLength : Infinity);
+        if (out.byteLength > effMaxOut) {
+          const err = nodeErr('ERR_BUFFER_TOO_LARGE', `Cannot create a Buffer larger than ${effMaxOut} bytes`, RangeError);
           this._closed = true;
           cb(err);
           return;
@@ -27282,12 +27312,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     zlib.brotliCompressSync = function brotliCompressSync(input, opts) {
       const o = validateBrotliOpts(opts);
       const raw = snapshotBytes(input);
+      const effMaxOut = typeof o.maxOutputLength === 'number'
+        ? o.maxOutputLength
+        : (typeof zlib._capturedMaxLength === 'number' ? zlib._capturedMaxLength : Infinity);
       if (origBrotliCompressSync) {
-        return origBrotliCompressSync(raw, opts);
+        const res = origBrotliCompressSync(raw, opts);
+        const outBuf = (res && typeof res === 'object' && Buffer.isBuffer(res.buffer)) ? res.buffer : res;
+        if (outBuf && outBuf.byteLength > effMaxOut) throw makeBrotliErr('EXCESS_OUTPUT', effMaxOut);
+        return res;
       }
       const out = brotliEncodeUncompressed(raw);
-      if (typeof o.maxOutputLength === 'number' && out.byteLength > o.maxOutputLength) {
-        throw makeBrotliErr('EXCESS_OUTPUT', o.maxOutputLength);
+      if (out.byteLength > effMaxOut) {
+        throw makeBrotliErr('EXCESS_OUTPUT', effMaxOut);
       }
       if (o.info) {
         const engine = typeof zlib.BrotliCompress === 'function'
@@ -27300,10 +27336,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     zlib.brotliDecompressSync = function brotliDecompressSync(input, opts) {
       const o = validateBrotliOpts(opts);
       const raw = snapshotBytes(input);
+      const effMaxOut = typeof o.maxOutputLength === 'number'
+        ? o.maxOutputLength
+        : (typeof zlib._capturedMaxLength === 'number' ? zlib._capturedMaxLength : Infinity);
       if (origBrotliDecompressSync) {
-        return origBrotliDecompressSync(raw, opts);
+        const res = origBrotliDecompressSync(raw, opts);
+        const outBuf = (res && typeof res === 'object' && Buffer.isBuffer(res.buffer)) ? res.buffer : res;
+        if (outBuf && outBuf.byteLength > effMaxOut) throw makeBrotliErr('EXCESS_OUTPUT', effMaxOut);
+        return res;
       }
-      const out = brotliDecodeUncompressed(raw, o);
+      const out = brotliDecodeUncompressed(raw, Object.assign({}, o, { maxOutputLength: effMaxOut }));
+      if (out && out.byteLength > effMaxOut) {
+        throw makeBrotliErr('EXCESS_OUTPUT', effMaxOut);
+      }
       if (o.info) {
         const engine = typeof zlib.BrotliDecompress === 'function'
           ? Object.assign(Object.create(zlib.BrotliDecompress.prototype), { bytesWritten: raw.byteLength, bytesRead: out.byteLength })

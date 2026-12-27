@@ -1091,6 +1091,9 @@
     const filename = Module._resolveFilename(specifier, parent, asMain);
     if (typeof filename !== 'string') throw new TypeError('Module resolution must return a filename string');
     if (isBuiltin(filename)) {
+      if ((filename === 'zlib' || filename === 'node:zlib') && builtins.zlib && builtins.zlib._capturedMaxLength === undefined && builtins.buffer && typeof builtins.buffer.kMaxLength === 'number') {
+        builtins.zlib._capturedMaxLength = builtins.buffer.kMaxLength;
+      }
       if (!filename.startsWith('node:')) {
         const cachedBuiltin = Module._cache[filename];
         if (cachedBuiltin && Object.prototype.hasOwnProperty.call(cachedBuiltin, 'exports')) {
