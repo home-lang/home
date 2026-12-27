@@ -5818,6 +5818,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }
         }
         const dereference = boolOpt('dereference', false);
+        if (Object.prototype.hasOwnProperty.call(opts, 'verbatimSymlinks') && typeof opts.verbatimSymlinks !== 'boolean') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.verbatimSymlinks" property must be of type boolean.', TypeError);
+        }
         const verbatimSymlinks = boolOpt('verbatimSymlinks', false);
         if (dereference && verbatimSymlinks) {
           throw nodeErr('ERR_INCOMPATIBLE_OPTION_PAIR', 'Option "dereference" cannot be used in combination with option "verbatimSymlinks"', TypeError);
@@ -5896,9 +5899,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             const resolvedDestTarget = pathMod.resolve(pathMod.dirname(dest), destRawTarget);
             if (isSrcSubdir(resolvedDestTarget, pathMod.resolve(src))) {
               throw makeCpErr('ERR_FS_CP_SYMLINK_TO_SUBDIRECTORY', src, dest, `Cannot overwrite ${resolvedDestTarget} with ${src}`);
-            }
-            if (resolvedSrcTarget === resolvedDestTarget) {
-              throw makeCpErr('ERR_FS_CP_EINVAL', src, dest, `src and dest cannot be the same: ${src}`);
             }
             if (!o.force) {
               if (o.errorOnExist) throw makeCpErr('ERR_FS_CP_EEXIST', src, dest, `${dest} already exists`);
