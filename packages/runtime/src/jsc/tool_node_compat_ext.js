@@ -25438,6 +25438,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
       } else {
         negotiatedAlpn = peerMeta ? negotiateAlpn(peerMeta.alpnProtocols || [], clientAlpn) : (clientAlpn[0] || false);
+        if (peerMeta && peerMeta.isH2Server && clientAlpn.length > 0 && !negotiatedAlpn) {
+          const errSock = makeErrTlsSock(Object.assign({}, opts, { secureContext: sc, authorized: false }));
+          const cliErr = nodeErr('ERR_SSL_TLSV1_ALERT_NO_APPLICATION_PROTOCOL', 'SSL routines::tlsv1 alert no application protocol');
+          queueMicrotask(() => { if (!errSock.destroyed) errSock.destroy(cliErr); });
+          return errSock;
+        }
       }
 
       if (peerMeta && peerMeta.serverOpts && typeof peerMeta.serverOpts.pskCallback === 'function') {
@@ -27664,7 +27670,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return true;
       }
       _onRemoteData(payload, endStream) {
-        const flowing = this._rxFlowing === true || (this._rxFlowing !== false && this.listenerCount('data') > 0);
+        const flowing = (this._rxFlowing === true && (this._explicitResume || this.listenerCount('data') > 0))
+          || (this._rxFlowing !== false && this.listenerCount('data') > 0);
         if (payload.length > 0) {
           if (!this._firstByteTime) this._firstByteTime = globalThis.performance ? globalThis.performance.now() : 0;
           this._bytesRead += payload.length;
@@ -27680,8 +27687,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             this._rxChunks.push(payload);
           } else {
             if (this._rxChunks && this._rxChunks.length > 0) this._drainRxChunks();
-            const out = this._decoder ? this._decoder.write(payload) : (this._encoding ? payload.toString(this._encoding) : payload);
-            if (out !== '') this.emit('data', out);
+            if (!this._explicitResume && this.listenerCount('data') === 0) {
+              this._rxFlowing = null;
+              if (!this._rxChunks) this._rxChunks = [];
+              this._rxChunks.push(payload);
+            } else {
+              const out = this._decoder ? this._decoder.write(payload) : (this._encoding ? payload.toString(this._encoding) : payload);
+              if (out !== '') this.emit('data', out);
+              if (!this._explicitResume && this.listenerCount('data') === 0) this._rxFlowing = null;
+            }
           }
         }
         if (endStream) {
@@ -27779,6 +27793,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       destroy(err) {
         if (this.destroyed) return this;
+        if (!this.closed && this._pendingWrites && this._pendingWrites.length > 0 && this.session && !this.session.destroyed) {
+          try { this._flushData(); } catch {}
+        }
         this.destroyed = true;
         const wasClosed = this.closed;
         this.closed = true;
@@ -29094,11 +29111,28 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._Http2ServerRequest = opts.Http2ServerRequest || Http2ServerRequest;
         this._Http2ServerResponse = opts.Http2ServerResponse || Http2ServerResponse;
         this._sessions = new Set();
+        this._http1Sockets = new Set();
         this._alpnCallback = isSecure && typeof opts.ALPNCallback === 'function' ? opts.ALPNCallback : null;
         this._alpnProtocols = isSecure
           ? (this._alpnCallback ? [] : (opts.ALPNProtocols ? builtins.tls._parseAlpnProtocols(opts.ALPNProtocols) : (this._allowHTTP1 ? ['h2', 'http/1.1'] : ['h2'])))
           : ['h2c'];
         this._pendingTlsClients = [];
+        if (!isSecure) {
+          if (!builtins._httpPlainServerPorts) builtins._httpPlainServerPorts = new Set();
+          this.on('listening', () => {
+            const addr = typeof this.address === 'function' ? this.address() : null;
+            if (addr && typeof addr === 'object' && addr.port) {
+              this._plainH2Port = addr.port;
+              builtins._httpPlainServerPorts.add(addr.port);
+            }
+          });
+          this.on('close', () => {
+            if (this._plainH2Port !== undefined) {
+              builtins._httpPlainServerPorts.delete(this._plainH2Port);
+              this._plainH2Port = undefined;
+            }
+          });
+        }
         if (isSecure && builtins.tls && builtins.tls._tlsServerRegistry) {
           const tlsReg = builtins.tls._tlsServerRegistry;
           const sc = opts.secureContext || (typeof builtins.tls.createSecureContext === 'function' ? builtins.tls.createSecureContext(opts) : null);
@@ -29119,6 +29153,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                 ticketGeneration: 1,
                 serverOpts: this._h2Opts,
                 server: this,
+                isH2Server: true,
               });
             }
           });
@@ -29140,8 +29175,25 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               sock.alpnProtocol = this._alpnProtocols[0] || 'h2';
             }
             this.emit('secureConnection', sock);
-            if (tlsClientMeta && sock.alpnProtocol !== 'h2' && sock.alpnProtocol !== 'h2c' && !(this._allowHTTP1 && sock.alpnProtocol === 'http/1.1')) {
-              return;
+            if (tlsClientMeta && sock.alpnProtocol !== 'h2' && sock.alpnProtocol !== 'h2c') {
+              if (this._allowHTTP1 && (sock.alpnProtocol === 'http/1.1' || sock.alpnProtocol === false)) {
+                // Fall through to HTTP/1.1 protocol detection below
+              } else {
+                if (this.listenerCount('unknownProtocol') > 0) {
+                  this.emit('unknownProtocol', sock);
+                } else {
+                  const unknownTimeout = typeof this._h2Opts.unknownProtocolTimeout === 'number'
+                    ? this._h2Opts.unknownProtocolTimeout
+                    : 10000;
+                  if (unknownTimeout > 0 && Number.isFinite(unknownTimeout)) {
+                    const t = setTimeout(() => { if (!sock.destroyed) sock.destroy(); }, unknownTimeout);
+                    if (typeof t.unref === 'function') t.unref();
+                    sock.once('close', () => clearTimeout(t));
+                    sock.once('error', () => clearTimeout(t));
+                  }
+                }
+                return;
+              }
             }
           }
           const startH2 = (initialChunk) => {
@@ -29230,7 +29282,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               const headerEnd = peeked.toString('latin1').indexOf('\r\n\r\n');
               if (headerEnd === -1) return;
               sock.removeListener('data', onFirstData);
-              sock.alpnProtocol = 'http/1.1';
+              if (sock.alpnProtocol === undefined) sock.alpnProtocol = 'http/1.1';
+              this._http1Sockets.add(sock);
+              sock.once('close', () => this._http1Sockets.delete(sock));
               const headText = peeked.subarray(0, headerEnd).toString('utf8');
               const lines = headText.split('\r\n');
               const [method = 'GET', url = '/', httpVer = 'HTTP/1.1'] = (lines[0] || '').split(' ');
@@ -29248,12 +29302,21 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               });
               const res = {
                 statusCode: 200,
+                statusMessage: 'OK',
                 _headers: {},
                 setHeader(k, v) { this._headers[String(k).toLowerCase()] = v; },
-                writeHead(code, hdrs) { this.statusCode = code; if (hdrs) Object.assign(this._headers, hdrs); },
+                writeHead(code, msgOrHdrs, hdrs) {
+                  this.statusCode = code;
+                  if (typeof msgOrHdrs === 'string') {
+                    this.statusMessage = msgOrHdrs;
+                    if (hdrs) Object.assign(this._headers, hdrs);
+                  } else if (msgOrHdrs && typeof msgOrHdrs === 'object') {
+                    Object.assign(this._headers, msgOrHdrs);
+                  }
+                },
                 end(body = '') {
                   const bodyBuf = Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'utf8');
-                  let raw = `HTTP/1.1 ${this.statusCode} OK\r\nContent-Length: ${bodyBuf.length}\r\nConnection: close\r\n`;
+                  let raw = `HTTP/1.1 ${this.statusCode} ${this.statusMessage || 'OK'}\r\nContent-Length: ${bodyBuf.length}\r\nConnection: close\r\n`;
                   for (const [k, v] of Object.entries(this._headers)) raw += `${k}: ${v}\r\n`;
                   raw += '\r\n';
                   sock.write(Buffer.concat([Buffer.from(raw, 'utf8'), bodyBuf]));
@@ -29294,6 +29357,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             try { s.close(); } catch {}
           }
         }
+        for (const sock of Array.from(this._http1Sockets)) {
+          if (sock && !sock.destroyed) {
+            try { sock.destroy(); } catch {}
+          }
+        }
         return super.close(cb);
       }
       [Symbol.for('nodejs.rejection')](err, event, ...args) {
@@ -29332,7 +29400,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (!u || typeof u !== 'object') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "authority" argument must be of type string or an instance of URL.', TypeError);
       }
-      const proto = u.protocol || 'http:';
+      const proto = u.protocol || opts.protocol || 'http:';
       if (proto !== 'http:' && proto !== 'https:') {
         throw nodeErr('ERR_HTTP2_UNSUPPORTED_PROTOCOL', `protocol "${proto}" is unsupported.`, Error);
       }
