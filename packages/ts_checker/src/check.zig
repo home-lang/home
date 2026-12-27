@@ -57058,9 +57058,9 @@ pub const Checker = struct {
         if (f.is_intersection) {
             if (self.typeMaybeStringLike(t) or self.typeMaybeNumberIndexLike(t) or f.is_symbol) return true;
             for (self.interner.intersectionMembers(t)) |member| {
-                if (!try self.indexSignatureParameterTypeIsValid(member)) return false;
+                if (try self.indexSignatureParameterTypeIsValid(member)) return true;
             }
-            return true;
+            return false;
         }
         if (f.is_type_parameter) {
             const constraint = self.typeParameterConstraint(t) orelse return false;

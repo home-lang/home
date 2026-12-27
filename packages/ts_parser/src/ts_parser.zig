@@ -220,6 +220,7 @@ pub fn diagnosticIsSyntacticParseError(diagnostic: Diagnostic) bool {
         2501,
         2566,
         2803,
+        2842,
         5076,
         8009,
         8012,
@@ -18194,6 +18195,10 @@ pub const Parser = struct {
             return;
         }
         if (!unicode_mode) return;
+        // Decimal backreferences (`\1`..`\9`) are valid AtomEscapes in Unicode
+        // mode outside character classes (overflow against capture group count
+        // is diagnosed separately). Character-class escapes still reject `[\1]`.
+        if (esc >= '1' and esc <= '9') return;
         // In Unicode mode, only the recognized escape set is valid. An
         // identity escape of an identifier-part character that is not a
         // recognized class/character escape is an error. Mirrors the
