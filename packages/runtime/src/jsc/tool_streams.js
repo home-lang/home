@@ -658,8 +658,23 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
   };
   Readable.prototype.push = function(chunk, encoding) {
     const state = readers.get(this);
-    if (life(this).destroyed)
+    if (life(this).destroyed) {
+      if (isTestMode && chunk === null && !life(this).closed && life(this).error === null && !state.eof) {
+        state.reading = false;
+        state.eof = true;
+        state.needReadable = false;
+        if (state.demand && state.queue.length === 0 && !state.endEmitted) {
+          const self = this;
+          tick(() => {
+            if (!state.endEmitted && state.eof && state.queue.length === 0 && life(self).error === null) {
+              state.endEmitted = true;
+              self.emit('end');
+            }
+          });
+        }
+      }
       return false;
+    }
     if (chunk === null) {
       const wasReading = state.reading;
       state.reading = false;

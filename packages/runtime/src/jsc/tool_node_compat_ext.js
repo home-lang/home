@@ -27965,6 +27965,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             this.emit('frameError', FRAME_HEADERS, HTTP2_CONSTANTS.NGHTTP2_FRAME_SIZE_ERROR, this.id);
             if (this.listenerCount('error') > 0) this.emit('error', streamErr);
             this.emit('close');
+            if (this.session && !this.session.destroyed && !this.session.closed) {
+              setImmediate(() => {
+                if (this.session && !this.session.destroyed && !this.session.closed) {
+                  this.session.close();
+                }
+              });
+            }
           });
           return;
         }
@@ -29506,7 +29513,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             stream._slotReserved = false;
             this._scheduledOutStreams = Math.max(0, (this._scheduledOutStreams || 0) - 1);
           }
-          if (this.destroyed || this.closed || stream.destroyed || stream.closed) return;
+          if (this.destroyed || stream.destroyed || stream.closed) return;
+          if (this.closed || this._closing) {
+            this._streams.delete(id);
+            stream.closed = true;
+            stream.destroyed = true;
+            stream.session = undefined;
+            const goawayErr = nodeErr('ERR_HTTP2_GOAWAY_SESSION', 'New streams cannot be created after receiving a GOAWAY');
+            queueMicrotask(() => {
+              if (stream.listenerCount('error') > 0) stream.emit('error', goawayErr);
+              stream.emit('close');
+            });
+            return;
+          }
           stream._headersSentToWire = true;
           this._activeOutStreams = (this._activeOutStreams || 0) + 1;
           stream.once('close', () => {
@@ -29852,6 +29871,21 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.goaway(HTTP2_CONSTANTS.NGHTTP2_NO_ERROR);
         this.closed = true;
         this._closing = true;
+        if (this.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_CLIENT) {
+          for (const s of Array.from(this._streams.values())) {
+            if (s && !s._headersSentToWire && !s.closed && !s.destroyed) {
+              this._streams.delete(s.id);
+              s.closed = true;
+              s.destroyed = true;
+              s.session = undefined;
+              const goawayErr = nodeErr('ERR_HTTP2_GOAWAY_SESSION', 'New streams cannot be created after receiving a GOAWAY');
+              queueMicrotask(() => {
+                if (s.listenerCount('error') > 0) s.emit('error', goawayErr);
+                s.emit('close');
+              });
+            }
+          }
+        }
         if (this.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_SERVER && this._rawSocket && !this._rawSocket.destroyed && !this._goawaySent) {
           try { this.goaway(HTTP2_CONSTANTS.NGHTTP2_NO_ERROR); } catch {}
         }
@@ -30932,7 +30966,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         if (this.stream.closed || this.stream.destroyed) {
           const err = nodeErr('ERR_HTTP2_INVALID_STREAM', 'The stream has been destroyed');
-          if (typeof cb === 'function') queueMicrotask(() => cb(err));
+          if (typeof cb === 'function') setTimeout(() => cb(err), 5);
           return false;
         }
         this._ensureHeaders(false);
