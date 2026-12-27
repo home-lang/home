@@ -9805,9 +9805,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
       }
       if (options.concurrency !== undefined) {
-        const c = Math.floor(Number(options.concurrency));
-        if (Number.isNaN(c) || c < 1) {
-          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.concurrency" is out of range. Received ${options.concurrency}`, RangeError);
+        const num = Number(options.concurrency);
+        const c = Math.floor(num);
+        if (!Number.isFinite(num) || Number.isNaN(c) || c < 1) {
+          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.concurrency" is out of range. It must be an integer. Received ${options.concurrency}`, RangeError);
         }
       }
       if (options.signal !== undefined) {
@@ -9993,24 +9994,59 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     Readable.prototype.flatMap = function flatMap(fn, options) {
       validateHelperFn(fn);
       const opts = validateHelperOpts(options);
+      const concurrency = opts.concurrency !== undefined ? Math.floor(Number(opts.concurrency)) : 1;
       const src = this;
       const ac = new AbortController();
+      const onParentAbort = () => ac.abort(opts.signal.reason);
       if (opts.signal) {
         if (opts.signal.aborted) ac.abort(opts.signal.reason);
-        else opts.signal.addEventListener('abort', () => ac.abort(opts.signal.reason), { once: true });
+        else opts.signal.addEventListener('abort', onParentAbort, { once: true });
       }
       async function* gen() {
-        checkHelperSignal(ac.signal);
-        for await (const chunk of src) {
+        try {
           checkHelperSignal(ac.signal);
-          const sub = await fn(chunk, { signal: ac.signal });
-          if (sub != null && (typeof sub[Symbol.asyncIterator] === 'function' || typeof sub[Symbol.iterator] === 'function')) {
+          const yieldSub = async function* (sub) {
+            if (sub == null || (typeof sub[Symbol.asyncIterator] !== 'function' && typeof sub[Symbol.iterator] !== 'function')) {
+              throw new TypeError('The flatMap mapper must return an iterable or async iterable');
+            }
             for await (const item of sub) {
               checkHelperSignal(ac.signal);
+              if (item === null) throw nodeErr('ERR_STREAM_NULL_VALUES', 'May not yield null values');
               yield item;
             }
-          } else if (sub !== undefined) {
-            yield sub;
+          };
+          if (concurrency <= 1) {
+            for await (const chunk of src) {
+              checkHelperSignal(ac.signal);
+              const sub = await fn(chunk, { signal: ac.signal });
+              yield* yieldSub(sub);
+            }
+            return;
+          }
+          const iter = src[Symbol.asyncIterator]();
+          const queue = [];
+          let done = false;
+          const fill = async () => {
+            while (!done && queue.length < concurrency) {
+              checkHelperSignal(ac.signal);
+              const next = await iter.next();
+              if (next.done) { done = true; break; }
+              const val = next.value;
+              const p = Promise.resolve().then(() => fn(val, { signal: ac.signal }));
+              p.catch(() => {});
+              queue.push(p);
+            }
+          };
+          await fill();
+          while (queue.length > 0) {
+            checkHelperSignal(ac.signal);
+            const sub = await queue.shift();
+            yield* yieldSub(sub);
+            await fill();
+          }
+        } finally {
+          if (opts.signal && typeof opts.signal.removeEventListener === 'function') {
+            opts.signal.removeEventListener('abort', onParentAbort);
           }
         }
       }
@@ -10030,7 +10066,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           yield chunk;
         }
       }
-      return Readable.from(gen(), { objectMode: true, signal: opts.signal });
+      const out = Readable.from(gen(), { objectMode: true, signal: opts.signal });
+      if (opts.signal) {
+        const onAbort = () => { if (typeof src.destroy === 'function' && !src.destroyed) src.destroy(makeHelperAbortErr(opts.signal)); };
+        if (opts.signal.aborted) onAbort();
+        else {
+          opts.signal.addEventListener('abort', onAbort, { once: true });
+          out.once('close', () => opts.signal.removeEventListener('abort', onAbort));
+        }
+      }
+      return out;
     };
 
     Readable.prototype.take = function take(limit, options) {
@@ -10048,7 +10093,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (count >= n) break;
         }
       }
-      return Readable.from(gen(), { objectMode: true, signal: opts.signal });
+      const out = Readable.from(gen(), { objectMode: true, signal: opts.signal });
+      if (opts.signal) {
+        const onAbort = () => { if (typeof src.destroy === 'function' && !src.destroyed) src.destroy(makeHelperAbortErr(opts.signal)); };
+        if (opts.signal.aborted) onAbort();
+        else {
+          opts.signal.addEventListener('abort', onAbort, { once: true });
+          out.once('close', () => opts.signal.removeEventListener('abort', onAbort));
+        }
+      }
+      return out;
     };
 
     Readable.prototype.forEach = async function forEach(fn, options) {
@@ -10102,61 +10156,231 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
     Readable.prototype.toArray = async function toArray(options) {
       const opts = validateHelperOpts(options);
-      checkHelperSignal(opts.signal);
-      const out = [];
-      for await (const chunk of this) {
-        checkHelperSignal(opts.signal);
-        out.push(chunk);
+      let onAbortReject = null;
+      const abortPromise = new Promise((_, reject) => { onAbortReject = reject; });
+      abortPromise.catch(() => {});
+      const triggerAbort = () => {
+        const err = makeHelperAbortErr(opts.signal);
+        if (typeof this.destroy === 'function' && !this.destroyed) this.destroy();
+        if (onAbortReject) onAbortReject(err);
+      };
+      if (opts.signal) {
+        if (opts.signal.aborted) {
+          triggerAbort();
+          throw makeHelperAbortErr(opts.signal);
+        }
+        opts.signal.addEventListener('abort', triggerAbort, { once: true });
       }
-      return out;
+      try {
+        const out = [];
+        const iter = this[Symbol.asyncIterator]();
+        while (true) {
+          const next = await Promise.race([iter.next(), abortPromise]);
+          if (next.done) break;
+          out.push(next.value);
+        }
+        return out;
+      } finally {
+        if (opts.signal && typeof opts.signal.removeEventListener === 'function') {
+          opts.signal.removeEventListener('abort', triggerAbort);
+        }
+      }
     };
 
     Readable.prototype.some = async function some(fn, options) {
       validateHelperFn(fn);
       const opts = validateHelperOpts(options);
+      const concurrency = opts.concurrency !== undefined ? Math.floor(Number(opts.concurrency)) : 1;
       const ac = new AbortController();
+      let onAbortReject = null;
+      const abortPromise = new Promise((_, reject) => { onAbortReject = reject; });
+      abortPromise.catch(() => {});
+      const triggerAbort = () => {
+        const err = makeHelperAbortErr(opts.signal);
+        ac.abort(opts.signal ? opts.signal.reason : undefined);
+        if (typeof this.destroy === 'function' && !this.destroyed) this.destroy();
+        if (onAbortReject) onAbortReject(err);
+      };
       if (opts.signal) {
-        if (opts.signal.aborted) ac.abort(opts.signal.reason);
-        else opts.signal.addEventListener('abort', () => ac.abort(opts.signal.reason), { once: true });
+        if (opts.signal.aborted) {
+          triggerAbort();
+          throw makeHelperAbortErr(opts.signal);
+        }
+        opts.signal.addEventListener('abort', triggerAbort, { once: true });
       }
-      checkHelperSignal(ac.signal);
-      for await (const chunk of this) {
-        checkHelperSignal(ac.signal);
-        if (await fn(chunk, { signal: ac.signal })) return true;
+      try {
+        if (concurrency <= 1) {
+          for await (const chunk of this) {
+            checkHelperSignal(ac.signal);
+            if (await Promise.race([Promise.resolve().then(() => fn(chunk, { signal: ac.signal })), abortPromise])) {
+              ac.abort();
+              return true;
+            }
+          }
+          return false;
+        }
+        const iter = this[Symbol.asyncIterator]();
+        const queue = [];
+        let done = false;
+        const fill = async () => {
+          while (!done && queue.length < concurrency) {
+            checkHelperSignal(ac.signal);
+            const next = await Promise.race([iter.next(), abortPromise]);
+            if (next.done) { done = true; break; }
+            const val = next.value;
+            const p = Promise.resolve().then(() => fn(val, { signal: ac.signal }));
+            p.catch(() => {});
+            queue.push(p);
+          }
+        };
+        await fill();
+        while (queue.length > 0) {
+          checkHelperSignal(ac.signal);
+          const matched = await Promise.race([queue.shift(), abortPromise]);
+          if (matched) {
+            ac.abort();
+            if (typeof this.destroy === 'function' && !this.destroyed) this.destroy();
+            return true;
+          }
+          await fill();
+        }
+        return false;
+      } finally {
+        if (opts.signal && typeof opts.signal.removeEventListener === 'function') {
+          opts.signal.removeEventListener('abort', triggerAbort);
+        }
       }
-      return false;
     };
 
     Readable.prototype.find = async function find(fn, options) {
       validateHelperFn(fn);
       const opts = validateHelperOpts(options);
+      const concurrency = opts.concurrency !== undefined ? Math.floor(Number(opts.concurrency)) : 1;
       const ac = new AbortController();
+      let onAbortReject = null;
+      const abortPromise = new Promise((_, reject) => { onAbortReject = reject; });
+      abortPromise.catch(() => {});
+      const triggerAbort = () => {
+        const err = makeHelperAbortErr(opts.signal);
+        ac.abort(opts.signal ? opts.signal.reason : undefined);
+        if (typeof this.destroy === 'function' && !this.destroyed) this.destroy();
+        if (onAbortReject) onAbortReject(err);
+      };
       if (opts.signal) {
-        if (opts.signal.aborted) ac.abort(opts.signal.reason);
-        else opts.signal.addEventListener('abort', () => ac.abort(opts.signal.reason), { once: true });
+        if (opts.signal.aborted) {
+          triggerAbort();
+          throw makeHelperAbortErr(opts.signal);
+        }
+        opts.signal.addEventListener('abort', triggerAbort, { once: true });
       }
-      checkHelperSignal(ac.signal);
-      for await (const chunk of this) {
-        checkHelperSignal(ac.signal);
-        if (await fn(chunk, { signal: ac.signal })) return chunk;
+      try {
+        if (concurrency <= 1) {
+          for await (const chunk of this) {
+            checkHelperSignal(ac.signal);
+            if (await Promise.race([Promise.resolve().then(() => fn(chunk, { signal: ac.signal })), abortPromise])) {
+              ac.abort();
+              return chunk;
+            }
+          }
+          return undefined;
+        }
+        const iter = this[Symbol.asyncIterator]();
+        const queue = [];
+        let done = false;
+        const fill = async () => {
+          while (!done && queue.length < concurrency) {
+            checkHelperSignal(ac.signal);
+            const next = await Promise.race([iter.next(), abortPromise]);
+            if (next.done) { done = true; break; }
+            const val = next.value;
+            const p = Promise.resolve().then(() => fn(val, { signal: ac.signal }));
+            p.catch(() => {});
+            queue.push({ val, p });
+          }
+        };
+        await fill();
+        while (queue.length > 0) {
+          checkHelperSignal(ac.signal);
+          const { val, p } = queue.shift();
+          const matched = await Promise.race([p, abortPromise]);
+          if (matched) {
+            ac.abort();
+            if (typeof this.destroy === 'function' && !this.destroyed) this.destroy();
+            return val;
+          }
+          await fill();
+        }
+        return undefined;
+      } finally {
+        if (opts.signal && typeof opts.signal.removeEventListener === 'function') {
+          opts.signal.removeEventListener('abort', triggerAbort);
+        }
       }
-      return undefined;
     };
 
     Readable.prototype.every = async function every(fn, options) {
       validateHelperFn(fn);
       const opts = validateHelperOpts(options);
+      const concurrency = opts.concurrency !== undefined ? Math.floor(Number(opts.concurrency)) : 1;
       const ac = new AbortController();
+      let onAbortReject = null;
+      const abortPromise = new Promise((_, reject) => { onAbortReject = reject; });
+      abortPromise.catch(() => {});
+      const triggerAbort = () => {
+        const err = makeHelperAbortErr(opts.signal);
+        ac.abort(opts.signal ? opts.signal.reason : undefined);
+        if (typeof this.destroy === 'function' && !this.destroyed) this.destroy();
+        if (onAbortReject) onAbortReject(err);
+      };
       if (opts.signal) {
-        if (opts.signal.aborted) ac.abort(opts.signal.reason);
-        else opts.signal.addEventListener('abort', () => ac.abort(opts.signal.reason), { once: true });
+        if (opts.signal.aborted) {
+          triggerAbort();
+          throw makeHelperAbortErr(opts.signal);
+        }
+        opts.signal.addEventListener('abort', triggerAbort, { once: true });
       }
-      checkHelperSignal(ac.signal);
-      for await (const chunk of this) {
-        checkHelperSignal(ac.signal);
-        if (!(await fn(chunk, { signal: ac.signal }))) return false;
+      try {
+        if (concurrency <= 1) {
+          for await (const chunk of this) {
+            checkHelperSignal(ac.signal);
+            if (!(await Promise.race([Promise.resolve().then(() => fn(chunk, { signal: ac.signal })), abortPromise]))) {
+              ac.abort();
+              return false;
+            }
+          }
+          return true;
+        }
+        const iter = this[Symbol.asyncIterator]();
+        const queue = [];
+        let done = false;
+        const fill = async () => {
+          while (!done && queue.length < concurrency) {
+            checkHelperSignal(ac.signal);
+            const next = await Promise.race([iter.next(), abortPromise]);
+            if (next.done) { done = true; break; }
+            const val = next.value;
+            const p = Promise.resolve().then(() => fn(val, { signal: ac.signal }));
+            p.catch(() => {});
+            queue.push(p);
+          }
+        };
+        await fill();
+        while (queue.length > 0) {
+          checkHelperSignal(ac.signal);
+          const ok = await Promise.race([queue.shift(), abortPromise]);
+          if (!ok) {
+            ac.abort();
+            if (typeof this.destroy === 'function' && !this.destroyed) this.destroy();
+            return false;
+          }
+          await fill();
+        }
+        return true;
+      } finally {
+        if (opts.signal && typeof opts.signal.removeEventListener === 'function') {
+          opts.signal.removeEventListener('abort', triggerAbort);
+        }
       }
-      return true;
     };
 
     Readable.prototype.reduce = async function reduce(fn, initial, options) {
