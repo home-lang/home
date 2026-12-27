@@ -2221,67 +2221,166 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     urlStr = urlStr.replace(/^[\x00-\x20]+|[\x00-\x20]+$/g, '');
     // Check scheme://authority (and legacy http:\\host\path) edge cases before WHATWG URL parsing
     const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):([/\\]{2})/.exec(urlStr);
-    const authNoSlashMatch = !schemeMatch && /^(mailto|xmpp):/i.exec(urlStr);
-    if (authNoSlashMatch) {
-      const protoLower = authNoSlashMatch[1].toLowerCase() + ':';
-      const rest = urlStr.slice(protoLower.length);
-      const hIdx = rest.indexOf('#');
-      const beforeHash = hIdx >= 0 ? rest.slice(0, hIdx) : rest;
-      const hash = hIdx >= 0 ? rest.slice(hIdx) : null;
-      const qIdx = beforeHash.indexOf('?');
-      const beforeQuery = qIdx >= 0 ? beforeHash.slice(0, qIdx) : beforeHash;
-      const search = qIdx >= 0 ? beforeHash.slice(qIdx) : null;
-      const queryRaw = search ? search.slice(1) : null;
-      const atIdx = beforeQuery.indexOf('@');
-      let auth = null;
-      let host = null;
-      let hostname = null;
-      let pathname = null;
-      if (atIdx >= 0) {
-        auth = beforeQuery.slice(0, atIdx);
-        const afterAt = beforeQuery.slice(atIdx + 1);
-        const slashIdx = afterAt.indexOf('/');
-        if (slashIdx >= 0) {
-          host = afterAt.slice(0, slashIdx).toLowerCase();
-          pathname = afterAt.slice(slashIdx);
-        } else {
-          host = afterAt.toLowerCase();
-        }
-        hostname = host;
-      } else if (beforeQuery.length > 0) {
-        pathname = beforeQuery;
+    const nonSlashSchemeMatch = !schemeMatch && /^([a-zA-Z][a-zA-Z0-9+.-]*):(.*)$/.exec(urlStr);
+    if (nonSlashSchemeMatch) {
+      const protoName = nonSlashSchemeMatch[1].toLowerCase();
+      const protoLower = protoName + ':';
+      const rest = nonSlashSchemeMatch[2];
+      const isSlashProtoNoSlash = protoName === 'http' || protoName === 'https' || protoName === 'ws' || protoName === 'wss' || protoName === 'ftp' || protoName === 'gopher' || protoName === 'file';
+      if (protoName === 'javascript') {
+        const hIdx = rest.indexOf('#');
+        const beforeHash = hIdx >= 0 ? rest.slice(0, hIdx) : rest;
+        const hash = hIdx >= 0 ? rest.slice(hIdx) : null;
+        const qIdx = beforeHash.indexOf('?');
+        const pathname = (qIdx >= 0 ? beforeHash.slice(0, qIdx) : beforeHash) || null;
+        const search = qIdx >= 0 ? beforeHash.slice(qIdx) : null;
+        const queryRaw = search ? search.slice(1) : null;
+        const pathOut = (pathname === null && search === null) ? null : (pathname || '') + (search || '');
+        return wrapUrlObj({
+          protocol: protoLower,
+          slashes: null,
+          auth: null,
+          host: null,
+          port: null,
+          hostname: null,
+          hash,
+          search,
+          query: parseQueryString ? qsParse(queryRaw || '') : queryRaw,
+          pathname,
+          path: pathOut,
+          href: protoLower + rest,
+        });
       }
-      const pathOut = (pathname === null && search === null) ? null : (pathname || '') + (search || '');
-      const hrefOut = `${protoLower}${auth !== null ? `${auth}@${host}${pathname || ''}` : (pathname || '')}${search || ''}${hash || ''}`;
-      return wrapUrlObj({
-        protocol: protoLower,
-        slashes: null,
-        auth,
-        host,
-        port: null,
-        hostname,
-        hash,
-        search,
-        query: parseQueryString ? qsParse(queryRaw || '') : queryRaw,
-        pathname,
-        path: pathOut,
-        href: hrefOut,
-      });
+      if (!isSlashProtoNoSlash) {
+        const hIdx = rest.indexOf('#');
+        const beforeHash = hIdx >= 0 ? rest.slice(0, hIdx) : rest;
+        const hash = hIdx >= 0 ? escapeLegacyUrlPart(rest.slice(hIdx)) : null;
+        const qIdx = beforeHash.indexOf('?');
+        const beforeQuery = qIdx >= 0 ? beforeHash.slice(0, qIdx) : beforeHash;
+        const search = qIdx >= 0 ? escapeLegacyUrlPart(beforeHash.slice(qIdx)) : null;
+        const queryRaw = search ? search.slice(1) : null;
+        let auth = null;
+        let host = '';
+        let port = null;
+        let hostname = '';
+        let pathname = null;
+        if (beforeQuery.length === 0 || beforeQuery.startsWith('/')) {
+          pathname = beforeQuery.length > 0 ? escapeLegacyUrlPart(beforeQuery) : null;
+        } else {
+          const slashIdx = beforeQuery.indexOf('/');
+          const authority = slashIdx >= 0 ? beforeQuery.slice(0, slashIdx) : beforeQuery;
+          pathname = slashIdx >= 0 ? escapeLegacyUrlPart(beforeQuery.slice(slashIdx)) : null;
+          const atIdx = authority.lastIndexOf('@');
+          const hostPort = atIdx >= 0 ? authority.slice(atIdx + 1) : authority;
+          if (atIdx >= 0) auth = authority.slice(0, atIdx);
+          if (hostPort.startsWith('[')) {
+            const rb = hostPort.indexOf(']');
+            if (rb > 0) {
+              hostname = hostPort.slice(1, rb).toLowerCase();
+              if (hostPort[rb + 1] === ':' && /^\d+$/.test(hostPort.slice(rb + 2))) {
+                port = hostPort.slice(rb + 2);
+              }
+              host = port ? `[${hostname}]:${port}` : `[${hostname}]`;
+            } else {
+              hostname = hostPort.toLowerCase();
+              host = hostname;
+            }
+          } else {
+            const cIdx = hostPort.indexOf(':');
+            if (cIdx >= 0 && /^\d+$/.test(hostPort.slice(cIdx + 1))) {
+              hostname = hostPort.slice(0, cIdx).toLowerCase();
+              port = hostPort.slice(cIdx + 1);
+              host = `${hostname}:${port}`;
+            } else {
+              hostname = hostPort.toLowerCase();
+              host = hostname;
+            }
+          }
+        }
+        const pathOut = (pathname === null && search === null) ? null : (pathname || '') + (search || '');
+        const authOut = auth !== null ? `${encodeURIComponent(auth).replace(/%3A/i, ':')}@` : '';
+        const hrefOut = `${protoLower}${authOut}${host}${pathname || ''}${search || ''}${hash || ''}`;
+        return wrapUrlObj({
+          protocol: protoLower,
+          slashes: null,
+          auth,
+          host,
+          port,
+          hostname,
+          hash,
+          search,
+          query: parseQueryString ? qsParse(queryRaw || '') : queryRaw,
+          pathname,
+          path: pathOut,
+          href: hrefOut,
+        });
+      }
     }
     let parseInput = urlStr;
     let stripLeadingPathSlash = false;
     let clearOversizedHost = false;
     let explicitRawPort = null;
+    let rawTailPath = null;
+    let isIpv6SchemeHost = false;
     if (schemeMatch) {
       const protoLower = schemeMatch[1].toLowerCase();
       const rest = urlStr.slice(schemeMatch[0].length);
       const isSlashProto = protoLower === 'http' || protoLower === 'https' || protoLower === 'ws' || protoLower === 'wss' || protoLower === 'ftp' || protoLower === 'file' || protoLower === 'gopher';
-      const authEnd = rest.search(isSlashProto ? /[/?#;\\<> "`'\r\n\t{}|^]/ : /[/?#]/);
-      const authority = authEnd === -1 ? rest : rest.slice(0, authEnd);
+      // Check for @ before first /[/?#\\] so control chars in auth (e.g. \r\n\t) don't truncate auth early
+      const pathDelimIdx = rest.search(isSlashProto ? /[/?#\\]/ : /[/?#]/);
+      const prePath = pathDelimIdx === -1 ? rest : rest.slice(0, pathDelimIdx);
+      const atBeforePath = prePath.lastIndexOf('@');
+      let authEnd;
+      if (atBeforePath >= 0) {
+        const afterAtRest = rest.slice(atBeforePath + 1);
+        const hostEndRel = afterAtRest.search(isSlashProto ? /[/?#;\\<> "`'{}|^]/ : /[/?#]/);
+        authEnd = hostEndRel === -1 ? rest.length : atBeforePath + 1 + hostEndRel;
+      } else {
+        authEnd = rest.search(isSlashProto ? /[/?#;\\<> "`'\r\n\t{}|^]/ : /[/?#]/);
+      }
+      const rawAuthority = authEnd === -1 ? rest : rest.slice(0, authEnd);
+      const authority = rawAuthority.replace(/[\r\n\t]/g, '');
       const tail = authEnd === -1 ? '' : rest.slice(authEnd);
+      // Handle triple-slash empty authority (e.g. http:///g, http:///s//a/b/c, fred:///s//a/b/c, file:///etc/passwd)
+      if (authority === '' && (tail === '' || tail.startsWith('/') || (isSlashProto && tail.startsWith('\\')))) {
+        const hIdx = tail.indexOf('#');
+        const beforeHash = hIdx === -1 ? tail : tail.slice(0, hIdx);
+        const hash = hIdx === -1 ? null : escapeLegacyUrlPart(tail.slice(hIdx));
+        const qIdx = beforeHash.indexOf('?');
+        const rawP = qIdx === -1 ? beforeHash : beforeHash.slice(0, qIdx);
+        const normP = isSlashProto ? rawP.replace(/\\/g, '/') : rawP;
+        const pathname = normP ? escapeLegacyUrlPart(normP) : (isSlashProto ? '/' : null);
+        const search = qIdx === -1 ? null : escapeLegacyUrlPart(beforeHash.slice(qIdx));
+        const queryRaw = search ? search.slice(1) : null;
+        const pathOut = pathname === null && search === null ? null : (pathname || '') + (search || '');
+        return wrapUrlObj({
+          protocol: protoLower + ':',
+          slashes: true,
+          auth: null,
+          host: '',
+          port: null,
+          hostname: '',
+          hash,
+          search,
+          query: parseQueryString ? qsParse(queryRaw || '') : queryRaw,
+          pathname,
+          path: pathOut,
+          href: `${protoLower}://${pathname || ''}${search || ''}${hash || ''}`,
+        });
+      }
+      if (/[^\x00-\x7F]/.test(tail)) {
+        const hIdxR = tail.indexOf('#');
+        const bhR = hIdxR === -1 ? tail : tail.slice(0, hIdxR);
+        const qIdxR = bhR.indexOf('?');
+        const pR = qIdxR === -1 ? bhR : bhR.slice(0, qIdxR);
+        if (/[^\x00-\x7F]/.test(pR)) {
+          rawTailPath = escapeLegacyUrlPart(isSlashProto ? pR.replace(/\\/g, '/') : pR);
+        }
+      }
       const atIdx0 = authority.lastIndexOf('@');
       const hostPort0 = atIdx0 !== -1 ? authority.slice(atIdx0 + 1) : authority;
-      if (isSlashProto && hostPort0.startsWith('[')) {
+      if (hostPort0.startsWith('[')) {
+        isIpv6SchemeHost = true;
         const rb = hostPort0.indexOf(']');
         if (rb > 0 && hostPort0[rb + 1] === ':') {
           const rawPortStr = hostPort0.slice(rb + 2);
@@ -2295,12 +2394,53 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       const hostOnly0 = hostPort0.startsWith('[')
         ? hostPort0
         : (hostPort0.includes(':') ? hostPort0.slice(0, hostPort0.indexOf(':')) : hostPort0);
+      const nonNumericPort0 = !hostPort0.startsWith('[') && hostPort0.includes(':') && hostPort0.slice(hostPort0.indexOf(':') + 1).length > 0 && !/^\d+$/.test(hostPort0.slice(hostPort0.indexOf(':') + 1));
+      if (nonNumericPort0) {
+        if (!emittedDep0170 && globalThis.process && typeof globalThis.process.emitWarning === 'function') {
+          emittedDep0170 = true;
+          globalThis.process.emitWarning(
+            `The URL ${urlStr} is invalid. Future versions of Node.js will throw an error.`,
+            'DeprecationWarning',
+            'DEP0170'
+          );
+        }
+        const authPart0 = atIdx0 !== -1 ? authority.slice(0, atIdx0) : null;
+        let decodedAuth0 = authPart0;
+        if (decodedAuth0 !== null && decodedAuth0.includes('%')) {
+          decodedAuth0 = decodeURIComponent(decodedAuth0);
+        }
+        const badPortTail = hostPort0.slice(hostPort0.indexOf(':')) + tail;
+        const hIdx = badPortTail.indexOf('#');
+        const beforeHash = hIdx === -1 ? badPortTail : badPortTail.slice(0, hIdx);
+        const hash = hIdx === -1 ? null : escapeLegacyUrlPart(badPortTail.slice(hIdx));
+        const qIdx = beforeHash.indexOf('?');
+        const rawP = qIdx === -1 ? beforeHash : beforeHash.slice(0, qIdx);
+        const pathname = '/' + escapeLegacyUrlPart(rawP);
+        const search = qIdx === -1 ? null : escapeLegacyUrlPart(beforeHash.slice(qIdx));
+        const queryRaw = search ? search.slice(1) : null;
+        const hostnameOut0 = hostOnly0.toLowerCase();
+        const fmtAuth0 = decodedAuth0 !== null ? encodeURIComponent(decodedAuth0).replace(/%3A/i, ':') + '@' : '';
+        return wrapUrlObj({
+          protocol: protoLower + ':',
+          slashes: true,
+          auth: decodedAuth0,
+          host: hostnameOut0,
+          port: null,
+          hostname: hostnameOut0,
+          hash,
+          search,
+          query: parseQueryString ? qsParse(queryRaw || '') : queryRaw,
+          pathname,
+          path: pathname + (search || ''),
+          href: `${protoLower}://${fmtAuth0}${hostnameOut0}${pathname}${search || ''}${hash || ''}`,
+        });
+      }
       if (isSlashProto && hostOnly0.length > 255) {
         clearOversizedHost = true;
         const authPrefix = atIdx0 !== -1 ? authority.slice(0, atIdx0 + 1) : '';
         const normTail = tail.length > 0 && !/^[/?#\\]/.test(tail) ? '/' + tail : (tail || '/');
         parseInput = `${protoLower}://${authPrefix}placeholder.invalid${normTail}`;
-      } else if (isSlashProto && (schemeMatch[2] !== '//' || (tail.length > 0 && !/^[/?#\\]/.test(tail)))) {
+      } else if (isSlashProto && (schemeMatch[2] !== '//' || rawAuthority !== authority || (tail.length > 0 && !/^[/?#\\]/.test(tail)))) {
         if (tail.length > 0 && !/^[/?#\\]/.test(tail)) stripLeadingPathSlash = true;
         const normTail = tail.length > 0 && !/^[/?#\\]/.test(tail) ? '/' + tail : tail;
         const hashIdx = normTail.indexOf('#');
@@ -2309,7 +2449,10 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         const qIdx = beforeHash.indexOf('?');
         const rawPath = (qIdx === -1 ? beforeHash : beforeHash.slice(0, qIdx)).replace(/\\/g, '/');
         const rawSearch = qIdx === -1 ? '' : beforeHash.slice(qIdx);
-        parseInput = `${protoLower}://${authority}${escapeLegacyUrlPart(rawPath)}${escapeLegacyUrlPart(rawSearch)}${hashPart}`;
+        const normAuth = atIdx0 !== -1
+          ? encodeURIComponent(authority.slice(0, atIdx0)).replace(/%3A/gi, ':').replace(/%27/gi, "'") + '@' + hostPort0
+          : hostPort0;
+        parseInput = `${protoLower}://${normAuth}${escapeLegacyUrlPart(rawPath)}${escapeLegacyUrlPart(rawSearch)}${hashPart}`;
       }
       const atIdx = authority.lastIndexOf('@');
       const authPart = atIdx !== -1 ? authority.slice(0, atIdx) : null;
@@ -2449,19 +2592,31 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     if (auth !== null && auth.includes('%')) {
       try { auth = decodeURIComponent(auth); } catch {}
     }
-    const pathnameOut = stripLeadingPathSlash && parsed.pathname.startsWith('/')
+    let pathnameOut = stripLeadingPathSlash && parsed.pathname.startsWith('/')
       ? parsed.pathname.slice(1)
       : parsed.pathname;
-    const pathOut = pathnameOut + (searchOut || '');
+    if (rawTailPath !== null && pathnameOut !== rawTailPath) {
+      pathnameOut = rawTailPath;
+    }
+    const hasSlashes = parseInput.includes('://');
+    if (hasSlashes && isIpv6SchemeHost && (!pathnameOut || pathnameOut === '')) {
+      pathnameOut = '/';
+    }
+    const pathOut = pathnameOut ? pathnameOut + (searchOut || '') : (searchOut || null);
     let hrefOut = hasBareQ ? (parsed.href.includes('#') ? parsed.href.replace('#', '?#') : parsed.href + '?') : parsed.href;
+    if (rawTailPath !== null && parsed.pathname && parsed.pathname !== rawTailPath && hrefOut.includes(parsed.pathname)) {
+      hrefOut = hrefOut.replace(parsed.pathname, rawTailPath);
+    }
+    if (hasSlashes && isIpv6SchemeHost && !parsed.pathname && pathnameOut === '/' && !hrefOut.endsWith('/')) {
+      hrefOut = hrefOut + '/';
+    }
     if (clearOversizedHost) {
       hrefOut = hrefOut.replace('placeholder.invalid', '');
     }
     if (auth !== null && rawAuth !== null && rawAuth !== auth && hrefOut.includes(`${rawAuth}@`)) {
-      const fmtAuth = encodeURIComponent(auth).replace(/%3A/i, ':');
+      const fmtAuth = encodeURIComponent(auth).replace(/%3A/gi, ':').replace(/%27/gi, "'");
       hrefOut = hrefOut.replace(`${rawAuth}@`, `${fmtAuth}@`);
     }
-    const hasSlashes = parseInput.includes('://');
     let hostnameOut = clearOversizedHost ? '' : (parsed.hostname || (hasSlashes ? '' : null));
     if (typeof hostnameOut === 'string' && hostnameOut.startsWith('[') && hostnameOut.endsWith(']')) {
       hostnameOut = hostnameOut.slice(1, -1);
@@ -2486,7 +2641,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       hash: parsed.hash || null,
       search: searchOut,
       query: parseQueryString ? qsParse(queryRaw || '') : queryRaw,
-      pathname: pathnameOut,
+      pathname: pathnameOut || null,
       path: pathOut,
       href: hrefOut,
     });
@@ -2589,8 +2744,14 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         const relSegs = toPath.split('/');
         const trailingSlash = toPath.endsWith('/') || toPath === '.' || toPath === '..' || toPath.endsWith('/.') || toPath.endsWith('/..');
         const out = [];
-        for (const s of baseSegs.concat(relSegs)) {
-          if (s === '' || s === '.') continue;
+        for (let si = 0; si < baseSegs.length + relSegs.length; si++) {
+          const s = si < baseSegs.length ? baseSegs[si] : relSegs[si - baseSegs.length];
+          if (s === '.') continue;
+          if (s === '') {
+            // Preserve internal empty segment when relative path starts with .// (e.g. f:/a + .//g => f://g)
+            if (si >= baseSegs.length && toPath.startsWith('.//') && out.length === 0) out.push('');
+            continue;
+          }
           if (s === '..') {
             if (out.length > 0) out.pop();
           } else {
@@ -2603,6 +2764,62 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         if (trailingSlash && joined.length > 0 && !joined.endsWith('/')) joined += '/';
         return fromProto + joined + toSuffix;
       }
+      // Triple-slash empty-authority resolution (e.g. http:///s//a/b/c, fred:///s//a/b/c)
+      if (fromRest.startsWith('///') && fromProto !== 'file:') {
+        if (to === '') return from.split('#')[0];
+        if (toSchemeM) {
+          const toProto = toSchemeM[1].toLowerCase() + ':';
+          if (toProto !== fromProto) return to;
+          const toRest = toSchemeM[2];
+          if (toRest.startsWith('//')) return to;
+          to = toRest;
+        }
+        if (to.startsWith('///')) return fromProto + to;
+        if (to.startsWith('//')) {
+          const isSpecialSlash = /^(?:http|https|ws|wss|ftp|gopher):$/.test(fromProto);
+          if (isSpecialSlash && !/^\/\/[^/?#]+\//.test(to)) return `${fromProto}${to}/`;
+          return fromProto + to;
+        }
+        if (to.startsWith('#')) return from.split('#')[0] + to;
+        if (to.startsWith('?')) return from.split(/[?#]/)[0] + to;
+        const fromPath = fromRest.slice(2).split(/[?#]/)[0];
+        const toHashIdx = to.indexOf('#');
+        const toQueryIdx = to.indexOf('?');
+        const toSuffixIdx = toQueryIdx >= 0 && (toHashIdx < 0 || toQueryIdx < toHashIdx) ? toQueryIdx : toHashIdx;
+        const toPath = toSuffixIdx >= 0 ? to.slice(0, toSuffixIdx) : to;
+        const toSuffix = toSuffixIdx >= 0 ? to.slice(toSuffixIdx) : '';
+        if (toPath.startsWith('/')) {
+          const segs = toPath.split('/');
+          const out = [''];
+          for (let i = 1; i < segs.length; i++) {
+            const s = segs[i];
+            if (s === '.') continue;
+            if (s === '..') { if (out.length > 1) out.pop(); }
+            else out.push(s);
+          }
+          return fromProto + '//' + out.join('/') + toSuffix;
+        }
+        const baseSegs = fromPath.split('/');
+        baseSegs.pop();
+        const relSegs = toPath.split('/');
+        const trailingSlash = toPath.endsWith('/') || toPath === '.' || toPath === '..' || toPath.endsWith('/.') || toPath.endsWith('/..');
+        const out = baseSegs.slice();
+        for (let i = 0; i < relSegs.length; i++) {
+          const s = relSegs[i];
+          if (s === '.') continue;
+          if (s === '..') {
+            if (out.length > 1) out.pop();
+          } else if (s === '' && i === relSegs.length - 1) {
+            continue;
+          } else {
+            out.push(s);
+          }
+        }
+        let joined = out.join('/');
+        if (!joined.startsWith('/')) joined = '/' + joined;
+        if (trailingSlash && !joined.endsWith('/')) joined += '/';
+        return fromProto + '//' + joined + toSuffix;
+      }
       if (toSchemeM && !toSchemeM[2].startsWith('//')) {
         const toProto = toSchemeM[1].toLowerCase() + ':';
         if (toProto === fromProto && /^(?:http|https|ws|wss|ftp|gopher|file):$/.test(toProto)) {
@@ -2614,7 +2831,18 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         }
       }
       try {
-        return new URLCtor(to, from).href;
+        const resUrl = new URLCtor(to, from);
+        // Legacy Node url.resolve preserves base auth when resolving absolute URL with same protocol & host and no auth
+        if (toSchemeM && !resUrl.username && !resUrl.password) {
+          try {
+            const fromUrl = new URLCtor(from);
+            if ((fromUrl.username || fromUrl.password) && fromUrl.protocol === resUrl.protocol && fromUrl.host === resUrl.host) {
+              resUrl.username = fromUrl.username;
+              resUrl.password = fromUrl.password;
+            }
+          } catch {}
+        }
+        return resUrl.href;
       } catch {
         return to || from;
       }
@@ -7448,7 +7676,13 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
             out.push(toUnicode ? dec : lbl.toLowerCase());
             continue;
           }
-          const mapped = mapIdnaLabel(lbl);
+          const preCase = lbl
+            .replace(ignoredIdnaRe, '')
+            .replace(/\uD87E\uDC68/g, '\u36FC')
+            .replace(/\u0341/g, '\u0301')
+            .normalize('NFC');
+          if (forbiddenDomainRe.test(preCase)) return '';
+          const mapped = preCase.toLowerCase();
           if (!validIdnaLabelText(mapped)) return '';
           if (regexNonASCII.test(mapped)) {
             try {

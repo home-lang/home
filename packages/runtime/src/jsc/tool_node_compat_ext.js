@@ -8483,6 +8483,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       Url.prototype.resolve = function(rel) {
         return typeof urlMod.resolve === 'function' ? urlMod.resolve(this.format(), rel) : String(rel);
       };
+      Url.prototype.resolveObject = function(rel) {
+        return typeof urlMod.resolveObject === 'function' ? urlMod.resolveObject(this, rel) : this;
+      };
       urlMod.Url = Url;
     }
     if (typeof urlMod.domainToASCII !== 'function' && builtins.punycode) {
