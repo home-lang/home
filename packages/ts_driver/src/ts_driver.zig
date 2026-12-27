@@ -51,7 +51,9 @@ pub const ProgramExportedValue = ts_checker.ProgramExportedValue;
 pub const ProgramEnumMember = ts_checker.ProgramEnumMember;
 pub const ProgramExportedType = ts_checker.ProgramExportedType;
 pub const ProgramGlobalTypeDeclaration = ts_checker.ProgramGlobalTypeDeclaration;
+pub const export_assignment_route = ts_checker.export_assignment_route;
 pub const ProgramAmbientModule = ts_checker.ProgramAmbientModule;
+pub const ProgramAmbientNamespaceMember = ts_checker.ProgramAmbientNamespaceMember;
 pub const ProgramAmbientModuleExport = ts_checker.ProgramAmbientModuleExport;
 pub const ProgramExportedValueKind = ts_checker.ProgramExportedValueKind;
 pub const ProgramAmbientModuleInterfaceExport = ts_checker.ProgramAmbientModuleInterfaceExport;
@@ -546,6 +548,8 @@ pub const CompileOptions = struct {
     script_object_expandos: []const ScriptObjectExpando = &.{},
     /// Top-level `var` names contributed by sibling global scripts.
     program_global_var_names: []const []const u8 = &.{},
+    /// Every value name global scripts declare, `const` and classes included.
+    program_global_value_names: []const []const u8 = &.{},
     /// Program-global value types already relocated into this compilation's
     /// type interner.
     program_global_value_types: []const ProgramGlobalBinding = &.{},
@@ -1555,12 +1559,7 @@ fn reportSelfReferencePathDiagnostics(
         return;
     }
 
-    const importer_basename = if (options.importer_path.len != 0)
-        normalizeReferencePath(std.fs.path.basename(options.importer_path))
-    else
-        "";
-
-    var current_section: []const u8 = importer_basename;
+    var current_section: []const u8 = normalizeReferencePath(options.importer_path);
     var offset: usize = 0;
     var lines = std.mem.splitScalar(u8, source, '\n');
     while (lines.next()) |raw_line| {
@@ -1573,7 +1572,7 @@ fn reportSelfReferencePathDiagnostics(
             std.mem.indexOf(u8, line_without_cr, "@Filename:")) |marker|
         {
             const value = std.mem.trim(u8, line_without_cr[marker + "@filename:".len ..], " \t\r/*");
-            current_section = normalizeReferencePath(std.fs.path.basename(value));
+            current_section = normalizeReferencePath(value);
             continue;
         }
         if (current_section.len == 0) continue;
@@ -1600,11 +1599,11 @@ fn reportSelfReferencePathDiagnostics(
         const path = line[path_start..idx];
         if (path.len == 0) continue;
 
-        const ref_path = normalizeReferencePath(path);
-        const ref_basename = normalizeReferencePath(std.fs.path.basename(ref_path));
-        if (std.mem.eql(u8, ref_path, current_section) or
-            std.mem.eql(u8, ref_basename, current_section))
-        {
+        // The reference is relative to the containing file's directory, so
+        // `sub/index.d.ts` inside `index.d.ts` names a different file.
+        const resolved = try std.fs.path.resolvePosix(gpa, &.{ std.fs.path.dirname(current_section) orelse "", path });
+        defer gpa.free(resolved);
+        if (std.mem.eql(u8, normalizeReferencePath(resolved), current_section)) {
             try appendDriverDiagnostic(
                 gpa,
                 c,
@@ -2454,9 +2453,10 @@ pub fn emitWithCache(
             return if (v) |b| (if (b) '1' else '0') else '_';
         }
     }.enc;
-    const effective_config = try std.fmt.allocPrint(
+    // One format call takes at most 32 arguments.
+    const source_config = try std.fmt.allocPrint(
         gpa,
-        "{d}:{s}\x00tsx={d};decl={d};esm={d};mod={s};tgt={s};jsx={s};jsxf={d}:{s};jsxff={d}:{s};jsxis={d}:{s};ext={d}:{s};udcf={d};edec={d};edmeta={d};imph={d};noeh={d};rmc={d};astr={d};vms={c};str={c};nchk={d};esmi={d};dli={d};rrie={d};pdi={d};fme={d};iso={c};ajs={d};cjs={d};ocdec={c};ocmeta={c}",
+        "{d}:{s}\x00tsx={d};decl={d};esm={d};mod={s};tgt={s};jsx={s};jsxf={d}:{s};jsxff={d}:{s};jsxis={d}:{s};ext={d}:{s}",
         .{
             config_blob.len,
             config_blob,
@@ -2474,6 +2474,14 @@ pub fn emitWithCache(
             options.emit.jsx_import_source,
             ext.len,
             ext,
+        },
+    );
+    defer gpa.free(source_config);
+    const effective_config = try std.fmt.allocPrint(
+        gpa,
+        "{s};udcf={d};edec={d};edmeta={d};imph={d};noeh={d};rmc={d};astr={d};vms={c};str={c};nchk={d};esmi={d};dli={d};rrie={d};pdi={d};fme={d};iso={c};ajs={d};cjs={d};ocdec={c};ocmeta={c}",
+        .{
+            source_config,
             @intFromBool(options.emit.use_define_for_class_fields),
             @intFromBool(options.emit.experimental_decorators),
             @intFromBool(options.emit.emit_decorator_metadata),
@@ -3180,6 +3188,9 @@ pub fn checkPreparedSource(c: *Compilation, options: CompileOptions) CompileErro
     }
     if (options.program_global_var_names.len > 0) {
         checker.setProgramGlobalVarNames(options.program_global_var_names);
+    }
+    if (options.program_global_value_names.len > 0) {
+        checker.setProgramGlobalValueNames(options.program_global_value_names);
     }
     if (options.program_global_value_types.len > 0) {
         checker.setProgramGlobalValueTypes(options.program_global_value_types);

@@ -309,7 +309,7 @@ pub const Builder = struct {
         return false;
     }
 
-    fn globalScope(c: *const driver.Compilation, scope: *const binder.Scope) bool {
+    pub fn globalScope(c: *const driver.Compilation, scope: *const binder.Scope) bool {
         if (scope == c.module.root) return !@import("ts_program.zig").Program.boundSourceIsExternalModule(c);
         return @import("ts_program.zig").Program.boundScopeIsGlobalAugmentation(c, scope);
     }
@@ -681,13 +681,18 @@ pub const Builder = struct {
     /// graph is already losslessly representable by the Program schema. Keep
     /// contextual/projection-only edges, classes, declared functions,
     /// and unsupported built-in instantiations out of whole-type admission.
-    fn qualifiedDeclarationGraphSupported(self: *Builder, target: *const schema.Declaration) !bool {
+    /// A declaration without a body is still being lowered further up this
+    /// call chain. A recursive reference to it does not decide support: the
+    /// published graph is checked as a whole once every body is known. A
+    /// contextual shell is decided while lowering, so there only the
+    /// declaration's own recursion can be left open.
+    fn qualifiedDeclarationGraphSupported(self: *Builder, context: Context, target: *const schema.Declaration) !bool {
         if (target.contextual_only or target.is_class or target.is_function) return false;
         var pending: std.ArrayListUnmanaged(*const schema.Expression) = .empty;
         defer pending.deinit(self.gpa);
         var visited: std.AutoHashMapUnmanaged(*const schema.Expression, void) = .empty;
         defer visited.deinit(self.gpa);
-        if (target.body) |body| try pending.append(self.gpa, body) else return false;
+        if (target.body) |body| try pending.append(self.gpa, body) else return !context.allow_opaque or target == context.declaration;
         for (target.parameters) |parameter| {
             if (parameter.constraint) |constraint| try pending.append(self.gpa, constraint);
             if (parameter.default) |default| try pending.append(self.gpa, default);
@@ -730,7 +735,17 @@ pub const Builder = struct {
                     if (utility.keys) |keys| try pending.append(self.gpa, keys);
                 },
                 .tuple, .readonly_tuple => |elements| for (elements) |element| try pending.append(self.gpa, element.type),
-                .union_type, .intersection => |members| try pending.appendSlice(self.gpa, members),
+                .union_type => |members| try pending.appendSlice(self.gpa, members),
+                .intersection => |members| for (members) |member| {
+                    // An interface body lists its bases first. A base class
+                    // contributes only its instance members.
+                    if (member.* == .reference and member.reference.declaration.is_class and
+                        !member.reference.declaration.contextual_only and !member.reference.contextual_projection)
+                    {
+                        try pending.append(self.gpa, member.reference.declaration.body orelse return false);
+                        try pending.appendSlice(self.gpa, member.reference.arguments);
+                    } else try pending.append(self.gpa, member);
+                },
                 .function => |function| {
                     for (function.type_parameters) |parameter| {
                         if (parameter.constraint) |constraint| try pending.append(self.gpa, constraint);
@@ -748,7 +763,10 @@ pub const Builder = struct {
                         reference.projection_only or
                         reference.contextual_projection)
                         return false;
-                    if (reference.declaration.body) |body| try pending.append(self.gpa, body) else return false;
+                    if (reference.declaration.body) |body|
+                        try pending.append(self.gpa, body)
+                    else if (context.allow_opaque and reference.declaration != context.declaration)
+                        return false;
                     for (reference.declaration.parameters) |parameter| {
                         if (parameter.constraint) |constraint| try pending.append(self.gpa, constraint);
                         if (parameter.default) |default| try pending.append(self.gpa, default);
@@ -2341,7 +2359,7 @@ pub const Builder = struct {
                         if (ref.import_module == null and ref.qualifier_len == 0 and args.len == 1 and self.isGlobalArrayInterface(key, name))
                             return self.expression(if (std.mem.eql(u8, name, "Array")) .{ .array = args[0] } else .{ .readonly_array = args[0] });
                         const target = try self.declaration(key);
-                        const whole_graph_supported = ref.qualifier_len == 0 or try self.qualifiedDeclarationGraphSupported(target);
+                        const whole_graph_supported = ref.qualifier_len == 0 or self.namesGlobalThisMember(context.source, node) or try self.qualifiedDeclarationGraphSupported(context, target);
                         const projection_only = ref.qualifier_len != 0 and
                             !context.allow_opaque and
                             !whole_graph_supported;
@@ -2789,6 +2807,57 @@ pub const Builder = struct {
         return null;
     }
 
+    /// `globalThis.X` and `NS.X`, where `NS` is a namespace of the global
+    /// scope: every file's fragments belong to one symbol, so the group of
+    /// global declarations answers, whichever file holds the reference. Null
+    /// when a nearer declaration or import owns the root name.
+    fn programGlobalQualifiedType(self: *Builder, source: usize, node: hir.NodeId, name: hir.StringId) error{OutOfMemory}!?Resolution {
+        const c = self.sources[source].compilation;
+        const qualifiers = hir.typeRefQualifier(&c.hir, node);
+        if (qualifiers.len == 0) return null;
+        for (qualifiers) |qualifier| if (c.hir.kindOf(qualifier) != .identifier) return null;
+        const root = hir.identifierOf(&c.hir, qualifiers[0]).name;
+        var current_scope: ?*const binder.Scope = self.enclosingScope(source, node);
+        while (current_scope) |candidate| : (current_scope = candidate.parent) {
+            if (globalScope(c, candidate)) break;
+            if (candidate.namespaces.contains(root) or candidate.types.contains(root)) return null;
+            if (candidate.values.get(root)) |symbol| if (symbol.flags.is_import) return null;
+        }
+        const path = if (std.mem.eql(u8, c.interner.get(root), "globalThis")) qualifiers[1..] else qualifiers;
+        const group = if (path.len == 0)
+            self.global_types.get(c.interner.get(name)) orelse return null
+        else blk: {
+            var qualified: std.ArrayListUnmanaged(u8) = .empty;
+            for (path) |qualifier| {
+                try qualified.appendSlice(self.arena, c.interner.get(hir.identifierOf(&c.hir, qualifier).name));
+                try qualified.append(self.arena, '.');
+            }
+            try qualified.appendSlice(self.arena, c.interner.get(name));
+            break :blk self.global_namespace_types.get(qualified.items) orelse return null;
+        };
+        if (group.items.len > 1) for (group.items) |key| {
+            if (self.sources[key.source].compilation.hir.kindOf(key.node) != .interface_decl) return .unsupported;
+        };
+        return .{ .declaration = group.items[0] };
+    }
+
+    /// `globalThis.X` is the global `X`, not a member reached through a module.
+    fn namesGlobalThisMember(self: *const Builder, source: usize, node: hir.NodeId) bool {
+        const c = self.sources[source].compilation;
+        const qualifiers = hir.typeRefQualifier(&c.hir, node);
+        return qualifiers.len == 1 and c.hir.kindOf(qualifiers[0]) == .identifier and
+            std.mem.eql(u8, c.interner.get(hir.identifierOf(&c.hir, qualifiers[0]).name), "globalThis");
+    }
+
+    fn enclosingScope(self: *const Builder, source: usize, node: hir.NodeId) *const binder.Scope {
+        const c = self.sources[source].compilation;
+        var current = node;
+        while (current != 0) : (current = c.hir.parentOf(current)) {
+            for (c.module.scopes.items) |candidate| if (candidate.introducing_node == current) return candidate;
+        }
+        return c.module.root;
+    }
+
     fn resolveQualified(self: *Builder, source: usize, node: hir.NodeId, ref: hir.TypeRefPayload) error{OutOfMemory}!Resolution {
         const c = self.sources[source].compilation;
         const qualifiers = hir.typeRefQualifier(&c.hir, node);
@@ -2796,6 +2865,7 @@ pub const Builder = struct {
             if (qualifiers.len != 0 or !ref.import_qualified) return .unsupported;
             return self.resolveImported(source, c.interner.get(module), c.interner.get(ref.name));
         }
+        if (try self.programGlobalQualifiedType(source, node, ref.name)) |resolved| return resolved;
         if (qualifiers.len != 1 or c.hir.kindOf(qualifiers[0]) != .identifier) return .unsupported;
         const namespace_name = hir.identifierOf(&c.hir, qualifiers[0]).name;
         const bound = self.scopedSymbol(source, qualifiers[0], namespace_name) orelse return .unsupported;

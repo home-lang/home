@@ -12,7 +12,7 @@ const jsdoc_types = @import("jsdoc_types.zig");
 pub const Source = schemas.Source;
 /// The namespace path that holds the members of an `export =` target. It is
 /// not an identifier, so no export can have the same name.
-pub const export_assignment_route = "export=";
+pub const export_assignment_route = driver.export_assignment_route;
 const Binding = struct { source: usize, name: []const u8 };
 const BindingContext = struct {
     pub fn hash(_: BindingContext, key: Binding) u64 {
@@ -1000,6 +1000,116 @@ fn forwardedAmbientNamespace(
     return .{ .source_module = specifier, .source_name = source_name };
 }
 
+/// Names declared by the namespaces of an ambient module, merged across its
+/// declarations and augmentations. The module's own names come from its
+/// export facts, so only names added by an augmentation have an empty path.
+fn collectAmbientNamespaceMembers(arena: std.mem.Allocator, sources: []const Source, specifier: []const u8) ![]const driver.ProgramAmbientNamespaceMember {
+    var members: std.StringArrayHashMapUnmanaged(driver.ProgramAmbientNamespaceMember) = .empty;
+    for (sources) |source| {
+        const c = source.compilation;
+        if (c.hir.kindOf(c.root) != .block_stmt) continue;
+        const augmentation = @import("ts_program.zig").Program.boundSourceIsExternalModule(c);
+        for (hir.blockStmts(&c.hir, c.root)) |node| {
+            if (c.hir.kindOf(node) != .namespace_decl or !hir.namespaceOf(&c.hir, node).is_string_named) continue;
+            const name = declarationName(c, node) orelse continue;
+            if (!std.mem.eql(u8, std.mem.trim(u8, name, "\"'"), specifier)) continue;
+            try appendAmbientNamespaceMembers(arena, c, node, "", augmentation, &members);
+        }
+    }
+    return members.values();
+}
+
+/// `export import A = N`, whose binding is the alias name inside the import.
+fn isExportedImportAlias(c: *const driver.Compilation, declarations: []const hir.NodeId) bool {
+    for (declarations) |declaration| {
+        const parent = c.hir.parentOf(declaration);
+        if (parent == hir.none_node_id or c.hir.kindOf(parent) != .import_decl) continue;
+        const import = hir.importOf(&c.hir, parent);
+        if (import.is_export and import.import_equals != hir.none_node_id) return true;
+    }
+    return false;
+}
+
+fn appendAmbientNamespaceMembers(
+    arena: std.mem.Allocator,
+    c: *const driver.Compilation,
+    node: hir.NodeId,
+    path: []const u8,
+    publish: bool,
+    members: *std.StringArrayHashMapUnmanaged(driver.ProgramAmbientNamespaceMember),
+) !void {
+    if (scopeFor(c, node)) |scope| {
+        inline for (.{ .{ "types", "is_type" }, .{ "values", "is_value" }, .{ "namespaces", "is_namespace" } }) |fields| {
+            var symbols = @field(scope, fields[0]).iterator();
+            while (symbols.next()) |entry| {
+                const symbol = entry.value_ptr.*;
+                // The export facts of a module do not follow
+                // `export import A = N`; every other name is theirs.
+                if (!publish and !(symbol.flags.is_import and isExportedImportAlias(c, symbol.decls.items))) continue;
+                if (comptime std.mem.eql(u8, fields[0], "values")) {
+                    // `namespace A {}` alone has no runtime value.
+                    const has_value = symbol.flags.is_import or for (symbol.decls.items) |decl| {
+                        if (c.hir.kindOf(decl) != .namespace_decl or
+                            @import("ts_program.zig").namespaceBodyHasRuntimeValue(&c.hir, decl)) break true;
+                    } else false;
+                    if (!has_value) continue;
+                }
+                const name = c.interner.get(entry.key_ptr.*);
+                const key = try std.fmt.allocPrint(arena, "{s}\x00{s}", .{ path, name });
+                const member = try members.getOrPut(arena, key);
+                if (!member.found_existing) member.value_ptr.* = .{ .path = path, .name = name, .is_type = false, .is_value = false, .is_namespace = false };
+                @field(member.value_ptr, fields[1]) = true;
+                // An alias can carry any meaning of its target.
+                if (symbol.flags.is_import) {
+                    member.value_ptr.is_alias = true;
+                    member.value_ptr.is_type = true;
+                    member.value_ptr.is_value = true;
+                    member.value_ptr.is_namespace = true;
+                }
+            }
+        }
+    }
+    for (hir.namespaceBody(&c.hir, node)) |raw| {
+        const member = if (c.hir.kindOf(raw) == .export_decl) hir.exportOf(&c.hir, raw).decl else raw;
+        if (member == hir.none_node_id or c.hir.kindOf(member) != .namespace_decl) continue;
+        const name = declarationName(c, member) orelse continue;
+        const nested = if (path.len == 0) name else try std.fmt.allocPrint(arena, "{s}.{s}", .{ path, name });
+        try appendAmbientNamespaceMembers(arena, c, member, nested, true, members);
+    }
+}
+
+/// Global names that `declare global { export import Name = Module; }` binds
+/// to a whole module, where `Module` is a namespace import of `specifier`.
+fn collectGlobalModuleAliases(arena: std.mem.Allocator, sources: []const Source, specifier: []const u8) ![]const []const u8 {
+    var aliases: std.ArrayListUnmanaged([]const u8) = .empty;
+    for (sources) |source| {
+        const c = source.compilation;
+        if (c.hir.kindOf(c.root) != .block_stmt) continue;
+        for (c.module.scopes.items) |scope| {
+            if (!@import("ts_program.zig").Program.boundScopeIsGlobalAugmentation(c, scope)) continue;
+            for (hir.namespaceBody(&c.hir, scope.introducing_node)) |raw| {
+                const node = if (c.hir.kindOf(raw) == .export_decl) hir.exportOf(&c.hir, raw).decl else raw;
+                if (node == hir.none_node_id or c.hir.kindOf(node) != .import_decl) continue;
+                const alias = hir.importOf(&c.hir, node);
+                if (alias.import_equals == hir.none_node_id or c.hir.kindOf(alias.import_equals) != .type_ref) continue;
+                if (alias.default_binding == hir.none_node_id or c.hir.kindOf(alias.default_binding) != .identifier) continue;
+                const target = hir.typeRefOf(&c.hir, alias.import_equals);
+                if (target.qualifier_len != 0) continue;
+                for (hir.blockStmts(&c.hir, c.root)) |statement| {
+                    if (c.hir.kindOf(statement) != .import_decl) continue;
+                    const import = hir.importOf(&c.hir, statement);
+                    const binding = if (import.is_require_equals) import.default_binding else import.namespace_binding;
+                    if (binding == hir.none_node_id or c.hir.kindOf(binding) != .identifier or
+                        hir.identifierOf(&c.hir, binding).name != target.name) continue;
+                    if (!std.mem.eql(u8, c.interner.get(import.module), specifier)) continue;
+                    try aliases.append(arena, c.interner.get(hir.identifierOf(&c.hir, alias.default_binding).name));
+                }
+            }
+        }
+    }
+    return aliases.toOwnedSlice(arena);
+}
+
 fn isShorthandAmbientModule(c: *const driver.Compilation, node: hir.NodeId) bool {
     const namespace = hir.namespaceOf(&c.hir, node);
     if (namespace.body_len != 0) return false;
@@ -1247,6 +1357,7 @@ fn collectAmbientModules(
                 .exported_value = known and (if (merged != null) merged_has_value else value != null),
                 .namespace_meaning = if (known) merged != null or resolved.namespace != null else null,
                 .declares_local = local,
+                .script_global = if (value orelse resolved.type orelse resolved.namespace) |origin| origin.script_global else false,
                 .local_exported_as = renamed,
                 .runtime_value = if (known) (if (merged != null) merged_has_value else resolved.value != null) else null,
                 .ambient_const_enum = ambient_const_enum,
@@ -1314,12 +1425,26 @@ fn collectAmbientModules(
             }
         }
         const has_export_assignment = try appendAmbientExportAssignment(gpa, arena, builder, supported, sources, owners, by_path, declarations, host.path, specifier, values);
+        // `import X = require("m")` reads the type of an `export =` target
+        // through a route of its own; it is not one of the module's exports.
+        if (try builder.query.resolveExportAssignment(specifier, host.path)) |assigned| {
+            if (assigned.type) |origin| if (originKey(by_path, declarations, origin)) |key| {
+                if (sources[key.source].compilation.hir.kindOf(key.node) != .namespace_decl) {
+                    const declaration = try builder.declaration(key);
+                    const support = try supported.getOrPut(arena, declaration);
+                    if (!support.found_existing) support.value_ptr.* = try driver.ProgramClassSchema.Schema.declarationSupported(declaration, gpa);
+                    try types.append(arena, .{ .target_path = host.path, .ambient_module_name = specifier, .export_name = driver.export_assignment_route, .declaration = declaration, .contextual_only = declaration.contextual_only, .projection_only = !support.value_ptr.* });
+                }
+            };
+        }
         try result.append(arena, .{
             .specifier = specifier,
             .rendered_name = rendered,
             .exports = try facts.toOwnedSlice(arena),
             .complete = complete,
+            .members = try collectAmbientNamespaceMembers(arena, sources, specifier),
             .has_export_assignment = has_export_assignment,
+            .global_aliases = try collectGlobalModuleAliases(arena, sources, specifier),
         });
     }
     // Dotted augmentations and module-namespace aliases can themselves be
@@ -1412,11 +1537,12 @@ fn collectGlobalTypes(gpa: std.mem.Allocator, arena: std.mem.Allocator, builder:
             if (owners.len > 1) for (owners) |owner| {
                 if (builder.sources[owner.source].compilation.hir.kindOf(owner.node) != .interface_decl) ambiguous = true;
             };
-            if (ambiguous) continue;
             const declaration = try builder.declaration(owners[0]);
             // Concrete forward resolution never substitutes an opaque or
-            // unsupported projection for an unresolved declaration.
-            if (declaration.contextual_only or !try driver.ProgramClassSchema.Schema.declarationSupported(declaration, gpa)) continue;
+            // unsupported projection for an unresolved declaration. The name
+            // is still declared, so other fragments must not miss it.
+            const unmodeled = ambiguous or declaration.contextual_only or
+                !try driver.ProgramClassSchema.Schema.declarationSupported(declaration, gpa);
             const origins = try arena.alloc(driver.ProgramGlobalTypeDeclaration.Origin, owners.len);
             var cross_file_merge = false;
             for (owners, origins) |owner, *origin| {
@@ -1424,7 +1550,7 @@ fn collectGlobalTypes(gpa: std.mem.Allocator, arena: std.mem.Allocator, builder:
                 origin.* = .{ .path = source.path, .position = source.compilation.hir.spanOf(owner.node).start };
                 if (owner.source != owners[0].source) cross_file_merge = true;
             }
-            try result.append(arena, .{ .qualified_name = entry.key_ptr.*, .declaration = declaration, .origins = origins, .cross_file_merge = cross_file_merge });
+            try result.append(arena, .{ .qualified_name = entry.key_ptr.*, .declaration = declaration, .origins = origins, .cross_file_merge = cross_file_merge, .unmodeled = unmodeled });
         }
     }
     return result.toOwnedSlice(arena);

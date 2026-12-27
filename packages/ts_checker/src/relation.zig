@@ -3988,7 +3988,7 @@ pub const Engine = struct {
         return null;
     }
 
-    fn resolveRelationSurface(self: *Engine, t: TypeId) anyerror!TypeId {
+    pub fn resolveRelationSurface(self: *Engine, t: TypeId) anyerror!TypeId {
         if (self.type_resolver) |resolver| {
             const resolved = try resolver.resolve(resolver.context, t);
             if (resolved != t) return resolved;

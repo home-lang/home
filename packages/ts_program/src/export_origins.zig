@@ -19,6 +19,9 @@ pub const Origin = struct {
     kind: enum { declaration, expression, namespace },
     generic_function: bool = false,
     call_only_function: bool = false,
+    /// A global whose first declaration is at the top level of a script. A
+    /// module may export a name declared by `declare global` but not this.
+    script_global: bool = false,
 
     pub fn same(a: Origin, b: Origin) bool {
         return a.position == b.position and a.kind == b.kind and std.mem.eql(u8, a.path, b.path);
@@ -132,6 +135,8 @@ const SourceIndex = struct {
     defaults: std.ArrayListUnmanaged(ExportEdge) = .empty,
     stars: std.ArrayListUnmanaged(hir.NodeId) = .empty,
     unknown_exports: bool = false,
+    /// The name `X` of `export = X`.
+    assignment: hir.StringId = 0,
 
     fn addImport(self: *SourceIndex, arena: std.mem.Allocator, name: hir.StringId, edge: ImportEdge) !void {
         // Match the existing source-order lookup even for invalid duplicate
@@ -206,6 +211,9 @@ pub const Query = struct {
     result: Origins = .{},
     /// Import aliases being followed, so `import a = b; import b = a` ends.
     entities_in_progress: std.AutoHashMapUnmanaged(EntityKey, void) = .empty,
+    /// Script roots and `global` augmentations, in program order.
+    global_scopes: std.ArrayListUnmanaged(ScopedOwner) = .empty,
+    global_scopes_files: usize = 0,
     // Algorithmic regression accounting only; absent from production builds.
     stats: if (builtin.is_test) struct { source_statements: usize = 0 } else struct {} = .{},
 
@@ -222,6 +230,7 @@ pub const Query = struct {
         self.pending.deinit(self.gpa);
         self.visited.deinit(self.gpa);
         self.entities_in_progress.deinit(self.gpa);
+        self.global_scopes.deinit(self.gpa);
         var entries = self.files.valueIterator();
         while (entries.next()) |entry| {
             if (!entry.owned) continue;
@@ -371,7 +380,8 @@ pub const Query = struct {
 
     fn enqueueModule(self: *Query, specifier: []const u8, from: []const u8, state: State) !void {
         if (try self.hasAmbientModule(specifier)) {
-            const owners = self.ambient_modules.get(specifier).?;
+            var owners = try self.memberOwners(specifier, state.name);
+            defer owners.deinit(self.gpa);
             var has_local = false;
             var first_forwarded: ?ScopedOwner = null;
             for (owners.items) |owner| {
@@ -400,6 +410,78 @@ pub const Query = struct {
             next.scope = 0;
             try self.enqueue(next);
         }
+    }
+
+    /// The scopes whose exports answer for `name` in an ambient module. The
+    /// members of a module with `export = X` are the exports of `X`: every
+    /// block of a namespace `X`, or the module an `import X = require("m")`
+    /// names. The module's own blocks answer when none of those declare it.
+    fn memberOwners(self: *Query, specifier: []const u8, name: []const u8) !std.ArrayListUnmanaged(ScopedOwner) {
+        var result: std.ArrayListUnmanaged(ScopedOwner) = .empty;
+        errdefer result.deinit(self.gpa);
+        const own = self.ambient_modules.get(specifier).?.items;
+        var owners = own;
+        // Each step follows one alias to another module, so a longer walk
+        // has to be a cycle.
+        var remaining = self.ambient_modules.count();
+        search: while (!std.mem.eql(u8, name, "default")) {
+            for (owners) |owner| {
+                if (!self.sourceAllowed(owner.path)) continue;
+                if (try self.directBinding(owner, name) != null) {
+                    try result.appendSlice(self.gpa, owners);
+                    return result;
+                }
+            }
+            const assigned = try self.assignmentTarget(owners) orelse break;
+            switch (assigned) {
+                .module => |next| {
+                    if (remaining == 0 or !try self.hasAmbientModule(next)) break :search;
+                    remaining -= 1;
+                    owners = self.ambient_modules.get(next).?.items;
+                },
+                .local => |text| {
+                    var declared = false;
+                    for (owners) |owner| {
+                        if (!self.sourceAllowed(owner.path)) continue;
+                        const c = try self.compilation(owner.path) orelse continue;
+                        try appendNamespaceBlocks(self.gpa, c, owner, text, &result);
+                    }
+                    for (result.items) |block| {
+                        if (try self.directBinding(block, name) != null) declared = true;
+                    }
+                    if (declared) return result;
+                    result.clearRetainingCapacity();
+                    break :search;
+                },
+            }
+        }
+        try result.appendSlice(self.gpa, own);
+        return result;
+    }
+
+    const AssignmentTarget = union(enum) { module: []const u8, local: []const u8 };
+
+    /// What `export = X` names in these blocks of one ambient module.
+    fn assignmentTarget(self: *Query, owners: []const ScopedOwner) !?AssignmentTarget {
+        for (owners) |owner| {
+            if (!self.sourceAllowed(owner.path)) continue;
+            const c = try self.compilation(owner.path) orelse continue;
+            const bindings = try self.index(c, owner.node);
+            if (bindings.assignment == 0) continue;
+            if (bindings.imports.get(bindings.assignment)) |edge| {
+                const import = hir.importOf(&c.hir, edge.node);
+                if (edge.kind != .default or !import.is_require_equals) return null;
+                return .{ .module = c.interner.get(import.module) };
+            }
+            return .{ .local = c.interner.get(bindings.assignment) };
+        }
+        return null;
+    }
+
+    fn appendNamespaceBlocks(gpa: std.mem.Allocator, c: *const driver.Compilation, owner: ScopedOwner, text: []const u8, result: *std.ArrayListUnmanaged(ScopedOwner)) !void {
+        const name = c.interner.lookup(text) orelse return;
+        var blocks: NamespaceBlocks = .{ .c = c, .body = statements(c, owner.node), .name = name };
+        while (blocks.next()) |block| try result.append(gpa, .{ .path = owner.path, .node = block, .default_visible = false });
     }
 
     fn moduleNamespace(self: *Query, specifier: []const u8, from: []const u8, values: bool, restriction: ?Restriction) !void {
@@ -466,7 +548,10 @@ pub const Query = struct {
                 continue;
             }
             const ex = hir.exportOf(&c.hir, node);
-            if (ex.is_export_equals) result.unknown_exports = true;
+            if (ex.is_export_equals) {
+                result.unknown_exports = true;
+                if (ex.decl != 0 and c.hir.kindOf(ex.decl) == .identifier) result.assignment = hir.identifierOf(&c.hir, ex.decl).name;
+            }
             for (hir.exportNamed(&c.hir, node)) |specifier| {
                 if (c.hir.kindOf(specifier) != .import_specifier) continue;
                 try result.addExport(arena, c, hir.importSpecifierOf(&c.hir, specifier).local, .{ .node = node, .specifier = specifier, .order = order, .kind = .named });
@@ -560,6 +645,18 @@ pub const Query = struct {
         self.result = .{};
         try self.enqueueModule(specifier, from, .{ .path = from, .name = name });
         return self.finish();
+    }
+
+    /// What `import X = require("specifier")` names when the ambient module
+    /// has an `export =`, or null when it has none.
+    pub fn resolveExportAssignment(self: *Query, specifier: []const u8, from: []const u8) !?Origins {
+        if (!try self.hasAmbientModule(specifier)) return null;
+        if (try self.assignmentTarget(self.ambient_modules.get(specifier).?.items) == null) return null;
+        self.pending.clearRetainingCapacity();
+        self.visited.clearRetainingCapacity();
+        self.result = .{};
+        try self.requireAlias(specifier, .{ .path = from, .name = "" });
+        return try self.finish();
     }
 
     pub fn resolveInNamespace(self: *Query, path: []const u8, scope: hir.NodeId, name: []const u8) !Origins {
@@ -681,6 +778,14 @@ pub const Query = struct {
                 try names.put(self.gpa, text, {});
             }
             if (owner.default_visible and bindings.defaults.items.len != 0) try names.put(self.gpa, "default", {});
+            if (owner.node != 0) if (try self.assignmentTarget(&.{owner})) |assigned| switch (assigned) {
+                .module => |specifier| {
+                    const first = pending.items.len;
+                    _ = try self.appendModuleScopes(pending, specifier, owner.path);
+                    for (pending.items[first..]) |*target_owner| target_owner.default_visible = false;
+                },
+                .local => |text| try appendNamespaceBlocks(self.gpa, c, owner, text, pending),
+            };
             for (bindings.stars.items) |node| {
                 const export_info = hir.exportOf(&c.hir, node);
                 const first = pending.items.len;
@@ -777,7 +882,7 @@ pub const Query = struct {
                     .var_decl, .let_decl, .const_decl, .fn_decl, .class_decl, .enum_decl, .namespace_decl => {
                         // `namespace A {}` alone has no runtime value.
                         if (std.mem.eql(u8, fields[1], "value") and c.hir.kindOf(decl) == .namespace_decl and
-                            !@import("ts_program.zig").namespaceBodyHasRuntimeValue(&c.hir, decl)) continue;
+                            !program.namespaceBodyHasRuntimeValue(&c.hir, decl)) continue;
                         const origin: Origin = .{ .path = state.path, .position = c.hir.spanOf(decl).start, .kind = .declaration };
                         if (std.mem.eql(u8, fields[1], "value") and !state.values)
                             self.result.include("type_only_value", origin)
@@ -795,9 +900,18 @@ pub const Query = struct {
             if (@field(boundScope(c, state.scope).?, fields[0]).get(name)) |symbol| resolved_symbol: {
                 if (symbol.flags.is_import or symbol.decls.items.len == 0) break :resolved_symbol;
                 found_local = true;
+                // `namespace A {}` alone has no runtime value, so the value
+                // `A` belongs to the declaration it merges with.
+                var owner = symbol.decls.items[0];
+                if (comptime std.mem.eql(u8, fields[1], "value")) for (symbol.decls.items) |decl| {
+                    if (c.hir.kindOf(decl) == .namespace_decl and
+                        !program.namespaceBodyHasRuntimeValue(&c.hir, decl)) continue;
+                    owner = decl;
+                    break;
+                };
                 var origin: Origin = .{
                     .path = state.path,
-                    .position = c.hir.spanOf(symbol.decls.items[0]).start,
+                    .position = c.hir.spanOf(owner).start,
                     .kind = .declaration,
                     .call_only_function = symbol.flags.is_function and !symbol.flags.is_class,
                 };
@@ -812,17 +926,97 @@ pub const Query = struct {
                 if (self.result.restriction == null) self.result.restriction = state.restriction;
             }
         }
+        if (found_local) return;
+        if (state.scope != 0) {
+            // `export { name }` in a namespace also sees the exports of the
+            // namespace's other blocks, then every enclosing scope.
+            var next = state;
+            var blocks = NamespaceBlocks.init(c, state.scope);
+            while (blocks.next()) |block| {
+                if (block == state.scope) continue;
+                if (try self.directBinding(.{ .path = state.path, .node = block }, state.name) != .local) continue;
+                next.scope = block;
+                return self.enqueue(next);
+            }
+            next.scope = enclosingNamespace(c, state.scope);
+            return self.enqueue(next);
+        }
         // A declared alias can target a global or an invalid/recovered name.
         // Failure to resolve that target is not proof the export is absent.
-        if (!found_local) self.result.complete = false;
+        if (program.Program.boundSourceIsExternalModule(c) or !try self.globalDeclaration(state)) self.result.complete = false;
+    }
+
+    /// Resolve a name in the global scope, which every script and every
+    /// `global` augmentation of the program declares together.
+    fn globalDeclaration(self: *Query, state: State) !bool {
+        if (self.global_scopes_files != self.ordered_files.items.len) {
+            self.global_scopes.clearRetainingCapacity();
+            for (self.ordered_files.items) |path| {
+                if (!self.sourceAllowed(path)) continue;
+                const c = self.files.get(path).?.compilation;
+                if (c.hir.kindOf(c.root) != .block_stmt) continue;
+                for (c.module.scopes.items) |scope| {
+                    if (!@import("class_schema.zig").Builder.globalScope(c, scope)) continue;
+                    try self.global_scopes.append(self.gpa, .{ .path = path, .node = if (scope == c.module.root) 0 else scope.introducing_node });
+                }
+            }
+            self.global_scopes_files = self.ordered_files.items.len;
+        }
+        var found: Origins = .{};
+        var script_global: ?bool = null;
+        for (self.global_scopes.items) |owner| {
+            const c = self.files.get(owner.path).?.compilation;
+            const name = c.interner.lookup(state.name) orelse continue;
+            const scope = boundScope(c, owner.node) orelse continue;
+            inline for (.{ .{ "values", "value" }, .{ "types", "type" }, .{ "namespaces", "namespace" } }) |fields| {
+                if (@field(scope, fields[0]).get(name)) |symbol| if (!symbol.flags.is_import and symbol.decls.items.len != 0) {
+                    if (script_global == null) script_global = owner.node == 0;
+                    // Every fragment belongs to one symbol; the first one
+                    // stands for it.
+                    if (@field(found, fields[1]) == null) @field(found, fields[1]) = .{
+                        .path = owner.path,
+                        .position = c.hir.spanOf(symbol.decls.items[0]).start,
+                        .kind = .declaration,
+                    };
+                };
+            }
+        }
+        const from_script = script_global orelse return false;
+        inline for (.{ "value", "type", "namespace" }) |space| {
+            if (@field(found, space)) |declared| {
+                var origin = declared;
+                origin.script_global = from_script;
+                if (std.mem.eql(u8, space, "value") and !state.values)
+                    self.result.include("type_only_value", origin)
+                else
+                    self.result.include(space, origin);
+            }
+        }
+        if (self.result.restriction == null) self.result.restriction = state.restriction;
+        return true;
     }
 
     /// `import X = require("m")` names the module itself, unless the module
     /// assigns `export =`; that target is not an export-table entry.
     fn requireAlias(self: *Query, specifier: []const u8, state: State) !void {
         if (try self.hasAmbientModule(specifier)) {
-            self.result.complete = false;
-            return;
+            for (self.ambient_modules.get(specifier).?.items) |owner| {
+                if (!self.sourceAllowed(owner.path)) continue;
+                const c = try self.compilation(owner.path) orelse continue;
+                const bindings = try self.index(c, owner.node);
+                if (!bindings.unknown_exports) continue;
+                if (bindings.assignment == 0) {
+                    self.result.complete = false;
+                    return;
+                }
+                var next = state;
+                next.path = owner.path;
+                next.scope = owner.node;
+                next.name = c.interner.get(bindings.assignment);
+                next.local = true;
+                return self.enqueue(next);
+            }
+            return self.moduleNamespace(specifier, state.path, state.values, state.restriction);
         }
         const path = try self.target(specifier, state.path) orelse return;
         const c = try self.compilation(path) orelse {

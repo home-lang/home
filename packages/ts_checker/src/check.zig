@@ -421,6 +421,8 @@ pub const ExternalResolver = struct {
         /// export table. Named-import checking refines a trusted TS2305 miss
         /// to TS2459 from this prepared owner fact.
         declares_local: bool = false,
+        /// The export names a global that a script declares.
+        script_global: bool = false,
         /// Public name used by a local `export { requested as public }`.
         /// Empty when the requested local is not renamed. Borrowed; lives in
         /// the resolver's arena. A non-empty value refines TS2459 to TS2460.
@@ -877,11 +879,17 @@ pub const ProgramExportedValue = struct {
     projection_only: bool = false,
 };
 
+/// The export name of a route to the target of an ambient module's `export =`.
+/// It is not an identifier, so no export can have the same name.
+pub const export_assignment_route = "export=";
+
 pub const ProgramGlobalTypeDeclaration = struct {
     qualified_name: []const u8,
     declaration: *const ProgramClassSchema.Declaration,
     origins: []const Origin = &.{},
     cross_file_merge: bool = false,
+    /// The name is declared, but `declaration` cannot represent its type.
+    unmodeled: bool = false,
 
     pub const Origin = struct { path: []const u8, position: u32 };
 };
@@ -905,18 +913,39 @@ pub const ProgramAmbientModuleExport = struct {
     facts: ExternalResolver.ModuleExport,
 };
 
+/// A name declared in a namespace of an ambient module. Every block and
+/// augmentation of the module contributes to the same namespaces.
+pub const ProgramAmbientNamespaceMember = struct {
+    /// Dot-separated namespace path. Empty for the module itself.
+    path: []const u8,
+    name: []const u8,
+    is_type: bool,
+    is_value: bool,
+    is_namespace: bool,
+    /// `import A = N`: the member can have any meaning of its target.
+    is_alias: bool = false,
+};
+
 pub const ProgramAmbientModule = struct {
     specifier: []const u8,
     rendered_name: []const u8,
     exports: []const ProgramAmbientModuleExport,
     complete: bool,
     has_export_assignment: bool = false,
+    /// Names declared below the module, and names that augmentations add.
+    members: []const ProgramAmbientNamespaceMember = &.{},
+    /// Global names bound to the whole module by
+    /// `declare global { export import Name = Module; }`.
+    global_aliases: []const []const u8 = &.{},
 };
 
 pub const ProgramAmbientModuleInterfaceExport = struct {
     specifier: []const u8,
     name: []const u8,
     members: []const ProgramAmbientInterfaceMember = &.{},
+    /// The interface has more members than `members` lists, such as those it
+    /// inherits, so a missing name proves nothing.
+    is_partial: bool = false,
     /// Resolved source module that owns an exported namespace interface.
     /// Empty for interfaces declared in ambient external modules.
     module_path: []const u8 = "",
@@ -4857,6 +4886,15 @@ const InferenceOriginPairKey = struct {
     arg_origin: TypeId,
 };
 
+/// Named outside `Checker`: evaluating the map type inline for one more
+/// field exceeds the compile-time branch quota of the struct.
+const ModuleImportDecls = std.AutoHashMapUnmanaged(NodeId, []const NodeId);
+const ModuleExportKey = struct { module: NodeId, name: hir_mod.StringId };
+/// Namespace path of the block group that declares the type, if any.
+const ModuleSiblingTypes = std.AutoHashMapUnmanaged(ModuleExportKey, ?[]const u8);
+const TypeByName = std.AutoHashMapUnmanaged(hir_mod.StringId, TypeId);
+const TypeByType = std.AutoHashMapUnmanaged(TypeId, TypeId);
+
 pub const Checker = struct {
     const JsDocDeclaredTypeParameterKey = struct { declaration: NodeId, name: hir_mod.StringId };
     gpa: std.mem.Allocator,
@@ -4924,6 +4962,11 @@ pub const Checker = struct {
     hir_index_root: NodeId = hir_mod.none_node_id,
     root_import_decls: std.ArrayListUnmanaged(NodeId) = .empty,
     root_import_local_names: std.AutoHashMapUnmanaged(hir_mod.StringId, void) = .empty,
+    /// Imports visible inside each `declare module "..."` body that has its
+    /// own: that body's declarations first, then the file's top-level ones.
+    module_import_decls: ModuleImportDecls = .empty,
+    /// Whether another block of the module exports a type of that name.
+    module_sibling_types: ModuleSiblingTypes = .empty,
     root_assignment_stmts: std.ArrayListUnmanaged(NodeId) = .empty,
     root_declare_global_decls: std.ArrayListUnmanaged(NodeId) = .empty,
     root_namespace_decls: std.ArrayListUnmanaged(NodeId) = .empty,
@@ -6386,6 +6429,10 @@ pub const Checker = struct {
     /// These are properties of `globalThis`, `window`, and `self`, but not
     /// of the nullable `top: Window | null` DOM binding.
     program_global_var_names: []const []const u8 = &.{},
+    /// Every value name global scripts declare. Two files that use each
+    /// other's globals are checked one after the other, so a name can be
+    /// declared before its type is available.
+    program_global_value_names: []const []const u8 = &.{},
     /// Source-owned value types relocated into this checker's type pool.
     /// Local lexical/module bindings take precedence over these entries.
     program_global_value_types: []const ProgramGlobalBinding = &.{},
@@ -6478,6 +6525,10 @@ pub const Checker = struct {
     program_local_class_names: std.StringHashMapUnmanaged(void) = .empty,
     program_local_class_names_built: bool = false,
     generic_instances: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty,
+    /// Merged body of each program-global generic declared by several files.
+    merged_program_generics: TypeByName = .empty,
+    /// One file's instance of such a generic to the instance with every member.
+    merged_program_instances: TypeByType = .empty,
     generic_instance_origins: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty,
     /// Nonzero while a mapped type's constraint is evaluated — eagerly in
     /// `evalMappedType`, or by substitution in `substituteMappedType`. `keyof`
@@ -7091,6 +7142,10 @@ pub const Checker = struct {
         self.program_global_var_names = names;
     }
 
+    pub fn setProgramGlobalValueNames(self: *Checker, names: []const []const u8) void {
+        self.program_global_value_names = names;
+    }
+
     pub fn setProgramGlobalValueTypes(self: *Checker, bindings: []const ProgramGlobalBinding) void {
         self.program_global_value_types = bindings;
     }
@@ -7196,7 +7251,7 @@ pub const Checker = struct {
             }
         }
         self.engine.implicit_index_excluded_types = &self.implicit_index_excluded_types;
-        if (self.global_namespace_type_exports.count() != 0) {
+        if (self.global_namespace_type_exports.count() != 0 or self.program_global_types.len != 0) {
             self.engine.type_resolver = .{ .context = self, .resolve = resolveGenericTypeForEngine };
             self.engine.type_substitution = .{ .context = self, .substitute = substituteTypeForEngine };
             self.engine.generic_instance_origins = &self.generic_instance_origins;
@@ -7217,38 +7272,96 @@ pub const Checker = struct {
                     }
                 }
             }
-            const first = binding.generic_declarations[0];
-            const params = try self.gpa.dupe(TypeId, first.parameters);
+            const merged = try self.mergedProgramGenericDeclaration(binding);
+            const params = try self.gpa.dupe(TypeId, merged.params);
             errdefer self.gpa.free(params);
-            for (params, first.defaults) |canonical, default| {
-                if (default == types.Primitive.none) continue;
-                const target = &self.interner.pool.type_parameter_payloads.items[self.interner.pool.payloadOf(canonical)];
-                if (target.default == types.Primitive.none) target.default = default;
-            }
-            var body = first.body;
-            for (binding.generic_declarations[1..]) |declaration| {
-                if (declaration.parameters.len != params.len) continue;
-                var subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
-                defer subs.deinit(self.gpa);
-                for (declaration.parameters, params) |current, canonical| {
-                    if (current != canonical) try subs.put(self.gpa, current, canonical);
-                }
-                for (declaration.defaults, params) |default, canonical| {
-                    if (default == types.Primitive.none) continue;
-                    const effective = try self.substituteType(default, &subs);
-                    const target = &self.interner.pool.type_parameter_payloads.items[self.interner.pool.payloadOf(canonical)];
-                    if (target.default == types.Primitive.none) target.default = effective;
-                }
-                const next = if (subs.count() == 0) declaration.body else try self.substituteType(declaration.body, &subs);
-                body = try self.mergeInterfaceDeclarationTypePreservingIndexes(body, next);
-            }
-            if (binding.is_polymorphic_this_boundary) try self.polymorphic_this_boundaries.put(self.gpa, body, {});
             try self.generic_aliases.put(self.gpa, binding.name, .{
                 .params = params,
-                .body = body,
-                .is_type_alias = first.is_type_alias,
+                .body = merged.body,
+                .is_type_alias = binding.generic_declarations[0].is_type_alias,
             });
         }
+    }
+
+    const MergedProgramGeneric = struct { params: []const TypeId, body: TypeId };
+
+    /// One program-global generic with the members of every file that declares
+    /// it, in terms of the first declaration's type parameters.
+    fn mergedProgramGenericDeclaration(self: *Checker, binding: ProgramGlobalBinding) CheckError!MergedProgramGeneric {
+        const first = binding.generic_declarations[0];
+        const params = first.parameters;
+        if (self.merged_program_generics.get(binding.name)) |body| return .{ .params = params, .body = body };
+        for (params, first.defaults) |canonical, default| {
+            if (default == types.Primitive.none) continue;
+            const target = &self.interner.pool.type_parameter_payloads.items[self.interner.pool.payloadOf(canonical)];
+            if (target.default == types.Primitive.none) target.default = default;
+        }
+        var body = first.body;
+        for (binding.generic_declarations[1..]) |declaration| {
+            if (declaration.parameters.len != params.len) continue;
+            var subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+            defer subs.deinit(self.gpa);
+            for (declaration.parameters, params) |current, canonical| {
+                if (current != canonical) try subs.put(self.gpa, current, canonical);
+            }
+            for (declaration.defaults, params) |default, canonical| {
+                if (default == types.Primitive.none) continue;
+                const effective = try self.substituteType(default, &subs);
+                const target = &self.interner.pool.type_parameter_payloads.items[self.interner.pool.payloadOf(canonical)];
+                if (target.default == types.Primitive.none) target.default = effective;
+            }
+            const next = if (subs.count() == 0) declaration.body else try self.substituteType(declaration.body, &subs);
+            body = try self.mergeInterfaceDeclarationTypePreservingIndexes(body, next);
+        }
+        if (binding.is_polymorphic_this_boundary) try self.polymorphic_this_boundaries.put(self.gpa, body, {});
+        try self.merged_program_generics.put(self.gpa, binding.name, body);
+        return .{ .params = params, .body = body };
+    }
+
+    /// A library file is checked on its own, so `Uint8Array<ArrayBuffer>` in
+    /// one of its signatures holds only the members that file declares. The
+    /// name means the merged global interface: return that instance.
+    fn mergedProgramGenericInstance(self: *Checker, t: TypeId) CheckError!TypeId {
+        if (self.merged_program_instances.get(t)) |known| return known;
+        const name = self.substituted_interface_display_names.get(t) orelse return t;
+        const args = self.substituted_interface_display_args.get(t) orelse return t;
+        const binding = for (self.program_global_types) |candidate| {
+            if (candidate.name == name) break candidate;
+        } else return t;
+        if (args.len == 0 or binding.generic_declarations.len < 2 or binding.generic_declarations[0].is_type_alias) return t;
+        const members = self.interner.objectMembers(t);
+        // Only an instance of one file's own declaration qualifies, not an
+        // unrelated type of the same name.
+        const partial = for (binding.generic_declarations) |declaration| {
+            if (declaration.parameters.len != args.len or declaration.body >= self.interner.pool.typeCount() or
+                !self.interner.pool.flagsOf(declaration.body).is_object_type) continue;
+            const declared = self.interner.objectMembers(declaration.body);
+            if (declared.len != members.len) continue;
+            for (declared, members) |left, right| {
+                if (left.name != right.name) break;
+            } else break true;
+        } else false;
+        if (!partial) return t;
+        // The merged body mentions the partial instance again.
+        try self.merged_program_instances.put(self.gpa, t, t);
+        errdefer _ = self.merged_program_instances.remove(t);
+        const stable_args = try self.gpa.dupe(TypeId, args);
+        defer self.gpa.free(stable_args);
+        const merged = try self.mergedProgramGenericDeclaration(binding);
+        if (merged.params.len != stable_args.len) return t;
+        var subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+        defer subs.deinit(self.gpa);
+        for (merged.params, stable_args) |parameter, argument| try subs.put(self.gpa, parameter, argument);
+        const deferred = self.instantiation_defer_events;
+        const instance = try self.instantiateInterfaceBody(merged.body, &subs);
+        if (deferred != self.instantiation_defer_events or self.type_instantiation_overflow) {
+            _ = self.merged_program_instances.remove(t);
+            return instance;
+        }
+        try self.registerResolvedGenericDisplayName(instance, name, stable_args);
+        try self.merged_program_instances.put(self.gpa, t, instance);
+        try self.merged_program_instances.put(self.gpa, instance, instance);
+        return instance;
     }
 
     pub fn setAmbientGlobalNamespaceRoots(self: *Checker, roots: []const []const u8) void {
@@ -7439,6 +7552,8 @@ pub const Checker = struct {
         self.program_contextual_class_receivers.deinit(self.gpa);
         self.program_local_class_names.deinit(self.gpa);
         self.generic_instances.deinit(self.gpa);
+        self.merged_program_generics.deinit(self.gpa);
+        self.merged_program_instances.deinit(self.gpa);
         self.generic_instance_origins.deinit(self.gpa);
         self.generic_expansion_active.deinit(self.gpa);
         self.local_alias_definitions.deinit(self.gpa);
@@ -7657,6 +7772,8 @@ pub const Checker = struct {
             self.clearFileHirIndex();
             self.root_import_decls.deinit(self.gpa);
             self.root_import_local_names.deinit(self.gpa);
+            self.module_import_decls.deinit(self.gpa);
+            self.module_sibling_types.deinit(self.gpa);
             self.root_assignment_stmts.deinit(self.gpa);
             self.root_declare_global_decls.deinit(self.gpa);
             self.root_namespace_decls.deinit(self.gpa);
@@ -7906,6 +8023,12 @@ pub const Checker = struct {
         self.hir_index_root = hir_mod.none_node_id;
         self.root_import_decls.clearRetainingCapacity();
         self.root_import_local_names.clearRetainingCapacity();
+        {
+            var it = self.module_import_decls.valueIterator();
+            while (it.next()) |list| self.gpa.free(list.*);
+            self.module_import_decls.clearRetainingCapacity();
+            self.module_sibling_types.clearRetainingCapacity();
+        }
         self.root_assignment_stmts.clearRetainingCapacity();
         self.root_declare_global_decls.clearRetainingCapacity();
         self.root_namespace_decls.clearRetainingCapacity();
@@ -8187,7 +8310,78 @@ pub const Checker = struct {
         self.root_ext_module_cached = !has_sections;
         self.root_ext_module_marker_count = ext_count;
         self.root_ext_module_single_marker = ext_single;
+        try self.indexModuleImportDecls(stmts);
         self.hir_index_root = root;
+    }
+
+    /// Ambient external modules are import scopes of their own (tsgo binds
+    /// their body's imports into the module symbol's locals). Record them
+    /// once so lookups from inside such a body see the nearest binding first.
+    fn indexModuleImportDecls(self: *Checker, stmts: []const NodeId) CheckError!void {
+        for (stmts) |raw| {
+            const decl = self.unwrapExportDecl(raw);
+            if (decl == hir_mod.none_node_id or self.hir.kindOf(decl) != .namespace_decl) continue;
+            if (!hir_mod.namespaceOf(self.hir, decl).is_string_named) continue;
+            var visible: std.ArrayListUnmanaged(NodeId) = .empty;
+            defer visible.deinit(self.gpa);
+            for (hir_mod.namespaceBody(self.hir, decl)) |raw_import| {
+                const import_node = self.unwrapExportDecl(raw_import);
+                if (import_node == hir_mod.none_node_id or self.hir.kindOf(import_node) != .import_decl) continue;
+                try visible.append(self.gpa, import_node);
+                try self.indexImportLocalNames(import_node);
+            }
+            if (visible.items.len == 0) continue;
+            try visible.appendSlice(self.gpa, self.root_import_decls.items);
+            try self.module_import_decls.ensureUnusedCapacity(self.gpa, 1);
+            self.module_import_decls.putAssumeCapacity(decl, try visible.toOwnedSlice(self.gpa));
+        }
+    }
+
+    fn indexImportLocalNames(self: *Checker, import_node: NodeId) CheckError!void {
+        const imp = hir_mod.importOf(self.hir, import_node);
+        for ([_]NodeId{ imp.default_binding, imp.namespace_binding }) |binding| {
+            if (binding == hir_mod.none_node_id or self.hir.kindOf(binding) != .identifier) continue;
+            try self.root_import_local_names.put(self.gpa, hir_mod.identifierOf(self.hir, binding).name, {});
+        }
+        for (hir_mod.importNamed(self.hir, import_node)) |spec_node| {
+            if (self.hir.kindOf(spec_node) != .import_specifier) continue;
+            try self.root_import_local_names.put(self.gpa, hir_mod.importSpecifierOf(self.hir, spec_node).local, {});
+        }
+    }
+
+    /// The enclosing `declare module "..."` body's own import of `name`.
+    fn moduleBodyImportOf(self: *Checker, name: hir_mod.StringId, anchor: NodeId) ?NodeId {
+        if (self.module_import_decls.count() == 0) return null;
+        var cur = anchor;
+        while (cur != hir_mod.none_node_id) : (cur = self.hir.parentOf(cur)) {
+            const decls = self.module_import_decls.get(cur) orelse continue;
+            for (decls[0 .. decls.len - self.root_import_decls.items.len]) |decl| {
+                if (self.importDeclBindsLocal(decl, name)) return decl;
+            }
+            return null;
+        }
+        return null;
+    }
+
+    /// Cheap rejection before an import scan. The binder's root table only
+    /// knows top-level imports, so module-body imports are asked for by scope.
+    fn nameIsImportBindingAt(self: *Checker, name: hir_mod.StringId, anchor: NodeId) bool {
+        if (self.moduleBodyImportOf(name, anchor) != null) return true;
+        const module = self.module orelse return true;
+        const symbol = module.root.types.get(name) orelse module.root.values.get(name) orelse return false;
+        return symbol.flags.is_import;
+    }
+
+    /// Import declarations whose bindings are in scope at `anchor`, nearest
+    /// scope first. `root` is the source-file block that contains `anchor`.
+    fn importDeclsInScope(self: *const Checker, anchor: NodeId, root: NodeId) []const NodeId {
+        if (self.hir_index_root == root and self.module_import_decls.count() != 0) {
+            var cur = anchor;
+            while (cur != hir_mod.none_node_id) : (cur = self.hir.parentOf(cur)) {
+                if (self.module_import_decls.get(cur)) |decls| return decls;
+            }
+        }
+        return self.rootImportDeclsFor(root);
     }
 
     inline fn rootImportDeclsFor(self: *const Checker, root: NodeId) []const NodeId {
@@ -8212,7 +8406,7 @@ pub const Checker = struct {
 
     inline fn nameMayBeRootImportLocal(self: *const Checker, name: hir_mod.StringId) bool {
         if (self.hir_index_root == hir_mod.none_node_id) return true;
-        if (self.root_import_decls.items.len == 0) return false;
+        // Also holds the names that `declare module` bodies import.
         return self.root_import_local_names.contains(name);
     }
 
@@ -14179,10 +14373,7 @@ pub const Checker = struct {
         };
     }
 
-    fn isWellKnownSymbolComputedKey(self: *Checker, key: NodeId) bool {
-        if (self.hir.kindOf(key) != .member_access) return false;
-        const member = hir_mod.memberOf(self.hir, key);
-        const name = self.string_interner.get(member.name);
+    fn isWellKnownSymbolName(name: []const u8) bool {
         const known = [_][]const u8{
             "asyncIterator",
             "hasInstance",
@@ -14198,14 +14389,44 @@ pub const Checker = struct {
             "toStringTag",
             "unscopables",
         };
-        var name_is_well_known = false;
         for (known) |candidate| {
-            if (std.mem.eql(u8, name, candidate)) {
-                name_is_well_known = true;
-                break;
-            }
+            if (std.mem.eql(u8, name, candidate)) return true;
         }
-        if (!name_is_well_known) return false;
+        return false;
+    }
+
+    /// The `unique symbol` type of `Symbol.<name>`. Its identity is also the
+    /// name a `[Symbol.<name>]` member carries, so an index by it finds that
+    /// member.
+    fn wellKnownSymbolType(self: *Checker, name: []const u8) CheckError!?TypeId {
+        if (!isWellKnownSymbolName(name) and !std.mem.eql(u8, name, "dispose") and !std.mem.eql(u8, name, "asyncDispose")) return null;
+        const text = try std.fmt.allocPrint(self.gpa, "Symbol.{s}", .{name});
+        defer self.gpa.free(text);
+        const identity = self.string_interner.intern(text) catch return error.OutOfMemory;
+        return self.interner.internUniqueSymbol(.{ .name = identity }) catch return error.OutOfMemory;
+    }
+
+    /// The type `object_t` gives its `[Symbol.x]` member for an index of that
+    /// symbol's type, including the ones arrays inherit.
+    fn wellKnownSymbolMemberType(self: *Checker, object_t: TypeId, key_t: TypeId) CheckError!?TypeId {
+        if (key_t >= self.interner.pool.typeCount() or !self.interner.pool.flagsOf(key_t).is_unique_symbol) return null;
+        const identity = switch (self.interner.literalOfOrNull(key_t) orelse return null) {
+            .symbol_lit => |symbol| symbol.name,
+            else => return null,
+        };
+        if (!std.mem.startsWith(u8, self.string_interner.get(identity), "Symbol.")) return null;
+        // Several slots of one name are an overload set, which the ordinary
+        // member lookup already combines.
+        const member_t = (try self.lookupObjectMember(object_t, identity)) orelse
+            (try self.arrayLikePrototypeMember(object_t, identity)) orelse return null;
+        const optional = if (self.interner.objectMemberInfo(object_t, identity)) |member| member.is_optional else false;
+        return try self.indexedMemberReadType(try self.substitutePolymorphicThisForReceiver(member_t, object_t), optional);
+    }
+
+    fn isWellKnownSymbolComputedKey(self: *Checker, key: NodeId) bool {
+        if (self.hir.kindOf(key) != .member_access) return false;
+        const member = hir_mod.memberOf(self.hir, key);
+        if (!isWellKnownSymbolName(self.string_interner.get(member.name))) return false;
         const object = member.object;
         if (object == hir_mod.none_node_id) return false;
         if (self.hir.kindOf(object) == .identifier) {
@@ -14727,7 +14948,7 @@ pub const Checker = struct {
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
         const section = self.virtualSectionStartForNode(node);
         const name = path[0];
-        for (self.rootImportDeclsFor(root)) |stmt| {
+        for (self.importDeclsInScope(node, root)) |stmt| {
             if (self.virtualSectionStartForNode(stmt) != section) continue;
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -16561,7 +16782,8 @@ pub const Checker = struct {
             const node = self.unwrapExportDecl(raw);
             if (node == hir_mod.none_node_id) continue;
             if (self.hir.kindOf(node) == .namespace_decl) {
-                if (self.namespaceIsAmbient(node)) continue;
+                // Declaration order has no runtime meaning in an ambient context.
+                if (self.namespaceIsAmbient(node) or self.nodeIsInAmbientContext(node)) continue;
                 const ns_name = self.declarationName(node) orelse continue;
                 const node_section = self.virtualSectionStartForNode(node);
                 var qualified_path: std.ArrayListUnmanaged(hir_mod.StringId) = .empty;
@@ -19946,7 +20168,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(node);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return .unknown;
         const section = self.virtualSectionStartForNode(node);
-        for (self.rootImportDeclsFor(root)) |stmt| {
+        for (self.importDeclsInScope(node, root)) |stmt| {
             if (self.virtualSectionStartForNode(stmt) != section) continue;
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -20114,7 +20336,7 @@ pub const Checker = struct {
             // `exportSpecifierReferencingOuterDeclaration1.ts`.
             const enclosing_module = self.enclosingModuleBodyFor(node);
             const is_local = if (enclosing_module != hir_mod.none_node_id)
-                self.exportNameHasModuleLocalBinding(enclosing_module, local_name) or
+                self.exportNameResolvesInEnclosingModules(enclosing_module, local_name) or
                     self.declarationNamespaceCanExportSectionLocal(enclosing_module, node, local_name)
             else if (self.sourceHasVirtualFilenameSections())
                 self.exportNameHasSectionLocalBinding(node, local_name)
@@ -20630,6 +20852,245 @@ pub const Checker = struct {
     fn exportNameHasModuleLocalBinding(self: *Checker, module_node: NodeId, name: hir_mod.StringId) bool {
         for (hir_mod.namespaceBody(self.hir, module_node)) |stmt| {
             if (self.statementBindsNameLocally(stmt, name)) return true;
+        }
+        return false;
+    }
+
+    /// tsgo's `checkExportSpecifier` rejects only names that resolve to a
+    /// global script declaration. Every enclosing namespace body is not one,
+    /// and an ambient module body also sees what other files merged into it.
+    /// Blocks of one ambient namespace see each other's declarations.
+    fn siblingNamespaceBlockBinds(self: *Checker, block: NodeId, name: hir_mod.StringId) bool {
+        if (hir_mod.namespaceOf(self.hir, block).is_string_named) return false;
+        const block_name = self.declarationName(block) orelse return false;
+        var container = self.hir.parentOf(block);
+        if (container != hir_mod.none_node_id and self.hir.kindOf(container) == .export_decl) container = self.hir.parentOf(container);
+        if (container == hir_mod.none_node_id) return false;
+        const statements = switch (self.hir.kindOf(container)) {
+            .namespace_decl => hir_mod.namespaceBody(self.hir, container),
+            .block_stmt => hir_mod.blockStmts(self.hir, container),
+            else => return false,
+        };
+        const ambient = self.virtualSectionIsDeclarationFile(block) or hir_mod.namespaceOf(self.hir, block).is_ambient;
+        for (statements) |statement| {
+            const sibling = self.unwrapExportDecl(statement);
+            if (sibling == block or sibling == hir_mod.none_node_id or self.hir.kindOf(sibling) != .namespace_decl) continue;
+            if ((self.declarationName(sibling) orelse continue) != block_name) continue;
+            for (hir_mod.namespaceBody(self.hir, sibling)) |member| {
+                if (!ambient and self.hir.kindOf(member) != .export_decl) continue;
+                if (self.statementBindsNameLocally(member, name)) return true;
+            }
+        }
+        return false;
+    }
+
+    /// The type `name` has through another file's `declare module "m"` block.
+    /// The blocks of one ambient module share its exports, so an unqualified
+    /// name in one of them sees what the others export. Null when no
+    /// enclosing module exports the name.
+    fn ambientModuleSiblingType(self: *Checker, name: hir_mod.StringId, anchor: NodeId) CheckError!?TypeId {
+        if (self.program_ambient_modules.len == 0) return null;
+        var block = self.hir.parentOf(anchor);
+        while (block != hir_mod.none_node_id and self.hir.kindOf(block) != .namespace_decl) block = self.hir.parentOf(block);
+        if (block == hir_mod.none_node_id) return null;
+        const text = self.string_interner.get(name);
+        const key: ModuleExportKey = .{ .module = block, .name = name };
+        const found = self.module_sibling_types.get(key) orelse blk: {
+            var path: ?[]const u8 = null;
+            var current = block;
+            while (current != hir_mod.none_node_id) : (current = self.hir.parentOf(current)) {
+                if (self.hir.kindOf(current) != .namespace_decl) continue;
+                // A `global` block has no path, but the module around it still
+                // contributes names.
+                const owner = (try self.ambientModuleNamespacePath(current)) orelse continue;
+                // `export *` and `export { X } from` give the module a member
+                // without putting its name in scope.
+                const forwarded = owner.path.len == 0 and for (owner.module.exports) |exported| {
+                    if (std.mem.eql(u8, exported.name, text)) break !exported.facts.declares_local;
+                } else false;
+                if (forwarded) continue;
+                if (self.ambientNamespaceMember(owner.module, owner.path, text)) |member| if (member.is_type) {
+                    path = owner.path;
+                    break;
+                };
+            }
+            try self.module_sibling_types.put(self.gpa, key, path);
+            break :blk path;
+        };
+        const path = found orelse return null;
+        if (self.nameHasEnclosingTypeParameter(name, anchor) or self.moduleBodyImportOf(name, anchor) != null or
+            self.visibleTypeDeclarationExistsAt(anchor, name)) return null;
+        const owner = while (block != hir_mod.none_node_id) : (block = self.hir.parentOf(block)) {
+            if (self.hir.kindOf(block) != .namespace_decl) continue;
+            if (try self.ambientModuleNamespacePath(block)) |owner| break owner;
+        } else return null;
+        return try self.ambientNamespaceMemberType(owner.module, path, text, anchor);
+    }
+
+    const AmbientNamespace = struct {
+        module: *const ProgramAmbientModule,
+        path: []const u8,
+    };
+
+    /// The ambient module that contains `block`, and the path of `block`
+    /// below it. Null for a namespace outside every ambient module.
+    fn ambientModuleNamespacePath(self: *Checker, block: NodeId) CheckError!?AmbientNamespace {
+        const allocator = self.diag_arena.allocator();
+        var path: []const u8 = "";
+        var current = block;
+        while (current != hir_mod.none_node_id) : (current = self.hir.parentOf(current)) {
+            if (self.hir.kindOf(current) != .namespace_decl) continue;
+            const name = self.string_interner.get(self.declarationName(current) orelse return null);
+            if (hir_mod.namespaceOf(self.hir, current).is_string_named) {
+                const specifier = stripAmbientModuleNameQuotes(name);
+                for (self.program_ambient_modules) |*module| {
+                    if (std.mem.eql(u8, module.specifier, specifier)) return .{ .module = module, .path = path };
+                }
+                return null;
+            }
+            if (self.namespaceIsDeclareGlobalAugmentation(current)) return null;
+            path = if (path.len == 0) name else try std.fmt.allocPrint(allocator, "{s}.{s}", .{ name, path });
+        }
+        return null;
+    }
+
+    fn ambientNamespaceMember(self: *Checker, module: *const ProgramAmbientModule, path: []const u8, name: []const u8) ?ProgramAmbientNamespaceMember {
+        _ = self;
+        if (path.len == 0) for (module.exports) |exported| {
+            if (!std.mem.eql(u8, exported.name, name)) continue;
+            if (exported.facts.script_global) break;
+            if (!exported.facts.ambient_module_exports_known and exported.facts.declares_local) {
+                // Several blocks declare the name, so no single declaration
+                // stands for it. It is a member all the same.
+                return .{
+                    .path = path,
+                    .name = name,
+                    .is_type = true,
+                    .is_value = true,
+                    .is_namespace = for (module.members) |member| {
+                        if (std.mem.eql(u8, member.path, name)) break true;
+                    } else false,
+                };
+            }
+            const is_namespace = exported.facts.namespace_meaning orelse false;
+            if (!exported.facts.exported_type and !exported.facts.exported_value and !is_namespace) break;
+            for (module.members) |member| {
+                if (member.is_alias and member.path.len == 0 and std.mem.eql(u8, member.name, name)) return member;
+            }
+            return .{
+                .path = path,
+                .name = name,
+                .is_type = exported.facts.exported_type,
+                .is_value = exported.facts.exported_value,
+                .is_namespace = is_namespace,
+            };
+        };
+        for (module.members) |member| {
+            if (std.mem.eql(u8, member.path, path) and std.mem.eql(u8, member.name, name)) return member;
+        }
+        return null;
+    }
+
+    /// The declared type of a known namespace member. A member whose shape
+    /// the shared schema cannot express is still declared, so it is `any`.
+    fn ambientNamespaceMemberType(self: *Checker, module: *const ProgramAmbientModule, path: []const u8, name: []const u8, anchor: NodeId) CheckError!TypeId {
+        for (self.program_exported_types) |route| {
+            if (!std.mem.eql(u8, route.export_name, name) or !std.mem.eql(u8, route.namespace_path, path) or
+                !std.mem.eql(u8, route.ambient_module_name, module.specifier)) continue;
+            if (route.contextual_only or route.projection_only) continue;
+            if (try self.programDeclarationTypeReference(route.declaration, anchor)) |t| return t;
+        }
+        if (self.hir.kindOf(anchor) == .type_ref) {
+            for (hir_mod.typeRefArgs(self.hir, anchor)) |argument| _ = try self.lowererLowerWithTypeParams(argument);
+        }
+        return types.Primitive.any;
+    }
+
+    /// `Alias.T`, where `export import Alias = N` is declared in another file.
+    /// The alias target is not followed, so the member stays unmodelled.
+    fn ambientAliasMemberType(self: *Checker, type_node: NodeId) CheckError!TypeId {
+        for (hir_mod.typeRefArgs(self.hir, type_node)) |argument| _ = try self.lowererLowerWithTypeParams(argument);
+        return types.Primitive.any;
+    }
+
+    /// Resolve `A.B.T` whose root is a namespace of the enclosing ambient
+    /// module, in any of its blocks, or a global alias of an ambient module.
+    fn ambientModuleQualifiedType(self: *Checker, type_node: NodeId) CheckError!?TypeId {
+        if (self.program_ambient_modules.len == 0) return null;
+        const qualifiers = hir_mod.typeRefQualifier(self.hir, type_node);
+        if (qualifiers.len == 0) return null;
+        for (qualifiers) |qualifier| if (self.hir.kindOf(qualifier) != .identifier) return null;
+        const root_name = hir_mod.identifierOf(self.hir, qualifiers[0]).name;
+        if (self.module != null and self.nameIsImportBindingAt(root_name, type_node)) return null;
+        const root = self.string_interner.get(root_name);
+        const allocator = self.diag_arena.allocator();
+        var owner: AmbientNamespace = blk: {
+            var current = self.hir.parentOf(type_node);
+            while (current != hir_mod.none_node_id) : (current = self.hir.parentOf(current)) {
+                if (self.hir.kindOf(current) != .namespace_decl) continue;
+                const enclosing = (try self.ambientModuleNamespacePath(current)) orelse continue;
+                const member = self.ambientNamespaceMember(enclosing.module, enclosing.path, root) orelse continue;
+                if (!member.is_namespace) continue;
+                if (member.is_alias) return try self.ambientAliasMemberType(type_node);
+                const path = if (enclosing.path.len == 0) root else try std.fmt.allocPrint(allocator, "{s}.{s}", .{ enclosing.path, root });
+                break :blk .{ .module = enclosing.module, .path = path };
+            }
+            for (self.program_ambient_modules) |*module| for (module.global_aliases) |alias| {
+                if (std.mem.eql(u8, alias, root)) break :blk .{ .module = module, .path = "" };
+            };
+            return null;
+        };
+        for (qualifiers[1..]) |qualifier| {
+            const name_id = hir_mod.identifierOf(self.hir, qualifier).name;
+            const name = self.string_interner.get(name_id);
+            const member = self.ambientNamespaceMember(owner.module, owner.path, name);
+            if (member) |found| if (found.is_alias) return try self.ambientAliasMemberType(type_node);
+            if (member == null or !member.?.is_namespace) {
+                return try self.reportAmbientNamespaceMissingMember(type_node, owner, name, self.hir.spanOf(qualifier).start);
+            }
+            owner.path = if (owner.path.len == 0) name else try std.fmt.allocPrint(allocator, "{s}.{s}", .{ owner.path, name });
+        }
+        const leaf = self.string_interner.get(hir_mod.typeRefOf(self.hir, type_node).name);
+        if (self.ambientNamespaceMember(owner.module, owner.path, leaf)) |member| {
+            if (member.is_type) return try self.ambientNamespaceMemberType(owner.module, owner.path, leaf, type_node);
+            if (member.is_value) {
+                try self.reportQualifiedValueUsedAsTypeDidYouMeanTypeofOnce(type_node);
+                return try self.diagnosedAnyRecovery(type_node, TsCodes.value_used_as_type_did_you_mean_typeof);
+            }
+        }
+        return try self.reportAmbientNamespaceMissingMember(type_node, owner, leaf, self.qualifiedTypeRefLeafNamePos(type_node));
+    }
+
+    fn reportAmbientNamespaceMissingMember(self: *Checker, type_node: NodeId, owner: AmbientNamespace, name: []const u8, pos: ?u32) CheckError!TypeId {
+        // An unresolved `export *` can supply any name.
+        if (owner.path.len == 0 and !owner.module.complete) return types.Primitive.any;
+        if (!self.diagnosticExists(type_node, TsCodes.namespace_no_exported_member)) {
+            const message = try std.fmt.allocPrint(
+                self.diag_arena.allocator(),
+                "Namespace '{s}{s}{s}' has no exported member '{s}'.",
+                .{ owner.module.rendered_name, if (owner.path.len == 0) "" else ".", owner.path, name },
+            );
+            try self.reportAt(type_node, pos, TsCodes.namespace_no_exported_member, message);
+        }
+        for (hir_mod.typeRefArgs(self.hir, type_node)) |argument| _ = try self.lowererLowerWithTypeParams(argument);
+        return self.diagnosedAnyRecovery(type_node, TsCodes.namespace_no_exported_member);
+    }
+
+    fn exportNameResolvesInEnclosingModules(self: *Checker, module_node: NodeId, name: hir_mod.StringId) bool {
+        var cur = module_node;
+        while (cur != hir_mod.none_node_id) : (cur = self.hir.parentOf(cur)) {
+            if (self.hir.kindOf(cur) != .namespace_decl) continue;
+            if (self.exportNameHasModuleLocalBinding(cur, name)) return true;
+            if (self.siblingNamespaceBlockBinds(cur, name)) return true;
+            const ns = hir_mod.namespaceOf(self.hir, cur);
+            if (!ns.is_string_named) continue;
+            const specifier = self.declarationName(cur) orelse continue;
+            const facts = self.programAmbientModuleExportInfo(
+                stripAmbientModuleNameQuotes(self.string_interner.get(specifier)),
+                name,
+            ) orelse continue;
+            if (facts.script_global) continue;
+            if (facts.exported_type or facts.exported_value or (facts.namespace_meaning orelse false)) return true;
         }
         return false;
     }
@@ -28364,7 +28825,8 @@ pub const Checker = struct {
         while (i < end) : (i += 1) {
             switch (src[i]) {
                 '[' => return true,
-                '(', '{', ';', ',', ':', '=' => return false,
+                // A name ends before its type parameters: `run<A extends any[]>()`.
+                '(', '<', '{', ';', ',', ':', '=' => return false,
                 ' ', '\t', '\r', '\n' => continue,
                 else => continue,
             }
@@ -28784,7 +29246,7 @@ pub const Checker = struct {
             // Foo is a namespace alias binding even though there's no
             // namespace_decl with that name. Walk the import statements
             // and check the namespace / default binding identifiers.
-            for (self.rootImportDeclsFor(root)) |s| {
+            for (self.importDeclsInScope(type_annotation, root)) |s| {
                 if (self.hir.kindOf(s) != .import_decl) continue;
                 const imp = hir_mod.importOf(self.hir, s);
                 if (self.importDeclBindsLocal(s, root_name)) return false;
@@ -30310,6 +30772,9 @@ pub const Checker = struct {
         for (stmts) |raw| {
             const s = self.unwrapExportDecl(raw);
             if (s == hir_mod.none_node_id) continue;
+            // A declaration file never executes, so its order is irrelevant
+            // (tsgo `isBlockScopedNameDeclaredBeforeUse`, ambient usage).
+            if (self.virtualSectionIsDeclarationFile(s)) continue;
 
             // Collect refs WITH nodes so the TS2449 diagnostic can
             // anchor at the actual `ClassName` reference (e.g. the
@@ -34151,7 +34616,7 @@ pub const Checker = struct {
     fn moduleNamespaceTypeForLocalImport(self: *Checker, name: hir_mod.StringId, anchor: NodeId) CheckError!?TypeId {
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
-        for (self.rootImportDeclsFor(root)) |stmt| {
+        for (self.importDeclsInScope(anchor, root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
             const binding = if (imp.namespace_binding != hir_mod.none_node_id)
@@ -34755,7 +35220,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(target);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
         const section = self.virtualSectionStartForNode(target);
-        for (self.rootImportDeclsFor(root)) |statement| {
+        for (self.importDeclsInScope(target, root)) |statement| {
             if (self.virtualSectionStartForNode(statement) != section or
                 self.hir.kindOf(statement) != .import_decl) continue;
             const import = hir_mod.importOf(self.hir, statement);
@@ -43195,6 +43660,7 @@ pub const Checker = struct {
                 }
                 if (self.nameHasEnclosingTypeParameter(r.name, type_node)) return;
                 if (try self.resolveUnqualifiedImportEqualsTypeRef(type_node, r.name)) |_| return;
+                if (try self.ambientModuleSiblingType(r.name, type_node)) |_| return;
                 if (self.nameMayBeRootImportLocal(r.name)) {
                     if (try self.importedTypeRefForLocal(r.name, type_node)) |_| return;
                 }
@@ -43965,7 +44431,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
         const section = self.virtualSectionStartForNode(anchor);
-        for (self.rootImportDeclsFor(root)) |stmt| {
+        for (self.importDeclsInScope(anchor, root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (self.virtualSectionStartForNode(stmt) != section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -48301,7 +48767,7 @@ pub const Checker = struct {
                         previous_bodyless_method_name = null;
                     }
                     if (!fn_p.flags.is_static) {
-                        if ((c.is_abstract or fn_p.flags.is_abstract) and fn_p.body == hir_mod.none_node_id) {
+                        if (fn_p.flags.is_abstract and fn_p.body == hir_mod.none_node_id) {
                             if (!temporaries.abstract_names.contains(member_name)) {
                                 try temporaries.abstract_names_order.append(self.gpa, member_name);
                             }
@@ -49168,7 +49634,13 @@ pub const Checker = struct {
                             self.classNodeIsInsideAmbientDeclaredModule(node) or
                             self.virtualSectionIsDeclarationFile(node)))
                     {
-                        try self.report(op.value, TsCodes.ambient_initializer_not_allowed, "Initializers are not allowed in ambient contexts.");
+                        // tsgo `checkAmbientInitializer`: an unannotated readonly
+                        // field may be initialized with a constant.
+                        if (!op.is_readonly or op.type_annotation != hir_mod.none_node_id) {
+                            try self.report(op.value, TsCodes.ambient_initializer_not_allowed, "Initializers are not allowed in ambient contexts.");
+                        } else if (!self.ambientInitializerIsConstantValue(op.value)) {
+                            try self.report(op.value, TsCodes.ambient_const_initializer_must_be_literal, "A 'const' initializer in an ambient context must be a string or numeric literal or literal enum reference.");
+                        }
                     }
                     if (self.strict_flags.strict_null_checks and self.strict_flags.strict_property_initialization and
                         !op.is_static and
@@ -49870,6 +50342,7 @@ pub const Checker = struct {
                 // tsgo stops after the inherited-property conflict instead of
                 // cascading TS2420 onto implementing classes.
                 if (self.implementsTargetHasInheritedBaseConflict(impl_node)) continue;
+                if (try self.classMergesAnyInterfaceBase(node, cid.name)) continue;
                 const implements_source_t = self.class_instance_types.get(cid.name) orelse instance_t;
                 if (try self.reportClassImplementsGenericMethodConstraintMismatches(node, implements_source_t, target_t)) {
                     continue;
@@ -55230,7 +55703,7 @@ pub const Checker = struct {
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
         const has_sections = self.sourceHasVirtualFilenameSections();
         const section = if (has_sections) self.virtualSectionStartForNode(object) else 0;
-        for (self.rootImportDeclsFor(root)) |stmt| {
+        for (self.importDeclsInScope(object, root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (has_sections and self.virtualSectionStartForNode(stmt) != section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -57461,6 +57934,19 @@ pub const Checker = struct {
         return false;
     }
 
+    /// `Symbol.x` for a well-known symbol that another file declares on the
+    /// merged `SymbolConstructor`. The merged value type can lack fragments of
+    /// files that are still being checked; the declaration graph has them all.
+    fn programSymbolConstructorMember(self: *Checker, root: hir_mod.StringId, name: hir_mod.StringId, receiver_t: TypeId, node: NodeId) CheckError!?TypeId {
+        if (!std.mem.eql(u8, self.string_interner.get(root), "Symbol")) return null;
+        const entry = self.declaredGlobalNamespaceType("SymbolConstructor") orelse return null;
+        const member = self.string_interner.get(name);
+        if (!schemaExpressionHasProperty(entry.declaration.body orelse return null, member, 0)) return null;
+        if (self.findVisibleSameNameValueBinding(node, root) != null) return null;
+        if ((try self.lookupObjectMember(receiver_t, name)) != null) return null;
+        return self.wellKnownSymbolType(member);
+    }
+
     fn sourceHasSymbolConstructorMember(self: *Checker, name: hir_mod.StringId) bool {
         const src = self.source orelse return false;
         if (std.mem.indexOf(u8, src, "interface SymbolConstructor") == null) return false;
@@ -57882,9 +58368,12 @@ pub const Checker = struct {
         // Own the child members before any resolution can invalidate the slice.
         var child_by_name: std.AutoHashMapUnmanaged(hir_mod.StringId, types.ObjectMember) = .empty;
         defer child_by_name.deinit(self.gpa);
+        var owned_child_members: std.ArrayListUnmanaged(types.ObjectMember) = .empty;
+        defer owned_child_members.deinit(self.gpa);
         for (child_members) |member| {
             if (own_member_names.contains(member.name)) {
                 try child_by_name.put(self.gpa, member.name, member);
+                try owned_child_members.append(self.gpa, member);
             }
         }
         if (child_by_name.count() == 0) return false;
@@ -57944,7 +58433,9 @@ pub const Checker = struct {
                     self.heritageAssignable(cm.type, parent_compare_t) catch false
                 else
                     try self.heritageMemberAssignable(cm.type, parent_compare_t);
-                if (!assignable) {
+                if (!assignable and !(both_methods and
+                    try self.classOverloadSetRelated(child_node, owned_child_members.items, parent_members, pm.name, receiver_t)))
+                {
                     // Use the source-written form for the property name so
                     // string-literal keys (`'2.0'`) and computed keys keep
                     // their original quoting / bracketing in TS2416 prose --
@@ -59890,7 +60381,19 @@ pub const Checker = struct {
         return self.heritageAssignableDepth(source, target, 0);
     }
 
-    fn heritageAssignableDepth(self: *Checker, source: TypeId, target: TypeId, depth: u8) anyerror!bool {
+    /// An instance of an interface that several files declare has the members
+    /// of every declaration, also where this file saw only one of them.
+    fn heritageOperand(self: *Checker, t: TypeId) CheckError!TypeId {
+        if (self.program_global_types.len == 0 or t >= self.interner.pool.typeCount()) return t;
+        const flags = self.interner.pool.flagsOf(t);
+        if (!flags.is_object_type or flags.is_union or flags.is_intersection or flags.is_instantiation or flags.is_keyof) return t;
+        return self.mergedProgramGenericInstance(t);
+    }
+
+    fn heritageAssignableDepth(self: *Checker, raw_source: TypeId, raw_target: TypeId, depth: u8) anyerror!bool {
+        if (raw_source == raw_target) return true;
+        const source = try self.heritageOperand(raw_source);
+        const target = try self.heritageOperand(raw_target);
         if (source == target) return true;
         // `unknown` is the safe top type: every source, including an
         // unconstrained type parameter, is assignable to it. Keep this ahead
@@ -59964,6 +60467,18 @@ pub const Checker = struct {
             if (constraint == source) return false;
             return self.heritageAssignableDepth(constraint, target, depth + 1);
         }
+        // An intersection is assignable when one of its parts is. An interface
+        // that several files declare is one, and its base is among the parts.
+        if (source < self.interner.pool.typeCount() and
+            self.interner.pool.flagsOf(source).is_intersection and
+            !self.interner.pool.flagsOf(source).is_union)
+        {
+            const parts = try self.gpa.dupe(TypeId, self.interner.intersectionMembers(source));
+            defer self.gpa.free(parts);
+            for (parts) |part| {
+                if (part != source and try self.heritageAssignableDepth(part, target, depth + 1)) return true;
+            }
+        }
         if (source < self.interner.pool.typeCount() and
             target < self.interner.pool.typeCount() and
             self.interner.pool.flagsOf(source).is_object_type and
@@ -60025,12 +60540,24 @@ pub const Checker = struct {
                 };
                 if (!target_member.is_optional and member.is_optional) return false;
                 if (!try self.heritageAssignableDepth(member.type, target_member.type, depth + 1)) {
-                    return false;
+                    // Method parameters relate in either direction, also when
+                    // the method declares type parameters of its own.
+                    if (target_member.is_method and try self.heritageMemberRelated(member, target_member)) continue;
+                    if (!target_member.is_method or
+                        !self.interner.isSignature(member.type) or
+                        !self.interner.isSignature(target_member.type) or
+                        self.methodOverrideHasExtraRequiredParams(member.type, target_member.type) or
+                        !try self.methodOverrideAssignable(member.type, target_member.type)) return false;
                 }
             }
             return true;
         }
-        if (self.containsFreeTypeParameter(target) and
+        // A generic reference shows only its arguments here. Its members can
+        // hold type parameters of their own, so the relation has to expand it.
+        const source_is_reference = source < self.interner.pool.typeCount() and
+            self.interner.pool.flagsOf(source).is_instantiation;
+        if (!source_is_reference and
+            self.containsFreeTypeParameter(target) and
             !self.containsFreeTypeParameter(source) and
             !self.sourceMayAssignToFreeTargetDuringHeritage(source))
         {
@@ -66303,7 +66830,7 @@ pub const Checker = struct {
     }
 
     fn virtualBareModuleDeclarationFilename(self: *Checker, spec: []const u8) CheckError!?[]u8 {
-        if (std.mem.startsWith(u8, spec, ".")) return null;
+        if (!self.sourceHasVirtualFilenameSections() or std.mem.startsWith(u8, spec, ".")) return null;
         const slash = packageNameEnd(spec);
         const package_name = spec[0..slash];
         const subpath = if (slash < spec.len) spec[slash + 1 ..] else "";
@@ -66677,6 +67204,7 @@ pub const Checker = struct {
     }
 
     fn virtualSourceHasFilename(self: *Checker, wanted: []const u8) bool {
+        if (!self.sourceHasVirtualFilenameSections()) return false;
         const src = self.source orelse return false;
         var lines = std.mem.splitScalar(u8, src, '\n');
         while (lines.next()) |raw| {
@@ -66830,7 +67358,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
         const section = self.virtualSectionStartForNode(anchor);
-        for (self.rootImportDeclsFor(root)) |raw| {
+        for (self.importDeclsInScope(anchor, root)) |raw| {
             if (self.virtualSectionStartForNode(raw) != section or self.hir.kindOf(raw) != .import_decl) continue;
             const imp = hir_mod.importOf(self.hir, raw);
             for (hir_mod.importNamed(self.hir, raw)) |import_spec_node| {
@@ -67174,6 +67702,8 @@ pub const Checker = struct {
         if (self.importEqualsAliasDeclaredBefore(node, root_name)) return;
         if (try self.moduleNamespaceTypeForLocalImport(root_name, node)) |_| return;
         const root_text = self.string_interner.get(root_name);
+        // `import x = globalThis.x` names a member of the global scope.
+        if (std.mem.eql(u8, root_text, "globalThis")) return;
         if (try self.localImportModuleInfo(root_name, node)) |import| {
             // An imported root is only at fault when the module is known to
             // export something under that name that is not a namespace. An
@@ -67187,10 +67717,13 @@ pub const Checker = struct {
             if (!info.exported_type and !info.exported_value) return;
             if (info.exported_type) {
                 const text = self.string_interner.get(r.name);
+                // The property suggestion needs a property of that name.
+                const names_property = qualifiers.len == 1 and
+                    try self.programExportedTypeHasProperty(import.import_node, spec, self.string_interner.get(exported), text);
                 try self.diagnostics.append(self.gpa, .{
                     .node = imp.import_equals,
-                    .code = if (info.exported_value or qualifiers.len != 1) TsCodes.type_used_as_namespace else TsCodes.cannot_access_type_as_namespace,
-                    .message = if (info.exported_value or qualifiers.len != 1)
+                    .code = if (!names_property) TsCodes.type_used_as_namespace else TsCodes.cannot_access_type_as_namespace,
+                    .message = if (!names_property)
                         try std.fmt.allocPrint(self.diag_arena.allocator(), "'{s}' only refers to a type, but is being used as a namespace here.", .{root_text})
                     else
                         try std.fmt.allocPrint(self.diag_arena.allocator(), "Cannot access '{s}.{s}' because '{s}' is a type, but not a namespace. Did you mean to retrieve the type of the property '{s}' in '{s}' with '{s}[\"{s}\"]'?", .{ root_text, text, root_text, text, root_text, root_text, text }),
@@ -67218,7 +67751,7 @@ pub const Checker = struct {
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
         const section = self.virtualSectionStartForNode(node);
         const node_start = self.hir.spanOf(node).start;
-        for (self.rootImportDeclsFor(root)) |stmt| {
+        for (self.importDeclsInScope(node, root)) |stmt| {
             if (self.virtualSectionStartForNode(stmt) != section) continue;
             if (self.hir.spanOf(stmt).start >= node_start) continue;
             if (self.hir.kindOf(stmt) != .import_decl) continue;
@@ -67303,7 +67836,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
         const section = self.virtualSectionStartForNode(anchor);
-        for (self.rootImportDeclsFor(root)) |stmt| {
+        for (self.importDeclsInScope(anchor, root)) |stmt| {
             if (self.virtualSectionStartForNode(stmt) != section) continue;
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -67724,8 +68257,22 @@ pub const Checker = struct {
                 // Fixes builtin-corpus `09-import` (`import { foo } from "./bar"`).
                 continue;
             }
+            if (self.programAmbientModuleHasNamespaceAlias(spec, sp.imported)) continue;
             try self.reportMissingModuleExport(node, spec, spec_node, sp, external_info);
         }
+    }
+
+    /// Whether `declare module "spec"` holds `export import Name = Target`.
+    /// The alias is an export even though its target is not followed.
+    fn programAmbientModuleHasNamespaceAlias(self: *Checker, spec: []const u8, name: hir_mod.StringId) bool {
+        const text = self.string_interner.get(name);
+        for (self.program_ambient_modules) |module| {
+            if (!std.mem.eql(u8, module.specifier, spec)) continue;
+            for (module.members) |member| {
+                if (member.is_alias and member.path.len == 0 and std.mem.eql(u8, member.name, text)) return true;
+            }
+        }
+        return false;
     }
 
     /// tsgo's `errorNoModuleMemberSymbol`: a similarly spelled export first,
@@ -67840,7 +68387,7 @@ pub const Checker = struct {
         if (self.localRuntimeDeclarationExistsInSection(node, name)) return;
         const root = self.rootBlockFor(node);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return;
-        for (self.rootImportDeclsFor(root)) |stmt| {
+        for (self.importDeclsInScope(node, root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
             var type_only = imp.is_type_only;
@@ -69280,7 +69827,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
         const anchor_section = self.virtualSectionStartForNode(anchor);
-        for (self.rootImportDeclsFor(root)) |stmt| {
+        for (self.importDeclsInScope(anchor, root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (self.virtualSectionStartForNode(stmt) != anchor_section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -69498,7 +70045,7 @@ pub const Checker = struct {
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
         const has_sections = self.sourceHasVirtualFilenameSections();
         const anchor_section = if (has_sections) self.virtualSectionStartForNode(anchor) else 0;
-        for (self.rootImportDeclsFor(root)) |stmt| {
+        for (self.importDeclsInScope(anchor, root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (has_sections and self.virtualSectionStartForNode(stmt) != anchor_section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -69723,9 +70270,14 @@ pub const Checker = struct {
         }
         if (self.program_ambient_module_interface_exports.len == 0) return null;
         const name_text = self.string_interner.get(name);
-        for (self.program_ambient_module_interface_exports) |exported| {
+        for (self.program_ambient_module_interface_exports, 0..) |exported, index| {
             if (!self.moduleNameMatchesSpecifier(exported.specifier, spec)) continue;
             if (!std.mem.eql(u8, exported.name, name_text)) continue;
+            // Several blocks can each declare part of the interface.
+            const is_merged = for (self.program_ambient_module_interface_exports[index + 1 ..]) |other| {
+                if (std.mem.eql(u8, other.name, name_text) and self.moduleNameMatchesSpecifier(other.specifier, spec)) break true;
+            } else false;
+            if (exported.is_partial or is_merged) return types.Primitive.any;
             var members: std.ArrayListUnmanaged(types.ObjectMember) = .empty;
             defer members.deinit(self.gpa);
             for (exported.members) |m| {
@@ -70191,7 +70743,7 @@ pub const Checker = struct {
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
         const has_sections = self.sourceHasVirtualFilenameSections();
         const anchor_section = if (has_sections) self.virtualSectionStartForNode(anchor) else 0;
-        for (self.rootImportDeclsFor(root)) |stmt| {
+        for (self.importDeclsInScope(anchor, root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (has_sections and self.virtualSectionStartForNode(stmt) != anchor_section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -70345,7 +70897,7 @@ pub const Checker = struct {
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
         const has_sections = self.sourceHasVirtualFilenameSections();
         const anchor_section = if (has_sections) self.virtualSectionStartForNode(anchor) else 0;
-        for (self.rootImportDeclsFor(root)) |stmt| {
+        for (self.importDeclsInScope(anchor, root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (has_sections and self.virtualSectionStartForNode(stmt) != anchor_section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -70423,7 +70975,7 @@ pub const Checker = struct {
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
         const has_sections = self.sourceHasVirtualFilenameSections();
         const anchor_section = if (has_sections) self.virtualSectionStartForNode(anchor) else 0;
-        for (self.rootImportDeclsFor(root)) |stmt| {
+        for (self.importDeclsInScope(anchor, root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (has_sections and self.virtualSectionStartForNode(stmt) != anchor_section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -70594,7 +71146,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(object);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
         const section = if (self.sourceHasVirtualFilenameSections()) self.virtualSectionStartForNode(object) else 0;
-        for (self.rootImportDeclsFor(root)) |statement| {
+        for (self.importDeclsInScope(object, root)) |statement| {
             if (self.sourceHasVirtualFilenameSections() and
                 self.virtualSectionStartForNode(statement) != section) continue;
             if (self.hir.kindOf(statement) != .import_decl or !self.importDeclIsRequireAssignment(statement)) continue;
@@ -71577,7 +72129,7 @@ pub const Checker = struct {
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
         const has_sections = self.sourceHasVirtualFilenameSections();
         const anchor_section = if (has_sections) self.virtualSectionStartForNode(object_node) else 0;
-        for (self.rootImportDeclsFor(root)) |stmt| {
+        for (self.importDeclsInScope(object_node, root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (has_sections and self.virtualSectionStartForNode(stmt) != anchor_section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -71597,7 +72149,7 @@ pub const Checker = struct {
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
         const has_sections = self.sourceHasVirtualFilenameSections();
         const anchor_section = if (has_sections) self.virtualSectionStartForNode(object_node) else 0;
-        for (self.rootImportDeclsFor(root)) |stmt| {
+        for (self.importDeclsInScope(object_node, root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (has_sections and self.virtualSectionStartForNode(stmt) != anchor_section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -71621,7 +72173,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
         const anchor_section = if (self.sourceHasVirtualFilenameSections()) self.virtualSectionStartForNode(anchor) else 0;
-        for (self.rootImportDeclsFor(root)) |stmt| {
+        for (self.importDeclsInScope(anchor, root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (self.sourceHasVirtualFilenameSections() and self.virtualSectionStartForNode(stmt) != anchor_section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -71649,7 +72201,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
         const anchor_section = if (self.sourceHasVirtualFilenameSections()) self.virtualSectionStartForNode(anchor) else 0;
-        for (self.rootImportDeclsFor(root)) |stmt| {
+        for (self.importDeclsInScope(anchor, root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (self.sourceHasVirtualFilenameSections() and self.virtualSectionStartForNode(stmt) != anchor_section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -71843,7 +72395,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
         const anchor_section = if (self.sourceHasVirtualFilenameSections()) self.virtualSectionStartForNode(anchor) else 0;
-        for (self.rootImportDeclsFor(root)) |stmt| {
+        for (self.importDeclsInScope(anchor, root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (self.sourceHasVirtualFilenameSections() and self.virtualSectionStartForNode(stmt) != anchor_section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -71865,7 +72417,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
         const section = if (self.sourceHasVirtualFilenameSections()) self.virtualSectionStartForNode(anchor) else 0;
-        for (self.rootImportDeclsFor(root)) |stmt| {
+        for (self.importDeclsInScope(anchor, root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (self.sourceHasVirtualFilenameSections() and self.virtualSectionStartForNode(stmt) != section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -71896,7 +72448,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
         const section = self.virtualSectionStartForNode(anchor);
-        for (self.rootImportDeclsFor(root)) |stmt| {
+        for (self.importDeclsInScope(anchor, root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl or self.virtualSectionStartForNode(stmt) != section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
             if (self.importDeclIsRequireAssignment(stmt) or imp.default_binding == hir_mod.none_node_id or
@@ -72225,7 +72777,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
         const anchor_section = if (self.sourceHasVirtualFilenameSections()) self.virtualSectionStartForNode(anchor) else 0;
-        for (hir_mod.blockStmts(self.hir, root)) |raw| {
+        for (self.importDeclsInScope(anchor, root)) |raw| {
             const stmt = self.unwrapExportDecl(raw);
             if (stmt == hir_mod.none_node_id or self.hir.kindOf(stmt) != .import_decl) continue;
             if (self.sourceHasVirtualFilenameSections() and self.virtualSectionStartForNode(stmt) != anchor_section) continue;
@@ -72262,7 +72814,7 @@ pub const Checker = struct {
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
         const has_sections = self.sourceHasVirtualFilenameSections();
         const section = if (has_sections) self.virtualSectionStartForNode(anchor) else 0;
-        for (self.rootImportDeclsFor(root)) |statement| {
+        for (self.importDeclsInScope(anchor, root)) |statement| {
             if (self.hir.kindOf(statement) != .import_decl) continue;
             if (has_sections and self.virtualSectionStartForNode(statement) != section) continue;
             if (self.importDeclBindsLocal(statement, local_name)) return true;
@@ -72275,7 +72827,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
         const section = self.virtualSectionStartForNode(anchor);
-        for (self.rootImportDeclsFor(root)) |stmt| {
+        for (self.importDeclsInScope(anchor, root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (self.virtualSectionStartForNode(stmt) != section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -75133,7 +75685,7 @@ pub const Checker = struct {
                 // where the derived interface's narrower `()` return
                 // is intentional and tsc emits nothing.
                 if (self.syntheticSignatureMemberName(pm.name)) continue;
-                if (try self.overloadSetMemberRelated(stable_child_members, stable_parent_members, pm)) continue;
+                if (try self.overloadSetMemberRelated(node, stable_child_members, stable_parent_members, pm)) continue;
                 for (stable_child_members) |cm| {
                     if (cm.name != pm.name) continue;
                     const cm_flags = self.interner.pool.flagsOf(cm.type);
@@ -75150,6 +75702,17 @@ pub const Checker = struct {
                     }
                     const optional_ok = pm.is_optional or !cm.is_optional;
                     if (optional_ok and self.interfaceSelfTypeMemberOverride(node, ext_node, cm, pm)) break;
+                    if (optional_ok and try self.interfaceSelfInstanceMemberOverride(node, ext_node, cm, pm)) break;
+                    // The base is related with the derived interface's own
+                    // `this`, which a base from another scope or file does
+                    // not share yet.
+                    if (optional_ok) if (self.interface_this_types.get(node)) |this_t| {
+                        var child = cm;
+                        var parent = pm;
+                        child.type = try self.substitutePolymorphicThisForReceiver(cm.type, this_t);
+                        parent.type = try self.substitutePolymorphicThisForReceiver(pm.type, this_t);
+                        if (parent.type != pm.type and try self.heritageMemberRelated(child, parent)) break;
+                    };
                     if (optional_ok and self.interfaceDeclaredMemberSubtypeOverride(cm, pm)) break;
                     if (optional_ok) {
                         if ((self.heritageGenericInstantiationAssignable(cm.type, pm.type, 0) catch null)) |assignable| {
@@ -75365,6 +75928,74 @@ pub const Checker = struct {
     /// written generic arguments. This is a conservative syntactic proof for
     /// covariant wrapper overrides when structural generic expansion has not
     /// retained enough identity for the relation engine.
+    /// `interface G<T> extends I<T> { m(): G<T> }` where `I<T>.m` returns
+    /// `I<T>`: the members ask again whether `G<T>` extends `I<T>`, which the
+    /// relation takes as given while it is being decided. Unlike the check on
+    /// the written types, this also sees a base member another file declares.
+    fn interfaceSelfInstanceMemberOverride(
+        self: *Checker,
+        interface_node: NodeId,
+        extends_node: NodeId,
+        child_member: types.ObjectMember,
+        parent_member: types.ObjectMember,
+    ) CheckError!bool {
+        if (self.hir.kindOf(interface_node) != .interface_decl) return false;
+        const interface = hir_mod.interfaceOf(self.hir, interface_node);
+        if (interface.name == hir_mod.none_node_id or self.hir.kindOf(interface.name) != .identifier) return false;
+        const parent_name = self.unqualifiedTypeRefName(extends_node) orelse return false;
+        var child_t = child_member.type;
+        var parent_t = parent_member.type;
+        if (self.interner.isSignature(child_t) or self.interner.isSignature(parent_t)) {
+            child_t = (try self.zeroArgSignatureReturnType(child_t)) orelse return false;
+            parent_t = (try self.zeroArgSignatureReturnType(parent_t)) orelse return false;
+        }
+        const child = self.genericInstanceNameAndArgs(child_t) orelse return false;
+        const parent = self.genericInstanceNameAndArgs(parent_t) orelse return false;
+        if (child.name != hir_mod.identifierOf(self.hir, interface.name).name or parent.name != parent_name) return false;
+
+        const parameters = self.hir.childSlice(interface.type_params_start, interface.type_params_len);
+        if (parameters.len != child.args.len) return false;
+        for (parameters, child.args) |parameter, argument| {
+            if (self.hir.kindOf(parameter) != .type_parameter or !self.interner.isDirectTypeParameter(argument)) return false;
+            if (self.typeParameterName(argument) != hir_mod.typeParameterOf(self.hir, parameter).name) return false;
+        }
+        const base_arguments = hir_mod.typeRefArgs(self.hir, extends_node);
+        if (base_arguments.len != parent.args.len) return false;
+        // Lowering an argument can move the pool that `parent.args` points into.
+        const parent_args = try self.gpa.dupe(TypeId, parent.args);
+        defer self.gpa.free(parent_args);
+        for (base_arguments, parent_args) |node, argument| {
+            const written = try self.lowererLowerWithTypeParams(node);
+            if (written == argument) continue;
+            if (!self.interner.isDirectTypeParameter(written) or !self.interner.isDirectTypeParameter(argument) or
+                self.typeParameterName(written) != self.typeParameterName(argument)) return false;
+        }
+        return true;
+    }
+
+    const GenericInstance = struct { name: hir_mod.StringId, args: []const TypeId };
+
+    /// The declared name and type arguments of a generic interface instance,
+    /// whether or not it has been expanded.
+    fn genericInstanceNameAndArgs(self: *Checker, t: TypeId) ?GenericInstance {
+        if (t >= self.interner.pool.typeCount()) return null;
+        const flags = self.interner.pool.flagsOf(t);
+        if (flags.is_union or flags.is_keyof) return null;
+        if (flags.is_instantiation and !flags.is_intersection) {
+            const instance = self.interner.pool.instantiation_payloads.items[self.interner.pool.payloadOf(t)];
+            const definition = self.interner.genericDefinition(instance.origin) orelse return null;
+            if (definition.name == 0) return null;
+            return .{
+                .name = definition.name,
+                .args = self.interner.pool.type_arg_pool.items[instance.args_start..][0..instance.args_len],
+            };
+        }
+        return .{
+            .name = self.substituted_interface_display_names.get(t) orelse return null,
+            .args = self.substituted_interface_display_args.get(t) orelse return null,
+        };
+    }
+
     fn interfaceDeclaredMemberSubtypeOverride(
         self: *Checker,
         child_member: types.ObjectMember,
@@ -75722,10 +76353,17 @@ pub const Checker = struct {
         const right_members = right_alloc orelse right_local[0..raw_right.len];
         @memcpy(right_members, raw_right);
 
-        for (left_members) |left_member| {
-            if (self.syntheticSignatureMemberName(left_member.name)) continue;
-            for (right_members) |right_member| {
-                if (right_member.name != left_member.name) continue;
+        // Both bases are read with the derived interface's `this`, so two
+        // methods that return `this` are identical.
+        const derived_this = self.interface_this_types.get(child_node) orelse left_t;
+        for (left_members) |declared_left| {
+            if (self.syntheticSignatureMemberName(declared_left.name)) continue;
+            for (right_members) |declared_right| {
+                if (declared_right.name != declared_left.name) continue;
+                var left_member = declared_left;
+                var right_member = declared_right;
+                left_member.type = try self.substitutePolymorphicThisForReceiver(declared_left.type, derived_this);
+                right_member.type = try self.substitutePolymorphicThisForReceiver(declared_right.type, derived_this);
                 const left_flags = self.interner.pool.flagsOf(left_member.type);
                 const right_flags = self.interner.pool.flagsOf(right_member.type);
                 if (left_flags.is_signature != right_flags.is_signature) continue;
@@ -75833,32 +76471,137 @@ pub const Checker = struct {
     /// only ever consult the first one.
     fn overloadSetMemberRelated(
         self: *Checker,
+        interface_node: NodeId,
         child_members: []const types.ObjectMember,
         parent_members: []const types.ObjectMember,
         parent: types.ObjectMember,
     ) CheckError!bool {
-        if (!self.interner.isSignature(parent.type)) return false;
-        var child_count: usize = 0;
+        var children: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer children.deinit(self.gpa);
         for (child_members) |member| {
-            if (member.name != parent.name) continue;
-            if (!self.interner.isSignature(member.type)) return false;
-            child_count += 1;
+            if (member.name == parent.name and !try self.appendOverloadSignatures(member.type, &children)) return false;
         }
-        if (child_count == 0) return false;
+        var parents: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer parents.deinit(self.gpa);
+        if (!try self.appendOverloadSignatures(parent.type, &parents)) return false;
+        if (children.items.len == 0) return false;
         var parent_count: usize = 0;
         for (parent_members) |member| {
             if (member.name == parent.name) parent_count += 1;
         }
-        if (child_count == 1 and parent_count == 1) return false;
-        var erased_parent = parent;
-        erased_parent.type = self.engine.eraseSignatureTypeParameters(parent.type) catch return error.OutOfMemory;
-        for (child_members) |member| {
-            if (member.name != parent.name) continue;
-            var erased_child = member;
-            erased_child.type = self.engine.eraseSignatureTypeParameters(member.type) catch return error.OutOfMemory;
-            if (try self.heritageMemberRelated(erased_child, erased_parent)) return true;
+        if (children.items.len == 1 and parent_count == 1 and parents.items.len == 1) return false;
+        // The base is related with the derived interface's own `this`
+        // argument, so a base overload returning `this` means the same
+        // receiver as the overload that redeclares it.
+        const receiver = self.interface_this_types.get(interface_node);
+        for ([_][]TypeId{ children.items, parents.items }) |signatures| {
+            for (signatures) |*signature| {
+                if (receiver) |this_t| signature.* = try self.substitutePolymorphicThisForReceiver(signature.*, this_t);
+                signature.* = self.engine.eraseSignatureTypeParameters(signature.*) catch return error.OutOfMemory;
+            }
         }
-        return false;
+        var erased_parent = parent;
+        var erased_child = for (child_members) |member| {
+            if (member.name == parent.name) break member;
+        } else return false;
+        for (parents.items) |parent_signature| {
+            erased_parent.type = parent_signature;
+            for (children.items) |child_signature| {
+                erased_child.type = child_signature;
+                if (try self.heritageMemberRelated(erased_child, erased_parent)) break;
+            } else return false;
+        }
+        return true;
+    }
+
+    /// The signatures of one overloaded member, which holds a single
+    /// signature, the intersection of all of them, or an object with one call
+    /// signature for each.
+    fn appendOverloadSignatures(self: *Checker, t: TypeId, out: *std.ArrayListUnmanaged(TypeId)) CheckError!bool {
+        if (self.interner.isSignature(t)) {
+            try out.append(self.gpa, t);
+            return true;
+        }
+        if (t >= self.interner.pool.typeCount()) return false;
+        const flags = self.interner.pool.flagsOf(t);
+        if (flags.is_union) return false;
+        if (!flags.is_intersection) return false;
+        // An imported base class keeps the overloads it adds beside the set it
+        // inherits, so one member may itself be an overload set.
+        for (self.interner.intersectionMembers(t)) |member| {
+            if (!try self.appendOverloadSignatures(member, out)) return false;
+        }
+        return true;
+    }
+
+    /// The overload signatures the class body declares for `name`. The
+    /// instance shape keeps one of them. A single declaration is not a set.
+    fn appendDeclaredClassOverloads(self: *Checker, class_node: NodeId, name: hir_mod.StringId, out: *std.ArrayListUnmanaged(TypeId)) CheckError!bool {
+        const kind = self.hir.kindOf(class_node);
+        if (kind != .class_decl and kind != .class_expr) return false;
+        for (hir_mod.classMembers(self.hir, class_node)) |member| {
+            var function = member;
+            var key: ?NodeId = null;
+            if (self.hir.kindOf(member) == .object_property) {
+                const property = hir_mod.objectPropertyOf(self.hir, member);
+                if (property.is_static or property.value == hir_mod.none_node_id) continue;
+                function = property.value;
+                key = property.key;
+            }
+            const function_kind = self.hir.kindOf(function);
+            if (function_kind != .fn_decl and function_kind != .fn_expr) continue;
+            const payload = hir_mod.fnDeclOf(self.hir, function);
+            if (payload.flags.is_static or payload.flags.is_constructor or payload.body != hir_mod.none_node_id) continue;
+            if ((self.classMemberNameFromFunctionName(key orelse payload.name) catch null) != name) continue;
+            const signature = self.hir.typeOf(function);
+            if (!self.interner.isSignature(signature)) return false;
+            try out.append(self.gpa, signature);
+        }
+        return out.items.len > 1;
+    }
+
+    /// The class form of `overloadSetMemberRelated`: every overload of the
+    /// base method needs one related overload in the derived class.
+    fn classOverloadSetRelated(
+        self: *Checker,
+        child_node: NodeId,
+        child_members: []const types.ObjectMember,
+        parent_members: []const types.ObjectMember,
+        name: hir_mod.StringId,
+        receiver_t: ?TypeId,
+    ) CheckError!bool {
+        var signatures = [_]std.ArrayListUnmanaged(TypeId){ .empty, .empty };
+        defer for (&signatures) |*list| list.deinit(self.gpa);
+        var samples: [2]?types.ObjectMember = .{ null, null };
+        for ([_][]const types.ObjectMember{ child_members, parent_members }, &signatures, &samples) |members, *list, *sample| {
+            for (members) |member| {
+                if (member.name != name) continue;
+                if (!member.is_method or !try self.appendOverloadSignatures(member.type, list)) return false;
+                if (sample.* == null) sample.* = member;
+            }
+            if (list == &signatures[0]) {
+                var declared: std.ArrayListUnmanaged(TypeId) = .empty;
+                defer declared.deinit(self.gpa);
+                if (try self.appendDeclaredClassOverloads(child_node, name, &declared)) {
+                    std.mem.swap(std.ArrayListUnmanaged(TypeId), list, &declared);
+                }
+            }
+            for (list.items) |*signature| {
+                if (receiver_t) |receiver| signature.* = try self.substitutePolymorphicThisForReceiver(signature.*, receiver);
+                signature.* = self.engine.eraseSignatureTypeParameters(signature.*) catch return error.OutOfMemory;
+            }
+        }
+        var child = samples[0] orelse return false;
+        var parent = samples[1] orelse return false;
+        if (signatures[0].items.len + signatures[1].items.len < 3) return false;
+        for (signatures[1].items) |parent_signature| {
+            parent.type = parent_signature;
+            for (signatures[0].items) |child_signature| {
+                child.type = child_signature;
+                if (try self.heritageMemberRelated(child, parent)) break;
+            } else return false;
+        }
+        return true;
     }
 
     fn heritageMemberRelated(self: *Checker, child: types.ObjectMember, parent: types.ObjectMember) CheckError!bool {
@@ -77391,6 +78134,8 @@ pub const Checker = struct {
                 parent_t;
             try self.appendInheritedInterfaceMembers(member_parent, &child_names, &inherited_names, &inherited);
             self.inheritInterfaceIndexSignatures(parent_t, string_idx, number_idx, symbol_idx);
+            // An `any` base contributes `[x: string]: any`.
+            if (parent_t == types.Primitive.any and string_idx.* == types.Primitive.none) string_idx.* = types.Primitive.any;
         }
         if (inherited.items.len > 0) {
             try child_members.insertSlice(self.gpa, 0, inherited.items);
@@ -78609,7 +79354,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
         const anchor_section = self.virtualSectionStartForNode(anchor);
-        for (self.rootImportDeclsFor(root)) |stmt| {
+        for (self.importDeclsInScope(anchor, root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (self.virtualSectionStartForNode(stmt) != anchor_section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -79274,7 +80019,7 @@ pub const Checker = struct {
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
         const has_sections = self.sourceHasVirtualFilenameSections();
         const section = if (has_sections) self.virtualSectionStartForNode(anchor) else 0;
-        for (self.rootImportDeclsFor(root)) |stmt| {
+        for (self.importDeclsInScope(anchor, root)) |stmt| {
             if (has_sections and self.virtualSectionStartForNode(stmt) != section) continue;
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -80540,6 +81285,21 @@ pub const Checker = struct {
         defer if (container_body) {
             _ = self.generic_container_aliases_active.remove(node);
         };
+        // Only top-level aliases are registered ahead of their bodies. Without
+        // an entry, a recursive alias inside a namespace expands itself.
+        if (param_ids.items.len != 0 and ta.name != hir_mod.none_node_id and self.hir.kindOf(ta.name) == .identifier) {
+            const alias_name = hir_mod.identifierOf(self.hir, ta.name).name;
+            if (!self.generic_aliases.contains(alias_name)) {
+                const placeholder_params = try self.gpa.dupe(TypeId, param_ids.items);
+                errdefer self.gpa.free(placeholder_params);
+                try self.generic_aliases.put(self.gpa, alias_name, .{
+                    .params = placeholder_params,
+                    .body = types.Primitive.unknown,
+                    .is_type_alias = true,
+                    .body_node = ta.aliased,
+                });
+            }
+        }
         const body_t = try self.lowererLowerWithTypeParams(ta.aliased);
         if (self.local_alias_definitions.get(node)) |entry| {
             const definition = self.interner.genericDefinition(entry.definition).?;
@@ -81863,6 +82623,8 @@ pub const Checker = struct {
         const type_params = self.hir.childSlice(c.type_params_start, c.type_params_len);
         if (type_params.len > 0) try self.pushNarrowScope();
         defer if (type_params.len > 0) self.popNarrowScope();
+        var class_param_ids: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer class_param_ids.deinit(self.gpa);
         for (type_params) |tp| {
             if (self.hir.kindOf(tp) != .type_parameter) continue;
             const tpp = hir_mod.typeParameterOf(self.hir, tp);
@@ -81870,15 +82632,20 @@ pub const Checker = struct {
                 (self.lowererLowerWithTypeParams(tpp.constraint) catch types.Primitive.unknown)
             else
                 types.Primitive.unknown;
+            const default_t: TypeId = if (tpp.default != hir_mod.none_node_id)
+                (self.lowerTypeParameterDefault(tpp.default) catch types.Primitive.none)
+            else
+                types.Primitive.none;
             const tp_id = self.interner.internFreshTypeParameterWithFlags(
                 tpp.name,
                 constraint,
-                types.Primitive.none,
+                default_t,
                 types.Variance.fromHirBits(tpp.variance),
                 tpp.is_const,
             ) catch return error.OutOfMemory;
             self.hir.setType(tp, tp_id);
             try self.recordNarrow(tpp.name, tp_id);
+            try class_param_ids.append(self.gpa, tp_id);
         }
 
         var instance_members: std.ArrayListUnmanaged(types.ObjectMember) = .empty;
@@ -82067,6 +82834,9 @@ pub const Checker = struct {
             try self.copySignatureParameterMetadata(signature, source_sig);
             break :blk signature;
         } else self.interner.internSignature(&.{}, instance_t, true) catch return error.OutOfMemory;
+        // `typeof C<A>` applies its arguments to this signature, so it is as
+        // generic as the class even before the class is checked.
+        try self.recordGenericSignatureParams(ctor_sig, class_param_ids.items);
         try self.appendOrReplaceObjectMember(&static_members, .{
             .name = construct_name,
             .type = ctor_sig,
@@ -82537,6 +83307,7 @@ pub const Checker = struct {
         // A direct self-reference in a generic alias body is diagnosed as
         // TS2456. TypeScript does not add TS2314 for the same bare node.
         if (supplied == 0 and self.genericAliasReferenceIsDirectCircularBody(node, name)) return false;
+        if (self.programGlobalAcceptsTypeArgCount(node, name, supplied)) return false;
         if (self.genericAliasHasInvalidRangeTypeArgCount(info, supplied)) {
             try self.reportGenericTypeRequiresBetweenArgs(node, name, info);
             return true;
@@ -82956,9 +83727,28 @@ pub const Checker = struct {
         });
     }
 
+    /// Whether the merged global `name` takes `supplied` type arguments. A
+    /// fragment may omit parameters that have defaults, so neither a fragment
+    /// in this file nor one checked provider decides the arity.
+    fn programGlobalAcceptsTypeArgCount(self: *Checker, anchor: NodeId, name: hir_mod.StringId, supplied: usize) bool {
+        if (self.nameHasEnclosingTypeParameter(name, anchor)) return false;
+        const entry = self.declaredGlobalNamespaceType(self.string_interner.get(name)) orelse return false;
+        const parameters = entry.declaration.parameters;
+        if (parameters.len == 0 or supplied > parameters.len) return false;
+        for (parameters[supplied..]) |parameter| if (parameter.default == null) return false;
+        const declaration = self.findVisibleNamedTypeDecl(anchor, name) orelse return true;
+        const position = self.hir.spanOf(declaration).start;
+        for (entry.origins) |origin| {
+            if (origin.position == position and std.mem.eql(u8, origin.path, self.importer_path)) return true;
+        }
+        return false;
+    }
+
     fn typeRefNameAcceptsTypeArgsAt(self: *Checker, anchor: NodeId, name: hir_mod.StringId, raw: []const u8) bool {
         if (self.generic_aliases.contains(name)) return true;
         if (self.visibleTypeDeclarationAcceptsTypeArgsAt(anchor, name)) return true;
+        if (self.hir.kindOf(anchor) == .type_ref and
+            self.programGlobalAcceptsTypeArgCount(anchor, name, hir_mod.typeRefOf(self.hir, anchor).args_len)) return true;
         if (self.findVisibleNamedTypeDecl(anchor, name) == null) {
             if (self.programAmbientMergedClassRoute(name, anchor)) |route| {
                 if (route.declaration.parameters.len != 0) return true;
@@ -84024,6 +84814,9 @@ pub const Checker = struct {
                         if (self.hir.kindOf(decl) != .enum_decl) return decl;
                     }
                 }
+                // An import in this module body hides outer declarations.
+                if (k == .namespace_decl and self.module_import_decls.contains(cur) and
+                    self.moduleBodyImportOf(name, cur) != null) return null;
                 continue;
             }
 
@@ -84125,6 +84918,7 @@ pub const Checker = struct {
                 return;
             }
         }
+        if (try self.importedNameLacksValueOnlyMeaning(type_ref_node, r.name)) return;
         try self.reportCannotFindNamePlainOnce(type_ref_node, r.name);
     }
 
@@ -84133,10 +84927,7 @@ pub const Checker = struct {
         anchor: NodeId,
         name: hir_mod.StringId,
     ) CheckError!?ExternalResolver.ModuleExport {
-        if (self.module) |module| {
-            const symbol = module.root.types.get(name) orelse module.root.values.get(name) orelse return null;
-            if (!symbol.flags.is_import) return null;
-        }
+        if (!self.nameIsImportBindingAt(name, anchor)) return null;
         const imported = (try self.localImportModuleInfo(name, anchor)) orelse return null;
         // A module namespace import does not itself name a type. Named and
         // default imports query the exact exported symbol, including aliases.
@@ -84372,6 +85163,7 @@ pub const Checker = struct {
         }
         if (self.type_names.contains(name)) return true;
         if (self.programGlobalType(name) != null) return true;
+        if (self.programHasGlobalTypeName(name)) return true;
         if (self.generic_aliases.contains(name)) return true;
         if (self.class_instance_types.contains(name)) return true;
         if (self.class_static_types.contains(name)) return true;
@@ -84390,6 +85182,8 @@ pub const Checker = struct {
         // type tables. Heritage resolution must consult that same graph or it
         // reports TS2304 even though lowering successfully inherits members.
         if (try self.programExportedTypeForLocal(name, anchor)) |_| return true;
+        if (try self.ambientModuleSiblingType(name, anchor)) |_| return true;
+        if (try self.resolveUnqualifiedImportEqualsTypeRef(anchor, name)) |_| return true;
         if (try self.resolveUnqualifiedNamespaceTypeRef(anchor, name)) |_| return true;
         if (try self.resolveForwardClassInstanceType(anchor, name)) |_| return true;
         if (self.lowerBuiltinObjectType(raw) != null) return true;
@@ -86205,6 +86999,7 @@ pub const Checker = struct {
                 }
                 if (try self.programExportedClassInstanceTypeForImportedName(r.name, type_node)) |instance| return instance;
                 if (try self.programExportedTypeForLocal(r.name, type_node)) |instance| return instance;
+                if (try self.ambientModuleSiblingType(r.name, type_node)) |sibling| return sibling;
                 if (r.qualifier_len == 0 and !self.nameHasEnclosingTypeParameter(r.name, type_node)) {
                     // Resolve lexical namespace members before flat global
                     // generic caches, including members in other fragments.
@@ -87421,7 +88216,7 @@ pub const Checker = struct {
                         if (try self.virtualImportTypeForLocal(name, tt.operand)) |import_t| return import_t;
                     }
                     if (std.mem.startsWith(u8, raw, "Symbol.")) {
-                        return types.Primitive.symbol_t;
+                        return (try self.wellKnownSymbolType(raw["Symbol.".len..])) orelse types.Primitive.symbol_t;
                     }
                     if (std.mem.eql(u8, raw, "string") or
                         std.mem.eql(u8, raw, "number") or
@@ -88297,6 +89092,7 @@ pub const Checker = struct {
         if (self.virtualDefaultImportTypeForLocal(root_name, operand) catch null) |_| return false;
         if (self.globalAugmentedValueType(root_name, operand) catch null) |_| return false;
         if (self.enumDeclForNameAt(root_name, operand) != null) return false;
+        if (self.programDeclaresGlobalValue(root_name)) return false;
         const sp = self.hir.spanOf(operand);
         try self.reportCannotFindNameAtPosOnce(operand, sp.start, root_name);
         return true;
@@ -88487,20 +89283,36 @@ pub const Checker = struct {
     }
 
     fn globalNamespaceDeclaration(self: *Checker, qualified: []const u8) ?ProgramGlobalTypeDeclaration {
+        const entry = self.declaredGlobalNamespaceType(qualified) orelse return null;
+        return if (entry.unmodeled) null else entry;
+    }
+
+    fn declaredGlobalNamespaceType(self: *Checker, qualified: []const u8) ?ProgramGlobalTypeDeclaration {
         for (self.program_global_type_declarations) |entry| {
             if (std.mem.eql(u8, entry.qualified_name, qualified)) return entry;
         }
         return null;
     }
 
+    /// A namespace member declared somewhere in the program whose type cannot
+    /// be shared across files. The name resolves; its type is not known.
+    fn globalNamespaceTypeIsUnmodeled(self: *Checker, path: []const hir_mod.StringId, name: hir_mod.StringId) CheckError!bool {
+        if (path.len == 0 or self.program_global_type_declarations.len == 0) return false;
+        const qualified = try self.globalNamespaceTypeName(path, name);
+        defer self.gpa.free(qualified);
+        const entry = self.declaredGlobalNamespaceType(qualified) orelse return false;
+        return entry.unmodeled;
+    }
+
     fn importedGlobalNamespaceTypeAtPath(self: *Checker, path: []const hir_mod.StringId, name: hir_mod.StringId) CheckError!?TypeId {
         if (self.global_namespace_type_exports.count() == 0 and self.program_global_type_declarations.len == 0) return null;
         const qualified = try self.globalNamespaceTypeName(path, name);
         defer self.gpa.free(qualified);
-        const prepared = self.globalNamespaceDeclaration(qualified);
+        const declared = self.declaredGlobalNamespaceType(qualified);
+        const prepared = if (declared != null and !declared.?.unmodeled) declared else null;
         // A checked fragment is not the whole merged declaration. A complete
         // cross-file interface keeps one source-owned identity in this graph.
-        if (prepared == null or !prepared.?.cross_file_merge) {
+        if (declared == null or !declared.?.cross_file_merge) {
             if (self.string_interner.lookup(qualified)) |key| {
                 if (self.global_namespace_type_exports.get(key)) |checked| return checked;
             }
@@ -88528,7 +89340,7 @@ pub const Checker = struct {
             if (path.items.len == 0) continue;
             const qualified = self.globalNamespaceTypeName(path.items, name) catch return false;
             defer self.gpa.free(qualified);
-            if (self.globalNamespaceDeclaration(qualified) != null) return true;
+            if (self.declaredGlobalNamespaceType(qualified) != null) return true;
             if (self.string_interner.lookup(qualified)) |key| {
                 if (self.global_namespace_type_exports.contains(key)) return true;
             }
@@ -88537,8 +89349,12 @@ pub const Checker = struct {
     }
 
     fn importedGlobalNamespaceType(self: *Checker, anchor: NodeId, path: []const hir_mod.StringId, name: hir_mod.StringId) CheckError!?TypeId {
-        const exported = (try self.importedGlobalNamespaceTypeAtPath(path, name)) orelse return null;
         const nodes = if (self.hir.kindOf(anchor) == .type_ref) hir_mod.typeRefArgs(self.hir, anchor) else &.{};
+        const exported = (try self.importedGlobalNamespaceTypeAtPath(path, name)) orelse {
+            if (!try self.globalNamespaceTypeIsUnmodeled(path, name)) return null;
+            for (nodes) |node| _ = try self.lowererLowerWithTypeParams(node);
+            return types.Primitive.any;
+        };
         const definition = self.interner.genericDefinition(exported) orelse {
             if (nodes.len != 0) {
                 const message = try std.fmt.allocPrint(self.diag_arena.allocator(), "Type '{s}' is not generic.", .{self.string_interner.get(name)});
@@ -88593,6 +89409,11 @@ pub const Checker = struct {
     }
 
     fn resolveQualifiedTypeRef(self: *Checker, type_node: NodeId) CheckError!?TypeId {
+        if (try self.resolveLexicalQualifiedTypeRef(type_node)) |t| return t;
+        return self.ambientModuleQualifiedType(type_node);
+    }
+
+    fn resolveLexicalQualifiedTypeRef(self: *Checker, type_node: NodeId) CheckError!?TypeId {
         const r = hir_mod.typeRefOf(self.hir, type_node);
         const qualifiers = hir_mod.typeRefQualifier(self.hir, type_node);
         if (qualifiers.len == 0) return null;
@@ -88604,6 +89425,13 @@ pub const Checker = struct {
         }
         if (self.importTypeModuleSpecifier(type_node)) |spec| {
             if (try self.ambientModuleExportTypeByPathForSpec(spec, path.items, r.name)) |t| return t;
+        }
+        // `globalThis.X` names the global `X` past any nearer declaration.
+        if (std.mem.eql(u8, self.string_interner.get(path.items[0]), "globalThis") and
+            !self.programGlobalThisNameIsShadowed(type_node, path.items[0]))
+        {
+            if (path.items.len == 1 and r.args_len == 0) if (self.programGlobalType(r.name)) |t| return t;
+            if (try self.importedGlobalNamespaceType(type_node, path.items[1..], r.name)) |t| return t;
         }
         if (try self.resolveQualifiedImportNamespaceTypeRef(type_node, path.items, r.name)) |t| return t;
         if (try self.umdGlobalNamespaceExportType(type_node, path.items[0], path.items[1..], r.name)) |t| return t;
@@ -89320,7 +90148,7 @@ pub const Checker = struct {
             const has_sections = self.sourceHasVirtualFilenameSections();
             const anchor_section = if (has_sections) self.virtualSectionStartForNode(type_node) else 0;
             if (self.findGlobalAugmentedNamespaceByPath(hir_mod.blockStmts(self.hir, root_block), &one) != null) return true;
-            for (hir_mod.blockStmts(self.hir, root_block)) |stmt| {
+            for (self.importDeclsInScope(type_node, root_block)) |stmt| {
                 if (self.hir.kindOf(stmt) != .import_decl) continue;
                 if (has_sections and self.virtualSectionStartForNode(stmt) != anchor_section) continue;
                 if (self.importDeclBindsLocal(stmt, root_name)) return true;
@@ -89426,6 +90254,9 @@ pub const Checker = struct {
             else
                 self.externalModuleNamedExportRuntimeStatus(type_node, spec, leaf_name);
             if (status == .value) {
+                if (self.externalModuleExportInfo(import_info.import_node, spec, leaf_name)) |facts| {
+                    if (facts.exported_type) return types.Primitive.any;
+                }
                 try self.reportQualifiedValueUsedAsTypeDidYouMeanTypeofOnce(type_node);
                 return @as(?TypeId, try self.diagnosedAnyRecovery(type_node, TsCodes.value_used_as_type_did_you_mean_typeof));
             }
@@ -89529,7 +90360,7 @@ pub const Checker = struct {
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
         const has_sections = self.sourceHasVirtualFilenameSections();
         const anchor_section = if (has_sections) self.virtualSectionStartForNode(anchor) else 0;
-        for (self.rootImportDeclsFor(root)) |stmt| {
+        for (self.importDeclsInScope(anchor, root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (has_sections and self.virtualSectionStartForNode(stmt) != anchor_section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -90237,7 +91068,7 @@ pub const Checker = struct {
                     if (!self.importDeclIsRequireAssignment(stmt)) continue;
                     if (try self.virtualExportAssignmentTargetInstanceType(type_node, imp.module)) |t| return t;
                     if (try self.ambientModuleExportAssignmentTargetType(self.string_interner.get(imp.module))) |t| return t;
-                    return null;
+                    return try self.programExportAssignmentType(stmt, imp.module, type_node);
                 }
                 if (imp.import_equals == hir_mod.none_node_id or self.hir.kindOf(imp.import_equals) != .type_ref) return null;
                 if (try self.reportCircularImportAlias(stmt)) return types.Primitive.any;
@@ -90448,10 +91279,23 @@ pub const Checker = struct {
         return self.findVisibleNamespaceByPath(anchor, &.{name}) != null;
     }
 
+    /// The namespace a dotted name denotes. `declare module "m"` is named by
+    /// its specifier, which no identifier refers to, so it never matches.
     fn findNamespaceByPath(
         self: *Checker,
         stmts: []const NodeId,
         path: []const hir_mod.StringId,
+    ) ?NodeId {
+        return self.findNamespaceByPathMode(stmts, path, false);
+    }
+
+    /// `through_modules` also enters quoted modules, for a path whose leading
+    /// segments are the enclosing declarations of the reference itself.
+    fn findNamespaceByPathMode(
+        self: *Checker,
+        stmts: []const NodeId,
+        path: []const hir_mod.StringId,
+        through_modules: bool,
     ) ?NodeId {
         if (self.source != null and !self.source_may_have_namespace_declaration) return null;
         if (path.len == 0) return null;
@@ -90468,9 +91312,10 @@ pub const Checker = struct {
             const ns = hir_mod.namespaceOf(self.hir, node);
             if (ns.name == hir_mod.none_node_id or self.hir.kindOf(ns.name) != .identifier) continue;
             const ns_name = self.string_interner.get(hir_mod.identifierOf(self.hir, ns.name).name);
+            if (ns.is_string_named and !through_modules) continue;
             const consumed = self.namespaceNameConsumesPath(ns_name, path) orelse continue;
             if (consumed == path.len) return node;
-            if (self.findNamespaceByPath(hir_mod.namespaceBody(self.hir, node), path[consumed..])) |nested| {
+            if (self.findNamespaceByPathMode(hir_mod.namespaceBody(self.hir, node), path[consumed..], through_modules)) |nested| {
                 return nested;
             }
         }
@@ -90525,6 +91370,7 @@ pub const Checker = struct {
         for (stmts) |raw| {
             const decl = self.unwrapExportDecl(raw);
             if (decl == hir_mod.none_node_id or self.hir.kindOf(decl) != .namespace_decl) continue;
+            if (hir_mod.namespaceOf(self.hir, decl).is_string_named) continue;
             const decl_name = self.declarationName(decl) orelse continue;
             if (std.mem.indexOfScalar(u8, self.string_interner.get(decl_name), '.') != null) {
                 self.containers_with_dotted_namespace_decls.put(self.gpa, container, {}) catch return;
@@ -90611,7 +91457,7 @@ pub const Checker = struct {
             scratch.clearRetainingCapacity();
             try scratch.appendSlice(self.gpa, enclosing.items[0..prefix_len]);
             try scratch.appendSlice(self.gpa, path);
-            if (self.findNamespaceByPath(root_stmts, scratch.items)) |ns_node| return ns_node;
+            if (self.findNamespaceByPathMode(root_stmts, scratch.items, true)) |ns_node| return ns_node;
         }
         return null;
     }
@@ -91922,11 +92768,22 @@ pub const Checker = struct {
             },
             .fn_type, .constructor_type => {
                 const ft = hir_mod.fnTypeOf(self.hir, node);
+                // The signature's own type parameters shadow the names.
+                var unshadowed: std.AutoHashMapUnmanaged(hir_mod.StringId, void) = .empty;
+                defer unshadowed.deinit(self.gpa);
+                const visible = if (ft.type_params_len == 0) names else blk: {
+                    var it = names.keyIterator();
+                    while (it.next()) |name| try unshadowed.put(self.gpa, name.*, {});
+                    for (self.hir.childSlice(ft.type_params_start, ft.type_params_len)) |parameter| {
+                        if (self.hir.kindOf(parameter) == .type_parameter) _ = unshadowed.remove(hir_mod.typeParameterOf(self.hir, parameter).name);
+                    }
+                    break :blk &unshadowed;
+                };
                 for (self.hir.childSlice(ft.params_start, @intCast(ft.params_len))) |param| {
                     if (self.hir.kindOf(param) != .parameter) continue;
-                    try self.reportBareTypeRefsMatchingNames(hir_mod.parameterOf(self.hir, param).type_annotation, names);
+                    try self.reportBareTypeRefsMatchingNames(hir_mod.parameterOf(self.hir, param).type_annotation, visible);
                 }
-                try self.reportBareTypeRefsMatchingNames(ft.return_type, names);
+                try self.reportBareTypeRefsMatchingNames(ft.return_type, visible);
             },
             .union_type => for (hir_mod.unionTypeMembers(self.hir, node)) |member| try self.reportBareTypeRefsMatchingNames(member, names),
             .intersection_type => for (hir_mod.intersectionTypeMembers(self.hir, node)) |member| try self.reportBareTypeRefsMatchingNames(member, names),
@@ -92272,7 +93129,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
         const anchor_section = self.virtualSectionStartForNode(anchor);
-        for (self.rootImportDeclsFor(root)) |stmt| {
+        for (self.importDeclsInScope(anchor, root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (self.virtualSectionStartForNode(stmt) != anchor_section) continue;
             if (self.importDeclBindsName(stmt, name, false)) return true;
@@ -92566,7 +93423,7 @@ pub const Checker = struct {
                 try self.copyInferSubs(&trial, subs);
                 return true;
             }
-            return check == ext;
+            return self.matchConcreteInferPart(check, ext);
         }
         if (ef.is_intersection and self.containsInferTypeParameter(ext)) {
             // Every constituent of an intersection must match the source.
@@ -92692,8 +93549,16 @@ pub const Checker = struct {
             }
             return true;
         }
-        // Default: identity.
-        return check == ext;
+        return self.matchConcreteInferPart(check, ext);
+    }
+
+    /// A part of the `extends` type that infers nothing still constrains the
+    /// source: `{ r: infer R; v: any }` accepts every type of `v`.
+    fn matchConcreteInferPart(self: *Checker, check: TypeId, ext: TypeId) CheckError!bool {
+        if (check == ext) return true;
+        if (self.containsInferTypeParameter(ext) or self.containsFreeTypeParameter(ext) or
+            self.containsFreeTypeParameter(check)) return false;
+        return self.conditionalExtendsRelation(check, ext);
     }
 
     fn matchTupleInfer(
@@ -107788,7 +108653,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
         const anchor_section = if (self.sourceHasVirtualFilenameSections()) self.virtualSectionStartForNode(anchor) else 0;
-        for (self.rootImportDeclsFor(root)) |stmt| {
+        for (self.importDeclsInScope(anchor, root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (self.sourceHasVirtualFilenameSections() and self.virtualSectionStartForNode(stmt) != anchor_section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -110741,6 +111606,40 @@ pub const Checker = struct {
         try self.reportOnce(arg_node, TsCodes.type_does_not_satisfy_constraint, msg);
     }
 
+    /// Whether the interface `ref` names declares every one of these keys. An
+    /// interface that is still being resolved, or that inherits from another
+    /// file, may not list all of its members in its type yet.
+    fn interfaceRefDeclaresKeys(self: *Checker, ref: NodeId, key_t: TypeId) CheckError!bool {
+        if (key_t >= self.interner.pool.typeCount()) return false;
+        if (self.interner.pool.flagsOf(key_t).is_union) {
+            for (0..self.interner.unionMembers(key_t).len) |index| {
+                if (!try self.interfaceRefDeclaresKeys(ref, self.interner.unionMembers(key_t)[index])) return false;
+            }
+            return true;
+        }
+        const key = self.stringLiteralValueFromType(key_t) orelse return false;
+        return self.interfaceRefDeclaresMember(ref, key, 0);
+    }
+
+    fn interfaceRefDeclaresMember(self: *Checker, ref: NodeId, name: hir_mod.StringId, depth: u8) CheckError!bool {
+        if (depth > 32 or ref == hir_mod.none_node_id or self.hir.kindOf(ref) != .type_ref) return false;
+        const reference = hir_mod.typeRefOf(self.hir, ref);
+        if (reference.qualifier_len == 0 and reference.import_module == null) {
+            if (self.findVisibleNamedTypeDecl(ref, reference.name)) |decl| {
+                if (self.hir.kindOf(decl) != .interface_decl) return false;
+                for (hir_mod.interfaceMembers(self.hir, decl)) |member| {
+                    if (self.hir.kindOf(member) == .interface_member and hir_mod.interfaceMemberOf(self.hir, member).name == name) return true;
+                }
+                for (hir_mod.interfaceExtends(self.hir, decl)) |base| {
+                    if (try self.interfaceRefDeclaresMember(base, name, depth + 1)) return true;
+                }
+                return false;
+            }
+        }
+        const base_t = try self.lowererLowerWithTypeParams(ref);
+        return self.typeIsAnyLike(base_t) or (try self.lookupObjectMember(base_t, name)) != null;
+    }
+
     fn checkBuiltinPickKeyConstraint(
         self: *Checker,
         key_node: NodeId,
@@ -110748,7 +111647,16 @@ pub const Checker = struct {
         key_t: TypeId,
         source_t: TypeId,
     ) CheckError!void {
-        if (self.typeIsAnyLike(key_t) or source_t >= self.interner.pool.typeCount()) return;
+        if (self.typeIsAnyLike(key_t) or self.typeIsAnyLike(source_t) or source_t >= self.interner.pool.typeCount()) return;
+        if (self.keyTypeIndexesObject(key_t, source_t, 0)) return;
+        if (self.declaredTypeParameterConstraintAt(key_node)) |declared| {
+            // A mapped type's key parameter: `[K in keyof T]: Pick<T, K>`.
+            if (self.typeNodeKeyofBaseName(declared.constraint, 0)) |key_base| {
+                if (self.bareTypeNodeName(source_node)) |source_name| {
+                    if (key_base == source_name) return;
+                }
+            }
+        }
         if (self.typeNodeKeyofBaseName(key_node, 0)) |key_base| {
             if (self.bareTypeNodeName(source_node)) |source_name| {
                 if (key_base == source_name) return;
@@ -110768,9 +111676,13 @@ pub const Checker = struct {
                 if (self.typeIsPropertyKeyDomain(constrained_keys, 0)) return;
             }
         }
+        // `K extends keyof T ? Pick<T, K> : never`.
+        if (self.conditionalTrueBranchProvesIndexedKey(key_node, source_node, key_node)) return;
         const allowed = try self.keyofTypeFromOperand(source_t);
+        if (try self.conditionalTrueBranchSatisfiesConstraint(key_node, allowed)) return;
         const checked_key_t = self.typeParameterConstraint(key_t) orelse key_t;
         if (try self.checkerAssignableTo(checked_key_t, allowed)) return;
+        if (try self.interfaceRefDeclaresKeys(source_node, checked_key_t)) return;
         const key_name = (try self.sortedStringLiteralUnionAnnotationText(self.nodeSourceTextOrEmpty(key_node))) orelse
             (try self.allocTypeAnnotationDiagnosticName(key_node, false)) orelse
             try self.typeSyntaxOrDiagnosticName(key_node, key_t);
@@ -119226,7 +120138,7 @@ pub const Checker = struct {
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
         const has_sections = self.sourceHasVirtualFilenameSections();
         const anchor_section = if (has_sections) self.virtualSectionStartForNode(anchor) else 0;
-        for (self.rootImportDeclsFor(root)) |stmt| {
+        for (self.importDeclsInScope(anchor, root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (has_sections and self.virtualSectionStartForNode(stmt) != anchor_section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -123029,7 +123941,15 @@ pub const Checker = struct {
         if (!self.diagnosticExists(node, TsCodes.namespace_no_exported_member)) {
             var namespace: std.ArrayListUnmanaged(u8) = .empty;
             defer namespace.deinit(self.gpa);
-            if (self.programImportTypeModuleSymbolName(spec)) |module_name| {
+            const ambient_owner: ?[]const u8 = if (!self.programAmbientModuleExists(spec)) null else blk: {
+                // `export *` reaches a namespace of another module, and tsc
+                // names the module that declares it.
+                if (qualifiers.len != 0) if (self.programAmbientModuleExportInfo(spec, hir_mod.identifierOf(self.hir, qualifiers[0]).name)) |info| {
+                    if (info.namespace_ambient_module.len != 0) break :blk info.namespace_ambient_module;
+                };
+                break :blk spec;
+            };
+            if (ambient_owner orelse self.programImportTypeModuleSymbolName(spec)) |module_name| {
                 try namespace.append(self.gpa, '"');
                 try namespace.appendSlice(self.gpa, module_name);
                 try namespace.append(self.gpa, '"');
@@ -123172,13 +124092,10 @@ pub const Checker = struct {
         if (self.programAmbientMergedClassRoute(name, anchor)) |route| {
             return self.programDeclarationTypeReference(route.declaration, anchor);
         }
-        if (self.module) |module| {
-            const symbol = module.root.types.get(name) orelse module.root.values.get(name) orelse return null;
-            if (!symbol.flags.is_import) return null;
-        }
+        if (!self.nameIsImportBindingAt(name, anchor)) return null;
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
-        for (self.rootImportDeclsFor(root)) |statement| {
+        for (self.importDeclsInScope(anchor, root)) |statement| {
             if (self.hir.kindOf(statement) != .import_decl) continue;
             const import = hir_mod.importOf(self.hir, statement);
             if (import.default_binding != hir_mod.none_node_id and self.hir.kindOf(import.default_binding) == .identifier and
@@ -123188,6 +124105,43 @@ pub const Checker = struct {
                 const item = hir_mod.importSpecifierOf(self.hir, specifier);
                 if (item.local == name) return self.programExportedTypeForImportPath(statement, import.module, item.imported, anchor);
             }
+        }
+        return null;
+    }
+
+    fn programExportedTypeHasProperty(self: *Checker, import_node: NodeId, specifier: []const u8, exported: []const u8, property: []const u8) CheckError!bool {
+        for (self.program_exported_types) |entry| {
+            if (entry.namespace_path.len != 0 or !std.mem.eql(u8, entry.export_name, exported)) continue;
+            if (!try self.programExportRouteMatches(import_node, specifier, entry.target_path, entry.ambient_module_name)) continue;
+            return schemaExpressionHasProperty(entry.declaration.body orelse return false, property, 0);
+        }
+        return false;
+    }
+
+    fn schemaExpressionHasProperty(expression: *const ProgramClassSchema.Expression, property: []const u8, depth: u8) bool {
+        if (depth == 32) return false;
+        const members = switch (expression.*) {
+            .object => |members| members,
+            .indexed_object => |object| object.members,
+            .intersection => |parts| {
+                for (parts) |part| if (schemaExpressionHasProperty(part, property, depth + 1)) return true;
+                return false;
+            },
+            .reference => |reference| return schemaExpressionHasProperty(reference.declaration.body orelse return false, property, depth + 1),
+            else => return false,
+        };
+        for (members) |member| if (std.mem.eql(u8, member.name, property)) return true;
+        return false;
+    }
+
+    /// The type named by `import X = require("m")` when `m` is declared in
+    /// another file and has an `export =`.
+    fn programExportAssignmentType(self: *Checker, import_node: NodeId, specifier: hir_mod.StringId, anchor: NodeId) CheckError!?TypeId {
+        for (self.program_exported_types) |entry| {
+            if (!std.mem.eql(u8, entry.export_name, export_assignment_route)) continue;
+            if (!try self.programExportRouteMatches(import_node, self.string_interner.get(specifier), entry.target_path, entry.ambient_module_name)) continue;
+            if (entry.contextual_only or entry.projection_only) return types.Primitive.any;
+            return try self.programDeclarationTypeReference(entry.declaration, anchor) orelse types.Primitive.any;
         }
         return null;
     }
@@ -123445,7 +124399,7 @@ pub const Checker = struct {
         if (self.findVisibleNamedTypeDecl(type_node, reference.name) != null) return null;
         const root = self.rootBlockFor(type_node);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
-        for (self.rootImportDeclsFor(root)) |statement| {
+        for (self.importDeclsInScope(type_node, root)) |statement| {
             if (self.hir.kindOf(statement) != .import_decl) continue;
             const import = hir_mod.importOf(self.hir, statement);
             for (hir_mod.importNamed(self.hir, statement)) |specifier| {
@@ -124718,7 +125672,7 @@ pub const Checker = struct {
         }
         const root = self.rootBlockFor(type_node);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
-        for (self.rootImportDeclsFor(root)) |statement| {
+        for (self.importDeclsInScope(type_node, root)) |statement| {
             if (self.hir.kindOf(statement) != .import_decl) continue;
             const import = hir_mod.importOf(self.hir, statement);
             var imported_name: ?hir_mod.StringId = null;
@@ -125179,6 +126133,8 @@ pub const Checker = struct {
         try self.removeProgramEntriesFrom(&self.ordered_overload_types, watermark, true, true);
         try self.removeProgramEntriesFrom(&self.program_definition_classes, watermark, true, false);
         try self.removeProgramEntriesFrom(&self.generic_instances, watermark, true, true);
+        try self.removeProgramEntriesFrom(&self.merged_program_instances, watermark, true, true);
+        self.merged_program_generics.clearRetainingCapacity();
         try self.removeProgramEntriesFrom(&self.generic_instance_origins, watermark, true, true);
 
         var stale_aliases: std.ArrayListUnmanaged(NodeId) = .empty;
@@ -125256,6 +126212,8 @@ pub const Checker = struct {
         self.program_local_class_names.clearRetainingCapacity();
         self.program_local_class_names_built = false;
         self.generic_instances.clearRetainingCapacity();
+        self.merged_program_generics.clearRetainingCapacity();
+        self.merged_program_instances.clearRetainingCapacity();
         self.generic_instance_origins.clearRetainingCapacity();
         self.local_alias_definitions.clearRetainingCapacity();
         self.local_alias_origins.clearRetainingCapacity();
@@ -125509,7 +126467,10 @@ pub const Checker = struct {
     fn resolveGenericType(self: *Checker, t: TypeId) CheckError!TypeId {
         if (t >= self.interner.pool.typeCount()) return t;
         const flags = self.interner.pool.flagsOf(t);
-        if (!flags.is_keyof and !flags.is_instantiation and !flags.is_union and !flags.is_intersection) return t;
+        if (!flags.is_keyof and !flags.is_instantiation and !flags.is_union and !flags.is_intersection) {
+            if (flags.is_object_type and self.program_global_types.len != 0) return self.mergedProgramGenericInstance(t);
+            return t;
+        }
         if (flags.is_union and !flags.is_keyof and !flags.is_instantiation and !flags.is_intersection) {
             // `internUnion` ORs every constituent's flags into the union header
             // and flattens nested unions, so a union lacking these flags has no
@@ -127045,7 +128006,7 @@ pub const Checker = struct {
         if (self.module) |module| {
             if (!self.sourceHasVirtualFilenameSections()) {
                 const symbol = module.root.types.get(local_name) orelse module.root.values.get(local_name);
-                if (symbol == null or !symbol.?.flags.is_import) {
+                if ((symbol == null or !symbol.?.flags.is_import) and self.moduleBodyImportOf(local_name, anchor) == null) {
                     if (!self.program_local_class_names_built) {
                         for (self.program_exported_classes) |class| {
                             if (class.schema != null and std.mem.eql(u8, class.declaration_path, self.importer_path))
@@ -127069,7 +128030,7 @@ pub const Checker = struct {
         }
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
-        for (self.rootImportDeclsFor(root)) |stmt| {
+        for (self.importDeclsInScope(anchor, root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (try self.programExportedClassForImportBinding(stmt, local_name)) |class| {
                 if (try self.programGenericClassReference(class, anchor)) |instance| return instance;
@@ -132238,6 +133199,7 @@ pub const Checker = struct {
                     {
                         break :blk types.Primitive.symbol_t;
                     }
+                    if (try self.programSymbolConstructorMember(obj_id.name, m.name, access_obj_t, node)) |t| break :blk t;
                 }
                 if (try self.checkJsCallableDeclaredInOtherVirtualSectionType(m.object)) |declared_t| {
                     if ((try self.lookupObjectMember(declared_t, m.name)) == null and
@@ -132984,6 +133946,19 @@ pub const Checker = struct {
                             self.uncheckedIndexedAccessResult(obj_t, idx_t, string_index_t),
                             element_is_optional_chain,
                         );
+                    }
+                }
+                if (!self.checking_element_write_target and self.isWellKnownSymbolComputedKey(e.index) and
+                    obj_t < self.interner.pool.typeCount() and self.interner.pool.flagsOf(obj_t).is_object_type)
+                {
+                    if (try self.elementAccessNarrowKey(node)) |key| {
+                        if (self.lookupMemberNarrow(key)) |narrowed_t| {
+                            break :blk try self.optionalChainResult(narrowed_t, element_is_optional_chain);
+                        }
+                    }
+                    const key_t = try self.wellKnownSymbolType(self.string_interner.get(hir_mod.memberOf(self.hir, e.index).name));
+                    if (try self.wellKnownSymbolMemberType(obj_t, key_t.?)) |member_t| {
+                        break :blk try self.optionalChainResult(member_t, element_is_optional_chain);
                     }
                 }
                 if (!self.checking_element_write_target) {
@@ -136689,7 +137664,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(tag);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return;
         const section = self.virtualSectionStartForNode(tag);
-        for (self.rootImportDeclsFor(root)) |stmt| {
+        for (self.importDeclsInScope(tag, root)) |stmt| {
             if (self.virtualSectionStartForNode(stmt) != section or self.hir.kindOf(stmt) != .import_decl) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
             if (imp.is_type_only) continue;
@@ -144167,6 +145142,9 @@ pub const Checker = struct {
             }
         }
         if (self.findVisibleSameNameValueBinding(node, id.name) != null) return null;
+        // An import in scope binds the name; a parameter of some earlier
+        // signature does not.
+        if (self.module != null and self.nameIsImportBindingAt(id.name, node)) return null;
         const nearest_annotation = self.nearestPriorParameterAnnotation(id.name, use_start);
         if (nearest_annotation != hir_mod.none_node_id) {
             return self.lowerActiveValueTypeAnnotation(id.name, nearest_annotation) catch types.Primitive.any;
@@ -148404,7 +149382,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(callee);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
         const section = self.virtualSectionStartForNode(callee);
-        for (self.rootImportDeclsFor(root)) |stmt| {
+        for (self.importDeclsInScope(callee, root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (self.sourceHasVirtualFilenameSections() and self.virtualSectionStartForNode(stmt) != section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -156484,6 +157462,7 @@ pub const Checker = struct {
                     blk_va: {
                         if (visible_annotation_shadowed) break :blk_va null;
                         if (self.findVisibleSameNameValueBinding(node, id.name) != null) break :blk_va null;
+                        if (self.module != null and self.nameIsImportBindingAt(id.name, node)) break :blk_va null;
                         const use_start = self.hir.spanOf(node).start;
                         const nearest_annotation = self.nearestPriorParameterAnnotation(id.name, use_start);
                         if (nearest_annotation != hir_mod.none_node_id) {
@@ -157632,6 +158611,7 @@ pub const Checker = struct {
                 if (self.rootHasVarDeclarationNamed(node, id.name) or self.sourceHasVarDeclarationText(id.name)) return types.Primitive.any;
                 if (self.moduleHasRuntimeNamespacePrefix(module, id.name)) return types.Primitive.any;
                 if (self.identifierNamesEnclosingClassExpression(node, id.name)) return types.Primitive.any;
+                if (self.programDeclaresGlobalValue(id.name)) return self.recordUnmodeledAnyBestEffort(node);
                 if (self.visibleTypeOnlyDeclarationExistsAt(node, id.name)) {
                     self.reportTypeOnlyUsedAsValueWithMappedTypeHintIfNeeded(node, id.name) catch {};
                     return types.Primitive.any;
@@ -165896,6 +166876,9 @@ pub const Checker = struct {
                         const decl_name = self.declarationName(s) orelse continue;
                         considerCandidate(name_str, self.string_interner.get(decl_name), false, in_type_position, &best);
                         if (k == .namespace_decl) considerCandidate(name_str, self.string_interner.get(decl_name), false, in_type_position, &namespace_best);
+                    } else if (in_type_position and (sk == .interface_decl or sk == .type_alias_decl)) {
+                        const decl_name = self.declarationName(s) orelse continue;
+                        considerCandidate(name_str, self.string_interner.get(decl_name), false, in_type_position, &best);
                     }
                 }
             }
@@ -166442,6 +167425,7 @@ pub const Checker = struct {
         // An unresolved-import binding is typed `any` by tsc and is
         // usable as a type — suppress TS2749 for it.
         if (self.nameBoundByUnresolvedImport(node, name)) return;
+        if (try self.importedNameLacksValueOnlyMeaning(node, name)) return;
         if (self.requireSpecifierForLocal(name, node)) |specifier| {
             if (self.external_resolver) |resolver| {
                 const containing = if (self.importer_path.len > 0)
@@ -166460,6 +167444,19 @@ pub const Checker = struct {
 
     /// The exact resolved export establishes a value-only meaning. Import
     /// syntax and opaque type projections cannot override that owner fact.
+    /// Whether an imported name must not be reported as a value used as a
+    /// type: its target has a type meaning, even one this checker cannot
+    /// model, or the import does not resolve and is an error of its own.
+    fn importedNameLacksValueOnlyMeaning(self: *Checker, anchor: NodeId, name: hir_mod.StringId) CheckError!bool {
+        if (!self.nameIsImportBindingAt(name, anchor)) return false;
+        const imported = (try self.localImportModuleInfo(name, anchor)) orelse return false;
+        const exported = imported.exported_root orelse return false;
+        const specifier = self.string_interner.get(imported.specifier);
+        if (self.externalModuleExportInfo(imported.import_node, specifier, exported)) |facts|
+            return facts.exported_type or !facts.exported_value;
+        return !self.sourceHasVirtualFilenameSections() and !std.mem.startsWith(u8, specifier, ".");
+    }
+
     fn reportKnownValueUsedAsTypeOnce(self: *Checker, node: NodeId, name: hir_mod.StringId) !void {
         for (self.diagnostics.items) |d| {
             if (d.node == node and d.code == TsCodes.value_used_as_type_did_you_mean_typeof) return;
@@ -168582,6 +169579,7 @@ pub const Checker = struct {
         }
         const tuple_constraint_chain = try self.typeArgTupleConstraintChain(arg_t, constraint);
         const broad_function_to_call = self.builtinFunctionSourceCannotSatisfyCallTarget(arg_t, constraint);
+        if (try self.conditionalTrueBranchSatisfiesConstraint(arg_node, constraint)) return;
         if (try self.reportTypeParameterArgConstraintMismatch(arg_node, arg_t, constraint)) return;
         if (!broad_function_to_call and
             tuple_constraint_chain.len == 0 and
@@ -169272,6 +170270,27 @@ pub const Checker = struct {
             .chain = chain,
         });
         return true;
+    }
+
+    /// In the true branch of `T extends U ? X : Y`, a reference to `T` is also
+    /// a `U`, whatever `T` was declared to extend.
+    fn conditionalTrueBranchSatisfiesConstraint(self: *Checker, arg_node: NodeId, constraint: TypeId) CheckError!bool {
+        const name = self.bareTypeNodeName(arg_node) orelse return false;
+        var child = arg_node;
+        var current = self.hir.parentOf(arg_node);
+        while (current != hir_mod.none_node_id) : ({
+            child = current;
+            current = self.hir.parentOf(current);
+        }) {
+            if (self.hir.kindOf(current) == .type_alias_decl) return false;
+            if (self.hir.kindOf(current) != .conditional_type) continue;
+            const conditional = hir_mod.conditionalTypeOf(self.hir, current);
+            if (conditional.true_branch != child) continue;
+            if ((self.bareTypeNodeName(conditional.check) orelse continue) != name) continue;
+            const guaranteed = try self.lowererLowerWithTypeParams(conditional.extends);
+            if (try self.checkerAssignableTo(guaranteed, constraint)) return true;
+        }
+        return false;
     }
 
     fn reportTypeParameterArgConstraintMismatch(
@@ -177224,7 +178243,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(object);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
         const section = self.virtualSectionStartForNode(object);
-        for (self.rootImportDeclsFor(root)) |stmt| {
+        for (self.importDeclsInScope(object, root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl or self.virtualSectionStartForNode(stmt) != section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
             const is_require = self.importDeclIsRequireAssignment(stmt) and
@@ -177707,6 +178726,28 @@ pub const Checker = struct {
         // Try to recover the syntactic type-reference name (handles cases
         // where the lowered type is opaque but the source spelled it out).
         return self.implementsClauseSyntacticName(impl_node);
+    }
+
+    /// `class C` merged with `interface C extends Base` where `Base` is
+    /// `any`: every member the class does not declare may be inherited.
+    fn classMergesAnyInterfaceBase(self: *Checker, class_node: NodeId, name: hir_mod.StringId) CheckError!bool {
+        var container = self.hir.parentOf(class_node);
+        if (container != hir_mod.none_node_id and self.hir.kindOf(container) == .export_decl) container = self.hir.parentOf(container);
+        if (container == hir_mod.none_node_id) return false;
+        const statements = switch (self.hir.kindOf(container)) {
+            .namespace_decl => hir_mod.namespaceBody(self.hir, container),
+            .block_stmt => hir_mod.blockStmts(self.hir, container),
+            else => return false,
+        };
+        for (statements) |statement| {
+            const declaration = self.unwrapExportDecl(statement);
+            if (declaration == hir_mod.none_node_id or self.hir.kindOf(declaration) != .interface_decl) continue;
+            if ((self.declarationName(declaration) orelse continue) != name) continue;
+            for (hir_mod.interfaceExtends(self.hir, declaration)) |base| {
+                if (self.typeIsAnyLike(try self.lowererLowerWithTypeParams(base))) return true;
+            }
+        }
+        return false;
     }
 
     fn implementsTargetHasInheritedBaseConflict(self: *Checker, impl_node: NodeId) bool {
@@ -183559,6 +184600,39 @@ pub const Checker = struct {
 
     fn typeIsDirectKeyofOperand(self: *Checker, t: TypeId, operand_t: TypeId) bool {
         return (self.directKeyofOperand(t) orelse return false) == operand_t;
+    }
+
+    /// Whether every value of `key_t` is a key of `object_t`, from the shape
+    /// of the key type alone: `keyof O`, an intersection with `keyof O`, or a
+    /// conditional such as `Extract<keyof A, keyof O>`, whose true branch
+    /// satisfies the type it was tested against.
+    fn keyTypeIndexesObject(self: *Checker, key_t: TypeId, object_t: TypeId, depth: u8) bool {
+        if (depth > 16 or key_t >= self.interner.pool.typeCount()) return false;
+        if (key_t == types.Primitive.never) return true;
+        if (self.directKeyofOperand(key_t)) |operand| return self.typeParameterConstraintChainContains(object_t, operand);
+        const flags = self.interner.pool.flagsOf(key_t);
+        if (flags.is_union) {
+            for (self.interner.unionMembers(key_t)) |member| {
+                if (!self.keyTypeIndexesObject(member, object_t, depth + 1)) return false;
+            }
+            return true;
+        }
+        if (flags.is_intersection) {
+            for (self.interner.intersectionMembers(key_t)) |member| {
+                if (self.keyTypeIndexesObject(member, object_t, depth + 1)) return true;
+            }
+            return false;
+        }
+        if (flags.is_conditional) {
+            const conditional = self.interner.conditionalPayloadOrNull(key_t) orelse return false;
+            if (!self.keyTypeIndexesObject(conditional.false_branch, object_t, depth + 1)) return false;
+            return self.keyTypeIndexesObject(conditional.true_branch, object_t, depth + 1) or
+                (conditional.true_branch == conditional.check_type and
+                    self.keyTypeIndexesObject(conditional.extends_type, object_t, depth + 1));
+        }
+        if (!flags.is_type_parameter) return false;
+        const constraint = self.typeParameterConstraint(key_t) orelse return false;
+        return constraint != key_t and self.keyTypeIndexesObject(constraint, object_t, depth + 1);
     }
 
     fn directKeyofOperand(self: *Checker, t: TypeId) ?TypeId {
@@ -197538,6 +198612,9 @@ pub const Checker = struct {
         if (defer_enclosing_type_parameters and self.indexNodeIsVisibleTypeParameter(index_node)) return;
         if (defer_enclosing_type_parameters and self.typeNodeContainsEnclosingTypeParameter(index_node)) return;
         if (self.indexTypeParameterConstraintIsKeyofObjectSyntax(index_t, object_node)) return;
+        // A mapped type's own check covers its key constraint, so a key whose
+        // constraint has not been resolved yet proves nothing about the access.
+        if (index_t == types.Primitive.unknown and self.indexNodeIsMappedKey(index_node)) return;
         if (self.diagnosticExists(access_node, TsCodes.type_cannot_be_used_to_index_type)) return;
         if (self.conditionalTrueBranchProvesIndexedKey(access_node, object_node, index_node)) return;
         if (try self.conditionalTrueBranchProvesArrayIndex(access_node, object_node, index_t)) return;
@@ -197821,6 +198898,7 @@ pub const Checker = struct {
         index_t: TypeId,
     ) CheckError!bool {
         if (self.genericIndexedSelectorProvesTargetKey(object_node, index_node)) return true;
+        if (self.keyTypeIndexesObject(index_t, object_t, 0)) return true;
         if (self.constrainedKeyofOperand(index_t, 0)) |key_operand| {
             if (self.typeParameterConstraintChainContains(object_t, key_operand)) return true;
         }
@@ -198736,6 +199814,18 @@ pub const Checker = struct {
         return false;
     }
 
+    fn indexNodeIsMappedKey(self: *Checker, index_node: NodeId) bool {
+        const name = self.bareTypeNodeName(index_node) orelse return false;
+        var current = self.hir.parentOf(index_node);
+        while (current != hir_mod.none_node_id) : (current = self.hir.parentOf(current)) {
+            if (self.hir.kindOf(current) != .mapped_type) continue;
+            const parameter = hir_mod.mappedTypeOf(self.hir, current).type_param;
+            if (parameter != hir_mod.none_node_id and self.hir.kindOf(parameter) == .type_parameter and
+                hir_mod.typeParameterOf(self.hir, parameter).name == name) return true;
+        }
+        return false;
+    }
+
     fn enclosingMappedKeyCannotIndexObject(
         self: *Checker,
         object_node: NodeId,
@@ -199139,6 +200229,7 @@ pub const Checker = struct {
             const substituted = try self.substitutePolymorphicThisForReceiver(member.type, obj);
             return try self.indexedMemberReadType(substituted, member.is_optional);
         }
+        if (try self.wellKnownSymbolMemberType(obj, index_t)) |member_t| return member_t;
         // `NoIndexSignatures` excludes string/symbol indexers for generic
         // writes, but TypeScript still permits an applicable number indexer.
         // Array<T>[number] must therefore remain resolvable through the
@@ -200957,6 +202048,15 @@ pub const Checker = struct {
         if (self.programGlobalValueType(name) != null) return true;
         const raw_name = self.string_interner.get(name);
         for (self.program_global_var_names) |program_name| {
+            if (std.mem.eql(u8, program_name, raw_name)) return true;
+        }
+        return false;
+    }
+
+    fn programDeclaresGlobalValue(self: *Checker, name: hir_mod.StringId) bool {
+        if (self.programGlobalValueType(name) != null) return true;
+        const raw_name = self.string_interner.get(name);
+        for (self.program_global_value_names) |program_name| {
             if (std.mem.eql(u8, program_name, raw_name)) return true;
         }
         return false;
@@ -219972,7 +221072,7 @@ pub const Checker = struct {
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
         const has_sections = self.sourceHasVirtualFilenameSections();
         const anchor_section = if (has_sections) self.virtualSectionStartForNode(anchor) else 0;
-        for (self.rootImportDeclsFor(root)) |stmt| {
+        for (self.importDeclsInScope(anchor, root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (has_sections and self.virtualSectionStartForNode(stmt) != anchor_section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -219996,7 +221096,7 @@ pub const Checker = struct {
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
         const has_sections = self.sourceHasVirtualFilenameSections();
         const anchor_section = if (has_sections) self.virtualSectionStartForNode(anchor) else 0;
-        for (self.rootImportDeclsFor(root)) |stmt| {
+        for (self.importDeclsInScope(anchor, root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (has_sections and self.virtualSectionStartForNode(stmt) != anchor_section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -220029,7 +221129,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
         const anchor_section = self.virtualSectionStartForNode(anchor);
-        for (self.rootImportDeclsFor(root)) |stmt| {
+        for (self.importDeclsInScope(anchor, root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (self.virtualSectionStartForNode(stmt) != anchor_section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);

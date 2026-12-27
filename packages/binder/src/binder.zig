@@ -92,7 +92,8 @@ pub const Symbol = struct {
     /// is canonical for diagnostics ("first declared here").
     decls: std.ArrayListUnmanaged(NodeId),
     /// Sub-scope this symbol introduces (a class body, namespace body,
-    /// function body), or `null` for a leaf.
+    /// function body), or `null` for a leaf. Merged declarations keep one
+    /// scope each; this is the first one.
     members: ?*Scope,
     /// Containing scope (back-pointer used for diagnostics).
     parent_scope: ?*Scope,
@@ -648,15 +649,16 @@ pub const Binder = struct {
                 .is_class = true,
             }, node);
         }
-        // Class body — reuse an existing merged member scope or open a new class scope.
-        const existing_scope: ?*Scope = (if (val_sym) |s| s.members else null) orelse
-            (if (type_sym) |s| s.members else null);
-        const class_scope = if (existing_scope) |sc| blk: {
-            try self.scope_stack.append(self.gpa, sc);
-            break :blk sc;
-        } else try self.openScope(.class, node);
-        if (val_sym) |s| s.members = class_scope;
-        if (type_sym) |s| s.members = class_scope;
+        // Class body — every declaration opens its own scope. Consumers find a
+        // scope by its introducing node, and a namespace merged with a class
+        // must not see the class members as locals.
+        const class_scope = try self.openScope(.class, node);
+        if (val_sym) |s| if (s.members == null) {
+            s.members = class_scope;
+        };
+        if (type_sym) |s| if (s.members == null) {
+            s.members = class_scope;
+        };
         defer self.closeScope();
         const members = hir_mod.classMembers(self.hir, node);
         for (members) |m| {
@@ -770,14 +772,15 @@ pub const Binder = struct {
                 .is_namespace_decl = true,
             }, node);
         }
-        const existing_scope: ?*Scope = (if (ns_sym) |s| s.members else null) orelse
-            (if (val_sym) |s| s.members else null);
-        const ns_scope = if (existing_scope) |sc| blk: {
-            try self.scope_stack.append(self.gpa, sc);
-            break :blk sc;
-        } else try self.openScope(.namespace, node);
-        if (ns_sym) |s| s.members = ns_scope;
-        if (val_sym) |s| s.members = ns_scope;
+        // Each block of a merged namespace has its own locals; only exports are
+        // shared, and consumers merge those through the symbol's `decls`.
+        const ns_scope = try self.openScope(.namespace, node);
+        if (ns_sym) |s| if (s.members == null) {
+            s.members = ns_scope;
+        };
+        if (val_sym) |s| if (s.members == null) {
+            s.members = ns_scope;
+        };
         defer self.closeScope();
         const body = hir_mod.namespaceBody(self.hir, node);
         for (body) |s| try self.bindStatement(s);
@@ -1243,6 +1246,28 @@ test "binder: declaration merging — class + namespace" {
     try T.expect(value_sym.flags.is_merged);
     try T.expect(s.binder.module.root.namespaces.get(id) != null);
     try T.expect(s.binder.module.root.types.get(id) != null);
+}
+
+test "binder: merged declarations keep one scope per block" {
+    var s = try newTestSetup("class C { m() {} } namespace C { let x = 1; } namespace C { let x = 2; let y = 3; }");
+    defer destroyTestSetup(s);
+    const module = s.binder.module;
+    const id = try s.interner.intern("C");
+    const x = try s.interner.intern("x");
+    const y = try s.interner.intern("y");
+    const symbol = module.root.namespaces.get(id) orelse return error.NoSymbol;
+    try T.expectEqual(@as(usize, 2), symbol.decls.items.len);
+    for (symbol.decls.items, 0..) |decl, i| {
+        var found: ?*Scope = null;
+        for (module.scopes.items) |scope| if (scope.introducing_node == decl) {
+            try T.expect(found == null);
+            found = scope;
+        };
+        const scope = found orelse return error.NoScope;
+        try T.expectEqual(ScopeKind.namespace, scope.kind);
+        try T.expectEqual(@as(usize, 1), scope.values.get(x).?.decls.items.len);
+        try T.expectEqual(i == 1, scope.values.get(y) != null);
+    }
 }
 
 test "binder: for-init with multiple var decls binds every name" {

@@ -26,6 +26,7 @@ const tsconfig_mod = @import("tsconfig");
 const hir_mod_ns = @import("hir");
 const binder = @import("binder");
 const d_hm = @import("d_hm");
+const global_variable_types = @import("global_variable_types.zig");
 const StringInterner = ts_driver.StringInterner;
 const source_owners = ts_driver.source_owners;
 
@@ -909,7 +910,7 @@ const GlobalReferenceNames = struct {
     }
 };
 
-const BoundGlobals = struct {
+pub const BoundGlobals = struct {
     const Key = struct { name: hir_mod_ns.StringId, space: binder.Binder.Space };
     entries: std.AutoArrayHashMapUnmanaged(Key, std.ArrayListUnmanaged(BoundGlobal)) = .empty,
     contributor_files: std.AutoHashMapUnmanaged(*const File, void) = .empty,
@@ -922,14 +923,14 @@ const BoundGlobals = struct {
         self.implicit_root_keys.deinit(gpa);
     }
 
-    fn lookup(self: *const BoundGlobals, name: hir_mod_ns.StringId, space: binder.Binder.Space) []const BoundGlobal {
+    pub fn lookup(self: *const BoundGlobals, name: hir_mod_ns.StringId, space: binder.Binder.Space) []const BoundGlobal {
         return if (self.entries.get(.{ .name = name, .space = space })) |owners| owners.items else &.{};
     }
 
     /// Compatibility projections for the checker's existing presence-only
     /// inputs. Keep the typed declaration owners in the index: these slices
     /// are not a substitute for resolving their actual types.
-    fn names(self: *const BoundGlobals, gpa: std.mem.Allocator, strings: *const StringInterner, comptime kind: enum { vars, types }) ![]const []const u8 {
+    fn names(self: *const BoundGlobals, gpa: std.mem.Allocator, strings: *const StringInterner, comptime kind: enum { vars, values, types }) ![]const []const u8 {
         var out: std.ArrayListUnmanaged([]const u8) = .empty;
         errdefer {
             for (out.items) |name| gpa.free(name);
@@ -943,6 +944,13 @@ const BoundGlobals = struct {
                 var is_var = false;
                 for (owners.items) |owner| is_var = is_var or owner.symbol.flags.is_var;
                 if (!is_var) continue;
+            } else if (kind == .values) {
+                if (key.space != .value) continue;
+                const has_value = for (owners.items) |owner| {
+                    const flags = owner.symbol.flags;
+                    if (flags.is_var or flags.is_let or flags.is_const or flags.is_function or flags.is_class or flags.is_enum) break true;
+                } else false;
+                if (!has_value) continue;
             } else if (key.space == .value) continue;
             const entry = try seen.getOrPut(gpa, key.name);
             if (entry.found_existing) continue;
@@ -2843,6 +2851,8 @@ pub const Program = struct {
         defer self.gpa.free(script_object_expandos);
         const program_global_var_names = try globals.names(self.gpa, &self.strings.?, .vars);
         defer freeStringSlice(self.gpa, program_global_var_names);
+        const program_global_value_names = try globals.names(self.gpa, &self.strings.?, .values);
+        defer freeStringSlice(self.gpa, program_global_value_names);
         const program_global_type_names = try globals.names(self.gpa, &self.strings.?, .types);
         defer freeStringSlice(self.gpa, program_global_type_names);
         const module_interface_augmentations = try self.collectRelativeModuleInterfaceAugmentations();
@@ -2868,6 +2878,7 @@ pub const Program = struct {
         shared_options.program_has_jsx_intrinsic_elements = self.programHasJsxIntrinsicElements();
         shared_options.script_object_expandos = script_object_expandos;
         shared_options.program_global_var_names = program_global_var_names;
+        shared_options.program_global_value_names = program_global_value_names;
         shared_options.program_global_type_names = program_global_type_names;
         shared_options.module_interface_augmentations = module_interface_augmentations;
         shared_options.program_exported_classes = program_exported_classes;
@@ -3235,6 +3246,8 @@ pub const Program = struct {
         defer self.gpa.free(script_object_expandos);
         const program_global_var_names = try globals.names(self.gpa, &self.strings.?, .vars);
         defer freeStringSlice(self.gpa, program_global_var_names);
+        const program_global_value_names = try globals.names(self.gpa, &self.strings.?, .values);
+        defer freeStringSlice(self.gpa, program_global_value_names);
         const program_global_type_names = try globals.names(self.gpa, &self.strings.?, .types);
         defer freeStringSlice(self.gpa, program_global_type_names);
         const module_interface_augmentations = try self.collectRelativeModuleInterfaceAugmentations();
@@ -3260,6 +3273,7 @@ pub const Program = struct {
         shared_options.program_has_jsx_intrinsic_elements = self.programHasJsxIntrinsicElements();
         shared_options.script_object_expandos = script_object_expandos;
         shared_options.program_global_var_names = program_global_var_names;
+        shared_options.program_global_value_names = program_global_value_names;
         shared_options.program_global_type_names = program_global_type_names;
         shared_options.module_interface_augmentations = module_interface_augmentations;
         shared_options.program_exported_classes = program_exported_classes;
@@ -3478,18 +3492,44 @@ pub const Program = struct {
             declaration_graph.collect(self.gpa, self.resolver, sources.items) catch return error.OutOfMemory;
     }
 
+    /// Whether an ambient module in this file names something outside its own
+    /// block: a second block of the same module, or an `export { X }` whose
+    /// `X` may come from another block or a `global {}`.
+    fn ambientModuleNeedsProgramFacts(gpa: std.mem.Allocator, compilation: *const ts_driver.Compilation, seen: *std.StringHashMapUnmanaged(void)) !bool {
+        const c = compilation;
+        if (c.root == hir_mod_ns.none_node_id or c.hir.kindOf(c.root) != .block_stmt or boundSourceIsExternalModule(c)) return false;
+        for (hir_mod_ns.blockStmts(&c.hir, c.root)) |statement| {
+            if (c.hir.kindOf(statement) != .namespace_decl) continue;
+            const namespace = hir_mod_ns.namespaceOf(&c.hir, statement);
+            if (!namespace.is_string_named) continue;
+            const name = switch (c.hir.kindOf(namespace.name)) {
+                .identifier => c.interner.get(hir_mod_ns.identifierOf(&c.hir, namespace.name).name),
+                .literal_string => c.interner.get(hir_mod_ns.literalStringOf(&c.hir, namespace.name).value),
+                else => continue,
+            };
+            if ((try seen.getOrPut(gpa, name)).found_existing) return true;
+            for (hir_mod_ns.namespaceBody(&c.hir, statement)) |member| {
+                if (c.hir.kindOf(member) == .export_decl and hir_mod_ns.exportNamed(&c.hir, member).len != 0) return true;
+            }
+        }
+        return false;
+    }
+
     /// Program declaration schemas transfer types across resolved file
     /// boundaries. Namespace fragments also need their exact declarations
     /// before whole-file checking can complete a cyclic provider graph.
     /// Import-free programs collect only the global declaration graph.
     fn collectProgramDeclarationsForChecking(self: *Program) ProgramError!declaration_graph.Graph {
         var has_global_declarations = false;
+        var ambient_modules: std.StringHashMapUnmanaged(void) = .empty;
+        defer ambient_modules.deinit(self.gpa);
         for (self.files.items) |file| {
             if (!file.present or file.redirect_target != null) continue;
             if (file.imports.items.len != 0) return self.collectProgramDeclarations();
             // Ambient imports need exact declaration routes even when their
             // specifiers do not resolve to a filesystem module.
             const compilation = file.compilation orelse continue;
+            if (ambientModuleNeedsProgramFacts(self.gpa, compilation, &ambient_modules) catch return error.OutOfMemory) return self.collectProgramDeclarations();
             if (!boundSourceIsExternalModule(compilation) and compilation.module.root.types.count() != 0) has_global_declarations = true;
             for (compilation.module.scopes.items) |scope| {
                 if (scope.kind == .namespace) has_global_declarations = true;
@@ -4562,11 +4602,53 @@ pub const Program = struct {
                 .specifier = spec_copy,
                 .name = name_copy,
                 .members = members,
+                .is_partial = ambientInterfaceMembersArePartial(source, name_end, iface_open, iface_close),
                 .module_path = try gpa.dupe(u8, ""),
                 .namespace_path = try gpa.dupe(u8, ""),
             });
             search_start = iface_close + 1;
         }
+    }
+
+    /// Whether an interface has members `collectAmbientInterfaceMembers`
+    /// leaves out: type parameters, base types, signatures without a plain
+    /// name, or generic methods.
+    fn ambientInterfaceMembersArePartial(source: []const u8, name_end: usize, body_open: usize, body_close: usize) bool {
+        if (skipProgramTrivia(source, name_end, body_open) != body_open) return true;
+        var index = body_open + 1;
+        var at_member = true;
+        while (index < body_close) {
+            index = skipProgramTrivia(source, index, body_close);
+            if (index >= body_close) break;
+            if (at_member) {
+                if (!isIdentifierStart(source[index])) return true;
+                const end = parseIdentifierEnd(source, index, body_close) orelse return true;
+                const next = skipProgramTrivia(source, end, body_close);
+                if (next < body_close and source[next] == '<') return true;
+                if (!identifierKeywordAt(source, index, "readonly") or next >= body_close or
+                    !(isIdentifierStart(source[next]) or source[next] == '[')) at_member = false;
+                index = next;
+                continue;
+            }
+            if (source[index] == ';' or source[index] == ',') {
+                at_member = true;
+                index += 1;
+                continue;
+            }
+            const end = switch (source[index]) {
+                '{' => (findMatchingBrace(source, index) orelse return true) + 1,
+                '(' => (findMatchingParen(source, index, body_close) orelse return true) + 1,
+                '[' => (findMatchingDelimited(source, index, body_close, '[', ']') orelse return true) + 1,
+                '"', '\'', '`' => skipProgramCommentOrString(source, index, body_close) orelse return true,
+                else => parseIdentifierEnd(source, index, body_close) orelse index + 1,
+            };
+            const next = skipProgramTrivia(source, end, body_close);
+            // A member can also end at the line break.
+            if (next < body_close and std.mem.indexOfScalar(u8, source[end..next], '\n') != null and
+                source[next] != '|' and source[next] != '&') at_member = true;
+            index = next;
+        }
+        return false;
     }
 
     fn collectAmbientInterfaceMembers(
@@ -5590,6 +5672,8 @@ pub const Program = struct {
         defer self.gpa.free(script_object_expandos);
         const program_global_var_names = try globals.names(self.gpa, &self.strings.?, .vars);
         defer freeStringSlice(self.gpa, program_global_var_names);
+        const program_global_value_names = try globals.names(self.gpa, &self.strings.?, .values);
+        defer freeStringSlice(self.gpa, program_global_value_names);
         const program_global_type_names = try globals.names(self.gpa, &self.strings.?, .types);
         defer freeStringSlice(self.gpa, program_global_type_names);
         const module_interface_augmentations = try self.collectRelativeModuleInterfaceAugmentations();
@@ -5615,6 +5699,7 @@ pub const Program = struct {
         shared_options.program_has_jsx_intrinsic_elements = self.programHasJsxIntrinsicElements();
         shared_options.script_object_expandos = script_object_expandos;
         shared_options.program_global_var_names = program_global_var_names;
+        shared_options.program_global_value_names = program_global_value_names;
         shared_options.program_global_type_names = program_global_type_names;
         shared_options.module_interface_augmentations = module_interface_augmentations;
         shared_options.program_exported_classes = program_exported_classes;
@@ -8623,7 +8708,7 @@ pub const Program = struct {
     /// provenance and recursive/generic identities; foreign TypeIds never enter
     /// the receiving engine unchanged. Bound-only inputs retain the existing
     /// annotation comparison until checked metadata is available.
-    fn globalVariableTypesIdentical(self: *Program, prior: GlobalVarDeclaration, file: *const File, node: hir_mod_ns.NodeId) ProgramError!?bool {
+    fn globalVariableTypesIdentical(self: *Program, globals: *const BoundGlobals, prior: GlobalVarDeclaration, file: *const File, node: hir_mod_ns.NodeId) ProgramError!?bool {
         const source = prior.file.compilation orelse return null;
         const target = file.compilation orelse return null;
         if (!source.checked_types_ready or !target.checked_types_ready) return null;
@@ -8654,13 +8739,91 @@ pub const Program = struct {
         };
         self.owners_mutex.unlock();
         defer imported.deinit();
-        const relocated = imported.types.ids.typeId(first_type) catch return error.EmitError;
+        var relocated = imported.types.ids.typeId(first_type) catch return error.EmitError;
         std.debug.assert(target.type_engine.rest_signatures == &target.checked_types.rest_signatures);
         try target.checked_types.adoptSignatureMetadata(target.gpa, &imported.types.checked);
-        return target.type_engine.isIdenticalTo(relocated, second_type) catch |err| switch (err) {
+        var compared = second_type;
+        if (globalVariableNamesInterface(globals, prior)) relocated = try mergedInterfaceSurface(target, relocated);
+        if (globalVariableNamesInterface(globals, .{ .file = file, .node = node })) compared = try mergedInterfaceSurface(target, compared);
+        return target.type_engine.isIdenticalTo(relocated, compared) catch |err| switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             else => error.EmitError,
         };
+    }
+
+    /// Whether an annotation names the first declaration's own type, so no
+    /// structural comparison can tell them apart. `A` and `A` are one type
+    /// when both name the merged global `A`. `typeof globalThis extends
+    /// { V: infer T } ? T : F` on `var V` reads the type `V` already has.
+    fn globalVariableNamesInterface(globals: *const BoundGlobals, declaration: GlobalVarDeclaration) bool {
+        const name = globalTypeReferenceName(globals, declaration) orelse return false;
+        for (globals.lookup(name, .type)) |owner| {
+            const c = owner.file.compilation orelse return false;
+            for (owner.symbol.decls.items) |node| if (c.hir.kindOf(node) != .interface_decl) return false;
+        }
+        return true;
+    }
+
+    /// A global interface whose declarations sit in several files is held as
+    /// an intersection of their parts. It is one object type, so compare it
+    /// as one. Parts that disagree about a member are left alone.
+    fn mergedInterfaceSurface(c: *ts_driver.Compilation, t: ts_driver.TypeId) ProgramError!ts_driver.TypeId {
+        const interner = &c.type_interner;
+        const surface = c.type_engine.resolveRelationSurface(t) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.EmitError,
+        };
+        if (surface >= interner.pool.typeCount()) return t;
+        const flags = interner.pool.flagsOf(surface);
+        if (!flags.is_intersection or flags.is_union) return t;
+        const parts = try c.gpa.dupe(ts_driver.TypeId, interner.intersectionMembers(surface));
+        defer c.gpa.free(parts);
+        var members: std.ArrayListUnmanaged(std.meta.Elem(@TypeOf(interner.objectMembers(surface)))) = .empty;
+        defer members.deinit(c.gpa);
+        for (parts) |part| {
+            const part_surface = c.type_engine.resolveRelationSurface(part) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.EmitError,
+            };
+            const part_flags = interner.pool.flagsOf(part_surface);
+            if (!part_flags.is_object_type or part_flags.is_intersection or part_flags.is_union or part_flags.is_signature or
+                interner.objectStringIndex(part_surface) != ts_driver.Primitive.none or
+                interner.objectNumberIndex(part_surface) != ts_driver.Primitive.none or
+                interner.objectSymbolIndex(part_surface) != ts_driver.Primitive.none) return t;
+            next: for (interner.objectMembers(part_surface)) |member| {
+                for (members.items) |known| if (known.name == member.name) {
+                    if (known.type != member.type) return t;
+                    continue :next;
+                };
+                try members.append(c.gpa, member);
+            }
+        }
+        return interner.internObjectType(members.items) catch error.OutOfMemory;
+    }
+
+    fn globalVariableRepeatsDeclaredType(self: *const Program, globals: *const BoundGlobals, prior: GlobalVarDeclaration, current: GlobalVarDeclaration) bool {
+        const c = current.file.compilation.?;
+        const prior_c = prior.file.compilation.?;
+        const variable = hir_mod_ns.varDeclOf(&c.hir, current.node);
+        const annotation = variable.type_annotation;
+        const prior_annotation = hir_mod_ns.varDeclOf(&prior_c.hir, prior.node).type_annotation;
+        if (annotation == hir_mod_ns.none_node_id) return false;
+        const comparison: global_variable_types.Comparison = .{ .globals = globals, .files = self.files.items };
+        return comparison.repeats(
+            hir_mod_ns.identifierOf(&c.hir, variable.name).name,
+            .{ .file = prior.file, .node = prior_annotation },
+            .{ .file = current.file, .node = annotation },
+        );
+    }
+
+    fn globalTypeReferenceName(globals: *const BoundGlobals, declaration: GlobalVarDeclaration) ?hir_mod_ns.StringId {
+        const c = declaration.file.compilation.?;
+        const annotation = hir_mod_ns.varDeclOf(&c.hir, declaration.node).type_annotation;
+        if (annotation == hir_mod_ns.none_node_id or c.hir.kindOf(annotation) != .type_ref) return null;
+        const reference = hir_mod_ns.typeRefOf(&c.hir, annotation);
+        if (reference.qualifier_len != 0 or reference.args_len != 0) return null;
+        const comparison: global_variable_types.Comparison = .{ .globals = globals, .files = &.{} };
+        return if (comparison.namesGlobalType(c, annotation, reference.name)) reference.name else null;
     }
 
     fn globalVariableTypeText(allocator: std.mem.Allocator, declaration: GlobalVarDeclaration) ProgramError![]const u8 {
@@ -8705,11 +8868,14 @@ pub const Program = struct {
                             prior_declaration = current;
                             continue;
                         };
-                        const identical = try self.globalVariableTypesIdentical(prior, f, node) orelse blk: {
-                            const prior_text = try globalVariableTypeText(display_arena.allocator(), prior);
-                            const current_text = try globalVariableTypeText(display_arena.allocator(), current);
-                            break :blk std.mem.eql(u8, prior_text, current_text);
-                        };
+                        const identical = if (self.globalVariableRepeatsDeclaredType(globals, prior, current))
+                            true
+                        else
+                            try self.globalVariableTypesIdentical(globals, prior, f, node) orelse blk: {
+                                const prior_text = try globalVariableTypeText(display_arena.allocator(), prior);
+                                const current_text = try globalVariableTypeText(display_arena.allocator(), current);
+                                break :blk std.mem.eql(u8, prior_text, current_text);
+                            };
                         if (identical) continue;
                         if (self.skipDeclarationDiagnostics(f, options)) continue;
                         const span = c.hir.spanOf(variable.name);
@@ -32023,4 +32189,678 @@ test "Program: erasableSyntaxOnly TS1294 and allowImportingTsExtensions TS5097 o
         }
         try T.expectEqual(@as(usize, 2), c5097);
     }
+}
+
+// Declaration files checked with skipLibCheck off, as `@types/node` and
+// `bun-types` are. Expected lines are TypeScript 7's.
+const DeclarationFileCase = struct { path: []const u8, source: []const u8 };
+
+const declaration_file_library = configured_library_globals ++
+    \\
+    \\type PropertyKey = string | number | symbol;
+    \\interface PromiseLike<T> {} interface Error { message: string; }
+    \\interface Symbol {} interface SymbolConstructor { readonly iterator: unique symbol; readonly toStringTag: unique symbol; }
+    \\declare var Symbol: SymbolConstructor;
+    \\interface ErrorConstructor { new (message?: string): Error; } declare var Error: ErrorConstructor;
+    \\interface Iterator<T, TReturn = any, TNext = any> { next(): { value: T | TReturn; done?: boolean }; }
+    \\interface SymbolConstructor { readonly asyncIterator: unique symbol; }
+    \\interface Promise<T> { then(settled: (value: T) => void): void; }
+    \\interface AsyncIterator<T, TReturn = any, TNext = any> { next(): Promise<{ value: T | TReturn; done?: boolean }>; }
+    \\interface AsyncIterable<T, TReturn = any, TNext = any> { [Symbol.asyncIterator](): AsyncIterator<T, TReturn, TNext>; }
+    \\type Exclude<T, U> = T extends U ? never : T; type Extract<T, U> = T extends U ? T : never;
+    \\type Pick<T, K extends keyof T> = { [P in K]: T[P] }; type Omit<T, K extends keyof any> = Pick<T, Exclude<keyof T, K>>;
+    \\type InstanceType<T extends abstract new (...args: any) => any> = T extends abstract new (...args: any) => infer R ? R : any;
+    \\declare function parseInt(text: string): number;
+;
+
+fn expectDeclarationFileDiagnostics(files: []const DeclarationFileCase, expected: []const []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(),
+        \\{"compilerOptions":{"lib":["ES2020"],"strict":true,"noEmit":true,"types":[]}}
+    );
+    cfg.file_path = "/proj/tsconfig.json";
+    var fs = ts_resolver.VirtualFs.init(T.allocator);
+    defer fs.deinit();
+    try fs.addFile("/libs/lib.es2020.d.ts", declaration_file_library);
+    for (files) |file| try fs.addFile(file.path, file.source);
+    var resolver = ts_resolver.Resolver.init(T.allocator, fs.fs(), .{});
+    defer resolver.deinit();
+    var program = Program.init(T.allocator, &resolver);
+    defer program.deinit();
+    for (files) |file| _ = try program.add(file.path, file.source);
+    var external = SourceExportResolver{ .resolver = &resolver, .program = &program, .arena = std.heap.ArenaAllocator.init(T.allocator) };
+    defer external.arena.deinit();
+    _ = try program.loadImportClosure(.{
+        .pub_tsconfig = &cfg,
+        .strict = true,
+        .no_emit = true,
+        .default_library_path = "/libs",
+        .external_resolver = .{ .ptr = &external, .vtable = &SourceExportResolver.vtable },
+    });
+    var actual: std.ArrayListUnmanaged([]const u8) = .empty;
+    for (files) |file| {
+        const c = program.fileById(program.lookupPath(file.path).?).compilation.?;
+        for (c.diagnostics.items) |diagnostic| {
+            const before = file.source[0..diagnostic.pos];
+            const line_start = if (std.mem.lastIndexOfScalar(u8, before, '\n')) |newline| newline + 1 else 0;
+            try actual.append(arena.allocator(), try std.fmt.allocPrint(arena.allocator(), "{s}({d},{d}): TS{d}", .{
+                std.fs.path.basename(file.path), std.mem.count(u8, before, "\n") + 1, diagnostic.pos - line_start + 1, diagnostic.code,
+            }));
+        }
+    }
+    std.mem.sort([]const u8, actual.items, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lessThan);
+    const sorted = try arena.allocator().dupe([]const u8, expected);
+    std.mem.sort([]const u8, sorted, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lessThan);
+    try T.expectEqualStrings(
+        try std.mem.join(arena.allocator(), "\n", sorted),
+        try std.mem.join(arena.allocator(), "\n", actual.items),
+    );
+}
+
+test "Program: imports inside an ambient module body resolve there" {
+    try expectDeclarationFileDiagnostics(
+        &.{
+            .{ .path = "/proj/a.ts", .source =
+            \\import { Agent } from "https";
+            \\import { Old } from "http";
+            \\import { Emitter as Local } from "events";
+            \\declare const a: Agent;
+            \\declare const old: Old;
+            \\const c: boolean | undefined = a.opts.capture;
+            \\const bad: number = a.tls;
+            \\let l: Local = a;
+            },
+            .{ .path = "/proj/lib.d.ts", .source =
+            \\declare module "events" { export class Emitter { on(name: string): void; } export interface Opts { capture?: boolean; } }
+            \\declare module "node:events" { export * from "events"; }
+            \\declare module "http" {
+            \\    import { Emitter, Opts as EventOpts } from "node:events";
+            \\    import * as ev from "events";
+            \\    import def = require("legacy");
+            \\    export interface Agent extends Emitter { opts: EventOpts; raw: ev.Opts; }
+            \\    export interface Old { shape: def.Shape; }
+            \\    export class Server extends ev.Emitter { agent: Agent; }
+            \\    export function get(e: Emitter, o: ev.Opts): Server;
+            \\}
+            \\declare module "legacy" { namespace legacy { interface Shape { sides: number; } } function legacy(): void; export = legacy; }
+            \\declare module "https" { import * as http from "http"; export interface Agent extends http.Agent { tls: boolean; } export const g: typeof http.get; }
+            },
+        },
+        &.{
+            "a.ts(7,7): TS2322",
+        },
+    );
+}
+
+test "Program: an ambient module import shadows a same-named global type" {
+    try expectDeclarationFileDiagnostics(
+        &.{
+            .{ .path = "/proj/a.ts", .source =
+            \\import { t } from "y"; import { t as z } from "z";
+            \\const n: string = t.x; const g: false = z.global; t.global;
+            },
+            .{ .path = "/proj/lib.d.ts", .source =
+            \\interface Thing { global: true; }
+            \\declare module "x" { export interface Thing { x: number; } }
+            \\declare module "y" { import { Thing } from "x"; export const t: Thing; }
+            \\declare module "z" { export const t: Thing; }
+            },
+        },
+        &.{
+            "a.ts(2,7): TS2322",
+            "a.ts(2,30): TS2322",
+            "a.ts(2,53): TS2339",
+        },
+    );
+}
+
+test "Program: names missing from an ambient module scope stay errors" {
+    try expectDeclarationFileDiagnostics(
+        &.{
+            .{ .path = "/proj/a.ts", .source =
+            \\export {};
+            },
+            .{ .path = "/proj/lib.d.ts", .source =
+            \\declare module "x" { export const v: number; export interface T {} }
+            \\declare module "y" {
+            \\    import { Missing } from "x";
+            \\    import * as ns from "x";
+            \\    export let b: nope.T;
+            \\    export let d: Emitter;
+            \\    export let e: ns.T;
+            \\}
+            \\declare module "z" { export let a: ns.T; }
+            },
+        },
+        &.{
+            "lib.d.ts(3,14): TS2305",
+            "lib.d.ts(5,19): TS2503",
+            "lib.d.ts(6,19): TS2304",
+            "lib.d.ts(9,36): TS2503",
+        },
+    );
+}
+
+test "Program: ambient module export specifiers see merged and outer declarations" {
+    try expectDeclarationFileDiagnostics(
+        &.{
+            .{ .path = "/proj/a.ts", .source =
+            \\import { Shared, Buf, Outer } from "buffer"; const s: number = "" as Shared; const b: Buf = { a: "" };
+            },
+            .{ .path = "/proj/one.d.ts", .source =
+            \\declare module "buffer" { type Shared = string; interface Buf { a: number; } }
+            },
+            .{ .path = "/proj/three.d.ts", .source =
+            \\interface Outer {}
+            },
+            .{ .path = "/proj/two.d.ts", .source =
+            \\declare module "buffer" {
+            \\    interface More { s: Shared; b: Buf; }
+            \\    function test(): void; namespace test { export { test, suite as describe }; } function suite(): void;
+            \\    export { Outer };
+            \\}
+            },
+        },
+        &.{
+            "a.ts(1,52): TS2322",
+            "a.ts(1,95): TS2322",
+            "two.d.ts(4,14): TS2661",
+        },
+    );
+}
+
+test "Program: import aliases follow imported namespaces and globalThis" {
+    try expectDeclarationFileDiagnostics(
+        &.{
+            .{ .path = "/proj/a.ts", .source =
+            \\import { P, use } from "./n"; declare const p: P; const s: number = p.d; const t: string = use.d;
+            },
+            .{ .path = "/proj/m.d.ts", .source =
+            \\export declare class Mock { x: number; } export declare namespace Mock { interface Dispatch { d: number; } }
+            \\export declare const val: number; export interface Only { a: 1; }
+            },
+            .{ .path = "/proj/n.d.ts", .source =
+            \\import { Mock, val, Only } from "./m";
+            \\import Dispatch = Mock.Dispatch;
+            \\import Bad = val.Foo;
+            \\import Bad2 = Only.Foo;
+            \\export interface P extends Dispatch { p: string; }
+            \\export import atob = globalThis.parseInt;
+            \\export let use: Dispatch;
+            },
+        },
+        &.{
+            "a.ts(1,80): TS2322",
+            "n.d.ts(3,14): TS2503",
+            "n.d.ts(4,15): TS2702",
+        },
+    );
+}
+
+test "Program: declaration files allow later classes and readonly constants" {
+    try expectDeclarationFileDiagnostics(
+        &.{
+            .{ .path = "/proj/a.d.ts", .source =
+            \\import { B } from "./b";
+            \\export default Agent;
+            \\declare class Agent extends Base { static readonly E = 0; readonly F = "x"; readonly G: number = 1; H = 2; readonly I = foo(); }
+            \\declare class Base {}
+            \\declare function foo(): number;
+            },
+            .{ .path = "/proj/b.d.ts", .source =
+            \\export class B {}
+            },
+            .{ .path = "/proj/main.ts", .source =
+            \\import A from "./a"; const s: string = A.E;
+            },
+        },
+        &.{
+            "a.d.ts(3,98): TS1039",
+            "a.d.ts(3,105): TS1039",
+            "a.d.ts(3,121): TS1254",
+            "main.ts(1,28): TS2322",
+        },
+    );
+}
+
+test "Program: a quoted module is not the namespace its identifier names" {
+    try expectDeclarationFileDiagnostics(
+        &.{
+            .{ .path = "/proj/a.d.ts", .source =
+            \\declare module "assert" { function assert(v: unknown): asserts v; namespace assert { class AssertionError extends Error { code: "E"; } type Pred = RegExp | (new () => object); function strict(v: unknown): asserts v; namespace strict { type AssertionError = assert.AssertionError; type Pred = assert.Pred; } } export = assert; }
+            \\declare module "node:assert" { import assert = require("assert"); export = assert; }
+            },
+            .{ .path = "/proj/a.ts", .source =
+            \\import assert = require("node:assert"); declare const e: assert.strict.AssertionError; const s: "E" = e.code;
+            },
+        },
+        &.{},
+    );
+}
+
+test "Program: a merged interface takes type parameter defaults from any file" {
+    try expectDeclarationFileDiagnostics(
+        &.{
+            .{ .path = "/proj/a.ts", .source =
+            \\import { on } from "u"; const s: number = on().base; let d: NS.It<number>;
+            },
+            .{ .path = "/proj/c.d.ts", .source =
+            \\declare namespace NS { interface It<T, R, N> extends globalThis.Base<T, R, N> {} }
+            \\interface Base<T, R = any, N = any> { base: T; r: R; }
+            },
+            .{ .path = "/proj/g.d.ts", .source =
+            \\declare namespace NS { interface It<T, R = any, N = any> { next(n: N): T; self(): NS.It<T, R, N>; } }
+            },
+            .{ .path = "/proj/u.d.ts", .source =
+            \\declare module "u" { export function on(): NS.It<string>; export let q: NS.It; }
+            },
+        },
+        &.{
+            "a.ts(1,31): TS2322",
+            "u.d.ts(1,73): TS2707",
+        },
+    );
+}
+
+test "Program: well-known symbol keys read their own member" {
+    try expectDeclarationFileDiagnostics(
+        &.{
+            .{ .path = "/proj/a.ts", .source =
+            \\interface Foo { readonly [Symbol.toStringTag]: "Foo"; [Symbol.iterator](): Iterator<string>; }
+            \\declare const f: Foo; const n: number = f[Symbol.toStringTag];
+            },
+            .{ .path = "/proj/b.d.ts", .source =
+            \\interface Bar { readonly [Symbol.toStringTag]: "Bar"; }
+            },
+        },
+        &.{
+            "a.ts(2,29): TS2322",
+        },
+    );
+}
+
+test "Program: interface overloads extend an inherited overload set" {
+    try expectDeclarationFileDiagnostics(
+        &.{
+            .{ .path = "/proj/a.d.ts", .source =
+            \\declare module "ev" { class EE { on(e: string | symbol, l: (...args: any[]) => void): this; } export { EE }; }
+            \\declare module "st" { import { EE } from "ev"; class Stream extends EE { on(e: "close", l: () => void): this; on(e: "data", l: (c: any) => void): this; on(e: string | symbol, l: (...args: any[]) => void): this; } export { Stream }; }
+            \\declare module "h2" { import * as st from "st"; export interface H extends st.Stream { on(e: "aborted", l: () => void): this; on(e: "close", l: () => void): this; on(e: "data", l: (c: string) => void): this; on(e: string | symbol, l: (...args: any[]) => void): this; } export interface C extends H { on(e: "continue", l: () => {}): this; on(e: "headers", l: (h: { a: string } & { ":status"?: number }, f: number) => void): this; on(e: string | symbol, l: (...args: any[]) => void): this; } }
+            },
+            .{ .path = "/proj/a.ts", .source =
+            \\export {};
+            },
+        },
+        &.{},
+    );
+}
+
+test "Program: key constraints hold for recursive, mapped and unfinished declarations" {
+    try expectDeclarationFileDiagnostics(
+        &.{
+            .{ .path = "/proj/a.d.ts", .source =
+            \\declare module "keys" {
+            \\    namespace Inner {
+            \\        type Tree<T> = T extends [infer H, ...infer R] ? Tree<R> | H : never;
+            \\        type Shared<A, B> = Extract<keyof A, keyof B>;
+            \\        type Merge<A, B> = Omit<A, Shared<A, B>> & { [Key in Shared<A, B>]: A[Key] | B[Key] };
+            \\        type Both<A, B> = Merge<A, B> & Merge<B, A>;
+            \\    }
+            \\    type Each<T> = { [K in keyof T]: Pick<T, K> };
+            \\    type Picked<T, K> = K extends keyof T ? Pick<T, K> : never;
+            \\    interface Handlers<D> { open(socket: Conn<D>): void; }
+            \\    interface Settings<D = unknown> { handlers: Handlers<D>; data?: D; }
+            \\    interface Conn<D> { reload(options: Pick<Settings<D>, "handlers">): void; stop(options: Pick<Settings<D>, "nope">): void; }
+            \\}
+            },
+            .{ .path = "/proj/m.ts", .source =
+            \\export {};
+            },
+        },
+        &.{
+            "a.d.ts(12,111): TS2344",
+        },
+    );
+}
+
+test "Program: typeof finds a global value whichever file declares it" {
+    try expectDeclarationFileDiagnostics(
+        &.{
+            .{ .path = "/proj/a.d.ts", .source =
+            \\declare var OldMessage: typeof Message;
+            \\declare var OldMissing: typeof Missing;
+            \\declare module "sock" {
+            \\    interface Sock { state: typeof Sock.OPEN; }
+            \\    namespace Tools { type Named<K extends string, T> = T; interface Base { id: 1; } }
+            \\    type Coerce<T> = T | { valueOf(): T };
+            \\    global { interface UsesSibling { value: Coerce<string>; other: Nowhere; } }
+            \\}
+            },
+            .{ .path = "/proj/b.d.ts", .source =
+            \\declare class Message { readonly text: "x"; previous: typeof OldMessage | null; }
+            \\interface Sock { close(): void; }
+            \\declare var Sock: { new (url: string): Sock; readonly OPEN: 1; };
+            },
+            .{ .path = "/proj/m.ts", .source =
+            \\export {};
+            },
+        },
+        &.{
+            "a.d.ts(2,32): TS2304",
+            "a.d.ts(7,68): TS2304",
+        },
+    );
+}
+
+test "Program: ambient module blocks in several files share their declarations" {
+    try expectDeclarationFileDiagnostics(
+        &.{
+            .{ .path = "/proj/a.d.ts", .source =
+            \\declare module "proc" {
+            \\    namespace Detail { interface One { a: 1; } }
+            \\    interface Options { first: Detail.One; }
+            \\    namespace Spawn { interface Options { cwd: string; } }
+            \\}
+            \\declare module "proc" { export import Old = Spawn; }
+            },
+            .{ .path = "/proj/b.d.ts", .source =
+            \\declare module "proc" {
+            \\    namespace Detail { interface Two { b: 2; } }
+            \\    interface Options { second: Detail.Two; third: Detail.One; bad: Detail.Three; }
+            \\}
+            \\declare module "user" {
+            \\    import { Old } from "proc";
+            \\    import * as proc from "proc";
+            \\    let o: Old.Options; let p: proc.Old.Options; let q: proc.Options;
+            \\}
+            },
+            .{ .path = "/proj/m.ts", .source =
+            \\export {};
+            },
+        },
+        &.{
+            "b.d.ts(3,76): TS2694",
+        },
+    );
+}
+
+test "Program: an interface keeps members inherited through another ambient module" {
+    try expectDeclarationFileDiagnostics(
+        &.{
+            .{ .path = "/proj/a.d.ts", .source =
+            \\declare module "base" {
+            \\    class Emitter { on(name: string | symbol): this; }
+            \\    export class Stream extends Emitter { on(name: "close"): this; on(name: string | symbol): this; }
+            \\    export interface Wide extends Stream { on(name: "close"): this; on(name: string | symbol): this; }
+            \\    export interface Wrong extends Stream { on(name: "close"): this; on(name: "end"): this; }
+            \\    export interface Opened extends Emitter { opts: 1; }
+            \\}
+            \\declare module "derived" {
+            \\    import * as base from "base";
+            \\    export interface Child extends base.Opened { more: 2; }
+            \\    export class Leaf extends base.Stream { on(name: "close"): this; on(name: string | symbol): this; }
+            \\}
+            },
+            .{ .path = "/proj/ext.d.ts", .source =
+            \\export default Dispatcher;
+            \\declare class Dispatcher {
+            \\    connect(options: { origin: string; path: string }): Promise<Dispatcher.Data>;
+            \\    connect(options: { origin: string; path: string }, callback: (error: Error | null, data: Dispatcher.Data) => void): void;
+            \\}
+            \\declare namespace Dispatcher { export interface Data { status: number; } }
+            },
+            .{ .path = "/proj/m.ts", .source =
+            \\import { Child } from "derived";
+            \\declare const child: Child;
+            \\const opts: 5 = child.opts;
+            \\const more: 5 = child.more;
+            },
+            .{ .path = "/proj/pool.d.ts", .source =
+            \\import Dispatcher from "./ext";
+            \\export declare class Pool extends Dispatcher {
+            \\    connect(options: { path: string }): Promise<Dispatcher.Data>;
+            \\    connect(options: { path: string }, callback: (error: Error | null, data: Dispatcher.Data) => void): void;
+            \\}
+            \\export declare class Wrong extends Dispatcher {
+            \\    connect(options: 1): Promise<Dispatcher.Data>;
+            \\}
+            },
+        },
+        &.{
+            "m.ts(3,7): TS2322",
+            "m.ts(4,7): TS2322",
+            "pool.d.ts(7,5): TS2416",
+        },
+    );
+}
+
+test "Program: an ambient class keeps its type parameters before it is checked" {
+    try expectDeclarationFileDiagnostics(
+        &.{
+            .{ .path = "/proj/a.d.ts", .source =
+            \\declare module "tracing" {
+            \\    function tracing<C extends object = {}>(): Tracing<unknown, C>;
+            \\    interface Collection<S = unknown, C = S> { size: number; }
+            \\    class Tracing<S = unknown, C extends object = {}> implements Collection { size: number; stop(by: Listener<C>): void; }
+            \\    interface Listener<C extends object> { end(context: C): void; }
+            \\    class Request<T = any> { value: T; }
+            \\    class Response<R extends Request = Request> { req: R; }
+            \\    function serve<Q extends typeof Request = typeof Request, P extends typeof Response<InstanceType<Q>> = typeof Response>(q: Q, p: P): void;
+            \\}
+            \\declare module "channels" {
+            \\    class Channel<C> { bind(transform: (context: C) => C): void; run<R>(): R; }
+            \\    interface Channels<C> { error: Channel<C>; }
+            \\    class All<C> implements Channels<unknown> { error: Channel<C>; }
+            \\}
+            },
+            .{ .path = "/proj/m.ts", .source =
+            \\export {};
+            },
+        },
+        &.{},
+    );
+}
+
+test "Program: a namespace interface can extend the global of the same name" {
+    try expectDeclarationFileDiagnostics(
+        &.{
+            .{ .path = "/proj/a.d.ts", .source =
+            \\interface Entry { a: 1; }
+            \\export declare class Dir implements AsyncIterable<Entry> { [Symbol.asyncIterator](): Runtime.AsyncIterator<Entry>; }
+            \\export declare class Bad implements AsyncIterable<Entry> { [Symbol.asyncIterator](): Runtime.Mine<Entry>; }
+            \\type Known = Runtime.Mine<1>["m"];
+            \\type Unknown = Runtime.Mine<1>["zz"];
+            },
+            .{ .path = "/proj/b.d.ts", .source =
+            \\interface Mine<T> { m: T; }
+            \\declare namespace Runtime {
+            \\    interface AsyncIterator<T, TReturn = any, TNext = any> extends globalThis.AsyncIterator<T, TReturn, TNext> {
+            \\        [Symbol.asyncIterator](): Runtime.AsyncIterator<T, TReturn, TNext>;
+            \\    }
+            \\    interface Mine<T> extends globalThis.Mine<T> { own: 1; }
+            \\}
+            },
+            .{ .path = "/proj/m.ts", .source =
+            \\export {};
+            },
+        },
+        &.{
+            "a.d.ts(3,60): TS2416",
+            "a.d.ts(5,32): TS2339",
+        },
+    );
+}
+
+test "Program: names an ambient module forwards are not in its scope" {
+    try expectDeclarationFileDiagnostics(
+        &.{
+            .{ .path = "/proj/a.d.ts", .source =
+            \\declare module "tls" { interface Options { a: 1; } class Socket {} }
+            \\declare module "node:tls" { export * from "tls"; }
+            },
+            .{ .path = "/proj/b.d.ts", .source =
+            \\declare module "node:tls" {
+            \\    interface More extends Omit<Options, "a"> { socket: Socket; }
+            \\    function connect(options: More): Socket;
+            \\}
+            },
+            .{ .path = "/proj/m.ts", .source =
+            \\export {};
+            },
+        },
+        &.{
+            "b.d.ts(2,33): TS2304",
+            "b.d.ts(2,57): TS2304",
+            "b.d.ts(3,38): TS2304",
+        },
+    );
+}
+
+test "Program: a repeated global variable compares every part of a merged interface" {
+    try expectDeclarationFileDiagnostics(
+        &.{
+            .{ .path = "/proj/a.d.ts", .source =
+            \\interface Base { exports: any; path: string; children: Base[]; }
+            },
+            .{ .path = "/proj/b.d.ts", .source =
+            \\interface Merged { exports: any; }
+            \\declare var same: Merged;
+            \\declare var other: Merged;
+            },
+            .{ .path = "/proj/c.d.ts", .source =
+            \\interface Merged extends Base {}
+            \\declare var same: Base;
+            \\declare var other: { exports: any };
+            },
+            .{ .path = "/proj/m.ts", .source =
+            \\export {};
+            },
+        },
+        &.{
+            "c.d.ts(3,13): TS2403",
+        },
+    );
+}
+
+test "Program: an interface can extend a name another file declares global" {
+    try expectDeclarationFileDiagnostics(
+        &.{
+            .{ .path = "/proj/a.d.ts", .source =
+            \\export {};
+            \\type _Target = Target;
+            \\interface Target { add(name: string): void; }
+            \\declare global { interface Target extends _Target {} }
+            },
+            .{ .path = "/proj/b.d.ts", .source =
+            \\interface Target extends Shared.Empty {}
+            \\declare namespace Shared { type Empty = typeof globalThis extends { onmessage: any } ? {} : { own: 1 }; }
+            },
+            .{ .path = "/proj/c.d.ts", .source =
+            \\export {};
+            \\interface Signal extends Target { aborted: boolean; }
+            \\interface Broken extends Missing { aborted: boolean; }
+            },
+            .{ .path = "/proj/m.ts", .source =
+            \\export {};
+            },
+        },
+        &.{
+            "c.d.ts(3,26): TS2304",
+        },
+    );
+}
+
+test "Program: repeated global variables compare the types their packages compute" {
+    try expectDeclarationFileDiagnostics(
+        &.{
+            .{ .path = "/proj/lib.d.ts", .source =
+            \\interface EvtInit { bubbles?: boolean }
+            \\interface CloseInit extends EvtInit { code?: number; reason?: string }
+            \\interface DetailInit<T = any> extends EvtInit { detail?: T }
+            \\interface OtherInit extends EvtInit { code?: string }
+            \\interface Evt { type: string }
+            \\interface Boxed<T = any> { value: T }
+            \\declare var Close: { prototype: Evt; new (type: string, init?: CloseInit): Evt };
+            \\declare var Detail: { prototype: Boxed; new <T>(type: string, init?: DetailInit<T>): Boxed<T> };
+            \\declare var Plain: { new (): Evt; prototype: Evt };
+            \\declare var Maybe: { prototype: Evt; new (): Evt };
+            \\declare var Wrong: { prototype: Evt; new (init?: OtherInit): Evt };
+            \\declare var WrongParam: { new <T>(value: T): Boxed<T> };
+            },
+            .{ .path = "/proj/m.ts", .source =
+            \\export {};
+            },
+            .{ .path = "/proj/pkg.d.ts", .source =
+            \\declare module "pkg" {
+            \\    interface EvtInit { bubbles?: boolean }
+            \\    interface CloseInit extends EvtInit { code?: number; reason?: string }
+            \\    interface DetailInit<T = any> extends Pkg.EvtInit { detail?: T }
+            \\    namespace internal {
+            \\        type GlobalKey = "Maybe";
+            \\        type Loaded = typeof globalThis extends { Close: any } ? true : false;
+            \\        type FromGlobal<K extends string, Otherwise> = Loaded extends true
+            \\            ? typeof globalThis extends { [P in K]: infer T } ? T : Otherwise
+            \\            : Otherwise;
+            \\    }
+            \\}
+            },
+            .{ .path = "/proj/root.d.ts", .source =
+            \\import * as PkgModule from "pkg";
+            \\declare global { export import Pkg = PkgModule; }
+            },
+            .{ .path = "/proj/use.d.ts", .source =
+            \\declare var Close: { new (type: string, init?: Pkg.CloseInit): Evt; prototype: Evt };
+            \\declare var Detail: { prototype: Boxed; new <T>(type: string, init?: Pkg.DetailInit<T>): Boxed<T> };
+            \\declare var Plain: { prototype: Evt; new (): Evt };
+            \\declare var Maybe: Pkg.internal.FromGlobal<"Maybe", { other: 1 }>;
+            \\declare var Wrong: { prototype: Evt; new (init?: Pkg.CloseInit): Evt };
+            \\declare var WrongParam: { new <T>(value: Boxed<T>): Boxed<T> };
+            },
+        },
+        &.{
+            "use.d.ts(5,13): TS2403",
+            "use.d.ts(6,13): TS2403",
+        },
+    );
+}
+
+test "Program: an override sees the members every file gives an interface" {
+    try expectDeclarationFileDiagnostics(
+        &.{
+            .{ .path = "/proj/a.d.ts", .source =
+            \\interface Item { a: 1 }
+            \\declare class Dir { list(): Source<Item>; }
+            \\declare class SubDir extends Dir { list(): Reader<Item>; }
+            \\declare class NestedDir extends Dir { list(): Node.Reader<Item>; }
+            \\declare class WrongDir extends Dir { list(): Reader<string>; }
+            \\type Second = { r: 2; v: 1 } extends { r: infer R; v: any } ? R : 7;
+            \\type Picked = { 2: true }[Second];
+            },
+            .{ .path = "/proj/b.d.ts", .source =
+            \\interface Box<T> { then<R>(f: (value: T) => R): Box<R>; value: T; }
+            \\interface Source<T> { next(): Box<T>; }
+            \\interface Reader<T> extends Source<T> {}
+            \\declare namespace Node { interface Reader<T> extends Source<T> {} }
+            },
+            .{ .path = "/proj/c.d.ts", .source =
+            \\interface Reader<T> { own: 1 }
+            \\declare namespace Node { interface Reader<T> { own: 1 } }
+            },
+            .{ .path = "/proj/m.ts", .source =
+            \\export {};
+            },
+        },
+        &.{
+            "a.d.ts(5,38): TS2416",
+        },
+    );
 }
