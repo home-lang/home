@@ -1322,8 +1322,13 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       this.timeout = 0;
       this.keepAliveTimeout = opts.keepAliveTimeout !== undefined ? opts.keepAliveTimeout : 5000;
       this.keepAliveTimeoutBuffer = opts.keepAliveTimeoutBuffer !== undefined ? opts.keepAliveTimeoutBuffer : 0;
-      this.headersTimeout = opts.headersTimeout !== undefined ? opts.headersTimeout : 60000;
       this.requestTimeout = opts.requestTimeout !== undefined ? opts.requestTimeout : 300000;
+      this.headersTimeout = opts.headersTimeout !== undefined
+        ? opts.headersTimeout
+        : (this.requestTimeout > 0 ? Math.min(60000, this.requestTimeout) : 60000);
+      if (this.headersTimeout > 0 && this.requestTimeout > 0 && this.headersTimeout > this.requestTimeout) {
+        throw makeErr('ERR_OUT_OF_RANGE', `The value of "options.headersTimeout" is out of range. It must be <= ${this.requestTimeout}. Received ${this.headersTimeout}`, RangeError);
+      }
       this.maxRequestsPerSocket = opts.maxRequestsPerSocket !== undefined ? opts.maxRequestsPerSocket : 0;
       this.requireHostHeader = opts.requireHostHeader !== false;
       this.joinDuplicateHeaders = Boolean(opts.joinDuplicateHeaders);
@@ -1427,10 +1432,38 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       let socketReqCount = 0;
       let idleTimer = null;
       let headersTimer = null;
+      let requestTimer = null;
 
       const clearTimers = () => {
         if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
         if (headersTimer) { clearTimeout(headersTimer); headersTimer = null; }
+        if (requestTimer) { clearTimeout(requestTimer); requestTimer = null; }
+      };
+      const armHeadersTimer = () => {
+        if (headersTimer || this.headersTimeout <= 0 || socket.destroyed || detached) return;
+        headersTimer = setTimeout(() => {
+          headersTimer = null;
+          if (!responsePending && !socket.destroyed && !detached) {
+            socket.end('HTTP/1.1 408 Request Timeout\r\nConnection: close\r\n\r\n');
+            socket.destroy();
+          }
+        }, this.headersTimeout);
+        if (headersTimer && typeof headersTimer.unref === 'function') headersTimer.unref();
+      };
+      const armRequestTimer = () => {
+        if (requestTimer) { clearTimeout(requestTimer); requestTimer = null; }
+        if (this.requestTimeout > 0 && !socket.destroyed && !detached) {
+          requestTimer = setTimeout(() => {
+            requestTimer = null;
+            if (responsePending && !socket.destroyed && !detached) {
+              if (activeRes && !activeRes.headersSent) {
+                socket.end('HTTP/1.1 408 Request Timeout\r\nConnection: close\r\n\r\n');
+              }
+              socket.destroy();
+            }
+          }, this.requestTimeout);
+          if (requestTimer && typeof requestTimer.unref === 'function') requestTimer.unref();
+        }
       };
       const armKeepAliveTimer = () => {
         if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
@@ -1481,6 +1514,11 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       socket.on('close', onClose);
       socket.on('end', () => {
         if (activeDecoder) activeDecoder.eof();
+      });
+      socket.on('error', (err) => {
+        if (!detached && socket.listenerCount('error') <= 1) {
+          handleClientError(err);
+        }
       });
 
       const handleClientError = (err) => {
@@ -1558,7 +1596,10 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             handleClientError(makeErr('HPE_HEADER_OVERFLOW', 'Parse Error: Header overflow'));
             return;
           }
-          if (headEnd === -1) break;
+          if (headEnd === -1) {
+            if (rawBuf.byteLength > 0) armHeadersTimer();
+            break;
+          }
 
           const headText = rawBuf.subarray(0, headEnd).toString('latin1');
           rawBuf = headEnd + 4 >= rawBuf.byteLength ? EMPTY_BUF : rawBuf.subarray(headEnd + 4);
@@ -1667,6 +1708,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           activeRes = res;
           responsePending = true;
           keepAliveAfter = res.shouldKeepAlive;
+          armRequestTimer();
 
           let mode = 'none';
           let cl = 0;
@@ -1684,6 +1726,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           }
 
           res._onFinished = () => {
+            if (requestTimer) { clearTimeout(requestTimer); requestTimer = null; }
             responsePending = false;
             activeReq = null;
             activeRes = null;
@@ -2469,7 +2512,10 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             failParse(makeErr('HPE_HEADER_OVERFLOW', 'Parse Error: Header overflow'), rawBuf, respHeaderLen, 'Header overflow');
             return;
           }
-          if (headEnd === -1) break;
+          if (headEnd === -1) {
+            if (rawBuf.byteLength > 0) armHeadersTimer();
+            break;
+          }
           const packetSnap = rawBuf;
           const headText = rawBuf.subarray(0, headEnd).toString('latin1');
           rawBuf = rawBuf.subarray(headEnd + 4);
