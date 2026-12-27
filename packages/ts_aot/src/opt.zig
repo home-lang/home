@@ -5840,14 +5840,16 @@ fn hoistLoopInvariants(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *
                 if (ins.dead) continue;
                 if (ins.op == .store_local and ins.a != ir.NONE_VAL and ins.a < n_insts) {
                     stored_in_loop[ins.a] = true;
-                } else if (ins.op == .call_static or ins.op == .call_closure or ins.op == .call_rt or ins.op == .coro_suspend) {
+                } else if (ins.op == .call_static or ins.op == .call_closure or ins.op == .call_rt or
+                    ins.op == .coro_suspend or ins.op == .get_prop_ic or ins.op == .set_prop_ic)
+                {
                     has_array_mut = true;
                     has_field_stores = true;
                 } else if (ins.op == .array_push or ins.op == .packed_array_push or ins.op == .packed_array_pop or
                     ins.op == .set_packed_elem or ins.op == .set_elem or ins.op == .packed_array_fill or ins.op == .packed_array_reverse)
                 {
                     has_array_mut = true;
-                } else if (ins.op == .store_field or ins.op == .set_prop_ic) {
+                } else if (ins.op == .store_field) {
                     has_field_stores = true;
                 }
             }
@@ -5866,6 +5868,7 @@ fn hoistLoopInvariants(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *
             var kept: std.ArrayListUnmanaged(ir.InstId) = .empty;
             errdefer kept.deinit(f.allocator);
             var blk_hoisted = false;
+            var seen_header_barrier = false;
 
             for (f.blocks.items[bid].insts.items) |iid| {
                 if (iid >= n_insts) {
@@ -5880,10 +5883,10 @@ fn hoistLoopInvariants(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *
                     ins.b != ir.NONE_VAL and f.insts.items[ins.b].op == .const_i64 and
                     f.insts.items[ins.b].imm_i64 != 0 and f.insts.items[ins.b].imm_i64 != -1;
                 // Never speculatively hoist heap-allocating/throwing string ops (e.g. `str_repeat(s, 1e9)`)
-                // out of untaken conditional branches or potentially 0-trip loops!
+                // out of untaken conditional branches, potentially 0-trip loops, or past a header barrier.
                 const is_non_trapping_pure = isCsePure(ins.op) and !ins.op.mayTrap() and ins.op != .f64_to_i64 and !isLicmAllocatingOrThrowing(ins.op);
-                const is_safe_str_hoist = isLicmAllocatingOrThrowing(ins.op) and ins.op != .str_repeat and always_executes and (pre_uncond or can_split_edge);
-                const is_mem_hoistable = always_executes and (pre_uncond or can_split_edge) and
+                const is_safe_str_hoist = isLicmAllocatingOrThrowing(ins.op) and ins.op != .str_repeat and always_executes and !seen_header_barrier and (pre_uncond or can_split_edge);
+                const is_mem_hoistable = always_executes and !seen_header_barrier and (pre_uncond or can_split_edge) and
                     (ins.op == .str_len or (!has_array_mut and (ins.op == .array_len or ins.op == .get_packed_elem)) or (!has_field_stores and ins.op == .load_field));
                 const can_hoist = !ins.dead and (is_non_trapping_pure or is_safe_str_hoist or is_safe_div or ins.op == .const_f64 or is_inv_local or is_mem_hoistable);
                 if (can_hoist) {
@@ -5898,6 +5901,12 @@ fn hoistLoopInvariants(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *
                         stats.licm_hoisted += 1;
                         continue;
                     }
+                }
+                if (always_executes and !ins.dead and (ins.op == .call_static or ins.op == .call_closure or ins.op == .call_rt or
+                    ins.op == .coro_suspend or ins.op == .get_prop_ic or ins.op == .set_prop_ic or
+                    ins.op == .throw_exc or ins.op == .shape_guard or ins.op.mayTrap()))
+                {
+                    seen_header_barrier = true;
                 }
                 try kept.append(f.allocator, iid);
             }
@@ -6378,7 +6387,7 @@ fn eliminateLoopBoundsChecks(allocator: std.mem.Allocator, f: *ir.FunctionIr, st
                 const ins = f.insts.items[iid];
                 if (ins.dead) continue;
                 switch (ins.op) {
-                    .packed_array_push, .packed_array_pop, .array_push, .call_static, .call_closure, .call_rt, .coro_suspend => {
+                    .packed_array_push, .packed_array_pop, .array_push, .call_static, .call_closure, .call_rt, .coro_suspend, .get_prop_ic, .set_prop_ic => {
                         safe_body = false;
                         break;
                     },
@@ -6526,12 +6535,59 @@ fn eliminateLoopBoundsChecks(allocator: std.mem.Allocator, f: *ir.FunctionIr, st
             if (bounds.count == 0 or !entry_guarded) continue;
         }
 
-        // Mark all proven `get_packed_elem` / `set_packed_elem` across all loop blocks executed before `idx_store`!
+        // Compute all loop blocks forward-reachable from `idx_store_bid` without crossing `header`
+        // (even when `idx_store_bid` does not dominate them, e.g. `if (cond) i++; arr[i]`).
+        const after_idx_store = try allocator.alloc(bool, f.blocks.items.len);
+        defer allocator.free(after_idx_store);
+        @memset(after_idx_store, false);
+        var reach_q: std.ArrayListUnmanaged(ir.BlockId) = .empty;
+        defer reach_q.deinit(allocator);
+        {
+            const store_term_id = getLastLive(f, idx_store_bid);
+            if (store_term_id) |tid| {
+                const st = f.insts.items[tid];
+                if (st.op == .br and nl.in_loop[st.target_block] and st.target_block != header) {
+                    after_idx_store[st.target_block] = true;
+                    try reach_q.append(allocator, st.target_block);
+                } else if (st.op == .br_if) {
+                    if (nl.in_loop[st.target_block] and st.target_block != header and !after_idx_store[st.target_block]) {
+                        after_idx_store[st.target_block] = true;
+                        try reach_q.append(allocator, st.target_block);
+                    }
+                    if (nl.in_loop[st.else_block] and st.else_block != header and !after_idx_store[st.else_block]) {
+                        after_idx_store[st.else_block] = true;
+                        try reach_q.append(allocator, st.else_block);
+                    }
+                }
+            }
+            var qi: usize = 0;
+            while (qi < reach_q.items.len) : (qi += 1) {
+                const cur = reach_q.items[qi];
+                const cur_term_id = getLastLive(f, cur) orelse continue;
+                const ct = f.insts.items[cur_term_id];
+                if (ct.op == .br and nl.in_loop[ct.target_block] and ct.target_block != header and !after_idx_store[ct.target_block]) {
+                    after_idx_store[ct.target_block] = true;
+                    try reach_q.append(allocator, ct.target_block);
+                } else if (ct.op == .br_if) {
+                    if (nl.in_loop[ct.target_block] and ct.target_block != header and !after_idx_store[ct.target_block]) {
+                        after_idx_store[ct.target_block] = true;
+                        try reach_q.append(allocator, ct.target_block);
+                    }
+                    if (nl.in_loop[ct.else_block] and ct.else_block != header and !after_idx_store[ct.else_block]) {
+                        after_idx_store[ct.else_block] = true;
+                        try reach_q.append(allocator, ct.else_block);
+                    }
+                }
+            }
+        }
+
+        // Mark all proven `get_packed_elem` / `set_packed_elem` across all loop blocks guaranteed to execute before `idx_store`!
         for (nl.blocks.items) |bid| {
-            // Skip blocks strictly dominated by `idx_store_bid` (post-increment); also skip header itself
-            // for header-tested loops (only blocks inside the loop body after the header guard are checked).
+            // Skip any block reachable after `idx_store_bid` without re-entering `header`
+            // (including `idx_store_bid` itself if it sits inside an inner loop); also skip
+            // `header` itself for header-tested loops.
             if (!is_bottom_tested and bid == header) continue;
-            if (bid != idx_store_bid and dom.dominates(idx_store_bid, bid)) continue;
+            if (after_idx_store[bid]) continue;
             const limit_pos = if (bid == idx_store_bid) idx_store_pos else f.blocks.items[bid].insts.items.len;
             for (f.blocks.items[bid].insts.items[0..limit_pos]) |iid| {
                 const ins = &f.insts.items[iid];
@@ -6965,16 +7021,17 @@ fn deadCodeElimination(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *
     }
 
     // O(I) worklist DCE: pop zero-use pure instructions and decrement operand uses.
+    // Preserve trapping ops (`div_i64`/`mod_i64`/`str_repeat`) so runtime traps/RangeErrors are never dropped.
     var worklist: std.ArrayListUnmanaged(ir.ValueId) = .empty;
     defer worklist.deinit(allocator);
     for (f.insts.items) |inst| {
-        if (inst.dead or inst.op == .param or inst.op.hasSideEffects()) continue;
+        if (inst.dead or inst.op == .param or inst.op.hasSideEffects() or inst.op.mayTrap()) continue;
         if (uses[inst.id] == 0) try worklist.append(allocator, inst.id);
     }
 
     while (worklist.pop()) |id| {
         const inst = &f.insts.items[id];
-        if (inst.dead or inst.op == .param or inst.op.hasSideEffects()) continue;
+        if (inst.dead or inst.op == .param or inst.op.hasSideEffects() or inst.op.mayTrap()) continue;
         if (uses[id] != 0) continue;
         inst.dead = true;
         stats.dead_insts_removed += 1;
@@ -6985,7 +7042,7 @@ fn deadCodeElimination(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *
                 uses[op_id] -= 1;
                 if (uses[op_id] == 0) {
                     const dep = f.insts.items[op_id];
-                    if (!dep.dead and dep.op != .param and !dep.op.hasSideEffects()) {
+                    if (!dep.dead and dep.op != .param and !dep.op.hasSideEffects() and !dep.op.mayTrap()) {
                         try worklist.append(allocator, op_id);
                     }
                 }
@@ -6996,7 +7053,7 @@ fn deadCodeElimination(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *
                 uses[arg_id] -= 1;
                 if (uses[arg_id] == 0) {
                     const dep = f.insts.items[arg_id];
-                    if (!dep.dead and dep.op != .param and !dep.op.hasSideEffects()) {
+                    if (!dep.dead and dep.op != .param and !dep.op.hasSideEffects() and !dep.op.mayTrap()) {
                         try worklist.append(allocator, arg_id);
                     }
                 }
@@ -7089,6 +7146,23 @@ fn utf16CharCodeAtOpt(bytes: []const u8, idx_raw: i64) i64 {
     return -1;
 }
 
+fn strRepeatCannotOverflowJsMax(mod: *const ir.ModuleIr, f: *const ir.FunctionIr, str_val: ir.ValueId, count: i64) bool {
+    // ECMAScript String max length (~2^28 - 16 in V8/JSC). `k == 0` and `k == 1` never exceed it.
+    const JS_MAX_STR_LEN: usize = 0x0FFF_FFF0;
+    if (count < 0) return false;
+    if (count <= 1) return true;
+    const base = f.insts.items[str_val];
+    if (base.op == .const_str and base.imm_i64 >= 0 and @as(usize, @intCast(base.imm_i64)) < mod.strings.items.len) {
+        const s = mod.strings.items[@intCast(base.imm_i64)];
+        const u16_len = utf16LenOpt(s);
+        if (u16_len == 0) return true;
+        const cnt: usize = @intCast(count);
+        const prod = std.math.mul(usize, u16_len, cnt) catch return false;
+        return prod <= JS_MAX_STR_LEN;
+    }
+    return false;
+}
+
 /// Module-level compile-time constant string folding & string peepholes: collapses `str_len`,
 /// `str_eq`, `str_ends_with`, `str_index_of`, `str_char_code_at`, `str_concat`, `str_trim`,
 /// `str_to_upper`, `str_to_lower`, `str_repeat`, `str_slice`, `str_substring`, `i64_to_str`,
@@ -7177,9 +7251,9 @@ fn foldConstStrings(allocator: std.mem.Allocator, mod: *ir.ModuleIr, stats: *Opt
                             stats.algebraic_simplified += 1;
                         } else if (src.op == .str_repeat and src.a != ir.NONE_VAL and src.b != ir.NONE_VAL and
                             f.insts.items[src.a].ty == .js_string_t and f.insts.items[src.b].op == .const_i64 and
-                            f.insts.items[src.b].imm_i64 >= 0)
+                            strRepeatCannotOverflowJsMax(mod, f, src.a, f.insts.items[src.b].imm_i64))
                         {
-                            // `str_len(str_repeat(s, k)) -> str_len(s) * k` for `k >= 0` (eliminates repeat alloc!)
+                            // `str_len(str_repeat(s, k)) -> str_len(s) * k` when proven not to throw RangeError!
                             const base_s = src.a;
                             const rep_k = src.b;
                             const ls_id: ir.ValueId = @intCast(f.insts.items.len);
@@ -7302,7 +7376,8 @@ fn foldConstStrings(allocator: std.mem.Allocator, mod: *ir.ModuleIr, stats: *Opt
                             }
                         }
                         if (la.op == .str_repeat and la.a == inst.b and la.b != ir.NONE_VAL and
-                            f.insts.items[la.b].op == .const_i64 and f.insts.items[la.b].imm_i64 >= 1)
+                            f.insts.items[la.b].op == .const_i64 and f.insts.items[la.b].imm_i64 >= 1 and
+                            strRepeatCannotOverflowJsMax(mod, f, la.a, f.insts.items[la.b].imm_i64))
                         {
                             // For `k >= 1`: `s.repeat(k).endsWith(s) === true`, `s.repeat(k).indexOf(s) === 0`!
                             if (inst.op == .str_ends_with) {
@@ -7359,15 +7434,22 @@ fn foldConstStrings(allocator: std.mem.Allocator, mod: *ir.ModuleIr, stats: *Opt
                                 {
                                     const k1 = f.insts.items[la.b].imm_i64;
                                     const k2 = f.insts.items[lb.b].imm_i64;
-                                    if (k1 >= 0 and k2 >= 0 and k1 != k2) break :blk_rb la.a;
+                                    if (k1 >= 0 and k2 >= 0 and k1 != k2 and
+                                        strRepeatCannotOverflowJsMax(mod, f, la.a, k1) and
+                                        strRepeatCannotOverflowJsMax(mod, f, lb.a, k2))
+                                    {
+                                        break :blk_rb la.a;
+                                    }
                                 }
                                 if (la.op == .str_repeat and la.a == inst.b and la.b != ir.NONE_VAL and
-                                    f.insts.items[la.b].op == .const_i64 and f.insts.items[la.b].imm_i64 >= 0 and f.insts.items[la.b].imm_i64 != 1)
+                                    f.insts.items[la.b].op == .const_i64 and f.insts.items[la.b].imm_i64 >= 0 and f.insts.items[la.b].imm_i64 != 1 and
+                                    strRepeatCannotOverflowJsMax(mod, f, la.a, f.insts.items[la.b].imm_i64))
                                 {
                                     break :blk_rb la.a;
                                 }
                                 if (lb.op == .str_repeat and lb.a == inst.a and lb.b != ir.NONE_VAL and
-                                    f.insts.items[lb.b].op == .const_i64 and f.insts.items[lb.b].imm_i64 >= 0 and f.insts.items[lb.b].imm_i64 != 1)
+                                    f.insts.items[lb.b].op == .const_i64 and f.insts.items[lb.b].imm_i64 >= 0 and f.insts.items[lb.b].imm_i64 != 1 and
+                                    strRepeatCannotOverflowJsMax(mod, f, lb.a, f.insts.items[lb.b].imm_i64))
                                 {
                                     break :blk_rb lb.a;
                                 }
@@ -7679,7 +7761,8 @@ fn foldConstStrings(allocator: std.mem.Allocator, mod: *ir.ModuleIr, stats: *Opt
                         }
                         if (la.op == .str_repeat and la.a != ir.NONE_VAL and la.b != ir.NONE_VAL and
                             f.insts.items[la.a].ty == .js_string_t and f.insts.items[la.b].op == .const_i64 and
-                            lb.op == .const_i64 and f.insts.items[la.b].imm_i64 >= 0 and lb.imm_i64 >= 0)
+                            lb.op == .const_i64 and f.insts.items[la.b].imm_i64 >= 0 and lb.imm_i64 >= 0 and
+                            (lb.imm_i64 > 0 or strRepeatCannotOverflowJsMax(mod, f, la.a, f.insts.items[la.b].imm_i64)))
                         {
                             // Nested `s.repeat(k1).repeat(k2) -> s.repeat(k1 * k2)` (eliminates intermediate alloc!)
                             const prod = std.math.mul(i64, f.insts.items[la.b].imm_i64, lb.imm_i64) catch null;

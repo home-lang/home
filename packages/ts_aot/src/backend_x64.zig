@@ -1689,10 +1689,12 @@ pub const X64SsaBackend = struct {
         const rel_pos = self.asm_buf.code.items.len;
         try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0, 0, 0, 0 });
         const next_ip = self.asm_buf.code.items.len;
+        const sym_dup = try self.allocator.dupe(u8, sym);
+        errdefer self.allocator.free(sym_dup);
         try self.pending_calls.append(self.allocator, .{
             .rel32_pos = rel_pos,
             .next_ip = next_ip,
-            .symbol = try self.allocator.dupe(u8, sym),
+            .symbol = sym_dup,
             .is_tail = false,
         });
         // Record a precise `.home_stackmaps` safepoint at every static & allocating runtime call.
@@ -1712,10 +1714,12 @@ pub const X64SsaBackend = struct {
         const rel_pos = self.asm_buf.code.items.len;
         try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0, 0, 0, 0 });
         const next_ip = self.asm_buf.code.items.len;
+        const sym_dup = try self.allocator.dupe(u8, sym);
+        errdefer self.allocator.free(sym_dup);
         try self.pending_calls.append(self.allocator, .{
             .rel32_pos = rel_pos,
             .next_ip = next_ip,
-            .symbol = try self.allocator.dupe(u8, sym),
+            .symbol = sym_dup,
             .is_tail = true,
         });
     }
@@ -1755,7 +1759,13 @@ pub const X64SsaBackend = struct {
 
     fn emitFunction(self: *X64SsaBackend, f: *const ir.FunctionIr, mod: *const ir.ModuleIr) !void {
         const start_pos = self.asm_buf.code.items.len;
-        try self.fn_offsets.put(try self.allocator.dupe(u8, f.name), start_pos);
+        if (self.fn_offsets.getPtr(f.name)) |slot| {
+            slot.* = start_pos;
+        } else {
+            const name_dup = try self.allocator.dupe(u8, f.name);
+            errdefer self.allocator.free(name_dup);
+            try self.fn_offsets.put(name_dup, start_pos);
+        }
 
         var plan = try self.buildRegPlan(f);
         defer plan.deinit(self.allocator);
@@ -1793,8 +1803,10 @@ pub const X64SsaBackend = struct {
         }
 
         const end_pos = self.asm_buf.code.items.len;
+        const sym_name = try self.allocator.dupe(u8, f.name);
+        errdefer self.allocator.free(sym_name);
         try self.symbols.append(self.allocator, .{
-            .name = try self.allocator.dupe(u8, f.name),
+            .name = sym_name,
             .code_offset = start_pos,
             .code_size = end_pos - start_pos,
             .decl_line = 1,
@@ -1873,6 +1885,53 @@ pub const X64SsaBackend = struct {
                         },
                     }
                     gpr_idx += 1;
+                }
+            }
+        }
+
+        // Stage non-FP arguments currently residing in `.xmm_reg` before `xmm_moves`
+        // overwrites `xmm0..xmm7`. Exclude `.rax` from staging so the GPR parallel-move
+        // cycle breaker (`.rax`) never clobbers a staged argument.
+        var live_gpr_mask: u16 = 0;
+        for (gpr_moves[0..n_gpr_moves]) |m| live_gpr_mask |= (@as(u16, 1) << @as(u4, @intFromEnum(m.src)));
+        for (deferred[0..n_deferred]) |d| {
+            if (d.av != ir.NONE_VAL and plan.locs[d.av] == .reg) {
+                live_gpr_mask |= (@as(u16, 1) << @as(u4, @intFromEnum(plan.locs[d.av].reg)));
+            }
+        }
+        const sysv_stage_gprs = [_]x64.Register{ .r10, .r11, .rdi, .rsi, .rdx, .rcx, .r8, .r9 };
+        const win64_stage_gprs = [_]x64.Register{ .r10, .r11, .rcx, .rdx, .r8, .r9 };
+        const stage_gprs: []const x64.Register = if (self.abi == .win64) &win64_stage_gprs else &sysv_stage_gprs;
+        var next_fallback_xmm: u4 = if (self.abi == .win64) 5 else 9;
+        var fallback_xmm_map: [14]?u4 = @splat(null);
+        for (deferred[0..n_deferred], 0..) |*d, di| {
+            if (d.av != ir.NONE_VAL and !d.is_fp and plan.locs[d.av] == .xmm_reg) {
+                var stage_r: ?x64.Register = null;
+                if (d.dst_gpr != .rax and (live_gpr_mask & (@as(u16, 1) << @as(u4, @intFromEnum(d.dst_gpr)))) == 0) {
+                    stage_r = d.dst_gpr;
+                } else {
+                    for (stage_gprs) |cand| {
+                        if ((live_gpr_mask & (@as(u16, 1) << @as(u4, @intFromEnum(cand)))) == 0) {
+                            stage_r = cand;
+                            break;
+                        }
+                    }
+                }
+                if (stage_r) |target_r| {
+                    const loaded = try self.loadValToReg(plan, d.av, target_r);
+                    if (loaded != target_r) try self.asm_buf.movRegReg(target_r, loaded);
+                    live_gpr_mask |= (@as(u16, 1) << @as(u4, @intFromEnum(target_r)));
+                    if (target_r != d.dst_gpr) {
+                        gpr_moves[n_gpr_moves] = .{ .dst = d.dst_gpr, .src = target_r, .done = false };
+                        n_gpr_moves += 1;
+                    }
+                    d.av = ir.NONE_VAL;
+                } else {
+                    // All caller-saved non-rax GPRs are live sources: stage into an untouched caller-saved XMM (xmm9..15 on SysV).
+                    const saved_x = next_fallback_xmm;
+                    next_fallback_xmm += 1;
+                    try self.emitMovapdXmmXmm(saved_x, plan.locs[d.av].xmm_reg);
+                    fallback_xmm_map[di] = saved_x;
                 }
             }
         }
@@ -1956,11 +2015,13 @@ pub const X64SsaBackend = struct {
         }
 
         // Finally load remaining spilled / inline-const arguments directly into their ABI registers.
-        for (deferred[0..n_deferred]) |d| {
+        for (deferred[0..n_deferred], 0..) |d, di| {
             if (d.av == ir.NONE_VAL) continue;
             if (d.is_fp) {
                 const xa = try self.loadValToXmm(plan, d.av, d.dst_xmm);
                 if (xa != d.dst_xmm) try self.emitMovapdXmmXmm(d.dst_xmm, xa);
+            } else if (fallback_xmm_map[di]) |saved_x| {
+                try self.emitMovqXmmToGpr(d.dst_gpr, saved_x);
             } else {
                 const ar = try self.loadValToReg(plan, d.av, d.dst_gpr);
                 if (ar != d.dst_gpr) try self.asm_buf.movRegReg(d.dst_gpr, ar);
@@ -3399,11 +3460,13 @@ pub const X64SsaBackend = struct {
             .alloc_closure => {
                 if (plan.locs[inst.id] == .none) return;
                 if (inst.symbol) |sym| {
+                    const sym_dup = try self.allocator.dupe(u8, sym);
+                    errdefer self.allocator.free(sym_dup);
                     try self.emitLeaRip(self.argReg(0), .{
                         .rel32_pos = 0,
                         .next_ip = 0,
                         .kind = .local_fn,
-                        .symbol = try self.allocator.dupe(u8, sym),
+                        .symbol = sym_dup,
                     });
                 } else {
                     try self.asm_buf.xorRegReg(self.argReg(0), self.argReg(0));

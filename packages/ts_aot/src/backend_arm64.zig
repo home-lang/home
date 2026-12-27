@@ -1877,6 +1877,19 @@ pub const Arm64SsaBackend = struct {
         try self.emitRaw32(0x6CC103E0 | (@as(u32, d2) << 10) | @as(u32, d1));
     }
 
+    fn emitAddBaseOffset(self: *Arm64SsaBackend, dst: arm64.Assembler.Register, base: arm64.Assembler.Register, off_reg: arm64.Assembler.Register) !void {
+        if (base == .sp) {
+            // ADD (extended register) Xd, SP, Xm, UXTX #0: decodes Rn=31 as SP (whereas ADD shifted-reg decodes Rn=31 as XZR!).
+            const enc: u32 = 0x8B206000 |
+                (@as(u32, @intFromEnum(off_reg)) << 16) |
+                (@as(u32, 31) << 5) |
+                @as(u32, @intFromEnum(dst));
+            try self.emitRaw32(enc);
+        } else {
+            try self.asm_buf.addRegReg(dst, base, off_reg);
+        }
+    }
+
     fn emitFpLdrBase(self: *Arm64SsaBackend, d: u5, base: arm64.Assembler.Register, off: i32) !void {
         if (off >= 0 and off <= 32760 and @rem(off, 8) == 0) {
             const imm12: u32 = @intCast(@divExact(off, 8));
@@ -1884,7 +1897,7 @@ pub const Arm64SsaBackend = struct {
         } else {
             const addr_tmp: arm64.Assembler.Register = if (base == .x17) .x16 else .x17;
             try self.asm_buf.movRegImm64(addr_tmp, off);
-            try self.asm_buf.addRegReg(addr_tmp, base, addr_tmp);
+            try self.emitAddBaseOffset(addr_tmp, base, addr_tmp);
             try self.emitRaw32(0xFD400000 | (@as(u32, @intFromEnum(addr_tmp)) << 5) | @as(u32, d));
         }
     }
@@ -1896,7 +1909,7 @@ pub const Arm64SsaBackend = struct {
         } else {
             const addr_tmp: arm64.Assembler.Register = if (base == .x17) .x16 else .x17;
             try self.asm_buf.movRegImm64(addr_tmp, off);
-            try self.asm_buf.addRegReg(addr_tmp, base, addr_tmp);
+            try self.emitAddBaseOffset(addr_tmp, base, addr_tmp);
             try self.emitRaw32(0xFD000000 | (@as(u32, @intFromEnum(addr_tmp)) << 5) | @as(u32, d));
         }
     }
@@ -1907,7 +1920,7 @@ pub const Arm64SsaBackend = struct {
         } else {
             const addr_tmp: arm64.Assembler.Register = if (base == .x17) .x16 else .x17;
             try self.asm_buf.movRegImm64(addr_tmp, off);
-            try self.asm_buf.addRegReg(addr_tmp, base, addr_tmp);
+            try self.emitAddBaseOffset(addr_tmp, base, addr_tmp);
             try self.asm_buf.ldrRegMem(dst, addr_tmp, 0);
         }
     }
@@ -1915,11 +1928,22 @@ pub const Arm64SsaBackend = struct {
     fn emitGprStrBase(self: *Arm64SsaBackend, src: arm64.Assembler.Register, base: arm64.Assembler.Register, off: i32) !void {
         if (off >= 0 and off <= 32760 and @rem(off, 8) == 0) {
             try self.asm_buf.strRegMem(src, base, off);
+        } else if (src != .x17 and base != .x17) {
+            try self.asm_buf.movRegImm64(.x17, off);
+            try self.emitAddBaseOffset(.x17, base, .x17);
+            try self.asm_buf.strRegMem(src, .x17, 0);
+        } else if (src != .x16 and base != .x16) {
+            try self.asm_buf.movRegImm64(.x16, off);
+            try self.emitAddBaseOffset(.x16, base, .x16);
+            try self.asm_buf.strRegMem(src, .x16, 0);
         } else {
-            const addr_tmp: arm64.Assembler.Register = if (src == .x17 or base == .x17) .x16 else .x17;
-            try self.asm_buf.movRegImm64(addr_tmp, off);
-            try self.asm_buf.addRegReg(addr_tmp, base, addr_tmp);
-            try self.asm_buf.strRegMem(src, addr_tmp, 0);
+            // Both x16 and x17 are occupied by (src, base) and neither is SP: spill x15 across the store.
+            // STR X15, [SP, #-16]! -> 0xF81F0FEF; LDR X15, [SP], #16 -> 0xF84107EF
+            try self.emitRaw32(0xF81F0FEF);
+            try self.asm_buf.movRegImm64(.x15, off);
+            try self.emitAddBaseOffset(.x15, base, .x15);
+            try self.asm_buf.strRegMem(src, .x15, 0);
+            try self.emitRaw32(0xF84107EF);
         }
     }
 
@@ -2104,6 +2128,17 @@ pub const Arm64SsaBackend = struct {
         if (plan.emit_order.len < 2) return null;
 
         const entry_bid = plan.emit_order[0];
+        // Reject shrink-wrapping if `entry_bid` has any CFG predecessor (e.g. a loop
+        // back-edge to entry); otherwise branches targeting `entry_bid` would jump to offset 0.
+        for (f.blocks.items) |b| {
+            if (b.is_dead) continue;
+            for (b.insts.items) |iid| {
+                const ins = f.insts.items[iid];
+                if (ins.dead) continue;
+                if (ins.op == .br and ins.target_block == entry_bid) return null;
+                if (ins.op == .br_if and (ins.target_block == entry_bid or ins.else_block == entry_bid)) return null;
+            }
+        }
         const entry_blk = &f.blocks.items[entry_bid];
         var cmp_opt: ?ir.Inst = null;
         var br_opt: ?ir.Inst = null;
@@ -2113,7 +2148,8 @@ pub const Arm64SsaBackend = struct {
             if (inst.dead) continue;
             switch (inst.op) {
                 .param => {
-                    if (inst.ty == .f64_t or inst.imm_i64 < 0 or inst.imm_i64 >= 8) return null;
+                    if (inst.ty == .f64_t or inst.imm_i64 < 0) return null;
+                    if (abiIndexForParam(f, @intCast(inst.imm_i64), false) >= 8) return null;
                 },
                 .const_i64, .const_bool => {},
                 .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {
@@ -2170,7 +2206,12 @@ pub const Arm64SsaBackend = struct {
                         }
                         if (ins.a != ir.NONE_VAL) {
                             const rv = f.insts.items[ins.a];
-                            if ((rv.op != .param or rv.ty == .f64_t) and rv.op != .const_i64 and rv.op != .const_bool) {
+                            if (rv.op == .param) {
+                                if (rv.ty == .f64_t or rv.imm_i64 < 0 or abiIndexForParam(f, @intCast(rv.imm_i64), false) >= 8) {
+                                    pure = false;
+                                    break;
+                                }
+                            } else if (rv.op != .const_i64 and rv.op != .const_bool) {
                                 pure = false;
                                 break;
                             }
@@ -2199,7 +2240,13 @@ pub const Arm64SsaBackend = struct {
 
     fn emitFunction(self: *Arm64SsaBackend, f: *const ir.FunctionIr, mod: *const ir.ModuleIr) !void {
         const start_pos = self.asm_buf.getPosition();
-        try self.fn_offsets.put(try self.allocator.dupe(u8, f.name), start_pos);
+        if (self.fn_offsets.getPtr(f.name)) |slot| {
+            slot.* = start_pos;
+        } else {
+            const name_dup = try self.allocator.dupe(u8, f.name);
+            errdefer self.allocator.free(name_dup);
+            try self.fn_offsets.put(name_dup, start_pos);
+        }
 
         var plan = try self.buildRegPlan(f);
         defer plan.deinit(self.allocator);
@@ -2214,10 +2261,10 @@ pub const Arm64SsaBackend = struct {
         defer branches.deinit(self.allocator);
 
         if (detectShrinkWrap(f, &plan)) |sw| {
-            const ra = paramAbiReg(f.insts.items[sw.cmp_inst.a].imm_i64);
+            const ra = paramAbiReg(@intCast(abiIndexForParam(f, @intCast(f.insts.items[sw.cmp_inst.a].imm_i64), false)));
             const ib = f.insts.items[sw.cmp_inst.b];
             if (ib.op == .param) {
-                try self.asm_buf.cmpRegReg(ra, paramAbiReg(ib.imm_i64));
+                try self.asm_buf.cmpRegReg(ra, paramAbiReg(@intCast(abiIndexForParam(f, @intCast(ib.imm_i64), false))));
             } else {
                 try self.asm_buf.cmpRegImm(ra, @intCast(ib.imm_i64));
             }
@@ -2227,7 +2274,7 @@ pub const Arm64SsaBackend = struct {
             if (sw.ret_inst.a != ir.NONE_VAL) {
                 const rv = f.insts.items[sw.ret_inst.a];
                 if (rv.op == .param) {
-                    const pr = paramAbiReg(rv.imm_i64);
+                    const pr = paramAbiReg(@intCast(abiIndexForParam(f, @intCast(rv.imm_i64), false)));
                     if (pr != .x0) try self.asm_buf.movRegReg(.x0, pr);
                 } else {
                     try self.asm_buf.movRegImm64(.x0, rv.imm_i64);
@@ -2243,7 +2290,7 @@ pub const Arm64SsaBackend = struct {
             for (f.blocks.items[sw.entry_bid].insts.items) |iid| {
                 const inst = f.insts.items[iid];
                 if (!inst.dead and inst.op == .param and plan.locs[iid] != .none) {
-                    try self.storeRegToVal(&plan, iid, paramAbiReg(inst.imm_i64));
+                    try self.storeRegToVal(&plan, iid, paramAbiReg(@intCast(abiIndexForParam(f, @intCast(inst.imm_i64), false))));
                 }
             }
 
@@ -2313,8 +2360,10 @@ pub const Arm64SsaBackend = struct {
         }
 
         const end_pos = self.asm_buf.getPosition();
+        const sym_name = try self.allocator.dupe(u8, f.name);
+        errdefer self.allocator.free(sym_name);
         try self.symbols.append(self.allocator, .{
-            .name = try self.allocator.dupe(u8, f.name),
+            .name = sym_name,
             .code_offset = start_pos,
             .code_size = end_pos - start_pos,
             .decl_line = 1,
@@ -2414,9 +2463,11 @@ pub const Arm64SsaBackend = struct {
 
     fn emitCallSymbol(self: *Arm64SsaBackend, sym: []const u8) !void {
         const call_pos = self.asm_buf.getPosition();
+        const sym_dup = try self.allocator.dupe(u8, sym);
+        errdefer self.allocator.free(sym_dup);
         try self.pending_calls.append(self.allocator, .{
             .pos = call_pos,
-            .symbol = try self.allocator.dupe(u8, sym),
+            .symbol = sym_dup,
             .is_tail = false,
         });
         try self.asm_buf.bl(0);
@@ -2433,9 +2484,11 @@ pub const Arm64SsaBackend = struct {
 
     fn emitTailCallSymbol(self: *Arm64SsaBackend, sym: []const u8) !void {
         const call_pos = self.asm_buf.getPosition();
+        const sym_dup = try self.allocator.dupe(u8, sym);
+        errdefer self.allocator.free(sym_dup);
         try self.pending_calls.append(self.allocator, .{
             .pos = call_pos,
-            .symbol = try self.allocator.dupe(u8, sym),
+            .symbol = sym_dup,
             .is_tail = true,
         });
         try self.asm_buf.b(0);
@@ -2525,6 +2578,47 @@ pub const Arm64SsaBackend = struct {
                     }
                     gpr_idx += 1;
                 }
+            }
+        }
+
+        // Stage non-FP arguments currently residing in `.fp_reg` (d0..d7) into free
+        // caller-saved GPRs (excluding `.x16` reserved for the GPR cycle breaker)
+        // *before* `fp_moves` overwrites `d0..d7`.
+        var live_gpr_mask: u32 = 0;
+        for (gpr_moves[0..n_gpr_moves]) |m| live_gpr_mask |= (@as(u32, 1) << @as(u5, @intFromEnum(m.src)));
+        for (deferred[0..n_deferred]) |d| {
+            if (d.av != ir.NONE_VAL) {
+                if (plan.locs[d.av] == .reg) {
+                    live_gpr_mask |= (@as(u32, 1) << @as(u5, @intFromEnum(plan.locs[d.av].reg)));
+                }
+            }
+        }
+        const stage_gpr_pool = [_]arm64.Assembler.Register{
+            .x17, .x9, .x10, .x11, .x12, .x13, .x14, .x15,
+            .x0,  .x1, .x2,  .x3,  .x4,  .x5,  .x6,  .x7,
+        };
+        for (deferred[0..n_deferred]) |*d| {
+            if (d.av != ir.NONE_VAL and !d.is_fp and plan.locs[d.av] == .fp_reg) {
+                var stage_r: ?arm64.Assembler.Register = null;
+                if ((live_gpr_mask & (@as(u32, 1) << @as(u5, @intFromEnum(d.dst_gpr)))) == 0) {
+                    stage_r = d.dst_gpr;
+                } else {
+                    for (stage_gpr_pool) |cand| {
+                        if ((live_gpr_mask & (@as(u32, 1) << @as(u5, @intFromEnum(cand)))) == 0) {
+                            stage_r = cand;
+                            break;
+                        }
+                    }
+                }
+                const target_r = stage_r orelse unreachable;
+                const loaded = try self.loadValToReg(plan, d.av, target_r);
+                if (loaded != target_r) try self.asm_buf.movRegReg(target_r, loaded);
+                live_gpr_mask |= (@as(u32, 1) << @as(u5, @intFromEnum(target_r)));
+                if (target_r != d.dst_gpr) {
+                    gpr_moves[n_gpr_moves] = .{ .dst = d.dst_gpr, .src = target_r, .done = false };
+                    n_gpr_moves += 1;
+                }
+                d.av = ir.NONE_VAL;
             }
         }
 
@@ -4441,11 +4535,13 @@ pub const Arm64SsaBackend = struct {
                 if (plan.locs[inst.id] == .none) return;
                 if (inst.symbol) |sym| {
                     const adr_pos = self.asm_buf.getPosition();
+                    const sym_dup = try self.allocator.dupe(u8, sym);
+                    errdefer self.allocator.free(sym_dup);
                     try self.pending_adrs.append(self.allocator, .{
                         .pos = adr_pos,
                         .reg = .x0,
                         .kind = .local_fn,
-                        .symbol = try self.allocator.dupe(u8, sym),
+                        .symbol = sym_dup,
                     });
                     try self.emitRaw32(0x10000000);
                 } else {
