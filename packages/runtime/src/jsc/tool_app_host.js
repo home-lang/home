@@ -3508,7 +3508,10 @@
         if (opts.input !== undefined && opts.input !== null) {
           nativeOpts.input = typeof opts.input === 'string' ? BufferCtor.from(opts.input, 'utf8') : toUint8(opts.input);
         }
-        if (opts.maxBuffer !== undefined) nativeOpts.maxBuffer = Math.min(Number(opts.maxBuffer) || (16 * 1024 * 1024), 16 * 1024 * 1024);
+        if (opts.maxBuffer !== undefined) {
+          const mb = Number(opts.maxBuffer);
+          nativeOpts.maxBuffer = Number.isFinite(mb) ? Math.min(Math.max(0, Math.trunc(mb)), 16 * 1024 * 1024) : 16 * 1024 * 1024;
+        }
         const res = origSpawnSync(cmd, argv, nativeOpts);
         const enc = opts.encoding;
         if (enc && enc !== 'buffer') {
@@ -3528,7 +3531,15 @@
         }
         const opts = options || {};
         const res = childProc.spawnSync(file, args || [], opts);
-        if (res.error) throw res.error;
+        if (res.error) {
+          if (res.error.stdout === undefined) res.error.stdout = res.stdout;
+          if (res.error.stderr === undefined) res.error.stderr = res.stderr;
+          if (res.error.output === undefined) res.error.output = res.output;
+          if (res.error.status === undefined) res.error.status = res.status;
+          if (res.error.signal === undefined) res.error.signal = res.signal;
+          if (res.error.pid === undefined) res.error.pid = res.pid;
+          throw res.error;
+        }
         if (res.status !== 0 || res.signal) {
           const err = new Error(`Command failed: ${file} ${(args || []).join(' ')}`);
           err.status = res.status;
@@ -3609,8 +3620,11 @@
             const errBuf = BufferCtor.from(concatUint8(errChunks));
             const stdout = streamEnc ? outBuf.toString(streamEnc) : outBuf;
             const stderr = streamEnc ? errBuf.toString(streamEnc) : errBuf;
-            if (err.stdout === undefined) err.stdout = stdout;
-            if (err.stderr === undefined) err.stderr = stderr;
+            if (err && typeof err === 'object') {
+              if (err.cmd === undefined) err.cmd = `${file}${(args && args.length) ? ' ' + args.join(' ') : ''}`;
+              if (err.stdout === undefined) err.stdout = stdout;
+              if (err.stderr === undefined) err.stderr = stderr;
+            }
             callback(err, stdout, stderr);
           }
         };
@@ -3627,10 +3641,11 @@
         }
         if (child.stdout) {
           child.stdout.on('data', (c) => {
+            if (maxBufStream) return;
             const bytes = typeof c === 'string' ? BufferCtor.from(c, streamEnc || 'utf8') : toUint8(c);
             outChunks.push(bytes);
             outBytes += bytes.byteLength;
-            if (outBytes > maxBuffer && !maxBufStream) {
+            if (outBytes > maxBuffer) {
               maxBufStream = 'stdout';
               try { child.kill(killSignal); } catch {}
             }
@@ -3638,10 +3653,11 @@
         }
         if (child.stderr) {
           child.stderr.on('data', (c) => {
+            if (maxBufStream) return;
             const bytes = typeof c === 'string' ? BufferCtor.from(c, streamEnc || 'utf8') : toUint8(c);
             errChunks.push(bytes);
             errBytes += bytes.byteLength;
-            if (errBytes > maxBuffer && !maxBufStream) {
+            if (errBytes > maxBuffer) {
               maxBufStream = 'stderr';
               try { child.kill(killSignal); } catch {}
             }
@@ -3669,11 +3685,15 @@
           const stderr = streamEnc ? errBuf.toString(streamEnc) : errBuf;
           if (maxBufStream || outBuf.byteLength > maxBuffer || errBuf.byteLength > maxBuffer) {
             const which = maxBufStream || (outBuf.byteLength > maxBuffer ? 'stdout' : 'stderr');
+            const truncOutBuf = outBuf.byteLength > maxBuffer ? outBuf.subarray(0, maxBuffer) : outBuf;
+            const truncErrBuf = errBuf.byteLength > maxBuffer ? errBuf.subarray(0, maxBuffer) : errBuf;
+            const truncStdout = streamEnc ? truncOutBuf.toString(streamEnc) : truncOutBuf;
+            const truncStderr = streamEnc ? truncErrBuf.toString(streamEnc) : truncErrBuf;
             const err = new RangeError(`${which} maxBuffer length exceeded`);
             err.code = 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
-            err.stdout = stdout;
-            err.stderr = stderr;
-            callback(err, stdout, stderr);
+            err.stdout = truncStdout;
+            err.stderr = truncStderr;
+            callback(err, truncStdout, truncStderr);
             return;
           }
           if (code === 0 && !sig && !killedByTimeout) {

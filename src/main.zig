@@ -7039,6 +7039,7 @@ pub fn main(init: std.process.Init) !void {
             std.mem.startsWith(u8, command, "--no-experimental-") or
             std.mem.startsWith(u8, command, "--harmony-") or
             std.mem.startsWith(u8, command, "--max-old-space-size") or
+            std.mem.startsWith(u8, command, "--stack-size") or
             std.mem.startsWith(u8, command, "--max-http-header-size") or
             std.mem.startsWith(u8, command, "--dns-result-order") or
             std.mem.startsWith(u8, command, "--unhandled-rejections") or

@@ -7284,7 +7284,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           const s = String(v);
           validateNoNullBytes(s, `options.execArgv[${i}]`);
           return s;
-        }) : [];
+        }) : (Array.isArray(globalThis.process && globalThis.process.execArgv) ? globalThis.process.execArgv.slice() : []);
         const netMod = builtins['node:net'] || builtins.net;
         const osMod = builtins['node:os'] || builtins.os;
         const fsMod = builtins['node:fs'] || builtins.fs;
@@ -7335,12 +7335,22 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         }
 
         const execPath = o.execPath || globalThis.process.execPath;
+        o.shell = false;
         child = childProcess.spawn(execPath, [...execArgv, modStr, ...a], o);
 
         if (ipcSockPath && netMod && typeof child.send !== 'function') {
           child.on('exit', () => {
             ipcConnected = false;
             cleanupSock();
+          });
+          const channelObj = {
+            ref() { if (ipcSocket && typeof ipcSocket.ref === 'function') ipcSocket.ref(); },
+            unref() { if (ipcSocket && typeof ipcSocket.unref === 'function') ipcSocket.unref(); },
+          };
+          Object.defineProperty(child, 'channel', {
+            get() { return ipcConnected ? channelObj : null; },
+            enumerable: true,
+            configurable: true,
           });
           Object.defineProperty(child, 'connected', {
             get() { return ipcConnected; },
