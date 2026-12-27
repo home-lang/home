@@ -2261,7 +2261,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (typeof fmt !== 'string' && !Array.isArray(fmt)) {
         argError('ERR_INVALID_ARG_VALUE', 'The argument \'format\' is invalid.');
       }
-      let validateStream = true;
+      let validateStream = false;
       let stream = globalThis.process && globalThis.process.stdout;
       if (options !== undefined) {
         if (options === null || typeof options !== 'object' || Array.isArray(options)) {
@@ -2272,6 +2272,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
             argError('ERR_INVALID_ARG_TYPE', 'The "options.validateStream" property must be of type boolean.');
           }
           validateStream = options.validateStream;
+        } else if (options.stream !== undefined) {
+          validateStream = true;
         }
         if (options.stream !== undefined) {
           if (options.stream === null || typeof options.stream !== 'object') {

@@ -11738,6 +11738,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return seq[seq.length - 1];
     }
 
+    try {
+      Object.defineProperty(enhancedFinished, 'name', { value: 'finished', configurable: true });
+      Object.defineProperty(enhancedPipeline, 'name', { value: 'pipeline', configurable: true });
+      Object.defineProperty(enhancedFinishedPromise, 'name', { value: 'finished', configurable: true });
+      Object.defineProperty(enhancedPipelinePromise, 'name', { value: 'pipeline', configurable: true });
+    } catch {}
     stream.finished = enhancedFinished;
     if (typeof stream.destroy !== 'function') {
       const destroyStreamHelper = function destroy(s, err) {
@@ -30267,6 +30273,71 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return Math.floor(typeof globalThis.performance === 'object' && typeof globalThis.performance.now === 'function' ? globalThis.performance.now() : Date.now());
         },
       };
+    }
+  }
+
+  // ---- 27. Wave F182: WHATWG spec-compliant globalThis.atob/btoa synced with node:buffer ----
+  {
+    const makeInvalidCharDomErr = (msg) => {
+      if (typeof globalThis.DOMException === 'function') return new globalThis.DOMException(msg, 'InvalidCharacterError');
+      const e = new Error(msg);
+      e.name = 'InvalidCharacterError';
+      e.code = 5;
+      return e;
+    };
+    const atobSpec = function atob(input) {
+      if (arguments.length < 1) {
+        throw nodeErr('ERR_MISSING_ARGS', 'The "input" argument must be specified', TypeError);
+      }
+      if (typeof input === 'symbol') {
+        throw new TypeError('Cannot convert a Symbol value to a string');
+      }
+      let s = String(input).replace(/[\t\n\f\r ]+/g, '');
+      if (s.length % 4 === 0) {
+        s = s.replace(/==?$/, '');
+      }
+      if (s.length % 4 === 1 || /[^+/0-9A-Za-z]/.test(s)) {
+        throw makeInvalidCharDomErr('Invalid character');
+      }
+      const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+      let out = '';
+      let buf = 0;
+      let bits = 0;
+      for (let i = 0; i < s.length; i++) {
+        buf = (buf << 6) | B64.indexOf(s[i]);
+        bits += 6;
+        if (bits >= 8) {
+          bits -= 8;
+          out += String.fromCharCode((buf >>> bits) & 0xff);
+        }
+      }
+      return out;
+    };
+    const btoaSpec = function btoa(input) {
+      if (arguments.length < 1) {
+        throw nodeErr('ERR_MISSING_ARGS', 'The "input" argument must be specified', TypeError);
+      }
+      if (typeof input === 'symbol') {
+        throw new TypeError('Cannot convert a Symbol value to a string');
+      }
+      const s = String(input);
+      const bytes = Buffer.allocUnsafe(s.length);
+      for (let i = 0; i < s.length; i++) {
+        const c = s.charCodeAt(i);
+        if (c > 0xff) throw makeInvalidCharDomErr('Invalid character');
+        bytes[i] = c;
+      }
+      return bytes.toString('base64');
+    };
+    globalThis.atob = atobSpec;
+    globalThis.btoa = btoaSpec;
+    if (builtins.buffer) {
+      builtins.buffer.atob = atobSpec;
+      builtins.buffer.btoa = btoaSpec;
+    }
+    if (builtins['node:buffer'] && builtins['node:buffer'] !== builtins.buffer) {
+      builtins['node:buffer'].atob = atobSpec;
+      builtins['node:buffer'].btoa = btoaSpec;
     }
   }
 

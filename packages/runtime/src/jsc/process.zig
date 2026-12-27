@@ -508,7 +508,7 @@ const install_glue =
     \\      if (typeof cb !== "function") { var error = new TypeError("nextTick callback must be a function"); error.code = "ERR_INVALID_ARG_TYPE"; throw error; }
     \\      if (globalThis.process._exiting) return;
     \\      var args = Array.prototype.slice.call(arguments, 1);
-    \\      Promise.resolve().then(function() { try { cb.apply(null, args); } catch (error) { uncaughtTick(error); } });
+    \\      Promise.resolve().then(function() { try { cb.apply(undefined, args); } catch (error) { uncaughtTick(error); } });
     \\    },
     \\    umask: function(mask) {
     \\      if (mask === undefined) return umaskFn(-1);
