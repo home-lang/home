@@ -1585,4 +1585,58 @@ describe('Node.js compatibility wave 3', () => {
     expect(sock.writableCorked).toBe(0);
     sock.destroy();
   });
+
+  test('Waves F125-F131: crypto Writable Sign/Verify, worker_threads, child_process, url windows, querystring, util.types, assert, zlib', async () => {
+    // Wave F125: crypto.createSign / createVerify Writable streams & validation
+    const signer = crypto.createSign('sha256');
+    const verifier = crypto.createVerify('sha256');
+    expect(signer instanceof stream.Writable).toBe(true);
+    expect(verifier instanceof stream.Writable).toBe(true);
+    expect(() => crypto.createSign(123 as any)).toThrow();
+    expect(() => crypto.createVerify(null as any)).toThrow();
+
+    // Wave F126: worker_threads isInternalThread, markAsUncloneable, moveMessagePortToContext, postMessageToThread
+    expect((workerThreads as any).isInternalThread).toBe(false);
+    expect(typeof (workerThreads as any).markAsUncloneable).toBe('function');
+    expect(typeof (workerThreads as any).postMessageToThread).toBe('function');
+    expect(() => workerThreads.moveMessagePortToContext({} as any, vm.createContext({}))).toThrow();
+    const mc126 = new workerThreads.MessageChannel();
+    expect(() => workerThreads.moveMessagePortToContext(mc126.port1, {})).toThrow();
+    const uncloneObj = { secret: 1 };
+    (workerThreads as any).markAsUncloneable(uncloneObj);
+    expect(() => mc126.port1.postMessage(uncloneObj)).toThrow();
+    mc126.port1.close();
+    mc126.port2.close();
+    await expect((workerThreads as any).postMessageToThread(workerThreads.threadId, 'hi')).rejects.toThrow();
+
+    // Wave F127: child_process execFile maxBuffer/timeout validation
+    expect(() => childProcess.execFile('echo', ['hi'], { maxBuffer: -1 }, () => {})).toThrow();
+    expect(() => childProcess.execFile('echo', ['hi'], { timeout: -5 }, () => {})).toThrow();
+
+    // Wave F128: url fileURLToPath / pathToFileURL / fileURLToPathBuffer { windows } & querystring
+    expect((url.fileURLToPath as any)('file:///C:/foo/bar.txt', { windows: true })).toBe('C:\\foo\\bar.txt');
+    expect((url.fileURLToPath as any)('file://host/share/a.txt', { windows: true })).toBe('\\\\host\\share\\a.txt');
+    expect((url.pathToFileURL as any)('C:\\foo\\bar.txt', { windows: true }).href).toBe('file:///C:/foo/bar.txt');
+    expect(Buffer.isBuffer((url as any).fileURLToPathBuffer('file:///C:/a', { windows: true }))).toBe(true);
+    expect(() => qs.escape('\uD800a')).toThrow();
+    expect(qs.stringify({ a: 1, b: 2 }, '', '')).toBe('a=1&b=2');
+
+    // Wave F129: util.types internal-slot brand checks & isKeyObject no false positives
+    expect(util.types.isKeyObject({ type: 'public' } as any)).toBe(false);
+    expect(util.types.isKeyObject({ type: 'secret' } as any)).toBe(false);
+    expect(util.types.isArrayBuffer({ [Symbol.toStringTag]: 'ArrayBuffer' } as any)).toBe(false);
+    expect(util.types.isUint8Array({ [Symbol.toStringTag]: 'Uint8Array' } as any)).toBe(false);
+    expect(util.types.isRegExp({ [Symbol.toStringTag]: 'RegExp' } as any)).toBe(false);
+    expect(util.types.isModuleNamespaceObject({ [Symbol.toStringTag]: 'Module' } as any)).toBe(false);
+
+    // Wave F130: assert cross-realm RegExp & throws validator message
+    const crossRe = vm.runInNewContext('/hello/');
+    assertMod.match('say hello', crossRe);
+    assertMod.doesNotMatch('say bye', crossRe);
+    expect(() => assertMod.throws(() => { throw new Error('boom'); }, () => false)).toThrow(/expected to return "true"/);
+
+    // Wave F131: zlib async sync-validation of options
+    expect(() => zlib.gzip('hi', { level: 99 }, () => {})).toThrow();
+    expect(() => zlib.brotliCompress('hi', { params: { 0: 'bad' as any } }, () => {})).toThrow();
+  });
 });
