@@ -3877,8 +3877,10 @@
         }
         if (res.status !== 0 || res.signal) {
           const stderrText = res.stderr ? (typeof res.stderr === 'string' ? res.stderr : BufferCtor.from(res.stderr).toString('utf8')) : '';
-          const msg = stderrText ? `Command failed: ${file} ${(args || []).join(' ')}\n${stderrText}` : `Command failed: ${file} ${(args || []).join(' ')}`;
+          const cmdLabel = (args && args.length > 0) ? `${file} ${args.join(' ')}` : String(file);
+          const msg = stderrText ? `Command failed: ${cmdLabel}\n${stderrText}` : `Command failed: ${cmdLabel}`;
           const err = new Error(msg);
+          err.pid = res.pid;
           err.status = res.status;
           err.signal = res.signal;
           err.stdout = res.stdout;
@@ -3893,12 +3895,21 @@
       childProc.execSync = function execSync(command, options) {
         const opts = options || {};
         const shellBin = typeof opts.shell === 'string' ? opts.shell : '/bin/sh';
-        const effOpts = Object.assign({}, opts, { shell: false, _origCmd: String(command) });
+        const cmdStr = String(command);
+        let shellCmd = cmdStr;
+        if (opts.timeout > 0) {
+          const trimmed = cmdStr.trim();
+          const unquoted = trimmed.replace(/"(?:\\.|[^"\\])*"|'(?:[^']*)'/g, '');
+          if (/^["'/$]/.test(trimmed) && !/[;&|\n<>`]/.test(unquoted)) {
+            shellCmd = `exec ${cmdStr}`;
+          }
+        }
+        const effOpts = Object.assign({}, opts, { shell: false, _origCmd: cmdStr });
         try {
-          return childProc.execFileSync(shellBin, ['-c', String(command)], effOpts);
+          return childProc.execFileSync(shellBin, ['-c', shellCmd], effOpts);
         } catch (err) {
           if (err && typeof err.message === 'string' && err.message.startsWith('Command failed: ')) {
-            err.message = `Command failed: ${String(command)}`;
+            err.message = `Command failed: ${cmdStr}`;
           }
           throw err;
         }

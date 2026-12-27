@@ -3964,7 +3964,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               rest[0] = { mode: parseFsMode(rest[0]) & 0o777 };
             } else if (rest[0] && typeof rest[0] === 'object') {
               if (rest[0].recursive !== undefined && typeof rest[0].recursive !== 'boolean') {
-                throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.recursive" property must be of type boolean.${fsRecv(rest[0].recursive)}`, TypeError);
+                const msg = typeof globalThis.Bun !== 'undefined'
+                  ? `The "recursive" property must be of type boolean, got ${typeof rest[0].recursive}`
+                  : `The "options.recursive" property must be of type boolean.${fsRecv(rest[0].recursive)}`;
+                throw nodeErr('ERR_INVALID_ARG_TYPE', msg, TypeError);
               }
               if (rest[0].mode !== undefined) {
                 rest[0] = Object.assign({}, rest[0], { mode: parseFsMode(rest[0].mode) & 0o777 });
@@ -4201,7 +4204,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               opts = { mode: parseFsMode(opts) & 0o777 };
             } else if (opts && typeof opts === 'object') {
               if (opts.recursive !== undefined && typeof opts.recursive !== 'boolean') {
-                throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.recursive" property must be of type boolean.${fsRecv(opts.recursive)}`, TypeError);
+                const msg = typeof globalThis.Bun !== 'undefined'
+                  ? `The "recursive" property must be of type boolean, got ${typeof opts.recursive}`
+                  : `The "options.recursive" property must be of type boolean.${fsRecv(opts.recursive)}`;
+                throw nodeErr('ERR_INVALID_ARG_TYPE', msg, TypeError);
               }
               if (opts.mode !== undefined) {
                 opts = Object.assign({}, opts, { mode: parseFsMode(opts.mode) & 0o777 });
@@ -9817,9 +9823,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   if (builtins.url && typeof builtins.url.resolveObject !== 'function' && typeof builtins.url.resolve === 'function') {
     builtins.url.resolveObject = function resolveObject(source, relative) {
       if (!source) return relative;
+      const srcObj = typeof source === 'string' ? builtins.url.parse(source) : source;
       const srcStr = typeof source === 'string' ? source : builtins.url.format(source);
       const relStr = typeof relative === 'string' ? relative : builtins.url.format(relative);
-      return builtins.url.parse(builtins.url.resolve(srcStr, relStr));
+      const res = builtins.url.parse(builtins.url.resolve(srcStr, relStr));
+      if (srcObj && srcObj.protocol === 'file:' && !srcObj.slashes && srcObj.host === null &&
+          res && res.protocol === 'file:' && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(relStr) && !relStr.startsWith('//')) {
+        res.slashes = null;
+        res.host = null;
+        res.hostname = null;
+      }
+      return res;
     };
   }
 
@@ -25228,6 +25242,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return Buffer.concat(chunks, total).subarray(0, length);
     }
 
+    const pendingTlsNoPeerWaiters = new Set();
     class TLSSocket extends (netBase.Socket || EventEmitter) {
       constructor(socket, opts = {}) {
         const hasSocket = socket !== undefined && socket !== null;
@@ -25281,6 +25296,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             }
           };
           trackTlsClientPort();
+          if (this._isServer && pendingTlsNoPeerWaiters.size > 0) {
+            let srvPort = typeof socket.localPort === 'number' && socket.localPort > 0 ? socket.localPort : 0;
+            if (!srvPort && opts.server && typeof opts.server.address === 'function') {
+              try {
+                const a = opts.server.address();
+                if (a && typeof a.port === 'number') srvPort = a.port;
+              } catch {}
+            }
+            for (const w of Array.from(pendingTlsNoPeerWaiters)) {
+              if (!srvPort || !w.port || w.port === srvPort) {
+                w.wake();
+              }
+            }
+          }
           const finishHandshake = () => {
             if (this.destroyed || this._secureEstablished) return;
             trackTlsClientPort();
@@ -26340,8 +26369,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (!peerMeta) {
         let hsTimer = null;
         let earlyDone = false;
+        let waiterEntry = null;
         const cleanupEarly = () => {
           if (hsTimer !== null) { clearTimeout(hsTimer); hsTimer = null; }
+          if (waiterEntry) { pendingTlsNoPeerWaiters.delete(waiterEntry); waiterEntry = null; }
           sock.removeListener('end', onEarlyDisconnect);
           sock.removeListener('close', onEarlyDisconnect);
           sock.removeListener('error', onEarlyErr);
@@ -26361,9 +26392,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         };
         const scheduleEmitSecure = () => {
           if (earlyDone || sock.destroyed) return;
+          waiterEntry = {
+            port: Number(opts.port || (sock && sock.remotePort) || 0),
+            wake: () => {
+              if (earlyDone || sock.destroyed || sock._secureEstablished) return;
+              earlyDone = true;
+              cleanupEarly();
+              emitSecure();
+            },
+          };
+          pendingTlsNoPeerWaiters.add(waiterEntry);
           hsTimer = setTimeout(() => {
             hsTimer = null;
             if (earlyDone || sock.destroyed) return;
+            earlyDone = true;
             cleanupEarly();
             emitSecure();
           }, 15);
@@ -31111,7 +31153,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.ignoreUndefined = Boolean(opts.ignoreUndefined);
         this.replMode = opts.replMode || REPL_MODE_SLOPPY;
         this.breakEvalOnSigint = Boolean(opts.breakEvalOnSigint);
-        this.writer = typeof opts.writer === 'function' ? opts.writer : defaultWriter;
+        this.writer = typeof opts.writer === 'function' ? opts.writer : (val) => {
+          if (builtins.util && typeof builtins.util.inspect === 'function') {
+            return builtins.util.inspect(val, Object.assign({}, defaultWriter.options, { colors: this.useColors }));
+          }
+          return defaultWriter(val);
+        };
         this.lines = [];
         this.lines.level = [];
         this.history = [];
@@ -31161,6 +31208,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               if (result && typeof result.then === 'function') {
                 result.then((v) => cb(null, v), (e) => cb(e));
                 return;
+              }
+            } else if (trimmedCode.startsWith('{') && !trimmedCode.endsWith(';') && !trimmedCode.includes('};')) {
+              try {
+                result = runEval(`(${src})`);
+              } catch (wrapErr) {
+                if (wrapErr instanceof SyntaxError) result = runEval(src);
+                else throw wrapErr;
               }
             } else {
               result = runEval(src);
@@ -31228,6 +31282,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           while ((idx = this._pendingChunk.indexOf('\n')) !== -1) {
             const line = this._pendingChunk.slice(0, idx).replace(/\r$/, '');
             this._pendingChunk = this._pendingChunk.slice(idx + 1);
+            if (this.terminal && this.output && typeof this.output.write === 'function') {
+              this.output.write(`${line.replace(/\t/g, '')}\r\n`);
+            }
             this._onLine(line);
           }
         };
@@ -31269,7 +31326,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       displayPrompt(preserveCursor) {
         void preserveCursor;
         if (!this.closed && this.output && typeof this.output.write === 'function' && this._prompt) {
-          this.output.write(this._prompt);
+          if (this.terminal) {
+            this.output.write(`\x1B[1G\x1B[0J${this._prompt}\x1B[${this._prompt.length + 1}G`);
+          } else {
+            this.output.write(this._prompt);
+          }
         }
       }
       write(data) {
