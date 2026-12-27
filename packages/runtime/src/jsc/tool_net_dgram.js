@@ -390,7 +390,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       this._remoteAddress = undefined;
       this._remotePort = undefined;
       this._remoteFamily = undefined;
-      this.autoSelectFamilyAttemptedAddresses = [];
+      this.autoSelectFamilyAttemptedAddresses = undefined;
 
       this._isStdioFd = false;
       if (typeof opts.fd === 'number' && opts.fd >= 0) {
@@ -585,9 +585,40 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         const st = native.checkConnect(this._fd);
         if (st === 0) return;
         if (st < 0) {
+          const connErr = makeSysError(st, 'connect', { address: this._remoteAddress, port: this._remotePort });
+          if (this._autoSelectState) {
+            const state = this._autoSelectState;
+            if (state.timer !== null) { clearTimeout(state.timer); state.timer = null; }
+            if (state.remaining.length > 0) {
+              const oldFd = this._fd;
+              this._fd = -1;
+              this._handle = null;
+              if (oldFd >= 0) { unregisterFd(oldFd); native.close(oldFd); }
+              state.errors.push(connErr);
+              const next = state.remaining.shift();
+              state.doNext(next.address, next.family, state.remaining, state.errors);
+              return;
+            }
+            this._autoSelectState = null;
+            this.connecting = false;
+            if (state.errors.length > 0) {
+              state.errors.push(connErr);
+              const agg = typeof AggregateError === 'function' ? new AggregateError(state.errors, '') : connErr;
+              agg.code = connErr.code;
+              this.destroy(agg);
+              return;
+            }
+          }
           this.connecting = false;
-          this.destroy(makeSysError(st, 'connect', { address: this._remoteAddress, port: this._remotePort }));
+          this.destroy(connErr);
           return;
+        }
+        if (this._autoSelectState) {
+          if (this._autoSelectState.timer !== null) {
+            clearTimeout(this._autoSelectState.timer);
+            this._autoSelectState.timer = null;
+          }
+          this._autoSelectState = null;
         }
         this.connecting = false;
         this.pending = Boolean(this.connecting);
@@ -728,6 +759,13 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       if (this._timeoutTimer !== null) {
         clearTimeout(this._timeoutTimer);
         this._timeoutTimer = null;
+      }
+      if (this._autoSelectState) {
+        if (this._autoSelectState.timer !== null) {
+          clearTimeout(this._autoSelectState.timer);
+          this._autoSelectState.timer = null;
+        }
+        this._autoSelectState = null;
       }
       if (this._signal && this._onSignalAbort) {
         try { this._signal.removeEventListener('abort', this._onSignalAbort); } catch {}
@@ -871,10 +909,21 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       }
       const connBlockList = opts.blockList || this._blockList || null;
 
+      const useAutoSelect = opts.autoSelectFamily !== undefined ? opts.autoSelectFamily : (family === 0 && defaultAutoSelectFamily);
+      const attemptTimeoutMs = opts.autoSelectFamilyAttemptTimeout !== undefined
+        ? (opts.autoSelectFamilyAttemptTimeout < 10 ? 10 : opts.autoSelectFamilyAttemptTimeout)
+        : defaultAutoSelectFamilyAttemptTimeout;
+      if (useAutoSelect) this.autoSelectFamilyAttemptedAddresses = [];
+      else this.autoSelectFamilyAttemptedAddresses = undefined;
+
       const doTcpConnect = (targetHost, targetFamily, remainingTargets, errors) => {
         if (this._destroyed || this._aborted) return;
         const attemptLabel = `${targetHost}:${port}`;
-        if (remainingTargets) this.autoSelectFamilyAttemptedAddresses.push(attemptLabel);
+        if (useAutoSelect && Array.isArray(this.autoSelectFamilyAttemptedAddresses)) {
+          this.autoSelectFamilyAttemptedAddresses.push(attemptLabel);
+        }
+        this._remoteAddress = String(targetHost);
+        this._remotePort = port;
         if (connBlockList && typeof connBlockList.check === 'function') {
           const ipVer = checkIsIP(String(targetHost));
           if (ipVer === 4 || ipVer === 6) {
@@ -936,7 +985,32 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         const alreadyConnected = !res.connecting;
         this.connecting = true;
         this._attachFd(res.fd, res);
+        if (!alreadyConnected && remainingTargets && (remainingTargets.length > 0 || (errors && errors.length > 0))) {
+          const state = {
+            remaining: remainingTargets,
+            errors: errors || [],
+            doNext: (nextAddr, nextFam, rem, errs) => doTcpConnect(nextAddr, nextFam || family, rem, errs),
+            timer: null,
+          };
+          this._autoSelectState = state;
+          if (remainingTargets.length > 0) {
+            state.timer = setTimeout(() => {
+              state.timer = null;
+              if (this._destroyed || !this.connecting || this._autoSelectState !== state) return;
+              if (state.remaining.length === 0) return;
+              const oldFd = this._fd;
+              this._fd = -1;
+              this._handle = null;
+              if (oldFd >= 0) { unregisterFd(oldFd); native.close(oldFd); }
+              state.errors.push(makeSysError('ETIMEDOUT', 'connect', { address: String(targetHost), port }));
+              const next = state.remaining.shift();
+              doTcpConnect(next.address, next.family || family, state.remaining, state.errors);
+            }, attemptTimeoutMs);
+            if (state.timer && typeof state.timer.unref === 'function') state.timer.unref();
+          }
+        }
         if (alreadyConnected) {
+          this._autoSelectState = null;
           queueMicrotask(() => {
             if (!this._destroyed && this.connecting) {
               this.connecting = false;
@@ -952,7 +1026,24 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         }
       };
 
-      const useAutoSelect = opts.autoSelectFamily !== undefined ? opts.autoSelectFamily : (family === 0 && defaultAutoSelectFamily);
+      const interleaveAutoSelectAddresses = (entries) => {
+        if (entries.length <= 2) return entries.slice();
+        const firstFam = entries[0].family || checkIsIP(entries[0].address);
+        const primary = [];
+        const secondary = [];
+        for (let i = 0; i < entries.length; i++) {
+          const fam = entries[i].family || checkIsIP(entries[i].address);
+          if (fam === firstFam) primary.push(entries[i]);
+          else secondary.push(entries[i]);
+        }
+        const out = [];
+        const maxLen = Math.max(primary.length, secondary.length);
+        for (let i = 0; i < maxLen; i++) {
+          if (i < primary.length) out.push(primary[i]);
+          if (i < secondary.length) out.push(secondary[i]);
+        }
+        return out;
+      };
       const validateLookupEntry = (addr, fam) => {
         if (typeof addr !== 'string' || checkIsIP(addr) === 0) {
           return makeNodeError('ERR_INVALID_IP_ADDRESS', `Invalid IP address: ${addr}`, TypeError);
@@ -978,9 +1069,8 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
             return;
           }
           if (Array.isArray(address) && address.length > 0) {
-            const list = address.slice();
-            for (let i = 0; i < list.length; i++) {
-              const item = list[i] || {};
+            for (let i = 0; i < address.length; i++) {
+              const item = address[i] || {};
               const vErr = validateLookupEntry(item.address, item.family);
               if (vErr) {
                 this.connecting = false;
@@ -988,6 +1078,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
                 return;
               }
             }
+            const list = useAutoSelect ? interleaveAutoSelectAddresses(address) : address.slice();
             const first = list.shift();
             this.emit('lookup', null, first.address, first.family || family, String(host));
             doTcpConnect(first.address, first.family || family, list, []);

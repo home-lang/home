@@ -1991,8 +1991,13 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         resolve();
       else state.closeWaiters.push(resolve);
     })));
-    for (const stream of streams)
+    const noopErr = () => {};
+    for (let idx = 0; idx < streams.length; idx++) {
+      const stream = streams[idx];
       stream.removeListener('error', abort);
+      const isLastReadable = idx === streams.length - 1 && readers.has(stream);
+      if (isTestMode && !isLastReadable) stream.on('error', noopErr);
+    }
     if (failed)
       throw failure;
   }

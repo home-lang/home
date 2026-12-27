@@ -13173,7 +13173,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (typeof cb !== 'function') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
       }
-      const seq = Array.isArray(args[0]) ? args[0] : args;
+      let seq = Array.isArray(args[0]) ? args[0].slice() : args.slice();
+      const lastIdx = seq.length - 1;
+      const lastStage = lastIdx >= 0 ? seq[lastIdx] : null;
+      if (typeof lastStage === 'function' && lastStage.constructor && (lastStage.constructor.name === 'AsyncGeneratorFunction' || lastStage.constructor.name === 'GeneratorFunction')) {
+        const lastStream = Duplex.from(lastStage);
+        seq[lastIdx] = lastStream;
+        const callArgs = Array.isArray(args[0]) ? [seq, ...args.slice(1)] : seq;
+        enhancedPipelinePromise(...callArgs).then((res) => cb(null, res), (err) => cb(err));
+        return lastStream;
+      }
       enhancedPipelinePromise(...args).then((res) => cb(null, res), (err) => cb(err));
       return seq[seq.length - 1];
     }

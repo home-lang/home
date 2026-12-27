@@ -2722,6 +2722,8 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         if (opts.localAddress !== undefined) connOpts.localAddress = opts.localAddress;
         if (opts.localPort !== undefined) connOpts.localPort = opts.localPort;
         if (opts.lookup !== undefined) connOpts.lookup = opts.lookup;
+        if (opts.autoSelectFamily !== undefined) connOpts.autoSelectFamily = opts.autoSelectFamily;
+        if (opts.autoSelectFamilyAttemptTimeout !== undefined) connOpts.autoSelectFamilyAttemptTimeout = opts.autoSelectFamilyAttemptTimeout;
       }
       const agentOpts = (this._agent && this._agent.options) ? this._agent.options : null;
       const tlsKeys = [
