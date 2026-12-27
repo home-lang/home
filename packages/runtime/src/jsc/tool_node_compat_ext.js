@@ -2470,12 +2470,21 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       return collectIterableWriteData(data, enc);
     };
+    const validateFdInt = (fd) => {
+      if (!Number.isInteger(fd) || fd < 0 || fd > 2147483647) {
+        throw nodeErr('ERR_OUT_OF_RANGE', `The value of "fd" is out of range. It must be >= 0 and <= 2147483647. Received ${fd}`, RangeError);
+      }
+      return fd;
+    };
     const extractReadEncoding = (opts) => {
       if (typeof opts === 'string') {
         const enc = validateEnc(opts);
         return { enc, signal: null, flag: undefined, rest: isUtf8Enc(enc) ? opts : undefined };
       }
       if (opts && typeof opts === 'object') {
+        if (opts.flush !== undefined && typeof opts.flush !== 'boolean') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.flush" property must be of type boolean.${fsRecv(opts.flush)}`, TypeError);
+        }
         const signal = validateAbortSignal(opts);
         const enc = validateEnc(opts.encoding);
         const flag = opts.flag !== undefined ? numericFlagToString(opts.flag) : undefined;
@@ -2496,6 +2505,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         enc = validateEnc(opts);
         cleaned = isUtf8Enc(enc) ? opts : undefined;
       } else if (opts && typeof opts === 'object') {
+        if (opts.flush !== undefined && typeof opts.flush !== 'boolean') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.flush" property must be of type boolean.${fsRecv(opts.flush)}`, TypeError);
+        }
         signal = validateAbortSignal(opts);
         enc = validateEnc(opts.encoding);
         cleaned = Object.assign({}, opts);
@@ -2631,7 +2643,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       fs.readFileSync = preserveProps(function readFileSync(p, opts) {
         const { enc, flag, rest } = extractReadEncoding(opts);
         if (typeof p === 'number') {
-          return formatReadResult(readAllFromFdSync(p), enc);
+          return formatReadResult(readAllFromFdSync(validateFdInt(p)), enc);
         }
         const pathStr = toPath(p);
         if (flag !== undefined && flag !== 'r') {
@@ -2653,9 +2665,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return;
         }
         if (typeof p === 'number') {
+          const validFd = validateFdInt(p);
           queueMicrotask(() => {
             if (signal && signal.aborted) return cb(makeFsAbortError(signal));
-            try { cb(null, formatReadResult(readAllFromFdSync(p), enc)); }
+            try { cb(null, formatReadResult(readAllFromFdSync(validFd), enc)); }
             catch (err) { cb(err); }
           });
           return;
@@ -2683,7 +2696,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const { enc, signal, flag, rest } = extractReadEncoding(opts);
         if (signal && signal.aborted) throw makeFsAbortError(signal);
         if (typeof p === 'number') {
-          return formatReadResult(readAllFromFdSync(p), enc);
+          return formatReadResult(readAllFromFdSync(validateFdInt(p)), enc);
         }
         if (p && typeof p === 'object' && typeof p.fd === 'number' && typeof p.readFile === 'function') {
           return p.readFile(opts);
@@ -2706,7 +2719,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         fs[name] = preserveProps(function(p, data, opts) {
           const w = cleanWriteArgs(data, opts);
           if (typeof p === 'number') {
-            writeAllToFdSync(p, w.data);
+            writeAllToFdSync(validateFdInt(p), w.data);
             return;
           }
           return orig.call(this, toPath(p), w.data, w.opts);
@@ -2725,9 +2738,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             return;
           }
           if (typeof p === 'number') {
+            const validFd = validateFdInt(p);
             queueMicrotask(() => {
               if (w.signal && w.signal.aborted) return cb(makeFsAbortError(w.signal));
-              try { writeAllToFdSync(p, w.data); cb(null); }
+              try { writeAllToFdSync(validFd, w.data); cb(null); }
               catch (err) { cb(err); }
             });
             return;
