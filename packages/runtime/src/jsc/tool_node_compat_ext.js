@@ -5785,8 +5785,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof rawLen !== 'number') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "length" argument must be of type number.', TypeError);
         }
-        if (!Number.isInteger(rawLen) || rawLen < 0 || rawLen > buffer.byteLength - off) {
-          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "length" is out of range. It must be >= 0 && <= ${buffer.byteLength - off}. Received ${rawLen}`, RangeError);
+        if (!Number.isInteger(rawLen) || rawLen < 0 || rawLen > buffer.byteLength - off || rawLen > 0x7fffffff) {
+          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "length" is out of range. It must be >= 0 && <= ${Math.min(buffer.byteLength - off, 0x7fffffff)}. Received ${rawLen}`, RangeError);
         }
         len = rawLen;
       } else {
@@ -5802,8 +5802,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof length !== 'number') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "length" argument must be of type number.', TypeError);
         }
-        if (!Number.isInteger(length) || length < 0 || length > buffer.byteLength - off) {
-          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "length" is out of range. It must be >= 0 && <= ${buffer.byteLength - off}. Received ${length}`, RangeError);
+        if (!Number.isInteger(length) || length < 0 || length > buffer.byteLength - off || length > 0x7fffffff) {
+          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "length" is out of range. It must be >= 0 && <= ${Math.min(buffer.byteLength - off, 0x7fffffff)}. Received ${length}`, RangeError);
         }
         len = length;
       } else {
@@ -16795,7 +16795,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       let installedDynImport = false;
       if (importModuleDynamically && /\bimport\s*\(/.test(codeStr)) {
         const dynFn = importModuleDynamically === USE_MAIN_CONTEXT_DEFAULT_LOADER
-          ? (spec) => import(String(spec))
+          ? (spec, importOpts) => (typeof globalThis.__home_dynamic_import === 'function'
+            ? globalThis.__home_dynamic_import(spec, filename, importOpts)
+            : Promise.reject(new TypeError('dynamic import is not available in this context')))
           : (spec, importOpts) => Promise.resolve().then(() => importModuleDynamically(spec, referrer, importOpts || {}));
         try {
           if (Object.isExtensible(entry.global)) {
@@ -17874,6 +17876,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           st.initializeImportMeta(importMeta, this);
         }
         const dynamicImport = async (specifier, importOpts) => {
+          if (st.importModuleDynamically === USE_MAIN_CONTEXT_DEFAULT_LOADER) {
+            if (typeof globalThis.__home_dynamic_import === 'function') {
+              return await globalThis.__home_dynamic_import(specifier, st.identifier, importOpts);
+            }
+            throw new TypeError('dynamic import is not available in this context');
+          }
           if (typeof st.importModuleDynamically !== 'function') {
             throw nodeErr('ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING', 'A dynamic import callback was not specified.');
           }
@@ -26064,7 +26072,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             publishH2Dc('http2.client.stream.bodySent', { stream: this });
           }
         }
-        this._flushData();
+        if (isClient && (chunk === undefined || chunk === null) && this._pendingWrites.length === 0) {
+          if (!this._flushScheduled) {
+            this._flushScheduled = true;
+            queueMicrotask(() => {
+              this._flushScheduled = false;
+              if (!this.destroyed && !this.closed) this._flushData();
+            });
+          }
+        } else {
+          this._flushData();
+        }
         if (typeof cb === 'function') queueMicrotask(cb);
         return this;
       }
@@ -26693,6 +26711,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               if (!this.destroyed) this.destroy(tooManyErr);
               return;
             }
+          } else if (payload.length > 0) {
+            this._invalidFrames = 0;
           }
           const stream = this._streams.get(streamId);
           if (stream) stream._onRemoteData(payload, isEnd);
@@ -27499,8 +27519,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (proto !== 'http:' && proto !== 'https:') {
         throw nodeErr('ERR_HTTP2_UNSUPPORTED_PROTOCOL', `protocol "${proto}" is unsupported.`, Error);
       }
-      const host = u.hostname || '127.0.0.1';
-      const portStr = u.port ? String(u.port) : (proto === 'https:' ? '443' : '80');
+      const host = (opts.host !== undefined && opts.host !== null && opts.host !== '') ? String(opts.host) : (u.hostname || '127.0.0.1');
+      const portStr = (opts.port !== undefined && opts.port !== null && opts.port !== '')
+        ? String(opts.port)
+        : (u.port ? String(u.port) : (proto === 'https:' ? '443' : '80'));
       const port = Number(portStr) || (proto === 'https:' ? 443 : 80);
       const isHttps = proto === 'https:';
       const effectiveServername = (typeof opts.servername === 'string' && opts.servername.length > 0) ? opts.servername : host;

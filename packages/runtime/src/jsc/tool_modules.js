@@ -1451,5 +1451,46 @@
   Home.runModule = function(specifier) {
     return load(specifier, null, true);
   };
+  globalThis.__home_dynamic_import = function homeDynamicImport(specifier, referrerPath, options) {
+    let request;
+    let urlSuffix = '';
+    const compatMode = isCompatMode();
+    try {
+      request = `${specifier}`;
+      if (options !== undefined && options !== null && typeof options === 'object') {
+        const attr = options.with !== undefined ? options.with : options.assert;
+        if (attr !== undefined && (attr === null || typeof attr !== 'object')) {
+          throw moduleError('ERR_HOME_UNSUPPORTED_IMPORT', 'Dynamic import attributes are not implemented');
+        }
+      }
+      if (request.slice(0, 5).toLowerCase() === 'file:') {
+        if (request.includes('?') || request.includes('#')) {
+          const parsedUrl = new builtins['node:url'].URL(request);
+          urlSuffix = `${parsedUrl.search || ''}${parsedUrl.hash || ''}`;
+          parsedUrl.search = '';
+          parsedUrl.hash = '';
+          request = builtins['node:url'].fileURLToPath(parsedUrl.href);
+        } else {
+          request = builtins['node:url'].fileURLToPath(request);
+        }
+      } else if (isPathRequest(request) && (request.includes('?') || request.includes('#'))) {
+        const qIdx = request.indexOf('?');
+        const hIdx = request.indexOf('#');
+        const cut = qIdx === -1 ? hIdx : (hIdx === -1 ? qIdx : Math.min(qIdx, hIdx));
+        urlSuffix = request.slice(cut);
+        request = request.slice(0, cut);
+      }
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    const basePath = (typeof referrerPath === 'string' && referrerPath.startsWith('/'))
+      ? referrerPath
+      : ((globalThis.process && typeof globalThis.process.cwd === 'function' ? globalThis.process.cwd() : '') + '/__home_vm_eval__.mjs');
+    return Promise.resolve().then(function() {
+      const root = graph(request, basePath, true, urlSuffix);
+      if (!compatMode && !root.builtin && root.payload.format === 'json') throw moduleError('ERR_HOME_UNSUPPORTED_IMPORT', 'Dynamic JSON imports require attribute support');
+      return evaluateAsync(root, false, [], null);
+    }).then(namespaceFor);
+  };
   globalThis.require = Home.require;
 })();
