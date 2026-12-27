@@ -182,7 +182,9 @@ pub const Window = struct {
     }
 
     pub fn writeChar(self: *Window, char: u16) void {
-        if (self.pen_row >= CAPTION_BUFFER_SIZE or self.pen_column >= CAPTION_BUFFER_SIZE) {
+        const max_rows: usize = @min(@as(usize, self.row_count) + 1, CAPTION_BUFFER_SIZE);
+        const max_cols: usize = @min(@as(usize, self.column_count) + 1, CAPTION_BUFFER_SIZE);
+        if (self.pen_row >= max_rows or self.pen_column >= max_cols) {
             return;
         }
 
@@ -192,46 +194,55 @@ pub const Window = struct {
             .color = self.pen_color,
         };
 
-        // Advance pen
-        self.pen_column += 1;
-        if (self.pen_column >= self.column_count + 1) {
+        // Advance pen using widened usize to avoid u4/u6 overflow
+        const next_col: usize = @as(usize, self.pen_column) + 1;
+        if (next_col >= max_cols) {
             if (self.window_attributes.word_wrap) {
                 self.pen_column = 0;
-                self.pen_row += 1;
-                if (self.pen_row >= self.row_count + 1) {
-                    self.pen_row = self.row_count;
-                    // Scroll
+                const next_row: usize = @as(usize, self.pen_row) + 1;
+                if (next_row >= max_rows) {
+                    self.pen_row = @intCast(max_rows - 1);
                     self.scrollUp();
+                } else {
+                    self.pen_row = @intCast(next_row);
                 }
             } else {
-                self.pen_column = self.column_count;
+                self.pen_column = @intCast(max_cols - 1);
             }
+        } else {
+            self.pen_column = @intCast(next_col);
         }
     }
 
     pub fn backspace(self: *Window) void {
         if (self.pen_column > 0) {
             self.pen_column -= 1;
-            self.buffer[self.pen_row][self.pen_column] = .{};
+            if (self.pen_row < CAPTION_BUFFER_SIZE and self.pen_column < CAPTION_BUFFER_SIZE) {
+                self.buffer[self.pen_row][self.pen_column] = .{};
+            }
         }
     }
 
     pub fn carriageReturn(self: *Window) void {
+        const max_rows: usize = @min(@as(usize, self.row_count) + 1, CAPTION_BUFFER_SIZE);
         self.pen_column = 0;
-        self.pen_row += 1;
-        if (self.pen_row >= self.row_count + 1) {
-            self.pen_row = self.row_count;
+        const next_row: usize = @as(usize, self.pen_row) + 1;
+        if (next_row >= max_rows) {
+            self.pen_row = @intCast(max_rows - 1);
             self.scrollUp();
+        } else {
+            self.pen_row = @intCast(next_row);
         }
     }
 
     fn scrollUp(self: *Window) void {
+        const last_row: usize = @min(@as(usize, self.row_count), CAPTION_BUFFER_SIZE - 1);
         var r: usize = 0;
-        while (r < self.row_count) : (r += 1) {
+        while (r < last_row) : (r += 1) {
             @memcpy(&self.buffer[r], &self.buffer[r + 1]);
         }
         // Clear last row
-        for (&self.buffer[self.row_count]) |*cell| {
+        for (&self.buffer[last_row]) |*cell| {
             cell.* = .{};
         }
     }
@@ -240,9 +251,12 @@ pub const Window = struct {
         var output: std.ArrayList(u8) = .empty;
         errdefer output.deinit(allocator);
 
-        for (0..self.row_count + 1) |r| {
+        const max_rows: usize = @min(@as(usize, self.row_count) + 1, CAPTION_BUFFER_SIZE);
+        const max_cols: usize = @min(@as(usize, self.column_count) + 1, CAPTION_BUFFER_SIZE);
+
+        for (0..max_rows) |r| {
             var has_content = false;
-            for (0..self.column_count + 1) |c| {
+            for (0..max_cols) |c| {
                 if (self.buffer[r][c].char != ' ') {
                     has_content = true;
                     break;
@@ -250,13 +264,13 @@ pub const Window = struct {
             }
 
             if (has_content) {
-                for (0..self.column_count + 1) |c| {
+                for (0..max_cols) |c| {
                     const char = self.buffer[r][c].char;
                     var encoded: [4]u8 = undefined;
-                    const encoded_len = try std.unicode.utf8Encode(@intCast(char), &encoded);
+                    const encoded_len = std.unicode.utf8Encode(@intCast(char), &encoded) catch continue;
                     try output.appendSlice(allocator, encoded[0..encoded_len]);
                 }
-                if (r < self.row_count) {
+                if (r + 1 < max_rows) {
                     try output.append(allocator, '\n');
                 }
             }
@@ -531,11 +545,16 @@ pub const Cea708Decoder = struct {
         if (data.len < 2) return;
 
         const window = service.getCurrentWindow();
-        window.pen_attributes.size = @enumFromInt(@as(u2, @truncate(data[0] & 0x03)));
-        window.pen_attributes.offset = @intCast((data[0] >> 2) & 0x03);
-        window.pen_attributes.text_tag = @enumFromInt(@as(u4, @truncate((data[0] >> 4) & 0x0F)));
+        window.pen_attributes.size = std.enums.fromInt(PenSize, @as(u2, @truncate(data[0] & 0x03))) orelse .standard;
+        // CEA-708 pen offset: 0=subscript(-1), 1=normal(0), 2=superscript(+1), 3=reserved(0)
+        window.pen_attributes.offset = switch ((data[0] >> 2) & 0x03) {
+            0 => -1,
+            2 => 1,
+            else => 0,
+        };
+        window.pen_attributes.text_tag = std.enums.fromInt(TextTag, @as(u4, @truncate((data[0] >> 4) & 0x0F))) orelse .dialog;
 
-        window.pen_attributes.font = @enumFromInt(@as(u3, @truncate(data[1] & 0x07)));
+        window.pen_attributes.font = std.enums.fromInt(FontStyle, @as(u3, @truncate(data[1] & 0x07))) orelse .default;
         window.pen_attributes.edge_type = @truncate((data[1] >> 3) & 0x07);
         window.pen_attributes.underline = (data[1] & 0x40) != 0;
         window.pen_attributes.italic = (data[1] & 0x80) != 0;

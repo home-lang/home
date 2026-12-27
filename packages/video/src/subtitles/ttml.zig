@@ -27,6 +27,7 @@ pub const Cue = struct {
     }
 
     pub fn getDuration(self: *const Cue) u64 {
+        if (self.end_time < self.start_time) return 0;
         return self.end_time - self.start_time;
     }
 
@@ -364,6 +365,12 @@ pub const TtmlParser = struct {
         }
     }
 
+    fn floatToU64Ms(val: f64) u64 {
+        if (!std.math.isFinite(val) or val <= 0.0) return 0;
+        if (val >= 18446744073709551616.0) return std.math.maxInt(u64);
+        return @intFromFloat(val);
+    }
+
     fn parseTime(self: *const Self, time_str: []const u8) !u64 {
         // Handle different time formats:
         // - clock time: HH:MM:SS.mmm or HH:MM:SS:FF (SMPTE)
@@ -373,22 +380,24 @@ pub const TtmlParser = struct {
         // Check for offset time
         if (std.mem.endsWith(u8, trimmed, "ms")) {
             const val = std.fmt.parseFloat(f64, trimmed[0 .. trimmed.len - 2]) catch return 0;
-            return @intFromFloat(val);
+            return floatToU64Ms(val);
         }
         if (std.mem.endsWith(u8, trimmed, "s")) {
             const val = std.fmt.parseFloat(f64, trimmed[0 .. trimmed.len - 1]) catch return 0;
-            return @intFromFloat(val * 1000);
+            return floatToU64Ms(val * 1000.0);
         }
         if (std.mem.endsWith(u8, trimmed, "f")) {
             const frames = std.fmt.parseFloat(f64, trimmed[0 .. trimmed.len - 1]) catch return 0;
             const fr = self.doc_info.frame_rate orelse 30.0;
-            return @intFromFloat((frames / fr) * 1000);
+            if (!std.math.isFinite(fr) or fr <= 0.0) return 0;
+            return floatToU64Ms((frames / fr) * 1000.0);
         }
         if (std.mem.endsWith(u8, trimmed, "t")) {
             const ticks = std.fmt.parseInt(u64, trimmed[0 .. trimmed.len - 1], 10) catch return 0;
             const tr = self.doc_info.tick_rate orelse 1;
             if (tr == 0) return 0;
-            return (ticks * 1000) / tr;
+            const scaled: u128 = (@as(u128, ticks) * 1000) / @as(u128, tr);
+            return if (scaled > std.math.maxInt(u64)) std.math.maxInt(u64) else @intCast(scaled);
         }
 
         // Clock time format
@@ -410,21 +419,24 @@ pub const TtmlParser = struct {
 
         var ms: u64 = 0;
         if (frac_str) |frac| {
-            // Convert fraction to ms (handle variable precision)
-            const frac_val = std.fmt.parseInt(u32, frac, 10) catch 0;
-            var divisor: u32 = 1;
-            for (0..frac.len) |_| divisor *= 10;
-            ms = (@as(u64, frac_val) * 1000) / divisor;
+            // Convert fraction to ms using bounded digits (at most 9 digits) so divisor never overflows.
+            const capped = frac[0..@min(frac.len, 9)];
+            const frac_val = std.fmt.parseInt(u64, capped, 10) catch 0;
+            var divisor: u64 = 1;
+            for (0..capped.len) |_| divisor *= 10;
+            ms = (@as(u128, frac_val) * 1000) / @as(u128, divisor);
         } else if (p4) |frames_str| {
             // SMPTE format with frames
             const frames = std.fmt.parseInt(u32, frames_str, 10) catch 0;
             const fr = self.doc_info.frame_rate orelse 30.0;
-            ms = @intFromFloat((@as(f64, @floatFromInt(frames)) / fr) * 1000);
+            if (std.math.isFinite(fr) and fr > 0.0) {
+                ms = floatToU64Ms((@as(f64, @floatFromInt(frames)) / fr) * 1000.0);
+            }
         }
 
-        return @as(u64, hours) * 3600000 +
-            @as(u64, mins) * 60000 +
-            @as(u64, secs) * 1000 + ms;
+        return @as(u64, hours) * 3600000 +|
+            @as(u64, mins) * 60000 +|
+            @as(u64, secs) * 1000 +| ms;
     }
 
     /// Get cue at time
@@ -495,11 +507,13 @@ pub const TtmlWriter = struct {
     }
 
     pub fn addCue(self: *Self, start_ms: u64, end_ms: u64, text: []const u8) !void {
+        const text_copy = try self.allocator.dupe(u8, text);
+        errdefer self.allocator.free(text_copy);
         try self.cues.append(self.allocator, Cue{
             .id = null,
             .start_time = start_ms,
             .end_time = end_ms,
-            .text = try self.allocator.dupe(u8, text),
+            .text = text_copy,
             .region = null,
             .style = null,
             .allocator = self.allocator,
@@ -522,11 +536,12 @@ pub const TtmlWriter = struct {
         try result.appendSlice(allocator, "    <div>\n");
 
         for (self.cues.items, 0..) |cue, i| {
-            var time_buf: [32]u8 = undefined;
+            var start_buf: [32]u8 = undefined;
+            var end_buf: [32]u8 = undefined;
             const p_line = try std.fmt.allocPrint(allocator, "      <p xml:id=\"p{d}\" begin=\"{s}\" end=\"{s}\">{s}</p>\n", .{
                 i + 1,
-                formatTime(cue.start_time, &time_buf),
-                formatTime(cue.end_time, &time_buf),
+                formatTime(cue.start_time, &start_buf),
+                formatTime(cue.end_time, &end_buf),
                 cue.text,
             });
             defer allocator.free(p_line);

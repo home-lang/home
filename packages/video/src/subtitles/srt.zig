@@ -199,6 +199,7 @@ pub const SrtWriter = struct {
     /// Add a cue
     pub fn addCue(self: *Self, start_ms: u64, end_ms: u64, text: []const u8) !void {
         const text_copy = try self.allocator.dupe(u8, text);
+        errdefer self.allocator.free(text_copy);
         try self.cues.append(self.allocator, Cue{
             .index = @intCast(self.cues.items.len + 1),
             .start_time = start_ms,

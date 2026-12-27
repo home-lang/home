@@ -76,10 +76,10 @@ pub const CropFilter = struct {
                 const dst_stride = output.linesize[0];
 
                 for (0..self.height) |dst_y| {
-                    const src_y = self.y + @as(u32, @intCast(dst_y));
-                    const src_offset = src_y * src_stride + self.x * bytes_per_pixel;
+                    const src_y = @as(usize, self.y) + dst_y;
+                    const src_offset = src_y * src_stride + @as(usize, self.x) * bytes_per_pixel;
                     const dst_offset = dst_y * dst_stride;
-                    const row_bytes = self.width * bytes_per_pixel;
+                    const row_bytes = @as(usize, self.width) * bytes_per_pixel;
 
                     if (src_offset + row_bytes <= src_plane.len and
                         dst_offset + row_bytes <= dst_plane.len)
@@ -96,7 +96,7 @@ pub const CropFilter = struct {
         // Handle UV planes for YUV formats
         if (input.format == .yuv420p or input.format == .yuv422p or input.format == .yuv444p) {
             const chroma_x = getChromaOffset(input.format, self.x);
-            const chroma_y = getChromaOffset(input.format, self.y);
+            const chroma_y = getChromaOffsetY(input.format, self.y);
             const chroma_width = getChromaDim(input.format, self.width);
             const chroma_height = getChromaDimY(input.format, self.height);
 
@@ -153,6 +153,13 @@ fn getBytesPerPixel(format: PixelFormat) usize {
 fn getChromaOffset(format: PixelFormat, luma_offset: u32) usize {
     return switch (format) {
         .yuv420p, .yuv422p => luma_offset / 2,
+        else => luma_offset,
+    };
+}
+
+fn getChromaOffsetY(format: PixelFormat, luma_offset: u32) usize {
+    return switch (format) {
+        .yuv420p => luma_offset / 2,
         else => luma_offset,
     };
 }

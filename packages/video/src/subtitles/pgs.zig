@@ -351,6 +351,7 @@ pub const PgsDecoder = struct {
             .windows = std.ArrayList(Pgs.WindowDefinition).init(self.allocator),
             .composition = null,
         };
+        errdefer event.deinit(self.allocator);
 
         var offset: usize = 0;
 
@@ -358,13 +359,14 @@ pub const PgsDecoder = struct {
             const header = try self.parser.parseSegmentHeader(data[offset..]);
             offset += 13;
 
-            if (offset + header.segment_size > data.len) break;
+            if (header.segment_size > data.len - offset) break;
 
             const segment_data = data[offset .. offset + header.segment_size];
 
             switch (header.segment_type) {
                 .palette_definition => {
                     const palette = try self.parser.parsePaletteDefinition(segment_data);
+                    errdefer self.allocator.free(palette.entries);
                     try event.palettes.append(palette);
                 },
                 .object_definition => {
@@ -372,12 +374,17 @@ pub const PgsDecoder = struct {
                     try event.objects.append(object);
                 },
                 .presentation_composition => {
-                    event.composition = try self.parser.parsePresentationComposition(segment_data);
+                    const new_comp = try self.parser.parsePresentationComposition(segment_data);
+                    if (event.composition) |old| {
+                        self.allocator.free(old.composition_objects);
+                    }
+                    event.composition = new_comp;
                     event.pts = header.pts;
                     event.dts = header.dts;
                 },
                 .window_definition => {
                     const windows = try self.parser.parseWindowDefinition(segment_data);
+                    defer self.allocator.free(windows);
                     for (windows) |window| {
                         try event.windows.append(window);
                     }
@@ -399,11 +406,14 @@ pub const PgsDecoder = struct {
         if (event.display == null) return error.NoDisplayDefinition;
         const display = event.display.?;
 
-        const width = display.width;
-        const height = display.height;
-        const pixel_count = @as(usize, width) * height * 4; // RGBA
+        const width: usize = display.width;
+        const height: usize = display.height;
+        if (width == 0 or height == 0 or width > 8192 or height > 8192) return error.InvalidDisplaySize;
+        const pixels_total = std.math.mul(usize, width, height) catch return error.InvalidDisplaySize;
+        const pixel_count = std.math.mul(usize, pixels_total, 4) catch return error.InvalidDisplaySize;
 
         var rgba = try self.allocator.alloc(u8, pixel_count);
+        errdefer self.allocator.free(rgba);
         @memset(rgba, 0); // Transparent background
 
         // Get palette
@@ -422,10 +432,11 @@ pub const PgsDecoder = struct {
             if (event.composition) |comp| {
                 for (comp.composition_objects) |comp_obj| {
                     if (comp_obj.object_id == object.object_id) {
-                        // Blit pixels to RGBA buffer
+                        // Blit pixels to RGBA buffer using usize coordinates to avoid u16 overflow
                         for (0..object.height) |y| {
                             for (0..object.width) |x| {
-                                const src_idx = y * object.width + x;
+                                const src_idx = y * @as(usize, object.width) + x;
+                                if (src_idx >= pixels.len) break;
                                 const palette_idx = pixels[src_idx];
 
                                 // Find palette entry
@@ -438,16 +449,19 @@ pub const PgsDecoder = struct {
                                 }
 
                                 if (entry) |e| {
-                                    const dst_x = comp_obj.x + @as(u16, @intCast(x));
-                                    const dst_y = comp_obj.y + @as(u16, @intCast(y));
+                                    const dst_x: usize = @as(usize, comp_obj.x) + x;
+                                    const dst_y: usize = @as(usize, comp_obj.y) + y;
 
                                     if (dst_x < width and dst_y < height) {
-                                        const dst_idx = (@as(usize, dst_y) * width + dst_x) * 4;
+                                        const dst_idx = (dst_y * width + dst_x) * 4;
 
-                                        // YCrCb to RGB conversion (simplified)
-                                        const r = @min(255, @max(0, @as(i32, e.y) + @as(i32, @intCast(@as(u32, e.cr) -% 128)) * 1436 / 1024));
-                                        const g = @min(255, @max(0, @as(i32, e.y) - @as(i32, @intCast(@as(u32, e.cb) -% 128)) * 352 / 1024 - @as(i32, @intCast(@as(u32, e.cr) -% 128)) * 731 / 1024));
-                                        const b = @min(255, @max(0, @as(i32, e.y) + @as(i32, @intCast(@as(u32, e.cb) -% 128)) * 1814 / 1024));
+                                        // YCrCb to RGB conversion (signed chroma delta in i32)
+                                        const y_i: i32 = e.y;
+                                        const cr_i: i32 = @as(i32, e.cr) - 128;
+                                        const cb_i: i32 = @as(i32, e.cb) - 128;
+                                        const r = std.math.clamp(y_i + @divTrunc(cr_i * 1436, 1024), 0, 255);
+                                        const g = std.math.clamp(y_i - @divTrunc(cb_i * 352, 1024) - @divTrunc(cr_i * 731, 1024), 0, 255);
+                                        const b = std.math.clamp(y_i + @divTrunc(cb_i * 1814, 1024), 0, 255);
 
                                         rgba[dst_idx] = @intCast(r);
                                         rgba[dst_idx + 1] = @intCast(g);

@@ -44,11 +44,13 @@ pub const ResampleFilter = struct {
 
     /// Resample an audio frame to the target sample rate
     pub fn apply(self: *const Self, input: *const AudioFrame) !AudioFrame {
+        if (input.sample_rate == 0 or self.target_rate == 0) return VideoError.InvalidSampleRate;
+        if (input.channels == 0) return VideoError.InvalidChannelLayout;
+
         if (input.sample_rate == self.target_rate) {
             return try input.clone(self.allocator);
         }
 
-        if (input.sample_rate == 0) return VideoError.InvalidSampleRate;
         const ratio = @as(f64, @floatFromInt(self.target_rate)) / @as(f64, @floatFromInt(input.sample_rate));
         const raw_samples = @ceil(@as(f64, @floatFromInt(input.num_samples)) * ratio);
         // Clamp to u64 range to avoid @intFromFloat UB on overflow.
@@ -81,6 +83,7 @@ pub const ResampleFilter = struct {
 
         const src = input.data[0].?;
         const dst = output.data[0].?;
+        const endian: std.builtin.Endian = if (input.format == .s16be) .big else .little;
 
         const channels = input.channels;
         const in_samples = input.num_samples;
@@ -91,18 +94,12 @@ pub const ResampleFilter = struct {
 
             for (0..channels) |ch| {
                 const sample = switch (self.quality) {
-                    .low => self.interpolateLinearS16(src, in_pos, ch, channels, in_samples),
-                    .medium => self.interpolateCubicS16(src, in_pos, ch, channels, in_samples),
-                    .high => self.interpolateSincS16(src, in_pos, ch, channels, in_samples),
+                    .low => self.interpolateLinearS16(src, in_pos, ch, channels, in_samples, endian),
+                    .medium => self.interpolateCubicS16(src, in_pos, ch, channels, in_samples, endian),
+                    .high => self.interpolateSincS16(src, in_pos, ch, channels, in_samples, endian),
                 };
 
-                const dst_offset = (out_idx * channels + ch) * 2;
-                if (dst_offset + 1 < dst.len) {
-                    const clamped = clampI16(sample);
-                    const bytes = @as([2]u8, @bitCast(clamped));
-                    dst[dst_offset] = bytes[0];
-                    dst[dst_offset + 1] = bytes[1];
-                }
+                setSampleS16(dst, out_idx, ch, channels, clampI16(sample), endian);
             }
         }
     }
@@ -112,6 +109,7 @@ pub const ResampleFilter = struct {
 
         const src = input.data[0].?;
         const dst = output.data[0].?;
+        const endian: std.builtin.Endian = if (input.format == .f32be) .big else .little;
 
         const channels = input.channels;
         const in_samples = input.num_samples;
@@ -122,81 +120,84 @@ pub const ResampleFilter = struct {
 
             for (0..channels) |ch| {
                 const sample = switch (self.quality) {
-                    .low => self.interpolateLinearF32(src, in_pos, ch, channels, in_samples),
-                    .medium => self.interpolateCubicF32(src, in_pos, ch, channels, in_samples),
-                    .high => self.interpolateSincF32(src, in_pos, ch, channels, in_samples),
+                    .low => self.interpolateLinearF32(src, in_pos, ch, channels, in_samples, endian),
+                    .medium => self.interpolateCubicF32(src, in_pos, ch, channels, in_samples, endian),
+                    .high => self.interpolateSincF32(src, in_pos, ch, channels, in_samples, endian),
                 };
 
-                const dst_offset = (out_idx * channels + ch) * 4;
-                if (dst_offset + 3 < dst.len) {
-                    const clamped = @max(-1.0, @min(1.0, @as(f32, @floatCast(sample))));
-                    const bytes = @as([4]u8, @bitCast(clamped));
-                    @memcpy(dst[dst_offset..][0..4], &bytes);
-                }
+                const clamped = @max(-1.0, @min(1.0, @as(f32, @floatCast(sample))));
+                setSampleF32(dst, out_idx, ch, channels, clamped, endian);
             }
         }
     }
 
     // Linear interpolation (low quality)
-    fn interpolateLinearS16(_: *const Self, src: []u8, pos: f64, ch: usize, channels: u8, max_samples: u64) f64 {
+    fn interpolateLinearS16(_: *const Self, src: []u8, pos: f64, ch: usize, channels: u8, max_samples: u64, endian: std.builtin.Endian) f64 {
         if (max_samples == 0) return 0;
+        const floored = @max(0.0, @floor(pos));
         // Clamp idx0 in addition to idx1 — at the right edge of the input
         // idx0 itself can reach max_samples and read past the buffer.
-        const idx0 = @min(@as(usize, @intFromFloat(@floor(pos))), max_samples - 1);
+        const idx0 = @min(@as(usize, @intFromFloat(floored)), max_samples - 1);
         const idx1 = @min(idx0 + 1, max_samples - 1);
         const frac = pos - @floor(pos);
 
-        const s0 = getSampleS16(src, idx0, ch, channels);
-        const s1 = getSampleS16(src, idx1, ch, channels);
+        const s0 = getSampleS16(src, idx0, ch, channels, endian);
+        const s1 = getSampleS16(src, idx1, ch, channels, endian);
 
         return s0 + (s1 - s0) * frac;
     }
 
-    fn interpolateLinearF32(_: *const Self, src: []u8, pos: f64, ch: usize, channels: u8, max_samples: u64) f64 {
+    fn interpolateLinearF32(_: *const Self, src: []u8, pos: f64, ch: usize, channels: u8, max_samples: u64, endian: std.builtin.Endian) f64 {
         if (max_samples == 0) return 0;
-        const idx0 = @min(@as(usize, @intFromFloat(@floor(pos))), max_samples - 1);
+        const floored = @max(0.0, @floor(pos));
+        const idx0 = @min(@as(usize, @intFromFloat(floored)), max_samples - 1);
         const idx1 = @min(idx0 + 1, max_samples - 1);
         const frac = pos - @floor(pos);
 
-        const s0 = getSampleF32(src, idx0, ch, channels);
-        const s1 = getSampleF32(src, idx1, ch, channels);
+        const s0 = getSampleF32(src, idx0, ch, channels, endian);
+        const s1 = getSampleF32(src, idx1, ch, channels, endian);
 
         return s0 + (s1 - s0) * frac;
     }
 
     // Cubic interpolation (medium quality)
-    fn interpolateCubicS16(_: *const Self, src: []u8, pos: f64, ch: usize, channels: u8, max_samples: u64) f64 {
-        const idx1: usize = @intFromFloat(@floor(pos));
+    fn interpolateCubicS16(_: *const Self, src: []u8, pos: f64, ch: usize, channels: u8, max_samples: u64, endian: std.builtin.Endian) f64 {
+        if (max_samples == 0) return 0;
+        const floored = @max(0.0, @floor(pos));
+        const idx1 = @min(@as(usize, @intFromFloat(floored)), max_samples - 1);
         const idx0 = if (idx1 > 0) idx1 - 1 else 0;
         const idx2 = @min(idx1 + 1, max_samples - 1);
         const idx3 = @min(idx1 + 2, max_samples - 1);
         const frac = pos - @floor(pos);
 
-        const s0 = getSampleS16(src, idx0, ch, channels);
-        const s1 = getSampleS16(src, idx1, ch, channels);
-        const s2 = getSampleS16(src, idx2, ch, channels);
-        const s3 = getSampleS16(src, idx3, ch, channels);
+        const s0 = getSampleS16(src, idx0, ch, channels, endian);
+        const s1 = getSampleS16(src, idx1, ch, channels, endian);
+        const s2 = getSampleS16(src, idx2, ch, channels, endian);
+        const s3 = getSampleS16(src, idx3, ch, channels, endian);
 
         return cubicInterpolate(s0, s1, s2, s3, frac);
     }
 
-    fn interpolateCubicF32(_: *const Self, src: []u8, pos: f64, ch: usize, channels: u8, max_samples: u64) f64 {
-        const idx1: usize = @intFromFloat(@floor(pos));
+    fn interpolateCubicF32(_: *const Self, src: []u8, pos: f64, ch: usize, channels: u8, max_samples: u64, endian: std.builtin.Endian) f64 {
+        if (max_samples == 0) return 0;
+        const floored = @max(0.0, @floor(pos));
+        const idx1 = @min(@as(usize, @intFromFloat(floored)), max_samples - 1);
         const idx0 = if (idx1 > 0) idx1 - 1 else 0;
         const idx2 = @min(idx1 + 1, max_samples - 1);
         const idx3 = @min(idx1 + 2, max_samples - 1);
         const frac = pos - @floor(pos);
 
-        const s0 = getSampleF32(src, idx0, ch, channels);
-        const s1 = getSampleF32(src, idx1, ch, channels);
-        const s2 = getSampleF32(src, idx2, ch, channels);
-        const s3 = getSampleF32(src, idx3, ch, channels);
+        const s0 = getSampleF32(src, idx0, ch, channels, endian);
+        const s1 = getSampleF32(src, idx1, ch, channels, endian);
+        const s2 = getSampleF32(src, idx2, ch, channels, endian);
+        const s3 = getSampleF32(src, idx3, ch, channels, endian);
 
         return cubicInterpolate(s0, s1, s2, s3, frac);
     }
 
     // Sinc interpolation (high quality)
-    fn interpolateSincS16(_: *const Self, src: []u8, pos: f64, ch: usize, channels: u8, max_samples: u64) f64 {
+    fn interpolateSincS16(_: *const Self, src: []u8, pos: f64, ch: usize, channels: u8, max_samples: u64, endian: std.builtin.Endian) f64 {
+        if (max_samples == 0) return 0;
         const center: i64 = @intFromFloat(@floor(pos));
         const frac = pos - @floor(pos);
 
@@ -210,7 +211,7 @@ pub const ResampleFilter = struct {
             if (idx >= 0 and idx < @as(i64, @intCast(max_samples))) {
                 const x = @as(f64, @floatFromInt(i)) - frac;
                 const w = sincWindow(x, taps);
-                const sample = getSampleS16(src, @intCast(idx), ch, channels);
+                const sample = getSampleS16(src, @intCast(idx), ch, channels, endian);
                 result += sample * w;
                 weight_sum += w;
             }
@@ -219,7 +220,8 @@ pub const ResampleFilter = struct {
         return if (weight_sum > 0) result / weight_sum else 0;
     }
 
-    fn interpolateSincF32(_: *const Self, src: []u8, pos: f64, ch: usize, channels: u8, max_samples: u64) f64 {
+    fn interpolateSincF32(_: *const Self, src: []u8, pos: f64, ch: usize, channels: u8, max_samples: u64, endian: std.builtin.Endian) f64 {
+        if (max_samples == 0) return 0;
         const center: i64 = @intFromFloat(@floor(pos));
         const frac = pos - @floor(pos);
 
@@ -233,7 +235,7 @@ pub const ResampleFilter = struct {
             if (idx >= 0 and idx < @as(i64, @intCast(max_samples))) {
                 const x = @as(f64, @floatFromInt(i)) - frac;
                 const w = sincWindow(x, taps);
-                const sample = getSampleF32(src, @intCast(idx), ch, channels);
+                const sample = getSampleF32(src, @intCast(idx), ch, channels, endian);
                 result += sample * w;
                 weight_sum += w;
             }
@@ -262,6 +264,9 @@ pub const ChannelMixer = struct {
 
     /// Mix channels to target count
     pub fn apply(self: *const Self, input: *const AudioFrame) !AudioFrame {
+        if (input.channels == 0 or self.target_channels == 0) {
+            return VideoError.InvalidChannelLayout;
+        }
         if (input.channels == self.target_channels) {
             return try input.clone(self.allocator);
         }
@@ -290,27 +295,29 @@ pub const ChannelMixer = struct {
 
         const src = input.data[0].?;
         const dst = output.data[0].?;
+        const endian: std.builtin.Endian = if (input.format == .s16be) .big else .little;
         const in_ch = input.channels;
         const out_ch = self.target_channels;
+        if (in_ch == 0 or out_ch == 0) return VideoError.InvalidChannelLayout;
 
         for (0..input.num_samples) |sample_idx| {
             if (in_ch == 2 and out_ch == 1) {
                 // Stereo to mono
-                const l = getSampleS16(src, sample_idx, 0, 2);
-                const r = getSampleS16(src, sample_idx, 1, 2);
+                const l = getSampleS16(src, sample_idx, 0, 2, endian);
+                const r = getSampleS16(src, sample_idx, 1, 2, endian);
                 const mono = (l + r) / 2.0;
-                setSampleS16(dst, sample_idx, 0, 1, clampI16(mono));
+                setSampleS16(dst, sample_idx, 0, 1, clampI16(mono), endian);
             } else if (in_ch == 1 and out_ch == 2) {
                 // Mono to stereo
-                const mono = getSampleS16(src, sample_idx, 0, 1);
-                setSampleS16(dst, sample_idx, 0, 2, @intFromFloat(@round(mono)));
-                setSampleS16(dst, sample_idx, 1, 2, @intFromFloat(@round(mono)));
+                const mono = getSampleS16(src, sample_idx, 0, 1, endian);
+                setSampleS16(dst, sample_idx, 0, 2, clampI16(mono), endian);
+                setSampleS16(dst, sample_idx, 1, 2, clampI16(mono), endian);
             } else {
                 // Generic upmix/downmix
                 for (0..out_ch) |ch| {
                     const src_ch = ch % in_ch;
-                    const sample = getSampleS16(src, sample_idx, src_ch, in_ch);
-                    setSampleS16(dst, sample_idx, ch, out_ch, @intFromFloat(@round(sample)));
+                    const sample = getSampleS16(src, sample_idx, src_ch, in_ch, endian);
+                    setSampleS16(dst, sample_idx, ch, out_ch, clampI16(sample), endian);
                 }
             }
         }
@@ -321,24 +328,26 @@ pub const ChannelMixer = struct {
 
         const src = input.data[0].?;
         const dst = output.data[0].?;
+        const endian: std.builtin.Endian = if (input.format == .f32be) .big else .little;
         const in_ch = input.channels;
         const out_ch = self.target_channels;
+        if (in_ch == 0 or out_ch == 0) return VideoError.InvalidChannelLayout;
 
         for (0..input.num_samples) |sample_idx| {
             if (in_ch == 2 and out_ch == 1) {
-                const l = getSampleF32(src, sample_idx, 0, 2);
-                const r = getSampleF32(src, sample_idx, 1, 2);
+                const l = getSampleF32(src, sample_idx, 0, 2, endian);
+                const r = getSampleF32(src, sample_idx, 1, 2, endian);
                 const mono = (l + r) / 2.0;
-                setSampleF32(dst, sample_idx, 0, 1, @floatCast(mono));
+                setSampleF32(dst, sample_idx, 0, 1, @floatCast(mono), endian);
             } else if (in_ch == 1 and out_ch == 2) {
-                const mono = getSampleF32(src, sample_idx, 0, 1);
-                setSampleF32(dst, sample_idx, 0, 2, @floatCast(mono));
-                setSampleF32(dst, sample_idx, 1, 2, @floatCast(mono));
+                const mono = getSampleF32(src, sample_idx, 0, 1, endian);
+                setSampleF32(dst, sample_idx, 0, 2, @floatCast(mono), endian);
+                setSampleF32(dst, sample_idx, 1, 2, @floatCast(mono), endian);
             } else {
                 for (0..out_ch) |ch| {
                     const src_ch = ch % in_ch;
-                    const sample = getSampleF32(src, sample_idx, src_ch, in_ch);
-                    setSampleF32(dst, sample_idx, ch, out_ch, @floatCast(sample));
+                    const sample = getSampleF32(src, sample_idx, src_ch, in_ch, endian);
+                    setSampleF32(dst, sample_idx, ch, out_ch, @floatCast(sample), endian);
                 }
             }
         }
@@ -349,33 +358,31 @@ pub const ChannelMixer = struct {
 // Helper Functions
 // ============================================================================
 
-fn getSampleS16(data: []u8, sample_idx: usize, channel: usize, channels: u8) f64 {
+fn getSampleS16(data: []u8, sample_idx: usize, channel: usize, channels: u8, endian: std.builtin.Endian) f64 {
     const offset = (sample_idx * channels + channel) * 2;
     if (offset + 1 >= data.len) return 0;
-    const sample = @as(i16, @bitCast([2]u8{ data[offset], data[offset + 1] }));
+    const sample = std.mem.readInt(i16, data[offset..][0..2], endian);
     return @floatFromInt(sample);
 }
 
-fn setSampleS16(data: []u8, sample_idx: usize, channel: usize, channels: u8, value: i16) void {
+fn setSampleS16(data: []u8, sample_idx: usize, channel: usize, channels: u8, value: i16, endian: std.builtin.Endian) void {
     const offset = (sample_idx * channels + channel) * 2;
     if (offset + 1 >= data.len) return;
-    const bytes = @as([2]u8, @bitCast(value));
-    data[offset] = bytes[0];
-    data[offset + 1] = bytes[1];
+    std.mem.writeInt(i16, data[offset..][0..2], value, endian);
 }
 
-fn getSampleF32(data: []u8, sample_idx: usize, channel: usize, channels: u8) f64 {
+fn getSampleF32(data: []u8, sample_idx: usize, channel: usize, channels: u8, endian: std.builtin.Endian) f64 {
     const offset = (sample_idx * channels + channel) * 4;
     if (offset + 3 >= data.len) return 0;
-    const sample = @as(f32, @bitCast([4]u8{ data[offset], data[offset + 1], data[offset + 2], data[offset + 3] }));
+    const bits = std.mem.readInt(u32, data[offset..][0..4], endian);
+    const sample: f32 = @bitCast(bits);
     return @floatCast(sample);
 }
 
-fn setSampleF32(data: []u8, sample_idx: usize, channel: usize, channels: u8, value: f32) void {
+fn setSampleF32(data: []u8, sample_idx: usize, channel: usize, channels: u8, value: f32, endian: std.builtin.Endian) void {
     const offset = (sample_idx * channels + channel) * 4;
     if (offset + 3 >= data.len) return;
-    const bytes = @as([4]u8, @bitCast(value));
-    @memcpy(data[offset..][0..4], &bytes);
+    std.mem.writeInt(u32, data[offset..][0..4], @bitCast(value), endian);
 }
 
 fn cubicInterpolate(y0: f64, y1: f64, y2: f64, y3: f64, t: f64) f64 {

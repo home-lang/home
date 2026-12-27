@@ -138,17 +138,19 @@ pub const Image = struct {
     }
 
     pub fn clone(self: *const Self) !Self {
-        var new_image = try Self.init(self.allocator, self.width, self.height, self.format);
+        const new_image = try Self.init(self.allocator, self.width, self.height, self.format);
         @memcpy(new_image.data, self.data);
         return new_image;
     }
 
     pub fn getPixel(self: *const Self, x: u32, y: u32) Color {
-        const idx = (y * self.width + x);
+        if (x >= self.width or y >= self.height) return Color.transparent();
+        const idx = @as(usize, y) * @as(usize, self.width) + @as(usize, x);
 
         switch (self.format) {
             .rgba => {
                 const i = idx * 4;
+                if (i + 4 > self.data.len) return Color.transparent();
                 return .{
                     .r = self.data[i],
                     .g = self.data[i + 1],
@@ -158,6 +160,7 @@ pub const Image = struct {
             },
             .bgra => {
                 const i = idx * 4;
+                if (i + 4 > self.data.len) return Color.transparent();
                 return .{
                     .r = self.data[i + 2],
                     .g = self.data[i + 1],
@@ -167,6 +170,7 @@ pub const Image = struct {
             },
             .rgb24 => {
                 const i = idx * 3;
+                if (i + 3 > self.data.len) return Color.transparent();
                 return .{
                     .r = self.data[i],
                     .g = self.data[i + 1],
@@ -176,6 +180,7 @@ pub const Image = struct {
             },
             .bgr24 => {
                 const i = idx * 3;
+                if (i + 3 > self.data.len) return Color.transparent();
                 return .{
                     .r = self.data[i + 2],
                     .g = self.data[i + 1],
@@ -184,6 +189,7 @@ pub const Image = struct {
                 };
             },
             .gray => {
+                if (idx >= self.data.len) return Color.transparent();
                 const val = self.data[idx];
                 return .{ .r = val, .g = val, .b = val, .a = 255 };
             },
@@ -248,11 +254,26 @@ pub const ImageOverlayFilter = struct {
     }
 
     fn prepareOverlay(self: *Self) !Image {
+        if (self.overlay_image.width == 0 or self.overlay_image.height == 0) {
+            return error.InvalidDimensions;
+        }
+
         switch (self.config.scale_mode) {
             .none => return self.overlay_image,
             .percentage => {
-                const new_width: u32 = @intFromFloat(@as(f32, @floatFromInt(self.overlay_image.width)) * self.config.scale_x);
-                const new_height: u32 = @intFromFloat(@as(f32, @floatFromInt(self.overlay_image.height)) * self.config.scale_y);
+                if (!std.math.isFinite(self.config.scale_x) or !std.math.isFinite(self.config.scale_y) or
+                    self.config.scale_x <= 0.0 or self.config.scale_y <= 0.0)
+                {
+                    return error.InvalidDimensions;
+                }
+                const raw_w = @as(f64, @floatFromInt(self.overlay_image.width)) * @as(f64, self.config.scale_x);
+                const raw_h = @as(f64, @floatFromInt(self.overlay_image.height)) * @as(f64, self.config.scale_y);
+                const max_dim: f64 = @floatFromInt(std.math.maxInt(u32));
+                if (!std.math.isFinite(raw_w) or !std.math.isFinite(raw_h) or raw_w > max_dim or raw_h > max_dim) {
+                    return error.InvalidDimensions;
+                }
+                const new_width: u32 = @max(@as(u32, 1), @as(u32, @intFromFloat(raw_w)));
+                const new_height: u32 = @max(@as(u32, 1), @as(u32, @intFromFloat(raw_h)));
                 return try self.scaleImage(new_width, new_height);
             },
             .fit => {
@@ -262,6 +283,7 @@ pub const ImageOverlayFilter = struct {
 
                 const max_w = self.config.max_width orelse self.overlay_image.width;
                 const max_h = self.config.max_height orelse self.overlay_image.height;
+                if (max_w == 0 or max_h == 0) return error.InvalidDimensions;
 
                 const scale_x = @as(f32, @floatFromInt(max_w)) / @as(f32, @floatFromInt(self.overlay_image.width));
                 const scale_y = @as(f32, @floatFromInt(max_h)) / @as(f32, @floatFromInt(self.overlay_image.height));
@@ -269,14 +291,15 @@ pub const ImageOverlayFilter = struct {
 
                 if (scale >= 1.0) return self.overlay_image;
 
-                const new_width: u32 = @intFromFloat(@as(f32, @floatFromInt(self.overlay_image.width)) * scale);
-                const new_height: u32 = @intFromFloat(@as(f32, @floatFromInt(self.overlay_image.height)) * scale);
+                const new_width: u32 = @max(@as(u32, 1), @as(u32, @intFromFloat(@as(f32, @floatFromInt(self.overlay_image.width)) * scale)));
+                const new_height: u32 = @max(@as(u32, 1), @as(u32, @intFromFloat(@as(f32, @floatFromInt(self.overlay_image.height)) * scale)));
 
                 return try self.scaleImage(new_width, new_height);
             },
             .fill => {
                 const max_w = self.config.max_width orelse self.overlay_image.width;
                 const max_h = self.config.max_height orelse self.overlay_image.height;
+                if (max_w == 0 or max_h == 0) return error.InvalidDimensions;
                 return try self.scaleImage(max_w, max_h);
             },
             .cover => {
@@ -286,13 +309,20 @@ pub const ImageOverlayFilter = struct {
 
                 const max_w = self.config.max_width orelse self.overlay_image.width;
                 const max_h = self.config.max_height orelse self.overlay_image.height;
+                if (max_w == 0 or max_h == 0) return error.InvalidDimensions;
 
-                const scale_x = @as(f32, @floatFromInt(max_w)) / @as(f32, @floatFromInt(self.overlay_image.width));
-                const scale_y = @as(f32, @floatFromInt(max_h)) / @as(f32, @floatFromInt(self.overlay_image.height));
+                const scale_x = @as(f64, @floatFromInt(max_w)) / @as(f64, @floatFromInt(self.overlay_image.width));
+                const scale_y = @as(f64, @floatFromInt(max_h)) / @as(f64, @floatFromInt(self.overlay_image.height));
                 const scale = @max(scale_x, scale_y);
 
-                const new_width: u32 = @intFromFloat(@as(f32, @floatFromInt(self.overlay_image.width)) * scale);
-                const new_height: u32 = @intFromFloat(@as(f32, @floatFromInt(self.overlay_image.height)) * scale);
+                const raw_w = @as(f64, @floatFromInt(self.overlay_image.width)) * scale;
+                const raw_h = @as(f64, @floatFromInt(self.overlay_image.height)) * scale;
+                const max_dim: f64 = @floatFromInt(std.math.maxInt(u32));
+                if (!std.math.isFinite(raw_w) or !std.math.isFinite(raw_h) or raw_w > max_dim or raw_h > max_dim) {
+                    return error.InvalidDimensions;
+                }
+                const new_width: u32 = @max(@as(u32, 1), @as(u32, @intFromFloat(raw_w)));
+                const new_height: u32 = @max(@as(u32, 1), @as(u32, @intFromFloat(raw_h)));
 
                 return try self.scaleImage(new_width, new_height);
             },
@@ -300,15 +330,28 @@ pub const ImageOverlayFilter = struct {
     }
 
     fn scaleImage(self: *Self, new_width: u32, new_height: u32) !Image {
-        var scaled = try Image.init(self.allocator, new_width, new_height, self.overlay_image.format);
+        if (new_width == 0 or new_height == 0 or
+            self.overlay_image.width == 0 or self.overlay_image.height == 0)
+        {
+            return error.InvalidDimensions;
+        }
 
-        // Simple nearest-neighbor scaling
+        var scaled = try Image.init(self.allocator, new_width, new_height, self.overlay_image.format);
+        errdefer scaled.deinit();
+
+        // Simple nearest-neighbor scaling using exact integer division (always in-bounds)
         var y: u32 = 0;
         while (y < new_height) : (y += 1) {
+            const src_y: u32 = @min(
+                @as(u32, @intCast((@as(u64, y) * self.overlay_image.height) / new_height)),
+                self.overlay_image.height - 1,
+            );
             var x: u32 = 0;
             while (x < new_width) : (x += 1) {
-                const src_x: u32 = @intFromFloat(@as(f32, @floatFromInt(x)) * @as(f32, @floatFromInt(self.overlay_image.width)) / @as(f32, @floatFromInt(new_width)));
-                const src_y: u32 = @intFromFloat(@as(f32, @floatFromInt(y)) * @as(f32, @floatFromInt(self.overlay_image.height)) / @as(f32, @floatFromInt(new_height)));
+                const src_x: u32 = @min(
+                    @as(u32, @intCast((@as(u64, x) * self.overlay_image.width) / new_width)),
+                    self.overlay_image.width - 1,
+                );
 
                 const color = self.overlay_image.getPixel(src_x, src_y);
                 self.setPixel(&scaled, x, y, color);
@@ -320,12 +363,14 @@ pub const ImageOverlayFilter = struct {
 
     fn setPixel(self: *Self, image: *Image, x: u32, y: u32, color: Color) void {
         _ = self;
+        if (x >= image.width or y >= image.height) return;
 
-        const idx = y * image.width + x;
+        const idx = @as(usize, y) * @as(usize, image.width) + @as(usize, x);
 
         switch (image.format) {
             .rgba => {
                 const i = idx * 4;
+                if (i + 4 > image.data.len) return;
                 image.data[i] = color.r;
                 image.data[i + 1] = color.g;
                 image.data[i + 2] = color.b;
@@ -333,6 +378,7 @@ pub const ImageOverlayFilter = struct {
             },
             .bgra => {
                 const i = idx * 4;
+                if (i + 4 > image.data.len) return;
                 image.data[i] = color.b;
                 image.data[i + 1] = color.g;
                 image.data[i + 2] = color.r;
@@ -340,18 +386,27 @@ pub const ImageOverlayFilter = struct {
             },
             .rgb24 => {
                 const i = idx * 3;
+                if (i + 3 > image.data.len) return;
                 image.data[i] = color.r;
                 image.data[i + 1] = color.g;
                 image.data[i + 2] = color.b;
             },
             .bgr24 => {
                 const i = idx * 3;
+                if (i + 3 > image.data.len) return;
                 image.data[i] = color.b;
                 image.data[i + 1] = color.g;
                 image.data[i + 2] = color.r;
             },
             .gray => {
-                const luma: u8 = @intFromFloat(0.299 * @as(f32, @floatFromInt(color.r)) + 0.587 * @as(f32, @floatFromInt(color.g)) + 0.114 * @as(f32, @floatFromInt(color.b)));
+                if (idx >= image.data.len) return;
+                const luma: u8 = @intFromFloat(std.math.clamp(
+                    0.299 * @as(f32, @floatFromInt(color.r)) +
+                        0.587 * @as(f32, @floatFromInt(color.g)) +
+                        0.114 * @as(f32, @floatFromInt(color.b)),
+                    0.0,
+                    255.0,
+                ));
                 image.data[idx] = luma;
             },
             else => {},
@@ -364,8 +419,18 @@ pub const ImageOverlayFilter = struct {
                 return .{ .x = self.config.x, .y = self.config.y };
             },
             .relative => {
-                const x: i32 = @intFromFloat(self.config.rel_x * @as(f32, @floatFromInt(frame_width)));
-                const y: i32 = @intFromFloat(self.config.rel_y * @as(f32, @floatFromInt(frame_height)));
+                const rx = if (std.math.isFinite(self.config.rel_x)) std.math.clamp(self.config.rel_x, -1000.0, 1000.0) else 0.0;
+                const ry = if (std.math.isFinite(self.config.rel_y)) std.math.clamp(self.config.rel_y, -1000.0, 1000.0) else 0.0;
+                const x: i32 = @intFromFloat(std.math.clamp(
+                    @as(f64, rx) * @as(f64, @floatFromInt(frame_width)),
+                    @as(f64, @floatFromInt(std.math.minInt(i32))),
+                    @as(f64, @floatFromInt(std.math.maxInt(i32))),
+                ));
+                const y: i32 = @intFromFloat(std.math.clamp(
+                    @as(f64, ry) * @as(f64, @floatFromInt(frame_height)),
+                    @as(f64, @floatFromInt(std.math.minInt(i32))),
+                    @as(f64, @floatFromInt(std.math.maxInt(i32))),
+                ));
                 return .{ .x = x, .y = y };
             },
             .preset => {
@@ -392,11 +457,15 @@ pub const ImageOverlayFilter = struct {
         const shadow_x = x + self.config.shadow_offset_x;
         const shadow_y = y + self.config.shadow_offset_y;
 
+        const shadow_op = if (std.math.isFinite(self.config.shadow_opacity))
+            std.math.clamp(self.config.shadow_opacity, 0.0, 1.0)
+        else
+            0.0;
         const shadow_color = Color{
             .r = 0,
             .g = 0,
             .b = 0,
-            .a = @intFromFloat(255.0 * self.config.shadow_opacity),
+            .a = @intFromFloat(255.0 * shadow_op),
         };
 
         var dy: i32 = shadow_y;
@@ -409,8 +478,7 @@ pub const ImageOverlayFilter = struct {
             while (dx < end_x) : (dx += 1) {
                 if (dx < 0 or dx >= @as(i32, @intCast(frame.width))) continue;
 
-                const pixel_idx = @as(usize, @intCast(dy)) * frame.width + @as(usize, @intCast(dx));
-                try self.blendPixelToFrame(frame, pixel_idx, shadow_color);
+                try self.blendPixelToFrame(frame, @intCast(dx), @intCast(dy), shadow_color);
             }
         }
     }
@@ -433,14 +501,18 @@ pub const ImageOverlayFilter = struct {
                 if ((dx < x or dx >= x + @as(i32, @intCast(width))) or
                     (dy < y or dy >= y + @as(i32, @intCast(height))))
                 {
-                    const pixel_idx = @as(usize, @intCast(dy)) * frame.width + @as(usize, @intCast(dx));
-                    try self.blendPixelToFrame(frame, pixel_idx, self.config.border_color);
+                    try self.blendPixelToFrame(frame, @intCast(dx), @intCast(dy), self.config.border_color);
                 }
             }
         }
     }
 
     fn compositeImage(self: *Self, frame: *VideoFrame, overlay: Image, x: i32, y: i32) !void {
+        const op = if (std.math.isFinite(self.config.opacity))
+            std.math.clamp(self.config.opacity, 0.0, 1.0)
+        else
+            0.0;
+
         var oy: u32 = 0;
         while (oy < overlay.height) : (oy += 1) {
             const frame_y = y + @as(i32, @intCast(oy));
@@ -455,56 +527,51 @@ pub const ImageOverlayFilter = struct {
 
                 // Apply opacity
                 var color = overlay_color;
-                color.a = @intFromFloat(@as(f32, @floatFromInt(overlay_color.a)) * self.config.opacity);
+                color.a = @intFromFloat(@as(f32, @floatFromInt(overlay_color.a)) * op);
 
-                const pixel_idx = @as(usize, @intCast(frame_y)) * frame.width + @as(usize, @intCast(frame_x));
-                try self.blendPixelToFrame(frame, pixel_idx, color);
+                try self.blendPixelToFrame(frame, @intCast(frame_x), @intCast(frame_y), color);
             }
         }
     }
 
-    fn blendPixelToFrame(self: *Self, frame: *VideoFrame, pixel_idx: usize, color: Color) !void {
-        if (frame.format == .rgba or frame.format == .bgra) {
-            const idx = pixel_idx * 4;
-            const alpha: f32 = @as(f32, @floatFromInt(color.a)) / 255.0;
-            const inv_alpha = 1.0 - alpha;
+    fn blendPixelToFrame(self: *Self, frame: *VideoFrame, x: usize, y: usize, color: Color) !void {
+        const bpp: usize = switch (frame.format) {
+            .rgba, .bgra => 4,
+            .rgb24, .bgr24 => 3,
+            else => return,
+        };
 
-            const bg_r: f32 = @floatFromInt(frame.data[0][idx + 0]);
-            const bg_g: f32 = @floatFromInt(frame.data[0][idx + 1]);
-            const bg_b: f32 = @floatFromInt(frame.data[0][idx + 2]);
+        const row_stride: usize = if (frame.linesize[0] >= @as(usize, frame.width) * bpp)
+            frame.linesize[0]
+        else
+            @as(usize, frame.width) * bpp;
 
-            const fg_r: f32 = @floatFromInt(color.r);
-            const fg_g: f32 = @floatFromInt(color.g);
-            const fg_b: f32 = @floatFromInt(color.b);
+        const idx = y * row_stride + x * bpp;
+        const plane = frame.data[0];
+        if (idx + bpp > plane.len) return;
 
-            const r = self.applyBlendMode(bg_r, fg_r, alpha, inv_alpha);
-            const g = self.applyBlendMode(bg_g, fg_g, alpha, inv_alpha);
-            const b = self.applyBlendMode(bg_b, fg_b, alpha, inv_alpha);
+        const is_bgr = frame.format == .bgra or frame.format == .bgr24;
+        const r_off: usize = if (is_bgr) 2 else 0;
+        const b_off: usize = if (is_bgr) 0 else 2;
 
-            frame.data[0][idx + 0] = @intFromFloat(std.math.clamp(r, 0.0, 255.0));
-            frame.data[0][idx + 1] = @intFromFloat(std.math.clamp(g, 0.0, 255.0));
-            frame.data[0][idx + 2] = @intFromFloat(std.math.clamp(b, 0.0, 255.0));
-        } else if (frame.format == .rgb24 or frame.format == .bgr24) {
-            const idx = pixel_idx * 3;
-            const alpha: f32 = @as(f32, @floatFromInt(color.a)) / 255.0;
-            const inv_alpha = 1.0 - alpha;
+        const alpha: f32 = @as(f32, @floatFromInt(color.a)) / 255.0;
+        const inv_alpha = 1.0 - alpha;
 
-            const bg_r: f32 = @floatFromInt(frame.data[0][idx + 0]);
-            const bg_g: f32 = @floatFromInt(frame.data[0][idx + 1]);
-            const bg_b: f32 = @floatFromInt(frame.data[0][idx + 2]);
+        const bg_r: f32 = @floatFromInt(plane[idx + r_off]);
+        const bg_g: f32 = @floatFromInt(plane[idx + 1]);
+        const bg_b: f32 = @floatFromInt(plane[idx + b_off]);
 
-            const fg_r: f32 = @floatFromInt(color.r);
-            const fg_g: f32 = @floatFromInt(color.g);
-            const fg_b: f32 = @floatFromInt(color.b);
+        const fg_r: f32 = @floatFromInt(color.r);
+        const fg_g: f32 = @floatFromInt(color.g);
+        const fg_b: f32 = @floatFromInt(color.b);
 
-            const r = self.applyBlendMode(bg_r, fg_r, alpha, inv_alpha);
-            const g = self.applyBlendMode(bg_g, fg_g, alpha, inv_alpha);
-            const b = self.applyBlendMode(bg_b, fg_b, alpha, inv_alpha);
+        const r = self.applyBlendMode(bg_r, fg_r, alpha, inv_alpha);
+        const g = self.applyBlendMode(bg_g, fg_g, alpha, inv_alpha);
+        const b = self.applyBlendMode(bg_b, fg_b, alpha, inv_alpha);
 
-            frame.data[0][idx + 0] = @intFromFloat(std.math.clamp(r, 0.0, 255.0));
-            frame.data[0][idx + 1] = @intFromFloat(std.math.clamp(g, 0.0, 255.0));
-            frame.data[0][idx + 2] = @intFromFloat(std.math.clamp(b, 0.0, 255.0));
-        }
+        plane[idx + r_off] = @intFromFloat(std.math.clamp(r, 0.0, 255.0));
+        plane[idx + 1] = @intFromFloat(std.math.clamp(g, 0.0, 255.0));
+        plane[idx + b_off] = @intFromFloat(std.math.clamp(b, 0.0, 255.0));
     }
 
     fn applyBlendMode(self: *Self, bg: f32, fg: f32, alpha: f32, inv_alpha: f32) f32 {

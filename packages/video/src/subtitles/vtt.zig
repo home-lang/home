@@ -43,6 +43,7 @@ pub const Cue = struct {
 
     /// Get duration in milliseconds
     pub fn getDuration(self: *const Cue) u64 {
+        if (self.end_time < self.start_time) return 0;
         return self.end_time - self.start_time;
     }
 
@@ -122,6 +123,8 @@ pub const VttParser = struct {
                 // Skip the dash and any spaces
                 const title_text = std.mem.trim(u8, after_webvtt[1..], " \t");
                 if (title_text.len > 0) {
+                    if (self.title) |old| self.allocator.free(old);
+                    self.title = null;
                     self.title = try self.allocator.dupe(u8, title_text);
                 }
             }
@@ -129,6 +132,7 @@ pub const VttParser = struct {
 
         var state: enum { header, cue_id_or_timing, timing, text } = .header;
         var current_id: ?[]const u8 = null;
+        errdefer if (current_id) |id| self.allocator.free(id);
         var current_start: u64 = 0;
         var current_end: u64 = 0;
         var current_settings: CueSettings = .{};
@@ -231,6 +235,7 @@ pub const VttParser = struct {
                         // End of cue
                         if (text_lines.items.len > 0) {
                             const text = try joinLines(self.allocator, text_lines.items);
+                            errdefer self.allocator.free(text);
                             try self.cues.append(self.allocator, Cue{
                                 .id = current_id,
                                 .start_time = current_start,
@@ -257,6 +262,7 @@ pub const VttParser = struct {
         // Handle last cue if no trailing newline
         if (state == .text and text_lines.items.len > 0) {
             const text = try joinLines(self.allocator, text_lines.items);
+            errdefer self.allocator.free(text);
             try self.cues.append(self.allocator, Cue{
                 .id = current_id,
                 .start_time = current_start,
@@ -265,8 +271,10 @@ pub const VttParser = struct {
                 .settings = current_settings,
                 .allocator = self.allocator,
             });
+            current_id = null;
         } else if (current_id) |id| {
             self.allocator.free(id);
+            current_id = null;
         }
     }
 
@@ -338,15 +346,17 @@ pub const VttWriter = struct {
 
     /// Set title
     pub fn setTitle(self: *Self, title: []const u8) !void {
+        const dup = try self.allocator.dupe(u8, title);
         if (self.title) |t| {
             self.allocator.free(t);
         }
-        self.title = try self.allocator.dupe(u8, title);
+        self.title = dup;
     }
 
     /// Add a cue
     pub fn addCue(self: *Self, start_ms: u64, end_ms: u64, text: []const u8) !void {
         const text_copy = try self.allocator.dupe(u8, text);
+        errdefer self.allocator.free(text_copy);
         try self.cues.append(self.allocator, Cue{
             .id = null,
             .start_time = start_ms,
@@ -360,7 +370,9 @@ pub const VttWriter = struct {
     /// Add a cue with identifier
     pub fn addCueWithId(self: *Self, id: []const u8, start_ms: u64, end_ms: u64, text: []const u8) !void {
         const id_copy = try self.allocator.dupe(u8, id);
+        errdefer self.allocator.free(id_copy);
         const text_copy = try self.allocator.dupe(u8, text);
+        errdefer self.allocator.free(text_copy);
         try self.cues.append(self.allocator, Cue{
             .id = id_copy,
             .start_time = start_ms,

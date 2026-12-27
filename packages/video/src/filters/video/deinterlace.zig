@@ -525,13 +525,15 @@ pub const FieldSeparator = struct {
                         const src_stride = input.linesize[plane_idx];
                         const dst_stride = output.linesize[plane_idx];
 
-                        for (0..new_chroma_height) |y| {
-                            const src_y = @min(y * 2 + (if (top_field) @as(usize, 0) else @as(usize, 1)), src_chroma_height - 1);
-                            const src_offset = src_y * src_stride;
-                            const dst_offset = y * dst_stride;
+                        if (src_chroma_height > 0) {
+                            for (0..new_chroma_height) |y| {
+                                const src_y = @min(y * 2 + (if (top_field) @as(usize, 0) else @as(usize, 1)), src_chroma_height - 1);
+                                const src_offset = src_y * src_stride;
+                                const dst_offset = y * dst_stride;
 
-                            if (src_offset + chroma_width <= src_plane.len and dst_offset + chroma_width <= dst_plane.len) {
-                                @memcpy(dst_plane[dst_offset..][0..chroma_width], src_plane[src_offset..][0..chroma_width]);
+                                if (src_offset + chroma_width <= src_plane.len and dst_offset + chroma_width <= dst_plane.len) {
+                                    @memcpy(dst_plane[dst_offset..][0..chroma_width], src_plane[src_offset..][0..chroma_width]);
+                                }
                             }
                         }
                     }
@@ -547,7 +549,14 @@ pub const FieldSeparator = struct {
 
     /// Combine two fields into one frame
     pub fn combineFields(self: *const Self, top_field: *const VideoFrame, bottom_field: *const VideoFrame) !VideoFrame {
-        const new_height = top_field.height * 2;
+        if (top_field.width != bottom_field.width or
+            top_field.height != bottom_field.height or
+            top_field.format != bottom_field.format)
+        {
+            return VideoError.InvalidDimensions;
+        }
+
+        const new_height = std.math.mul(u32, top_field.height, 2) catch return VideoError.InvalidDimensions;
 
         var output = try VideoFrame.init(
             self.allocator,
@@ -571,7 +580,7 @@ pub const FieldSeparator = struct {
                         // Top field line
                         const top_offset = y * top_stride;
                         const dst_top_offset = (y * 2) * dst_stride;
-                        const line_bytes = top_field.width * bytes_per_pixel;
+                        const line_bytes = @as(usize, top_field.width) * bytes_per_pixel;
 
                         if (top_offset + line_bytes <= top_src.len and dst_top_offset + line_bytes <= dst.len) {
                             @memcpy(dst[dst_top_offset..][0..line_bytes], top_src[top_offset..][0..line_bytes]);
@@ -583,6 +592,43 @@ pub const FieldSeparator = struct {
 
                         if (bottom_offset + line_bytes <= bottom_src.len and dst_bottom_offset + line_bytes <= dst.len) {
                             @memcpy(dst[dst_bottom_offset..][0..line_bytes], bottom_src[bottom_offset..][0..line_bytes]);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Interleave UV chroma planes for planar YUV formats
+        if (isYuvPlanar(top_field.format)) {
+            const chroma_subsamp = getChromaSubsampling(top_field.format);
+            const field_chroma_height = top_field.height / chroma_subsamp.y;
+            const chroma_width = top_field.width / chroma_subsamp.x;
+
+            for (1..3) |plane_idx| {
+                if (top_field.data[plane_idx]) |top_plane| {
+                    if (bottom_field.data[plane_idx]) |bottom_plane| {
+                        if (output.data[plane_idx]) |dst_plane| {
+                            const top_stride = top_field.linesize[plane_idx];
+                            const bottom_stride = bottom_field.linesize[plane_idx];
+                            const dst_stride = output.linesize[plane_idx];
+
+                            for (0..field_chroma_height) |y| {
+                                const top_offset = y * top_stride;
+                                const dst_top_offset = (y * 2) * dst_stride;
+                                if (top_offset + chroma_width <= top_plane.len and
+                                    dst_top_offset + chroma_width <= dst_plane.len)
+                                {
+                                    @memcpy(dst_plane[dst_top_offset..][0..chroma_width], top_plane[top_offset..][0..chroma_width]);
+                                }
+
+                                const bottom_offset = y * bottom_stride;
+                                const dst_bottom_offset = (y * 2 + 1) * dst_stride;
+                                if (bottom_offset + chroma_width <= bottom_plane.len and
+                                    dst_bottom_offset + chroma_width <= dst_plane.len)
+                                {
+                                    @memcpy(dst_plane[dst_bottom_offset..][0..chroma_width], bottom_plane[bottom_offset..][0..chroma_width]);
+                                }
+                            }
                         }
                     }
                 }

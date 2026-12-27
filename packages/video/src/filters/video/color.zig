@@ -82,16 +82,20 @@ pub const ColorFilter = struct {
 
     fn buildLuts(self: *Self) void {
         const adj = &self.adjustment;
+        const safe_contrast: f32 = if (std.math.isFinite(adj.contrast)) adj.contrast else 1.0;
+        const safe_brightness: f32 = if (std.math.isFinite(adj.brightness)) adj.brightness else 0.0;
+        const safe_gamma: f32 = if (std.math.isFinite(adj.gamma) and adj.gamma > 0.0) adj.gamma else 1.0;
+        const inv_gamma: f32 = 1.0 / safe_gamma;
 
         for (0..256) |i| {
             // Apply brightness and contrast
             var value = @as(f32, @floatFromInt(i));
 
             // Contrast (centered at 128)
-            value = (value - 128) * adj.contrast + 128;
+            value = (value - 128) * safe_contrast + 128;
 
             // Brightness
-            value += adj.brightness * 255;
+            value += safe_brightness * 255;
 
             // Clamp
             value = @max(0, @min(255, value));
@@ -102,7 +106,7 @@ pub const ColorFilter = struct {
         // Build gamma LUT separately
         for (0..256) |i| {
             var value = @as(f32, @floatFromInt(i)) / 255.0;
-            value = std.math.pow(f32, value, 1.0 / adj.gamma);
+            value = std.math.pow(f32, value, inv_gamma);
             value = @max(0, @min(1, value)) * 255;
             self.gamma_lut[i] = @intFromFloat(@round(value));
         }
@@ -144,6 +148,32 @@ pub const ColorFilter = struct {
         const src_stride = input.linesize[0];
         const dst_stride = output.linesize[0];
         const adj = &self.adjustment;
+        const safe_saturation: f32 = if (std.math.isFinite(adj.saturation)) adj.saturation else 1.0;
+
+        const alpha_idx: ?usize = switch (input.format) {
+            .rgba32, .bgra32 => 3,
+            .argb32, .abgr32 => 0,
+            else => null,
+        };
+        const r_idx: usize = switch (input.format) {
+            .rgb24, .rgba32 => 0,
+            .bgr24, .bgra32 => 2,
+            .argb32 => 1,
+            .abgr32 => 3,
+            else => 0,
+        };
+        const g_idx: usize = switch (input.format) {
+            .rgb24, .rgba32, .bgr24, .bgra32 => 1,
+            .argb32, .abgr32 => 2,
+            else => 1,
+        };
+        const b_idx: usize = switch (input.format) {
+            .rgb24, .rgba32 => 2,
+            .bgr24, .bgra32 => 0,
+            .argb32 => 3,
+            .abgr32 => 1,
+            else => 2,
+        };
 
         for (0..input.height) |y| {
             for (0..input.width) |x| {
@@ -153,10 +183,10 @@ pub const ColorFilter = struct {
                 if (src_offset + bytes_per_pixel > src.len or
                     dst_offset + bytes_per_pixel > dst.len) continue;
 
-                // Get RGB values
-                const r = src[src_offset];
-                const g = src[src_offset + 1];
-                const b = src[src_offset + 2];
+                // Get RGB values in logical R/G/B order
+                const r = src[src_offset + r_idx];
+                const g = src[src_offset + g_idx];
+                const b = src[src_offset + b_idx];
 
                 // Apply brightness/contrast using LUT
                 var r_f = @as(f32, @floatFromInt(self.lut[r]));
@@ -164,11 +194,11 @@ pub const ColorFilter = struct {
                 var b_f = @as(f32, @floatFromInt(self.lut[b]));
 
                 // Apply saturation
-                if (adj.saturation != 1.0) {
+                if (safe_saturation != 1.0) {
                     const luminance = 0.299 * r_f + 0.587 * g_f + 0.114 * b_f;
-                    r_f = luminance + (r_f - luminance) * adj.saturation;
-                    g_f = luminance + (g_f - luminance) * adj.saturation;
-                    b_f = luminance + (b_f - luminance) * adj.saturation;
+                    r_f = luminance + (r_f - luminance) * safe_saturation;
+                    g_f = luminance + (g_f - luminance) * safe_saturation;
+                    b_f = luminance + (b_f - luminance) * safe_saturation;
                 }
 
                 // Apply gamma
@@ -179,13 +209,13 @@ pub const ColorFilter = struct {
                 }
 
                 // Clamp and write
-                dst[dst_offset] = @intFromFloat(@round(@max(0, @min(255, r_f))));
-                dst[dst_offset + 1] = @intFromFloat(@round(@max(0, @min(255, g_f))));
-                dst[dst_offset + 2] = @intFromFloat(@round(@max(0, @min(255, b_f))));
+                dst[dst_offset + r_idx] = @intFromFloat(@round(@max(0, @min(255, r_f))));
+                dst[dst_offset + g_idx] = @intFromFloat(@round(@max(0, @min(255, g_f))));
+                dst[dst_offset + b_idx] = @intFromFloat(@round(@max(0, @min(255, b_f))));
 
-                // Copy alpha if present
-                if (bytes_per_pixel == 4) {
-                    dst[dst_offset + 3] = src[src_offset + 3];
+                // Copy alpha if present (byte 3 for RGBA/BGRA, byte 0 for ARGB/ABGR)
+                if (alpha_idx) |a_i| {
+                    dst[dst_offset + a_i] = src[src_offset + a_i];
                 }
             }
         }
@@ -280,17 +310,17 @@ pub const InvertFilter = struct {
         // Invert Y/RGB plane
         if (input.data[0]) |src| {
             if (output.data[0]) |dst| {
-                const bytes_per_pixel = switch (input.format) {
-                    .rgba32, .bgra32, .argb32, .abgr32 => 4,
-                    .rgb24, .bgr24 => 3,
-                    else => 1,
+                const alpha_idx: ?usize = switch (input.format) {
+                    .rgba32, .bgra32 => 3,
+                    .argb32, .abgr32 => 0,
+                    else => null,
                 };
 
                 for (0..src.len) |i| {
                     if (i >= dst.len) break;
 
-                    // Don't invert alpha channel
-                    if (bytes_per_pixel == 4 and (i % 4) == 3) {
+                    // Don't invert alpha channel (byte 3 for RGBA/BGRA, byte 0 for ARGB/ABGR)
+                    if (alpha_idx != null and (i % 4) == alpha_idx.?) {
                         dst[i] = src[i];
                     } else {
                         dst[i] = 255 - src[i];

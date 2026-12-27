@@ -197,6 +197,9 @@ pub const RotateFilter = struct {
         _ = self;
         const chroma_width_in = getChromaWidth(input.format, input.width);
         const chroma_height_in = getChromaHeight(input.format, input.height);
+        const chroma_width_out = getChromaWidth(output.format, output.width);
+        const chroma_height_out = getChromaHeight(output.format, output.height);
+        if (chroma_width_in == 0 or chroma_height_in == 0 or chroma_width_out == 0 or chroma_height_out == 0) return;
 
         for (1..3) |plane_idx| {
             if (input.data[plane_idx]) |src| {
@@ -204,13 +207,14 @@ pub const RotateFilter = struct {
                     const src_stride = input.linesize[plane_idx];
                     const dst_stride = output.linesize[plane_idx];
 
-                    for (0..chroma_height_in) |y| {
-                        for (0..chroma_width_in) |x| {
-                            const new_x = chroma_height_in - 1 - y;
-                            const new_y = x;
+                    for (0..chroma_height_out) |dst_y| {
+                        const src_x = (dst_y * chroma_width_in) / chroma_height_out;
+                        for (0..chroma_width_out) |dst_x| {
+                            const src_y = chroma_height_in - 1 - ((dst_x * chroma_height_in) / chroma_width_out);
 
-                            const src_offset = y * src_stride + x;
-                            const dst_offset = new_y * dst_stride + new_x;
+                            if (src_x >= src_stride or dst_x >= dst_stride) continue;
+                            const src_offset = src_y * src_stride + src_x;
+                            const dst_offset = dst_y * dst_stride + dst_x;
 
                             if (src_offset < src.len and dst_offset < dst.len) {
                                 dst[dst_offset] = src[src_offset];
@@ -255,6 +259,9 @@ pub const RotateFilter = struct {
         _ = self;
         const chroma_width_in = getChromaWidth(input.format, input.width);
         const chroma_height_in = getChromaHeight(input.format, input.height);
+        const chroma_width_out = getChromaWidth(output.format, output.width);
+        const chroma_height_out = getChromaHeight(output.format, output.height);
+        if (chroma_width_in == 0 or chroma_height_in == 0 or chroma_width_out == 0 or chroma_height_out == 0) return;
 
         for (1..3) |plane_idx| {
             if (input.data[plane_idx]) |src| {
@@ -262,13 +269,14 @@ pub const RotateFilter = struct {
                     const src_stride = input.linesize[plane_idx];
                     const dst_stride = output.linesize[plane_idx];
 
-                    for (0..chroma_height_in) |y| {
-                        for (0..chroma_width_in) |x| {
-                            const new_x = y;
-                            const new_y = chroma_width_in - 1 - x;
+                    for (0..chroma_height_out) |dst_y| {
+                        const src_x = chroma_width_in - 1 - ((dst_y * chroma_width_in) / chroma_height_out);
+                        for (0..chroma_width_out) |dst_x| {
+                            const src_y = (dst_x * chroma_height_in) / chroma_width_out;
 
-                            const src_offset = y * src_stride + x;
-                            const dst_offset = new_y * dst_stride + new_x;
+                            if (src_x >= src_stride or dst_x >= dst_stride) continue;
+                            const src_offset = src_y * src_stride + src_x;
+                            const dst_offset = dst_y * dst_stride + dst_x;
 
                             if (src_offset < src.len and dst_offset < dst.len) {
                                 dst[dst_offset] = src[src_offset];
@@ -443,6 +451,9 @@ pub const TransposeFilter = struct {
         _ = self;
         const chroma_width_in = getChromaWidth(input.format, input.width);
         const chroma_height_in = getChromaHeight(input.format, input.height);
+        const chroma_width_out = getChromaWidth(output.format, output.width);
+        const chroma_height_out = getChromaHeight(output.format, output.height);
+        if (chroma_width_in == 0 or chroma_height_in == 0 or chroma_width_out == 0 or chroma_height_out == 0) return;
 
         for (1..3) |plane_idx| {
             if (input.data[plane_idx]) |src| {
@@ -450,10 +461,14 @@ pub const TransposeFilter = struct {
                     const src_stride = input.linesize[plane_idx];
                     const dst_stride = output.linesize[plane_idx];
 
-                    for (0..chroma_height_in) |y| {
-                        for (0..chroma_width_in) |x| {
-                            const src_offset = y * src_stride + x;
-                            const dst_offset = x * dst_stride + y;
+                    for (0..chroma_height_out) |dst_y| {
+                        const src_x = (dst_y * chroma_width_in) / chroma_height_out;
+                        for (0..chroma_width_out) |dst_x| {
+                            const src_y = (dst_x * chroma_height_in) / chroma_width_out;
+
+                            if (src_x >= src_stride or dst_x >= dst_stride) continue;
+                            const src_offset = src_y * src_stride + src_x;
+                            const dst_offset = dst_y * dst_stride + dst_x;
 
                             if (src_offset < src.len and dst_offset < dst.len) {
                                 dst[dst_offset] = src[src_offset];
