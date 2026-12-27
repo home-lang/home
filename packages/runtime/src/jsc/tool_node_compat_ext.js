@@ -23475,6 +23475,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (lowerKey === 'te' && String(val).toLowerCase() !== 'trailers') {
           throw nodeErr('ERR_HTTP2_INVALID_CONNECTION_HEADERS', 'Only "trailers" is allowed for the "te" header in HTTP/2', TypeError);
         }
+        if (
+          (lowerKey === 'content-length' || lowerKey === 'age' || lowerKey === 'authorization' ||
+            lowerKey === 'content-type' || lowerKey === 'etag' || lowerKey === 'expires' ||
+            lowerKey === 'from' || lowerKey === 'host' || lowerKey === 'if-modified-since' ||
+            lowerKey === 'if-unmodified-since' || lowerKey === 'last-modified' || lowerKey === 'location' ||
+            lowerKey === 'max-forwards' || lowerKey === 'proxy-authorization' || lowerKey === 'referer' ||
+            lowerKey === 'retry-after' || lowerKey === 'server' || lowerKey === 'user-agent') &&
+          (Object.prototype.hasOwnProperty.call(regular, lowerKey) || (Array.isArray(val) && val.length > 1))
+        ) {
+          throw nodeErr('ERR_HTTP2_HEADER_SINGLE_VALUE', `Header field "${lowerKey}" must only have a single value`, TypeError);
+        }
         const hasBadHeaderVal = (s) => {
           for (let j = 0; j < s.length; j++) {
             const ch = s.charCodeAt(j);
@@ -23616,6 +23627,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       delete parsed.__h2_sensitive;
       delete parsed.__h2_raw;
       const out = Object.assign(Object.create(null), parsed);
+      for (const k of Object.keys(out)) {
+        if (k !== 'set-cookie' && !k.startsWith(':') && Array.isArray(out[k])) {
+          out[k] = out[k].map(String).join(k === 'cookie' ? '; ' : ', ');
+        }
+      }
       out[sensitiveHeaders] = sens;
       if (raw) Object.defineProperty(out, kRawH2Headers, { value: raw, enumerable: false, configurable: true });
       return out;
@@ -24713,6 +24729,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         publishH2Dc('http2.client.stream.created', { stream, headers: dcHeaders });
         publishH2Dc('http2.client.stream.start', { stream, headers: dcHeaders });
         const endStream = (o.endStream !== undefined ? Boolean(o.endStream) : (validated[':method'] === 'GET' || validated[':method'] === 'HEAD')) && !stream._waitForTrailers;
+        if (endStream && validated['content-length'] !== undefined && Number(validated['content-length']) > 0) {
+          this._streams.delete(id);
+          stream.rstCode = HTTP2_CONSTANTS.NGHTTP2_PROTOCOL_ERROR;
+          stream.closed = true;
+          stream.destroyed = true;
+          const err = nodeErr('ERR_HTTP2_STREAM_ERROR', 'Stream closed with error code NGHTTP2_PROTOCOL_ERROR');
+          queueMicrotask(() => {
+            stream.emit('error', err);
+            stream.emit('close');
+          });
+          return stream;
+        }
         const flags = FLAG_END_HEADERS | (endStream ? FLAG_END_STREAM : 0);
         const hdrBlock = encodeHeaderBlock(validated, wireRaw);
         if (hdrBlock.length > this._maxSendHeaderBlockLength) {
@@ -24923,8 +24951,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "opaqueData" argument must be an instance of Buffer, TypedArray, or DataView.${h2FmtReceived(opaqueData)}`, TypeError);
         }
         const extra = opaqueData ? (Buffer.isBuffer(opaqueData) ? opaqueData : Buffer.from(opaqueData.buffer, opaqueData.byteOffset, opaqueData.byteLength)) : Buffer.alloc(0);
+        const effLastStreamId = lastStreamId === 0 ? (this._lastProcStreamId || 0) : lastStreamId;
         const buf = Buffer.alloc(8 + extra.length);
-        buf.writeUInt32BE(lastStreamId & 0x7fffffff, 0);
+        buf.writeUInt32BE(effLastStreamId & 0x7fffffff, 0);
         buf.writeUInt32BE(Number(code) >>> 0, 4);
         if (extra.length > 0) extra.copy(buf, 8);
         this._sendFrame(FRAME_GOAWAY, 0, 0, buf);
@@ -25443,6 +25472,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._headers = {};
         this._trailers = null;
         this._finishEmitted = false;
+        this._corkCount = 0;
+        this._corkedChunks = [];
         stream.on('drain', () => this.emit('drain'));
         stream.on('close', () => {
           if (!this._finishEmitted) {
@@ -25482,6 +25513,30 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       get finished() { return this.writableEnded; }
       get writableFinished() { return this.writableEnded; }
       get writable() { return !this.destroyed && !this.writableEnded; }
+      get writableCorked() { return this._corkCount; }
+      get writableHighWaterMark() { return this.stream.writableHighWaterMark; }
+      get writableObjectMode() { return this.stream.writableObjectMode; }
+      get writableNeedDrain() { return this.stream.writableNeedDrain; }
+      get writableLength() {
+        let len = this.stream.bufferSize || 0;
+        for (let i = 0; i < this._corkedChunks.length; i++) len += this._corkedChunks[i].buf.byteLength;
+        return len;
+      }
+      cork() {
+        this._corkCount++;
+      }
+      uncork() {
+        if (this._corkCount > 0) {
+          this._corkCount--;
+          if (this._corkCount === 0 && this._corkedChunks.length > 0) {
+            const chunks = this._corkedChunks.splice(0);
+            const combined = chunks.length === 1 ? chunks[0].buf : Buffer.concat(chunks.map((c) => c.buf));
+            const cbs = chunks.map((c) => c.cb).filter(Boolean);
+            this._ensureHeaders(false);
+            this.stream.write(combined, undefined, cbs.length ? (err) => { for (const f of cbs) f(err); } : undefined);
+          }
+        }
+      }
       setHeader(name, value) {
         if (this.headersSent) throw nodeErr('ERR_HTTP2_HEADERS_SENT', 'Response has already been initiated.');
         if (this.destroyed || this.stream.closed || this.stream.destroyed) return this;
@@ -25721,6 +25776,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return false;
         }
         this._ensureHeaders(false);
+        if (this._corkCount > 0) {
+          const buf = Buffer.isBuffer(chunk) ? chunk : (ArrayBuffer.isView(chunk) ? Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength) : Buffer.from(String(chunk), encoding || 'utf8'));
+          this._corkedChunks.push({ buf, cb: typeof cb === 'function' ? cb : null });
+          return this.writableLength < this.writableHighWaterMark;
+        }
         return this.stream.write(chunk, encoding, cb);
       }
       end(chunk, encoding, cb) {
@@ -25729,6 +25789,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (this.destroyed) {
           if (typeof cb === 'function') queueMicrotask(cb);
           return this;
+        }
+        if (this._corkedChunks.length > 0) {
+          const chunks = this._corkedChunks.splice(0);
+          this._corkCount = 0;
+          const combined = chunks.length === 1 ? chunks[0].buf : Buffer.concat(chunks.map((c) => c.buf));
+          const cbs = chunks.map((c) => c.cb).filter(Boolean);
+          this._ensureHeaders(false);
+          this.stream.write(combined, undefined, cbs.length ? (err) => { for (const f of cbs) f(err); } : undefined);
         }
         this.writableEnded = true;
         const hasTrailers = Boolean(this._trailers && Object.keys(this._trailers).length > 0);
