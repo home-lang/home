@@ -1516,4 +1516,73 @@ describe('Node.js compatibility wave 3', () => {
     expect(hs instanceof https.Server).toBe(true);
     expect(hs instanceof http.Server).toBe(true);
   });
+
+  test('Waves F116-F123: stream helpers, cluster, fs, module, path.matchesGlob, util.aborted, perf_hooks, crypto, process, buffer, net', async () => {
+    const bufferMod = require('node:buffer');
+    const pathMod = require('node:path');
+    const perfHooks = require('node:perf_hooks');
+
+    // Wave F116: stream Readable helpers concurrency/Infinity/flatMap non-iterable
+    expect(() => stream.Readable.from([1]).map(x => x, { concurrency: Infinity })).toThrow();
+    await expect(stream.Readable.from([1]).flatMap(() => 42 as any).toArray()).rejects.toThrow(TypeError);
+    expect(await stream.Readable.from([1, 2, 3]).some(async x => x === 2, { concurrency: 2 })).toBe(true);
+    expect(await stream.Readable.from([1, 2, 3]).find(async x => x > 1, { concurrency: 2 })).toBe(2);
+    expect(await stream.Readable.from([2, 4, 6]).every(async x => x % 2 === 0, { concurrency: 2 })).toBe(true);
+
+    // Wave F117: cluster.setupPrimary schedulingPolicy validation & Worker.state
+    expect(() => cluster.setupPrimary({ schedulingPolicy: 999 as any })).toThrow();
+    const fakeW = new (cluster as any).Worker({ id: 99 });
+    expect(fakeW.state).toBe('none');
+
+    // Wave F118: fs.promises.mkdtempDisposable & fs.StatWatcher
+    expect(typeof (fs.promises as any).mkdtempDisposable).toBe('function');
+    expect(typeof (fs as any).StatWatcher).toBe('function');
+
+    // Wave F119: module enableCompileCache, findPackageJSON, setSourceMapsSupport validation
+    expect(() => (moduleApi as any).enableCompileCache(123)).toThrow();
+    expect(() => (moduleApi as any).findPackageJSON('./x')).toThrow();
+    expect(() => (moduleApi as any).setSourceMapsSupport(true, { nodeModules: 'yes' })).toThrow();
+
+    // Wave F120: path.matchesGlob, async util.aborted rejection, perf_hooks validation
+    expect(pathMod.matchesGlob('/foo/bar.js', '/foo/*.js')).toBe(true);
+    expect(pathMod.posix.matchesGlob('a/b/c.ts', '**/*.ts')).toBe(true);
+    expect(pathMod.posix.matchesGlob('a/b', 'a/{b,c}')).toBe(true);
+    expect(() => pathMod.matchesGlob(123 as any, '*')).toThrow();
+    const abortedRes = (util as any).aborted(null, {});
+    expect(abortedRes instanceof Promise).toBe(true);
+    await expect(abortedRes).rejects.toThrow();
+    expect(() => perfHooks.createHistogram({ lowest: '1' as any })).toThrow();
+
+    // Wave F121: crypto pbkdf2/scrypt/checkPrime/generatePrime validation
+    expect(() => (crypto as any).pbkdf2Sync('p', 's', 1, 16)).toThrow();
+    expect(() => crypto.pbkdf2Sync('p', 's', 0, 16, 'sha256')).toThrow();
+    expect(() => crypto.scryptSync('p', 's', '16' as any)).toThrow();
+    expect(() => crypto.scryptSync('p', 's', 16, { N: 16, cost: 16 })).toThrow();
+    expect(() => crypto.checkPrimeSync(-1n)).toThrow();
+    expect(() => crypto.checkPrimeSync(7n, { checks: '1' as any })).toThrow();
+    expect(() => crypto.generatePrimeSync(16, { safe: 1 as any })).toThrow();
+
+    // Wave F122: buffer.isUtf8/isAscii, allowedNodeEnvironmentFlags, process.getBuiltinModule/nextTick
+    expect(bufferMod.isUtf8(Buffer.from('hello 🌍', 'utf8'))).toBe(true);
+    expect(bufferMod.isUtf8(Buffer.from([0xff, 0xfe]))).toBe(false);
+    expect(bufferMod.isAscii(Buffer.from('hello'))).toBe(true);
+    expect(bufferMod.isAscii(Buffer.from([0x80]))).toBe(false);
+    expect(() => bufferMod.isUtf8('str' as any)).toThrow();
+    expect(process.allowedNodeEnvironmentFlags.has('--max_old_space_size=512')).toBe(true);
+    expect(process.allowedNodeEnvironmentFlags.has('no-warnings')).toBe(true);
+    expect(() => (process as any).getBuiltinModule(123)).toThrow();
+    expect(() => process.nextTick(null as any)).toThrow();
+
+    // Wave F123: net.Socket cork/uncork/pipe/asyncIterator
+    const sock = new net.Socket();
+    expect(typeof sock.cork).toBe('function');
+    expect(typeof sock.uncork).toBe('function');
+    expect(typeof sock.pipe).toBe('function');
+    expect(typeof sock[Symbol.asyncIterator]).toBe('function');
+    sock.cork();
+    expect(sock.writableCorked).toBe(1);
+    sock.uncork();
+    expect(sock.writableCorked).toBe(0);
+    sock.destroy();
+  });
 });
