@@ -285,6 +285,9 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
         for (let i = 0; i < n; i++) out[i] = Number(value[i]) & 0xff;
         return wrap(out);
       }
+      if (isRawBuffer(value.buffer)) {
+        return wrap(new Bytes(0));
+      }
     }
     if (isTestMode) {
       fail('ERR_INVALID_ARG_TYPE', `The first argument must be of type string, Buffer, ArrayBuffer, Array, or Array-like Object.${formatReceived(value)}`, TypeError);

@@ -683,13 +683,13 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     }
   };
   assert.match = function match(string, regexp, message) {
-    if (typeof string !== 'string') argError('ERR_INVALID_ARG_TYPE', 'The "string" argument must be of type string');
-    if (!utilTypes.isRegExp(regexp)) argError('ERR_INVALID_ARG_TYPE', 'The "regexp" argument must be an instance of RegExp');
+    if (typeof string !== 'string') argError('ERR_INVALID_ARG_TYPE', 'The "string" argument must be of type string.');
+    if (!utilTypes.isRegExp(regexp)) argError('ERR_INVALID_ARG_TYPE', 'The "regexp" argument must be an instance of RegExp.');
     if (!regexp.test(string)) failAssert(string, regexp, 'match', message || `The input did not match ${regexp}`, match);
   };
   assert.doesNotMatch = function doesNotMatch(string, regexp, message) {
-    if (typeof string !== 'string') argError('ERR_INVALID_ARG_TYPE', 'The "string" argument must be of type string');
-    if (!utilTypes.isRegExp(regexp)) argError('ERR_INVALID_ARG_TYPE', 'The "regexp" argument must be an instance of RegExp');
+    if (typeof string !== 'string') argError('ERR_INVALID_ARG_TYPE', 'The "string" argument must be of type string.');
+    if (!utilTypes.isRegExp(regexp)) argError('ERR_INVALID_ARG_TYPE', 'The "regexp" argument must be an instance of RegExp.');
     if (regexp.test(string)) failAssert(string, regexp, 'doesNotMatch', message || `The input was expected to not match ${regexp}`, doesNotMatch);
   };
   assert.ifError = function ifError(err) {

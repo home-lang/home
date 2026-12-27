@@ -419,14 +419,40 @@ const install_glue =
     \\    var p = globalThis.process;
     \\    if (origin === undefined) origin = "uncaughtException";
     \\    if (origin === "unhandledRejection") {
-    \\      try { if (typeof p.emit === "function" && p.emit("unhandledRejection", error, rejectedPromise)) return; }
-    \\      catch (handlerError) { error = handlerError; origin = "uncaughtException"; }
+    \\      var urMode = "throw";
+    \\      if (Array.isArray(p.execArgv)) {
+    \\        for (var ui = 0; ui < p.execArgv.length; ui++) {
+    \\          var uf = p.execArgv[ui];
+    \\          if (typeof uf === "string" && uf.indexOf("--unhandled-rejections=") === 0) {
+    \\            urMode = uf.slice(23);
+    \\          }
+    \\        }
+    \\      }
+    \\      if (urMode === "none") return;
+    \\      if (urMode !== "strict") {
+    \\        try { if (typeof p.emit === "function" && p.emit("unhandledRejection", error, rejectedPromise)) return; }
+    \\        catch (handlerError) { error = handlerError; origin = "uncaughtException"; }
+    \\      }
+    \\      if (origin === "unhandledRejection" && (urMode === "warn" || urMode === "warn-with-error-code")) {
+    \\        try {
+    \\          if (typeof p.emitWarning === "function") {
+    \\            var wtext;
+    \\            try { wtext = String(error); } catch (ignored) { wtext = "<unprintable rejection>"; }
+    \\            p.emitWarning("Unhandled promise rejection (" + wtext + ").", "UnhandledPromiseRejectionWarning");
+    \\          }
+    \\        } catch (ignored) { void ignored; }
+    \\        if (urMode === "warn-with-error-code") p.exitCode = 1;
+    \\        return;
+    \\      }
     \\      if (origin === "unhandledRejection" && !(error instanceof Error)) {
     \\        var text;
     \\        try { text = String(error); } catch (ignored) { text = "<unprintable rejection>"; }
-    \\        error = new Error("Unhandled promise rejection: " + text);
+    \\        error = new Error(
+    \\          "This error originated either by throwing inside of an async function without a catch block, or by rejecting a promise which was not handled with .catch(). The promise rejected with the reason \"" + text + "\"."
+    \\        );
     \\        error.name = "UnhandledPromiseRejection";
     \\        error.code = "ERR_UNHANDLED_REJECTION";
+    \\        error.toString = function() { return this.name + " [" + this.code + "]: " + this.message; };
     \\      }
     \\    }
     \\    var code = 1;

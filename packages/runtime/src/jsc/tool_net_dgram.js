@@ -446,6 +446,11 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       return Boolean(this._destroyed && !this._writableFinished);
     }
 
+    _onTimeout() {
+      if (this._writeQueue && this._writeQueue.length > 0) return;
+      this.emit('timeout');
+    }
+
     _resetTimeout() {
       if (this._timeoutTimer !== null) {
         clearTimeout(this._timeoutTimer);
@@ -454,7 +459,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       if (this._timeoutMs > 0 && !this.destroyed && this._fd >= 0) {
         this._timeoutTimer = setTimeout(() => {
           this._timeoutTimer = null;
-          this.emit('timeout');
+          this._onTimeout();
         }, this._timeoutMs);
         if (typeof this._timeoutTimer.unref === 'function') {
           this._timeoutTimer.unref();
@@ -468,6 +473,14 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       this._handle = {
         fd,
         reading: true,
+        get writeQueueSize() {
+          let total = 0;
+          for (let i = 0; i < self._writeQueue.length; i++) {
+            const item = self._writeQueue[i];
+            if (item && item.buf) total += item.buf.length;
+          }
+          return total;
+        },
         close(cb) { self._closeNative(false); if (typeof cb === 'function') queueMicrotask(cb); },
         ref() { self.ref(); },
         unref() { self.unref(); },
@@ -1264,6 +1277,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         }
         this._fd = res.fd;
         this._address = { address: res.address, family: res.family, port: res.port };
+        this._connectionKey = `${res.family === 'IPv6' ? '6' : '4'}:${res.address || (res.family === 'IPv6' ? '::' : '0.0.0.0')}:${res.port}`;
       }
 
       this.listening = true;
