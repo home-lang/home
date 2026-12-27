@@ -19869,6 +19869,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.servername = name;
       }
       disableRenegotiation() { this._renegDisabled = true; }
+      setMaxSendFragment(size) {
+        if (typeof size !== 'number') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "size" argument must be of type number.', TypeError);
+        }
+        return size >= 512 && size <= 16384;
+      }
+      enableTrace() { this._traceEnabled = true; }
+      setKeyCert(context) {
+        if (context && typeof context === 'object') {
+          this._secureContext = context instanceof SecureContext ? context : createSecureContext(context);
+        }
+      }
       renegotiate(options, callback) {
         if (typeof options !== 'object' || options === null) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${tlsRecv(options)}`, TypeError);
@@ -19990,6 +20002,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           rawSock.exportKeyingMaterial = exportKeyingMaterialImpl;
           rawSock.setServername = TLSSocket.prototype.setServername;
           rawSock.disableRenegotiation = () => { rawSock._renegDisabled = true; };
+          rawSock.setMaxSendFragment = TLSSocket.prototype.setMaxSendFragment;
+          rawSock.enableTrace = TLSSocket.prototype.enableTrace;
+          rawSock.setKeyCert = TLSSocket.prototype.setKeyCert;
           const serverProtos = this._alpnProtocols;
           const clientProtos = (clientMeta && clientMeta.alpn) || rawSock._clientAlpn || [];
           rawSock.alpnProtocol = negotiateAlpn(serverProtos, clientProtos) || (serverProtos[0] || false);
@@ -20262,6 +20277,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       sock.exportKeyingMaterial = exportKeyingMaterialImpl;
       sock.setServername = TLSSocket.prototype.setServername;
       sock.disableRenegotiation = () => { sock._renegDisabled = true; };
+      sock.setMaxSendFragment = TLSSocket.prototype.setMaxSendFragment;
+      sock.enableTrace = TLSSocket.prototype.enableTrace;
+      sock.setKeyCert = TLSSocket.prototype.setKeyCert;
       sock.renegotiate = TLSSocket.prototype.renegotiate;
       sock.alpnProtocol = peerMeta ? negotiateAlpn(peerMeta.alpnProtocols || [], clientAlpn) : (clientAlpn[0] || false);
       if (typeof cb === 'function') sock.once('secureConnect', cb);
@@ -20430,7 +20448,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       getCertificateCompressionAlgorithms,
       connect: tlsConnect,
       createServer(opts, cb) { return new TLSServer(opts, cb); },
-      getCiphers() { return ['tls_aes_256_gcm_sha384', 'tls_chacha20_poly1305_sha256', 'tls_aes_128_gcm_sha256']; },
+      getCiphers() {
+        return [
+          'aes128-gcm-sha256', 'aes256-gcm-sha384',
+          'ecdhe-ecdsa-aes128-gcm-sha256', 'ecdhe-ecdsa-aes256-gcm-sha384',
+          'ecdhe-ecdsa-chacha20-poly1305',
+          'ecdhe-rsa-aes128-gcm-sha256', 'ecdhe-rsa-aes256-gcm-sha384',
+          'ecdhe-rsa-chacha20-poly1305',
+          'tls_aes_128_gcm_sha256', 'tls_aes_256_gcm_sha384', 'tls_chacha20_poly1305_sha256',
+        ];
+      },
       rootCertificates: Object.freeze([]),
       CLIENT_RENEG_LIMIT: 3,
       CLIENT_RENEG_WINDOW: 600,
