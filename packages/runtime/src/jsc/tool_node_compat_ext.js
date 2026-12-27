@@ -6092,11 +6092,33 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               transforms = args.slice(0, -1);
             }
           }
-          const chunkSize = (typeof opts.chunkSize === 'number' && opts.chunkSize > 0) ? Math.trunc(opts.chunkSize) : 16384;
+          if (opts.autoClose !== undefined && typeof opts.autoClose !== 'boolean') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.autoClose" property must be of type boolean.', TypeError);
+          }
+          if (opts.signal !== undefined && (opts.signal === null || typeof opts.signal !== 'object' || typeof opts.signal.aborted !== 'boolean' || typeof opts.signal.addEventListener !== 'function')) {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.signal" property must be an instance of AbortSignal.', TypeError);
+          }
+          for (const numKey of ['start', 'limit', 'chunkSize', 'position', 'length']) {
+            const v = opts[numKey];
+            if (v !== undefined) {
+              if (typeof v !== 'number') {
+                throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.${numKey}" property must be of type number.`, TypeError);
+              }
+              const minVal = numKey === 'chunkSize' ? 1 : 0;
+              if (!Number.isInteger(v) || v < minVal) {
+                throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.${numKey}" is out of range. Received ${v}`, RangeError);
+              }
+            }
+          }
+          if (this._pullLocked) {
+            throw nodeErr('ERR_INVALID_STATE', 'FileHandle is currently locked by an active pull() stream');
+          }
+          this._pullLocked = true;
+          const chunkSize = typeof opts.chunkSize === 'number' ? opts.chunkSize : 16384;
           const autoClose = Boolean(opts.autoClose);
           const signal = opts.signal;
           let pos = typeof opts.position === 'number' ? opts.position : (typeof opts.start === 'number' ? opts.start : null);
-          let remaining = typeof opts.length === 'number' ? opts.length : Infinity;
+          let remaining = typeof opts.limit === 'number' ? opts.limit : (typeof opts.length === 'number' ? opts.length : Infinity);
           const source = (async function* () {
             try {
               while (remaining > 0) {
@@ -6117,6 +6139,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                 yield [new Uint8Array(buf.buffer, buf.byteOffset, bytesRead)];
               }
             } finally {
+              self._pullLocked = false;
               if (autoClose && !self._closed) {
                 try { await self.close(); } catch {}
               }
@@ -13753,8 +13776,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return;
       }
       const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
-      const writeFn = (this._fs && this._fs.write) || fsMod.write;
       const posArg = this.pos === undefined ? null : this.pos;
+      if (this._handle && typeof this._handle.write === 'function') {
+        this._handle.write(buf, 0, buf.length, posArg).then(
+          (res) => {
+            const bw = res && typeof res.bytesWritten === 'number' ? res.bytesWritten : buf.length;
+            this.bytesWritten += bw;
+            if (this.pos !== undefined) this.pos += bw;
+            cb();
+          },
+          (err) => cb(err)
+        );
+        return;
+      }
+      const writeFn = (this._fs && this._fs.write) || fsMod.write;
       writeFn(this.fd, buf, 0, buf.length, posArg, (err, bytesWritten) => {
         if (err) {
           cb(err);
@@ -13771,6 +13806,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return;
       }
       const bufs = chunks.map(c => Buffer.isBuffer(c.chunk) ? c.chunk : Buffer.from(c.chunk, c.encoding));
+      if (this._handle && typeof this._handle.writev === 'function') {
+        const posArg = this.pos === undefined ? null : this.pos;
+        this._handle.writev(bufs, posArg).then(
+          (res) => {
+            const bw = res && typeof res.bytesWritten === 'number' ? res.bytesWritten : 0;
+            this.bytesWritten += bw;
+            if (this.pos !== undefined) this.pos += bw;
+            cb();
+          },
+          (err) => cb(err)
+        );
+        return;
+      }
       if (this._fs && typeof this._fs.writev === 'function') {
         const posArg = this.pos === undefined ? null : this.pos;
         this._fs.writev(this.fd, bufs, posArg, (err, bytesWritten) => {
@@ -14509,7 +14557,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (!this._persistent && this._timer && typeof this._timer.unref === 'function') this._timer.unref();
         if (opts && opts.signal) {
           if (opts.signal.aborted) {
-            this.close();
+            queueMicrotask(() => this.close());
           } else if (typeof opts.signal.addEventListener === 'function') {
             opts.signal.addEventListener('abort', () => this.close(), { once: true });
           }
