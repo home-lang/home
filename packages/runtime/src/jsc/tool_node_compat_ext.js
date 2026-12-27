@@ -35310,5 +35310,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
   }
 
+  if (globalThis.Bun && typeof globalThis.Bun.fileURLToPath === 'function') {
+    const origBunFileURLToPath = globalThis.Bun.fileURLToPath;
+    globalThis.Bun.fileURLToPath = function fileURLToPath(input, options) {
+      if (globalThis.process && globalThis.process.platform !== 'win32' && (!options || !options.windows)) {
+        const s = (input && typeof input === 'object' && typeof input.href === 'string') ? input.href : (typeof input === 'string' ? input : '');
+        const m = /^file:\/\/([A-Za-z]:)(\/.*)?$/.exec(s);
+        if (m) return `/${m[1]}${decodeURIComponent(m[2] || '')}`;
+      }
+      return origBunFileURLToPath.apply(this, arguments);
+    };
+  }
+
   // Done.
 };

@@ -6075,6 +6075,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         });
         return;
       }
+      if (!ArrayBuffer.isView(signature)) {
+        argError('ERR_INVALID_ARG_TYPE', `The "signature" argument must be an instance of Buffer, TypedArray, or DataView.${cryptoRecv(signature)}`);
+      }
       const innerKey = (key && typeof key === 'object' && 'key' in key && key.key instanceof KeyObject) ? key.key : key;
       const kObj = (innerKey && (innerKey._ed25519Raw || innerKey._ec || innerKey._rsa)) ? innerKey : cryptoApi.createPublicKey(key);
       const msg = data instanceof ArrayBuffer ? Buffer.from(data) : Buffer.from(toBytes(data));
@@ -9886,12 +9889,12 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         this._pubBuf = null;
         this._pubDirty = false;
         this._verifyError = customVerifyError;
-      }
-      get verifyError() {
-        if (!(this instanceof DiffieHellmanImpl) && !(this instanceof DiffieHellmanGroupImpl)) {
-          argError('ERR_INVALID_THIS', 'Value of "this" must be of type DiffieHellman');
-        }
-        return this._verifyError;
+        Object.defineProperty(this, 'verifyError', {
+          value: customVerifyError,
+          writable: false,
+          enumerable: true,
+          configurable: true,
+        });
       }
       generateKeys(encoding) {
         if (this._priv !== null && this._pubBuf !== null && !this._pubDirty) {
@@ -9959,12 +9962,12 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         this._pub = null;
         this._pubBuf = null;
         this._verifyError = 0;
-      }
-      get verifyError() {
-        if (!(this instanceof DiffieHellmanGroupImpl)) {
-          argError('ERR_INVALID_THIS', 'Value of "this" must be of type DiffieHellmanGroup');
-        }
-        return this._verifyError;
+        Object.defineProperty(this, 'verifyError', {
+          value: 0,
+          writable: false,
+          enumerable: true,
+          configurable: true,
+        });
       }
       generateKeys(encoding) { return DiffieHellmanImpl.prototype.generateKeys.call(this, encoding); }
       computeSecret(otherPublicKey, inputEncoding, outputEncoding) { return DiffieHellmanImpl.prototype.computeSecret.call(this, otherPublicKey, inputEncoding, outputEncoding); }
