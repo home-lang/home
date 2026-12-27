@@ -441,6 +441,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
     }
 
     get writableLength() {
+      if (!Array.isArray(this._writeQueue)) return 0;
       let total = 0;
       for (let i = 0; i < this._writeQueue.length; i++) {
         total += this._writeQueue[i].buf.byteLength - (i === 0 ? this._writeOffset : 0);
@@ -449,7 +450,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
     }
 
     get bytesWritten() {
-      return this._bytesWritten + this.writableLength;
+      return (this._bytesWritten || 0) + this.writableLength;
     }
     set bytesWritten(v) {
       this._bytesWritten = Number(v) || 0;

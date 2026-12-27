@@ -375,12 +375,17 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         }
         this.readableEnded = true;
         this.complete = true;
+        if (typeof this._beforeEndEmit === 'function') {
+          const pre = this._beforeEndEmit;
+          this._beforeEndEmit = null;
+          pre();
+        }
+        this.emit('end');
         if (typeof this._onEndCleanup === 'function') {
           const fn = this._onEndCleanup;
           this._onEndCleanup = null;
           fn();
         }
-        this.emit('end');
         for (const entry of this._pipes) {
           if (entry.end !== false && typeof entry.dest.end === 'function') entry.dest.end();
         }
@@ -2885,7 +2890,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         (this._agent.keepAlive || hasQueuedForKey) &&
         this._agentKey &&
         !sock.destroyed &&
-        !this.destroyed &&
+        (!this.destroyed || this._completedCleanly) &&
         res &&
         String(res.headers.connection || '').toLowerCase() !== 'close' &&
         (res.httpVersionMinor >= 1 || String(res.headers.connection || '').toLowerCase() === 'keep-alive')
@@ -2896,6 +2901,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (this._sockOnClose) { sock.removeListener('close', this._sockOnClose); this._sockOnClose = null; }
       if (sock._httpMessage === this) sock._httpMessage = null;
       if (this.writableFinished && res && res.readableEnded) {
+        this._completedCleanly = true;
         this.destroyed = true;
       }
       if (canReuse) {
@@ -2903,7 +2909,10 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         const key = this._agentKey;
         const connOpts = this._connOpts;
         const finishFree = () => {
-          sock.emit('free');
+          if (!this._sockFreeEmitted) {
+            this._sockFreeEmitted = true;
+            sock.emit('free');
+          }
           agent.emit('free', sock, connOpts);
           if (sock.destroyed) {
             agent.removeSocket(sock, connOpts);
@@ -3151,6 +3160,27 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           res._asyncFrame = this._asyncFrame;
           res._asyncId = this._asyncId;
           res._asyncTriggerId = this._asyncTriggerId;
+          res._beforeEndEmit = () => {
+            if (this.writableFinished) {
+              this._completedCleanly = true;
+              this.destroyed = true;
+            }
+            const hasQueued = Boolean(
+              this._agent && this._agentKey &&
+              this._agent.requests && this._agent.requests[this._agentKey] &&
+              this._agent.requests[this._agentKey].length > 0
+            );
+            if (
+              !this._sockFreeEmitted &&
+              this._agent && (this._agent.keepAlive || hasQueued) &&
+              this._agentKey && sock && !sock.destroyed &&
+              String(res.headers.connection || '').toLowerCase() !== 'close' &&
+              (res.httpVersionMinor >= 1 || String(res.headers.connection || '').toLowerCase() === 'keep-alive')
+            ) {
+              this._sockFreeEmitted = true;
+              sock.emit('free');
+            }
+          };
           res._onEndCleanup = () => {
             if (this._responseDone) this._releaseOrCloseSocket(sock, res);
           };
