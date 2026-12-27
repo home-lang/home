@@ -827,7 +827,8 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           throw makeNodeError('ERR_OUT_OF_RANGE', `The value of "options.autoSelectFamilyAttemptTimeout" is out of range. Received ${opts.autoSelectFamilyAttemptTimeout}`, RangeError);
         }
       }
-      if (opts.localAddress !== undefined && (typeof opts.localAddress !== 'string' || isIP(opts.localAddress) === 0)) {
+      const checkIsIP = (addr) => (builtins.net && typeof builtins.net.isIP === 'function' ? builtins.net.isIP(addr) : 0);
+      if (opts.localAddress !== undefined && (typeof opts.localAddress !== 'string' || checkIsIP(opts.localAddress) === 0)) {
         throw makeNodeError('ERR_INVALID_IP_ADDRESS', `Invalid IP address: ${opts.localAddress}`, TypeError);
       }
       if (opts.localPort !== undefined && typeof opts.localPort !== 'number') {
@@ -924,7 +925,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         return this;
       }
 
-      const isHostIpOrLocal = host === 'localhost' || host === '127.0.0.1' || host === '::1' || (typeof isIP === 'function' && isIP(host) !== 0);
+      const isHostIpOrLocal = host === 'localhost' || host === '127.0.0.1' || host === '::1' || checkIsIP(host) !== 0;
       if (!isHostIpOrLocal && builtins.dns && typeof builtins.dns.lookup === 'function') {
         this.connecting = true;
         const lookupOpts = { family, hints: opts.hints || 0 };

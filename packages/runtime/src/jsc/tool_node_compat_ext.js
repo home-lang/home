@@ -24404,6 +24404,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return false;
         }
         const isClient = this.session && this.session.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_CLIENT;
+        if (!isClient && !this.headersSent) {
+          if (this._compatResponse && this._compatResponse._writeHeadCalled) {
+            this._compatResponse._ensureHeaders(false);
+          } else {
+            this.respond();
+          }
+        }
         const isBuf = Buffer.isBuffer(chunk) || ArrayBuffer.isView(chunk);
         const effEnc = isBuf ? 'buffer' : (encoding || 'utf8');
         const buf = Buffer.isBuffer(chunk) ? chunk : (ArrayBuffer.isView(chunk) ? Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength) : Buffer.from(String(chunk), encoding || 'utf8'));
@@ -24439,7 +24446,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         else if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
         const isClient = this.session && this.session.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_CLIENT;
         if (!isClient && !this.headersSent && !this.closed && !this.destroyed) {
-          this.respond();
+          if (this._compatResponse && this._compatResponse._writeHeadCalled) {
+            this._compatResponse._ensureHeaders(false);
+          } else {
+            this.respond();
+          }
         }
         if (chunk !== undefined && chunk !== null) {
           const isBuf = Buffer.isBuffer(chunk) || ArrayBuffer.isView(chunk);
@@ -25126,7 +25137,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             defaults[':authority'] = this._authority;
           }
         }
-        const mergedRaw = Object.assign(defaults, inputHeaders);
+        const mergedRaw = Object.assign(Object.create(null), inputHeaders);
+        for (const dk of Object.keys(defaults)) {
+          if (mergedRaw[dk] === undefined) mergedRaw[dk] = defaults[dk];
+        }
         const validated = validateH2Headers(mergedRaw, false);
         const rawPath = validated[':path'];
         if (typeof rawPath === 'string' && /[\x00-\x20\x7f]/.test(rawPath)) {
@@ -25585,10 +25599,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             });
             session.on('stream', (stream, headers, flags, rawHeaders) => {
               this.emit('stream', stream, headers, flags, rawHeaders);
-              const hasCompatListeners = this.listenerCount('request') > 0 || this.listenerCount('checkContinue') > 0 || this.listenerCount('checkExpectation') > 0;
+              const isConnect = headers && String(headers[':method'] || '').toUpperCase() === 'CONNECT';
+              const hasCompatListeners = this.listenerCount('request') > 0 || this.listenerCount('checkContinue') > 0 || this.listenerCount('checkExpectation') > 0 || (isConnect && this.listenerCount('connect') > 0);
               if (hasCompatListeners) {
                 const req = new this._Http2ServerRequest(stream, headers);
                 const res = new this._Http2ServerResponse(stream);
+                if (isConnect && this.listenerCount('connect') > 0) {
+                  this.emit('connect', req, res);
+                  return;
+                }
                 const expectHdr = headers && headers.expect !== undefined ? String(headers.expect) : undefined;
                 if (expectHdr !== undefined) {
                   if (expectHdr.toLowerCase() === '100-continue') {
@@ -25939,6 +25958,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       constructor(stream) {
         super();
         this.stream = stream;
+        stream._compatResponse = this;
         this._socket = makeH2CompatSocketProxy(stream);
         this._statusCode = 200;
         this.headersSent = false;
