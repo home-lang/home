@@ -316,6 +316,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         }
         return;
       }
+      if (this.destroyed || this.aborted) return;
       if (buf.byteLength === 0) return;
       this._chunks.push(buf);
       if (this._flowing && !this._paused) {
@@ -326,8 +327,8 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     }
 
     _flushData() {
-      if (this._paused || !this._flowing) return;
-      while (this._chunks.length > 0 && !this._paused && !this.destroyed) {
+      if (this._paused || !this._flowing || this.destroyed || this.aborted) return;
+      while (this._chunks.length > 0 && !this._paused && !this.destroyed && !this.aborted) {
         const buf = this._chunks.shift();
         const payload = this._decodeBuf(buf);
         if (payload !== '') {
@@ -335,7 +336,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           for (const entry of this._pipes) entry.dest.write(payload);
         }
       }
-      if (this._ended && this._chunks.length === 0 && !this.readableEnded) {
+      if (this._ended && this._chunks.length === 0 && !this.readableEnded && !this.destroyed && !this.aborted) {
         this._emitEnd();
       }
     }
@@ -1273,7 +1274,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
 
     return {
       feed(buf) {
-        if (chunkState === 'done') return buf;
+        if (chunkState === 'done' || msg.destroyed || msg.aborted) return buf;
         if (mode === 'none') {
           finish();
           return buf;
@@ -1302,7 +1303,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         }
         // mode === 'chunked'
         chunkBuf = chunkBuf.byteLength === 0 ? buf : Buffer.concat([chunkBuf, buf]);
-        while (chunkState !== 'done') {
+        while (chunkState !== 'done' && !msg.destroyed && !msg.aborted) {
           if (chunkState === 'size') {
             const idx = chunkBuf.indexOf('\r\n');
             if (idx === -1) {

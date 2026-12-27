@@ -344,6 +344,18 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       this.connecting = false;
       this.pending = true;
       this.allowHalfOpen = Boolean(opts.allowHalfOpen);
+      if (!this.allowHalfOpen) {
+        this.on('end', function onReadableStreamEnd() {
+          if (!this.allowHalfOpen && !this._writableEnded && !this._destroyed) {
+            const sched = (globalThis.process && typeof globalThis.process.nextTick === 'function')
+              ? globalThis.process.nextTick
+              : queueMicrotask;
+            sched(() => {
+              if (!this._destroyed && !this._writableEnded) this.end();
+            });
+          }
+        });
+      }
       this.bytesRead = 0;
       this.bytesWritten = 0;
       this.localAddress = undefined;
@@ -550,10 +562,10 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
             if (res === 0) {
               this._readableEnded = true;
               this.emit('end');
-              if (!this.allowHalfOpen && !this._writableEnded) {
-                this.end();
-              } else if (this._writableFinished || !this.allowHalfOpen) {
-                this._closeNative(false);
+              if (this._writableFinished) {
+                const closeFn = () => { if (!this._destroyed) this._closeNative(false); };
+                if (typeof setImmediate === 'function') setImmediate(closeFn);
+                else queueMicrotask(closeFn);
               }
               break;
             } else {
@@ -639,11 +651,10 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         native.shutdownWrite(this._fd);
         this._writableFinished = true;
         this.emit('finish');
-        if (this._readableEnded || !this.allowHalfOpen) {
-          // Wait briefly for peer FIN or close if peer already ended
-          if (this._readableEnded) {
-            this._closeNative(false);
-          }
+        if (this._readableEnded) {
+          const closeFn = () => { if (!this._destroyed) this._closeNative(false); };
+          if (typeof setImmediate === 'function') setImmediate(closeFn);
+          else queueMicrotask(closeFn);
         }
       }
     }
