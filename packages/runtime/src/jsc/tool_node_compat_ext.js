@@ -5187,6 +5187,68 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   // ---- 14. fs.promises.open (FileHandle + native ownership/transfer), fs.cpSync/cp, fs.globSync/glob ----
   const kFileHandleBrand = Symbol('home.native.FileHandle');
   let FileHandleCtor = null;
+  function normalizeFsWriteBufferArgs(buffer, offsetOrOpts, length, position) {
+    let off, len, pos;
+    if (offsetOrOpts === undefined || offsetOrOpts === null) {
+      off = 0;
+      len = buffer.byteLength;
+      pos = null;
+    } else if (typeof offsetOrOpts === 'object') {
+      const rawOff = offsetOrOpts.offset;
+      const rawLen = offsetOrOpts.length;
+      const rawPos = offsetOrOpts.position;
+      if (rawOff !== undefined && rawOff !== null) {
+        if (typeof rawOff !== 'number') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "offset" argument must be of type number.', TypeError);
+        }
+        if (!Number.isInteger(rawOff) || rawOff < 0 || rawOff > buffer.byteLength) {
+          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "offset" is out of range. It must be >= 0 && <= ${buffer.byteLength}. Received ${rawOff}`, RangeError);
+        }
+        off = rawOff;
+      } else {
+        off = 0;
+      }
+      if (rawLen !== undefined && rawLen !== null) {
+        if (typeof rawLen !== 'number') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "length" argument must be of type number.', TypeError);
+        }
+        if (!Number.isInteger(rawLen) || rawLen < 0 || rawLen > buffer.byteLength - off) {
+          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "length" is out of range. It must be >= 0 && <= ${buffer.byteLength - off}. Received ${rawLen}`, RangeError);
+        }
+        len = rawLen;
+      } else {
+        len = buffer.byteLength - off;
+      }
+      pos = rawPos === undefined || rawPos === null ? null : rawPos;
+    } else if (typeof offsetOrOpts === 'number') {
+      if (!Number.isInteger(offsetOrOpts) || offsetOrOpts < 0 || offsetOrOpts > buffer.byteLength) {
+        throw nodeErr('ERR_OUT_OF_RANGE', `The value of "offset" is out of range. It must be >= 0 && <= ${buffer.byteLength}. Received ${offsetOrOpts}`, RangeError);
+      }
+      off = offsetOrOpts;
+      if (length !== undefined && length !== null) {
+        if (typeof length !== 'number') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "length" argument must be of type number.', TypeError);
+        }
+        if (!Number.isInteger(length) || length < 0 || length > buffer.byteLength - off) {
+          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "length" is out of range. It must be >= 0 && <= ${buffer.byteLength - off}. Received ${length}`, RangeError);
+        }
+        len = length;
+      } else {
+        len = buffer.byteLength - off;
+      }
+      pos = position === undefined || position === null ? null : position;
+    } else {
+      throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "offset" argument must be of type number or an instance of Object.', TypeError);
+    }
+    if (pos !== null) {
+      if (typeof pos !== 'number' && typeof pos !== 'bigint') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "position" argument must be of type number or bigint.', TypeError);
+      }
+      if (pos === -1 || pos === -1n) pos = null;
+      else if (typeof pos === 'bigint') pos = Number(pos);
+    }
+    return { offset: off, length: len, position: pos };
+  }
   if (builtins.path && typeof builtins.path.format !== 'function') {
     const formatExtNode = (ext) => (ext ? `${ext[0] === '.' ? '' : '.'}${ext}` : '');
     builtins.path.format = function format(obj) {
@@ -5238,7 +5300,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           try { return fs.fstatSync ? fs.fstatSync(this._ioFd(), opts) : fs.statSync(this._path, opts); }
           finally { this._activeOps--; }
         }
-        async read(buffer, offset = 0, length, position = null) {
+        async read(buffer, offset, length, position) {
           this._checkOpen('read');
           this._activeOps++;
           try {
@@ -5248,6 +5310,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               offset = o.offset ?? 0;
               length = o.length ?? (buffer.byteLength - offset);
               position = o.position ?? null;
+            } else if (offset === null || (typeof offset === 'object' && offset !== null)) {
+              const o = offset || {};
+              offset = o.offset ?? 0;
+              length = o.length ?? (buffer ? buffer.byteLength - offset : 0);
+              position = o.position ?? null;
+            } else {
+              offset = offset ?? 0;
+              position = position ?? null;
             }
             if (!buffer) buffer = Buffer.alloc(16384);
             if (length === undefined || length === null) length = buffer.byteLength - offset;
@@ -5265,11 +5335,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           this._activeOps++;
           try {
             if (typeof buffer === 'string') {
-              const buf = Buffer.from(buffer, typeof length === 'string' ? length : 'utf8');
-              const bytesWritten = fs.writeSync(this._ioFd(), buf, 0, buf.byteLength, typeof offset === 'number' ? offset : null);
+              const posArg = (typeof offset === 'number' && offset !== -1) ? offset : null;
+              const encArg = typeof length === 'string' ? length : 'utf8';
+              const buf = Buffer.from(buffer, encArg);
+              const bytesWritten = fs.writeSync(this._ioFd(), buf, 0, buf.byteLength, posArg);
               return { bytesWritten, buffer };
             }
-            const bytesWritten = fs.writeSync(this._ioFd(), buffer, offset ?? 0, length ?? buffer.byteLength, position ?? null);
+            const norm = normalizeFsWriteBufferArgs(buffer, offset, length, position);
+            const bytesWritten = fs.writeSync(this._ioFd(), buffer, norm.offset, norm.length, norm.position);
             return { bytesWritten, buffer };
           } finally {
             this._activeOps--;
@@ -6314,11 +6387,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof validatedPos === 'bigint' && validatedPos > BigInt(Number.MAX_SAFE_INTEGER)) {
           return 0;
         }
-        const numPos = typeof validatedPos === 'bigint' ? Number(validatedPos) : validatedPos;
+        const rawNumPos = typeof validatedPos === 'bigint' ? Number(validatedPos) : validatedPos;
+        const numPos = rawNumPos === -1 ? null : rawNumPos;
         try {
-          if (offset && typeof offset === 'object') {
-            return origReadSync0.call(this, fd, effBuf, effOffset, effLen, numPos);
-          }
           return origReadSync0.call(this, fd, effBuf, effOffset, effLen, numPos);
         } catch (err) {
           if (err && err.code === 'EIO' && typeof numPos === 'number' && numPos > 0x7fffffff) {
@@ -6341,8 +6412,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           position = o.position ?? null;
         } else if (typeof offset === 'function') {
           cb = offset; offset = 0; length = buffer.byteLength; position = null;
-        } else if (typeof offset === 'object' && offset !== null) {
-          const o = offset;
+        } else if (offset === null || (typeof offset === 'object' && offset !== null)) {
+          const o = offset || {};
           cb = length;
           offset = o.offset ?? 0;
           length = o.length ?? (buffer.byteLength - offset);
@@ -6361,9 +6432,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       fs.write = function write(fd, data, ...rest) {
         const cb = typeof rest[rest.length - 1] === 'function' ? rest.pop() : null;
         if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
-        queueMicrotask(() => {
+        if (typeof fd !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "fd" argument must be of type number.', TypeError);
+        if (typeof data !== 'string' && !ArrayBuffer.isView(data)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "buffer" argument must be an instance of Buffer, TypedArray, DataView, or string.', TypeError);
+        }
+        let callArgs;
+        if (typeof data === 'string') {
+          const pos = rest[0] === -1 ? null : rest[0];
+          callArgs = [fd, data, pos, rest[1]];
+        } else {
+          const norm = normalizeFsWriteBufferArgs(data, rest[0], rest[1], rest[2]);
+          callArgs = [fd, data, norm.offset, norm.length, norm.position];
+        }
+        const sched = typeof setImmediate === 'function' ? setImmediate : (fn) => setTimeout(fn, 0);
+        sched(() => {
           try {
-            const n = fs.writeSync(fd, data, ...rest);
+            const n = fs.writeSync(...callArgs);
             cb(null, n, data);
           } catch (e) { cb(e); }
         });
@@ -6463,7 +6547,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return { fd: curFd, path: p };
       };
       h.stat = async (opts) => { checkOpen('fstat'); return fs.fstatSync ? fs.fstatSync(h._nativeFd, opts) : fs.statSync(h._path, opts); };
-      h.read = async (buffer, offset = 0, length, position = null) => {
+      h.read = async (buffer, offset, length, position) => {
         checkOpen('read');
         if (buffer && typeof buffer === 'object' && !(buffer instanceof Uint8Array) && !ArrayBuffer.isView(buffer)) {
           const o = buffer;
@@ -6471,6 +6555,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           offset = o.offset ?? 0;
           length = o.length ?? (buffer.byteLength - offset);
           position = o.position ?? null;
+        } else if (offset === null || (typeof offset === 'object' && offset !== null)) {
+          const o = offset || {};
+          offset = o.offset ?? 0;
+          length = o.length ?? (buffer ? buffer.byteLength - offset : 0);
+          position = o.position ?? null;
+        } else {
+          offset = offset ?? 0;
+          position = position ?? null;
         }
         if (!buffer) buffer = Buffer.alloc(16384);
         if (length === undefined || length === null) length = buffer.byteLength - offset;
@@ -6479,12 +6571,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       };
       h.write = async (buffer, offset, length, position) => {
         checkOpen('write');
+        if (typeof buffer !== 'string' && !ArrayBuffer.isView(buffer)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "buffer" argument must be an instance of Buffer, TypedArray, or DataView.', TypeError);
+        }
         if (typeof buffer === 'string') {
+          const posArg = (typeof offset === 'number' && offset !== -1) ? offset : null;
           const buf = Buffer.from(buffer, typeof length === 'string' ? length : 'utf8');
-          const bytesWritten = fs.writeSync(h._nativeFd, buf, 0, buf.byteLength, typeof offset === 'number' ? offset : null);
+          const bytesWritten = fs.writeSync(h._nativeFd, buf, 0, buf.byteLength, posArg);
           return { bytesWritten, buffer };
         }
-        const bytesWritten = fs.writeSync(h._nativeFd, buffer, offset ?? 0, length ?? buffer.byteLength, position ?? null);
+        const norm = normalizeFsWriteBufferArgs(buffer, offset, length, position);
+        const bytesWritten = fs.writeSync(h._nativeFd, buffer, norm.offset, norm.length, norm.position);
         return { bytesWritten, buffer };
       };
       h.readFile = async (opts) => {
@@ -6962,7 +7059,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return { fd: curFd, path: p };
       };
       h.stat = async (opts) => { checkOpen('fstat'); return fs.fstatSync ? fs.fstatSync(h._nativeFd, opts) : fs.statSync(h._path, opts); };
-      h.read = async (buffer, offset = 0, length, position = null) => {
+      h.read = async (buffer, offset, length, position) => {
         checkOpen('read');
         if (buffer && typeof buffer === 'object' && !(buffer instanceof Uint8Array) && !ArrayBuffer.isView(buffer)) {
           const o = buffer;
@@ -6970,6 +7067,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           offset = o.offset ?? 0;
           length = o.length ?? (buffer.byteLength - offset);
           position = o.position ?? null;
+        } else if (offset === null || (typeof offset === 'object' && offset !== null)) {
+          const o = offset || {};
+          offset = o.offset ?? 0;
+          length = o.length ?? (buffer ? buffer.byteLength - offset : 0);
+          position = o.position ?? null;
+        } else {
+          offset = offset ?? 0;
+          position = position ?? null;
         }
         if (!buffer) buffer = Buffer.alloc(16384);
         if (length === undefined || length === null) length = buffer.byteLength - offset;
@@ -6978,12 +7083,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       };
       h.write = async (buffer, offset, length, position) => {
         checkOpen('write');
+        if (typeof buffer !== 'string' && !ArrayBuffer.isView(buffer)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "buffer" argument must be an instance of Buffer, TypedArray, or DataView.', TypeError);
+        }
         if (typeof buffer === 'string') {
+          const posArg = (typeof offset === 'number' && offset !== -1) ? offset : null;
           const buf = Buffer.from(buffer, typeof length === 'string' ? length : 'utf8');
-          const bytesWritten = fs.writeSync(h._nativeFd, buf, 0, buf.byteLength, typeof offset === 'number' ? offset : null);
+          const bytesWritten = fs.writeSync(h._nativeFd, buf, 0, buf.byteLength, posArg);
           return { bytesWritten, buffer };
         }
-        const bytesWritten = fs.writeSync(h._nativeFd, buffer, offset ?? 0, length ?? buffer.byteLength, position ?? null);
+        const norm = normalizeFsWriteBufferArgs(buffer, offset, length, position);
+        const bytesWritten = fs.writeSync(h._nativeFd, buffer, norm.offset, norm.length, norm.position);
         return { bytesWritten, buffer };
       };
       h.readFile = async (opts) => {
@@ -18282,7 +18392,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof buffer !== 'string' && !ArrayBuffer.isView(buffer)) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "buffer" argument must be an instance of Buffer, TypedArray, DataView, or string.${fmtFsRecv(buffer)}`, TypeError);
         }
-        return origWriteSync.call(this, fd, buffer, ...rest);
+        if (typeof buffer === 'string') {
+          const pos = rest[0] === -1 ? null : rest[0];
+          return origWriteSync.call(this, fd, buffer, pos, rest[1]);
+        }
+        const norm = normalizeFsWriteBufferArgs(buffer, rest[0], rest[1], rest[2]);
+        return origWriteSync.call(this, fd, buffer, norm.offset, norm.length, norm.position);
       };
     }
     if (typeof fsV.appendFileSync === 'function') {
