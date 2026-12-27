@@ -1554,14 +1554,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       function reject(err) {
         context.error = err;
         try {
-          if (asyncStart && typeof asyncStart.runStores === 'function') {
-            asyncStart.runStores(context, () => {
-              if (error) error.publish(context);
-            });
-          } else {
-            if (asyncStart) asyncStart.publish(context);
-            if (error) error.publish(context);
-          }
+          if (asyncStart) asyncStart.publish(context);
+          if (error) error.publish(context);
         } finally {
           if (asyncEnd) asyncEnd.publish(context);
         }
@@ -1570,11 +1564,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       function resolve(res) {
         context.result = res;
         try {
-          if (asyncStart && typeof asyncStart.runStores === 'function') {
-            asyncStart.runStores(context, () => {});
-          } else if (asyncStart) {
-            asyncStart.publish(context);
-          }
+          if (asyncStart) asyncStart.publish(context);
         } finally {
           if (asyncEnd) asyncEnd.publish(context);
         }

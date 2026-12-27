@@ -30123,6 +30123,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     exposed['internal/util/types'] = (builtins.util && builtins.util.types) || {};
     exposed['internal/buffer'] = builtins.buffer || {};
     target.exposedInternals = exposed;
+    if (!target.timerInternals) {
+      target.timerInternals = {
+        timerClockMs() {
+          return Math.floor(typeof globalThis.performance === 'object' && typeof globalThis.performance.now === 'function' ? globalThis.performance.now() : Date.now());
+        },
+      };
+    }
   }
 
   // Done.

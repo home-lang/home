@@ -773,6 +773,7 @@ globalThis.__home_tool_inspect_factory = function(deps) {
     if (t === 'symbol') return bunStylize(SymbolPrototypeToString.call(val), 'symbol', colors);
     if (t === 'string') return bunStylize(formatBunString(val, maxStringLength), 'string', colors);
     if (t === 'function') return bunStylize(formatFunctionTag(val, true), 'special', colors);
+    try { ObjectGetPrototypeOf(val); } catch { return 'Proxy [ <revoked> ]'; }
 
     // Custom inspect symbols
     if (customInspect) {
