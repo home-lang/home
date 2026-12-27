@@ -6615,11 +6615,31 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     const EventEmitterCls = eventsApi.EventEmitter;
     const envDataMap = new Map();
     const untransferable = new WeakSet();
+    const uncloneable = new WeakSet();
     const SHARE_ENV = Symbol.for('nodejs.worker_threads.SHARE_ENV');
     const IPC_PREFIX = '__HOME_WT_MSG__:';
     let nextThreadId = 1;
 
+    function assertCloneable(value, seen) {
+      if (!value || (typeof value !== 'object' && typeof value !== 'function')) return;
+      if (uncloneable.has(value)) {
+        const err = new Error('Cannot clone object of unsupported type.');
+        err.name = 'DataCloneError';
+        err.code = 25;
+        throw err;
+      }
+      if (!seen) seen = new Set();
+      if (seen.has(value)) return;
+      seen.add(value);
+      if (Array.isArray(value)) {
+        for (let i = 0; i < value.length; i++) assertCloneable(value[i], seen);
+      } else if (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) {
+        for (const k of Object.keys(value)) assertCloneable(value[k], seen);
+      }
+    }
+
     function cloneMessage(value) {
+      assertCloneable(value);
       if (typeof globalThis.structuredClone === 'function') {
         try { return globalThis.structuredClone(value); } catch {}
       }
@@ -6963,6 +6983,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
 
     const workerThreadsMod = {
       isMainThread: !isSubWorker,
+      isInternalThread: false,
       threadId: isSubWorker ? Number(globalThis.process.env.HOME_WORKER_THREAD_ID) : 0,
       threadName: isSubWorker ? (globalThis.process.env.HOME_WORKER_NAME || '') : '',
       parentPort,
@@ -6976,7 +6997,41 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       receiveMessageOnPort,
       markAsUntransferable(obj) { if (obj && (typeof obj === 'object' || typeof obj === 'function')) untransferable.add(obj); },
       isMarkedAsUntransferable(obj) { return Boolean(obj && (typeof obj === 'object' || typeof obj === 'function') && untransferable.has(obj)); },
-      moveMessagePortToContext(port) { return port; },
+      markAsUncloneable(obj) {
+        if (obj && (typeof obj === 'object' || typeof obj === 'function')) {
+          uncloneable.add(obj);
+          untransferable.add(obj);
+        }
+      },
+      moveMessagePortToContext(port, contextifiedSandbox) {
+        if (!(port instanceof WorkerMessagePort)) {
+          argError('ERR_INVALID_ARG_TYPE', 'The "port" argument must be an instance of MessagePort.');
+        }
+        const vmMod = builtins.vm;
+        if (!contextifiedSandbox || typeof contextifiedSandbox !== 'object' || (vmMod && typeof vmMod.isContext === 'function' && !vmMod.isContext(contextifiedSandbox))) {
+          argError('ERR_INVALID_ARG_TYPE', 'The "contextifiedSandbox" argument must be an instance of vm.Context.');
+        }
+        return port;
+      },
+      async postMessageToThread(targetThreadId, value, transferList, timeout) {
+        if (typeof targetThreadId !== 'number' || !Number.isInteger(targetThreadId) || targetThreadId < 0) {
+          argError('ERR_INVALID_ARG_TYPE', 'The "threadId" argument must be a non-negative integer.');
+        }
+        if (typeof transferList === 'number') { timeout = transferList; transferList = undefined; }
+        if (timeout !== undefined && (typeof timeout !== 'number' || Number.isNaN(timeout) || timeout < 0)) {
+          argError('ERR_OUT_OF_RANGE', 'The value of "timeout" is out of range.', true);
+        }
+        const selfId = isSubWorker ? Number(globalThis.process.env.HOME_WORKER_THREAD_ID) : 0;
+        if (targetThreadId === selfId) {
+          const e = new Error('Cannot post message to the same thread');
+          e.code = 'ERR_WORKER_MESSAGING_SAME_THREAD';
+          throw e;
+        }
+        cloneMessage(value);
+        const e = new Error(`Target thread ${targetThreadId} does not exist or is not listening`);
+        e.code = 'ERR_WORKER_MESSAGING_FAILED';
+        throw e;
+      },
       getEnvironmentData(key) { return envDataMap.get(key); },
       setEnvironmentData(key, value) {
         if (value === undefined) {
