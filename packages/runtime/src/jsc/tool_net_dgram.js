@@ -13,12 +13,21 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
   const { Duplex } = builtins.stream;
   const Buffer = globalThis.Buffer;
 
-  const ERRNO_NAMES = {
+  const isLinuxPlatform = Boolean(globalThis.process && globalThis.process.platform === 'linux');
+  const ERRNO_NAMES = isLinuxPlatform ? {
+    1: 'EPERM', 2: 'ENOENT', 9: 'EBADF', 11: 'EAGAIN', 13: 'EACCES', 22: 'EINVAL',
+    32: 'EPIPE', 88: 'ENOTSOCK', 90: 'EMSGSIZE', 92: 'ENOPROTOOPT', 95: 'EOPNOTSUPP',
+    97: 'EAFNOSUPPORT', 98: 'EADDRINUSE', 99: 'EADDRNOTAVAIL', 100: 'ENETDOWN',
+    101: 'ENETUNREACH', 103: 'ECONNABORTED', 104: 'ECONNRESET', 105: 'ENOBUFS',
+    106: 'EISCONN', 107: 'ENOTCONN', 110: 'ETIMEDOUT', 111: 'ECONNREFUSED',
+    112: 'EHOSTDOWN', 113: 'EHOSTUNREACH', 115: 'EINPROGRESS',
+  } : {
     1: 'EPERM', 2: 'ENOENT', 9: 'EBADF', 13: 'EACCES', 22: 'EINVAL',
-    32: 'EPIPE', 35: 'EAGAIN', 36: 'EINPROGRESS', 47: 'EAFNOSUPPORT',
-    48: 'EADDRINUSE', 49: 'EADDRNOTAVAIL', 51: 'ENETUNREACH',
-    54: 'ECONNRESET', 56: 'EISCONN', 57: 'ENOTCONN', 60: 'ETIMEDOUT',
-    61: 'ECONNREFUSED', 65: 'EHOSTUNREACH',
+    32: 'EPIPE', 35: 'EAGAIN', 36: 'EINPROGRESS', 38: 'ENOTSOCK', 40: 'EMSGSIZE',
+    42: 'ENOPROTOOPT', 45: 'EOPNOTSUPP', 47: 'EAFNOSUPPORT', 48: 'EADDRINUSE',
+    49: 'EADDRNOTAVAIL', 50: 'ENETDOWN', 51: 'ENETUNREACH', 53: 'ECONNABORTED',
+    54: 'ECONNRESET', 55: 'ENOBUFS', 56: 'EISCONN', 57: 'ENOTCONN',
+    60: 'ETIMEDOUT', 61: 'ECONNREFUSED', 64: 'EHOSTDOWN', 65: 'EHOSTUNREACH',
   };
 
   function makeSysError(codeOrErrno, syscall, extra) {
