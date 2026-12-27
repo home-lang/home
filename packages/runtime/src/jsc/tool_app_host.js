@@ -1752,6 +1752,7 @@
 
     const pipe = new EventEmitter();
     pipe.writable = true;
+    pipe.readable = false;
     pipe.destroyed = false;
     pipe._drain = drain;
     pipe._hasPending = function() { return !closed && (queue.length > 0 || ending); };
@@ -2606,6 +2607,26 @@
     }
 
     // 4. Active async child processes
+    const drainPipeOnExit = (p) => {
+      if (!p || p._fd < 0 || p._ended || p._paused) return;
+      let rounds = 0;
+      while (rounds < 32 && !p._paused && !p._ended && p._fd >= 0) {
+        rounds++;
+        const n = fdReadInto(p._fd, scratchPipeBuf, 0, scratchPipeBuf.byteLength);
+        if (n > 0) {
+          const copy = new Uint8Array(n);
+          copy.set(scratchPipeBuf.subarray(0, n));
+          p._pushBytes(copy);
+        } else if (n === 0 || n === -2) {
+          p._finish();
+          const idx = activePipes.indexOf(p);
+          if (idx >= 0) activePipes.splice(idx, 1);
+          break;
+        } else {
+          break;
+        }
+      }
+    };
     for (let i = activeChildren.length - 1; i >= 0; i--) {
       const ch = activeChildren[i];
       if (!ch._exited) {
@@ -2616,6 +2637,8 @@
           ch._exitCode = st.exitCode !== undefined ? st.exitCode : null;
           ch._signalCode = st.signalNumber ? (SIGNAL_NAMES[st.signalNumber] || ('SIG' + st.signalNumber)) : null;
           ch._signalNumber = st.signalNumber || 0;
+          drainPipeOnExit(ch._stdoutPipe);
+          drainPipeOnExit(ch._stderrPipe);
           if (ch._onExit) ch._onExit(ch._exitCode, ch._signalCode, ch._signalNumber);
         }
       }
@@ -3358,10 +3381,23 @@
         throw makeCpErr('ERR_INVALID_ARG_TYPE', 'The "options.killSignal" property must be of type string or number.');
       }
     }
-    if (Array.isArray(opts.stdio)) {
+    if (opts.serialization !== undefined && opts.serialization !== 'json' && opts.serialization !== 'advanced') {
+      const utilMod = builtins['node:util'] || builtins.util;
+      const rec = utilMod && typeof utilMod.inspect === 'function' ? utilMod.inspect(opts.serialization) : String(opts.serialization);
+      throw makeCpErr('ERR_INVALID_ARG_VALUE', `The argument 'options.serialization' must be one of: undefined, 'json', 'advanced'. Received ${rec}`);
+    }
+    if (typeof opts.stdio === 'string') {
+      if (opts.stdio !== 'pipe' && opts.stdio !== 'ignore' && opts.stdio !== 'inherit' && opts.stdio !== 'overlapped') {
+        throw makeCpErr('ERR_INVALID_ARG_VALUE', `The argument 'stdio' is invalid. Received '${opts.stdio}'`);
+      }
+    } else if (Array.isArray(opts.stdio)) {
       let ipcCount = 0;
       for (let i = 0; i < opts.stdio.length; i++) {
-        if (opts.stdio[i] === 'ipc') ipcCount++;
+        const s = opts.stdio[i];
+        if (s === 'ipc') ipcCount++;
+        else if (typeof s === 'string' && s !== 'pipe' && s !== 'ignore' && s !== 'inherit' && s !== 'overlapped') {
+          throw makeCpErr('ERR_INVALID_ARG_VALUE', `The argument 'stdio[${i}]' is invalid. Received '${s}'`);
+        }
       }
       if (ipcCount > 1) {
         throw makeCpErr('ERR_IPC_ONE_PIPE', 'Child process can have only one IPC pipe', Error);
@@ -3408,8 +3444,8 @@
       : [String(command)].concat(rawArgs);
 
     const ee = new EventEmitter();
-    ee.spawnfile = String(command);
-    ee.spawnargs = [opts.argv0 !== undefined ? String(opts.argv0) : String(command)].concat(rawArgs);
+    ee.spawnfile = argv[0];
+    ee.spawnargs = opts.argv0 !== undefined ? [String(opts.argv0)].concat(argv.slice(1)) : argv.slice();
     ee.exitCode = null;
     ee.signalCode = null;
     ee.killed = false;
@@ -3443,6 +3479,7 @@
     const pendingIpcOut = [];
     let ipcRecvBuf = '';
     const existingIpcEnv = opts.env && opts.env.HOME_IPC_SOCKET;
+    const useAdvIpc = opts.serialization === 'advanced';
     if (wantsIpc && !existingIpcEnv) {
       const netMod = builtins['node:net'] || builtins.net;
       const osMod = builtins['node:os'] || builtins.os;
@@ -3450,7 +3487,9 @@
         ipcSockPath = pathMod.join(osMod.tmpdir(), `home-ipc-${process.pid}-${Date.now()}-${++nodeSpawnIpcSeq}.sock`);
         try { if (fsMod) fsMod.unlinkSync(ipcSockPath); } catch {}
         ipcConnected = true;
-        opts.env = Object.assign({}, opts.env || process.env, { HOME_IPC_SOCKET: ipcSockPath });
+        const ipcExtraEnv = { HOME_IPC_SOCKET: ipcSockPath };
+        if (useAdvIpc) ipcExtraEnv.HOME_IPC_SERIALIZATION = 'advanced';
+        opts.env = Object.assign({}, opts.env || process.env, ipcExtraEnv);
         const cleanupIpc = () => {
           if (ipcServer) { try { ipcServer.close(); } catch {} ipcServer = null; }
           if (ipcSockPath) { try { if (fsMod) fsMod.unlinkSync(ipcSockPath); } catch {} ipcSockPath = null; }
@@ -3469,7 +3508,18 @@
               const line = ipcRecvBuf.slice(0, nl);
               ipcRecvBuf = ipcRecvBuf.slice(nl + 1);
               if (!line) continue;
-              try { ee.emit('message', JSON.parse(line)); } catch {}
+              try {
+                let parsed;
+                if (useAdvIpc) {
+                  const v8Mod = builtins['node:v8'] || builtins.v8;
+                  parsed = v8Mod && typeof v8Mod.deserialize === 'function'
+                    ? v8Mod.deserialize(BufferCtor.from(line, 'base64'))
+                    : JSON.parse(line);
+                } else {
+                  parsed = JSON.parse(line);
+                }
+                ee.emit('message', parsed);
+              } catch {}
             }
           });
           sock.on('close', () => {
@@ -3493,7 +3543,7 @@
             err.code = 'ERR_MISSING_ARGS';
             throw err;
           }
-          if (typeof message === 'symbol' || typeof message === 'function' || typeof message === 'bigint') {
+          if (typeof message === 'symbol' || typeof message === 'function' || (!useAdvIpc && typeof message === 'bigint')) {
             const rec = typeof message === 'symbol' ? `type symbol (${String(message)})`
               : (typeof message === 'bigint' ? `type bigint (${message}n)` : `function ${message.name}`);
             const err = new TypeError(`The "message" argument must be one of type string, object, number, or boolean. Received ${rec}`);
@@ -3521,7 +3571,15 @@
             if (ee.listenerCount('error') > 0) { queueMicrotask(() => ee.emit('error', err)); return false; }
             throw err;
           }
-          const payload = JSON.stringify(message) + '\n';
+          let payload;
+          if (useAdvIpc) {
+            const v8Mod = builtins['node:v8'] || builtins.v8;
+            payload = (v8Mod && typeof v8Mod.serialize === 'function'
+              ? BufferCtor.from(v8Mod.serialize(message)).toString('base64')
+              : JSON.stringify(message)) + '\n';
+          } else {
+            payload = JSON.stringify(message) + '\n';
+          }
           if (ipcSocket) {
             try { ipcSocket.write(payload, cb || undefined); } catch (err) { if (cb) cb(err); return false; }
           } else {
@@ -3589,6 +3647,7 @@
 
     let timeoutTimer = null;
     let onAbort = null;
+    let lastKillSig = null;
     const clearAux = () => {
       if (timeoutTimer) { clearTimeout(timeoutTimer); timeoutTimer = null; }
       if (opts.signal && onAbort && typeof opts.signal.removeEventListener === 'function') {
@@ -3606,6 +3665,12 @@
       _stderrPipe: ee.stderr,
       _onExit(code, sig) {
         clearAux();
+        if (sig === null && lastKillSig && code === 128 + lastKillSig.num) {
+          code = null;
+          sig = lastKillSig.name;
+          record._exitCode = null;
+          record._signalCode = sig;
+        }
         ee.exitCode = code;
         ee.signalCode = sig;
         ipcConnected = false;
@@ -3621,7 +3686,10 @@
 
     ee.kill = function (sig) {
       ee.killed = true;
-      if (ee.pid > 0 && !record._exited) killNative(ee.pid, toSignalNumber(sig));
+      const sigNum = toSignalNumber(sig);
+      const sigName = typeof sig === 'string' ? sig.toUpperCase() : (SIGNAL_NAMES[sigNum] || 'SIGTERM');
+      lastKillSig = { num: sigNum, name: sigName };
+      if (ee.pid > 0 && !record._exited) killNative(ee.pid, sigNum);
       return true;
     };
     if (typeof Symbol.dispose === 'symbol') {
@@ -4129,27 +4197,39 @@
       };
     }
     const ipcSockPath = process.env && process.env.HOME_IPC_SOCKET;
+    const childAdvIpc = process.env && process.env.HOME_IPC_SERIALIZATION === 'advanced';
     if (ipcSockPath) {
       delete process.env.HOME_IPC_SOCKET;
+      delete process.env.HOME_IPC_SERIALIZATION;
       const netMod = builtins['node:net'] || builtins.net;
       if (netMod && typeof netMod.createConnection === 'function') {
         const sock = netMod.createConnection(ipcSockPath);
         sock.on('error', () => {});
         const updateIpcRef = () => {
-          const count = typeof process.listenerCount === 'function' ? process.listenerCount('message') : 0;
-          if (count > 0) { if (typeof sock.ref === 'function') sock.ref(); }
+          const msgCount = typeof process.listenerCount === 'function' ? process.listenerCount('message') : 0;
+          const discCount = typeof process.listenerCount === 'function' ? process.listenerCount('disconnect') : 0;
+          if (msgCount > 0 || discCount > 0) { if (typeof sock.ref === 'function') sock.ref(); }
           else { if (typeof sock.unref === 'function') sock.unref(); }
         };
         updateIpcRef();
         if (typeof process.on === 'function') {
           process.on('newListener', (ev) => {
-            if (ev === 'message' && typeof sock.ref === 'function') sock.ref();
+            if ((ev === 'message' || ev === 'disconnect') && typeof sock.ref === 'function') sock.ref();
           });
           process.on('removeListener', (ev) => {
-            if (ev === 'message') updateIpcRef();
+            if (ev === 'message' || ev === 'disconnect') updateIpcRef();
           });
         }
         process.connected = true;
+        const childChannel = {
+          ref() { if (typeof sock.ref === 'function') sock.ref(); },
+          unref() { if (typeof sock.unref === 'function') sock.unref(); },
+        };
+        Object.defineProperty(process, 'channel', {
+          get() { return process.connected ? childChannel : null; },
+          enumerable: true,
+          configurable: true,
+        });
         let recvBuf = '';
         sock.on('data', (chunk) => {
           recvBuf += BufferCtor.from(chunk).toString('utf8');
@@ -4158,7 +4238,18 @@
             const line = recvBuf.slice(0, nl);
             recvBuf = recvBuf.slice(nl + 1);
             if (!line) continue;
-            try { process.emit('message', JSON.parse(line)); } catch {}
+            try {
+              let parsed;
+              if (childAdvIpc) {
+                const v8Mod = builtins['node:v8'] || builtins.v8;
+                parsed = v8Mod && typeof v8Mod.deserialize === 'function'
+                  ? v8Mod.deserialize(BufferCtor.from(line, 'base64'))
+                  : JSON.parse(line);
+              } else {
+                parsed = JSON.parse(line);
+              }
+              process.emit('message', parsed);
+            } catch {}
           }
         });
         sock.on('close', () => {
@@ -4173,7 +4264,7 @@
             err.code = 'ERR_MISSING_ARGS';
             throw err;
           }
-          if (typeof message === 'symbol' || typeof message === 'function' || typeof message === 'bigint') {
+          if (typeof message === 'symbol' || typeof message === 'function' || (!childAdvIpc && typeof message === 'bigint')) {
             const err = new TypeError('The "message" argument must be one of type string, object, number, or boolean.');
             err.code = 'ERR_INVALID_ARG_TYPE';
             throw err;
@@ -4198,7 +4289,16 @@
             if (cb) { queueMicrotask(() => cb(err)); return false; }
             throw err;
           }
-          sock.write(JSON.stringify(message) + '\n', cb || undefined);
+          let payload;
+          if (childAdvIpc) {
+            const v8Mod = builtins['node:v8'] || builtins.v8;
+            payload = (v8Mod && typeof v8Mod.serialize === 'function'
+              ? BufferCtor.from(v8Mod.serialize(message)).toString('base64')
+              : JSON.stringify(message)) + '\n';
+          } else {
+            payload = JSON.stringify(message) + '\n';
+          }
+          sock.write(payload, cb || undefined);
           return true;
         };
         process.disconnect = function disconnect() {

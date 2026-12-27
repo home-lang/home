@@ -14796,6 +14796,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         } else {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.killSignal" property must be of type string or number.', TypeError);
         }
+      } else if (safeOpts.timeout !== undefined && safeOpts.timeout > 0) {
+        safeOpts.killSignal = 'SIGTERM';
       }
       if (o.maxBuffer !== undefined && o.maxBuffer !== null) {
         if (typeof o.maxBuffer !== 'number' || Number.isNaN(o.maxBuffer) || o.maxBuffer < 0) {
@@ -14860,6 +14862,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         const res = origSpawnSync(prep.effCmd, prep.effArgs, prep.safeOpts);
         if (res && typeof res === 'object') {
+          if (res.error && res.error.code === 'ETIMEDOUT' && res.signal === null && typeof res.status === 'number' && res.status >= 129 && res.status <= 192) {
+            const sigNum = res.status - 128;
+            const sigTable = (builtins.os && builtins.os.constants && builtins.os.constants.signals) || {};
+            let sigName = null;
+            for (const k of Object.keys(sigTable)) {
+              if (sigTable[k] === sigNum) { sigName = k; break; }
+            }
+            res.signal = sigName || (typeof prep.safeOpts.killSignal === 'string' ? prep.safeOpts.killSignal : 'SIGTERM');
+            res.status = null;
+          }
           if (prep.stdoutTarget && res.stdout && res.stdout.length > 0) {
             if (typeof prep.stdoutTarget.fd === 'number' && builtins.fs && typeof builtins.fs.writeSync === 'function') {
               builtins.fs.writeSync(prep.stdoutTarget.fd, res.stdout);

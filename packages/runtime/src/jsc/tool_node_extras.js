@@ -8400,6 +8400,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         if (o.stdio === undefined) {
           o.stdio = o.silent ? ['pipe', 'pipe', 'pipe', 'ipc'] : ['inherit', 'inherit', 'inherit', 'ipc'];
         } else if (typeof o.stdio === 'string') {
+          if (o.stdio !== 'pipe' && o.stdio !== 'inherit' && o.stdio !== 'ignore' && o.stdio !== 'overlapped') {
+            throw cpErr('ERR_INVALID_ARG_VALUE', `The argument 'stdio' is invalid. Received '${o.stdio}'`, TypeError);
+          }
           o.stdio = [o.stdio, o.stdio, o.stdio, 'ipc'];
         } else if (Array.isArray(o.stdio) && !o.stdio.includes('ipc')) {
           throw cpErr('ERR_CHILD_PROCESS_IPC_REQUIRED', 'Forked processes must have an IPC channel');
@@ -8425,11 +8428,14 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           if (ipcServer) { try { ipcServer.close(); } catch {} ipcServer = null; }
           if (ipcSockPath) { try { if (fsMod) fsMod.unlinkSync(ipcSockPath); } catch {} ipcSockPath = null; }
         };
+        const useAdvForkIpc = o.serialization === 'advanced';
         if (netMod && typeof netMod.createServer === 'function' && osMod && pathMod) {
           ipcSockPath = pathMod.join(osMod.tmpdir(), `home-ipc-${process.pid}-${Date.now()}-${++forkSeq}.sock`);
           try { if (fsMod) fsMod.unlinkSync(ipcSockPath); } catch {}
           ipcConnected = true;
-          o.env = Object.assign({}, o.env || process.env, { HOME_IPC_SOCKET: ipcSockPath });
+          const forkIpcEnv = { HOME_IPC_SOCKET: ipcSockPath };
+          if (useAdvForkIpc) forkIpcEnv.HOME_IPC_SERIALIZATION = 'advanced';
+          o.env = Object.assign({}, o.env || process.env, forkIpcEnv);
           ipcServer = netMod.createServer((sock) => {
             ipcSocket = sock;
             sock.on('error', () => {});
@@ -8444,7 +8450,18 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
                 const line = recvBuf.slice(0, nl);
                 recvBuf = recvBuf.slice(nl + 1);
                 if (!line) continue;
-                try { if (child) child.emit('message', JSON.parse(line)); } catch {}
+                try {
+                  let parsed;
+                  if (useAdvForkIpc) {
+                    const v8Mod = builtins['node:v8'] || builtins.v8;
+                    parsed = v8Mod && typeof v8Mod.deserialize === 'function'
+                      ? v8Mod.deserialize(Buffer.from(line, 'base64'))
+                      : JSON.parse(line);
+                  } else {
+                    parsed = JSON.parse(line);
+                  }
+                  if (child) child.emit('message', parsed);
+                } catch {}
               }
             });
             sock.on('close', () => {
@@ -8485,7 +8502,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
             if (message === undefined) {
               throw cpErr('ERR_MISSING_ARGS', 'The "message" argument must be specified', TypeError);
             }
-            if (typeof message === 'symbol' || typeof message === 'function' || typeof message === 'bigint') {
+            if (typeof message === 'symbol' || typeof message === 'function' || (!useAdvForkIpc && typeof message === 'bigint')) {
               throw cpErr('ERR_INVALID_ARG_TYPE', `The "message" argument must be one of type string, object, number, or boolean.${cpReceived(message)}`, TypeError);
             }
             const cb = typeof sendHandle === 'function' ? sendHandle
@@ -8507,7 +8524,15 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
               }
               throw err;
             }
-            const payload = JSON.stringify(message) + '\n';
+            let payload;
+            if (useAdvForkIpc) {
+              const v8Mod = builtins['node:v8'] || builtins.v8;
+              payload = (v8Mod && typeof v8Mod.serialize === 'function'
+                ? Buffer.from(v8Mod.serialize(message)).toString('base64')
+                : JSON.stringify(message)) + '\n';
+            } else {
+              payload = JSON.stringify(message) + '\n';
+            }
             if (ipcSocket) {
               try { ipcSocket.write(payload, cb || undefined); } catch (err) { if (cb) cb(err); return false; }
             } else {
