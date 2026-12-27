@@ -23493,16 +23493,29 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }
           return false;
         };
+        const appendRegular = (lk, items) => {
+          if (Object.prototype.hasOwnProperty.call(regular, lk)) {
+            const prev = regular[lk];
+            if (Array.isArray(prev)) {
+              if (Array.isArray(items)) prev.push(...items);
+              else prev.push(items);
+            } else {
+              regular[lk] = Array.isArray(items) ? [prev, ...items] : [prev, items];
+            }
+          } else {
+            regular[lk] = items;
+          }
+        };
         if (isResponse) {
           if (Array.isArray(val)) {
             const kept = val.map(String).filter((s) => !hasBadHeaderVal(s));
-            if (kept.length > 0) regular[lowerKey] = kept;
+            if (kept.length > 0) appendRegular(lowerKey, kept);
           } else {
             const s = String(val);
-            if (!hasBadHeaderVal(s)) regular[lowerKey] = s;
+            if (!hasBadHeaderVal(s)) appendRegular(lowerKey, s);
           }
         } else {
-          regular[lowerKey] = Array.isArray(val) ? val.map(String) : String(val);
+          appendRegular(lowerKey, Array.isArray(val) ? val.map(String) : String(val));
         }
       }
       const resObj = Object.assign(Object.create(null), pseudo, regular);
@@ -23595,7 +23608,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (headers && typeof headers.cookie === 'string' && headers.cookie.length < 20) {
         sensSet.add('cookie');
       }
-      const orderedHdrs = {};
+      const orderedHdrs = Object.create(null);
       if (headers && typeof headers === 'object') {
         const keys = Object.keys(headers);
         for (let i = 0; i < keys.length; i++) {
@@ -23607,7 +23620,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       const effRaw = Array.isArray(rawPairs) ? rawPairs : (headers && Array.isArray(headers[kRawH2Headers]) ? headers[kRawH2Headers] : null);
       if (sensSet.size > 0 || effRaw) {
-        const wire = Object.assign({}, orderedHdrs);
+        const wire = Object.assign(Object.create(null), orderedHdrs);
         if (sensSet.size > 0) {
           const ordered = [];
           for (const k of Object.keys(orderedHdrs)) {
@@ -24325,7 +24338,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.closed = false;
         this.destroyed = false;
         this.connecting = false;
-        this.alpnProtocol = socket.alpnProtocol || 'h2';
+        this.alpnProtocol = socket.alpnProtocol || (socket.encrypted ? 'h2' : 'h2c');
         this.localSettings = Object.assign(getDefaultSettings(), opts.settings || {});
         this._explicitSettings = opts.settings && typeof opts.settings === 'object' ? opts.settings : null;
         this._maxSettings = typeof opts.maxSettings === 'number' && opts.maxSettings >= 0 ? opts.maxSettings : 32;
@@ -24767,12 +24780,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         let wireRaw = inputRawPairs ? inputRawPairs.slice() : null;
         if (preservedSent) {
-          for (const dk of [':method', ':path', ':scheme', ':authority']) {
+          const prefixRaw = [];
+          for (const dk of [':method', ':authority', ':scheme', ':path']) {
             if (defaults[dk] !== undefined && preservedSent[dk] === undefined && !(dk === ':authority' && inputHeaders.host !== undefined)) {
               preservedSent[dk] = defaults[dk];
-              if (wireRaw) wireRaw.unshift(dk, defaults[dk]);
+              if (wireRaw) prefixRaw.push(dk, defaults[dk]);
             }
           }
+          if (wireRaw && prefixRaw.length > 0) wireRaw = prefixRaw.concat(wireRaw);
           stream.sentHeaders = preservedSent;
         } else {
           stream.sentHeaders = validated;
@@ -24935,7 +24950,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._sendFrame(0x0a, 0, 0, payload);
       }
       get originSet() {
-        if (!this.socket) return undefined;
+        if (!this.socket || !this.encrypted) return undefined;
         return Array.from(this._originSet);
       }
       origin(...origins) {
