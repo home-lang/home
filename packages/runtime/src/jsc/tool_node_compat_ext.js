@@ -29940,5 +29940,190 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
   }
 
+  // ---- 26. Wave F176: process.argv[0]/argv0 parity & bun:internal-for-testing.exposedInternals ----
+  if (globalThis.process) {
+    const proc = globalThis.process;
+    if (proc.argv0 === undefined) {
+      proc.argv0 = (Array.isArray(proc.argv) && typeof proc.argv[0] === 'string' && proc.argv[0]) || 'home';
+    }
+    if (Array.isArray(proc.argv) && proc.argv[0] === 'home' && typeof proc.execPath === 'string' && proc.execPath.length > 0) {
+      proc.argv[0] = proc.execPath;
+    }
+  }
+  {
+    const target = builtins['bun:internal-for-testing'] || (builtins['bun:internal-for-testing'] = {});
+    const exposed = target.exposedInternals || Object.create(null);
+    const kSocketSym = Symbol.for('::bunhttp2socket::');
+    const h2 = builtins.http2 || {};
+    if (h2.Http2Session && h2.Http2Session.prototype && !Object.getOwnPropertyDescriptor(h2.Http2Session.prototype, kSocketSym)) {
+      Object.defineProperty(h2.Http2Session.prototype, kSocketSym, {
+        configurable: true,
+        get() { return this.socket; },
+        set(v) { this.socket = v; },
+      });
+    }
+    class NghttpError extends Error {
+      constructor(message, code) {
+        super(message || 'HTTP/2 error');
+        this.code = code || 'ERR_HTTP2_ERROR';
+      }
+    }
+    const h2Util = {
+      kSocket: kSocketSym,
+      kAuthority: Symbol.for('nodejs.http2.authority'),
+      kSensitiveHeaders: h2.sensitiveHeaders || Symbol.for('nodejs.http2.sensitiveHeaders'),
+      kMaxFrameSize: 16384,
+      kMaxInt: 0x7fffffff,
+      NghttpError,
+      assertIsObject(value, name, types) {
+        if (value !== undefined && (value === null || typeof value !== 'object' || Array.isArray(value))) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "${name}" argument must be of type ${types || 'Object'}.`, TypeError);
+        }
+      },
+      assertWithinRange(name, value, min = 0, max = 2 ** 32 - 1) {
+        if (typeof value !== 'number' || value < min || value > max) {
+          throw nodeErr('ERR_HTTP2_INVALID_SETTING_VALUE', `Invalid value for setting "${name}": ${value}`, RangeError);
+        }
+      },
+      getDefaultSettings: h2.getDefaultSettings,
+      getPackedSettings: h2.getPackedSettings,
+      getUnpackedSettings: h2.getUnpackedSettings,
+      isPayloadMeaningless(status) {
+        return status === 204 || status === 205 || status === 304;
+      },
+      sessionName(type) {
+        return type === 0 ? 'server' : 'client';
+      },
+      mapToHeaders(map, assertValueFn) {
+        const out = [];
+        if (map && typeof map === 'object') {
+          for (const [k, v] of Object.entries(map)) {
+            if (typeof assertValueFn === 'function') assertValueFn(k, v);
+            if (Array.isArray(v)) {
+              for (const item of v) out.push(k, String(item));
+            } else if (v !== undefined) {
+              out.push(k, String(v));
+            }
+          }
+        }
+        return out;
+      },
+    };
+    const h2Core = {
+      Http2Session: h2.Http2Session,
+      ServerHttp2Session: h2.ServerHttp2Session || h2.Http2Session,
+      ClientHttp2Session: h2.ClientHttp2Session || h2.Http2Session,
+      Http2Stream: h2.Http2Stream,
+      ClientHttp2Stream: h2.ClientHttp2Stream,
+      ServerHttp2Stream: h2.ServerHttp2Stream,
+      constants: h2.constants || {},
+      kSocket: kSocketSym,
+    };
+    if (h2 && typeof h2 === 'object') {
+      h2[Symbol.for('::bunhttp2internals::')] = { util: h2Util, core: h2Core };
+    }
+    exposed['internal/http2/util'] = h2Util;
+    exposed['internal/http2/core'] = h2Core;
+    exposed['internal/test/binding'] = {
+      internalBinding(name) {
+        if (name === 'http2') {
+          return {
+            constants: h2.constants || {},
+            getDefaultSettings: h2.getDefaultSettings,
+            packSettings: h2.getPackedSettings,
+            unpackSettings: h2.getUnpackedSettings,
+            Http2Session: h2.Http2Session,
+            Http2Stream: h2.Http2Stream,
+          };
+        }
+        if (name === 'options') {
+          const map = new Map();
+          const execArgv = (globalThis.process && Array.isArray(globalThis.process.execArgv)) ? globalThis.process.execArgv : [];
+          for (const a of execArgv) {
+            const eq = a.indexOf('=');
+            if (eq !== -1) map.set(a.slice(0, eq), a.slice(eq + 1));
+            else map.set(a, true);
+          }
+          return { getCLIOptionsValues: () => map, getCLIOptionsInfo: () => new Map() };
+        }
+        if (globalThis.process && typeof globalThis.process.binding === 'function') {
+          try { return globalThis.process.binding(name); } catch {}
+        }
+        return {};
+      },
+      primordials: Object.freeze({
+        ObjectAssign: Object.assign,
+        ObjectCreate: Object.create,
+        ObjectKeys: Object.keys,
+        ArrayIsArray: Array.isArray,
+        Promise,
+        Map,
+        Set,
+        Symbol,
+      }),
+    };
+    if (builtins.async_hooks) {
+      const ah = builtins.async_hooks;
+      exposed['internal/async_hooks'] = {
+        executionAsyncId: ah.executionAsyncId,
+        triggerAsyncId: ah.triggerAsyncId,
+        executionAsyncResource: ah.executionAsyncResource,
+        AsyncResource: ah.AsyncResource,
+        AsyncLocalStorage: ah.AsyncLocalStorage,
+        createHook: ah.createHook,
+        newAsyncId: () => (globalThis.__home_async_hooks_internal ? globalThis.__home_async_hooks_internal.allocId() : 2),
+        defaultTriggerAsyncIdScope(_id, fn, ...args) { return fn(...args); },
+        registerDestroyHook() {},
+        symbols: {
+          async_id_symbol: Symbol('asyncId'),
+          trigger_async_id_symbol: Symbol('triggerAsyncId'),
+          owner_symbol: Symbol('owner'),
+        },
+      };
+    }
+    if (builtins['internal/async_context_frame']) {
+      exposed['internal/async_context_frame'] = builtins['internal/async_context_frame'];
+    }
+    exposed['internal/timers'] = {
+      kTimeout: Symbol.for('::buntimeout::'),
+      getLibuvNow() {
+        return Math.floor(typeof globalThis.performance === 'object' && typeof globalThis.performance.now === 'function' ? globalThis.performance.now() : Date.now());
+      },
+    };
+    if (builtins.stream) {
+      exposed['internal/streams/add-abort-signal'] = {
+        addAbortSignal: builtins.stream.addAbortSignal,
+        addAbortSignalNoValidate: builtins.stream.addAbortSignal,
+      };
+    }
+    exposed['internal/util/inspector'] = {
+      isInspectorMessage: () => false,
+      sendInspectorCommand: () => {},
+    };
+    if (builtins.net && builtins.net.Socket) {
+      class JSStreamSocket extends builtins.net.Socket {
+        constructor(stream) {
+          super();
+          this.stream = stream;
+        }
+      }
+      exposed['internal/js_stream_socket'] = JSStreamSocket;
+    }
+    exposed['internal/deps/undici/undici'] = {
+      fetch: globalThis.fetch,
+      Headers: globalThis.Headers,
+      Request: globalThis.Request,
+      Response: globalThis.Response,
+      FormData: globalThis.FormData,
+      WebSocket: globalThis.WebSocket,
+      CloseEvent: globalThis.CloseEvent,
+      MessageEvent: globalThis.MessageEvent,
+    };
+    exposed['internal/util'] = builtins.util || {};
+    exposed['internal/util/types'] = (builtins.util && builtins.util.types) || {};
+    exposed['internal/buffer'] = builtins.buffer || {};
+    target.exposedInternals = exposed;
+  }
+
   // Done.
 };
