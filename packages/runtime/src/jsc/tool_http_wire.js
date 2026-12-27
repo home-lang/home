@@ -1855,6 +1855,14 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             }
             break;
           }
+          if (rawBuf.byteLength >= 24 && rawBuf.subarray(0, 24).toString('latin1') === 'PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n') {
+            const h2Err = makeErr('HPE_PAUSED_H2_UPGRADE', 'Parse Error: Pause on PRI/Upgrade');
+            h2Err.bytesParsed = 24;
+            h2Err.rawPacket = rawBuf;
+            rawBuf = EMPTY_BUF;
+            handleClientError(h2Err);
+            return;
+          }
           const headEnd = rawBuf.indexOf(CRLF2_BUF);
           const headerLen = headEnd === -1 ? rawBuf.byteLength : headEnd;
           if (headerLen > this.maxHeaderSize) {

@@ -23847,6 +23847,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               if (clientMeta._clientSock && clientMeta._clientSock.destroyed && !clientMeta._clientSock._secureEstablished) return;
               this.emit('secureConnection', rawSock);
             });
+          } else if (!clientMeta) {
+            let earlyClosed = false;
+            const onEarlyClose = () => { earlyClosed = true; };
+            rawSock.once('close', onEarlyClose);
+            rawSock.once('end', onEarlyClose);
+            setImmediate(() => {
+              rawSock.removeListener('close', onEarlyClose);
+              rawSock.removeListener('end', onEarlyClose);
+              if (earlyClosed || rawSock.destroyed || rawSock._closed) {
+                const resetErr = new Error('Client network socket disconnected before secure TLS connection was established: socket hang up');
+                resetErr.code = 'ECONNRESET';
+                this.emit('tlsClientError', resetErr, rawSock);
+                return;
+              }
+              this.emit('secureConnection', rawSock);
+            });
           } else {
             this.emit('secureConnection', rawSock);
           }
@@ -26432,6 +26448,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }
           this._rxBuf = this._rxBuf.subarray(HTTP2_PREFACE.length);
           this._prefaceReceived = true;
+        }
+        if (this.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_CLIENT && this._framesReceived === 0 &&
+            this._rxBuf.length >= 5 && this._rxBuf.subarray(0, 5).toString('latin1') === 'HTTP/') {
+          const protoErr = new NghttpError('Protocol error', 'ERR_HTTP2_ERROR');
+          for (const s of Array.from(this._streams.values())) {
+            if (!s.destroyed) s.destroy(protoErr);
+          }
+          if (!this.destroyed) this.destroy(protoErr);
+          return;
         }
         this._processingFrames = true;
         try {
