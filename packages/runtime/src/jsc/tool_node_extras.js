@@ -5541,10 +5541,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
             if (!err || !(err instanceof Error)) {
               argError('ERR_INVALID_ARG_TYPE', 'The "EventEmitter.AsyncIterator" property must be an instance of Error.');
             }
-            finished = true;
-            cleanup();
-            while (unconsumedPromises.length > 0) unconsumedPromises.shift().resolve({ value: undefined, done: true });
-            return Promise.reject(err);
+            onError(err);
+            return Promise.resolve({ value: undefined, done: true });
           },
           [Symbol.asyncIterator]() { return this; },
         };
@@ -5559,12 +5557,14 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           argError('ERR_INVALID_ARG_TYPE', 'The "listener" argument must be of type function.');
         }
         if (signal.aborted) {
+          let disposed = false;
           queueMicrotask(() => {
+            if (disposed) return;
             const ev = typeof globalThis.Event === 'function' ? new globalThis.Event('abort') : { type: 'abort' };
             try { Object.defineProperty(ev, 'target', { value: signal, configurable: true }); } catch (_) {}
             listener.call(signal, ev);
           });
-          return { [Symbol.dispose]() {} };
+          return { [Symbol.dispose]() { disposed = true; } };
         }
         let set = internalAbortListeners.get(signal);
         if (!set) { set = new Set(); internalAbortListeners.set(signal, set); }

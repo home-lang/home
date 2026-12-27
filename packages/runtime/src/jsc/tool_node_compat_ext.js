@@ -8648,46 +8648,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
   }
 
-  // events.addAbortListener(signal, listener) (Node v20.5+ / Disposable)
-  if (builtins.events && typeof builtins.events.addAbortListener !== 'function') {
-    const addAbortListener = function addAbortListener(signal, listener) {
-      if (!signal || typeof signal !== 'object' || typeof signal.aborted !== 'boolean' || typeof signal.addEventListener !== 'function') {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "signal" argument must be an instance of AbortSignal.', TypeError);
-      }
-      if (typeof listener !== 'function') {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "listener" argument must be of type function.', TypeError);
-      }
-      let disposed = false;
-      let remove;
-      if (signal.aborted) {
-        queueMicrotask(() => {
-          if (!disposed) {
-            try { listener.call(signal, { type: 'abort', target: signal }); } catch {}
-          }
-        });
-        remove = () => { disposed = true; };
-      } else {
-        const onAbort = (ev) => {
-          if (disposed) return;
-          disposed = true;
-          listener.call(signal, ev);
-        };
-        signal.addEventListener('abort', onAbort, { once: true });
-        remove = () => {
-          if (disposed) return;
-          disposed = true;
-          try { signal.removeEventListener('abort', onAbort); } catch {}
-        };
-      }
-      return { [Symbol.dispose]: remove };
-    };
-    builtins.events.addAbortListener = addAbortListener;
-    if (builtins.events.EventEmitter) builtins.events.EventEmitter.addAbortListener = addAbortListener;
-    if (builtins['node:events'] && builtins['node:events'] !== builtins.events) {
-      builtins['node:events'].addAbortListener = addAbortListener;
-    }
-  }
-
   // URL.createObjectURL / URL.revokeObjectURL / buffer.resolveObjectURL
   if (typeof globalThis.URL === 'function' && builtins.crypto) {
     const objectURLStore = new Map();
