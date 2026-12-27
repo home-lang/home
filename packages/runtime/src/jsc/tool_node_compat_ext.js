@@ -11271,10 +11271,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       let opts = {};
       let stages = args.slice();
       if (Array.isArray(stages[0])) {
-        if (stages.length > 1 && stages[1] && typeof stages[1] === 'object') opts = stages[1];
+        if (stages.length > 1 && stages[1] !== undefined) {
+          if (stages[1] === null || typeof stages[1] !== 'object') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+          }
+          opts = stages[1];
+        }
         stages = stages[0].slice();
       } else if (stages.length > 1 && isPipelineOptionsObj(stages[stages.length - 1])) {
         opts = stages.pop();
+      }
+      if (opts && opts.end !== undefined && typeof opts.end !== 'boolean') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.end" property must be of type boolean.', TypeError);
       }
       const signal = opts && opts.signal;
       if (signal !== undefined && (signal === null || typeof signal !== 'object' || typeof signal.aborted !== 'boolean' || typeof signal.addEventListener !== 'function')) {
@@ -11289,8 +11297,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (stages.length === 1) {
         const single = stages[0];
         if (typeof single === 'function') {
-          await single();
-          return;
+          return await single({ signal });
         }
         const d = (single instanceof stream.Stream) ? single : Duplex.from(single);
         if (typeof d.resume === 'function' && d.readable !== false) d.resume();
@@ -12607,29 +12614,53 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       };
     }
 
-    // 21c. fs.statfs, fs.statfsSync, fs.promises.statfs
+    // 21c. fs.StatFs, fs.statfs, fs.statfsSync, fs.promises.statfs
+    class StatFs {
+      constructor(type, bsize, blocks, bfree, bavail, files, ffree) {
+        this.type = type;
+        this.bsize = bsize;
+        this.blocks = blocks;
+        this.bfree = bfree;
+        this.bavail = bavail;
+        this.files = files;
+        this.ffree = ffree;
+      }
+    }
+    fsMod.StatFs = StatFs;
+    if (builtins['node:fs']) builtins['node:fs'].StatFs = StatFs;
+    function validateStatFsOpts(options) {
+      if (options === undefined) return false;
+      if (options === null || typeof options !== 'object') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+      }
+      if (options.bigint !== undefined && typeof options.bigint !== 'boolean') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.bigint" property must be of type boolean.', TypeError);
+      }
+      return Boolean(options.bigint);
+    }
     function makeStatFsObj(bigint) {
       const conv = bigint ? (n) => BigInt(n) : (n) => n;
-      return {
-        type: conv(0x61706673),
-        bsize: conv(4096),
-        blocks: conv(100000000),
-        bfree: conv(10000000),
-        bavail: conv(10000000),
-        files: conv(100000000),
-        ffree: conv(50000000),
-      };
+      return new StatFs(
+        conv(0x61706673),
+        conv(4096),
+        conv(100000000),
+        conv(10000000),
+        conv(10000000),
+        conv(100000000),
+        conv(50000000),
+      );
     }
     fsMod.statfsSync = function statfsSync(targetPath, options) {
       const p = normalizeFsPath(targetPath);
+      const isBigint = validateStatFsOpts(options);
       fsMod.statSync(p);
-      return makeStatFsObj(Boolean(options && options.bigint));
+      return makeStatFsObj(isBigint);
     };
     fsMod.statfs = function statfs(targetPath, options, cb) {
       if (typeof options === 'function') { cb = options; options = undefined; }
       if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
       const p = normalizeFsPath(targetPath);
-      const isBigint = Boolean(options && options.bigint);
+      const isBigint = validateStatFsOpts(options);
       setImmediate(() => {
         try {
           fsMod.statSync(p);

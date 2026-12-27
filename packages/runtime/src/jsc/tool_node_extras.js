@@ -7793,13 +7793,27 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       }
     }
 
-    class DiffieHellmanGroupImpl extends DiffieHellmanImpl {
+    class DiffieHellmanGroupImpl {
       constructor(name) {
         if (typeof name !== 'string') argError('ERR_INVALID_ARG_TYPE', 'The "name" argument must be of type string.');
         const hex = MODP_GROUPS[name];
         if (!hex) throw Object.assign(new Error('Unknown DH group'), { code: 'ERR_CRYPTO_UNKNOWN_DH_GROUP' });
-        super(Buffer.from(hex, 'hex'), undefined, 2);
+        this._primeBuf = Buffer.from(hex, 'hex');
+        this._prime = bytesToBigInt(this._primeBuf);
+        this._gen = 2n;
+        this._genBuf = Buffer.from([2]);
+        this._priv = null;
+        this._privBuf = null;
+        this._pub = null;
+        this._pubBuf = null;
+        this.verifyError = 0;
       }
+      generateKeys(encoding) { return DiffieHellmanImpl.prototype.generateKeys.call(this, encoding); }
+      computeSecret(otherPublicKey, inputEncoding, outputEncoding) { return DiffieHellmanImpl.prototype.computeSecret.call(this, otherPublicKey, inputEncoding, outputEncoding); }
+      getPrime(encoding) { return fmtDhOut(this._primeBuf, encoding); }
+      getGenerator(encoding) { return fmtDhOut(this._genBuf, encoding); }
+      getPublicKey(encoding) { return DiffieHellmanImpl.prototype.getPublicKey.call(this, encoding); }
+      getPrivateKey(encoding) { return DiffieHellmanImpl.prototype.getPrivateKey.call(this, encoding); }
     }
 
     function DiffieHellman(sizeOrKey, keyEncoding, generator, genEncoding) {
