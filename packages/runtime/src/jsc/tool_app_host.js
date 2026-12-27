@@ -1657,8 +1657,8 @@
       if (typeof enc === 'function') { cb = enc; enc = undefined; }
       if (closed || fd < 0) {
         const err = makeErrnoError('EPIPE', 'write');
-        if (cb) { cb(err); return false; }
-        if (pipe.listenerCount('error') > 0) { pipe.emit('error', err); return false; }
+        if (cb) { setImmediate(() => cb(err)); return false; }
+        if (pipe.listenerCount('error') > 0) { setImmediate(() => pipe.emit('error', err)); return false; }
         throw err;
       }
       const bytes = typeof chunk === 'string' ? BufferCtor.from(chunk, enc || 'utf8') : toUint8(chunk);

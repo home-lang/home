@@ -292,7 +292,7 @@ pub const Pool = struct {
                     if (request.mode != .run) {
                         const cells = try row(allocator, prepared);
                         for (cells) |cell| bytes += @sizeOf(Cell) + cell.value.len;
-                        if (bytes > 32 * 1024 * 1024 or rows.items.len >= 100000) return error.ResultLimit;
+                        if (bytes > 256 * 1024 * 1024 or rows.items.len >= 1_000_000) return error.ResultLimit;
                         try rows.append(allocator, cells);
                     }
                     if (request.op == .next or request.mode == .get) break;
