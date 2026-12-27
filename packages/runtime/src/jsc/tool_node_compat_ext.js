@@ -6471,6 +6471,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }
           this.emit('close');
         }
+        get [Symbol.toStringTag]() { return 'FileHandle'; }
         async [Symbol.asyncDispose]() { await this.close(); }
       }
       FileHandleCtor = FileHandle;
@@ -30751,7 +30752,37 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       };
     }
     globalThis.process.dlopen = function dlopen(mod, filename) {
+      if (globalThis.process && Array.isArray(globalThis.process.execArgv) && globalThis.process.execArgv.includes('--no-addons')) {
+        const err = new Error('Cannot load native addon because loading addons is disabled.');
+        err.code = 'ERR_DLOPEN_DISABLED';
+        throw err;
+      }
       const name = String(filename);
+      const fsApi = builtins.fs || builtins['node:fs'];
+      if (typeof filename === 'string' && fsApi && typeof fsApi.readFileSync === 'function') {
+        try {
+          const bytes = fsApi.readFileSync(filename);
+          const isElf = bytes.length >= 4 && bytes[0] === 0x7f && bytes[1] === 0x45 && bytes[2] === 0x4c && bytes[3] === 0x46;
+          const isMachO = bytes.length >= 4 && (
+            (bytes[0] === 0xcf && bytes[1] === 0xfa && bytes[2] === 0xed && bytes[3] === 0xfe) ||
+            (bytes[0] === 0xce && bytes[1] === 0xfa && bytes[2] === 0xed && bytes[3] === 0xfe) ||
+            (bytes[0] === 0xfe && bytes[1] === 0xed && bytes[2] === 0xfa && bytes[3] === 0xcf) ||
+            (bytes[0] === 0xca && bytes[1] === 0xfe && bytes[2] === 0xba && bytes[3] === 0xbe)
+          );
+          if (globalThis.process.platform === 'linux' && !isElf) {
+            const err = new Error(`${name}: ${bytes.length < 64 ? 'file too short' : 'invalid ELF header'}`);
+            err.code = 'ERR_DLOPEN_FAILED';
+            throw err;
+          }
+          if (globalThis.process.platform === 'darwin' && !isMachO) {
+            const err = new Error(`${name}: ${bytes.length < 4 ? 'file too short' : 'not a mach-o file'}`);
+            err.code = 'ERR_DLOPEN_FAILED';
+            throw err;
+          }
+        } catch (e) {
+          if (e && e.code === 'ERR_DLOPEN_FAILED') throw e;
+        }
+      }
       const err = new Error(`dlopen(${name}): native addons are not supported in this runtime`);
       err.code = 'ERR_DLOPEN_FAILED';
       throw err;

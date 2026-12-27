@@ -71,17 +71,20 @@
     }
     return ` Received type ${typeof value} (${String(value)})`;
   }
-  function moduleId(request) {
+  function moduleId(request, argName = 'id') {
     if (typeof request !== 'string') {
       const msg = isCompatMode()
-        ? `The "request" argument must be of type string.${formatInvalidRequestType(request)}`
+        ? `The "${argName}" argument must be of type string.${formatInvalidRequestType(request)}`
         : 'Module id must be a string';
       const error = new TypeError(msg);
       error.code = 'ERR_INVALID_ARG_TYPE';
       throw error;
     }
     if (request === '') {
-      const error = new TypeError('Module id must be a non-empty string');
+      const msg = isCompatMode()
+        ? `The argument '${argName}' must be a non-empty string. Received ''`
+        : 'Module id must be a non-empty string';
+      const error = new TypeError(msg);
       error.code = 'ERR_INVALID_ARG_VALUE';
       throw error;
     }
@@ -143,7 +146,7 @@
     return paths;
   };
   Module._resolveLookupPaths = function(request, parent) {
-    moduleId(request);
+    moduleId(request, 'request');
     if (isBuiltin(request)) return null;
     const isRelative = request === '.' || request === '..' ||
       request.startsWith('./') || request.startsWith('../') ||
@@ -272,7 +275,7 @@
   // Keep Node's hook signature; this host has no main-only symlink policy.
   // eslint-disable-next-line pickier/no-unused-vars
   Module._resolveFilename = function(request, parent, isMain, options) {
-    moduleId(request);
+    moduleId(request, 'request');
     if (isCompatMode() && options !== undefined && options !== null) {
       if (typeof options !== 'object') {
         const err = new TypeError(`The "options" argument must be of type object.${formatInvalidRequestType(options)}`);
@@ -1305,7 +1308,7 @@
     if (isCompatMode() && Module._extensions) {
       const regExt = findLongestRegisteredExtension(filename);
       const handler = Module._extensions[regExt];
-      const isMatchingDefault = Boolean(handler && (
+      const isMatchingDefault = Boolean(handler && regExt !== '.node' && (
         handler.__homeDefaultExt === regExt ||
         (handler.__homeDefaultExt === '.ts' && (regExt === '.ts' || regExt === '.cts' || regExt === '.mjs' || regExt === '.mts'))
       ));

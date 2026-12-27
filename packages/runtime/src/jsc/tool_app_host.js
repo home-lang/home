@@ -4273,6 +4273,12 @@
     }
     if (typeof processExecve === 'function') {
       process.execve = function execve(file, args, env) {
+        const wt = builtins['node:worker_threads'] || builtins.worker_threads;
+        if ((wt && wt.isMainThread === false) || (process.env && process.env.HOME_WORKER_THREAD_ID)) {
+          const err = new TypeError('process.execve is not supported in workers');
+          err.code = 'ERR_WORKER_UNSUPPORTED_OPERATION';
+          throw err;
+        }
         if (typeof file !== 'string' || file.length === 0) {
           const err = new TypeError('The "file" argument must be a non-empty string');
           err.code = 'ERR_INVALID_ARG_TYPE';
