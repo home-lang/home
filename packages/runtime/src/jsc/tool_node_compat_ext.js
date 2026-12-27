@@ -15544,7 +15544,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
     const DNS_QTYPES = {
       A: 1, NS: 2, CNAME: 5, SOA: 6, PTR: 12, MX: 15, TXT: 16,
-      AAAA: 28, SRV: 33, NAPTR: 35, ANY: 255, CAA: 257,
+      AAAA: 28, SRV: 33, NAPTR: 35, TLSA: 52, ANY: 255, CAA: 257,
     };
     let nextDnsTxId = 0x1234;
     function encodeDnsQuery(hostname, rrtype) {
@@ -25350,6 +25350,26 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   }
 
     if (builtins.dns) {
+      if (typeof builtins.dns.lookup === 'function' && !builtins.dns.lookup[Symbol.for('nodejs.util.promisify.custom')]) {
+        try {
+          Object.defineProperty(builtins.dns.lookup, Symbol.for('nodejs.util.promisify.custom'), {
+            value: builtins.dns.promises.lookup,
+            configurable: true,
+            writable: true,
+            enumerable: false,
+          });
+        } catch {}
+      }
+      if (typeof builtins.dns.lookupService === 'function' && !builtins.dns.lookupService[Symbol.for('nodejs.util.promisify.custom')]) {
+        try {
+          Object.defineProperty(builtins.dns.lookupService, Symbol.for('nodejs.util.promisify.custom'), {
+            value: builtins.dns.promises.lookupService,
+            configurable: true,
+            writable: true,
+            enumerable: false,
+          });
+        } catch {}
+      }
       if (typeof builtins.dns.resolveTlsa !== 'function') {
         builtins.dns.resolveTlsa = function resolveTlsa(hostname, cb) {
           if (typeof hostname !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "hostname" argument must be of type string.', TypeError);
