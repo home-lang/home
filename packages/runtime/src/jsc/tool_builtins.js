@@ -2770,6 +2770,7 @@
           catch { return this[kSqliteSql]; }
         }
         run(...params) {
+          if (!this[kSqliteDb] || !this[kSqliteDb].isOpen) throw new Error('database is not open');
           const args = prepareSqliteArgs(params, this[kSqliteOpts].allowBareNamedParameters, this[kSqliteOpts].allowUnknownNamedParameters);
           const res = this[kSqliteStmt].run(...args);
           const big = this[kSqliteOpts].readBigInts;
@@ -2779,6 +2780,7 @@
           };
         }
         get(...params) {
+          if (!this[kSqliteDb] || !this[kSqliteDb].isOpen) throw new Error('database is not open');
           const args = prepareSqliteArgs(params, this[kSqliteOpts].allowBareNamedParameters, this[kSqliteOpts].allowUnknownNamedParameters);
           if (this[kSqliteOpts].returnArrays) {
             const rows = this[kSqliteStmt].values(...args);
@@ -2788,6 +2790,7 @@
           return row === null || row === undefined ? undefined : toNullProtoRow(row);
         }
         all(...params) {
+          if (!this[kSqliteDb] || !this[kSqliteDb].isOpen) throw new Error('database is not open');
           const args = prepareSqliteArgs(params, this[kSqliteOpts].allowBareNamedParameters, this[kSqliteOpts].allowUnknownNamedParameters);
           if (this[kSqliteOpts].returnArrays) {
             return this[kSqliteStmt].values(...args);
@@ -2796,6 +2799,7 @@
           return rows.map(toNullProtoRow);
         }
         *iterate(...params) {
+          if (!this[kSqliteDb] || !this[kSqliteDb].isOpen) throw new Error('database is not open');
           const args = prepareSqliteArgs(params, this[kSqliteOpts].allowBareNamedParameters, this[kSqliteOpts].allowUnknownNamedParameters);
           if (this[kSqliteOpts].returnArrays) {
             const rows = this[kSqliteStmt].values(...args);
@@ -2836,6 +2840,23 @@
             throw sqliteTypeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.');
           }
           const opts = options || {};
+          for (const boolKey of [
+            'open', 'readOnly', 'enableForeignKeyConstraints', 'readBigInts',
+            'returnArrays', 'allowBareNamedParameters', 'allowUnknownNamedParameters',
+            'enableDoubleQuotedStringLiterals', 'defensive', 'allowExtension',
+          ]) {
+            if (opts[boolKey] !== undefined && typeof opts[boolKey] !== 'boolean') {
+              throw sqliteTypeErr('ERR_INVALID_ARG_TYPE', `The "options.${boolKey}" property must be of type boolean.`);
+            }
+          }
+          if (opts.timeout !== undefined) {
+            if (typeof opts.timeout !== 'number') {
+              throw sqliteTypeErr('ERR_INVALID_ARG_TYPE', 'The "options.timeout" property must be of type number.');
+            }
+            if (!Number.isInteger(opts.timeout) || opts.timeout < 0) {
+              throw Object.assign(new RangeError('The value of "options.timeout" is out of range.'), { code: 'ERR_OUT_OF_RANGE' });
+            }
+          }
           this[kSqliteLoc] = loc;
           this[kSqliteOpts] = {
             open: opts.open !== false,
@@ -2845,6 +2866,7 @@
             returnArrays: Boolean(opts.returnArrays),
             allowBareNamedParameters: opts.allowBareNamedParameters !== false,
             allowUnknownNamedParameters: Boolean(opts.allowUnknownNamedParameters),
+            allowExtension: Boolean(opts.allowExtension),
             timeout: typeof opts.timeout === 'number' ? opts.timeout : 0,
           };
           this[kSqliteDb] = null;
@@ -2896,6 +2918,73 @@
           if (typeof sql !== 'string') throw sqliteTypeErr('ERR_INVALID_ARG_TYPE', 'The "sql" argument must be of type string.');
           const rawStmt = this[kSqliteDb].prepare(sql);
           return new StatementSync(kSqliteSecret, this, rawStmt, sql, this[kSqliteOpts]);
+        }
+        enableLoadExtension(allow) {
+          if (!this[kSqliteOpen]) throw new Error('database is not open');
+          if (typeof allow !== 'boolean') {
+            throw sqliteTypeErr('ERR_INVALID_ARG_TYPE', 'The "allow" argument must be of type boolean.');
+          }
+          if (allow && !this[kSqliteOpts].allowExtension) {
+            throw Object.assign(new Error('Cannot enable extension loading because allowExtension option was not set'), { code: 'ERR_INVALID_STATE' });
+          }
+          this[kSqliteOpts].allowExtension = allow;
+        }
+        loadExtension(pathArg, entryPoint) {
+          if (!this[kSqliteOpen]) throw new Error('database is not open');
+          if (typeof pathArg !== 'string') {
+            throw sqliteTypeErr('ERR_INVALID_ARG_TYPE', 'The "path" argument must be of type string.');
+          }
+          if (entryPoint !== undefined && typeof entryPoint !== 'string') {
+            throw sqliteTypeErr('ERR_INVALID_ARG_TYPE', 'The "entryPoint" argument must be of type string.');
+          }
+          if (!this[kSqliteOpts].allowExtension) {
+            throw Object.assign(new Error('Extension loading is not allowed'), { code: 'ERR_INVALID_STATE' });
+          }
+          if (typeof this[kSqliteDb].loadExtension === 'function') {
+            this[kSqliteDb].loadExtension(pathArg, entryPoint);
+          } else {
+            throw new Error('SQLite loadExtension is not supported in this build');
+          }
+        }
+        setAuthorizer(cb) {
+          if (!this[kSqliteOpen]) throw new Error('database is not open');
+          if (cb !== null && typeof cb !== 'function') {
+            throw sqliteTypeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function or null.');
+          }
+          this._authorizer = cb;
+        }
+        function(name, optionsOrFn, maybeFn) {
+          if (!this[kSqliteOpen]) throw new Error('database is not open');
+          if (typeof name !== 'string') throw sqliteTypeErr('ERR_INVALID_ARG_TYPE', 'The "name" argument must be of type string.');
+          const fn = typeof optionsOrFn === 'function' ? optionsOrFn : maybeFn;
+          const opts = typeof optionsOrFn === 'function' ? {} : optionsOrFn;
+          if (opts !== undefined && (typeof opts !== 'object' || opts === null)) {
+            throw sqliteTypeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.');
+          }
+          if (typeof fn !== 'function') throw sqliteTypeErr('ERR_INVALID_ARG_TYPE', 'The "function" argument must be of type function.');
+          if (typeof this[kSqliteDb].function === 'function') {
+            this[kSqliteDb].function(name, opts, fn);
+          } else {
+            throw new Error('SQLite custom functions are not supported by the underlying driver');
+          }
+        }
+        aggregate(name, options) {
+          if (!this[kSqliteOpen]) throw new Error('database is not open');
+          if (typeof name !== 'string') throw sqliteTypeErr('ERR_INVALID_ARG_TYPE', 'The "name" argument must be of type string.');
+          if (typeof options !== 'object' || options === null) {
+            throw sqliteTypeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.');
+          }
+          if (typeof options.step !== 'function') {
+            throw sqliteTypeErr('ERR_INVALID_ARG_TYPE', 'The "options.step" property must be of type function.');
+          }
+          if (options.result !== undefined && typeof options.result !== 'function') {
+            throw sqliteTypeErr('ERR_INVALID_ARG_TYPE', 'The "options.result" property must be of type function.');
+          }
+          if (typeof this[kSqliteDb].aggregate === 'function') {
+            this[kSqliteDb].aggregate(name, options);
+          } else {
+            throw new Error('SQLite custom aggregates are not supported by the underlying driver');
+          }
         }
         createTagStore(maxSize = 1000) {
           if (!Number.isInteger(maxSize) || maxSize < 0) {

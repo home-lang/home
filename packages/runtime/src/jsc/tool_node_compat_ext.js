@@ -25134,8 +25134,37 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (opts.version !== 'preview1' && opts.version !== 'unstable') {
           throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'options.version' is invalid. Received '${opts.version}'`, TypeError);
         }
+        if (opts.args !== undefined) {
+          if (!Array.isArray(opts.args)) {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.args" property must be an instance of Array.', TypeError);
+          }
+          for (let i = 0; i < opts.args.length; i++) {
+            if (typeof opts.args[i] !== 'string') {
+              throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.args[${i}]" property must be of type string.`, TypeError);
+            }
+          }
+        }
+        if (opts.env !== undefined && (typeof opts.env !== 'object' || opts.env === null)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.env" property must be of type object.', TypeError);
+        }
+        if (opts.preopens !== undefined && (typeof opts.preopens !== 'object' || opts.preopens === null)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.preopens" property must be of type object.', TypeError);
+        }
+        if (opts.returnOnExit !== undefined && typeof opts.returnOnExit !== 'boolean') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.returnOnExit" property must be of type boolean.', TypeError);
+        }
+        for (const fdKey of ['stdin', 'stdout', 'stderr']) {
+          if (opts[fdKey] !== undefined) {
+            if (typeof opts[fdKey] !== 'number') {
+              throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.${fdKey}" property must be of type number.`, TypeError);
+            }
+            if (!Number.isInteger(opts[fdKey]) || opts[fdKey] < 0 || opts[fdKey] > 0x7fffffff) {
+              throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.${fdKey}" is out of range.`, RangeError);
+            }
+          }
+        }
         this._version = opts.version;
-        this._args = Array.isArray(opts.args) ? opts.args.map(String) : [];
+        this._args = Array.isArray(opts.args) ? opts.args.slice() : [];
         this._env = [];
         if (opts.env && typeof opts.env === 'object') {
           for (const [k, v] of Object.entries(opts.env)) {
@@ -25146,7 +25175,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (opts.preopens && typeof opts.preopens === 'object') {
           let fd = 3;
           for (const [guest, host] of Object.entries(opts.preopens)) {
-            this._preopens.push({ fd: fd++, guest: String(guest), host: String(host) });
+            if (typeof host !== 'string') {
+              throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.preopens['${guest}']" property must be of type string.`, TypeError);
+            }
+            this._preopens.push({ fd: fd++, guest: String(guest), host });
           }
         }
         this._returnOnExit = opts.returnOnExit !== false;
@@ -25312,9 +25344,36 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             return WASI_ESUCCESS;
           },
           fd_seek() { return WASI_ENOSYS; },
+          fd_tell() { return WASI_ENOSYS; },
+          fd_advise() { return WASI_ESUCCESS; },
+          fd_allocate() { return WASI_ENOSYS; },
+          fd_fdstat_set_flags() { return WASI_ENOSYS; },
+          fd_fdstat_set_rights() { return WASI_ENOSYS; },
+          fd_filestat_get() { return WASI_ENOSYS; },
+          fd_filestat_set_size() { return WASI_ENOSYS; },
+          fd_filestat_set_times() { return WASI_ENOSYS; },
+          fd_pread() { return WASI_ENOSYS; },
+          fd_pwrite() { return WASI_ENOSYS; },
+          fd_readdir() { return WASI_ENOSYS; },
+          fd_renumber() { return WASI_ENOSYS; },
           fd_sync() { return WASI_ESUCCESS; },
           fd_datasync() { return WASI_ESUCCESS; },
+          path_create_directory() { return WASI_ENOSYS; },
+          path_filestat_get() { return WASI_ENOSYS; },
+          path_filestat_set_times() { return WASI_ENOSYS; },
+          path_link() { return WASI_ENOSYS; },
+          path_open() { return WASI_ENOSYS; },
+          path_readlink() { return WASI_ENOSYS; },
+          path_remove_directory() { return WASI_ENOSYS; },
+          path_rename() { return WASI_ENOSYS; },
+          path_symlink() { return WASI_ENOSYS; },
+          path_unlink_file() { return WASI_ENOSYS; },
           poll_oneoff() { return WASI_ENOSYS; },
+          proc_raise() { return WASI_ENOSYS; },
+          sock_accept() { return WASI_ENOSYS; },
+          sock_recv() { return WASI_ENOSYS; },
+          sock_send() { return WASI_ENOSYS; },
+          sock_shutdown() { return WASI_ENOSYS; },
           proc_exit(code) {
             const exitCode = Number(code) | 0;
             if (self._returnOnExit) {
@@ -25338,8 +25397,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (!instance || typeof instance !== 'object' || !instance.exports) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "instance" argument must be an instance of WebAssembly.Instance.', TypeError);
         }
-        if (!instance.exports.memory) throw new TypeError('WASI instance must export memory');
-        if (typeof instance.exports._start !== 'function') throw new TypeError('WASI instance must export _start function');
+        if (!instance.exports.memory || (typeof WebAssembly !== 'undefined' && typeof WebAssembly.Memory === 'function' && !(instance.exports.memory instanceof WebAssembly.Memory))) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "instance.exports.memory" property must be an instance of WebAssembly.Memory.', TypeError);
+        }
+        if (typeof instance.exports._start !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "instance.exports._start" property must be of type function.', TypeError);
+        }
+        if (instance.exports._initialize !== undefined) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "instance.exports._initialize" property must be undefined.', TypeError);
+        }
         this._started = true;
         this._memory = instance.exports.memory;
         try {
@@ -25355,7 +25421,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (!instance || typeof instance !== 'object' || !instance.exports) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "instance" argument must be an instance of WebAssembly.Instance.', TypeError);
         }
-        if (!instance.exports.memory) throw new TypeError('WASI instance must export memory');
+        if (!instance.exports.memory || (typeof WebAssembly !== 'undefined' && typeof WebAssembly.Memory === 'function' && !(instance.exports.memory instanceof WebAssembly.Memory))) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "instance.exports.memory" property must be an instance of WebAssembly.Memory.', TypeError);
+        }
+        if (instance.exports._start !== undefined) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "instance.exports._start" property must be undefined.', TypeError);
+        }
+        if (instance.exports._initialize !== undefined && typeof instance.exports._initialize !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "instance.exports._initialize" property must be of type function.', TypeError);
+        }
         this._started = true;
         this._memory = instance.exports.memory;
         if (typeof instance.exports._initialize === 'function') {

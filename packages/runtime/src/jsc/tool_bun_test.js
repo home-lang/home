@@ -1308,6 +1308,243 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
   };
 
   // node:test compatibility adapter (active in test mode).
+  const nodeMockDisposers = [];
+  function createNodeMockTracker(localDisposers) {
+    const disposers = localDisposers || nodeMockDisposers;
+    const track = (restoreFn) => {
+      disposers.push(restoreFn);
+      return restoreFn;
+    };
+    const timers = {
+      enable(opts) {
+        const nowOpt = opts && opts.now !== undefined ? opts.now : undefined;
+        jestApi.useFakeTimers(nowOpt !== undefined ? { now: nowOpt } : undefined);
+      },
+      reset() { jestApi.useRealTimers(); },
+      tick(ms) { jestApi.advanceTimersByTime(ms); },
+      runAll() { jestApi.runAllTimers(); },
+      setTime(now) { jestApi.setSystemTime(now); },
+    };
+    if (typeof Symbol.dispose === 'symbol') {
+      timers[Symbol.dispose] = () => timers.reset();
+    }
+    const mockObj = {
+      fn(original, implementation, options) {
+        const impl = typeof original === 'function'
+          ? (typeof implementation === 'function' ? implementation : original)
+          : (typeof implementation === 'function' ? implementation : undefined);
+        const fn = wrappedMock(impl);
+        const calls = [];
+        const wrapped = function(...args) {
+          let result;
+          let error;
+          try {
+            result = fn.apply(this, args);
+          } catch (e) {
+            error = e;
+          }
+          calls.push({ arguments: args, error, result, stack: new Error(), target: new.target, this: this });
+          if (error !== undefined) throw error;
+          return result;
+        };
+        wrapped.mock = {
+          get calls() { return calls; },
+          callCount() { return calls.length; },
+          mockImplementation(next) { fn.mockImplementation(next); },
+          mockImplementationOnce(next) { fn.mockImplementationOnce(next); },
+          resetCalls() { calls.length = 0; fn.mockClear(); },
+          restore() { fn.mockRestore(); },
+        };
+        if (options && typeof options.times === 'number') {
+          let left = options.times;
+          const origFn = original;
+          fn.mockImplementation(function(...a) {
+            if (left > 0) { left--; return typeof implementation === 'function' ? implementation.apply(this, a) : undefined; }
+            return typeof origFn === 'function' ? origFn.apply(this, a) : undefined;
+          });
+        }
+        track(() => wrapped.mock.restore());
+        return wrapped;
+      },
+      method(obj, methodName, implementation, options) {
+        if ((typeof obj !== 'object' && typeof obj !== 'function') || obj === null) {
+          throw Object.assign(new TypeError('The "object" argument must be of type object or function.'), { code: 'ERR_INVALID_ARG_TYPE' });
+        }
+        const desc = Object.getOwnPropertyDescriptor(obj, methodName);
+        const orig = obj[methodName];
+        if (options && options.getter) return mockObj.getter(obj, methodName, implementation);
+        if (options && options.setter) return mockObj.setter(obj, methodName, implementation);
+        const mocked = mockObj.fn(typeof orig === 'function' ? orig : undefined, implementation, options);
+        const restore = () => {
+          if (desc) Object.defineProperty(obj, methodName, desc);
+          else delete obj[methodName];
+        };
+        mocked.mock.restore = restore;
+        obj[methodName] = mocked;
+        track(restore);
+        return mocked;
+      },
+      getter(obj, prop, implementation) {
+        if ((typeof obj !== 'object' && typeof obj !== 'function') || obj === null) {
+          throw Object.assign(new TypeError('The "object" argument must be of type object or function.'), { code: 'ERR_INVALID_ARG_TYPE' });
+        }
+        const desc = Object.getOwnPropertyDescriptor(obj, prop);
+        const origGet = desc && desc.get;
+        const mocked = mockObj.fn(origGet, implementation);
+        const restore = () => {
+          if (desc) Object.defineProperty(obj, prop, desc);
+          else delete obj[prop];
+        };
+        mocked.mock.restore = restore;
+        Object.defineProperty(obj, prop, { get: mocked, set: desc && desc.set, configurable: true, enumerable: desc ? desc.enumerable : true });
+        track(restore);
+        return mocked;
+      },
+      setter(obj, prop, implementation) {
+        if ((typeof obj !== 'object' && typeof obj !== 'function') || obj === null) {
+          throw Object.assign(new TypeError('The "object" argument must be of type object or function.'), { code: 'ERR_INVALID_ARG_TYPE' });
+        }
+        const desc = Object.getOwnPropertyDescriptor(obj, prop);
+        const origSet = desc && desc.set;
+        const mocked = mockObj.fn(origSet, implementation);
+        const restore = () => {
+          if (desc) Object.defineProperty(obj, prop, desc);
+          else delete obj[prop];
+        };
+        mocked.mock.restore = restore;
+        Object.defineProperty(obj, prop, { get: desc && desc.get, set: mocked, configurable: true, enumerable: desc ? desc.enumerable : true });
+        track(restore);
+        return mocked;
+      },
+      property(obj, prop, value) {
+        if ((typeof obj !== 'object' && typeof obj !== 'function') || obj === null) {
+          throw Object.assign(new TypeError('The "object" argument must be of type object or function.'), { code: 'ERR_INVALID_ARG_TYPE' });
+        }
+        const desc = Object.getOwnPropertyDescriptor(obj, prop);
+        let accessCount = 0;
+        let current = arguments.length >= 3 ? value : (desc && 'value' in desc ? desc.value : obj[prop]);
+        const restore = () => {
+          if (desc) Object.defineProperty(obj, prop, desc);
+          else delete obj[prop];
+        };
+        Object.defineProperty(obj, prop, {
+          configurable: true,
+          enumerable: desc ? desc.enumerable : true,
+          get() { accessCount++; return current; },
+          set(v) { current = v; },
+        });
+        track(restore);
+        return {
+          mock: {
+            accessCount() { return accessCount; },
+            mockImplementation(v) { current = v; },
+            mockImplementationOnce(v) { current = v; },
+            resetAccesses() { accessCount = 0; },
+            restore,
+          },
+        };
+      },
+      timers,
+      restoreAll() {
+        while (disposers.length > 0) {
+          try { disposers.pop()(); } catch {}
+        }
+        wrappedMock.restore();
+      },
+      reset() {
+        mockObj.restoreAll();
+        jestApi.resetAllMocks();
+        timers.reset();
+      },
+    };
+    return mockObj;
+  }
+
+  function buildNodeTestContext(name, parentFullName, localDisposers) {
+    const fullName = parentFullName ? `${parentFullName} > ${name}` : String(name);
+    const ac = typeof AbortController === 'function' ? new AbortController() : null;
+    const afterHooks = [];
+    const beforeEachHooks = [];
+    const afterEachHooks = [];
+    let planned = null;
+    let actualSubtestsOrAsserts = 0;
+    const ctxMock = createNodeMockTracker(localDisposers);
+    const baseAssert = typeof require === 'function' ? (() => { try { return require('node:assert'); } catch { return null; } })() : null;
+    const ctxAssert = baseAssert ? Object.create(baseAssert) : {};
+    if (baseAssert) {
+      for (const k of Object.keys(baseAssert)) {
+        if (typeof baseAssert[k] === 'function') {
+          ctxAssert[k] = function(...args) {
+            actualSubtestsOrAsserts++;
+            return baseAssert[k].apply(this, args);
+          };
+        }
+      }
+    }
+    const ctx = {
+      name: String(name),
+      fullName,
+      filePath: undefined,
+      signal: ac ? ac.signal : undefined,
+      assert: ctxAssert,
+      plan(count) {
+        if (typeof count !== 'number' || !Number.isInteger(count) || count < 0) {
+          throw Object.assign(new RangeError('The value of "count" is out of range.'), { code: 'ERR_OUT_OF_RANGE' });
+        }
+        planned = count;
+      },
+      skip() {},
+      todo() {},
+      diagnostic() {},
+      before(fn) { if (typeof fn === 'function') fn(); },
+      after(fn) { if (typeof fn === 'function') afterHooks.push(fn); },
+      beforeEach(fn) { if (typeof fn === 'function') beforeEachHooks.push(fn); },
+      afterEach(fn) { if (typeof fn === 'function') afterEachHooks.push(fn); },
+      mock: ctxMock,
+      async test(subName, subOptsOrFn, subMaybeFn) {
+        let subFn = typeof subOptsOrFn === 'function' ? subOptsOrFn : subMaybeFn;
+        const subOpts = typeof subOptsOrFn === 'object' && subOptsOrFn !== null ? subOptsOrFn : {};
+        if (typeof subName === 'function') { subFn = subName; subName = subFn.name || 'anonymous'; }
+        actualSubtestsOrAsserts++;
+        if (subOpts.skip || subOpts.todo || typeof subFn !== 'function') return;
+        const subDisposers = [];
+        const sub = buildNodeTestContext(String(subName), fullName, subDisposers);
+        try {
+          for (const h of beforeEachHooks) await h(sub.ctx);
+          if (subFn.length >= 2) {
+            await new Promise((resolve, reject) => {
+              const done = err => err ? reject(err) : resolve();
+              try {
+                const r = subFn(sub.ctx, done);
+                if (r && typeof r.then === 'function') r.then(() => done(), done);
+              } catch (e) { done(e); }
+            });
+          } else {
+            await subFn(sub.ctx);
+          }
+          await sub.finish();
+        } finally {
+          for (const h of afterEachHooks) { try { await h(sub.ctx); } catch {} }
+          sub.cleanup();
+        }
+      },
+    };
+    const finish = async () => {
+      while (afterHooks.length > 0) {
+        const h = afterHooks.pop();
+        await h(ctx);
+      }
+      if (planned !== null && actualSubtestsOrAsserts !== planned) {
+        throw new Error(`test plan !== count (${planned} !== ${actualSubtestsOrAsserts})`);
+      }
+    };
+    const cleanup = () => {
+      try { ctxMock.restoreAll(); } catch {}
+      if (ac) { try { ac.abort(); } catch {} }
+    };
+    return { ctx, finish, cleanup };
+  }
+
   function nodeTest(name, optsOrFn, maybeFn) {
     let fn = typeof optsOrFn === 'function' ? optsOrFn : maybeFn;
     const opts = typeof optsOrFn === 'object' && optsOrFn !== null ? optsOrFn : {};
@@ -1317,46 +1554,65 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
       return Promise.resolve();
     }
     const runner = async () => {
-      const ctx = {
-        name: String(name),
-        skip() {},
-        todo() {},
-        diagnostic() {},
-        mock: { fn: wrappedMock, method: baseMocks.spyOn },
-        async test(subName, subOptsOrFn, subMaybeFn) {
-          const subFn = typeof subOptsOrFn === 'function' ? subOptsOrFn : subMaybeFn;
-          const subOpts = typeof subOptsOrFn === 'object' && subOptsOrFn !== null ? subOptsOrFn : {};
-          if (subOpts.skip || subOpts.todo || typeof subFn !== 'function') return;
-          await subFn(ctx);
-        },
-      };
-      if (fn.length >= 2) {
-        await new Promise((resolve, reject) => {
-          const done = err => err ? reject(err) : resolve();
-          try {
-            const r = fn(ctx, done);
-            if (r && typeof r.then === 'function') r.then(() => done(), done);
-          } catch (e) { done(e); }
-        });
-      } else {
-        await fn(ctx);
+      const localDisposers = [];
+      const built = buildNodeTestContext(String(name), '', localDisposers);
+      try {
+        if (fn.length >= 2) {
+          await new Promise((resolve, reject) => {
+            const done = err => err ? reject(err) : resolve();
+            try {
+              const r = fn(built.ctx, done);
+              if (r && typeof r.then === 'function') r.then(() => done(), done);
+            } catch (e) { done(e); }
+          });
+        } else {
+          await fn(built.ctx);
+        }
+        await built.finish();
+      } finally {
+        built.cleanup();
       }
     };
     if (opts.only) test.only(String(name), runner);
     else test(String(name), runner);
     return Promise.resolve();
   }
+  const nodeDescribe = function nodeDescribe(name, optsOrFn, maybeFn) {
+    let fn = typeof optsOrFn === 'function' ? optsOrFn : maybeFn;
+    const opts = typeof optsOrFn === 'object' && optsOrFn !== null ? optsOrFn : {};
+    if (typeof name === 'function') { fn = name; name = fn.name || 'anonymous'; }
+    if (opts.skip || opts.todo || typeof fn !== 'function') {
+      return describe.skip(String(name), () => {});
+    }
+    if (opts.only) return describe.only(String(name), fn);
+    return describe(String(name), fn);
+  };
+  nodeDescribe.skip = (name, fn) => describe.skip(String(name), typeof fn === 'function' ? fn : () => {});
+  nodeDescribe.only = (name, fn) => describe.only(String(name), typeof fn === 'function' ? fn : () => {});
+  nodeDescribe.todo = (name) => describe.skip(String(name), () => {});
+
   nodeTest.skip = test.skip;
   nodeTest.only = test.only;
   nodeTest.todo = test.todo;
-  nodeTest.describe = describe;
-  nodeTest.suite = describe;
+  nodeTest.describe = nodeDescribe;
+  nodeTest.suite = nodeDescribe;
   nodeTest.it = nodeTest;
   nodeTest.before = beforeAll;
   nodeTest.after = afterAll;
   nodeTest.beforeEach = beforeEach;
   nodeTest.afterEach = afterEach;
-  nodeTest.mock = { fn: wrappedMock, method: baseMocks.spyOn, restoreAll: wrappedMock.restore };
+  nodeTest.mock = createNodeMockTracker(nodeMockDisposers);
+  nodeTest.run = function run() {
+    const events = [];
+    return {
+      on() { return this; },
+      once() { return this; },
+      off() { return this; },
+      pipe(dest) { return dest; },
+      compose(tr) { return typeof tr === 'function' ? tr(this) : this; },
+      async *[Symbol.asyncIterator]() { for (const e of events) yield e; },
+    };
+  };
   nodeTest.test = nodeTest;
   nodeTest.default = nodeTest;
 
