@@ -5303,12 +5303,14 @@ const FnBuilder = struct {
                         }
                         if (std.mem.eql(u8, oname, "querystring") and lowered_args.items.len >= 1) {
                             if (std.mem.eql(u8, mname, "escape")) {
-                                const sp = try self.f.emitCallArgs(&.{lowered_args.items[0]});
-                                return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_string_t, .symbol = try self.f.internSymbol("__home_rt_encode_uri_component"), .args_start = sp.start, .args_len = sp.len });
+                                const c1 = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 1 });
+                                const sp = try self.f.emitCallArgs(&.{ lowered_args.items[0], c1 });
+                                return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_string_t, .symbol = try self.f.internSymbol("__home_rt_uri_encode"), .args_start = sp.start, .args_len = sp.len });
                             }
                             if (std.mem.eql(u8, mname, "unescape")) {
-                                const sp = try self.f.emitCallArgs(&.{lowered_args.items[0]});
-                                return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_string_t, .symbol = try self.f.internSymbol("__home_rt_decode_uri_component"), .args_start = sp.start, .args_len = sp.len });
+                                const c1 = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 1 });
+                                const sp = try self.f.emitCallArgs(&.{ lowered_args.items[0], c1 });
+                                return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_string_t, .symbol = try self.f.internSymbol("__home_rt_uri_decode"), .args_start = sp.start, .args_len = sp.len });
                             }
                         }
                         if (std.mem.eql(u8, oname, "assert")) {
