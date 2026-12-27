@@ -15102,13 +15102,14 @@ pub const Parser = struct {
                 // TS1268, and branded string aliases are accepted.
                 return true;
             },
-            .template_literal_type => return true,
+            .template_literal_type, .typeof_type, .indexed_access_type, .conditional_type => return true,
             // Unions/intersections of valid key types are themselves
             // valid index-key types (`[k: string | number]`,
-            // `[k: `${string}x` & `${string}y`]`). tsc's grammar check
-            // (`checkGrammarIndexSignature`) recurses into the
-            // constituents and only reports TS1268 when one is invalid.
-            // Empty member lists fall back to invalid.
+            // `[k: `${string}x` & `${string}y`]`, `[k: symbol & { __brand: true }]`).
+            // Unions require every constituent to be valid; intersections only
+            // require at least one valid index-key constituent (e.g. branded
+            // `string & Brand` or `symbol & Brand`). Semantic validation runs
+            // in the checker. Empty member lists fall back to invalid.
             .union_type => {
                 const members = hir_mod.unionTypeMembers(self.hir, key_type);
                 if (members.len == 0) return false;
@@ -15121,9 +15122,9 @@ pub const Parser = struct {
                 const members = hir_mod.intersectionTypeMembers(self.hir, key_type);
                 if (members.len == 0) return false;
                 for (members) |m| {
-                    if (!self.indexSignatureKeyTypeIsValid(m)) return false;
+                    if (self.indexSignatureKeyTypeIsValid(m)) return true;
                 }
-                return true;
+                return false;
             },
             else => return false,
         }

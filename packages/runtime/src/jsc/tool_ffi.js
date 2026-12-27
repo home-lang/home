@@ -271,8 +271,139 @@
     throw unsupported('Home bun:ffi JSCallback reverse C-to-JS trampolines are not implemented');
   }
 
-  function cc() {
-    throw unsupported('Home bun:ffi runtime C compilation (cc) is not implemented');
+  function cc(options) {
+    if (!options || typeof options !== 'object') {
+      throw invalidArg('cc() requires an options object');
+    }
+    const rawSource = options.source;
+    const sources = Array.isArray(rawSource)
+      ? rawSource.map((s) => String(s))
+      : typeof rawSource === 'string' && rawSource.length > 0
+        ? [rawSource]
+        : null;
+    if (!sources || sources.length === 0) {
+      throw invalidArg('cc() requires a non-empty source path or array of paths');
+    }
+    if (!options.symbols || typeof options.symbols !== 'object') {
+      throw invalidArg('cc() requires a symbols definition object');
+    }
+
+    const fsMod = builtins['node:fs'];
+    const pathMod = builtins['node:path'];
+    const osMod = builtins['node:os'];
+    const cpMod = builtins['node:child_process'];
+    const cryptoMod = builtins['node:crypto'];
+    if (!fsMod || !pathMod || !osMod || !cpMod) {
+      throw unsupported('Home bun:ffi cc() requires node:fs, node:path, node:os, and node:child_process');
+    }
+
+    const resolvedSources = sources.map((s) => pathMod.resolve(s));
+    const args = [];
+    if (platform === 'darwin') {
+      args.push('-shared', '-fPIC', '-O2', '-undefined', 'dynamic_lookup');
+    } else if (platform === 'win32') {
+      args.push('-shared', '-O2');
+    } else {
+      args.push('-shared', '-fPIC', '-O2');
+    }
+
+    const include = options.include;
+    if (typeof include === 'string' && include.length > 0) {
+      args.push('-I' + include);
+    } else if (Array.isArray(include)) {
+      for (const dir of include) {
+        if (dir) args.push('-I' + String(dir));
+      }
+    }
+
+    if (options.define && typeof options.define === 'object') {
+      for (const [key, val] of Object.entries(options.define)) {
+        if (val === undefined || val === false || val === null) continue;
+        if (val === true || val === '') args.push('-D' + key);
+        else args.push('-D' + key + '=' + String(val));
+      }
+    }
+
+    const flags = options.flags;
+    if (typeof flags === 'string' && flags.length > 0) {
+      for (const tok of flags.split(/\s+/)) {
+        if (tok) args.push(tok);
+      }
+    } else if (Array.isArray(flags)) {
+      for (const fl of flags) {
+        if (fl) args.push(String(fl));
+      }
+    }
+
+    for (const src of resolvedSources) args.push(src);
+
+    const library = options.library;
+    if (typeof library === 'string' && library.length > 0) {
+      args.push('-l' + library);
+    } else if (Array.isArray(library)) {
+      for (const lib of library) {
+        if (lib) args.push('-l' + String(lib));
+      }
+    }
+
+    const arch = (typeof process !== 'undefined' && process && process.arch) || 'unknown';
+    let cacheKey = `home-ffi-cc|${platform}|${arch}|${args.join('\0')}`;
+    for (const src of resolvedSources) {
+      const content = fsMod.readFileSync(src, 'utf8');
+      cacheKey += `\0${src}\0${content}`;
+    }
+    let hash;
+    if (cryptoMod && typeof cryptoMod.createHash === 'function') {
+      hash = cryptoMod.createHash('sha256').update(cacheKey).digest('hex').slice(0, 32);
+    } else {
+      let h1 = 0x811c9dc5;
+      let h2 = 0x01000193;
+      for (let i = 0; i < cacheKey.length; i++) {
+        const ch = cacheKey.charCodeAt(i);
+        h1 = Math.imul(h1 ^ ch, 0x01000193) >>> 0;
+        h2 = Math.imul(h2 ^ (ch + i), 0x85ebca6b) >>> 0;
+      }
+      hash = h1.toString(16).padStart(8, '0') + h2.toString(16).padStart(8, '0');
+    }
+
+    const cacheDir = pathMod.join(osMod.tmpdir(), 'home-ffi-cc');
+    fsMod.mkdirSync(cacheDir, { recursive: true });
+    const outPath = pathMod.join(cacheDir, `${hash}.${suffix}`);
+
+    if (!fsMod.existsSync(outPath)) {
+      const tmpOut = `${outPath}.${(typeof process !== 'undefined' && process.pid) || 0}.${Math.floor(Math.random() * 1e9)}.tmp.${suffix}`;
+      const compilers = options.compiler
+        ? [String(options.compiler)]
+        : platform === 'darwin'
+          ? ['cc', 'clang', 'gcc']
+          : ['cc', 'gcc', 'clang'];
+      let compiled = false;
+      let lastErr = '';
+      for (const compiler of compilers) {
+        const res = cpMod.spawnSync(compiler, args.concat(['-o', tmpOut]), { encoding: 'utf8' });
+        if (res && res.status === 0 && fsMod.existsSync(tmpOut)) {
+          compiled = true;
+          break;
+        }
+        if (res && res.error && res.error.code === 'ENOENT') {
+          lastErr = `Compiler "${compiler}" not found`;
+          continue;
+        }
+        lastErr = ((res && (res.stderr || res.stdout)) || (res && res.error && res.error.message) || `exit ${res && res.status}`).trim();
+        break;
+      }
+      if (!compiled) {
+        try { fsMod.unlinkSync(tmpOut); } catch {}
+        throw new Error(`bun:ffi cc() failed to compile ${resolvedSources.join(', ')}: ${lastErr}`);
+      }
+      try {
+        fsMod.renameSync(tmpOut, outPath);
+      } catch {
+        try { fsMod.unlinkSync(tmpOut); } catch {}
+      }
+    }
+
+    return dlopen(outPath, options.symbols);
   }
 
   function viewSource() {

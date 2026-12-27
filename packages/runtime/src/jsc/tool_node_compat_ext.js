@@ -4273,6 +4273,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const port = Number(ctx.socket.remotePort) || 0;
           return { address: String(addr), family: fam, port };
         },
+        timeout(_req, _seconds) {},
         upgrade(req, upgradeOpts) {
           const ctx = upgradeCtxMap.get(req);
           if (!ctx || ctx.upgraded || ctx.socket.destroyed) return false;
@@ -4383,6 +4384,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               }
             },
             isSubscribed(topic) { return subs.has(String(topic)); },
+            getBufferedAmount() { return (sock && typeof sock.writableLength === 'number') ? sock.writableLength : 0; },
             publish(topic, data) { return publishToTopic(topic, data, ws); },
             publishText(topic, str) { return publishToTopic(topic, String(str), ws); },
             publishBinary(topic, bytes) { return publishToTopic(topic, bytes, ws); },

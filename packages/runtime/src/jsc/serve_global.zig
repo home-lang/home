@@ -397,7 +397,7 @@ const install_glue =
     \\        var cc = code || 1000; var pl = new Uint8Array(2 + rb.length); pl[0] = (cc >> 8) & 0xff; pl[1] = cc & 0xff; pl.set(rb, 2);
     \\        wsWrite(fd, buildFrame(0x8, pl)); this.readyState = 3; globalThis.__home_tcp_close(fd);
     \\      },
-    \\      subscribe: function() {}, unsubscribe: function() {}, publish: function() {}, isSubscribed: function() { return false; },
+    \\      subscribe: function() {}, unsubscribe: function() {}, publish: function() {}, isSubscribed: function() { return false; }, getBufferedAmount: function() { return 0; },
     \\      cork: function(cb) { return cb(this); },
     \\    };
     \\  }

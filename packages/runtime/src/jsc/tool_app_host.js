@@ -2231,6 +2231,7 @@
       requestIP(req) {
         return req && typeof req === 'object' ? (reqIpMap.get(req) || null) : null;
       },
+      timeout(_req, _seconds) {},
       fetch(reqOrUrl, init) {
         const req = (reqOrUrl instanceof HomeRequest || (typeof globalThis.Request === 'function' && reqOrUrl instanceof globalThis.Request))
           ? reqOrUrl
@@ -2456,7 +2457,7 @@
       }
       if (!p._paused) {
         let rounds = 0;
-        while (rounds < 16) {
+        while (rounds < 16 && !p._paused && !p._ended && p._fd >= 0) {
           rounds++;
           const n = fdReadInto(p._fd, scratchPipeBuf, 0, scratchPipeBuf.byteLength);
           if (n > 0) {
@@ -3161,9 +3162,13 @@
       ee.exitCode = null;
       ee.signalCode = null;
       ee.killed = false;
-      ee.stdin = null;
-      ee.stdout = null;
-      ee.stderr = null;
+      const stdioOpt = opts.stdio;
+      const wantsIn = stdioOpt === undefined || stdioOpt === 'pipe' || (Array.isArray(stdioOpt) && (stdioOpt[0] === undefined || stdioOpt[0] === 'pipe'));
+      const wantsOut = stdioOpt === undefined || stdioOpt === 'pipe' || (Array.isArray(stdioOpt) && (stdioOpt[1] === undefined || stdioOpt[1] === 'pipe'));
+      const wantsErr = stdioOpt === undefined || stdioOpt === 'pipe' || (Array.isArray(stdioOpt) && (stdioOpt[2] === undefined || stdioOpt[2] === 'pipe'));
+      ee.stdin = wantsIn ? createWritablePipe(-1) : null;
+      ee.stdout = wantsOut ? createPipeStream(-1) : null;
+      ee.stderr = wantsErr ? createPipeStream(-1) : null;
       ee.kill = function () { return false; };
       ee.unref = function () {};
       ee.ref = function () {};
@@ -3897,9 +3902,80 @@
     };
 
     if (!bunApi.stdin) {
-      bunApi.stdin = {
-        stream() { return createPipeStream(0); },
+      const readAllStdinBytes = async () => {
+        const s = (globalThis.process && globalThis.process.stdin && globalThis.process.stdin._isRealHomeStdin)
+          ? globalThis.process.stdin
+          : (() => {
+              const p = createPipeStream(0);
+              if (typeof registerPipeFdNative === 'function') registerPipeFdNative(0);
+              return p;
+            })();
+        const chunks = [];
+        let total = 0;
+        for await (const chunk of s) {
+          const u8 = chunk instanceof Uint8Array ? chunk : toUint8(chunk);
+          chunks.push(u8);
+          total += u8.byteLength;
+        }
+        const out = new Uint8Array(total);
+        let off = 0;
+        for (const c of chunks) { out.set(c, off); off += c.byteLength; }
+        return out;
       };
+      bunApi.stdin = {
+        stream() {
+          if (globalThis.process && globalThis.process.stdin && globalThis.process.stdin._isRealHomeStdin) {
+            globalThis.process.stdin.resume();
+            return globalThis.process.stdin;
+          }
+          const p = createPipeStream(0);
+          if (typeof registerPipeFdNative === 'function') registerPipeFdNative(0);
+          return p;
+        },
+        bytes: readAllStdinBytes,
+        async arrayBuffer() {
+          const b = await readAllStdinBytes();
+          return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+        },
+        async text() {
+          const b = await readAllStdinBytes();
+          return typeof TextDecoder === 'function' ? new TextDecoder('utf-8').decode(b) : BufferCtor.from(b).toString('utf8');
+        },
+        async json() {
+          const t = await this.text();
+          return JSON.parse(t);
+        },
+        async blob() {
+          const b = await readAllStdinBytes();
+          return typeof Blob === 'function' ? new Blob([b]) : b;
+        },
+      };
+    }
+    if (globalThis.process && globalThis.process.stdout && typeof globalThis.process.stdout.write === 'function' && !globalThis.process.stdout._homeBinaryWrite) {
+      const wrapStdWrite = (streamObj, fd) => {
+        const origWrite = streamObj.write.bind(streamObj);
+        streamObj._homeBinaryWrite = true;
+        streamObj.write = function (chunk, encoding, cb) {
+          if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
+          if (chunk instanceof Uint8Array || ArrayBuffer.isView(chunk)) {
+            const u8 = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+            let off = 0;
+            while (off < u8.byteLength) {
+              const n = fdWriteFrom(fd, u8, off, u8.byteLength - off);
+              if (n > 0) { off += n; continue; }
+              if (n === -1) continue;
+              break;
+            }
+            if (typeof cb === 'function') cb();
+            return true;
+          }
+          return origWrite(chunk, encoding, cb);
+        };
+      };
+      wrapStdWrite(globalThis.process.stdout, 1);
+      if (globalThis.process.stderr && typeof globalThis.process.stderr.write === 'function') {
+        wrapStdWrite(globalThis.process.stderr, 2);
+      }
     }
     if (!bunApi.stdout) bunApi.stdout = process.stdout;
     if (!bunApi.stderr) bunApi.stderr = process.stderr;
