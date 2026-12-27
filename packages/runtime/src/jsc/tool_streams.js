@@ -1786,7 +1786,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       isTestMode ? { objectMode: true } : { objectMode: true, highWaterMark: 1 },
       options
     ));
-    let busy = false, done = false;
+    let busy = false, done = false, internalRejection = false;
     stream._read = function() {
       if (busy || done)
         return;
@@ -1813,7 +1813,10 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         }
         return Promise.resolve(record.value).then(value => ({
           value, done: false
-        }));
+        }), err => {
+          internalRejection = true;
+          throw err;
+        });
       }).then(record => {
         busy = false;
         readers.get(stream).reading = false;
@@ -1835,6 +1838,10 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     stream._destroy = function(failure, callback) {
       if (!done) {
         done = true;
+        if (isTestMode && failure && !internalRejection && typeof iterator.throw === 'function') {
+          Promise.resolve().then(() => iterator.throw(failure)).then(() => callback(failure), cleanupError => callback(cleanupError || failure));
+          return;
+        }
         if (typeof iterator.return === 'function') {
           Promise.resolve()
             .then(() => iterator.return())

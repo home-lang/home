@@ -16642,7 +16642,30 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
 
     function syncInToRealm(sandbox, realmGlobal) {
-      if (!sandbox || typeof sandbox !== 'object') return;
+      if (!sandbox || typeof sandbox !== 'object') return null;
+      const protoSnapshots = new Map();
+      // Copy custom prototype chain properties (excluding Object.prototype) first so own properties take precedence
+      const chain = [];
+      let p = Object.getPrototypeOf(sandbox);
+      while (p && p !== Object.prototype) {
+        chain.push(p);
+        p = Object.getPrototypeOf(p);
+      }
+      for (let c = chain.length - 1; c >= 0; c--) {
+        const pKeys = Reflect.ownKeys(chain[c]);
+        for (let i = 0; i < pKeys.length; i++) {
+          const k = pKeys[i];
+          if (k === 'constructor' || k === '__home_vm_codegen' || Object.prototype.hasOwnProperty.call(sandbox, k)) continue;
+          try {
+            const desc = Object.getOwnPropertyDescriptor(chain[c], k);
+            if (!desc) continue;
+            const existing = Object.getOwnPropertyDescriptor(realmGlobal, k);
+            if (existing && !existing.configurable && !existing.writable) continue;
+            Object.defineProperty(realmGlobal, k, desc);
+            protoSnapshots.set(k, Object.prototype.hasOwnProperty.call(desc, 'value') ? desc.value : desc.get);
+          } catch {}
+        }
+      }
       const keys = Reflect.ownKeys(sandbox);
       for (let i = 0; i < keys.length; i++) {
         const k = keys[i];
@@ -16665,9 +16688,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           Object.defineProperty(realmGlobal, k, desc);
         } catch {}
       }
+      return protoSnapshots;
     }
 
-    function syncOutFromRealm(sandbox, realmGlobal, baselineKeys, initialValues, beforeKeys) {
+    function syncOutFromRealm(sandbox, realmGlobal, baselineKeys, initialValues, beforeKeys, protoSnapshots) {
       if (!sandbox || typeof sandbox !== 'object' || sandbox === realmGlobal) return;
       const realmKeys = new Set(Reflect.ownKeys(realmGlobal));
       if (beforeKeys) {
@@ -16681,6 +16705,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (baselineKeys.has(k) && !Object.prototype.hasOwnProperty.call(sandbox, k)) {
           // Only sync baseline intrinsic if the script explicitly overwrote it.
           if (initialValues && realmGlobal[k] === initialValues.get(k)) continue;
+        }
+        if (protoSnapshots && protoSnapshots.has(k) && !Object.prototype.hasOwnProperty.call(sandbox, k)) {
+          const curDesc = Object.getOwnPropertyDescriptor(realmGlobal, k);
+          const curVal = curDesc && (Object.prototype.hasOwnProperty.call(curDesc, 'value') ? curDesc.value : curDesc.get);
+          if (curVal === protoSnapshots.get(k)) continue;
         }
         try {
           const desc = Object.getOwnPropertyDescriptor(realmGlobal, k);
@@ -16704,6 +16733,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (typeof nativeCreateRealm !== 'function') return null;
       const created = nativeCreateRealm(name || 'VM Context', origin || '');
       if (!created || !created.id || !created.global) return null;
+      for (const leaked of ['process', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'URL']) {
+        try { delete created.global[leaked]; } catch {}
+      }
       if (codeGen) applyCodeGenerationPolicy(created.global, codeGen);
       const baselineKeys = new Set(Reflect.ownKeys(created.global));
       const initialValues = new Map();
@@ -16716,11 +16748,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     function evalInNativeRealm(entry, sandbox, code, filename, lineOffset, timeoutMs) {
       const shouldSync = Boolean(sandbox && sandbox !== entry.global);
       const beforeKeys = shouldSync ? new Set(Reflect.ownKeys(sandbox)) : null;
-      if (shouldSync) syncInToRealm(sandbox, entry.global);
+      const protoSnapshots = shouldSync ? syncInToRealm(sandbox, entry.global) : null;
       try {
         return nativeEvalRealm(entry.id, String(code), filename || 'evalmachine.<anonymous>', lineOffset || 0, timeoutMs || 0);
       } finally {
-        if (shouldSync) syncOutFromRealm(sandbox, entry.global, entry.baselineKeys, entry.initialValues, beforeKeys);
+        if (shouldSync) syncOutFromRealm(sandbox, entry.global, entry.baselineKeys, entry.initialValues, beforeKeys, protoSnapshots);
       }
     }
 

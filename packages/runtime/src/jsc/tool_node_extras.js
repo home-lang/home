@@ -7196,6 +7196,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
             out.push(toUnicode ? dec : lbl.toLowerCase());
             continue;
           }
+          if (forbiddenDomainRe.test(lbl)) return '';
           const mapped = mapIdnaLabel(lbl);
           if (!validIdnaLabelText(mapped)) return '';
           if (regexNonASCII.test(mapped)) {
