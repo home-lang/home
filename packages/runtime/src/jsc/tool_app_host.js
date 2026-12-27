@@ -3893,7 +3893,7 @@
       childProc.execSync = function execSync(command, options) {
         const opts = options || {};
         const shellBin = typeof opts.shell === 'string' ? opts.shell : '/bin/sh';
-        const effOpts = Object.assign({}, opts, { shell: false });
+        const effOpts = Object.assign({}, opts, { shell: false, _origCmd: String(command) });
         try {
           return childProc.execFileSync(shellBin, ['-c', String(command)], effOpts);
         } catch (err) {
@@ -3978,7 +3978,8 @@
           e.code = 'ABORT_ERR';
           return e;
         };
-        const child = nodeSpawn(file, args || [], Object.assign({}, opts, { stdio: ['ignore', 'pipe', 'pipe'] }));
+        const cmdStr = opts._origCmd !== undefined ? opts._origCmd : `${file}${(args && args.length) ? ' ' + args.join(' ') : ''}`;
+        const child = nodeSpawn(file, args || [], Object.assign({}, opts, { stdio: ['ignore', 'pipe', 'pipe'], timeout: 0, signal: undefined }));
         const hasExplicitEnc = Object.prototype.hasOwnProperty.call(opts, 'encoding');
         const rawEnc = hasExplicitEnc ? opts.encoding : 'utf8';
         const streamEnc = (typeof rawEnc === 'string' && rawEnc !== 'buffer' && rawEnc.length > 0 && typeof BufferCtor.isEncoding === 'function' && BufferCtor.isEncoding(rawEnc)) ? rawEnc : null;
@@ -4012,16 +4013,22 @@
             const stdout = streamEnc ? outBuf.toString(streamEnc) : outBuf;
             const stderr = streamEnc ? errBuf.toString(streamEnc) : errBuf;
             if (err && typeof err === 'object') {
-              if (err.cmd === undefined) err.cmd = `${file}${(args && args.length) ? ' ' + args.join(' ') : ''}`;
+              if (err.cmd === undefined) err.cmd = cmdStr;
               if (err.stdout === undefined) err.stdout = stdout;
               if (err.stderr === undefined) err.stderr = stderr;
             }
             callback(err, stdout, stderr);
           }
         };
+        const closeChildPipes = () => {
+          if (child.stdout && typeof child.stdout.destroy === 'function') { try { child.stdout.destroy(); } catch {} }
+          if (child.stderr && typeof child.stderr.destroy === 'function') { try { child.stderr.destroy(); } catch {} }
+        };
         if (signal) {
           onAbort = () => {
             try { child.kill(killSignal); } catch {}
+            closeChildPipes();
+            if (typeof child.unref === 'function') { try { child.unref(); } catch {} }
             finishWithErr(makeAbortErr(signal));
           };
           if (signal.aborted) {
@@ -4039,6 +4046,7 @@
             if (outBytes > maxBuffer) {
               maxBufStream = 'stdout';
               try { child.kill(killSignal); } catch {}
+              closeChildPipes();
             }
           });
         }
@@ -4051,6 +4059,7 @@
             if (errBytes > maxBuffer) {
               maxBufStream = 'stderr';
               try { child.kill(killSignal); } catch {}
+              closeChildPipes();
             }
           });
         }
@@ -4059,9 +4068,15 @@
             timer = null;
             killedByTimeout = true;
             try { child.kill(killSignal); } catch {}
+            closeChildPipes();
           }, opts.timeout);
           if (timer && typeof timer.unref === 'function') timer.unref();
         }
+        child.on('exit', () => {
+          if (killedByTimeout || maxBufStream) {
+            setImmediate(closeChildPipes);
+          }
+        });
         child.on('error', (err) => {
           finishWithErr(err);
         });
@@ -4090,7 +4105,7 @@
           if (code === 0 && !sig && !killedByTimeout) {
             callback(null, stdout, stderr);
           } else {
-            const err = new Error(`Command failed: ${file}${(args && args.length) ? ' ' + args.join(' ') : ''}${stderr ? '\n' + stderr : ''}`);
+            const err = new Error(`Command failed: ${cmdStr}${stderr ? '\n' + stderr : ''}`);
             err.killed = Boolean(child.killed || sig || killedByTimeout);
             let errCode = (sig || killedByTimeout) ? null : code;
             if (typeof errCode === 'number' && errCode < 0) {
@@ -4101,7 +4116,7 @@
             }
             err.code = errCode;
             err.signal = sig || (killedByTimeout ? killSignal : null);
-            err.cmd = `${file}${(args && args.length) ? ' ' + args.join(' ') : ''}`;
+            err.cmd = cmdStr;
             err.stdout = stdout;
             err.stderr = stderr;
             callback(err, stdout, stderr);
@@ -4115,7 +4130,7 @@
         if (typeof options === 'function') { callback = options; options = {}; }
         const opts = options || {};
         const shellBin = typeof opts.shell === 'string' && opts.shell.length > 0 ? opts.shell : '/bin/sh';
-        const effOpts = Object.assign({}, opts, { shell: false });
+        const effOpts = Object.assign({}, opts, { shell: false, _origCmd: String(command) });
         return childProc.execFile(shellBin, ['-c', String(command)], effOpts, callback);
       };
     }
