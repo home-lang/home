@@ -12,6 +12,7 @@ globalThis.__home_tool_inspect_factory = function(deps) {
   const FunctionPrototypeToString = Function.prototype.toString;
   const ObjectPrototypeToString = ObjectPrototype.toString;
   const ObjectGetPrototypeOf = Object.getPrototypeOf;
+  const ObjectKeys = Object.keys;
   const ObjectGetOwnPropertyNames = Object.getOwnPropertyNames;
   const ObjectGetOwnPropertySymbols = Object.getOwnPropertySymbols;
   const ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
@@ -773,7 +774,7 @@ globalThis.__home_tool_inspect_factory = function(deps) {
     if (t === 'symbol') return bunStylize(SymbolPrototypeToString.call(val), 'symbol', colors);
     if (t === 'string') return bunStylize(formatBunString(val, maxStringLength), 'string', colors);
     if (t === 'function') return bunStylize(formatFunctionTag(val, true), 'special', colors);
-    try { ObjectGetPrototypeOf(val); } catch { return 'Proxy [ <revoked> ]'; }
+    try { ObjectGetPrototypeOf(val); } catch { return '<Revoked Proxy>'; }
 
     // Custom inspect symbols
     if (customInspect) {
@@ -924,7 +925,7 @@ globalThis.__home_tool_inspect_factory = function(deps) {
       const ctorName = proto === null ? '[Object: null prototype]' : getConstructorName(val);
       const prefix = ctorName === 'Object' ? '' : `${ctorName} `;
 
-      let ownNames = showHidden ? ObjectGetOwnPropertyNames(val) : Object.keys(val);
+      let ownNames = showHidden ? ObjectGetOwnPropertyNames(val) : ObjectKeys(val);
       ownNames = sortKeys(ownNames, sorted);
       const ownSyms = ObjectGetOwnPropertySymbols(val).filter(sym => {
         if (showHidden) return true;
@@ -999,7 +1000,7 @@ globalThis.__home_tool_inspect_factory = function(deps) {
 
   function formatBunArray(arr, opts, depth, seen, indentStr, nextIndent, maxArrayLength, colors) {
     const len = arr.length;
-    const extraKeys = Object.keys(arr).filter(k => !isArrayIndex(k));
+    const extraKeys = ObjectKeys(arr).filter(k => !isArrayIndex(k));
     if (len === 0 && extraKeys.length === 0) return '[]';
 
     const items = [];
@@ -1067,7 +1068,7 @@ globalThis.__home_tool_inspect_factory = function(deps) {
         }
       }
     }
-    const extraKeys = Object.keys(err).filter(k => k !== 'name' && k !== 'message' && k !== 'stack' && k !== 'cause');
+    const extraKeys = ObjectKeys(err).filter(k => k !== 'name' && k !== 'message' && k !== 'stack' && k !== 'cause');
     const extras = [];
     for (let i = 0; i < extraKeys.length; i++) {
       const k = extraKeys[i];
@@ -1252,7 +1253,7 @@ globalThis.__home_tool_inspect_factory = function(deps) {
     if (t === 'symbol') return utilStylize(SymbolPrototypeToString.call(val), 'symbol', opts);
     if (t === 'string') return utilStylize(formatUtilString(val, maxStringLength), 'string', opts);
     if (t === 'function') return utilStylize(formatFunctionTag(val, false), 'special', opts);
-    try { ObjectGetPrototypeOf(val); } catch { return 'Proxy [ <revoked> ]'; }
+    try { ObjectGetPrototypeOf(val); } catch { return '<Revoked Proxy>'; }
 
     if (customInspect) {
       let fn = null;
@@ -1423,7 +1424,7 @@ globalThis.__home_tool_inspect_factory = function(deps) {
       const ctorName = proto === null ? '[Object: null prototype]' : getConstructorName(val);
       const prefix = ctorName === 'Object' ? '' : `${ctorName} `;
 
-      let ownNames = showHidden ? ObjectGetOwnPropertyNames(val) : Object.keys(val);
+      let ownNames = showHidden ? ObjectGetOwnPropertyNames(val) : ObjectKeys(val);
       ownNames = sortKeys(ownNames, sorted);
       const ownSyms = ObjectGetOwnPropertySymbols(val).filter(sym => {
         if (showHidden) return true;
@@ -1511,7 +1512,7 @@ globalThis.__home_tool_inspect_factory = function(deps) {
 
   function formatUtilArray(arr, opts, depth, seen, circSet, circIds, indentStr, nextIndent, breakLength, compact, maxArrayLength) {
     const len = arr.length;
-    const extraKeys = Object.keys(arr).filter(k => !isArrayIndex(k));
+    const extraKeys = ObjectKeys(arr).filter(k => !isArrayIndex(k));
     if (len === 0 && extraKeys.length === 0) return '[]';
 
     const items = [];
@@ -1588,7 +1589,7 @@ globalThis.__home_tool_inspect_factory = function(deps) {
       ? formatErrorFrames(err.stack, indentStr)
       : `${err.name || 'Error'}${err.message ? ': ' + err.message : ''}`;
     const props = [];
-    const ownKeys = Object.keys(err);
+    const ownKeys = ObjectKeys(err);
     for (let i = 0; i < ownKeys.length; i++) {
       const k = ownKeys[i];
       if (k === 'name' || k === 'message' || k === 'stack' || k === 'cause') continue;
