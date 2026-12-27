@@ -22,7 +22,11 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
   };
 
   function makeSysError(codeOrErrno, syscall, extra) {
-    let code = typeof codeOrErrno === 'string' ? codeOrErrno : (ERRNO_NAMES[Math.abs(codeOrErrno)] || 'EIO');
+    let code = typeof codeOrErrno === 'string'
+      ? codeOrErrno
+      : (typeof native.errnoName === 'function'
+        ? native.errnoName(Math.abs(codeOrErrno))
+        : (ERRNO_NAMES[Math.abs(codeOrErrno)] || 'EIO'));
     let errno = typeof codeOrErrno === 'number' ? (codeOrErrno < 0 ? codeOrErrno : -codeOrErrno) : -1;
     const msg = extra && extra.address !== undefined
       ? `${syscall} ${code} ${extra.address}${extra.port !== undefined ? ':' + extra.port : ''}`
@@ -308,6 +312,9 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       this._server = null;
       this._timeoutMs = 0;
       this._timeoutTimer = null;
+      this._pendingNoDelay = opts.noDelay !== undefined ? Boolean(opts.noDelay) : undefined;
+      this._pendingKeepAlive = opts.keepAlive !== undefined ? Boolean(opts.keepAlive) : undefined;
+      this._decoder = null;
 
       this._destroyed = false;
       this._readableEnded = false;
@@ -392,6 +399,18 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       return this.writableLength;
     }
 
+    get readableLength() {
+      return this._readByteLen;
+    }
+
+    get readableHighWaterMark() {
+      return typeof this._readableHighWaterMark === 'number' ? this._readableHighWaterMark : 16384;
+    }
+
+    get writableHighWaterMark() {
+      return typeof this._writableHighWaterMark === 'number' ? this._writableHighWaterMark : 16384;
+    }
+
     _resetTimeout() {
       if (this._timeoutTimer !== null) {
         clearTimeout(this._timeoutTimer);
@@ -427,6 +446,8 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       if (meta.remoteAddress) this.remoteAddress = meta.remoteAddress;
       if (meta.remotePort !== undefined) this.remotePort = meta.remotePort;
       if (meta.remoteFamily) this.remoteFamily = meta.remoteFamily;
+      if (this._pendingNoDelay !== undefined) native.setOpt(fd, 'noDelay', this._pendingNoDelay ? 1 : 0);
+      if (this._pendingKeepAlive !== undefined) native.setOpt(fd, 'keepAlive', this._pendingKeepAlive ? 1 : 0);
       registerFd({
         fd,
         kind: 'tcp',
@@ -507,8 +528,8 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
             const hasDataListener = this.listenerCount('data') > 0;
             const hasReadableListener = this.listenerCount('readable') > 0;
             if (hasDataListener) {
-              const payload = this._encoding ? buf.toString(this._encoding) : buf;
-              this.emit('data', payload);
+              const payload = this._encoding ? (this._decoder ? this._decoder.write(buf) : buf.toString(this._encoding)) : buf;
+              if (payload !== '') this.emit('data', payload);
             } else if (hasReadableListener) {
               this._readChunks.push(buf);
               this._readByteLen += rlen;
@@ -660,8 +681,28 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       }
 
       const port = validatePort(opts.port, 'port', true);
+      if (opts.host !== undefined && opts.host !== null && typeof opts.host !== 'string') {
+        throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "options.host" property must be of type string.${fmtNetReceived(opts.host)}`, TypeError);
+      }
       const host = opts.host || 'localhost';
+      if (opts.family !== undefined && opts.family !== 0 && opts.family !== 4 && opts.family !== 6) {
+        throw makeNodeError('ERR_INVALID_ARG_VALUE', `The property 'options.family' must be one of: 0, 4, 6. Received ${opts.family}`, TypeError);
+      }
       const family = opts.family === 4 || opts.family === 6 ? opts.family : 0;
+      if (opts.hints !== undefined && typeof opts.hints !== 'number') {
+        throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "options.hints" property must be of type number.${fmtNetReceived(opts.hints)}`, TypeError);
+      }
+      if (opts.autoSelectFamily !== undefined && typeof opts.autoSelectFamily !== 'boolean') {
+        throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "options.autoSelectFamily" property must be of type boolean.${fmtNetReceived(opts.autoSelectFamily)}`, TypeError);
+      }
+      if (opts.autoSelectFamilyAttemptTimeout !== undefined) {
+        if (typeof opts.autoSelectFamilyAttemptTimeout !== 'number') {
+          throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "options.autoSelectFamilyAttemptTimeout" property must be of type number.${fmtNetReceived(opts.autoSelectFamilyAttemptTimeout)}`, TypeError);
+        }
+        if (!Number.isInteger(opts.autoSelectFamilyAttemptTimeout) || opts.autoSelectFamilyAttemptTimeout < 1) {
+          throw makeNodeError('ERR_OUT_OF_RANGE', `The value of "options.autoSelectFamilyAttemptTimeout" is out of range. Received ${opts.autoSelectFamilyAttemptTimeout}`, RangeError);
+        }
+      }
       const localAddr = opts.localAddress || '';
       const localPort = opts.localPort ? validatePort(opts.localPort, 'localPort', true) : 0;
 
@@ -669,11 +710,26 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         throw makeNodeError('ERR_INVALID_ARG_TYPE', 'The "options.lookup" property must be of type function.', TypeError);
       }
 
-      const doTcpConnect = (targetHost, targetFamily) => {
+      const doTcpConnect = (targetHost, targetFamily, remainingTargets, errors) => {
         if (this._destroyed || this._aborted) return;
+        const attemptLabel = `${targetHost}:${port}`;
+        if (remainingTargets) this.autoSelectFamilyAttemptedAddresses.push(attemptLabel);
         const res = parseJson(native.tcpConnect(String(targetHost), port, targetFamily, String(localAddr), localPort));
         if (!res || res.errno !== undefined) {
           const err = makeSysError(res ? res.code : 'ECONNREFUSED', 'connect', { address: String(targetHost), port });
+          if (remainingTargets && remainingTargets.length > 0) {
+            errors.push(err);
+            const next = remainingTargets.shift();
+            queueMicrotask(() => doTcpConnect(next.address, next.family || family, remainingTargets, errors));
+            return;
+          }
+          if (errors && errors.length > 0) {
+            errors.push(err);
+            const agg = typeof AggregateError === 'function' ? new AggregateError(errors, '') : err;
+            agg.code = err.code;
+            queueMicrotask(() => this.destroy(agg));
+            return;
+          }
           queueMicrotask(() => this.destroy(err));
           return;
         }
@@ -681,8 +737,6 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         if (opts.noDelay) native.setOpt(res.fd, 'noDelay', 1);
         if (opts.keepAlive) native.setOpt(res.fd, 'keepAlive', 1);
 
-        // Keep connecting=true until the async connect microtask fires so
-        // synchronous writes right after net.connect() queue cleanly (Node semantics).
         const alreadyConnected = !res.connecting;
         this.connecting = true;
         this._attachFd(res.fd, res);
@@ -700,10 +754,11 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         }
       };
 
+      const useAutoSelect = opts.autoSelectFamily !== undefined ? opts.autoSelectFamily : (family === 0 && defaultAutoSelectFamily);
       if (typeof opts.lookup === 'function') {
         this.connecting = true;
         const lookupOpts = { family, hints: opts.hints || 0 };
-        if (opts.autoSelectFamily) lookupOpts.all = true;
+        if (useAutoSelect && family === 0) lookupOpts.all = true;
         opts.lookup(String(host), lookupOpts, (err, address, resolvedFamily) => {
           if (this._destroyed || this._aborted) return;
           if (err) {
@@ -711,15 +766,22 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
             this.destroy(err);
             return;
           }
+          if (Array.isArray(address) && address.length > 0) {
+            const list = address.slice();
+            const first = list.shift();
+            this.emit('lookup', null, first.address, first.family || family, String(host));
+            doTcpConnect(first.address, first.family || family, list, []);
+            return;
+          }
           const addr = Array.isArray(address) ? (address[0] && address[0].address) : address;
           const fam = Array.isArray(address) ? (address[0] && address[0].family) : (resolvedFamily || family);
           this.emit('lookup', null, addr, fam, String(host));
-          doTcpConnect(addr || host, fam || family);
+          doTcpConnect(addr || host, fam || family, null, null);
         });
         return this;
       }
 
-      doTcpConnect(host, family);
+      doTcpConnect(host, family, null, null);
       return this;
     }
 
@@ -877,6 +939,12 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       return this;
     }
 
+    destroySoon() {
+      if (this.writable) this.end();
+      if (this._writableFinished) this.destroy();
+      else this.once('finish', () => this.destroy());
+    }
+
     resetAndDestroy() {
       return this.destroy();
     }
@@ -888,6 +956,9 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
 
     resume() {
       this._paused = false;
+      if (this._readChunks.length > 0 && this.listenerCount('data') > 0) {
+        queueMicrotask(() => this._drainReadChunksToData());
+      }
       scheduleBurst();
       return this;
     }
@@ -897,11 +968,21 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
     }
 
     setEncoding(enc) {
+      if (enc !== undefined && enc !== null) {
+        if (typeof enc !== 'string' || !Buffer.isEncoding(enc)) {
+          throw makeNodeError('ERR_UNKNOWN_ENCODING', `Unknown encoding: ${enc}`, TypeError);
+        }
+      }
       this._encoding = enc || 'utf8';
+      const SD = globalThis.__home_string_decoder;
+      this._decoder = typeof SD === 'function' ? new SD(this._encoding) : null;
       return this;
     }
 
     setTimeout(msecs, cb) {
+      if (msecs !== undefined && typeof msecs !== 'number') {
+        throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "msecs" argument must be of type number.${fmtNetReceived(msecs)}`, TypeError);
+      }
       this._timeoutMs = Number(msecs) || 0;
       if (typeof cb === 'function') this.once('timeout', cb);
       this._resetTimeout();
@@ -909,11 +990,13 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
     }
 
     setNoDelay(noDelay = true) {
+      this._pendingNoDelay = Boolean(noDelay);
       if (this._fd >= 0) native.setOpt(this._fd, 'noDelay', noDelay ? 1 : 0);
       return this;
     }
 
     setKeepAlive(enable = false, _initialDelay = 0) {
+      this._pendingKeepAlive = Boolean(enable);
       if (this._fd >= 0) native.setOpt(this._fd, 'keepAlive', enable ? 1 : 0);
       return this;
     }
@@ -1243,6 +1326,10 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       this._type = opts.type;
       this._family = opts.type === 'udp6' ? 6 : 4;
       this._reuseAddr = Boolean(opts.reuseAddr);
+      if (opts.lookup !== undefined && typeof opts.lookup !== 'function') {
+        throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "lookup" argument must be of type function.${fmtNetReceived(opts.lookup)}`, TypeError);
+      }
+      this._lookup = opts.lookup || null;
       this._fd = native.udpCreate(this._family);
       this._refd = true;
       this._bound = false;
@@ -1327,18 +1414,31 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       if (typeof cb === 'function') this.once('listening', cb);
       const p = port ? validatePort(port, 'port', true) : 0;
       const host = address ? String(address) : (this._family === 6 ? '::' : '0.0.0.0');
-      const res = parseJson(native.udpBind(this._fd, host, p, this._family, this._reuseAddr));
-      if (!res || res.errno !== undefined) {
-        const err = makeSysError(res ? res.code : 'EADDRINUSE', 'bind', { address: host, port: p });
-        queueMicrotask(() => this.emit('error', err));
-        return this;
+      const doBind = (resolvedHost) => {
+        if (this._closed || this._fd < 0) return;
+        const res = parseJson(native.udpBind(this._fd, resolvedHost, p, this._family, this._reuseAddr));
+        if (!res || res.errno !== undefined) {
+          const err = makeSysError(res ? res.code : 'EADDRINUSE', 'bind', { address: resolvedHost, port: p });
+          queueMicrotask(() => this.emit('error', err));
+          return;
+        }
+        this._bound = true;
+        this._address = { address: res.address, family: res.family, port: res.port };
+        this._ensureRegistered();
+        queueMicrotask(() => {
+          if (!this._closed) this.emit('listening');
+        });
+      };
+      const lookupFn = this._lookup || (builtins.dns && typeof builtins.dns.lookup === 'function' ? builtins.dns.lookup : null);
+      if (lookupFn) {
+        lookupFn(host, this._family, (err, ip) => {
+          if (this._closed || this._fd < 0) return;
+          if (err) { this.emit('error', err); return; }
+          doBind(ip || host);
+        });
+      } else {
+        doBind(host);
       }
-      this._bound = true;
-      this._address = { address: res.address, family: res.family, port: res.port };
-      this._ensureRegistered();
-      queueMicrotask(() => {
-        if (!this._closed) this.emit('listening');
-      });
       return this;
     }
 
@@ -1421,7 +1521,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       const toDgramBuf = (val) => {
         if (typeof val === 'string' || ArrayBuffer.isView(val)) return toBytes(val);
         const rec = val === undefined ? 'undefined' : (val === null ? 'null' : `type ${typeof val} (${String(val)})`);
-        throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "buffer" argument must be of type string, Buffer, TypedArray, or DataView. Received ${rec}`, TypeError);
+        throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "buffer" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received ${rec}`, TypeError);
       };
 
       if (Array.isArray(msg)) {
@@ -1621,15 +1721,35 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       if (!this._isValidIpAddr(sourceAddress) || !this._isValidIpAddr(groupAddress)) throw makeSysError('EINVAL', 'dropSourceSpecificMembership');
     }
     setRecvBufferSize(size) {
+      if (this._closed || this._fd < 0) throw makeNodeError('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');
+      if (!this._bound) throw makeNodeError('ERR_SOCKET_BUFFER_SIZE', 'Could not set recv buffer size');
       this._recvBufSize = size;
-      if (this._fd >= 0) native.setOpt(this._fd, 'recvBufSize', size);
+      native.setOpt(this._fd, 'recvBufSize', size);
     }
     setSendBufferSize(size) {
+      if (this._closed || this._fd < 0) throw makeNodeError('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');
+      if (!this._bound) throw makeNodeError('ERR_SOCKET_BUFFER_SIZE', 'Could not set send buffer size');
       this._sendBufSize = size;
-      if (this._fd >= 0) native.setOpt(this._fd, 'sendBufSize', size);
+      native.setOpt(this._fd, 'sendBufSize', size);
     }
-    getRecvBufferSize() { return this._recvBufSize; }
-    getSendBufferSize() { return this._sendBufSize; }
+    getRecvBufferSize() {
+      if (this._closed || this._fd < 0) throw makeNodeError('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');
+      if (!this._bound) throw makeNodeError('ERR_SOCKET_BUFFER_SIZE', 'Could not get recv buffer size');
+      return this._recvBufSize;
+    }
+    getSendBufferSize() {
+      if (this._closed || this._fd < 0) throw makeNodeError('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');
+      if (!this._bound) throw makeNodeError('ERR_SOCKET_BUFFER_SIZE', 'Could not get send buffer size');
+      return this._sendBufSize;
+    }
+    getSendQueueSize() {
+      if (this._closed || this._fd < 0) throw makeNodeError('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');
+      return 0;
+    }
+    getSendQueueCount() {
+      if (this._closed || this._fd < 0) throw makeNodeError('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');
+      return 0;
+    }
 
     ref() { this._refd = true; syncTimerRef(); return this; }
     unref() { this._refd = false; syncTimerRef(); return this; }
@@ -1683,7 +1803,10 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
   if (builtins.net && typeof builtins.net.SocketAddress !== 'function') {
     class SocketAddress {
       constructor(options = {}) {
-        const opts = (options && typeof options === 'object') ? options : {};
+        if (options !== undefined && (options === null || typeof options !== 'object')) {
+          throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${fmtNetReceived(options)}`, TypeError);
+        }
+        const opts = options || {};
         const family = opts.family !== undefined ? String(opts.family).toLowerCase() : 'ipv4';
         if (family !== 'ipv4' && family !== 'ipv6') {
           throw makeNodeError('ERR_INVALID_ARG_VALUE', `Invalid SocketAddress family: ${family}`, TypeError);
