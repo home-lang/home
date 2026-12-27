@@ -22003,6 +22003,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
     function tlsConnect(...args) {
       const { opts, cb } = normalizeTlsConnectArgs(args);
+      if (opts && typeof opts.servername === 'string' && opts.servername.length > 0 && typeof netBase.isIP === 'function' && netBase.isIP(opts.servername) !== 0) {
+        throw nodeErr('ERR_INVALID_ARG_VALUE', 'The "options.servername" property must not be an IP address.', TypeError);
+      }
       return connectTlsInternal(opts, cb, null);
     }
 
@@ -22143,6 +22146,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     const rootCertsFrozen = loadSystemRootCerts();
     let defaultCACerts = null;
     function getCACertificates(type = 'default') {
+      if (typeof type !== 'string') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "type" argument must be of type string.', TypeError);
+      }
       if (type !== 'default' && type !== 'system' && type !== 'bundled' && type !== 'extra') {
         throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'type' must be 'default', 'system', 'bundled', or 'extra'. Received '${type}'`, TypeError);
       }
@@ -22464,9 +22470,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       NGHTTP2_SESSION_CLIENT: 1,
       NGHTTP2_STREAM_STATE_IDLE: 1,
       NGHTTP2_STREAM_STATE_OPEN: 2,
-      NGHTTP2_STREAM_STATE_HALF_CLOSED_LOCAL: 4,
-      NGHTTP2_STREAM_STATE_HALF_CLOSED_REMOTE: 5,
-      NGHTTP2_STREAM_STATE_CLOSED: 6,
+      NGHTTP2_STREAM_STATE_RESERVED_LOCAL: 3,
+      NGHTTP2_STREAM_STATE_RESERVED_REMOTE: 4,
+      NGHTTP2_STREAM_STATE_HALF_CLOSED_LOCAL: 5,
+      NGHTTP2_STREAM_STATE_HALF_CLOSED_REMOTE: 6,
+      NGHTTP2_STREAM_STATE_CLOSED: 7,
       NGHTTP2_NO_ERROR: 0x0,
       NGHTTP2_PROTOCOL_ERROR: 0x1,
       NGHTTP2_INTERNAL_ERROR: 0x2,
@@ -24757,11 +24765,34 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       Http2ServerResponse,
       createServer(opts, onRequest) {
         if (typeof opts === 'function') { onRequest = opts; opts = {}; }
-        return new Http2Server(opts || {}, onRequest, false);
+        if (opts !== undefined && (opts === null || typeof opts !== 'object')) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${h2FmtReceived(opts)}`, TypeError);
+        }
+        const o = opts || {};
+        if (o.settings !== undefined && (o.settings === null || typeof o.settings !== 'object')) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.settings" property must be of type object.${h2FmtReceived(o.settings)}`, TypeError);
+        }
+        for (const k of ['maxSessionInvalidFrames', 'maxSessionRejectedStreams']) {
+          if (o[k] !== undefined && (typeof o[k] !== 'number' || !Number.isInteger(o[k]) || o[k] < 0)) {
+            throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.${k}" is out of range. Received ${o[k]}`, RangeError);
+          }
+        }
+        return new Http2Server(o, onRequest, false);
       },
       createSecureServer(opts, onRequest) {
-        if (typeof opts === 'function') { onRequest = opts; opts = {}; }
-        return new Http2Server(opts || {}, onRequest, true);
+        if (opts !== undefined && (opts === null || typeof opts !== 'object')) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${h2FmtReceived(opts)}`, TypeError);
+        }
+        const o = opts || {};
+        if (o.settings !== undefined && (o.settings === null || typeof o.settings !== 'object')) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.settings" property must be of type object.${h2FmtReceived(o.settings)}`, TypeError);
+        }
+        for (const k of ['maxSessionInvalidFrames', 'maxSessionRejectedStreams']) {
+          if (o[k] !== undefined && (typeof o[k] !== 'number' || !Number.isInteger(o[k]) || o[k] < 0)) {
+            throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.${k}" is out of range. Received ${o[k]}`, RangeError);
+          }
+        }
+        return new Http2Server(o, onRequest, true);
       },
       connect: connectHttp2,
       _activeSessionCount() { return activeH2Sessions.size; },
