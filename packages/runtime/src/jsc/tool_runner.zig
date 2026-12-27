@@ -1916,11 +1916,95 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             }
         }
         // When flags such as `--preload` are given with no explicit path, match
-        // `bun test` by discovering test files under the current directory.
+        // `bun test` by honoring `[test] root` in bunfig.toml or discovering under `.`.
+        var bunfig_root_owned: ?[]u8 = null;
+        defer if (bunfig_root_owned) |r| allocator.free(r);
         if (test_files.items.len == 0) {
-            try test_files.append(allocator, ".");
+            if (!no_config) {
+                const cfg_file = if (config_path) |cp|
+                    try std.fs.path.resolve(allocator, &.{ cwd, cp })
+                else
+                    try std.fs.path.join(allocator, &.{ cwd, "bunfig.toml" });
+                defer allocator.free(cfg_file);
+                if (std.Io.Dir.cwd().readFileAlloc(g_io, cfg_file, allocator, std.Io.Limit.limited(256 * 1024))) |cfg_text| {
+                    defer allocator.free(cfg_text);
+                    var in_test_section = false;
+                    var lines = std.mem.splitScalar(u8, cfg_text, '\n');
+                    while (lines.next()) |raw_line| {
+                        const line = std.mem.trim(u8, raw_line, " \t\r");
+                        if (line.len == 0 or line[0] == '#') continue;
+                        if (line[0] == '[') {
+                            in_test_section = std.mem.startsWith(u8, line, "[test]");
+                            continue;
+                        }
+                        if (!in_test_section) continue;
+                        if (std.mem.startsWith(u8, line, "root")) {
+                            const after_key = std.mem.trimStart(u8, line["root".len..], " \t");
+                            if (after_key.len > 0 and after_key[0] == '=') {
+                                var val = std.mem.trim(u8, after_key[1..], " \t");
+                                if (val.len >= 2 and ((val[0] == '"' and val[val.len - 1] == '"') or (val[0] == '\'' and val[val.len - 1] == '\''))) {
+                                    val = val[1 .. val.len - 1];
+                                }
+                                if (val.len > 0) {
+                                    bunfig_root_owned = try allocator.dupe(u8, val);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                } else |_| {}
+            }
+            try test_files.append(allocator, bunfig_root_owned orelse ".");
         }
-        // Recursive native test file discovery when a directory target is passed (#703, #202)
+        // Recursive native test file discovery with directory pruning BEFORE
+        // descending into dependency/VCS trees (#703, #202).
+        const DiscoveryHelper = struct {
+            fn isTestFilename(base: []const u8) bool {
+                return std.mem.endsWith(u8, base, ".test.ts") or
+                    std.mem.endsWith(u8, base, ".test.tsx") or
+                    std.mem.endsWith(u8, base, ".test.js") or
+                    std.mem.endsWith(u8, base, ".test.jsx") or
+                    std.mem.endsWith(u8, base, ".test.mts") or
+                    std.mem.endsWith(u8, base, ".test.mjs") or
+                    std.mem.endsWith(u8, base, ".test.cts") or
+                    std.mem.endsWith(u8, base, ".test.cjs") or
+                    std.mem.endsWith(u8, base, ".spec.ts") or
+                    std.mem.endsWith(u8, base, ".spec.tsx") or
+                    std.mem.endsWith(u8, base, ".spec.js") or
+                    std.mem.endsWith(u8, base, ".spec.jsx") or
+                    std.mem.endsWith(u8, base, ".spec.mts") or
+                    std.mem.endsWith(u8, base, ".spec.mjs") or
+                    std.mem.endsWith(u8, base, ".spec.cts") or
+                    std.mem.endsWith(u8, base, ".spec.cjs");
+            }
+            fn shouldSkipDir(name: []const u8) bool {
+                return std.mem.eql(u8, name, "node_modules") or
+                    std.mem.eql(u8, name, ".git") or
+                    std.mem.eql(u8, name, "pantry") or
+                    std.mem.eql(u8, name, "pantry_modules") or
+                    std.mem.eql(u8, name, ".zig-cache") or
+                    std.mem.eql(u8, name, "zig-out") or
+                    std.mem.eql(u8, name, ".cache");
+            }
+            fn scanDir(alloc: std.mem.Allocator, dir_path: []const u8, out: *std.ArrayListUnmanaged([]u8)) !void {
+                var dir = std.Io.Dir.cwd().openDir(g_io, dir_path, .{ .iterate = true }) catch return;
+                defer dir.close(g_io);
+                var it = dir.iterate();
+                while (it.next(g_io) catch null) |entry| {
+                    if (entry.kind == .directory) {
+                        if (shouldSkipDir(entry.name)) continue;
+                        const sub = try std.fs.path.join(alloc, &.{ dir_path, entry.name });
+                        defer alloc.free(sub);
+                        try scanDir(alloc, sub, out);
+                    } else if (entry.kind == .file) {
+                        if (isTestFilename(entry.name)) {
+                            const full = try std.fs.path.join(alloc, &.{ dir_path, entry.name });
+                            try out.append(alloc, full);
+                        }
+                    }
+                }
+            }
+        };
         var discovered: std.ArrayListUnmanaged([]u8) = .empty;
         defer {
             for (discovered.items) |p| allocator.free(p);
@@ -1930,34 +2014,8 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             const resolved = try std.fs.path.resolve(allocator, &.{ cwd, target });
             if (std.Io.Dir.cwd().openDir(g_io, resolved, .{ .iterate = true })) |dir_handle| {
                 var dir = dir_handle;
-                defer dir.close(g_io);
-                var walker = try dir.walk(allocator);
-                defer walker.deinit();
-                while (try walker.next(g_io)) |entry| {
-                    if (entry.kind != .file) continue;
-                    if (std.mem.indexOf(u8, entry.path, "node_modules") != null or std.mem.indexOf(u8, entry.path, ".git") != null) continue;
-                    const base = entry.basename;
-                    const is_test = std.mem.endsWith(u8, base, ".test.ts") or
-                        std.mem.endsWith(u8, base, ".test.tsx") or
-                        std.mem.endsWith(u8, base, ".test.js") or
-                        std.mem.endsWith(u8, base, ".test.jsx") or
-                        std.mem.endsWith(u8, base, ".test.mts") or
-                        std.mem.endsWith(u8, base, ".test.mjs") or
-                        std.mem.endsWith(u8, base, ".test.cts") or
-                        std.mem.endsWith(u8, base, ".test.cjs") or
-                        std.mem.endsWith(u8, base, ".spec.ts") or
-                        std.mem.endsWith(u8, base, ".spec.tsx") or
-                        std.mem.endsWith(u8, base, ".spec.js") or
-                        std.mem.endsWith(u8, base, ".spec.jsx") or
-                        std.mem.endsWith(u8, base, ".spec.mts") or
-                        std.mem.endsWith(u8, base, ".spec.mjs") or
-                        std.mem.endsWith(u8, base, ".spec.cts") or
-                        std.mem.endsWith(u8, base, ".spec.cjs");
-                    if (is_test) {
-                        const full = try std.fs.path.join(allocator, &.{ resolved, entry.path });
-                        try discovered.append(allocator, full);
-                    }
-                }
+                dir.close(g_io);
+                try DiscoveryHelper.scanDir(allocator, resolved, &discovered);
                 allocator.free(resolved);
             } else |_| {
                 try discovered.append(allocator, resolved);

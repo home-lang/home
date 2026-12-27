@@ -342,6 +342,8 @@ const HttpConnState = enum {
 const HttpServer = struct {
     fd: c_int = -1,
     port: u16 = 0,
+    is_unix: bool = false,
+    unix_path: ?[]u8 = null,
     handler: ?*JSObject = null,
     handler_raw: ?*JSObject = null,
 };
@@ -468,6 +470,7 @@ const FetchSlot = struct {
     req_url: []u8 = &.{},
     req_headers_json: []u8 = &.{},
     req_body: ?[]u8 = null,
+    unix_path: ?[]u8 = null,
     stream_to_file: bool = false,
     follow_redirects: bool = true,
     decompress: bool = true,
@@ -491,10 +494,12 @@ fn fetchWorker(slot_idx: usize) void {
         allocator.free(slot.req_url);
         allocator.free(slot.req_headers_json);
         if (slot.req_body) |b| allocator.free(b);
+        if (slot.unix_path) |u| allocator.free(u);
         slot.req_method = &.{};
         slot.req_url = &.{};
         slot.req_headers_json = &.{};
         slot.req_body = null;
+        slot.unix_path = null;
         slot.state.store(2, .release);
         wakeEventLoop();
     }
@@ -504,7 +509,165 @@ fn fetchWorker(slot_idx: usize) void {
     };
 }
 
+fn runUnixFetchJob(allocator: std.mem.Allocator, slot: *FetchSlot, unix_path: []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const fd = socket(c.AF.UNIX, c.SOCK.STREAM, 0);
+    if (fd < 0) return error.SocketCreateFailed;
+    defer _ = c.close(fd);
+
+    var addr = c.sockaddr.un{ .path = std.mem.zeroes(@FieldType(c.sockaddr.un, "path")) };
+    if (unix_path.len >= addr.path.len) return error.UnixSocketPathTooLong;
+    @memcpy(addr.path[0..unix_path.len], unix_path);
+    addr.path[unix_path.len] = 0;
+
+    if (c.connect(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.un)) != 0) {
+        return error.ConnectionRefused;
+    }
+
+    const uri = try std.Uri.parse(slot.req_url);
+    const raw_path = switch (uri.path) {
+        .raw => |s| s,
+        .percent_encoded => |s| s,
+    };
+    const req_path = if (raw_path.len > 0) raw_path else "/";
+    const req_query: []const u8 = if (uri.query) |q| switch (q) {
+        .raw => |s| s,
+        .percent_encoded => |s| s,
+    } else "";
+    const host_hdr: []const u8 = if (uri.host) |h| switch (h) {
+        .raw => |s| s,
+        .percent_encoded => |s| s,
+    } else "localhost";
+
+    var req_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer req_buf.deinit(arena);
+    try req_buf.appendSlice(arena, slot.req_method);
+    try req_buf.append(arena, ' ');
+    try req_buf.appendSlice(arena, req_path);
+    if (req_query.len > 0) {
+        try req_buf.append(arena, '?');
+        try req_buf.appendSlice(arena, req_query);
+    }
+    try req_buf.appendSlice(arena, " HTTP/1.1\r\n");
+
+    var has_host = false;
+    if (slot.req_headers_json.len > 2) {
+        if (std.json.parseFromSlice(std.json.Value, arena, slot.req_headers_json, .{})) |parsed| {
+            if (parsed.value == .array) {
+                for (parsed.value.array.items) |pair| {
+                    if (pair != .array or pair.array.items.len < 2) continue;
+                    const k = if (pair.array.items[0] == .string) pair.array.items[0].string else continue;
+                    const v = if (pair.array.items[1] == .string) pair.array.items[1].string else continue;
+                    if (std.ascii.eqlIgnoreCase(k, "content-length") or std.ascii.eqlIgnoreCase(k, "connection")) continue;
+                    if (std.ascii.eqlIgnoreCase(k, "host")) has_host = true;
+                    try req_buf.appendSlice(arena, k);
+                    try req_buf.appendSlice(arena, ": ");
+                    try req_buf.appendSlice(arena, v);
+                    try req_buf.appendSlice(arena, "\r\n");
+                }
+            }
+        } else |_| {}
+    }
+    if (!has_host) {
+        try req_buf.appendSlice(arena, "Host: ");
+        try req_buf.appendSlice(arena, host_hdr);
+        try req_buf.appendSlice(arena, "\r\n");
+    }
+    try req_buf.appendSlice(arena, "Connection: close\r\n");
+    const payload = slot.req_body orelse &[_]u8{};
+    if (payload.len > 0 or std.ascii.eqlIgnoreCase(slot.req_method, "POST") or std.ascii.eqlIgnoreCase(slot.req_method, "PUT") or std.ascii.eqlIgnoreCase(slot.req_method, "PATCH")) {
+        var len_buf: [32]u8 = undefined;
+        const len_str = std.fmt.bufPrint(&len_buf, "Content-Length: {d}\r\n", .{payload.len}) catch unreachable;
+        try req_buf.appendSlice(arena, len_str);
+    }
+    try req_buf.appendSlice(arena, "\r\n");
+    if (payload.len > 0) try req_buf.appendSlice(arena, payload);
+
+    if (!writeAllFd(fd, req_buf.items)) return error.WriteFailed;
+
+    var raw_resp: std.ArrayListUnmanaged(u8) = .empty;
+    defer raw_resp.deinit(arena);
+    var tmp: [8192]u8 = undefined;
+    while (true) {
+        const n = c.read(fd, &tmp, tmp.len);
+        if (n > 0) {
+            try raw_resp.appendSlice(arena, tmp[0..@intCast(n)]);
+            if (raw_resp.items.len > 64 * 1024 * 1024) return error.ResponseTooLarge;
+        } else if (n == 0) {
+            break;
+        } else {
+            if (std.posix.errno(n) == .INTR) continue;
+            return error.ReadFailed;
+        }
+    }
+
+    const head_end = std.mem.indexOf(u8, raw_resp.items, "\r\n\r\n") orelse return error.InvalidHttpResponse;
+    const head = raw_resp.items[0..head_end];
+    const body = raw_resp.items[head_end + 4 ..];
+
+    var lines = std.mem.splitSequence(u8, head, "\r\n");
+    const status_line = lines.next() orelse return error.InvalidHttpResponse;
+    var status_parts = std.mem.splitScalar(u8, status_line, ' ');
+    _ = status_parts.next();
+    const status_str = status_parts.next() orelse "200";
+    slot.status = std.fmt.parseInt(u16, status_str, 10) catch 200;
+    slot.final_url = try allocator.dupe(u8, slot.req_url);
+
+    var hdr_json: std.ArrayListUnmanaged(u8) = .empty;
+    defer hdr_json.deinit(allocator);
+    try hdr_json.append(allocator, '[');
+    var first = true;
+    var is_chunked = false;
+    while (lines.next()) |line| {
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const k = std.mem.trim(u8, line[0..colon], " \t");
+        const v = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        if (std.ascii.eqlIgnoreCase(k, "transfer-encoding") and containsIgnoreCase(v, "chunked")) {
+            is_chunked = true;
+        }
+        if (!first) try hdr_json.append(allocator, ',');
+        first = false;
+        try hdr_json.append(allocator, '[');
+        try appendJsonString(allocator, &hdr_json, k);
+        try hdr_json.append(allocator, ',');
+        try appendJsonString(allocator, &hdr_json, v);
+        try hdr_json.append(allocator, ']');
+    }
+    try hdr_json.append(allocator, ']');
+    slot.resp_headers_json = try allocator.dupe(u8, hdr_json.items);
+
+    if (is_chunked) {
+        var decoded: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer decoded.deinit(allocator);
+        var p: usize = 0;
+        while (p < body.len) {
+            const crlf = std.mem.indexOfPos(u8, body, p, "\r\n") orelse break;
+            const sz_raw = std.mem.trim(u8, body[p..crlf], " \t");
+            const semi = std.mem.indexOfScalar(u8, sz_raw, ';') orelse sz_raw.len;
+            const sz = std.fmt.parseInt(usize, sz_raw[0..semi], 16) catch break;
+            p = crlf + 2;
+            if (sz == 0) break;
+            if (p + sz > body.len) {
+                try decoded.appendSlice(allocator, body[p..]);
+                break;
+            }
+            try decoded.appendSlice(allocator, body[p .. p + sz]);
+            p += sz;
+            if (p + 2 <= body.len and body[p] == '\r' and body[p + 1] == '\n') p += 2;
+        }
+        slot.resp_body = try decoded.toOwnedSlice(allocator);
+    } else {
+        slot.resp_body = try allocator.dupe(u8, body);
+    }
+}
+
 fn runFetchJob(allocator: std.mem.Allocator, slot: *FetchSlot) !void {
+    if (slot.unix_path) |unix_path| {
+        return runUnixFetchJob(allocator, slot, unix_path);
+    }
     var threaded = std.Io.Threaded.init(allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
@@ -752,6 +915,7 @@ pub const Host = struct {
         // HTTP server
         callback.registerCallback(self.ctx, global, "__home_app_http_serve", httpServeNative);
         callback.registerCallback(self.ctx, global, "__home_app_http_serve_raw", httpServeRawNative);
+        callback.registerCallback(self.ctx, global, "__home_app_http_serve_unix", httpServeUnixNative);
         callback.registerCallback(self.ctx, global, "__home_app_http_finish", httpFinishNative);
         callback.registerCallback(self.ctx, global, "__home_app_http_finish_raw", httpFinishRawNative);
         callback.registerCallback(self.ctx, global, "__home_app_http_stream_start", httpStreamStartNative);
@@ -774,7 +938,11 @@ pub const Host = struct {
         callback.registerCallback(self.ctx, global, "__home_app_fd_read_into", fdReadIntoNative);
         callback.registerCallback(self.ctx, global, "__home_app_fd_write_from", fdWriteFromNative);
         callback.registerCallback(self.ctx, global, "__home_app_fd_close", fdCloseNative);
+        callback.registerCallback(self.ctx, global, "__home_app_register_pipe_fd", registerPipeFdNative);
+        callback.registerCallback(self.ctx, global, "__home_app_unregister_pipe_fd", unregisterPipeFdNative);
         callback.registerCallback(self.ctx, global, "__home_app_take_signals", takeSignalsNative);
+        callback.registerCallback(self.ctx, global, "__home_app_tz_local_name", tzLocalNameNative);
+        callback.registerCallback(self.ctx, global, "__home_app_tz_parts", tzPartsNative);
 
         // Zero-copy filesystem & OS primitives
         callback.registerCallback(self.ctx, global, "__home_app_fs_read_into", fsReadIntoNative);
@@ -841,6 +1009,15 @@ pub const Host = struct {
             srv.fd = -1;
             srv.port = 0;
         }
+        if (srv.unix_path) |up| {
+            if (self.allocator.dupeZ(u8, up)) |up_z| {
+                _ = c.unlink(up_z.ptr);
+                self.allocator.free(up_z);
+            } else |_| {}
+            self.allocator.free(up);
+            srv.unix_path = null;
+        }
+        srv.is_unix = false;
         if (srv.handler) |h| {
             api.JSValueUnprotect(self.ctx, @ptrCast(h));
             srv.handler = null;
@@ -896,11 +1073,16 @@ pub const Host = struct {
             while (true) {
                 var addr: c.sockaddr.in = undefined;
                 var addr_len: c.socklen_t = @sizeOf(c.sockaddr.in);
-                const fd = c.accept(srv.fd, @ptrCast(&addr), &addr_len);
+                const fd = if (srv.is_unix)
+                    c.accept(srv.fd, null, null)
+                else
+                    c.accept(srv.fd, @ptrCast(&addr), &addr_len);
                 if (fd < 0) break;
                 setNonBlocking(fd);
-                const nodelay_one: c_int = 1;
-                _ = c.setsockopt(fd, 6, 1, &nodelay_one, @sizeOf(c_int)); // IPPROTO_TCP, TCP_NODELAY
+                if (!srv.is_unix) {
+                    const nodelay_one: c_int = 1;
+                    _ = c.setsockopt(fd, 6, 1, &nodelay_one, @sizeOf(c_int)); // IPPROTO_TCP, TCP_NODELAY
+                }
                 var placed = false;
                 for (&self.conns) |*conn| {
                     if (conn.state == .free) {
@@ -912,10 +1094,15 @@ pub const Host = struct {
                         conn.read_buf.clearRetainingCapacity();
                         conn.header_end = null;
                         conn.content_length = 0;
-                        const ip_bytes: [4]u8 = @bitCast(addr.addr);
-                        const formatted_ip = std.fmt.bufPrint(&conn.remote_ip_buf, "{d}.{d}.{d}.{d}", .{ ip_bytes[0], ip_bytes[1], ip_bytes[2], ip_bytes[3] }) catch "";
-                        conn.remote_ip_len = formatted_ip.len;
-                        conn.remote_port = std.mem.bigToNative(u16, addr.port);
+                        if (srv.is_unix) {
+                            conn.remote_ip_len = 0;
+                            conn.remote_port = 0;
+                        } else {
+                            const ip_bytes: [4]u8 = @bitCast(addr.addr);
+                            const formatted_ip = std.fmt.bufPrint(&conn.remote_ip_buf, "{d}.{d}.{d}.{d}", .{ ip_bytes[0], ip_bytes[1], ip_bytes[2], ip_bytes[3] }) catch "";
+                            conn.remote_ip_len = formatted_ip.len;
+                            conn.remote_port = std.mem.bigToNative(u16, addr.port);
+                        }
                         conn.last_activity_ms = nowMs();
                         conn.is_head = false;
                         placed = true;
@@ -1397,6 +1584,78 @@ fn httpServeNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usiz
 
 fn httpServeRawNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
     return httpServeImpl(ctx, argc, argv, true);
+}
+
+fn httpServeUnixNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    const host = currentHost(cx) orelse return api.JSValueMakeNull(cx);
+    if (argc < 2) return api.JSValueMakeNull(cx);
+
+    const unix_path = valueToUtf8(host.allocator, cx, argv[0]) orelse return api.JSValueMakeNull(cx);
+    errdefer host.allocator.free(unix_path);
+    const handler_obj = api.JSValueToObject(cx, argv[1], null) orelse {
+        host.allocator.free(unix_path);
+        return api.JSValueMakeNull(cx);
+    };
+    if (!api.JSObjectIsFunction(cx, handler_obj)) {
+        host.allocator.free(unix_path);
+        return api.JSValueMakeNull(cx);
+    }
+
+    var free_slot: ?usize = null;
+    for (host.servers, 0..) |srv, idx| {
+        if (srv.fd < 0) {
+            free_slot = idx;
+            break;
+        }
+    }
+    const slot_idx = free_slot orelse {
+        host.allocator.free(unix_path);
+        return api.JSValueMakeNull(cx);
+    };
+
+    var addr = c.sockaddr.un{ .path = std.mem.zeroes(@FieldType(c.sockaddr.un, "path")) };
+    if (unix_path.len == 0 or unix_path.len >= addr.path.len) {
+        host.allocator.free(unix_path);
+        return api.JSValueMakeNull(cx);
+    }
+    @memcpy(addr.path[0..unix_path.len], unix_path);
+    addr.path[unix_path.len] = 0;
+
+    // Remove any stale socket file at this path before binding.
+    if (host.allocator.dupeZ(u8, unix_path)) |up_z| {
+        _ = c.unlink(up_z.ptr);
+        host.allocator.free(up_z);
+    } else |_| {}
+
+    const fd = socket(c.AF.UNIX, c.SOCK.STREAM, 0);
+    if (fd < 0) {
+        host.allocator.free(unix_path);
+        return api.JSValueMakeNull(cx);
+    }
+    if (c.bind(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.un)) != 0) {
+        _ = c.close(fd);
+        host.allocator.free(unix_path);
+        return api.JSValueMakeNull(cx);
+    }
+    if (c.listen(fd, 128) != 0) {
+        _ = c.close(fd);
+        host.allocator.free(unix_path);
+        return api.JSValueMakeNull(cx);
+    }
+    setNonBlocking(fd);
+
+    api.JSValueProtect(cx, @ptrCast(handler_obj));
+    host.servers[slot_idx] = .{
+        .fd = fd,
+        .port = 0,
+        .is_unix = true,
+        .unix_path = unix_path,
+        .handler = handler_obj,
+        .handler_raw = null,
+    };
+
+    return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(slot_idx + 1)));
 }
 
 fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
@@ -1965,6 +2224,13 @@ fn httpStopNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize
     if (currentHost(cx)) |host| {
         if (argc >= 1 and argv[0] != null and !api.JSValueIsUndefined(cx, argv[0].?) and !api.JSValueIsNull(cx, argv[0].?)) {
             const p = api.JSValueToNumber(cx, argv[0].?, null);
+            if (std.math.isFinite(p) and p < 0) {
+                const slot_1based: usize = @intFromFloat(-p);
+                if (slot_1based >= 1 and slot_1based <= host.servers.len) {
+                    host.stopServerSlot(slot_1based - 1);
+                    return api.JSValueMakeUndefined(cx);
+                }
+            }
             if (std.math.isFinite(p) and p >= 1 and p <= 65535) {
                 host.stopServerPort(@intFromFloat(p));
                 return api.JSValueMakeUndefined(cx);
@@ -2009,6 +2275,13 @@ fn fetchStartNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
         api.JSValueToBoolean(cx, argv[6])
     else
         true;
+    var unix_path: ?[]u8 = null;
+    errdefer if (unix_path) |u| allocator.free(u);
+    if (argc >= 8 and argv[7] != null and !api.JSValueIsNull(cx, argv[7]) and !api.JSValueIsUndefined(cx, argv[7])) {
+        if (valueToUtf8(allocator, cx, argv[7])) |u| {
+            if (u.len > 0) unix_path = u else allocator.free(u);
+        }
+    }
 
     var chosen: ?usize = null;
     for (&g_fetch_slots, 0..) |*slot, i| {
@@ -2022,6 +2295,7 @@ fn fetchStartNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
         allocator.free(url);
         allocator.free(headers_json);
         if (req_body) |b| allocator.free(b);
+        if (unix_path) |u| allocator.free(u);
         return api.JSValueMakeNumber(cx, -1);
     };
 
@@ -2033,6 +2307,7 @@ fn fetchStartNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
     slot.req_url = url;
     slot.req_headers_json = headers_json;
     slot.req_body = req_body;
+    slot.unix_path = unix_path;
     slot.stream_to_file = stream_to_file;
     slot.follow_redirects = follow_redirects;
     slot.decompress = decompress_opt;
@@ -2048,6 +2323,8 @@ fn fetchStartNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
         allocator.free(url);
         allocator.free(headers_json);
         if (req_body) |b| allocator.free(b);
+        if (unix_path) |u| allocator.free(u);
+        slot.unix_path = null;
         slot.state.store(0, .release);
         return api.JSValueMakeNumber(cx, -1);
     };
@@ -2234,8 +2511,21 @@ fn spawnAsyncNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
     const c_argv = arena.allocSentinel(?[*:0]const u8, spec.argv.len, null) catch return api.JSValueMakeNull(cx);
     for (spec.argv, 0..) |p, i| c_argv[i] = p;
 
+    // CLOEXEC exec-error pipe so chdir/execvp failures report real POSIX errno
+    // (ENOENT/EACCES/ENOTDIR) to the parent instead of looking like exit(127).
+    var exec_err_pipe = [2]c_int{ -1, -1 };
+    const has_err_pipe = c.pipe(&exec_err_pipe) == 0;
+    if (has_err_pipe) {
+        _ = c.fcntl(exec_err_pipe[0], c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+        _ = c.fcntl(exec_err_pipe[1], c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+    }
+
     const pid = c.fork();
     if (pid < 0) {
+        if (has_err_pipe) {
+            _ = c.close(exec_err_pipe[0]);
+            _ = c.close(exec_err_pipe[1]);
+        }
         if (stdin_pipe[0] >= 0) {
             _ = c.close(stdin_pipe[0]);
             _ = c.close(stdin_pipe[1]);
@@ -2253,6 +2543,7 @@ fn spawnAsyncNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
 
     if (pid == 0) {
         // Child process
+        if (has_err_pipe) _ = c.close(exec_err_pipe[0]);
         if (spec.detached) _ = c.setsid();
         var dft = c.Sigaction{ .handler = .{ .handler = c.SIG.DFL }, .mask = emptySigset(), .flags = 0 };
         _ = c.sigaction(c.SIG.PIPE, &dft, null);
@@ -2295,7 +2586,13 @@ fn spawnAsyncNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
         }
 
         if (spec.cwd) |cwd_z| {
-            if (c.chdir(cwd_z.ptr) != 0) c._exit(127);
+            if (c.chdir(cwd_z.ptr) != 0) {
+                if (has_err_pipe) {
+                    const e: i32 = @intFromEnum(std.posix.errno(-1));
+                    _ = c.write(exec_err_pipe[1], @ptrCast(&e), @sizeOf(i32));
+                }
+                c._exit(127);
+            }
         }
         if (spec.env_pairs) |pairs| {
             const c_env = arena.allocSentinel(?[*:0]const u8, pairs.len, null) catch c._exit(127);
@@ -2303,7 +2600,52 @@ fn spawnAsyncNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
             c.environ = @ptrCast(c_env.ptr);
         }
         _ = execvp(spec.argv[0], c_argv.ptr);
+        if (has_err_pipe) {
+            const e: i32 = @intFromEnum(std.posix.errno(-1));
+            _ = c.write(exec_err_pipe[1], @ptrCast(&e), @sizeOf(i32));
+        }
         c._exit(127);
+    }
+
+    // Parent process: check exec-error pipe before exposing child handles
+    if (has_err_pipe) {
+        _ = c.close(exec_err_pipe[1]);
+        var exec_errno: i32 = 0;
+        var got_bytes: usize = 0;
+        const dst = std.mem.asBytes(&exec_errno);
+        while (got_bytes < dst.len) {
+            const nr = c.read(exec_err_pipe[0], dst[got_bytes..].ptr, dst.len - got_bytes);
+            if (nr > 0) {
+                got_bytes += @intCast(nr);
+            } else if (nr < 0 and std.posix.errno(nr) == .INTR) {
+                continue;
+            } else {
+                break;
+            }
+        }
+        _ = c.close(exec_err_pipe[0]);
+        if (got_bytes == dst.len and exec_errno != 0) {
+            var st: c_int = 0;
+            _ = c.waitpid(pid, &st, 0);
+            if (pipe_stdin) {
+                _ = c.close(stdin_pipe[0]);
+                _ = c.close(stdin_pipe[1]);
+            }
+            if (pipe_stdout) {
+                _ = c.close(stdout_pipe[0]);
+                _ = c.close(stdout_pipe[1]);
+            }
+            if (pipe_stderr) {
+                _ = c.close(stderr_pipe[0]);
+                _ = c.close(stderr_pipe[1]);
+            }
+            const err_obj = api.JSObjectMake(cx, null, null) orelse return api.JSValueMakeNull(cx);
+            const ETag = @typeInfo(std.posix.E).@"enum".tag_type;
+            const posix_e: std.posix.E = @enumFromInt(@as(ETag, @intCast(@max(0, exec_errno))));
+            setObjProp(cx, err_obj, "error", makeJsString(cx, errnoName(posix_e)));
+            setObjProp(cx, err_obj, "errno", api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(exec_errno))));
+            return @ptrCast(err_obj);
+        }
     }
 
     // Parent process
@@ -3336,4 +3678,220 @@ fn quiesceTestLoopNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, _: u
     host.force_quiesce = true;
     host.stopServer();
     return api.JSValueMakeBoolean(cx, true);
+}
+
+fn registerPipeFdNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    if (argc < 1) return api.JSValueMakeBoolean(cx, false);
+    const fd: c_int = @intFromFloat(api.JSValueToNumber(cx, argv[0], null));
+    if (fd < 0) return api.JSValueMakeBoolean(cx, false);
+    setNonBlocking(fd);
+    if (currentHost(cx)) |host| host.registerPipeFd(fd);
+    return api.JSValueMakeBoolean(cx, true);
+}
+
+fn unregisterPipeFdNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    if (argc < 1) return api.JSValueMakeBoolean(cx, false);
+    const fd: c_int = @intFromFloat(api.JSValueToNumber(cx, argv[0], null));
+    if (fd < 0) return api.JSValueMakeBoolean(cx, false);
+    if (currentHost(cx)) |host| host.unregisterPipeFd(fd);
+    return api.JSValueMakeBoolean(cx, true);
+}
+
+fn readLinkSlice(path: [:0]const u8, buf: []u8) ?[]const u8 {
+    const n = c.readlink(path.ptr, buf.ptr, buf.len);
+    if (n <= 0) return null;
+    return buf[0..@intCast(n)];
+}
+
+fn tzLocalNameNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, _: usize, _: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    if (c.getenv("TZ")) |tz_ptr| {
+        const tz_raw = std.mem.span(tz_ptr);
+        const tz = if (tz_raw.len > 0 and tz_raw[0] == ':') tz_raw[1..] else tz_raw;
+        if (tz.len > 0) return makeJsString(cx, tz);
+    }
+    var link_buf: [512]u8 = undefined;
+    if (readLinkSlice("/etc/localtime", &link_buf)) |target| {
+        if (std.mem.indexOf(u8, target, "zoneinfo/")) |idx| {
+            const zone = target[idx + "zoneinfo/".len ..];
+            if (zone.len > 0) return makeJsString(cx, zone);
+        }
+    }
+    return makeJsString(cx, "UTC");
+}
+
+fn readTzifFile(allocator: std.mem.Allocator, tz_name: []const u8) ?[]u8 {
+    if (tz_name.len == 0 or std.mem.eql(u8, tz_name, "UTC") or std.mem.eql(u8, tz_name, "Etc/UTC") or std.mem.eql(u8, tz_name, "GMT")) {
+        return null;
+    }
+    if (std.mem.indexOf(u8, tz_name, "..") != null or tz_name[0] == '/') return null;
+    const roots = [_][]const u8{
+        "/var/db/timezone/zoneinfo",
+        "/usr/share/zoneinfo",
+    };
+    for (roots) |root| {
+        const full = std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ root, tz_name }, 0) catch continue;
+        defer allocator.free(full);
+        const fd = c.open(full.ptr, .{ .ACCMODE = .RDONLY }, @as(c_uint, 0));
+        if (fd < 0) continue;
+        defer _ = c.close(fd);
+        var out: std.ArrayListUnmanaged(u8) = .empty;
+        var tmp: [4096]u8 = undefined;
+        while (true) {
+            const n = c.read(fd, &tmp, tmp.len);
+            if (n > 0) {
+                out.appendSlice(allocator, tmp[0..@intCast(n)]) catch {
+                    out.deinit(allocator);
+                    return null;
+                };
+                if (out.items.len > 256 * 1024) {
+                    out.deinit(allocator);
+                    return null;
+                }
+            } else if (n == 0) {
+                break;
+            } else {
+                if (std.posix.errno(n) == .INTR) continue;
+                out.deinit(allocator);
+                return null;
+            }
+        }
+        if (out.items.len >= 44 and std.mem.eql(u8, out.items[0..4], "TZif")) {
+            return out.toOwnedSlice(allocator) catch null;
+        }
+        out.deinit(allocator);
+    }
+    return null;
+}
+
+fn tzifOffsetSeconds(data: []const u8, epoch_sec: i64) ?i32 {
+    if (data.len < 44 or !std.mem.eql(u8, data[0..4], "TZif")) return null;
+    const version = data[4];
+    var off: usize = 0;
+    var is_64 = false;
+
+    const v1_isutcnt = std.mem.readInt(u32, data[20..24], .big);
+    const v1_isstdcnt = std.mem.readInt(u32, data[24..28], .big);
+    const v1_leapcnt = std.mem.readInt(u32, data[28..32], .big);
+    const v1_timecnt = std.mem.readInt(u32, data[32..36], .big);
+    const v1_typecnt = std.mem.readInt(u32, data[36..40], .big);
+    const v1_charcnt = std.mem.readInt(u32, data[40..44], .big);
+
+    if (version == '2' or version == '3') {
+        const v1_body: usize = @as(usize, v1_timecnt) * 5 +
+            @as(usize, v1_typecnt) * 6 +
+            @as(usize, v1_charcnt) +
+            @as(usize, v1_leapcnt) * 8 +
+            @as(usize, v1_isstdcnt) +
+            @as(usize, v1_isutcnt);
+        const v2_off = 44 + v1_body;
+        if (v2_off + 44 <= data.len and std.mem.eql(u8, data[v2_off .. v2_off + 4], "TZif")) {
+            off = v2_off;
+            is_64 = true;
+        }
+    }
+
+    const timecnt: usize = std.mem.readInt(u32, data[off + 32 ..][0..4], .big);
+    const typecnt: usize = std.mem.readInt(u32, data[off + 36 ..][0..4], .big);
+    if (typecnt == 0) return null;
+
+    const ts_size: usize = if (is_64) 8 else 4;
+    const times_off = off + 44;
+    const types_off = times_off + timecnt * ts_size;
+    const ttinfo_off = types_off + timecnt;
+    if (ttinfo_off + typecnt * 6 > data.len) return null;
+
+    var chosen_type: usize = 0;
+    if (timecnt > 0) {
+        const first_ts: i64 = if (is_64)
+            std.mem.readInt(i64, data[times_off..][0..8], .big)
+        else
+            @as(i64, std.mem.readInt(i32, data[times_off..][0..4], .big));
+        if (epoch_sec < first_ts) {
+            // Find first non-DST type if any, else type 0
+            chosen_type = 0;
+            for (0..typecnt) |ti| {
+                if (data[ttinfo_off + ti * 6 + 4] == 0) {
+                    chosen_type = ti;
+                    break;
+                }
+            }
+        } else {
+            var lo: usize = 0;
+            var hi: usize = timecnt;
+            while (lo + 1 < hi) {
+                const mid = lo + (hi - lo) / 2;
+                const mid_off = times_off + mid * ts_size;
+                const mid_ts: i64 = if (is_64)
+                    std.mem.readInt(i64, data[mid_off..][0..8], .big)
+                else
+                    @as(i64, std.mem.readInt(i32, data[mid_off..][0..4], .big));
+                if (mid_ts <= epoch_sec) lo = mid else hi = mid;
+            }
+            chosen_type = data[types_off + lo];
+        }
+    }
+    if (chosen_type >= typecnt) return null;
+    return std.mem.readInt(i32, data[ttinfo_off + chosen_type * 6 ..][0..4], .big);
+}
+
+fn civilFromDays(z_in: i64) struct { year: i64, month: u8, day: u8, weekday: u8 } {
+    const z = z_in + 719468;
+    const era: i64 = @divFloor(z, 146097);
+    const doe: u64 = @intCast(z - era * 146097);
+    const yoe: u64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    var y: i64 = @as(i64, @intCast(yoe)) + era * 400;
+    const doy: u64 = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    const mp: u64 = (5 * doy + 2) / 153;
+    const d: u8 = @intCast(doy - (153 * mp + 2) / 5 + 1);
+    const m: u8 = @intCast(if (mp < 10) mp + 3 else mp - 9);
+    if (m <= 2) y += 1;
+    const wd: u8 = @intCast(@mod(z_in + 4, 7));
+    return .{ .year = y, .month = m, .day = d, .weekday = wd };
+}
+
+fn tzPartsNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    if (argc < 1) return api.JSValueMakeNull(cx);
+    const epoch_ms_f = api.JSValueToNumber(cx, argv[0], null);
+    if (!std.math.isFinite(epoch_ms_f)) return api.JSValueMakeNull(cx);
+    const epoch_ms: i64 = @intFromFloat(@floor(epoch_ms_f));
+    const epoch_sec: i64 = @divFloor(epoch_ms, 1000);
+
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tz_name: []const u8 = "UTC";
+    if (argc >= 2 and argv[1] != null and !api.JSValueIsNull(cx, argv[1]) and !api.JSValueIsUndefined(cx, argv[1])) {
+        if (valueToUtf8(arena, cx, argv[1])) |s| {
+            if (s.len > 0) tz_name = s;
+        }
+    }
+
+    var utoff: i32 = 0;
+    const is_utc = std.mem.eql(u8, tz_name, "UTC") or std.mem.eql(u8, tz_name, "Etc/UTC") or std.mem.eql(u8, tz_name, "GMT") or std.mem.eql(u8, tz_name, "Etc/GMT");
+    if (!is_utc) {
+        if (readTzifFile(arena, tz_name)) |tz_data| {
+            if (tzifOffsetSeconds(tz_data, epoch_sec)) |o| utoff = o;
+        } else {
+            return api.JSValueMakeNull(cx);
+        }
+    }
+
+    const local_sec = epoch_sec + @as(i64, utoff);
+    const days = @divFloor(local_sec, 86400);
+    const sec_of_day: u64 = @intCast(@mod(local_sec, 86400));
+    const hour: u8 = @intCast(sec_of_day / 3600);
+    const minute: u8 = @intCast((sec_of_day % 3600) / 60);
+    const second: u8 = @intCast(sec_of_day % 60);
+    const civ = civilFromDays(days);
+
+    var buf: [64]u8 = undefined;
+    const json = std.fmt.bufPrint(&buf, "[{d},{d},{d},{d},{d},{d},{d}]", .{
+        civ.year, civ.month, civ.day, hour, minute, second, civ.weekday,
+    }) catch return api.JSValueMakeNull(cx);
+    return makeJsString(cx, json);
 }

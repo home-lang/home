@@ -2935,7 +2935,10 @@
       if (this._opts.month === 'short' && this._opts.day) {
         const isEs = String(this._locale).toLowerCase().startsWith('es');
         const names = isEs ? MONTHS_ES : MONTHS_EN;
-        return isEs ? `${day} ${names[mi]}` : `${names[mi]} ${day}`;
+        const datePart = isEs
+          ? (this._opts.year ? `${day} ${names[mi]} ${y}` : `${day} ${names[mi]}`)
+          : (this._opts.year ? `${names[mi]} ${day}, ${y}` : `${names[mi]} ${day}`);
+        return this._opts.hour ? `${datePart}, ${pad2(h)}:${pad2(min)}` : datePart;
       }
       if (this._opts.year && this._opts.month && this._opts.day) {
         const base = `${y}-${pad2(mi + 1)}-${pad2(day)}`;
