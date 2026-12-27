@@ -321,51 +321,94 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   // Full node:util.types brand checks (preserving any native slot-backed checks like isPromise/isProxy)
   const objToString = Object.prototype.toString;
   const utilTypes = utilApi.types || (utilApi.types = {});
+  const abByteLenGet = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength')?.get;
+  const sabByteLenGet = typeof SharedArrayBuffer === 'function'
+    ? Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength')?.get
+    : null;
+  const dvByteLenGet = Object.getOwnPropertyDescriptor(DataView.prototype, 'byteLength')?.get;
+  const taProto = Object.getPrototypeOf(Uint8Array.prototype);
+  const taTagGet = taProto ? Object.getOwnPropertyDescriptor(taProto, Symbol.toStringTag)?.get : null;
+  const rxSourceGet = Object.getOwnPropertyDescriptor(RegExp.prototype, 'source')?.get;
+  function getTypedArrayTag(v) {
+    if (!taTagGet || typeof v !== 'object' || v === null) return undefined;
+    try { return taTagGet.call(v); } catch { return undefined; }
+  }
   const extraUtilTypes = {
-    isAnyArrayBuffer(v) { return v instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && v instanceof SharedArrayBuffer); },
-    isArrayBuffer(v) { return objToString.call(v) === '[object ArrayBuffer]'; },
-    isSharedArrayBuffer(v) { return objToString.call(v) === '[object SharedArrayBuffer]'; },
+    isArrayBuffer(v) {
+      if (typeof v !== 'object' || v === null) return false;
+      if (abByteLenGet) { try { abByteLenGet.call(v); return true; } catch { return false; } }
+      return objToString.call(v) === '[object ArrayBuffer]';
+    },
+    isSharedArrayBuffer(v) {
+      if (typeof v !== 'object' || v === null) return false;
+      if (sabByteLenGet) { try { sabByteLenGet.call(v); return true; } catch { return false; } }
+      return objToString.call(v) === '[object SharedArrayBuffer]';
+    },
+    isAnyArrayBuffer(v) { return extraUtilTypes.isArrayBuffer(v) || extraUtilTypes.isSharedArrayBuffer(v); },
     isArrayBufferView(v) { return ArrayBuffer.isView(v); },
-    isDataView(v) { return objToString.call(v) === '[object DataView]'; },
-    isTypedArray(v) { return ArrayBuffer.isView(v) && !(v instanceof DataView); },
-    isInt8Array(v) { return objToString.call(v) === '[object Int8Array]'; },
-    isUint8Array(v) { return objToString.call(v) === '[object Uint8Array]'; },
-    isUint8ClampedArray(v) { return objToString.call(v) === '[object Uint8ClampedArray]'; },
-    isInt16Array(v) { return objToString.call(v) === '[object Int16Array]'; },
-    isUint16Array(v) { return objToString.call(v) === '[object Uint16Array]'; },
-    isInt32Array(v) { return objToString.call(v) === '[object Int32Array]'; },
-    isUint32Array(v) { return objToString.call(v) === '[object Uint32Array]'; },
-    isFloat16Array(v) { return objToString.call(v) === '[object Float16Array]'; },
-    isFloat32Array(v) { return objToString.call(v) === '[object Float32Array]'; },
-    isFloat64Array(v) { return objToString.call(v) === '[object Float64Array]'; },
-    isBigInt64Array(v) { return objToString.call(v) === '[object BigInt64Array]'; },
-    isBigUint64Array(v) { return objToString.call(v) === '[object BigUint64Array]'; },
+    isDataView(v) {
+      if (typeof v !== 'object' || v === null) return false;
+      if (dvByteLenGet) { try { dvByteLenGet.call(v); return true; } catch { return false; } }
+      return objToString.call(v) === '[object DataView]';
+    },
+    isTypedArray(v) { return ArrayBuffer.isView(v) && !extraUtilTypes.isDataView(v); },
+    isInt8Array(v) { return getTypedArrayTag(v) === 'Int8Array'; },
+    isUint8Array(v) { return getTypedArrayTag(v) === 'Uint8Array'; },
+    isUint8ClampedArray(v) { return getTypedArrayTag(v) === 'Uint8ClampedArray'; },
+    isInt16Array(v) { return getTypedArrayTag(v) === 'Int16Array'; },
+    isUint16Array(v) { return getTypedArrayTag(v) === 'Uint16Array'; },
+    isInt32Array(v) { return getTypedArrayTag(v) === 'Int32Array'; },
+    isUint32Array(v) { return getTypedArrayTag(v) === 'Uint32Array'; },
+    isFloat16Array(v) { return getTypedArrayTag(v) === 'Float16Array'; },
+    isFloat32Array(v) { return getTypedArrayTag(v) === 'Float32Array'; },
+    isFloat64Array(v) { return getTypedArrayTag(v) === 'Float64Array'; },
+    isBigInt64Array(v) { return getTypedArrayTag(v) === 'BigInt64Array'; },
+    isBigUint64Array(v) { return getTypedArrayTag(v) === 'BigUint64Array'; },
     isDate(v) { try { Date.prototype.getTime.call(v); return true; } catch { return false; } },
-    isRegExp(v) { return objToString.call(v) === '[object RegExp]'; },
+    isRegExp(v) {
+      if (typeof v !== 'object' || v === null || v === RegExp.prototype) return false;
+      if (rxSourceGet) { try { rxSourceGet.call(v); return true; } catch { return false; } }
+      return objToString.call(v) === '[object RegExp]';
+    },
     isMap(v) { try { Map.prototype.has.call(v, undefined); return true; } catch { return false; } },
     isSet(v) { try { Set.prototype.has.call(v, undefined); return true; } catch { return false; } },
     isWeakMap(v) { try { WeakMap.prototype.has.call(v, {}); return true; } catch { return false; } },
     isWeakSet(v) { try { WeakSet.prototype.has.call(v, {}); return true; } catch { return false; } },
     isPromise(v) { return objToString.call(v) === '[object Promise]'; },
-    isAsyncFunction(v) { return objToString.call(v) === '[object AsyncFunction]'; },
-    isGeneratorFunction(v) { return objToString.call(v) === '[object GeneratorFunction]'; },
-    isGeneratorObject(v) { const tag = objToString.call(v); return tag === '[object Generator]' || tag === '[object AsyncGenerator]'; },
-    isMapIterator(v) { return objToString.call(v) === '[object Map Iterator]'; },
-    isSetIterator(v) { return objToString.call(v) === '[object Set Iterator]'; },
-    isArgumentsObject(v) { return objToString.call(v) === '[object Arguments]'; },
+    isAsyncFunction(v) { return typeof v === 'function' && objToString.call(v) === '[object AsyncFunction]'; },
+    isGeneratorFunction(v) { return typeof v === 'function' && objToString.call(v) === '[object GeneratorFunction]'; },
+    isGeneratorObject(v) {
+      if (typeof v !== 'object' || v === null) return false;
+      const tag = objToString.call(v);
+      return (tag === '[object Generator]' || tag === '[object AsyncGenerator]') && typeof v.next === 'function' && typeof v.throw === 'function';
+    },
+    isMapIterator(v) { return typeof v === 'object' && v !== null && objToString.call(v) === '[object Map Iterator]' && typeof v.next === 'function'; },
+    isSetIterator(v) { return typeof v === 'object' && v !== null && objToString.call(v) === '[object Set Iterator]' && typeof v.next === 'function'; },
+    isArgumentsObject(v) { return typeof v === 'object' && v !== null && objToString.call(v) === '[object Arguments]'; },
     isBooleanObject(v) { if (typeof v !== 'object' || v === null) return false; try { Boolean.prototype.valueOf.call(v); return true; } catch { return false; } },
     isNumberObject(v) { if (typeof v !== 'object' || v === null) return false; try { Number.prototype.valueOf.call(v); return true; } catch { return false; } },
     isStringObject(v) { if (typeof v !== 'object' || v === null) return false; try { String.prototype.valueOf.call(v); return true; } catch { return false; } },
     isSymbolObject(v) { if (typeof v !== 'object' || v === null) return false; try { Symbol.prototype.valueOf.call(v); return true; } catch { return false; } },
     isBigIntObject(v) { if (typeof v !== 'object' || v === null) return false; try { BigInt.prototype.valueOf.call(v); return true; } catch { return false; } },
     isBoxedPrimitive(v) { return utilTypes.isBooleanObject(v) || utilTypes.isNumberObject(v) || utilTypes.isStringObject(v) || utilTypes.isSymbolObject(v) || utilTypes.isBigIntObject(v); },
-    isNativeError(v) { return v instanceof Error || objToString.call(v) === '[object Error]' || objToString.call(v) === '[object DOMException]'; },
-    isModuleNamespaceObject(v) { return Boolean(v && typeof v === 'object' && objToString.call(v) === '[object Module]'); },
+    isNativeError(v) {
+      if (typeof Error.isError === 'function') return Error.isError(v) || (typeof DOMException === 'function' && v instanceof DOMException);
+      return v instanceof Error || (typeof v === 'object' && v !== null && (objToString.call(v) === '[object Error]' || objToString.call(v) === '[object DOMException]'));
+    },
+    isModuleNamespaceObject(v) {
+      return Boolean(v && typeof v === 'object' && Object.getPrototypeOf(v) === null && v[Symbol.toStringTag] === 'Module');
+    },
     isProxy() { return false; },
     isExternal() { return false; },
     isEventTarget(v) { return Boolean(v && typeof v === 'object' && ((typeof EventTarget === 'function' && v instanceof EventTarget) || (typeof v.addEventListener === 'function' && typeof v.dispatchEvent === 'function'))); },
-    isCryptoKey(v) { return Boolean(v && typeof v === 'object' && objToString.call(v) === '[object CryptoKey]'); },
-    isKeyObject(v) { return Boolean(v && typeof v === 'object' && (v instanceof KeyObject || typeof v.asymmetricKeyType !== 'undefined' || v.type === 'secret' || v.type === 'public' || v.type === 'private')); },
+    isCryptoKey(v) { return Boolean(v && typeof v === 'object' && v[Symbol.toStringTag] === 'CryptoKey' && typeof v.type === 'string' && typeof v.algorithm === 'object'); },
+    isKeyObject(v) {
+      return Boolean(v && typeof v === 'object' && (
+        v instanceof KeyObject ||
+        v[Symbol.toStringTag] === 'KeyObject' ||
+        Boolean(v._ed25519Raw) || Boolean(v._x25519Raw) || Boolean(v._rsa) || Boolean(v._ec)
+      ));
+    },
   };
   for (const k of Object.keys(extraUtilTypes)) {
     if (typeof utilTypes[k] !== 'function') utilTypes[k] = extraUtilTypes[k];
