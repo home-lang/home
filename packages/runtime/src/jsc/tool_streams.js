@@ -793,6 +793,8 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     }
     if (state.eof && !state.queue.length)
       scheduleRead(this);
+    else if (isTestMode && !state.eof && state.length === 0)
+      state.needReadable = true;
     else if (!isTestMode && state.length < state.highWaterMark)
       tick(() => requestRead(this));
     state.didRead = true;
@@ -947,7 +949,8 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         get flowing() { return r.flowing; },
         get encoding() { return r.encoding; },
         get resumeScheduled() { return r.scheduled; },
-        get needReadable() { return !r.eof && r.length < r.highWaterMark; },
+        get needReadable() { return r.needReadable; },
+        get readableListening() { return self.listenerCount('readable') > 0; },
         get pipes() { return (pipes.get(self) || []).map(p => p.destination); },
         get pipesCount() { return (pipes.get(self) || []).length; },
         get awaitDrainWriters() {
