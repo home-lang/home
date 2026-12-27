@@ -586,7 +586,7 @@ fn buildCoroutineEntryTrampoline(
         _ = try entry_fn.emit(bb, .{ .id = 0, .op = .store_field, .ty = .void_t, .a = state_p, .b = pv, .slot_index = @intCast(3 + pi) });
     }
 
-    var is_generator = false;
+    var is_generator = orig.is_generator;
     for (orig.insts.items) |ins| {
         if (!ins.dead and ins.op == .coro_suspend and ins.imm_i64 == 1) {
             is_generator = true;

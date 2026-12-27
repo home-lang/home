@@ -626,8 +626,17 @@ pub fn verifyFunction(f: *const FunctionIr) VerifyError!void {
             if (inst.args_len > 0) {
                 const args_end = @as(usize, inst.args_start) + @as(usize, inst.args_len);
                 if (args_end > f.call_args.items.len) return error.InvalidOperand;
+                const p32: u32 = @intCast(pos);
                 for (f.call_args.items[inst.args_start..args_end]) |av| {
                     if (av >= n_insts or f.insts.items[av].dead or av == iid) return error.InvalidOperand;
+                    // Intra-block def-before-use check on call arguments too.
+                    if (blk_pos) |bp| {
+                        if (bp[av] != NONE_VAL and bp[av] > p32) return error.InvalidOperand;
+                    } else {
+                        for (blk.insts.items[pos + 1 ..]) |later_id| {
+                            if (later_id == av and !f.insts.items[later_id].dead) return error.InvalidOperand;
+                        }
+                    }
                 }
             }
 
@@ -675,8 +684,9 @@ pub const ModuleIr = struct {
         const id: u32 = @intCast(self.strings.items.len);
         const duped = try self.allocator.dupe(u8, text);
         errdefer self.allocator.free(duped);
+        try self.string_index.ensureUnusedCapacity(self.allocator, 1);
         try self.strings.append(self.allocator, duped);
-        try self.string_index.put(self.allocator, duped, id);
+        self.string_index.putAssumeCapacity(duped, id);
         return id;
     }
 
@@ -712,6 +722,9 @@ pub const ModuleIr = struct {
         defer allocator.free(remap);
         @memset(remap, 0);
 
+        // Pre-reserve index capacity BEFORE mutating or freeing any strings so
+        // OOM can never leave freed pointers still referenced in `strings`.
+        try self.string_index.ensureTotalCapacity(self.allocator, @intCast(used_count));
         self.string_index.clearRetainingCapacity();
         var write_idx: usize = 0;
         for (self.strings.items, 0..) |s, old_idx| {
@@ -719,7 +732,7 @@ pub const ModuleIr = struct {
                 const new_id: u32 = @intCast(write_idx);
                 remap[old_idx] = new_id;
                 self.strings.items[write_idx] = s;
-                try self.string_index.put(self.allocator, s, new_id);
+                self.string_index.putAssumeCapacity(s, new_id);
                 write_idx += 1;
             } else {
                 self.allocator.free(s);

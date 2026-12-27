@@ -178,6 +178,7 @@ pub const ModuleGraph = struct {
         var brace_depth: usize = 0;
         var tmpl_brace_stack: [32]usize = @splat(0);
         var tmpl_depth: usize = 0;
+        var regex_allowed = true;
         while (i < src.len) {
             // Skip line comments `// ...`
             if (src[i] == '/' and i + 1 < src.len and src[i + 1] == '/') {
@@ -191,6 +192,37 @@ pub const ModuleGraph = struct {
                 while (i + 1 < src.len and !(src[i] == '*' and src[i + 1] == '/')) : (i += 1) {}
                 i = @min(i + 2, src.len);
                 continue;
+            }
+            // Skip regex literals `/.../` when syntactically allowed so quotes or
+            // keywords inside regexes (e.g. `/"/g` or `/import/g`) never desync scanning.
+            if (src[i] == '/' and regex_allowed) {
+                var r = i + 1;
+                var in_cc = false;
+                var closed = false;
+                while (r < src.len and src[r] != '\n' and src[r] != '\r') : (r += 1) {
+                    if (src[r] == '\\') {
+                        r += 1;
+                        if (r >= src.len) break;
+                        continue;
+                    }
+                    if (in_cc) {
+                        if (src[r] == ']') in_cc = false;
+                        continue;
+                    }
+                    if (src[r] == '[') {
+                        in_cc = true;
+                    } else if (src[r] == '/') {
+                        r += 1;
+                        while (r < src.len and std.ascii.isAlphabetic(src[r])) : (r += 1) {}
+                        closed = true;
+                        break;
+                    }
+                }
+                if (closed) {
+                    i = r;
+                    regex_allowed = false;
+                    continue;
+                }
             }
             // Skip single/double quoted string literals.
             if (src[i] == '"' or src[i] == '\'') {
@@ -206,6 +238,7 @@ pub const ModuleGraph = struct {
                         break;
                     }
                 }
+                regex_allowed = false;
                 continue;
             }
             // Template literal handling: pause on `${` so `${require("node:fs")}` is scanned!
@@ -223,10 +256,12 @@ pub const ModuleGraph = struct {
                         }
                         brace_depth += 1;
                         i += 2;
+                        regex_allowed = true;
                         break;
                     }
                     if (src[i] == '`') {
                         i += 1;
+                        regex_allowed = false;
                         break;
                     }
                 }
@@ -235,6 +270,7 @@ pub const ModuleGraph = struct {
             if (src[i] == '{') {
                 brace_depth += 1;
                 i += 1;
+                regex_allowed = true;
                 continue;
             }
             if (src[i] == '}') {
@@ -255,16 +291,19 @@ pub const ModuleGraph = struct {
                             }
                             brace_depth += 1;
                             i += 2;
+                            regex_allowed = true;
                             break;
                         }
                         if (src[i] == '`') {
                             i += 1;
+                            regex_allowed = false;
                             break;
                         }
                     }
                     continue;
                 }
                 i += 1;
+                regex_allowed = true;
                 continue;
             }
 
@@ -309,13 +348,16 @@ pub const ModuleGraph = struct {
                         }
                     } else {
                         self.has_dynamic_require = true;
+                        const dyn_spec = try self.allocator.dupe(u8, "<dynamic>");
+                        errdefer self.allocator.free(dyn_spec);
                         try mod.imports.append(self.allocator, .{
-                            .specifier = try self.allocator.dupe(u8, "<dynamic>"),
+                            .specifier = dyn_spec,
                             .is_dynamic = true,
                         });
                     }
                 }
                 i += 6;
+                regex_allowed = true;
                 continue;
             } else if (matchKeywordAt(src, i, "export")) {
                 var j = i + 6;
@@ -365,19 +407,50 @@ pub const ModuleGraph = struct {
                         }
                     } else {
                         self.has_dynamic_require = true;
+                        const dyn_spec = try self.allocator.dupe(u8, "<dynamic>");
+                        errdefer self.allocator.free(dyn_spec);
                         try mod.imports.append(self.allocator, .{
-                            .specifier = try self.allocator.dupe(u8, "<dynamic>"),
+                            .specifier = dyn_spec,
                             .is_dynamic = true,
                         });
                     }
                 }
                 i += 7;
+                regex_allowed = false;
                 continue;
             } else if (brace_depth == 0 and matchKeywordAt(src, i, "await")) {
                 // Only set `has_top_level_await` from HIR below so `const f = async () => await p`
                 // (expression-body async arrow with brace_depth == 0) is NOT misflagged!
                 i += 5;
+                regex_allowed = true;
                 continue;
+            }
+            const ch = src[i];
+            if (isIdentChar(ch)) {
+                const start = i;
+                while (i < src.len and isIdentChar(src[i])) : (i += 1) {}
+                const word = src[start..i];
+                regex_allowed = std.mem.eql(u8, word, "return") or
+                    std.mem.eql(u8, word, "case") or
+                    std.mem.eql(u8, word, "typeof") or
+                    std.mem.eql(u8, word, "void") or
+                    std.mem.eql(u8, word, "delete") or
+                    std.mem.eql(u8, word, "in") or
+                    std.mem.eql(u8, word, "of") or
+                    std.mem.eql(u8, word, "instanceof") or
+                    std.mem.eql(u8, word, "throw") or
+                    std.mem.eql(u8, word, "yield") or
+                    std.mem.eql(u8, word, "await") or
+                    std.mem.eql(u8, word, "else") or
+                    std.mem.eql(u8, word, "do") or
+                    std.mem.eql(u8, word, "new");
+                continue;
+            }
+            if (ch != ' ' and ch != '\t' and ch != '\r') {
+                regex_allowed = switch (ch) {
+                    ')', ']' => false,
+                    else => true,
+                };
             }
             i += 1;
         }
@@ -397,8 +470,10 @@ pub const ModuleGraph = struct {
                     const ep = hir_mod.exportOf(&mod.hir, stmt);
                     if (ep.is_type_only) continue;
                     if (ep.is_default) {
+                        const nm = try self.allocator.dupe(u8, "default");
+                        errdefer self.allocator.free(nm);
                         try mod.exports.append(self.allocator, .{
-                            .name = try self.allocator.dupe(u8, "default"),
+                            .name = nm,
                             .node_id = if (ep.decl != hir_mod.none_node_id) ep.decl else stmt,
                             .is_live_mutable = false,
                             .is_reachable = mod.is_entry,
@@ -409,8 +484,10 @@ pub const ModuleGraph = struct {
                             mod.sint.get(ep.namespace_alias)
                         else
                             "*";
+                        const nm = try self.allocator.dupe(u8, ns_name);
+                        errdefer self.allocator.free(nm);
                         try mod.exports.append(self.allocator, .{
-                            .name = try self.allocator.dupe(u8, ns_name),
+                            .name = nm,
                             .node_id = stmt,
                             .is_live_mutable = false,
                             .is_reachable = mod.is_entry,
@@ -423,8 +500,10 @@ pub const ModuleGraph = struct {
                             if (sp.is_type_only) continue;
                             const exported_name = mod.sint.get(if (sp.local != 0) sp.local else sp.imported);
                             if (exported_name.len > 0) {
+                                const nm = try self.allocator.dupe(u8, exported_name);
+                                errdefer self.allocator.free(nm);
                                 try mod.exports.append(self.allocator, .{
-                                    .name = try self.allocator.dupe(u8, exported_name),
+                                    .name = nm,
                                     .node_id = spec_node,
                                     .is_live_mutable = false,
                                     .is_reachable = mod.is_entry,
@@ -454,8 +533,10 @@ pub const ModuleGraph = struct {
                         else => null,
                     };
                     if (name_opt) |n| {
+                        const nm = try self.allocator.dupe(u8, n);
+                        errdefer self.allocator.free(nm);
                         try mod.exports.append(self.allocator, .{
-                            .name = try self.allocator.dupe(u8, n),
+                            .name = nm,
                             .node_id = inner,
                             .is_live_mutable = (kind == .let_decl or kind == .var_decl),
                             .is_reachable = mod.is_entry,
@@ -476,16 +557,20 @@ pub const ModuleGraph = struct {
     ) !void {
         const is_builtin = self.builtins_used.enableForSpecifier(spec);
         const edge_idx = mod.imports.items.len;
+        const spec_dup = try self.allocator.dupe(u8, spec);
+        errdefer self.allocator.free(spec_dup);
         try mod.imports.append(self.allocator, .{
-            .specifier = try self.allocator.dupe(u8, spec),
+            .specifier = spec_dup,
             .is_builtin = is_builtin,
             .is_dynamic = is_dynamic,
         });
         if (collect_pending) {
             if (@TypeOf(pending_specs) != @TypeOf(null)) {
+                const p_dup = try self.allocator.dupe(u8, spec);
+                errdefer self.allocator.free(p_dup);
                 try pending_specs.append(self.allocator, .{
                     .edge_idx = edge_idx,
-                    .spec = try self.allocator.dupe(u8, spec),
+                    .spec = p_dup,
                 });
             }
         }
@@ -651,11 +736,15 @@ fn parseModuleBuffer(
         root = parser.parseSourceFile() catch return error.ParseFailed;
     }
 
+    const path_dup = try allocator.dupe(u8, path);
+    errdefer allocator.free(path_dup);
+    const source_dup = try allocator.dupe(u8, source);
+    errdefer allocator.free(source_dup);
     return .{
         .id = id,
-        .path = try allocator.dupe(u8, path),
+        .path = path_dup,
         .kind = kind,
-        .source = try allocator.dupe(u8, source),
+        .source = source_dup,
         .sint = sint,
         .hir = hir,
         .root = root,
@@ -733,6 +822,7 @@ fn hirHasTopLevelAwaitDepth(hir: *const Hir, node: NodeId, depth: u32) bool {
         },
         .for_of_stmt, .for_in_stmt => blk: {
             const fp = hir_mod.forInOf(hir, node);
+            if (hir.kindOf(node) == .for_of_stmt and fp.is_await) break :blk true;
             break :blk hirHasTopLevelAwaitDepth(hir, fp.source, next_d) or hirHasTopLevelAwaitDepth(hir, fp.body, next_d);
         },
         .switch_stmt => blk: {
@@ -848,7 +938,27 @@ fn tryPackageJsonEntry(allocator: std.mem.Allocator, io: Io, pkg_dir: []const u8
         };
         if (rel) |r| {
             const cand = try std.fs.path.resolve(allocator, &.{ pkg_dir, r });
-            if (Io.Dir.cwd().access(io, cand, .{})) |_| return cand else |_| allocator.free(cand);
+            defer allocator.free(cand);
+            if (Io.Dir.cwd().statFile(io, cand, .{})) |st| {
+                if (st.kind == .file) return try allocator.dupe(u8, cand);
+                if (st.kind == .directory) {
+                    for ([_][]const u8{ "/index.ts", "/index.tsx", "/index.mts", "/index.js", "/index.mjs", "/index.cjs" }) |idx_ext| {
+                        const idx_cand = try std.fmt.allocPrint(allocator, "{s}{s}", .{ cand, idx_ext });
+                        if (Io.Dir.cwd().statFile(io, idx_cand, .{})) |ist| {
+                            if (ist.kind == .file) return idx_cand;
+                        } else |_| {}
+                        allocator.free(idx_cand);
+                    }
+                }
+            } else |_| {
+                for ([_][]const u8{ ".ts", ".tsx", ".mts", ".js", ".mjs", ".cjs" }) |ext| {
+                    const ext_cand = try std.fmt.allocPrint(allocator, "{s}{s}", .{ cand, ext });
+                    if (Io.Dir.cwd().statFile(io, ext_cand, .{})) |est| {
+                        if (est.kind == .file) return ext_cand;
+                    } else |_| {}
+                    allocator.free(ext_cand);
+                }
+            }
         }
     }
     return null;

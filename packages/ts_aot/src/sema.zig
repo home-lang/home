@@ -214,9 +214,11 @@ pub const ProgramSema = struct {
                     try self.allocator.dupe(u8, mod.sint.get(hir_mod.identifierOf(&mod.hir, cp.extends).name))
                 else
                     null;
+                errdefer if (parent_name) |pn| self.allocator.free(pn);
+                const cname_dup = try self.allocator.dupe(u8, cname);
                 var shape = InferredShape{
                     .id = sid,
-                    .name = try self.allocator.dupe(u8, cname),
+                    .name = cname_dup,
                     .module_id = mod.id,
                     .is_class = true,
                     .is_sealed = true,
@@ -231,21 +233,26 @@ pub const ProgramSema = struct {
                         if (op.key == hir_mod.none_node_id or mod.hir.kindOf(op.key) != .identifier) continue;
                         const mname = mod.sint.get(hir_mod.identifierOf(&mod.hir, op.key).name);
                         if (op.is_method) {
-                            try shape.methods.append(self.allocator, try self.allocator.dupe(u8, mname));
+                            const mdup = try self.allocator.dupe(u8, mname);
+                            errdefer self.allocator.free(mdup);
+                            try shape.methods.append(self.allocator, mdup);
                         } else {
                             var fkind = inferFieldKindFromHir(&mod.hir, &mod.sint, op.value);
                             if (fkind == .nanbox and op.type_annotation != hir_mod.none_node_id) {
                                 fkind = inferFieldKindFromHir(&mod.hir, &mod.sint, op.type_annotation);
                             }
+                            const fdup = try self.allocator.dupe(u8, mname);
+                            errdefer self.allocator.free(fdup);
                             try shape.fields.append(self.allocator, .{
-                                .name = try self.allocator.dupe(u8, mname),
+                                .name = fdup,
                                 .kind = fkind,
                                 .slot_index = @intCast(shape.fields.items.len),
                             });
                         }
                     } else if (mod.hir.kindOf(member) == .fn_decl or mod.hir.kindOf(member) == .fn_expr) {
                         const fp = hir_mod.fnDeclOf(&mod.hir, member);
-                        if (fp.flags.is_constructor or (fp.name != hir_mod.none_node_id and mod.hir.kindOf(fp.name) == .identifier and std.mem.eql(u8, mod.sint.get(hir_mod.identifierOf(&mod.hir, fp.name).name), "constructor"))) {
+                        const is_ctor = fp.flags.is_constructor or (fp.name != hir_mod.none_node_id and mod.hir.kindOf(fp.name) == .identifier and std.mem.eql(u8, mod.sint.get(hir_mod.identifierOf(&mod.hir, fp.name).name), "constructor"));
+                        if (is_ctor) {
                             // Map constructor parameter names to their declared FieldKind so `this.x = param`
                             // uses exact types when annotated and stays GC-traced `.nanbox` when untyped!
                             var param_kinds = std.StringHashMap(FieldKind).init(self.allocator);
@@ -265,21 +272,29 @@ pub const ProgramSema = struct {
                                 }
                             }
                             try self.inferConstructorThisFields(&mod.hir, &mod.sint, fp.body, &shape, &param_kinds);
+                        } else {
+                            // Widen any existing field written by a non-constructor method with a non-matching
+                            // or unproved expression so unboxed fields never receive untraced GC pointers.
+                            widenMethodThisFieldWrites(&mod.hir, &mod.sint, fp.body, &shape);
                         }
                         if (fp.name != hir_mod.none_node_id and mod.hir.kindOf(fp.name) == .identifier) {
                             const mname = mod.sint.get(hir_mod.identifierOf(&mod.hir, fp.name).name);
-                            try shape.methods.append(self.allocator, try self.allocator.dupe(u8, mname));
+                            const mdup = try self.allocator.dupe(u8, mname);
+                            errdefer self.allocator.free(mdup);
+                            try shape.methods.append(self.allocator, mdup);
                         }
                     }
                 }
-                // Avoid leaking old key when two modules define classes with the same name;
-                // preserve first-seen bare lookup while also tracking module-scoped shapes in `self.shapes`.
-                const gop = try self.class_to_shape.getOrPut(cname);
-                if (!gop.found_existing) {
-                    gop.key_ptr.* = try self.allocator.dupe(u8, cname);
+                // Reserve/insert key before transferring `shape` ownership to `self.shapes` so OOM never leaks.
+                try self.shapes.ensureUnusedCapacity(self.allocator, 1);
+                if (self.class_to_shape.getPtr(cname)) |val_ptr| {
+                    val_ptr.* = sid;
+                } else {
+                    const key_dup = try self.allocator.dupe(u8, cname);
+                    errdefer self.allocator.free(key_dup);
+                    try self.class_to_shape.put(key_dup, sid);
                 }
-                gop.value_ptr.* = sid;
-                try self.shapes.append(self.allocator, shape);
+                self.shapes.appendAssumeCapacity(shape);
             }
         }
     }
@@ -314,19 +329,18 @@ pub const ProgramSema = struct {
                             if (param_kinds.get(vname)) |pk| fkind = pk;
                         }
                         if (shape.findFieldSlot(fname)) |slot| {
-                            // Widen existing i64 field to f64 if assigned a float, or to nanbox if mixed!
+                            // Conservatively widen existing field on any mismatched write so
+                            // unboxed slots never store untraced GC pointers.
                             if (slot < shape.fields.items.len) {
-                                if (shape.fields.items[slot].kind == .i64_val and fkind == .f64_val) {
-                                    shape.fields.items[slot].kind = .f64_val;
-                                } else if (shape.fields.items[slot].kind != fkind and fkind == .nanbox) {
-                                    shape.fields.items[slot].kind = .nanbox;
-                                }
+                                shape.fields.items[slot].kind = widenFieldKind(shape.fields.items[slot].kind, fkind);
                             }
                         } else {
                             // Keep unknown/untyped constructor param fields as GC-traced `.nanbox`
                             // (never misclassify heap strings/objects/arrays as unboxed `.i64_val`!).
+                            const fdup = try self.allocator.dupe(u8, fname);
+                            errdefer self.allocator.free(fdup);
                             try shape.fields.append(self.allocator, .{
-                                .name = try self.allocator.dupe(u8, fname),
+                                .name = fdup,
                                 .kind = fkind,
                                 .slot_index = @intCast(shape.fields.items.len),
                             });
@@ -421,8 +435,10 @@ pub const ProgramSema = struct {
             merged.deinit(self.allocator);
         }
         for (self.shapes.items[pidx].fields.items) |pf| {
+            const pdup = try self.allocator.dupe(u8, pf.name);
+            errdefer self.allocator.free(pdup);
             try merged.append(self.allocator, .{
-                .name = try self.allocator.dupe(u8, pf.name),
+                .name = pdup,
                 .kind = pf.kind,
                 .slot_index = @intCast(merged.items.len),
                 .is_readonly = pf.is_readonly,
@@ -437,8 +453,10 @@ pub const ProgramSema = struct {
                 }
             }
             if (!shadowed) {
+                const odup = try self.allocator.dupe(u8, own_f.name);
+                errdefer self.allocator.free(odup);
                 try merged.append(self.allocator, .{
-                    .name = try self.allocator.dupe(u8, own_f.name),
+                    .name = odup,
                     .kind = own_f.kind,
                     .slot_index = @intCast(merged.items.len),
                     .is_readonly = own_f.is_readonly,
@@ -681,16 +699,19 @@ pub const ProgramSema = struct {
                             if (op.key != hir_mod.none_node_id and hir.kindOf(op.key) == .identifier) {
                                 const pname = sint.get(hir_mod.identifierOf(hir, op.key).name);
                                 const fkind = inferFieldKindFromHir(hir, sint, op.value);
+                                const pdup = try self.allocator.dupe(u8, pname);
+                                errdefer self.allocator.free(pdup);
                                 try shape.fields.append(self.allocator, .{
-                                    .name = try self.allocator.dupe(u8, pname),
+                                    .name = pdup,
                                     .kind = fkind,
                                     .slot_index = @intCast(shape.fields.items.len),
                                 });
                             }
                             try self.analyzeNode(mod, op.value, fn_name, loop_depth);
                         }
-                        try self.shapes.append(self.allocator, shape);
+                        try self.shapes.ensureUnusedCapacity(self.allocator, 1);
                         try self.obj_lit_shapes.put(key, sid);
+                        self.shapes.appendAssumeCapacity(shape);
                         if (loop_depth > 0) self.stack_promotable_allocs += 1 else self.heap_allocs += 1;
                     }
                 }
@@ -709,17 +730,95 @@ pub const ProgramSema = struct {
         message: []const u8,
         fix_hint: []const u8,
     ) !void {
+        const mod_dup = try self.allocator.dupe(u8, module_path);
+        errdefer self.allocator.free(mod_dup);
+        const fn_dup = try self.allocator.dupe(u8, fn_name);
+        errdefer self.allocator.free(fn_dup);
+        const msg_dup = try self.allocator.dupe(u8, message);
+        errdefer self.allocator.free(msg_dup);
+        const hint_dup = try self.allocator.dupe(u8, fix_hint);
+        errdefer self.allocator.free(hint_dup);
         try self.deopt_sites.append(self.allocator, .{
             .code = code,
-            .module_path = try self.allocator.dupe(u8, module_path),
-            .function_name = try self.allocator.dupe(u8, fn_name),
+            .module_path = mod_dup,
+            .function_name = fn_dup,
             .loop_depth = loop_depth,
             .impact_score = impact_score,
-            .message = try self.allocator.dupe(u8, message),
-            .fix_hint = try self.allocator.dupe(u8, fix_hint),
+            .message = msg_dup,
+            .fix_hint = hint_dup,
         });
     }
 };
+
+fn widenFieldKind(existing: FieldKind, written: FieldKind) FieldKind {
+    if (existing == written) return existing;
+    if ((existing == .i64_val and written == .f64_val) or (existing == .f64_val and written == .i64_val)) {
+        return .f64_val;
+    }
+    return .nanbox;
+}
+
+fn widenMethodThisFieldWrites(hir: *const Hir, sint: *const StringInterner, node: NodeId, shape: *InferredShape) void {
+    if (node == hir_mod.none_node_id) return;
+    switch (hir.kindOf(node)) {
+        .block_stmt => {
+            for (hir_mod.blockStmts(hir, node)) |s| widenMethodThisFieldWrites(hir, sint, s, shape);
+        },
+        .if_stmt => {
+            const ip = hir_mod.ifOf(hir, node);
+            widenMethodThisFieldWrites(hir, sint, ip.cond, shape);
+            widenMethodThisFieldWrites(hir, sint, ip.then_branch, shape);
+            widenMethodThisFieldWrites(hir, sint, ip.else_branch, shape);
+        },
+        .while_stmt, .do_while_stmt => {
+            const wp = hir_mod.whileOf(hir, node);
+            widenMethodThisFieldWrites(hir, sint, wp.cond, shape);
+            widenMethodThisFieldWrites(hir, sint, wp.body, shape);
+        },
+        .for_stmt => {
+            const fp = hir_mod.forStmtOf(hir, node);
+            widenMethodThisFieldWrites(hir, sint, fp.init, shape);
+            widenMethodThisFieldWrites(hir, sint, fp.cond, shape);
+            widenMethodThisFieldWrites(hir, sint, fp.update, shape);
+            widenMethodThisFieldWrites(hir, sint, fp.body, shape);
+        },
+        .for_of_stmt, .for_in_stmt => {
+            const fp = hir_mod.forInOf(hir, node);
+            widenMethodThisFieldWrites(hir, sint, fp.source, shape);
+            widenMethodThisFieldWrites(hir, sint, fp.body, shape);
+        },
+        .try_stmt => {
+            const tp = hir_mod.tryOf(hir, node);
+            widenMethodThisFieldWrites(hir, sint, tp.block, shape);
+            widenMethodThisFieldWrites(hir, sint, tp.catch_block, shape);
+            widenMethodThisFieldWrites(hir, sint, tp.finally_block, shape);
+        },
+        .switch_stmt => {
+            const sp = hir_mod.switchOf(hir, node);
+            for (hir.childSlice(sp.cases_start, sp.cases_len)) |cid| {
+                const cp = hir_mod.switchCaseOf(hir, cid);
+                for (hir.childSlice(cp.stmts_start, cp.stmts_len)) |st| widenMethodThisFieldWrites(hir, sint, st, shape);
+            }
+        },
+        .assignment => {
+            const ap = hir_mod.assignmentOf(hir, node);
+            if (ap.target != hir_mod.none_node_id and hir.kindOf(ap.target) == .member_access) {
+                const mp = hir_mod.memberOf(hir, ap.target);
+                if (mp.object != hir_mod.none_node_id and hir.kindOf(mp.object) == .this_expr) {
+                    const fname = sint.get(mp.name);
+                    if (shape.findFieldSlot(fname)) |slot| {
+                        if (slot < shape.fields.items.len) {
+                            const fkind = inferFieldKindFromHir(hir, sint, ap.value);
+                            shape.fields.items[slot].kind = widenFieldKind(shape.fields.items[slot].kind, fkind);
+                        }
+                    }
+                }
+            }
+            widenMethodThisFieldWrites(hir, sint, ap.value, shape);
+        },
+        else => {},
+    }
+}
 
 fn inferFieldKindFromHir(hir: *const Hir, sint: *const StringInterner, init_node: NodeId) FieldKind {
     if (init_node == hir_mod.none_node_id) return .nanbox;

@@ -385,8 +385,15 @@ const RegexCompiler = struct {
                 }
             },
             else => {
-                self.pos += 1;
-                try self.bc.appendSlice(self.allocator, &.{ RxOp.LIT, c });
+                // Decode full UTF-8 codepoint as one atomic unit so quantifiers like `é+`
+                // repeat the entire multi-byte character instead of only its trailing byte.
+                const seq_len = std.unicode.utf8ByteSequenceLength(c) catch 1;
+                const avail = self.src.len - self.pos;
+                const step: usize = if (seq_len <= avail) seq_len else 1;
+                for (self.src[self.pos .. self.pos + step]) |b| {
+                    try self.bc.appendSlice(self.allocator, &.{ RxOp.LIT, b });
+                }
+                self.pos += step;
             },
         }
     }
@@ -598,14 +605,20 @@ pub const ConstPool = struct {
         }
 
         const id: RegexId = @intCast(self.regexes.items.len);
+        const pattern_dup = try self.allocator.dupe(u8, pattern);
+        errdefer self.allocator.free(pattern_dup);
+        const lit_prefix = try prefix.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(lit_prefix);
+        const bc_owned = try compiler.bc.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(bc_owned);
         try self.regexes.append(self.allocator, .{
             .id = id,
-            .pattern = try self.allocator.dupe(u8, pattern),
+            .pattern = pattern_dup,
             .flags = flags,
             .anchored_start = anchored_start,
             .anchored_end = anchored_end,
-            .literal_prefix = try prefix.toOwnedSlice(self.allocator),
-            .bytecode = try compiler.bc.toOwnedSlice(self.allocator),
+            .literal_prefix = lit_prefix,
+            .bytecode = bc_owned,
         });
         return id;
     }

@@ -42,8 +42,16 @@ const CaptureSpec = struct {
 
 const EnumConstVal = union(enum) {
     int: i64,
+    float: f64,
     str: []const u8,
 };
+
+fn enumValFromF64(v: f64) EnumConstVal {
+    if (std.math.isFinite(v) and @floor(v) == v and v >= -9223372036854775808.0 and v < 9223372036854775808.0) {
+        return .{ .int = @intFromFloat(v) };
+    }
+    return .{ .float = v };
+}
 
 const ClassDeclRef = struct {
     mod: *const mg.LoadedModule,
@@ -240,31 +248,38 @@ pub const LowerContext = struct {
                     .enum_decl => {
                         const ep = hir_mod.enumOf(&mod.hir, s);
                         const ename = identText(&mod.hir, &mod.sint, ep.name) orelse continue;
-                        var next_int: i64 = 0;
+                        var next_num: f64 = 0.0;
                         for (hir_mod.enumMembers(&mod.hir, s)) |mid| {
                             if (mod.hir.kindOf(mid) != .object_property) continue;
                             const op = hir_mod.objectPropertyOf(&mod.hir, mid);
                             const mname = identText(&mod.hir, &mod.sint, op.key) orelse continue;
-                            const full_key = try std.fmt.allocPrint(allocator, "{s}.{s}", .{ ename, mname });
-                            try ctx.owned_keys.append(allocator, full_key);
+                            const full_key = blk_key: {
+                                const k = try std.fmt.allocPrint(allocator, "{s}.{s}", .{ ename, mname });
+                                errdefer allocator.free(k);
+                                try ctx.owned_keys.append(allocator, k);
+                                break :blk_key k;
+                            };
                             if (op.value == hir_mod.none_node_id) {
-                                try ctx.enum_members.put(full_key, .{ .int = next_int });
-                                next_int += 1;
+                                try ctx.enum_members.put(full_key, enumValFromF64(next_num));
+                                next_num += 1.0;
                             } else if (mod.hir.kindOf(op.value) == .literal_number) {
-                                const v: i64 = @intFromFloat(hir_mod.literalNumberOf(&mod.hir, op.value));
-                                try ctx.enum_members.put(full_key, .{ .int = v });
-                                next_int = v + 1;
+                                const v = hir_mod.literalNumberOf(&mod.hir, op.value);
+                                try ctx.enum_members.put(full_key, enumValFromF64(v));
+                                next_num = v + 1.0;
                             } else if (mod.hir.kindOf(op.value) == .unary_op) {
                                 const up = hir_mod.unaryOf(&mod.hir, op.value);
                                 if (up.op == .neg and mod.hir.kindOf(up.operand) == .literal_number) {
-                                    const v: i64 = -@as(i64, @intFromFloat(hir_mod.literalNumberOf(&mod.hir, up.operand)));
-                                    try ctx.enum_members.put(full_key, .{ .int = v });
-                                    next_int = v + 1;
+                                    const v = -hir_mod.literalNumberOf(&mod.hir, up.operand);
+                                    try ctx.enum_members.put(full_key, enumValFromF64(v));
+                                    next_num = v + 1.0;
                                 }
                             } else if (mod.hir.kindOf(op.value) == .literal_string) {
                                 const raw_sv = mod.sint.get(hir_mod.literalStringOf(&mod.hir, op.value).value);
                                 const cooked = try cookStringLiteral(allocator, raw_sv);
-                                if (cooked.owned) try ctx.owned_keys.append(allocator, @constCast(cooked.text));
+                                if (cooked.owned) {
+                                    errdefer allocator.free(cooked.text);
+                                    try ctx.owned_keys.append(allocator, @constCast(cooked.text));
+                                }
                                 try ctx.enum_members.put(full_key, .{ .str = cooked.text });
                             }
                         }
@@ -2520,8 +2535,10 @@ const FnBuilder = struct {
                 };
                 errdefer shape.deinit(self.allocator);
                 for (entries.items, 0..) |e, slot_i| {
+                    const fdup = try self.allocator.dupe(u8, e.name);
+                    errdefer self.allocator.free(fdup);
                     try shape.fields.append(self.allocator, .{
-                        .name = try self.allocator.dupe(u8, e.name),
+                        .name = fdup,
                         .kind = e.kind,
                         .slot_index = @intCast(slot_i),
                     });
@@ -3629,6 +3646,7 @@ const FnBuilder = struct {
                         if (self.ctx.enum_members.get(ekey)) |ev| {
                             return switch (ev) {
                                 .int => |iv| self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = iv }),
+                                .float => |fv| self.f.emit(self.cur_block, .{ .id = 0, .op = .const_f64, .ty = .f64_t, .imm_f64 = fv }),
                                 .str => |sv| blk: {
                                     _ = try self.const_pool.internString(sv);
                                     const sid = try self.ctx.module_ir.addString(sv);
@@ -9444,9 +9462,9 @@ const FnBuilder = struct {
                 var acc = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_str, .ty = .js_string_t, .imm_i64 = open_sid });
                 for (shape.fields.items, 0..) |fld, fi| {
                     const prefix = if (fi == 0)
-                        try std.fmt.allocPrint(self.allocator, "\"{s}\":", .{fld.name})
+                        try std.fmt.allocPrint(self.allocator, "{f}:", .{std.json.fmt(fld.name, .{})})
                     else
-                        try std.fmt.allocPrint(self.allocator, ",\"{s}\":", .{fld.name});
+                        try std.fmt.allocPrint(self.allocator, ",{f}:", .{std.json.fmt(fld.name, .{})});
                     defer self.allocator.free(prefix);
                     const psid = try self.ctx.module_ir.addString(prefix);
                     const pv = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_str, .ty = .js_string_t, .imm_i64 = psid });
@@ -9515,8 +9533,16 @@ const FnBuilder = struct {
                 .is_sealed = true,
             };
             errdefer shape.deinit(self.allocator);
-            try shape.fields.append(self.allocator, .{ .name = try self.allocator.dupe(u8, "name"), .kind = .js_string, .slot_index = 0 });
-            try shape.fields.append(self.allocator, .{ .name = try self.allocator.dupe(u8, "message"), .kind = .js_string, .slot_index = 1 });
+            {
+                const n0 = try self.allocator.dupe(u8, "name");
+                errdefer self.allocator.free(n0);
+                try shape.fields.append(self.allocator, .{ .name = n0, .kind = .js_string, .slot_index = 0 });
+            }
+            {
+                const n1 = try self.allocator.dupe(u8, "message");
+                errdefer self.allocator.free(n1);
+                try shape.fields.append(self.allocator, .{ .name = n1, .kind = .js_string, .slot_index = 1 });
+            }
             try self.ctx.dyn_shapes.append(self.allocator, shape);
         }
         const obj = try self.f.emit(self.cur_block, .{ .id = 0, .op = .alloc_aot_obj, .ty = .aot_obj_t, .shape_id = sid, .imm_i64 = 2 });

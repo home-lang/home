@@ -714,12 +714,21 @@ pub const HirAotCompiler = struct {
         }
     }
 
+    fn checkedFloatToI64(fval: f64) CompileError!i64 {
+        if (!std.math.isFinite(fval) or @floor(fval) != fval or
+            fval < -9223372036854775808.0 or fval >= 9223372036854775808.0)
+        {
+            return error.UnsupportedConstruct;
+        }
+        return @intFromFloat(fval);
+    }
+
     fn emitExpr(self: *HirAotCompiler, id: NodeId) CompileError!void {
         if (id == hir_mod.none_node_id) return;
         switch (self.hir.kindOf(id)) {
             .literal_number => {
                 const fval = hir_mod.literalNumberOf(self.hir, id);
-                const ival: i64 = @intFromFloat(fval);
+                const ival = try checkedFloatToI64(fval);
                 try self.assembler.movRegImm64(.x0, ival);
             },
             .literal_bool => {
@@ -1055,7 +1064,7 @@ pub const HirAotCompiler = struct {
     fn emitLeafToReg(self: *HirAotCompiler, id: NodeId, reg: arm64.Assembler.Register) CompileError!void {
         switch (self.hir.kindOf(id)) {
             .literal_number => {
-                const ival: i64 = @intFromFloat(hir_mod.literalNumberOf(self.hir, id));
+                const ival = try checkedFloatToI64(hir_mod.literalNumberOf(self.hir, id));
                 try self.assembler.movRegImm64(reg, ival);
             },
             .literal_bool => {
@@ -1674,7 +1683,7 @@ pub fn generateFfiBindingsJs(
 
     try out.appendSlice(allocator, "import { dlopen, FFIType } from \"bun:ffi\";\n");
     try out.appendSlice(allocator, "export const __aot = dlopen(");
-    const quoted_path = try std.fmt.allocPrint(allocator, "\"{s}\", {{\n", .{lib_path});
+    const quoted_path = try std.fmt.allocPrint(allocator, "{f}, {{\n", .{std.json.fmt(lib_path, .{})});
     defer allocator.free(quoted_path);
     try out.appendSlice(allocator, quoted_path);
 
@@ -1748,10 +1757,20 @@ pub fn compileToSharedLibCached(
     if (Io.Dir.cwd().access(io, lib_path, .{})) |_| {
         cache_hit = true;
     } else |_| {
-        // Cache miss: parse -> emit relocatable .o -> link shared library via cc -shared.
-        const obj_path = try std.fmt.allocPrint(allocator, "{s}/aot_{s}.o", .{ cache_dir, content_hash[0..] });
+        // Cache miss: write `.o` and shared lib to unique PID+seq temp files and
+        // publish atomically via `rename` so concurrent builds never observe torn binaries.
+        const S = struct {
+            var tmp_seq: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
+        };
+        const seq = S.tmp_seq.fetchAdd(1, .monotonic);
+        const pid: i64 = if (builtin.os.tag == .windows) 0 else @intCast(std.c.getpid());
+        const obj_path = try std.fmt.allocPrint(allocator, "{s}/aot_{s}.{d}.{d}.o", .{ cache_dir, content_hash[0..], pid, seq });
         defer allocator.free(obj_path);
         defer Io.Dir.cwd().deleteFile(io, obj_path) catch {};
+
+        const tmp_lib_path = try std.fmt.allocPrint(allocator, "{s}/aot_{s}.{d}.{d}.tmp.{s}", .{ cache_dir, content_hash[0..], pid, seq, ext });
+        defer allocator.free(tmp_lib_path);
+        errdefer Io.Dir.cwd().deleteFile(io, tmp_lib_path) catch {};
 
         var sint = try StringInterner.init(allocator);
         defer sint.deinit();
@@ -1774,13 +1793,18 @@ pub fn compileToSharedLibCached(
 
         if (aot_count > 0) {
             const link_res = try std.process.run(allocator, io, .{
-                .argv = &.{ "cc", "-shared", "-o", lib_path, obj_path },
+                .argv = &.{ "cc", "-shared", "-o", tmp_lib_path, obj_path },
             });
             defer allocator.free(link_res.stdout);
             defer allocator.free(link_res.stderr);
             if (link_res.term != .exited or link_res.term.exited != 0) {
+                Io.Dir.cwd().deleteFile(io, tmp_lib_path) catch {};
                 return error.FileSystemAccessDenied;
             }
+            Io.Dir.cwd().rename(tmp_lib_path, Io.Dir.cwd(), lib_path, io) catch |err| {
+                Io.Dir.cwd().deleteFile(io, tmp_lib_path) catch {};
+                return err;
+            };
         }
     }
 
