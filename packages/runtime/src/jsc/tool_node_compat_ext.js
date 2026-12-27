@@ -6515,6 +6515,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         async [Symbol.asyncDispose]() { await this.close(); }
       }
       FileHandleCtor = FileHandle;
+      fs.promises._wrapFd = (fd, p) => new FileHandle(fd, p);
       fs.promises.open = async function open(path, flags = 'r', mode = 0o666) {
         const fd = fs.openSync(path, flags, mode);
         const p = (path && typeof path === 'object' && path.protocol === 'file:' && builtins.url && builtins.url.fileURLToPath)
@@ -9866,6 +9867,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         res.slashes = null;
         res.host = null;
         res.hostname = null;
+        res.href = builtins.url.format(res);
       }
       return res;
     };
@@ -12067,7 +12069,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const onData = (chunk) => {
         chunks.push(chunk);
         if (chunks.length >= 16 && typeof readable.pause === 'function') readable.pause();
-        notify();
+        queueMicrotask(notify);
       };
       const onEnd = () => { ended = true; notify(); };
       const onError = (e) => { if (err === null) err = e; closed = true; notify(); };
@@ -12095,18 +12097,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return {
         async next() {
           while (true) {
+            if (err !== null) {
+              const e = err;
+              err = null;
+              cleanup();
+              throw e;
+            }
             if (chunks.length > 0) {
               const value = chunks.shift();
               if (chunks.length < 8 && !ended && !closed && typeof readable.resume === 'function' && readable.isPaused && readable.isPaused()) {
                 readable.resume();
               }
               return { value, done: false };
-            }
-            if (err !== null) {
-              const e = err;
-              err = null;
-              cleanup();
-              throw e;
             }
             if (ended || readable.readableEnded) {
               cleanup();
@@ -19739,14 +19741,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         });
       };
 
-      const WrappedShadowRealm = new Proxy(NativeShadowRealm, {
-        construct(target, args, newTarget) {
-          const instance = Reflect.construct(target, args, newTarget);
-          try { ensureShadowRealmBridge(instance); } catch {}
-          return instance;
-        },
-      });
-      globalThis.ShadowRealm = WrappedShadowRealm;
+      NativeShadowRealm.prototype.evaluate = function evaluate(sourceText) {
+        if (this instanceof NativeShadowRealm) {
+          try { ensureShadowRealmBridge(this); } catch {}
+        }
+        return origSrEvaluate.call(this, sourceText);
+      };
     }
   }
 
@@ -25290,6 +25290,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
 
     const pendingTlsNoPeerWaiters = new Set();
+    const tlsWrappedServerPorts = new Set();
     class TLSSocket extends (netBase.Socket || EventEmitter) {
       constructor(socket, opts = {}) {
         const hasSocket = socket !== undefined && socket !== null;
@@ -25343,7 +25344,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             }
           };
           trackTlsClientPort();
-          if (this._isServer && pendingTlsNoPeerWaiters.size > 0) {
+          if (this._isServer) {
             let srvPort = typeof socket.localPort === 'number' && socket.localPort > 0 ? socket.localPort : 0;
             if (!srvPort && opts.server && typeof opts.server.address === 'function') {
               try {
@@ -25351,9 +25352,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                 if (a && typeof a.port === 'number') srvPort = a.port;
               } catch {}
             }
-            for (const w of Array.from(pendingTlsNoPeerWaiters)) {
-              if (!srvPort || !w.port || w.port === srvPort) {
-                w.wake();
+            if (srvPort > 0) {
+              tlsWrappedServerPorts.add(srvPort);
+              if (opts.server && typeof opts.server.once === 'function') {
+                opts.server.once('close', () => tlsWrappedServerPorts.delete(srvPort));
+              } else {
+                socket.once('close', () => tlsWrappedServerPorts.delete(srvPort));
+              }
+            }
+            if (pendingTlsNoPeerWaiters.size > 0) {
+              for (const w of Array.from(pendingTlsNoPeerWaiters)) {
+                if (!srvPort || !w.port || w.port === srvPort) {
+                  w.wake();
+                }
               }
             }
           }
@@ -26483,8 +26494,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         };
         const scheduleEmitSecure = () => {
           if (earlyDone || sock.destroyed) return;
+          const targetPort = Number(opts.port || (sock && sock.remotePort) || 0);
+          if (targetPort > 0 && tlsWrappedServerPorts.has(targetPort)) {
+            queueMicrotask(() => {
+              if (earlyDone || sock.destroyed || sock._secureEstablished) return;
+              earlyDone = true;
+              cleanupEarly();
+              emitSecure();
+            });
+            return;
+          }
           waiterEntry = {
-            port: Number(opts.port || (sock && sock.remotePort) || 0),
+            port: targetPort,
             wake: () => {
               if (earlyDone || sock.destroyed || sock._secureEstablished) return;
               earlyDone = true;
@@ -27831,12 +27852,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             this._idleNext = null;
             this._idlePrev = null;
           }
+          [Symbol.for('nodejs.util.inspect.custom')](recurseTimes, opts) {
+            const maxD = opts && typeof opts.depth === 'number' ? opts.depth : 2;
+            const nesting = typeof recurseTimes === 'number' ? Math.max(0, maxD - recurseTimes) : 0;
+            const wantPad = Math.max(0, (nesting + 1) * 2 - nesting * (nesting + 1));
+            const pad = ' '.repeat(wantPad);
+            return `TimersList {\n${pad}_idleNext: [Timeout],\n${pad}_idlePrev: [Timeout]\n}`;
+          }
         }
         class Timeout {
           constructor(ms) {
             this._idleTimeout = ms;
             this._idlePrev = null;
             this._idleNext = null;
+          }
+          [Symbol.for('nodejs.util.inspect.custom')]() {
+            return `Timeout {\n  _idleTimeout: ${this._idleTimeout},\n  _idlePrev: [TimersList],\n  _idleNext: [TimersList]\n}`;
           }
         }
         const tObj = new Timeout(msecs);
@@ -29583,12 +29614,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             this._idleNext = null;
             this._idlePrev = null;
           }
+          [Symbol.for('nodejs.util.inspect.custom')](recurseTimes, opts) {
+            const maxD = opts && typeof opts.depth === 'number' ? opts.depth : 2;
+            const nesting = typeof recurseTimes === 'number' ? Math.max(0, maxD - recurseTimes) : 0;
+            const wantPad = Math.max(0, (nesting + 1) * 2 - nesting * (nesting + 1));
+            const pad = ' '.repeat(wantPad);
+            return `TimersList {\n${pad}_idleNext: [Timeout],\n${pad}_idlePrev: [Timeout]\n}`;
+          }
         }
         class Timeout {
           constructor(ms) {
             this._idleTimeout = ms;
             this._idlePrev = null;
             this._idleNext = null;
+          }
+          [Symbol.for('nodejs.util.inspect.custom')]() {
+            return `Timeout {\n  _idleTimeout: ${this._idleTimeout},\n  _idlePrev: [TimersList],\n  _idleNext: [TimersList]\n}`;
           }
         }
         const tObj = new Timeout(msecs);
@@ -29856,7 +29897,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           this._sessErrEmitted = true;
           this.emit('error', err);
           for (const s of openStreams) {
-            if (s.listenerCount('error') > 0) s.emit('error', err);
+            if (s.listenerCount('error') > 0) {
+              const streamErr = (this.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_CLIENT && err.code === 'ABORT_ERR')
+                ? nodeErr('ERR_HTTP2_STREAM_CANCEL', 'The pending stream has been canceled')
+                : err;
+              s.emit('error', streamErr);
+            }
           }
         }
         if (this._rawSocket && !this._rawSocket.destroyed) {

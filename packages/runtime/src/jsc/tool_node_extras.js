@@ -9386,6 +9386,35 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (typeof SharedArrayBuffer === 'function' && val instanceof SharedArrayBuffer) {
         return { __home_wt: 'sab', d: Buffer.from(new Uint8Array(val)).toString('base64') };
       }
+      if (val instanceof CryptoKey || val[Symbol.toStringTag] === 'CryptoKey') {
+        const internals = {};
+        for (const ik of ['_raw', '_priv', '_pub', '_namedCurve', '_jwk', '_modulusLength', '_publicExponent', '_hash']) {
+          if (val[ik] !== undefined) {
+            const iv = val[ik];
+            if (iv instanceof Uint8Array || Buffer.isBuffer(iv)) {
+              internals[ik] = { __u8: Buffer.from(iv.buffer, iv.byteOffset, iv.byteLength).toString('base64') };
+            } else if (iv instanceof ArrayBuffer) {
+              internals[ik] = { __ab: Buffer.from(new Uint8Array(iv)).toString('base64') };
+            } else {
+              internals[ik] = encodeWorkerVal(iv, seen);
+            }
+          }
+        }
+        return {
+          __home_wt: 'cryptokey',
+          type: val.type,
+          extractable: val.extractable,
+          algorithm: encodeWorkerVal(val.algorithm, seen),
+          usages: Array.isArray(val.usages) ? val.usages.slice() : [],
+          internals,
+        };
+      }
+      if (val[Symbol.toStringTag] === 'FileHandle') {
+        return {
+          __home_wt: 'filehandle',
+          path: val._transferredPath !== undefined ? val._transferredPath : val._path,
+        };
+      }
       if (!seen) seen = new Set();
       if (seen.has(val)) return null;
       seen.add(val);
@@ -9416,6 +9445,32 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         const sab = new SharedArrayBuffer(buf.length);
         new Uint8Array(sab).set(buf);
         return sab;
+      }
+      if (val.__home_wt === 'cryptokey') {
+        const internals = {};
+        if (val.internals && typeof val.internals === 'object') {
+          for (const ik of Object.keys(val.internals)) {
+            const iv = val.internals[ik];
+            if (iv && typeof iv === 'object' && typeof iv.__u8 === 'string') {
+              const b = Buffer.from(iv.__u8, 'base64');
+              internals[ik] = new Uint8Array(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength));
+            } else if (iv && typeof iv === 'object' && typeof iv.__ab === 'string') {
+              const b = Buffer.from(iv.__ab, 'base64');
+              internals[ik] = b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+            } else {
+              internals[ik] = decodeWorkerVal(iv);
+            }
+          }
+        }
+        return makeCryptoKey(val.type, val.extractable, decodeWorkerVal(val.algorithm), val.usages, internals);
+      }
+      if (val.__home_wt === 'filehandle' && typeof val.path === 'string') {
+        const fsMod = builtins['node:fs'] || builtins.fs;
+        if (fsMod && typeof fsMod.openSync === 'function' && fsMod.promises && typeof fsMod.promises._wrapFd === 'function') {
+          const fd = fsMod.openSync(val.path, 'r');
+          return fsMod.promises._wrapFd(fd, val.path);
+        }
+        return val;
       }
       if (Array.isArray(val)) {
         for (let i = 0; i < val.length; i++) val[i] = decodeWorkerVal(val[i]);
@@ -9454,10 +9509,30 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       }
     }
 
+    function containsCryptoKey(value, seen) {
+      if (!value || typeof value !== 'object') return false;
+      if (value instanceof CryptoKey || value[Symbol.toStringTag] === 'CryptoKey') return true;
+      if (!seen) seen = new Set();
+      if (seen.has(value)) return false;
+      seen.add(value);
+      if (Array.isArray(value)) {
+        for (let i = 0; i < value.length; i++) if (containsCryptoKey(value[i], seen)) return true;
+        return false;
+      }
+      const proto = Object.getPrototypeOf(value);
+      if (proto === Object.prototype || proto === null) {
+        for (const k of Object.keys(value)) if (containsCryptoKey(value[k], seen)) return true;
+      }
+      return false;
+    }
+
     function cloneMessage(value) {
       assertCloneable(value);
       if (value instanceof ArrayBuffer) return value.slice(0);
       if (typeof SharedArrayBuffer === 'function' && value instanceof SharedArrayBuffer) return value;
+      if (containsCryptoKey(value)) {
+        return decodeWorkerVal(encodeWorkerVal(value));
+      }
       if (typeof globalThis.structuredClone === 'function') {
         try { return globalThis.structuredClone(value); } catch {}
       }
@@ -9694,7 +9769,54 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
             }
           };
           checkCloneable(options.workerData, new Set());
-          try { env.HOME_WORKER_DATA = JSON.stringify(options.workerData); } catch {}
+        }
+        const transferredFileHandles = [];
+        if (options.transferList !== undefined) {
+          if (!options.transferList || typeof options.transferList[Symbol.iterator] !== 'function') {
+            const err = new TypeError('The "options.transferList" property must be an iterable.');
+            err.code = 'ERR_INVALID_ARG_TYPE';
+            throw err;
+          }
+          const seenTransfer = new Set();
+          for (const item of options.transferList) {
+            if (seenTransfer.has(item)) {
+              const err = new Error('Duplicate entry in transfer list');
+              err.name = 'DataCloneError';
+              err.code = 25;
+              throw err;
+            }
+            seenTransfer.add(item);
+            if (item && typeof item === 'object' && untransferable.has(item)) {
+              const err = new Error('Cannot transfer object of unsupported type.');
+              err.name = 'DataCloneError';
+              err.code = 25;
+              throw err;
+            }
+            if (item && typeof item === 'object' && item[Symbol.toStringTag] === 'FileHandle') {
+              if (item._closed || item._nativeFd < 0 || (item._activeOps || 0) > 0) {
+                const err = new Error(item._activeOps > 0 ? 'Cannot transfer a FileHandle with pending I/O' : 'Cannot transfer a closed FileHandle');
+                err.name = 'DataCloneError';
+                err.code = 25;
+                throw err;
+              }
+              transferredFileHandles.push(item);
+            }
+          }
+        }
+        if (options.workerData !== undefined) {
+          try { env.HOME_WORKER_DATA = JSON.stringify(encodeWorkerVal(options.workerData)); } catch {}
+        }
+        for (let i = 0; i < transferredFileHandles.length; i++) {
+          const fh = transferredFileHandles[i];
+          fh._transferredPath = fh._path;
+          const curFd = fh._nativeFd;
+          fh._closed = true;
+          fh._nativeFd = -1;
+          fh.fd = -1;
+          try {
+            const fsMod = builtins['node:fs'] || builtins.fs;
+            if (curFd >= 0 && fsMod && typeof fsMod.closeSync === 'function') fsMod.closeSync(curFd);
+          } catch {}
         }
         if (envDataMap.size > 0) {
           try { env.HOME_WORKER_ENV_DATA = JSON.stringify(Array.from(envDataMap.entries())); } catch {}
@@ -9943,7 +10065,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     const isSubWorker = isSubWorkerInit;
     let parsedWorkerData = null;
     if (isSubWorker && globalThis.process.env.HOME_WORKER_DATA) {
-      try { parsedWorkerData = JSON.parse(globalThis.process.env.HOME_WORKER_DATA); } catch {}
+      try { parsedWorkerData = decodeWorkerVal(JSON.parse(globalThis.process.env.HOME_WORKER_DATA)); } catch {}
     }
     if (isSubWorker && globalThis.process.env.HOME_WORKER_ENV_DATA) {
       try {
@@ -10972,16 +11094,52 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       const y3 = ecMod(lam * (P[0] - x3) - P[1], p);
       return [x3, y3];
     }
-    function ecMul(k, P, c) {
-      let res = null;
-      let addend = P;
-      let scalar = k;
-      while (scalar > 0n) {
-        if ((scalar & 1n) === 1n) res = ecAdd(res, addend, c);
-        addend = ecAdd(addend, addend, c);
-        scalar >>= 1n;
+    function ecJacDouble(P, p, a) {
+      if (!P || P[2] === 0n || P[1] === 0n) return null;
+      const X1 = P[0], Y1 = P[1], Z1 = P[2];
+      const Y1sq = (Y1 * Y1) % p;
+      const S = (4n * X1 * Y1sq) % p;
+      const Z1sq = (Z1 * Z1) % p;
+      const M = ecMod(3n * X1 * X1 + a * ((Z1sq * Z1sq) % p), p);
+      const X3 = ecMod(M * M - 2n * S, p);
+      const Y3 = ecMod(M * (S - X3) - 8n * ((Y1sq * Y1sq) % p), p);
+      const Z3 = (2n * Y1 * Z1) % p;
+      return [X3, Y3, Z3];
+    }
+    function ecJacAddAffine(P, Q, p, a) {
+      if (!P || P[2] === 0n) return [Q[0], Q[1], 1n];
+      const X1 = P[0], Y1 = P[1], Z1 = P[2];
+      const Z1sq = (Z1 * Z1) % p;
+      const U2 = (Q[0] * Z1sq) % p;
+      const S2 = (Q[1] * ((Z1 * Z1sq) % p)) % p;
+      const H = ecMod(U2 - X1, p);
+      const R = ecMod(S2 - Y1, p);
+      if (H === 0n) {
+        if (R === 0n) return ecJacDouble(P, p, a);
+        return null;
       }
-      return res;
+      const H2 = (H * H) % p;
+      const H3 = (H2 * H) % p;
+      const U1H2 = (X1 * H2) % p;
+      const X3 = ecMod(R * R - H3 - 2n * U1H2, p);
+      const Y3 = ecMod(R * (U1H2 - X3) - Y1 * H3, p);
+      const Z3 = (Z1 * H) % p;
+      return [X3, Y3, Z3];
+    }
+    function ecMul(k, P, c) {
+      if (!P || k <= 0n) return null;
+      const { p, a } = c;
+      const bits = k.toString(2);
+      let res = null;
+      for (let i = 0; i < bits.length; i++) {
+        if (res) res = ecJacDouble(res, p, a);
+        if (bits.charCodeAt(i) === 49) res = ecJacAddAffine(res, P, p, a);
+      }
+      if (!res || res[2] === 0n) return null;
+      const zInv = ecModInv(res[2], p);
+      const zInv2 = (zInv * zInv) % p;
+      const zInv3 = (zInv2 * zInv) % p;
+      return [ecMod(res[0] * zInv2, p), ecMod(res[1] * zInv3, p)];
     }
     function ecDecodePoint(buf, c, forComputeSecret = false) {
       const failPt = () => {
