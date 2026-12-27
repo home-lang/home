@@ -543,7 +543,7 @@ const install_glue =
     \\    p.off = function(t, fn) { var l = events[t]; if (l) events[t] = l.filter(function(e) { return e.fn !== fn; }); return p; };
     \\    p.removeListener = p.off;
     \\    p.removeAllListeners = function(t) { if (t === undefined) events = Object.create(null); else delete events[t]; return p; };
-    \\    p.emit = function(t) { var l = events[t]; if (!l || !l.length) return false; var args = Array.prototype.slice.call(arguments, 1); var snap = l.slice(); for (var i = 0; i < snap.length; i++) { var e = snap[i]; if (e.once) p.off(t, e.fn); try { e.fn.apply(p, args); } catch (err) { if (t === "exit" || t === "warning") throw err; } } return true; };
+    \\    p.emit = function(t) { var l = events[t]; if (!l || !l.length) return false; var args = Array.prototype.slice.call(arguments, 1); var snap = l.slice(); for (var i = 0; i < snap.length; i++) { var e = snap[i]; if (e.once) p.off(t, e.fn); try { e.fn.apply(p, args); } catch (err) { if (t === "exit" || t === "beforeExit" || t === "warning") throw err; } } return true; };
     \\    p.listeners = function(t) { return (events[t] || []).map(function(e) { return e.fn; }); };
     \\    p.rawListeners = p.listeners;
     \\    p.listenerCount = function(t) { return (events[t] || []).length; };
@@ -615,6 +615,7 @@ pub fn emitNaturalExit(allocator: std.mem.Allocator, ctx: *JSContextRef) !Natura
         ctx,
         \\(function() {
         \\  var p = globalThis.process;
+        \\  if (!p || typeof p !== "object") return 0;
         \\  function exitCode(value, fallback) {
         \\    if (value === undefined || value === null) return fallback;
         \\    var number = Number(value);
@@ -626,7 +627,7 @@ pub fn emitNaturalExit(allocator: std.mem.Allocator, ctx: *JSContextRef) !Natura
         // reduced to eight bits (for example, -1 -> 255 and 256 -> 0).
         \\  if (p._exiting) return code & 255;
         \\  p._exiting = true;
-        \\  p.emit("exit", code);
+        \\  if (typeof p.emit === "function") p.emit("exit", code);
         \\  return exitCode(p.exitCode, code) & 255;
         \\})()
     ,

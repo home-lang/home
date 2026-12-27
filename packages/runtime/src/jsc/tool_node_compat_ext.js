@@ -75,6 +75,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const alsCtor = builtins.async_hooks && builtins.async_hooks.AsyncLocalStorage;
       const alsRun = (alsCtor && typeof alsCtor.snapshot === 'function') ? alsCtor.snapshot() : null;
       const invokeCb = (cbArgs) => (alsRun ? alsRun(() => Reflect.apply(fn, wrapper, cbArgs)) : Reflect.apply(fn, wrapper, cbArgs));
+      let refreshGen = 0;
       const wrappedFn = kind === 'interval'
         ? (...cbArgs) => {
             if (wrapper._destroyed || wrapper._idleTimeout === -1 || wrapper._onTimeout === null) {
@@ -92,7 +93,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               wrapper.close();
               return;
             }
+            const gen = refreshGen;
             const res = invokeCb(cbArgs);
+            if (refreshGen !== gen) return res;
             if (kind === 'timeout' && !wrapper._destroyed && wrapper._idleTimeout !== -1 && wrapper._onTimeout !== null && wrapper._repeat && Number(wrapper._repeat) > 0) {
               const repDelay = Math.max(1, Math.trunc(Number(wrapper._repeat)));
               inner = origSetTimeout(wrappedFn, repDelay, ...args);
@@ -141,6 +144,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return refd;
         },
         refresh() {
+          refreshGen++;
           if (kind === 'interval') origClearInterval(inner);
           else if (kind === 'immediate') origClearImmediate(inner);
           else origClearTimeout(inner);
@@ -308,12 +312,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       });
     }
     function timersPromiseSetInterval(delay = 1, value, options) {
-      if (typeof delay !== 'number') {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "delay" argument must be of type number.', TypeError);
-      }
-      const opts = validateTimersPromiseOpts(options);
-      const signal = opts.signal;
       return (async function*() {
+        if (typeof delay !== 'number') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "delay" argument must be of type number.', TypeError);
+        }
+        const opts = validateTimersPromiseOpts(options);
+        const signal = opts.signal;
         if (signal && signal.aborted) throw makeAbortErr(signal);
         let notYielded = 0;
         let waitingResolve = null;
@@ -7357,6 +7361,92 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     globalThis.process.hasUncaughtExceptionCaptureCallback = function hasUncaughtExceptionCaptureCallback() {
       return captureCb !== null;
     };
+
+    // process.ref / process.unref (Node v22+ Symbol.for('nodejs.ref'|'nodejs.unref') + legacy .ref/.unref)
+    if (typeof globalThis.process.ref !== 'function') {
+      const kRef = Symbol.for('nodejs.ref');
+      const kUnref = Symbol.for('nodejs.unref');
+      globalThis.process.ref = function ref(maybeRefable) {
+        if (maybeRefable != null && (typeof maybeRefable === 'object' || typeof maybeRefable === 'function')) {
+          if (typeof maybeRefable[kRef] === 'function') maybeRefable[kRef]();
+          else if (typeof maybeRefable.ref === 'function') maybeRefable.ref();
+        }
+      };
+      globalThis.process.unref = function unref(maybeRefable) {
+        if (maybeRefable != null && (typeof maybeRefable === 'object' || typeof maybeRefable === 'function')) {
+          if (typeof maybeRefable[kUnref] === 'function') maybeRefable[kUnref]();
+          else if (typeof maybeRefable.unref === 'function') maybeRefable.unref();
+        }
+      };
+    }
+
+    // process.title initialized from --title=<value> in process.execArgv
+    if (Array.isArray(globalThis.process.execArgv)) {
+      for (const flag of globalThis.process.execArgv) {
+        if (typeof flag === 'string' && flag.startsWith('--title=')) {
+          globalThis.process.title = flag.slice('--title='.length);
+        }
+      }
+    }
+
+    // Validate process.exitCode (non-configurable) and process.exit(code) / process.reallyExit(code)
+    const parseExitCode = (code) => {
+      if (code === undefined || code === null) return code;
+      if (typeof code === 'number') {
+        if (!Number.isInteger(code)) {
+          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "code" is out of range. It must be an integer. Received ${code}`, RangeError);
+        }
+        return code;
+      }
+      if (typeof code === 'string') {
+        if (/^[+-]?\d+$/.test(code.trim())) {
+          const n = Number(code);
+          if (Number.isInteger(n)) return code;
+        }
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "code" argument must be of type number.${fmtProcRecv(code)}`, TypeError);
+      }
+      throw nodeErr('ERR_INVALID_ARG_TYPE', `The "code" argument must be of type number.${fmtProcRecv(code)}`, TypeError);
+    };
+    let storedExitCode = globalThis.process.exitCode;
+    try {
+      Object.defineProperty(globalThis.process, 'exitCode', {
+        enumerable: true,
+        configurable: false,
+        get() { return storedExitCode; },
+        set(val) { storedExitCode = parseExitCode(val); },
+      });
+    } catch {}
+    const origProcessExit = globalThis.process.exit;
+    if (typeof origProcessExit === 'function') {
+      globalThis.process.reallyExit = function reallyExit(code) {
+        let finalCode = 0;
+        if (code !== undefined && code !== null) {
+          const parsed = parseExitCode(code);
+          finalCode = Number(parsed) || 0;
+        } else if (storedExitCode !== undefined && storedExitCode !== null) {
+          finalCode = Number(storedExitCode) || 0;
+        }
+        return origProcessExit(finalCode & 255);
+      };
+      globalThis.process.exit = function exit(code) {
+        if (code !== undefined && code !== null) {
+          storedExitCode = parseExitCode(code);
+        }
+        let finalCode = (storedExitCode !== undefined && storedExitCode !== null) ? (Number(storedExitCode) || 0) : 0;
+        if (!globalThis.process._exiting) {
+          globalThis.process._exiting = true;
+          try {
+            if (typeof globalThis.process.emit === 'function') globalThis.process.emit('exit', finalCode);
+          } catch (err) {
+            throw err;
+          }
+          if (storedExitCode !== undefined && storedExitCode !== null) {
+            finalCode = Number(storedExitCode) || 0;
+          }
+        }
+        return origProcessExit(finalCode & 255);
+      };
+    }
   }
 
   // vm.createScript & vm.compileFunction & vm.measureMemory

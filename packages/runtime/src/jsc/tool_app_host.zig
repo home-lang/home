@@ -724,7 +724,7 @@ fn runFetchJob(allocator: std.mem.Allocator, slot: *FetchSlot) !void {
     var client: std.http.Client = .{ .allocator = allocator, .io = io };
     defer client.deinit();
 
-    const redirect_behavior: std.http.Client.Request.RedirectBehavior = if (slot.follow_redirects and slot.req_body == null)
+    const redirect_behavior: std.http.Client.Request.RedirectBehavior = if (slot.follow_redirects)
         @enumFromInt(@as(u16, 10))
     else
         .unhandled;
@@ -752,7 +752,14 @@ fn runFetchJob(allocator: std.mem.Allocator, slot: *FetchSlot) !void {
     var response = try req.receiveHead(redirect_buf);
 
     slot.status = @intFromEnum(response.head.status);
-    slot.final_url = try allocator.dupe(u8, slot.req_url);
+    // Reflect the actual post-redirect URI from `req.uri` so `response.url` and `response.redirected` are accurate.
+    var final_url_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer final_url_buf.deinit();
+    req.uri.format(&final_url_buf.writer) catch {};
+    slot.final_url = if (final_url_buf.written().len > 0)
+        try final_url_buf.toOwnedSlice()
+    else
+        try allocator.dupe(u8, slot.req_url);
 
     // Serialize response headers as JSON array [[k, v], ...]
     // Strip stale wire content-encoding / content-length when fetch() auto-decompresses the body.
@@ -1366,6 +1373,32 @@ pub const Host = struct {
         };
     }
 
+    fn emitBeforeExit(self: *Host, uncaught_handler: *JSValue) !void {
+        const script =
+            \\(function() {
+            \\  var p = globalThis.process;
+            \\  if (!p || p._exiting || typeof p.emit !== "function") return;
+            \\  var code = 0;
+            \\  if (p.exitCode !== undefined && p.exitCode !== null) {
+            \\    var n = Number(p.exitCode);
+            \\    if (Number.isFinite(n)) code = Math.trunc(n);
+            \\  }
+            \\  p.emit("beforeExit", code);
+            \\})()
+        ;
+        var exc: ?*JSValue = null;
+        _ = evaluate.evaluateUtf8(self.allocator, self.ctx, script, "home:process-before-exit", 1, &exc) catch {};
+        if (exc) |thrown| {
+            api.JSValueProtect(self.ctx, thrown);
+            defer api.JSValueUnprotect(self.ctx, thrown);
+            if (api.JSValueToObject(self.ctx, uncaught_handler, null)) |uh| {
+                const uargs = [_]?*JSValue{thrown};
+                var uexc: ?*JSValue = null;
+                _ = api.JSObjectCallAsFunction(self.ctx, uh, null, 1, &uargs, &uexc);
+            }
+        }
+    }
+
     /// Unified event loop for both `home-app` and `home-tool`:
     /// drives timers, microtasks, HTTP server, async pipes, background fetches,
     /// and POSIX signals until no referenced handle remains.
@@ -1373,12 +1406,50 @@ pub const Host = struct {
         var idle_iters: u32 = 0;
         var need_initial_checkpoint = true;
         while (true) {
+            if (need_initial_checkpoint) {
+                need_initial_checkpoint = false;
+                if (try timers.checkpoint(uncaught_handler)) |diag| return diag;
+            }
+            if (self.force_quiesce) {
+                if (try timers.checkpoint(uncaught_handler)) |diag| return diag;
+                return null;
+            }
+
+            // Check loop liveness BEFORE running timers/immediates (matching libuv
+            // uv__loop_alive), so unref'd immediates/timers never run when nothing
+            // keeps the event loop alive, and `beforeExit` fires on idle.
+            var loop_alive = timers.hasReferences() or self.hasActiveServer() or hasActiveFetches();
+            if (!loop_alive) {
+                const probe_tick = try self.callEventTick(uncaught_handler);
+                if (probe_tick.worked) {
+                    if (try timers.checkpointRejectionsOnly(uncaught_handler)) |diag| return diag;
+                    if (self.force_quiesce) return null;
+                    idle_iters = 0;
+                    continue;
+                }
+                loop_alive = probe_tick.active or timers.hasReferences() or self.hasActiveServer() or hasActiveFetches();
+                if (!loop_alive) {
+                    try self.emitBeforeExit(uncaught_handler);
+                    if (try timers.checkpoint(uncaught_handler)) |diag| return diag;
+                    if (self.force_quiesce) return null;
+                    if (!timers.hasReferences() and !self.hasActiveServer() and !hasActiveFetches()) {
+                        const final_tick = try self.callEventTick(uncaught_handler);
+                        if (!final_tick.active and !final_tick.worked and !timers.hasReferences() and !self.hasActiveServer() and !hasActiveFetches()) {
+                            return null;
+                        }
+                        if (final_tick.worked) {
+                            if (try timers.checkpointRejectionsOnly(uncaught_handler)) |diag| return diag;
+                        }
+                    }
+                    continue;
+                }
+            }
+
             var did_work = false;
             var js_already_drained = false;
 
             // 1. Timers + immediates + microtasks
-            const tstep = try timers.stepOnceFast(uncaught_handler, need_initial_checkpoint);
-            need_initial_checkpoint = false;
+            const tstep = try timers.stepOnceFast(uncaught_handler, false);
             if (tstep.diagnostic) |diag| return diag;
             if (tstep.progressed) {
                 did_work = true;
@@ -1435,12 +1506,8 @@ pub const Host = struct {
             }
             const keep_alive = timers.hasReferences() or self.hasActiveServer() or tick.active or hasActiveFetches();
             if (!keep_alive) {
-                // One final microtask drain before exiting
-                if (try timers.checkpoint(uncaught_handler)) |diag| return diag;
-                if (!timers.hasReferences() and !self.hasActiveServer() and !hasActiveFetches()) {
-                    const final_tick = try self.callEventTick(uncaught_handler);
-                    if (!final_tick.active and !final_tick.worked) return null;
-                }
+                // Loop back to the top-of-loop idle check so `beforeExit` is emitted
+                // uniformly before natural termination.
                 continue;
             }
 
