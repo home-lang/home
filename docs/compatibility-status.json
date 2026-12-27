@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-27 10:18 UTC",
-  "git_sha": "c636d1430",
+  "generated_at": "2026-12-27 10:42 UTC",
+  "git_sha": "f92fb3d33",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1270,7 +1270,7 @@
       "failed": 173,
       "pass_rate_pct": 30.24,
       "coverage_pct": 28.3,
-      "elapsed_sec": 70.1,
+      "elapsed_sec": 70.6,
       "categories": {
         "(root)": {
           "passed": 8,
@@ -1587,6 +1587,10 @@
           "count": 2
         },
         {
+          "error": "Error: Expected {",
+          "count": 2
+        },
+        {
           "error": "Uncaught uncaughtException: Error: Failed to build native addon",
           "count": 2
         },
@@ -1595,11 +1599,11 @@
           "count": 2
         },
         {
-          "error": "Error: Expected 65536 to be 16",
+          "error": "Uncaught unhandledRejection: RangeError: Readable byte streams are not implemented",
           "count": 1
         },
         {
-          "error": "Uncaught unhandledRejection: RangeError: Readable byte streams are not implemented",
+          "error": "Error: Expected 65536 to be 16",
           "count": 1
         },
         {
@@ -1607,7 +1611,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 57.125 < 40",
+          "error": "Error: Expected 57.25 < 40",
           "count": 1
         },
         {
@@ -1629,10 +1633,6 @@
         {
           "error": "Error: Expected '2: a\\n2: b\\n2: c\\n2: d\\n163840: l\\n229376: y\\n' to end with 'disconnected\\n'",
           "count": 1
-        },
-        {
-          "error": "Error: Expected undefined to be a function",
-          "count": 1
         }
       ],
       "title": "Bun Node.js Compat (js/node)",
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 1980,
+      "passed": 2021,
       "skipped": 104,
-      "failed": 734,
-      "pass_rate_pct": 72.96,
-      "coverage_pct": 70.26,
-      "elapsed_sec": 360.6,
+      "failed": 693,
+      "pass_rate_pct": 74.47,
+      "coverage_pct": 71.72,
+      "elapsed_sec": 360.9,
       "categories": {
         "abortsignal": {
           "passed": 0,
@@ -1753,12 +1753,12 @@
           "coverage_pct": 0.0
         },
         "child_process": {
-          "passed": 50,
+          "passed": 53,
           "skipped": 3,
-          "failed": 36,
+          "failed": 33,
           "total": 89,
-          "pass_rate_pct": 58.1,
-          "coverage_pct": 56.2
+          "pass_rate_pct": 61.6,
+          "coverage_pct": 59.6
         },
         "cli": {
           "passed": 1,
@@ -1817,12 +1817,12 @@
           "coverage_pct": 0.0
         },
         "crypto": {
-          "passed": 65,
+          "passed": 75,
           "skipped": 0,
-          "failed": 42,
+          "failed": 32,
           "total": 107,
-          "pass_rate_pct": 60.7,
-          "coverage_pct": 60.7
+          "pass_rate_pct": 70.1,
+          "coverage_pct": 70.1
         },
         "datetime": {
           "passed": 0,
@@ -2009,12 +2009,12 @@
           "coverage_pct": 100.0
         },
         "fs": {
-          "passed": 257,
+          "passed": 259,
           "skipped": 10,
-          "failed": 61,
+          "failed": 59,
           "total": 328,
-          "pass_rate_pct": 80.8,
-          "coverage_pct": 78.4
+          "pass_rate_pct": 81.4,
+          "coverage_pct": 79.0
         },
         "global": {
           "passed": 2,
@@ -2033,20 +2033,20 @@
           "coverage_pct": 100.0
         },
         "http": {
-          "passed": 273,
+          "passed": 275,
           "skipped": 2,
-          "failed": 82,
+          "failed": 80,
           "total": 357,
-          "pass_rate_pct": 76.9,
-          "coverage_pct": 76.5
+          "pass_rate_pct": 77.5,
+          "coverage_pct": 77.0
         },
         "http2": {
-          "passed": 148,
+          "passed": 158,
           "skipped": 2,
-          "failed": 122,
+          "failed": 112,
           "total": 272,
-          "pass_rate_pct": 54.8,
-          "coverage_pct": 54.4
+          "pass_rate_pct": 58.5,
+          "coverage_pct": 58.1
         },
         "https": {
           "passed": 56,
@@ -2169,12 +2169,12 @@
           "coverage_pct": 71.1
         },
         "net": {
-          "passed": 98,
+          "passed": 103,
           "skipped": 2,
-          "failed": 43,
+          "failed": 38,
           "total": 143,
-          "pass_rate_pct": 69.5,
-          "coverage_pct": 68.5
+          "pass_rate_pct": 73.0,
+          "coverage_pct": 72.0
         },
         "no": {
           "passed": 1,
@@ -2281,20 +2281,20 @@
           "coverage_pct": 89.3
         },
         "promise": {
-          "passed": 7,
+          "passed": 10,
           "skipped": 0,
-          "failed": 3,
+          "failed": 0,
           "total": 10,
-          "pass_rate_pct": 70.0,
-          "coverage_pct": 70.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "promises": {
-          "passed": 2,
+          "passed": 3,
           "skipped": 0,
-          "failed": 2,
+          "failed": 1,
           "total": 4,
-          "pass_rate_pct": 50.0,
-          "coverage_pct": 50.0
+          "pass_rate_pct": 75.0,
+          "coverage_pct": 75.0
         },
         "punycode": {
           "passed": 1,
@@ -2425,12 +2425,12 @@
           "coverage_pct": 100.0
         },
         "stream": {
-          "passed": 176,
+          "passed": 177,
           "skipped": 0,
-          "failed": 84,
+          "failed": 83,
           "total": 260,
-          "pass_rate_pct": 67.7,
-          "coverage_pct": 67.7
+          "pass_rate_pct": 68.1,
+          "coverage_pct": 68.1
         },
         "streams": {
           "passed": 0,
@@ -2489,12 +2489,12 @@
           "coverage_pct": 96.4
         },
         "tls": {
-          "passed": 90,
+          "passed": 93,
           "skipped": 14,
-          "failed": 47,
+          "failed": 44,
           "total": 151,
-          "pass_rate_pct": 65.7,
-          "coverage_pct": 59.6
+          "pass_rate_pct": 67.9,
+          "coverage_pct": 61.6
         },
         "tty": {
           "passed": 3,
@@ -2529,12 +2529,12 @@
           "coverage_pct": 100.0
         },
         "util": {
-          "passed": 13,
+          "passed": 14,
           "skipped": 4,
-          "failed": 5,
+          "failed": 4,
           "total": 22,
-          "pass_rate_pct": 72.2,
-          "coverage_pct": 59.1
+          "pass_rate_pct": 77.8,
+          "coverage_pct": 63.6
         },
         "v8": {
           "passed": 4,
@@ -2620,31 +2620,31 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 169
+          "count": 172
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
-          "count": 115
+          "count": 111
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
-          "count": 51
+          "count": 46
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Missing expected exception.",
-          "count": 37
-        },
-        {
-          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:",
-          "count": 14
+          "count": 33
         },
         {
           "error": "_hadError: false,",
           "count": 13
         },
         {
+          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:",
+          "count": 12
+        },
+        {
           "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
-          "count": 10
+          "count": 11
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Assertion failed (==)",
@@ -2671,19 +2671,11 @@
           "count": 5
         },
         {
-          "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:",
-          "count": 4
-        },
-        {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Missing expected exception (TypeError).",
           "count": 3
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Expected values to be notStrictEqual:",
-          "count": 3
-        },
-        {
-          "error": "Uncaught uncaughtException: RangeError: evaluation step budget exceeded",
           "count": 3
         },
         {
@@ -2695,7 +2687,15 @@
           "count": 3
         },
         {
-          "error": "Uncaught uncaughtException: SyntaxError: JSON Parse error: Unexpected EOF",
+          "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:",
+          "count": 3
+        },
+        {
+          "error": "Uncaught uncaughtException: Error: Home process.binding supports native fs/os.errno constants only",
+          "count": 2
+        },
+        {
+          "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Missing expected exception.",
           "count": 2
         }
       ],
@@ -2710,7 +2710,7 @@
       "failed": 17,
       "pass_rate_pct": 55.26,
       "coverage_pct": 42.0,
-      "elapsed_sec": 9.4,
+      "elapsed_sec": 9.5,
       "categories": {
         "buffer": {
           "passed": 0,
