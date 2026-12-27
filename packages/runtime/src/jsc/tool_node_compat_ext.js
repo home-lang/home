@@ -24735,8 +24735,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }
         }
         if (socket && typeof socket.on === 'function') {
+          const trackTlsClientPort = () => {
+            if (!this._isServer && socket && typeof socket.localPort === 'number' && socket.localPort > 0) {
+              const lp = socket.localPort;
+              tlsClientLocalPorts.add(lp);
+              socket.once('close', () => tlsClientLocalPorts.delete(lp));
+            }
+          };
+          trackTlsClientPort();
           const finishHandshake = () => {
             if (this.destroyed || this._secureEstablished) return;
+            trackTlsClientPort();
             this._secureEstablished = true;
             this.emit('secure');
             if (!this._isServer) this.emit('secureConnect');
@@ -24854,6 +24863,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
 
     const tlsServerRegistry = new Map(); // port or pipe path -> { alpnProtocols, secureContext, pendingClients, ticketGeneration, serverOpts }
+    const tlsClientLocalPorts = new Set(); // localPort of active JS TLSSocket clients wrapping raw net.Socket
 
     class TLSServerImpl extends (netBase.Server || EventEmitter) {
       constructor(opts = {}, listener) {
@@ -25030,6 +25040,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             });
           } else if (!clientMeta) {
             let settled = false;
+            const isKnownTlsClient = () => Boolean(rawSock.remotePort && tlsClientLocalPorts.has(rawSock.remotePort));
+            const explicitHandshakeTimeout = (typeof this._tlsOptions.handshakeTimeout === 'number' && this._tlsOptions.handshakeTimeout > 0)
+              ? this._tlsOptions.handshakeTimeout
+              : 0;
             const emitEarlyReset = () => {
               if (settled) return;
               settled = true;
@@ -25041,8 +25055,26 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               resetErr.code = 'ECONNRESET';
               this.emit('tlsClientError', resetErr, rawSock);
             };
+            const emitClientErrorAndClose = (err) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              rawSock.removeListener('close', emitEarlyReset);
+              rawSock.removeListener('end', emitEarlyReset);
+              rawSock.removeListener('data', onFirstData);
+              if (this.listenerCount('tlsClientError') > 0) {
+                this.emit('tlsClientError', err, rawSock);
+              }
+              if (!rawSock.destroyed) rawSock.destroy();
+            };
             const finishSecure = () => {
               if (settled) return;
+              if (explicitHandshakeTimeout > 0 && !isKnownTlsClient()) {
+                const timeoutErr = new Error('TLS handshake timeout');
+                timeoutErr.code = 'ERR_TLS_HANDSHAKE_TIMEOUT';
+                emitClientErrorAndClose(timeoutErr);
+                return;
+              }
               settled = true;
               clearTimeout(timer);
               rawSock.removeListener('close', emitEarlyReset);
@@ -25057,13 +25089,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               this.emit('secureConnection', rawSock);
             };
             const onFirstData = (chunk) => {
+              const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+              if (!isKnownTlsClient() && buf.length > 0 && buf[0] !== 0x16 && buf[0] !== 0x80) {
+                const protoErr = new Error('wrong version number');
+                protoErr.code = 'ERR_SSL_WRONG_VERSION_NUMBER';
+                emitClientErrorAndClose(protoErr);
+                return;
+              }
               if (typeof rawSock.unshift === 'function') rawSock.unshift(chunk);
               finishSecure();
             };
             rawSock.once('close', emitEarlyReset);
             rawSock.once('end', emitEarlyReset);
             rawSock.once('data', onFirstData);
-            const timer = setTimeout(finishSecure, 20);
+            const timer = setTimeout(finishSecure, explicitHandshakeTimeout > 0 ? explicitHandshakeTimeout : 20);
             if (timer && typeof timer.unref === 'function') timer.unref();
           } else {
             this.emit('secureConnection', rawSock);
@@ -28826,7 +28865,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const finish = () => {
             if (this.destroyed) return;
             for (const s of this._streams.values()) {
-              if (s && s._waitForTrailers && !s._trailersSent && !s.closed && !s.destroyed) {
+              if (s && !s.closed && !s.destroyed) {
                 s.once('close', finish);
                 return;
               }
@@ -29039,7 +29078,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             });
             this.emit('session', session);
             if (this.timeout > 0) {
-              session.setTimeout(this.timeout, () => this.emit('timeout', session));
+              session.setTimeout(this.timeout, () => {
+                if (this.listenerCount('timeout') > 0) this.emit('timeout', session);
+                else if (!session.closed && !session.destroyed) session.close();
+              });
             }
             if (initialChunk && initialChunk.length > 0) session._onSocketData(initialChunk);
           };
@@ -29120,6 +29162,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this[kH2ServerOptions].settings = nextSettings;
       }
       close(cb) {
+        for (const s of Array.from(this._sessions)) {
+          if (s && !s.closed && !s.destroyed) {
+            try { s.close(); } catch {}
+          }
+        }
         return super.close(cb);
       }
       [Symbol.for('nodejs.rejection')](err, event, ...args) {
@@ -29778,6 +29825,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         else if (typeof encoding === 'function') { cb = encoding; encoding = 'utf8'; }
         if (this.destroyed) {
           if (typeof cb === 'function') queueMicrotask(cb);
+          return this;
+        }
+        if (this.writableEnded) {
+          if (typeof cb === 'function') {
+            if (this._finishEmitted) queueMicrotask(cb);
+            else this.once('finish', cb);
+          }
           return this;
         }
         if (this._corkedChunks.length > 0) {
