@@ -1456,6 +1456,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
   builtins['node:net'] = netApi;
 
   // ---- node:dgram ----
+  const kDgramStateSymbol = Symbol('state symbol');
   class DgramSocket extends EventEmitter {
     constructor(typeOrOpts, listener) {
       super();
@@ -1487,6 +1488,31 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       this._remoteAddress = null;
       this._recvBufSize = opts.recvBufferSize || 65536;
       this._sendBufSize = opts.sendBufferSize || 65536;
+      const self = this;
+      const dgramHandle = {
+        get fd() { return self._closed ? -1 : self._fd; },
+        lookup(address, callback) {
+          const lookupFn = self._lookup || (builtins.dns && typeof builtins.dns.lookup === 'function' ? builtins.dns.lookup : null);
+          if (lookupFn) {
+            lookupFn(address, self._family, (err, ip) => callback(err, ip || address));
+          } else {
+            queueMicrotask(() => callback(null, address));
+          }
+        },
+        bind(ip, port) {
+          return parseJson(native.udpBind(self._fd, ip, port, self._family, self._reuseAddr));
+        },
+        onmessage(nread, _handle, buf, rinfo) {
+          if (nread < 0) {
+            const err = makeSysError('EIO', 'recvmsg');
+            err.message = `recvmsg ${err.code || 'EIO'}`;
+            self.emit('error', err);
+            return;
+          }
+          if (buf) self.emit('message', buf, rinfo || {});
+        },
+      };
+      this[kDgramStateSymbol] = { handle: dgramHandle, type: this._type };
       if (this._fd >= 0) {
         if (opts.recvBufferSize) native.setOpt(this._fd, 'recvBufSize', opts.recvBufferSize);
         if (opts.sendBufferSize) native.setOpt(this._fd, 'sendBufSize', opts.sendBufferSize);
@@ -1561,11 +1587,15 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       if (typeof cb === 'function') this.once('listening', cb);
       const p = port ? validatePort(port, 'port', true) : 0;
       const host = address ? String(address) : (this._family === 6 ? '::' : '0.0.0.0');
+      const handle = this[kDgramStateSymbol] && this[kDgramStateSymbol].handle;
       const doBind = (resolvedHost) => {
         if (this._closed || this._fd < 0) return;
-        const res = parseJson(native.udpBind(this._fd, resolvedHost, p, this._family, this._reuseAddr));
+        const res = handle && typeof handle.bind === 'function'
+          ? handle.bind(resolvedHost, p)
+          : parseJson(native.udpBind(this._fd, resolvedHost, p, this._family, this._reuseAddr));
         if (!res || res.errno !== undefined) {
           const err = makeSysError(res ? res.code : 'EADDRINUSE', 'bind', { address: resolvedHost, port: p });
+          if (typeof cb === 'function') this.removeListener('listening', cb);
           queueMicrotask(() => this.emit('error', err));
           return;
         }
@@ -1576,11 +1606,14 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           if (!this._closed) this.emit('listening');
         });
       };
-      const lookupFn = this._lookup || (builtins.dns && typeof builtins.dns.lookup === 'function' ? builtins.dns.lookup : null);
-      if (lookupFn) {
-        lookupFn(host, this._family, (err, ip) => {
+      if (handle && typeof handle.lookup === 'function') {
+        handle.lookup(host, (err, ip) => {
           if (this._closed || this._fd < 0) return;
-          if (err) { this.emit('error', err); return; }
+          if (err) {
+            if (typeof cb === 'function') this.removeListener('listening', cb);
+            this.emit('error', err);
+            return;
+          }
           doBind(ip || host);
         });
       } else {
