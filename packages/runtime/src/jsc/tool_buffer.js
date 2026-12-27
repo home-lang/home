@@ -779,7 +779,7 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
     try {
       return { buffer: bufferApply(dataBuffer, value, []), offset: bufferApply(dataOffset, value, []), length: bufferApply(dataLength, value, []) };
     } catch { /* Refuse ordinary objects and proxies before index coercion. */ }
-    fail('ERR_INVALID_ARG_TYPE', `Buffer copy ${label} must be a genuine ArrayBuffer view`, TypeError);
+    fail('ERR_INVALID_ARG_TYPE', isTestMode ? `The "${label}" argument must be of type Buffer or Uint8Array.${formatReceived(value)}` : `Buffer copy ${label} must be a genuine ArrayBuffer view`, TypeError);
   }
   function copyIndex(value) {
     // Node's Buffer copy uses floor, with non-finite explicit values mapping

@@ -19392,6 +19392,271 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     vmMod.Module = Module;
     vmMod.SyntheticModule = SyntheticModule;
     vmMod.SourceTextModule = SourceTextModule;
+
+    // ShadowRealm: isolated Error.prepareStackTrace + ES module importValue()
+    if (typeof globalThis.ShadowRealm === 'function' && !globalThis.__home_shadow_realm_patched) {
+      globalThis.__home_shadow_realm_patched = true;
+      const NativeShadowRealm = globalThis.ShadowRealm;
+      const origSrEvaluate = NativeShadowRealm.prototype.evaluate;
+      const srBridges = new WeakMap();
+      const srBootstrapCode = `(function() {
+        'use strict';
+        const desc = Object.getOwnPropertyDescriptor(Error.prototype, 'stack');
+        if (desc && typeof desc.get === 'function' && desc.configurable) {
+          const origGet = desc.get;
+          const origSet = desc.set;
+          const customStacks = new WeakMap();
+          let inPrepare = false;
+          const parseLine = (line) => {
+            const trimmed = line.trim();
+            if (!trimmed) return null;
+            const atIdx = trimmed.indexOf('@');
+            if (atIdx !== -1) {
+              const fn = trimmed.slice(0, atIdx);
+              const loc = trimmed.slice(atIdx + 1);
+              let file = loc, ln = 0, col = 0;
+              const m = /^(.*):(\\d+):(\\d+)$/.exec(loc);
+              if (m) { file = m[1] || '<anonymous>'; ln = Number(m[2]); col = Number(m[3]); }
+              return { fn: (fn === 'global code' || fn === 'eval code') ? '' : fn, file: file || '<anonymous>', ln, col };
+            }
+            const v8m = /^at\\s+(?:([^\\s(]+)\\s+\\()?(.*?)(?::(\\d+):(\\d+))?\\)?$/.exec(trimmed);
+            if (v8m) {
+              return { fn: v8m[1] || '', file: v8m[2] || '<anonymous>', ln: Number(v8m[3] || 0), col: Number(v8m[4] || 0) };
+            }
+            return null;
+          };
+          const makeSite = (p) => ({
+            getFunctionName() { return p.fn || null; },
+            getFileName() { return p.file; },
+            getLineNumber() { return p.ln; },
+            getColumnNumber() { return p.col; },
+            toString() {
+              const loc = p.ln ? (p.file + ':' + p.ln + ':' + p.col) : p.file;
+              return p.fn ? (p.fn + ' (' + loc + ')') : loc;
+            },
+          });
+          Object.defineProperty(Error.prototype, 'stack', {
+            configurable: true,
+            enumerable: false,
+            get() {
+              if (this && typeof this === 'object' && customStacks.has(this)) {
+                return customStacks.get(this);
+              }
+              const raw = origGet.call(this);
+              if (typeof raw !== 'string') return raw;
+              const rawLines = raw.split('\\n');
+              const sites = [];
+              const formatted = [];
+              const firstIsHeader = rawLines.length > 0 && rawLines[0].indexOf('@') === -1 && !rawLines[0].startsWith('    at ');
+              const startIdx = firstIsHeader ? 1 : 0;
+              for (let i = startIdx; i < rawLines.length; i++) {
+                const p = parseLine(rawLines[i]);
+                if (p) {
+                  const cs = makeSite(p);
+                  sites.push(cs);
+                  formatted.push('    at ' + cs.toString());
+                } else if (rawLines[i]) {
+                  formatted.push(rawLines[i]);
+                }
+              }
+              if (!inPrepare && typeof Error.prepareStackTrace === 'function') {
+                inPrepare = true;
+                try {
+                  return Error.prepareStackTrace(this, sites);
+                } finally {
+                  inPrepare = false;
+                }
+              }
+              const name = (this && this.name) ? String(this.name) : 'Error';
+              const msg = (this && this.message) ? String(this.message) : '';
+              const header = msg ? (name + ': ' + msg) : name;
+              return formatted.length > 0 ? (header + '\\n' + formatted.join('\\n')) : header;
+            },
+            set(v) {
+              if (this && typeof this === 'object') customStacks.set(this, v);
+              if (typeof origSet === 'function') { try { origSet.call(this, v); } catch {} }
+            },
+          });
+        }
+        const mods = Object.create(null);
+        const getFromMod = (m, key) => {
+          if (Object.prototype.hasOwnProperty.call(m.getters, key)) return m.getters[key]();
+          if (Object.prototype.hasOwnProperty.call(m.vals, key)) return m.vals[key];
+          throw new TypeError('The requested module does not provide an export named ' + key);
+        };
+        const makeNs = (m) => {
+          const ns = Object.create(null);
+          const keys = new Set(Object.keys(m.vals).concat(Object.keys(m.getters)));
+          for (const k of keys) {
+            Object.defineProperty(ns, k, { enumerable: true, get() { return getFromMod(m, k); } });
+          }
+          Object.defineProperty(ns, Symbol.toStringTag, { value: 'Module' });
+          return ns;
+        };
+        return function srBridge(op, id, arg1, arg2) {
+          if (op === 'has') return Object.prototype.hasOwnProperty.call(mods, id);
+          if (op === 'eval') {
+            const meta = JSON.parse(arg2);
+            const vals = Object.create(null);
+            const getters = Object.create(null);
+            const modRec = { vals, getters };
+            mods[id] = modRec;
+            const impScope = Object.create(null);
+            const prologue = [];
+            for (let i = 0; i < meta.imports.length; i++) {
+              const imp = meta.imports[i];
+              const depRec = mods[imp.resolved];
+              if (!depRec) throw new TypeError('Missing linked dependency: ' + imp.specifier);
+              for (let j = 0; j < imp.bindings.length; j++) {
+                const b = imp.bindings[j];
+                if (b.isNamespace) {
+                  impScope[b.local] = makeNs(depRec);
+                  prologue.push('const ' + b.local + ' = __srImp[' + JSON.stringify(b.local) + '];');
+                } else {
+                  const getterKey = '__g_' + i + '_' + j;
+                  impScope[getterKey] = () => getFromMod(depRec, b.imported);
+                  prologue.push('const ' + b.local + ' = __srImp[' + JSON.stringify(getterKey) + ']();');
+                }
+              }
+            }
+            const importMeta = { url: meta.url || '' };
+            const dynImport = () => Promise.reject(new TypeError('Dynamic import is not supported in ShadowRealm'));
+            const fn = new Function('__srImp', '__vmImportMeta', '__vmDynamicImport', '__vmExports', '__vmExportGetters', prologue.join('\\n') + '\\n' + arg1);
+            try {
+              fn(impScope, importMeta, dynImport, vals, getters);
+            } catch (err) {
+              delete mods[id];
+              throw err;
+            }
+            for (let i = 0; i < meta.reExports.length; i++) {
+              const re = meta.reExports[i];
+              const depRec = mods[re.resolved];
+              if (!depRec) continue;
+              if (re.all) {
+                if (re.alias) {
+                  const ns = makeNs(depRec);
+                  getters[re.alias] = () => ns;
+                } else {
+                  const depKeys = new Set(Object.keys(depRec.vals).concat(Object.keys(depRec.getters)));
+                  for (const k of depKeys) {
+                    if (k === 'default') continue;
+                    if (!Object.prototype.hasOwnProperty.call(getters, k) && !Object.prototype.hasOwnProperty.call(vals, k)) {
+                      getters[k] = () => getFromMod(depRec, k);
+                    }
+                  }
+                }
+              } else if (Array.isArray(re.names)) {
+                for (let j = 0; j < re.names.length; j++) {
+                  const pair = re.names[j];
+                  getters[pair.exported] = () => getFromMod(depRec, pair.imported);
+                }
+              }
+            }
+            return true;
+          }
+          if (op === 'get') {
+            const m = mods[id];
+            if (!m) throw new TypeError('Module not evaluated: ' + id);
+            return getFromMod(m, arg1);
+          }
+          return undefined;
+        };
+      })()`;
+
+      const ensureShadowRealmBridge = (realm) => {
+        let bridge = srBridges.get(realm);
+        if (!bridge) {
+          bridge = origSrEvaluate.call(realm, srBootstrapCode);
+          srBridges.set(realm, bridge);
+        }
+        return bridge;
+      };
+
+      const resolveShadowRealmPath = (spec, referrerDir) => {
+        const s = String(spec);
+        const urlMod = builtins.url || builtins['node:url'];
+        const pathMod = builtins.path || builtins['node:path'];
+        const fsMod = builtins.fs || builtins['node:fs'];
+        let candidate = null;
+        if (s.startsWith('file:')) {
+          try {
+            candidate = urlMod && typeof urlMod.fileURLToPath === 'function' ? urlMod.fileURLToPath(s) : null;
+          } catch {
+            throw new TypeError(`Cannot resolve module '${s}'`);
+          }
+        } else if (s.startsWith('./') || s.startsWith('../') || s.startsWith('/')) {
+          const baseDir = referrerDir || (globalThis.process && typeof globalThis.process.cwd === 'function' ? globalThis.process.cwd() : '.');
+          candidate = pathMod ? pathMod.resolve(baseDir, s) : s;
+        } else {
+          throw new TypeError(`Cannot find module '${s}'`);
+        }
+        if (!candidate || !fsMod || !fsMod.existsSync(candidate)) {
+          throw new TypeError(`Cannot find module '${s}'`);
+        }
+        return candidate;
+      };
+
+      const loadModuleIntoShadowRealm = (bridge, filePath, stack) => {
+        if (bridge('has', filePath)) return;
+        if (stack.has(filePath)) return;
+        stack.add(filePath);
+        const fsMod = builtins.fs || builtins['node:fs'];
+        const pathMod = builtins.path || builtins['node:path'];
+        const urlMod = builtins.url || builtins['node:url'];
+        let code;
+        try {
+          code = fsMod.readFileSync(filePath, 'utf8');
+        } catch {
+          throw new TypeError(`Cannot read module '${filePath}'`);
+        }
+        const parsed = parseEsmSource(code);
+        const dir = pathMod ? pathMod.dirname(filePath) : '.';
+        const resolvedImports = [];
+        for (let i = 0; i < parsed.imports.length; i++) {
+          const imp = parsed.imports[i];
+          const depPath = resolveShadowRealmPath(imp.specifier, dir);
+          loadModuleIntoShadowRealm(bridge, depPath, stack);
+          resolvedImports.push({ specifier: imp.specifier, resolved: depPath, bindings: imp.bindings });
+        }
+        const resolvedReExports = [];
+        for (let i = 0; i < parsed.reExports.length; i++) {
+          const re = parsed.reExports[i];
+          const depPath = resolveShadowRealmPath(re.specifier, dir);
+          loadModuleIntoShadowRealm(bridge, depPath, stack);
+          resolvedReExports.push({ specifier: re.specifier, resolved: depPath, all: re.all, alias: re.alias, names: re.names });
+        }
+        const fileUrl = urlMod && typeof urlMod.pathToFileURL === 'function' ? urlMod.pathToFileURL(filePath).href : `file://${filePath}`;
+        bridge('eval', filePath, parsed.transformedBody, JSON.stringify({
+          url: fileUrl,
+          imports: resolvedImports,
+          reExports: resolvedReExports,
+        }));
+      };
+
+      NativeShadowRealm.prototype.importValue = function importValue(specifier, exportName) {
+        return Promise.resolve().then(() => {
+          if (!(this instanceof NativeShadowRealm)) {
+            throw new TypeError('ShadowRealm.prototype.importValue requires that |this| be a ShadowRealm object');
+          }
+          if (typeof exportName !== 'string') {
+            throw new TypeError('The "exportName" argument must be of type string');
+          }
+          const bridge = ensureShadowRealmBridge(this);
+          const resolvedPath = resolveShadowRealmPath(specifier, null);
+          loadModuleIntoShadowRealm(bridge, resolvedPath, new Set());
+          return bridge('get', resolvedPath, exportName);
+        });
+      };
+
+      const WrappedShadowRealm = new Proxy(NativeShadowRealm, {
+        construct(target, args, newTarget) {
+          const instance = Reflect.construct(target, args, newTarget);
+          try { ensureShadowRealmBridge(instance); } catch {}
+          return instance;
+        },
+      });
+      globalThis.ShadowRealm = WrappedShadowRealm;
+    }
   }
 
   // 23e. node:dns Resolver, lookupService, defaultResultOrder, & Bun.dns
