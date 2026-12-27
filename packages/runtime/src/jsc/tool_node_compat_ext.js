@@ -3843,8 +3843,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           } else if ((name === 'mkdirSync' || name === 'mkdir') && rest.length > 0) {
             if (typeof rest[0] === 'string' || typeof rest[0] === 'number') {
               rest[0] = { mode: parseFsMode(rest[0]) & 0o777 };
-            } else if (rest[0] && typeof rest[0] === 'object' && rest[0].mode !== undefined) {
-              rest[0] = Object.assign({}, rest[0], { mode: parseFsMode(rest[0].mode) & 0o777 });
+            } else if (rest[0] && typeof rest[0] === 'object') {
+              if (rest[0].recursive !== undefined && typeof rest[0].recursive !== 'boolean') {
+                throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.recursive" property must be of type boolean.${fsRecv(rest[0].recursive)}`, TypeError);
+              }
+              if (rest[0].mode !== undefined) {
+                rest[0] = Object.assign({}, rest[0], { mode: parseFsMode(rest[0].mode) & 0o777 });
+              }
             }
           } else if ((name === 'chmodSync' || name === 'chmod') && typeof rest[0] === 'string') {
             rest[0] = parseFsMode(rest[0]);
@@ -3872,9 +3877,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const origFstatSync = fs.fstatSync;
       fs.fstatSync = preserveProps(function fstatSync(fd, opts) {
         validateFsFd(fd);
+        if (opts !== undefined && opts !== null && typeof opts !== 'object') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${fsRecv(opts)}`, TypeError);
+        }
         const wantBig = Boolean(opts && typeof opts === 'object' && opts.bigint);
-        const clean = wantBig ? Object.assign({}, opts, { bigint: false }) : opts;
-        const res = origFstatSync.call(this, fd, clean);
+        const res = origFstatSync.call(this, fd, undefined);
         return wantBig ? toBigIntStats(res) : res;
       }, origFstatSync);
     }
@@ -13747,15 +13754,38 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     };
 
     const dirStateMap = new WeakMap();
+    const enqueueDirOp = (st, runFn) => {
+      st.activeAsync += 1;
+      const done = () => {
+        st.activeAsync -= 1;
+        st.running = false;
+        if (st.queue.length > 0) {
+          const next = st.queue.shift();
+          st.running = true;
+          next();
+        }
+      };
+      const invoke = () => {
+        setImmediate(() => {
+          try { runFn(); } finally { done(); }
+        });
+      };
+      if (st.running) {
+        st.queue.push(invoke);
+      } else {
+        st.running = true;
+        invoke();
+      }
+    };
     class Dir {
       constructor(dirPath, handleOrEntries, encoding) {
         if (arguments.length === 0 || handleOrEntries === undefined) {
           throw nodeErr('ERR_MISSING_ARGS', 'The "handle" argument must be specified', TypeError);
         }
         if (typeof handleOrEntries === 'number') {
-          dirStateMap.set(this, { path: dirPath, handle: handleOrEntries, encoding: encoding || 'utf8', entries: null, index: 0, closed: false, busy: false });
+          dirStateMap.set(this, { path: dirPath, handle: handleOrEntries, encoding: encoding || 'utf8', entries: null, index: 0, closed: false, activeAsync: 0, running: false, queue: [] });
         } else {
-          dirStateMap.set(this, { path: dirPath, handle: 0, encoding: encoding || 'utf8', entries: handleOrEntries, index: 0, closed: false, busy: false });
+          dirStateMap.set(this, { path: dirPath, handle: 0, encoding: encoding || 'utf8', entries: handleOrEntries, index: 0, closed: false, activeAsync: 0, running: false, queue: [] });
         }
       }
       get path() {
@@ -13767,7 +13797,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const st = dirStateMap.get(this);
         if (!st) throw nodeErr('ERR_INVALID_THIS', 'Value of "this" must be of type Dir', TypeError);
         if (st.closed) throw nodeErr('ERR_DIR_CLOSED', 'Directory handle was closed');
-        if (st.busy) throw nodeErr('ERR_DIR_CONCURRENT_OPERATION', 'Cannot do synchronous work on directory with async operation in flight');
+        if (st.activeAsync > 0) throw nodeErr('ERR_DIR_CONCURRENT_OPERATION', 'Cannot do synchronous work on directory with async operation in flight');
         return readNativeDirEntry(st);
       }
       read(cb) {
@@ -13775,10 +13805,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (!st) throw nodeErr('ERR_INVALID_THIS', 'Value of "this" must be of type Dir', TypeError);
         const exec = (resolve, reject) => {
           if (st.closed) { reject(nodeErr('ERR_DIR_CLOSED', 'Directory handle was closed')); return; }
-          if (st.busy) { reject(nodeErr('ERR_DIR_CONCURRENT_OPERATION', 'Cannot do concurrent read on directory')); return; }
-          st.busy = true;
-          setImmediate(() => {
-            st.busy = false;
+          enqueueDirOp(st, () => {
             if (st.closed) { reject(nodeErr('ERR_DIR_CLOSED', 'Directory handle was closed')); return; }
             try { resolve(readNativeDirEntry(st)); } catch (err) { reject(err); }
           });
@@ -13797,7 +13824,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const st = dirStateMap.get(this);
         if (!st) throw nodeErr('ERR_INVALID_THIS', 'Value of "this" must be of type Dir', TypeError);
         if (st.closed) throw nodeErr('ERR_DIR_CLOSED', 'Directory handle was closed');
-        if (st.busy) throw nodeErr('ERR_DIR_CONCURRENT_OPERATION', 'Cannot close directory with async operation in flight');
+        if (st.activeAsync > 0) throw nodeErr('ERR_DIR_CONCURRENT_OPERATION', 'Cannot close directory with async operation in flight');
         st.closed = true;
         closeNativeDir(st);
       }
@@ -13806,10 +13833,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (!st) throw nodeErr('ERR_INVALID_THIS', 'Value of "this" must be of type Dir', TypeError);
         const exec = (resolve, reject) => {
           if (st.closed) { reject(nodeErr('ERR_DIR_CLOSED', 'Directory handle was closed')); return; }
-          if (st.busy) { reject(nodeErr('ERR_DIR_CONCURRENT_OPERATION', 'Cannot close directory with async operation in flight')); return; }
-          st.closed = true;
-          closeNativeDir(st);
-          setImmediate(() => resolve());
+          enqueueDirOp(st, () => {
+            if (st.closed) { reject(nodeErr('ERR_DIR_CLOSED', 'Directory handle was closed')); return; }
+            st.closed = true;
+            closeNativeDir(st);
+            resolve();
+          });
         };
         if (cb !== undefined) {
           if (typeof cb !== 'function') {
@@ -13898,9 +13927,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const opened = nativeDirOpen(p);
         if (!opened || opened.error) {
           const code = (opened && opened.error) || 'ENOENT';
-          const err = new Error(`${code}: ${(opened && opened.syscall) || 'opendir'} '${p}'`);
+          const descMap = {
+            ENOTDIR: 'not a directory',
+            ENOENT: 'no such file or directory',
+            EACCES: 'permission denied',
+            EPERM: 'operation not permitted',
+            ELOOP: 'too many symbolic links encountered',
+            EMFILE: 'too many open files',
+          };
+          const desc = descMap[code];
+          const syscall = (opened && opened.syscall) || 'opendir';
+          const err = new Error(desc ? `${code}: ${desc}, ${syscall} '${p}'` : `${code}: ${syscall} '${p}'`);
           err.code = code;
-          err.syscall = (opened && opened.syscall) || 'opendir';
+          err.syscall = syscall;
           err.path = p;
           if (opened && opened.errno !== undefined) err.errno = opened.errno;
           throw err;
@@ -22955,16 +22994,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           });
           return false;
         }
-        const peerSrv = this._clientMeta && this._clientMeta._serverSock;
-        if (peerSrv && peerSrv._renegDisabled) {
-          queueMicrotask(() => {
+        setTimeout(() => {
+          if (this.destroyed) return;
+          const peerSrv = this._clientMeta && this._clientMeta._serverSock;
+          if (peerSrv && peerSrv._renegDisabled) {
             if (!peerSrv.destroyed) {
               peerSrv.emit('error', nodeErr('ERR_TLS_RENEGOTIATION_DISABLED', 'TLS session renegotiation disabled for this socket'));
             }
-          });
-          return true;
-        }
-        queueMicrotask(() => {
+            return;
+          }
           if (peerSrv && !peerSrv.destroyed) {
             if (peerSrv._handle) peerSrv._handle.handshakes = (peerSrv._handle.handshakes || 0) + 1;
             peerSrv.emit('secure');
@@ -22972,7 +23010,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           this.emit('secure');
           if (!this._isServer) this.emit('secureConnect');
           callback(null);
-        });
+        }, 25);
         return true;
       }
     }
