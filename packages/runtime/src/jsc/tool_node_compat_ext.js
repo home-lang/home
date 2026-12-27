@@ -834,7 +834,69 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (builtins['node:util'] && builtins['node:util'] !== util) builtins['node:util'].inherits = util.inherits;
     }
 
-    const SYS_ERRS = new Map([
+    const isLinuxSysErr = Boolean(globalThis.process && globalThis.process.platform === 'linux');
+    const SYS_ERRS = new Map(isLinuxSysErr ? [
+      [-1, ['EPERM', 'operation not permitted']],
+      [-2, ['ENOENT', 'no such file or directory']],
+      [-3, ['ESRCH', 'no such process']],
+      [-4, ['EINTR', 'interrupted system call']],
+      [-5, ['EIO', 'i/o error']],
+      [-6, ['ENXIO', 'no such device or address']],
+      [-7, ['E2BIG', 'argument list too long']],
+      [-9, ['EBADF', 'bad file descriptor']],
+      [-11, ['EAGAIN', 'resource temporarily unavailable']],
+      [-12, ['ENOMEM', 'not enough memory']],
+      [-13, ['EACCES', 'permission denied']],
+      [-14, ['EFAULT', 'bad address in system call argument']],
+      [-16, ['EBUSY', 'resource busy or locked']],
+      [-17, ['EEXIST', 'file already exists']],
+      [-18, ['EXDEV', 'cross-device link not permitted']],
+      [-19, ['ENODEV', 'no such device']],
+      [-20, ['ENOTDIR', 'not a directory']],
+      [-21, ['EISDIR', 'illegal operation on a directory']],
+      [-22, ['EINVAL', 'invalid argument']],
+      [-23, ['ENFILE', 'file table overflow']],
+      [-24, ['EMFILE', 'too many open files']],
+      [-25, ['ENOTTY', 'inappropriate ioctl for device']],
+      [-27, ['EFBIG', 'file too large']],
+      [-28, ['ENOSPC', 'no space left on device']],
+      [-29, ['ESPIPE', 'invalid seek']],
+      [-30, ['EROFS', 'read-only file system']],
+      [-31, ['EMLINK', 'too many links']],
+      [-32, ['EPIPE', 'broken pipe']],
+      [-33, ['EDOM', 'math argument out of domain of func']],
+      [-34, ['ERANGE', 'result too large']],
+      [-36, ['ENAMETOOLONG', 'name too long']],
+      [-38, ['ENOSYS', 'function not implemented']],
+      [-39, ['ENOTEMPTY', 'directory not empty']],
+      [-40, ['ELOOP', 'too many symbolic links encountered']],
+      [-84, ['EILSEQ', 'illegal byte sequence']],
+      [-88, ['ENOTSOCK', 'socket operation on non-socket']],
+      [-89, ['EDESTADDRREQ', 'destination address required']],
+      [-90, ['EMSGSIZE', 'message too long']],
+      [-91, ['EPROTOTYPE', 'protocol wrong type for socket']],
+      [-92, ['ENOPROTOOPT', 'protocol not available']],
+      [-93, ['EPROTONOSUPPORT', 'protocol not supported']],
+      [-95, ['EOPNOTSUPP', 'operation not supported on socket']],
+      [-97, ['EAFNOSUPPORT', 'address family not supported']],
+      [-98, ['EADDRINUSE', 'address already in use']],
+      [-99, ['EADDRNOTAVAIL', 'address not available']],
+      [-100, ['ENETDOWN', 'network is down']],
+      [-101, ['ENETUNREACH', 'network is unreachable']],
+      [-103, ['ECONNABORTED', 'software caused connection abort']],
+      [-104, ['ECONNRESET', 'connection reset by peer']],
+      [-105, ['ENOBUFS', 'no buffer space available']],
+      [-106, ['EISCONN', 'socket is already connected']],
+      [-107, ['ENOTCONN', 'socket is not connected']],
+      [-110, ['ETIMEDOUT', 'connection timed out']],
+      [-111, ['ECONNREFUSED', 'connection refused']],
+      [-112, ['EHOSTDOWN', 'host is down']],
+      [-113, ['EHOSTUNREACH', 'host is unreachable']],
+      [-114, ['EALREADY', 'connection already in progress']],
+      [-115, ['EINPROGRESS', 'operation now in progress']],
+      [-125, ['ECANCELED', 'operation canceled']],
+      [-4094, ['UNKNOWN', 'unknown error']],
+    ] : [
       [-1, ['EPERM', 'operation not permitted']],
       [-2, ['ENOENT', 'no such file or directory']],
       [-3, ['ESRCH', 'no such process']],
@@ -894,6 +956,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       [-78, ['ENOSYS', 'function not implemented']],
       [-89, ['ECANCELED', 'operation canceled']],
       [-92, ['EILSEQ', 'illegal byte sequence']],
+      [-4094, ['UNKNOWN', 'unknown error']],
     ]);
     if (typeof util.getSystemErrorMap !== 'function') {
       util.getSystemErrorMap = () => new Map(SYS_ERRS);
@@ -8552,6 +8615,39 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         });
       } catch {}
     }
+    const validateCpNullBytes = (cmd, args, opts) => {
+      const checkStr = (v, name) => {
+        if (typeof v === 'string' && v.includes('\0')) {
+          throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument '${name}' must be a string without null bytes.`, TypeError);
+        }
+      };
+      checkStr(cmd, 'file');
+      if (Array.isArray(args)) {
+        for (let i = 0; i < args.length; i++) checkStr(String(args[i]), `args[${i}]`);
+      }
+      if (opts && typeof opts === 'object') {
+        if (typeof opts.cwd === 'string') checkStr(opts.cwd, 'options.cwd');
+        else if (opts.cwd && typeof opts.cwd === 'object' && opts.cwd.href && /%00|\0/.test(opts.cwd.href)) {
+          throw nodeErr('ERR_INVALID_ARG_VALUE', "The argument 'options.cwd' must be a string without null bytes.", TypeError);
+        }
+        if (typeof opts.shell === 'string') checkStr(opts.shell, 'options.shell');
+        if (typeof opts.argv0 === 'string') checkStr(opts.argv0, 'options.argv0');
+        if (opts.env && typeof opts.env === 'object') {
+          for (const k of Object.keys(opts.env)) {
+            checkStr(k, 'options.env');
+            if (opts.env[k] !== undefined) checkStr(String(opts.env[k]), 'options.env');
+          }
+        }
+      }
+    };
+    const validateCpSignalOpt = (opts) => {
+      if (opts && typeof opts === 'object' && opts.signal !== undefined) {
+        const s = opts.signal;
+        if (s === null || typeof s !== 'object' || typeof s.aborted !== 'boolean' || typeof s.addEventListener !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.signal" property must be an instance of AbortSignal.', TypeError);
+        }
+      }
+    };
     if (typeof cp.spawn === 'function') {
       const origSpawn = cp.spawn;
       cp.spawn = function spawnCompat(command, args, options) {
@@ -8563,6 +8659,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return origSpawn.call(this, command, args || [], options);
         }
         const opts = options && typeof options === 'object' ? Object.assign({}, options) : {};
+        validateCpNullBytes(command, args, opts);
+        validateCpSignalOpt(opts);
         if (opts.env === undefined && globalThis.process && globalThis.process.env) {
           opts.env = Object.assign({}, globalThis.process.env);
         }
@@ -8573,21 +8671,30 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const origExecFile = cp.execFile;
       cp.execFile = function execFileCompat(file, argsOrOptsOrCb, optsOrCb, maybeCb) {
         if (typeof argsOrOptsOrCb === 'function') {
+          validateCpNullBytes(file, [], undefined);
           return origExecFile.call(this, file, [], { env: Object.assign({}, globalThis.process.env) }, argsOrOptsOrCb);
         }
         if (Array.isArray(argsOrOptsOrCb)) {
           if (typeof optsOrCb === 'function') {
+            validateCpNullBytes(file, argsOrOptsOrCb, undefined);
             return origExecFile.call(this, file, argsOrOptsOrCb, { env: Object.assign({}, globalThis.process.env) }, optsOrCb);
           }
           const opts = optsOrCb && typeof optsOrCb === 'object' ? Object.assign({}, optsOrCb) : {};
+          validateCpNullBytes(file, argsOrOptsOrCb, opts);
+          validateCpSignalOpt(opts);
           if (opts.env === undefined && globalThis.process && globalThis.process.env) opts.env = Object.assign({}, globalThis.process.env);
           return origExecFile.call(this, file, argsOrOptsOrCb, opts, maybeCb);
         }
         const opts = argsOrOptsOrCb && typeof argsOrOptsOrCb === 'object' ? Object.assign({}, argsOrOptsOrCb) : {};
+        validateCpNullBytes(file, [], opts);
+        validateCpSignalOpt(opts);
         if (opts.env === undefined && globalThis.process && globalThis.process.env) opts.env = Object.assign({}, globalThis.process.env);
         return origExecFile.call(this, file, [], opts, optsOrCb);
       };
       cp.execFile[promisifyCustom] = function execFilePromisified(file, argsOrOpts, maybeOpts) {
+        const checkOpts = Array.isArray(argsOrOpts) ? maybeOpts : argsOrOpts;
+        validateCpNullBytes(file, Array.isArray(argsOrOpts) ? argsOrOpts : [], checkOpts);
+        validateCpSignalOpt(checkOpts);
         let child;
         const p = new Promise((resolve, reject) => {
           const cb = (err, stdout, stderr) => {
@@ -8617,9 +8724,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
         const opts = typeof optsOrCb === 'function' ? {} : Object.assign({}, optsOrCb || {});
+        validateCpNullBytes(command, [], opts);
+        validateCpSignalOpt(opts);
         if (opts.env === undefined && globalThis.process && globalThis.process.env) opts.env = Object.assign({}, globalThis.process.env);
         return origExec.call(this, command, opts, cb ? (err, stdout, stderr) => {
-          if (err && typeof err.message === 'string' && !err.message.includes(String(command))) {
+          if (err && typeof err.message === 'string' && !err.message.includes(String(command)) && err.code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' && err.name !== 'AbortError') {
             err.message = `Command failed: ${command}${stderr ? '\n' + stderr : ''}`;
           }
           if (err) {
@@ -8630,6 +8739,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         } : undefined);
       };
       cp.exec[promisifyCustom] = function execPromisified(command, opts) {
+        if (typeof command !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "command" argument must be of type string.', TypeError);
+        }
+        validateCpNullBytes(command, [], opts);
+        validateCpSignalOpt(opts);
         let child;
         const p = new Promise((resolve, reject) => {
           child = cp.exec(command, opts || {}, (err, stdout, stderr) => {
@@ -13527,6 +13641,32 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return Buffer.isBuffer(val) ? val.toString(targetEnc) : Buffer.from(val).toString(targetEnc);
     };
 
+    const checkSyncNullBytes = (cmd, args, opts) => {
+      const checkStr = (v, name) => {
+        if (typeof v === 'string' && v.includes('\0')) {
+          throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument '${name}' must be a string without null bytes.`, TypeError);
+        }
+      };
+      checkStr(cmd, 'file');
+      if (Array.isArray(args)) {
+        for (let i = 0; i < args.length; i++) checkStr(String(args[i]), `args[${i}]`);
+      }
+      if (opts && typeof opts === 'object') {
+        if (typeof opts.cwd === 'string') checkStr(opts.cwd, 'options.cwd');
+        else if (opts.cwd && typeof opts.cwd === 'object' && opts.cwd.href && /%00|\0/.test(opts.cwd.href)) {
+          throw nodeErr('ERR_INVALID_ARG_VALUE', "The argument 'options.cwd' must be a string without null bytes.", TypeError);
+        }
+        if (typeof opts.shell === 'string') checkStr(opts.shell, 'options.shell');
+        if (typeof opts.argv0 === 'string') checkStr(opts.argv0, 'options.argv0');
+        if (opts.env && typeof opts.env === 'object') {
+          for (const k of Object.keys(opts.env)) {
+            checkStr(k, 'options.env');
+            if (opts.env[k] !== undefined) checkStr(String(opts.env[k]), 'options.env');
+          }
+        }
+      }
+    };
+
     cpMod.spawnSync = function spawnSync(command, args, options) {
       let effArgs = args;
       let effOpts = options;
@@ -13534,6 +13674,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         effOpts = effArgs;
         effArgs = undefined;
       }
+      checkSyncNullBytes(command, effArgs, effOpts);
       if (typeof command === 'string' && command.length > 0 && effOpts && typeof effOpts === 'object') {
         const isExecStdin = command === globalThis.process.execPath && (!effArgs || effArgs.length === 0) && typeof effOpts.input === 'string';
         const prep = normalizeSyncOptions(command, isExecStdin ? ['-e', effOpts.input] : effArgs, effOpts);
@@ -13602,6 +13743,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           effOpts = effArgs;
           effArgs = undefined;
         }
+        checkSyncNullBytes(command, effArgs, effOpts);
         if (typeof command === 'string' && command.length > 0) {
           const prep = normalizeSyncOptions(command, effArgs, effOpts || {});
           if (typeof prep.effCmd === 'string' && !prep.effCmd.startsWith('/')) {
@@ -13623,6 +13765,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
     if (origExecSync) {
       cpMod.execSync = function execSync(command, options) {
+        checkSyncNullBytes(command, [], options);
         if (typeof command === 'string' && options && typeof options === 'object') {
           const shellBin = typeof options.shell === 'string'
             ? resolveCommandOnPath(options.shell, options.env, typeof options.cwd === 'string' ? options.cwd : undefined)
