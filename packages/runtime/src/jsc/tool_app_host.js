@@ -3758,7 +3758,14 @@
           } else {
             const err = new Error(`Command failed: ${file}${(args && args.length) ? ' ' + args.join(' ') : ''}${stderr ? '\n' + stderr : ''}`);
             err.killed = Boolean(child.killed || sig || killedByTimeout);
-            err.code = (sig || killedByTimeout) ? null : code;
+            let errCode = (sig || killedByTimeout) ? null : code;
+            if (typeof errCode === 'number' && errCode < 0) {
+              const utilMod = builtins['node:util'] || builtins.util;
+              if (utilMod && typeof utilMod.getSystemErrorName === 'function') {
+                try { errCode = utilMod.getSystemErrorName(errCode); } catch {}
+              }
+            }
+            err.code = errCode;
             err.signal = sig || (killedByTimeout ? killSignal : null);
             err.cmd = `${file}${(args && args.length) ? ' ' + args.join(' ') : ''}`;
             err.stdout = stdout;

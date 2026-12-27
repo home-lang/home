@@ -185,8 +185,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (entry.kind === 'interval') return origClearInterval(entry.inner);
         return origClearTimeout(entry.inner);
       }
-      if (!isImmediate && (typeof id === 'number' || (typeof id === 'string' && id.trim() !== '' && !Number.isNaN(Number(id))))) {
+      if (!isImmediate && (typeof id === 'number' || (typeof id === 'string' && /^[1-9]\d*$/.test(id)))) {
         const num = Number(id);
+        if (!Number.isSafeInteger(num) || num > 2147483647) return;
         const w = idToWrapper.get(num);
         if (w) {
           const entry = handleMap.get(w);
@@ -404,6 +405,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     const kPromisifyCustom = Symbol.for('nodejs.util.promisify.custom');
     try {
       Object.defineProperty(globalThis.setTimeout, kPromisifyCustom, { value: timersPromisesMod.setTimeout, configurable: true, writable: true, enumerable: false });
+      Object.defineProperty(globalThis.setInterval, kPromisifyCustom, { value: timersPromisesMod.setInterval, configurable: true, writable: true, enumerable: false });
       Object.defineProperty(globalThis.setImmediate, kPromisifyCustom, { value: timersPromisesMod.setImmediate, configurable: true, writable: true, enumerable: false });
     } catch {}
     if (!builtins.timers) {
