@@ -24617,11 +24617,47 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       });
     };
 
+    function makeH2CompatSocketProxy(stream) {
+      const target = stream.session && stream.session.socket ? stream.session.socket : Object.create(null);
+      const streamProps = new Set(['destroyed', 'readable', 'writable', 'on', 'once', 'end', 'emit', 'destroy']);
+      const blockedSet = new Set(['read', 'write', 'pause', 'resume']);
+      return new Proxy(target, {
+        get(t, prop, receiver) {
+          if (streamProps.has(prop)) {
+            const v = stream[prop];
+            return typeof v === 'function' ? v.bind(stream) : v;
+          }
+          if (prop === 'setTimeout') {
+            return stream.session && typeof stream.session.setTimeout === 'function'
+              ? stream.session.setTimeout.bind(stream.session)
+              : undefined;
+          }
+          const v = Reflect.get(t, prop, t);
+          return typeof v === 'function' ? v.bind(t) : v;
+        },
+        set(t, prop, val) {
+          if (blockedSet.has(prop)) {
+            throw nodeErr('ERR_HTTP2_NO_SOCKET_MANIPULATION', 'HTTP/2 sockets should not be directly manipulated (e.g. read and written)');
+          }
+          if (streamProps.has(prop)) {
+            stream[prop] = val;
+            return true;
+          }
+          if (prop === 'setTimeout') {
+            if (stream.session) stream.session.setTimeout = val;
+            return true;
+          }
+          t[prop] = val;
+          return true;
+        },
+      });
+    }
+
     class Http2ServerRequest extends EventEmitter {
       constructor(stream, headers) {
         super();
         this.stream = stream;
-        this.socket = stream.session.socket;
+        this._socketProxy = makeH2CompatSocketProxy(stream);
         this.httpVersion = '2.0';
         this.httpVersionMajor = 2;
         this.httpVersionMinor = 0;
@@ -24680,6 +24716,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         });
         stream.on('error', (e) => { if (this.listenerCount('error') > 0) this.emit('error', e); });
       }
+      get socket() { return this._socketProxy; }
+      get connection() { return this.socket; }
       get method() { return this._method; }
       set method(val) {
         if (typeof val !== 'string') {
@@ -24735,7 +24773,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       constructor(stream) {
         super();
         this.stream = stream;
-        this._socket = stream.session.socket;
+        this._socket = makeH2CompatSocketProxy(stream);
         this._statusCode = 200;
         this.headersSent = false;
         this.writableEnded = false;
@@ -24779,39 +24817,57 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       setHeader(name, value) {
         if (this.headersSent) throw nodeErr('ERR_HTTP_HEADERS_SENT', 'Cannot set headers after they are sent to the client');
         if (this.destroyed || this.stream.closed || this.stream.destroyed) return this;
-        const trimmed = String(name).trim().toLowerCase();
+        if (typeof name !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "name" argument must be of type string.${h2FmtReceived(name)}`, TypeError);
+        }
+        const trimmed = name.trim().toLowerCase();
         if (trimmed.startsWith(':')) {
-          throw nodeErr('ERR_HTTP2_PSEUDOHEADER_NOT_ALLOWED', 'Cannot set HTTP/2 pseudo-headers');
+          throw nodeErr('ERR_HTTP2_PSEUDOHEADER_NOT_ALLOWED', 'Cannot set HTTP/2 pseudo-headers', TypeError);
         }
         if (!HEADER_NAME_RE.test(trimmed)) {
           throw nodeErr('ERR_INVALID_HTTP_TOKEN', `Header name must be a valid HTTP token ["${name}"]`, TypeError);
+        }
+        if (value === null || value === undefined) {
+          throw nodeErr('ERR_HTTP2_INVALID_HEADER_VALUE', `Invalid value "${value}" for header "${name}"`, TypeError);
         }
         this._headers[trimmed] = value;
         return this;
       }
       appendHeader(name, value) {
-        const lower = String(name).trim().toLowerCase();
+        if (typeof name !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "name" argument must be of type string.${h2FmtReceived(name)}`, TypeError);
+        }
+        const lower = name.trim().toLowerCase();
         if (Object.prototype.hasOwnProperty.call(this._headers, lower)) {
           const prev = this._headers[lower];
-          if (lower === 'set-cookie') {
-            const arr = Array.isArray(prev) ? prev.slice() : [String(prev)];
-            if (Array.isArray(value)) arr.push(...value.map(String));
-            else arr.push(String(value));
-            return this.setHeader(name, arr);
-          }
-          const sep = lower === 'cookie' ? '; ' : ', ';
-          return this.setHeader(name, `${prev}${sep}${value}`);
+          const arr = Array.isArray(prev) ? prev.slice() : [prev];
+          if (Array.isArray(value)) arr.push(...value);
+          else arr.push(value);
+          return this.setHeader(name, arr);
         }
         return this.setHeader(name, value);
       }
-      getHeader(name) { return this._headers[String(name).toLowerCase()]; }
+      getHeader(name) {
+        if (typeof name !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "name" argument must be of type string.${h2FmtReceived(name)}`, TypeError);
+        }
+        return this._headers[name.trim().toLowerCase()];
+      }
       getHeaderNames() { return Object.keys(this._headers); }
       getHeaders() { return Object.assign(Object.create(null), this._headers); }
-      hasHeader(name) { return Object.prototype.hasOwnProperty.call(this._headers, String(name).toLowerCase()); }
+      hasHeader(name) {
+        if (typeof name !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "name" argument must be of type string.${h2FmtReceived(name)}`, TypeError);
+        }
+        return Object.prototype.hasOwnProperty.call(this._headers, name.trim().toLowerCase());
+      }
       removeHeader(name) {
         if (this.headersSent) throw nodeErr('ERR_HTTP_HEADERS_SENT', 'Cannot remove headers after they are sent to the client');
         if (this.destroyed || this.stream.closed || this.stream.destroyed) return;
-        delete this._headers[String(name).toLowerCase()];
+        if (typeof name !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "name" argument must be of type string.${h2FmtReceived(name)}`, TypeError);
+        }
+        delete this._headers[name.trim().toLowerCase()];
       }
       flushHeaders() { this._ensureHeaders(false); }
       writeContinue(cb) {
