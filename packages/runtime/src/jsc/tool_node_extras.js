@@ -2216,14 +2216,14 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       const name = (fn && typeof fn.name === 'string' && fn.name) ? fn.name : 'noop';
       const entry = { name, expected, actual: 0, calls: [], stack: new Error().stack };
       this._calls.push(entry);
-      const tracked = new Proxy(fn, {
-        apply(target, thisArg, argList) {
-          entry.actual++;
-          const frozenArgs = Object.freeze(Array.prototype.slice.call(argList));
-          entry.calls.push(Object.freeze({ thisArg, arguments: frozenArgs }));
-          return Reflect.apply(target, thisArg, argList);
-        },
-      });
+      const handler = Object.create(null);
+      handler.apply = function apply(target, thisArg, argList) {
+        entry.actual++;
+        const frozenArgs = Object.freeze(Array.prototype.slice.call(argList));
+        entry.calls.push(Object.freeze({ thisArg, arguments: frozenArgs }));
+        return Reflect.apply(target, thisArg, argList);
+      };
+      const tracked = new Proxy(fn, handler);
       this._byFn.set(tracked, entry);
       return tracked;
     }

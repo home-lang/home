@@ -8614,7 +8614,30 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           next() {
             if (st.lines.length > 0) {
               const value = st.lines.shift();
-              if (st.lines.length === 0 && !st.closed) self.resume();
+              if (st.lines.length === 0 && !st.closed) {
+                self.paused = false;
+                if (self.input && typeof self.input.resume === 'function') {
+                  const inp = self.input;
+                  if (!inp._rlSoftUnpaused) {
+                    inp._rlSoftUnpaused = true;
+                    const origIsPaused = Object.prototype.hasOwnProperty.call(inp, 'isPaused') ? inp.isPaused : undefined;
+                    const restore = () => {
+                      if (!inp._rlSoftUnpaused) return;
+                      inp._rlSoftUnpaused = false;
+                      if (origIsPaused !== undefined) inp.isPaused = origIsPaused;
+                      else delete inp.isPaused;
+                    };
+                    inp._rlRestoreSoftUnpause = restore;
+                    inp.isPaused = () => false;
+                    const resumeLater = () => {
+                      restore();
+                      if (!self.paused && !st.closed) inp.resume();
+                    };
+                    if (typeof setImmediate === 'function') setImmediate(resumeLater);
+                    else setTimeout(resumeLater, 0);
+                  }
+                }
+              }
               return Promise.resolve({ value, done: false });
             }
             if (st.err) {
@@ -8623,7 +8646,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               return Promise.reject(e);
             }
             if (st.closed) return Promise.resolve({ value: undefined, done: true });
-            self.resume();
+            if (self.input && typeof self.input._rlRestoreSoftUnpause === 'function') {
+              self.input._rlRestoreSoftUnpause();
+            }
+            if (self.paused) self.resume();
+            else if (self.input && typeof self.input.resume === 'function') self.input.resume();
             return new Promise((resolve, reject) => st.waiters.push({ resolve, reject }));
           },
           return() {
