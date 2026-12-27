@@ -16567,22 +16567,45 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof code !== 'string') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "code" argument must be of type string.', TypeError);
         }
-        const mode = options && options.mode !== undefined ? options.mode : 'strip';
+        if (options !== undefined && (options === null || typeof options !== 'object' || Array.isArray(options))) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+        }
+        const opts = options || {};
+        const mode = opts.mode !== undefined ? opts.mode : 'strip';
         if (mode !== 'strip' && mode !== 'transform') {
           throw nodeErr('ERR_INVALID_ARG_VALUE', `The option "options.mode" must be 'strip' or 'transform'. Received '${mode}'`, TypeError);
         }
+        if (opts.sourceMap !== undefined && typeof opts.sourceMap !== 'boolean') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.sourceMap" property must be of type boolean.', TypeError);
+        }
+        if (opts.sourceMap === true && mode === 'strip') {
+          throw nodeErr('ERR_INVALID_ARG_VALUE', 'The option "options.sourceMap" cannot be true when "options.mode" is "strip".', TypeError);
+        }
+        if (opts.sourceUrl !== undefined && typeof opts.sourceUrl !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.sourceUrl" property must be of type string.', TypeError);
+        }
+        let out;
         if (globalThis.Bun && typeof globalThis.Bun.Transpiler === 'function') {
           const transpiler = new globalThis.Bun.Transpiler({ loader: 'ts' });
-          return transpiler.transformSync(code);
+          out = transpiler.transformSync(code);
+        } else {
+          out = code
+            .replace(/^\s*import\s+type\s+[^;\n]+[;\n]/gm, '')
+            .replace(/^\s*(?:export\s+)?interface\s+\w+(?:<[^>]*>)?(?:\s+extends\s+[^{]+)?\{[^}]*\}/gm, '')
+            .replace(/^\s*(?:export\s+)?type\s+\w+(?:<[^>]*>)?\s*=\s*[^;\n]+;?/gm, '')
+            .replace(/\s+as\s+[A-Za-z_$][\w$.<>[\]|&\s]*(?=[,;)\]}\n])/g, '');
         }
-        return code;
+        if (opts.sourceUrl) {
+          out = `${out}\n//# sourceURL=${opts.sourceUrl}`;
+        }
+        return out;
       };
     }
 
     if (typeof modMod.registerHooks !== 'function') {
       const registeredHooks = [];
       modMod.registerHooks = function registerHooks(hooks) {
-        if (!hooks || typeof hooks !== 'object') {
+        if (!hooks || typeof hooks !== 'object' || Array.isArray(hooks)) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "hooks" argument must be of type object.', TypeError);
         }
         if (hooks.resolve !== undefined && typeof hooks.resolve !== 'function') {
@@ -16593,13 +16616,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         const entry = { resolve: hooks.resolve || null, load: hooks.load || null, active: true };
         registeredHooks.push(entry);
+        const deregister = () => {
+          if (!entry.active) return;
+          entry.active = false;
+          const idx = registeredHooks.indexOf(entry);
+          if (idx !== -1) registeredHooks.splice(idx, 1);
+        };
         return {
-          deregister() {
-            if (!entry.active) return;
-            entry.active = false;
-            const idx = registeredHooks.indexOf(entry);
-            if (idx !== -1) registeredHooks.splice(idx, 1);
-          },
+          deregister,
+          [Symbol.dispose]: deregister,
         };
       };
       modMod._registeredHooks = registeredHooks;
@@ -27531,6 +27556,51 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     };
     if (builtins.url && builtins.url.URL && typeof builtins.url.URL.parse !== 'function') {
       builtins.url.URL.parse = globalThis.URL.parse;
+    }
+  }
+
+  // ---- Wave F102: buffer.transcode(source, fromEnc, toEnc) ----
+  if (builtins.buffer && typeof builtins.buffer.transcode !== 'function') {
+    const normalizeTranscodeEnc = (enc) => {
+      if (typeof enc !== 'string') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "encoding" argument must be of type string.', TypeError);
+      }
+      const lower = enc.toLowerCase();
+      if (lower === 'utf8' || lower === 'utf-8') return 'utf8';
+      if (lower === 'ucs2' || lower === 'ucs-2' || lower === 'utf16le' || lower === 'utf-16le') return 'utf16le';
+      if (lower === 'latin1' || lower === 'binary') return 'latin1';
+      if (lower === 'ascii') return 'ascii';
+      throw nodeErr('ERR_UNKNOWN_ENCODING', `Unknown encoding: ${enc}`, TypeError);
+    };
+    builtins.buffer.transcode = function transcode(source, fromEnc, toEnc) {
+      if (!(source instanceof Uint8Array)) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "source" argument must be an instance of Buffer or Uint8Array.', TypeError);
+      }
+      const from = normalizeTranscodeEnc(fromEnc);
+      const to = normalizeTranscodeEnc(toEnc);
+      if (source.byteLength === 0) return Buffer.alloc(0);
+      const srcBuf = Buffer.isBuffer(source) ? source : Buffer.from(source.buffer, source.byteOffset, source.byteLength);
+      const str = srcBuf.toString(from);
+      if (to === 'ascii') {
+        const out = Buffer.allocUnsafe(str.length);
+        for (let i = 0; i < str.length; i++) {
+          const c = str.charCodeAt(i);
+          out[i] = c < 0x80 ? c : 0x3f; // '?'
+        }
+        return out;
+      }
+      if (to === 'latin1') {
+        const out = Buffer.allocUnsafe(str.length);
+        for (let i = 0; i < str.length; i++) {
+          const c = str.charCodeAt(i);
+          out[i] = c <= 0xff ? c : 0x3f; // '?'
+        }
+        return out;
+      }
+      return Buffer.from(str, to);
+    };
+    if (builtins['node:buffer'] && builtins['node:buffer'] !== builtins.buffer) {
+      builtins['node:buffer'].transcode = builtins.buffer.transcode;
     }
   }
 
