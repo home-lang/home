@@ -23812,8 +23812,48 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       get bufferSize() { return this._bufferedBytes; }
       get pending() { return this.id === undefined; }
       get pushAllowed() { return Boolean(this.session && this.session.remoteSettings && this.session.remoteSettings.enablePush); }
-      resume() { return this; }
-      pause() { return this; }
+      resume() {
+        this._rxFlowing = true;
+        if ((this._rxChunks && this._rxChunks.length > 0) || this._rxPendingEnd) {
+          queueMicrotask(() => this._drainRxChunks());
+        }
+        return this;
+      }
+      pause() {
+        this._rxFlowing = false;
+        return this;
+      }
+      on(ev, fn) {
+        super.on(ev, fn);
+        if (ev === 'data' && this._rxFlowing !== false) {
+          this._rxFlowing = true;
+          if ((this._rxChunks && this._rxChunks.length > 0) || this._rxPendingEnd) {
+            queueMicrotask(() => this._drainRxChunks());
+          }
+        }
+        return this;
+      }
+      addListener(ev, fn) {
+        return this.on(ev, fn);
+      }
+      _drainRxChunks() {
+        if (this._rxFlowing === false) return;
+        while (this._rxFlowing !== false && this._rxChunks && this._rxChunks.length > 0) {
+          const chunk = this._rxChunks.shift();
+          const out = this._decoder ? this._decoder.write(chunk) : (this._encoding ? chunk.toString(this._encoding) : chunk);
+          if (out !== '') this.emit('data', out);
+        }
+        if (this._rxFlowing !== false && (!this._rxChunks || this._rxChunks.length === 0) && this._rxPendingEnd) {
+          this._rxPendingEnd = false;
+          if (this._decoder) {
+            const tail = this._decoder.end();
+            if (tail) this.emit('data', tail);
+          }
+          this._remoteEnded = true;
+          this.emit('end');
+          this._maybeClose();
+        }
+      }
       pipe(dest, opts) {
         const endOnFinish = !opts || opts.end !== false;
         this.on('data', (c) => { if (typeof dest.write === 'function') dest.write(c); });
@@ -23961,8 +24001,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
       }
       respondWithFD(fd, headers, options, _ownedFd = false) {
-        if (this.headersSent) throw nodeErr('ERR_HTTP2_HEADERS_SENT', 'Response has already been initiated.');
         if (this.closed || this.destroyed) throw nodeErr('ERR_HTTP2_INVALID_STREAM', 'The stream has been destroyed');
+        if (this.headersSent) throw nodeErr('ERR_HTTP2_HEADERS_SENT', 'Response has already been initiated.');
         let fdNum = null;
         if (typeof fd === 'number') {
           if (!Number.isInteger(fd) || fd < 0) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "fd" is out of range. Received ${fd}`, RangeError);
@@ -24074,8 +24114,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         });
       }
       respondWithFile(filePath, headers, options) {
-        if (this.headersSent) throw nodeErr('ERR_HTTP2_HEADERS_SENT', 'Response has already been initiated.');
         if (this.closed || this.destroyed) throw nodeErr('ERR_HTTP2_INVALID_STREAM', 'The stream has been destroyed');
+        if (this.headersSent) throw nodeErr('ERR_HTTP2_HEADERS_SENT', 'Response has already been initiated.');
         if (typeof filePath !== 'string' && !Buffer.isBuffer(filePath) && !(filePath instanceof URL)) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "path" argument must be of type string or an instance of Buffer or URL.${h2FmtReceived(filePath)}`, TypeError);
         }
@@ -24266,6 +24306,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return true;
       }
       _onRemoteData(payload, endStream) {
+        const flowing = this._rxFlowing === true || (this._rxFlowing !== false && this.listenerCount('data') > 0);
         if (payload.length > 0) {
           if (!this._firstByteTime) this._firstByteTime = globalThis.performance ? globalThis.performance.now() : 0;
           this._bytesRead += payload.length;
@@ -24276,10 +24317,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           this.session._sendWindowUpdate(0, payload.length);
           this.localWindowSize += payload.length;
           this.session.localWindowSize += payload.length;
-          const out = this._decoder ? this._decoder.write(payload) : (this._encoding ? payload.toString(this._encoding) : payload);
-          if (out !== '') this.emit('data', out);
+          if (!flowing) {
+            if (!this._rxChunks) this._rxChunks = [];
+            this._rxChunks.push(payload);
+          } else {
+            if (this._rxChunks && this._rxChunks.length > 0) this._drainRxChunks();
+            const out = this._decoder ? this._decoder.write(payload) : (this._encoding ? payload.toString(this._encoding) : payload);
+            if (out !== '') this.emit('data', out);
+          }
         }
         if (endStream) {
+          if (!flowing && ((this._rxChunks && this._rxChunks.length > 0) || this._rxFlowing === false)) {
+            this._rxPendingEnd = true;
+            return;
+          }
           if (this._decoder) {
             const tail = this._decoder.end();
             if (tail) this.emit('data', tail);
@@ -24647,6 +24698,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             stream._requestHeaders = headers;
             stream._firstHeaderTime = globalThis.performance ? globalThis.performance.now() : 0;
             this._streams.set(streamId, stream);
+            if (streamId > (this._lastProcStreamId || 0)) this._lastProcStreamId = streamId;
             publishH2Dc('http2.server.stream.created', { stream, headers });
             publishH2Dc('http2.server.stream.start', { stream, headers });
             this.emit('stream', stream, headers, flags, rawHeaders);
@@ -25039,6 +25091,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         altBuf.copy(payload, 2 + originBuf.length);
         this._sendFrame(0x0a, 0, 0, payload);
       }
+      get encrypted() {
+        return !!(this._scheme === 'https' || (this.socket && this.socket.encrypted) || this.alpnProtocol === 'h2');
+      }
       get originSet() {
         if (!this.socket || !this.encrypted) return undefined;
         return Array.from(this._originSet);
@@ -25091,11 +25146,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         else if (payload !== undefined && !ArrayBuffer.isView(payload)) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "payload" argument must be an instance of Buffer, TypedArray, or DataView.${h2FmtReceived(payload)}`, TypeError);
         }
+        const p = Buffer.isBuffer(payload) ? payload : (ArrayBuffer.isView(payload) ? Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength) : Buffer.alloc(8));
+        if (p.length !== 8) throw nodeErr('ERR_HTTP2_PING_LENGTH', 'HTTP2 ping payload must be 8 bytes', RangeError);
         if (typeof cb !== 'function') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function.${h2FmtReceived(cb)}`, TypeError);
         }
-        const p = Buffer.isBuffer(payload) ? payload : (ArrayBuffer.isView(payload) ? Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength) : Buffer.alloc(8));
-        if (p.length !== 8) throw nodeErr('ERR_HTTP2_PING_LENGTH', 'HTTP2 ping payload must be 8 bytes', RangeError);
         const ah = globalThis.__home_async_hooks_internal;
         const asyncId = ah ? ah.allocId() : 0;
         const triggerId = ah ? ah.executionAsyncId() : 0;

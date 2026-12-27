@@ -1802,6 +1802,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     if (typeof urlStr !== 'string') {
       argError('ERR_INVALID_ARG_TYPE', 'The "url" argument must be of type string.' + formatReceivedType(urlStr));
     }
+    urlStr = urlStr.replace(/^[\x00-\x20]+|[\x00-\x20]+$/g, '');
     // Check scheme://authority (and legacy http:\\host\path) edge cases before WHATWG URL parsing
     const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):([/\\]{2})/.exec(urlStr);
     let parseInput = urlStr;
@@ -1998,10 +1999,12 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       return out;
     }
     const proto = urlObj.protocol ? (urlObj.protocol.endsWith(':') ? urlObj.protocol : urlObj.protocol + ':') : '';
-    const slashes = urlObj.slashes || (proto && urlObj.host !== undefined && urlObj.host !== null) ? '//' : '';
+    const isSlashProto = /^(?:http|https|ws|wss|ftp|gopher|file):$/i.test(proto);
+    const slashes = urlObj.slashes || (proto && (urlObj.host !== undefined && urlObj.host !== null || (isSlashProto && urlObj.hostname !== undefined && urlObj.hostname !== null))) ? '//' : '';
     const auth = urlObj.auth ? urlObj.auth + '@' : '';
     const host = urlObj.host || (urlObj.hostname ? urlObj.hostname + (urlObj.port ? ':' + urlObj.port : '') : '');
-    const pathname = urlObj.pathname || '';
+    let pathname = urlObj.pathname || '';
+    if (pathname && pathname[0] !== '/' && (host || slashes)) pathname = '/' + pathname;
     const search = urlObj.search ? (urlObj.search.startsWith('?') ? urlObj.search : '?' + urlObj.search)
       : (urlObj.query && typeof urlObj.query === 'object' ? '?' + qsStringify(urlObj.query) : (typeof urlObj.query === 'string' ? '?' + urlObj.query : ''));
     const hash = urlObj.hash ? (urlObj.hash.startsWith('#') ? urlObj.hash : '#' + urlObj.hash) : '';
