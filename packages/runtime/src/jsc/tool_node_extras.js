@@ -757,17 +757,17 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
 
   // ---- Expanded node:crypto (multi-alg hash, HMAC, PBKDF2, HKDF, timingSafeEqual, randomInt, randomFillSync) ----
   const ALG_MAP = {
-    'sha1': 1, 'sha-1': 1, 'sha128': 1, 'rsa-sha1': 1, 'rsasha1': 1, 'rsa-sha1-2': 1,
-    'sha256': 2, 'sha-256': 2, 'rsa-sha256': 2, 'rsasha256': 2,
-    'sha384': 3, 'sha-384': 3, 'rsa-sha384': 3, 'rsasha384': 3,
-    'sha512': 4, 'sha-512': 4, 'rsa-sha512': 4, 'rsasha512': 4,
-    'md5': 5, 'rsa-md5': 5, 'rsamd5': 5,
+    'sha1': 1, 'sha-1': 1, 'sha128': 1, 'rsa-sha1': 1, 'rsasha1': 1, 'rsa-sha1-2': 1, 'sha1withrsaencryption': 1, 'sha1withrsa': 1,
+    'sha256': 2, 'sha-256': 2, 'rsa-sha256': 2, 'rsasha256': 2, 'sha256withrsaencryption': 2, 'sha256withrsa': 2,
+    'sha384': 3, 'sha-384': 3, 'rsa-sha384': 3, 'rsasha384': 3, 'sha384withrsaencryption': 3, 'sha384withrsa': 3,
+    'sha512': 4, 'sha-512': 4, 'rsa-sha512': 4, 'rsasha512': 4, 'sha512withrsaencryption': 4, 'sha512withrsa': 4,
+    'md5': 5, 'rsa-md5': 5, 'rsamd5': 5, 'md5withrsaencryption': 5, 'md5withrsa': 5,
     'sha3-256': 6, 'sha3_256': 6,
     'sha3-384': 7, 'sha3_384': 7,
     'sha3-512': 8, 'sha3_512': 8,
     'blake2b512': 9, 'blake2b-512': 9,
     'blake2s256': 10, 'blake2s-256': 10,
-    'sha224': 11, 'sha-224': 11, 'rsa-sha224': 11, 'rsasha224': 11,
+    'sha224': 11, 'sha-224': 11, 'rsa-sha224': 11, 'rsasha224': 11, 'sha224withrsaencryption': 11, 'sha224withrsa': 11,
     'sha512-256': 12, 'sha512_256': 12, 'sha512256': 12, 'sha-512-256': 12, 'sha-512/256': 12, 'sha-512_256': 12, 'sha-512256': 12, 'sha512/256': 12, 'rsa-sha512/256': 12,
     'md4': 13, 'rsa-md4': 13,
     // Pure-JS extended algorithms (>= 100)
@@ -2340,8 +2340,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     let pathname = urlObj.pathname || '';
     if (pathname && pathname[0] !== '/' && (host || slashes)) pathname = '/' + pathname;
     if (pathname) pathname = pathname.replace(/#/g, '%23').replace(/\?/g, '%3F');
-    const search = urlObj.search ? (urlObj.search.startsWith('?') ? urlObj.search : '?' + urlObj.search)
+    let search = urlObj.search ? (urlObj.search.startsWith('?') ? urlObj.search : '?' + urlObj.search)
       : (urlObj.query && typeof urlObj.query === 'object' ? '?' + qsStringify(urlObj.query) : (typeof urlObj.query === 'string' ? '?' + urlObj.query : ''));
+    if (search) search = search.replace(/#/g, '%23');
     const hash = urlObj.hash ? (urlObj.hash.startsWith('#') ? urlObj.hash : '#' + urlObj.hash) : '';
     return proto + slashes + auth + host + pathname + search + hash;
   };
@@ -2970,6 +2971,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   function normHashName(h) {
     const raw = typeof h === 'string' ? h : (h && h.name ? h.name : 'sha256');
     let s = String(raw).toLowerCase().trim();
+    if (s.endsWith('withrsaencryption')) s = s.slice(0, -17);
+    else if (s.endsWith('withrsa')) s = s.slice(0, -7);
     if (s.startsWith('rsa-')) s = s.slice(4);
     else if (s.startsWith('rsa') && s.length > 3) s = s.slice(3);
     if (s === 'rmd160' || s === 'ripemd') return 'ripemd160';
@@ -3193,11 +3196,19 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     const h = normHashName(hashName);
     const mHash = cryptoApi.createHash(h).update(data).digest();
     const hLen = mHash.length;
-    const sLen = saltLen !== undefined ? Number(saltLen) : hLen;
     const modBits = rsaModBitLen(rsa);
     const emBits = modBits - 1;
     const emLen = Math.ceil(emBits / 8);
-    if (emLen < hLen + sLen + 2) throw new Error('RSA-PSS encoding error');
+    const maxSalt = emLen - hLen - 2;
+    let sLen;
+    if (saltLen === undefined || saltLen === null || Number(saltLen) === -2) {
+      sLen = Math.min(hLen, maxSalt);
+    } else if (Number(saltLen) === -1) {
+      sLen = hLen;
+    } else {
+      sLen = Number(saltLen);
+    }
+    if (sLen < 0 || emLen < hLen + sLen + 2) throw new Error('RSA-PSS encoding error');
     const salt = sLen > 0 ? cryptoApi.randomBytes(sLen) : Buffer.alloc(0);
     const mPrime = Buffer.concat([Buffer.alloc(8), mHash, salt]);
     const H = cryptoApi.createHash(h).update(mPrime).digest();
@@ -5132,8 +5143,16 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       const stripped = input.replace(/-----BEGIN [^-]+-----/g, '').replace(/-----END [^-]+-----/g, '').replace(/\s+/g, '');
       return Buffer.from(stripped, 'base64');
     }
-    if (input instanceof ArrayBuffer) return Buffer.from(input);
-    return Buffer.from(toBytes(input));
+    const rawBuf = input instanceof ArrayBuffer ? Buffer.from(input) : Buffer.from(toBytes(input));
+    if (rawBuf.byteLength > 20) {
+      const head = rawBuf.subarray(0, Math.min(rawBuf.byteLength, 128)).toString('ascii');
+      if (head.includes('-----BEGIN ')) {
+        const text = rawBuf.toString('utf8');
+        const stripped = text.replace(/-----BEGIN [^-]+-----/g, '').replace(/-----END [^-]+-----/g, '').replace(/\s+/g, '');
+        return Buffer.from(stripped, 'base64');
+      }
+    }
+    return rawBuf;
   }
 
   function bytesPrefixMatch(buf, prefix) {

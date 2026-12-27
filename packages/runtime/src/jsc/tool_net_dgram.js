@@ -779,10 +779,13 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         this._hadError = false;
         this._wantEnd = false;
         this._shutdownSent = false;
+        this._writableEnded = false;
         this._writableFinished = false;
         this._readableEnded = false;
         this._writeQueue = [];
         this._writeOffset = 0;
+        this.bytesRead = 0;
+        this._bytesWritten = 0;
         this.pending = true;
       }
 
