@@ -167,11 +167,11 @@ test "lifetime tracker - enter scope" {
     var tracker = lifetime.LifetimeTracker.init(std.testing.allocator);
     defer tracker.deinit();
 
-    const scope1 = tracker.enterScope();
+    const scope1 = try tracker.enterScope();
     try std.testing.expect(scope1 == 1);
     try std.testing.expect(tracker.scope_depth == 1);
 
-    const scope2 = tracker.enterScope();
+    const scope2 = try tracker.enterScope();
     try std.testing.expect(scope2 == 2);
     try std.testing.expect(tracker.scope_depth == 2);
 }
@@ -180,7 +180,7 @@ test "lifetime tracker - exit scope" {
     var tracker = lifetime.LifetimeTracker.init(std.testing.allocator);
     defer tracker.deinit();
 
-    const scope_id = tracker.enterScope();
+    const scope_id = try tracker.enterScope();
     try std.testing.expect(tracker.scope_depth == 1);
 
     try tracker.exitScope(scope_id);
@@ -191,7 +191,7 @@ test "lifetime tracker - declare owned" {
     var tracker = lifetime.LifetimeTracker.init(std.testing.allocator);
     defer tracker.deinit();
 
-    const scope_id = tracker.enterScope();
+    const scope_id = try tracker.enterScope();
     try tracker.declareOwned("x", scope_id);
 
     const state = tracker.var_ownership.get("x");
@@ -206,7 +206,7 @@ test "lifetime tracker - create borrow" {
     var tracker = lifetime.LifetimeTracker.init(std.testing.allocator);
     defer tracker.deinit();
 
-    const scope_id = tracker.enterScope();
+    const scope_id = try tracker.enterScope();
     try tracker.declareOwned("x", scope_id);
 
     const loc = ast.SourceLocation{ .line = 1, .column = 1, .file = "test.home" };
@@ -220,7 +220,7 @@ test "lifetime tracker - borrow from undefined" {
     var tracker = lifetime.LifetimeTracker.init(std.testing.allocator);
     defer tracker.deinit();
 
-    const scope_id = tracker.enterScope();
+    const scope_id = try tracker.enterScope();
     const loc = ast.SourceLocation{ .line = 1, .column = 1, .file = "test.home" };
 
     try tracker.createBorrow("r", "undefined", scope_id, loc);
@@ -233,7 +233,7 @@ test "lifetime tracker - borrow from moved" {
     var tracker = lifetime.LifetimeTracker.init(std.testing.allocator);
     defer tracker.deinit();
 
-    const scope_id = tracker.enterScope();
+    const scope_id = try tracker.enterScope();
     try tracker.declareOwned("x", scope_id);
 
     // Move x
@@ -250,7 +250,7 @@ test "lifetime tracker - create mutable borrow" {
     var tracker = lifetime.LifetimeTracker.init(std.testing.allocator);
     defer tracker.deinit();
 
-    const scope_id = tracker.enterScope();
+    const scope_id = try tracker.enterScope();
     try tracker.declareOwned("x", scope_id);
 
     const loc = ast.SourceLocation{ .line = 1, .column = 1, .file = "test.home" };
@@ -264,7 +264,7 @@ test "lifetime tracker - conflicting mutable borrows" {
     var tracker = lifetime.LifetimeTracker.init(std.testing.allocator);
     defer tracker.deinit();
 
-    const scope_id = tracker.enterScope();
+    const scope_id = try tracker.enterScope();
     try tracker.declareOwned("x", scope_id);
 
     const loc = ast.SourceLocation{ .line = 1, .column = 1, .file = "test.home" };
@@ -283,7 +283,7 @@ test "lifetime tracker - shared and mutable borrow conflict" {
     var tracker = lifetime.LifetimeTracker.init(std.testing.allocator);
     defer tracker.deinit();
 
-    const scope_id = tracker.enterScope();
+    const scope_id = try tracker.enterScope();
     try tracker.declareOwned("x", scope_id);
 
     const loc = ast.SourceLocation{ .line = 1, .column = 1, .file = "test.home" };
@@ -302,7 +302,7 @@ test "lifetime tracker - multiple shared borrows allowed" {
     var tracker = lifetime.LifetimeTracker.init(std.testing.allocator);
     defer tracker.deinit();
 
-    const scope_id = tracker.enterScope();
+    const scope_id = try tracker.enterScope();
     try tracker.declareOwned("x", scope_id);
 
     const loc = ast.SourceLocation{ .line = 1, .column = 1, .file = "test.home" };
@@ -323,7 +323,7 @@ test "lifetime tracker - move value" {
     var tracker = lifetime.LifetimeTracker.init(std.testing.allocator);
     defer tracker.deinit();
 
-    const scope_id = tracker.enterScope();
+    const scope_id = try tracker.enterScope();
     try tracker.declareOwned("x", scope_id);
 
     const loc = ast.SourceLocation{ .line = 1, .column = 1, .file = "test.home" };
@@ -340,7 +340,7 @@ test "lifetime tracker - move from undefined" {
     var tracker = lifetime.LifetimeTracker.init(std.testing.allocator);
     defer tracker.deinit();
 
-    const scope_id = tracker.enterScope();
+    const scope_id = try tracker.enterScope();
     const loc = ast.SourceLocation{ .line = 1, .column = 1, .file = "test.home" };
 
     try tracker.moveValue("undefined", "y", scope_id, loc);
@@ -353,7 +353,7 @@ test "lifetime tracker - move from already moved" {
     var tracker = lifetime.LifetimeTracker.init(std.testing.allocator);
     defer tracker.deinit();
 
-    const scope_id = tracker.enterScope();
+    const scope_id = try tracker.enterScope();
     try tracker.declareOwned("x", scope_id);
 
     const loc = ast.SourceLocation{ .line = 1, .column = 1, .file = "test.home" };
@@ -376,7 +376,7 @@ test "lifetime tracker - check use of owned" {
     var tracker = lifetime.LifetimeTracker.init(std.testing.allocator);
     defer tracker.deinit();
 
-    const scope_id = tracker.enterScope();
+    const scope_id = try tracker.enterScope();
     try tracker.declareOwned("x", scope_id);
 
     const loc = ast.SourceLocation{ .line = 1, .column = 1, .file = "test.home" };
@@ -389,7 +389,7 @@ test "lifetime tracker - check use of moved" {
     var tracker = lifetime.LifetimeTracker.init(std.testing.allocator);
     defer tracker.deinit();
 
-    const scope_id = tracker.enterScope();
+    const scope_id = try tracker.enterScope();
     try tracker.declareOwned("x", scope_id);
 
     const loc = ast.SourceLocation{ .line = 1, .column = 1, .file = "test.home" };
@@ -417,7 +417,7 @@ test "lifetime tracker - check use of borrowed" {
     var tracker = lifetime.LifetimeTracker.init(std.testing.allocator);
     defer tracker.deinit();
 
-    const scope_id = tracker.enterScope();
+    const scope_id = try tracker.enterScope();
     try tracker.declareOwned("x", scope_id);
 
     const loc = ast.SourceLocation{ .line = 1, .column = 1, .file = "test.home" };
@@ -436,10 +436,10 @@ test "lifetime tracker - dangling reference detection" {
     var tracker = lifetime.LifetimeTracker.init(std.testing.allocator);
     defer tracker.deinit();
 
-    const scope1 = tracker.enterScope();
+    const scope1 = try tracker.enterScope();
     try tracker.declareOwned("x", scope1);
 
-    const scope2 = tracker.enterScope();
+    const scope2 = try tracker.enterScope();
     try tracker.declareOwned("y", scope2);
 
     const loc = ast.SourceLocation{ .line = 1, .column = 1, .file = "test.home" };
@@ -458,10 +458,10 @@ test "lifetime tracker - no dangling reference" {
     var tracker = lifetime.LifetimeTracker.init(std.testing.allocator);
     defer tracker.deinit();
 
-    const scope1 = tracker.enterScope();
+    const scope1 = try tracker.enterScope();
     try tracker.declareOwned("x", scope1);
 
-    const scope2 = tracker.enterScope();
+    const scope2 = try tracker.enterScope();
 
     const loc = ast.SourceLocation{ .line = 1, .column = 1, .file = "test.home" };
 
@@ -482,7 +482,7 @@ test "lifetime tracker - check constraints valid" {
     var tracker = lifetime.LifetimeTracker.init(std.testing.allocator);
     defer tracker.deinit();
 
-    const scope1 = tracker.enterScope();
+    const scope1 = try tracker.enterScope();
     try tracker.declareOwned("x", scope1);
 
     const loc = ast.SourceLocation{ .line = 1, .column = 1, .file = "test.home" };
@@ -501,9 +501,9 @@ test "edge case - nested scopes" {
     var tracker = lifetime.LifetimeTracker.init(std.testing.allocator);
     defer tracker.deinit();
 
-    const scope1 = tracker.enterScope();
-    const scope2 = tracker.enterScope();
-    const scope3 = tracker.enterScope();
+    const scope1 = try tracker.enterScope();
+    const scope2 = try tracker.enterScope();
+    const scope3 = try tracker.enterScope();
 
     try std.testing.expect(tracker.scope_depth == 3);
 
@@ -521,7 +521,7 @@ test "edge case - borrow of borrow" {
     var tracker = lifetime.LifetimeTracker.init(std.testing.allocator);
     defer tracker.deinit();
 
-    const scope_id = tracker.enterScope();
+    const scope_id = try tracker.enterScope();
     try tracker.declareOwned("x", scope_id);
 
     const loc = ast.SourceLocation{ .line = 1, .column = 1, .file = "test.home" };
@@ -539,10 +539,10 @@ test "edge case - move after borrow ends" {
     var tracker = lifetime.LifetimeTracker.init(std.testing.allocator);
     defer tracker.deinit();
 
-    const scope1 = tracker.enterScope();
+    const scope1 = try tracker.enterScope();
     try tracker.declareOwned("x", scope1);
 
-    const scope2 = tracker.enterScope();
+    const scope2 = try tracker.enterScope();
 
     const loc = ast.SourceLocation{ .line = 1, .column = 1, .file = "test.home" };
 
@@ -569,7 +569,7 @@ test "stress test - many variables" {
     var tracker = lifetime.LifetimeTracker.init(std.testing.allocator);
     defer tracker.deinit();
 
-    const scope_id = tracker.enterScope();
+    const scope_id = try tracker.enterScope();
 
     var i: usize = 0;
     while (i < 100) : (i += 1) {
@@ -590,7 +590,7 @@ test "stress test - many borrows" {
     var tracker = lifetime.LifetimeTracker.init(std.testing.allocator);
     defer tracker.deinit();
 
-    const scope_id = tracker.enterScope();
+    const scope_id = try tracker.enterScope();
     try tracker.declareOwned("x", scope_id);
 
     const loc = ast.SourceLocation{ .line = 1, .column = 1, .file = "test.home" };
@@ -615,13 +615,13 @@ test "complex scenario - reborrow pattern" {
     var tracker = lifetime.LifetimeTracker.init(std.testing.allocator);
     defer tracker.deinit();
 
-    const scope1 = tracker.enterScope();
+    const scope1 = try tracker.enterScope();
     try tracker.declareOwned("x", scope1);
 
     const loc = ast.SourceLocation{ .line = 1, .column = 1, .file = "test.home" };
 
     // Create first scope with borrow
-    const scope2 = tracker.enterScope();
+    const scope2 = try tracker.enterScope();
     try tracker.createBorrow("r1", "x", scope2, loc);
 
     // Use borrow
@@ -631,7 +631,7 @@ test "complex scenario - reborrow pattern" {
     try tracker.exitScope(scope2);
 
     // Create new scope with different borrow
-    const scope3 = tracker.enterScope();
+    const scope3 = try tracker.enterScope();
     try tracker.createBorrow("r2", "x", scope3, loc);
 
     try tracker.checkUse("r2", loc);
@@ -644,13 +644,13 @@ test "complex scenario - conditional ownership" {
     var tracker = lifetime.LifetimeTracker.init(std.testing.allocator);
     defer tracker.deinit();
 
-    const scope1 = tracker.enterScope();
+    const scope1 = try tracker.enterScope();
     try tracker.declareOwned("x", scope1);
 
     const loc = ast.SourceLocation{ .line = 1, .column = 1, .file = "test.home" };
 
     // if (condition) { move x to y }
-    const scope2 = tracker.enterScope();
+    const scope2 = try tracker.enterScope();
     try tracker.moveValue("x", "y", scope2, loc);
     try tracker.exitScope(scope2);
 

@@ -120,6 +120,8 @@ pub fn Applicative(comptime F: type) type {
             ff: F,
         ) F {
             _ = self;
+            _ = A;
+            _ = B;
             _ = ff;
             @compileError("Applicative.ap must be implemented for " ++ @typeName(F));
         }
@@ -139,6 +141,7 @@ pub fn Monad(comptime M: type) type {
             f: *const fn (A) M,
         ) M {
             _ = self;
+            _ = B;
             _ = f;
             @compileError("Monad.bind must be implemented for " ++ @typeName(M));
         }
@@ -199,6 +202,7 @@ pub fn Traversable(comptime T: type) type {
             f: *const fn (A) F,
         ) F {
             _ = self;
+            _ = B;
             _ = f;
             @compileError("Traversable.traverse must be implemented for " ++ @typeName(T));
         }
@@ -390,11 +394,18 @@ pub fn List(comptime T: type) type {
         pub fn bind(self: Self, comptime U: type, f: *const fn (T) List(U)) !List(U) {
             var total_len: usize = 0;
             var temp_lists = try self.allocator.alloc(List(U), self.items.len);
-            defer self.allocator.free(temp_lists);
+            var produced: usize = 0;
+            defer {
+                for (temp_lists[0..produced]) |*list| {
+                    list.deinit();
+                }
+                self.allocator.free(temp_lists);
+            }
 
             for (self.items, 0..) |item, i| {
                 temp_lists[i] = f(item);
-                total_len += temp_lists[i].items.len;
+                produced = i + 1;
+                total_len = try std.math.add(usize, total_len, temp_lists[i].items.len);
             }
 
             var result = try self.allocator.alloc(U, total_len);

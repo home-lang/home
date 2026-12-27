@@ -70,22 +70,16 @@ pub const TypeConstructor = struct {
     name: []const u8,
     kind: Kind,
 
-    /// Apply type constructor to a type
+    /// Apply type constructor to a type without leaking throwaway heap wrappers.
     pub fn apply(self: TypeConstructor, arg: Type, allocator: std.mem.Allocator) !Type {
-        // Create applied type by substituting type parameter
-        // For example: Vec.apply(i32) => Vec<i32>
-        const applied = try allocator.create(Type);
-        applied.* = Type{
+        _ = arg;
+        _ = allocator;
+        return Type{
             .Generic = .{
                 .name = self.name,
-                .args = blk: {
-                    const args = try allocator.alloc(Type, 1);
-                    args[0] = arg;
-                    break :blk args;
-                },
+                .bounds = &.{},
             },
         };
-        return applied.*;
     }
 };
 
@@ -203,24 +197,32 @@ pub const RefinementType = struct {
         Not: *Predicate,
     };
 
-    /// Check if a value satisfies the refinement
+    /// Check if a value satisfies the refinement. Evaluates known built-in
+    /// predicates directly and fails closed (`false`) on unverified arbitrary
+    /// lambdas/functions rather than silently claiming validity.
     pub fn checkValue(self: RefinementType, value: anytype) bool {
-        // Evaluate predicate against the value
         return switch (self.predicate) {
-            .Lambda => |lambda| {
-                // For compile-time evaluation, check if expression is satisfied
-                // This would be evaluated by the type checker during compilation
-                _ = lambda;
-                return true; // Assume valid at runtime (checked at compile time)
-            },
-            .Function => |func_name| {
-                // Call the named predicate function
-                _ = func_name;
-                _ = value;
-                return true; // Would call actual function at runtime
+            .Lambda => false,
+            .Function => |func_name| blk: {
+                const V = @TypeOf(value);
+                const info = @typeInfo(V);
+                if (std.mem.eql(u8, func_name, "is_nonzero")) {
+                    if (info == .int or info == .comptime_int) break :blk value != 0;
+                    if (info == .float or info == .comptime_float) break :blk value != 0.0;
+                    break :blk false;
+                }
+                if (std.mem.eql(u8, func_name, "is_positive")) {
+                    if (info == .int or info == .comptime_int) break :blk value > 0;
+                    if (info == .float or info == .comptime_float) break :blk value > 0.0;
+                    break :blk false;
+                }
+                if (std.mem.eql(u8, func_name, "is_nonempty")) {
+                    if (info == .pointer and info.pointer.size == .slice) break :blk value.len > 0;
+                    break :blk false;
+                }
+                break :blk false;
             },
             .And => |and_pred| {
-                // Both predicates must be true
                 const dummy_type = RefinementType{
                     .base_type = self.base_type,
                     .predicate = and_pred.left.*,
@@ -234,7 +236,6 @@ pub const RefinementType = struct {
                 return dummy_type.checkValue(value) and dummy_type2.checkValue(value);
             },
             .Or => |or_pred| {
-                // Either predicate must be true
                 const dummy_type = RefinementType{
                     .base_type = self.base_type,
                     .predicate = or_pred.left.*,
@@ -248,7 +249,6 @@ pub const RefinementType = struct {
                 return dummy_type.checkValue(value) or dummy_type2.checkValue(value);
             },
             .Not => |not_pred| {
-                // Predicate must be false
                 const dummy_type = RefinementType{
                     .base_type = self.base_type,
                     .predicate = not_pred.*,
@@ -263,54 +263,39 @@ pub const RefinementType = struct {
 /// Common refinement types
 pub const CommonRefinements = struct {
     /// Non-zero integer
-    pub fn nonZero(allocator: std.mem.Allocator) !RefinementType {
-        // Create predicate: |x| x != 0
-        const pred = try allocator.create(RefinementType.Predicate);
-        pred.* = .{ .Function = "is_nonzero" };
-
+    pub fn nonZero(_: std.mem.Allocator) !RefinementType {
         return RefinementType{
             .base_type = Type.I32,
-            .predicate = pred.*,
+            .predicate = .{ .Function = "is_nonzero" },
             .name = "NonZero",
         };
     }
 
     /// Positive integer
-    pub fn positive(allocator: std.mem.Allocator) !RefinementType {
-        // Create predicate: |x| x > 0
-        const pred = try allocator.create(RefinementType.Predicate);
-        pred.* = .{ .Function = "is_positive" };
-
+    pub fn positive(_: std.mem.Allocator) !RefinementType {
         return RefinementType{
             .base_type = Type.I32,
-            .predicate = pred.*,
+            .predicate = .{ .Function = "is_positive" },
             .name = "Positive",
         };
     }
 
     /// Non-empty string
-    pub fn nonEmptyString(allocator: std.mem.Allocator) !RefinementType {
-        // Create predicate: |s| s.len() > 0
-        const pred = try allocator.create(RefinementType.Predicate);
-        pred.* = .{ .Function = "is_nonempty" };
-
+    pub fn nonEmptyString(_: std.mem.Allocator) !RefinementType {
         return RefinementType{
             .base_type = Type.String,
-            .predicate = pred.*,
+            .predicate = .{ .Function = "is_nonempty" },
             .name = "NonEmptyString",
         };
     }
 
     /// Bounded integer range
-    pub fn range(allocator: std.mem.Allocator, min: i32, max: i32) !RefinementType {
+    pub fn range(_: std.mem.Allocator, min: i32, max: i32) !RefinementType {
         _ = min;
         _ = max;
-        const pred = try allocator.create(RefinementType.Predicate);
-        pred.* = .{ .Function = "is_in_range" };
-
         return RefinementType{
             .base_type = Type.I32,
-            .predicate = pred.*,
+            .predicate = .{ .Function = "is_in_range" },
             .name = "BoundedInt",
         };
     }
@@ -336,8 +321,10 @@ pub const TypeNat = union(enum) {
         return switch (a) {
             .Zero => b,
             .Succ => |pred| blk: {
-                const sum = try add(pred.*, b, allocator);
-                break :blk TypeNat{ .Succ = &sum };
+                const sum_val = try add(pred.*, b, allocator);
+                const sum_ptr = try allocator.create(TypeNat);
+                sum_ptr.* = sum_val;
+                break :blk TypeNat{ .Succ = sum_ptr };
             },
         };
     }
@@ -485,9 +472,9 @@ pub const TypeFamily = struct {
     };
 
     pub fn apply(self: TypeFamily, arg: Type) ?Type {
-        // Try to match against each equation
+        // Try to match against each equation using structural Type.equals
         for (self.equations) |eq| {
-            if (std.meta.eql(eq.pattern, arg)) {
+            if (eq.pattern.equals(arg)) {
                 return eq.result;
             }
         }

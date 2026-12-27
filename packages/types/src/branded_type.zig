@@ -114,10 +114,10 @@ pub const IndexAccessType = struct {
                 return result;
             },
             .Tuple => |t| {
-                // For tuple, index must be an integer literal
+                // For tuple, index must be a non-negative integer literal
                 if (std.meta.activeTag(self.index_type.*) == .Literal) {
                     const lit = self.index_type.Literal;
-                    if (lit == .integer) {
+                    if (lit == .integer and lit.integer >= 0) {
                         const idx: usize = @intCast(lit.integer);
                         if (idx < t.element_types.len) {
                             const result = try allocator.create(Type);
@@ -126,21 +126,34 @@ pub const IndexAccessType = struct {
                         }
                     }
                 }
-                // Index out of bounds - return never
+                // Index out of bounds or negative - return never
                 const result = try allocator.create(Type);
                 result.* = Type.Never;
                 return result;
             },
             .Array => |a| {
-                // Array[number] returns element type
+                // Array[number] requires a numeric/integer index type
+                const valid_index = switch (self.index_type.*) {
+                    .Int, .I8, .I16, .I32, .I64, .I128, .U8, .U16, .U32, .U64, .U128 => true,
+                    .Literal => |lit| lit == .integer and lit.integer >= 0,
+                    else => false,
+                };
                 const result = try allocator.create(Type);
-                result.* = a.element_type.*;
+                result.* = if (valid_index) a.element_type.* else Type.Never;
                 return result;
             },
             .Map => |m| {
-                // Map[K] returns value type
+                // Map[K] requires index_type to be a subtype of (or equal to) the key type
+                const valid_key = self.index_type.equals(m.key_type.*) or
+                    self.index_type.isSubtype(m.key_type.*) or
+                    (self.index_type.* == .Literal and switch (self.index_type.Literal) {
+                        .string => m.key_type.* == .String,
+                        .integer => m.key_type.* == .Int or m.key_type.* == .I64 or m.key_type.* == .I32,
+                        .float => m.key_type.* == .Float or m.key_type.* == .F64,
+                        .boolean => m.key_type.* == .Bool,
+                    });
                 const result = try allocator.create(Type);
-                result.* = m.value_type.*;
+                result.* = if (valid_key) m.value_type.* else Type.Never;
                 return result;
             },
             else => {

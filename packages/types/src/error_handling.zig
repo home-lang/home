@@ -84,8 +84,8 @@ pub const ErrorHandler = struct {
 
     /// Check if two error types are compatible for conversion
     fn errorTypesCompatible(self: *ErrorHandler, from: Type, to: Type) bool {
-        // Exact match
-        if (std.meta.eql(from, to)) return true;
+        // Exact structural match (not pointer-identity std.meta.eql)
+        if (from.equals(to)) return true;
 
         // String errors are compatible with any string
         if (from == .String and to == .String) return true;
@@ -189,8 +189,8 @@ pub const ErrorHandler = struct {
 pub const ErrorConversion = struct {
     /// Check if an error type implements From<E> for conversion
     pub fn canConvertError(from: Type, to: Type) bool {
-        // Exact match
-        if (std.meta.eql(from, to)) return true;
+        // Exact structural match
+        if (from.equals(to)) return true;
 
         // String to string
         if (from == .String and to == .String) return true;
@@ -257,11 +257,14 @@ pub const ResultUtils = struct {
         for (block.statements) |stmt| {
             switch (stmt) {
                 .ReturnStmt => return true,
+                .BlockStmt => |nested| {
+                    if (analyzeBlockReturns(nested)) return true;
+                },
                 .IfStmt => |if_stmt| {
                     // If statement returns on all paths only if both branches return
-                    const then_returns = analyzeBlockReturns(&if_stmt.then_block);
+                    const then_returns = analyzeBlockReturns(if_stmt.then_block);
                     const else_returns = if (if_stmt.else_block) |else_block|
-                        analyzeBlockReturns(&else_block)
+                        analyzeBlockReturns(else_block)
                     else
                         false;
 
@@ -275,7 +278,17 @@ pub const ResultUtils = struct {
                     // Match returns on all paths if all arms return
                     var all_arms_return = true;
                     for (match_stmt.arms) |arm| {
-                        if (!analyzeBlockReturns(&arm.body)) {
+                        const arm_returns = switch (arm.body.*) {
+                            .ReturnExpr => true,
+                            .BlockExpr => |blk_expr| blk: {
+                                for (blk_expr.statements) |s| {
+                                    if (s == .ReturnStmt) break :blk true;
+                                }
+                                break :blk false;
+                            },
+                            else => false,
+                        };
+                        if (!arm_returns) {
                             all_arms_return = false;
                             break;
                         }

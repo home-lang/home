@@ -176,8 +176,23 @@ pub const MoveTracker = struct {
     ) !void {
         const semantics = self.getSemantics(type_name);
 
-        // Copy types don't actually move
+        // Copy types don't actually move, but the source must still be initialized/usable!
         if (semantics.canCopy()) {
+            const state = self.getState(from);
+            if (!state.canUse()) {
+                try self.addError(.{
+                    .kind = .UseAfterMove,
+                    .message = try std.fmt.allocPrint(
+                        self.allocator,
+                        "Cannot copy from '{s}' (state: {s})",
+                        .{ from, @tagName(state) },
+                    ),
+                    .location = loc,
+                    .variable_name = from,
+                    .move_location = self.move_history.get(from),
+                });
+                return;
+            }
             try self.initialize(to);
             return;
         }
@@ -474,10 +489,10 @@ pub const BuiltinMoveSemantics = struct {
         try tracker.registerType("Array", .Move);
         try tracker.registerType("Slice", .Copy); // Slice is just a view
 
-        // Smart pointers are Move-only
+        // Smart pointers are Move-only (Rc/Arc require explicit `.clone()`, not implicit bitwise Copy)
         try tracker.registerType("Box", .Move);
-        try tracker.registerType("Rc", .Copy); // Reference counted can be copied
-        try tracker.registerType("Arc", .Copy); // Atomic reference counted
+        try tracker.registerType("Rc", .Move);
+        try tracker.registerType("Arc", .Move);
         try tracker.registerType("Mutex", .Move);
         try tracker.registerType("RwLock", .Move);
     }

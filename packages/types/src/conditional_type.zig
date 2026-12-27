@@ -50,20 +50,21 @@ pub const ConditionalType = struct {
     ) !*const Type {
         // Check if check_type is a union
         if (std.meta.activeTag(self.check_type.*) == .Union) {
-            var results = std.ArrayList(*const Type).init(allocator);
-            defer results.deinit();
+            var results = std.ArrayList(*const Type).empty;
+            defer results.deinit(allocator);
 
-            for (self.check_type.Union.variants) |variant| {
+            for (self.check_type.Union.variants) |*variant| {
+                const payload_ptr: *const Type = if (variant.data_type) |*dt| dt else continue;
                 const distributed = ConditionalType{
-                    .check_type = variant.data_type orelse continue,
+                    .check_type = payload_ptr,
                     .extends_type = self.extends_type,
                     .true_type = self.true_type,
                     .false_type = self.false_type,
                 };
-                try results.append(distributed.evaluate(checker));
+                try results.append(allocator, distributed.evaluate(checker));
             }
 
-            // Return union of results (deduplicated)
+            // Return union of results
             return try createUnionType(allocator, results.items);
         }
 
@@ -73,23 +74,32 @@ pub const ConditionalType = struct {
 
 /// Helper to create a union type from multiple types
 fn createUnionType(allocator: std.mem.Allocator, types: []*const Type) !*const Type {
-    var variants = std.ArrayList(Type.UnionType.Variant).init(allocator);
-    defer variants.deinit();
+    var variants = std.ArrayList(Type.UnionType.Variant).empty;
+    errdefer {
+        for (variants.items) |v| allocator.free(v.name);
+        variants.deinit(allocator);
+    }
 
     for (types, 0..) |ty, i| {
-        var name_buf: [20]u8 = undefined;
-        const name = std.fmt.bufPrint(&name_buf, "T{}", .{i}) catch "?";
-        try variants.append(.{
+        const name = try std.fmt.allocPrint(allocator, "T{d}", .{i});
+        errdefer allocator.free(name);
+        try variants.append(allocator, .{
             .name = name,
-            .data_type = ty,
+            .data_type = ty.*,
         });
+    }
+
+    const owned_variants = try variants.toOwnedSlice(allocator);
+    errdefer {
+        for (owned_variants) |v| allocator.free(v.name);
+        allocator.free(owned_variants);
     }
 
     const result = try allocator.create(Type);
     result.* = Type{
         .Union = .{
             .name = "conditional_result",
-            .variants = try variants.toOwnedSlice(),
+            .variants = owned_variants,
         },
     };
     return result;

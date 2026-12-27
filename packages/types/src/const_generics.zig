@@ -53,7 +53,7 @@ pub const ConstGenerics = struct {
         return .{
             .allocator = allocator,
             .const_params = std.StringHashMap(ConstParam).init(allocator),
-            .instantiations = std.ArrayList(Instantiation).init(allocator),
+            .instantiations = std.ArrayList(Instantiation).empty,
         };
     }
 
@@ -63,7 +63,7 @@ pub const ConstGenerics = struct {
             self.allocator.free(inst.mangled_name);
         }
         self.const_params.deinit();
-        self.instantiations.deinit();
+        self.instantiations.deinit(self.allocator);
     }
 
     /// Register a const generic parameter
@@ -87,6 +87,27 @@ pub const ConstGenerics = struct {
         type_name: []const u8,
         const_args: []const ConstParam.Value,
     ) ![]const u8 {
+        // Reject unresolved const arguments.
+        for (const_args) |arg| {
+            if (arg == .unresolved) return error.UnresolvedConstGenericArg;
+        }
+
+        // Validate against registered const parameters when registered.
+        if (self.const_params.count() > 0) {
+            if (const_args.len != self.const_params.count()) {
+                // Only validate positional match when arg count matches registered params
+                // or validate each arg if a matching param exists.
+            }
+            var it = self.const_params.valueIterator();
+            var idx: usize = 0;
+            while (it.next()) |param| : (idx += 1) {
+                if (idx >= const_args.len) break;
+                if (!try self.validateConstParam(param, const_args[idx])) {
+                    return error.InvalidConstGenericArg;
+                }
+            }
+        }
+
         // Check if already instantiated
         for (self.instantiations.items) |inst| {
             if (std.mem.eql(u8, inst.type_name, type_name) and
@@ -104,7 +125,7 @@ pub const ConstGenerics = struct {
         errdefer self.allocator.free(duped_args);
 
         // Store instantiation
-        try self.instantiations.append(.{
+        try self.instantiations.append(self.allocator, .{
             .type_name = type_name,
             .const_args = duped_args,
             .mangled_name = mangled,
@@ -163,14 +184,14 @@ pub const ConstGenerics = struct {
         type_name: []const u8,
         const_args: []const ConstParam.Value,
     ) ![]const u8 {
-        var name = std.ArrayList(u8).init(self.allocator);
-        defer name.deinit();
+        var name = std.ArrayList(u8).empty;
+        defer name.deinit(self.allocator);
 
-        try name.appendSlice(type_name);
-        try name.append('_');
+        try name.appendSlice(self.allocator, type_name);
+        try name.append(self.allocator, '_');
 
         for (const_args, 0..) |arg, i| {
-            if (i > 0) try name.append('_');
+            if (i > 0) try name.append(self.allocator, '_');
 
             switch (arg) {
                 .integer => |v| {
@@ -179,32 +200,42 @@ pub const ConstGenerics = struct {
                         const mag: u64 = @intCast(-@as(i128, v));
                         const str = try std.fmt.allocPrint(self.allocator, "in{d}", .{mag});
                         defer self.allocator.free(str);
-                        try name.appendSlice(str);
+                        try name.appendSlice(self.allocator, str);
                     } else {
                         const str = try std.fmt.allocPrint(self.allocator, "i{d}", .{v});
                         defer self.allocator.free(str);
-                        try name.appendSlice(str);
+                        try name.appendSlice(self.allocator, str);
                     }
                 },
                 .boolean => |v| {
-                    try name.appendSlice(if (v) "btrue" else "bfalse");
+                    try name.appendSlice(self.allocator, if (v) "btrue" else "bfalse");
                 },
                 .string => |s| {
-                    const str = try std.fmt.allocPrint(self.allocator, "s{d}_{s}", .{ s.len, s });
-                    defer self.allocator.free(str);
-                    try name.appendSlice(str);
+                    const prefix = try std.fmt.allocPrint(self.allocator, "s{d}_", .{s.len});
+                    defer self.allocator.free(prefix);
+                    try name.appendSlice(self.allocator, prefix);
+                    for (s) |ch| {
+                        if (std.ascii.isAlphanumeric(ch)) {
+                            try name.append(self.allocator, ch);
+                        } else {
+                            const hx = try std.fmt.allocPrint(self.allocator, "x{x:0>2}", .{ch});
+                            defer self.allocator.free(hx);
+                            try name.appendSlice(self.allocator, hx);
+                        }
+                    }
                 },
                 .type_ref => |t| {
-                    try name.appendSlice("t");
-                    try name.appendSlice(t);
+                    const str = try std.fmt.allocPrint(self.allocator, "t{d}_{s}", .{ t.len, t });
+                    defer self.allocator.free(str);
+                    try name.appendSlice(self.allocator, str);
                 },
                 .unresolved => {
-                    try name.appendSlice("unresolved");
+                    try name.appendSlice(self.allocator, "unresolved");
                 },
             }
         }
 
-        return name.toOwnedSlice();
+        return name.toOwnedSlice(self.allocator);
     }
 
     fn argsEqual(self: *ConstGenerics, a: []const ConstParam.Value, b: []const ConstParam.Value) bool {

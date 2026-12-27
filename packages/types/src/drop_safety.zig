@@ -192,6 +192,15 @@ pub const DropSafetyTracker = struct {
         self.scope_depth -= 1;
         defer scope_list.deinit(self.allocator);
         defer shadowed_map.deinit();
+        // Ensure shadowed outer states are restored even if an OOM error occurs
+        // mid-loop while dropping scope variables.
+        var restored_shadowed = false;
+        errdefer if (!restored_shadowed) {
+            var sit_err = shadowed_map.iterator();
+            while (sit_err.next()) |entry| {
+                self.var_states.put(entry.key_ptr.*, entry.value_ptr.*) catch {};
+            }
+        };
 
         // Drop in reverse order (LIFO)
         var i = scope_list.items.len;
@@ -205,6 +214,7 @@ pub const DropSafetyTracker = struct {
         // shadowed in this exiting scope (whether the inner binding was dropped,
         // moved, or leaked), without ever resurrecting an unshadowed outer variable
         // that was explicitly dropped inside this inner block!
+        restored_shadowed = true;
         var sit = shadowed_map.iterator();
         while (sit.next()) |entry| {
             try self.var_states.put(entry.key_ptr.*, entry.value_ptr.*);
@@ -322,8 +332,10 @@ pub const DropSafetyTracker = struct {
         // Record drop order
         try self.drop_order.append(self.allocator, var_name);
 
-        // Mark as dropped
+        // Mark as dropped and remove from the innermost pending scope drop list
+        // so explicit `drop(x)` does not trigger a spurious DoubleDrop on scope exit.
         try self.var_states.put(var_name, .Dropped);
+        self.removeInnermostPendingDrop(var_name);
     }
 
     /// Check drop order constraints

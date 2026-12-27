@@ -73,28 +73,66 @@ pub const TemplateLiteralType = struct {
         return .{ .parts = parts };
     }
 
-    /// Check if a string matches this template
+    /// Check if a string matches this template using backtracking across
+    /// type placeholders and validating captured substrings against placeholder types.
     pub fn matches(self: *const TemplateLiteralType, value: []const u8) bool {
-        var pos: usize = 0;
+        return matchParts(self.parts, value);
+    }
 
-        for (self.parts) |part| {
-            switch (part) {
-                .literal => |lit| {
-                    if (!std.mem.startsWith(u8, value[pos..], lit)) {
-                        return false;
+    fn matchesPlaceholder(ty: *const Type, slice: []const u8) bool {
+        return switch (ty.*) {
+            .String, .Unknown => true,
+            .Bool => std.mem.eql(u8, slice, "true") or std.mem.eql(u8, slice, "false"),
+            .Int, .I8, .I16, .I32, .I64, .I128 => blk: {
+                _ = std.fmt.parseInt(i128, slice, 10) catch break :blk false;
+                break :blk true;
+            },
+            .U8, .U16, .U32, .U64, .U128 => blk: {
+                _ = std.fmt.parseInt(u128, slice, 10) catch break :blk false;
+                break :blk true;
+            },
+            .Float, .F32, .F64 => blk: {
+                _ = std.fmt.parseFloat(f64, slice) catch break :blk false;
+                break :blk true;
+            },
+            .Literal => |lit| switch (lit) {
+                .string => |s| std.mem.eql(u8, slice, s),
+                .boolean => |b| std.mem.eql(u8, slice, if (b) "true" else "false"),
+                .integer => |n| blk: {
+                    const parsed = std.fmt.parseInt(i64, slice, 10) catch break :blk false;
+                    break :blk parsed == n;
+                },
+                .float => |f| blk: {
+                    const parsed = std.fmt.parseFloat(f64, slice) catch break :blk false;
+                    break :blk parsed == f;
+                },
+            },
+            else => true,
+        };
+    }
+
+    fn matchParts(parts: []const Part, value: []const u8) bool {
+        if (parts.len == 0) return value.len == 0;
+        switch (parts[0]) {
+            .literal => |lit| {
+                if (!std.mem.startsWith(u8, value, lit)) return false;
+                return matchParts(parts[1..], value[lit.len..]);
+            },
+            .type_placeholder => |ty| {
+                if (parts.len == 1) {
+                    return matchesPlaceholder(ty, value);
+                }
+                // Try every split point (when next part is a literal, only
+                // positions matching that literal can succeed).
+                var end: usize = 0;
+                while (end <= value.len) : (end += 1) {
+                    if (matchesPlaceholder(ty, value[0..end]) and matchParts(parts[1..], value[end..])) {
+                        return true;
                     }
-                    pos += lit.len;
-                },
-                .type_placeholder => |ty| {
-                    // For type placeholders, we need to find where the next literal starts
-                    // and check if the substring is valid for the type
-                    _ = ty; // Type checking would go here
-                    // Simplified: accept any substring
-                },
-            }
+                }
+                return false;
+            },
         }
-
-        return pos == value.len;
     }
 };
 

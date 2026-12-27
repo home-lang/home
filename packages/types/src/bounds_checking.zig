@@ -181,6 +181,24 @@ pub const BoundsTracker = struct {
 
     pub fn forgetBounds(self: *BoundsTracker, array_name: []const u8) void {
         _ = self.array_bounds.remove(array_name);
+        // Evict any cached `array_name[...]` check keys so stale bounds checks
+        // from before a resize/reassignment are never reused.
+        var to_remove = std.ArrayList([]const u8).empty;
+        defer to_remove.deinit(self.allocator);
+        var it = self.checked_indices.keyIterator();
+        while (it.next()) |key| {
+            if (key.*.len > array_name.len and
+                std.mem.startsWith(u8, key.*, array_name) and
+                key.*[array_name.len] == '[')
+            {
+                to_remove.append(self.allocator, key.*) catch {};
+            }
+        }
+        for (to_remove.items) |k| {
+            if (self.checked_indices.fetchRemove(k)) |removed| {
+                self.allocator.free(removed.key);
+            }
+        }
     }
 
     pub fn errorItems(self: *const BoundsTracker) []const BoundsError {
@@ -380,6 +398,39 @@ pub const BoundsTracker = struct {
                 .array_name = array_name,
                 .index = start,
             });
+        } else if (self.default_mode == .CompileTime or self.default_mode == .Runtime) {
+            // Also flag possibly-out-of-bounds slices when upper/lower endpoints
+            // are not proven within `0 <= start <= end <= len`.
+            const possibly_oob = blk: {
+                if (start.min_index < 0 or end.min_index < 0 or start.max_index > end.min_index) {
+                    break :blk true;
+                }
+                if (bounds.known_length) |len| {
+                    const len_i128: i128 = @as(i128, len);
+                    if (@as(i128, start.max_index) > len_i128 or @as(i128, end.max_index) > len_i128) {
+                        break :blk true;
+                    }
+                } else if (bounds.max_length) |max_len| {
+                    const max_i128: i128 = @as(i128, max_len);
+                    if (@as(i128, start.max_index) > max_i128 or @as(i128, end.max_index) > max_i128) {
+                        break :blk true;
+                    }
+                }
+                break :blk false;
+            };
+            if (possibly_oob) {
+                try self.addError(.{
+                    .kind = .PossiblyOutOfBounds,
+                    .message = try std.fmt.allocPrint(
+                        self.allocator,
+                        "Potentially out-of-bounds slice [{}, {}]..[{}, {}] on array `{s}`",
+                        .{ start.min_index, start.max_index, end.min_index, end.max_index, array_name },
+                    ),
+                    .location = loc,
+                    .array_name = array_name,
+                    .index = end,
+                });
+            }
         }
 
         // Only report an exact constant known_length when both endpoints are constant.

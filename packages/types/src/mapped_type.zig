@@ -49,65 +49,70 @@ pub const MappedType = struct {
         }
 
         const source_struct = self.source_type.Struct;
-        var new_fields = std.ArrayList(Type.StructType.Field).init(allocator);
-        defer new_fields.deinit();
-
-        const make_readonly = blk: {
-            if (self.modifiers.readonly) |m| break :blk m == .add;
-            break :blk false;
-        };
+        var new_fields = std.ArrayList(Type.StructType.Field).empty;
+        defer new_fields.deinit(allocator);
 
         for (source_struct.fields) |field| {
-            const substituted = try substituteKeyVar(
-                allocator,
-                self.value_type,
-                self.key_var,
-                field.name,
-            );
-            try new_fields.append(.{
+            var field_type = substituteKeyVar(self.value_type, self.key_var, field.name);
+
+            if (self.modifiers.optional) |opt_mod| {
+                switch (opt_mod) {
+                    .add => {
+                        if (field_type != .Optional) {
+                            const inner = try allocator.create(Type);
+                            errdefer allocator.destroy(inner);
+                            inner.* = field_type;
+                            field_type = Type{ .Optional = inner };
+                        }
+                    },
+                    .remove => {
+                        if (field_type == .Optional) {
+                            field_type = field_type.Optional.*;
+                        }
+                    },
+                }
+            }
+
+            const is_readonly = if (self.modifiers.readonly) |ro_mod|
+                ro_mod == .add
+            else
+                field.readonly;
+
+            try new_fields.append(allocator, .{
                 .name = field.name,
-                .type = substituted.*,
-                .readonly = make_readonly or field.readonly,
+                .type = field_type,
+                .readonly = is_readonly,
             });
         }
 
+        const owned_fields = try new_fields.toOwnedSlice(allocator);
+        errdefer allocator.free(owned_fields);
         const result = try allocator.create(Type);
         result.* = Type{
             .Struct = .{
                 .name = source_struct.name,
-                .fields = try new_fields.toOwnedSlice(),
+                .fields = owned_fields,
             },
         };
         return result;
     }
 };
 
-/// Recursively substitute uses of `key_var` (as a Generic-named placeholder)
-/// inside `ty` with a `String` type carrying the literal key name. Most types
-/// have no nested type references in this minimal subset, so the recursion
-/// is shallow today; future enhancements can extend it to walk through
-/// arrays, maps, function types, and generic instantiations.
+/// Substitute uses of `key_var` (as a Generic-named placeholder) inside `ty`
+/// with a string-literal type carrying `key_value`, returning `Type` by value
+/// without leaking throwaway heap allocations.
 fn substituteKeyVar(
-    allocator: std.mem.Allocator,
     ty: *const Type,
     key_var: []const u8,
     key_value: []const u8,
-) !*Type {
-    _ = key_value;
-    const result = try allocator.create(Type);
-    switch (ty.*) {
-        .Generic => |g| {
-            if (std.mem.eql(u8, g.name, key_var)) {
-                result.* = Type.String;
-                return result;
-            }
-            result.* = ty.*;
-        },
-        else => {
-            result.* = ty.*;
-        },
-    }
-    return result;
+) Type {
+    return switch (ty.*) {
+        .Generic => |g| if (std.mem.eql(u8, g.name, key_var))
+            Type{ .Literal = .{ .string = key_value } }
+        else
+            ty.*,
+        else => ty.*,
+    };
 }
 
 // ============================================================================

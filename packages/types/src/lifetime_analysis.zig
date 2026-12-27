@@ -178,16 +178,17 @@ pub const LifetimeTracker = struct {
     }
 
     /// Enter a new scope (records parent link so sibling scopes never falsely outlive each other).
-    pub fn enterScope(self: *LifetimeTracker) u32 {
+    pub fn enterScope(self: *LifetimeTracker) !u32 {
         const parent: u32 = if (self.active_scopes.items.len > 0)
             self.active_scopes.items[self.active_scopes.items.len - 1]
         else
             0;
-        self.scope_depth += 1;
         const scope_id = self.next_scope_id;
+        try self.scope_parents.put(scope_id, parent);
+        errdefer _ = self.scope_parents.remove(scope_id);
+        try self.active_scopes.append(self.allocator, scope_id);
+        self.scope_depth += 1;
         self.next_scope_id += 1;
-        self.scope_parents.put(scope_id, parent) catch {};
-        self.active_scopes.append(self.allocator, scope_id) catch {};
         return scope_id;
     }
 
@@ -448,6 +449,21 @@ pub const LifetimeTracker = struct {
             return;
         }
 
+        // Prevent overwriting a destination variable that currently has active borrows.
+        if (self.hasAnyBorrow(to)) {
+            try self.addError(.{
+                .kind = .ConflictingBorrow,
+                .message = try std.fmt.allocPrint(
+                    self.allocator,
+                    "Cannot overwrite '{s}' while it is borrowed",
+                    .{to},
+                ),
+                .location = loc,
+                .variable_name = to,
+            });
+            return;
+        }
+
         // Mark source as moved
         try self.var_ownership.put(from, .Moved);
 
@@ -607,7 +623,7 @@ test "lifetime tracker basic" {
     var tracker = LifetimeTracker.init(std.testing.allocator);
     defer tracker.deinit();
 
-    const scope1 = tracker.enterScope();
+    const scope1 = try tracker.enterScope();
     try tracker.declareOwned("x", scope1);
 
     const state = tracker.var_ownership.get("x");
@@ -618,7 +634,7 @@ test "move detection" {
     var tracker = LifetimeTracker.init(std.testing.allocator);
     defer tracker.deinit();
 
-    const scope1 = tracker.enterScope();
+    const scope1 = try tracker.enterScope();
     try tracker.declareOwned("x", scope1);
 
     const loc = ast.SourceLocation{ .line = 1, .column = 1 };
@@ -636,7 +652,7 @@ test "borrow creation" {
     var tracker = LifetimeTracker.init(std.testing.allocator);
     defer tracker.deinit();
 
-    const scope1 = tracker.enterScope();
+    const scope1 = try tracker.enterScope();
     try tracker.declareOwned("x", scope1);
 
     const loc = ast.SourceLocation{ .line = 1, .column = 1 };
@@ -652,7 +668,7 @@ test "conflicting borrows" {
     var tracker = LifetimeTracker.init(std.testing.allocator);
     defer tracker.deinit();
 
-    const scope1 = tracker.enterScope();
+    const scope1 = try tracker.enterScope();
     try tracker.declareOwned("x", scope1);
 
     const loc = ast.SourceLocation{ .line = 1, .column = 1 };
@@ -670,10 +686,10 @@ test "dangling reference detection" {
     var tracker = LifetimeTracker.init(std.testing.allocator);
     defer tracker.deinit();
 
-    const scope1 = tracker.enterScope();
+    const scope1 = try tracker.enterScope();
     try tracker.declareOwned("x", scope1);
 
-    const scope2 = tracker.enterScope();
+    const scope2 = try tracker.enterScope();
     try tracker.declareOwned("y", scope2);
 
     const loc = ast.SourceLocation{ .line = 1, .column = 1 };
@@ -692,10 +708,10 @@ test "inner-scope borrow expires cleanly on exitScope" {
     defer tracker.deinit();
 
     const loc = ast.SourceLocation{ .line = 1, .column = 1 };
-    const outer = tracker.enterScope();
+    const outer = try tracker.enterScope();
     try tracker.declareOwned("x", outer);
 
-    const inner = tracker.enterScope();
+    const inner = try tracker.enterScope();
     try tracker.createBorrow("r1", "x", inner, loc);
     try tracker.exitScope(inner);
     try std.testing.expect(!tracker.hasErrors());
@@ -710,7 +726,7 @@ test "cannot move value while borrowed" {
     defer tracker.deinit();
 
     const loc = ast.SourceLocation{ .line = 1, .column = 1 };
-    const scope1 = tracker.enterScope();
+    const scope1 = try tracker.enterScope();
     try tracker.declareOwned("x", scope1);
     try tracker.createBorrow("r", "x", scope1, loc);
 
@@ -723,7 +739,7 @@ test "variable dropped on exitScope cannot be used afterwards" {
     defer tracker.deinit();
 
     const loc = ast.SourceLocation{ .line = 1, .column = 1 };
-    const inner = tracker.enterScope();
+    const inner = try tracker.enterScope();
     try tracker.declareOwned("tmp", inner);
     try tracker.exitScope(inner);
     try std.testing.expect(!tracker.hasErrors());
@@ -738,10 +754,10 @@ test "sibling scopes do not falsely outlive each other" {
     defer tracker.deinit();
 
     const loc = ast.SourceLocation{ .line = 1, .column = 1 };
-    const parent = tracker.enterScope();
-    const sib1 = tracker.enterScope();
+    const parent = try tracker.enterScope();
+    const sib1 = try tracker.enterScope();
     try tracker.exitScope(sib1);
-    const sib2 = tracker.enterScope();
+    const sib2 = try tracker.enterScope();
     try tracker.exitScope(sib2);
     try tracker.exitScope(parent);
 

@@ -2,6 +2,60 @@
 // Fine-grained access control for kernel objects
 
 const Basics = @import("basics");
+const std = @import("std");
+
+// ============================================================================
+// Generational Slot Table (decouples liveness checks from freed resource memory)
+// ============================================================================
+
+const MAX_GENERATION_SLOTS: usize = 4096;
+var generation_slots: [MAX_GENERATION_SLOTS]std.atomic.Value(u64) = initGenerationSlots();
+var generation_slot_in_use: [MAX_GENERATION_SLOTS]std.atomic.Value(u8) = initGenerationSlotInUse();
+var next_generation_slot: std.atomic.Value(usize) = std.atomic.Value(usize).init(0);
+
+fn initGenerationSlots() [MAX_GENERATION_SLOTS]std.atomic.Value(u64) {
+    var slots: [MAX_GENERATION_SLOTS]std.atomic.Value(u64) = undefined;
+    for (&slots) |*s| {
+        s.* = std.atomic.Value(u64).init(1);
+    }
+    return slots;
+}
+
+fn initGenerationSlotInUse() [MAX_GENERATION_SLOTS]std.atomic.Value(u8) {
+    var flags: [MAX_GENERATION_SLOTS]std.atomic.Value(u8) = undefined;
+    for (&flags) |*f| {
+        f.* = std.atomic.Value(u8).init(0);
+    }
+    return flags;
+}
+
+pub fn allocateGenerationSlot() !struct { index: usize, generation: u64 } {
+    const start = next_generation_slot.fetchAdd(1, .acq_rel) % MAX_GENERATION_SLOTS;
+    var probe: usize = 0;
+    while (probe < MAX_GENERATION_SLOTS) : (probe += 1) {
+        const idx = (start + probe) % MAX_GENERATION_SLOTS;
+        if (generation_slot_in_use[idx].cmpxchgStrong(0, 1, .acq_rel, .acquire) == null) {
+            const prev = generation_slots[idx].fetchAdd(1, .acq_rel);
+            return .{ .index = idx, .generation = prev +% 1 };
+        }
+    }
+    return error.GenerationSlotsExhausted;
+}
+
+pub fn getSlotGeneration(index: usize) u64 {
+    return generation_slots[index % MAX_GENERATION_SLOTS].load(.acquire);
+}
+
+pub fn invalidateGenerationSlot(index: usize) void {
+    const idx = index % MAX_GENERATION_SLOTS;
+    _ = generation_slots[idx].fetchAdd(1, .acq_rel);
+}
+
+pub fn releaseGenerationSlot(index: usize) void {
+    const idx = index % MAX_GENERATION_SLOTS;
+    _ = generation_slots[idx].fetchAdd(1, .acq_rel);
+    generation_slot_in_use[idx].store(0, .release);
+}
 
 // ============================================================================
 // Core Capability Types
@@ -16,26 +70,39 @@ pub fn Capability(comptime Resource: type, comptime Permissions: type) type {
         resource: *Resource,
         permissions: Permissions,
         generation: u64, // Prevents use-after-free
+        gen_slot_index: ?usize,
         revoked: bool,
 
         pub fn init(resource: *Resource, permissions: Permissions) Self {
+            const slot_idx: ?usize = if (@hasField(Resource, "gen_slot_index"))
+                resource.gen_slot_index
+            else
+                null;
             return .{
                 .resource = resource,
                 .permissions = permissions,
                 .generation = resource.getGeneration(),
+                .gen_slot_index = slot_idx,
                 .revoked = false,
             };
         }
 
+        fn currentGeneration(self: *const Self) u64 {
+            if (self.gen_slot_index) |idx| {
+                return getSlotGeneration(idx);
+            }
+            return self.resource.getGeneration();
+        }
+
         pub fn hasPermission(self: *const Self, permission: Permissions) bool {
             return !self.revoked and
-                self.generation == self.resource.getGeneration() and
+                self.generation == self.currentGeneration() and
                 self.permissions.contains(permission);
         }
 
         pub fn checkValid(self: *const Self) !void {
             if (self.revoked) return error.CapabilityRevoked;
-            if (self.generation != self.resource.getGeneration()) {
+            if (self.generation != self.currentGeneration()) {
                 return error.CapabilityInvalidated;
             }
         }
@@ -56,6 +123,7 @@ pub fn Capability(comptime Resource: type, comptime Permissions: type) type {
                 .resource = self.resource,
                 .permissions = new_permissions,
                 .generation = self.generation,
+                .gen_slot_index = self.gen_slot_index,
                 .revoked = false,
             };
         }
@@ -227,13 +295,20 @@ pub fn CapableResource(comptime T: type) type {
 
 pub const CapabilitySlot = union(enum) {
     Empty,
-    File: Capability(*FileResource, FilePermissions),
-    Process: Capability(*ProcessResource, ProcessPermissions),
-    Memory: Capability(*MemoryResource, MemoryPermissions),
-    Device: Capability(*DeviceResource, DevicePermissions),
+    File: Capability(FileResource, FilePermissions),
+    Process: Capability(ProcessResource, ProcessPermissions),
+    Memory: Capability(MemoryResource, MemoryPermissions),
+    Device: Capability(DeviceResource, DevicePermissions),
 
     pub fn isEmpty(self: CapabilitySlot) bool {
         return self == .Empty;
+    }
+
+    pub fn checkValid(self: *const CapabilitySlot) !void {
+        switch (self.*) {
+            .Empty => return error.EmptyCapabilitySlot,
+            inline else => |*cap| try cap.checkValid(),
+        }
     }
 
     pub fn revoke(self: *CapabilitySlot) void {
@@ -279,25 +354,25 @@ pub const CapabilityTable = struct {
 
     pub fn insertFile(self: *CapabilityTable, resource: *FileResource, permissions: FilePermissions) !usize {
         const slot = try self.allocateSlot();
-        self.slots[slot] = .{ .File = Capability(*FileResource, FilePermissions).init(resource, permissions) };
+        self.slots[slot] = .{ .File = Capability(FileResource, FilePermissions).init(resource, permissions) };
         return slot;
     }
 
     pub fn insertProcess(self: *CapabilityTable, resource: *ProcessResource, permissions: ProcessPermissions) !usize {
         const slot = try self.allocateSlot();
-        self.slots[slot] = .{ .Process = Capability(*ProcessResource, ProcessPermissions).init(resource, permissions) };
+        self.slots[slot] = .{ .Process = Capability(ProcessResource, ProcessPermissions).init(resource, permissions) };
         return slot;
     }
 
     pub fn insertMemory(self: *CapabilityTable, resource: *MemoryResource, permissions: MemoryPermissions) !usize {
         const slot = try self.allocateSlot();
-        self.slots[slot] = .{ .Memory = Capability(*MemoryResource, MemoryPermissions).init(resource, permissions) };
+        self.slots[slot] = .{ .Memory = Capability(MemoryResource, MemoryPermissions).init(resource, permissions) };
         return slot;
     }
 
     pub fn insertDevice(self: *CapabilityTable, resource: *DeviceResource, permissions: DevicePermissions) !usize {
         const slot = try self.allocateSlot();
-        self.slots[slot] = .{ .Device = Capability(*DeviceResource, DevicePermissions).init(resource, permissions) };
+        self.slots[slot] = .{ .Device = Capability(DeviceResource, DevicePermissions).init(resource, permissions) };
         return slot;
     }
 
@@ -326,30 +401,37 @@ pub const CapabilityTable = struct {
 pub const FileResource = struct {
     path: []const u8,
     generation: u64,
+    gen_slot_index: usize,
     allocator: Basics.Allocator,
 
     pub fn getGeneration(self: *const FileResource) u64 {
-        return self.generation;
+        return getSlotGeneration(self.gen_slot_index);
     }
 
     pub fn incrementGeneration(self: *FileResource) void {
-        self.generation +%= 1;
+        invalidateGenerationSlot(self.gen_slot_index);
+        self.generation = getSlotGeneration(self.gen_slot_index);
     }
 
     pub fn init(allocator: Basics.Allocator, path: []const u8) !*FileResource {
         const resource = try allocator.create(FileResource);
         errdefer allocator.destroy(resource);
+        const slot = try allocateGenerationSlot();
+        errdefer releaseGenerationSlot(slot.index);
         resource.* = .{
             .path = try allocator.dupe(u8, path),
-            .generation = 0,
+            .generation = slot.generation,
+            .gen_slot_index = slot.index,
             .allocator = allocator,
         };
         return resource;
     }
 
     pub fn deinit(self: *FileResource) void {
+        // Invalidate and release the out-of-band generation slot before freeing
+        // memory so outstanding capabilities safely detect invalidation without UAF.
+        releaseGenerationSlot(self.gen_slot_index);
         self.allocator.free(self.path);
-        self.incrementGeneration(); // Invalidate all capabilities
         self.allocator.destroy(self);
     }
 };
@@ -357,20 +439,28 @@ pub const FileResource = struct {
 pub const ProcessResource = struct {
     pid: u32,
     generation: u64,
+    gen_slot_index: usize,
 
     pub fn getGeneration(self: *const ProcessResource) u64 {
-        return self.generation;
+        return getSlotGeneration(self.gen_slot_index);
     }
 
     pub fn incrementGeneration(self: *ProcessResource) void {
-        self.generation +%= 1;
+        invalidateGenerationSlot(self.gen_slot_index);
+        self.generation = getSlotGeneration(self.gen_slot_index);
     }
 
-    pub fn init(pid: u32) ProcessResource {
+    pub fn init(pid: u32) !ProcessResource {
+        const slot = try allocateGenerationSlot();
         return .{
             .pid = pid,
-            .generation = 0,
+            .generation = slot.generation,
+            .gen_slot_index = slot.index,
         };
+    }
+
+    pub fn deinit(self: *ProcessResource) void {
+        releaseGenerationSlot(self.gen_slot_index);
     }
 };
 
@@ -378,41 +468,57 @@ pub const MemoryResource = struct {
     base_addr: usize,
     size: usize,
     generation: u64,
+    gen_slot_index: usize,
 
     pub fn getGeneration(self: *const MemoryResource) u64 {
-        return self.generation;
+        return getSlotGeneration(self.gen_slot_index);
     }
 
     pub fn incrementGeneration(self: *MemoryResource) void {
-        self.generation +%= 1;
+        invalidateGenerationSlot(self.gen_slot_index);
+        self.generation = getSlotGeneration(self.gen_slot_index);
     }
 
-    pub fn init(base_addr: usize, size: usize) MemoryResource {
+    pub fn init(base_addr: usize, size: usize) !MemoryResource {
+        const slot = try allocateGenerationSlot();
         return .{
             .base_addr = base_addr,
             .size = size,
-            .generation = 0,
+            .generation = slot.generation,
+            .gen_slot_index = slot.index,
         };
+    }
+
+    pub fn deinit(self: *MemoryResource) void {
+        releaseGenerationSlot(self.gen_slot_index);
     }
 };
 
 pub const DeviceResource = struct {
     device_id: u32,
     generation: u64,
+    gen_slot_index: usize,
 
     pub fn getGeneration(self: *const DeviceResource) u64 {
-        return self.generation;
+        return getSlotGeneration(self.gen_slot_index);
     }
 
     pub fn incrementGeneration(self: *DeviceResource) void {
-        self.generation +%= 1;
+        invalidateGenerationSlot(self.gen_slot_index);
+        self.generation = getSlotGeneration(self.gen_slot_index);
     }
 
-    pub fn init(device_id: u32) DeviceResource {
+    pub fn init(device_id: u32) !DeviceResource {
+        const slot = try allocateGenerationSlot();
         return .{
             .device_id = device_id,
-            .generation = 0,
+            .generation = slot.generation,
+            .gen_slot_index = slot.index,
         };
+    }
+
+    pub fn deinit(self: *DeviceResource) void {
+        releaseGenerationSlot(self.gen_slot_index);
     }
 };
 
@@ -424,6 +530,7 @@ pub const CapabilityOps = struct {
     /// Transfer a capability from one table to another
     pub fn transfer(from: *CapabilityTable, from_index: usize, to: *CapabilityTable) !usize {
         const cap_slot = try from.get(from_index);
+        try cap_slot.checkValid();
         const to_index = try to.allocateSlot();
 
         to.slots[to_index] = cap_slot.*;
@@ -435,6 +542,7 @@ pub const CapabilityOps = struct {
     /// Copy a capability (derive with same permissions)
     pub fn copy(from: *CapabilityTable, from_index: usize, to: *CapabilityTable) !usize {
         const cap_slot = try from.get(from_index);
+        try cap_slot.checkValid();
         const to_index = try to.allocateSlot();
 
         to.slots[to_index] = cap_slot.*;
@@ -446,21 +554,26 @@ pub const CapabilityOps = struct {
     pub fn derive(from: *CapabilityTable, from_index: usize, to: *CapabilityTable, new_perms: anytype) !usize {
         const cap_slot = try from.get(from_index);
         const to_index = try to.allocateSlot();
+        const PermsT = @TypeOf(new_perms);
 
         switch (cap_slot.*) {
             .File => |cap| {
+                if (PermsT != FilePermissions) return error.InvalidPermissionType;
                 const derived = try cap.derive(new_perms);
                 to.slots[to_index] = .{ .File = derived };
             },
             .Process => |cap| {
+                if (PermsT != ProcessPermissions) return error.InvalidPermissionType;
                 const derived = try cap.derive(new_perms);
                 to.slots[to_index] = .{ .Process = derived };
             },
             .Memory => |cap| {
+                if (PermsT != MemoryPermissions) return error.InvalidPermissionType;
                 const derived = try cap.derive(new_perms);
                 to.slots[to_index] = .{ .Memory = derived };
             },
             .Device => |cap| {
+                if (PermsT != DevicePermissions) return error.InvalidPermissionType;
                 const derived = try cap.derive(new_perms);
                 to.slots[to_index] = .{ .Device = derived };
             },
@@ -523,7 +636,8 @@ test "capability table" {
     const table = try CapabilityTable.init(allocator, 16);
     defer table.deinit();
 
-    var proc = ProcessResource.init(1234);
+    var proc = try ProcessResource.init(1234);
+    defer proc.deinit();
     const slot = try table.insertProcess(&proc, ProcessPermissions.full());
 
     try Basics.testing.expectEqual(@as(usize, 0), slot);
@@ -538,7 +652,8 @@ test "capability revocation" {
     const table = try CapabilityTable.init(allocator, 16);
     defer table.deinit();
 
-    var proc = ProcessResource.init(1234);
+    var proc = try ProcessResource.init(1234);
+    defer proc.deinit();
     const slot = try table.insertProcess(&proc, ProcessPermissions.full());
 
     const cap_slot = try table.get(slot);
@@ -553,8 +668,9 @@ test "capability revocation" {
 }
 
 test "capability derivation" {
-    var proc = ProcessResource.init(1234);
-    const full_cap = Capability(*ProcessResource, ProcessPermissions).init(&proc, ProcessPermissions.full());
+    var proc = try ProcessResource.init(1234);
+    defer proc.deinit();
+    const full_cap = Capability(ProcessResource, ProcessPermissions).init(&proc, ProcessPermissions.full());
 
     const read_only = try full_cap.derive(ProcessPermissions.readOnly());
     try Basics.testing.expect(read_only.hasPermission(ProcessPermissions.readOnly()));

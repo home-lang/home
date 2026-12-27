@@ -20,7 +20,7 @@ pub const DependentTypes = struct {
     allocator: std.mem.Allocator,
     type_defs: std.StringHashMap(TypeDef),
     value_deps: std.StringHashMap(ValueDependency),
-    refinements: std.ArrayList(Refinement),
+    refinements: std.ArrayList(DependentTypes.Refinement),
 
     pub const TypeDef = struct {
         name: []const u8,
@@ -71,14 +71,14 @@ pub const DependentTypes = struct {
             .allocator = allocator,
             .type_defs = std.StringHashMap(TypeDef).init(allocator),
             .value_deps = std.StringHashMap(ValueDependency).init(allocator),
-            .refinements = std.ArrayList(Refinement).init(allocator),
+            .refinements = std.ArrayList(DependentTypes.Refinement).empty,
         };
     }
 
     pub fn deinit(self: *DependentTypes) void {
         self.type_defs.deinit();
         self.value_deps.deinit();
-        self.refinements.deinit();
+        self.refinements.deinit(self.allocator);
     }
 
     /// Register a dependent type
@@ -156,23 +156,23 @@ pub fn Pi(comptime A: type, comptime B: fn (A) type) type {
 }
 
 /// Sigma Type - Dependent pair (x: A, B(x))
-/// The second element's type depends on the first element's value
-pub fn Sigma(comptime A: type, comptime B: fn (A) type) type {
+/// The second element's type depends on the comptime first value
+pub fn Sigma(comptime A: type, comptime a_val: A, comptime B: fn (A) type) type {
     return struct {
-        first: A,
-        second: B(first),
+        first: A = a_val,
+        second: B(a_val),
 
         const Self = @This();
 
-        pub fn init(a: A, b: B(a)) Self {
-            return .{ .first = a, .second = b };
+        pub fn init(b: B(a_val)) Self {
+            return .{ .first = a_val, .second = b };
         }
 
         pub fn fst(self: Self) A {
             return self.first;
         }
 
-        pub fn snd(self: Self) B(self.first) {
+        pub fn snd(self: Self) B(a_val) {
             return self.second;
         }
     };
@@ -182,18 +182,21 @@ pub fn Sigma(comptime A: type, comptime B: fn (A) type) type {
 pub fn Eq(comptime T: type, comptime a: T, comptime b: T) type {
     return struct {
         const Self = @This();
+        _witness: void = {},
 
         pub fn refl() !Self {
             if (a != b) return error.NotEqual;
             return Self{};
         }
 
-        pub fn symm(proof: Self) Self {
+        pub fn symm(proof: Self) Eq(T, b, a) {
+            if (a != b) @compileError("Eq.symm requires a == b");
             _ = proof;
-            return Self{};
+            return Eq(T, b, a){};
         }
 
         pub fn trans(comptime c: T, proof1: Self, proof2: Eq(T, b, c)) Eq(T, a, c) {
+            if (a != b or b != c) @compileError("Eq.trans requires a == b and b == c");
             _ = proof1;
             _ = proof2;
             return Eq(T, a, c){};
@@ -333,12 +336,12 @@ pub fn Bounded(comptime min: i64, comptime max: i64) type {
         }
 
         pub fn add(self: Self, other: Self) !Self {
-            const result = self.value + other.value;
+            const result = try std.math.add(i64, self.value, other.value);
             return Self.init(result);
         }
 
         pub fn sub(self: Self, other: Self) !Self {
-            const result = self.value - other.value;
+            const result = try std.math.sub(i64, self.value, other.value);
             return Self.init(result);
         }
 
@@ -361,9 +364,9 @@ pub fn NonEmptyList(comptime T: type) type {
 
         const Self = @This();
 
-        pub fn init(allocator: std.mem.Allocator, first: T) Self {
+        pub fn init(allocator: std.mem.Allocator, initial: T) Self {
             return .{
-                .head = first,
+                .head = initial,
                 .tail = &.{},
                 .allocator = allocator,
             };
@@ -391,6 +394,7 @@ pub fn NonEmptyList(comptime T: type) type {
 
         pub fn map(self: Self, comptime U: type, f: *const fn (T) U) !NonEmptyList(U) {
             var result = NonEmptyList(U).init(self.allocator, f(self.head));
+            errdefer result.deinit();
             for (self.tail) |item| {
                 try result.append(f(item));
             }
@@ -582,13 +586,14 @@ pub const Proof = struct {
 pub const Examples = struct {
     /// Safe array indexing with dependent types
     pub fn safeIndex(comptime T: type, comptime n: usize) type {
+        if (n == 0) @compileError("safeIndex requires non-empty array (n > 0)");
         return struct {
             array: Vec(T, n),
-            index: Bounded(0, n - 1),
+            index: Bounded(0, @as(i64, @intCast(n - 1))),
 
             const Self = @This();
 
-            pub fn init(arr: Vec(T, n), idx: Bounded(0, n - 1)) Self {
+            pub fn init(arr: Vec(T, n), idx: Bounded(0, @as(i64, @intCast(n - 1)))) Self {
                 return .{ .array = arr, .index = idx };
             }
 
@@ -606,7 +611,9 @@ pub const Examples = struct {
         }
     }.predicate);
 
-    pub fn safeDivide(numerator: i64, denominator: NonZero) i64 {
-        return @divFloor(numerator, denominator.get());
+    pub fn safeDivide(numerator: i64, denominator: NonZero) !i64 {
+        const d = denominator.get();
+        if (numerator == std.math.minInt(i64) and d == -1) return error.Overflow;
+        return @divFloor(numerator, d);
     }
 };

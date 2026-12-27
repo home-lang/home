@@ -44,7 +44,7 @@ pub const EffectSystem = struct {
             .allocator = allocator,
             .effects = std.StringHashMap(EffectDef).init(allocator),
             .handlers = std.StringHashMap(EffectHandler).init(allocator),
-            .effect_stack = std.ArrayList([]const u8).init(allocator),
+            .effect_stack = std.ArrayList([]const u8).empty,
         };
     }
 
@@ -58,21 +58,32 @@ pub const EffectSystem = struct {
         }
         self.effects.deinit();
         self.handlers.deinit();
-        self.effect_stack.deinit();
+        self.effect_stack.deinit(self.allocator);
     }
 
-    /// Register an effect definition
+    /// Register an effect definition (owns a cloned copy of `operations` and
+    /// releases any displaced entry on overwrite).
     pub fn registerEffect(
         self: *EffectSystem,
         name: []const u8,
         kind: EffectKind,
         operations: []const EffectDef.Operation,
     ) !void {
-        try self.effects.put(name, .{
+        const owned_ops = if (operations.len > 0)
+            try self.allocator.dupe(EffectDef.Operation, operations)
+        else
+            &[_]EffectDef.Operation{};
+        errdefer if (owned_ops.len > 0) self.allocator.free(owned_ops);
+
+        const gop = try self.effects.getOrPut(name);
+        if (gop.found_existing and gop.value_ptr.operations.len > 0) {
+            self.allocator.free(gop.value_ptr.operations);
+        }
+        gop.value_ptr.* = .{
             .name = name,
             .kind = kind,
-            .operations = operations,
-        });
+            .operations = owned_ops,
+        };
     }
 
     /// Register an effect handler
