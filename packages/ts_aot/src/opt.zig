@@ -1686,6 +1686,82 @@ fn foldAndSimplify(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptS
                 continue;
             }
         }
+        // IEEE-754 exact negated float comparison flip: `(-a) < (-b) === b < a` (exact for finite, ±0, ±Inf, NaN)!
+        if (lhs.op == .neg_f64 and rhs.op == .neg_f64 and lhs.a != ir.NONE_VAL and rhs.a != ir.NONE_VAL) {
+            if (swapCmpOpcode(inst.op)) |swapped| {
+                inst.op = swapped;
+                inst.a = lhs.a;
+                inst.b = rhs.a;
+                stats.algebraic_simplified += 1;
+                continue;
+            }
+        }
+        // Same-variable range comparison combining (`(x >= c1) & (x <= c2)`, `(x < c1) | (x > c2)`, `(x > c1) & (x < c2)`):
+        if ((inst.op == .bit_and or inst.op == .bit_or) and
+            lhs.a != ir.NONE_VAL and lhs.b != ir.NONE_VAL and rhs.a != ir.NONE_VAL and rhs.b != ir.NONE_VAL and
+            lhs.a == rhs.a and f.insts.items[lhs.a].ty != .f64_t and
+            f.insts.items[lhs.b].op == .const_i64 and f.insts.items[rhs.b].op == .const_i64)
+        {
+            const lc = f.insts.items[lhs.b].imm_i64;
+            const rc = f.insts.items[rhs.b].imm_i64;
+            if (inst.op == .bit_and and ((lhs.op == .cmp_ge and rhs.op == .cmp_le) or (lhs.op == .cmp_le and rhs.op == .cmp_ge))) {
+                const lo = if (lhs.op == .cmp_ge) lc else rc;
+                const hi = if (lhs.op == .cmp_ge) rc else lc;
+                const lo_id = if (lhs.op == .cmp_ge) lhs.b else rhs.b;
+                if (lo > hi) {
+                    inst.op = .const_bool;
+                    inst.ty = .bool_t;
+                    inst.a = ir.NONE_VAL;
+                    inst.b = ir.NONE_VAL;
+                    inst.imm_i64 = 0;
+                    stats.algebraic_simplified += 1;
+                    continue;
+                }
+                if (lo == hi) {
+                    inst.op = .cmp_eq;
+                    inst.ty = .bool_t;
+                    inst.a = lhs.a;
+                    inst.b = lo_id;
+                    stats.algebraic_simplified += 1;
+                    continue;
+                }
+            }
+            if (inst.op == .bit_and and ((lhs.op == .cmp_gt and rhs.op == .cmp_lt) or (lhs.op == .cmp_lt and rhs.op == .cmp_gt))) {
+                const lo = if (lhs.op == .cmp_gt) lc else rc;
+                const hi = if (lhs.op == .cmp_gt) rc else lc;
+                if (lo == std.math.maxInt(i64) or lo + 1 >= hi) {
+                    inst.op = .const_bool;
+                    inst.ty = .bool_t;
+                    inst.a = ir.NONE_VAL;
+                    inst.b = ir.NONE_VAL;
+                    inst.imm_i64 = 0;
+                    stats.algebraic_simplified += 1;
+                    continue;
+                }
+            }
+            if (inst.op == .bit_or and ((lhs.op == .cmp_lt and rhs.op == .cmp_gt) or (lhs.op == .cmp_gt and rhs.op == .cmp_lt))) {
+                const lo = if (lhs.op == .cmp_lt) lc else rc;
+                const hi = if (lhs.op == .cmp_lt) rc else lc;
+                const lo_id = if (lhs.op == .cmp_lt) lhs.b else rhs.b;
+                if (lo > hi) {
+                    inst.op = .const_bool;
+                    inst.ty = .bool_t;
+                    inst.a = ir.NONE_VAL;
+                    inst.b = ir.NONE_VAL;
+                    inst.imm_i64 = 1;
+                    stats.algebraic_simplified += 1;
+                    continue;
+                }
+                if (lo == hi) {
+                    inst.op = .cmp_ne;
+                    inst.ty = .bool_t;
+                    inst.a = lhs.a;
+                    inst.b = lo_id;
+                    stats.algebraic_simplified += 1;
+                    continue;
+                }
+            }
+        }
         if ((inst.op == .cmp_eq or inst.op == .cmp_ne) and (rhs.op == .const_i64 or rhs.op == .const_bool) and rhs.imm_i64 == 0 and
             (lhs.op == .sub_i64 or lhs.op == .bit_xor) and lhs.a != ir.NONE_VAL and lhs.b != ir.NONE_VAL)
         {
@@ -3111,6 +3187,25 @@ fn foldAndSimplify(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptS
                         inst.imm_i64 = 0;
                         stats.algebraic_simplified += 1;
                         continue;
+                    }
+                    // Exact power-of-2 modulo elimination on left-shifted / even-factor multiples (exact for ALL 64-bit i64 including negatives!):
+                    //   `(x << c1) % 2^s === 0` when `c1 >= s`, `(x * m) % 2^s === 0` when `2^s | m`!
+                    if (k > 1 and ((@as(u64, @intCast(k)) & (@as(u64, @intCast(k)) - 1)) == 0) and
+                        lhs.a != ir.NONE_VAL and lhs.b != ir.NONE_VAL and f.insts.items[lhs.b].op == .const_i64)
+                    {
+                        const s = @ctz(@as(u64, @intCast(k)));
+                        const c1 = f.insts.items[lhs.b].imm_i64;
+                        const exact_zero = (lhs.op == .shl and c1 >= @as(i64, s) and c1 < 64) or
+                            (lhs.op == .mul_i64 and c1 != 0 and @ctz(@as(u64, @bitCast(c1))) >= s);
+                        if (exact_zero) {
+                            inst.op = .const_i64;
+                            inst.ty = .i64_t;
+                            inst.a = ir.NONE_VAL;
+                            inst.b = ir.NONE_VAL;
+                            inst.imm_i64 = 0;
+                            stats.algebraic_simplified += 1;
+                            continue;
+                        }
                     }
                     // Exact truncated remainder sign symmetry: `x % (-d) === x % d` for all 64-bit i64 (unlocks pow2/magic div)!
                     if (k < -1 and k != std.math.minInt(i64) and f.blocks.items.len > 0) {
@@ -7023,6 +7118,24 @@ fn foldConstStrings(allocator: std.mem.Allocator, mod: *ir.ModuleIr, stats: *Opt
                             f.insts.items[iid].a = ls_id;
                             f.insts.items[iid].b = rep_k;
                             stats.algebraic_simplified += 1;
+                        } else if ((src.op == .str_slice or src.op == .str_substring) and
+                            src.a != ir.NONE_VAL and src.b != ir.NONE_VAL and src.c != ir.NONE_VAL and
+                            f.insts.items[src.a].ty == .js_string_t and
+                            f.insts.items[src.b].op == .const_i64 and f.insts.items[src.b].imm_i64 == 0 and
+                            f.insts.items[src.c].op == .const_i64 and f.insts.items[src.c].imm_i64 >= 0)
+                        {
+                            // `s.slice(0, k).length === Math.min(s.length, k)` for `k >= 0` (eliminates slice alloc!)
+                            const base_s = src.a;
+                            const end_k = src.c;
+                            const ls_id: ir.ValueId = @intCast(f.insts.items.len);
+                            try f.insts.append(f.allocator, .{ .id = ls_id, .op = .str_len, .ty = .i64_t, .a = base_s });
+                            try f.blocks.items[bid_u].insts.insert(f.allocator, pos, ls_id);
+                            pos += 1;
+                            f.insts.items[iid].op = .math_min;
+                            f.insts.items[iid].ty = .i64_t;
+                            f.insts.items[iid].a = ls_id;
+                            f.insts.items[iid].b = end_k;
+                            stats.algebraic_simplified += 1;
                         }
                     },
                     .str_eq, .str_ends_with, .str_index_of => {
@@ -7092,6 +7205,28 @@ fn foldConstStrings(allocator: std.mem.Allocator, mod: *ir.ModuleIr, stats: *Opt
                             inst.imm_i64 = 0;
                             stats.algebraic_simplified += 1;
                             continue;
+                        }
+                        if (inst.op == .str_index_of and la.op == .str_concat and la.a != ir.NONE_VAL and
+                            f.insts.items[la.a].op == .const_str and lb.op == .const_str)
+                        {
+                            // `(const_a + b).indexOf(const_needle)` when `const_needle` already occurs in `const_a`!
+                            const ca_i = f.insts.items[la.a];
+                            if (ca_i.imm_i64 >= 0 and lb.imm_i64 >= 0 and
+                                @as(usize, @intCast(ca_i.imm_i64)) < mod.strings.items.len and
+                                @as(usize, @intCast(lb.imm_i64)) < mod.strings.items.len)
+                            {
+                                const head_s = mod.strings.items[@intCast(ca_i.imm_i64)];
+                                const ndl_s = mod.strings.items[@intCast(lb.imm_i64)];
+                                if (std.mem.indexOf(u8, head_s, ndl_s)) |p| {
+                                    inst.op = .const_i64;
+                                    inst.ty = .i64_t;
+                                    inst.a = ir.NONE_VAL;
+                                    inst.b = ir.NONE_VAL;
+                                    inst.imm_i64 = @intCast(utf16LenOpt(head_s[0..p]));
+                                    stats.algebraic_simplified += 1;
+                                    continue;
+                                }
+                            }
                         }
                         if (la.op == .str_repeat and la.a == inst.b and la.b != ir.NONE_VAL and
                             f.insts.items[la.b].op == .const_i64 and f.insts.items[la.b].imm_i64 >= 1)
@@ -7230,6 +7365,22 @@ fn foldConstStrings(allocator: std.mem.Allocator, mod: *ir.ModuleIr, stats: *Opt
                             inst.b = ir.NONE_VAL;
                             inst.imm_i64 = utf16CharCodeAtOpt(sa, lb.imm_i64);
                             stats.constants_folded += 1;
+                        } else if (la.op == .str_concat and la.a != ir.NONE_VAL and
+                            f.insts.items[la.a].op == .const_str and lb.op == .const_i64 and lb.imm_i64 >= 0)
+                        {
+                            // `(const_a + b).charCodeAt(k)` when `0 <= k < const_a.length`!
+                            const ca_i = f.insts.items[la.a];
+                            if (ca_i.imm_i64 >= 0 and @as(usize, @intCast(ca_i.imm_i64)) < mod.strings.items.len) {
+                                const head_s = mod.strings.items[@intCast(ca_i.imm_i64)];
+                                if (@as(usize, @intCast(lb.imm_i64)) < utf16LenOpt(head_s)) {
+                                    inst.op = .const_i64;
+                                    inst.ty = .i64_t;
+                                    inst.a = ir.NONE_VAL;
+                                    inst.b = ir.NONE_VAL;
+                                    inst.imm_i64 = utf16CharCodeAtOpt(head_s, lb.imm_i64);
+                                    stats.algebraic_simplified += 1;
+                                }
+                            }
                         }
                     },
                     .str_concat => {
@@ -9497,4 +9648,84 @@ test "SSA optimizer folds f64 double-neg sub, chained shifts, extreme-bound cmps
     try testing.expect(saw_shl_5);
     try testing.expect(saw_shr_63);
     try testing.expect(saw_len_mul6);
+}
+
+test "SSA optimizer flips negated float cmps, eliminates shift/mul pow2 mods, combines range cmps, and folds concat-head string ops" {
+    const testing = std.testing;
+    var mod = ir.ModuleIr.init(testing.allocator);
+    defer mod.deinit();
+
+    var f = try ir.FunctionIr.init(testing.allocator, "negFpModRangeStr", .i64_t);
+    try f.param_types.appendSlice(testing.allocator, &.{ .i64_t, .f64_t, .f64_t, .js_string_t });
+    const b0 = try f.addBlock();
+    const x = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 0 });
+    const fa = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .f64_t, .imm_i64 = 1 });
+    const fb = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .f64_t, .imm_i64 = 2 });
+    const s = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .js_string_t, .imm_i64 = 3 });
+
+    const k0 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+    const k3 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 3 });
+    const k4 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 4 });
+    const k5 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 5 });
+    const k8 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 8 });
+    const k10 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 10 });
+    const c_head = try f.emit(b0, .{ .id = 0, .op = .const_str, .ty = .js_string_t, .imm_i64 = try mod.addString("prefix:") });
+    const c_ndl = try f.emit(b0, .{ .id = 0, .op = .const_str, .ty = .js_string_t, .imm_i64 = try mod.addString("fix") });
+
+    // 1. (-fa) < (-fb) -> fa > fb
+    const nfa = try f.emit(b0, .{ .id = 0, .op = .neg_f64, .ty = .f64_t, .a = fa });
+    const nfb = try f.emit(b0, .{ .id = 0, .op = .neg_f64, .ty = .f64_t, .a = fb });
+    const flt = try f.emit(b0, .{ .id = 0, .op = .cmp_lt, .ty = .bool_t, .a = nfa, .b = nfb });
+
+    // 2. (x << 3) % 8 -> 0; (x * 8) % 4 -> 0
+    const sh3 = try f.emit(b0, .{ .id = 0, .op = .shl, .ty = .i64_t, .a = x, .b = k3 });
+    const mod8 = try f.emit(b0, .{ .id = 0, .op = .mod_i64, .ty = .i64_t, .a = sh3, .b = k8 });
+    const m8 = try f.emit(b0, .{ .id = 0, .op = .mul_i64, .ty = .i64_t, .a = x, .b = k8 });
+    const mod4 = try f.emit(b0, .{ .id = 0, .op = .mod_i64, .ty = .i64_t, .a = m8, .b = k4 });
+
+    // 3. (x >= 10) & (x <= 5) -> false; (x >= 5) & (x <= 5) -> x == 5
+    const ge10 = try f.emit(b0, .{ .id = 0, .op = .cmp_ge, .ty = .bool_t, .a = x, .b = k10 });
+    const le5 = try f.emit(b0, .{ .id = 0, .op = .cmp_le, .ty = .bool_t, .a = x, .b = k5 });
+    const contra = try f.emit(b0, .{ .id = 0, .op = .bit_and, .ty = .bool_t, .a = ge10, .b = le5 });
+    const ge5 = try f.emit(b0, .{ .id = 0, .op = .cmp_ge, .ty = .bool_t, .a = x, .b = k5 });
+    const eq5 = try f.emit(b0, .{ .id = 0, .op = .bit_and, .ty = .bool_t, .a = ge5, .b = le5 });
+
+    // 4. ("prefix:" + s).indexOf("fix") -> 3; ("prefix:" + s).charCodeAt(0) -> 'p' (112); s.slice(0, 5).length -> min(s.length, 5)
+    const cat = try f.emit(b0, .{ .id = 0, .op = .str_concat, .ty = .js_string_t, .a = c_head, .b = s });
+    const idx3 = try f.emit(b0, .{ .id = 0, .op = .str_index_of, .ty = .i64_t, .a = cat, .b = c_ndl });
+    const cc0 = try f.emit(b0, .{ .id = 0, .op = .str_char_code_at, .ty = .i64_t, .a = cat, .b = k0 });
+    const sl5 = try f.emit(b0, .{ .id = 0, .op = .str_slice, .ty = .js_string_t, .a = s, .b = k0, .c = k5 });
+    const sl5_len = try f.emit(b0, .{ .id = 0, .op = .str_len, .ty = .i64_t, .a = sl5 });
+
+    const s1 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = flt, .b = mod8 });
+    const s2 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s1, .b = mod4 });
+    const s3 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s2, .b = contra });
+    const s4 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s3, .b = eq5 });
+    const s5 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s4, .b = idx3 });
+    const s6 = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s5, .b = cc0 });
+    const tot = try f.emit(b0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s6, .b = sl5_len });
+    _ = try f.emit(b0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = tot });
+    try mod.functions.append(testing.allocator, f);
+
+    _ = try optimizeModule(testing.allocator, &mod, .O2);
+    try mod.verify();
+    const fn0 = &mod.functions.items[0];
+    var saw_fgt = false;
+    var saw_eq5 = false;
+    var saw_min5 = false;
+    for (fn0.insts.items) |inst| {
+        if (inst.dead) continue;
+        try testing.expect(inst.op != .neg_f64);
+        try testing.expect(inst.op != .mod_i64);
+        try testing.expect(inst.op != .str_concat);
+        try testing.expect(inst.op != .str_index_of);
+        try testing.expect(inst.op != .str_char_code_at);
+        try testing.expect(inst.op != .str_slice);
+        if (inst.op == .cmp_gt and inst.a == fa and inst.b == fb) saw_fgt = true;
+        if (inst.op == .cmp_eq and inst.a == x and fn0.insts.items[inst.b].op == .const_i64 and fn0.insts.items[inst.b].imm_i64 == 5) saw_eq5 = true;
+        if (inst.op == .math_min and fn0.insts.items[inst.a].op == .str_len and fn0.insts.items[inst.b].op == .const_i64 and fn0.insts.items[inst.b].imm_i64 == 5) saw_min5 = true;
+    }
+    try testing.expect(saw_fgt);
+    try testing.expect(saw_eq5);
+    try testing.expect(saw_min5);
 }
