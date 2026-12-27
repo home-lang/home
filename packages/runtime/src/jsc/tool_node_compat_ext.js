@@ -24452,8 +24452,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     const HTTP2_PREFACE = Buffer.from('PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n', 'ascii');
     class NghttpError extends Error {
       constructor(message, code) {
-        super(message || 'HTTP/2 error');
+        const isNum = typeof message === 'number';
+        const msg = isNum ? (NGHTTP2_ERR_STRINGS[message] || 'Unknown error code') : (message || 'HTTP/2 error');
+        super(msg);
         this.code = code || 'ERR_HTTP2_ERROR';
+        if (isNum) this.errno = message;
+      }
+      toString() {
+        return `Error [${this.code}]: ${this.message}`;
       }
     }
     class NativeHttp2StreamHandle {}
@@ -26653,6 +26659,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
     }
 
+    const kH2ServerOptions = Symbol('options');
     class Http2Server extends (netMod ? netMod.Server : EventEmitter) {
       constructor(opts = {}, onRequest, isSecure = false) {
         if (opts !== undefined && opts !== null && typeof opts !== 'object') {
@@ -26669,6 +26676,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         super(opts);
         this._h2Opts = Object.assign({}, opts || {});
+        this[kH2ServerOptions] = Object.assign({}, this._h2Opts, {
+          settings: Object.assign(getDefaultSettings(), (opts && opts.settings) || {}),
+        });
         this.timeout = 0;
         this._isSecure = isSecure;
         this._allowHTTP1 = Boolean(opts.allowHTTP1);
@@ -26843,8 +26853,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return this;
       }
       updateSettings(settings) {
-        getPackedSettings(settings || {});
-        this._h2Opts.settings = Object.assign({}, this._h2Opts.settings || {}, settings || {});
+        if (settings !== undefined && (settings === null || typeof settings !== 'object')) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "settings" argument must be of type object.${h2FmtReceived(settings)}`, TypeError);
+        }
+        getPackedSettings(settings === undefined ? {} : settings);
+        const nextSettings = Object.assign({}, this[kH2ServerOptions].settings || getDefaultSettings(), settings || {});
+        this._h2Opts.settings = nextSettings;
+        this[kH2ServerOptions].settings = nextSettings;
       }
       close(cb) {
         return super.close(cb);
@@ -33571,13 +33586,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       kMaxFrameSize: 16384,
       kMaxInt: 0x7fffffff,
       NghttpError,
+      assertValidPseudoHeader(key) {
+        if (key !== ':status' && key !== ':path' && key !== ':authority' && key !== ':scheme' && key !== ':method' && key !== ':protocol') {
+          throw nodeErr('ERR_HTTP2_INVALID_PSEUDOHEADER', `"${key}" is an invalid pseudoheader or is used incorrectly`, TypeError);
+        }
+      },
       assertIsObject(value, name, types) {
         if (value !== undefined && (value === null || typeof value !== 'object' || Array.isArray(value))) {
           const fmtVal = (v) => v === null ? 'null' : (typeof v === 'string' ? `type string ('${v}')` : (typeof v === 'number' || typeof v === 'boolean' ? `type ${typeof v} (${v})` : (typeof v === 'function' ? `function ${v.name}` : `an instance of ${(v && v.constructor && v.constructor.name) || 'Object'}`)));
           let expectedStr = 'of type object';
           if (Array.isArray(types) && types.length > 0) {
-            expectedStr = types.length === 1 ? `an instance of ${types[0]}` : `one of type ${types.join(' or ')}`;
-          } else if (typeof types === 'string' && types.length > 0) {
+            expectedStr = types.length === 1 ? (types[0] === 'Object' ? 'of type object' : `an instance of ${types[0]}`) : `one of type ${types.join(' or ')}`;
+          } else if (typeof types === 'string' && types.length > 0 && types !== 'Object') {
             expectedStr = `an instance of ${types}`;
           }
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "${name}" argument must be ${expectedStr}. Received ${fmtVal(value)}`, TypeError);
