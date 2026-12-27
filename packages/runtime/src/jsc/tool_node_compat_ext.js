@@ -21833,6 +21833,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (opts.handshakeTimeout !== undefined && typeof opts.handshakeTimeout !== 'number') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.handshakeTimeout" property must be of type number.${tlsRecv(opts.handshakeTimeout)}`, TypeError);
         }
+        if (opts.ALPNCallback !== undefined && opts.ALPNProtocols !== undefined) {
+          throw nodeErr('ERR_TLS_ALPN_CALLBACK_WITH_PROTOCOLS', 'The ALPNCallback and ALPNProtocols options cannot be used together', TypeError);
+        }
+        if (opts.ALPNCallback !== undefined && typeof opts.ALPNCallback !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.ALPNCallback" property must be of type function.${tlsRecv(opts.ALPNCallback)}`, TypeError);
+        }
         super();
         this._tlsOptions = opts;
         this._sniContexts = [];
@@ -21843,6 +21849,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           : (builtins.crypto && typeof builtins.crypto.randomBytes === 'function' ? builtins.crypto.randomBytes(48) : Buffer.alloc(48, 1));
         this._ticketGeneration = 1;
         this._alpnProtocols = parseAlpnProtocols(opts.ALPNProtocols);
+        this._alpnCallback = typeof opts.ALPNCallback === 'function' ? opts.ALPNCallback : null;
         if (typeof listener === 'function') this.on('secureConnection', listener);
         const getRegKey = () => {
           const addr = typeof this.address === 'function' ? this.address() : null;
@@ -21857,6 +21864,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             this._tlsRegKey = key;
             tlsServerRegistry.set(key, {
               alpnProtocols: this._alpnProtocols,
+              alpnCallback: this._alpnCallback,
               secureContext: this.secureContext,
               pendingClients: this._pendingClientMeta,
               ticketGeneration: this._ticketGeneration,
@@ -21932,7 +21940,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           rawSock.setKeyCert = TLSSocket.prototype.setKeyCert;
           const serverProtos = this._alpnProtocols;
           const clientProtos = (clientMeta && clientMeta.alpn) || rawSock._clientAlpn || [];
-          rawSock.alpnProtocol = negotiateAlpn(serverProtos, clientProtos) || (serverProtos[0] || false);
+          if (clientMeta && clientMeta.negotiatedAlpn !== undefined) {
+            rawSock.alpnProtocol = clientMeta.negotiatedAlpn;
+          } else {
+            rawSock.alpnProtocol = negotiateAlpn(serverProtos, clientProtos) || (serverProtos[0] || false);
+          }
           this.emit('secureConnection', rawSock);
         });
       }
@@ -22137,12 +22149,26 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         appendTlsKeylogLine(keylogLine);
       }
 
+      let negotiatedAlpn;
+      if (peerMeta && typeof peerMeta.alpnCallback === 'function') {
+        const cbRes = peerMeta.alpnCallback({
+          servername: opts.servername || null,
+          protocols: clientAlpn.slice(),
+        });
+        negotiatedAlpn = (typeof cbRes === 'string' && cbRes.length > 0 && (clientAlpn.length === 0 || clientAlpn.includes(cbRes)))
+          ? cbRes
+          : (typeof cbRes === 'string' && cbRes.length > 0 ? cbRes : false);
+      } else {
+        negotiatedAlpn = peerMeta ? negotiateAlpn(peerMeta.alpnProtocols || [], clientAlpn) : (clientAlpn[0] || false);
+      }
+
       if (peerMeta && Array.isArray(peerMeta.pendingClients)) {
         peerMeta.pendingClients.push({
           servername: opts.servername || null,
           ca: sc.ca,
           cert: sc.cert,
           alpn: clientAlpn,
+          negotiatedAlpn,
           protocol: negProto,
           clientFinished,
           serverFinished,
@@ -22238,7 +22264,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       sock.enableTrace = TLSSocket.prototype.enableTrace;
       sock.setKeyCert = TLSSocket.prototype.setKeyCert;
       sock.renegotiate = TLSSocket.prototype.renegotiate;
-      sock.alpnProtocol = peerMeta ? negotiateAlpn(peerMeta.alpnProtocols || [], clientAlpn) : (clientAlpn[0] || false);
+      sock.alpnProtocol = negotiatedAlpn;
       if (typeof cb === 'function') sock.once('secureConnect', cb);
       const emitSecure = () => {
         if (sock.destroyed || sock._secureEstablished) return;
@@ -22461,6 +22487,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       _parseAlpnProtocols: parseAlpnProtocols,
       _negotiateAlpn: negotiateAlpn,
     };
+    Object.defineProperty(tlsMod, '_tlsServerRegistry', {
+      value: tlsServerRegistry,
+      writable: false,
+      enumerable: false,
+      configurable: true,
+    });
     Object.defineProperty(tlsMod, 'rootCertificates', {
       value: rootCertsFrozen,
       writable: false,
@@ -23147,6 +23179,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.remoteWindowSize = session.remoteSettings.initialWindowSize;
         this.localWindowSize = session.localSettings.initialWindowSize;
         this._pendingWrites = [];
+        this._bufferedBytes = 0;
+        this._flushScheduled = false;
         this._endRequested = false;
         this._encoding = null;
         this._startTime = globalThis.performance ? globalThis.performance.now() : 0;
@@ -23182,6 +23216,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       get writableEnded() { return Boolean(this._endRequested); }
       get readableEnded() { return Boolean(this._remoteEnded); }
+      get bufferSize() { return this._bufferedBytes; }
       get pending() { return this.id === undefined; }
       get pushAllowed() { return Boolean(this.session && this.session.remoteSettings && this.session.remoteSettings.enablePush); }
       resume() { return this; }
@@ -23539,7 +23574,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }
         }
         this._pendingWrites.push({ buf, cb });
-        return this._flushData();
+        this._bufferedBytes += buf.length;
+        if (!this._flushScheduled) {
+          this._flushScheduled = true;
+          queueMicrotask(() => {
+            this._flushScheduled = false;
+            if (!this.destroyed && !this.closed) this._flushData();
+          });
+        }
+        return this._bufferedBytes < (this.writableHighWaterMark || 16384);
       }
       end(chunk, encoding, cb) {
         if (typeof chunk === 'function') { cb = chunk; chunk = undefined; }
@@ -23557,6 +23600,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             this._dcWriteBatch.push({ raw: chunk, buf, isBuf, encoding: effEnc });
           }
           this._pendingWrites.push({ buf, cb });
+          this._bufferedBytes += buf.length;
           cb = undefined;
         }
         this._endRequested = true;
@@ -23582,6 +23626,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const isLastSlice = take === item.buf.length;
           if (isLastSlice) this._pendingWrites.shift();
           else item.buf = item.buf.subarray(take);
+          this._bufferedBytes = Math.max(0, this._bufferedBytes - take);
           const isFinal = this._endRequested && this._pendingWrites.length === 0 && !this._waitForTrailers;
           this.remoteWindowSize -= take;
           this.session.remoteWindowSize -= take;
@@ -24405,6 +24450,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${h2FmtReceived(opts)}`, TypeError);
         }
         if (opts && opts.settings !== undefined) getPackedSettings(opts.settings);
+        if (isSecure && opts) {
+          if (opts.ALPNCallback !== undefined && opts.ALPNProtocols !== undefined) {
+            throw nodeErr('ERR_TLS_ALPN_CALLBACK_WITH_PROTOCOLS', 'The ALPNCallback and ALPNProtocols options cannot be used together', TypeError);
+          }
+          if (opts.ALPNCallback !== undefined && typeof opts.ALPNCallback !== 'function') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.ALPNCallback" property must be of type function.${h2FmtReceived(opts.ALPNCallback)}`, TypeError);
+          }
+        }
         super(opts);
         this._h2Opts = Object.assign({}, opts || {});
         this.timeout = 0;
@@ -24413,14 +24466,57 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._Http2ServerRequest = opts.Http2ServerRequest || Http2ServerRequest;
         this._Http2ServerResponse = opts.Http2ServerResponse || Http2ServerResponse;
         this._sessions = new Set();
+        this._alpnCallback = isSecure && typeof opts.ALPNCallback === 'function' ? opts.ALPNCallback : null;
         this._alpnProtocols = isSecure
-          ? (opts.ALPNProtocols ? builtins.tls._parseAlpnProtocols(opts.ALPNProtocols) : (this._allowHTTP1 ? ['h2', 'http/1.1'] : ['h2']))
+          ? (this._alpnCallback ? [] : (opts.ALPNProtocols ? builtins.tls._parseAlpnProtocols(opts.ALPNProtocols) : (this._allowHTTP1 ? ['h2', 'http/1.1'] : ['h2'])))
           : ['h2c'];
+        this._pendingTlsClients = [];
+        if (isSecure && builtins.tls && builtins.tls._tlsServerRegistry) {
+          const tlsReg = builtins.tls._tlsServerRegistry;
+          const sc = opts.secureContext || (typeof builtins.tls.createSecureContext === 'function' ? builtins.tls.createSecureContext(opts) : null);
+          const getRegKey = () => {
+            const addr = typeof this.address === 'function' ? this.address() : null;
+            if (!addr) return null;
+            return typeof addr === 'string' ? addr : (addr.port || null);
+          };
+          this.on('listening', () => {
+            const key = getRegKey();
+            if (key !== null) {
+              this._tlsRegKey = key;
+              tlsReg.set(key, {
+                alpnProtocols: this._alpnProtocols,
+                alpnCallback: this._alpnCallback,
+                secureContext: sc,
+                pendingClients: this._pendingTlsClients,
+                ticketGeneration: 1,
+                serverOpts: this._h2Opts,
+                server: this,
+              });
+            }
+          });
+          this.on('close', () => {
+            const key = this._tlsRegKey !== undefined ? this._tlsRegKey : getRegKey();
+            if (key !== null) tlsReg.delete(key);
+          });
+        }
         if (typeof onRequest === 'function') this.on('request', onRequest);
 
         this.on('connection', (sock) => {
+          const tlsClientMeta = isSecure ? (this._pendingTlsClients.shift() || null) : null;
+          if (isSecure) {
+            sock.encrypted = true;
+            if (tlsClientMeta && tlsClientMeta.negotiatedAlpn !== undefined) {
+              sock.alpnProtocol = tlsClientMeta.negotiatedAlpn;
+            } else {
+              sock.alpnProtocol = this._alpnProtocols[0] || 'h2';
+            }
+            this.emit('secureConnection', sock);
+            if (tlsClientMeta && sock.alpnProtocol !== 'h2' && sock.alpnProtocol !== 'h2c' && !(this._allowHTTP1 && sock.alpnProtocol === 'http/1.1')) {
+              return;
+            }
+          }
           const startH2 = (initialChunk) => {
-            sock.alpnProtocol = isSecure ? 'h2' : 'h2c';
+            if (!sock.alpnProtocol) sock.alpnProtocol = isSecure ? 'h2' : 'h2c';
             const session = new Http2Session(HTTP2_CONSTANTS.NGHTTP2_SESSION_SERVER, sock, this._h2Opts);
             this._sessions.add(session);
             session.once('close', () => this._sessions.delete(session));
@@ -24582,9 +24678,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const host = u.hostname || '127.0.0.1';
       const portStr = u.port ? String(u.port) : (proto === 'https:' ? '443' : '80');
       const port = Number(portStr) || (proto === 'https:' ? 443 : 80);
+      const netConnectOpts = { port: portStr, host };
+      if (opts.localAddress !== undefined) netConnectOpts.localAddress = opts.localAddress;
+      if (opts.localPort !== undefined) netConnectOpts.localPort = opts.localPort;
+      if (opts.lookup !== undefined) netConnectOpts.lookup = opts.lookup;
+      if (opts.family !== undefined) netConnectOpts.family = opts.family;
+      if (opts.hints !== undefined) netConnectOpts.hints = opts.hints;
+      if (opts.autoSelectFamily !== undefined) netConnectOpts.autoSelectFamily = opts.autoSelectFamily;
+      if (opts.autoSelectFamilyAttemptTimeout !== undefined) netConnectOpts.autoSelectFamilyAttemptTimeout = opts.autoSelectFamilyAttemptTimeout;
       const sock = typeof opts.createConnection === 'function'
         ? opts.createConnection(u, opts)
-        : netMod.connect({ port: portStr, host, localAddress: opts.localAddress, localPort: opts.localPort });
+        : netMod.connect(netConnectOpts);
       sock.alpnProtocol = u.protocol === 'https:' ? 'h2' : 'h2c';
       const session = new Http2Session(HTTP2_CONSTANTS.NGHTTP2_SESSION_CLIENT, sock, opts);
       session._scheme = (u.protocol || 'http:').replace(/:$/, '');
