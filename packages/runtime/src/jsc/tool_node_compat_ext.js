@@ -21090,6 +21090,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return dest;
       }
       setTimeout(msecs, cb) {
+        if (msecs !== undefined && typeof msecs !== 'number') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "msecs" argument must be of type number.${h2FmtReceived(msecs)}`, TypeError);
+        }
+        if (cb !== undefined && typeof cb !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function.${h2FmtReceived(cb)}`, TypeError);
+        }
         if (typeof cb === 'function') this.once('timeout', cb);
         if (this._timeoutTimer) { clearTimeout(this._timeoutTimer); this._timeoutTimer = null; }
         if (msecs > 0 && Number.isFinite(msecs)) {
@@ -22027,6 +22033,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
       }
       setTimeout(msecs, cb) {
+        if (msecs !== undefined && typeof msecs !== 'number') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "msecs" argument must be of type number.${h2FmtReceived(msecs)}`, TypeError);
+        }
+        if (cb !== undefined && typeof cb !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function.${h2FmtReceived(cb)}`, TypeError);
+        }
         if (typeof cb === 'function') this.once('timeout', cb);
         if (this._timeoutTimer) { clearTimeout(this._timeoutTimer); this._timeoutTimer = null; }
         if (msecs > 0 && Number.isFinite(msecs)) {
@@ -22128,16 +22140,31 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       ping(payload, cb) {
         if (this.destroyed || this.closed) throw nodeErr('ERR_HTTP2_INVALID_SESSION', 'The session has been destroyed');
         if (typeof payload === 'function') { cb = payload; payload = Buffer.alloc(8); }
-        const p = Buffer.isBuffer(payload) ? payload : Buffer.from(payload || Buffer.alloc(8));
+        else if (payload !== undefined && !ArrayBuffer.isView(payload)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "payload" argument must be an instance of Buffer, TypedArray, or DataView.${h2FmtReceived(payload)}`, TypeError);
+        }
+        if (typeof cb !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function.${h2FmtReceived(cb)}`, TypeError);
+        }
+        const p = Buffer.isBuffer(payload) ? payload : (ArrayBuffer.isView(payload) ? Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength) : Buffer.alloc(8));
         if (p.length !== 8) throw nodeErr('ERR_HTTP2_PING_LENGTH', 'HTTP2 ping payload must be 8 bytes', RangeError);
         const start = globalThis.performance ? globalThis.performance.now() : Date.now();
-        if (typeof cb === 'function') this._pingQueue.push({ cb, start });
+        this._pingQueue.push({ cb, start });
         this._sendFrame(FRAME_PING, 0, 0, p);
         return true;
       }
       goaway(code = 0, lastStreamId = 0, opaqueData) {
         if (this.destroyed || this.closed) throw nodeErr('ERR_HTTP2_INVALID_SESSION', 'The session has been destroyed');
-        const extra = opaqueData ? (Buffer.isBuffer(opaqueData) ? opaqueData : Buffer.from(opaqueData)) : Buffer.alloc(0);
+        if (typeof code !== 'number') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "code" argument must be of type number.${h2FmtReceived(code)}`, TypeError);
+        }
+        if (typeof lastStreamId !== 'number') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "lastStreamId" argument must be of type number.${h2FmtReceived(lastStreamId)}`, TypeError);
+        }
+        if (opaqueData !== undefined && !ArrayBuffer.isView(opaqueData)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "opaqueData" argument must be an instance of Buffer, TypedArray, or DataView.${h2FmtReceived(opaqueData)}`, TypeError);
+        }
+        const extra = opaqueData ? (Buffer.isBuffer(opaqueData) ? opaqueData : Buffer.from(opaqueData.buffer, opaqueData.byteOffset, opaqueData.byteLength)) : Buffer.alloc(0);
         const buf = Buffer.alloc(8 + extra.length);
         buf.writeUInt32BE(lastStreamId & 0x7fffffff, 0);
         buf.writeUInt32BE(Number(code) >>> 0, 4);
@@ -22202,12 +22229,21 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       ref() { if (this.socket && typeof this.socket.ref === 'function') this.socket.ref(); }
       unref() { if (this.socket && typeof this.socket.unref === 'function') this.socket.unref(); }
+      [Symbol.asyncDispose]() {
+        if (this.destroyed || this.closed) return Promise.resolve();
+        return new Promise((resolve) => this.close(resolve));
+      }
     }
 
     class Http2Server extends (netMod ? netMod.Server : EventEmitter) {
       constructor(opts = {}, onRequest, isSecure = false) {
+        if (opts !== undefined && opts !== null && typeof opts !== 'object') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${h2FmtReceived(opts)}`, TypeError);
+        }
+        if (opts && opts.settings !== undefined) getPackedSettings(opts.settings);
         super(opts);
-        this._h2Opts = opts || {};
+        this._h2Opts = Object.assign({}, opts || {});
+        this.timeout = 0;
         this._isSecure = isSecure;
         this._allowHTTP1 = Boolean(opts.allowHTTP1);
         this._Http2ServerRequest = opts.Http2ServerRequest || Http2ServerRequest;
@@ -22322,9 +22358,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         });
       }
       setTimeout(msecs, cb) {
+        if (msecs !== undefined && typeof msecs !== 'number') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "msecs" argument must be of type number.${h2FmtReceived(msecs)}`, TypeError);
+        }
+        if (cb !== undefined && typeof cb !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function.${h2FmtReceived(cb)}`, TypeError);
+        }
         this.timeout = msecs;
         if (typeof cb === 'function') this.on('timeout', cb);
         return this;
+      }
+      updateSettings(settings) {
+        getPackedSettings(settings || {});
+        this._h2Opts.settings = Object.assign({}, this._h2Opts.settings || {}, settings || {});
       }
       close(cb) {
         return super.close(cb);
@@ -22650,10 +22696,25 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.stream.setTimeout(msecs, cb);
         return this;
       }
+      flushHeaders() {
+        this._ensureHeaders(false);
+      }
+      setHeaders(headers) {
+        if (this.headersSent) throw nodeErr('ERR_HTTP_HEADERS_SENT', 'Cannot set headers after they are sent to the client');
+        const isHeaders = typeof globalThis.Headers === 'function' && headers instanceof globalThis.Headers;
+        if (!isHeaders && !(headers instanceof Map)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "headers" argument must be an instance of Headers or Map.', TypeError);
+        }
+        for (const [k, v] of headers.entries()) this.setHeader(k, v);
+        return this;
+      }
       createPushResponse(headers, cb) {
+        if (typeof cb !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function.${h2FmtReceived(cb)}`, TypeError);
+        }
         this.stream.pushStream(headers, (err, pushStream) => {
-          if (err) { if (typeof cb === 'function') cb(err); return; }
-          if (typeof cb === 'function') cb(null, new Http2ServerResponse(pushStream));
+          if (err) { cb(err); return; }
+          cb(null, new Http2ServerResponse(pushStream));
         });
       }
       writeHead(statusCode, statusMessage, headers) {
