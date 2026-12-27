@@ -79,6 +79,8 @@ pub const TypeInferencer = struct {
     type_env: std.StringHashMap(*TypeScheme),
     /// Trait system for trait bound checking
     trait_system: ?*TraitSystem,
+    /// Scoped cache mapping named type parameters (e.g. "T") to their TypeVar id
+    named_type_vars: std.StringHashMap(usize),
     /// Detail of the most recent unification failure, if any.
     /// Cleared when consumed by the caller via `takeLastError`.
     last_error: ?TypeMismatchDetail,
@@ -101,6 +103,7 @@ pub const TypeInferencer = struct {
             .substitution = Substitution.init(allocator),
             .type_env = std.StringHashMap(*TypeScheme).init(allocator),
             .trait_system = null,
+            .named_type_vars = std.StringHashMap(usize).init(allocator),
             .last_error = null,
             .current_origin = "",
         };
@@ -109,6 +112,7 @@ pub const TypeInferencer = struct {
     pub fn deinit(self: *TypeInferencer) void {
         self.constraints.deinit(self.allocator);
         self.substitution.deinit();
+        self.named_type_vars.deinit();
 
         if (self.last_error) |*err| err.deinit(self.backing_allocator);
 
@@ -188,10 +192,13 @@ pub const TypeInferencer = struct {
     }
 
     /// Record a type-mismatch detail for the most recent failed unification.
-    /// Frees any previously stored detail.
+    /// Frees any previously stored detail and guards every allocation against OOM leaks.
     fn recordMismatch(self: *TypeInferencer, expected: *Type, found: *Type) !void {
         const allocator = self.backing_allocator;
-        if (self.last_error) |*old| old.deinit(allocator);
+        if (self.last_error) |*old| {
+            old.deinit(allocator);
+            self.last_error = null;
+        }
         var expected_buf = std.ArrayList(u8).empty;
         defer expected_buf.deinit(allocator);
         var found_buf = std.ArrayList(u8).empty;
@@ -203,9 +210,9 @@ pub const TypeInferencer = struct {
             try allocator.dupe(u8, self.current_origin)
         else
             "";
+        errdefer if (origin_copy.len > 0) allocator.free(origin_copy);
 
         const suggestion: ?[]const u8 = blk: {
-            // Cheap heuristic: int <-> float gets a numeric-conversion hint.
             if (expected.* == .Int and found.* == .Float) {
                 break :blk try allocator.dupe(u8, "use `as int` to truncate the float");
             }
@@ -217,10 +224,16 @@ pub const TypeInferencer = struct {
             }
             break :blk null;
         };
+        errdefer if (suggestion) |s| allocator.free(s);
+
+        const expected_repr = try allocator.dupe(u8, expected_buf.items);
+        errdefer allocator.free(expected_repr);
+        const found_repr = try allocator.dupe(u8, found_buf.items);
+        errdefer allocator.free(found_repr);
 
         self.last_error = .{
-            .expected_repr = try allocator.dupe(u8, expected_buf.items),
-            .found_repr = try allocator.dupe(u8, found_buf.items),
+            .expected_repr = expected_repr,
+            .found_repr = found_repr,
             .origin = origin_copy,
             .suggestion = suggestion,
         };
@@ -365,16 +378,26 @@ pub const TypeInferencer = struct {
                 // We walk the type_env looking for the closest match by
                 // Levenshtein distance ≤ 3, which is the sweet spot for
                 // catching typos without producing wild guesses.
-                if (self.last_error) |*old| old.deinit(self.allocator);
+                if (self.last_error) |*old| {
+                    old.deinit(self.backing_allocator);
+                    self.last_error = null;
+                }
                 const suggestion_name = self.findClosestIdentifier(id.name);
+                const expected_repr = try self.backing_allocator.dupe(u8, "defined identifier");
+                errdefer self.backing_allocator.free(expected_repr);
+                const found_repr = try std.fmt.allocPrint(self.backing_allocator, "`{s}`", .{id.name});
+                errdefer self.backing_allocator.free(found_repr);
+                const origin = try std.fmt.allocPrint(self.backing_allocator, "identifier `{s}`", .{id.name});
+                errdefer self.backing_allocator.free(origin);
+                const suggestion = if (suggestion_name) |s|
+                    try std.fmt.allocPrint(self.backing_allocator, "did you mean `{s}`?", .{s})
+                else
+                    null;
                 self.last_error = .{
-                    .expected_repr = try self.allocator.dupe(u8, "defined identifier"),
-                    .found_repr = try std.fmt.allocPrint(self.allocator, "`{s}`", .{id.name}),
-                    .origin = try std.fmt.allocPrint(self.allocator, "identifier `{s}`", .{id.name}),
-                    .suggestion = if (suggestion_name) |s|
-                        try std.fmt.allocPrint(self.allocator, "did you mean `{s}`?", .{s})
-                    else
-                        null,
+                    .expected_repr = expected_repr,
+                    .found_repr = found_repr,
+                    .origin = origin,
+                    .suggestion = suggestion,
                 };
                 return error.UndefinedVariable;
             },
@@ -399,15 +422,21 @@ pub const TypeInferencer = struct {
         const right_ty = try self.inferExpression(bin.right, env);
 
         switch (bin.op) {
-            // Arithmetic operators: both operands must be numeric
+            // Arithmetic operators: both operands must match and be numeric
             .Add, .Sub, .Mul, .Div, .IntDiv, .Mod, .Power,
             .CheckedAdd, .CheckedSub, .CheckedMul, .CheckedDiv,
-            .SaturatingAdd, .SaturatingSub, .SaturatingMul, .SaturatingDiv,
             .ClampAdd, .ClampSub, .ClampMul,
             => {
                 try self.addConstraint(.{ .Equality = .{ .lhs = left_ty, .rhs = right_ty } });
-                // Result type is same as operand type
                 return left_ty;
+            },
+
+            // Saturating (checked-Option) operators return Optional<T>
+            .SaturatingAdd, .SaturatingSub, .SaturatingMul, .SaturatingDiv => {
+                try self.addConstraint(.{ .Equality = .{ .lhs = left_ty, .rhs = right_ty } });
+                const opt_ty = try self.allocator.create(Type);
+                opt_ty.* = Type{ .Optional = left_ty };
+                return opt_ty;
             },
 
             // Comparison operators: operands must match, result is Bool
@@ -463,6 +492,26 @@ pub const TypeInferencer = struct {
                 try self.addConstraint(.{ .Equality = .{ .lhs = operand_ty, .rhs = int_ty } });
                 return int_ty;
             },
+            .Deref => {
+                const resolved = self.resolveType(operand_ty);
+                if (resolved.* == .Reference) return @constCast(resolved.Reference);
+                if (resolved.* == .MutableReference) return @constCast(resolved.MutableReference);
+                const inner = try self.freshTypeVar();
+                const ref_ty = try self.allocator.create(Type);
+                ref_ty.* = Type{ .Reference = inner };
+                try self.addConstraint(.{ .Equality = .{ .lhs = operand_ty, .rhs = ref_ty } });
+                return inner;
+            },
+            .AddressOf, .Borrow => {
+                const ref_ty = try self.allocator.create(Type);
+                ref_ty.* = Type{ .Reference = operand_ty };
+                return ref_ty;
+            },
+            .BorrowMut => {
+                const mref_ty = try self.allocator.create(Type);
+                mref_ty.* = Type{ .MutableReference = operand_ty };
+                return mref_ty;
+            },
             else => return try self.freshTypeVar(),
         }
     }
@@ -478,53 +527,68 @@ pub const TypeInferencer = struct {
         if (resolved_func_ty.* == .Function) {
             // We know the parameter types! Use CHECK mode for arguments
             const func_info = resolved_func_ty.Function;
+            const min_args = func_info.required_params orelse func_info.params.len;
 
-            if (call.args.len != func_info.params.len) {
-                // Record a rich diagnostic the caller can surface. Reuses
-                // the same `last_error` channel used by unify() mismatches
-                // so error reporters see argument-count issues uniformly.
+            if (call.args.len < min_args or call.args.len > func_info.params.len) {
                 const allocator = self.backing_allocator;
-                if (self.last_error) |*old| old.deinit(allocator);
+                if (self.last_error) |*old| {
+                    old.deinit(allocator);
+                    self.last_error = null;
+                }
                 const origin_str = try std.fmt.allocPrint(
                     allocator,
                     "function takes {d} argument(s), called with {d}",
                     .{ func_info.params.len, call.args.len },
                 );
+                errdefer allocator.free(origin_str);
+                const expected_repr = try std.fmt.allocPrint(
+                    allocator,
+                    "{d} argument(s)",
+                    .{func_info.params.len},
+                );
+                errdefer allocator.free(expected_repr);
+                const found_repr = try std.fmt.allocPrint(
+                    allocator,
+                    "{d} argument(s)",
+                    .{call.args.len},
+                );
+                errdefer allocator.free(found_repr);
+                const suggestion = if (call.args.len < min_args)
+                    try allocator.dupe(u8, "too few arguments — add the missing ones")
+                else
+                    try allocator.dupe(u8, "too many arguments — remove the extras");
+                errdefer allocator.free(suggestion);
+
                 self.last_error = .{
-                    .expected_repr = try std.fmt.allocPrint(
-                        allocator,
-                        "{d} argument(s)",
-                        .{func_info.params.len},
-                    ),
-                    .found_repr = try std.fmt.allocPrint(
-                        allocator,
-                        "{d} argument(s)",
-                        .{call.args.len},
-                    ),
+                    .expected_repr = expected_repr,
+                    .found_repr = found_repr,
                     .origin = origin_str,
-                    .suggestion = if (call.args.len < func_info.params.len)
-                        try allocator.dupe(u8, "too few arguments — add the missing ones")
-                    else
-                        try allocator.dupe(u8, "too many arguments — remove the extras"),
+                    .suggestion = suggestion,
                 };
                 return error.ArgumentCountMismatch;
             }
 
-            // CHECK each argument against its expected parameter type. We
-            // use the origin-aware checker so a mismatch can say "argument N
-            // of function call" instead of just "expected X, got Y".
-            for (call.args, func_info.params, 0..) |arg, param_ty, idx| {
+            // CHECK each supplied argument against its expected parameter type.
+            // Heap-allocate `param_ptr` in the inferencer arena so `Substitution.bindings`
+            // never captures a dangling stack address.
+            for (call.args, func_info.params[0..call.args.len], 0..) |arg, param_ty, idx| {
                 var origin_buf: [64]u8 = undefined;
                 const origin = std.fmt.bufPrint(
                     &origin_buf,
                     "function argument #{d}",
                     .{idx + 1},
                 ) catch "function argument";
-                var param_copy = param_ty;
-                try self.checkExpressionWithOrigin(arg, &param_copy, env, origin);
+                const param_ptr = try self.allocator.create(Type);
+                param_ptr.* = param_ty;
+                try self.checkExpressionWithOrigin(arg, param_ptr, env, origin);
             }
 
-            // Return type is known
+            // Async calls produce Future<return_type>.
+            if (func_info.is_async) {
+                const fut_ty = try self.allocator.create(Type);
+                fut_ty.* = Type{ .Future = func_info.return_type };
+                return fut_ty;
+            }
             return @constCast(func_info.return_type);
         } else {
             // Function type is not yet known (still a type variable)
@@ -627,16 +691,16 @@ pub const TypeInferencer = struct {
                         return field_ty;
                     }
                 }
-                // Field not found - return error or fresh type variable
-                return try self.freshTypeVar();
+                // Field not found on a concrete struct: report a type error instead
+                // of silently inventing a fresh TypeVar.
+                return error.TypeMismatch;
             },
             .TypeVar => {
                 // Object type is still unknown - generate fresh type variable
                 return try self.freshTypeVar();
             },
             else => {
-                // Not a struct type - error, but return fresh type variable
-                return try self.freshTypeVar();
+                return error.TypeMismatch;
             },
         }
     }
@@ -690,15 +754,19 @@ pub const TypeInferencer = struct {
             try closure_env.define(param.name, param_ty.*);
         }
 
-        // Infer return type from body
-        const return_ty = if (closure.return_type) |ret_type|
-            // Parse return type annotation
-            try self.parseTypeAnnotation(ret_type)
-        else
+        // Infer or check return type from body (even when return_type is annotated,
+        // still type-check the expression body against the declared return type!).
+        const return_ty = if (closure.return_type) |ret_type| blk: {
+            const declared_ret = try self.parseTypeAnnotation(ret_type);
             switch (closure.body) {
-                .Expression => |body| try self.inferExpression(body, &closure_env),
-                .Block => try self.freshTypeVar(),
-            };
+                .Expression => |body| try self.checkExpressionWithOrigin(body, declared_ret, &closure_env, "closure return type"),
+                .Block => {},
+            }
+            break :blk declared_ret;
+        } else switch (closure.body) {
+            .Expression => |body| try self.inferExpression(body, &closure_env),
+            .Block => try self.freshTypeVar(),
+        };
 
         // Create function type
         const func_ty = try self.allocator.create(Type);
@@ -789,13 +857,15 @@ pub const TypeInferencer = struct {
     }
 
     fn parseNamedType(self: *TypeInferencer, type_ann: []const u8) Type {
-        return if (std.mem.eql(u8, type_ann, "i8"))
+        return if (std.mem.eql(u8, type_ann, "int"))
+            Type.Int
+        else if (std.mem.eql(u8, type_ann, "i8"))
             Type.I8
         else if (std.mem.eql(u8, type_ann, "i16"))
             Type.I16
         else if (std.mem.eql(u8, type_ann, "i32"))
             Type.I32
-        else if (std.mem.eql(u8, type_ann, "i64") or std.mem.eql(u8, type_ann, "int"))
+        else if (std.mem.eql(u8, type_ann, "i64"))
             Type.I64
         else if (std.mem.eql(u8, type_ann, "i128"))
             Type.I128
@@ -809,19 +879,25 @@ pub const TypeInferencer = struct {
             Type.U64
         else if (std.mem.eql(u8, type_ann, "u128"))
             Type.U128
+        else if (std.mem.eql(u8, type_ann, "float"))
+            Type.Float
         else if (std.mem.eql(u8, type_ann, "f32"))
             Type.F32
-        else if (std.mem.eql(u8, type_ann, "f64") or std.mem.eql(u8, type_ann, "float"))
+        else if (std.mem.eql(u8, type_ann, "f64"))
             Type.F64
         else if (std.mem.eql(u8, type_ann, "bool"))
             Type.Bool
-        else if (std.mem.eql(u8, type_ann, "String") or std.mem.eql(u8, type_ann, "str"))
+        else if (std.mem.eql(u8, type_ann, "String") or std.mem.eql(u8, type_ann, "str") or std.mem.eql(u8, type_ann, "string"))
             Type.String
         else if (std.mem.eql(u8, type_ann, "void"))
             Type.Void
         else blk: {
+            if (self.named_type_vars.get(type_ann)) |existing_id| {
+                break :blk Type{ .TypeVar = .{ .id = existing_id, .name = type_ann } };
+            }
             const var_id = self.next_type_var;
             self.next_type_var += 1;
+            self.named_type_vars.put(type_ann, var_id) catch {};
             break :blk Type{ .TypeVar = .{ .id = var_id, .name = type_ann } };
         };
     }
@@ -907,12 +983,61 @@ pub const TypeInferencer = struct {
                 }
                 try self.unify(@constCast(arr1.element_type), @constCast(t2_resolved.Array.element_type));
             },
+            .Optional => |opt1| {
+                if (t2_resolved.* != .Optional) {
+                    try self.recordMismatch(t1_resolved, t2_resolved);
+                    return error.TypeMismatch;
+                }
+                try self.unify(@constCast(opt1), @constCast(t2_resolved.Optional));
+            },
+            .Result => |res1| {
+                if (t2_resolved.* != .Result) {
+                    try self.recordMismatch(t1_resolved, t2_resolved);
+                    return error.TypeMismatch;
+                }
+                try self.unify(@constCast(res1.ok_type), @constCast(t2_resolved.Result.ok_type));
+                try self.unify(@constCast(res1.err_type), @constCast(t2_resolved.Result.err_type));
+            },
+            .Map => |m1| {
+                if (t2_resolved.* != .Map) {
+                    try self.recordMismatch(t1_resolved, t2_resolved);
+                    return error.TypeMismatch;
+                }
+                try self.unify(@constCast(m1.key_type), @constCast(t2_resolved.Map.key_type));
+                try self.unify(@constCast(m1.value_type), @constCast(t2_resolved.Map.value_type));
+            },
+            .Reference => |r1| {
+                if (t2_resolved.* != .Reference) {
+                    try self.recordMismatch(t1_resolved, t2_resolved);
+                    return error.TypeMismatch;
+                }
+                try self.unify(@constCast(r1), @constCast(t2_resolved.Reference));
+            },
+            .MutableReference => |r1| {
+                if (t2_resolved.* != .MutableReference) {
+                    try self.recordMismatch(t1_resolved, t2_resolved);
+                    return error.TypeMismatch;
+                }
+                try self.unify(@constCast(r1), @constCast(t2_resolved.MutableReference));
+            },
+            .Future => |f1| {
+                if (t2_resolved.* != .Future) {
+                    try self.recordMismatch(t1_resolved, t2_resolved);
+                    return error.TypeMismatch;
+                }
+                try self.unify(@constCast(f1), @constCast(t2_resolved.Future));
+            },
             .Function => |func1| {
                 if (t2_resolved.* != .Function) {
                     try self.recordMismatch(t1_resolved, t2_resolved);
                     return error.TypeMismatch;
                 }
                 const func2 = t2_resolved.Function;
+
+                if (func1.requires_unsafe != func2.requires_unsafe or func1.is_async != func2.is_async) {
+                    try self.recordMismatch(t1_resolved, t2_resolved);
+                    return error.TypeMismatch;
+                }
 
                 if (func1.params.len != func2.params.len) {
                     try self.recordMismatch(t1_resolved, t2_resolved);
@@ -1017,6 +1142,14 @@ pub const TypeInferencer = struct {
 
         switch (resolved.*) {
             .Array => |arr| return try self.occursCheck(var_id, @constCast(arr.element_type)),
+            .Optional => |opt| return try self.occursCheck(var_id, @constCast(opt)),
+            .Result => |res| return (try self.occursCheck(var_id, @constCast(res.ok_type))) or
+                (try self.occursCheck(var_id, @constCast(res.err_type))),
+            .Map => |m| return (try self.occursCheck(var_id, @constCast(m.key_type))) or
+                (try self.occursCheck(var_id, @constCast(m.value_type))),
+            .Reference => |r| return try self.occursCheck(var_id, @constCast(r)),
+            .MutableReference => |r| return try self.occursCheck(var_id, @constCast(r)),
+            .Future => |f| return try self.occursCheck(var_id, @constCast(f)),
             .Function => |func| {
                 for (func.params) |param| {
                     var param_copy = param;
@@ -1041,86 +1174,95 @@ pub const TypeInferencer = struct {
         // checking trait satisfaction.
         const resolved_ty = try self.substitution.apply(ty, self.allocator);
 
+        // Query registered trait system implementations first when available.
+        if (self.trait_system) |ts| {
+            const type_name: ?[]const u8 = switch (resolved_ty.*) {
+                .Struct => |s| s.name,
+                .Enum => |e| e.name,
+                .Union => |u| u.name,
+                else => null,
+            };
+            if (type_name) |tn| {
+                if (ts.implementsTrait(tn, trait_name)) return;
+            }
+        }
+
         // Check built-in trait implementations
         switch (resolved_ty.*) {
-            .I8, .I16, .I32, .I64, .I128, .U8, .U16, .U32, .U64, .U128 => {
-                // Integer types implement Copy, Clone, Eq, Ord, Debug
+            .Int, .I8, .I16, .I32, .I64, .I128, .U8, .U16, .U32, .U64, .U128 => {
                 const builtin_traits = &[_][]const u8{ "Copy", "Clone", "Eq", "Ord", "Debug", "Display" };
                 for (builtin_traits) |builtin| {
                     if (std.mem.eql(u8, trait_name, builtin)) return;
                 }
             },
-            .F32, .F64 => {
-                // Float types implement Copy, Clone, Debug (but not Eq/Ord)
+            .Float, .F32, .F64 => {
                 const builtin_traits = &[_][]const u8{ "Copy", "Clone", "Debug", "Display" };
                 for (builtin_traits) |builtin| {
                     if (std.mem.eql(u8, trait_name, builtin)) return;
                 }
             },
             .Bool => {
-                // Bool implements Copy, Clone, Eq, Ord, Debug
                 const builtin_traits = &[_][]const u8{ "Copy", "Clone", "Eq", "Ord", "Debug", "Display" };
                 for (builtin_traits) |builtin| {
                     if (std.mem.eql(u8, trait_name, builtin)) return;
                 }
             },
             .String => {
-                // String implements Clone, Eq, Ord, Debug (but not Copy)
                 const builtin_traits = &[_][]const u8{ "Clone", "Eq", "Ord", "Debug", "Display" };
                 for (builtin_traits) |builtin| {
                     if (std.mem.eql(u8, trait_name, builtin)) return;
                 }
             },
             .TypeVar => {
-                // Type variable - constraint will be checked when resolved
                 return;
             },
-            .Array => {
-                // Arrays implement Clone, Debug, Eq (if element type does)
-                const arr_traits = &[_][]const u8{ "Clone", "Debug", "Display" };
+            .Array => |arr| {
+                const arr_traits = &[_][]const u8{ "Clone", "Debug", "Display", "Eq" };
                 for (arr_traits) |builtin| {
-                    if (std.mem.eql(u8, trait_name, builtin)) return;
+                    if (std.mem.eql(u8, trait_name, builtin)) {
+                        try self.checkTraitBound(@constCast(arr.element_type), trait_name);
+                        return;
+                    }
                 }
             },
-            .Tuple => {
-                // Tuples implement Clone, Debug, Eq (if all element types do)
-                const tuple_traits = &[_][]const u8{ "Clone", "Debug", "Eq" };
+            .Tuple => |tup| {
+                const tuple_traits = &[_][]const u8{ "Copy", "Clone", "Debug", "Eq" };
                 for (tuple_traits) |builtin| {
-                    if (std.mem.eql(u8, trait_name, builtin)) return;
+                    if (std.mem.eql(u8, trait_name, builtin)) {
+                        for (tup.element_types) |elem| {
+                            var elem_copy = elem;
+                            try self.checkTraitBound(&elem_copy, trait_name);
+                        }
+                        return;
+                    }
                 }
             },
-            .Optional => {
-                // Optional implements Clone, Debug
-                const opt_traits = &[_][]const u8{ "Clone", "Debug" };
+            .Optional => |opt| {
+                const opt_traits = &[_][]const u8{ "Copy", "Clone", "Debug", "Eq" };
                 for (opt_traits) |builtin| {
-                    if (std.mem.eql(u8, trait_name, builtin)) return;
+                    if (std.mem.eql(u8, trait_name, builtin)) {
+                        try self.checkTraitBound(@constCast(opt), trait_name);
+                        return;
+                    }
                 }
             },
             .Struct => |s| {
-                // Check if the struct has an explicit trait implementation registered.
-                // Struct names that match common patterns (e.g. "Iterator") get defaults.
                 const struct_default_traits = &[_][]const u8{ "Debug" };
                 for (struct_default_traits) |builtin| {
                     if (std.mem.eql(u8, trait_name, builtin)) return;
                 }
-                // If a struct name itself matches the trait, it trivially satisfies it
-                // (this covers `impl Display for MyType` style registrations).
                 if (std.mem.eql(u8, s.name, trait_name)) return;
             },
             .Enum => |e| {
-                // Enums implement Copy, Clone, Eq, Debug by default
                 const enum_traits = &[_][]const u8{ "Copy", "Clone", "Eq", "Debug", "Display" };
                 for (enum_traits) |builtin| {
                     if (std.mem.eql(u8, trait_name, builtin)) return;
                 }
                 if (std.mem.eql(u8, e.name, trait_name)) return;
             },
-            else => {
-                // Unknown types — not satisfied; fall through to error.
-            },
+            else => {},
         }
 
-        // Trait not implemented - return error
         return error.TraitNotImplemented;
     }
 
@@ -1145,15 +1287,40 @@ pub const TypeInferencer = struct {
         return try subst.apply(scheme.ty, self.allocator);
     }
 
-    /// Generalize a type into a type scheme (let-polymorphism)
+    /// Generalize a type into a type scheme (sound Hindley-Milner let-polymorphism:
+    /// quantifies `FTV(ty) \ FTV(Γ)` so monomorphic outer bindings are never
+    /// spuriously generalized).
     pub fn generalize(self: *TypeInferencer, ty: *Type) !*TypeScheme {
         var free_vars = try self.freeTypeVars(ty);
         defer free_vars.deinit(self.allocator);
 
+        // Compute FTV(Γ) over all schemes currently in `self.type_env`.
+        var env_ftv = std.AutoHashMap(usize, void).init(self.allocator);
+        defer env_ftv.deinit();
+        var env_it = self.type_env.valueIterator();
+        while (env_it.next()) |scheme_ptr| {
+            const scheme = scheme_ptr.*;
+            var s_vars = try self.freeTypeVars(scheme.ty);
+            defer s_vars.deinit(self.allocator);
+            for (s_vars.items) |vid| {
+                if (std.mem.indexOfScalar(usize, scheme.forall, vid) == null) {
+                    try env_ftv.put(vid, {});
+                }
+            }
+        }
+
+        var quantified = std.ArrayList(usize).empty;
+        defer quantified.deinit(self.allocator);
+        for (free_vars.items) |vid| {
+            if (!env_ftv.contains(vid)) {
+                try quantified.append(self.allocator, vid);
+            }
+        }
+
         const scheme = try self.backing_allocator.create(TypeScheme);
         errdefer self.backing_allocator.destroy(scheme);
         scheme.* = .{
-            .forall = try self.backing_allocator.dupe(usize, free_vars.items),
+            .forall = try self.backing_allocator.dupe(usize, quantified.items),
             .ty = ty,
         };
 
@@ -1173,6 +1340,42 @@ pub const TypeInferencer = struct {
                 var elem_vars = try self.freeTypeVars(@constCast(arr.element_type));
                 defer elem_vars.deinit(self.allocator);
                 try self.appendUniqueTypeVars(&vars, elem_vars.items);
+            },
+            .Optional => |opt| {
+                var inner_vars = try self.freeTypeVars(@constCast(opt));
+                defer inner_vars.deinit(self.allocator);
+                try self.appendUniqueTypeVars(&vars, inner_vars.items);
+            },
+            .Result => |res| {
+                var ok_vars = try self.freeTypeVars(@constCast(res.ok_type));
+                defer ok_vars.deinit(self.allocator);
+                try self.appendUniqueTypeVars(&vars, ok_vars.items);
+                var err_vars = try self.freeTypeVars(@constCast(res.err_type));
+                defer err_vars.deinit(self.allocator);
+                try self.appendUniqueTypeVars(&vars, err_vars.items);
+            },
+            .Map => |m| {
+                var key_vars = try self.freeTypeVars(@constCast(m.key_type));
+                defer key_vars.deinit(self.allocator);
+                try self.appendUniqueTypeVars(&vars, key_vars.items);
+                var val_vars = try self.freeTypeVars(@constCast(m.value_type));
+                defer val_vars.deinit(self.allocator);
+                try self.appendUniqueTypeVars(&vars, val_vars.items);
+            },
+            .Reference => |r| {
+                var inner_vars = try self.freeTypeVars(@constCast(r));
+                defer inner_vars.deinit(self.allocator);
+                try self.appendUniqueTypeVars(&vars, inner_vars.items);
+            },
+            .MutableReference => |r| {
+                var inner_vars = try self.freeTypeVars(@constCast(r));
+                defer inner_vars.deinit(self.allocator);
+                try self.appendUniqueTypeVars(&vars, inner_vars.items);
+            },
+            .Future => |f| {
+                var inner_vars = try self.freeTypeVars(@constCast(f));
+                defer inner_vars.deinit(self.allocator);
+                try self.appendUniqueTypeVars(&vars, inner_vars.items);
             },
             .Function => |func| {
                 for (func.params) |param| {
@@ -1282,6 +1485,50 @@ pub const Substitution = struct {
                 result.* = Type{ .Array = .{ .element_type = elem_ty } };
                 return result;
             },
+            .Optional => |opt| {
+                const inner_ty = try self.apply(@constCast(opt), allocator);
+                if (inner_ty == opt) return ty;
+                const result = try allocator.create(Type);
+                result.* = Type{ .Optional = inner_ty };
+                return result;
+            },
+            .Result => |res| {
+                const ok_ty = try self.apply(@constCast(res.ok_type), allocator);
+                const err_ty = try self.apply(@constCast(res.err_type), allocator);
+                if (ok_ty == res.ok_type and err_ty == res.err_type) return ty;
+                const result = try allocator.create(Type);
+                result.* = Type{ .Result = .{ .ok_type = ok_ty, .err_type = err_ty } };
+                return result;
+            },
+            .Map => |m| {
+                const key_ty = try self.apply(@constCast(m.key_type), allocator);
+                const val_ty = try self.apply(@constCast(m.value_type), allocator);
+                if (key_ty == m.key_type and val_ty == m.value_type) return ty;
+                const result = try allocator.create(Type);
+                result.* = Type{ .Map = .{ .key_type = key_ty, .value_type = val_ty } };
+                return result;
+            },
+            .Reference => |r| {
+                const inner_ty = try self.apply(@constCast(r), allocator);
+                if (inner_ty == r) return ty;
+                const result = try allocator.create(Type);
+                result.* = Type{ .Reference = inner_ty };
+                return result;
+            },
+            .MutableReference => |r| {
+                const inner_ty = try self.apply(@constCast(r), allocator);
+                if (inner_ty == r) return ty;
+                const result = try allocator.create(Type);
+                result.* = Type{ .MutableReference = inner_ty };
+                return result;
+            },
+            .Future => |f| {
+                const inner_ty = try self.apply(@constCast(f), allocator);
+                if (inner_ty == f) return ty;
+                const result = try allocator.create(Type);
+                result.* = Type{ .Future = inner_ty };
+                return result;
+            },
             .Function => |func| {
                 var params = std.ArrayList(Type).empty;
                 defer params.deinit(allocator);
@@ -1299,6 +1546,9 @@ pub const Substitution = struct {
                 result.* = Type{ .Function = .{
                     .params = try params.toOwnedSlice(allocator),
                     .return_type = ret_ty,
+                    .required_params = func.required_params,
+                    .requires_unsafe = func.requires_unsafe,
+                    .is_async = func.is_async,
                 } };
                 return result;
             },
