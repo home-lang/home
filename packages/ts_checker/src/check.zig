@@ -131380,6 +131380,9 @@ pub const Checker = struct {
                 // Pick the no-initial-value `reduce` overload before the
                 // callback is contextually typed against the generic one.
                 callee_t = try self.iteratorReduceSignatureForArity(node, callee_t);
+                if (hir_mod.callTypeArgs(self.hir, node).len == 0) {
+                    callee_t = try self.bindReceiverTypeParameters(c.callee, callee_t);
+                }
                 const args = hir_mod.callArgs(self.hir, node);
                 // `Array.of` / `Array.from` are generic: their result, and
                 // the contextual type of a `from` callback, come from the
@@ -131983,6 +131986,9 @@ pub const Checker = struct {
                         if (member_sigs.items.len == 1) {
                             const bound_receiver = (try self.memberCallReceiverType(c.callee)) orelse receiver_t;
                             effective_callee_t = try self.substitutePolymorphicThisForReceiver(member_sigs.items[0], bound_receiver);
+                            if (type_arg_nodes.len == 0) {
+                                effective_callee_t = try self.bindReceiverTypeParameters(c.callee, effective_callee_t);
+                            }
                             recovered_declared_signature = true;
                             // For optional-chain calls (`o.b?.()`) or strict-null
                             // member calls the collected member signature can be
@@ -149104,10 +149110,101 @@ pub const Checker = struct {
         return false;
     }
 
-    fn checkMethodThisCompatibility(self: *Checker, call_node: NodeId, callee: NodeId, callee_t: TypeId) CheckError!void {
+    /// Infer a method's own type parameters from the receiver its `this`
+    /// parameter describes, as in `static create<U>(this: new () => U): U`.
+    /// tsgo collects this candidate before any argument, so bind it before
+    /// callbacks are contextually typed. Parameters that `this` does not
+    /// mention stay generic and are inferred from the arguments.
+    fn bindReceiverTypeParameters(self: *Checker, callee: NodeId, callee_t: TypeId) CheckError!TypeId {
+        if (!self.interner.isSignature(callee_t)) return callee_t;
+        const this_t = self.signatureThisParam(callee_t) orelse return callee_t;
+        const recorded = self.generic_signature_params.get(callee_t) orelse return callee_t;
+        const object = switch (self.hir.kindOf(callee)) {
+            .member_access => hir_mod.memberOf(self.hir, callee).object,
+            .element_access => hir_mod.elementOf(self.hir, callee).object,
+            else => return callee_t,
+        };
+        const params = try self.gpa.dupe(TypeId, recorded);
+        defer self.gpa.free(params);
+        // Inside its own declaration `Box<E>` is a recursive placeholder, whose
+        // type arguments are recorded beside it instead of in its members.
+        const this_args = try self.gpa.dupe(TypeId, self.alias_type_args.get(this_t) orelse &.{});
+        defer self.gpa.free(this_args);
+        for (params) |param| {
+            if (self.typeContainsInferenceTarget(this_t, param, 0)) break;
+            for (this_args) |arg| {
+                if (self.typeContainsInferenceTarget(arg, param, 0)) break;
+            } else continue;
+            break;
+        } else return callee_t;
+
+        var receiver_t = self.hir.typeOf(object);
+        if (self.hir.kindOf(callee) == .member_access) {
+            if (try self.staticClassMemberAccess(object, hir_mod.memberOf(self.hir, callee).name)) |static_access| {
+                receiver_t = static_access.receiver_t;
+            }
+        }
+        if (receiver_t == types.Primitive.none) receiver_t = try self.checkExpression(object);
+
+        var inferred: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+        defer inferred.deinit(self.gpa);
+        const this_name = if (this_args.len != 0) try self.genericInstanceBaseName(this_t) else null;
+        const receiver_args = try self.gpa.dupe(TypeId, self.alias_type_args.get(receiver_t) orelse &.{});
+        defer self.gpa.free(receiver_args);
+        if (this_name != null and receiver_args.len == this_args.len and
+            try self.genericInstanceBaseName(receiver_t) == this_name)
+        {
+            for (this_args, receiver_args) |target, source| try self.inferFromPair(target, source, &inferred);
+        } else if (!try self.inferFromConstructSignatureArgument(this_t, receiver_t, &inferred)) {
+            try self.inferFromPair(this_t, receiver_t, &inferred);
+        }
+        var subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+        defer subs.deinit(self.gpa);
+        for (params) |param| {
+            const candidate = inferred.get(param) orelse continue;
+            try subs.put(self.gpa, param, candidate);
+            const raw_constraint = self.typeParameterConstraint(param) orelse continue;
+            if (raw_constraint == types.Primitive.none or raw_constraint == types.Primitive.unknown or
+                self.typeIsAnyLike(raw_constraint)) continue;
+            const constraint = try self.substituteType(raw_constraint, &subs);
+            if (!try self.genericConstraintAssignable(candidate, constraint)) try subs.put(self.gpa, param, constraint);
+        }
+        if (subs.count() == 0) return callee_t;
+        const bound = try self.substituteType(callee_t, &subs);
+        if (bound == callee_t) return bound;
+        // Substitution cannot expand the placeholder, so instantiate the
+        // completed declaration for the bound `this` parameter.
+        const name = this_name orelse return bound;
+        const info = self.generic_aliases.get(name) orelse return bound;
+        if (info.params.len != this_args.len) return bound;
+        var instance_subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+        defer instance_subs.deinit(self.gpa);
+        for (this_args, info.params) |*arg, param| {
+            arg.* = try self.substituteType(arg.*, &subs);
+            try instance_subs.put(self.gpa, param, arg.*);
+        }
+        const instance = try self.substituteType(info.body, &instance_subs);
+        if (instance != info.body) try self.registerAliasDisplayNameInner(instance, name, this_args, true);
+        try self.signature_this_params.put(self.gpa, bound, instance);
+        return bound;
+    }
+
+    fn checkMethodThisCompatibility(self: *Checker, call_node: NodeId, callee: NodeId, declared_callee_t: TypeId) CheckError!void {
         if (self.diagnosticExists(call_node, TsCodes.this_context_not_assignable)) return;
         if (self.hir.kindOf(callee) != .member_access) return;
         const m = hir_mod.memberOf(self.hir, callee);
+        // Explicit type arguments also instantiate the `this` parameter. A
+        // wrong count is reported by the call's own signature resolution.
+        const type_arg_nodes = hir_mod.callTypeArgs(self.hir, call_node);
+        var callee_t = declared_callee_t;
+        if (type_arg_nodes.len != 0 and self.interner.isSignature(callee_t) and self.signatureThisParam(callee_t) != null) {
+            if (self.generic_signature_params.get(callee_t)) |params| {
+                if (self.typeArgumentCountMatches(params, type_arg_nodes.len)) {
+                    var used_explicit_type_args = false;
+                    callee_t = try self.instantiateSignatureWithExplicitTypeArgsUnchecked(call_node, callee_t, type_arg_nodes, &used_explicit_type_args);
+                }
+            }
+        }
         const receiver_t = if (try self.staticClassMemberAccess(m.object, m.name)) |static_access|
             static_access.receiver_t
         else if (self.hir.typeOf(m.object) != types.Primitive.none)
@@ -230709,6 +230806,32 @@ test "checker: an unknown typeof name narrows to the object members" {
     try s.checker.checkSourceFile(s.root);
     try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.type_not_assignable));
     try T.expectEqual(@as(usize, 3), checkerCountCode(s, TsCodes.no_overlap_comparison));
+}
+
+test "checker: a method infers its type parameters from an explicit this parameter" {
+    const s = try newSetup(
+        \\class Model { static create<U>(this: new () => U): U { return new this(); } static pick<U, K extends keyof U>(this: new () => U, k: K): U[K] { return new this()[k]; } id = 1; }
+        \\class User extends Model { name = "n"; }
+        \\class Strict extends Model { constructor(x: number) { super(); } }
+        \\User.create().name.length; User.pick("name").length;
+        \\const wrong: string = User.create();
+        \\User.pick("nope");
+        \\Strict.create();
+        \\class Box<T> { constructor(public v: T) {} open<E>(this: Box<E>): E { return this.v; } tap<S extends this>(this: S, f: (s: S) => void): S { f(this); return this; } }
+        \\const box = new Box(1); const n: number = box.open(); box.tap(b => b.v.toFixed()).v.toFixed();
+        \\const text: string = box.open();
+        \\const o = { n: 2, wrap<T extends { n: number }, R>(this: T, f: (t: T) => R): R { return f(this); } };
+        \\o.wrap(t => t.n.toFixed()).length;
+        \\o.wrap(t => t.zip);
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 2), checkerCountCode(s, TsCodes.type_not_assignable));
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.argument_type_mismatch));
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.this_context_not_assignable));
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.property_does_not_exist));
+    try T.expectEqual(@as(usize, 5), s.checker.diagnostics.items.len);
 }
 
 test "checker: loose typeof branch vars retain flow types and hoist scope" {
