@@ -2707,6 +2707,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         O_RDONLY: 0, O_WRONLY: 1, O_RDWR: 2, O_CREAT: 0x0200, O_EXCL: 0x0800,
         O_NOCTTY: 0x20000, O_TRUNC: 0x0400, O_APPEND: 0x0008, O_DIRECTORY: 0x100000,
         O_NOFOLLOW: 0x0100, O_SYNC: 0x0080, O_DSYNC: 0x400000, O_SYMLINK: 0x200000, O_NONBLOCK: 0x0004,
+        ...(globalThis.process && globalThis.process.platform === 'linux' ? { O_NOATIME: 0x40000 } : {}),
         S_IFMT: 0o170000, S_IFREG: 0o100000, S_IFDIR: 0o040000, S_IFCHR: 0o020000,
         S_IFBLK: 0o060000, S_IFIFO: 0o010000, S_IFLNK: 0o120000, S_IFSOCK: 0o140000,
         S_IRWXU: 0o700, S_IRUSR: 0o400, S_IWUSR: 0o200, S_IXUSR: 0o100,
@@ -7708,6 +7709,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             finalCode = Number(storedExitCode) || 0;
           }
         }
+        if (typeof globalThis.process.reallyExit === 'function') {
+          return globalThis.process.reallyExit(finalCode & 255);
+        }
         return origProcessExit(finalCode & 255);
       };
     }
@@ -8780,10 +8784,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     class ClusterWorker extends EventEmitter {
       constructor(options = {}) {
         super();
-        this.id = options.id || 0;
-        this.process = options.process || null;
+        const opts = options && typeof options === 'object' ? options : {};
+        this.id = opts.id || 0;
+        this.process = opts.process;
         this.exitedAfterDisconnect = undefined;
-        this._state = 'none';
+        this._state = opts.state || 'none';
       }
       get state() {
         return this._state;
@@ -8859,7 +8864,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
     }
 
-    clusterMod.Worker = ClusterWorker;
+    function ClusterWorkerCtor(options) {
+      if (!(this instanceof ClusterWorkerCtor)) return new ClusterWorkerCtor(options);
+      return Reflect.construct(ClusterWorker, arguments, new.target || ClusterWorkerCtor);
+    }
+    ClusterWorkerCtor.prototype = ClusterWorker.prototype;
+    Object.setPrototypeOf(ClusterWorkerCtor, ClusterWorker);
+    ClusterWorker.prototype.constructor = ClusterWorkerCtor;
+    clusterMod.Worker = ClusterWorkerCtor;
     clusterMod.SCHED_NONE = 1;
     clusterMod.SCHED_RR = 2;
     const envSched = globalThis.process && globalThis.process.env ? globalThis.process.env.NODE_CLUSTER_SCHED_POLICY : undefined;
@@ -18487,6 +18499,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       O_RDONLY: 0, O_WRONLY: 1, O_RDWR: 2, O_CREAT: 512, O_EXCL: 2048,
       O_NOCTTY: 131072, O_TRUNC: 1024, O_APPEND: 8, O_DIRECTORY: 1048576,
       O_NOFOLLOW: 256, O_SYNC: 128, O_DSYNC: 4194304, O_SYMLINK: 2097152, O_NONBLOCK: 4,
+      ...(globalThis.process && globalThis.process.platform === 'linux' ? { O_NOATIME: 0x40000 } : {}),
     };
     if (!fsV.constants || Object.isFrozen(fsV.constants)) {
       fsV.constants = Object.freeze(Object.assign({}, extraFsConsts, fsV.constants || {}));
