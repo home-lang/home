@@ -27323,25 +27323,33 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const avail = Math.min(this.remoteWindowSize, this.session.remoteWindowSize);
           if (avail <= 0) return false; // Flow-controlled! Wait for WINDOW_UPDATE (#422)
           const limit = Math.min(avail, maxFrame);
-          const item = this._pendingWrites[0];
-          let slice;
-          let doneCb = null;
-          if (item.buf.length <= limit) {
-            slice = item.buf;
-            this._pendingWrites.shift();
-            if (typeof item.cb === 'function') doneCb = item.cb;
-          } else {
-            slice = item.buf.subarray(0, limit);
-            item.buf = item.buf.subarray(limit);
+          const parts = [];
+          const doneCbs = [];
+          let takeTotal = 0;
+          while (this._pendingWrites.length > 0 && takeTotal < limit) {
+            const item = this._pendingWrites[0];
+            const rem = limit - takeTotal;
+            if (item.buf.length <= rem) {
+              parts.push(item.buf);
+              takeTotal += item.buf.length;
+              this._pendingWrites.shift();
+              if (typeof item.cb === 'function') doneCbs.push(item.cb);
+            } else {
+              parts.push(item.buf.subarray(0, rem));
+              item.buf = item.buf.subarray(rem);
+              takeTotal += rem;
+            }
           }
-          const takeTotal = slice.length;
+          const slice = parts.length === 1 ? parts[0] : Buffer.concat(parts, takeTotal);
           this._bufferedBytes = Math.max(0, this._bufferedBytes - takeTotal);
           const isFinal = this._endRequested && this._pendingWrites.length === 0 && !this._waitForTrailers;
           this.remoteWindowSize -= takeTotal;
           this.session.remoteWindowSize -= takeTotal;
           this._bytesWritten += takeTotal;
           this.session._sendFrame(FRAME_DATA, isFinal ? FLAG_END_STREAM : 0, this.id, slice);
-          if (doneCb) queueMicrotask(doneCb);
+          if (doneCbs.length > 0) {
+            queueMicrotask(() => { for (let ci = 0; ci < doneCbs.length; ci++) doneCbs[ci](); });
+          }
           if (isFinal) {
             this._sentEndData = true;
             if (!this._finishEmitted) {
@@ -27439,11 +27447,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             timeToFirstHeader: this._firstHeaderTime ? (this._firstHeaderTime - this._startTime) : 0,
           });
           this._publishDcClose();
+          if (this.session && typeof this.session._debugNative === 'function') {
+            const role = this.session.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_SERVER ? 'server' : 'client';
+            const pid = (globalThis.process && globalThis.process.pid) || 0;
+            this.session._debugNative(`HttpStream ${this.id} (${pid}) [Http2Session ${role} (${pid})] closed with code ${this.rstCode || 0}`);
+            if (role === 'server') {
+              this.session._debugNative(`HttpStream ${this.id} (${pid}) [Http2Session server (${pid})] tearing down stream`);
+            }
+          }
           queueMicrotask(() => { this._closeEmitted = true; this.emit('close'); });
           if (this.session && this.session._closing && this.session._streams.size === 0) {
-            const rawSock = this.session._rawSocket || this.session.socket;
-            if (rawSock && !rawSock.destroyed) rawSock.end();
-            this.session._finalizeSession();
+            this.session._finishClosing();
           }
         }
       }
@@ -27644,6 +27658,24 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._windowUpdatesSent = 0;
         activeH2Sessions.add(this);
 
+        const pid = (globalThis.process && globalThis.process.pid) || 0;
+        const h2DebugEnv = globalThis.process && globalThis.process.env ? globalThis.process.env.NODE_DEBUG : '';
+        const h2NativeDebugEnv = globalThis.process && globalThis.process.env ? globalThis.process.env.NODE_DEBUG_NATIVE : '';
+        if (!Http2Session._warnedDebug && typeof h2DebugEnv === 'string' && h2DebugEnv.split(/[,\s]+/).some((t) => t.toLowerCase() === 'http2')) {
+          Http2Session._warnedDebug = true;
+          if (globalThis.process && typeof globalThis.process.emitWarning === 'function') {
+            globalThis.process.emitWarning(
+              "Setting the NODE_DEBUG environment variable to 'http2' can expose sensitive data (such as passwords, tokens and authentication headers) in the resulting log.",
+              'SecurityWarning'
+            );
+          }
+        }
+        this._hasNativeDebug = typeof h2NativeDebugEnv === 'string' && h2NativeDebugEnv.split(/[,\s]+/).some((t) => t.toLowerCase() === 'http2');
+        this._debugNative = (line) => {
+          if (this._hasNativeDebug && globalThis.process && globalThis.process.stderr && typeof globalThis.process.stderr.write === 'function') {
+            globalThis.process.stderr.write(line + '\n');
+          }
+        };
         const initSettingsPayload = this._explicitSettings
           ? getPackedSettings(this._explicitSettings)
           : Buffer.alloc(0);
@@ -28013,7 +28045,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             this._invalidFrames = 0;
           }
           const stream = this._streams.get(streamId);
-          if (stream) stream._onRemoteData(payload, isEnd);
+          if (stream) {
+            if (this._hasNativeDebug) {
+              const role = this.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_SERVER ? 'server' : 'client';
+              const pid = (globalThis.process && globalThis.process.pid) || 0;
+              this._debugNative(`Http2Session ${role} (${pid}) handling data frame for stream ${streamId}`);
+              if (!stream._debugReadStarted) {
+                stream._debugReadStarted = true;
+                this._debugNative(`HttpStream ${streamId} (${pid}) [Http2Session ${role} (${pid})] reading starting`);
+              }
+            }
+            stream._onRemoteData(payload, isEnd);
+          }
           return;
         }
         if (type === FRAME_RST_STREAM) {
@@ -28552,6 +28595,41 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (extra.length > 0) extra.copy(buf, 8);
         this._sendFrame(FRAME_GOAWAY, 0, 0, buf);
       }
+      _finishClosing() {
+        if (this.destroyed) return;
+        const doCloseSocket = () => {
+          if (this.destroyed) return;
+          if (this._rawSocket && !this._rawSocket.destroyed) this._rawSocket.end();
+          this._finalizeSession();
+        };
+        const needSettingsAck = this._pendingSettingsAckCount > 0 && this.listenerCount('localSettings') > 0;
+        const needGoaway = this.listenerCount('goaway') > 0 && !this._goawayReceived;
+        if ((needSettingsAck || needGoaway) && this._rawSocket && !this._rawSocket.destroyed) {
+          if (this._closingWaitActive) return;
+          this._closingWaitActive = true;
+          let settled = false;
+          const checkDone = () => {
+            if (settled) return;
+            const stillSettings = this._pendingSettingsAckCount > 0 && this.listenerCount('localSettings') > 0;
+            const stillGoaway = this.listenerCount('goaway') > 0 && !this._goawayReceived;
+            if (!stillSettings && !stillGoaway) doneWait();
+          };
+          const doneWait = () => {
+            if (settled) return;
+            settled = true;
+            this._closingWaitActive = false;
+            this.removeListener('localSettings', checkDone);
+            this.removeListener('goaway', checkDone);
+            doCloseSocket();
+          };
+          this.on('localSettings', checkDone);
+          this.on('goaway', checkDone);
+          const t = setTimeout(doneWait, 150);
+          if (t && typeof t.unref === 'function') t.unref();
+          return;
+        }
+        doCloseSocket();
+      }
       close(cb) {
         if (typeof cb === 'function') this.once('close', cb);
         if (this.closed) return;
@@ -28561,31 +28639,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (this.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_SERVER && this._rawSocket && !this._rawSocket.destroyed && !this._goawaySent) {
           try { this.goaway(HTTP2_CONSTANTS.NGHTTP2_NO_ERROR); } catch {}
         }
-        const doCloseSocket = () => {
-          if (this.destroyed) return;
-          if (this._rawSocket && !this._rawSocket.destroyed) this._rawSocket.end();
-          this._finalizeSession();
-        };
-        const finishNow = () => {
-          if (this.destroyed) return;
-          if (this._pendingSettingsAckCount > 0 && this._rawSocket && !this._rawSocket.destroyed && this.listenerCount('localSettings') > 0) {
-            let settled = false;
-            const doneWait = () => {
-              if (settled) return;
-              settled = true;
-              this.removeListener('localSettings', onAck);
-              doCloseSocket();
-            };
-            const onAck = () => {
-              if (this._pendingSettingsAckCount <= 0) doneWait();
-            };
-            this.on('localSettings', onAck);
-            const t = setTimeout(doneWait, 150);
-            if (t && typeof t.unref === 'function') t.unref();
-            return;
-          }
-          doCloseSocket();
-        };
+        const finishNow = () => this._finishClosing();
         if (this._streams.size === 0) {
           if (this._processingFrames) {
             if (typeof setImmediate === 'function') setImmediate(finishNow);
@@ -29527,8 +29581,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (this.destroyed) return false;
         if (this.writableEnded) {
           const err = nodeErr('ERR_STREAM_WRITE_AFTER_END', 'write after end');
-          if (typeof cb === 'function') setTimeout(() => cb(err), 5);
-          else setTimeout(() => this.emit('error', err), 5);
+          if (typeof cb === 'function') setTimeout(() => cb(err), 25);
+          else setTimeout(() => this.emit('error', err), 25);
           return false;
         }
         if (this.stream.closed || this.stream.destroyed) {
@@ -31262,6 +31316,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
   // Ensure process.stdout and process.stderr expose EventEmitter and stream lifecycle methods in compat mode.
   if (typeof process !== 'undefined' && process && typeof EventEmitter === 'function') {
+    if (!Object.prototype.hasOwnProperty.call(process, Symbol.toStringTag)) {
+      try { Object.defineProperty(process, Symbol.toStringTag, { value: 'process', configurable: true }); } catch {}
+    }
     const WritableCtor = builtins.stream && typeof builtins.stream.Writable === 'function' ? builtins.stream.Writable : null;
     if (WritableCtor && !WritableCtor.__homeStdioHasInstancePatched) {
       WritableCtor.__homeStdioHasInstancePatched = true;

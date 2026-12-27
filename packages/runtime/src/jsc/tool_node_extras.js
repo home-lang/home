@@ -1255,7 +1255,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     const TransformCtor = builtins.stream && builtins.stream.Transform;
     const algId = ALG_MAP[norm];
     if (!algId) {
-      const err = new Error(`Digest method not supported: ${algorithm}`);
+      const err = new Error('Digest method not supported');
       err.code = 'ERR_CRYPTO_HASH_UNKNOWN';
       throw err;
     }
