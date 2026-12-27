@@ -3453,9 +3453,17 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       asymmetricKeySize: Math.ceil(modulusLength / 8),
       asymmetricKeyDetails: { modulusLength, publicExponent },
       _rsa: rsa,
-      export(opts = {}) {
+      export(opts) {
+        if (opts === null || typeof opts !== 'object') {
+          argError('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${cryptoRecv(opts)}`);
+        }
         const format = opts.format || 'pem';
         if (format === 'jwk') {
+          if (opts.passphrase !== undefined || opts.cipher !== undefined) {
+            const e = new Error('The selected key encoding jwk does not support encryption.');
+            e.code = 'ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS';
+            throw e;
+          }
           const jwk = { kty: 'RSA', n: hexToB64Url(rsa.n), e: hexToB64Url(rsa.e) };
           if (type === 'private') {
             jwk.d = hexToB64Url(rsa.d);
@@ -5033,7 +5041,26 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       return obj;
     }
     checkHost(name, options) {
-      if (typeof name !== 'string' || !name) return undefined;
+      if (typeof name !== 'string') argError('ERR_INVALID_ARG_TYPE', `The "name" argument must be of type string.${cryptoRecv(name)}`);
+      if (name.includes('\x00')) {
+        const e = new TypeError('The argument \'name\' must be a string without null bytes.');
+        e.code = 'ERR_INVALID_ARG_VALUE';
+        throw e;
+      }
+      if (options !== undefined) {
+        if (options === null || typeof options !== 'object') {
+          argError('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${cryptoRecv(options)}`);
+        }
+        if (options.subject !== undefined && typeof options.subject !== 'string') {
+          argError('ERR_INVALID_ARG_TYPE', `The "options.subject" property must be of type string.${cryptoRecv(options.subject)}`);
+        }
+        for (const flag of ['wildcards', 'partialWildcards', 'multiLabelWildcards', 'singleLabelSubdomains']) {
+          if (options[flag] !== undefined && typeof options[flag] !== 'boolean') {
+            argError('ERR_INVALID_ARG_TYPE', `The "options.${flag}" property must be of type boolean.${cryptoRecv(options[flag])}`);
+          }
+        }
+      }
+      if (!name) return undefined;
       const allowWildcards = !options || options.wildcards !== false;
       const subjectMode = (options && options.subject) || 'default';
       if (this._sanDns.length > 0) {
@@ -5050,7 +5077,13 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       return undefined;
     }
     checkIP(ip) {
-      if (typeof ip !== 'string' || !ip) return undefined;
+      if (typeof ip !== 'string') argError('ERR_INVALID_ARG_TYPE', `The "ip" argument must be of type string.${cryptoRecv(ip)}`);
+      if (ip.includes('\x00') || ip.startsWith('[') || ip.endsWith(']')) {
+        const e = new TypeError(`The argument 'ip' is invalid. Received '${ip}'`);
+        e.code = 'ERR_INVALID_ARG_VALUE';
+        throw e;
+      }
+      if (!ip) return undefined;
       const target = x509NormalizeIp(ip);
       for (const candidate of this._sanIps) {
         if (x509NormalizeIp(candidate) === target) return candidate;
@@ -5058,7 +5091,21 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       return undefined;
     }
     checkEmail(email, options) {
-      if (typeof email !== 'string' || !email) return undefined;
+      if (typeof email !== 'string') argError('ERR_INVALID_ARG_TYPE', `The "email" argument must be of type string.${cryptoRecv(email)}`);
+      if (email.includes('\x00')) {
+        const e = new TypeError('The argument \'email\' must be a string without null bytes.');
+        e.code = 'ERR_INVALID_ARG_VALUE';
+        throw e;
+      }
+      if (options !== undefined) {
+        if (options === null || typeof options !== 'object') {
+          argError('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${cryptoRecv(options)}`);
+        }
+        if (options.subject !== undefined && typeof options.subject !== 'string') {
+          argError('ERR_INVALID_ARG_TYPE', `The "options.subject" property must be of type string.${cryptoRecv(options.subject)}`);
+        }
+      }
+      if (!email) return undefined;
       const target = email.toLowerCase();
       const subjectMode = (options && options.subject) || 'default';
       if (this._sanEmails.length > 0) {
@@ -5083,8 +5130,13 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       return true;
     }
     checkPrivateKey(privateKey) {
-      if (!(privateKey instanceof KeyObject) || privateKey.type !== 'private') {
-        argError('ERR_INVALID_ARG_TYPE', 'The "privateKey" argument must be a private KeyObject.');
+      if (!(privateKey instanceof KeyObject)) {
+        argError('ERR_INVALID_ARG_TYPE', 'The "privateKey" argument must be an instance of KeyObject.');
+      }
+      if (privateKey.type !== 'private') {
+        const e = new TypeError('The argument \'privateKey\' must be a private key.');
+        e.code = 'ERR_INVALID_ARG_VALUE';
+        throw e;
       }
       try {
         const derivedPub = cryptoApi.createPublicKey(privateKey);
@@ -5095,8 +5147,13 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       }
     }
     verify(publicKey) {
-      if (!(publicKey instanceof KeyObject) || publicKey.type !== 'public') {
-        argError('ERR_INVALID_ARG_TYPE', 'The "publicKey" argument must be a public KeyObject.');
+      if (!(publicKey instanceof KeyObject)) {
+        argError('ERR_INVALID_ARG_TYPE', 'The "publicKey" argument must be an instance of KeyObject.');
+      }
+      if (publicKey.type !== 'public') {
+        const e = new TypeError('The argument \'publicKey\' must be a public key.');
+        e.code = 'ERR_INVALID_ARG_VALUE';
+        throw e;
       }
       const oidHashMap = {
         '1.2.840.113549.1.1.5': 'sha1',
@@ -5350,9 +5407,17 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       asymmetricKeyType: 'ec',
       asymmetricKeyDetails: { namedCurve: curve.namedCurve },
       _ec: { curve, priv, pub },
-      export(opts = {}) {
+      export(opts) {
+        if (opts === null || typeof opts !== 'object') {
+          argError('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${cryptoRecv(opts)}`);
+        }
         const format = opts.format || 'pem';
         if (format === 'jwk') {
+          if (opts.passphrase !== undefined || opts.cipher !== undefined) {
+            const e = new Error('The selected key encoding jwk does not support encryption.');
+            e.code = 'ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS';
+            throw e;
+          }
           if (!pub || pub.byteLength !== 1 + 2 * curve.coordLen || pub[0] !== 0x04) {
             throw new Error('EC public key point unavailable for JWK export');
           }
@@ -5449,9 +5514,17 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       asymmetricKeyType: 'ed25519',
       asymmetricKeyDetails: {},
       _ed25519Raw: raw,
-      export(opts = {}) {
+      export(opts) {
+        if (opts === null || typeof opts !== 'object') {
+          argError('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${cryptoRecv(opts)}`);
+        }
         const format = opts.format || 'pem';
         if (format === 'jwk') {
+          if (opts.passphrase !== undefined || opts.cipher !== undefined) {
+            const e = new Error('The selected key encoding jwk does not support encryption.');
+            e.code = 'ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS';
+            throw e;
+          }
           const pub = type === 'public'
             ? raw
             : (typeof nativeEd25519 === 'function' ? nativeEd25519(1, raw) : null);
@@ -5485,9 +5558,17 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       asymmetricKeyType: 'x25519',
       asymmetricKeyDetails: {},
       _x25519Raw: raw,
-      export(opts = {}) {
+      export(opts) {
+        if (opts === null || typeof opts !== 'object') {
+          argError('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${cryptoRecv(opts)}`);
+        }
         const format = opts.format || 'pem';
         if (format === 'jwk') {
+          if (opts.passphrase !== undefined || opts.cipher !== undefined) {
+            const e = new Error('The selected key encoding jwk does not support encryption.');
+            e.code = 'ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS';
+            throw e;
+          }
           const pub = type === 'public'
             ? raw
             : (typeof nativeX25519 === 'function' ? nativeX25519(1, raw) : null);

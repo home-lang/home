@@ -8661,26 +8661,53 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       const emitKeys = (str) => {
         for (let i = 0; i < str.length; i++) {
-          const ch = str[i];
-          const code = ch.charCodeAt(0);
-          let key = { sequence: ch, name: undefined, ctrl: false, meta: false, shift: false };
-          if (ch === '\r') key.name = 'return';
-          else if (ch === '\n') key.name = 'enter';
-          else if (ch === '\t') key.name = 'tab';
-          else if (ch === '\b' || ch === '\x7f') key.name = 'backspace';
-          else if (ch === '\x1b') {
+          let ch = str[i];
+          let seq = ch;
+          let meta = false;
+          if (ch === '\x1b') {
             if (i + 2 < str.length && str[i + 1] === '[') {
               const codeCh = str[i + 2];
               const arrows = { A: 'up', B: 'down', C: 'right', D: 'left', H: 'home', F: 'end' };
               if (arrows[codeCh]) {
-                key = { sequence: str.slice(i, i + 3), name: arrows[codeCh], code: '[' + codeCh, ctrl: false, meta: false, shift: false };
+                const key = { sequence: str.slice(i, i + 3), name: arrows[codeCh], code: '[' + codeCh, ctrl: false, meta: false, shift: false };
                 i += 2;
                 stream.emit('keypress', undefined, key);
                 continue;
               }
             }
-            key.name = 'escape';
-          } else if (code <= 26) {
+            if (i + 1 < str.length) {
+              let escEnd = i;
+              while (escEnd + 1 < str.length && str[escEnd + 1] === '\x1b' && escEnd - i < 2) escEnd++;
+              if (escEnd - i === 2 && str[escEnd] === '\x1b') {
+                const key = { sequence: '\x1b\x1b\x1b', name: 'escape', ctrl: false, meta: true, shift: false };
+                i = escEnd;
+                stream.emit('keypress', undefined, key);
+                continue;
+              }
+              if (escEnd + 1 < str.length && str[escEnd + 1] !== '[' && str[escEnd + 1] !== 'O') {
+                meta = true;
+                const nextCh = str[escEnd + 1];
+                seq = str.slice(i, escEnd + 2);
+                ch = nextCh;
+                i = escEnd + 1;
+              } else {
+                const key = { sequence: str.slice(i, escEnd + 1), name: 'escape', ctrl: false, meta: escEnd > i, shift: false };
+                i = escEnd;
+                stream.emit('keypress', undefined, key);
+                continue;
+              }
+            } else {
+              stream.emit('keypress', undefined, { sequence: '\x1b', name: 'escape', ctrl: false, meta: false, shift: false });
+              continue;
+            }
+          }
+          const code = ch.charCodeAt(0);
+          let key = { sequence: seq, name: undefined, ctrl: false, meta, shift: false };
+          if (ch === '\r') key.name = 'return';
+          else if (ch === '\n') key.name = 'enter';
+          else if (ch === '\t') key.name = 'tab';
+          else if (ch === '\b' || ch === '\x7f') key.name = 'backspace';
+          else if (code <= 26) {
             key.ctrl = true;
             key.name = String.fromCharCode(code + 96);
           } else if (ch === ' ') {
@@ -8691,7 +8718,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           } else if (code >= 97 && code <= 122) {
             key.name = ch;
           }
-          stream.emit('keypress', ch, key);
+          stream.emit('keypress', meta ? undefined : ch, key);
         }
       };
       stream.on('data', (chunk) => {
