@@ -8287,6 +8287,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (typeof cp.exec === 'function' && !cp.exec[promisifyCustom]) {
       const origExec = cp.exec;
       cp.exec = function execCompat(command, optsOrCb, maybeCb) {
+        if (typeof command !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "command" argument must be of type string.', TypeError);
+        }
+        if (command.includes('\0')) {
+          throw nodeErr('ERR_INVALID_ARG_VALUE', 'The argument \'command\' must be a string without null bytes.', TypeError);
+        }
         const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
         const opts = typeof optsOrCb === 'function' ? {} : Object.assign({}, optsOrCb || {});
         if (opts.env === undefined && globalThis.process && globalThis.process.env) opts.env = Object.assign({}, globalThis.process.env);

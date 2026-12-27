@@ -2993,7 +2993,16 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     },
     validateHeaderName,
     validateHeaderValue,
+    isValidHeaderName: checkIsHttpToken,
+    isValidHeaderValue(val) {
+      return typeof val === 'string' && !hasInvalidHeaderChar(val);
+    },
   };
+  if (builtins.http && typeof builtins.http === 'object') {
+    for (const k of Object.keys(builtins.http)) {
+      if (!(k in httpMod)) httpMod[k] = builtins.http[k];
+    }
+  }
 
   builtins.http = httpMod;
   builtins['node:http'] = httpMod;

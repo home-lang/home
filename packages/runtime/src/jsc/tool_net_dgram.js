@@ -2006,8 +2006,8 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
     if (builtins['node:net']) builtins['node:net'].SocketAddress = SocketAddress;
   }
 
-  // Augment node:net with BlockList (IPv4/IPv6 address, range, and CIDR subnet matching)
-  if (builtins.net && typeof builtins.net.BlockList !== 'function') {
+  // Augment node:net with full BlockList (IPv4/IPv6 address, range, CIDR subnet, isBlockList, JSON)
+  if (builtins.net && (!builtins.net.BlockList || typeof builtins.net.BlockList.isBlockList !== 'function')) {
     const SocketAddressCtor = builtins.net.SocketAddress;
     const kBlockListRules = Symbol('kBlockListRules');
 
