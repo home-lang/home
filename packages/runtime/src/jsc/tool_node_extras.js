@@ -4984,6 +4984,184 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     };
   }
 
+  if (typeof cryptoApi.getCipherInfo !== 'function') {
+    const CIPHER_INFO_TABLE = [
+      { aliases: ['aes-128-cbc', 'aes128'], mode: 'cbc', name: 'aes-128-cbc', nid: 419, keyLength: 16, blockSize: 16, ivLength: 16 },
+      { aliases: ['aes-192-cbc', 'aes192'], mode: 'cbc', name: 'aes-192-cbc', nid: 423, keyLength: 24, blockSize: 16, ivLength: 16 },
+      { aliases: ['aes-256-cbc', 'aes256'], mode: 'cbc', name: 'aes-256-cbc', nid: 427, keyLength: 32, blockSize: 16, ivLength: 16 },
+      { aliases: ['aes-128-ctr'], mode: 'ctr', name: 'aes-128-ctr', nid: 904, keyLength: 16, blockSize: 1, ivLength: 16 },
+      { aliases: ['aes-192-ctr'], mode: 'ctr', name: 'aes-192-ctr', nid: 905, keyLength: 24, blockSize: 1, ivLength: 16 },
+      { aliases: ['aes-256-ctr'], mode: 'ctr', name: 'aes-256-ctr', nid: 906, keyLength: 32, blockSize: 1, ivLength: 16 },
+      { aliases: ['aes-128-gcm', 'id-aes128-gcm'], mode: 'gcm', name: 'id-aes128-gcm', nid: 895, keyLength: 16, blockSize: 1, ivLength: 12 },
+      { aliases: ['aes-192-gcm', 'id-aes192-gcm'], mode: 'gcm', name: 'id-aes192-gcm', nid: 898, keyLength: 24, blockSize: 1, ivLength: 12 },
+      { aliases: ['aes-256-gcm', 'id-aes256-gcm'], mode: 'gcm', name: 'id-aes256-gcm', nid: 901, keyLength: 32, blockSize: 1, ivLength: 12 },
+      { aliases: ['aes-128-ecb'], mode: 'ecb', name: 'aes-128-ecb', nid: 418, keyLength: 16, blockSize: 16 },
+      { aliases: ['aes-192-ecb'], mode: 'ecb', name: 'aes-192-ecb', nid: 422, keyLength: 24, blockSize: 16 },
+      { aliases: ['aes-256-ecb'], mode: 'ecb', name: 'aes-256-ecb', nid: 426, keyLength: 32, blockSize: 16 },
+      { aliases: ['aes-128-cfb'], mode: 'cfb', name: 'aes-128-cfb', nid: 421, keyLength: 16, blockSize: 1, ivLength: 16 },
+      { aliases: ['aes-192-cfb'], mode: 'cfb', name: 'aes-192-cfb', nid: 425, keyLength: 24, blockSize: 1, ivLength: 16 },
+      { aliases: ['aes-256-cfb'], mode: 'cfb', name: 'aes-256-cfb', nid: 429, keyLength: 32, blockSize: 1, ivLength: 16 },
+      { aliases: ['aes-128-ofb'], mode: 'ofb', name: 'aes-128-ofb', nid: 420, keyLength: 16, blockSize: 1, ivLength: 16 },
+      { aliases: ['aes-192-ofb'], mode: 'ofb', name: 'aes-192-ofb', nid: 424, keyLength: 24, blockSize: 1, ivLength: 16 },
+      { aliases: ['aes-256-ofb'], mode: 'ofb', name: 'aes-256-ofb', nid: 428, keyLength: 32, blockSize: 1, ivLength: 16 },
+      { aliases: ['aes-128-ccm', 'id-aes128-ccm'], mode: 'ccm', name: 'id-aes128-ccm', nid: 896, keyLength: 16, blockSize: 1, ivLength: 12 },
+      { aliases: ['aes-192-ccm', 'id-aes192-ccm'], mode: 'ccm', name: 'id-aes192-ccm', nid: 899, keyLength: 24, blockSize: 1, ivLength: 12 },
+      { aliases: ['aes-256-ccm', 'id-aes256-ccm'], mode: 'ccm', name: 'id-aes256-ccm', nid: 902, keyLength: 32, blockSize: 1, ivLength: 12 },
+      { aliases: ['aes-128-ocb'], mode: 'ocb', name: 'aes-128-ocb', nid: 958, keyLength: 16, blockSize: 16, ivLength: 12 },
+      { aliases: ['aes-192-ocb'], mode: 'ocb', name: 'aes-192-ocb', nid: 959, keyLength: 24, blockSize: 16, ivLength: 12 },
+      { aliases: ['aes-256-ocb'], mode: 'ocb', name: 'aes-256-ocb', nid: 960, keyLength: 32, blockSize: 16, ivLength: 12 },
+      { aliases: ['chacha20-poly1305'], mode: 'stream', name: 'chacha20-poly1305', nid: 1018, keyLength: 32, blockSize: 1, ivLength: 12 },
+      { aliases: ['chacha20'], mode: 'stream', name: 'chacha20', nid: 1019, keyLength: 32, blockSize: 1, ivLength: 16 },
+      { aliases: ['des-ede3-cbc', 'des3'], mode: 'cbc', name: 'des-ede3-cbc', nid: 44, keyLength: 24, blockSize: 8, ivLength: 8 },
+      { aliases: ['rc4'], mode: 'stream', name: 'rc4', nid: 5, keyLength: 16, blockSize: 1 },
+    ];
+    const cipherByName = new Map();
+    const cipherByNid = new Map();
+    for (let i = 0; i < CIPHER_INFO_TABLE.length; i++) {
+      const entry = CIPHER_INFO_TABLE[i];
+      cipherByNid.set(entry.nid, entry);
+      for (let j = 0; j < entry.aliases.length; j++) cipherByName.set(entry.aliases[j], entry);
+    }
+    cryptoApi.getCipherInfo = function getCipherInfo(nameOrNid, options) {
+      if (typeof nameOrNid !== 'string' && typeof nameOrNid !== 'number') {
+        argError('ERR_INVALID_ARG_TYPE', `The "nameOrNid" argument must be one of type string or number.${cryptoRecv(nameOrNid)}`);
+      }
+      if (typeof nameOrNid === 'number' && (!Number.isInteger(nameOrNid) || nameOrNid < -2147483648 || nameOrNid > 2147483647)) {
+        const e = new RangeError(`The value of "nameOrNid" is out of range. Received ${nameOrNid}`);
+        e.code = 'ERR_OUT_OF_RANGE';
+        throw e;
+      }
+      if (options !== undefined) {
+        if (options === null || typeof options !== 'object') {
+          argError('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${cryptoRecv(options)}`);
+        }
+        if (options.keyLength !== undefined && (typeof options.keyLength !== 'number' || !Number.isInteger(options.keyLength))) {
+          argError('ERR_INVALID_ARG_TYPE', `The "options.keyLength" property must be of type number.${cryptoRecv(options.keyLength)}`);
+        }
+        if (options.ivLength !== undefined && (typeof options.ivLength !== 'number' || !Number.isInteger(options.ivLength))) {
+          argError('ERR_INVALID_ARG_TYPE', `The "options.ivLength" property must be of type number.${cryptoRecv(options.ivLength)}`);
+        }
+      }
+      const entry = typeof nameOrNid === 'number' ? cipherByNid.get(nameOrNid) : cipherByName.get(nameOrNid.toLowerCase());
+      if (!entry) return undefined;
+      if (options) {
+        if (options.keyLength !== undefined && options.keyLength !== entry.keyLength) return undefined;
+        if (options.ivLength !== undefined) {
+          if (entry.mode === 'ecb') {
+            if (options.ivLength !== 0) return undefined;
+          } else if (entry.mode === 'gcm' || entry.mode === 'ccm' || entry.mode === 'ocb') {
+            if (options.ivLength < 0 || options.ivLength > 0xffffffff) return undefined;
+          } else if (entry.ivLength !== undefined && options.ivLength !== entry.ivLength) {
+            return undefined;
+          }
+        }
+      }
+      const out = Object.create(null);
+      out.mode = entry.mode;
+      out.name = entry.name;
+      out.nid = entry.nid;
+      out.keyLength = entry.keyLength;
+      out.blockSize = entry.blockSize;
+      if (entry.ivLength !== undefined) {
+        out.ivLength = (options && options.ivLength === 0 && (entry.mode === 'gcm' || entry.mode === 'ccm' || entry.mode === 'ocb'))
+          ? undefined
+          : entry.ivLength;
+      }
+      return out;
+    };
+  }
+
+  if (typeof cryptoApi.randomUUIDv7 !== 'function') {
+    cryptoApi.randomUUIDv7 = function randomUUIDv7(options) {
+      if (options !== undefined) {
+        if (options === null || typeof options !== 'object') {
+          argError('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${cryptoRecv(options)}`);
+        }
+        if (options.disableEntropyCache !== undefined && typeof options.disableEntropyCache !== 'boolean') {
+          argError('ERR_INVALID_ARG_TYPE', `The "options.disableEntropyCache" property must be of type boolean.${cryptoRecv(options.disableEntropyCache)}`);
+        }
+      }
+      const bytes = cryptoApi.randomBytes(16);
+      const now = Date.now();
+      const hi = Math.floor(now / 0x10000);
+      const lo = now >>> 0;
+      bytes[0] = (hi >>> 24) & 0xff;
+      bytes[1] = (hi >>> 16) & 0xff;
+      bytes[2] = (hi >>> 8) & 0xff;
+      bytes[3] = hi & 0xff;
+      bytes[4] = (lo >>> 8) & 0xff;
+      bytes[5] = lo & 0xff;
+      bytes[6] = (bytes[6] & 0x0f) | 0x70;
+      bytes[8] = (bytes[8] & 0x3f) | 0x80;
+      const hex = bytes.toString('hex');
+      return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+    };
+  }
+
+  if (typeof cryptoApi.secureHeapUsed !== 'function') {
+    cryptoApi.secureHeapUsed = function secureHeapUsed() {
+      return { total: 0, used: 0, utilization: NaN, min: 2 };
+    };
+  }
+  if (typeof cryptoApi.getFips !== 'function') {
+    cryptoApi.getFips = function getFips() { return 0; };
+  }
+  if (typeof cryptoApi.setFips !== 'function') {
+    cryptoApi.setFips = function setFips(val) {
+      if (typeof val !== 'boolean') {
+        argError('ERR_INVALID_ARG_TYPE', `The "val" argument must be of type boolean.${cryptoRecv(val)}`);
+      }
+      if (val) {
+        const e = new Error('FIPS mode not supported');
+        e.code = 'ERR_CRYPTO_FIPS_UNAVAILABLE';
+        throw e;
+      }
+    };
+  }
+  if (typeof cryptoApi.setEngine !== 'function') {
+    cryptoApi.setEngine = function setEngine(id, flags) {
+      if (typeof id !== 'string') {
+        argError('ERR_INVALID_ARG_TYPE', `The "id" argument must be of type string.${cryptoRecv(id)}`);
+      }
+      if (flags !== undefined && typeof flags !== 'number') {
+        argError('ERR_INVALID_ARG_TYPE', `The "flags" argument must be of type number.${cryptoRecv(flags)}`);
+      }
+      const e = new Error(`Engine "${id}" could not be loaded`);
+      e.code = 'ERR_CRYPTO_ENGINE_UNKNOWN';
+      throw e;
+    };
+  }
+  if (typeof cryptoApi.Certificate !== 'function') {
+    function Certificate() {
+      if (!(this instanceof Certificate)) return new Certificate();
+    }
+    const verifySpkac = function verifySpkac(spkac) {
+      if (!Buffer.isBuffer(spkac) && !ArrayBuffer.isView(spkac)) {
+        argError('ERR_INVALID_ARG_TYPE', `The "spkac" argument must be an instance of Buffer, TypedArray, or DataView.${cryptoRecv(spkac)}`);
+      }
+      return false;
+    };
+    const exportPublicKey = function exportPublicKey(spkac) {
+      if (typeof spkac !== 'string' && !Buffer.isBuffer(spkac) && !ArrayBuffer.isView(spkac)) {
+        argError('ERR_INVALID_ARG_TYPE', `The "spkac" argument must be of type string or an instance of Buffer, TypedArray, or DataView.${cryptoRecv(spkac)}`);
+      }
+      return Buffer.alloc(0);
+    };
+    const exportChallenge = function exportChallenge(spkac) {
+      if (typeof spkac !== 'string' && !Buffer.isBuffer(spkac) && !ArrayBuffer.isView(spkac)) {
+        argError('ERR_INVALID_ARG_TYPE', `The "spkac" argument must be of type string or an instance of Buffer, TypedArray, or DataView.${cryptoRecv(spkac)}`);
+      }
+      return Buffer.alloc(0);
+    };
+    Certificate.verifySpkac = verifySpkac;
+    Certificate.exportPublicKey = exportPublicKey;
+    Certificate.exportChallenge = exportChallenge;
+    Certificate.prototype.verifySpkac = verifySpkac;
+    Certificate.prototype.exportPublicKey = exportPublicKey;
+    Certificate.prototype.exportChallenge = exportChallenge;
+    cryptoApi.Certificate = Certificate;
+  }
+
   cryptoApi.subtle = subtleCrypto;
   cryptoApi.webcrypto = {
     subtle: subtleCrypto,
@@ -4993,6 +5171,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       return cryptoApi.randomFillSync(arr);
     },
     randomUUID: cryptoApi.randomUUID,
+    randomUUIDv7: cryptoApi.randomUUIDv7,
   };
   if (globalThis.crypto && !globalThis.crypto.subtle) {
     globalThis.crypto.subtle = subtleCrypto;
