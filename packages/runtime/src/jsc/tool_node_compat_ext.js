@@ -18541,6 +18541,61 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         setDeserializeMainFunction() {},
       };
     }
+    if (typeof v8_29.cachedDataVersionTag !== 'function') {
+      v8_29.cachedDataVersionTag = function cachedDataVersionTag() { return 0x484f4d45; };
+    }
+    if (typeof v8_29.getHeapCodeStatistics !== 'function') {
+      v8_29.getHeapCodeStatistics = function getHeapCodeStatistics() {
+        return {
+          code_and_metadata_size: 0,
+          bytecode_and_metadata_size: 0,
+          external_script_source_size: 0,
+          cpu_profiler_metadata_size: 0,
+        };
+      };
+    }
+    if (typeof v8_29.setFlagsFromString !== 'function') {
+      v8_29.setFlagsFromString = function setFlagsFromString(flags) {
+        if (typeof flags !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "flags" argument must be of type string.', TypeError);
+        }
+      };
+    }
+    if (typeof v8_29.setHeapSnapshotNearHeapLimit !== 'function') {
+      v8_29.setHeapSnapshotNearHeapLimit = function setHeapSnapshotNearHeapLimit(limit) {
+        if (typeof limit !== 'number') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "limit" argument must be of type number.', TypeError);
+        }
+        if (!Number.isInteger(limit) || limit < 0 || limit > 0xffffffff) {
+          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "limit" is out of range. Received ${limit}`, RangeError);
+        }
+      };
+    }
+    if (typeof v8_29.queryObjects !== 'function') {
+      v8_29.queryObjects = function queryObjects(ctor, options) {
+        if (typeof ctor !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "ctor" argument must be of type function.', TypeError);
+        }
+        if (options !== undefined && (options === null || typeof options !== 'object')) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+        }
+        const format = options && options.format !== undefined ? options.format : 'count';
+        if (format !== 'count' && format !== 'summary') {
+          throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'options.format' must be 'count' or 'summary'. Received '${format}'`, TypeError);
+        }
+        return format === 'count' ? 0 : [];
+      };
+    }
+    if (typeof v8_29.GCProfiler !== 'function') {
+      v8_29.GCProfiler = class GCProfiler {
+        constructor() { this._startTime = 0; }
+        start() { this._startTime = Date.now() * 1000; }
+        stop() {
+          const endTime = Date.now() * 1000;
+          return { version: 1, startTime: this._startTime || endTime, endTime, statistics: [] };
+        }
+      };
+    }
 
     // V8 Serializer / Deserializer / DefaultSerializer / DefaultDeserializer (wire format 15)
     if (typeof v8_29.Serializer !== 'function') {

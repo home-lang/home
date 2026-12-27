@@ -6379,7 +6379,33 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     }
     Object.setPrototypeOf(WorkerMessagePort.prototype, EventEmitterCls.prototype);
     Object.setPrototypeOf(WorkerMessagePort, EventEmitterCls);
-    WorkerMessagePort.prototype.postMessage = function postMessage(value, _transferList) {
+    WorkerMessagePort.prototype.postMessage = function postMessage(value, transferList) {
+      if (transferList !== undefined) {
+        if (!Array.isArray(transferList)) {
+          const err = new TypeError('The "transferList" argument must be an instance of Array.');
+          err.code = 'ERR_INVALID_ARG_TYPE';
+          throw err;
+        }
+        const seenBufs = new Set();
+        for (let i = 0; i < transferList.length; i++) {
+          const item = transferList[i];
+          if (item && typeof item === 'object' && untransferable.has(item)) {
+            const err = new Error('Cannot transfer object of unsupported type.');
+            err.name = 'DataCloneError';
+            err.code = 25;
+            throw err;
+          }
+          if (item instanceof ArrayBuffer) {
+            if (seenBufs.has(item)) {
+              const err = new Error('Found duplicate ArrayBuffer in transferList');
+              err.name = 'DataCloneError';
+              err.code = 25;
+              throw err;
+            }
+            seenBufs.add(item);
+          }
+        }
+      }
       if (this._closed) return;
       const cloned = cloneMessage(value);
       if (this._onSend) {
@@ -6430,6 +6456,18 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       return this;
     };
     WorkerMessagePort.prototype.addListener = function addListener(ev, fn) { return this.on(ev, fn); };
+    WorkerMessagePort.prototype.addEventListener = function addEventListener(ev, fn, opts) {
+      if (typeof fn !== 'function') return;
+      const wrapped = ev === 'message' ? (data) => fn.call(this, { type: 'message', data }) : fn;
+      fn.__wtWrapped = wrapped;
+      if (opts && opts.once) this.once(ev, wrapped);
+      else this.on(ev, wrapped);
+    };
+    WorkerMessagePort.prototype.removeEventListener = function removeEventListener(ev, fn) {
+      if (typeof fn !== 'function') return;
+      this.removeListener(ev, fn.__wtWrapped || fn);
+    };
+    WorkerMessagePort.prototype[Symbol.dispose] = function() { this.close(); };
 
     function WorkerMessageChannel() {
       if (!new.target) {
@@ -6459,16 +6497,36 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     class Worker extends EventEmitterCls {
       constructor(filename, options = {}) {
         super();
+        if (typeof filename !== 'string' && !(filename instanceof URL)) {
+          const err = new TypeError('The "filename" argument must be of type string or an instance of URL.');
+          err.code = 'ERR_INVALID_ARG_TYPE';
+          throw err;
+        }
         if (options !== undefined && (typeof options !== 'object' || options === null)) {
           const err = new TypeError('The "options" argument must be of type object.');
           err.code = 'ERR_INVALID_ARG_TYPE';
           throw err;
         }
+        if (options.argv !== undefined && !Array.isArray(options.argv)) {
+          const err = new TypeError('The "options.argv" property must be of type Array.');
+          err.code = 'ERR_INVALID_ARG_TYPE';
+          throw err;
+        }
         this.threadId = nextThreadId++;
         this.resourceLimits = Object.assign({}, options.resourceLimits || {});
-        this.stdin = null;
-        this.stdout = null;
-        this.stderr = null;
+        this.performance = {
+          eventLoopUtilization() { return { idle: 0, active: 0, utilization: 0 }; },
+        };
+        const streamMod = builtins && builtins.stream;
+        this.stdin = options.stdin && streamMod && typeof streamMod.Writable === 'function'
+          ? new streamMod.Writable({ write(_c, _e, cb) { cb(); } })
+          : null;
+        this.stdout = options.stdout && streamMod && typeof streamMod.Readable === 'function'
+          ? new streamMod.Readable({ read() {} })
+          : null;
+        this.stderr = options.stderr && streamMod && typeof streamMod.Readable === 'function'
+          ? new streamMod.Readable({ read() {} })
+          : null;
         this._terminated = false;
         this._exitCode = null;
         this._child = null;
@@ -6477,7 +6535,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
 
         const isEval = Boolean(options.eval);
         const target = filename instanceof URL ? urlApi.fileURLToPath(filename.href) : String(filename);
-        const childArgs = isEval ? ['eval', target] : ['run', target];
+        const workerArgv = Array.isArray(options.argv) ? options.argv.map(String) : [];
+        const childArgs = isEval ? ['eval', target, ...workerArgv] : ['run', target, ...workerArgv];
         const env = Object.assign({}, globalThis.process.env, options.env && options.env !== SHARE_ENV ? options.env : {});
         env.HOME_WORKER_THREAD_ID = String(this.threadId);
         if (options.name !== undefined) env.HOME_WORKER_NAME = String(options.name);
@@ -6533,6 +6592,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
                     } catch (e) {
                       this.emit('messageerror', e);
                     }
+                  } else if (this.stdout) {
+                    this.stdout.push(Buffer.from(line + '\n', 'utf8'));
                   } else if (!options.stdout && line.length > 0 && globalThis.process && globalThis.process.stdout) {
                     globalThis.process.stdout.write(line + '\n');
                   }
@@ -6541,18 +6602,26 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
               child.stdout.on('end', () => {
                 if (stdoutBuf.startsWith(IPC_PREFIX)) {
                   try { this.emit('message', JSON.parse(stdoutBuf.slice(IPC_PREFIX.length))); } catch {}
+                } else if (this.stdout) {
+                  if (stdoutBuf.length > 0) this.stdout.push(Buffer.from(stdoutBuf, 'utf8'));
+                  this.stdout.push(null);
                 } else if (!options.stdout && stdoutBuf.length > 0 && globalThis.process && globalThis.process.stdout) {
                   globalThis.process.stdout.write(stdoutBuf);
                 }
                 stdoutBuf = '';
               });
             }
-            if (child.stderr && typeof child.stderr.on === 'function' && !options.stderr) {
-              child.stderr.on('data', (chunk) => {
-                if (globalThis.process && globalThis.process.stderr) {
-                  globalThis.process.stderr.write(chunk);
-                }
-              });
+            if (child.stderr && typeof child.stderr.on === 'function') {
+              if (this.stderr) {
+                child.stderr.on('data', (chunk) => this.stderr.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+                child.stderr.on('end', () => this.stderr.push(null));
+              } else if (!options.stderr) {
+                child.stderr.on('data', (chunk) => {
+                  if (globalThis.process && globalThis.process.stderr) {
+                    globalThis.process.stderr.write(chunk);
+                  }
+                });
+              }
             }
             this.emit('online');
             child.on('exit', (code) => {
@@ -6579,6 +6648,18 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           try { this._child.kill(); } catch {}
         }
         return Promise.resolve(this._exitCode ?? 1);
+      }
+      async getHeapSnapshot(opts) {
+        if (builtins.v8 && typeof builtins.v8.getHeapSnapshot === 'function') {
+          return builtins.v8.getHeapSnapshot(opts);
+        }
+        const streamMod = builtins && builtins.stream;
+        const r = streamMod && typeof streamMod.Readable === 'function' ? new streamMod.Readable({ read() {} }) : new EventEmitterCls();
+        if (typeof r.push === 'function') { r.push(Buffer.from('{}')); r.push(null); }
+        return r;
+      }
+      async [Symbol.asyncDispose]() {
+        await this.terminate();
       }
       ref() { return this; }
       unref() { return this; }
@@ -6631,8 +6712,17 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       moveMessagePortToContext(port) { return port; },
       getEnvironmentData(key) { return envDataMap.get(key); },
       setEnvironmentData(key, value) {
-        if (value === undefined) envDataMap.delete(key);
-        else envDataMap.set(key, value);
+        if (value === undefined) {
+          envDataMap.delete(key);
+        } else {
+          if (typeof value === 'function' || typeof value === 'symbol') {
+            const err = new Error(`DataCloneError: ${typeof value} could not be cloned.`);
+            err.name = 'DataCloneError';
+            err.code = 25;
+            throw err;
+          }
+          envDataMap.set(key, cloneMessage(value));
+        }
       },
     };
     builtins.worker_threads = workerThreadsMod;

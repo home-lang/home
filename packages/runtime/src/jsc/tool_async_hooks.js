@@ -151,7 +151,7 @@ globalThis.__home_tool_async_hooks_factory = function(getContext, swapContext) {
       st.disabled = false;
       const previous = swapContext(cloneWithEntry(this, store, true));
       try {
-        return Reflect.apply(callback, null, args);
+        return Reflect.apply(callback, undefined, args);
       }
       finally {
         swapContext(previous);
@@ -165,10 +165,10 @@ globalThis.__home_tool_async_hooks_factory = function(getContext, swapContext) {
     exit(callback, ...args) {
       const st = stateFor(this);
       callable(callback);
-      if (st.disabled) return Reflect.apply(callback, null, args);
+      if (st.disabled) return Reflect.apply(callback, undefined, args);
       const previous = swapContext(cloneWithEntry(this, undefined, false));
       try {
-        return Reflect.apply(callback, null, args);
+        return Reflect.apply(callback, undefined, args);
       }
       finally {
         swapContext(previous);
@@ -223,7 +223,7 @@ globalThis.__home_tool_async_hooks_factory = function(getContext, swapContext) {
           err.code = 'ERR_INVALID_ASYNC_ID';
           throw err;
         }
-        triggerId = triggerAsyncIdOrOptions;
+        triggerId = triggerAsyncIdOrOptions === -1 ? executionAsyncId() : triggerAsyncIdOrOptions;
       } else if (triggerAsyncIdOrOptions !== undefined && triggerAsyncIdOrOptions !== null) {
         if (typeof triggerAsyncIdOrOptions !== 'object') {
           const err = new TypeError('The "triggerAsyncId" argument must be of type number or object.');
@@ -237,7 +237,7 @@ globalThis.__home_tool_async_hooks_factory = function(getContext, swapContext) {
             err.code = 'ERR_INVALID_ASYNC_ID';
             throw err;
           }
-          triggerId = tid;
+          triggerId = tid === -1 ? executionAsyncId() : tid;
         }
       }
       this._type = type;
@@ -263,6 +263,14 @@ globalThis.__home_tool_async_hooks_factory = function(getContext, swapContext) {
         swapContext(previous);
       }
     }
+    emitBefore() {
+      emitHook('before', this._asyncId);
+      return true;
+    }
+    emitAfter() {
+      emitHook('after', this._asyncId);
+      return true;
+    }
     emitDestroy() {
       if (!this._destroyed) {
         this._destroyed = true;
@@ -276,10 +284,14 @@ globalThis.__home_tool_async_hooks_factory = function(getContext, swapContext) {
       const bound = function boundAsyncResource(...args) {
         return self.runInAsyncScope(fn, thisArg !== undefined ? thisArg : this, ...args);
       };
+      try {
+        Object.defineProperty(bound, 'length', { value: fn.length, configurable: true });
+      } catch {}
       bound.asyncResource = this;
       return bound;
     }
     static bind(fn, type, thisArg) {
+      callable(fn);
       const res = new AsyncResource(type || fn.name || 'bound-anonymous-fn');
       return res.bind(fn, thisArg);
     }
