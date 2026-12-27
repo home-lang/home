@@ -146,14 +146,16 @@ pub const Mp3Parser = struct {
 
         var header: Mp3.XingHeader = undefined;
 
-        // Look for "Xing" or "Info" marker
-        const offset = if (std.mem.indexOf(u8, data[0..200], "Xing")) |pos|
+        // Look for "Xing" or "Info" marker within the bounded header window
+        const search_window = data[0..@min(data.len, 200)];
+        const offset = if (std.mem.indexOf(u8, search_window, "Xing")) |pos|
             pos
-        else if (std.mem.indexOf(u8, data[0..200], "Info")) |pos|
+        else if (std.mem.indexOf(u8, search_window, "Info")) |pos|
             pos
         else
             return error.NoXingHeader;
 
+        if (offset + 8 > data.len) return error.InsufficientData;
         // Flags
         const flags = (@as(u32, data[offset + 4]) << 24) | (@as(u32, data[offset + 5]) << 16) | (@as(u32, data[offset + 6]) << 8) | data[offset + 7];
 
@@ -218,6 +220,7 @@ pub const Mp3Parser = struct {
                 const header = try parseFrameHeader(data);
                 const samples_per_frame: u64 = if (header.version == .mpeg_1) 1152 else 576;
                 const sample_rate = header.getSampleRate();
+                if (sample_rate == 0) return error.InvalidSampleRate;
                 const total_samples = samples_per_frame * xing.frames;
                 return (total_samples * 1_000_000) / sample_rate;
             }
@@ -245,6 +248,7 @@ pub const Mp3Parser = struct {
         if (first_header) |header| {
             const samples_per_frame: u64 = if (header.version == .mpeg_1) 1152 else 576;
             const sample_rate = header.getSampleRate();
+            if (sample_rate == 0) return 0;
             const total_samples = samples_per_frame * frame_count;
             return (total_samples * 1_000_000) / sample_rate;
         }
@@ -285,10 +289,12 @@ pub const Mp3Reader = struct {
             .first_frame_header = null,
         };
 
-        // Skip ID3v2 tag if present
+        // Skip ID3v2 tag if present (clamp/validate against data.len to prevent OOB slicing)
         if (data.len >= 10 and std.mem.eql(u8, data[0..3], "ID3")) {
-            const tag_size = (@as(u32, data[6] & 0x7F) << 21) | (@as(u32, data[7] & 0x7F) << 14) | (@as(u32, data[8] & 0x7F) << 7) | (data[9] & 0x7F);
-            reader.audio_offset = 10 + tag_size;
+            const tag_size: usize = (@as(usize, data[6] & 0x7F) << 21) | (@as(usize, data[7] & 0x7F) << 14) | (@as(usize, data[8] & 0x7F) << 7) | (data[9] & 0x7F);
+            const tag_end = std.math.add(usize, 10, tag_size) catch return error.InvalidHeader;
+            if (tag_end > data.len) return error.InsufficientData;
+            reader.audio_offset = tag_end;
         }
 
         // Find first frame

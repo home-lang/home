@@ -234,6 +234,7 @@ pub const AudioSpecificConfig = struct {
         errdefer writer.deinit();
 
         const aot = @intFromEnum(self.audio_object_type);
+        if (aot == 31 or aot > 95) return VideoError.InvalidHeader;
         if (aot < 31) {
             try writer.writeBits(aot, 5);
         } else {
@@ -297,7 +298,7 @@ pub const AdtsHeader = struct {
             return VideoError.InvalidMagicBytes;
         }
 
-        return Self{
+        const header = Self{
             .syncword = 0xFFF,
             .id = @intCast((data[1] >> 3) & 0x01),
             .layer = @intCast((data[1] >> 1) & 0x03),
@@ -316,6 +317,10 @@ pub const AdtsHeader = struct {
             .buffer_fullness = @intCast((@as(u16, data[5] & 0x1F) << 6) | ((data[6] >> 2) & 0x3F)),
             .num_raw_data_blocks = @intCast(data[6] & 0x03),
         };
+        if (header.frame_length < header.headerSize()) {
+            return VideoError.InvalidHeader;
+        }
+        return header;
     }
 
     /// Get header size (7 or 9 bytes depending on CRC)
@@ -553,7 +558,7 @@ pub const AacEncoder = struct {
         const aac_full = @import("aac_encoder.zig");
         var full_encoder = aac_full.AacFullEncoder.init(
             self.allocator,
-            self.config.sample_rate,
+            self.config.sampling_frequency,
             self.config.channels,
             self.bitrate,
         );
@@ -568,7 +573,7 @@ pub const AacEncoder = struct {
         const aac_full = @import("aac_encoder.zig");
         var full_encoder = aac_full.AacFullEncoder.init(
             self.allocator,
-            self.config.sample_rate,
+            self.config.sampling_frequency,
             self.config.channels,
             self.bitrate,
         );
@@ -611,7 +616,7 @@ pub const AdtsParser = struct {
                     continue;
                 };
 
-                if (header.frame_length > 0 and self.offset + header.frame_length <= self.data.len) {
+                if (header.frame_length >= header.headerSize() and self.offset + header.frame_length <= self.data.len) {
                     const frame_data = self.data[self.offset .. self.offset + header.frame_length];
                     self.offset += header.frame_length;
                     return .{ .header = header, .data = frame_data };

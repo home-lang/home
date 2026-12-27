@@ -154,14 +154,14 @@ pub const FlacEncoder = struct {
         // Write "fLaC" magic bytes
         try writer.writeAll("fLaC");
 
-        // Write STREAMINFO block
+        // Write STREAMINFO block (not last: VORBIS_COMMENT and PADDING follow)
         const streaminfo = try self.generateStreamInfo();
-        try self.writeStreamInfoBlock(writer, streaminfo, true);
+        try self.writeStreamInfoBlock(writer, streaminfo, false);
 
         // Write VORBIS_COMMENT block (optional, can be empty)
         try self.writeVorbisCommentBlock(writer, false);
 
-        // Write PADDING block to allow editing metadata
+        // Write PADDING block to allow editing metadata (final metadata block)
         try self.writePaddingBlock(writer, true);
     }
 
@@ -175,7 +175,7 @@ pub const FlacEncoder = struct {
             .channels = self.config.channels,
             .bits_per_sample = self.config.bits_per_sample,
             .total_samples = 0, // Unknown until finish
-            .md5_signature = [_]u8{0} ** 16,
+            .md5_signature = @splat(0),
         };
     }
 
@@ -237,7 +237,7 @@ pub const FlacEncoder = struct {
 
         // FLAC frame encoding implementation
         // 1. Convert audio to 32-bit integers
-        const samples = self.audioTo32BitSamples(audio);
+        const samples = try self.audioTo32BitSamples(audio);
         defer self.allocator.free(samples);
 
         // 2. Apply mid-side stereo if enabled for 2 channels
@@ -285,8 +285,9 @@ pub const FlacEncoder = struct {
     }
 
     /// Convert audio data to 32-bit samples
-    fn audioTo32BitSamples(self: *Self, audio: *const AudioFrame) []i32 {
-        const samples = self.allocator.alloc(i32, audio.num_samples * audio.channels) catch return &[_]i32{};
+    fn audioTo32BitSamples(self: *Self, audio: *const AudioFrame) ![]i32 {
+        const count = std.math.mul(usize, @as(usize, audio.num_samples), @as(usize, audio.channels)) catch return error.Overflow;
+        const samples = try self.allocator.alloc(i32, count);
         // Simple conversion - in production would handle all sample formats
         for (samples, 0..) |*s, i| {
             const byte_offset = i * 2; // Assuming 16-bit input
@@ -317,8 +318,10 @@ pub const FlacEncoder = struct {
 
     /// Build a complete FLAC frame
     fn buildFlacFrame(self: *Self, samples: []i32, num_samples: u32) ![]u8 {
-        // Estimate frame size
-        const estimated_size = 14 + (num_samples * self.config.channels * 3); // Header + samples
+        _ = num_samples;
+        // Compute exact frame size in checked usize arithmetic.
+        const payload_bytes = std.math.mul(usize, samples.len, 3) catch return error.Overflow;
+        const estimated_size = std.math.add(usize, 4, payload_bytes) catch return error.Overflow;
         const frame_data = try self.allocator.alloc(u8, estimated_size);
         errdefer self.allocator.free(frame_data);
 
@@ -347,7 +350,8 @@ pub const FlacEncoder = struct {
             offset += 3;
         }
 
-        return self.allocator.realloc(frame_data, offset) catch frame_data[0..offset];
+        if (offset == frame_data.len) return frame_data;
+        return try self.allocator.realloc(frame_data, offset);
     }
 
     /// Finish encoding and update headers
@@ -463,24 +467,39 @@ pub const FlacDecoder = struct {
 
     /// Parse FLAC stream headers
     pub fn parseHeaders(self: *Self, reader: anytype) !void {
-        // Read magic bytes
+        // Read magic bytes (exact 4 bytes; reject short reads)
         var magic: [4]u8 = undefined;
-        _ = try reader.read(&magic);
+        try reader.readNoEof(&magic);
 
         if (!std.mem.eql(u8, &magic, "fLaC")) {
             return VideoError.InvalidMagicBytes;
         }
 
+        const MAX_METADATA_BLOCK_BYTES: usize = 1024 * 1024; // 1 MiB cap per metadata block
         // Parse metadata blocks
         var is_last = false;
         while (!is_last) {
             const header = try self.readBlockHeader(reader);
             is_last = header.is_last;
 
+            switch (header.block_type) {
+                .streaminfo => {
+                    if (header.length != 34) return VideoError.InvalidHeader;
+                },
+                .seektable => {
+                    if (header.length > MAX_METADATA_BLOCK_BYTES or (header.length % 18) != 0) {
+                        return VideoError.InvalidHeader;
+                    }
+                },
+                else => {
+                    if (header.length > MAX_METADATA_BLOCK_BYTES) return VideoError.InvalidHeader;
+                },
+            }
+
             const block_data = try self.allocator.alloc(u8, header.length);
             defer self.allocator.free(block_data);
 
-            _ = try reader.read(block_data);
+            try reader.readNoEof(block_data);
 
             switch (header.block_type) {
                 .streaminfo => {
@@ -502,7 +521,7 @@ pub const FlacDecoder = struct {
         _ = self;
 
         var header_bytes: [4]u8 = undefined;
-        _ = try reader.read(&header_bytes);
+        try reader.readNoEof(&header_bytes);
 
         return try flac_format.MetadataBlockHeader.parse(&header_bytes);
     }

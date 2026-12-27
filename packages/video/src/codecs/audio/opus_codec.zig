@@ -180,7 +180,12 @@ pub const OpusEncoder = struct {
         // In production, this would call opus_encode() from libopus
         const encoded_size = self.encodeOpusFrame(audio, packet);
 
-        return self.allocator.realloc(packet, encoded_size) catch packet[0..encoded_size];
+        if (encoded_size == packet.len) return packet;
+        return self.allocator.realloc(packet, encoded_size) catch {
+            const exact = try self.allocator.dupe(u8, packet[0..encoded_size]);
+            self.allocator.free(packet);
+            return exact;
+        };
     }
 
     /// Set encoder bitrate
@@ -518,10 +523,10 @@ pub const MultistreamEncoder = struct {
             return VideoError.InvalidChannelLayout;
         }
 
-        // Calculate stream count based on channel count
+        // Calculate stream count based on channel count (widen before + 1 to avoid u8 overflow on 255 channels)
         // This is simplified - real implementation follows RFC 7845
-        const streams: u8 = @intCast((channels + 1) / 2);
-        const coupled_streams: u8 = @intCast(channels / 2);
+        const streams: u8 = @intCast((@as(u16, channels) + 1) / 2);
+        const coupled_streams: u8 = channels / 2;
 
         var mapping: [255]u8 = undefined;
         for (0..channels) |i| {
@@ -551,8 +556,8 @@ pub const MultistreamEncoder = struct {
         }
 
         // Allocate output buffer for all streams
-        const packet_per_stream = 3; // Minimal Opus packet
-        const total_size = self.streams * packet_per_stream;
+        const packet_per_stream: usize = 3; // Minimal Opus packet
+        const total_size: usize = @as(usize, self.streams) * packet_per_stream;
         const output = try self.allocator.alloc(u8, total_size);
 
         // Generate minimal packets for each stream

@@ -9,10 +9,11 @@ pub const VorbisFullDecoder = struct {
     channels: u8,
 
     // Decoder state
+    has_identification: bool = false,
     identification: vorbis.Vorbis.IdentificationHeader,
-    floor_curves: [2][256]f32,
+    floor_curves: [8][4096]f32,
     residue_vectors: [8][4096]f32,
-    mdct_output: [8][4096]f32,
+    mdct_output: [8][8192]f32,
     previous_window: [8][4096]f32,
 
     // Codebook state
@@ -61,7 +62,13 @@ pub const VorbisFullDecoder = struct {
         var parser = vorbis.VorbisParser.init(self.allocator);
 
         // Parse identification header
-        self.identification = try parser.parseIdentificationHeader(identification);
+        const ident = try parser.parseIdentificationHeader(identification);
+        if (ident.channels == 0 or ident.channels > 8) return error.UnsupportedChannelCount;
+        if (ident.blocksize_0 < 6 or ident.blocksize_0 > 13 or ident.blocksize_1 < 6 or ident.blocksize_1 > 13 or ident.blocksize_0 > ident.blocksize_1) {
+            return error.InvalidBlocksize;
+        }
+        self.identification = ident;
+        self.has_identification = true;
         self.sample_rate = self.identification.sample_rate;
         self.channels = self.identification.channels;
 
@@ -80,8 +87,8 @@ pub const VorbisFullDecoder = struct {
 
         // Parse codebooks
         const codebook_count = try reader.readBits(8) + 1;
+        if (codebook_count > 16) return error.TooManyCodebooks;
         for (0..codebook_count) |i| {
-            if (i >= 16) break;
             try self.parseCodebook(&reader, i);
         }
 
@@ -124,8 +131,11 @@ pub const VorbisFullDecoder = struct {
         const sync = try reader.readBits(24);
         if (sync != 0x564342) return error.InvalidCodebook; // "BCV"
 
-        self.codebook_dimensions[index] = @intCast(try reader.readBits(16));
-        self.codebook_entries[index] = @intCast(try reader.readBits(24));
+        const dims = try reader.readBits(16);
+        const entries = try reader.readBits(24);
+        if (dims > 255 or entries > 65535) return error.InvalidCodebook;
+        self.codebook_dimensions[index] = @intCast(dims);
+        self.codebook_entries[index] = @intCast(entries);
 
         // Parse entry lengths (simplified)
         const ordered = try reader.readBit();
@@ -136,7 +146,9 @@ pub const VorbisFullDecoder = struct {
             _ = current_length;
 
             while (current_entry < self.codebook_entries[index]) {
-                const number = try reader.readBits(std.math.log2_int(u32, self.codebook_entries[index] - current_entry) + 1);
+                const remaining = self.codebook_entries[index] - current_entry;
+                const number = try reader.readBits(@intCast(std.math.log2_int(u32, remaining) + 1));
+                if (number == 0 or number > remaining) return error.InvalidCodebook;
                 current_entry += number;
             }
         } else {
@@ -243,6 +255,8 @@ pub const VorbisFullDecoder = struct {
 
     /// Decode a Vorbis audio packet
     pub fn decodePacket(self: *VorbisFullDecoder, data: []const u8) ![]f32 {
+        if (!self.has_identification) return error.MissingIdentificationHeader;
+        if (self.channels == 0 or self.channels > 8) return error.UnsupportedChannelCount;
         var reader = BitstreamReader.init(data);
 
         // Check packet type (0 = audio)
@@ -250,14 +264,14 @@ pub const VorbisFullDecoder = struct {
         if (packet_type) return error.NotAudioPacket;
 
         // Get mode number
-        const mode_bits = std.math.log2_int(u8, self.mode_count);
-        const mode = try reader.readBits(@intCast(mode_bits));
+        if (self.mode_count == 0 or self.mode_count > 64) return error.InvalidModeCount;
+        const mode_bits: u5 = if (self.mode_count <= 1) 0 else @intCast(std.math.log2_int(u8, self.mode_count - 1) + 1);
+        const mode = if (mode_bits == 0) 0 else try reader.readBits(mode_bits);
+        if (mode >= self.mode_count) return error.InvalidMode;
 
         const blockflag = self.mode_blockflag[mode];
-        const blocksize = if (blockflag)
-            @as(usize, 1) << self.identification.blocksize_1
-        else
-            @as(usize, 1) << self.identification.blocksize_0;
+        const bs_exp: u4 = if (blockflag) @intCast(self.identification.blocksize_1) else @intCast(self.identification.blocksize_0);
+        const blocksize = @as(usize, 1) << bs_exp;
 
         // Decode floor for each channel
         for (0..self.channels) |ch| {
@@ -405,7 +419,7 @@ pub const VorbisFullDecoder = struct {
 const BitstreamReader = struct {
     data: []const u8,
     byte_pos: usize,
-    bit_pos: u3,
+    bit_pos: u4,
 
     pub fn init(data: []const u8) BitstreamReader {
         return .{
@@ -419,7 +433,8 @@ const BitstreamReader = struct {
         if (self.byte_pos >= self.data.len) return error.EndOfStream;
 
         // Vorbis uses LSB-first bit ordering
-        const bit = (self.data[self.byte_pos] >> self.bit_pos) & 1;
+        const shift: u3 = @intCast(self.bit_pos);
+        const bit = (self.data[self.byte_pos] >> shift) & 1;
 
         self.bit_pos += 1;
         if (self.bit_pos == 8) {
@@ -430,7 +445,8 @@ const BitstreamReader = struct {
         return bit == 1;
     }
 
-    pub fn readBits(self: *BitstreamReader, count: u5) !u32 {
+    pub fn readBits(self: *BitstreamReader, count: u6) !u32 {
+        if (count > 32) return error.InvalidBitCount;
         var result: u32 = 0;
 
         // LSB first

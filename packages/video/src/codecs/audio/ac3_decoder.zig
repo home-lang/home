@@ -9,12 +9,12 @@ pub const Ac3FullDecoder = struct {
     channels: u8,
     frame_size: usize,
 
-    // Decoder state
-    block_switch: [5]bool,
-    dither_flag: [5]bool,
-    dba_mode: [5]u2,
-    snr_offset: [5]u8,
-    fast_gain: [5]u8,
+    // Decoder state (up to 6 channels: 5 full-bandwidth + LFE)
+    block_switch: [6]bool,
+    dither_flag: [6]bool,
+    dba_mode: [6]u2,
+    snr_offset: [6]u8,
+    fast_gain: [6]u8,
 
     // Channel coupling
     coupling_in_use: bool,
@@ -77,6 +77,8 @@ pub const Ac3FullDecoder = struct {
         self.frame_size = frame_size_code.getFrameSize();
 
         // Create bitstream reader
+        if (data.len < 5) return error.InsufficientData;
+        if (self.channels == 0 or self.channels > 6) return error.UnsupportedChannelCount;
         var bit_reader = BitstreamReader.init(data[5..]); // Skip sync frame header
 
         // AC-3 has 6 audio blocks per frame
@@ -269,9 +271,9 @@ pub const Ac3FullDecoder = struct {
             temp[n] *= window;
         }
 
-        // Overlap-add with previous block
+        // Overlap-add with previous block's saved second half (`previous_samples[ch][0..N/2]`)
         for (0..N / 2) |n| {
-            self.output_samples[channel][n] = temp[n] + self.previous_samples[channel][n + N / 2];
+            self.output_samples[channel][n] = temp[n] + self.previous_samples[channel][n];
         }
         for (0..N / 2) |n| {
             self.output_samples[channel][n + N / 2] = temp[n + N / 2];
@@ -289,15 +291,18 @@ pub const Ac3FullDecoder = struct {
 
     fn getNumChannels(self: *Ac3FullDecoder, acmod: u8, lfeon: bool) usize {
         _ = self;
+        // ATSC A/52 Table 5.8: 0=1+1(2ch), 1=1/0(1ch), 2=2/0(2ch), 3=3/0(3ch),
+        // 4=2/1(3ch), 5=3/1(4ch), 6=2/2(4ch), 7=3/2(5ch).
         const base: usize = switch (acmod) {
-            0, 1 => 1,
+            0 => 2,
+            1 => 1,
             2 => 2,
-            3 => 3,
-            4, 6 => 3,
-            5, 7 => 4,
+            3, 4 => 3,
+            5, 6 => 4,
+            7 => 5,
             else => 5,
         };
-        return base + @intFromBool(lfeon);
+        return @min(base + @intFromBool(lfeon), 6);
     }
 };
 
@@ -305,7 +310,7 @@ pub const Ac3FullDecoder = struct {
 const BitstreamReader = struct {
     data: []const u8,
     byte_pos: usize,
-    bit_pos: u3,
+    bit_pos: u4,
 
     pub fn init(data: []const u8) BitstreamReader {
         return .{
@@ -318,7 +323,8 @@ const BitstreamReader = struct {
     pub fn readBit(self: *BitstreamReader) !bool {
         if (self.byte_pos >= self.data.len) return error.EndOfStream;
 
-        const bit = (self.data[self.byte_pos] >> (7 - self.bit_pos)) & 1;
+        const shift: u3 = @intCast(7 - self.bit_pos);
+        const bit = (self.data[self.byte_pos] >> shift) & 1;
 
         self.bit_pos += 1;
         if (self.bit_pos == 8) {

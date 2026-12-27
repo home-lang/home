@@ -9,8 +9,8 @@ pub const DtsFullDecoder = struct {
     channels: u8,
 
     // Decoder state
-    subband_samples: [8][512]f32, // 8 channels, 512 subbands
-    pcm_samples: [8][512]f32,
+    subband_samples: [8][1024]f32, // 8 channels, 32 subbands * 32 samples
+    pcm_samples: [8][4096]f32, // up to 128 blocks * 32 samples
     qmf_history: [8][512]f32,
 
     // Subband decoder state
@@ -55,20 +55,22 @@ pub const DtsFullDecoder = struct {
 
     /// Decode a complete DTS frame
     pub fn decodeFrame(self: *DtsFullDecoder, data: []const u8) ![]f32 {
+        if (data.len < 10) return error.InsufficientData;
         // Parse core frame header
         const header = try dts.DtsParser.parseCoreFrameHeader(data);
 
         self.sample_rate = dts.DtsParser.getSampleRate(header);
         self.channels = dts.DtsParser.getChannelCount(header);
+        if (self.channels == 0 or self.channels > 8) return error.UnsupportedChannelCount;
 
-        const samples_per_block = (header.pcm_sample_blocks + 1) * 32;
+        const num_blocks: usize = @as(usize, header.pcm_sample_blocks) + 1;
+        const samples_per_block: usize = num_blocks * 32;
+        if (samples_per_block > 4096) return error.InvalidFrameSize;
 
         // Create bitstream reader
         var bit_reader = BitstreamReader.init(data[10..]); // Skip header
 
         // Decode primary channels
-        const num_blocks = header.pcm_sample_blocks + 1;
-
         for (0..num_blocks) |block| {
             try self.decodeSubbandBlock(&bit_reader, @intCast(block));
         }
@@ -237,7 +239,7 @@ pub const DtsFullDecoder = struct {
 const BitstreamReader = struct {
     data: []const u8,
     byte_pos: usize,
-    bit_pos: u3,
+    bit_pos: u4,
 
     pub fn init(data: []const u8) BitstreamReader {
         return .{
@@ -250,7 +252,8 @@ const BitstreamReader = struct {
     pub fn readBit(self: *BitstreamReader) !bool {
         if (self.byte_pos >= self.data.len) return error.EndOfStream;
 
-        const bit = (self.data[self.byte_pos] >> (7 - self.bit_pos)) & 1;
+        const shift: u3 = @intCast(7 - self.bit_pos);
+        const bit = (self.data[self.byte_pos] >> shift) & 1;
 
         self.bit_pos += 1;
         if (self.bit_pos == 8) {
