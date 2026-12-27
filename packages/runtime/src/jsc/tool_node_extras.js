@@ -70,7 +70,10 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     const tagB = Object.prototype.toString.call(b);
     if (tagA !== tagB) return false;
 
-    if (ArrayBuffer.isView(a) && ArrayBuffer.isView(b)) {
+    const isViewA = ArrayBuffer.isView(a);
+    const isViewB = ArrayBuffer.isView(b);
+    if (isViewA !== isViewB) return false;
+    if (isViewA) {
       if (a.byteLength !== b.byteLength) return false;
       if (strictMode && a.constructor !== b.constructor) return false;
       if (!strictMode && (a instanceof Float32Array || a instanceof Float64Array)) {
@@ -78,42 +81,53 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         for (let i = 0; i < a.length; i++) {
           if (a[i] !== b[i] && !(Number.isNaN(a[i]) && Number.isNaN(b[i]))) return false;
         }
-        return true;
+      } else {
+        const ua = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
+        const ub = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+        for (let i = 0; i < ua.length; i++) if (ua[i] !== ub[i]) return false;
       }
-      const ua = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
-      const ub = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
-      for (let i = 0; i < ua.length; i++) if (ua[i] !== ub[i]) return false;
-      return true;
+      // Fall through to check extra own properties / symbols on TypedArray/Buffer/DataView
     }
 
-    if (a instanceof Date) {
+    if (a instanceof Date || tagA === '[object Date]') {
       let ta, tb, isRealA = false, isRealB = false;
       try { ta = Date.prototype.getTime.call(a); isRealA = true; } catch {}
       try { tb = Date.prototype.getTime.call(b); isRealB = true; } catch {}
       if (isRealA !== isRealB) return false;
       if (isRealA) {
-        return strictMode ? Object.is(ta, tb) : (ta === tb || (Number.isNaN(ta) && Number.isNaN(tb)));
+        const eqTime = strictMode ? Object.is(ta, tb) : (ta === tb || (Number.isNaN(ta) && Number.isNaN(tb)));
+        if (!eqTime) return false;
       }
     }
-    if (a instanceof RegExp) {
+    if (a instanceof RegExp || tagA === '[object RegExp]') {
       let isRealA = false, isRealB = false, srcA, srcB, flgA, flgB;
       try { srcA = Object.getOwnPropertyDescriptor(RegExp.prototype, 'source').get.call(a); flgA = Object.getOwnPropertyDescriptor(RegExp.prototype, 'flags').get.call(a); isRealA = true; } catch {}
       try { srcB = Object.getOwnPropertyDescriptor(RegExp.prototype, 'source').get.call(b); flgB = Object.getOwnPropertyDescriptor(RegExp.prototype, 'flags').get.call(b); isRealB = true; } catch {}
       if (isRealA !== isRealB) return false;
       if (isRealA) {
-        return srcA === srcB && flgA === flgB && (!strictMode || a.lastIndex === b.lastIndex);
+        if (srcA !== srcB || flgA !== flgB || (strictMode && a.lastIndex !== b.lastIndex)) return false;
       }
     }
-    if (isBoxedPrimitive(a)) {
-      if (a instanceof Number) return strictMode ? Object.is(a.valueOf(), b.valueOf()) : a.valueOf() === b.valueOf();
-      return a.valueOf() === b.valueOf();
+    const boxedA = isBoxedPrimitive(a);
+    const boxedB = isBoxedPrimitive(b);
+    if (boxedA !== boxedB) return false;
+    if (boxedA) {
+      const va = a.valueOf();
+      const vb = b.valueOf();
+      if (typeof va === 'number' && typeof vb === 'number') {
+        const eqNum = strictMode ? Object.is(va, vb) : (va === vb || (Number.isNaN(va) && Number.isNaN(vb)));
+        if (!eqNum) return false;
+      } else if (va !== vb) {
+        return false;
+      }
     }
-    if ((a instanceof ArrayBuffer && b instanceof ArrayBuffer) ||
-        (typeof SharedArrayBuffer === 'function' && a instanceof SharedArrayBuffer && b instanceof SharedArrayBuffer)) {
+    const isAbA = (a instanceof ArrayBuffer || tagA === '[object ArrayBuffer]' || (typeof SharedArrayBuffer === 'function' && (a instanceof SharedArrayBuffer || tagA === '[object SharedArrayBuffer]')));
+    const isAbB = (b instanceof ArrayBuffer || tagB === '[object ArrayBuffer]' || (typeof SharedArrayBuffer === 'function' && (b instanceof SharedArrayBuffer || tagB === '[object SharedArrayBuffer]')));
+    if (isAbA !== isAbB) return false;
+    if (isAbA) {
       if (a.byteLength !== b.byteLength) return false;
       const ua = new Uint8Array(a), ub = new Uint8Array(b);
       for (let i = 0; i < ua.length; i++) if (ua[i] !== ub[i]) return false;
-      return true;
     }
 
     // Cycle detection
@@ -136,13 +150,13 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           if (strictMode && hasA !== hasB) return false;
           if (!innerDeepEqual(a[i], b[i], strictMode, memos)) return false;
         }
-      } else if (a instanceof Error) {
+      } else if (a instanceof Error || tagA === '[object Error]') {
         if (a.name !== b.name || a.message !== b.message) return false;
         const hasCauseA = Object.prototype.hasOwnProperty.call(a, 'cause');
         const hasCauseB = Object.prototype.hasOwnProperty.call(b, 'cause');
         if (hasCauseA !== hasCauseB) return false;
         if (hasCauseA && !innerDeepEqual(a.cause, b.cause, strictMode, memos)) return false;
-      } else if (a instanceof Set) {
+      } else if (a instanceof Set || tagA === '[object Set]') {
         if (a.size !== b.size) return false;
         const bItems = Array.from(b);
         const matched = new Array(bItems.length).fill(false);
@@ -157,7 +171,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           }
           if (!found) return false;
         }
-      } else if (a instanceof Map) {
+      } else if (a instanceof Map || tagA === '[object Map]') {
         if (a.size !== b.size) return false;
         const bEntries = Array.from(b.entries());
         const matched = new Array(bEntries.length).fill(false);
@@ -179,7 +193,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       const keysA = ownComparableKeys(a, strictMode);
       const keysB = ownComparableKeys(b, strictMode);
       if (keysA.length !== keysB.length) return false;
-      for (let i = 0; i < keysA.length; i++) {
+      const startIdx = isViewA && typeof a.length === 'number' ? a.length : 0;
+      for (let i = startIdx; i < keysA.length; i++) {
         const key = keysA[i];
         if (!Object.prototype.hasOwnProperty.call(b, key)) return false;
         if (!innerDeepEqual(a[key], b[key], strictMode, memos)) return false;
