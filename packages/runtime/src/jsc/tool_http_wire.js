@@ -678,7 +678,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       validateHeaderValue(name, value);
       const lower = name.toLowerCase();
       this._removedHeaders.delete(lower);
-      this._hdrMap.set(lower, { name, value: Array.isArray(value) ? value.map(String) : String(value) });
+      this._hdrMap.set(lower, { name, value });
       return this;
     }
 
