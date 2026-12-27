@@ -5128,8 +5128,12 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         if (options.ivLength !== undefined) {
           if (entry.mode === 'ecb') {
             if (options.ivLength !== 0) return undefined;
-          } else if (entry.mode === 'gcm' || entry.mode === 'ccm' || entry.mode === 'ocb') {
-            if (options.ivLength < 0 || options.ivLength > 0xffffffff) return undefined;
+          } else if (entry.mode === 'ccm') {
+            if (options.ivLength < 7 || options.ivLength > 13) return undefined;
+          } else if (entry.mode === 'ocb') {
+            if (options.ivLength < 1 || options.ivLength > 15) return undefined;
+          } else if (entry.mode === 'gcm') {
+            if (options.ivLength < 1 || options.ivLength > 0xffffffff) return undefined;
           } else if (entry.ivLength !== undefined && options.ivLength !== entry.ivLength) {
             return undefined;
           }

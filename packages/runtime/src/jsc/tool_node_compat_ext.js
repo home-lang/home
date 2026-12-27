@@ -24305,10 +24305,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         throw nodeErr('ERR_HTTP2_UNSUPPORTED_PROTOCOL', `protocol "${proto}" is unsupported.`, Error);
       }
       const host = u.hostname || '127.0.0.1';
-      const port = Number(u.port) || (proto === 'https:' ? 443 : 80);
+      const portStr = u.port ? String(u.port) : (proto === 'https:' ? '443' : '80');
+      const port = Number(portStr) || (proto === 'https:' ? 443 : 80);
       const sock = typeof opts.createConnection === 'function'
         ? opts.createConnection(u, opts)
-        : netMod.connect({ port, host, localAddress: opts.localAddress, localPort: opts.localPort });
+        : netMod.connect({ port: portStr, host, localAddress: opts.localAddress, localPort: opts.localPort });
       sock.alpnProtocol = u.protocol === 'https:' ? 'h2' : 'h2c';
       const session = new Http2Session(HTTP2_CONSTANTS.NGHTTP2_SESSION_CLIENT, sock, opts);
       session._scheme = (u.protocol || 'http:').replace(/:$/, '');
@@ -30404,7 +30405,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       NghttpError,
       assertIsObject(value, name, types) {
         if (value !== undefined && (value === null || typeof value !== 'object' || Array.isArray(value))) {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "${name}" argument must be of type ${types || 'Object'}.`, TypeError);
+          const fmtVal = (v) => v === null ? 'null' : (typeof v === 'string' ? `type string ('${v}')` : (typeof v === 'number' || typeof v === 'boolean' ? `type ${typeof v} (${v})` : (typeof v === 'function' ? `function ${v.name}` : `an instance of ${(v && v.constructor && v.constructor.name) || 'Object'}`)));
+          let expectedStr = 'of type object';
+          if (Array.isArray(types) && types.length > 0) {
+            expectedStr = types.length === 1 ? `an instance of ${types[0]}` : `one of type ${types.join(' or ')}`;
+          } else if (typeof types === 'string' && types.length > 0) {
+            expectedStr = `an instance of ${types}`;
+          }
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "${name}" argument must be ${expectedStr}. Received ${fmtVal(value)}`, TypeError);
+        }
+      },
+      assertIsArray(value, name) {
+        if (value !== undefined && !Array.isArray(value)) {
+          const fmtVal = (v) => v === null ? 'null' : (typeof v === 'string' ? `type string ('${v}')` : (typeof v === 'number' || typeof v === 'boolean' ? `type ${typeof v} (${v})` : (typeof v === 'function' ? `function ${v.name}` : `an instance of ${(v && v.constructor && v.constructor.name) || 'Object'}`)));
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "${name}" argument must be an instance of Array. Received ${fmtVal(value)}`, TypeError);
         }
       },
       assertWithinRange(name, value, min = 0, max = 2 ** 32 - 1) {
@@ -30419,7 +30433,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return status === 204 || status === 205 || status === 304;
       },
       sessionName(type) {
-        return type === 0 ? 'server' : 'client';
+        return type === 0 ? 'server' : (type === 1 ? 'client' : '<invalid>');
       },
       mapToHeaders(map, assertValueFn) {
         const out = [];
