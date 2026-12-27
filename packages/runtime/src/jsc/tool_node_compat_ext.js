@@ -3352,9 +3352,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             if (typeof rest[0] === 'string') validateEnc(rest[0]);
             else if (rest[0] && typeof rest[0] === 'object') validateEnc(rest[0].encoding);
           } else if ((name === 'mkdirSync' || name === 'mkdir') && rest.length > 0) {
-            if (typeof rest[0] === 'string') rest[0] = parseFsMode(rest[0]);
-            else if (rest[0] && typeof rest[0] === 'object' && typeof rest[0].mode === 'string') {
-              rest[0] = Object.assign({}, rest[0], { mode: parseFsMode(rest[0].mode) });
+            if (typeof rest[0] === 'string' || typeof rest[0] === 'number') {
+              rest[0] = { mode: parseFsMode(rest[0]) & 0o777 };
+            } else if (rest[0] && typeof rest[0] === 'object' && rest[0].mode !== undefined) {
+              rest[0] = Object.assign({}, rest[0], { mode: parseFsMode(rest[0].mode) & 0o777 });
             }
           } else if ((name === 'chmodSync' || name === 'chmod') && typeof rest[0] === 'string') {
             rest[0] = parseFsMode(rest[0]);
@@ -8815,7 +8816,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         clusterMod.settings = Object.assign(defaults, clusterMod.settings, s);
         if (s.schedulingPolicy !== undefined) clusterMod.schedulingPolicy = s.schedulingPolicy;
         initialized = true;
-        clusterMod.emit('setup', Object.assign({}, clusterMod.settings));
+        const setupSnap = Object.assign({}, clusterMod.settings);
+        const sched = (globalThis.process && typeof globalThis.process.nextTick === 'function') ? globalThis.process.nextTick : queueMicrotask;
+        sched(() => clusterMod.emit('setup', setupSnap));
       };
       clusterMod.setupMaster = clusterMod.setupPrimary;
       clusterMod.fork = function fork(env) {
@@ -21216,6 +21219,40 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   {
     const netBase = builtins.net || {};
     const TLS_VERSION_RANK = { 'TLSv1': 1, 'TLSv1.1': 2, 'TLSv1.2': 3, 'TLSv1.3': 4 };
+    const tlsExecArgv = (globalThis.process && Array.isArray(globalThis.process.execArgv)) ? globalThis.process.execArgv : [];
+    const defaultTlsMinVersion = (() => {
+      let v = null;
+      for (const a of tlsExecArgv) {
+        let cand = null;
+        if (a === '--tls-min-v1.0') cand = 'TLSv1';
+        else if (a === '--tls-min-v1.1') cand = 'TLSv1.1';
+        else if (a === '--tls-min-v1.2') cand = 'TLSv1.2';
+        else if (a === '--tls-min-v1.3') cand = 'TLSv1.3';
+        if (cand !== null && (v === null || TLS_VERSION_RANK[cand] < TLS_VERSION_RANK[v])) v = cand;
+      }
+      return v || 'TLSv1.2';
+    })();
+    const defaultTlsMaxVersion = (() => {
+      let v = null;
+      for (const a of tlsExecArgv) {
+        let cand = null;
+        if (a === '--tls-max-v1.2') cand = 'TLSv1.2';
+        else if (a === '--tls-max-v1.3') cand = 'TLSv1.3';
+        if (cand !== null && (v === null || TLS_VERSION_RANK[cand] > TLS_VERSION_RANK[v])) v = cand;
+      }
+      return v || 'TLSv1.3';
+    })();
+    const tlsKeylogFile = (() => {
+      for (let i = 0; i < tlsExecArgv.length; i++) {
+        const a = tlsExecArgv[i];
+        if (typeof a === 'string' && a.startsWith('--tls-keylog=')) return a.slice('--tls-keylog='.length);
+      }
+      return null;
+    })();
+    function appendTlsKeylogLine(line) {
+      if (!tlsKeylogFile || !builtins.fs || typeof builtins.fs.appendFileSync !== 'function') return;
+      try { builtins.fs.appendFileSync(tlsKeylogFile, line, 'utf8'); } catch {}
+    }
 
     function parseAlpnProtocols(input) {
       if (input === undefined || input === null) return [];
@@ -21337,16 +21374,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (typeof opts.secureProtocol !== 'string') {
             throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.secureProtocol" property must be of type string.${tlsRecv(opts.secureProtocol)}`, TypeError);
           }
+          if (opts.minVersion !== undefined || opts.maxVersion !== undefined) {
+            throw nodeErr('ERR_TLS_PROTOCOL_VERSION_CONFLICT', 'Cannot set both secureProtocol and minVersion/maxVersion', TypeError);
+          }
           const sp = opts.secureProtocol;
           if (/^SSLv2(_|$)/.test(sp)) {
-            throw new Error('SSLv2 methods disabled');
+            throw nodeErr('ERR_TLS_INVALID_PROTOCOL_METHOD', 'SSLv2 methods disabled', TypeError);
           }
           if (/^SSLv3(_|$)/.test(sp)) {
-            throw new Error('SSLv3 methods disabled');
+            throw nodeErr('ERR_TLS_INVALID_PROTOCOL_METHOD', 'SSLv3 methods disabled', TypeError);
           }
-          if (sp === 'TLS_method' || sp === 'TLS_client_method' || sp === 'TLS_server_method' ||
-              sp === 'SSLv23_method' || sp === 'SSLv23_client_method' || sp === 'SSLv23_server_method') {
+          if (sp === 'TLS_method' || sp === 'TLS_client_method' || sp === 'TLS_server_method') {
             spMin = 'TLSv1'; spMax = 'TLSv1.3';
+          } else if (sp === 'SSLv23_method' || sp === 'SSLv23_client_method' || sp === 'SSLv23_server_method') {
+            spMin = defaultTlsMinVersion; spMax = defaultTlsMaxVersion;
           } else if (sp === 'TLSv1_method' || sp === 'TLSv1_client_method' || sp === 'TLSv1_server_method') {
             spMin = 'TLSv1'; spMax = 'TLSv1';
           } else if (sp === 'TLSv1_1_method' || sp === 'TLSv1_1_client_method' || sp === 'TLSv1_1_server_method') {
@@ -21357,8 +21398,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             throw nodeErr('ERR_TLS_INVALID_PROTOCOL_METHOD', `Unknown method: ${sp}`, TypeError);
           }
         }
-        const minVersion = opts.minVersion || spMin || 'TLSv1.2';
-        const maxVersion = opts.maxVersion || spMax || 'TLSv1.3';
+        const minVersion = opts.minVersion || spMin || defaultTlsMinVersion;
+        const maxVersion = opts.maxVersion || spMax || defaultTlsMaxVersion;
         if (!(minVersion in TLS_VERSION_RANK)) {
           throw nodeErr('ERR_TLS_INVALID_PROTOCOL_VERSION', `Invalid minVersion: ${minVersion}`, TypeError);
         }
@@ -22060,8 +22101,40 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
       const clientFinished = builtins.crypto && typeof builtins.crypto.randomBytes === 'function' ? builtins.crypto.randomBytes(12) : Buffer.alloc(12, 0x11);
       const serverFinished = builtins.crypto && typeof builtins.crypto.randomBytes === 'function' ? builtins.crypto.randomBytes(12) : Buffer.alloc(12, 0x22);
-      const srvMax = (peerMeta && peerMeta.secureContext && peerMeta.secureContext.maxVersion) || 'TLSv1.3';
-      const negProto = TLS_VERSION_RANK[sc.maxVersion] <= TLS_VERSION_RANK[srvMax] ? sc.maxVersion : srvMax;
+      const srvMin = (peerMeta && peerMeta.secureContext && peerMeta.secureContext.minVersion) || defaultTlsMinVersion;
+      const srvMax = (peerMeta && peerMeta.secureContext && peerMeta.secureContext.maxVersion) || defaultTlsMaxVersion;
+      const cMinR = TLS_VERSION_RANK[sc.minVersion];
+      const cMaxR = TLS_VERSION_RANK[sc.maxVersion];
+      const sMinR = TLS_VERSION_RANK[srvMin];
+      const sMaxR = TLS_VERSION_RANK[srvMax];
+      if (peerMeta && (cMaxR < sMinR || sMaxR < cMinR)) {
+        const clientCode = cMaxR < sMinR
+          ? 'ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION'
+          : (cMinR >= 4 && sMaxR <= 2
+            ? 'ERR_SSL_NO_PROTOCOLS_AVAILABLE'
+            : (cMaxR >= 4 && sMaxR <= 2 ? 'ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION' : 'ERR_SSL_UNSUPPORTED_PROTOCOL'));
+        const serverCode = cMaxR < sMinR
+          ? (sMinR >= 4 ? 'ERR_SSL_NO_PROTOCOLS_AVAILABLE' : 'ERR_SSL_UNSUPPORTED_PROTOCOL')
+          : (cMinR >= 4 && sMaxR <= 2
+            ? 'ERR_SSL_UNEXPECTED_MESSAGE'
+            : (cMaxR >= 4 && sMaxR <= 2 ? 'ERR_SSL_UNSUPPORTED_PROTOCOL' : 'ERR_SSL_WRONG_VERSION_NUMBER'));
+        const cliErr = nodeErr(clientCode, `TLS protocol version mismatch (${sc.minVersion}-${sc.maxVersion} vs ${srvMin}-${srvMax})`);
+        const srvErr = nodeErr(serverCode, `TLS protocol version mismatch (${sc.minVersion}-${sc.maxVersion} vs ${srvMin}-${srvMax})`);
+        const errSock = new TLSSocket(null, { secureContext: sc, authorized: false, servername: opts.servername || opts.host || null });
+        if (peerMeta.server && typeof peerMeta.server.emit === 'function') {
+          queueMicrotask(() => peerMeta.server.emit('tlsClientError', srvErr, errSock));
+        }
+        queueMicrotask(() => { if (!errSock.destroyed) errSock.destroy(cliErr); });
+        return errSock;
+      }
+      const negProto = cMaxR <= sMaxR ? sc.maxVersion : srvMax;
+      if (tlsKeylogFile && peerMeta) {
+        const randHex = (builtins.crypto && typeof builtins.crypto.randomBytes === 'function' ? builtins.crypto.randomBytes(32) : Buffer.alloc(32, 0x42)).toString('hex');
+        const secHex = (builtins.crypto && typeof builtins.crypto.randomBytes === 'function' ? builtins.crypto.randomBytes(48) : Buffer.alloc(48, 0x24)).toString('hex');
+        const keylogLine = `CLIENT_RANDOM ${randHex} ${secHex}\n`;
+        appendTlsKeylogLine(keylogLine);
+        appendTlsKeylogLine(keylogLine);
+      }
 
       if (peerMeta && Array.isArray(peerMeta.pendingClients)) {
         peerMeta.pendingClients.push({
@@ -22382,32 +22455,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       CLIENT_RENEG_WINDOW: 600,
       DEFAULT_CIPHERS: 'TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-GCM-SHA384',
       DEFAULT_ECDH_CURVE: 'auto',
-      DEFAULT_MIN_VERSION: (() => {
-        const ea = (globalThis.process && Array.isArray(globalThis.process.execArgv)) ? globalThis.process.execArgv : [];
-        const rank = { TLSv1: 0, 'TLSv1.1': 1, 'TLSv1.2': 2, 'TLSv1.3': 3 };
-        let v = null;
-        for (const a of ea) {
-          let cand = null;
-          if (a === '--tls-min-v1.0') cand = 'TLSv1';
-          else if (a === '--tls-min-v1.1') cand = 'TLSv1.1';
-          else if (a === '--tls-min-v1.2') cand = 'TLSv1.2';
-          else if (a === '--tls-min-v1.3') cand = 'TLSv1.3';
-          if (cand !== null && (v === null || rank[cand] < rank[v])) v = cand;
-        }
-        return v || 'TLSv1.2';
-      })(),
-      DEFAULT_MAX_VERSION: (() => {
-        const ea = (globalThis.process && Array.isArray(globalThis.process.execArgv)) ? globalThis.process.execArgv : [];
-        const rank = { 'TLSv1.2': 2, 'TLSv1.3': 3 };
-        let v = null;
-        for (const a of ea) {
-          let cand = null;
-          if (a === '--tls-max-v1.2') cand = 'TLSv1.2';
-          else if (a === '--tls-max-v1.3') cand = 'TLSv1.3';
-          if (cand !== null && (v === null || rank[cand] > rank[v])) v = cand;
-        }
-        return v || 'TLSv1.3';
-      })(),
+      DEFAULT_MIN_VERSION: defaultTlsMinVersion,
+      DEFAULT_MAX_VERSION: defaultTlsMaxVersion,
       _parseAlpnProtocols: parseAlpnProtocols,
       _negotiateAlpn: negotiateAlpn,
     };
