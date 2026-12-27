@@ -555,6 +555,25 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
     setBytes.call(this, subarray.call(bytes, 0, count), offset);
     return count;
   };
+  if (isTestMode) {
+    function writeEncodedDirect(buf, string, offset, length, encName) {
+      if (typeof string !== 'string') fail('ERR_INVALID_ARG_TYPE', 'The "string" argument must be of type string.', TypeError);
+      if (!byteView(buf)) fail('ERR_INVALID_ARG_TYPE', 'Buffer.write requires byte storage', TypeError);
+      const size = viewLength.call(buf);
+      const off = offset === undefined ? 0 : Math.trunc(+offset);
+      const len = length === undefined ? (size - off) : Math.trunc(+length);
+      if (off < 0 || len < 0 || off > size || off + len > size) {
+        fail('ERR_BUFFER_OUT_OF_BOUNDS', 'Attempt to write outside buffer bounds', RangeError);
+      }
+      return buf.write(string, off, len, encName);
+    }
+    Buffer.prototype.asciiWrite = function(s, o, l) { return writeEncodedDirect(this, s, o, l, 'ascii'); };
+    Buffer.prototype.latin1Write = function(s, o, l) { return writeEncodedDirect(this, s, o, l, 'latin1'); };
+    Buffer.prototype.utf8Write = function(s, o, l) { return writeEncodedDirect(this, s, o, l, 'utf8'); };
+    Buffer.prototype.ucs2Write = function(s, o, l) { return writeEncodedDirect(this, s, o, l, 'utf16le'); };
+    Buffer.prototype.base64Write = function(s, o, l) { return writeEncodedDirect(this, s, o, l, 'base64'); };
+    Buffer.prototype.hexWrite = function(s, o, l) { return writeEncodedDirect(this, s, o, l, 'hex'); };
+  }
   // Fixed-width reads use the visible byte window, including subarrays. Keep
   // offset validation before the short-buffer check, as Node does for invalid
   // types/fractions, without coercing strings or boxed numbers into offsets.
@@ -696,7 +715,8 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
     }
     if (reverse) position = Math.min(position, buffer.length - needle.length);
     else position = Math.max(0, position);
-    if (typeof nativeBufIndexOf === 'function' && position >= 0) {
+    if (reverse ? position < 0 : position > buffer.length - needle.length) return -1;
+    if (typeof nativeBufIndexOf === 'function' && position >= 0 && position <= buffer.length) {
       const found = nativeBufIndexOf(buffer, needle, position, reverse);
       if (typeof found === 'number') return found;
     }
@@ -946,9 +966,12 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
         fail('ERR_OUT_OF_RANGE', `The value of "value" is out of range. It must be an integer. Received ${value}`, RangeError);
       }
       if (value < min || value > max) {
-        fail('ERR_OUT_OF_RANGE', `The value of "value" is out of range. It must be >= ${min} and <= ${max}. Received ${value}`, RangeError);
+        const rangeDesc = byteLength > 4
+          ? (signed ? `>= -(2 ** ${byteLength * 8 - 1}) and < 2 ** ${byteLength * 8 - 1}` : `>= 0 and < 2 ** ${byteLength * 8}`)
+          : `>= ${min} and <= ${max}`;
+        fail('ERR_OUT_OF_RANGE', `The value of "value" is out of range. It must be ${rangeDesc}. Received ${value}`, RangeError);
       }
-      checkFloatOffset(buf, offset, byteLength);
+      checkWriteFloatOffset(buf, offset, byteLength);
       let v = value < 0 ? value + limit : value;
       for (let i = 0; i < byteLength; i++) {
         buf[offset + (littleEndian ? i : byteLength - 1 - i)] = v % 256;
