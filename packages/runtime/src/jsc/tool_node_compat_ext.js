@@ -26388,6 +26388,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       get pending() { return this.id === undefined; }
       get pushAllowed() { return Boolean(this.session && this.session.remoteSettings && this.session.remoteSettings.enablePush); }
       resume() {
+        this._explicitResume = true;
         this._rxFlowing = true;
         if ((this._rxChunks && this._rxChunks.length > 0) || this._rxPendingEnd) {
           queueMicrotask(() => this._drainRxChunks());
@@ -26395,6 +26396,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return this;
       }
       pause() {
+        this._explicitResume = false;
         this._rxFlowing = false;
         return this;
       }
@@ -26411,9 +26413,23 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       addListener(ev, fn) {
         return this.on(ev, fn);
       }
+      removeListener(ev, fn) {
+        super.removeListener(ev, fn);
+        if (ev === 'data' && !this._explicitResume && this.listenerCount('data') === 0) {
+          this._rxFlowing = null;
+        }
+        return this;
+      }
+      off(ev, fn) {
+        return this.removeListener(ev, fn);
+      }
       _drainRxChunks() {
         if (this._rxFlowing === false) return;
         while (this._rxFlowing !== false && this._rxChunks && this._rxChunks.length > 0) {
+          if (!this._explicitResume && this.listenerCount('data') === 0) {
+            this._rxFlowing = null;
+            return;
+          }
           const chunk = this._rxChunks.shift();
           const out = this._decoder ? this._decoder.write(chunk) : (this._encoding ? chunk.toString(this._encoding) : chunk);
           if (out !== '') this.emit('data', out);
@@ -29106,8 +29122,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (this.destroyed) return false;
         if (this.writableEnded) {
           const err = nodeErr('ERR_STREAM_WRITE_AFTER_END', 'write after end');
-          if (typeof cb === 'function') setImmediate(() => cb(err));
-          else setImmediate(() => this.emit('error', err));
+          if (typeof cb === 'function') setTimeout(() => cb(err), 5);
+          else setTimeout(() => this.emit('error', err), 5);
           return false;
         }
         if (this.stream.closed || this.stream.destroyed) {

@@ -1265,13 +1265,13 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     const outputLength = options && options.outputLength !== undefined ? options.outputLength : undefined;
     const hashObj = typeof TransformCtor === 'function'
       ? new TransformCtor(Object.assign({}, options || {}, {
-        transform(chunk, enc, cb) {
+        transform: function _transform(chunk, enc, cb) {
           try {
             hashObj.update(chunk, enc === 'buffer' ? undefined : enc);
             cb();
           } catch (e) { cb(e); }
         },
-        flush(cb) {
+        flush: function _flush(cb) {
           try {
             if (!finalized) {
               const out = hashObj.digest();
@@ -1337,13 +1337,13 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     const TransformCtor = builtins.stream && builtins.stream.Transform;
     const hmacObj = typeof TransformCtor === 'function'
       ? new TransformCtor(Object.assign({}, options || {}, {
-        transform(chunk, enc, cb) {
+        transform: function _transform(chunk, enc, cb) {
           try {
             hmacObj.update(chunk, enc === 'buffer' ? undefined : enc);
             cb();
           } catch (e) { cb(e); }
         },
-        flush(cb) {
+        flush: function _flush(cb) {
           try {
             if (!finalized) {
               const out = hmacObj.digest();
@@ -4519,7 +4519,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       : null;
     const inst = TransformCtor
       ? new TransformCtor({
-          transform(chunk, encoding, cb) {
+          transform: function _transform(chunk, encoding, cb) {
             try {
               const out = inst.update(chunk, typeof chunk === 'string' ? encoding : undefined);
               if (out && out.length > 0) this.push(out);
@@ -4528,7 +4528,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
               cb(err);
             }
           },
-          flush(cb) {
+          flush: function _flush(cb) {
             try {
               const out = inst.final();
               if (out && out.length > 0) this.push(out);
@@ -6239,7 +6239,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       const WritableCtor = builtins.stream && builtins.stream.Writable;
       const signStream = typeof WritableCtor === 'function'
         ? new WritableCtor(Object.assign({}, options && typeof options === 'object' ? options : {}, {
-          write(chunk, enc, cb) {
+          write: function _write(chunk, enc, cb) {
             try {
               pushData(chunk, enc === 'buffer' ? undefined : enc);
               cb();
@@ -6283,7 +6283,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       const WritableCtor = builtins.stream && builtins.stream.Writable;
       const verifyStream = typeof WritableCtor === 'function'
         ? new WritableCtor(Object.assign({}, options && typeof options === 'object' ? options : {}, {
-          write(chunk, enc, cb) {
+          write: function _write(chunk, enc, cb) {
             try {
               pushData(chunk, enc === 'buffer' ? undefined : enc);
               cb();
