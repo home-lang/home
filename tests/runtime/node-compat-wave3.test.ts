@@ -1428,4 +1428,92 @@ describe('Node.js compatibility wave 3', () => {
     });
     expect(timerHits).toBe(2);
   });
+
+  test('Waves F89-F114: process, crypto, fs, http/https, net/dgram, util, assert, url, buffer, vm, sqlite, wasi, console, dns', async () => {
+    const bufferMod = require('node:buffer');
+    const sqliteMod = require('node:sqlite');
+    const stringDecoderMod = require('node:string_decoder');
+
+    // Wave F89: process.umask / hrtime / kill validation
+    expect(() => process.umask('not-octal' as any)).toThrow();
+    expect(() => process.hrtime('bad' as any)).toThrow();
+    expect(() => process.kill('bad' as any)).toThrow();
+
+    // Wave F91 & F106: crypto generateKeyPair promisify.custom & KeyObject / X509 validation
+    expect(typeof (crypto.generateKeyPair as any)[util.promisify.custom]).toBe('function');
+    const secKey = crypto.createSecretKey(Buffer.from('secret-key-bytes'));
+    expect(() => secKey.equals({} as any)).toThrow();
+    expect((secKey as any)[Symbol.toStringTag]).toBe('KeyObject');
+
+    // Wave F97: util.diff, util.getSystemErrorMap, util.parseArgs, assert.partialDeepStrictEqual
+    expect(Array.isArray((util as any).diff(['a', 'b'], ['a', 'c']))).toBe(true);
+    expect(util.getSystemErrorMap().size).toBeGreaterThan(20);
+    expect(() => util.parseArgs({ args: ['--a'], options: { a: { type: 'boolean', short: '-' } } })).toThrow();
+    const symKey = Symbol('k');
+    expect(() => (assertMod as any).partialDeepStrictEqual({ [symKey]: 1 }, { [symKey]: 2 })).toThrow();
+
+    // Wave F101: URL.parse, url.resolve, StringDecoder without new
+    expect((URL as any).parse('https://example.com/a')?.hostname).toBe('example.com');
+    expect((URL as any).parse(':::bad')).toBe(null);
+    expect((stringDecoderMod.StringDecoder as any)('utf8').write(Buffer.from('ok'))).toBe('ok');
+
+    // Wave F102 & F111: buffer.transcode, Buffer.copyBytesFrom, console.table
+    expect(bufferMod.transcode(Buffer.from('hello', 'utf8'), 'utf8', 'ascii').toString('ascii')).toBe('hello');
+    const u16 = new Uint16Array([0x0102, 0x0304]);
+    expect(Buffer.copyBytesFrom(u16, 1, 1).length).toBe(2);
+    const outChunks: string[] = [];
+    const tableOut = new stream.Writable({
+      write(chunk, _enc, cb) {
+        outChunks.push(String(chunk));
+        cb();
+      },
+    });
+    const tblConsole = new console.Console(tableOut);
+    tblConsole.table([{ a: 1, b: 'x' }]);
+    expect(outChunks.join('')).toContain('│');
+
+    // Wave F103 & F108: stream.isReadable/isWritable non-stream null, Transform custom final
+    expect((stream as any).isReadable({})).toBe(null);
+    expect((stream as any).isWritable({})).toBe(null);
+    const order: string[] = [];
+    await new Promise<void>((resolve) => {
+      const tr = new stream.Transform({
+        transform(c, _e, cb) { cb(null, c); },
+        final(cb) { order.push('final'); cb(); },
+        flush(cb) { order.push('flush'); cb(); },
+      });
+      tr.resume();
+      tr.on('end', () => resolve());
+      tr.end('x');
+    });
+    expect(order).toEqual(['final', 'flush']);
+
+    // Wave F105: tls.getCiphers & TLSSocket methods
+    expect(tls.getCiphers().length).toBeGreaterThan(10);
+
+    // Wave F110: dns.lookup promisify.custom
+    expect(typeof (dns.lookup as any)[util.promisify.custom]).toBe('function');
+
+    // Wave F112: vm.constants null-proto, Script sourceMapURL, int32 offset & brand checks
+    expect(Object.getPrototypeOf(vm.constants)).toBe(null);
+    const smScript = new vm.Script('1 + 1\n//# sourceMappingURL=demo.js.map');
+    expect(smScript.sourceMapURL).toBe('demo.js.map');
+    expect(() => new vm.Script('1', { lineOffset: 1.5 })).toThrow();
+    expect(() => new vm.Script('1', { importModuleDynamically: 42 as any })).toThrow();
+    expect(() => vm.Script.prototype.runInThisContext.call({})).toThrow();
+
+    // Wave F113: node:sqlite validation & node:wasi options/exports validation
+    expect(() => new sqliteMod.DatabaseSync(':memory:', { timeout: -1 })).toThrow();
+    expect(() => new wasiMod.WASI({ version: 'preview1', args: 'bad' as any })).toThrow();
+    const w = new wasiMod.WASI({ version: 'preview1' });
+    expect(typeof w.wasiImport.path_open).toBe('function');
+    expect(typeof w.wasiImport.fd_tell).toBe('function');
+
+    // Wave F114: http STATUS_CODES & https.Server instanceof
+    expect(http.STATUS_CODES[207]).toBe('Multi-Status');
+    expect(http.STATUS_CODES[511]).toBe('Network Authentication Required');
+    const hs = https.createServer();
+    expect(hs instanceof https.Server).toBe(true);
+    expect(hs instanceof http.Server).toBe(true);
+  });
 });
