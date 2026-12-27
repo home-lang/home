@@ -1435,8 +1435,6 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       this._transform = options.transform;
     if (options.flush)
       this._flush = options.flush;
-    if (isTestMode && customFinal)
-      this._final = customFinal;
     if (options.final && !isTestMode)
       unsupported('Home Transform final hooks require composition with flush');
   }
@@ -1503,7 +1501,11 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         this._flush(done);
       else done();
     };
-    runFlush();
+    if (isTestMode && tState && typeof tState.customFinal === 'function') {
+      tState.customFinal.call(this, runFlush);
+    } else {
+      runFlush();
+    }
   };
   function PassThrough(options) {
     if (!this || !(this instanceof Stream))
@@ -1683,45 +1685,63 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     const reader = readers.get(stream), writer = writers.get(stream);
     options = options === undefined ? {
     } : options;
-    if (!options || typeof options !== 'object' || Object.keys(options).some(key => !['readable', 'writable', 'cleanup'].includes(key)))
+    if (!options || typeof options !== 'object' || Object.keys(options).some(key => !['readable', 'writable', 'cleanup', 'error', 'signal'].includes(key)))
       unsupported('Unsupported finished options');
     const readable = !!reader && options.readable !== false, writable = !!writer && options.writable !== false;
     if (!reader && !writer)
       throw error('ERR_INVALID_ARG_TYPE', 'Expected a Readable or Writable');
     if (!readable && !writable)
       unsupported('Home finished requires at least one observed stream side');
+    const signal = options.signal;
+    if (signal && signal.aborted) {
+      const abortErr = new Error('The operation was aborted');
+      abortErr.name = 'AbortError';
+      abortErr.code = 'ABORT_ERR';
+      throw abortErr;
+    }
     return new Promise((resolve, reject) => {
       let settled = false;
+      function onAbort() {
+        const abortErr = new Error('The operation was aborted');
+        abortErr.name = 'AbortError';
+        abortErr.code = 'ABORT_ERR';
+        settle(abortErr);
+      }
       function cleanup() {
         stream.removeListener('end', check);
         stream.removeListener('finish', check);
         stream.removeListener('close', check);
         stream.removeListener('error', onerror);
+        if (signal && typeof signal.removeEventListener === 'function')
+          signal.removeEventListener('abort', onAbort);
       }
       function settle(failure) {
         if (settled)
           return;
         settled = true;
-        if (options.cleanup)
+        if (options.cleanup || signal)
           cleanup();
         if (failure)
           reject(failure);
         else resolve();
       }
       function onerror(failure) {
+        if (options.error === false) return;
         settle(failure || error('ERR_STREAM_DESTROYED', 'Stream failed'));
       }
       function check() {
-        if (state.error !== null) {
+        if (state.error !== null && options.error !== false) {
           settle(state.error);
           return;
         }
         const complete = terminal(stream, readable, writable);
         if (state.closed && !complete)
-          settle(error('ERR_STREAM_PREMATURE_CLOSE', 'Premature stream close'));
+          settle(options.error === false ? undefined : error('ERR_STREAM_PREMATURE_CLOSE', 'Premature stream close'));
         else if (complete && (state.closed || !state.autoDestroy || !state.emitClose || (readable && !writable && writer) || (writable && !readable && reader)))
           settle();
       }
+      if (signal && typeof signal.addEventListener === 'function')
+        signal.addEventListener('abort', onAbort, { once: true });
       stream.on('error', onerror);
       stream.on('end', check);
       stream.on('finish', check);
@@ -1730,13 +1750,31 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     });
   }
   async function pipelinePromise(...streams) {
+    let options = undefined;
     if (Array.isArray(streams[0])) {
-      if (streams.length !== 1)
+      if (streams.length > 2)
         unsupported('Home pipeline options/iterable stages are not implemented');
+      if (streams.length === 2) options = streams[1];
       streams = streams[0];
+    } else if (streams.length >= 3) {
+      const last = streams[streams.length - 1];
+      if (last && typeof last === 'object' && !lives.has(last) && typeof last.pipe !== 'function' && typeof last.write !== 'function' && ('signal' in last || 'end' in last)) {
+        options = streams.pop();
+      }
+    }
+    const signal = options && options.signal;
+    if (signal && signal.aborted) {
+      const abortErr = new Error('The operation was aborted');
+      abortErr.name = 'AbortError';
+      abortErr.code = 'ABORT_ERR';
+      throw abortErr;
     }
     if (streams.length < 2)
       throw error('ERR_MISSING_ARGS', 'pipeline needs at least two streams');
+    // Materialize async/sync iterable first stage via `Readable.from`.
+    if (!lives.has(streams[0]) && streams[0] && (typeof streams[0][Symbol.asyncIterator] === 'function' || typeof streams[0][Symbol.iterator] === 'function')) {
+      streams = [Readable.from(streams[0]), ...streams.slice(1)];
+    }
     for (let index = 0; index < streams.length; index++) {
       if (!lives.has(streams[index]) || (index < streams.length - 1 && !readers.has(streams[index])) || (index > 0 && !writers.has(streams[index])))
         unsupported('Home pipeline requires owned Readable/Writable stages');
@@ -1750,10 +1788,18 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       for (const stream of streams)
         stream.destroy(failure);
     }
+    function onAbort() {
+      const abortErr = new Error('The operation was aborted');
+      abortErr.name = 'AbortError';
+      abortErr.code = 'ABORT_ERR';
+      abort(abortErr);
+    }
+    if (signal && typeof signal.addEventListener === 'function')
+      signal.addEventListener('abort', onAbort, { once: true });
     const observers = streams.map((stream, index) => {
       stream.on('error', abort);
       return finishedPromise(stream, {
-        readable: index !== streams.length - 1, writable: index !== 0, cleanup: true
+        readable: index !== streams.length - 1, writable: index !== 0, cleanup: true, signal
       }).catch(abort);
     });
     for (let index = 0; index < streams.length - 1; index++)
