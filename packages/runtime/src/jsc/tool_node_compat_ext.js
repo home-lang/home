@@ -5580,6 +5580,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const unit = le ? (u8[i] | (u8[i + 1] << 8)) : ((u8[i] << 8) | u8[i + 1]);
           out += String.fromCharCode(unit);
         }
+        if (out.length > 0) {
+          if (!globalThis.__home_utf16_strings) globalThis.__home_utf16_strings = new Set();
+          if (globalThis.__home_utf16_strings.size >= 64) globalThis.__home_utf16_strings.clear();
+          globalThis.__home_utf16_strings.add(out);
+        }
         return out;
       }
     };
@@ -24773,6 +24778,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (opts !== undefined && (typeof opts !== 'object' || opts === null)) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${tlsRecv(opts)}`, TypeError);
         }
+        this.context = {};
+        if (opts.servername !== undefined) this.servername = opts.servername;
         if (opts.ciphers !== undefined && opts.ciphers !== null && typeof opts.ciphers !== 'string') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.ciphers" property must be of type string.${tlsRecv(opts.ciphers)}`, TypeError);
         }

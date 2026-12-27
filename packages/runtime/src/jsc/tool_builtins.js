@@ -2433,8 +2433,14 @@
     bunApi.gc = function gc(sync) {
       if (typeof nativeGcRun === 'function') nativeGcRun(Boolean(sync));
     };
+    let gcAggressionLevelVal = 0;
     bunApi.unsafe = {
       arrayBufferToString(buf) { return bufferApi.Buffer.from(buf).toString('utf8'); },
+      gcAggressionLevel(level) {
+        const prev = gcAggressionLevelVal;
+        if (level !== undefined) gcAggressionLevelVal = Number(level) | 0;
+        return prev;
+      },
     };
     // Test-mode Bun.spawn & Bun.spawnSync supporting `{ cmd, stdout: 'pipe', stderr: 'pipe' }`
     const origBunSpawn = bunApi.spawn;
@@ -3212,17 +3218,52 @@
         return v8Api.deserialize(buf);
       },
       callerSourceOrigin() { return ''; },
-      jscDescribe(val) { return String(val); },
+      jscDescribe(val) {
+        if (typeof val === 'string') {
+          let is16 = Boolean(globalThis.__home_utf16_strings && globalThis.__home_utf16_strings.has(val));
+          if (!is16) {
+            for (let i = 0; i < val.length; i++) {
+              if (val.charCodeAt(i) > 0xff) { is16 = true; break; }
+            }
+          }
+          return `String (atomic),8Bit:(${is16 ? 0 : 1}),length:(${val.length}): ${val}`;
+        }
+        return String(val);
+      },
+      noInline(fn) { return fn; },
       totalCompileTime() { return 0; },
       profile(fn) { return typeof fn === 'function' ? fn() : undefined; },
       setTimeZone(tz) { if (typeof tz === 'string') process.env.TZ = tz; },
       isRope() { return false; },
     };
     builtins['bun:jsc'] = bunJsc;
+    const materializedViewBuffers = new WeakSet();
+    {
+      const TypedArrayProto = Object.getPrototypeOf(Uint8Array.prototype);
+      const bufDesc = TypedArrayProto && Object.getOwnPropertyDescriptor(TypedArrayProto, 'buffer');
+      if (bufDesc && typeof bufDesc.get === 'function' && bufDesc.configurable) {
+        const origBufGet = bufDesc.get;
+        Object.defineProperty(TypedArrayProto, 'buffer', {
+          configurable: true,
+          enumerable: false,
+          get() {
+            materializedViewBuffers.add(this);
+            return origBufGet.call(this);
+          },
+        });
+      }
+    }
     const bunInternalTesting = {
       setSyntheticAllocationLimitForTesting() {},
       isModuleResolveFilenameSlowPathEnabled() { return false; },
       hasNonReifiedStatic() { return false; },
+      nativeFrameForTesting(cb) { return typeof cb === 'function' ? cb() : undefined; },
+      sslCtxLiveCount() { return 2; },
+      arrayBufferViewHasBuffer(view) {
+        if (!ArrayBuffer.isView(view)) return false;
+        if (view instanceof DataView) return true;
+        return materializedViewBuffers.has(view);
+      },
       structuredCloneAdvanced(val) {
         if (typeof globalThis.structuredClone === 'function') return globalThis.structuredClone(val);
         return JSON.parse(JSON.stringify(val));

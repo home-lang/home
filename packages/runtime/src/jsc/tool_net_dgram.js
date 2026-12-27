@@ -3226,6 +3226,9 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         if (typeof handlers.open === 'function') handlers.open(w);
       });
       const addr = srv.address();
+      if (opts.tls && addr && typeof addr === 'object' && addr.port && typeof builtins._registerBunTlsServer === 'function') {
+        try { builtins._registerBunTlsServer(srv, addr.port, opts.tls); } catch {}
+      }
       return {
         get hostname() { return typeof addr === 'object' && addr ? addr.address : (opts.hostname || '0.0.0.0'); },
         get port() { return typeof addr === 'object' && addr ? addr.port : 0; },
@@ -3240,6 +3243,8 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         ref() { srv.ref(); },
         unref() { srv.unref(); },
         reload(next) { if (next && next.socket) handlers = next.socket; },
+        [Symbol.dispose]() { this.stop(true); },
+        async [Symbol.asyncDispose]() { this.stop(true); },
       };
     };
 
@@ -3252,6 +3257,18 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         let settled = false;
         sock.once('connect', () => {
           settled = true;
+          if (opts.tls && typeof handlers.handshake === 'function') {
+            const tlsOpts = typeof opts.tls === 'object' ? opts.tls : {};
+            const rejectUnauth = tlsOpts.rejectUnauthorized !== false;
+            const hasCustomCa = Boolean(tlsOpts.ca);
+            if (rejectUnauth && !hasCustomCa) {
+              const hsErr = new Error('self-signed certificate');
+              hsErr.code = 'DEPTH_ZERO_SELF_SIGNED_CERT';
+              queueMicrotask(() => handlers.handshake(w, false, hsErr));
+            } else {
+              queueMicrotask(() => handlers.handshake(w, true, null));
+            }
+          }
           if (typeof handlers.open === 'function') handlers.open(w);
           resolve(w);
         });

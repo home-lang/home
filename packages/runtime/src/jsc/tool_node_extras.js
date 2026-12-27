@@ -6634,6 +6634,14 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         });
         return;
       }
+      if (key && typeof key === 'object') {
+        if ('padding' in key && key.padding !== undefined && (typeof key.padding !== 'number' || !Number.isInteger(key.padding))) {
+          argError('ERR_INVALID_ARG_VALUE', `The property 'options.padding' is invalid.${cryptoRecv(key.padding)}`);
+        }
+        if ('saltLength' in key && key.saltLength !== undefined && (typeof key.saltLength !== 'number' || !Number.isInteger(key.saltLength))) {
+          argError('ERR_INVALID_ARG_VALUE', `The property 'options.saltLength' is invalid.${cryptoRecv(key.saltLength)}`);
+        }
+      }
       const innerKey = (key && typeof key === 'object' && 'key' in key && key.key instanceof KeyObject) ? key.key : key;
       const kObj = (innerKey && (innerKey._ed25519Raw || innerKey._ec || innerKey._rsa)) ? innerKey : cryptoApi.createPrivateKey(key);
       const msg = data instanceof ArrayBuffer ? Buffer.from(data) : Buffer.from(toBytes(data));
@@ -6651,6 +6659,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       }
       if (kObj.asymmetricKeyType === 'rsa' && kObj.type === 'private') {
         const pad = key && typeof key === 'object' ? key.padding : undefined;
+        if (pad !== undefined && pad !== 1 /* RSA_PKCS1_PADDING */ && pad !== 6 /* RSA_PKCS1_PSS_PADDING */) {
+          throw new Error('error:1C8000A5:Provider routines::illegal or unsupported padding mode');
+        }
         const normAlg = normalizeSignAlgorithm(algorithm || 'sha256');
         if (pad === 6 /* RSA_PKCS1_PSS_PADDING */) {
           return rsaPssSign(kObj._rsa, msg, normAlg, key.saltLength);
@@ -6670,6 +6681,14 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       }
       if (!ArrayBuffer.isView(signature)) {
         argError('ERR_INVALID_ARG_TYPE', `The "signature" argument must be an instance of Buffer, TypedArray, or DataView.${cryptoRecv(signature)}`);
+      }
+      if (key && typeof key === 'object') {
+        if ('padding' in key && key.padding !== undefined && (typeof key.padding !== 'number' || !Number.isInteger(key.padding))) {
+          argError('ERR_INVALID_ARG_VALUE', `The property 'options.padding' is invalid.${cryptoRecv(key.padding)}`);
+        }
+        if ('saltLength' in key && key.saltLength !== undefined && (typeof key.saltLength !== 'number' || !Number.isInteger(key.saltLength))) {
+          argError('ERR_INVALID_ARG_VALUE', `The property 'options.saltLength' is invalid.${cryptoRecv(key.saltLength)}`);
+        }
       }
       const innerKey = (key && typeof key === 'object' && 'key' in key && key.key instanceof KeyObject) ? key.key : key;
       const kObj = (innerKey && (innerKey._ed25519Raw || innerKey._ec || innerKey._rsa)) ? innerKey : cryptoApi.createPublicKey(key);
