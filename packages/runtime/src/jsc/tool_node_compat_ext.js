@@ -9843,14 +9843,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (typeof stdoutOrOpts.groupIndentation !== 'number') {
             throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.groupIndentation" property must be of type number.', TypeError);
           }
-          if (!Number.isInteger(stdoutOrOpts.groupIndentation) || stdoutOrOpts.groupIndentation < 0 || stdoutOrOpts.groupIndentation > 1000) {
-            throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "options.groupIndentation" is out of range.', RangeError);
+          if (!Number.isInteger(stdoutOrOpts.groupIndentation)) {
+            throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.groupIndentation" is out of range. It must be an integer. Received ${stdoutOrOpts.groupIndentation}`, RangeError);
+          }
+          if (stdoutOrOpts.groupIndentation < 0 || stdoutOrOpts.groupIndentation > 1000) {
+            throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.groupIndentation" is out of range. It must be >= 0 and <= 1000. Received ${stdoutOrOpts.groupIndentation}`, RangeError);
           }
           groupIndentation = stdoutOrOpts.groupIndentation;
         }
         if (stdoutOrOpts.inspectOptions !== undefined) {
           if (stdoutOrOpts.inspectOptions === null || typeof stdoutOrOpts.inspectOptions !== 'object') {
-            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.inspectOptions" property must be of type object.', TypeError);
+            const iv = stdoutOrOpts.inspectOptions;
+            const rec = iv === null ? 'null'
+              : typeof iv === 'string' ? `type string ('${iv}')`
+              : typeof iv === 'symbol' ? `type symbol (${String(iv)})`
+              : `type ${typeof iv} (${String(iv)})`;
+            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.inspectOptions" property must be of type object. Received ${rec}`, TypeError);
           }
           if (stdoutOrOpts.colorMode !== undefined && stdoutOrOpts.inspectOptions.colors !== undefined) {
             throw nodeErr('ERR_INCOMPATIBLE_OPTION_PAIR', 'Option "options.inspectOptions.color" cannot be used in combination with option "colorMode"', TypeError);
@@ -16281,7 +16289,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       };
       const out = [];
       for (let i = 0; i < servers.length; i++) {
+        if (!(i in servers)) continue;
         const s = servers[i];
+        if (i >= servers.length) break;
         if (typeof s !== 'string') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "servers[${i}]" argument must be of type string.`, TypeError);
         }
@@ -16582,6 +16592,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     };
     dnsPromises.getServers = dnsMod.getServers;
     dnsPromises.setServers = dnsMod.setServers;
+    const DNS_ERR_CODES = [
+      'NODATA', 'FORMERR', 'SERVFAIL', 'NOTFOUND', 'NOTIMP', 'REFUSED',
+      'BADQUERY', 'BADNAME', 'BADFAMILY', 'BADRESP', 'CONNREFUSED', 'TIMEOUT',
+      'EOF', 'FILE', 'NOMEM', 'DESTRUCTION', 'BADSTR', 'BADFLAGS', 'NONAME',
+      'BADHINTS', 'NOTINITIALIZED', 'LOADIPHLPAPI', 'ADDRGETNETWORKPARAMS', 'CANCELLED',
+    ];
+    for (const code of DNS_ERR_CODES) {
+      if (dnsMod[code] === undefined) dnsMod[code] = 'E' + code;
+      if (dnsPromises[code] === undefined) dnsPromises[code] = dnsMod[code];
+    }
 
     const DNS_QTYPES = {
       A: 1, NS: 2, CNAME: 5, SOA: 6, PTR: 12, MX: 15, TXT: 16,
@@ -21917,23 +21937,29 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       DEFAULT_ECDH_CURVE: 'auto',
       DEFAULT_MIN_VERSION: (() => {
         const ea = (globalThis.process && Array.isArray(globalThis.process.execArgv)) ? globalThis.process.execArgv : [];
-        let v = 'TLSv1.2';
+        const rank = { TLSv1: 0, 'TLSv1.1': 1, 'TLSv1.2': 2, 'TLSv1.3': 3 };
+        let v = null;
         for (const a of ea) {
-          if (a === '--tls-min-v1.0') v = 'TLSv1';
-          else if (a === '--tls-min-v1.1') v = 'TLSv1.1';
-          else if (a === '--tls-min-v1.2') v = 'TLSv1.2';
-          else if (a === '--tls-min-v1.3') v = 'TLSv1.3';
+          let cand = null;
+          if (a === '--tls-min-v1.0') cand = 'TLSv1';
+          else if (a === '--tls-min-v1.1') cand = 'TLSv1.1';
+          else if (a === '--tls-min-v1.2') cand = 'TLSv1.2';
+          else if (a === '--tls-min-v1.3') cand = 'TLSv1.3';
+          if (cand !== null && (v === null || rank[cand] < rank[v])) v = cand;
         }
-        return v;
+        return v || 'TLSv1.2';
       })(),
       DEFAULT_MAX_VERSION: (() => {
         const ea = (globalThis.process && Array.isArray(globalThis.process.execArgv)) ? globalThis.process.execArgv : [];
-        let v = 'TLSv1.3';
+        const rank = { 'TLSv1.2': 2, 'TLSv1.3': 3 };
+        let v = null;
         for (const a of ea) {
-          if (a === '--tls-max-v1.2') v = 'TLSv1.2';
-          else if (a === '--tls-max-v1.3') v = 'TLSv1.3';
+          let cand = null;
+          if (a === '--tls-max-v1.2') cand = 'TLSv1.2';
+          else if (a === '--tls-max-v1.3') cand = 'TLSv1.3';
+          if (cand !== null && (v === null || rank[cand] > rank[v])) v = cand;
         }
-        return v;
+        return v || 'TLSv1.3';
       })(),
       _parseAlpnProtocols: parseAlpnProtocols,
       _negotiateAlpn: negotiateAlpn,
@@ -24253,7 +24279,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       writeHead(statusCode, statusMessage, headers) {
         if (this.destroyed || this.stream.closed || this.stream.destroyed) return this;
-        if (this.headersSent) throw nodeErr('ERR_HTTP_HEADERS_SENT', 'Cannot write headers after they are sent to the client');
+        if (this.headersSent || this._writeHeadCalled) throw nodeErr('ERR_HTTP2_HEADERS_SENT', 'Cannot write headers after they are sent to the client');
         if (typeof statusMessage === 'object' && statusMessage !== null) { headers = statusMessage; statusMessage = ''; }
         if (statusCode !== undefined) this.statusCode = statusCode;
         if (Array.isArray(headers)) {
@@ -24275,6 +24301,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         } else if (headers && typeof headers === 'object') {
           for (const [k, v] of Object.entries(headers)) this.setHeader(k, v);
         }
+        this._writeHeadCalled = true;
         return this;
       }
       _ensureHeaders(endStream) {

@@ -2929,7 +2929,8 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           this._res.emit('error', makeErr('ECONNRESET', 'aborted'));
         }
       }
-      this.emit('abort');
+      const sched = (globalThis.process && typeof globalThis.process.nextTick === 'function') ? globalThis.process.nextTick : queueMicrotask;
+      sched(() => this.emit('abort'));
       this.destroy();
     }
 

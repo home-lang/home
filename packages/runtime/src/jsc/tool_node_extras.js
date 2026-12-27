@@ -1332,9 +1332,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     let count = 0;
     for (let i = 0; i < parts.length; i++) {
       if (Number.isFinite(maxKeys) && maxKeys > 0 && count >= maxKeys) break;
+      count++;
       const part = parts[i];
       if (!part) continue;
-      count++;
       const eqIdx = part.indexOf(eqStr);
       const rawK = eqIdx >= 0 ? part.slice(0, eqIdx) : part;
       const rawV = eqIdx >= 0 ? part.slice(eqIdx + eqStr.length) : '';
