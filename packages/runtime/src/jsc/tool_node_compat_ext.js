@@ -16913,14 +16913,33 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     let compileCacheDir = undefined;
     if (typeof modMod.enableCompileCache !== 'function') {
       modMod.enableCompileCache = function enableCompileCache(cacheDir) {
-        if (typeof cacheDir === 'object' && cacheDir !== null) cacheDir = cacheDir.directory;
+        let dirArg = cacheDir;
+        if (cacheDir !== undefined) {
+          if (typeof cacheDir === 'object' && cacheDir !== null && !Array.isArray(cacheDir)) {
+            if (cacheDir.directory !== undefined && typeof cacheDir.directory !== 'string') {
+              throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.directory" property must be of type string.', TypeError);
+            }
+            if (cacheDir.portable !== undefined && typeof cacheDir.portable !== 'boolean') {
+              throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.portable" property must be of type boolean.', TypeError);
+            }
+            dirArg = cacheDir.directory;
+          } else if (typeof cacheDir !== 'string') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type string or object.', TypeError);
+          }
+        }
+        if (globalThis.process && globalThis.process.env && globalThis.process.env.NODE_DISABLE_COMPILE_CACHE) {
+          return {
+            status: compileCacheStatus.DISABLED,
+            message: 'Skipping compile cache because NODE_DISABLE_COMPILE_CACHE is set',
+          };
+        }
         if (compileCacheDir !== undefined) {
           return { status: compileCacheStatus.ALREADY_ENABLED, directory: compileCacheDir };
         }
         const pathApi = builtins.path;
         const osApi = builtins.os;
-        const dir = typeof cacheDir === 'string' && cacheDir.length > 0
-          ? (pathApi ? pathApi.resolve(cacheDir) : cacheDir)
+        const dir = typeof dirArg === 'string' && dirArg.length > 0
+          ? (pathApi ? pathApi.resolve(dirArg) : dirArg)
           : (osApi && pathApi ? pathApi.join(osApi.tmpdir(), 'home-compile-cache') : '/tmp/home-compile-cache');
         compileCacheDir = dir;
         return { status: compileCacheStatus.ENABLED, directory: compileCacheDir };
@@ -16952,6 +16971,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof specifier !== 'string' && !(specifier instanceof URL)) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "specifier" argument must be of type string or an instance of URL.', TypeError);
         }
+        if (base !== undefined && typeof base !== 'string' && !(base instanceof URL)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "base" argument must be of type string or an instance of URL.', TypeError);
+        }
         const fsApi = builtins.fs;
         const pathApi = builtins.path;
         const urlApi = builtins.url;
@@ -16961,9 +16983,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (typeof v === 'string' && v.startsWith('file://')) return urlApi && urlApi.fileURLToPath ? urlApi.fileURLToPath(v) : v.slice(7);
           return String(v);
         };
+        const specStr = specifier instanceof URL ? toFsPath(specifier) : specifier;
+        if (base === undefined && typeof specifier === 'string' && !specifier.startsWith('file://') && !pathApi.isAbsolute(specStr)) {
+          throw nodeErr('ERR_UNSUPPORTED_RESOLVE_REQUEST', `Failed to resolve module specifier '${specifier}' without a base URL`, TypeError);
+        }
         const basePath = base !== undefined ? toFsPath(base) : (globalThis.process && typeof globalThis.process.cwd === 'function' ? globalThis.process.cwd() : '/');
         const baseDir = fsApi.existsSync(basePath) && fsApi.statSync(basePath).isDirectory() ? basePath : pathApi.dirname(basePath);
-        const specStr = specifier instanceof URL ? toFsPath(specifier) : specifier;
         let startPath;
         if (specStr.startsWith('file://')) {
           startPath = toFsPath(specStr);
@@ -17079,6 +17104,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (!payload || typeof payload !== 'object') {
             throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "payload" argument must be of type object.', TypeError);
           }
+          if (options !== undefined && (options === null || typeof options !== 'object')) {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+          }
           this[kSmPayload] = Object.assign({}, payload);
           this[kSmEntries] = decodeSourceMapMappings(payload);
           this[kSmLineLengths] = options && Array.isArray(options.lineLengths) ? options.lineLengths.slice() : undefined;
@@ -17129,8 +17157,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof enabled !== 'boolean') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "enabled" argument must be of type boolean.', TypeError);
         }
+        if (options !== undefined && (options === null || typeof options !== 'object')) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+        }
+        if (options) {
+          if (options.nodeModules !== undefined && typeof options.nodeModules !== 'boolean') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.nodeModules" property must be of type boolean.', TypeError);
+          }
+          if (options.generatedCode !== undefined && typeof options.generatedCode !== 'boolean') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.generatedCode" property must be of type boolean.', TypeError);
+          }
+        }
         smSupport.enabled = enabled;
-        if (options && typeof options === 'object') {
+        if (options) {
           if (typeof options.nodeModules === 'boolean') smSupport.nodeModules = options.nodeModules;
           if (typeof options.generatedCode === 'boolean') smSupport.generatedCode = options.generatedCode;
         }
