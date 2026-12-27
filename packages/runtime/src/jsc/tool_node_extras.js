@@ -4312,6 +4312,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       this._sanIps = sanIps;
       this._sanEmails = sanEmails;
       this._subjectAttrs = subjectInfo.attrs;
+      this._issuerAttrs = issuerInfo.attrs;
       this._skiHex = skiHex;
       this._akiKeyIdHex = akiKeyIdHex;
       this._spkiDer = spkiDer;
@@ -4333,6 +4334,59 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     }
     toJSON() {
       return this.toString();
+    }
+    toLegacyObject() {
+      const attrsToObj = (attrs) => {
+        const out = Object.create(null);
+        if (attrs && typeof attrs === 'object') {
+          for (const [k, vals] of Object.entries(attrs)) {
+            if (Array.isArray(vals)) out[k] = vals.length === 1 ? vals[0] : vals.slice();
+            else out[k] = vals;
+          }
+        }
+        return out;
+      };
+      const obj = {
+        subject: attrsToObj(this._subjectAttrs),
+        issuer: attrsToObj(this._issuerAttrs),
+        ca: Boolean(this.ca),
+        valid_from: this.validFrom,
+        valid_to: this.validTo,
+        fingerprint: this.fingerprint,
+        fingerprint256: this.fingerprint256,
+        fingerprint512: this.fingerprint512,
+        serialNumber: this.serialNumber,
+        raw: this.raw,
+      };
+      if (this.subjectAltName !== undefined) obj.subjectaltname = this.subjectAltName;
+      if (this.infoAccess !== undefined) obj.infoAccess = this.infoAccess;
+      if (this.keyUsage !== undefined) obj.ext_key_usage = this.keyUsage;
+      try {
+        const spki = x509ReadTlv(this._spkiDer, 0, this._spkiDer.length);
+        const spkiParts = x509Children(this._spkiDer, spki.valueStart, spki.valueEnd);
+        if (spkiParts.length >= 2 && spkiParts[1].tag === 0x03 && spkiParts[1].valueEnd > spkiParts[1].valueStart) {
+          const pubBytes = Buffer.from(this._spkiDer.subarray(spkiParts[1].valueStart + 1, spkiParts[1].valueEnd));
+          obj.pubkey = pubBytes;
+          const algParts = x509Children(this._spkiDer, spkiParts[0].valueStart, spkiParts[0].valueEnd);
+          const algOid = algParts.length > 0 && algParts[0].tag === 0x06
+            ? x509DecodeOid(this._spkiDer, algParts[0].valueStart, algParts[0].valueEnd)
+            : '';
+          if (algOid === '1.2.840.113549.1.1.1') {
+            const rsaSeq = x509ReadTlv(pubBytes, 0, pubBytes.length);
+            const rsaParts = x509Children(pubBytes, rsaSeq.valueStart, rsaSeq.valueEnd);
+            if (rsaParts.length >= 2 && rsaParts[0].tag === 0x02 && rsaParts[1].tag === 0x02) {
+              let modBytes = pubBytes.subarray(rsaParts[0].valueStart, rsaParts[0].valueEnd);
+              if (modBytes.length > 1 && modBytes[0] === 0x00) modBytes = modBytes.subarray(1);
+              let expBytes = pubBytes.subarray(rsaParts[1].valueStart, rsaParts[1].valueEnd);
+              if (expBytes.length > 1 && expBytes[0] === 0x00) expBytes = expBytes.subarray(1);
+              obj.modulus = Buffer.from(modBytes).toString('hex').toUpperCase();
+              obj.bits = modBytes.length * 8;
+              obj.exponent = '0x' + Buffer.from(expBytes).toString('hex').replace(/^0+(?=.)/, '');
+            }
+          }
+        }
+      } catch {}
+      return obj;
     }
     checkHost(name, options) {
       if (typeof name !== 'string' || !name) return undefined;

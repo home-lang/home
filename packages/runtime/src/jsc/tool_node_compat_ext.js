@@ -6738,14 +6738,49 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (typeof fs.readSync === 'function') {
       const origReadSync0 = fs.readSync;
       fs.readSync = function readSync(fd, buffer, offset, length, position) {
+        if (typeof fd !== 'number' || !Number.isInteger(fd)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "fd" argument must be of type number.', TypeError);
+        }
+        if (!ArrayBuffer.isView(buffer)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "buffer" argument must be an instance of Buffer, TypedArray, or DataView.', TypeError);
+        }
         let effBuf = buffer;
         let effOffset = offset;
         let effLen = length;
         let effPos = position;
-        if (offset && typeof offset === 'object') {
+        if (arguments.length <= 3) {
+          if (offset === undefined || offset === null) {
+            effOffset = 0;
+            effLen = buffer.byteLength;
+            effPos = null;
+          } else if (typeof offset === 'object' && !Array.isArray(offset)) {
+            effOffset = offset.offset ?? 0;
+            effLen = offset.length ?? (buffer.byteLength - effOffset);
+            effPos = offset.position ?? null;
+          } else {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+          }
+        } else if (offset && typeof offset === 'object') {
           effOffset = offset.offset ?? 0;
-          effLen = offset.length ?? (ArrayBuffer.isView(buffer) ? buffer.byteLength - effOffset : 0);
+          effLen = offset.length ?? (buffer.byteLength - effOffset);
           effPos = offset.position ?? null;
+        }
+        if (effOffset === undefined) effOffset = 0;
+        if (typeof effOffset !== 'number') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "offset" argument must be of type number.', TypeError);
+        }
+        if (!Number.isInteger(effOffset)) {
+          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "offset" is out of range. It must be an integer. Received ${effOffset}`, RangeError);
+        }
+        if (effOffset < 0 || effOffset > buffer.byteLength) {
+          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "offset" is out of range. It must be >= 0 and <= ${buffer.byteLength}. Received ${effOffset}`, RangeError);
+        }
+        if (effLen === undefined) effLen = buffer.byteLength - effOffset;
+        if (typeof effLen !== 'number') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "length" argument must be of type number.', TypeError);
+        }
+        if (!Number.isInteger(effLen) || effLen < 0 || effLen > buffer.byteLength - effOffset) {
+          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "length" is out of range. Received ${effLen}`, RangeError);
         }
         const validatedPos = validateFsReadPosition(effPos, effLen);
         if (ArrayBuffer.isView(effBuf) && effBuf.byteLength === 0) {
@@ -6771,18 +6806,23 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
     if (typeof fs.read !== 'function' && typeof fs.readSync === 'function') {
       fs.read = function read(fd, buffer, offset, length, position, cb) {
+        if (typeof fd !== 'number' || !Number.isInteger(fd)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "fd" argument must be of type number.', TypeError);
+        }
         if (typeof buffer === 'function') {
           cb = buffer; buffer = Buffer.alloc(16384); offset = 0; length = 16384; position = null;
-        } else if (buffer === null || buffer === undefined || (typeof buffer === 'object' && !ArrayBuffer.isView(buffer))) {
+        } else if (buffer === null || buffer === undefined || (typeof buffer === 'object' && !ArrayBuffer.isView(buffer) && !Array.isArray(buffer))) {
           const o = buffer || {};
           cb = offset;
           buffer = o.buffer || Buffer.alloc(16384);
           offset = o.offset ?? 0;
           length = o.length ?? (buffer.byteLength - offset);
           position = o.position ?? null;
+        } else if (!ArrayBuffer.isView(buffer)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "buffer" argument must be an instance of Buffer, TypedArray, or DataView.', TypeError);
         } else if (typeof offset === 'function') {
           cb = offset; offset = 0; length = buffer.byteLength; position = null;
-        } else if (offset === null || (typeof offset === 'object' && offset !== null)) {
+        } else if (offset === null || (typeof offset === 'object' && offset !== null && !Array.isArray(offset))) {
           const o = offset || {};
           cb = length;
           offset = o.offset ?? 0;
@@ -6790,12 +6830,37 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           position = o.position ?? null;
         }
         if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+        if (!ArrayBuffer.isView(buffer)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "buffer" argument must be an instance of Buffer, TypedArray, or DataView.', TypeError);
+        }
+        if (offset === undefined) offset = 0;
+        if (typeof offset !== 'number') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "offset" argument must be of type number.', TypeError);
+        }
+        if (!Number.isInteger(offset)) {
+          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "offset" is out of range. It must be an integer. Received ${offset}`, RangeError);
+        }
+        if (offset < 0 || offset > buffer.byteLength) {
+          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "offset" is out of range. It must be >= 0 and <= ${buffer.byteLength}. Received ${offset}`, RangeError);
+        }
+        if (length === undefined) length = buffer.byteLength - offset;
+        if (typeof length !== 'number') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "length" argument must be of type number.', TypeError);
+        }
+        if (!Number.isInteger(length) || length < 0 || length > buffer.byteLength - offset) {
+          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "length" is out of range. Received ${length}`, RangeError);
+        }
         validateFsReadPosition(position, length);
         if (ArrayBuffer.isView(buffer) && buffer.byteLength === 0 && typeof length === 'number' && length > 0) {
           throw nodeErr('ERR_INVALID_ARG_VALUE', "The argument 'buffer' is empty and cannot be written.", TypeError);
         }
         const sched = typeof setImmediate === 'function' ? setImmediate : (fn) => setTimeout(fn, 0);
-        sched(() => { try { const n = fs.readSync(fd, buffer, offset, length, position); cb(null, n, buffer); } catch (e) { cb(e); } });
+        sched(() => {
+          let n;
+          try { n = fs.readSync(fd, buffer, offset, length, position); }
+          catch (e) { cb(e); return; }
+          cb(null, n, buffer);
+        });
       };
     }
     if (typeof fs.write !== 'function' && typeof fs.writeSync === 'function') {
