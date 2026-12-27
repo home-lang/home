@@ -2993,6 +2993,30 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           else { der = encodeRsaPkcs8(rsa); label = 'PRIVATE KEY'; }
         }
         if (format === 'der') return der;
+        if (type === 'private' && opts.cipher && opts.passphrase !== undefined) {
+          const cipherName = String(opts.cipher).toLowerCase();
+          const spec = CIPHER_SPECS[cipherName];
+          const ivLen = spec ? (spec.ivLen || 16) : 16;
+          const keyLen = spec ? spec.keyLen : 16;
+          const iv = cryptoApi.randomBytes(ivLen);
+          const passBuf = Buffer.isBuffer(opts.passphrase) ? opts.passphrase : Buffer.from(String(opts.passphrase), 'utf8');
+          const salt = iv.subarray(0, Math.min(8, iv.length));
+          let derived = Buffer.alloc(0);
+          let prev = Buffer.alloc(0);
+          while (derived.length < keyLen) {
+            const h = cryptoApi.createHash('md5');
+            if (prev.length > 0) h.update(prev);
+            h.update(passBuf);
+            h.update(salt);
+            prev = h.digest();
+            derived = Buffer.concat([derived, prev]);
+          }
+          const encKey = derived.subarray(0, keyLen);
+          const c = cryptoApi.createCipheriv(cipherName, encKey, iv);
+          const encDer = Buffer.concat([c.update(der), c.final()]);
+          const b64Enc = encDer.toString('base64').replace(/.{1,64}/g, '$&\n');
+          return `-----BEGIN ${label}-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: ${cipherName.toUpperCase()},${iv.toString('hex').toUpperCase()}\n\n${b64Enc}-----END ${label}-----\n`;
+        }
         const b64 = der.toString('base64').replace(/.{1,64}/g, '$&\n');
         return `-----BEGIN ${label}-----\n${b64}-----END ${label}-----\n`;
       },
@@ -4737,6 +4761,30 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           label = 'PRIVATE KEY';
         }
         if (format === 'der') return der;
+        if (type === 'private' && opts.cipher && opts.passphrase !== undefined) {
+          const cipherName = String(opts.cipher).toLowerCase();
+          const spec = CIPHER_SPECS[cipherName];
+          const ivLen = spec ? (spec.ivLen || 16) : 16;
+          const keyLen = spec ? spec.keyLen : 16;
+          const iv = cryptoApi.randomBytes(ivLen);
+          const passBuf = Buffer.isBuffer(opts.passphrase) ? opts.passphrase : Buffer.from(String(opts.passphrase), 'utf8');
+          const salt = iv.subarray(0, Math.min(8, iv.length));
+          let derived = Buffer.alloc(0);
+          let prev = Buffer.alloc(0);
+          while (derived.length < keyLen) {
+            const h = cryptoApi.createHash('md5');
+            if (prev.length > 0) h.update(prev);
+            h.update(passBuf);
+            h.update(salt);
+            prev = h.digest();
+            derived = Buffer.concat([derived, prev]);
+          }
+          const encKey = derived.subarray(0, keyLen);
+          const c = cryptoApi.createCipheriv(cipherName, encKey, iv);
+          const encDer = Buffer.concat([c.update(der), c.final()]);
+          const b64Enc = encDer.toString('base64').replace(/.{1,64}/g, '$&\n');
+          return `-----BEGIN ${label}-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: ${cipherName.toUpperCase()},${iv.toString('hex').toUpperCase()}\n\n${b64Enc}-----END ${label}-----\n`;
+        }
         const b64 = der.toString('base64').replace(/.{1,64}/g, '$&\n');
         return `-----BEGIN ${label}-----\n${b64}-----END ${label}-----\n`;
       },
@@ -4979,7 +5027,43 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         }
       }
       const keyData = (input && typeof input === 'object' && 'key' in input) ? input.key : input;
-      const bytes = decodePemOrDer(keyData);
+      const passphrase = (input && typeof input === 'object' && input.passphrase !== undefined) ? input.passphrase : undefined;
+      const pemStr = typeof keyData === 'string' ? keyData : (ArrayBuffer.isView(keyData) ? Buffer.from(keyData.buffer, keyData.byteOffset, keyData.byteLength).toString('utf8') : '');
+      let bytes;
+      if (pemStr.includes('Proc-Type: 4,ENCRYPTED') || pemStr.includes('-----BEGIN ENCRYPTED PRIVATE KEY-----')) {
+        if (passphrase === undefined || passphrase === null) {
+          const e = new Error('error:07880109:common libcrypto routines::interrupted or cancelled');
+          e.code = 'ERR_MISSING_PASSPHRASE';
+          throw e;
+        }
+        const dekMatch = /DEK-Info:\s*([^,\s]+),([0-9A-Fa-f]+)/.exec(pemStr);
+        if (dekMatch) {
+          const cipherName = dekMatch[1].toLowerCase();
+          const iv = Buffer.from(dekMatch[2], 'hex');
+          const spec = CIPHER_SPECS[cipherName];
+          const keyLen = spec ? spec.keyLen : 16;
+          const passBuf = Buffer.isBuffer(passphrase) ? passphrase : Buffer.from(String(passphrase), 'utf8');
+          const salt = iv.subarray(0, Math.min(8, iv.length));
+          let derived = Buffer.alloc(0);
+          let prev = Buffer.alloc(0);
+          while (derived.length < keyLen) {
+            const h = cryptoApi.createHash('md5');
+            if (prev.length > 0) h.update(prev);
+            h.update(passBuf);
+            h.update(salt);
+            prev = h.digest();
+            derived = Buffer.concat([derived, prev]);
+          }
+          const bodyB64 = pemStr.replace(/-----BEGIN [^-]+-----/, '').replace(/-----END [^-]+-----/, '').replace(/^(?:Proc-Type|DEK-Info):.*$/gm, '').replace(/\s+/g, '');
+          const encDer = Buffer.from(bodyB64, 'base64');
+          const dec = cryptoApi.createDecipheriv(cipherName, derived.subarray(0, keyLen), iv);
+          bytes = Buffer.concat([dec.update(encDer), dec.final()]);
+        } else {
+          bytes = decodePemOrDer(keyData);
+        }
+      } else {
+        bytes = decodePemOrDer(keyData);
+      }
       if (bytes.byteLength === ED25519_SPKI_PREFIX.length + 32 && bytesPrefixMatch(bytes, ED25519_SPKI_PREFIX)) {
         return makeEd25519KeyObject('public', bytes.subarray(ED25519_SPKI_PREFIX.length));
       }
@@ -5042,7 +5126,43 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         }
       }
       const keyData = (input && typeof input === 'object' && 'key' in input) ? input.key : input;
-      const bytes = decodePemOrDer(keyData);
+      const passphrase = (input && typeof input === 'object' && input.passphrase !== undefined) ? input.passphrase : undefined;
+      const pemStr = typeof keyData === 'string' ? keyData : (ArrayBuffer.isView(keyData) ? Buffer.from(keyData.buffer, keyData.byteOffset, keyData.byteLength).toString('utf8') : '');
+      let bytes;
+      if (pemStr.includes('Proc-Type: 4,ENCRYPTED') || pemStr.includes('-----BEGIN ENCRYPTED PRIVATE KEY-----')) {
+        if (passphrase === undefined || passphrase === null) {
+          const e = new Error('error:07880109:common libcrypto routines::interrupted or cancelled');
+          e.code = 'ERR_MISSING_PASSPHRASE';
+          throw e;
+        }
+        const dekMatch = /DEK-Info:\s*([^,\s]+),([0-9A-Fa-f]+)/.exec(pemStr);
+        if (dekMatch) {
+          const cipherName = dekMatch[1].toLowerCase();
+          const iv = Buffer.from(dekMatch[2], 'hex');
+          const spec = CIPHER_SPECS[cipherName];
+          const keyLen = spec ? spec.keyLen : 16;
+          const passBuf = Buffer.isBuffer(passphrase) ? passphrase : Buffer.from(String(passphrase), 'utf8');
+          const salt = iv.subarray(0, Math.min(8, iv.length));
+          let derived = Buffer.alloc(0);
+          let prev = Buffer.alloc(0);
+          while (derived.length < keyLen) {
+            const h = cryptoApi.createHash('md5');
+            if (prev.length > 0) h.update(prev);
+            h.update(passBuf);
+            h.update(salt);
+            prev = h.digest();
+            derived = Buffer.concat([derived, prev]);
+          }
+          const bodyB64 = pemStr.replace(/-----BEGIN [^-]+-----/, '').replace(/-----END [^-]+-----/, '').replace(/^(?:Proc-Type|DEK-Info):.*$/gm, '').replace(/\s+/g, '');
+          const encDer = Buffer.from(bodyB64, 'base64');
+          const dec = cryptoApi.createDecipheriv(cipherName, derived.subarray(0, keyLen), iv);
+          bytes = Buffer.concat([dec.update(encDer), dec.final()]);
+        } else {
+          bytes = decodePemOrDer(keyData);
+        }
+      } else {
+        bytes = decodePemOrDer(keyData);
+      }
       if (bytes.byteLength === ED25519_PKCS8_PREFIX.length + 32 && bytesPrefixMatch(bytes, ED25519_PKCS8_PREFIX)) {
         return makeEd25519KeyObject('private', bytes.subarray(ED25519_PKCS8_PREFIX.length));
       }

@@ -1528,6 +1528,12 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         if (!('port' in opts) && !('path' in opts) && !('fd' in opts) && !('handle' in opts)) {
           throw makeNodeError('ERR_INVALID_ARG_VALUE', `The argument 'options' must have the property "port" or "path". Received ${opts}`, TypeError);
         }
+        if ('fd' in opts && !('port' in opts) && !('path' in opts) && (typeof opts.fd !== 'number' || !Number.isInteger(opts.fd) || opts.fd < 0)) {
+          throw makeNodeError('ERR_INVALID_ARG_VALUE', `The argument 'options' must have the property "port" or "path". Received ${opts}`, TypeError);
+        }
+        if ('path' in opts && opts.path !== undefined && typeof opts.path !== 'string') {
+          throw makeNodeError('ERR_INVALID_ARG_VALUE', `The argument 'options' is invalid. Received ${opts}`, TypeError);
+        }
         if ('port' in opts && opts.port !== undefined && opts.port !== null && typeof opts.port !== 'number' && typeof opts.port !== 'string') {
           throw makeNodeError('ERR_INVALID_ARG_VALUE', `The argument 'options' is invalid. Received ${opts}`, TypeError);
         }
@@ -1569,6 +1575,15 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         this._fd = res.fd;
         this._ipcPath = String(opts.path);
         this._address = this._ipcPath;
+        if ((opts.readableAll || opts.writableAll) && builtins.fs && typeof builtins.fs.chmodSync === 'function') {
+          try {
+            const curMode = typeof builtins.fs.statSync === 'function' ? (builtins.fs.statSync(this._ipcPath).mode & 0o777) : 0o600;
+            let nextMode = curMode;
+            if (opts.readableAll) nextMode |= 0o444;
+            if (opts.writableAll) nextMode |= 0o222;
+            builtins.fs.chmodSync(this._ipcPath, nextMode);
+          } catch {}
+        }
       } else {
         const port = hasPort && opts.port !== undefined && opts.port !== null ? validatePort(opts.port, 'port', true) : 0;
         const host = opts.host !== undefined && opts.host !== null ? String(opts.host) : '';
