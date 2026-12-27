@@ -17256,7 +17256,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }, 15);
       }
       resolve(hostname, rrtype, cb) {
+        const fmtDnsRecv = (v) => {
+          if (v === null) return ' Received null';
+          if (v === undefined) return ' Received undefined';
+          if (typeof v === 'string') return ` Received type string ('${v}')`;
+          if (typeof v === 'number' || typeof v === 'boolean') return ` Received type ${typeof v} (${v})`;
+          if (Array.isArray(v)) return ' Received an instance of Array';
+          if (typeof v === 'function') return ` Received function ${v.name}`;
+          return ` Received an instance of ${(v && v.constructor && v.constructor.name) || 'Object'}`;
+        };
+        if (typeof hostname !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "hostname" argument must be of type string.${fmtDnsRecv(hostname)}`, TypeError);
+        }
         if (typeof rrtype === 'function') { cb = rrtype; rrtype = 'A'; }
+        else if (rrtype !== undefined && typeof rrtype !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "rrtype" argument must be of type string.${fmtDnsRecv(rrtype)}`, TypeError);
+        }
         this._runQuery(hostname, rrtype || 'A', cb);
       }
       resolve4(hostname, opts, cb) {
@@ -17293,9 +17308,21 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       setLocalAddress(v4, v6) { this._inner.setLocalAddress(v4, v6); }
       cancel() { this._inner.cancel(); }
       _prom(method, ...args) {
+        const fmtDnsRecv = (v) => {
+          if (v === null) return ' Received null';
+          if (v === undefined) return ' Received undefined';
+          if (typeof v === 'string') return ` Received type string ('${v}')`;
+          if (typeof v === 'number' || typeof v === 'boolean') return ` Received type ${typeof v} (${v})`;
+          if (Array.isArray(v)) return ' Received an instance of Array';
+          if (typeof v === 'function') return ` Received function ${v.name}`;
+          return ` Received an instance of ${(v && v.constructor && v.constructor.name) || 'Object'}`;
+        };
         const hostname = args[0];
         if (typeof hostname !== 'string') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "hostname" argument must be of type string.', TypeError);
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "hostname" argument must be of type string.${fmtDnsRecv(hostname)}`, TypeError);
+        }
+        if (method === 'resolve' && args.length > 1 && args[1] !== undefined && typeof args[1] !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "rrtype" argument must be of type string.${fmtDnsRecv(args[1])}`, TypeError);
         }
         return new Promise((resolve, reject) => {
           try {
@@ -25590,6 +25617,34 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   if (typeof globalThis.Event === 'function') {
     const BaseEvent = globalThis.Event;
     const EP = BaseEvent.prototype;
+    if (!BaseEvent.__home_event_validated) {
+      const fmtEvRecv = (v) => {
+        if (v === null) return ' Received null';
+        if (v === undefined) return ' Received undefined';
+        if (typeof v === 'string') return ` Received type string ('${v}')`;
+        if (typeof v === 'number' || typeof v === 'boolean' || typeof v === 'bigint') return ` Received type ${typeof v} (${typeof v === 'bigint' ? `${v}n` : v})`;
+        if (typeof v === 'symbol') return ` Received type symbol (${String(v)})`;
+        if (typeof v === 'function') return ` Received function ${v.name}`;
+        return ` Received an instance of ${(v && v.constructor && v.constructor.name) || 'Object'}`;
+      };
+      function Event(type, options) {
+        if (!new.target) {
+          throw new TypeError("Class constructor Event cannot be invoked without 'new'");
+        }
+        if (arguments.length < 1) {
+          throw nodeErr('ERR_MISSING_ARGS', 'The "type" argument must be specified', TypeError);
+        }
+        if (options !== undefined && options !== null && typeof options !== 'object') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${fmtEvRecv(options)}`, TypeError);
+        }
+        return Reflect.construct(BaseEvent, arguments, new.target);
+      }
+      Event.prototype = EP;
+      Object.defineProperty(EP, 'constructor', { value: Event, writable: true, configurable: true });
+      Object.setPrototypeOf(Event, BaseEvent);
+      Object.defineProperty(Event, '__home_event_validated', { value: true });
+      globalThis.Event = Event;
+    }
     if (BaseEvent.NONE === undefined) {
       Object.defineProperties(BaseEvent, {
         NONE: { value: 0, enumerable: true, configurable: true },
@@ -26502,18 +26557,35 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
   }
 
-  // Ensure process.stdout and process.stderr expose EventEmitter methods in compat mode.
+  // Ensure process.stdout and process.stderr expose EventEmitter and stream lifecycle methods in compat mode.
   if (typeof process !== 'undefined' && process && typeof EventEmitter === 'function') {
     for (const streamName of ['stdout', 'stderr']) {
       const st = process[streamName];
-      if (st && typeof st === 'object' && typeof st.on !== 'function') {
-        const ee = new EventEmitter();
-        for (const m of [
-          'on', 'once', 'off', 'addListener', 'removeListener', 'removeAllListeners',
-          'emit', 'listeners', 'rawListeners', 'listenerCount', 'eventNames',
-          'setMaxListeners', 'getMaxListeners', 'prependListener', 'prependOnceListener',
-        ]) {
-          if (typeof ee[m] === 'function') st[m] = ee[m].bind(ee);
+      if (st && typeof st === 'object') {
+        if (typeof st.on !== 'function') {
+          const ee = new EventEmitter();
+          for (const m of [
+            'on', 'once', 'off', 'addListener', 'removeListener', 'removeAllListeners',
+            'emit', 'listeners', 'rawListeners', 'listenerCount', 'eventNames',
+            'setMaxListeners', 'getMaxListeners', 'prependListener', 'prependOnceListener',
+          ]) {
+            if (typeof ee[m] === 'function') st[m] = ee[m].bind(ee);
+          }
+        }
+        if (typeof st.destroy !== 'function') {
+          st.destroy = function destroy(err) {
+            if (err && typeof this.emit === 'function') queueMicrotask(() => this.emit('error', err));
+            return this;
+          };
+        }
+        if (typeof st.end !== 'function') {
+          st.end = function end(chunk, enc, cb) {
+            if (typeof chunk === 'function') { cb = chunk; chunk = undefined; }
+            else if (typeof enc === 'function') { cb = enc; enc = undefined; }
+            if (chunk !== undefined && chunk !== null && typeof this.write === 'function') this.write(chunk, enc);
+            if (typeof cb === 'function') queueMicrotask(() => cb());
+            return this;
+          };
         }
       }
     }
