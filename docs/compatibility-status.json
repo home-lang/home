@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-27 14:15 UTC",
-  "git_sha": "5b57e7166",
+  "generated_at": "2026-12-27 14:29 UTC",
+  "git_sha": "3563083a1",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1270,7 +1270,7 @@
       "failed": 143,
       "pass_rate_pct": 42.34,
       "coverage_pct": 39.62,
-      "elapsed_sec": 77.0,
+      "elapsed_sec": 76.9,
       "categories": {
         "(root)": {
           "passed": 9,
@@ -1607,7 +1607,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 57 < 40",
+          "error": "Error: Expected 57.25 < 40",
           "count": 1
         },
         {
@@ -1615,7 +1615,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected thrown error (The \"modulePath\" argument must be of type string or an instance of URL. Received type symb",
+          "error": "Uncaught uncaughtException: ExpectError: Expected 'hellO\\nnOdewOrld' to strictly equal 'hellO\\nnOde\\nwOrld\\n'",
           "count": 1
         },
         {
@@ -1623,7 +1623,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected '2: a\\n2: b\\n2: c\\n2: d\\n163840: l\\n229376: y\\n163840: l\\n' to end with 'disconnected\\n'",
+          "error": "Error: Expected '2: a\\n2: b\\n2: c\\n2: d\\n163840: l\\n229376: y\\n' to end with 'disconnected\\n'",
           "count": 1
         },
         {
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2223,
+      "passed": 2232,
       "skipped": 104,
-      "failed": 491,
-      "pass_rate_pct": 81.91,
-      "coverage_pct": 78.89,
-      "elapsed_sec": 361.9,
+      "failed": 482,
+      "pass_rate_pct": 82.24,
+      "coverage_pct": 79.21,
+      "elapsed_sec": 373.0,
       "categories": {
         "abortsignal": {
           "passed": 0,
@@ -1753,12 +1753,12 @@
           "coverage_pct": 0.0
         },
         "child_process": {
-          "passed": 63,
+          "passed": 64,
           "skipped": 3,
-          "failed": 23,
+          "failed": 22,
           "total": 89,
-          "pass_rate_pct": 73.3,
-          "coverage_pct": 70.8
+          "pass_rate_pct": 74.4,
+          "coverage_pct": 71.9
         },
         "cli": {
           "passed": 2,
@@ -2033,20 +2033,20 @@
           "coverage_pct": 100.0
         },
         "http": {
-          "passed": 301,
+          "passed": 302,
           "skipped": 2,
-          "failed": 54,
+          "failed": 53,
           "total": 357,
-          "pass_rate_pct": 84.8,
-          "coverage_pct": 84.3
+          "pass_rate_pct": 85.1,
+          "coverage_pct": 84.6
         },
         "http2": {
-          "passed": 201,
+          "passed": 203,
           "skipped": 2,
-          "failed": 69,
+          "failed": 67,
           "total": 272,
-          "pass_rate_pct": 74.4,
-          "coverage_pct": 73.9
+          "pass_rate_pct": 75.2,
+          "coverage_pct": 74.6
         },
         "https": {
           "passed": 56,
@@ -2169,12 +2169,12 @@
           "coverage_pct": 71.1
         },
         "net": {
-          "passed": 117,
+          "passed": 120,
           "skipped": 2,
-          "failed": 24,
+          "failed": 21,
           "total": 143,
-          "pass_rate_pct": 83.0,
-          "coverage_pct": 81.8
+          "pass_rate_pct": 85.1,
+          "coverage_pct": 83.9
         },
         "no": {
           "passed": 1,
@@ -2425,12 +2425,12 @@
           "coverage_pct": 100.0
         },
         "stream": {
-          "passed": 203,
+          "passed": 204,
           "skipped": 0,
-          "failed": 57,
+          "failed": 56,
           "total": 260,
-          "pass_rate_pct": 78.1,
-          "coverage_pct": 78.1
+          "pass_rate_pct": 78.5,
+          "coverage_pct": 78.5
         },
         "streams": {
           "passed": 0,
@@ -2513,12 +2513,12 @@
           "coverage_pct": 0.0
         },
         "url": {
-          "passed": 32,
+          "passed": 33,
           "skipped": 0,
-          "failed": 6,
+          "failed": 5,
           "total": 38,
-          "pass_rate_pct": 84.2,
-          "coverage_pct": 84.2
+          "pass_rate_pct": 86.8,
+          "coverage_pct": 86.8
         },
         "utf8": {
           "passed": 1,
@@ -2620,11 +2620,11 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 154
+          "count": 160
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
-          "count": 64
+          "count": 62
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
@@ -2632,14 +2632,14 @@
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Missing expected exception.",
-          "count": 11
-        },
-        {
-          "error": "_hadError: false,",
           "count": 7
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: function should not have been called at <anonymous>:<line>",
+          "count": 6
+        },
+        {
+          "error": "_hadError: false,",
           "count": 6
         },
         {
@@ -2675,14 +2675,6 @@
           "count": 3
         },
         {
-          "error": "Uncaught uncaughtException: Error: Home process.binding supports native fs/os.errno constants only",
-          "count": 2
-        },
-        {
-          "error": "Uncaught uncaughtException: TypeError [ERR_INVALID_ARG_VALUE]: The \"options.servername\" property must not be an IP addre",
-          "count": 2
-        },
-        {
           "error": "Uncaught uncaughtException: Error: Command failed: /root/home-compat/zig-out/bin/home /root/home-compat/packages/runtime",
           "count": 2
         },
@@ -2697,6 +2689,14 @@
         {
           "error": "Uncaught uncaughtException: Error: EPERM: operation not permitted, id",
           "count": 2
+        },
+        {
+          "error": "Uncaught unhandledRejection: TypeError: ShadowRealm module import is not available",
+          "count": 2
+        },
+        {
+          "error": "NOTE: The test started as a child_process using these flags: [ '--experimental-stream-iter' ] Use NODE_SKIP_FLAG_CHECK t",
+          "count": 2
         }
       ],
       "title": "Official Node.js (test/parallel)",
@@ -2705,12 +2705,12 @@
     "node_sequential": {
       "name": "node_sequential",
       "total": 50,
-      "passed": 24,
+      "passed": 25,
       "skipped": 12,
-      "failed": 14,
-      "pass_rate_pct": 63.16,
-      "coverage_pct": 48.0,
-      "elapsed_sec": 10.3,
+      "failed": 13,
+      "pass_rate_pct": 65.79,
+      "coverage_pct": 50.0,
+      "elapsed_sec": 10.6,
       "categories": {
         "buffer": {
           "passed": 0,
@@ -2769,12 +2769,12 @@
           "coverage_pct": 100.0
         },
         "http2": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 1,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "init": {
           "passed": 0,
@@ -2852,7 +2852,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 5
+          "count": 3
         },
         {
           "error": "Uncaught uncaughtException: RangeError: Invalid ArrayBuffer length",
@@ -2868,6 +2868,10 @@
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: ifError got unwanted exception: Command failed: /bin/sh -c \"",
+          "count": 1
+        },
+        {
+          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: client should not have connected at <anonymous>:<line>",
           "count": 1
         },
         {
