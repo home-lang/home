@@ -28205,6 +28205,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           this._socketProxy = new Proxy(raw, {
             get(t, prop) {
               checkBound();
+              if (prop === 'setTimeout') return sess.setTimeout.bind(sess);
               const v = Reflect.get(t, prop, t);
               return typeof v === 'function' ? v.bind(t) : v;
             },
@@ -28512,6 +28513,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               }
               stream._responseReceived = true;
               stream.endAfterHeaders = endStream;
+              if (Number(headers[':status']) === 421 && this._originSet && stream.sentHeaders) {
+                const reqAuth = stream.sentHeaders[':authority'] || stream.sentHeaders.host;
+                const reqScheme = stream.sentHeaders[':scheme'] || this._scheme || 'https';
+                if (reqAuth) this._originSet.delete(`${reqScheme}://${reqAuth}`);
+              }
               publishH2Dc('http2.client.stream.finish', { stream, headers, flags });
               stream.emit(stream._isPush ? 'push' : 'response', headers, flags, rawHeaders);
               if (endStream) {
@@ -29321,6 +29327,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.timeout = 0;
         this._isSecure = isSecure;
         this._allowHTTP1 = Boolean(opts.allowHTTP1);
+        this._http1Opts = (opts && opts.http1Options && typeof opts.http1Options === 'object') ? opts.http1Options : null;
+        if (this._http1Opts && typeof this._http1Opts.keepAliveTimeout === 'number') {
+          this.keepAliveTimeout = this._http1Opts.keepAliveTimeout;
+        }
         this._Http2ServerRequest = opts.Http2ServerRequest || Http2ServerRequest;
         this._Http2ServerResponse = opts.Http2ServerResponse || Http2ServerResponse;
         this._sessions = new Set();
@@ -29426,7 +29436,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                 this.emit('sessionError', err, session);
               } else if (err && (err.code === 'ECONNRESET' || err.code === 'EPIPE')) {
                 session.destroy();
-              } else if (this.listenerCount('error') > 0) {
+              } else if (session.listenerCount('error') === 1 && this.listenerCount('error') > 0) {
                 this.emit('error', err);
               }
             });
@@ -29470,6 +29480,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               }
             });
             this.emit('session', session);
+            if (isSecure && Array.isArray(this._h2Opts.origins) && this._h2Opts.origins.length > 0 && !session.destroyed && !session.closed) {
+              try { session.origin(...this._h2Opts.origins); } catch {}
+            }
             if (this.timeout > 0) {
               session.setTimeout(this.timeout, () => {
                 if (this.listenerCount('timeout') > 0) this.emit('timeout', session);
@@ -29497,6 +29510,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               if (headerEnd === -1) return;
               sock.removeListener('data', onFirstData);
               if (sock.alpnProtocol === undefined) sock.alpnProtocol = 'http/1.1';
+              sock.server = this;
               this._http1Sockets.add(sock);
               sock.once('close', () => this._http1Sockets.delete(sock));
               const headText = peeked.subarray(0, headerEnd).toString('utf8');
@@ -29507,36 +29521,57 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                 const idx = lines[i].indexOf(':');
                 if (idx > 0) headers[lines[i].slice(0, idx).trim().toLowerCase()] = lines[i].slice(idx + 1).trim();
               }
-              const req = Object.assign(new EventEmitter(), {
-                httpVersion: httpVer.replace('HTTP/', ''),
-                method,
-                url,
-                headers,
-                socket: sock,
-              });
-              const res = {
-                statusCode: 200,
-                statusMessage: 'OK',
-                _headers: {},
-                setHeader(k, v) { this._headers[String(k).toLowerCase()] = v; },
-                writeHead(code, msgOrHdrs, hdrs) {
-                  this.statusCode = code;
-                  if (typeof msgOrHdrs === 'string') {
-                    this.statusMessage = msgOrHdrs;
-                    if (hdrs) Object.assign(this._headers, hdrs);
-                  } else if (msgOrHdrs && typeof msgOrHdrs === 'object') {
-                    Object.assign(this._headers, msgOrHdrs);
-                  }
-                },
-                end(body = '') {
-                  const bodyBuf = Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'utf8');
-                  let raw = `HTTP/1.1 ${this.statusCode} ${this.statusMessage || 'OK'}\r\nContent-Length: ${bodyBuf.length}\r\nConnection: close\r\n`;
-                  for (const [k, v] of Object.entries(this._headers)) raw += `${k}: ${v}\r\n`;
-                  raw += '\r\n';
-                  sock.write(Buffer.concat([Buffer.from(raw, 'utf8'), bodyBuf]));
-                  sock.end();
-                },
-              };
+              const ReqCtor = this._http1Opts && typeof this._http1Opts.IncomingMessage === 'function' ? this._http1Opts.IncomingMessage : null;
+              const ResCtor = this._http1Opts && typeof this._http1Opts.ServerResponse === 'function' ? this._http1Opts.ServerResponse : null;
+              let req;
+              if (ReqCtor) {
+                req = new ReqCtor(sock);
+                req.httpVersion = httpVer.replace('HTTP/', '');
+                req.method = method;
+                req.url = url;
+                req.headers = headers;
+                req.socket = sock;
+              } else {
+                req = Object.assign(new EventEmitter(), {
+                  httpVersion: httpVer.replace('HTTP/', ''),
+                  method,
+                  url,
+                  headers,
+                  socket: sock,
+                });
+              }
+              let res;
+              if (ResCtor) {
+                res = new ResCtor(req);
+                res.socket = sock;
+                res.connection = sock;
+                res._server = this;
+                res.shouldKeepAlive = false;
+              } else {
+                res = {
+                  statusCode: 200,
+                  statusMessage: 'OK',
+                  _headers: {},
+                  setHeader(k, v) { this._headers[String(k).toLowerCase()] = v; },
+                  writeHead(code, msgOrHdrs, hdrs) {
+                    this.statusCode = code;
+                    if (typeof msgOrHdrs === 'string') {
+                      this.statusMessage = msgOrHdrs;
+                      if (hdrs) Object.assign(this._headers, hdrs);
+                    } else if (msgOrHdrs && typeof msgOrHdrs === 'object') {
+                      Object.assign(this._headers, msgOrHdrs);
+                    }
+                  },
+                  end(body = '') {
+                    const bodyBuf = Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'utf8');
+                    let raw = `HTTP/1.1 ${this.statusCode} ${this.statusMessage || 'OK'}\r\nContent-Length: ${bodyBuf.length}\r\nConnection: close\r\n`;
+                    for (const [k, v] of Object.entries(this._headers)) raw += `${k}: ${v}\r\n`;
+                    raw += '\r\n';
+                    sock.write(Buffer.concat([Buffer.from(raw, 'utf8'), bodyBuf]));
+                    sock.end();
+                  },
+                };
+              }
               this.emit('request', req, res);
             };
             sock.on('data', onFirstData);
