@@ -1487,6 +1487,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       this._connections = new Set();
       this._closing = false;
       this._allowHalfOpen = Boolean(opts.allowHalfOpen);
+      this.allowHalfOpen = this._allowHalfOpen;
       this._pauseOnConnect = Boolean(opts.pauseOnConnect);
       this._noDelay = Boolean(opts.noDelay);
       this._keepAlive = Boolean(opts.keepAlive);

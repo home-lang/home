@@ -25697,7 +25697,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "code" argument must be of type number.${h2FmtReceived(code)}`, TypeError);
         }
         if (typeof lastStreamId !== 'number') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "lastStreamId" argument must be of type number.${h2FmtReceived(lastStreamId)}`, TypeError);
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "lastStreamID" argument must be of type number.${h2FmtReceived(lastStreamId)}`, TypeError);
         }
         if (opaqueData !== undefined && !ArrayBuffer.isView(opaqueData)) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "opaqueData" argument must be an instance of Buffer, TypedArray, or DataView.${h2FmtReceived(opaqueData)}`, TypeError);
@@ -26068,7 +26068,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     function makeH2CompatSocketProxy(stream) {
       if (stream._compatSocketProxy) return stream._compatSocketProxy;
       const target = stream.session && stream.session.socket ? stream.session.socket : Object.create(null);
-      const streamProps = new Set(['destroyed', 'readable', 'writable', 'on', 'once', 'end', 'emit', 'destroy']);
+      const streamProps = new Set([
+        'destroyed', 'readable', 'writable', 'on', 'once', 'end', 'emit', 'destroy',
+        'writableHighWaterMark', 'writableLength', 'writableNeedDrain', 'writableObjectMode',
+        'readableHighWaterMark', 'readableLength', 'readableObjectMode',
+      ]);
       const blockedSet = new Set(['read', 'write', 'pause', 'resume']);
       const proxy = new Proxy(target, {
         get(t, prop, receiver) {
@@ -26313,6 +26317,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const trimmed = name.trim().toLowerCase();
         if (trimmed.startsWith(':')) {
           throw nodeErr('ERR_HTTP2_PSEUDOHEADER_NOT_ALLOWED', 'Cannot set HTTP/2 pseudo-headers', TypeError);
+        }
+        if (FORBIDDEN_H2_HEADERS.has(trimmed)) {
+          if (globalThis.process && typeof globalThis.process.emitWarning === 'function') {
+            globalThis.process.emitWarning(
+              `The provided ${trimmed} header is not valid, the value will be dropped from the header and will never be in use.`,
+              'UnsupportedWarning'
+            );
+          }
+          return this;
         }
         if (!HEADER_NAME_RE.test(trimmed)) {
           throw nodeErr('ERR_INVALID_HTTP_TOKEN', `Header name must be a valid HTTP token ["${name}"]`, TypeError);
