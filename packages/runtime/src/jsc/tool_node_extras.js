@@ -1165,7 +1165,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   function toBytes(data, encoding) {
     if (typeof data === 'string') return Buffer.from(data, encoding);
     if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-    argError('ERR_INVALID_ARG_TYPE', 'Data must be a string or ArrayBuffer view');
+    argError('ERR_INVALID_ARG_TYPE', `The "data" argument must be of type string or an instance of Buffer, TypedArray, or DataView.${cryptoRecv(data)}`);
   }
 
   function concatChunks(chunks) {
@@ -4300,7 +4300,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       e.code = 'ERR_CRYPTO_INVALID_KEYLEN';
       throw e;
     }
-    const ivBuf = (spec.ivLen === 0 && (iv === null || iv === undefined || iv === ''))
+    const ivBuf = (spec.ivLen === 0 && (iv === null || iv === ''))
       ? Buffer.alloc(0)
       : (iv instanceof ArrayBuffer ? Buffer.from(iv) : Buffer.from(toBytes(iv)));
     if (spec.kind === 'gcm') {
@@ -4931,7 +4931,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       this.fingerprint256 = x509FormatColonHex(cryptoApi.createHash('sha256').update(rawCopy).digest());
       this.fingerprint512 = x509FormatColonHex(cryptoApi.createHash('sha512').update(rawCopy).digest());
       this.subjectAltName = sanEntries.length > 0 ? sanEntries.join(', ') : undefined;
-      this.infoAccess = infoAccessLines.length > 0 ? `${infoAccessLines.join('\n')}\n` : undefined;
+      this.infoAccess = infoAccessLines.length > 0 ? infoAccessLines.join('\n') : undefined;
       this.ca = ca;
       this.keyUsage = extKeyUsage;
       this._sanDns = sanDns;
@@ -6473,7 +6473,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   if (builtins.events) {
     if (typeof builtins.events.once !== 'function') {
       const isTestOnce = globalThis.__home_tool_test_mode === true;
-      builtins.events.once = function once(emitter, name, options) {
+      builtins.events.once = async function once(emitter, name, options) {
         return new Promise((resolve, reject) => {
           const isTest = isTestOnce;
           const makeTypeErr = (msg) => {

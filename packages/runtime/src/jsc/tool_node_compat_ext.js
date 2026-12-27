@@ -23680,11 +23680,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const clientMeta = this._pendingClientMeta.shift() || null;
           const sniName = clientMeta && clientMeta.servername ? clientMeta.servername : null;
           let activeCtx = (clientMeta && clientMeta.sniContext) ? clientMeta.sniContext : this.secureContext;
-          if (sniName && this._sniContexts.length > 0) {
-            for (let i = 0; i < this._sniContexts.length; i++) {
-              if (matchDnsWildcard(sniName, this._sniContexts[i][0]) || this._sniContexts[i][0] === sniName) {
-                activeCtx = this._sniContexts[i][1];
-                break;
+          if (!clientMeta || !clientMeta.sniContext) {
+            if (sniName && this._sniContexts.length > 0) {
+              for (let i = this._sniContexts.length - 1; i >= 0; i--) {
+                if (matchDnsWildcard(sniName, this._sniContexts[i][0]) || this._sniContexts[i][0] === sniName) {
+                  activeCtx = this._sniContexts[i][1];
+                  break;
+                }
               }
             }
           }
@@ -23693,9 +23695,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             const clientHasCert = clientMeta && clientMeta.cert && clientMeta.cert.length > 0;
             if (!clientHasCert) {
               isAuthorized = false;
-            } else if (activeCtx && activeCtx.ca && activeCtx.ca.length > 0 && clientMeta.ca && clientMeta.ca.length > 0) {
-              const ctxCaStrs = activeCtx.ca.map((b) => b.toString('utf8').trim());
-              isAuthorized = clientMeta.ca.some((b) => ctxCaStrs.includes(b.toString('utf8').trim()));
+            } else if (activeCtx && activeCtx.ca && activeCtx.ca.length > 0) {
+              isAuthorized = certTrustedByCas(clientMeta.cert, activeCtx.ca);
+            } else {
+              isAuthorized = false;
             }
           }
           rawSock.encrypted = true;
@@ -23873,14 +23876,24 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       let verifyErr = null;
       let peerCert = null;
 
+      let effectiveServerCtx = peerMeta ? peerMeta.secureContext : null;
+      if (peerMeta && peerMeta.server && Array.isArray(peerMeta.server._sniContexts) && opts.servername) {
+        const sniList = peerMeta.server._sniContexts;
+        for (let i = sniList.length - 1; i >= 0; i--) {
+          if (matchDnsWildcard(opts.servername, sniList[i][0]) || sniList[i][0] === opts.servername) {
+            effectiveServerCtx = sniList[i][1];
+            break;
+          }
+        }
+      }
       let selectedPeerCerts = null;
       if (isPlainLocalHttp) {
         verifyErr = new Error('write EPROTO: wrong version number');
         verifyErr.code = 'ERR_SSL_WRONG_VERSION_NUMBER';
         authOk = false;
         authErr = verifyErr.code;
-      } else if (peerMeta && peerMeta.secureContext && peerMeta.secureContext.cert && peerMeta.secureContext.cert.length > 0) {
-        selectedPeerCerts = selectTlsCertsForCipher(peerMeta.secureContext.cert, opts.ciphers);
+      } else if (effectiveServerCtx && effectiveServerCtx.cert && effectiveServerCtx.cert.length > 0) {
+        selectedPeerCerts = selectTlsCertsForCipher(effectiveServerCtx.cert, opts.ciphers);
         peerCert = extractCertInfo(selectedPeerCerts[0]);
         const rejectUnauth = opts.rejectUnauthorized !== undefined
           ? Boolean(opts.rejectUnauthorized)
