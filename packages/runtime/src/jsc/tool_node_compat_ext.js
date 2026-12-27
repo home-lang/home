@@ -25300,7 +25300,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             const onFirstData = (chunk) => {
               const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
               if (isKnownPlainNetClient() && buf.length > 0 && buf[0] !== 0x16 && buf[0] !== 0x80) {
-                const protoErr = new Error('wrong version number');
+                const protoErr = new Error('error:0A00010B:SSL routines::wrong version number');
                 protoErr.code = 'ERR_SSL_WRONG_VERSION_NUMBER';
                 emitClientErrorAndClose(protoErr);
                 return;
@@ -25502,11 +25502,24 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           opts.signal.addEventListener('abort', onAbort, { once: true });
           errSock.once('close', () => opts.signal.removeEventListener('abort', onAbort));
         }
-        queueMicrotask(() => {
-          if (!errSock.destroyed) {
-            errSock.destroy(verifyErr);
-          }
-        });
+        if (peerMeta && peerMeta.server && typeof peerMeta.server.listenerCount === 'function' && peerMeta.server.listenerCount('connection') > 1 && !opts.socket && typeof netBase.connect === 'function' && (opts.path || port > 0)) {
+          const probeOpts = opts.path ? { path: opts.path } : { port, host: opts.host || opts.hostname || 'localhost' };
+          const probeSock = netBase.connect(probeOpts);
+          probeSock.on('error', () => {});
+          probeSock.once('connect', () => {
+            probeSock.destroy();
+            if (!errSock.destroyed) errSock.destroy(verifyErr);
+          });
+          probeSock.once('close', () => {
+            if (!errSock.destroyed) errSock.destroy(verifyErr);
+          });
+        } else {
+          queueMicrotask(() => {
+            if (!errSock.destroyed) {
+              errSock.destroy(verifyErr);
+            }
+          });
+        }
         return errSock;
       }
 
@@ -25984,7 +25997,47 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           });
         }
       };
-      if (opts.socket && !sock.connecting) {
+      if (!peerMeta) {
+        let hsTimer = null;
+        let earlyDone = false;
+        const cleanupEarly = () => {
+          if (hsTimer !== null) { clearTimeout(hsTimer); hsTimer = null; }
+          sock.removeListener('end', onEarlyDisconnect);
+          sock.removeListener('close', onEarlyDisconnect);
+          sock.removeListener('error', onEarlyErr);
+        };
+        const onEarlyErr = () => { earlyDone = true; cleanupEarly(); };
+        const onEarlyDisconnect = () => {
+          if (earlyDone || sock._secureEstablished || sock.destroyed) return;
+          earlyDone = true;
+          cleanupEarly();
+          const e = new Error('Client network socket disconnected before secure TLS connection was established');
+          e.code = 'ECONNRESET';
+          e.path = opts.path;
+          e.host = (opts.socket || opts.path) ? undefined : (opts.host || opts.hostname);
+          e.port = (opts.socket || opts.path) ? undefined : opts.port;
+          e.localAddress = opts.localAddress;
+          sock.destroy(e);
+        };
+        const scheduleEmitSecure = () => {
+          if (earlyDone || sock.destroyed) return;
+          hsTimer = setTimeout(() => {
+            hsTimer = null;
+            if (earlyDone || sock.destroyed) return;
+            cleanupEarly();
+            emitSecure();
+          }, 15);
+          if (hsTimer && typeof hsTimer.unref === 'function') hsTimer.unref();
+        };
+        sock.once('end', onEarlyDisconnect);
+        sock.once('close', onEarlyDisconnect);
+        sock.once('error', onEarlyErr);
+        if (opts.socket && !sock.connecting) {
+          scheduleEmitSecure();
+        } else {
+          sock.once('connect', scheduleEmitSecure);
+        }
+      } else if (opts.socket && !sock.connecting) {
         queueMicrotask(emitSecure);
       } else {
         sock.once('connect', emitSecure);
@@ -26195,11 +26248,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "certs" argument must be an instance of Array.', TypeError);
       }
       const next = [];
+      const seen = new Set();
       for (let i = 0; i < certs.length; i++) {
         const c = certs[i];
-        if (typeof c === 'string') next.push(c);
-        else if (ArrayBuffer.isView(c)) next.push(Buffer.from(c.buffer, c.byteOffset, c.byteLength).toString('utf8'));
+        let str;
+        if (typeof c === 'string') str = c;
+        else if (ArrayBuffer.isView(c)) str = Buffer.from(c.buffer, c.byteOffset, c.byteLength).toString('utf8');
         else throw nodeErr('ERR_INVALID_ARG_TYPE', `The "certs[${i}]" argument must be of type string or an instance of ArrayBufferView.${tlsRecv(c)}`, TypeError);
+        const norm = str.replace(/\r\n/g, '\n').trim();
+        if (!seen.has(norm)) {
+          seen.add(norm);
+          next.push(str);
+        }
       }
       defaultCACerts = Object.freeze(next);
     }

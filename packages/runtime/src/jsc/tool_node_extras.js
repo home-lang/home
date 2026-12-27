@@ -5197,8 +5197,43 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     return Buffer.from(b64, 'base64');
   }
 
+  const x509PemCache = new Map();
   class X509Certificate {
     constructor(buffer) {
+      const cacheKey = typeof buffer === 'string' ? buffer : null;
+      if (cacheKey !== null) {
+        const cached = x509PemCache.get(cacheKey);
+        if (cached) {
+          this.raw = Buffer.from(cached.raw);
+          this.issuerCertificate = undefined;
+          this.subject = cached.subject;
+          this.issuer = cached.issuer;
+          this.serialNumber = cached.serialNumber;
+          this.validFrom = cached.validFrom;
+          this.validTo = cached.validTo;
+          this.validFromDate = new Date(cached.validFromDate.getTime());
+          this.validToDate = new Date(cached.validToDate.getTime());
+          this.fingerprint = cached.fingerprint;
+          this.fingerprint256 = cached.fingerprint256;
+          this.fingerprint512 = cached.fingerprint512;
+          this.subjectAltName = cached.subjectAltName;
+          this.infoAccess = cached.infoAccess;
+          this.ca = cached.ca;
+          this.keyUsage = cached.keyUsage ? cached.keyUsage.slice() : undefined;
+          this._sanDns = cached._sanDns;
+          this._sanIps = cached._sanIps;
+          this._sanEmails = cached._sanEmails;
+          this._subjectAttrs = cached._subjectAttrs;
+          this._issuerAttrs = cached._issuerAttrs;
+          this._skiHex = cached._skiHex;
+          this._akiKeyIdHex = cached._akiKeyIdHex;
+          this._spkiDer = cached._spkiDer;
+          this._tbsDer = cached._tbsDer;
+          this._sigAlgOid = cached._sigAlgOid;
+          this._sigBytes = cached._sigBytes;
+          return;
+        }
+      }
       const der = x509ToDer(buffer);
       if (der.length === 0) throw new Error('Invalid X.509 certificate');
       const certTlv = x509ReadTlv(der, 0, der.length);
@@ -5373,6 +5408,37 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       this._tbsDer = tbsDer;
       this._sigAlgOid = sigAlgOid;
       this._sigBytes = sigBytes;
+      if (cacheKey !== null) {
+        if (x509PemCache.size >= 512) x509PemCache.clear();
+        x509PemCache.set(cacheKey, {
+          raw: rawCopy,
+          subject: this.subject,
+          issuer: this.issuer,
+          serialNumber: this.serialNumber,
+          validFrom: this.validFrom,
+          validTo: this.validTo,
+          validFromDate: this.validFromDate,
+          validToDate: this.validToDate,
+          fingerprint: this.fingerprint,
+          fingerprint256: this.fingerprint256,
+          fingerprint512: this.fingerprint512,
+          subjectAltName: this.subjectAltName,
+          infoAccess: this.infoAccess,
+          ca: this.ca,
+          keyUsage: this.keyUsage,
+          _sanDns: sanDns,
+          _sanIps: sanIps,
+          _sanEmails: sanEmails,
+          _subjectAttrs: subjectInfo.attrs,
+          _issuerAttrs: issuerInfo.attrs,
+          _skiHex: skiHex,
+          _akiKeyIdHex: akiKeyIdHex,
+          _spkiDer: spkiDer,
+          _tbsDer: tbsDer,
+          _sigAlgOid: sigAlgOid,
+          _sigBytes: sigBytes,
+        });
+      }
     }
     get publicKey() {
       if (typeof cryptoApi.createPublicKey === 'function') {
