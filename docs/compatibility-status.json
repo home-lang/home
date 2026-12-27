@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-27 22:39 UTC",
-  "git_sha": "98c08c06f",
+  "generated_at": "2026-12-27 22:59 UTC",
+  "git_sha": "fdccdce51",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1270,7 +1270,7 @@
       "failed": 135,
       "pass_rate_pct": 45.78,
       "coverage_pct": 43.02,
-      "elapsed_sec": 77.3,
+      "elapsed_sec": 78.1,
       "categories": {
         "(root)": {
           "passed": 11,
@@ -1595,11 +1595,11 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 1000 to be 50",
+          "error": "Error: Expected 57.25 < 40",
           "count": 1
         },
         {
-          "error": "Error: Expected 57.125 < 40",
+          "error": "Error: Expected 1000 to be 50",
           "count": 1
         },
         {
@@ -1623,7 +1623,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 56783667 >= 57779814",
+          "error": "Error: Expected 57106432 >= 58102579",
           "count": 1
         },
         {
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2499,
+      "passed": 2502,
       "skipped": 95,
-      "failed": 224,
-      "pass_rate_pct": 91.77,
-      "coverage_pct": 88.68,
-      "elapsed_sec": 295.8,
+      "failed": 221,
+      "pass_rate_pct": 91.88,
+      "coverage_pct": 88.79,
+      "elapsed_sec": 302.4,
       "categories": {
         "abortsignal": {
           "passed": 0,
@@ -1777,12 +1777,12 @@
           "coverage_pct": 100.0
         },
         "cluster": {
-          "passed": 51,
+          "passed": 50,
           "skipped": 0,
-          "failed": 3,
+          "failed": 4,
           "total": 54,
-          "pass_rate_pct": 94.4,
-          "coverage_pct": 94.4
+          "pass_rate_pct": 92.6,
+          "coverage_pct": 92.6
         },
         "common": {
           "passed": 2,
@@ -2009,12 +2009,12 @@
           "coverage_pct": 100.0
         },
         "fs": {
-          "passed": 305,
+          "passed": 307,
           "skipped": 11,
-          "failed": 12,
+          "failed": 10,
           "total": 328,
-          "pass_rate_pct": 96.2,
-          "coverage_pct": 93.0
+          "pass_rate_pct": 96.8,
+          "coverage_pct": 93.6
         },
         "global": {
           "passed": 4,
@@ -2041,12 +2041,12 @@
           "coverage_pct": 96.4
         },
         "http2": {
-          "passed": 239,
+          "passed": 242,
           "skipped": 2,
-          "failed": 31,
+          "failed": 28,
           "total": 272,
-          "pass_rate_pct": 88.5,
-          "coverage_pct": 87.9
+          "pass_rate_pct": 89.6,
+          "coverage_pct": 89.0
         },
         "https": {
           "passed": 59,
@@ -2353,12 +2353,12 @@
           "coverage_pct": 100.0
         },
         "repl": {
-          "passed": 1,
+          "passed": 2,
           "skipped": 0,
-          "failed": 4,
+          "failed": 3,
           "total": 5,
-          "pass_rate_pct": 20.0,
-          "coverage_pct": 20.0
+          "pass_rate_pct": 40.0,
+          "coverage_pct": 40.0
         },
         "resource": {
           "passed": 1,
@@ -2377,12 +2377,12 @@
           "coverage_pct": 0.0
         },
         "shadow": {
-          "passed": 2,
+          "passed": 0,
           "skipped": 0,
-          "failed": 3,
+          "failed": 5,
           "total": 5,
-          "pass_rate_pct": 40.0,
-          "coverage_pct": 40.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "sigint": {
           "passed": 0,
@@ -2620,7 +2620,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 77
+          "count": 78
         },
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
@@ -2628,7 +2628,11 @@
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
-          "count": 18
+          "count": 14
+        },
+        {
+          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Missing expected exception.",
+          "count": 5
         },
         {
           "error": "at AssertionError (<anonymous>:<line>)",
@@ -2639,23 +2643,11 @@
           "count": 5
         },
         {
-          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Missing expected exception.",
-          "count": 4
-        },
-        {
-          "error": "Error: The session has been destroyed",
-          "count": 3
-        },
-        {
-          "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Missing expected exception.",
+          "error": "Uncaught uncaughtException: Error: error:1E08010C:DECODER routines::unsupported",
           "count": 2
         },
         {
-          "error": "Uncaught uncaughtException: RangeError: evaluation step budget exceeded",
-          "count": 2
-        },
-        {
-          "error": "Uncaught unhandledRejection: TypeError: ShadowRealm module import is not available",
+          "error": "Uncaught unhandledRejection: TypeError: realm.importValue is not a function. (In 'realm.importValue(mod, \"getCounter\")',",
           "count": 2
         },
         {
@@ -2691,11 +2683,19 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: Unsupported private key format",
+          "error": "TypeError: The \"val\" argument must be of type boolean. Received type number (1)",
           "count": 1
         },
         {
-          "error": "TypeError: The \"val\" argument must be of type boolean. Received type number (1)",
+          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: The input did not match /Eastern (?:Standard|Daylight) Time/",
+          "count": 1
+        },
+        {
+          "error": "Uncaught uncaughtException: Error: cannot emit module /root/home-compat/packages/runtime/test/test/js/node/test/fixtures",
+          "count": 1
+        },
+        {
+          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:12345",
           "count": 1
         }
       ],
@@ -2710,7 +2710,7 @@
       "failed": 10,
       "pass_rate_pct": 73.68,
       "coverage_pct": 56.0,
-      "elapsed_sec": 53.7,
+      "elapsed_sec": 54.2,
       "categories": {
         "buffer": {
           "passed": 0,
@@ -2863,7 +2863,7 @@
           "count": 1
         },
         {
-          "error": "at AssertionError (<anonymous>:<line>)",
+          "error": "Uncaught uncaughtException: Error: Command failed: /bin/sh -c \"$NODE\"",
           "count": 1
         },
         {
@@ -2871,7 +2871,7 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:40023",
+          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:38843",
           "count": 1
         },
         {

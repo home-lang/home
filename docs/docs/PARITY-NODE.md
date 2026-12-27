@@ -5,9 +5,9 @@ description: Live Node.js compatibility pass rates across the official Node.js t
 
 # Node.js Compatibility
 
-_Automatically updated on 2026-12-27 22:39 UTC against commit `98c08c06f` (`zig-js@0.2.4`) from the official `nodejs/node` (`test/parallel`, `test/sequential`) and Bun `js/node` test suites._
+_Automatically updated on 2026-12-27 22:59 UTC against commit `fdccdce51` (`zig-js@0.2.4`) from the official `nodejs/node` (`test/parallel`, `test/sequential`) and Bun `js/node` test suites._
 
-> **Overall Node.js Test Parity:** **87.7%** runnable pass rate (2,641 / 3,010 runnable tests) · **84.3%** overall 100%-denominator progress (2,641 / 3,133 total, 123 skipped) `████████░░`
+> **Overall Node.js Test Parity:** **87.8%** runnable pass rate (2,644 / 3,010 runnable tests) · **84.4%** overall 100%-denominator progress (2,644 / 3,133 total, 123 skipped) `████████░░`
 >
 > **Core API Export Surface (v26.13.1):** **100.0%** (1,243 / 1,243 core exports across 53 `node:*` modules) `██████████`
 
@@ -17,7 +17,7 @@ See the cross-ecosystem dashboard in [Compatibility & 100% Coverage Roadmap](/do
 
 | Suite | Source | Passed | Skipped | Failed | Total | Runnable Pass % | Overall Progress |
 |---|---|---:|---:|---:|---:|---:|---|
-| **Official Node.js (test/parallel)** | `packages/runtime/test/test/js/node/test/parallel/test-*` | 2,499 | 95 | 224 | 2,818 | **91.8%** | `█████████░` **88.7%** |
+| **Official Node.js (test/parallel)** | `packages/runtime/test/test/js/node/test/parallel/test-*` | 2,502 | 95 | 221 | 2,818 | **91.9%** | `█████████░` **88.8%** |
 | **Official Node.js (test/sequential)** | `packages/runtime/test/test/js/node/test/sequential/test-*` | 28 | 12 | 10 | 50 | **73.7%** | `██████░░░░` **56.0%** |
 | **Bun Node.js Compat (js/node)** | `packages/runtime/test/test/js/node/**/*.test.*` | 114 | 16 | 135 | 265 | **45.8%** | `████░░░░░░` **43.0%** |
 
@@ -29,7 +29,7 @@ See the cross-ecosystem dashboard in [Compatibility & 100% Coverage Roadmap](/do
 | `node:async_hooks` | 🟡 Partial | **100.0%** (7/7) | 17 / 0 / 18 | 3 / 5 | **87.0%** | `█████████░` | AsyncResource lifecycle hooks & AsyncLocalStorage.disable() |
 | `node:buffer` | 🟢 High | **100.0%** (14/14) | 53 / 7 / 64 | — | **93.0%** | `█████████░` | Full Node error-code validation & edge encoding/indexOf specs |
 | `node:child_process` | 🟡 Partial | **100.0%** (8/8) | 76 / 3 / 89 | 1 / 8 | **81.9%** | `████████░░` | IPC channels (fork send/message), detached stdio & signal races |
-| `node:cluster` | 🟢 High | **100.0%** (13/13) | 51 / 0 / 54 | — | **94.4%** | `█████████░` | Multi-worker process clustering & shared socket dispatch |
+| `node:cluster` | 🟢 High | **100.0%** (13/13) | 50 / 0 / 54 | — | **92.6%** | `█████████░` | Multi-worker process clustering & shared socket dispatch |
 | `node:console` | 🟢 High | **100.0%** (25/25) | 14 / 0 / 14 | 2 / 2 | **100.0%** | `██████████` | Custom Console formatting, colors, inspect options & TTY width |
 | `node:constants` | 🟢 High | **100.0%** (236/236) | — | — | — | — | POSIX errno/fs flags verified via native_constants.mjs; crypto/zlib constants partial |
 | `node:crypto` | 🟡 Partial | **100.0%** (73/73) | 94 / 0 / 107 | 11 / 17 | **84.7%** | `████████░░` | OpenSSL-compat ciphers, sign/verify RSA/EC/Ed25519, X509, DH |
@@ -38,10 +38,10 @@ See the cross-ecosystem dashboard in [Compatibility & 100% Coverage Roadmap](/do
 | `node:dns` | 🟡 Partial | **100.0%** (50/50) | 22 / 0 / 23 | 1 / 3 | **88.5%** | `█████████░` | Full c-ares / native record resolvers (resolve4/6/MX/TXT/SRV/Resolver) |
 | `node:domain` | 🟢 High | **100.0%** (4/4) | 4 / 0 / 4 | — | **100.0%** | `██████████` | Legacy domain error-catching context |
 | `node:events` | 🟢 High | **100.0%** (15/15) | 38 / 0 / 39 | 0 / 1 | **95.0%** | `██████████` | EventEmitter errorMonitor, captureRejections, maxListeners warnings |
-| `node:fs` | 🟢 High | **100.0%** (104/104) | 305 / 11 / 328 | 11 / 21 | **94.0%** | `█████████░` | ReadStream/WriteStream, fs.watch/watchFile, FileHandle, full errno parity |
-| `node:fs/promises` | 🟢 High | **100.0%** (33/33) | 305 / 11 / 328 | 11 / 21 | **94.0%** | `█████████░` | FileHandle async methods, glob(), watch() async iterator (shares `fs` suite) |
+| `node:fs` | 🟢 High | **100.0%** (104/104) | 307 / 11 / 328 | 11 / 21 | **94.6%** | `█████████░` | ReadStream/WriteStream, fs.watch/watchFile, FileHandle, full errno parity |
+| `node:fs/promises` | 🟢 High | **100.0%** (33/33) | 307 / 11 / 328 | 11 / 21 | **94.6%** | `█████████░` | FileHandle async methods, glob(), watch() async iterator (shares `fs` suite) |
 | `node:http` | 🟢 High | **100.0%** (24/24) | 344 / 1 / 357 | 7 / 22 | **93.1%** | `█████████░` | Streaming keep-alive parser, chunked trailers, upgrade/CONNECT, raw sockets |
-| `node:http2` | 🟡 Partial | **100.0%** (11/11) | 239 / 2 / 272 | 0 / 5 | **86.9%** | `█████████░` | HTTP/2 framing, multiplexing, HPACK, server/client sessions |
+| `node:http2` | 🟡 Partial | **100.0%** (11/11) | 242 / 2 / 272 | 0 / 5 | **88.0%** | `█████████░` | HTTP/2 framing, multiplexing, HPACK, server/client sessions |
 | `node:https` | 🟢 High | **100.0%** (6/6) | 59 / 2 / 62 | — | **98.3%** | `██████████` | TLS-wrapped HTTP server/client with custom certs & SNI (skips until TLS/OpenSSL) |
 | `node:inspector` | 🟡 Partial | **100.0%** (9/9) | 1 / 1 / 3 | 0 / 2 | **25.0%** | `██░░░░░░░░` | V8/CDT debugging protocol session & profiler |
 | `node:module` | 🟡 Partial | **100.0%** (19/19) | 41 / 2 / 45 | 2 / 8 | **84.3%** | `████████░░` | register(), compile cache, findPackageJSON, full ESM/CJS interop |
@@ -53,7 +53,7 @@ See the cross-ecosystem dashboard in [Compatibility & 100% Coverage Roadmap](/do
 | `node:punycode` | 🟢 High | **100.0%** (6/6) | 1 / 0 / 1 | — | **100.0%** | `██████████` | RFC 3492 IDNA punycode encode/decode |
 | `node:querystring` | 🟢 High | **100.0%** (7/7) | 4 / 0 / 4 | — | **100.0%** | `██████████` | Surrogate pair & maxKeys edge cases |
 | `node:readline` | 🟡 Partial | **100.0%** (8/8) | 18 / 0 / 19 | 4 / 7 | **84.6%** | `████████░░` | Interactive TTY editing, history, readline/promises |
-| `node:repl` | 🟡 Partial | **100.0%** (7/7) | 1 / 0 / 5 | — | **20.0%** | `██░░░░░░░░` | Interactive REPL server, custom eval & autocomplete |
+| `node:repl` | 🟡 Partial | **100.0%** (7/7) | 2 / 0 / 5 | — | **40.0%** | `████░░░░░░` | Interactive REPL server, custom eval & autocomplete |
 | `node:sqlite` | 🟢 High | **100.0%** (7/7) | — | — | — | — | Native SQLite3 live via bun:sqlite (32/32 smoke checks); node:sqlite DatabaseSync alias planned |
 | `node:stream` | 🟡 Partial | **100.0%** (20/20) | 234 / 0 / 260 | 1 / 2 | **89.7%** | `█████████░` | Full Readable/Writable/Duplex/Transform backpressure, pipeline & web interop |
 | `node:stream/consumers` | 🟡 Partial | **100.0%** (6/6) | 234 / 0 / 260 | 1 / 2 | **89.7%** | `█████████░` | Streaming backpressure & abort handling (shares `stream` suite) |
@@ -78,18 +78,18 @@ See the cross-ecosystem dashboard in [Compatibility & 100% Coverage Roadmap](/do
 
 | Count | Top Error |
 |---:|---|
-| 77 | `TIMEOUT (6.0s)` |
+| 78 | `TIMEOUT (6.0s)` |
 | 38 | `at NodeAssertionError (<anonymous>:<line>)` |
-| 18 | `Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification` |
+| 14 | `Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification` |
+| 5 | `Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Missing expected exception.` |
 | 5 | `at AssertionError (<anonymous>:<line>)` |
 | 5 | `home-tool (zig-js): Error: Expected values to be strictly deep-equal:` |
-| 4 | `Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Missing expected exception.` |
-| 3 | `Error: The session has been destroyed` |
-| 2 | `Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Missing expected exception.` |
-| 2 | `Uncaught uncaughtException: RangeError: evaluation step budget exceeded` |
-| 2 | `Uncaught unhandledRejection: TypeError: ShadowRealm module import is not available` |
+| 2 | `Uncaught uncaughtException: Error: error:1E08010C:DECODER routines::unsupported` |
+| 2 | `Uncaught unhandledRejection: TypeError: realm.importValue is not a function. (In 'realm.importValue(mod, "getCounter")',` |
 | 2 | `Uncaught uncaughtException: Error: Client network socket disconnected before secure TLS connection was established` |
 | 2 | `Uncaught uncaughtException: Error: Decompression failed: invalid Brotli metablock` |
+| 1 | `PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-async-hooks-worker-asyncfn-terminate-4.js (` |
+| 1 | `Uncaught uncaughtException: Error: Invalid socket address` |
 
 ## Updating Locally
 
