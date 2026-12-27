@@ -756,6 +756,9 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         return this;
       }
 
+      if (opts.port !== undefined && typeof opts.port !== 'number' && typeof opts.port !== 'string') {
+        throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "options.port" property must be of type number or string.${fmtNetReceived(opts.port)}`, TypeError);
+      }
       const port = validatePort(opts.port, 'port', true);
       if (opts.host !== undefined && opts.host !== null && typeof opts.host !== 'string') {
         throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "options.host" property must be of type string.${fmtNetReceived(opts.host)}`, TypeError);
@@ -768,8 +771,15 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         throw makeNodeError('ERR_INVALID_ARG_VALUE', `The property 'options.family' must be one of: 0, 4, 6. Received ${opts.family}`, TypeError);
       }
       const family = rawFamily === 4 || rawFamily === 6 ? rawFamily : 0;
-      if (opts.hints !== undefined && typeof opts.hints !== 'number') {
-        throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "options.hints" property must be of type number.${fmtNetReceived(opts.hints)}`, TypeError);
+      if (opts.hints !== undefined) {
+        if (typeof opts.hints !== 'number') {
+          throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "options.hints" property must be of type number.${fmtNetReceived(opts.hints)}`, TypeError);
+        }
+        const dnsMod = builtins.dns || {};
+        const validMask = (dnsMod.ADDRCONFIG || 0) | (dnsMod.V4MAPPED || 0) | (dnsMod.ALL || 0);
+        if (!Number.isInteger(opts.hints) || opts.hints < 0 || (opts.hints !== 0 && validMask !== 0 && (opts.hints & ~validMask) !== 0)) {
+          throw makeNodeError('ERR_INVALID_ARG_VALUE', `The argument 'hints' is invalid. Received ${opts.hints}`, TypeError);
+        }
       }
       if (opts.autoSelectFamily !== undefined && typeof opts.autoSelectFamily !== 'boolean') {
         throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "options.autoSelectFamily" property must be of type boolean.${fmtNetReceived(opts.autoSelectFamily)}`, TypeError);
