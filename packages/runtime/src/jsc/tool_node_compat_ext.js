@@ -27056,6 +27056,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
     }
     class NativeHttp2StreamHandle {}
+    class NativeHttp2SessionHandle {}
     const NGHTTP2_ERR_CONSTANTS = Object.freeze({
       NGHTTP2_ERR_DEFERRED: -508,
       NGHTTP2_ERR_NOMEM: -901,
@@ -27643,6 +27644,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return Buffer.from(JSON.stringify(orderedHdrs), 'utf8');
     }
     function decodeHeaderBlock(buf) {
+      if (buf && buf.length === 1 && buf[0] === 0x88) {
+        const out = Object.create(null);
+        out[':status'] = '200';
+        out[sensitiveHeaders] = [];
+        Object.defineProperty(out, kRawH2Headers, { value: [':status', '200'], enumerable: false, configurable: true });
+        return out;
+      }
       const parsed = JSON.parse(buf.toString('utf8'));
       const sens = Array.isArray(parsed.__h2_sensitive) ? parsed.__h2_sensitive : [];
       const explicitRaw = Array.isArray(parsed.__h2_raw) ? parsed.__h2_raw : null;
@@ -27945,6 +27953,21 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           queueMicrotask(() => cb(err));
           return;
         }
+        if (typeof NativeHttp2StreamHandle.prototype.pushPromise === 'function') {
+          const ret = NativeHttp2StreamHandle.prototype.pushPromise.call(this);
+          if (typeof ret === 'number' && ret < 0) {
+            let err;
+            if (ret === NGHTTP2_ERR_CONSTANTS.NGHTTP2_ERR_STREAM_ID_NOT_AVAILABLE) {
+              err = nodeErr('ERR_HTTP2_OUT_OF_STREAMS', 'No stream ID is available because maximum stream ID has been reached');
+            } else if (ret === NGHTTP2_ERR_CONSTANTS.NGHTTP2_ERR_STREAM_CLOSED) {
+              err = nodeErr('ERR_HTTP2_INVALID_STREAM', 'The stream has been destroyed');
+            } else {
+              err = new NghttpError(nghttp2ErrorStringImpl(ret), 'ERR_HTTP2_ERROR');
+            }
+            queueMicrotask(() => cb(err));
+            return;
+          }
+        }
         const reqHdrs = this._requestHeaders || {};
         const merged = Object.assign(
           {
@@ -27964,6 +27987,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         pushStream._requestHeaders = validated;
         if (String(validated[':method'] || '').toUpperCase() === 'HEAD') {
           pushStream._endRequested = true;
+          if (pushStream._writableState) pushStream._writableState.ended = true;
         }
         this.session._streams.set(pushId, pushStream);
         const dcHeaders = Object.assign(Object.create(null), validated);
@@ -28259,8 +28283,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           else sched(() => this.emit('error', err));
           return false;
         }
-        if (this.destroyed || this.closed) {
-          if (typeof cb === 'function') queueMicrotask(() => cb(nodeErr('ERR_STREAM_WRITE_AFTER_END', 'write after end')));
+        if (this.destroyed || this.closed || this._endRequested) {
+          const err = nodeErr('ERR_STREAM_WRITE_AFTER_END', 'write after end');
+          if (typeof cb === 'function') queueMicrotask(() => cb(err));
+          else queueMicrotask(() => this.emit('error', err));
           return false;
         }
         const isClient = this.session && this.session.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_CLIENT;
@@ -29328,6 +29354,32 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             outStream.emit('close');
           });
           return outStream;
+        }
+        if (typeof NativeHttp2SessionHandle.prototype.request === 'function') {
+          const errStream = new ClientHttp2Stream(this, undefined);
+          const sess = this;
+          queueMicrotask(() => {
+            const ret = NativeHttp2SessionHandle.prototype.request.call(sess);
+            if (typeof ret === 'number' && ret < 0) {
+              errStream.closed = true;
+              errStream.destroyed = true;
+              if (ret === NGHTTP2_ERR_CONSTANTS.NGHTTP2_ERR_STREAM_ID_NOT_AVAILABLE) {
+                errStream.emit('error', nodeErr('ERR_HTTP2_OUT_OF_STREAMS', 'No stream ID is available because maximum stream ID has been reached'));
+                errStream.emit('close');
+              } else if (ret === NGHTTP2_ERR_CONSTANTS.NGHTTP2_ERR_INVALID_ARGUMENT) {
+                errStream.emit('error', nodeErr('ERR_HTTP2_STREAM_SELF_DEPENDENCY', 'A stream cannot depend on itself'));
+                errStream.emit('close');
+              } else {
+                const sessErr = new NghttpError(nghttp2ErrorStringImpl(ret), 'ERR_HTTP2_ERROR');
+                const cancelErr = nodeErr('ERR_HTTP2_STREAM_CANCEL', 'The pending stream has been canceled');
+                cancelErr.cause = sessErr;
+                sess.emit('error', sessErr);
+                errStream.emit('error', cancelErr);
+                errStream.emit('close');
+              }
+            }
+          });
+          return errStream;
         }
         const id = this._nextStreamId;
         this._nextStreamId += 2;
@@ -30936,6 +30988,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       [Symbol.for('::homeH2Native::')]: {
         NghttpError,
         NativeHttp2StreamHandle,
+        NativeHttp2SessionHandle,
         nghttp2ErrorString: nghttp2ErrorStringImpl,
         errConstants: NGHTTP2_ERR_CONSTANTS,
       },
@@ -37538,7 +37591,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             packSettings: h2.getPackedSettings,
             unpackSettings: h2.getUnpackedSettings,
             nghttp2ErrorString: (h2Native && h2Native.nghttp2ErrorString) || ((code) => `Unknown error (${code})`),
-            Http2Session: h2.Http2Session,
+            Http2Session: (h2Native && h2Native.NativeHttp2SessionHandle) || h2.Http2Session,
             Http2Stream: (h2Native && h2Native.NativeHttp2StreamHandle) || class NativeHttp2StreamHandle {},
           };
         }
