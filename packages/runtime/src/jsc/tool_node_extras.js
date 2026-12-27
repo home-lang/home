@@ -6332,19 +6332,87 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
         }
         validateCpCommonOpts(opts);
+        if (opts.maxBuffer !== undefined) {
+          if (typeof opts.maxBuffer !== 'number') {
+            throw cpErr('ERR_INVALID_ARG_TYPE', `The "options.maxBuffer" property must be of type number.${cpReceived(opts.maxBuffer)}`, TypeError);
+          }
+          if (Number.isNaN(opts.maxBuffer) || opts.maxBuffer < 0) {
+            throw cpErr('ERR_OUT_OF_RANGE', `The value of "options.maxBuffer" is out of range. It must be >= 0. Received ${opts.maxBuffer}`, RangeError);
+          }
+        }
+        if (opts.timeout !== undefined) {
+          if (typeof opts.timeout !== 'number') {
+            throw cpErr('ERR_INVALID_ARG_TYPE', `The "options.timeout" property must be of type number.${cpReceived(opts.timeout)}`, TypeError);
+          }
+          if (!Number.isInteger(opts.timeout) || opts.timeout < 0) {
+            throw cpErr('ERR_OUT_OF_RANGE', `The value of "options.timeout" is out of range. It must be >= 0. Received ${opts.timeout}`, RangeError);
+          }
+        }
         const maxBuffer = opts.maxBuffer !== undefined ? opts.maxBuffer : 1024 * 1024;
+        const killSignal = opts.killSignal !== undefined ? opts.killSignal : 'SIGTERM';
         const displayCmd = opts._execCommand || file;
         const spawnOpts = Object.assign({}, opts, {
           _captureMaxBuffer: Math.min(32 * 1024 * 1024, Number.isFinite(maxBuffer) ? Math.max(maxBuffer + 65536, 1024 * 1024) : 32 * 1024 * 1024),
         });
         const cp = childProcess.spawn(file, args, spawnOpts);
         const outChunks = [], errChunks = [];
-        if (cp.stdout) cp.stdout.on('data', c => outChunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
-        if (cp.stderr) cp.stderr.on('data', c => errChunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+        let outBytes = 0;
+        let errBytes = 0;
+        let killedByTimeout = false;
+        let timeoutId = null;
         let settled = false;
+        const clearTimersAndSignals = () => {
+          if (timeoutId !== null) { clearTimeout(timeoutId); timeoutId = null; }
+          if (opts.signal && onAbort && typeof opts.signal.removeEventListener === 'function') {
+            opts.signal.removeEventListener('abort', onAbort);
+          }
+        };
+        const makeExecAbortErr = (sig) => {
+          const e = new Error('The operation was aborted');
+          e.name = 'AbortError';
+          e.code = 'ABORT_ERR';
+          if (sig && sig.reason !== undefined) e.cause = sig.reason;
+          return e;
+        };
+        const onAbort = opts.signal ? () => {
+          if (settled) return;
+          settled = true;
+          clearTimersAndSignals();
+          try { cp.kill(killSignal); } catch {}
+          if (typeof cb === 'function') cb(makeExecAbortErr(opts.signal), '', '');
+        } : null;
+        if (opts.signal) {
+          if (opts.signal.aborted) {
+            queueMicrotask(onAbort);
+          } else if (typeof opts.signal.addEventListener === 'function') {
+            opts.signal.addEventListener('abort', onAbort, { once: true });
+          }
+        }
+        if (typeof opts.timeout === 'number' && opts.timeout > 0) {
+          timeoutId = setTimeout(() => {
+            timeoutId = null;
+            if (settled) return;
+            killedByTimeout = true;
+            try { cp.kill(killSignal); } catch {}
+          }, opts.timeout);
+          if (timeoutId && typeof timeoutId.unref === 'function') timeoutId.unref();
+        }
+        if (cp.stdout) cp.stdout.on('data', c => {
+          const b = Buffer.isBuffer(c) ? c : Buffer.from(c);
+          outChunks.push(b);
+          outBytes += b.byteLength;
+          if (outBytes > maxBuffer) { try { cp.kill(killSignal); } catch {} }
+        });
+        if (cp.stderr) cp.stderr.on('data', c => {
+          const b = Buffer.isBuffer(c) ? c : Buffer.from(c);
+          errChunks.push(b);
+          errBytes += b.byteLength;
+          if (errBytes > maxBuffer) { try { cp.kill(killSignal); } catch {} }
+        });
         cp.on('error', err => {
           if (settled) return;
           settled = true;
+          clearTimersAndSignals();
           if (err.stdout === undefined) err.stdout = '';
           if (err.stderr === undefined) err.stderr = '';
           if (typeof cb === 'function') cb(err, '', '');
@@ -6352,6 +6420,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         cp.on('close', (code, signal) => {
           if (settled) return;
           settled = true;
+          clearTimersAndSignals();
           const hasExplicitEnc = Object.prototype.hasOwnProperty.call(opts, 'encoding');
           const rawEnc = hasExplicitEnc ? opts.encoding : 'utf8';
           const enc = (typeof rawEnc === 'string' && rawEnc !== 'buffer' && Buffer.isEncoding(rawEnc)) ? rawEnc : null;
@@ -6379,11 +6448,11 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
               cb(err, stdout, truncErr);
               return;
             }
-            if (code !== 0 || signal) {
+            if (code !== 0 || signal || killedByTimeout) {
               const err = new Error(`Command failed: ${displayCmd}${stderr ? '\n' + stderr : ''}`);
-              err.killed = Boolean(cp.killed || signal);
-              err.code = signal ? null : code;
-              err.signal = signal || null;
+              err.killed = Boolean(cp.killed || signal || killedByTimeout);
+              err.code = (signal || killedByTimeout) ? null : code;
+              err.signal = signal || (killedByTimeout ? killSignal : null);
               err.cmd = displayCmd;
               err.stdout = stdout;
               err.stderr = stderr;
