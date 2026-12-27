@@ -306,6 +306,7 @@ globalThis.__home_tool_async_hooks_factory = function(getContext, swapContext) {
   globalThis.__home_async_hooks_internal = {
     allocId() { return nextAsyncId++; },
     executionAsyncId,
+    enabledHooksExist() { return activeHooks.size > 0; },
     emitInit(id, type, triggerId, resource) {
       emitHook('init', id, type, triggerId, resource);
     },

@@ -1574,7 +1574,10 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       }
       this._type = opts.type;
       this._family = opts.type === 'udp6' ? 6 : 4;
-      this._reuseAddr = Boolean(opts.reuseAddr);
+      this._dgramReuseAddr = Boolean(opts.reuseAddr);
+      this._dgramReceiving = false;
+      this._dgramBindState = 0;
+      this._dgramQueue = undefined;
       if (opts.lookup !== undefined && typeof opts.lookup !== 'function') {
         throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "lookup" argument must be of type function.${fmtNetReceived(opts.lookup)}`, TypeError);
       }
@@ -1601,7 +1604,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           }
         },
         bind(ip, port) {
-          return parseJson(native.udpBind(self._fd, ip, port, self._family, self._reuseAddr));
+          return parseJson(native.udpBind(self._fd, ip, port, self._family, self._dgramReuseAddr));
         },
         onmessage(nread, _handle, buf, rinfo) {
           if (nread < 0) {
@@ -1693,7 +1696,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         if (this._closed || this._fd < 0) return;
         const res = handle && typeof handle.bind === 'function'
           ? handle.bind(resolvedHost, p)
-          : parseJson(native.udpBind(this._fd, resolvedHost, p, this._family, this._reuseAddr));
+          : parseJson(native.udpBind(this._fd, resolvedHost, p, this._family, this._dgramReuseAddr));
         if (!res || res.errno !== undefined) {
           const err = makeSysError(res ? res.code : 'EADDRINUSE', 'bind', { address: resolvedHost, port: p });
           if (typeof cb === 'function') this.removeListener('listening', cb);
@@ -1730,7 +1733,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       if (this._connecting || this._connected) throw makeNodeError('ERR_SOCKET_DGRAM_IS_CONNECTED', 'Already connected');
       const host = address ? String(address) : (this._family === 6 ? '::1' : '127.0.0.1');
       if (!this._bound) {
-        const bres = parseJson(native.udpBind(this._fd, this._family === 6 ? '::' : '0.0.0.0', 0, this._family, this._reuseAddr));
+        const bres = parseJson(native.udpBind(this._fd, this._family === 6 ? '::' : '0.0.0.0', 0, this._family, this._dgramReuseAddr));
         if (bres && !bres.errno) {
           this._bound = true;
           this._address = { address: bres.address, family: bres.family, port: bres.port };
@@ -1866,7 +1869,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       }
 
       if (!this._bound) {
-        const bres = parseJson(native.udpBind(this._fd, this._family === 6 ? '::' : '0.0.0.0', 0, this._family, this._reuseAddr));
+        const bres = parseJson(native.udpBind(this._fd, this._family === 6 ? '::' : '0.0.0.0', 0, this._family, this._dgramReuseAddr));
         if (bres && !bres.errno) {
           this._bound = true;
           this._address = { address: bres.address, family: bres.family, port: bres.port };
@@ -2041,6 +2044,41 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
     ref() { this._refd = true; syncTimerRef(); return this; }
     unref() { this._refd = false; syncTimerRef(); return this; }
   }
+
+  const dgramWarned = new Set();
+  function emitDgramDep0112(label) {
+    if (dgramWarned.has(label)) return;
+    dgramWarned.add(label);
+    if (globalThis.process && typeof globalThis.process.emitWarning === 'function') {
+      globalThis.process.emitWarning(`Socket.prototype.${label} is deprecated`, 'DeprecationWarning', 'DEP0112');
+    }
+  }
+  for (const [prop, backing] of [
+    ['_handle', '_dgramHandle'],
+    ['_receiving', '_dgramReceiving'],
+    ['_bindState', '_dgramBindState'],
+    ['_queue', '_dgramQueue'],
+    ['_reuseAddr', '_dgramReuseAddr'],
+  ]) {
+    Object.defineProperty(DgramSocket.prototype, prop, {
+      configurable: true,
+      get() {
+        emitDgramDep0112(prop);
+        return prop === '_handle' ? (this._dgramHandle !== undefined ? this._dgramHandle : this[kDgramStateSymbol].handle) : this[backing];
+      },
+      set(val) {
+        emitDgramDep0112(prop);
+        this[backing] = val;
+      },
+    });
+  }
+  DgramSocket.prototype._healthCheck = function _healthCheck() {
+    emitDgramDep0112('_healthCheck()');
+  };
+  DgramSocket.prototype._stopReceiving = function _stopReceiving() {
+    emitDgramDep0112('_stopReceiving()');
+    this._dgramReceiving = false;
+  };
 
   function CallableDgramSocket(typeOrOpts, listener) {
     return Reflect.construct(DgramSocket, [typeOrOpts, listener], new.target || CallableDgramSocket);

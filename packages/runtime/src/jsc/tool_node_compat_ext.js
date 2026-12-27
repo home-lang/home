@@ -30834,6 +30834,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         AsyncResource: ah.AsyncResource,
         AsyncLocalStorage: ah.AsyncLocalStorage,
         createHook: ah.createHook,
+        enabledHooksExist: () => Boolean(globalThis.__home_async_hooks_internal && typeof globalThis.__home_async_hooks_internal.enabledHooksExist === 'function' && globalThis.__home_async_hooks_internal.enabledHooksExist()),
         newAsyncId: () => (globalThis.__home_async_hooks_internal ? globalThis.__home_async_hooks_internal.allocId() : 2),
         defaultTriggerAsyncIdScope(_id, fn, ...args) { return fn(...args); },
         registerDestroyHook() {},

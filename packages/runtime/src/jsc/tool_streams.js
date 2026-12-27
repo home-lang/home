@@ -1892,9 +1892,24 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     if (typeof callback !== 'function')
       throw error('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function');
     let cancelled = false;
+    let invokeCb = callback;
+    const ah = isTestMode ? globalThis.__home_async_hooks_internal : null;
+    if (ah && typeof ah.enabledHooksExist === 'function' && ah.enabledHooksExist()) {
+      const id = ah.allocId();
+      const triggerId = ah.executionAsyncId();
+      const frame = ah.captureFrame();
+      ah.emitInit(id, 'STREAM_END_OF_STREAM', triggerId, stream);
+      invokeCb = function(...args) {
+        try {
+          return ah.runWithScope(id, triggerId, stream, frame, callback, undefined, args);
+        } finally {
+          ah.emitDestroy(id);
+        }
+      };
+    }
     finishedPromise(stream, options).then(
-      () => { if (!cancelled) callback(); },
-      (err) => { if (!cancelled) callback(err); }
+      () => { if (!cancelled) invokeCb(); },
+      (err) => { if (!cancelled) invokeCb(err); }
     );
     return function cleanup() { cancelled = true; };
   }
