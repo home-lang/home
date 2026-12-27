@@ -403,7 +403,8 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     const writer = writers.get(stream);
     if (writer && !state.allowHalfOpen && !writer.ending) {
       if (isTestMode) {
-        tick(() => {
+        const nt = (globalThis.process && typeof globalThis.process.nextTick === 'function') ? globalThis.process.nextTick : tick;
+        nt(() => {
           if (!life(stream).destroyed && !writer.ending)
             stream.end();
         });
@@ -879,6 +880,10 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       if (!life(stream).destroyed && (!isTestMode || (!state.flowing && (state.queue.length > 0 || state.eof)))) {
         if (isTestMode && stream.listenerCount('readable') > 0) state.emittedReadable = true;
         stream.emit('readable');
+        if (isTestMode && state.eof && state.queue.length === 0 && !state.endEmitted && !life(stream).destroyed && stream.listenerCount('readable') > 0) {
+          state.demand = true;
+          endReadable(stream);
+        }
       }
     });
   }
@@ -1786,7 +1791,18 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       if (busy || done)
         return;
       busy = true;
-      Promise.resolve().then(() => iterator.next()).then(record => {
+      let nextFailed = false;
+      Promise.resolve().then(() => {
+        try {
+          return Promise.resolve(iterator.next()).catch(err => {
+            nextFailed = true;
+            throw err;
+          });
+        } catch (err) {
+          nextFailed = true;
+          throw err;
+        }
+      }).then(record => {
         if (!record || typeof record !== 'object')
           throw new TypeError('Iterator result must be an object');
         if (record.done) {
@@ -1812,18 +1828,18 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
           scheduleRead(stream);
       }, failure => {
         busy = false;
+        if (nextFailed) done = true;
         stream.destroy(failure || error('ERR_HOME_STREAM_ABRUPT', 'Iterator rejected a falsy value'));
       });
     };
     stream._destroy = function(failure, callback) {
       if (!done) {
         done = true;
-        if (isTestMode && failure && typeof iterator.throw === 'function') {
-          Promise.resolve().then(() => iterator.throw(failure)).then(() => callback(failure), cleanupError => callback(cleanupError || failure));
-          return;
-        }
         if (typeof iterator.return === 'function') {
-          Promise.resolve().then(() => iterator.return()).then(() => callback(failure), cleanupError => callback(failure || cleanupError));
+          Promise.resolve()
+            .then(() => iterator.return())
+            .then(ret => (ret && typeof ret === 'object' ? ret.value : undefined))
+            .then(() => callback(failure), cleanupError => callback(failure || cleanupError));
           return;
         }
       }
