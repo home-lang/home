@@ -7,7 +7,6 @@
 
   const httpServe = globalThis.__home_app_http_serve;
   const httpServeRaw = globalThis.__home_app_http_serve_raw;
-  const httpServeUnix = globalThis.__home_app_http_serve_unix;
   const httpFinish = globalThis.__home_app_http_finish;
   const httpFinishRaw = globalThis.__home_app_http_finish_raw;
   const httpStreamStart = globalThis.__home_app_http_stream_start;
@@ -26,12 +25,7 @@
   const fdReadInto = globalThis.__home_app_fd_read_into;
   const fdWriteFrom = globalThis.__home_app_fd_write_from;
   const fdClose = globalThis.__home_app_fd_close;
-  const registerPipeFdNative = globalThis.__home_app_register_pipe_fd;
-  const unregisterPipeFdNative = globalThis.__home_app_unregister_pipe_fd;
   const takeSignals = globalThis.__home_app_take_signals;
-  const tzLocalNameNative = globalThis.__home_app_tz_local_name;
-  const tzPartsNative = globalThis.__home_app_tz_parts;
-  const iconvDecodeNative = globalThis.__home_app_iconv_decode;
   const fsReadInto = globalThis.__home_app_fs_read_into;
   const fsWriteFrom = globalThis.__home_app_fs_write_from;
   const fsOpendirCheck = globalThis.__home_app_fs_opendir_check;
@@ -63,14 +57,12 @@
   const fullAppMode = Boolean(globalThis.__home_app_full_mode);
 
   const internalNames = [
-    '__home_app_http_serve', '__home_app_http_serve_raw', '__home_app_http_serve_unix', '__home_app_http_finish', '__home_app_http_finish_raw', '__home_app_http_stream_start',
+    '__home_app_http_serve', '__home_app_http_serve_raw', '__home_app_http_finish', '__home_app_http_finish_raw', '__home_app_http_stream_start',
     '__home_app_http_stream_chunk', '__home_app_http_stream_end', '__home_app_http_stream_open',
     '__home_app_http_stop', '__home_app_listen_open', '__home_app_listen_close',
     '__home_app_fetch_start', '__home_app_fetch_poll',
     '__home_app_spawn_async', '__home_app_spawn_detached', '__home_app_waitpid', '__home_app_kill',
-    '__home_app_fd_read_into', '__home_app_fd_write_from', '__home_app_fd_close',
-    '__home_app_register_pipe_fd', '__home_app_unregister_pipe_fd', '__home_app_take_signals',
-    '__home_app_tz_local_name', '__home_app_tz_parts', '__home_app_iconv_decode',
+    '__home_app_fd_read_into', '__home_app_fd_write_from', '__home_app_fd_close', '__home_app_take_signals',
     '__home_app_fs_read_into', '__home_app_fs_write_from', '__home_app_fs_opendir_check',
     '__home_app_fs_statfs', '__home_app_fs_rmdir', '__home_app_fs_truncate',
     '__home_app_fs_symlink', '__home_app_fs_readlink', '__home_app_fs_link', '__home_app_fs_utimes',
@@ -92,9 +84,6 @@
   }
 
   const builtins = globalThis.__home_tool_builtins || {};
-  if (typeof iconvDecodeNative === 'function') {
-    builtins._iconvDecode = iconvDecodeNative;
-  }
   const urlBuilt = builtins['node:url'] || builtins.url;
   if (urlBuilt) {
     if (typeof globalThis.URL !== 'function' && typeof urlBuilt.URL === 'function') globalThis.URL = urlBuilt.URL;
@@ -1698,9 +1687,9 @@
       if (typeof enc === 'function') { cb = enc; enc = undefined; }
       if (closed || fd < 0) {
         const err = makeErrnoError('EPIPE', 'write');
-        if (cb) { setImmediate(() => cb(err)); return false; }
-        if (pipe.listenerCount('error') > 0) { setImmediate(() => pipe.emit('error', err)); return false; }
-        return false;
+        if (cb) { cb(err); return false; }
+        if (pipe.listenerCount('error') > 0) { pipe.emit('error', err); return false; }
+        throw err;
       }
       const bytes = typeof chunk === 'string' ? BufferCtor.from(chunk, enc || 'utf8') : toUint8(chunk);
       if (bytes.byteLength === 0) {
@@ -1779,7 +1768,6 @@
       let redirect = 'follow';
       let decompress = true;
       let proxyUrl = null;
-      let unixSocketPath = null;
       let maxDecompressedBytes = 0;
 
       let pendingFormData = null;
@@ -1849,7 +1837,6 @@
         if (init.redirect) redirect = String(init.redirect).toLowerCase();
         if (init.decompress === false) decompress = false;
         if (init.proxy) proxyUrl = typeof init.proxy === 'string' ? init.proxy : (init.proxy.url || null);
-        if (typeof init.unix === 'string' && init.unix.length > 0) unixSocketPath = init.unix;
         if (typeof init.maxDecompressedBytes === 'number' && init.maxDecompressedBytes > 0) {
           maxDecompressedBytes = Math.trunc(init.maxDecompressedBytes);
         }
@@ -1956,7 +1943,7 @@
         const perfStartTime = (globalThis.performance && typeof globalThis.performance.now === 'function') ? globalThis.performance.now() : 0;
         const ah = globalThis.__home_async_hooks_internal;
         const fetchFrame = ah ? ah.captureFrame() : undefined;
-        const id = fetchStart(method, url, headersJson, reqBody, false, followRedirects, decompress, unixSocketPath);
+        const id = fetchStart(method, url, headersJson, reqBody, false, followRedirects, decompress);
         if (id < 0) {
           reject(new TypeError('fetch failed: unable to start HTTP request'));
           return;
@@ -2042,36 +2029,21 @@
     if (!options || typeof options.fetch !== 'function') {
       throw new TypeError('Bun.serve requires a fetch(request) handler');
     }
-    const unixPath = typeof options.unix === 'string' && options.unix.length > 0 ? options.unix : null;
     const hostname = options.hostname || '0.0.0.0';
     const requestedPort = options.port !== undefined ? Number(options.port) : 3000;
     let fetchHandler = options.fetch;
     let errorHandler = typeof options.error === 'function' ? options.error : null;
     const pendingReqs = new Map();
     const reqIpMap = new WeakMap();
-    let serverStopped = false;
-    let stopHandle = null;
-    const pendingStopResolvers = [];
-    const flushDeferredStop = () => {
-      if (serverStopped && pendingReqs.size === 0 && stopHandle !== null) {
-        const handle = stopHandle;
-        stopHandle = null;
-        setImmediate(() => {
-          httpStop(handle);
-          while (pendingStopResolvers.length > 0) pendingStopResolvers.shift()();
-        });
-      }
-    };
     const finishPending = (reqId) => {
       const rec = pendingReqs.get(reqId);
       if (!rec) return false;
       pendingReqs.delete(reqId);
       rec.settled = true;
-      flushDeferredStop();
       return true;
     };
 
-    const onHttpRequest = function onHttpRequest(reqId, method, url, headersJson, bodyBytes, remoteAddress, remotePort) {
+    const actualPort = httpServe(hostname, requestedPort, function onHttpRequest(reqId, method, url, headersJson, bodyBytes, remoteAddress, remotePort) {
       let parsedHeaders = [];
       try { parsedHeaders = JSON.parse(headersJson || '[]'); } catch {}
       const reqAbort = new globalThis.AbortController();
@@ -2213,30 +2185,20 @@
       } catch (err) {
         handleFailure(err);
       }
-    };
+    });
 
-    const rawHandle = unixPath
-      ? (typeof httpServeUnix === 'function' ? httpServeUnix(unixPath, onHttpRequest) : null)
-      : httpServe(hostname, requestedPort, onHttpRequest);
-
-    if (rawHandle === null || rawHandle === undefined) {
-      const err = new Error(unixPath
-        ? `Failed to start unix server on ${unixPath}`
-        : `Failed to start server on ${hostname}:${requestedPort}`);
+    if (actualPort === null || actualPort === undefined) {
+      const err = new Error(`Failed to start server on ${hostname}:${requestedPort}`);
       err.code = 'EADDRINUSE';
       throw err;
     }
-    stopHandle = rawHandle;
-    const actualPort = unixPath ? undefined : rawHandle;
 
     const displayHost = hostname === '0.0.0.0' ? 'localhost' : hostname;
+    let serverStopped = false;
     const server = {
       port: actualPort,
-      hostname: unixPath ? undefined : hostname,
-      unix: unixPath || undefined,
-      url: unixPath
-        ? (typeof URL === 'function' ? new URL('http://localhost/') : 'http://localhost/')
-        : (typeof URL === 'function' ? new URL(`http://${displayHost}:${actualPort}/`) : `http://${displayHost}:${actualPort}/`),
+      hostname,
+      url: typeof URL === 'function' ? new URL(`http://${displayHost}:${actualPort}/`) : `http://${displayHost}:${actualPort}/`,
       development: Boolean(options.development),
       get pendingRequests() { return pendingReqs.size; },
       abortPendingRequests() {
@@ -2246,28 +2208,11 @@
           try { rec.reqAbort.abort(); } catch {}
         }
       },
-      stop(closeActiveConnections) {
-        if (serverStopped) {
-          if (closeActiveConnections && stopHandle !== null) {
-            const handle = stopHandle;
-            stopHandle = null;
-            server.abortPendingRequests();
-            httpStop(handle);
-            while (pendingStopResolvers.length > 0) pendingStopResolvers.shift()();
-          }
-          return Promise.resolve();
-        }
+      stop() {
+        if (serverStopped) return;
         serverStopped = true;
-        if (closeActiveConnections || pendingReqs.size === 0) {
-          const handle = stopHandle;
-          stopHandle = null;
-          if (closeActiveConnections) server.abortPendingRequests();
-          if (handle !== null) httpStop(handle);
-          return Promise.resolve();
-        }
-        return new Promise((resolve) => {
-          pendingStopResolvers.push(resolve);
-        });
+        server.abortPendingRequests();
+        httpStop(actualPort);
       },
       reload(nextOpts) {
         if (nextOpts && typeof nextOpts.fetch === 'function') fetchHandler = nextOpts.fetch;
@@ -2276,7 +2221,6 @@
       requestIP(req) {
         return req && typeof req === 'object' ? (reqIpMap.get(req) || null) : null;
       },
-      timeout(_req, _seconds) {},
       fetch(reqOrUrl, init) {
         const req = (reqOrUrl instanceof HomeRequest || (typeof globalThis.Request === 'function' && reqOrUrl instanceof globalThis.Request))
           ? reqOrUrl
@@ -2502,7 +2446,7 @@
       }
       if (!p._paused) {
         let rounds = 0;
-        while (rounds < 16 && !p._paused && !p._ended && p._fd >= 0) {
+        while (rounds < 16) {
           rounds++;
           const n = fdReadInto(p._fd, scratchPipeBuf, 0, scratchPipeBuf.byteLength);
           if (n > 0) {
@@ -3176,20 +3120,7 @@
 
     const started = spawnAsyncNative(JSON.stringify(argv), JSON.stringify(nativeOpts));
     if (!started) throw new Error(`Failed to spawn process: ${argv[0]}`);
-    if (started.error) {
-      return { error: started.error, errno: started.errno, detached: false, pid: undefined, stdinFd: -1, stdoutFd: -1, stderrFd: -1 };
-    }
     return { detached: false, pid: started.pid, stdinFd: started.stdinFd, stdoutFd: started.stdoutFd, stderrFd: started.stderrFd };
-  }
-
-  function makeSpawnError(code, errno, command, args) {
-    const err = new Error(`spawn ${command} ${code}`);
-    err.code = code;
-    err.errno = errno;
-    err.syscall = `spawn ${command}`;
-    err.path = command;
-    err.spawnargs = args;
-    return err;
   }
 
   let nodeSpawnIpcSeq = 0;
@@ -3243,7 +3174,12 @@
       ee.unref = function () {};
       ee.ref = function () {};
       queueMicrotask(() => {
-        const err = makeSpawnError('ENOENT', -2, String(command), rawArgs);
+        const err = new Error(`spawn ${command} ENOENT`);
+        err.errno = -2;
+        err.code = 'ENOENT';
+        err.syscall = `spawn ${command}`;
+        err.path = String(command);
+        err.spawnargs = rawArgs;
         ee.exitCode = -1;
         ee.emit('error', err);
         ee.emit('exit', -1, null);
@@ -3252,6 +3188,8 @@
       return ee;
     }
 
+    // If caller requested an IPC channel via stdio array (and didn't already set HOME_IPC_SOCKET),
+    // bind & listen on the Unix domain socket BEFORE spawning the child process.
     const wantsIpc = Array.isArray(opts.stdio) && opts.stdio.indexOf('ipc') !== -1;
     let ipcServer = null;
     let ipcSocket = null;
@@ -3319,17 +3257,10 @@
           }
           const cb = typeof sendHandle === 'function' ? sendHandle
             : (typeof sendOpts === 'function' ? sendOpts : (typeof callback === 'function' ? callback : null));
-          if (typeof sendHandle !== 'function' && typeof sendOpts !== 'function' && sendOpts !== undefined) {
-            if (sendOpts === null || typeof sendOpts !== 'object') {
-              const err = new TypeError('The "options" argument must be of type object.');
-              err.code = 'ERR_INVALID_ARG_TYPE';
-              throw err;
-            }
-            if (sendOpts.keepOpen !== undefined && typeof sendOpts.keepOpen !== 'boolean') {
-              const err = new TypeError('The "options.keepOpen" property must be of type boolean.');
-              err.code = 'ERR_INVALID_ARG_TYPE';
-              throw err;
-            }
+          if (sendOpts && typeof sendOpts === 'object' && sendOpts.keepOpen !== undefined && typeof sendOpts.keepOpen !== 'boolean') {
+            const err = new TypeError('The "options.keepOpen" property must be of type boolean.');
+            err.code = 'ERR_INVALID_ARG_TYPE';
+            throw err;
           }
           if (!ipcConnected) {
             const err = new Error('Channel closed');
@@ -3347,44 +3278,16 @@
           return true;
         };
         ee.disconnect = function disconnect() {
-          if (!ipcConnected) {
-            const err = new Error('IPC channel is already disconnected');
-            err.code = 'ERR_IPC_DISCONNECTED';
-            throw err;
-          }
+          if (!ipcConnected) return;
           ipcConnected = false;
           if (ipcSocket) { try { ipcSocket.end(); } catch {} ipcSocket = null; }
           cleanupIpc();
-          const sched = (globalThis.process && typeof globalThis.process.nextTick === 'function') ? globalThis.process.nextTick : queueMicrotask;
-          sched(() => ee.emit('disconnect'));
+          ee.emit('disconnect');
         };
       }
     }
 
     const info = spawnAsyncCore(argv, opts);
-
-    if (info.error) {
-      ipcConnected = false;
-      if (ee._cleanupIpc) ee._cleanupIpc();
-      ee.pid = undefined;
-      ee.exitCode = null;
-      ee.signalCode = null;
-      ee.killed = false;
-      const stdioOpt = opts.stdio;
-      const wantsIn = stdioOpt === undefined || stdioOpt === 'pipe' || (Array.isArray(stdioOpt) && (stdioOpt[0] === undefined || stdioOpt[0] === 'pipe'));
-      const wantsOut = stdioOpt === undefined || stdioOpt === 'pipe' || (Array.isArray(stdioOpt) && (stdioOpt[1] === undefined || stdioOpt[1] === 'pipe'));
-      const wantsErr = stdioOpt === undefined || stdioOpt === 'pipe' || (Array.isArray(stdioOpt) && (stdioOpt[2] === undefined || stdioOpt[2] === 'pipe'));
-      ee.stdin = wantsIn ? createWritablePipe(-1) : null;
-      ee.stdout = wantsOut ? createPipeStream(-1) : null;
-      ee.stderr = wantsErr ? createPipeStream(-1) : null;
-      ee.stdio = [ee.stdin, ee.stdout, ee.stderr];
-      ee.kill = function () { return false; };
-      ee.unref = function () {};
-      ee.ref = function () {};
-      const err = makeSpawnError(info.error, info.errno, String(command), rawArgs);
-      setImmediate(() => ee.emit('error', err));
-      return ee;
-    }
 
     ee.pid = info.pid;
     ee.stdin = info.stdinFd >= 0 ? createWritablePipe(info.stdinFd) : null;
@@ -3553,29 +3456,132 @@
         else if (args && !Array.isArray(args)) { callback = options; options = args; args = []; }
         else if (typeof options === 'function') { callback = options; options = {}; }
         const opts = options || {};
+        const signal = opts.signal;
+        if (signal !== undefined) {
+          if (signal === null || typeof signal !== 'object' || typeof signal.aborted !== 'boolean' || typeof signal.addEventListener !== 'function') {
+            const err = new TypeError('The "options.signal" property must be an instance of AbortSignal.');
+            err.code = 'ERR_INVALID_ARG_TYPE';
+            throw err;
+          }
+        }
+        const killSignal = opts.killSignal !== undefined ? opts.killSignal : 'SIGTERM';
+        const maxBuffer = opts.maxBuffer !== undefined ? opts.maxBuffer : (1024 * 1024);
+        const makeAbortErr = (sig) => {
+          const e = sig && sig.reason !== undefined
+            ? new Error('The operation was aborted', { cause: sig.reason })
+            : new Error('The operation was aborted');
+          e.name = 'AbortError';
+          e.code = 'ABORT_ERR';
+          return e;
+        };
         const child = nodeSpawn(file, args || [], Object.assign({}, opts, { stdio: ['ignore', 'pipe', 'pipe'] }));
+        const hasExplicitEnc = Object.prototype.hasOwnProperty.call(opts, 'encoding');
+        const rawEnc = hasExplicitEnc ? opts.encoding : 'utf8';
+        const streamEnc = (typeof rawEnc === 'string' && rawEnc !== 'buffer' && rawEnc.length > 0) ? rawEnc : null;
+        if (streamEnc) {
+          if (child.stdout && typeof child.stdout.setEncoding === 'function') child.stdout.setEncoding(streamEnc);
+          if (child.stderr && typeof child.stderr.setEncoding === 'function') child.stderr.setEncoding(streamEnc);
+        }
         const outChunks = [];
         const errChunks = [];
-        if (child.stdout) child.stdout.on('data', c => outChunks.push(toUint8(c)));
-        if (child.stderr) child.stderr.on('data', c => errChunks.push(toUint8(c)));
+        let outBytes = 0;
+        let errBytes = 0;
+        let maxBufStream = null;
+        let settled = false;
+        let killedByTimeout = false;
         let timer = null;
-        if (opts.timeout > 0) {
-          timer = setTimeout(() => { child.kill(opts.killSignal || 'SIGTERM'); }, opts.timeout);
+        let onAbort = null;
+        const cleanup = () => {
+          if (timer) { clearTimeout(timer); timer = null; }
+          if (signal && onAbort && typeof signal.removeEventListener === 'function') {
+            try { signal.removeEventListener('abort', onAbort); } catch {}
+            onAbort = null;
+          }
+        };
+        const finishWithErr = (err) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          if (typeof callback === 'function') {
+            const outBuf = BufferCtor.from(concatUint8(outChunks));
+            const errBuf = BufferCtor.from(concatUint8(errChunks));
+            const stdout = streamEnc ? outBuf.toString(streamEnc) : outBuf;
+            const stderr = streamEnc ? errBuf.toString(streamEnc) : errBuf;
+            if (err.stdout === undefined) err.stdout = stdout;
+            if (err.stderr === undefined) err.stderr = stderr;
+            callback(err, stdout, stderr);
+          }
+        };
+        if (signal) {
+          onAbort = () => {
+            try { child.kill(killSignal); } catch {}
+            finishWithErr(makeAbortErr(signal));
+          };
+          if (signal.aborted) {
+            queueMicrotask(onAbort);
+          } else {
+            signal.addEventListener('abort', onAbort, { once: true });
+          }
         }
+        if (child.stdout) {
+          child.stdout.on('data', (c) => {
+            const bytes = typeof c === 'string' ? BufferCtor.from(c, 'utf8') : toUint8(c);
+            outChunks.push(bytes);
+            outBytes += bytes.byteLength;
+            if (outBytes > maxBuffer && !maxBufStream) {
+              maxBufStream = 'stdout';
+              try { child.kill(killSignal); } catch {}
+            }
+          });
+        }
+        if (child.stderr) {
+          child.stderr.on('data', (c) => {
+            const bytes = typeof c === 'string' ? BufferCtor.from(c, 'utf8') : toUint8(c);
+            errChunks.push(bytes);
+            errBytes += bytes.byteLength;
+            if (errBytes > maxBuffer && !maxBufStream) {
+              maxBufStream = 'stderr';
+              try { child.kill(killSignal); } catch {}
+            }
+          });
+        }
+        if (opts.timeout > 0) {
+          timer = setTimeout(() => {
+            timer = null;
+            killedByTimeout = true;
+            try { child.kill(killSignal); } catch {}
+          }, opts.timeout);
+          if (timer && typeof timer.unref === 'function') timer.unref();
+        }
+        child.on('error', (err) => {
+          finishWithErr(err);
+        });
         child.on('close', (code, sig) => {
-          if (timer) clearTimeout(timer);
-          if (!callback) return;
-          const enc = opts.encoding === undefined ? 'utf8' : opts.encoding;
+          if (settled) return;
+          settled = true;
+          cleanup();
+          if (typeof callback !== 'function') return;
           const outBuf = BufferCtor.from(concatUint8(outChunks));
           const errBuf = BufferCtor.from(concatUint8(errChunks));
-          const stdout = enc && enc !== 'buffer' ? outBuf.toString(enc) : outBuf;
-          const stderr = enc && enc !== 'buffer' ? errBuf.toString(enc) : errBuf;
-          if (code === 0 && !sig) {
+          const stdout = streamEnc ? outBuf.toString(streamEnc) : outBuf;
+          const stderr = streamEnc ? errBuf.toString(streamEnc) : errBuf;
+          if (maxBufStream || outBuf.byteLength > maxBuffer || errBuf.byteLength > maxBuffer) {
+            const which = maxBufStream || (outBuf.byteLength > maxBuffer ? 'stdout' : 'stderr');
+            const err = new RangeError(`${which} maxBuffer length exceeded`);
+            err.code = 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+            err.stdout = stdout;
+            err.stderr = stderr;
+            callback(err, stdout, stderr);
+            return;
+          }
+          if (code === 0 && !sig && !killedByTimeout) {
             callback(null, stdout, stderr);
           } else {
-            const err = new Error(`Command failed: ${file} ${(args || []).join(' ')}`);
-            err.code = code;
-            err.signal = sig;
+            const err = new Error(`Command failed: ${file}${(args && args.length) ? ' ' + args.join(' ') : ''}${stderr ? '\n' + stderr : ''}`);
+            err.killed = Boolean(child.killed || sig || killedByTimeout);
+            err.code = (sig || killedByTimeout) ? null : code;
+            err.signal = sig || (killedByTimeout ? killSignal : null);
+            err.cmd = `${file}${(args && args.length) ? ' ' + args.join(' ') : ''}`;
             err.stdout = stdout;
             err.stderr = stderr;
             callback(err, stdout, stderr);
@@ -3783,30 +3789,8 @@
           }
         });
         process.send = function send(message, sendHandle, options, callback) {
-          if (message === undefined) {
-            const err = new TypeError('The "message" argument must be specified');
-            err.code = 'ERR_MISSING_ARGS';
-            throw err;
-          }
-          if (typeof message === 'symbol' || typeof message === 'function' || typeof message === 'bigint') {
-            const err = new TypeError('The "message" argument must be one of type string, object, number, or boolean.');
-            err.code = 'ERR_INVALID_ARG_TYPE';
-            throw err;
-          }
           const cb = typeof sendHandle === 'function' ? sendHandle
             : (typeof options === 'function' ? options : (typeof callback === 'function' ? callback : null));
-          if (typeof sendHandle !== 'function' && typeof options !== 'function' && options !== undefined) {
-            if (options === null || typeof options !== 'object') {
-              const err = new TypeError('The "options" argument must be of type object.');
-              err.code = 'ERR_INVALID_ARG_TYPE';
-              throw err;
-            }
-            if (options.keepOpen !== undefined && typeof options.keepOpen !== 'boolean') {
-              const err = new TypeError('The "options.keepOpen" property must be of type boolean.');
-              err.code = 'ERR_INVALID_ARG_TYPE';
-              throw err;
-            }
-          }
           if (!process.connected) {
             const err = new Error('Channel closed');
             err.code = 'ERR_IPC_CHANNEL_CLOSED';
@@ -3817,15 +3801,10 @@
           return true;
         };
         process.disconnect = function disconnect() {
-          if (!process.connected) {
-            const err = new Error('IPC channel is already disconnected');
-            err.code = 'ERR_IPC_DISCONNECTED';
-            throw err;
-          }
+          if (!process.connected) return;
           process.connected = false;
           try { sock.end(); } catch {}
-          const sched = (globalThis.process && typeof globalThis.process.nextTick === 'function') ? globalThis.process.nextTick : queueMicrotask;
-          sched(() => process.emit('disconnect'));
+          process.emit('disconnect');
         };
       }
     }
@@ -3926,31 +3905,15 @@
 
     // Full app-runtime Bun.file(path): zero-copy, unlimited size, Blob subclass tagged for Bun.serve streaming
     const bunFileState = new WeakMap();
-    function BunFile(filePath, mime, start, end) {
-      bunFileState.set(this, {
-        path: filePath,
-        type: mime,
-        start: start === undefined ? null : start,
-        end: end === undefined ? null : end,
-      });
+    function BunFile(filePath, mime) {
+      bunFileState.set(this, { path: filePath, type: mime });
     }
     if (typeof globalThis.Blob === 'function' && globalThis.Blob.prototype) {
       Object.setPrototypeOf(BunFile.prototype, globalThis.Blob.prototype);
     }
-    function sliceBoundsFor(s, totalSize) {
-      if (s.start === null && s.end === null) return [0, totalSize];
-      let lo = s.start === null ? 0 : s.start;
-      let hi = s.end === null ? totalSize : s.end;
-      if (lo < 0) lo = Math.max(totalSize + lo, 0);
-      else if (lo > totalSize) lo = totalSize;
-      if (hi < 0) hi = Math.max(totalSize + hi, 0);
-      else if (hi > totalSize) hi = totalSize;
-      if (hi < lo) hi = lo;
-      return [lo, hi];
-    }
     Object.defineProperties(BunFile.prototype, {
       __homeFilePath: {
-        get() { const s = bunFileState.get(this); return s && s.start === null && s.end === null ? s.path : undefined; },
+        get() { const s = bunFileState.get(this); return s ? s.path : undefined; },
         enumerable: false,
         configurable: true,
       },
@@ -3969,11 +3932,7 @@
         get() {
           const s = bunFileState.get(this);
           if (!s) return 0;
-          try {
-            const total = fs.statSync(s.path).size;
-            const [lo, hi] = sliceBoundsFor(s, total);
-            return hi - lo;
-          } catch { return 0; }
+          try { return fs.statSync(s.path).size; } catch { return 0; }
         },
         enumerable: true,
         configurable: true,
@@ -3993,15 +3952,8 @@
       if (!s) throw new TypeError('Invalid BunFile receiver');
       return s;
     }
-    function readBunFileSlice(file) {
-      const s = getBunFileState(file);
-      const b = readFileZeroCopy(s.path);
-      if (s.start === null && s.end === null) return b;
-      const [lo, hi] = sliceBoundsFor(s, b.byteLength);
-      return b.subarray(lo, hi);
-    }
     function readBunFileText(file) {
-      const s = decodeUtf8(readBunFileSlice(file));
+      const s = decodeUtf8(readFileZeroCopy(getBunFileState(file).path));
       return s.charCodeAt(0) === 0xfeff ? s.slice(1) : s;
     }
     BunFile.prototype.exists = async function exists() {
@@ -4009,11 +3961,11 @@
       try { return fs.statSync(s.path).isFile(); } catch { return false; }
     };
     BunFile.prototype.bytes = async function bytes() {
-      const b = readBunFileSlice(this);
+      const b = readFileZeroCopy(getBunFileState(this).path);
       return new Uint8Array(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength));
     };
     BunFile.prototype.arrayBuffer = async function arrayBuffer() {
-      const b = readBunFileSlice(this);
+      const b = readFileZeroCopy(getBunFileState(this).path);
       return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
     };
     BunFile.prototype.text = async function text() {
@@ -4022,19 +3974,6 @@
     BunFile.prototype.json = async function json() {
       return JSON.parse(readBunFileText(this));
     };
-    BunFile.prototype.slice = function slice(start, end, contentType) {
-      const s = getBunFileState(this);
-      const baseStart = s.start === null ? 0 : s.start;
-      const nextStart = start === undefined || start === null ? s.start : (s.start === null ? Number(start) : baseStart + Number(start));
-      const nextEnd = end === undefined || end === null ? s.end : (s.start === null ? Number(end) : baseStart + Number(end));
-      const nextType = contentType !== undefined ? String(contentType) : s.type;
-      return new BunFile(s.path, nextType, nextStart, nextEnd);
-    };
-    BunFile.prototype.delete = async function deleteFile() {
-      const s = getBunFileState(this);
-      fs.unlinkSync(s.path);
-    };
-    BunFile.prototype.unlink = BunFile.prototype.delete;
     BunFile.prototype.stream = function stream() {
       return makeFileBackingStream(getBunFileState(this).path, false);
     };
@@ -4095,9 +4034,6 @@
         stdout: rawStdout !== undefined && rawStdout !== null ? rawStdout : 'pipe',
         stderr: rawStderr !== undefined && rawStderr !== null ? rawStderr : 'inherit',
       });
-      if (info.error) {
-        throw makeSpawnError(info.error, info.errno, String(argv[0]), argv.slice(1));
-      }
 
       const stdoutStream = info.stdoutFd >= 0 ? createPipeStream(info.stdoutFd) : null;
       const stderrStream = info.stderrFd >= 0 ? createPipeStream(info.stderrFd) : null;
@@ -4181,80 +4117,9 @@
     };
 
     if (!bunApi.stdin) {
-      const readAllStdinBytes = async () => {
-        const s = (globalThis.process && globalThis.process.stdin && globalThis.process.stdin._isRealHomeStdin)
-          ? globalThis.process.stdin
-          : (() => {
-              const p = createPipeStream(0);
-              if (typeof registerPipeFdNative === 'function') registerPipeFdNative(0);
-              return p;
-            })();
-        const chunks = [];
-        let total = 0;
-        for await (const chunk of s) {
-          const u8 = chunk instanceof Uint8Array ? chunk : toUint8(chunk);
-          chunks.push(u8);
-          total += u8.byteLength;
-        }
-        const out = new Uint8Array(total);
-        let off = 0;
-        for (const c of chunks) { out.set(c, off); off += c.byteLength; }
-        return out;
-      };
       bunApi.stdin = {
-        stream() {
-          if (globalThis.process && globalThis.process.stdin && globalThis.process.stdin._isRealHomeStdin) {
-            globalThis.process.stdin.resume();
-            return globalThis.process.stdin;
-          }
-          const p = createPipeStream(0);
-          if (typeof registerPipeFdNative === 'function') registerPipeFdNative(0);
-          return p;
-        },
-        bytes: readAllStdinBytes,
-        async arrayBuffer() {
-          const b = await readAllStdinBytes();
-          return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
-        },
-        async text() {
-          const b = await readAllStdinBytes();
-          return typeof TextDecoder === 'function' ? new TextDecoder('utf-8').decode(b) : BufferCtor.from(b).toString('utf8');
-        },
-        async json() {
-          const t = await this.text();
-          return JSON.parse(t);
-        },
-        async blob() {
-          const b = await readAllStdinBytes();
-          return typeof Blob === 'function' ? new Blob([b]) : b;
-        },
+        stream() { return createPipeStream(0); },
       };
-    }
-    if (globalThis.process && globalThis.process.stdout && typeof globalThis.process.stdout.write === 'function' && !globalThis.process.stdout._homeBinaryWrite) {
-      const wrapStdWrite = (streamObj, fd) => {
-        const origWrite = streamObj.write.bind(streamObj);
-        streamObj._homeBinaryWrite = true;
-        streamObj.write = function (chunk, encoding, cb) {
-          if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
-          if (chunk instanceof Uint8Array || ArrayBuffer.isView(chunk)) {
-            const u8 = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-            let off = 0;
-            while (off < u8.byteLength) {
-              const n = fdWriteFrom(fd, u8, off, u8.byteLength - off);
-              if (n > 0) { off += n; continue; }
-              if (n === -1) continue;
-              break;
-            }
-            if (typeof cb === 'function') cb();
-            return true;
-          }
-          return origWrite(chunk, encoding, cb);
-        };
-      };
-      wrapStdWrite(globalThis.process.stdout, 1);
-      if (globalThis.process.stderr && typeof globalThis.process.stderr.write === 'function') {
-        wrapStdWrite(globalThis.process.stderr, 2);
-      }
     }
     if (!bunApi.stdout) bunApi.stdout = process.stdout;
     if (!bunApi.stderr) bunApi.stderr = process.stderr;
@@ -4436,106 +4301,16 @@
     if (typeof globalThis.performance === 'undefined') {
       globalThis.performance = { now: () => Date.now() };
     }
-    if (globalThis.process && (!globalThis.process.stdin || !globalThis.process.stdin._isRealHomeStdin)) {
-      const stdinStream = createPipeStream(-1);
-      stdinStream._ended = false;
-      stdinStream.readable = true;
-      stdinStream._isRealHomeStdin = true;
-      stdinStream._started = false;
-      stdinStream.isTTY = Boolean(globalThis.process.stdin && globalThis.process.stdin.isTTY);
-      stdinStream.setRawMode = function () { return stdinStream; };
-      stdinStream.ref = function () { return stdinStream; };
-      stdinStream.unref = function () { return stdinStream; };
-      const activateStdin = () => {
-        if (stdinStream._started || stdinStream._ended) return;
-        stdinStream._started = true;
-        stdinStream._fd = 0;
-        if (typeof registerPipeFdNative === 'function') registerPipeFdNative(0);
-        if (activePipes.indexOf(stdinStream) === -1) activePipes.push(stdinStream);
-      };
-      stdinStream._finish = function () {
-        if (stdinStream._fd === 0 && typeof unregisterPipeFdNative === 'function') {
-          unregisterPipeFdNative(0);
-        }
-        stdinStream._fd = -1;
-        if (stdinStream._ended) return;
-        stdinStream._ended = true;
-        stdinStream.readable = false;
-        if (stdinStream._decoder && stdinStream.listenerCount('data') > 0) {
-          const tail = stdinStream._decoder.decode();
-          if (tail) stdinStream.emit('data', tail);
-        }
-        while (stdinStream._waiters.length > 0) stdinStream._waiters.shift().resolve({ done: true, value: undefined });
-        stdinStream.emit('end');
-        stdinStream.emit('close');
-      };
-      stdinStream.destroy = function () {
-        if (stdinStream._fd === 0 && typeof unregisterPipeFdNative === 'function') {
-          unregisterPipeFdNative(0);
-        }
-        stdinStream._fd = -1;
-        stdinStream._queue.length = 0;
-        const idx = activePipes.indexOf(stdinStream);
-        if (idx >= 0) activePipes.splice(idx, 1);
-        if (!stdinStream._ended) {
-          stdinStream._ended = true;
-          stdinStream.readable = false;
-          while (stdinStream._waiters.length > 0) stdinStream._waiters.shift().resolve({ done: true, value: undefined });
-          stdinStream.emit('end');
-          stdinStream.emit('close');
-        }
-        return stdinStream;
-      };
-      const origOn = stdinStream.on.bind(stdinStream);
-      const origOnce = stdinStream.once.bind(stdinStream);
-      const origAddListener = stdinStream.addListener.bind(stdinStream);
-      const origResume = stdinStream.resume.bind(stdinStream);
-      const origPause = stdinStream.pause.bind(stdinStream);
-      const origGetReader = stdinStream.getReader.bind(stdinStream);
-      stdinStream.on = function (ev, fn) {
-        const res = origOn(ev, fn);
-        if (ev === 'data' || ev === 'readable') activateStdin();
-        return res;
-      };
-      stdinStream.once = function (ev, fn) {
-        const res = origOnce(ev, fn);
-        if (ev === 'data' || ev === 'readable') activateStdin();
-        return res;
-      };
-      stdinStream.addListener = function (ev, fn) {
-        const res = origAddListener(ev, fn);
-        if (ev === 'data' || ev === 'readable') activateStdin();
-        return res;
-      };
-      stdinStream.resume = function () {
-        activateStdin();
-        return origResume();
-      };
-      stdinStream.pause = function () {
-        const res = origPause();
-        if (stdinStream._fd === 0 && typeof unregisterPipeFdNative === 'function') {
-          unregisterPipeFdNative(0);
-        }
-        const idx = activePipes.indexOf(stdinStream);
-        if (idx >= 0) activePipes.splice(idx, 1);
-        stdinStream._started = false;
-        stdinStream._fd = -1;
-        return res;
-      };
-      stdinStream.getReader = function () {
-        activateStdin();
-        return origGetReader();
-      };
-      globalThis.process.stdin = stdinStream;
-    }
-    if (globalThis.console && typeof globalThis.console[Symbol.asyncIterator] !== 'function') {
-      globalThis.console[Symbol.asyncIterator] = async function* consoleAsyncIterator() {
-        const rl = builtins['node:readline'] || builtins.readline;
-        if (rl && typeof rl.createInterface === 'function' && globalThis.process && globalThis.process.stdin) {
-          for await (const line of rl.createInterface({ input: globalThis.process.stdin, crlfDelay: Infinity })) {
-            yield line;
-          }
-        }
+    if (globalThis.process && !globalThis.process.stdin) {
+      globalThis.process.stdin = {
+        isTTY: false,
+        on() { return this; },
+        once() { return this; },
+        off() { return this; },
+        removeListener() { return this; },
+        resume() { return this; },
+        pause() { return this; },
+        setRawMode() { return this; },
       };
     }
     if (bunApi && !bunApi.stdout && typeof bunApi.write === 'function') {
@@ -4803,91 +4578,53 @@
     }
     if (typeof globalThis.Intl === 'undefined') {
       const MONTHS_EN = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-      const MONTHS_EN_LONG = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
       const MONTHS_ES = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
-      const WEEKDAYS_EN_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-      const WEEKDAYS_EN_LONG = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
       const pad2 = n => String(n).padStart(2, '0');
-      const resolveLocalTz = () => {
-        if (typeof tzLocalNameNative === 'function') {
-          const z = tzLocalNameNative();
-          if (typeof z === 'string' && z.length > 0) return z;
-        }
-        return (process.env && process.env.TZ) || 'UTC';
-      };
-      const computeTzParts = (dt, tz) => {
-        const ms = dt.getTime();
-        if (!Number.isFinite(ms)) throw new RangeError('Invalid time value');
-        if (typeof tzPartsNative === 'function') {
-          const raw = tzPartsNative(ms, tz);
-          if (typeof raw === 'string' && raw.length > 2) {
-            const arr = JSON.parse(raw);
-            return { y: arr[0], m: arr[1], day: arr[2], h: arr[3], min: arr[4], sec: arr[5], wd: arr[6] };
-          }
-        }
-        return {
-          y: dt.getUTCFullYear(),
-          m: dt.getUTCMonth() + 1,
-          day: dt.getUTCDate(),
-          h: dt.getUTCHours(),
-          min: dt.getUTCMinutes(),
-          sec: dt.getUTCSeconds(),
-          wd: dt.getUTCDay(),
-        };
-      };
       function DateTimeFormat(locale, opts) {
         if (!(this instanceof DateTimeFormat)) return new DateTimeFormat(locale, opts);
         const o = opts && typeof opts === 'object' ? { ...opts } : {};
         this._locale = Array.isArray(locale) ? (locale[0] || 'en-US') : (locale || 'en-US');
         this._opts = o;
-        this._tz = o.timeZone ? String(o.timeZone) : resolveLocalTz();
-        if (o.timeZone && typeof tzPartsNative === 'function') {
-          if (tzPartsNative(0, this._tz) === null) {
-            throw new RangeError(`Invalid time zone specified: ${this._tz}`);
-          }
-        }
+        this._tz = o.timeZone || (process.env && process.env.TZ) || 'UTC';
       }
       DateTimeFormat.prototype.resolvedOptions = function resolvedOptions() {
         return { locale: this._locale, timeZone: this._tz, calendar: 'gregory', numberingSystem: 'latn' };
       };
       DateTimeFormat.prototype.formatToParts = function formatToParts(d) {
         const dt = d instanceof Date ? d : new Date(d ?? Date.now());
-        const p = computeTzParts(dt, this._tz);
-        const parts = [];
-        const o = this._opts;
-        if (o.weekday) {
-          parts.push({ type: 'weekday', value: o.weekday === 'long' ? WEEKDAYS_EN_LONG[p.wd] : WEEKDAYS_EN_SHORT[p.wd] });
-          parts.push({ type: 'literal', value: ', ' });
-        }
-        parts.push(
-          { type: 'year', value: String(p.y) }, { type: 'literal', value: '-' },
-          { type: 'month', value: o.month === 'short' ? MONTHS_EN[p.m - 1] : (o.month === 'long' ? MONTHS_EN_LONG[p.m - 1] : pad2(p.m)) }, { type: 'literal', value: '-' },
-          { type: 'day', value: pad2(p.day) }, { type: 'literal', value: ' ' },
-          { type: 'hour', value: pad2(p.h) }, { type: 'literal', value: ':' },
-          { type: 'minute', value: pad2(p.min) }, { type: 'literal', value: ':' },
-          { type: 'second', value: pad2(p.sec) },
-        );
-        return parts;
+        const utc = this._tz === 'UTC' || this._tz === 'Etc/UTC' || this._tz === 'GMT';
+        const y = utc ? dt.getUTCFullYear() : dt.getFullYear();
+        const m = (utc ? dt.getUTCMonth() : dt.getMonth()) + 1;
+        const day = utc ? dt.getUTCDate() : dt.getDate();
+        const h = utc ? dt.getUTCHours() : dt.getHours();
+        const min = utc ? dt.getUTCMinutes() : dt.getMinutes();
+        const sec = utc ? dt.getUTCSeconds() : dt.getSeconds();
+        return [
+          { type: 'year', value: String(y) }, { type: 'literal', value: '-' },
+          { type: 'month', value: pad2(m) }, { type: 'literal', value: '-' },
+          { type: 'day', value: pad2(day) }, { type: 'literal', value: ' ' },
+          { type: 'hour', value: pad2(h) }, { type: 'literal', value: ':' },
+          { type: 'minute', value: pad2(min) }, { type: 'literal', value: ':' },
+          { type: 'second', value: pad2(sec) },
+        ];
       };
       DateTimeFormat.prototype.format = function format(d) {
         const dt = d instanceof Date ? d : new Date(d ?? Date.now());
-        const p = computeTzParts(dt, this._tz);
-        const mi = p.m - 1;
-        const o = this._opts;
-        if (o.hour && !o.year && !o.month && !o.day) {
-          return o.minute ? `${pad2(p.h)}:${pad2(p.min)}` : pad2(p.h);
-        }
-        if (o.month === 'short' && o.day) {
+        const utc = this._tz === 'UTC' || this._tz === 'Etc/UTC' || this._tz === 'GMT';
+        const y = utc ? dt.getUTCFullYear() : dt.getFullYear();
+        const mi = utc ? dt.getUTCMonth() : dt.getMonth();
+        const day = utc ? dt.getUTCDate() : dt.getDate();
+        const h = utc ? dt.getUTCHours() : dt.getHours();
+        const min = utc ? dt.getUTCMinutes() : dt.getMinutes();
+        if (this._opts.hour && !this._opts.year && !this._opts.month && !this._opts.day) return pad2(h);
+        if (this._opts.month === 'short' && this._opts.day) {
           const isEs = String(this._locale).toLowerCase().startsWith('es');
           const names = isEs ? MONTHS_ES : MONTHS_EN;
-          const datePart = isEs
-            ? (o.year ? `${p.day} ${names[mi]} ${p.y}` : `${p.day} ${names[mi]}`)
-            : (o.year ? `${names[mi]} ${p.day}, ${p.y}` : `${names[mi]} ${p.day}`);
-          return o.hour ? `${datePart}, ${pad2(p.h)}:${pad2(p.min)}` : datePart;
+          return isEs ? `${day} ${names[mi]}` : `${names[mi]} ${day}`;
         }
-        if (o.year && o.month && o.day) {
-          const base = `${p.y}-${pad2(p.m)}-${pad2(p.day)}`;
-          return o.hour ? `${base}, ${pad2(p.h)}:${pad2(p.min)}` : base;
+        if (this._opts.year && this._opts.month && this._opts.day) {
+          const base = `${y}-${pad2(mi + 1)}-${pad2(day)}`;
+          return this._opts.hour ? `${base}, ${pad2(h)}:${pad2(min)}` : base;
         }
         return dt.toISOString();
       };
