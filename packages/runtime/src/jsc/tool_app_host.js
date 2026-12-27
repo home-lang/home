@@ -4173,6 +4173,16 @@
       };
       globalThis.process.stdin = stdinStream;
     }
+    if (globalThis.console && typeof globalThis.console[Symbol.asyncIterator] !== 'function') {
+      globalThis.console[Symbol.asyncIterator] = async function* consoleAsyncIterator() {
+        const rl = builtins['node:readline'] || builtins.readline;
+        if (rl && typeof rl.createInterface === 'function' && globalThis.process && globalThis.process.stdin) {
+          for await (const line of rl.createInterface({ input: globalThis.process.stdin, crlfDelay: Infinity })) {
+            yield line;
+          }
+        }
+      };
+    }
     if (bunApi && !bunApi.stdout && typeof bunApi.write === 'function') {
       const stdOutHandle = { _std: 1 };
       const stdErrHandle = { _std: 2 };
