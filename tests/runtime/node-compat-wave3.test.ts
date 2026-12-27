@@ -1297,7 +1297,7 @@ describe('Node.js compatibility wave 3', () => {
     const tInt = setInterval(() => {}, 1000);
     expect(typeof (tInt as any).close).toBe('function');
     (tInt as any).close();
-    expect(Object.getPrototypeOf((util as any).parseEnv('A=1'))).toBe(Object.prototype);
+    expect(Object.getPrototypeOf((util as any).parseEnv('A=1'))).toBe(null);
     expect(() => util.callbackify('not-a-fn' as any)).toThrow(/Received type string \('not-a-fn'\)/);
     await expect(assertMod.rejects({ then: (r: any) => r() } as any, {})).rejects.toMatchObject({ code: 'ERR_INVALID_ARG_TYPE' });
   });
@@ -1744,5 +1744,107 @@ describe('Node.js compatibility wave 3', () => {
     expect(() => ser.transferArrayBuffer('bad' as any, new ArrayBuffer(4))).toThrow();
     const deser = new v8Mod.Deserializer(Buffer.alloc(4));
     expect(() => deser.readRawBytes('2' as any)).toThrow();
+  });
+
+  test('Waves F150-F158: process.report, stream/web, ChildProcess/http2, SubtleCrypto, dgram/Console/perf_hooks, events/AbortSignal, node:sea, crypto, zlib/dns/v8', async () => {
+    const streamWeb = require('node:stream/web');
+    const streamConsumers = require('node:stream/consumers');
+    const perfHooks = require('node:perf_hooks');
+    const sea = require('node:sea');
+    const tr = require('node:test/reporters');
+    const v8Mod = require('node:v8');
+
+    // Wave F150: process.report & loadEnvFile/finalization validation
+    const rep = process.report.getReport(new Error('diag-test'));
+    expect(rep.header.processId).toBe(process.pid);
+    expect(rep.javascriptStack.message).toContain('diag-test');
+    expect(() => { (process.report as any).directory = 123; }).toThrow();
+    expect(() => { (process.report as any).compact = 'yes'; }).toThrow();
+    expect(() => { (process.report as any).signal = 'NOT_A_SIGNAL'; }).toThrow();
+    expect(() => (process as any).loadEnvFile(123)).toThrow();
+    expect(() => (process as any).finalization.register(123, () => {})).toThrow();
+
+    // Wave F151: stream/web CompressionStream brotli/validation, QueuingStrategies, ReadableStream.from, consumers
+    expect(() => new streamWeb.CompressionStream('invalid')).toThrow();
+    expect(() => new streamWeb.DecompressionStream('invalid')).toThrow();
+    expect(new streamWeb.CompressionStream('brotli')).toBeTruthy();
+    expect(() => new streamWeb.ByteLengthQueuingStrategy()).toThrow();
+    expect(() => new streamWeb.CountQueuingStrategy({})).toThrow();
+    const rsFrom = streamWeb.ReadableStream.from(['a', 'b']);
+    expect(await streamConsumers.text(rsFrom)).toBe('ab');
+    await expect(streamConsumers.buffer(null)).rejects.toThrow(TypeError);
+
+    // Wave F152: ChildProcess[Symbol.dispose], http2 connect protocol & getUnpackedSettings validation
+    expect(typeof (childProcess.ChildProcess.prototype as any)[Symbol.dispose]).toBe('function');
+    expect(() => http2.connect('ftp://example.com')).toThrow();
+    expect(() => http2.getUnpackedSettings('bad' as any)).toThrow();
+
+    // Wave F153: WebCrypto SubtleCrypto HMAC generateKey, JWK alg, DOMException & key usage enforcement
+    const hmacKey = await crypto.subtle.generateKey({ name: 'HMAC', hash: 'SHA-256' }, true, ['sign', 'verify']);
+    expect((hmacKey.algorithm as any).length).toBe(512);
+    const hmacJwk = await crypto.subtle.exportKey('jwk', hmacKey);
+    expect(hmacJwk.alg).toBe('HS256');
+    const nonExt = await crypto.subtle.generateKey({ name: 'AES-CBC', length: 128 }, false, ['encrypt']);
+    await expect(crypto.subtle.exportKey('raw', nonExt)).rejects.toMatchObject({ name: 'InvalidAccessError' });
+    await expect(crypto.subtle.decrypt({ name: 'AES-CBC', iv: new Uint8Array(16) }, nonExt, new Uint8Array(16))).rejects.toMatchObject({ name: 'InvalidAccessError' });
+    await expect(crypto.subtle.digest('MD5', new Uint8Array(1))).rejects.toMatchObject({ name: 'NotSupportedError' });
+
+    // Wave F154: dgram buffer size validation, Console options, perf_hooks exports & constants
+    const uSock = dgram.createSocket('udp4');
+    await new Promise<void>((resolve) => uSock.bind(0, resolve));
+    expect(() => uSock.setRecvBufferSize('bad' as any)).toThrow();
+    expect(() => uSock.setSendBufferSize(0)).toThrow();
+    await (uSock as any)[Symbol.asyncDispose]();
+    const cChunks: string[] = [];
+    const cOut = new stream.Writable({ write(c, _e, cb) { cChunks.push(String(c)); cb(); } });
+    const cInst = new console.Console({ stdout: cOut, groupIndentation: 4 });
+    cInst.group('top');
+    cInst.log('child');
+    cInst.groupEnd();
+    expect(cChunks.join('')).toBe('top\n    child\n');
+    expect(() => new console.Console({ stdout: cOut, colorMode: 'invalid' as any })).toThrow();
+    expect(() => new console.Console({ stdout: cOut, groupIndentation: -1 })).toThrow();
+    expect(perfHooks.constants.NODE_PERFORMANCE_GC_MINOR_MARK_SWEEP).toBe(2);
+    expect(perfHooks.performance instanceof perfHooks.Performance).toBe(true);
+
+    // Wave F155: events.addAbortListener, AbortSignal.any, util.parseEnv null-prototype
+    const ac1 = new AbortController();
+    let abFired = 0;
+    const disp = (events as any).addAbortListener(ac1.signal, () => { abFired++; });
+    disp[Symbol.dispose]();
+    ac1.abort();
+    expect(abFired).toBe(0);
+    const ac2 = new AbortController();
+    const ac3 = new AbortController();
+    const anySig = AbortSignal.any([ac2.signal, ac3.signal]);
+    expect(anySig.aborted).toBe(false);
+    ac3.abort('done');
+    expect(anySig.aborted).toBe(true);
+    expect(anySig.reason).toBe('done');
+    expect(() => AbortSignal.any([123 as any])).toThrow();
+
+    // Wave F156: node:sea, assert.Assert diff validation, test/reporters constructors
+    expect(sea.isSea()).toBe(false);
+    expect(() => sea.getAsset('k')).toThrow();
+    expect(() => new (assertMod as any).Assert({ diff: 'bad' })).toThrow();
+    expect(new tr.spec() instanceof stream.Transform).toBe(true);
+    expect(new tr.lcov() instanceof stream.Transform).toBe(true);
+
+    // Wave F157: crypto.getCipherInfo, randomUUIDv7, secureHeapUsed, getFips, Certificate
+    const cInfo = crypto.getCipherInfo('aes-256-gcm');
+    expect(cInfo?.name).toBe('id-aes256-gcm');
+    expect(cInfo?.nid).toBe(901);
+    expect(crypto.getCipherInfo('aes-256-gcm', { keyLength: 16 })).toBeUndefined();
+    expect((crypto as any).randomUUIDv7()).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    expect(typeof crypto.secureHeapUsed().total).toBe('number');
+    expect(crypto.getFips()).toBe(0);
+    expect(typeof crypto.Certificate.verifySpkac).toBe('function');
+
+    // Wave F158: zlib ZSTD constants, dns.Resolver.prototype.resolveTlsa, v8.getCppHeapStatistics
+    expect((zlib.constants as any).ZSTD_error_srcSize_wrong).toBe(72);
+    expect(typeof (dns.Resolver.prototype as any).resolveTlsa).toBe('function');
+    const cppStats = v8Mod.getCppHeapStatistics('brief');
+    expect(Object.getPrototypeOf(cppStats)).toBe(null);
+    expect(Array.isArray(cppStats.type_names)).toBe(true);
   });
 });
