@@ -534,6 +534,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       this._fd = fd;
       this._handle = {
         fd,
+        _socket: self,
         reading: true,
         get writeQueueSize() {
           let total = 0;
@@ -546,8 +547,14 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         close(cb) { self._closeNative(false); if (typeof cb === 'function') queueMicrotask(cb); },
         ref() { self.ref(); },
         unref() { self.unref(); },
-        setNoDelay(v) { self.setNoDelay(v); },
-        setKeepAlive(e, d) { self.setKeepAlive(e, d); },
+        setNoDelay(v) {
+          if (self._fd >= 0) native.setOpt(self._fd, 'noDelay', v ? 1 : 0);
+          return 0;
+        },
+        setKeepAlive(e, _d) {
+          if (self._fd >= 0) native.setOpt(self._fd, 'keepAlive', e ? 1 : 0);
+          return 0;
+        },
       };
       this.pending = Boolean(this.connecting);
       if (meta.localAddress) this.localAddress = meta.localAddress;
@@ -1177,7 +1184,13 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       if (typeof chunk !== 'string' && !ArrayBuffer.isView(chunk)) {
         throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "chunk" argument must be of type string, Buffer, TypedArray, or DataView.${fmtNetReceived(chunk)}`, TypeError);
       }
-      if (this.destroyed || this.writableEnded) {
+      if (this.destroyed) {
+        const err = makeNodeError('ERR_STREAM_DESTROYED', 'Cannot call write after a stream was destroyed');
+        if (typeof cb === 'function') queueMicrotask(() => cb(err));
+        else queueMicrotask(() => this.emit('error', err));
+        return false;
+      }
+      if (this.writableEnded) {
         const err = makeNodeError('ERR_STREAM_WRITE_AFTER_END', 'write after end');
         if (typeof cb === 'function') queueMicrotask(() => cb(err));
         else queueMicrotask(() => this.emit('error', err));
@@ -1352,6 +1365,9 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
     }
 
     resetAndDestroy() {
+      if (this._fd < 0 && !this.connecting) {
+        return this.destroy(makeNodeError('ERR_SOCKET_CLOSED', 'Socket is closed'));
+      }
       return this.destroy();
     }
 
@@ -1442,14 +1458,32 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
     }
 
     setNoDelay(noDelay = true) {
-      this._pendingNoDelay = Boolean(noDelay);
-      if (this._fd >= 0) native.setOpt(this._fd, 'noDelay', noDelay ? 1 : 0);
+      const flag = Boolean(noDelay);
+      if (this._noDelayApplied === flag) return this;
+      this._noDelayApplied = flag;
+      this._pendingNoDelay = flag;
+      if (this._handle && typeof this._handle.setNoDelay === 'function') {
+        this._handle.setNoDelay(flag);
+      } else if (this._fd >= 0) {
+        native.setOpt(this._fd, 'noDelay', flag ? 1 : 0);
+      }
       return this;
     }
 
-    setKeepAlive(enable = false, _initialDelay = 0) {
-      this._pendingKeepAlive = Boolean(enable);
-      if (this._fd >= 0) native.setOpt(this._fd, 'keepAlive', enable ? 1 : 0);
+    setKeepAlive(enable = false, initialDelay = 0) {
+      const flag = Boolean(enable);
+      const delaySec = Math.trunc((Number(initialDelay) || 0) / 1000);
+      if (this._keepAliveApplied === flag && (!flag || this._keepAliveDelaySec === delaySec)) {
+        return this;
+      }
+      this._keepAliveApplied = flag;
+      this._keepAliveDelaySec = delaySec;
+      this._pendingKeepAlive = flag;
+      if (this._handle && typeof this._handle.setKeepAlive === 'function') {
+        this._handle.setKeepAlive(flag, delaySec);
+      } else if (this._fd >= 0) {
+        native.setOpt(this._fd, 'keepAlive', flag ? 1 : 0);
+      }
       return this;
     }
 
@@ -1505,6 +1539,9 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       this._pauseOnConnect = Boolean(opts.pauseOnConnect);
       this._noDelay = Boolean(opts.noDelay);
       this._keepAlive = Boolean(opts.keepAlive);
+      this.noDelay = this._noDelay;
+      this.keepAlive = this._keepAlive;
+      this.keepAliveInitialDelay = typeof opts.keepAliveInitialDelay === 'number' ? opts.keepAliveInitialDelay : 0;
       this._highWaterMark = typeof opts.highWaterMark === 'number' ? opts.highWaterMark : undefined;
       this._blockList = opts.blockList || null;
       this.listening = false;
@@ -1612,7 +1649,26 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       const self = this;
       this._handle = {
         fd: this._fd,
-        onconnection: null,
+        onconnection(err, clientHandle) {
+          if (err || !clientHandle) return;
+          const sock = clientHandle._socket;
+          if (!sock) return;
+          if (self.noDelay) {
+            sock._noDelayApplied = true;
+            sock._pendingNoDelay = true;
+            if (typeof clientHandle.setNoDelay === 'function') clientHandle.setNoDelay(true);
+          }
+          if (self.keepAlive) {
+            sock._keepAliveApplied = true;
+            sock._keepAliveDelaySec = Math.trunc((Number(self.keepAliveInitialDelay) || 0) / 1000);
+            sock._pendingKeepAlive = true;
+            if (typeof clientHandle.setKeepAlive === 'function') {
+              clientHandle.setKeepAlive(true, self.keepAliveInitialDelay);
+            }
+          }
+          self._connections.add(sock);
+          self.emit('connection', sock);
+        },
         close(cb2) { self.close(cb2); },
         ref() { self.ref(); },
         unref() { self.unref(); },
@@ -1680,15 +1736,19 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           ...(this._highWaterMark !== undefined ? { highWaterMark: this._highWaterMark } : {}),
         });
         sock._server = this;
-        if (this._noDelay) native.setOpt(info.fd, 'noDelay', 1);
-        if (this._keepAlive) native.setOpt(info.fd, 'keepAlive', 1);
         if (this._pauseOnConnect) {
           sock._paused = true;
           sock._pauseOnConnectLocked = true;
         }
         sock._attachFd(info.fd, info);
-        this._connections.add(sock);
-        this.emit('connection', sock);
+        if (this._handle && typeof this._handle.onconnection === 'function') {
+          this._handle.onconnection(null, sock._handle);
+        } else {
+          if (this._noDelay) native.setOpt(info.fd, 'noDelay', 1);
+          if (this._keepAlive) native.setOpt(info.fd, 'keepAlive', 1);
+          this._connections.add(sock);
+          this.emit('connection', sock);
+        }
       }
     }
 

@@ -11440,7 +11440,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           async return(value) {
             cleanup();
             if (destroyOnReturn && !readable.destroyed && typeof readable.destroy === 'function') {
-              readable.destroy();
+              if (readable._deferDestroyOnReturn) {
+                queueMicrotask(() => {
+                  if (!readable.destroyed) readable.destroy();
+                });
+              } else {
+                readable.destroy();
+              }
             }
             return { value, done: true };
           },
@@ -12668,6 +12674,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return Duplex.from(ret);
         }
         const input = new PassThrough({ objectMode: true });
+        input._deferDestroyOnReturn = true;
         const output = new PassThrough({ objectMode: true });
         let started = false;
         const start = () => {
@@ -22296,9 +22303,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       builtins['node:constants'] = merged;
     }
     if (builtins.fs && builtins.fs.constants) {
-      const mergedFsConst = Object.freeze(Object.assign({}, uvDirentConsts, builtins.fs.constants));
+      const targetFsConsts = builtins.fs.constants;
+      for (const k of Object.keys(uvDirentConsts)) {
+        if (!Object.prototype.hasOwnProperty.call(targetFsConsts, k)) {
+          try { Object.defineProperty(targetFsConsts, k, { value: uvDirentConsts[k], enumerable: true }); } catch {}
+        }
+      }
       const fsTargets = [
-        builtins.fs,
         builtins['node:fs'],
         builtins.fs.promises,
         builtins['node:fs'] && builtins['node:fs'].promises,
@@ -22306,8 +22317,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         builtins['node:fs/promises'],
       ];
       for (const fm of fsTargets) {
-        if (fm) {
-          try { Object.defineProperty(fm, 'constants', { value: mergedFsConst, enumerable: true, configurable: true, writable: false }); } catch {}
+        if (fm && fm.constants !== targetFsConsts) {
+          try { Object.defineProperty(fm, 'constants', { value: targetFsConsts, enumerable: true, configurable: true, writable: false }); } catch {}
         }
       }
     }
