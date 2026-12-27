@@ -18833,7 +18833,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (st.status !== 'linked' && st.status !== 'evaluated' && st.status !== 'errored') {
           return tagRejected(nodeErr('ERR_VM_MODULE_STATUS', 'Module status must be one of linked, evaluated, or errored'));
         }
-        if (st.status === 'evaluated') return tagResolved(undefined);
         if (st.status === 'errored') return tagRejected(st.error);
         return this._evaluateInternal(evalOpts, new Set());
       }

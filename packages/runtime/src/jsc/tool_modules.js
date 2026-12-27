@@ -398,7 +398,7 @@
     }
     localRequire.resolve = function(request, options) {
       try {
-        return Module._resolveFilename(moduleId(request), module, false, options);
+        return Module._resolveFilename(moduleId(request, 'request'), module, false, options);
       } catch (err) {
         if (isCompatMode() && err && err.code === 'ERR_UNKNOWN_BUILTIN_MODULE') {
           throw moduleError('MODULE_NOT_FOUND', `Cannot find module '${request}'`);
@@ -415,7 +415,7 @@
       }
     };
     localRequire.resolve.paths = function(request) {
-      return Module._resolveLookupPaths(moduleId(request), module);
+      return Module._resolveLookupPaths(moduleId(request, 'request'), module);
     };
     localRequire.cache = Module._cache;
     if (!Module._extensions) {

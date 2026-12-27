@@ -422,11 +422,15 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       return;
     }
     state.reading = true;
+    state.inRead = true;
     try {
       stream._read(state.highWaterMark);
     }
     catch (thrown) {
       stream.destroy(thrown || error('ERR_HOME_STREAM_ABRUPT', '_read threw a falsy value'));
+    }
+    finally {
+      state.inRead = false;
     }
   }
   function endReadable(stream) {
@@ -525,7 +529,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     }
     const SD = isTestMode ? globalThis.__home_string_decoder : null;
     readers.set(this, {
-      queue: [], length: 0, objectMode, highWaterMark: watermark(options, 'readable', objectMode, this instanceof Duplex), flowing: null, eof: false, endEmitted: false, reading: false, readingMore: false, needReadable: false, emittedReadable: false, pushedCount: 0, awaitDrain: new Set(), scheduled: false, notified: false, demand: false, didRead: false, readableEnabled: options.readable !== false, allowHalfOpen: options.allowHalfOpen !== false, encoding: initEnc, defaultEncoding: defaultEnc, decoder: (initEnc && typeof SD === 'function') ? new SD(initEnc) : null
+      queue: [], length: 0, objectMode, highWaterMark: watermark(options, 'readable', objectMode, this instanceof Duplex), flowing: null, pausedExplicit: false, eof: false, endEmitted: false, reading: false, inRead: false, readingMore: false, needReadable: false, emittedReadable: false, pushedCount: 0, awaitDrain: new Set(), scheduled: false, notified: false, demand: false, didRead: false, readableEnabled: options.readable !== false, allowHalfOpen: options.allowHalfOpen !== false, encoding: initEnc, defaultEncoding: defaultEnc, decoder: (initEnc && typeof SD === 'function') ? new SD(initEnc) : null
     });
     if (typeof options.read === 'function')
       this._read = options.read;
@@ -666,7 +670,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
           state.length += rem.length;
         }
       }
-      const shouldEmitSyncReadable = isTestMode && !wasReading && state.length > 0 && state.needReadable && this.listenerCount('readable') > 0;
+      const shouldEmitSyncReadable = isTestMode && !state.inRead && state.length > 0 && state.needReadable && this.listenerCount('readable') > 0;
       state.eof = true;
       state.needReadable = false;
       if (shouldEmitSyncReadable) {
@@ -870,7 +874,9 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
   };
   Readable.prototype.pause = function() {
     if (isTestMode && life(this).destroyed) return this;
-    readers.get(this).flowing = false;
+    const state = readers.get(this);
+    state.flowing = false;
+    state.pausedExplicit = true;
     this.emit('pause');
     return this;
   };
@@ -878,6 +884,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     if (isTestMode && life(this).destroyed) return this;
     const state = readers.get(this);
     state.demand = true;
+    state.pausedExplicit = false;
     const shouldEmitResume = state.flowing !== true;
     if (shouldEmitResume) {
       state.flowing = true;
@@ -928,7 +935,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       if (state && state.flowing === false) {
         const self = this;
         tick(() => {
-          if (life(self).destroyed || self.listenerCount('readable') > 0 || state.flowing !== false) return;
+          if (life(self).destroyed || self.listenerCount('readable') > 0 || state.flowing !== false || state.pausedExplicit) return;
           if (self.listenerCount('data') > 0 && state.awaitDrain.size === 0) {
             self.resume();
           } else {
@@ -1307,8 +1314,8 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
           syncDone = true;
           const callback = item.callback;
           if (!callback && !failure && !(state.needDrain && state.length === 0 && !state.ending)) {
-            pumpWrite(stream);
-            finishWritable(stream);
+            // Let the outer pumpWrite loop continue or finish after _write returns
+            // so synchronous cb() never re-enters _write before it unwinds.
           } else {
             state.pendingCallbacks++;
             tick(function() {
@@ -1380,9 +1387,12 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         }
       });
       inCall = false;
-      if (isTestMode && syncDone && !l.destroyed && l.error === null && state.queue.length > 0) {
-        fromUncork = false;
-        continue;
+      if (isTestMode && syncDone && !l.destroyed && l.error === null) {
+        if (state.queue.length > 0) {
+          fromUncork = false;
+          continue;
+        }
+        finishWritable(stream);
       }
       return;
     }
