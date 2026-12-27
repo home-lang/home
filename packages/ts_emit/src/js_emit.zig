@@ -28,6 +28,7 @@ const std = @import("std");
 const hir_mod = @import("hir");
 const string_interner = @import("string_interner");
 const string_literal = @import("ts_checker").string_literal;
+const number_literal = @import("ts_checker").number_literal;
 const js_identifiers = @import("js_identifiers");
 
 pub const Hir = hir_mod.Hir;
@@ -37,7 +38,10 @@ pub const StringId = hir_mod.StringId;
 pub const EmitError = error{
     OutOfMemory,
     UnsupportedNode,
+    NestingTooDeep,
 };
+
+const MAX_RECURSION_DEPTH: u32 = 1024;
 
 /// Module emit format. `esm` is today's default (preserves `import`
 /// / `export`). `commonjs` lowers to `require()` + `module.exports`,
@@ -482,6 +486,10 @@ pub const Options = struct {
     /// Optional cross-file imported symbol classifications for `emitDecoratorMetadata`,
     /// keyed by local imported identifier name.
     external_metadata_types: ?*const std.StringHashMapUnmanaged(ExternalMetadataTypeKind) = null,
+    /// When true, lower Stage 3 `using` / `await using` declarations to
+    /// `try / catch / finally` resource-disposal blocks calling
+    /// `globalThis.__home_addDisposable` and `globalThis.__home_disposeResources`.
+    lower_using: bool = false,
 };
 
 pub const ExternalMetadataTypeKind = enum {
@@ -580,11 +588,7 @@ fn jsToUint32(v: f64) u32 {
 }
 
 pub fn formatConstEnumNumber(buf: []u8, v: f64) []const u8 {
-    if (v == 0.0) return "0";
-    if (std.math.isFinite(v) and v == @trunc(v) and @abs(v) < 1e15) {
-        return std.fmt.bufPrint(buf, "{d}", .{@as(i64, @intFromFloat(v))}) catch "0";
-    }
-    return std.fmt.bufPrint(buf, "{d}", .{v}) catch "0";
+    return number_literal.format(buf, v) catch "0";
 }
 
 fn enumMemberKeyName(hir: *const Hir, interner: *const string_interner.Interner, key: NodeId) ?[]const u8 {
@@ -1191,6 +1195,9 @@ pub const Printer = struct {
     /// FUNCTION body, so it opens its own temp-hoist scope (temps allocated
     /// inside splice at that function's top rather than module scope).
     next_block_is_fn_body: bool = false,
+    /// Monotonic counter and active env id for lowered `using` / `await using` blocks.
+    using_env_counter: u32 = 0,
+    current_using_env: ?u32 = null,
     /// Optional function name override used while emitting the unguarded
     /// `__home_sound_<name>` body for sound-boundary guards (#816).
     fn_name_override: ?[]const u8 = null,
@@ -1224,6 +1231,7 @@ pub const Printer = struct {
     used_tslib_helpers: TslibHelperSet = .empty,
     use_cjs_tslib_helpers: bool = false,
     depth: u32,
+    recursion_depth: u32 = 0,
     /// True when the previous token-output ended with a position where
     /// inserting a newline would alter ASI semantics.
     pending_break: bool,
@@ -1883,28 +1891,33 @@ pub const Printer = struct {
     fn emitInlinedConstEnumAccess(self: *Printer, node: NodeId, resolved: ResolvedConstEnumAccess) !void {
         try self.writeConstEnumValue(resolved.value);
         if (!self.options.remove_comments) {
-            try self.write(" /* ");
             const span = self.hir.spanOf(node);
             if (self.source) |src| {
                 if (span.start < span.end and span.end <= src.len) {
                     const raw = std.mem.trim(u8, src[span.start..span.end], " \t\r\n");
                     if (raw.len > 0 and std.mem.indexOf(u8, raw, "*/") == null) {
+                        try self.write(" /* ");
                         try self.write(raw);
                         try self.write(" */");
                         return;
                     }
                 }
             }
-            try self.write(resolved.enum_name);
-            if (resolved.is_element) {
-                try self.write("[");
-                try self.printQuotedString(resolved.member_name, false);
-                try self.write("]");
-            } else {
-                try self.write(".");
-                try self.write(resolved.member_name);
+            if (std.mem.indexOf(u8, resolved.enum_name, "*/") == null and
+                std.mem.indexOf(u8, resolved.member_name, "*/") == null)
+            {
+                try self.write(" /* ");
+                try self.write(resolved.enum_name);
+                if (resolved.is_element) {
+                    try self.write("[");
+                    try self.printQuotedString(resolved.member_name, false);
+                    try self.write("]");
+                } else {
+                    try self.write(".");
+                    try self.write(resolved.member_name);
+                }
+                try self.write(" */");
             }
-            try self.write(" */");
         }
     }
 
@@ -1951,17 +1964,41 @@ pub const Printer = struct {
     /// counters) positioned at or after the mark so they describe the
     /// post-splice buffer. This keeps `.map` output correct without a
     /// buffered-body printer: the splice is the only out-of-order write.
-    fn fixupAfterSplice(self: *Printer, mark_line: u32, mark_col: u32, inserted: []const u8) void {
-        var added_lines: u32 = 0;
-        var last_len: u32 = 0;
-        for (inserted) |ch| {
-            if (ch == '\n') {
-                added_lines += 1;
-                last_len = 0;
+    fn utf16CodeUnits(s: []const u8) u32 {
+        var col: u32 = 0;
+        var i: usize = 0;
+        while (i < s.len) {
+            const c = s[i];
+            if (c < 0x80) {
+                if (c != '\r') col += 1;
+                i += 1;
             } else {
-                last_len += 1;
+                const len = std.unicode.utf8ByteSequenceLength(c) catch 1;
+                const end = @min(i + len, s.len);
+                const scalar = std.unicode.utf8Decode(s[i..end]) catch 0;
+                col += if (scalar > 0xffff) @as(u32, 2) else 1;
+                i = end;
             }
         }
+        return col;
+    }
+
+    fn fixupAfterSplice(self: *Printer, mark_line: u32, mark_col: u32, inserted: []const u8) void {
+        var added_lines: u32 = 0;
+        var last_line_start: usize = 0;
+        var idx: usize = 0;
+        while (idx < inserted.len) {
+            if (inserted[idx] == '\n' or inserted[idx] == '\r') {
+                const cr = inserted[idx] == '\r';
+                idx += 1;
+                if (cr and idx < inserted.len and inserted[idx] == '\n') idx += 1;
+                added_lines += 1;
+                last_line_start = idx;
+            } else {
+                idx += 1;
+            }
+        }
+        const last_len: u32 = utf16CodeUnits(inserted[last_line_start..]);
         if (self.options.source_map) |sm| {
             sm.invalidateGeneratedCursor();
             for (sm.mappings.items) |*m| {
@@ -2075,19 +2112,25 @@ pub const Printer = struct {
     fn write(self: *Printer, s: []const u8) !void {
         try self.out.appendSlice(self.gpa, s);
         if (self.options.source_map != null) {
-            if (std.mem.indexOfScalar(u8, s, '\n')) |first_nl| {
-                var lines: u32 = 1;
-                var last_nl = first_nl;
-                var pos = first_nl + 1;
-                while (std.mem.indexOfScalarPos(u8, s, pos, '\n')) |nl| {
-                    lines += 1;
-                    last_nl = nl;
-                    pos = nl + 1;
+            if (std.mem.indexOfAny(u8, s, "\r\n") != null) {
+                var lines: u32 = 0;
+                var last_line_start: usize = 0;
+                var i: usize = 0;
+                while (i < s.len) {
+                    if (s[i] == '\n' or s[i] == '\r') {
+                        const cr = s[i] == '\r';
+                        i += 1;
+                        if (cr and i < s.len and s[i] == '\n') i += 1;
+                        lines += 1;
+                        last_line_start = i;
+                    } else {
+                        i += 1;
+                    }
                 }
                 self.gen_line += lines;
-                self.gen_col = @intCast(s.len - last_nl - 1);
+                self.gen_col = utf16CodeUnits(s[last_line_start..]);
             } else {
-                self.gen_col += @intCast(s.len);
+                self.gen_col += utf16CodeUnits(s);
             }
         }
     }
@@ -3584,6 +3627,9 @@ pub const Printer = struct {
     }
 
     fn printStatement(self: *Printer, node: NodeId) anyerror!void {
+        if (self.recursion_depth >= MAX_RECURSION_DEPTH) return error.NestingTooDeep;
+        self.recursion_depth += 1;
+        defer self.recursion_depth -= 1;
         // `declare`d / ambient declarations have no runtime presence and
         // erase entirely (emitting `const a;` or `function f(x);` would be
         // invalid JS). Checked before indenting so no stray whitespace is
@@ -3612,8 +3658,8 @@ pub const Printer = struct {
             .throw_stmt => try self.printThrow(node),
             .try_stmt => try self.printTry(node),
             .switch_stmt => try self.printSwitch(node),
-            .fn_decl, .fn_expr, .arrow_fn => try self.printFnDecl(node),
-            .class_decl, .class_expr => try self.printClassDecl(node),
+            .fn_decl => try self.printFnDecl(node),
+            .class_decl => try self.printClassDecl(node),
             .interface_decl => {
                 // Interfaces erase at runtime — emit nothing.
                 return;
@@ -3674,11 +3720,22 @@ pub const Printer = struct {
         return switch (self.hir.kindOf(node)) {
             // (`fn_decl`/`class_decl` appear here too: the parser emits them
             // even in expression position.)
-            .object_literal => true,
+            .object_literal, .object_pattern => true,
             .fn_expr, .fn_decl, .class_expr, .class_decl => !object_only,
             .call_expr => self.exprHeadNeedsParens(hir_mod.callOf(self.hir, node).callee, object_only),
             .member_access => self.exprHeadNeedsParens(hir_mod.memberOf(self.hir, node).object, object_only),
-            .element_access => self.exprHeadNeedsParens(hir_mod.elementOf(self.hir, node).object, object_only),
+            .element_access => blk: {
+                const obj = hir_mod.elementOf(self.hir, node).object;
+                if (!object_only) {
+                    const unwrapped = self.unwrapErasedExpr(obj);
+                    if (self.hir.kindOf(unwrapped) == .identifier and
+                        std.mem.eql(u8, self.interner.get(hir_mod.identifierOf(self.hir, unwrapped).name), "let"))
+                    {
+                        break :blk true;
+                    }
+                }
+                break :blk self.exprHeadNeedsParens(obj, object_only);
+            },
             .assignment => self.exprHeadNeedsParens(hir_mod.assignmentOf(self.hir, node).target, object_only),
             .binary_op => self.exprHeadNeedsParens(hir_mod.binopOf(self.hir, node).lhs, object_only),
             .logical_op => self.exprHeadNeedsParens(hir_mod.logicalOf(self.hir, node).lhs, object_only),
@@ -3826,6 +3883,13 @@ pub const Printer = struct {
         // `.comma` so a top-level sequence wraps (`x = (a, b)`).
         if (v.init != hir_mod.none_node_id) {
             try self.write(" = ");
+            const lower_using_init = self.options.lower_using and (v.is_using or v.is_await_using) and self.current_using_env != null;
+            if (lower_using_init) {
+                const env_id = self.current_using_env.?;
+                var env_buf: [64]u8 = undefined;
+                const env_prefix = std.fmt.bufPrint(&env_buf, "globalThis.__home_addDisposable(__home_env_{d}, ", .{env_id}) catch unreachable;
+                try self.write(env_prefix);
+            }
             if (self.resolveConstEnumAccess(v.init) == null) {
                 try self.mapAt(self.hir.spanOf(v.init).start);
             }
@@ -3842,6 +3906,9 @@ pub const Printer = struct {
                 try self.printSoundInt32Expr(v.init);
             } else {
                 try self.printExpr(v.init, .comma);
+            }
+            if (lower_using_init) {
+                try self.write(if (v.is_await_using) ", true)" else ", false)");
             }
             try self.mapAt(self.hir.spanOf(v.init).end);
         }
@@ -4067,9 +4134,60 @@ pub const Printer = struct {
         }
         self.depth += 1;
         if (fn_body_scope) try self.pushTempScope();
-        for (stmts) |stmt| {
+        const prev_using_env = self.current_using_env;
+        self.current_using_env = null;
+        defer self.current_using_env = prev_using_env;
+        var has_using = false;
+        var has_await_using = false;
+        if (self.options.lower_using) {
+            for (stmts) |stmt| {
+                const sk = self.hir.kindOf(stmt);
+                if (sk == .var_decl or sk == .let_decl or sk == .const_decl) {
+                    const vd = hir_mod.varDeclOf(self.hir, stmt);
+                    if (vd.is_using or vd.is_await_using) {
+                        has_using = true;
+                        if (vd.is_await_using) has_await_using = true;
+                    }
+                }
+            }
+        }
+        if (has_using) {
+            const env_id = self.using_env_counter;
+            self.using_env_counter += 1;
+            var ubuf: [160]u8 = undefined;
             try self.write(self.options.newline);
-            try self.printStatement(stmt);
+            try self.indent();
+            try self.write(std.fmt.bufPrint(&ubuf, "const __home_env_{d} = {{ stack: [], error: void 0, hasError: false }};", .{env_id}) catch unreachable);
+            try self.write(self.options.newline);
+            try self.indent();
+            try self.write("try {");
+            self.depth += 1;
+            self.current_using_env = env_id;
+            for (stmts) |stmt| {
+                try self.write(self.options.newline);
+                try self.printStatement(stmt);
+            }
+            self.current_using_env = null;
+            self.depth -= 1;
+            try self.writeNewlineIndent();
+            try self.write(std.fmt.bufPrint(&ubuf, "}} catch (__home_e_{d}) {{ __home_env_{d}.error = __home_e_{d}; __home_env_{d}.hasError = true; }} finally {{", .{ env_id, env_id, env_id, env_id }) catch unreachable);
+            self.depth += 1;
+            try self.writeNewlineIndent();
+            if (has_await_using) {
+                try self.write(std.fmt.bufPrint(&ubuf, "const __home_r_{d} = globalThis.__home_disposeResources(__home_env_{d});", .{ env_id, env_id }) catch unreachable);
+                try self.writeNewlineIndent();
+                try self.write(std.fmt.bufPrint(&ubuf, "if (__home_r_{d}) await __home_r_{d};", .{ env_id, env_id }) catch unreachable);
+            } else {
+                try self.write(std.fmt.bufPrint(&ubuf, "globalThis.__home_disposeResources(__home_env_{d});", .{env_id}) catch unreachable);
+            }
+            self.depth -= 1;
+            try self.writeNewlineIndent();
+            try self.write("}");
+        } else {
+            for (stmts) |stmt| {
+                try self.write(self.options.newline);
+                try self.printStatement(stmt);
+            }
         }
         if (fn_body_scope) try self.popTempScopeAtBlockTop();
         self.depth -= 1;
@@ -4211,6 +4329,9 @@ pub const Printer = struct {
     }
 
     fn printNonIndentStatement(self: *Printer, node: NodeId) anyerror!void {
+        if (self.recursion_depth >= MAX_RECURSION_DEPTH) return error.NestingTooDeep;
+        self.recursion_depth += 1;
+        defer self.recursion_depth -= 1;
         const kind = self.hir.kindOf(node);
         switch (kind) {
             .if_stmt => try self.printIf(node),
@@ -4495,6 +4616,56 @@ pub const Printer = struct {
             return;
         }
         const kw = if (self.hir.kindOf(node) == .for_in_stmt) "in" else "of";
+        const target_kind = self.hir.kindOf(p.target);
+        if (self.options.lower_using and self.hir.kindOf(node) == .for_of_stmt and
+            (target_kind == .var_decl or target_kind == .let_decl or target_kind == .const_decl))
+        {
+            const tv = hir_mod.varDeclOf(self.hir, p.target);
+            if (tv.is_using or tv.is_await_using) {
+                const env_id = self.using_env_counter;
+                self.using_env_counter += 1;
+                var ubuf: [192]u8 = undefined;
+                if (p.is_await) {
+                    try self.write("for await (const ");
+                } else {
+                    try self.write("for (const ");
+                }
+                try self.write(std.fmt.bufPrint(&ubuf, "__home_u_{d} of ", .{env_id}) catch unreachable);
+                try self.printExpr(p.source, .assign);
+                try self.write(") {");
+                self.depth += 1;
+                try self.writeNewlineIndent();
+                try self.write(std.fmt.bufPrint(&ubuf, "const __home_env_{d} = {{ stack: [], error: void 0, hasError: false }};", .{env_id}) catch unreachable);
+                try self.writeNewlineIndent();
+                try self.write("try {");
+                self.depth += 1;
+                try self.writeNewlineIndent();
+                try self.write("const ");
+                if (tv.name != hir_mod.none_node_id) try self.printBindingName(tv.name);
+                try self.write(std.fmt.bufPrint(&ubuf, " = globalThis.__home_addDisposable(__home_env_{d}, __home_u_{d}, {s});", .{ env_id, env_id, if (tv.is_await_using) "true" else "false" }) catch unreachable);
+                try self.writeNewlineIndent();
+                try self.printNonIndentStatement(p.body);
+                self.depth -= 1;
+                try self.writeNewlineIndent();
+                try self.write(std.fmt.bufPrint(&ubuf, "}} catch (__home_e_{d}) {{ __home_env_{d}.error = __home_e_{d}; __home_env_{d}.hasError = true; }} finally {{", .{ env_id, env_id, env_id, env_id }) catch unreachable);
+                self.depth += 1;
+                try self.writeNewlineIndent();
+                if (tv.is_await_using) {
+                    try self.write(std.fmt.bufPrint(&ubuf, "const __home_r_{d} = globalThis.__home_disposeResources(__home_env_{d});", .{ env_id, env_id }) catch unreachable);
+                    try self.writeNewlineIndent();
+                    try self.write(std.fmt.bufPrint(&ubuf, "if (__home_r_{d}) await __home_r_{d};", .{ env_id, env_id }) catch unreachable);
+                } else {
+                    try self.write(std.fmt.bufPrint(&ubuf, "globalThis.__home_disposeResources(__home_env_{d});", .{env_id}) catch unreachable);
+                }
+                self.depth -= 1;
+                try self.writeNewlineIndent();
+                try self.write("}");
+                self.depth -= 1;
+                try self.writeNewlineIndent();
+                try self.write("}");
+                return;
+            }
+        }
         if (self.hir.kindOf(node) == .for_of_stmt and p.is_await) {
             try self.write("for await (");
         } else {
@@ -13030,6 +13201,9 @@ pub const Printer = struct {
     /// conditional / assignment / unary) consult `level` to decide whether
     /// to wrap themselves in parentheses, mirroring Bun's `printExpr`.
     fn printExpr(self: *Printer, node: NodeId, level: Level) anyerror!void {
+        if (self.recursion_depth >= MAX_RECURSION_DEPTH) return error.NestingTooDeep;
+        self.recursion_depth += 1;
+        defer self.recursion_depth -= 1;
         const kind = self.hir.kindOf(node);
         // `forbid_call` only propagates down the `new`-target call spine
         // (member/element object, call callee, and erased TS assertions). Any
@@ -13074,7 +13248,13 @@ pub const Printer = struct {
                 const b = hir_mod.literalBigIntOf(self.hir, node);
                 const digits = self.interner.get(b.digits);
                 if (self.options.es_target.supportsNativeBigInt()) {
-                    try self.write(digits);
+                    if (self.options.es_target.supportsNumericSeparators()) {
+                        try self.write(digits);
+                    } else {
+                        for (digits) |ch| {
+                            if (ch != '_') try self.write(&[_]u8{ch});
+                        }
+                    }
                     try self.write("n");
                 } else {
                     // Below ES2020 there is no BigInt literal syntax.
@@ -13279,15 +13459,52 @@ pub const Printer = struct {
     }
 
     fn writeEscapedJsDoubleQuoted(self: *Printer, text: []const u8) !void {
-        for (text) |c| {
+        var i: usize = 0;
+        while (i < text.len) {
+            const c = text[i];
+            if (c >= 0x80) {
+                const seq_len = std.unicode.utf8ByteSequenceLength(c) catch {
+                    try self.write(text[i .. i + 1]);
+                    i += 1;
+                    continue;
+                };
+                if (i + seq_len <= text.len) {
+                    if (std.unicode.wtf8Decode(text[i .. i + seq_len])) |cp| {
+                        if (cp == 0x2028 or cp == 0x2029 or (cp >= 0xD800 and cp <= 0xDFFF)) {
+                            var ubuf: [6]u8 = undefined;
+                            const esc = std.fmt.bufPrint(&ubuf, "\\u{X:0>4}", .{cp}) catch unreachable;
+                            try self.write(esc);
+                        } else {
+                            try self.write(text[i .. i + seq_len]);
+                        }
+                        i += seq_len;
+                        continue;
+                    } else |_| {}
+                }
+                try self.write(text[i .. i + 1]);
+                i += 1;
+                continue;
+            }
             switch (c) {
                 '\\' => try self.write("\\\\"),
                 '"' => try self.write("\\\""),
                 '\n' => try self.write("\\n"),
                 '\r' => try self.write("\\r"),
                 '\t' => try self.write("\\t"),
-                else => try self.write(&[_]u8{c}),
+                0x08 => try self.write("\\b"),
+                0x0B => try self.write("\\v"),
+                0x0C => try self.write("\\f"),
+                else => {
+                    if (c < 0x20) {
+                        var ubuf: [6]u8 = undefined;
+                        const esc = std.fmt.bufPrint(&ubuf, "\\u{X:0>4}", .{@as(u16, c)}) catch unreachable;
+                        try self.write(esc);
+                    } else {
+                        try self.write(&[_]u8{c});
+                    }
+                },
             }
+            i += 1;
         }
     }
 
@@ -13350,16 +13567,21 @@ pub const Printer = struct {
             return;
         };
         const start = @min(@as(usize, self.hir.spanOf(node).start), src.len);
-        var line: u32 = 1;
-        var col: u32 = 1;
-        for (src[0..start]) |c| {
-            if (c == '\n') {
-                line += 1;
-                col = 1;
-            } else if (c != '\r') {
-                col += 1;
+        try self.ensureSrcLineStarts(src);
+        const starts = self.src_line_starts.items;
+        var lo: usize = 0;
+        var hi: usize = starts.len;
+        while (lo + 1 < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (starts[mid] <= start) {
+                lo = mid;
+            } else {
+                hi = mid;
             }
         }
+        const line: u32 = @as(u32, @intCast(lo)) + 1;
+        const line_start: usize = if (starts.len > 0) starts[lo] else 0;
+        const col: u32 = 1 + utf16CodeUnits(src[line_start..start]);
         var buf: [96]u8 = undefined;
         const formatted = std.fmt.bufPrint(&buf, "{{ fileName: _jsxFileName, lineNumber: {d}, columnNumber: {d} }}", .{ line, col }) catch unreachable;
         try self.write(formatted);
@@ -13773,8 +13995,8 @@ pub const Printer = struct {
             }
         }
         const v = hir_mod.literalNumberOf(self.hir, node);
-        var buf: [32]u8 = undefined;
-        const fmt = std.fmt.bufPrint(&buf, "{d}", .{v}) catch "NaN";
+        var buf: [64]u8 = undefined;
+        const fmt = number_literal.format(&buf, v) catch "NaN";
         try self.write(fmt);
     }
 
@@ -13843,6 +14065,7 @@ pub const Printer = struct {
         // the sides flip. Comma is non-associative — both sides at e-1.
         var left_level = e_level.sub(1);
         var right_level = e_level.sub(1);
+        var wrap_neg_const_enum_lhs = false;
         if (p.op == .pow) {
             left_level = e_level;
             // `**` cannot directly contain a unary expression on its left:
@@ -13850,12 +14073,20 @@ pub const Printer = struct {
             // the left operand to `.call` for unary/await/signed-number
             // left operands; Home models a signed number as a unary.)
             const lhs_unwrapped = self.unwrapErasedExpr(p.lhs);
-            if (self.hir.kindOf(lhs_unwrapped) == .unary_op or self.hir.kindOf(lhs_unwrapped) == .await_expr) left_level = .call;
+            if (self.hir.kindOf(lhs_unwrapped) == .unary_op or self.hir.kindOf(lhs_unwrapped) == .await_expr) {
+                left_level = .call;
+            } else if (self.resolveConstEnumAccess(lhs_unwrapped)) |resolved| {
+                if (resolved.value == .number and resolved.value.number < 0) {
+                    wrap_neg_const_enum_lhs = true;
+                }
+            }
         } else if (p.op != .comma) {
             right_level = e_level;
         }
 
+        if (wrap_neg_const_enum_lhs) try self.write("(");
         try self.printExpr(p.lhs, left_level);
+        if (wrap_neg_const_enum_lhs) try self.write(")");
         if (p.op == .comma) {
             try self.write(", ");
         } else {
@@ -13968,6 +14199,22 @@ pub const Printer = struct {
     /// emission followed by `.` would be parsed as a decimal point (`1.toString()`).
     fn isDecimalIntegerLiteral(self: *const Printer, node: NodeId) bool {
         const cur = self.unwrapErasedExpr(node);
+        if (self.resolveConstEnumAccess(cur)) |resolved| {
+            if (resolved.value == .number) {
+                const n = resolved.value.number;
+                if (n < 0) return true; // `(-1).toString()` avoids unary `-` precedence inversion
+                if (self.options.remove_comments or
+                    std.mem.indexOf(u8, resolved.enum_name, "*/") != null or
+                    std.mem.indexOf(u8, resolved.member_name, "*/") != null)
+                {
+                    var nbuf: [64]u8 = undefined;
+                    const formatted = formatConstEnumNumber(&nbuf, n);
+                    return formatted.len > 0 and formatted[0] >= '0' and formatted[0] <= '9' and
+                        std.mem.indexOfAny(u8, formatted, ".eE") == null;
+                }
+            }
+            return false;
+        }
         if (self.hir.kindOf(cur) != .literal_number) return false;
         if (self.source) |src| {
             const sp = self.hir.spanOf(cur);
@@ -14084,7 +14331,7 @@ pub const Printer = struct {
             try self.write(" = ");
             try self.write(t);
             try self.write(".");
-            try self.printExpression(op.key);
+            try self.printRawIdentifier(op.key);
         }
         try self.write(", ");
         try self.write(t);
@@ -14657,27 +14904,15 @@ pub const Printer = struct {
                 }
             }
         }
-        // Optional call `f?.(args)`. Below ES2020, downlevel to
-        // `(f === null || f === void 0 ? void 0 : f(args))` (re-evaluating
-        // the callee, matching printMember's `?.` downlevel style); at
-        // ES2020+ preserve the native `?.()` form.
+        if (!self.options.es_target.supportsNullishAndOptional() and self.hasOptionalChainLink(node)) {
+            if (wrap_call) try self.write("(");
+            try self.printDownlevelOptionalChain(node);
+            if (wrap_call) try self.write(")");
+            return;
+        }
+        // Optional call `f?.(args)` at ES2020+ preserves the native `?.()` form.
         if (p.optional) {
             const args = hir_mod.callArgs(self.hir, node);
-            if (!self.options.es_target.supportsNullishAndOptional()) {
-                try self.write("(");
-                try self.printExpression(p.callee);
-                try self.write(" === null || ");
-                try self.printExpression(p.callee);
-                try self.write(" === void 0 ? void 0 : ");
-                try self.printExpression(p.callee);
-                try self.write("(");
-                for (args, 0..) |a, i| {
-                    if (i > 0) try self.write(", ");
-                    try self.printExpression(a);
-                }
-                try self.write("))");
-                return;
-            }
             if (self.liveNamedCallee(p.callee)) |binding| {
                 try self.write("(0, ");
                 try self.writeLiveImportRef(binding);
@@ -14996,32 +15231,10 @@ pub const Printer = struct {
                 return;
             }
         }
-        // Downlevel `obj?.x` to `(obj === null || obj === void 0 ? void 0 : obj.x)`
-        // when targeting below ES2020.
-        if (p.optional and !self.options.es_target.supportsNullishAndOptional()) {
-            try self.write("(");
-            if (self.isSimplePureExpr(p.object)) {
-                try self.printExpr(p.object, .equals);
-                try self.write(" === null || ");
-                try self.printExpr(p.object, .equals);
-                try self.write(" === void 0 ? void 0 : ");
-                try self.printExpr(p.object, .postfix);
-            } else {
-                var tbuf: [16]u8 = undefined;
-                const tmp = self.allocTemp(&tbuf);
-                try self.write(tmp);
-                try self.write(" = ");
-                try self.printExpr(p.object, .comma);
-                try self.write(", ");
-                try self.write(tmp);
-                try self.write(" === null || ");
-                try self.write(tmp);
-                try self.write(" === void 0 ? void 0 : ");
-                try self.write(tmp);
-            }
-            try self.write(".");
-            try self.write(self.interner.get(p.name));
-            try self.write(")");
+        // Downlevel optional-chain spines (`a?.b`, `a?.b.c`, `a?.b()`, `a?.b[0]`, `a?.b?.c`)
+        // when targeting below ES2020 so non-optional tails short-circuit cleanly.
+        if (!self.options.es_target.supportsNullishAndOptional() and self.hasOptionalChainLink(node)) {
+            try self.printDownlevelOptionalChain(node);
             return;
         }
         // The member target binds at `.postfix`, so a looser object (binary,
@@ -15041,36 +15254,377 @@ pub const Printer = struct {
         try self.write(prop_name);
     }
 
+    const OptionalChainStep = struct {
+        node: NodeId,
+        optional: bool,
+        kind: enum { member, element, call },
+    };
+
+    const OptionalChainBase = union(enum) {
+        expr: NodeId,
+        temp: []const u8,
+        /// Already-checked receiver (either pure expr or temp) plus the trailing
+        /// property lookup preceding an optional call (`recv.m?.(args)`).
+        prop_call_target: struct {
+            recv_is_temp: bool,
+            recv_temp: []const u8,
+            recv_node: NodeId,
+            prop_step: OptionalChainStep,
+        },
+    };
+
+    fn hasOptionalChainLink(self: *const Printer, node: NodeId) bool {
+        var cur = node;
+        var guard: usize = 0;
+        while (cur != hir_mod.none_node_id and guard < 256) : (guard += 1) {
+            switch (self.hir.kindOf(cur)) {
+                .member_access => {
+                    const m = hir_mod.memberOf(self.hir, cur);
+                    if (m.optional) return true;
+                    cur = m.object;
+                },
+                .element_access => {
+                    const e = hir_mod.elementOf(self.hir, cur);
+                    if (e.optional) return true;
+                    cur = e.object;
+                },
+                .call_expr => {
+                    const c = hir_mod.callOf(self.hir, cur);
+                    if (c.is_tagged_template) return false;
+                    if (c.is_instantiation) {
+                        cur = c.callee;
+                        continue;
+                    }
+                    if (c.optional) return true;
+                    cur = c.callee;
+                },
+                .non_null_expr => cur = hir_mod.asExpressionOf(self.hir, cur).expr,
+                else => return false,
+            }
+        }
+        return false;
+    }
+
+    fn emitOptionalChainSuffix(self: *Printer, step: OptionalChainStep) anyerror!void {
+        switch (step.kind) {
+            .member => {
+                const m = hir_mod.memberOf(self.hir, step.node);
+                try self.write(".");
+                try self.write(self.interner.get(m.name));
+            },
+            .element => {
+                const e = hir_mod.elementOf(self.hir, step.node);
+                try self.write("[");
+                try self.printExpression(e.index);
+                try self.write("]");
+            },
+            .call => {
+                const args = hir_mod.callArgs(self.hir, step.node);
+                try self.write("(");
+                for (args, 0..) |a, i| {
+                    if (i > 0) try self.write(", ");
+                    try self.printExpr(a, .comma);
+                }
+                try self.write(")");
+            },
+        }
+    }
+
+    fn emitOptionalChainCallWithThis(
+        self: *Printer,
+        call_node: NodeId,
+        recv_is_temp: bool,
+        recv_temp: []const u8,
+        recv_node: NodeId,
+    ) anyerror!void {
+        const args = hir_mod.callArgs(self.hir, call_node);
+        try self.write(".call(");
+        if (recv_is_temp) {
+            try self.write(recv_temp);
+        } else {
+            try self.printExpr(recv_node, .comma);
+        }
+        for (args) |a| {
+            try self.write(", ");
+            try self.printExpr(a, .comma);
+        }
+        try self.write(")");
+    }
+
+    fn emitOptionalChainFrom(self: *Printer, base: OptionalChainBase, steps: []const OptionalChainStep) anyerror!void {
+        // `steps[0]` is always an optional link (`?.`, `?.[`, or `?.(`).
+        const first = steps[0];
+        // Find the next optional link in `steps[1..]`, if any.
+        var next_opt: usize = 1;
+        while (next_opt < steps.len and !steps[next_opt].optional) : (next_opt += 1) {}
+
+        // If `first` is an optional call on a property/element lookup (`obj.m?.(x)`),
+        // preserve `this` binding via `fn.call(obj, x)` without double-evaluating `obj`.
+        if (first.kind == .call) {
+            if (base == .prop_call_target) {
+                const pct = base.prop_call_target;
+                var fn_tbuf: [16]u8 = undefined;
+                const fn_tmp = self.allocTemp(&fn_tbuf);
+                var recv_tbuf: [16]u8 = undefined;
+                var recv_is_temp = pct.recv_is_temp;
+                var recv_temp = pct.recv_temp;
+                try self.write("(");
+                try self.write(fn_tmp);
+                try self.write(" = ");
+                if (!recv_is_temp and !self.isSimplePureExpr(pct.recv_node)) {
+                    recv_temp = self.allocTemp(&recv_tbuf);
+                    recv_is_temp = true;
+                    try self.write("(");
+                    try self.write(recv_temp);
+                    try self.write(" = ");
+                    try self.printExpr(pct.recv_node, .comma);
+                    try self.write(")");
+                } else if (recv_is_temp) {
+                    try self.write(recv_temp);
+                } else {
+                    try self.printExpr(pct.recv_node, .postfix);
+                }
+                try self.emitOptionalChainSuffix(pct.prop_step);
+                try self.write(") === null || ");
+                try self.write(fn_tmp);
+                try self.write(" === void 0 ? void 0 : ");
+                try self.emitOptionalChainTail(fn_tmp, first, true, recv_is_temp, recv_temp, pct.recv_node, steps[1..], next_opt);
+                return;
+            }
+            if (base == .expr) {
+                const unwrapped_base = self.unwrapErasedExpr(base.expr);
+                const bk = self.hir.kindOf(unwrapped_base);
+                if (bk == .member_access or bk == .element_access) {
+                    const obj_node = if (bk == .member_access)
+                        hir_mod.memberOf(self.hir, unwrapped_base).object
+                    else
+                        hir_mod.elementOf(self.hir, unwrapped_base).object;
+                    const prop_step: OptionalChainStep = .{
+                        .node = unwrapped_base,
+                        .optional = false,
+                        .kind = if (bk == .member_access) .member else .element,
+                    };
+                    try self.emitOptionalChainFrom(.{ .prop_call_target = .{
+                        .recv_is_temp = false,
+                        .recv_temp = "",
+                        .recv_node = obj_node,
+                        .prop_step = prop_step,
+                    } }, steps);
+                    return;
+                }
+            }
+        }
+
+        // Standard optional check on `base` (either pure repeated expression or temp binding).
+        var tbuf: [16]u8 = undefined;
+        var bound_is_temp = false;
+        var bound_temp: []const u8 = "";
+        var bound_node: NodeId = hir_mod.none_node_id;
+        switch (base) {
+            .temp => |t| {
+                bound_is_temp = true;
+                bound_temp = t;
+                try self.write(t);
+                try self.write(" === null || ");
+                try self.write(t);
+                try self.write(" === void 0 ? void 0 : ");
+            },
+            .expr => |expr_node| {
+                if (self.isSimplePureExpr(expr_node)) {
+                    bound_node = expr_node;
+                    try self.printExpr(expr_node, .equals);
+                    try self.write(" === null || ");
+                    try self.printExpr(expr_node, .equals);
+                    try self.write(" === void 0 ? void 0 : ");
+                } else {
+                    const tmp = self.allocTemp(&tbuf);
+                    bound_is_temp = true;
+                    bound_temp = tmp;
+                    try self.write("(");
+                    try self.write(tmp);
+                    try self.write(" = ");
+                    try self.printExpr(expr_node, .comma);
+                    try self.write(") === null || ");
+                    try self.write(tmp);
+                    try self.write(" === void 0 ? void 0 : ");
+                }
+            },
+            .prop_call_target => |pct| {
+                const tmp = self.allocTemp(&tbuf);
+                bound_is_temp = true;
+                bound_temp = tmp;
+                try self.write("(");
+                try self.write(tmp);
+                try self.write(" = ");
+                if (pct.recv_is_temp) {
+                    try self.write(pct.recv_temp);
+                } else {
+                    try self.printExpr(pct.recv_node, .postfix);
+                }
+                try self.emitOptionalChainSuffix(pct.prop_step);
+                try self.write(") === null || ");
+                try self.write(tmp);
+                try self.write(" === void 0 ? void 0 : ");
+            },
+        }
+        try self.emitOptionalChainTail(
+            bound_temp,
+            first,
+            false,
+            bound_is_temp,
+            bound_temp,
+            bound_node,
+            steps[1..],
+            next_opt,
+        );
+    }
+
+    fn emitOptionalChainTail(
+        self: *Printer,
+        callee_temp: []const u8,
+        first: OptionalChainStep,
+        first_uses_call_this: bool,
+        base_is_temp: bool,
+        base_temp: []const u8,
+        base_node: NodeId,
+        rest: []const OptionalChainStep,
+        next_opt_in_full: usize,
+    ) anyerror!void {
+        // `non_opt_len` = number of non-optional steps in `rest` before the next `?.` (or end).
+        const non_opt_len = next_opt_in_full - 1;
+        if (non_opt_len == rest.len) {
+            // Final segment: emit `base` + `first` + all remaining non-optional steps directly!
+            if (first_uses_call_this) {
+                try self.write(callee_temp);
+                try self.emitOptionalChainCallWithThis(first.node, base_is_temp, base_temp, base_node);
+            } else {
+                if (base_is_temp) {
+                    try self.write(base_temp);
+                } else {
+                    const wrap_int_lit = first.kind == .member and self.isDecimalIntegerLiteral(base_node);
+                    if (wrap_int_lit) try self.write("(");
+                    try self.printExpr(base_node, .postfix);
+                    if (wrap_int_lit) try self.write(")");
+                }
+                try self.emitOptionalChainSuffix(first);
+            }
+            for (rest) |s| try self.emitOptionalChainSuffix(s);
+            return;
+        }
+
+        // Another optional link exists at `rest[non_opt_len]`.
+        const upcoming = rest[non_opt_len];
+        const remaining = rest[non_opt_len..];
+
+        // Case 1: `a?.b?.(x)` — `non_opt_len == 0`, `upcoming` is `.call`, and `first` is `.member`/`.element`!
+        // `base` is ALREADY evaluated (temp or pure), and `first` is the property lookup!
+        if (non_opt_len == 0 and upcoming.kind == .call and (first.kind == .member or first.kind == .element)) {
+            try self.emitOptionalChainFrom(.{ .prop_call_target = .{
+                .recv_is_temp = base_is_temp,
+                .recv_temp = base_temp,
+                .recv_node = base_node,
+                .prop_step = first,
+            } }, remaining);
+            return;
+        }
+
+        // Case 2: `a?.b.c?.(x)` — `non_opt_len >= 1`, `upcoming` is `.call`, and `rest[non_opt_len - 1]` is `.member`/`.element`!
+        // Evaluate receiver (`base` + `first` + `rest[0 .. non_opt_len - 1]`) into a temp, then pass as `prop_call_target`!
+        if (non_opt_len >= 1 and upcoming.kind == .call and (rest[non_opt_len - 1].kind == .member or rest[non_opt_len - 1].kind == .element)) {
+            var recv_tbuf: [16]u8 = undefined;
+            const recv_tmp = self.allocTemp(&recv_tbuf);
+            var fn_tbuf: [16]u8 = undefined;
+            const fn_tmp = self.allocTemp(&fn_tbuf);
+            try self.write("(");
+            try self.write(fn_tmp);
+            try self.write(" = (");
+            try self.write(recv_tmp);
+            try self.write(" = ");
+            if (first_uses_call_this) {
+                try self.write(callee_temp);
+                try self.emitOptionalChainCallWithThis(first.node, base_is_temp, base_temp, base_node);
+            } else {
+                if (base_is_temp) try self.write(base_temp) else try self.printExpr(base_node, .postfix);
+                try self.emitOptionalChainSuffix(first);
+            }
+            for (rest[0 .. non_opt_len - 1]) |s| try self.emitOptionalChainSuffix(s);
+            try self.write(")");
+            try self.emitOptionalChainSuffix(rest[non_opt_len - 1]);
+            try self.write(") === null || ");
+            try self.write(fn_tmp);
+            try self.write(" === void 0 ? void 0 : ");
+            var next2: usize = 1;
+            while (next2 < remaining.len and !remaining[next2].optional) : (next2 += 1) {}
+            try self.emitOptionalChainTail(fn_tmp, upcoming, true, true, recv_tmp, hir_mod.none_node_id, remaining[1..], next2);
+            return;
+        }
+
+        // General case: bind intermediate value (`base` + `first` + `rest[0..non_opt_len]`) into a temp and continue!
+        var mid_tbuf: [16]u8 = undefined;
+        const mid_tmp = self.allocTemp(&mid_tbuf);
+        try self.write("(");
+        try self.write(mid_tmp);
+        try self.write(" = ");
+        if (first_uses_call_this) {
+            try self.write(callee_temp);
+            try self.emitOptionalChainCallWithThis(first.node, base_is_temp, base_temp, base_node);
+        } else {
+            if (base_is_temp) try self.write(base_temp) else try self.printExpr(base_node, .postfix);
+            try self.emitOptionalChainSuffix(first);
+        }
+        for (rest[0..non_opt_len]) |s| try self.emitOptionalChainSuffix(s);
+        try self.write(") === null || ");
+        try self.write(mid_tmp);
+        try self.write(" === void 0 ? void 0 : ");
+        var next2: usize = 1;
+        while (next2 < remaining.len and !remaining[next2].optional) : (next2 += 1) {}
+        try self.emitOptionalChainTail(mid_tmp, upcoming, false, true, mid_tmp, hir_mod.none_node_id, remaining[1..], next2);
+    }
+
+    fn printDownlevelOptionalChain(self: *Printer, node: NodeId) anyerror!void {
+        var steps: std.ArrayListUnmanaged(OptionalChainStep) = .empty;
+        defer steps.deinit(self.gpa);
+
+        var cur = node;
+        while (cur != hir_mod.none_node_id and self.hasOptionalChainLink(cur)) {
+            switch (self.hir.kindOf(cur)) {
+                .member_access => {
+                    const m = hir_mod.memberOf(self.hir, cur);
+                    try steps.append(self.gpa, .{ .node = cur, .optional = m.optional, .kind = .member });
+                    cur = m.object;
+                },
+                .element_access => {
+                    const e = hir_mod.elementOf(self.hir, cur);
+                    try steps.append(self.gpa, .{ .node = cur, .optional = e.optional, .kind = .element });
+                    cur = e.object;
+                },
+                .call_expr => {
+                    const c = hir_mod.callOf(self.hir, cur);
+                    if (c.is_instantiation) {
+                        cur = c.callee;
+                        continue;
+                    }
+                    try steps.append(self.gpa, .{ .node = cur, .optional = c.optional, .kind = .call });
+                    cur = c.callee;
+                },
+                .non_null_expr => cur = hir_mod.asExpressionOf(self.hir, cur).expr,
+                else => break,
+            }
+        }
+        std.mem.reverse(OptionalChainStep, steps.items);
+        try self.write("(");
+        try self.emitOptionalChainFrom(.{ .expr = cur }, steps.items);
+        try self.write(")");
+    }
+
     fn printElement(self: *Printer, node: NodeId) !void {
         if (self.resolveConstEnumAccess(node)) |resolved| {
             try self.emitInlinedConstEnumAccess(node, resolved);
             return;
         }
         const p = hir_mod.elementOf(self.hir, node);
-        if (p.optional and !self.options.es_target.supportsNullishAndOptional()) {
-            try self.write("(");
-            if (self.isSimplePureExpr(p.object)) {
-                try self.printExpr(p.object, .equals);
-                try self.write(" === null || ");
-                try self.printExpr(p.object, .equals);
-                try self.write(" === void 0 ? void 0 : ");
-                try self.printExpr(p.object, .postfix);
-            } else {
-                var tbuf: [16]u8 = undefined;
-                const tmp = self.allocTemp(&tbuf);
-                try self.write(tmp);
-                try self.write(" = ");
-                try self.printExpr(p.object, .comma);
-                try self.write(", ");
-                try self.write(tmp);
-                try self.write(" === null || ");
-                try self.write(tmp);
-                try self.write(" === void 0 ? void 0 : ");
-                try self.write(tmp);
-            }
-            try self.write("[");
-            try self.printExpression(p.index);
-            try self.write("])");
+        if (!self.options.es_target.supportsNullishAndOptional() and self.hasOptionalChainLink(node)) {
+            try self.printDownlevelOptionalChain(node);
             return;
         }
         // Element target binds at `.postfix` like member access; the index

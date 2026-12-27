@@ -158,13 +158,13 @@ export fn home_tsc_transpile_cjs(
         .is_tsx = tsx,
         .jsx_option_present = tsx,
         .allow_top_level_await = true,
-        .emit = .{ .module_kind = .commonjs },
+        .emit = .{ .module_kind = .commonjs, .lower_using = true },
     }) catch return 1;
     defer {
         compilation.deinit();
         c_alloc.destroy(compilation);
     }
-    const emitted = ts_driver.emitPreparedSource(compilation, .{ .module_kind = .commonjs }) catch return 1;
+    const emitted = ts_driver.emitPreparedSource(compilation, .{ .module_kind = .commonjs, .lower_using = true }) catch return 1;
     out_ptr.* = emitted.ptr;
     out_len.* = emitted.len;
     return 0;
@@ -173,7 +173,10 @@ export fn home_tsc_transpile_cjs(
 fn hasTopLevelAwait(hir: *const hir_mod.Hir) bool {
     for (hir.kinds.items, 0..) |kind, index| {
         const node: hir_mod.NodeId = @intCast(index);
-        if (kind != .await_expr and !(kind == .for_of_stmt and hir_mod.forInOf(hir, node).is_await)) continue;
+        const is_top_await_node = kind == .await_expr or
+            (kind == .for_of_stmt and hir_mod.forInOf(hir, node).is_await) or
+            ((kind == .const_decl or kind == .let_decl or kind == .var_decl) and hir_mod.varDeclOf(hir, node).is_await_using);
+        if (!is_top_await_node) continue;
         var child = node;
         var parent = hir.parentOf(child);
         var in_function = false;
@@ -277,7 +280,7 @@ export fn home_tsc_transpile_module(
         .is_tsx = is_tsx,
         .jsx_option_present = is_tsx,
         .importer_path = path,
-        .emit = .{ .module_kind = .commonjs },
+        .emit = .{ .module_kind = .commonjs, .lower_using = true },
     };
     var compilation = ts_driver.prepareSource(c_alloc, source, options) catch return 1;
     defer {
@@ -438,7 +441,7 @@ export fn home_tsc_transpile_esm_source_ex(
         .bind_only = true,
         .no_resolve = true,
         .no_lib = true,
-        .emit = .{ .module_kind = .esm, .es_target = .esnext },
+        .emit = .{ .module_kind = .esm, .es_target = .esnext, .lower_using = true },
     };
     const compilation = ts_driver.prepareSource(c_alloc, src_ptr[0..src_len], options) catch |err| {
         const msg = c_alloc.dupe(u8, @errorName(err)) catch return 2;
@@ -599,7 +602,7 @@ export fn home_tsc_transpile_bundle_module(
         .is_tsx = tsx,
         .jsx_option_present = tsx,
         .importer_path = path,
-        .emit = .{ .module_kind = .commonjs },
+        .emit = .{ .module_kind = .commonjs, .lower_using = true },
     };
     var compilation = ts_driver.prepareSource(c_alloc, source, options) catch |err| {
         if (c_alloc.dupe(u8, @errorName(err))) |msg| {

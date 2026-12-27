@@ -3913,5 +3913,62 @@
       installNetDgram(builtins);
     }
   }
+  if (typeof globalThis.__home_addDisposable !== 'function') {
+    globalThis.__home_addDisposable = function __home_addDisposable(env, value, isAsync) {
+      if (value !== null && value !== undefined) {
+        if (typeof value !== 'object' && typeof value !== 'function') {
+          throw new TypeError('Object expected to be assigned to "using" declaration');
+        }
+        let dispose;
+        if (isAsync) {
+          const asyncSym = Symbol.asyncDispose || Symbol.for('Symbol.asyncDispose');
+          dispose = value[asyncSym];
+        }
+        if (dispose === undefined || dispose === null) {
+          const syncSym = Symbol.dispose || Symbol.for('Symbol.dispose');
+          dispose = value[syncSym];
+          if (isAsync && typeof dispose === 'function') {
+            const syncFn = dispose;
+            dispose = function() {
+              try { return Promise.resolve(syncFn.call(this)); }
+              catch (e) { return Promise.reject(e); }
+            };
+          }
+        }
+        if (typeof dispose !== 'function') {
+          throw new TypeError('Object not disposable');
+        }
+        env.stack.push({ value, dispose, async: Boolean(isAsync) });
+      } else if (isAsync) {
+        env.stack.push({ value: undefined, dispose: undefined, async: true });
+      }
+      return value;
+    };
+    globalThis.__home_disposeResources = function __home_disposeResources(env) {
+      function fail(e) {
+        env.error = env.hasError
+          ? (typeof globalThis.SuppressedError === 'function'
+            ? new globalThis.SuppressedError(e, env.error, 'An error was suppressed during disposal.')
+            : Object.assign(new Error('An error was suppressed during disposal.'), { name: 'SuppressedError', error: e, suppressed: env.error }))
+          : e;
+        env.hasError = true;
+      }
+      function next() {
+        while (env.stack.length > 0) {
+          const rec = env.stack.pop();
+          try {
+            const res = rec.dispose && rec.dispose.call(rec.value);
+            if (rec.async) {
+              return Promise.resolve(res).then(next, (e) => { fail(e); return next(); });
+            }
+          } catch (e) {
+            fail(e);
+          }
+        }
+        if (env.hasError) throw env.error;
+      }
+      return next();
+    };
+  }
   globalThis.__home_tool_builtins = builtins;
 })();
