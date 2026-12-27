@@ -28745,5 +28745,108 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
   }
 
+  // ---- Wave F128: node:url fileURLToPath / pathToFileURL / fileURLToPathBuffer { windows } support ----
+  if (builtins.url && typeof builtins.url.fileURLToPath === 'function' && typeof builtins.url.pathToFileURL === 'function') {
+    const urlMod = builtins.url;
+    const origFileURLToPath = urlMod.fileURLToPath;
+    const origPathToFileURL = urlMod.pathToFileURL;
+    const encodeUrlPath = (str) => {
+      let encoded = '';
+      for (const ch of str) {
+        const cp = ch.codePointAt(0);
+        if (cp > 0x7e) encoded += encodeURIComponent(ch);
+        else if (cp <= 0x20 || '"#%<>?[\\]^`{|}~'.includes(ch)) {
+          encoded += '%' + cp.toString(16).toUpperCase().padStart(2, '0');
+        } else {
+          encoded += ch;
+        }
+      }
+      return encoded;
+    };
+    const validateWinOpt = (options) => {
+      if (options === undefined) return undefined;
+      if (options === null || typeof options !== 'object') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+      }
+      if (options.windows !== undefined && typeof options.windows !== 'boolean') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.windows" property must be of type boolean.', TypeError);
+      }
+      return options.windows;
+    };
+    const fileURLToPathCompat = function fileURLToPath(pathInput, options) {
+      const winFlag = validateWinOpt(options);
+      const isWin = winFlag !== undefined ? winFlag : (globalThis.process && globalThis.process.platform === 'win32');
+      if (!isWin) {
+        return origFileURLToPath.call(this, pathInput);
+      }
+      let u;
+      if (typeof pathInput === 'string') {
+        u = new URL(pathInput);
+      } else if (pathInput instanceof URL) {
+        u = pathInput;
+      } else {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "path" argument must be of type string or an instance of URL.', TypeError);
+      }
+      if (u.protocol !== 'file:') {
+        throw nodeErr('ERR_INVALID_URL_SCHEME', 'The URL must be of scheme file', TypeError);
+      }
+      const pathname = u.pathname;
+      if (/%2f|%5c/i.test(pathname)) {
+        throw nodeErr('ERR_INVALID_FILE_URL_PATH', 'File URL path must not include encoded \\ or / characters', TypeError);
+      }
+      let decoded;
+      try { decoded = decodeURIComponent(pathname); } catch {
+        throw nodeErr('ERR_INVALID_FILE_URL_PATH', 'File URL path contains invalid percent-encoding', TypeError);
+      }
+      const winPath = decoded.replace(/\//g, '\\');
+      if (u.hostname) {
+        const host = typeof urlMod.domainToUnicode === 'function' ? urlMod.domainToUnicode(u.hostname) : u.hostname;
+        return `\\\\${host}${winPath}`;
+      }
+      if (!/^\\[a-zA-Z]:/.test(winPath)) {
+        throw nodeErr('ERR_INVALID_FILE_URL_PATH', 'File URL path must be absolute', TypeError);
+      }
+      return winPath.slice(1);
+    };
+    const pathToFileURLCompat = function pathToFileURL(filepath, options) {
+      const winFlag = validateWinOpt(options);
+      const isWin = winFlag !== undefined ? winFlag : (globalThis.process && globalThis.process.platform === 'win32');
+      if (!isWin) {
+        return origPathToFileURL.call(this, filepath);
+      }
+      if (typeof filepath !== 'string') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "path" argument must be of type string.', TypeError);
+      }
+      const winPathApi = builtins.path && builtins.path.win32;
+      let resolved = winPathApi && typeof winPathApi.resolve === 'function' ? winPathApi.resolve(filepath) : filepath;
+      if ((filepath.endsWith('\\') || filepath.endsWith('/')) && !resolved.endsWith('\\')) resolved += '\\';
+      // UNC path \\host\share\...
+      if (resolved.startsWith('\\\\')) {
+        const rest = resolved.slice(2);
+        const slashIdx = rest.indexOf('\\');
+        if (slashIdx <= 0) {
+          throw nodeErr('ERR_INVALID_ARG_VALUE', 'The argument "path" must be a valid UNC path.', TypeError);
+        }
+        const host = rest.slice(0, slashIdx);
+        const tail = rest.slice(slashIdx).replace(/\\/g, '/');
+        const out = new URL(`file://${host}${encodeUrlPath(tail)}`);
+        return out;
+      }
+      const normalized = '/' + resolved.replace(/\\/g, '/');
+      return new URL('file://' + encodeUrlPath(normalized));
+    };
+    const fileURLToPathBufferCompat = function fileURLToPathBuffer(pathInput, options) {
+      return Buffer.from(fileURLToPathCompat.call(this, pathInput, options), 'utf8');
+    };
+    urlMod.fileURLToPath = fileURLToPathCompat;
+    urlMod.pathToFileURL = pathToFileURLCompat;
+    urlMod.fileURLToPathBuffer = fileURLToPathBufferCompat;
+    if (builtins['node:url'] && builtins['node:url'] !== urlMod) {
+      builtins['node:url'].fileURLToPath = fileURLToPathCompat;
+      builtins['node:url'].pathToFileURL = pathToFileURLCompat;
+      builtins['node:url'].fileURLToPathBuffer = fileURLToPathBufferCompat;
+    }
+  }
+
   // Done.
 };

@@ -1061,6 +1061,11 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         throw err;
       }
       const c2 = str.charCodeAt(++i);
+      if (c2 < 0xdc00 || c2 > 0xdfff) {
+        const err = new URIError('URI malformed');
+        err.code = 'ERR_INVALID_URI';
+        throw err;
+      }
       const cp = 0x10000 + (((c - 0xd800) << 10) + (c2 & 0x3ff));
       out += qsHexTable[0xf0 | (cp >> 18)] +
         qsHexTable[0x80 | ((cp >> 12) & 0x3f)] +
@@ -1143,8 +1148,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   function qsStringify(obj, sep, eq, options) {
     if (obj === null || typeof obj !== 'object') return '';
     const encode = (options && typeof options.encodeURIComponent === 'function') ? options.encodeURIComponent : qsEscape;
-    const s = (sep === undefined || sep === null) ? '&' : String(sep);
-    const e = (eq === undefined || eq === null) ? '=' : String(eq);
+    const s = (sep === undefined || sep === null || sep === '') ? '&' : String(sep);
+    const e = (eq === undefined || eq === null || eq === '') ? '=' : String(eq);
     const pairs = [];
     for (const key of Object.keys(obj)) {
       const val = obj[key];
