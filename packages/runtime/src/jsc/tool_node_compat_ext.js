@@ -24462,7 +24462,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.stream = stream;
         this.socket = stream.session.socket;
         this._statusCode = 200;
-        this.statusMessage = '';
         this.headersSent = false;
         this.writableEnded = false;
         this.destroyed = false;
@@ -24471,6 +24470,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._trailers = null;
         this._finishEmitted = false;
         stream.on('close', () => this.emit('close'));
+      }
+      get statusMessage() {
+        if (!Http2ServerResponse._warnedStatusMessage && globalThis.process && typeof globalThis.process.emitWarning === 'function') {
+          Http2ServerResponse._warnedStatusMessage = true;
+          globalThis.process.emitWarning('Status message is not supported by HTTP/2 (RFC7540 8.1.2.4)', 'UnsupportedWarning');
+        }
+        return '';
+      }
+      set statusMessage(_v) {
+        if (!Http2ServerResponse._warnedStatusMessage && globalThis.process && typeof globalThis.process.emitWarning === 'function') {
+          Http2ServerResponse._warnedStatusMessage = true;
+          globalThis.process.emitWarning('Status message is not supported by HTTP/2 (RFC7540 8.1.2.4)', 'UnsupportedWarning');
+        }
       }
       get statusCode() { return this._statusCode; }
       set statusCode(val) {
@@ -24619,7 +24631,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
       }
       setTimeout(msecs, cb) {
-        this.stream.setTimeout(msecs, cb);
+        if (this.writableEnded || this.destroyed || this.stream.closed || this.stream.destroyed) return this;
+        if (typeof cb === 'function') this.once('timeout', cb);
+        this.stream.setTimeout(msecs, () => {
+          if (!this.writableEnded && !this.destroyed) this.emit('timeout');
+        });
         return this;
       }
       flushHeaders() {
