@@ -2407,20 +2407,21 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
     const origCompare = Buffer.compare;
     Buffer.compare = function compare(a, b) {
-      if (!(a instanceof Uint8Array)) throw nodeErr('ERR_INVALID_ARG_TYPE', `The "buf1" argument must be of type Buffer or Uint8Array.${fmtReceived(a)}`, TypeError);
-      if (!(b instanceof Uint8Array)) throw nodeErr('ERR_INVALID_ARG_TYPE', `The "buf2" argument must be of type Buffer or Uint8Array.${fmtReceived(b)}`, TypeError);
+      if (!ArrayBuffer.isView(a) || !(a instanceof Uint8Array)) throw nodeErr('ERR_INVALID_ARG_TYPE', `The "buf1" argument must be of type Buffer or Uint8Array.${fmtReceived(a)}`, TypeError);
+      if (!ArrayBuffer.isView(b) || !(b instanceof Uint8Array)) throw nodeErr('ERR_INVALID_ARG_TYPE', `The "buf2" argument must be of type Buffer or Uint8Array.${fmtReceived(b)}`, TypeError);
       return origCompare(a, b);
     };
     const origEquals = Buffer.prototype.equals;
     Buffer.prototype.equals = function equals(other) {
-      if (!(other instanceof Uint8Array)) throw nodeErr('ERR_INVALID_ARG_TYPE', `The "otherBuffer" argument must be of type Buffer or Uint8Array.${fmtReceived(other)}`, TypeError);
+      if (!ArrayBuffer.isView(this) || !(this instanceof Uint8Array)) throw nodeErr('ERR_INVALID_ARG_TYPE', `The "this" argument must be an instance of Buffer or Uint8Array.${fmtReceived(this)}`, TypeError);
+      if (!ArrayBuffer.isView(other) || !(other instanceof Uint8Array)) throw nodeErr('ERR_INVALID_ARG_TYPE', `The "otherBuffer" argument must be of type Buffer or Uint8Array.${fmtReceived(other)}`, TypeError);
       return origEquals.call(this, other);
     };
     const origConcat = Buffer.concat;
     Buffer.concat = function concat(list, totalLength) {
       if (!Array.isArray(list)) throw nodeErr('ERR_INVALID_ARG_TYPE', `The "list" argument must be of type Array.${fmtReceived(list)}`, TypeError);
       for (let i = 0; i < list.length; i++) {
-        if (!(list[i] instanceof Uint8Array)) throw nodeErr('ERR_INVALID_ARG_TYPE', `The "list[${i}]" argument must be of type Buffer or Uint8Array.${fmtReceived(list[i])}`, TypeError);
+        if (!ArrayBuffer.isView(list[i]) || !(list[i] instanceof Uint8Array)) throw nodeErr('ERR_INVALID_ARG_TYPE', `The "list[${i}]" argument must be of type Buffer or Uint8Array.${fmtReceived(list[i])}`, TypeError);
       }
       if (totalLength !== undefined) {
         if (typeof totalLength !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "totalLength" argument must be of type number.${fmtReceived(totalLength)}`, TypeError);

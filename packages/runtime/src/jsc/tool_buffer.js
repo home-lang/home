@@ -1120,9 +1120,7 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
       ['ucs2', 'utf16le'], ['hex', 'hex'], ['base64', 'base64'], ['base64url', 'base64url'],
     ]) {
       Buffer.prototype[prefix + 'Write'] = function(string, offset, length) {
-        if (offset === undefined) return this.write(string, 0, this.length, enc);
-        if (length === undefined) return this.write(string, offset, this.length - offset, enc);
-        return this.write(string, offset, length, enc);
+        return writeEncodedDirect(this, string, offset, length, enc);
       };
       Buffer.prototype[prefix + 'Slice'] = function(start, end) {
         return this.toString(enc, start, end);
