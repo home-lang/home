@@ -257,6 +257,9 @@ pub const Type = union(enum) {
             /// initialization. Defaults to false so existing call sites that
             /// initialize fields positionally / by-name remain compatible.
             readonly: bool = false,
+            /// True if this field declares a default initializer in its struct
+            /// definition and may be omitted from struct literals.
+            has_default: bool = false,
         };
     };
 
@@ -633,7 +636,17 @@ pub const Type = union(enum) {
     /// - &mut T is subtype of &T (mutable ref to immutable ref)
     /// - Covariance for return types, contravariance for parameters
     /// - Structural subtyping for structs (all fields must match)
+    const SubtypePair = struct {
+        sub_name: []const u8,
+        super_name: []const u8,
+    };
+
     pub fn isSubtype(self: Type, supertype: Type) bool {
+        var visited: [32]SubtypePair = undefined;
+        return self.isSubtypeRec(supertype, &visited, 0);
+    }
+
+    fn isSubtypeRec(self: Type, supertype: Type, visited: *[32]SubtypePair, depth: usize) bool {
         // Equal types are always subtypes
         if (self.equals(supertype)) return true;
 
@@ -643,9 +656,12 @@ pub const Type = union(enum) {
         // Everything is subtype of Unknown (top type)
         if (supertype == .Unknown) return true;
 
-        // T is subtype of T? (value can be assigned to optional) - check before switch
+        // T is subtype of T? and Sub? is subtype of Super? (covariant Optional)
         if (std.meta.activeTag(supertype) == .Optional) {
-            return self.equals(supertype.Optional.*);
+            if (std.meta.activeTag(self) == .Optional) {
+                return self.Optional.isSubtypeRec(supertype.Optional.*, visited, depth);
+            }
+            return self.isSubtypeRec(supertype.Optional.*, visited, depth);
         }
 
         // Mutable reference is subtype of immutable reference. Array views
@@ -660,7 +676,7 @@ pub const Type = union(enum) {
                     typeIsSubtype,
                 );
             }
-            return self.MutableReference.equals(supertype.Reference.*);
+            return self.MutableReference.isSubtypeRec(supertype.Reference.*, visited, depth);
         }
 
         // Immutable references are covariant. Keep the special case explicit
@@ -675,6 +691,7 @@ pub const Type = union(enum) {
                     typeIsSubtype,
                 );
             }
+            return self.Reference.isSubtypeRec(supertype.Reference.*, visited, depth);
         }
 
         // Function subtyping (covariant return, contravariant params)
@@ -690,13 +707,13 @@ pub const Type = union(enum) {
             if (f1.requires_unsafe and !f2.requires_unsafe) return false;
 
             // Return type must be covariant (subtype)
-            if (!f1.return_type.isSubtype(f2.return_type.*)) return false;
+            if (!f1.return_type.isSubtypeRec(f2.return_type.*, visited, depth)) return false;
 
             // Parameters must be contravariant (supertype)
             if (f1.params.len != f2.params.len) return false;
             for (f1.params, f2.params) |p1, p2| {
                 // Note: contravariance - p2 must be subtype of p1
-                if (!p2.isSubtype(p1)) return false;
+                if (!p2.isSubtypeRec(p1, visited, depth)) return false;
             }
             return true;
         }
@@ -704,7 +721,7 @@ pub const Type = union(enum) {
         // Futures are covariant in their resolved value: a Future<Sub> can
         // be used where Future<Super> is expected, but never as Super itself.
         if (std.meta.activeTag(self) == .Future and std.meta.activeTag(supertype) == .Future) {
-            return self.Future.isSubtype(supertype.Future.*);
+            return self.Future.isSubtypeRec(supertype.Future.*, visited, depth);
         }
 
         // Arrays are mutable values, so their element type is invariant.
@@ -720,17 +737,35 @@ pub const Type = union(enum) {
             );
         }
 
-        // Struct subtyping (all fields must be subtypes)
+        // Struct subtyping (all fields must be subtypes, preserving readonly,
+        // with cycle detection and nominal matching for empty structs).
         if (std.meta.activeTag(self) == .Struct and std.meta.activeTag(supertype) == .Struct) {
             const s1 = self.Struct;
             const s2 = supertype.Struct;
+
+            // Empty structs are nominal marker types, never universal supertypes.
+            if (s2.fields.len == 0) {
+                return std.mem.eql(u8, s1.name, s2.name);
+            }
+
+            // Coinductive cycle guard for recursive structs.
+            for (visited[0..depth]) |pair| {
+                if (std.mem.eql(u8, pair.sub_name, s1.name) and std.mem.eql(u8, pair.super_name, s2.name)) {
+                    return true;
+                }
+            }
+            if (depth >= visited.len) {
+                return std.mem.eql(u8, s1.name, s2.name);
+            }
+            visited[depth] = .{ .sub_name = s1.name, .super_name = s2.name };
 
             // Subtype struct must have at least all fields of supertype
             for (s2.fields) |super_field| {
                 var found = false;
                 for (s1.fields) |sub_field| {
                     if (std.mem.eql(u8, sub_field.name, super_field.name)) {
-                        if (!sub_field.type.isSubtype(super_field.type)) return false;
+                        if (sub_field.readonly and !super_field.readonly) return false;
+                        if (!sub_field.type.isSubtypeRec(super_field.type, visited, depth + 1)) return false;
                         found = true;
                         break;
                     }
@@ -747,7 +782,7 @@ pub const Type = union(enum) {
             .I16 => supertype == .I32 or supertype == .I64 or supertype == .I128 or supertype == .Int,
             .I32 => supertype == .I64 or supertype == .I128 or supertype == .Int,
             .I64 => supertype == .I128 or supertype == .Int,
-            .Int => supertype == .I64, // Int resolves to I64
+            .Int => supertype == .I64 or supertype == .I128, // Int resolves to I64
 
             // Unsigned integer subtyping
             .U8 => supertype == .U16 or supertype == .U32 or supertype == .U64 or supertype == .U128,
@@ -1123,14 +1158,34 @@ pub const TypeChecker = struct {
         return checker;
     }
 
+    fn freeErrorInfo(self: *TypeChecker, err_info: TypeErrorInfo) void {
+        self.allocator.free(err_info.message);
+        if (err_info.expected) |expected| self.allocator.free(expected);
+        if (err_info.actual) |actual| self.allocator.free(actual);
+        if (err_info.suggestion) |suggestion| self.allocator.free(suggestion);
+        if (err_info.context) |context| self.allocator.free(context);
+    }
+
+    fn allocType(self: *TypeChecker, value: Type) TypeError!*Type {
+        const ptr = try self.allocator.create(Type);
+        errdefer self.allocator.destroy(ptr);
+        ptr.* = value;
+        try self.allocated_types.append(self.allocator, ptr);
+        return ptr;
+    }
+
+    fn allocTypeSlice(self: *TypeChecker, values: []const Type) TypeError![]Type {
+        const slice = try self.allocator.alloc(Type, values.len);
+        errdefer self.allocator.free(slice);
+        @memcpy(slice, values);
+        try self.allocated_slices.append(self.allocator, slice);
+        return slice;
+    }
+
     pub fn deinit(self: *TypeChecker) void {
         self.env.deinit();
         for (self.errors.items) |err_info| {
-            self.allocator.free(err_info.message);
-            if (err_info.expected) |expected| self.allocator.free(expected);
-            if (err_info.actual) |actual| self.allocator.free(actual);
-            if (err_info.suggestion) |suggestion| self.allocator.free(suggestion);
-            if (err_info.context) |context| self.allocator.free(context);
+            self.freeErrorInfo(err_info);
         }
         self.errors.deinit(self.allocator);
 
@@ -1301,6 +1356,7 @@ pub const TypeChecker = struct {
                         try fields.append(self.allocator, .{
                             .name = field.name,
                             .type = field_type,
+                            .has_default = field.default_value != null,
                         });
                     }
                     const fields_slice = try fields.toOwnedSlice(self.allocator);
@@ -1438,8 +1494,7 @@ pub const TypeChecker = struct {
                                 if (err == error.OutOfMemory) return err;
                                 // Discard speculative Pass-1 errors; Pass 2 reports them once with full diagnostics.
                                 while (self.errors.items.len > err_count_before) {
-                                    const popped = self.errors.pop().?;
-                                    self.allocator.free(popped.message);
+                                    self.freeErrorInfo(self.errors.pop().?);
                                 }
                                 break :blk Type.Unknown;
                             };
@@ -1504,10 +1559,7 @@ pub const TypeChecker = struct {
 
     fn registerBuiltins(self: *TypeChecker) !void {
         // Create static Void type for return types
-        const void_type = try self.allocator.create(Type);
-        errdefer self.allocator.destroy(void_type);
-        void_type.* = Type.Void;
-        try self.allocated_types.append(self.allocator, void_type);
+        const void_type = try self.allocType(Type.Void);
 
         // Output builtins are variadic, but every argument is still inferred
         // at the call site so diagnostics inside those expressions are not
@@ -1522,10 +1574,7 @@ pub const TypeChecker = struct {
         try self.env.define("println", output_type);
 
         // assert: fn(bool) -> void
-        const assert_params = try self.allocator.alloc(Type, 1);
-        errdefer self.allocator.free(assert_params);
-        try self.allocated_slices.append(self.allocator, assert_params);
-        assert_params[0] = Type.Bool;
+        const assert_params = try self.allocTypeSlice(&.{Type.Bool});
         const assert_type = Type{
             .Function = .{
                 .params = assert_params,
@@ -1537,15 +1586,9 @@ pub const TypeChecker = struct {
         // panic: fn(string) -> never. `never` is the bottom type, so a panic
         // expression may occupy any value-producing branch while still
         // requiring its diagnostic message to be a string.
-        const never_type = try self.allocator.create(Type);
-        errdefer self.allocator.destroy(never_type);
-        never_type.* = Type.Never;
-        try self.allocated_types.append(self.allocator, never_type);
+        const never_type = try self.allocType(Type.Never);
 
-        const panic_params = try self.allocator.alloc(Type, 1);
-        errdefer self.allocator.free(panic_params);
-        try self.allocated_slices.append(self.allocator, panic_params);
-        panic_params[0] = Type.String;
+        const panic_params = try self.allocTypeSlice(&.{Type.String});
         const panic_type = Type{
             .Function = .{
                 .params = panic_params,
@@ -1565,20 +1608,8 @@ pub const TypeChecker = struct {
         required_params: usize,
         ret_type: Type,
     ) !void {
-        const params = try self.allocator.alloc(Type, param_slice.len);
-        var params_tracked = false;
-        errdefer if (!params_tracked) self.allocator.free(params);
-        @memcpy(params, param_slice);
-
-        const ret_ptr = try self.allocator.create(Type);
-        var ret_tracked = false;
-        errdefer if (!ret_tracked) self.allocator.destroy(ret_ptr);
-        ret_ptr.* = ret_type;
-
-        try self.allocated_types.append(self.allocator, ret_ptr);
-        ret_tracked = true;
-        try self.allocated_slices.append(self.allocator, params);
-        params_tracked = true;
+        const params = try self.allocTypeSlice(param_slice);
+        const ret_ptr = try self.allocType(ret_type);
 
         try self.env.define(name, Type{
             .Function = .{
@@ -1598,10 +1629,7 @@ pub const TypeChecker = struct {
         };
         var name_buf: [64]u8 = undefined;
         for (widths) |w| {
-            const elem_ptr = try self.allocator.create(Type);
-            errdefer self.allocator.destroy(elem_ptr);
-            elem_ptr.* = w.elem;
-            try self.allocated_types.append(self.allocator, elem_ptr);
+            const elem_ptr = try self.allocType(w.elem);
             const ptr_ty = Type{ .Reference = elem_ptr };
 
             try self.registerAtomicBuiltin(
@@ -1824,7 +1852,13 @@ pub const TypeChecker = struct {
         self.uninitialized_vars.clearRetainingCapacity();
         self.pointer_aliases.clearRetainingCapacity();
         self.ownership_tracker.enterScope();
+        var ownership_scope_active = true;
+        defer if (ownership_scope_active) self.ownership_tracker.exitScope();
         try self.drop_safety_tracker.enterScope();
+        var drop_scope_exited = false;
+        defer if (!drop_scope_exited) {
+            self.drop_safety_tracker.exitScope(fn_decl.node.loc) catch {};
+        };
 
         const previous_unsafe_depth = self.unsafe_depth;
         if (fn_decl.is_unsafe) self.unsafe_depth += 1;
@@ -1841,8 +1875,11 @@ pub const TypeChecker = struct {
         defer self.current_function_return_type = previous_return_type;
 
         const saved_env_ptr = try self.allocator.create(TypeEnvironment);
+        var env_installed = false;
+        errdefer if (!env_installed) self.allocator.destroy(saved_env_ptr);
         saved_env_ptr.* = self.env;
         var func_env = TypeEnvironment.init(self.allocator);
+        errdefer if (!env_installed) func_env.deinit();
         func_env.parent = saved_env_ptr;
 
         for (fn_decl.params) |param| {
@@ -1860,11 +1897,15 @@ pub const TypeChecker = struct {
         }
 
         self.env = func_env;
+        env_installed = true;
         defer {
             self.env.deinit();
             self.env = saved_env_ptr.*;
             self.allocator.destroy(saved_env_ptr);
-            self.ownership_tracker.exitScope();
+            if (ownership_scope_active) {
+                ownership_scope_active = false;
+                self.ownership_tracker.exitScope();
+            }
         }
 
         try self.checkFunctionContracts(fn_decl);
@@ -1875,6 +1916,7 @@ pub const TypeChecker = struct {
                 if (err != error.TypeMismatch and err != error.UndefinedVariable) return err;
             };
         }
+        drop_scope_exited = true;
         try self.drop_safety_tracker.exitScope(fn_decl.node.loc);
     }
 
@@ -2026,14 +2068,121 @@ pub const TypeChecker = struct {
                             try self.addError(msg, loc);
                         }
                     }
+                } else {
+                    // Check method / indirect callee for `requires_unsafe`.
+                    const callee_ty = self.inferExpression(call.callee) catch |err| blk: {
+                        if (err == error.OutOfMemory) return err;
+                        break :blk Type.Unknown;
+                    };
+                    if (callee_ty == .Function and callee_ty.Function.requires_unsafe) {
+                        const msg = try std.fmt.allocPrint(
+                            self.allocator,
+                            "Contract '{s}' must be pure: cannot call unsafe or extern function",
+                            .{clause_kind},
+                        );
+                        defer self.allocator.free(msg);
+                        try self.addError(msg, loc);
+                    }
                 }
                 try self.checkContractPurity(call.callee, clause_kind, loc);
                 for (call.args) |arg| try self.checkContractPurity(arg, clause_kind, loc);
                 for (call.named_args) |named_arg| try self.checkContractPurity(named_arg.value, clause_kind, loc);
             },
             .StaticCallExpr => |scall| {
+                if (self.env.get(scall.type_name)) |owner_ty| {
+                    const methods: []const Type.StructType.Field = switch (owner_ty) {
+                        .Struct => |s| s.methods,
+                        .Enum => |e| e.methods,
+                        else => &.{},
+                    };
+                    for (methods) |m| {
+                        if (std.mem.eql(u8, m.name, scall.method_name) and m.type == .Function and m.type.Function.requires_unsafe) {
+                            const msg = try std.fmt.allocPrint(
+                                self.allocator,
+                                "Contract '{s}' must be pure: cannot call unsafe or extern method '{s}.{s}'",
+                                .{ clause_kind, scall.type_name, scall.method_name },
+                            );
+                            defer self.allocator.free(msg);
+                            try self.addError(msg, loc);
+                            break;
+                        }
+                    }
+                }
                 for (scall.args) |arg| try self.checkContractPurity(arg, clause_kind, loc);
                 for (scall.named_args) |named_arg| try self.checkContractPurity(named_arg.value, clause_kind, loc);
+            },
+            .ReflectExpr => |reflect| {
+                switch (reflect.kind) {
+                    .MemSet, .MemCpy, .PtrFromInt, .PtrCast => {
+                        const msg = try std.fmt.allocPrint(
+                            self.allocator,
+                            "Contract '{s}' must be pure: unsafe/mutating reflection builtin '{s}' is not allowed",
+                            .{ clause_kind, @tagName(reflect.kind) },
+                        );
+                        defer self.allocator.free(msg);
+                        try self.addError(msg, loc);
+                    },
+                    else => {
+                        try self.checkContractPurity(reflect.target, clause_kind, loc);
+                        if (reflect.second_arg) |a| try self.checkContractPurity(a, clause_kind, loc);
+                        if (reflect.third_arg) |ea| try self.checkContractPurity(ea, clause_kind, loc);
+                    },
+                }
+            },
+            .ClosureExpr => |closure| {
+                switch (closure.body) {
+                    .Expression => |body_expr| try self.checkContractPurity(body_expr, clause_kind, loc),
+                    .Block => |body_block| {
+                        if (body_block.is_unsafe) {
+                            const msg = try std.fmt.allocPrint(
+                                self.allocator,
+                                "Contract '{s}' must be pure: unsafe closure block is not allowed",
+                                .{clause_kind},
+                            );
+                            defer self.allocator.free(msg);
+                            try self.addError(msg, body_block.node.loc);
+                        } else {
+                            for (body_block.statements) |s| {
+                                switch (s) {
+                                    .ExprStmt => |inner| try self.checkContractPurity(inner, clause_kind, loc),
+                                    .ReturnStmt => |ret| if (ret.value) |v| try self.checkContractPurity(v, clause_kind, loc),
+                                    .LetDecl => |decl| if (decl.value) |v| try self.checkContractPurity(v, clause_kind, loc),
+                                    else => {
+                                        const msg = try std.fmt.allocPrint(
+                                            self.allocator,
+                                            "Contract '{s}' must be pure: statement kind '{s}' is not allowed inside closure",
+                                            .{ clause_kind, @tagName(s) },
+                                        );
+                                        defer self.allocator.free(msg);
+                                        try self.addError(msg, loc);
+                                    },
+                                }
+                            }
+                        }
+                    },
+                }
+            },
+            .ComptimeExpr => |ce| try self.checkContractPurity(ce.expression, clause_kind, loc),
+            .TryExpr => |te| try self.checkContractPurity(te.operand, clause_kind, loc),
+            .InterpolatedString => |is| {
+                for (is.expressions) |*part_expr| try self.checkContractPurity(part_expr, clause_kind, loc);
+            },
+            .ArrayRepeat => |rep| {
+                try self.checkContractPurity(rep.value, clause_kind, loc);
+                if (rep.count_expr) |c| try self.checkContractPurity(c, clause_kind, loc);
+            },
+            .MapLiteral => |ml| {
+                for (ml.entries) |entry| {
+                    try self.checkContractPurity(entry.key, clause_kind, loc);
+                    try self.checkContractPurity(entry.value, clause_kind, loc);
+                }
+            },
+            .SpreadExpr => |sp| try self.checkContractPurity(sp.operand, clause_kind, loc),
+            .TupleStructLiteral => |tsl| {
+                for (tsl.values) |f| try self.checkContractPurity(f, clause_kind, loc);
+            },
+            .AnonymousStruct => |as| {
+                for (as.fields) |f| try self.checkContractPurity(f.value, clause_kind, loc);
             },
             .BinaryExpr => |bin| {
                 try self.checkContractPurity(bin.left, clause_kind, loc);
@@ -2099,7 +2248,24 @@ pub const TypeChecker = struct {
                     try self.checkContractPurity(arm.body, clause_kind, loc);
                 }
             },
-            else => {},
+            .IntegerLiteral,
+            .FloatLiteral,
+            .StringLiteral,
+            .CharLiteral,
+            .BooleanLiteral,
+            .NullLiteral,
+            .Identifier,
+            .GenericTypeExpr,
+            => {},
+            else => {
+                const msg = try std.fmt.allocPrint(
+                    self.allocator,
+                    "Contract '{s}' must be pure: expression kind '{s}' is not allowed",
+                    .{ clause_kind, @tagName(expr.*) },
+                );
+                defer self.allocator.free(msg);
+                try self.addError(msg, loc);
+            },
         }
     }
 
@@ -2132,8 +2298,11 @@ pub const TypeChecker = struct {
             const clause_loc = if (clause.loc.line > 0) clause.loc else clause.condition.getLocation();
 
             const outer_env_ptr = try self.allocator.create(TypeEnvironment);
+            var ensures_env_installed = false;
+            errdefer if (!ensures_env_installed) self.allocator.destroy(outer_env_ptr);
             outer_env_ptr.* = self.env;
             var ensures_env = TypeEnvironment.init(self.allocator);
+            errdefer if (!ensures_env_installed) ensures_env.deinit();
             ensures_env.parent = outer_env_ptr;
 
             if (clause.result_binding) |binding_name| {
@@ -2143,6 +2312,7 @@ pub const TypeChecker = struct {
             }
 
             self.env = ensures_env;
+            ensures_env_installed = true;
             defer {
                 self.env.deinit();
                 self.env = outer_env_ptr.*;
@@ -2230,7 +2400,13 @@ pub const TypeChecker = struct {
         self.uninitialized_vars.clearRetainingCapacity();
         self.pointer_aliases.clearRetainingCapacity();
         self.ownership_tracker.enterScope();
+        var ownership_scope_active = true;
+        defer if (ownership_scope_active) self.ownership_tracker.exitScope();
         try self.drop_safety_tracker.enterScope();
+        var drop_scope_exited = false;
+        defer if (!drop_scope_exited) {
+            self.drop_safety_tracker.exitScope(test_decl.node.loc) catch {};
+        };
 
         const saved_env_ptr = try self.allocator.create(TypeEnvironment);
         saved_env_ptr.* = self.env;
@@ -2241,10 +2417,14 @@ pub const TypeChecker = struct {
             self.env.deinit();
             self.env = saved_env_ptr.*;
             self.allocator.destroy(saved_env_ptr);
-            self.ownership_tracker.exitScope();
+            if (ownership_scope_active) {
+                ownership_scope_active = false;
+                self.ownership_tracker.exitScope();
+            }
         }
 
         try self.checkBlock(test_decl.body);
+        drop_scope_exited = true;
         try self.drop_safety_tracker.exitScope(test_decl.node.loc);
     }
 
@@ -2911,33 +3091,67 @@ pub const TypeChecker = struct {
                 }
             },
             .IfLetStmt => |if_let_stmt| {
-                // Check the value expression
-                _ = try self.inferExpression(if_let_stmt.value);
+                // Check the value expression and derive the unwrapped payload type.
+                const value_type = try self.inferExpression(if_let_stmt.value);
+                const binding_type: Type = blk: {
+                    switch (value_type) {
+                        .Optional => |inner| break :blk inner.*,
+                        .Result => |res| {
+                            if (std.mem.eql(u8, if_let_stmt.pattern, "Err")) {
+                                break :blk res.err_type.*;
+                            }
+                            break :blk res.ok_type.*;
+                        },
+                        .Enum => |e| {
+                            for (e.variants) |v| {
+                                if (std.mem.eql(u8, v.name, if_let_stmt.pattern)) {
+                                    break :blk v.data_type orelse value_type;
+                                }
+                            }
+                            break :blk Type.Unknown;
+                        },
+                        .Union => |u| {
+                            for (u.variants) |v| {
+                                if (std.mem.eql(u8, v.name, if_let_stmt.pattern)) {
+                                    break :blk v.data_type orelse value_type;
+                                }
+                            }
+                            break :blk Type.Unknown;
+                        },
+                        else => break :blk Type.Unknown,
+                    }
+                };
 
                 // Save current env pointer for parent scope lookup
                 const saved_env_ptr = try self.allocator.create(TypeEnvironment);
+                var let_env_installed = false;
+                errdefer if (!let_env_installed) self.allocator.destroy(saved_env_ptr);
                 saved_env_ptr.* = self.env;
 
                 // Create new scope for the binding variable with parent link
                 var let_env = TypeEnvironment.init(self.allocator);
+                errdefer if (!let_env_installed) let_env.deinit();
                 let_env.parent = saved_env_ptr;
 
-                // Define the binding variable if present (assume Int for now)
+                // Define the binding variable with the derived payload type
                 if (if_let_stmt.binding) |binding| {
-                    let_env.define(binding, Type.Int) catch |err| {
-                        let_env.deinit();
-                        self.allocator.destroy(saved_env_ptr);
-                        return err;
-                    };
+                    try let_env.define(binding, binding_type);
                 }
 
                 // Check then block with binding scope (always deinit child env before restoring)
                 self.env = let_env;
+                let_env_installed = true;
+                self.ownership_tracker.enterScope();
                 {
                     defer {
+                        self.ownership_tracker.exitScope();
                         self.env.deinit();
                         self.env = saved_env_ptr.*;
                         self.allocator.destroy(saved_env_ptr);
+                    }
+                    if (if_let_stmt.binding) |binding| {
+                        try self.ownership_tracker.define(binding, binding_type, if_let_stmt.node.loc);
+                        try self.null_safety_tracker.setNullability(binding, nullabilityForType(binding_type));
                     }
                     for (if_let_stmt.then_block.statements) |then_stmt| {
                         self.checkStatement(then_stmt) catch |err| {
@@ -2975,6 +3189,11 @@ pub const TypeChecker = struct {
                     return error.TypeMismatch;
                 }
 
+                // A while loop may execute 0 times, so initializations inside the
+                // body cannot clear pre-loop `uninitialized_vars` after the loop.
+                var pre_loop_uninit = try self.uninitialized_vars.clone();
+                defer pre_loop_uninit.deinit();
+
                 // Check body
                 for (while_stmt.body.statements) |body_stmt| {
                     self.checkStatement(body_stmt) catch |err| {
@@ -2995,6 +3214,12 @@ pub const TypeChecker = struct {
                     self.forgetAssignedOverflowRangesInExpr(cexpr);
                 }
                 self.forgetAssignedOverflowRangesInBlock(while_stmt.body);
+
+                self.uninitialized_vars.clearRetainingCapacity();
+                var pre_it = pre_loop_uninit.iterator();
+                while (pre_it.next()) |entry| {
+                    try self.uninitialized_vars.put(entry.key_ptr.*, entry.value_ptr.*);
+                }
             },
             .ForStmt => |for_stmt| {
                 // Invalidate ranges for outer variables mutated inside the loop body
@@ -3003,12 +3228,19 @@ pub const TypeChecker = struct {
                 // Infer the type of the iterable
                 const iterable_type = try self.inferExpression(for_stmt.iterable);
 
+                // A for loop may execute 0 times, so snapshot/restore uninitialized_vars.
+                var pre_loop_uninit = try self.uninitialized_vars.clone();
+                defer pre_loop_uninit.deinit();
+
                 // Save current env pointer for parent scope lookup
                 const saved_env_ptr = try self.allocator.create(TypeEnvironment);
+                var loop_env_installed = false;
+                errdefer if (!loop_env_installed) self.allocator.destroy(saved_env_ptr);
                 saved_env_ptr.* = self.env;
 
                 // Create new scope for loop variable with parent link
                 var loop_env = TypeEnvironment.init(self.allocator);
+                errdefer if (!loop_env_installed) loop_env.deinit();
                 loop_env.parent = saved_env_ptr;
 
                 // Define iterator variable with appropriate type
@@ -3018,14 +3250,11 @@ pub const TypeChecker = struct {
                     iterable_type.Array.element_type.*
                 else
                     Type.Int;
-                loop_env.define(for_stmt.iterator, iterator_type) catch |err| {
-                    loop_env.deinit();
-                    self.allocator.destroy(saved_env_ptr);
-                    return err;
-                };
+                try loop_env.define(for_stmt.iterator, iterator_type);
 
                 // Check body with loop scope (always deinit child env before restoring)
                 self.env = loop_env;
+                loop_env_installed = true;
                 {
                     defer {
                         self.env.deinit();
@@ -3041,6 +3270,12 @@ pub const TypeChecker = struct {
                     }
                 }
                 self.forgetAssignedOverflowRangesInBlock(for_stmt.body);
+
+                self.uninitialized_vars.clearRetainingCapacity();
+                var pre_it = pre_loop_uninit.iterator();
+                while (pre_it.next()) |entry| {
+                    try self.uninitialized_vars.put(entry.key_ptr.*, entry.value_ptr.*);
+                }
             },
             .StructDecl => |struct_decl| {
                 // Build struct type from fields
@@ -3052,6 +3287,7 @@ pub const TypeChecker = struct {
                     try fields.append(self.allocator, .{
                         .name = field.name,
                         .type = field_type,
+                        .has_default = field.default_value != null,
                     });
                 }
 
@@ -3100,6 +3336,24 @@ pub const TypeChecker = struct {
                         .name = method.name,
                         .type = try self.methodTypeFromDecl(method, base_struct_type, true),
                     });
+                }
+                // Preserve any `impl`/`extend` methods merged during Pass 1 so Pass 2
+                // does not clobber them before checking statements that precede the impl block.
+                if (self.env.get(struct_decl.name)) |existing| {
+                    if (existing == .Struct) {
+                        for (existing.Struct.methods) |existing_method| {
+                            var already_present = false;
+                            for (methods.items) |m| {
+                                if (std.mem.eql(u8, m.name, existing_method.name)) {
+                                    already_present = true;
+                                    break;
+                                }
+                            }
+                            if (!already_present) {
+                                try methods.append(self.allocator, existing_method);
+                            }
+                        }
+                    }
                 }
                 const methods_slice = try methods.toOwnedSlice(self.allocator);
                 try self.env.trackAllocation(methods_slice);
@@ -3217,7 +3471,7 @@ pub const TypeChecker = struct {
                     if (!case_clause.is_default) {
                         for (case_clause.patterns) |pattern| {
                             const pattern_type = try self.inferExpression(pattern);
-                            if (!patternCoercesToSwitchValue(pattern, pattern_type, value_type)) {
+                            if (!self.patternCoercesToSwitchValue(pattern, pattern_type, value_type)) {
                                 try self.addError(
                                     "Case pattern type must match switch value type",
                                     case_clause.node.loc,
@@ -3584,16 +3838,22 @@ pub const TypeChecker = struct {
                 continue;
             }
 
+            const self_type_name: ?[]const u8 = switch (impl_decl.for_type.*) {
+                .Named => |n| n,
+                .Generic => |g| g.base,
+                else => null,
+            };
+
             var matches = true;
             for (method.params, trait_method.params) |impl_param, trait_param| {
-                if (!traitTypeMatchesName(trait_param.type_expr, impl_param.type_name)) {
+                if (!traitTypeMatchesName(trait_param.type_expr, impl_param.type_name, self_type_name)) {
                     matches = false;
                     break;
                 }
             }
             const impl_return = method.return_type orelse "void";
             if (trait_method.return_type) |trait_return| {
-                matches = matches and traitTypeMatchesName(trait_return, impl_return);
+                matches = matches and traitTypeMatchesName(trait_return, impl_return, self_type_name);
             } else {
                 matches = matches and std.mem.eql(u8, impl_return, "void");
             }
@@ -3612,21 +3872,21 @@ pub const TypeChecker = struct {
         }
     }
 
-    fn traitTypeMatchesName(type_expr: *const ast.TypeExpr, name: []const u8) bool {
+    fn traitTypeMatchesName(type_expr: *const ast.TypeExpr, name: []const u8, self_type_name: ?[]const u8) bool {
         return switch (type_expr.*) {
             .Named => |expected| std.mem.eql(u8, expected, name),
-            .SelfType => std.mem.eql(u8, name, "Self"),
+            .SelfType => std.mem.eql(u8, name, "Self") or (if (self_type_name) |sn| std.mem.eql(u8, name, sn) else false),
             .Reference => |reference| blk: {
                 const prefix = if (reference.is_mut) "&mut " else "&";
                 if (!std.mem.startsWith(u8, name, prefix)) break :blk false;
-                break :blk traitTypeMatchesName(reference.inner, name[prefix.len..]);
+                break :blk traitTypeMatchesName(reference.inner, name[prefix.len..], self_type_name);
             },
             .Pointer => |pointer| blk: {
                 const prefix = if (pointer.is_mut) "*mut " else "*";
                 if (!std.mem.startsWith(u8, name, prefix)) break :blk false;
-                break :blk traitTypeMatchesName(pointer.inner, name[prefix.len..]);
+                break :blk traitTypeMatchesName(pointer.inner, name[prefix.len..], self_type_name);
             },
-            .Nullable => |inner| name.len > 1 and name[0] == '?' and traitTypeMatchesName(inner, name[1..]),
+            .Nullable => |inner| name.len > 1 and name[0] == '?' and traitTypeMatchesName(inner, name[1..], self_type_name),
             else => false,
         };
     }
@@ -3638,8 +3898,7 @@ pub const TypeChecker = struct {
     /// Check mode: Verify that an expression has the expected type
     fn checkExpression(self: *TypeChecker, expr: *const ast.Expr, expected: Type) TypeError!void {
         if (isUndefinedLiteral(expr)) return;
-        // First synthesize the actual type
-        const actual = try self.synthesizeExpression(expr);
+        const actual = try self.inferExpressionWithHint(expr, expected);
         try self.checkExpressionAgainst(expr, expected, actual);
     }
 
@@ -3690,11 +3949,11 @@ pub const TypeChecker = struct {
             if (isFloatType(expected)) {
                 return;
             }
-            // Integer literal `0` is valid as a null pointer for *T
-            // (matches Home's existing kernel convention). Any other
-            // integer value would be suspicious in a pointer init.
+            // Integer literal `0` is valid as a null raw pointer `*T` only in
+            // kernel mode or inside an explicit `unsafe` block; safe `&T`/`&mut T`
+            // references must never be forged from `0`.
             if (expr.IntegerLiteral.value == 0) {
-                if (expected == .Reference or expected == .MutableReference) {
+                if ((self.kernel_mode or self.unsafe_depth > 0) and self.isRawPointerType(expected)) {
                     return;
                 }
             }
@@ -3737,12 +3996,11 @@ pub const TypeChecker = struct {
             }
         }
 
-        // Special case: string literals coerce to `*u8`, `[*]u8`, or
-        // any other pointer-like type that kernel code uses for
-        // C-style string storage.
+        // Special case: string literals coerce to raw pointers (`*u8`, `[*]u8`)
+        // or u64/i64 addresses only in kernel mode or inside `unsafe`.
         if (expr.* == .StringLiteral) {
-            if (expected == .Reference or expected == .MutableReference or
-                expected == .U64 or expected == .I64)
+            if ((self.kernel_mode or self.unsafe_depth > 0) and
+                (self.isRawPointerType(expected) or expected == .U64 or expected == .I64))
             {
                 return;
             }
@@ -3762,7 +4020,7 @@ pub const TypeChecker = struct {
         }
 
         // Compare actual type with expected type
-        if (!actual.equals(expected) and !canCoerce(actual, expected)) {
+        if (!actual.equals(expected) and !self.canCoerce(actual, expected)) {
             try self.addTypeMismatchError(expected, actual, expr.getLocation());
             return error.TypeMismatch;
         }
@@ -3829,6 +4087,7 @@ pub const TypeChecker = struct {
     /// Closes the home #20 regression where strict type-equality broke
     /// otherwise valid kernel switches.
     fn patternCoercesToSwitchValue(
+        self: *const TypeChecker,
         pattern: *const ast.Expr,
         pattern_type: Type,
         value_type: Type,
@@ -3883,7 +4142,7 @@ pub const TypeChecker = struct {
         }
 
         // Fallback: existing coercion rules (subtyping, etc.).
-        return canCoerce(pattern_type, value_type);
+        return self.canCoerce(pattern_type, value_type);
     }
 
     /// Does the float literal `value` fit into `dest`? f64 values
@@ -3899,13 +4158,17 @@ pub const TypeChecker = struct {
         };
     }
 
-    /// Strip a single Optional wrapper from a destination-type hint
-    /// so a literal `0` in a `?u32` context still picks up `u32`.
-    /// Other type wrappers (References, Arrays) are preserved because
-    /// they affect which propagation rule fires.
+    /// Strip a single Optional or error-union (`!T`) wrapper from a
+    /// destination-type hint so a literal `0` in a `?u32` or `!u32`
+    /// context still picks up `u32`.
     fn unwrapHint(t: Type) Type {
         return switch (t) {
             .Optional => |inner| inner.*,
+            .Result => |res| if (res.err_type.* == .Struct and
+                std.mem.eql(u8, res.err_type.Struct.name, "AnyError"))
+                res.ok_type.*
+            else
+                t,
             else => t,
         };
     }
@@ -3955,8 +4218,23 @@ pub const TypeChecker = struct {
         return error.TypeMismatch;
     }
 
+    fn isLosslessIntWidening(from: Type, to: Type) bool {
+        if (to == .Int) return isIntegerType(from);
+        return switch (from) {
+            .I8 => to == .I16 or to == .I32 or to == .I64 or to == .I128,
+            .I16 => to == .I32 or to == .I64 or to == .I128,
+            .I32 => to == .I64 or to == .I128,
+            .I64 => to == .I128,
+            .U8 => to == .U16 or to == .U32 or to == .U64 or to == .U128 or to == .I16 or to == .I32 or to == .I64 or to == .I128,
+            .U16 => to == .U32 or to == .U64 or to == .U128 or to == .I32 or to == .I64 or to == .I128,
+            .U32 => to == .U64 or to == .U128 or to == .I64 or to == .I128,
+            .U64 => to == .U128 or to == .I128,
+            else => false,
+        };
+    }
+
     /// Check if a type can be coerced to another type
-    fn canCoerce(from: Type, to: Type) bool {
+    fn canCoerce(self: *const TypeChecker, from: Type, to: Type) bool {
         // `never` is the bottom type: a diverging expression produces no
         // value, so it is valid in every value context.
         if (from == .Never) return true;
@@ -3968,7 +4246,7 @@ pub const TypeChecker = struct {
             const inner_type = to.Optional.*;
             if (from == .Optional) {
                 const from_inner = from.Optional.*;
-                if (from_inner == .Unknown or from_inner.equals(inner_type) or canCoerce(from_inner, inner_type)) {
+                if (from_inner == .Unknown or from_inner.equals(inner_type) or self.canCoerce(from_inner, inner_type)) {
                     return true;
                 }
                 return false;
@@ -3978,16 +4256,16 @@ pub const TypeChecker = struct {
                 return true;
             }
             // Also check if from can coerce to inner type
-            return canCoerce(from, inner_type);
+            return self.canCoerce(from, inner_type);
         }
         // Result<A, B> -> Result<C, D> (supports Ok(v) and Err(e) constructors).
         if (to == .Result and from == .Result) {
             const ok_match = from.Result.ok_type.* == .Unknown or
                 from.Result.ok_type.equals(to.Result.ok_type.*) or
-                canCoerce(from.Result.ok_type.*, to.Result.ok_type.*);
+                self.canCoerce(from.Result.ok_type.*, to.Result.ok_type.*);
             const err_match = from.Result.err_type.* == .Unknown or
                 from.Result.err_type.equals(to.Result.err_type.*) or
-                canCoerce(from.Result.err_type.*, to.Result.err_type.*);
+                self.canCoerce(from.Result.err_type.*, to.Result.err_type.*);
             if (ok_match and err_match) return true;
         }
         // Error-union sugar (`!T` desugars to `Result<T, AnyError>`):
@@ -3999,16 +4277,13 @@ pub const TypeChecker = struct {
                 return true;
             }
             const ok_type = to.Result.ok_type.*;
-            if (from.equals(ok_type) or canCoerce(from, ok_type)) {
+            if (from.equals(ok_type) or self.canCoerce(from, ok_type)) {
                 return true;
             }
         }
-        // Pointer-style coercion: kernel code mixes `*T`, `*const T`,
-        // `*volatile T` freely. Treat all Reference / MutableReference
-        // types as interchangeable — the volatile/const distinction is
-        // a codegen hint, not a type-system constraint.
         const from_is_ref = from == .Reference or from == .MutableReference;
         const to_is_ref = to == .Reference or to == .MutableReference;
+        const allow_unsafe_ptr = self.kernel_mode or self.unsafe_depth > 0;
         if (from_is_ref and to_is_ref) {
             const from_inner = if (from == .Reference) from.Reference.* else from.MutableReference.*;
             const to_inner = if (to == .Reference) to.Reference.* else to.MutableReference.*;
@@ -4018,44 +4293,42 @@ pub const TypeChecker = struct {
                 }
                 return from_inner.Array.element_type.isSubtype(to_inner.Array.element_type.*);
             }
+            if (allow_unsafe_ptr) return true;
+            // Safe references: `&mut T -> &T` is valid, `&T -> &mut T` is unsound; pointees must match.
+            if (to == .MutableReference and from != .MutableReference) return false;
+            return from_inner.equals(to_inner) or (to == .Reference and from_inner.isSubtype(to_inner));
+        }
+        // Integer ↔ Reference is only permitted in kernel mode or inside `unsafe`.
+        if (allow_unsafe_ptr and ((from == .U64 or from == .I64 or from == .Int) and to_is_ref)) {
             return true;
         }
-        // Allow integer ↔ Reference: kernel passes raw addresses as
-        // integer-typed values. This must run before the early-return
-        // integer-family branch below so `canCoerce(Int, *T)` succeeds
-        // when an integer literal flows into a pointer parameter
-        // (e.g. `panic(reason, 0, file, ...)` where the literal `0` is
-        // a sentinel for `*u8`).
-        if ((from == .U64 or from == .I64 or from == .Int) and to_is_ref) {
+        if (allow_unsafe_ptr and (from_is_ref and (to == .U64 or to == .I64 or to == .Int))) {
             return true;
         }
-        if (from_is_ref and (to == .U64 or to == .I64 or to == .Int)) {
-            return true;
-        }
-        // Integer type coercion: generic Int can coerce to specific integer types
+        // Integer type coercion: in safe mode, `Int` (64-bit signed) only
+        // widens losslessly (`Int`, `I64`, `I128`). Narrowing integer literals
+        // is handled exclusively by literal-aware `integerLiteralFits` checks.
         if (from == .Int) {
-            return isIntegerType(to);
+            return self.kernel_mode or to == .Int or to == .I64 or to == .I128;
         }
-        // Sized integer widening: any integer type can coerce to any
-        // other integer type. Kernel code routinely assigns u16 register
-        // reads into u32 locals, or u8 bytes into u64 accumulators.
+        // Sized integers: allow lossless widening in safe mode; arbitrary integer coercions only in kernel mode.
         if (isIntegerType(from) and isIntegerType(to)) {
-            return true;
+            return self.kernel_mode or isLosslessIntWidening(from, to);
         }
-        // Float type coercion: generic Float can coerce to specific float types
+        // Float type coercion: `Float` (64-bit) only widens losslessly (`Float`, `F64`);
+        // safe widening is f32 -> f64.
         if (from == .Float) {
-            return isFloatType(to);
+            return self.kernel_mode or to == .Float or to == .F64;
         }
-        // Float widening similarly.
         if (isFloatType(from) and isFloatType(to)) {
-            return true;
+            return self.kernel_mode or (from == .F32 and (to == .F64 or to == .Float)) or (from == .F64 and to == .Float);
         }
         // Tuple element-wise coercion (e.g. `(Int, Int)` -> `(u64, u64)`).
         if (from == .Tuple and to == .Tuple and
             from.Tuple.element_types.len == to.Tuple.element_types.len)
         {
             for (from.Tuple.element_types, to.Tuple.element_types) |fe, te| {
-                if (!fe.equals(te) and !canCoerce(fe, te)) return false;
+                if (!fe.equals(te) and !self.canCoerce(fe, te)) return false;
             }
             return true;
         }
@@ -4233,6 +4506,7 @@ pub const TypeChecker = struct {
             .ReflectExpr => |reflect| try self.inferReflectExpression(reflect, eff_hint),
             .MemberExpr => |member| try self.inferMemberExpressionWithHint(member, eff_hint),
             .StructLiteral => |struct_lit| try self.inferStructLiteralWithHint(struct_lit, eff_hint),
+            .TupleExpr => |tuple| try self.inferTupleExpressionWithHint(tuple, eff_hint),
             .CallExpr => |call| try self.inferCallExpressionWithHint(call, hint),
             .Identifier => |id| blk: {
                 if (std.mem.eql(u8, id.name, "None") and self.env.get("None") == null) {
@@ -4315,7 +4589,7 @@ pub const TypeChecker = struct {
         for (array.elements) |elem| {
             const elem_t = try self.inferExpressionWithHint(elem, elem_hint);
             if (elem_t == .Unknown or elem_t.equals(elem_hint.?) or
-                canCoerce(elem_t, elem_hint.?))
+                self.canCoerce(elem_t, elem_hint.?))
             {
                 continue;
             }
@@ -4351,13 +4625,19 @@ pub const TypeChecker = struct {
         ie: *const ast.IfExpr,
         hint: ?Type,
     ) TypeError!Type {
+        const cond_type = try self.inferExpression(ie.condition);
+        if (cond_type != .Unknown and !cond_type.equals(Type.Bool) and cond_type != .Optional) {
+            try self.addError("If condition must be boolean or optional", ie.condition.getLocation());
+            return error.TypeMismatch;
+        }
+
         if (hint) |dest| {
             const then_t = try self.inferExpressionWithHint(ie.then_branch, dest);
             const else_t = self.inferExpressionWithHint(ie.else_branch, dest) catch {
                 return then_t;
             };
             if (!then_t.equals(else_t) and then_t != .Unknown and else_t != .Unknown and
-                !canCoerce(then_t, else_t) and !canCoerce(else_t, then_t))
+                !self.canCoerce(then_t, else_t) and !self.canCoerce(else_t, then_t))
             {
                 try self.addError("if-expression branches have different types", ie.node.loc);
             }
@@ -4378,21 +4658,21 @@ pub const TypeChecker = struct {
 
         if (then_is_default and !else_is_default and isNumericType(else_raw)) {
             const then_t = try self.inferExpressionWithHint(ie.then_branch, else_raw);
-            if (!then_t.equals(else_raw) and !canCoerce(then_t, else_raw)) {
+            if (!then_t.equals(else_raw) and !self.canCoerce(then_t, else_raw)) {
                 try self.addError("if-expression branches have different types", ie.node.loc);
             }
             return else_raw;
         }
         if (else_is_default and !then_is_default and isNumericType(then_raw)) {
             const else_t = try self.inferExpressionWithHint(ie.else_branch, then_raw);
-            if (!else_t.equals(then_raw) and !canCoerce(else_t, then_raw)) {
+            if (!else_t.equals(then_raw) and !self.canCoerce(else_t, then_raw)) {
                 try self.addError("if-expression branches have different types", ie.node.loc);
             }
             return then_raw;
         }
 
         if (!then_raw.equals(else_raw) and then_raw != .Unknown and else_raw != .Unknown and
-            !canCoerce(then_raw, else_raw) and !canCoerce(else_raw, then_raw))
+            !self.canCoerce(then_raw, else_raw) and !self.canCoerce(else_raw, then_raw))
         {
             try self.addError("if-expression branches have different types", ie.node.loc);
         }
@@ -4450,7 +4730,7 @@ pub const TypeChecker = struct {
             if (arm_type == .Never) continue;
 
             if (hint) |expected| {
-                if (arm_type != .Unknown and !arm_type.equals(expected) and !canCoerce(arm_type, expected)) {
+                if (arm_type != .Unknown and !arm_type.equals(expected) and !self.canCoerce(arm_type, expected)) {
                     try self.addError("Match expression arm does not match the expected type", arm.body.getLocation());
                     return error.TypeMismatch;
                 }
@@ -4462,11 +4742,11 @@ pub const TypeChecker = struct {
                 if (current == .Unknown or arm_type == .Unknown) {
                     result_type = Type.Unknown;
                 } else if (!current.equals(arm_type) and
-                    !canCoerce(arm_type, current) and !canCoerce(current, arm_type))
+                    !self.canCoerce(arm_type, current) and !self.canCoerce(current, arm_type))
                 {
                     try self.addError("Match expression arms have different types", arm.body.getLocation());
                     return error.TypeMismatch;
-                } else if (canCoerce(current, arm_type) and !canCoerce(arm_type, current)) {
+                } else if (self.canCoerce(current, arm_type) and !self.canCoerce(arm_type, current)) {
                     result_type = arm_type;
                 }
             } else {
@@ -4488,7 +4768,7 @@ pub const TypeChecker = struct {
             .UnaryExpr,
             => {
                 const pattern_type = try self.inferExpression(pattern);
-                if (!patternCoercesToSwitchValue(pattern, pattern_type, matched_type)) {
+                if (!self.patternCoercesToSwitchValue(pattern, pattern_type, matched_type)) {
                     try self.addError("Match pattern type must match the matched value type", pattern.getLocation());
                     return error.TypeMismatch;
                 }
@@ -4603,10 +4883,7 @@ pub const TypeChecker = struct {
             },
         };
 
-        const return_ptr = try self.allocator.create(Type);
-        errdefer self.allocator.destroy(return_ptr);
-        return_ptr.* = return_type;
-        try self.allocated_types.append(self.allocator, return_ptr);
+        const return_ptr = try self.allocType(return_type);
         try self.allocated_slices.append(self.allocator, param_types);
         param_types_tracked = true;
 
@@ -4630,7 +4907,7 @@ pub const TypeChecker = struct {
                 if (current == .Unknown or return_type == .Unknown) {
                     inferred = Type.Unknown;
                 } else if (!current.equals(return_type) and
-                    !canCoerce(return_type, current) and !canCoerce(current, return_type))
+                    !self.canCoerce(return_type, current) and !self.canCoerce(current, return_type))
                 {
                     try self.addError("Closure return expressions have different types", statement.ReturnStmt.node.loc);
                     return error.TypeMismatch;
@@ -4650,20 +4927,14 @@ pub const TypeChecker = struct {
         return switch (type_expr.*) {
             .Named => |name| try self.parseDeclaredType(name, loc),
             .Reference => |reference| blk: {
-                const inner = try self.allocator.create(Type);
-                errdefer self.allocator.destroy(inner);
-                inner.* = try self.parseClosureTypeExpr(reference.inner, loc);
-                try self.allocated_types.append(self.allocator, inner);
+                const inner = try self.allocType(try self.parseClosureTypeExpr(reference.inner, loc));
                 break :blk if (reference.is_mut)
                     Type{ .MutableReference = inner }
                 else
                     Type{ .Reference = inner };
             },
             .Pointer => |pointer| blk: {
-                const inner = try self.allocator.create(Type);
-                errdefer self.allocator.destroy(inner);
-                inner.* = try self.parseClosureTypeExpr(pointer.inner, loc);
-                try self.allocated_types.append(self.allocator, inner);
+                const inner = try self.allocType(try self.parseClosureTypeExpr(pointer.inner, loc));
                 try self.markRawPointerType(inner);
                 break :blk if (pointer.is_mut)
                     Type{ .MutableReference = inner }
@@ -4689,13 +4960,11 @@ pub const TypeChecker = struct {
             param_types[index] = try self.parseClosureTypeExpr(param, loc);
         }
 
-        const return_type = try self.allocator.create(Type);
-        errdefer self.allocator.destroy(return_type);
-        return_type.* = if (return_expr) |expr|
+        const ret_val = if (return_expr) |expr|
             try self.parseClosureTypeExpr(expr, loc)
         else
             Type.Void;
-        try self.allocated_types.append(self.allocator, return_type);
+        const return_type = try self.allocType(ret_val);
         try self.allocated_slices.append(self.allocator, param_types);
         param_types_tracked = true;
 
@@ -4715,28 +4984,16 @@ pub const TypeChecker = struct {
         if ((std.mem.eql(u8, base, "Vec") or std.mem.eql(u8, base, "Array") or
             std.mem.eql(u8, base, "List")) and args.len == 1)
         {
-            const element_type = try self.allocator.create(Type);
-            errdefer self.allocator.destroy(element_type);
-            element_type.* = try self.parseClosureTypeExpr(args[0], loc);
-            try self.allocated_types.append(self.allocator, element_type);
+            const element_type = try self.allocType(try self.parseClosureTypeExpr(args[0], loc));
             return Type{ .Array = .{ .element_type = element_type } };
         }
         if (std.mem.eql(u8, base, "Option") and args.len == 1) {
-            const inner_type = try self.allocator.create(Type);
-            errdefer self.allocator.destroy(inner_type);
-            inner_type.* = try self.parseClosureTypeExpr(args[0], loc);
-            try self.allocated_types.append(self.allocator, inner_type);
+            const inner_type = try self.allocType(try self.parseClosureTypeExpr(args[0], loc));
             return Type{ .Optional = inner_type };
         }
         if (std.mem.eql(u8, base, "Result") and args.len == 2) {
-            const ok_type = try self.allocator.create(Type);
-            errdefer self.allocator.destroy(ok_type);
-            ok_type.* = try self.parseClosureTypeExpr(args[0], loc);
-            try self.allocated_types.append(self.allocator, ok_type);
-            const err_type = try self.allocator.create(Type);
-            errdefer self.allocator.destroy(err_type);
-            err_type.* = try self.parseClosureTypeExpr(args[1], loc);
-            try self.allocated_types.append(self.allocator, err_type);
+            const ok_type = try self.allocType(try self.parseClosureTypeExpr(args[0], loc));
+            const err_type = try self.allocType(try self.parseClosureTypeExpr(args[1], loc));
             return Type{ .Result = .{ .ok_type = ok_type, .err_type = err_type } };
         }
 
@@ -4781,9 +5038,7 @@ pub const TypeChecker = struct {
             else
                 null;
             const operand_t = try self.inferExpressionWithHint(unary.operand, operand_hint);
-            const inner_ptr = try self.allocator.create(Type);
-            inner_ptr.* = operand_t;
-            try self.allocated_types.append(self.allocator, inner_ptr);
+            const inner_ptr = try self.allocType(operand_t);
             return Type{ .Reference = inner_ptr };
         }
         // Dereference (`*ptr`) must strip one Reference layer before the
@@ -4898,14 +5153,12 @@ pub const TypeChecker = struct {
             .StructLiteral => |struct_lit| try self.inferStructLiteral(struct_lit),
             .UnaryExpr => |unary| try self.inferUnaryExpression(unary),
             .AssignmentExpr => |assign| blk: {
-                const target_hint: ?Type = if (isLeadingDotEnumLiteral(assign.value))
-                    self.inferExpression(assign.target) catch |err| if (err == error.OutOfMemory) return err else null
-                else
-                    null;
-                const val_type = if (target_hint) |h|
-                    try self.inferExpressionWithHint(assign.value, h)
-                else
-                    try self.inferExpression(assign.value);
+                const target_type = try self.inferAssignmentTarget(assign.target);
+                const val_hint: ?Type = if (target_type != .Unknown) target_type else null;
+                const val_type = try self.inferExpressionWithHint(assign.value, val_hint);
+                if (target_type != .Unknown and val_type != .Unknown) {
+                    try self.checkExpressionAgainst(assign.value, target_type, val_type);
+                }
                 // Clear the may-uninit bit for the root local: this covers
                 // direct `x = …`, sub-component writes like `x.f = …` and
                 // `x[i] = …`, and writes through a pointer alias such as
@@ -4916,8 +5169,11 @@ pub const TypeChecker = struct {
                 if (self.aliasedRootIdent(assign.target)) |root| {
                     _ = self.uninitialized_vars.remove(root);
                     self.overflow_tracker.forgetRange(root);
+                    if (assign.target.* == .Identifier) {
+                        try self.null_safety_tracker.setNullability(root, nullabilityForBinding(target_type, assign.value));
+                    }
                 }
-                break :blk val_type;
+                break :blk if (target_type != .Unknown) target_type else val_type;
             },
             // Type-rewrap expressions are pass-throughs for dataflow:
             // recurse into the inner expression so any `&local` hidden
@@ -4957,10 +5213,12 @@ pub const TypeChecker = struct {
             .ComptimeExpr => |comptime_expr| try self.inferExpression(comptime_expr.expression),
             .AwaitExpr => |await_expr| try self.inferAwaitExpression(await_expr),
             .InlineAsm => |ia| blk: {
+                try self.requireUnsafe("inline assembly", ia.node.loc);
                 for (ia.inputs) |inp| {
                     _ = try self.inferExpression(inp.expr);
                 }
                 for (ia.outputs) |out| {
+                    _ = try self.inferAssignmentTarget(out.expr);
                     if (self.aliasedRootIdent(out.expr)) |root| {
                         _ = self.uninitialized_vars.remove(root);
                         self.overflow_tracker.forgetRange(root);
@@ -4971,6 +5229,106 @@ pub const TypeChecker = struct {
             .SpawnExpr => |spawn_expr| try self.inferSpawnExpression(spawn_expr),
             else => Type.Void,
         };
+    }
+
+    fn inferAssignmentTarget(self: *TypeChecker, target: *const ast.Expr) TypeError!Type {
+        switch (target.*) {
+            .Identifier => |id| {
+                try self.drop_safety_tracker.checkAccessDuringDrop(id.name, id.node.loc);
+                return self.env.get(id.name) orelse {
+                    try self.addError("Undefined variable", id.node.loc);
+                    return error.UndefinedVariable;
+                };
+            },
+            .MemberExpr => |member| {
+                const object_type = if (member.object.* == .Identifier or member.object.* == .MemberExpr or member.object.* == .IndexExpr)
+                    try self.inferAssignmentTarget(member.object)
+                else
+                    try self.inferExpression(member.object);
+                if (object_type == .Unknown) return Type.Unknown;
+                if (self.isRawPointerOperand(member.object, object_type)) {
+                    try self.requireUnsafe("raw pointer dereference", member.node.loc);
+                }
+                var resolved = object_type;
+                if (resolved == .Reference) {
+                    resolved = resolved.Reference.*;
+                } else if (resolved == .MutableReference) {
+                    resolved = resolved.MutableReference.*;
+                } else if (resolved == .Optional) {
+                    resolved = resolved.Optional.*;
+                }
+                if (resolved == .Unknown) return Type.Unknown;
+                if (resolved == .Struct) {
+                    for (resolved.Struct.fields) |field| {
+                        if (std.mem.eql(u8, field.name, member.member)) {
+                            if (field.readonly) {
+                                const msg = try std.fmt.allocPrint(
+                                    self.allocator,
+                                    "Cannot assign to readonly field '{s}' of struct '{s}'",
+                                    .{ field.name, resolved.Struct.name },
+                                );
+                                defer self.allocator.free(msg);
+                                try self.addError(msg, member.node.loc);
+                                return error.TypeMismatch;
+                            }
+                            return field.type;
+                        }
+                    }
+                    const msg = try std.fmt.allocPrint(
+                        self.allocator,
+                        "Struct '{s}' has no field '{s}'",
+                        .{ resolved.Struct.name, member.member },
+                    );
+                    defer self.allocator.free(msg);
+                    try self.addError(msg, member.node.loc);
+                    return error.TypeMismatch;
+                }
+                return try self.inferMemberExpression(member);
+            },
+            .IndexExpr => |index| {
+                const array_type = if (index.array.* == .Identifier)
+                    try self.inferAssignmentTarget(index.array)
+                else
+                    try self.inferExpression(index.array);
+                const index_type = try self.inferExpression(index.index);
+                if (!isIntegerType(index_type) and index_type != .Unknown) {
+                    try self.addError("Array index must be an integer", index.node.loc);
+                    return error.TypeMismatch;
+                }
+                if (array_type == .Unknown or index_type == .Unknown) return Type.Unknown;
+                if (self.isRawPointerOperand(index.array, array_type)) {
+                    try self.requireUnsafe("raw pointer dereference", index.node.loc);
+                }
+                if (array_type == .Reference) {
+                    const pointee = array_type.Reference.*;
+                    if (pointee == .Array) return pointee.Array.element_type.*;
+                    return pointee;
+                }
+                if (array_type == .MutableReference) {
+                    const pointee = array_type.MutableReference.*;
+                    if (pointee == .Array) return pointee.Array.element_type.*;
+                    return pointee;
+                }
+                if (array_type == .Array) return array_type.Array.element_type.*;
+                if (array_type == .Map) return array_type.Map.value_type.*;
+                try self.addError("Cannot index non-array type", index.node.loc);
+                return error.TypeMismatch;
+            },
+            .UnaryExpr => |unary| {
+                if (unary.op == .Deref) {
+                    const operand_type = try self.inferExpression(unary.operand);
+                    if (operand_type == .Unknown) return Type.Unknown;
+                    if (self.isRawPointerOperand(unary.operand, operand_type)) {
+                        try self.requireUnsafe("raw pointer dereference", unary.node.loc);
+                    }
+                    if (operand_type == .Reference) return operand_type.Reference.*;
+                    if (operand_type == .MutableReference) return operand_type.MutableReference.*;
+                    return operand_type;
+                }
+                return try self.inferExpression(target);
+            },
+            else => return try self.inferExpression(target),
+        }
     }
 
     fn callResultType(function: Type.FunctionType) Type {
@@ -5006,20 +5364,12 @@ pub const TypeChecker = struct {
             else => operand_type,
         };
 
-        const inner_ptr = try self.allocator.create(Type);
-        errdefer self.allocator.destroy(inner_ptr);
-        inner_ptr.* = result_type;
-        try self.allocated_types.append(self.allocator, inner_ptr);
-
-        const void_ptr = try self.allocator.create(Type);
-        errdefer self.allocator.destroy(void_ptr);
-        void_ptr.* = Type.Void;
-        try self.allocated_types.append(self.allocator, void_ptr);
-
-        const empty_params = try self.allocator.alloc(Type, 0);
-        try self.allocated_slices.append(self.allocator, empty_params);
+        const inner_ptr = try self.allocType(result_type);
+        const void_ptr = try self.allocType(Type.Void);
+        const empty_params = try self.allocTypeSlice(&.{});
 
         const methods = try self.allocator.alloc(Type.StructType.Field, 2);
+        errdefer self.allocator.free(methods);
         methods[0] = .{ .name = "join", .type = .{ .Function = .{ .params = empty_params, .return_type = inner_ptr, .required_params = 0 } } };
         methods[1] = .{ .name = "detach", .type = .{ .Function = .{ .params = empty_params, .return_type = void_ptr, .required_params = 0 } } };
         try self.allocated_field_slices.append(self.allocator, methods);
@@ -5101,8 +5451,14 @@ pub const TypeChecker = struct {
                 }
                 // Numeric addition
                 if (isIntegerType(left_type) and isIntegerType(right_type)) {
+                    if (left_type.equals(right_type)) return left_type;
+                    if (left_type == .Int and binary.left.* == .IntegerLiteral) return right_type;
+                    if (right_type == .Int and binary.right.* == .IntegerLiteral) return left_type;
                     return Type.Int;
-                } else if (isFloatType(left_type) or isFloatType(right_type)) {
+                } else if ((isFloatType(left_type) or isIntegerType(left_type)) and
+                    (isFloatType(right_type) or isIntegerType(right_type)))
+                {
+                    if (left_type.equals(right_type)) return left_type;
                     return Type.Float;
                 } else {
                     try self.addError("Addition requires numeric or string types", binary.node.loc);
@@ -5133,15 +5489,49 @@ pub const TypeChecker = struct {
                 }
 
                 if (isIntegerType(left_type) and isIntegerType(right_type)) {
+                    if (left_type.equals(right_type)) return left_type;
+                    if (left_type == .Int and binary.left.* == .IntegerLiteral) return right_type;
+                    if (right_type == .Int and binary.right.* == .IntegerLiteral) return left_type;
                     return Type.Int;
-                } else if (isFloatType(left_type) or isFloatType(right_type)) {
+                } else if ((isFloatType(left_type) or isIntegerType(left_type)) and
+                    (isFloatType(right_type) or isIntegerType(right_type)))
+                {
+                    if (left_type.equals(right_type)) return left_type;
                     return Type.Float;
                 } else {
                     try self.addError("Arithmetic operation requires numeric types", binary.node.loc);
                     return error.TypeMismatch;
                 }
             },
-            .Equal, .NotEqual, .Less, .LessEq, .Greater, .GreaterEq => Type.Bool,
+            .Equal, .NotEqual => {
+                const left_null = binary.left.* == .NullLiteral;
+                const right_null = binary.right.* == .NullLiteral;
+                const compatible = left_type.equals(right_type) or
+                    self.canCoerce(left_type, right_type) or
+                    self.canCoerce(right_type, left_type) or
+                    (isIntegerType(left_type) and isIntegerType(right_type)) or
+                    ((isIntegerType(left_type) or isFloatType(left_type)) and (isIntegerType(right_type) or isFloatType(right_type))) or
+                    (left_type == .Optional and (right_null or right_type == .Void or right_type == .Optional)) or
+                    (right_type == .Optional and (left_null or left_type == .Void or left_type == .Optional)) or
+                    (isPointerLike(left_type) and (isPointerLike(right_type) or right_null or (binary.right.* == .IntegerLiteral and binary.right.IntegerLiteral.value == 0))) or
+                    (isPointerLike(right_type) and (left_null or (binary.left.* == .IntegerLiteral and binary.left.IntegerLiteral.value == 0)));
+                if (!compatible) {
+                    try self.addError("Equality comparison requires compatible types", binary.node.loc);
+                    return error.TypeMismatch;
+                }
+                return Type.Bool;
+            },
+            .Less, .LessEq, .Greater, .GreaterEq => {
+                const both_numeric = (isIntegerType(left_type) or isFloatType(left_type)) and
+                    (isIntegerType(right_type) or isFloatType(right_type));
+                const both_string = left_type.equals(Type.String) and right_type.equals(Type.String);
+                const both_ptr = isPointerLike(left_type) and isPointerLike(right_type);
+                if (!both_numeric and !both_string and !both_ptr) {
+                    try self.addError("Relational comparison requires compatible ordered types", binary.node.loc);
+                    return error.TypeMismatch;
+                }
+                return Type.Bool;
+            },
             .And, .Or => {
                 if (!left_type.equals(Type.Bool) or !right_type.equals(Type.Bool)) {
                     try self.addError("Logical operation requires boolean types", binary.node.loc);
@@ -5155,6 +5545,9 @@ pub const TypeChecker = struct {
                     try self.addError("Bitwise operation requires integer types", binary.node.loc);
                     return error.TypeMismatch;
                 }
+                if (left_type.equals(right_type)) return left_type;
+                if (left_type == .Int and binary.left.* == .IntegerLiteral) return right_type;
+                if (right_type == .Int and binary.right.* == .IntegerLiteral) return left_type;
                 return Type.Int;
             },
             else => Type.Void,
@@ -5310,36 +5703,21 @@ pub const TypeChecker = struct {
                 if (std.mem.eql(u8, func_name, "Some")) {
                     const inner_hint: ?Type = if (hint != null and hint.? == .Optional) hint.?.Optional.* else null;
                     const inner_ty = try self.inferExpressionWithHint(call.args[0], inner_hint);
-                    const inner_ptr = try self.allocator.create(Type);
-                    errdefer self.allocator.destroy(inner_ptr);
-                    inner_ptr.* = inner_ty;
-                    try self.allocated_types.append(self.allocator, inner_ptr);
+                    const inner_ptr = try self.allocType(inner_ty);
                     return Type{ .Optional = inner_ptr };
                 }
                 if (std.mem.eql(u8, func_name, "Ok")) {
                     const ok_hint: ?Type = if (hint != null and hint.? == .Result) hint.?.Result.ok_type.* else null;
                     const ok_ty = try self.inferExpressionWithHint(call.args[0], ok_hint);
-                    const ok_ptr = try self.allocator.create(Type);
-                    errdefer self.allocator.destroy(ok_ptr);
-                    ok_ptr.* = ok_ty;
-                    try self.allocated_types.append(self.allocator, ok_ptr);
-                    const err_ptr = try self.allocator.create(Type);
-                    errdefer self.allocator.destroy(err_ptr);
-                    err_ptr.* = if (hint != null and hint.? == .Result) hint.?.Result.err_type.* else Type.Unknown;
-                    try self.allocated_types.append(self.allocator, err_ptr);
+                    const ok_ptr = try self.allocType(ok_ty);
+                    const err_ptr = try self.allocType(if (hint != null and hint.? == .Result) hint.?.Result.err_type.* else Type.Unknown);
                     return Type{ .Result = .{ .ok_type = ok_ptr, .err_type = err_ptr } };
                 }
                 if (std.mem.eql(u8, func_name, "Err")) {
                     const err_hint: ?Type = if (hint != null and hint.? == .Result) hint.?.Result.err_type.* else null;
                     const err_ty = try self.inferExpressionWithHint(call.args[0], err_hint);
-                    const ok_ptr = try self.allocator.create(Type);
-                    errdefer self.allocator.destroy(ok_ptr);
-                    ok_ptr.* = if (hint != null and hint.? == .Result) hint.?.Result.ok_type.* else Type.Unknown;
-                    try self.allocated_types.append(self.allocator, ok_ptr);
-                    const err_ptr = try self.allocator.create(Type);
-                    errdefer self.allocator.destroy(err_ptr);
-                    err_ptr.* = err_ty;
-                    try self.allocated_types.append(self.allocator, err_ptr);
+                    const ok_ptr = try self.allocType(if (hint != null and hint.? == .Result) hint.?.Result.ok_type.* else Type.Unknown);
+                    const err_ptr = try self.allocType(err_ty);
                     return Type{ .Result = .{ .ok_type = ok_ptr, .err_type = err_ptr } };
                 }
             }
@@ -5489,19 +5867,32 @@ pub const TypeChecker = struct {
                         const arg_type = try self.inferExpressionWithHint(arg, param_hint);
                         // Unknown suppresses a follow-on mismatch after its
                         // primary diagnostic. Void is a concrete unit value.
-                        // Also allow String → integer/pointer coercion for kernel
-                        // string literals passed to C-style `*u8` / `u64` parameters.
+                        // String → raw-pointer/address coercion is only permitted in
+                        // kernel mode or inside `unsafe`.
                         const is_string_to_pointer_like =
+                            (self.kernel_mode or self.unsafe_depth > 0) and
                             arg_type == .String and
                             (expected_params[i] == .U64 or expected_params[i] == .I64 or
-                                expected_params[i] == .Reference or expected_params[i] == .MutableReference);
-                        const is_integer_literal_slack =
-                            arg.* == .IntegerLiteral and isIntegerType(expected_params[i]);
+                                self.isRawPointerType(expected_params[i]));
+                        const is_integer_literal_slack = blk_lit: {
+                            if (!isIntegerType(expected_params[i])) break :blk_lit false;
+                            if (arg.* == .IntegerLiteral) {
+                                break :blk_lit integerLiteralFits(arg.IntegerLiteral.value, expected_params[i]);
+                            }
+                            if (arg.* == .UnaryExpr and arg.UnaryExpr.op == .Neg and arg.UnaryExpr.operand.* == .IntegerLiteral) {
+                                break :blk_lit integerLiteralFits(-arg.UnaryExpr.operand.IntegerLiteral.value, expected_params[i]);
+                            }
+                            break :blk_lit false;
+                        };
+                        const is_null_raw_ptr =
+                            (self.kernel_mode or self.unsafe_depth > 0) and
+                            arg.* == .IntegerLiteral and arg.IntegerLiteral.value == 0 and
+                            self.isRawPointerType(expected_params[i]);
                         const is_cross_ts_call = self.ts_imported_symbols.contains(func_name);
                         const is_ts_number_int = is_cross_ts_call and isIntegerType(arg_type) and expected_params[i] == .F64;
                         if (arg_type != .Unknown and expected_params[i] != .Unknown and
-                            !arg_type.equals(expected_params[i]) and !canCoerce(arg_type, expected_params[i]) and
-                            !is_string_to_pointer_like and !is_integer_literal_slack and !is_ts_number_int)
+                            !arg_type.equals(expected_params[i]) and !self.canCoerce(arg_type, expected_params[i]) and
+                            !is_string_to_pointer_like and !is_integer_literal_slack and !is_null_raw_ptr and !is_ts_number_int)
                         {
                             if (is_cross_ts_call) {
                                 try self.addErrorWithCode(
@@ -5786,30 +6177,78 @@ pub const TypeChecker = struct {
 
             // Handle String methods
             if (object_type == .String) {
-                // String methods that return bool
-                if (std.mem.eql(u8, method_name, "contains") or
-                    std.mem.eql(u8, method_name, "starts_with") or
-                    std.mem.eql(u8, method_name, "ends_with") or
-                    std.mem.eql(u8, method_name, "is_empty"))
-                {
+                if (std.mem.eql(u8, method_name, "is_empty")) {
+                    if (call.args.len != 0) {
+                        try self.addError("String.is_empty takes 0 arguments", call.node.loc);
+                        return error.TypeMismatch;
+                    }
                     return Type.Bool;
                 }
-                // String methods that return i32/usize
-                if (std.mem.eql(u8, method_name, "len") or
-                    std.mem.eql(u8, method_name, "find") or
-                    std.mem.eql(u8, method_name, "rfind"))
-                {
+                if (std.mem.eql(u8, method_name, "len")) {
+                    if (call.args.len != 0) {
+                        try self.addError("String.len takes 0 arguments", call.node.loc);
+                        return error.TypeMismatch;
+                    }
                     return Type.Int;
                 }
-                // String methods that return String
+                if (std.mem.eql(u8, method_name, "contains") or
+                    std.mem.eql(u8, method_name, "starts_with") or
+                    std.mem.eql(u8, method_name, "ends_with"))
+                {
+                    if (call.args.len != 1) {
+                        try self.addError("String predicate method requires 1 string argument", call.node.loc);
+                        return error.TypeMismatch;
+                    }
+                    const a0 = try self.inferExpressionWithHint(call.args[0], Type.String);
+                    try self.checkExpressionAgainst(call.args[0], Type.String, a0);
+                    return Type.Bool;
+                }
+                if (std.mem.eql(u8, method_name, "find") or
+                    std.mem.eql(u8, method_name, "rfind"))
+                {
+                    if (call.args.len != 1) {
+                        try self.addError("String search method requires 1 string argument", call.node.loc);
+                        return error.TypeMismatch;
+                    }
+                    const a0 = try self.inferExpressionWithHint(call.args[0], Type.String);
+                    try self.checkExpressionAgainst(call.args[0], Type.String, a0);
+                    return Type.Int;
+                }
                 if (std.mem.eql(u8, method_name, "to_lowercase") or
                     std.mem.eql(u8, method_name, "to_uppercase") or
                     std.mem.eql(u8, method_name, "trim") or
-                    std.mem.eql(u8, method_name, "substr") or
-                    std.mem.eql(u8, method_name, "replace") or
                     std.mem.eql(u8, method_name, "clone") or
                     std.mem.eql(u8, method_name, "copy"))
                 {
+                    if (call.args.len != 0) {
+                        try self.addError("String method takes 0 arguments", call.node.loc);
+                        return error.TypeMismatch;
+                    }
+                    return Type.String;
+                }
+                if (std.mem.eql(u8, method_name, "substr")) {
+                    if (call.args.len < 1 or call.args.len > 2) {
+                        try self.addError("String.substr requires 1 or 2 integer arguments", call.node.loc);
+                        return error.TypeMismatch;
+                    }
+                    for (call.args) |arg| {
+                        const at = try self.inferExpression(arg);
+                        if (at != .Unknown and !isIntegerType(at)) {
+                            try self.addError("String.substr arguments must be integers", arg.getLocation());
+                            return error.TypeMismatch;
+                        }
+                    }
+                    return Type.String;
+                }
+                if (std.mem.eql(u8, method_name, "replace")) {
+                    if (call.args.len != 2) {
+                        try self.addError("String.replace requires 2 string arguments", call.node.loc);
+                        return error.TypeMismatch;
+                    }
+                    for (call.args) |arg| {
+                        const at = try self.inferExpressionWithHint(arg, Type.String);
+                        try self.checkExpressionAgainst(arg, Type.String, at);
+                    }
                     return Type.String;
                 }
                 const message = try std.fmt.allocPrint(self.allocator, "String has no method '{s}'", .{method_name});
@@ -5820,75 +6259,59 @@ pub const TypeChecker = struct {
 
             // Handle Vec/Array methods
             if (object_type == .Array) {
-                if (std.mem.eql(u8, method_name, "len") or
-                    std.mem.eql(u8, method_name, "is_empty"))
-                {
+                if (std.mem.eql(u8, method_name, "len")) {
+                    if (call.args.len != 0) {
+                        try self.addError("Array.len takes 0 arguments", call.node.loc);
+                        return error.TypeMismatch;
+                    }
                     return Type.Int;
                 }
-                if (std.mem.eql(u8, method_name, "push") or
-                    std.mem.eql(u8, method_name, "pop") or
-                    std.mem.eql(u8, method_name, "clear"))
-                {
+                if (std.mem.eql(u8, method_name, "is_empty")) {
+                    if (call.args.len != 0) {
+                        try self.addError("Array.is_empty takes 0 arguments", call.node.loc);
+                        return error.TypeMismatch;
+                    }
+                    return Type.Bool;
+                }
+                if (std.mem.eql(u8, method_name, "clear")) {
+                    if (call.args.len != 0) {
+                        try self.addError("Array.clear takes 0 arguments", call.node.loc);
+                        return error.TypeMismatch;
+                    }
+                    return Type.Void;
+                }
+                if (std.mem.eql(u8, method_name, "pop")) {
+                    if (call.args.len != 0) {
+                        try self.addError("Array.pop takes 0 arguments", call.node.loc);
+                        return error.TypeMismatch;
+                    }
+                    const elem_ptr = try self.allocType(object_type.Array.element_type.*);
+                    return Type{ .Optional = elem_ptr };
+                }
+                if (std.mem.eql(u8, method_name, "push")) {
+                    if (call.args.len != 1) {
+                        try self.addError("Array.push requires 1 argument", call.node.loc);
+                        return error.TypeMismatch;
+                    }
+                    const expected_elem = object_type.Array.element_type.*;
+                    const actual_elem = try self.inferExpressionWithHint(call.args[0], expected_elem);
+                    try self.checkExpressionAgainst(call.args[0], expected_elem, actual_elem);
                     return Type.Void;
                 }
                 if (std.mem.eql(u8, method_name, "contains")) {
+                    if (call.args.len != 1) {
+                        try self.addError("Array.contains requires 1 argument", call.node.loc);
+                        return error.TypeMismatch;
+                    }
+                    const expected_elem = object_type.Array.element_type.*;
+                    const actual_elem = try self.inferExpressionWithHint(call.args[0], expected_elem);
+                    try self.checkExpressionAgainst(call.args[0], expected_elem, actual_elem);
                     return Type.Bool;
                 }
                 const message = try std.fmt.allocPrint(self.allocator, "Array has no method '{s}'", .{method_name});
                 defer self.allocator.free(message);
                 try self.addError(message, call.node.loc);
                 return Type.Unknown;
-            }
-
-            // Handle common collection methods on any struct type (HashMap, HashSet, etc.)
-            // These methods commonly return bool or void regardless of the struct type
-            if (std.mem.eql(u8, method_name, "has") or
-                std.mem.eql(u8, method_name, "contains") or
-                std.mem.eql(u8, method_name, "contains_key") or
-                std.mem.eql(u8, method_name, "has_key") or
-                std.mem.eql(u8, method_name, "exists") or
-                std.mem.eql(u8, method_name, "is_empty") or
-                std.mem.eql(u8, method_name, "any") or
-                std.mem.eql(u8, method_name, "all") or
-                std.mem.eql(u8, method_name, "is_valid") or
-                std.mem.eql(u8, method_name, "is_active") or
-                std.mem.eql(u8, method_name, "is_alive") or
-                std.mem.eql(u8, method_name, "is_dead") or
-                std.mem.eql(u8, method_name, "is_enabled") or
-                std.mem.eql(u8, method_name, "is_visible") or
-                std.mem.eql(u8, method_name, "is_selected"))
-            {
-                return Type.Bool;
-            }
-
-            // Methods that commonly return void
-            if (std.mem.eql(u8, method_name, "add") or
-                std.mem.eql(u8, method_name, "remove") or
-                std.mem.eql(u8, method_name, "clear") or
-                std.mem.eql(u8, method_name, "update") or
-                std.mem.eql(u8, method_name, "reset") or
-                std.mem.eql(u8, method_name, "init") or
-                std.mem.eql(u8, method_name, "deinit") or
-                std.mem.eql(u8, method_name, "destroy") or
-                std.mem.eql(u8, method_name, "set") or
-                std.mem.eql(u8, method_name, "insert") or
-                std.mem.eql(u8, method_name, "delete") or
-                std.mem.eql(u8, method_name, "push") or
-                std.mem.eql(u8, method_name, "pop") or
-                std.mem.eql(u8, method_name, "append"))
-            {
-                return Type.Void;
-            }
-
-            // Methods that return int/count
-            if (std.mem.eql(u8, method_name, "len") or
-                std.mem.eql(u8, method_name, "size") or
-                std.mem.eql(u8, method_name, "count") or
-                std.mem.eql(u8, method_name, "capacity") or
-                std.mem.eql(u8, method_name, "index_of") or
-                std.mem.eql(u8, method_name, "find"))
-            {
-                return Type.Int;
             }
 
             // Handle enum variant constructor calls like Result::Ok(value) via MemberExpr
@@ -5905,11 +6328,8 @@ pub const TypeChecker = struct {
                                 // Type check the argument if the variant has data
                                 if (variant.data_type) |expected_data_type| {
                                     if (call.args.len == 1) {
-                                        const arg_type = try self.inferExpression(call.args[0]);
-                                        if (!arg_type.equals(expected_data_type) and !canCoerce(arg_type, expected_data_type)) {
-                                            try self.addError("Enum variant data type mismatch", call.node.loc);
-                                            return error.TypeMismatch;
-                                        }
+                                        const arg_type = try self.inferExpressionWithHint(call.args[0], expected_data_type);
+                                        try self.checkExpressionAgainst(call.args[0], expected_data_type, arg_type);
                                     }
                                 }
                                 return enum_type;
@@ -5925,6 +6345,103 @@ pub const TypeChecker = struct {
                         return Type.Unknown;
                     }
                 }
+            }
+
+            // Restrict generic collection heuristics to unresolved (`Unknown`)
+            // receivers or unmodeled collection container types, never masking
+            // missing methods on concrete user structs or primitives.
+            const is_unmodeled_collection = object_type == .Unknown or object_type == .Map or
+                (object_type == .Struct and object_type.Struct.methods.len == 0 and
+                (std.mem.eql(u8, object_type.Struct.name, "HashMap") or
+                    std.mem.eql(u8, object_type.Struct.name, "HashSet") or
+                    std.mem.eql(u8, object_type.Struct.name, "BTreeMap") or
+                    std.mem.eql(u8, object_type.Struct.name, "BTreeSet") or
+                    std.mem.eql(u8, object_type.Struct.name, "VecDeque") or
+                    std.mem.eql(u8, object_type.Struct.name, "Map") or
+                    std.mem.eql(u8, object_type.Struct.name, "Set")));
+
+            if (is_unmodeled_collection) {
+                for (call.args) |arg| _ = self.inferExpression(arg) catch {};
+                for (call.named_args) |na| _ = self.inferExpression(na.value) catch {};
+
+                if (std.mem.eql(u8, method_name, "has") or
+                    std.mem.eql(u8, method_name, "contains") or
+                    std.mem.eql(u8, method_name, "contains_key") or
+                    std.mem.eql(u8, method_name, "has_key") or
+                    std.mem.eql(u8, method_name, "exists") or
+                    std.mem.eql(u8, method_name, "is_empty") or
+                    std.mem.eql(u8, method_name, "any") or
+                    std.mem.eql(u8, method_name, "all") or
+                    std.mem.eql(u8, method_name, "is_valid") or
+                    std.mem.eql(u8, method_name, "is_active") or
+                    std.mem.eql(u8, method_name, "is_alive") or
+                    std.mem.eql(u8, method_name, "is_dead") or
+                    std.mem.eql(u8, method_name, "is_enabled") or
+                    std.mem.eql(u8, method_name, "is_visible") or
+                    std.mem.eql(u8, method_name, "is_selected"))
+                {
+                    return Type.Bool;
+                }
+
+                if (std.mem.eql(u8, method_name, "add") or
+                    std.mem.eql(u8, method_name, "remove") or
+                    std.mem.eql(u8, method_name, "clear") or
+                    std.mem.eql(u8, method_name, "update") or
+                    std.mem.eql(u8, method_name, "reset") or
+                    std.mem.eql(u8, method_name, "init") or
+                    std.mem.eql(u8, method_name, "deinit") or
+                    std.mem.eql(u8, method_name, "destroy") or
+                    std.mem.eql(u8, method_name, "set") or
+                    std.mem.eql(u8, method_name, "insert") or
+                    std.mem.eql(u8, method_name, "delete") or
+                    std.mem.eql(u8, method_name, "push") or
+                    std.mem.eql(u8, method_name, "pop") or
+                    std.mem.eql(u8, method_name, "append"))
+                {
+                    return Type.Void;
+                }
+
+                if (std.mem.eql(u8, method_name, "len") or
+                    std.mem.eql(u8, method_name, "size") or
+                    std.mem.eql(u8, method_name, "count") or
+                    std.mem.eql(u8, method_name, "capacity") or
+                    std.mem.eql(u8, method_name, "index_of") or
+                    std.mem.eql(u8, method_name, "find"))
+                {
+                    return Type.Int;
+                }
+            }
+        } else {
+            // General indirect callee (`fns[0]()`, `(*fp)(x)`, `(get_fn())()`):
+            // infer callee, verify it is callable, enforce `requires_unsafe`,
+            // and validate argument arity and types.
+            const callee_type = try self.inferExpression(call.callee);
+            if (callee_type != .Unknown) {
+                if (callee_type != .Function) {
+                    try self.addError("Expression is not callable", call.node.loc);
+                    return error.TypeMismatch;
+                }
+                const fn_ty = callee_type.Function;
+                if (fn_ty.requires_unsafe) {
+                    try self.requireUnsafe("calling unsafe function", call.node.loc);
+                }
+                const min_args = fn_ty.required_params orelse fn_ty.params.len;
+                const total_args = call.args.len + call.named_args.len;
+                if (total_args < min_args or call.args.len > fn_ty.params.len) {
+                    try self.addError("Wrong number of arguments in indirect call", call.node.loc);
+                    return error.TypeMismatch;
+                }
+                for (call.args, 0..) |arg, i| {
+                    const expected_param = fn_ty.params[i];
+                    const actual_arg = try self.inferExpressionWithHint(arg, expected_param);
+                    if (actual_arg != .Unknown and expected_param != .Unknown) {
+                        try self.checkExpressionAgainst(arg, expected_param, actual_arg);
+                    }
+                }
+                for (call.named_args) |na| {
+                    _ = try self.inferExpression(na.value);
+                }
+                return callResultType(fn_ty);
             }
         }
 
@@ -6136,11 +6653,17 @@ pub const TypeChecker = struct {
         // the backend lowered them correctly and their RFC known-answer tests
         // passed at boot.
         if (array_type == .Reference) {
+            if (self.isRawPointerOperand(index.array, array_type)) {
+                try self.requireUnsafe("raw pointer dereference", index.node.loc);
+            }
             const pointee = array_type.Reference.*;
             if (pointee == .Array) return pointee.Array.element_type.*;
             return pointee;
         }
         if (array_type == .MutableReference) {
+            if (self.isRawPointerOperand(index.array, array_type)) {
+                try self.requireUnsafe("raw pointer dereference", index.node.loc);
+            }
             const pointee = array_type.MutableReference.*;
             if (pointee == .Array) return pointee.Array.element_type.*;
             return pointee;
@@ -6191,6 +6714,9 @@ pub const TypeChecker = struct {
         // pointers. Without it the only way to pass such data on is a bare
         // pointer to a parameter that will read `.len` off it.
         if (array_type == .Reference or array_type == .MutableReference) {
+            if (self.isRawPointerOperand(slice.array, array_type)) {
+                try self.requireUnsafe("raw pointer dereference", slice.node.loc);
+            }
             const pointee = switch (array_type) {
                 .Reference => |inner| inner,
                 .MutableReference => |inner| inner,
@@ -6328,6 +6854,9 @@ pub const TypeChecker = struct {
         // `ptr: *Foo`. Kernel code uses this pattern everywhere for
         // linked-list walks and intrusive data structures.
         var resolved = object_type;
+        if (self.isRawPointerOperand(member.object, object_type)) {
+            try self.requireUnsafe("raw pointer dereference", member.node.loc);
+        }
         if (resolved == .Reference) {
             resolved = resolved.Reference.*;
         } else if (resolved == .MutableReference) {
@@ -6445,6 +6974,70 @@ pub const TypeChecker = struct {
             namespace_type.Struct.methods.len == value_type.Struct.methods.len;
     }
 
+    fn checkStructLiteralFields(
+        self: *TypeChecker,
+        struct_lit: *const ast.StructLiteralExpr,
+        struct_type: Type.StructType,
+    ) TypeError!void {
+        var seen = std.StringHashMap(void).init(self.allocator);
+        defer seen.deinit();
+
+        for (struct_lit.fields) |field| {
+            if (seen.contains(field.name)) {
+                const msg = try std.fmt.allocPrint(
+                    self.allocator,
+                    "Duplicate field '{s}' in struct literal '{s}'",
+                    .{ field.name, struct_type.name },
+                );
+                defer self.allocator.free(msg);
+                try self.addError(msg, field.loc);
+                return error.TypeMismatch;
+            }
+            try seen.put(field.name, {});
+
+            var matched_field: ?Type.StructType.Field = null;
+            for (struct_type.fields) |sf| {
+                if (std.mem.eql(u8, sf.name, field.name)) {
+                    matched_field = sf;
+                    break;
+                }
+            }
+            if (matched_field) |sf| {
+                const actual = try self.inferExpressionWithHint(field.value, sf.type);
+                if (actual != .Unknown and sf.type != .Unknown) {
+                    try self.checkExpressionAgainst(field.value, sf.type, actual);
+                }
+            } else {
+                _ = try self.inferExpression(field.value);
+                if (struct_type.fields.len > 0) {
+                    const msg = try std.fmt.allocPrint(
+                        self.allocator,
+                        "Struct '{s}' has no field '{s}'",
+                        .{ struct_type.name, field.name },
+                    );
+                    defer self.allocator.free(msg);
+                    try self.addError(msg, field.loc);
+                    return error.TypeMismatch;
+                }
+            }
+        }
+
+        // Verify all required (non-defaulted) fields are provided.
+        // Allow empty `{}` only for zero-field structs.
+        for (struct_type.fields) |sf| {
+            if (!sf.has_default and !seen.contains(sf.name)) {
+                const msg = try std.fmt.allocPrint(
+                    self.allocator,
+                    "Missing required field '{s}' in struct literal '{s}'",
+                    .{ sf.name, struct_type.name },
+                );
+                defer self.allocator.free(msg);
+                try self.addError(msg, struct_lit.node.loc);
+                return error.TypeMismatch;
+            }
+        }
+    }
+
     fn inferStructLiteral(self: *TypeChecker, struct_lit: *const ast.StructLiteralExpr) TypeError!Type {
         return try self.inferStructLiteralWithHint(struct_lit, null);
     }
@@ -6458,16 +7051,7 @@ pub const TypeChecker = struct {
             if (hint) |raw_hint| {
                 const unwrapped = unwrapHint(raw_hint);
                 if (unwrapped == .Struct) {
-                    for (struct_lit.fields) |field| {
-                        var field_hint: ?Type = null;
-                        for (unwrapped.Struct.fields) |sf| {
-                            if (std.mem.eql(u8, sf.name, field.name)) {
-                                field_hint = sf.type;
-                                break;
-                            }
-                        }
-                        _ = try self.inferExpressionWithHint(field.value, field_hint);
-                    }
+                    try self.checkStructLiteralFields(struct_lit, unwrapped.Struct);
                     return unwrapped;
                 }
             }
@@ -6485,24 +7069,12 @@ pub const TypeChecker = struct {
                     "'{s}' is not a struct type",
                     .{type_name},
                 );
+                defer self.allocator.free(err_msg);
                 try self.addError(err_msg, struct_lit.node.loc);
-                self.allocator.free(err_msg);
                 return error.TypeMismatch;
             }
 
-            // Pass each declared field's type as contextual hint so `undefined`,
-            // `None`, `.Variant`, and integer literals infer cleanly inside struct literals.
-            for (struct_lit.fields) |field| {
-                var field_hint: ?Type = null;
-                for (struct_type.Struct.fields) |sf| {
-                    if (std.mem.eql(u8, sf.name, field.name)) {
-                        field_hint = sf.type;
-                        break;
-                    }
-                }
-                _ = try self.inferExpressionWithHint(field.value, field_hint);
-            }
-
+            try self.checkStructLiteralFields(struct_lit, struct_type.Struct);
             return struct_type;
         }
 
@@ -6513,8 +7085,8 @@ pub const TypeChecker = struct {
                 "Unknown struct type '{s}'",
                 .{type_name},
             );
+            defer self.allocator.free(err_msg);
             try self.addError(err_msg, struct_lit.node.loc);
-            self.allocator.free(err_msg);
             return error.UndefinedVariable;
         };
 
@@ -6529,18 +7101,9 @@ pub const TypeChecker = struct {
         }
 
         // For other parsed types that resolved to Struct (e.g. `mod.Struct`),
-        // propagate each declared field's type as contextual hint just like direct lookup.
+        // validate all struct literal fields against the resolved Struct type.
         if (parsed_type == .Struct) {
-            for (struct_lit.fields) |field| {
-                var field_hint: ?Type = null;
-                for (parsed_type.Struct.fields) |sf| {
-                    if (std.mem.eql(u8, sf.name, field.name)) {
-                        field_hint = sf.type;
-                        break;
-                    }
-                }
-                _ = try self.inferExpressionWithHint(field.value, field_hint);
-            }
+            try self.checkStructLiteralFields(struct_lit, parsed_type.Struct);
             return parsed_type;
         }
 
@@ -6680,9 +7243,7 @@ pub const TypeChecker = struct {
                 // Reference so callers that expect `*T` see a matching
                 // pointer type. Without this the type flowed through
                 // as a plain T and argument coercion rejected it.
-                const inner_ptr = try self.allocator.create(Type);
-                inner_ptr.* = operand_type;
-                try self.allocated_types.append(self.allocator, inner_ptr);
+                const inner_ptr = try self.allocType(operand_type);
                 return Type{ .Reference = inner_ptr };
             },
             .Borrow => {
@@ -6699,10 +7260,7 @@ pub const TypeChecker = struct {
                 try self.ownership_tracker.borrow(var_name, false, unary.node.loc);
 
                 // Return Reference type
-                const inner_type = try self.allocator.create(Type);
-                inner_type.* = operand_type;
-                try self.allocated_types.append(self.allocator, inner_type);
-
+                const inner_type = try self.allocType(operand_type);
                 return Type{ .Reference = inner_type };
             },
             .BorrowMut => {
@@ -6719,10 +7277,7 @@ pub const TypeChecker = struct {
                 try self.ownership_tracker.borrowMut(var_name, unary.node.loc);
 
                 // Return MutableReference type
-                const inner_type = try self.allocator.create(Type);
-                inner_type.* = operand_type;
-                try self.allocated_types.append(self.allocator, inner_type);
-
+                const inner_type = try self.allocType(operand_type);
                 return Type{ .MutableReference = inner_type };
             },
         };
@@ -6750,21 +7305,25 @@ pub const TypeChecker = struct {
 
     fn inferNullCoalesceExpression(self: *TypeChecker, null_coalesce: *const ast.NullCoalesceExpr) TypeError!Type {
         const left_type = try self.inferExpression(null_coalesce.left);
-        const right_type = try self.inferExpression(null_coalesce.right);
 
         // Left side should be Optional type, but we'll be permissive and allow any type
         // Right side must be compatible with the unwrapped left type
         if (left_type == .Optional) {
             const inner_type = left_type.Optional.*;
-            // Use canCoerce to allow integer literal coercion (e.g., Int -> i32)
-            if (!inner_type.equals(right_type) and !canCoerce(right_type, inner_type)) {
-                try self.addError("Null coalesce default value must match optional type", null_coalesce.node.loc);
-                return error.TypeMismatch;
+            const right_type = try self.inferExpressionWithHint(null_coalesce.right, inner_type);
+            if (inner_type != .Unknown and right_type != .Unknown) {
+                self.checkExpressionAgainst(null_coalesce.right, inner_type, right_type) catch |err| {
+                    if (err == error.TypeMismatch) {
+                        try self.addError("Null coalesce default value must match optional type", null_coalesce.node.loc);
+                    }
+                    return err;
+                };
             }
             // Return the inner type (unwrapped optional type)
             return inner_type;
         }
 
+        _ = try self.inferExpression(null_coalesce.right);
         // If left is not optional, just return its type (it will never be null)
         return left_type;
     }
@@ -6779,16 +7338,29 @@ pub const TypeChecker = struct {
         if (right_type == .Function) {
             const func_type = right_type.Function;
 
-            // Function should have at least one parameter
+            if (func_type.requires_unsafe) {
+                try self.requireUnsafe("calling unsafe function via pipe", pipe.node.loc);
+            }
+
+            // Function should have at least one parameter and at most one required parameter.
+            const required = func_type.required_params orelse func_type.params.len;
             if (func_type.params.len == 0) {
                 try self.addError("Pipe target function must have at least one parameter", pipe.node.loc);
                 return error.TypeMismatch;
             }
+            if (required > 1) {
+                try self.addError("Pipe target function requires more than one argument", pipe.node.loc);
+                return error.TypeMismatch;
+            }
 
             // First parameter should match left type
-            if (!func_type.params[0].equals(left_type)) {
-                try self.addError("Pipe type mismatch: function parameter doesn't match piped value", pipe.node.loc);
-                return error.TypeMismatch;
+            if (left_type != .Unknown and func_type.params[0] != .Unknown) {
+                self.checkExpressionAgainst(pipe.left, func_type.params[0], left_type) catch |err| {
+                    if (err == error.TypeMismatch) {
+                        try self.addError("Pipe type mismatch: function parameter doesn't match piped value", pipe.node.loc);
+                    }
+                    return err;
+                };
             }
 
             // Return the function's return type
@@ -6856,20 +7428,32 @@ pub const TypeChecker = struct {
     }
 
     fn inferTupleExpression(self: *TypeChecker, tuple: *const ast.TupleExpr) TypeError!Type {
+        return self.inferTupleExpressionWithHint(tuple, null);
+    }
+
+    fn inferTupleExpressionWithHint(self: *TypeChecker, tuple: *const ast.TupleExpr, hint: ?Type) TypeError!Type {
         if (tuple.elements.len == 0) {
             // Empty tuple ()
             return Type{ .Tuple = .{ .element_types = &.{} } };
         }
 
-        // Infer types of all elements
+        const tuple_hints: ?[]const Type = if (hint) |h|
+            (if (h == .Tuple and h.Tuple.element_types.len == tuple.elements.len) h.Tuple.element_types else null)
+        else
+            null;
+
+        // Infer types of all elements BEFORE transferring ownership to
+        // `allocated_slices` so any element inference error frees cleanly
+        // without double-freeing in `deinit()`.
         var element_types = try self.allocator.alloc(Type, tuple.elements.len);
         errdefer self.allocator.free(element_types);
-        try self.allocated_slices.append(self.allocator, element_types);
 
         for (tuple.elements, 0..) |elem, i| {
-            element_types[i] = try self.inferExpression(elem);
+            const elem_hint: ?Type = if (tuple_hints) |th| th[i] else null;
+            element_types[i] = try self.inferExpressionWithHint(elem, elem_hint);
         }
 
+        try self.allocated_slices.append(self.allocator, element_types);
         return Type{ .Tuple = .{ .element_types = element_types } };
     }
 
@@ -6914,21 +7498,18 @@ pub const TypeChecker = struct {
                             depth -= 1;
                             continue;
                         }
-                        if (!std.mem.startsWith(u8, name[i..], "): ")) return Type.Unknown;
-                        if (i > start) try params.append(self.allocator, try self.parseTypeName(name[start..i]));
-                        const result = try self.allocator.create(Type);
-                        errdefer self.allocator.destroy(result);
-                        result.* = try self.parseTypeName(name[i + 3 ..]);
-                        try self.allocated_slices.ensureUnusedCapacity(self.allocator, 1);
-                        try self.allocated_types.ensureUnusedCapacity(self.allocator, 1);
-                        const args = try params.toOwnedSlice(self.allocator);
-                        self.allocated_slices.appendAssumeCapacity(args);
-                        self.allocated_types.appendAssumeCapacity(result);
+                        if (!std.mem.startsWith(u8, name[i..], "):")) return Type.Unknown;
+                        const last_param = std.mem.trim(u8, name[start..i], " \t");
+                        if (last_param.len > 0) try params.append(self.allocator, try self.parseTypeName(last_param));
+                        const ret_str = std.mem.trim(u8, name[i + 2 ..], " \t");
+                        const result = try self.allocType(try self.parseTypeName(ret_str));
+                        const args = try self.allocTypeSlice(params.items);
                         return Type{ .Function = .{ .params = args, .return_type = result, .required_params = args.len } };
                     },
                     ',' => if (depth == 0) {
-                        try params.append(self.allocator, try self.parseTypeName(name[start..i]));
-                        start = i + 2;
+                        const param_str = std.mem.trim(u8, name[start..i], " \t");
+                        if (param_str.len > 0) try params.append(self.allocator, try self.parseTypeName(param_str));
+                        start = i + 1;
                     },
                     else => {},
                 }
@@ -7221,8 +7802,9 @@ pub const TypeChecker = struct {
         if (std.mem.indexOf(u8, name, "<")) |angle_start| {
             const base_name = name[0..angle_start];
 
-            // Find the closing angle bracket
+            // Find the closing angle bracket and guard against reversed `>...<`
             const angle_end = std.mem.lastIndexOf(u8, name, ">") orelse name.len;
+            if (angle_end <= angle_start) return Type.Unknown;
             const type_params = name[angle_start + 1 .. angle_end];
 
             if (std.mem.eql(u8, base_name, "Result")) {
@@ -7238,15 +7820,8 @@ pub const TypeChecker = struct {
                     ok_type_name = std.mem.trim(u8, type_params, " \t\n");
                 }
 
-                const ok_type = try self.allocator.create(Type);
-                errdefer self.allocator.destroy(ok_type);
-                ok_type.* = try self.parseTypeName(ok_type_name);
-                try self.allocated_types.append(self.allocator, ok_type);
-
-                const err_type = try self.allocator.create(Type);
-                errdefer self.allocator.destroy(err_type);
-                err_type.* = try self.parseTypeName(err_type_name);
-                try self.allocated_types.append(self.allocator, err_type);
+                const ok_type = try self.allocType(try self.parseTypeName(ok_type_name));
+                const err_type = try self.allocType(try self.parseTypeName(err_type_name));
 
                 return Type{ .Result = .{
                     .ok_type = ok_type,
@@ -7257,22 +7832,14 @@ pub const TypeChecker = struct {
             if (std.mem.eql(u8, base_name, "Option")) {
                 // Parse Option<T> - treat as nullable/optional type
                 const inner_type_name = std.mem.trim(u8, type_params, " ");
-                const inner_type = try self.allocator.create(Type);
-                errdefer self.allocator.destroy(inner_type);
-                inner_type.* = try self.parseTypeName(inner_type_name);
-                try self.allocated_types.append(self.allocator, inner_type);
-
+                const inner_type = try self.allocType(try self.parseTypeName(inner_type_name));
                 return Type{ .Optional = inner_type };
             }
 
             if (std.mem.eql(u8, base_name, "Vec") or std.mem.eql(u8, base_name, "Array") or std.mem.eql(u8, base_name, "List")) {
                 // Parse Vec<T>, Array<T>, List<T> - all treated as array types
                 const elem_type_name = std.mem.trim(u8, type_params, " ");
-                const elem_type = try self.allocator.create(Type);
-                errdefer self.allocator.destroy(elem_type);
-                elem_type.* = try self.parseTypeName(elem_type_name);
-                try self.allocated_types.append(self.allocator, elem_type);
-
+                const elem_type = try self.allocType(try self.parseTypeName(elem_type_name));
                 return Type{ .Array = .{
                     .element_type = elem_type,
                 } };
@@ -7291,15 +7858,8 @@ pub const TypeChecker = struct {
                 const value_type_name = std.mem.trim(u8, type_params[comma_pos + 1..], " \t\n");
 
                 // Parse both types
-                const key_type = try self.allocator.create(Type);
-                errdefer self.allocator.destroy(key_type);
-                key_type.* = try self.parseTypeName(key_type_name);
-                try self.allocated_types.append(self.allocator, key_type);
-
-                const value_type = try self.allocator.create(Type);
-                errdefer self.allocator.destroy(value_type);
-                value_type.* = try self.parseTypeName(value_type_name);
-                try self.allocated_types.append(self.allocator, value_type);
+                const key_type = try self.allocType(try self.parseTypeName(key_type_name));
+                const value_type = try self.allocType(try self.parseTypeName(value_type_name));
 
                 return Type{ .Map = .{
                     .key_type = key_type,
@@ -7316,32 +7876,14 @@ pub const TypeChecker = struct {
                     elem_type == .MutableReference;
                 if (!valid_atomic_elem) return Type.Unknown;
 
-                const ret_elem = try self.allocator.create(Type);
-                errdefer self.allocator.destroy(ret_elem);
-                ret_elem.* = elem_type;
-                try self.allocated_types.append(self.allocator, ret_elem);
-
-                const ret_void = try self.allocator.create(Type);
-                errdefer self.allocator.destroy(ret_void);
-                ret_void.* = Type.Void;
-                try self.allocated_types.append(self.allocator, ret_void);
-
-                const p_ord = try self.allocator.alloc(Type, 1);
-                p_ord[0] = Type.String;
-                try self.allocated_slices.append(self.allocator, p_ord);
-
-                const p_val_ord = try self.allocator.alloc(Type, 2);
-                p_val_ord[0] = elem_type;
-                p_val_ord[1] = Type.String;
-                try self.allocated_slices.append(self.allocator, p_val_ord);
-
-                const p_cas_ord = try self.allocator.alloc(Type, 3);
-                p_cas_ord[0] = elem_type;
-                p_cas_ord[1] = elem_type;
-                p_cas_ord[2] = Type.String;
-                try self.allocated_slices.append(self.allocator, p_cas_ord);
+                const ret_elem = try self.allocType(elem_type);
+                const ret_void = try self.allocType(Type.Void);
+                const p_ord = try self.allocTypeSlice(&.{Type.String});
+                const p_val_ord = try self.allocTypeSlice(&.{ elem_type, Type.String });
+                const p_cas_ord = try self.allocTypeSlice(&.{ elem_type, elem_type, Type.String });
 
                 const methods = try self.allocator.alloc(Type.StructType.Field, 8);
+                errdefer self.allocator.free(methods);
                 methods[0] = .{ .name = "load", .type = .{ .Function = .{ .params = p_ord, .return_type = ret_elem, .required_params = 0 } } };
                 methods[1] = .{ .name = "store", .type = .{ .Function = .{ .params = p_val_ord, .return_type = ret_void, .required_params = 1 } } };
                 methods[2] = .{ .name = "swap", .type = .{ .Function = .{ .params = p_val_ord, .return_type = ret_elem, .required_params = 1 } } };
@@ -7370,15 +7912,11 @@ pub const TypeChecker = struct {
                 const inner_name = std.mem.trim(u8, type_params, " \t\n");
                 const inner_type = try self.parseTypeName(inner_name);
                 if (inner_type == .Unknown) return Type.Unknown;
-                const inner_ptr = try self.allocator.create(Type);
-                errdefer self.allocator.destroy(inner_ptr);
-                inner_ptr.* = inner_type;
-                try self.allocated_types.append(self.allocator, inner_ptr);
-
-                const empty_params = try self.allocator.alloc(Type, 0);
-                try self.allocated_slices.append(self.allocator, empty_params);
+                const inner_ptr = try self.allocType(inner_type);
+                const empty_params = try self.allocTypeSlice(&.{});
 
                 const methods = try self.allocator.alloc(Type.StructType.Field, 2);
+                errdefer self.allocator.free(methods);
                 if (std.mem.eql(u8, base_name, "Mutex") or std.mem.eql(u8, base_name, "RwLock")) {
                     methods[0] = .{ .name = "lock", .type = .{ .Function = .{ .params = empty_params, .return_type = inner_ptr, .required_params = 0 } } };
                     methods[1] = .{ .name = "unlock", .type = .{ .Function = .{ .params = empty_params, .return_type = inner_ptr, .required_params = 0 } } };
@@ -7641,7 +8179,9 @@ pub const TypeChecker = struct {
         loc: ast.SourceLocation,
     ) !void {
         const expected_str = try self.typeToString(expected);
+        errdefer self.allocator.free(expected_str);
         const actual_str = try self.typeToString(actual);
+        errdefer self.allocator.free(actual_str);
 
         const msg = try std.fmt.allocPrint(
             self.allocator,
@@ -7650,12 +8190,15 @@ pub const TypeChecker = struct {
         );
         errdefer self.allocator.free(msg);
 
+        const suggestion = try self.suggestTypeFix(expected, actual);
+        errdefer if (suggestion) |s| self.allocator.free(s);
+
         try self.errors.append(self.allocator, .{
             .message = msg,
             .loc = loc,
             .expected = expected_str,
             .actual = actual_str,
-            .suggestion = try self.suggestTypeFix(expected, actual),
+            .suggestion = suggestion,
         });
     }
 
@@ -8312,7 +8855,7 @@ test "type: leading-dot enum shorthand resolves from context and environment" {
         \\    }
         \\    return m
         \\}
-        \\fn drive(d: *Device): Mode {
+        \\unsafe fn drive(d: *Device): Mode {
         \\    d.mode = .IDLE
         \\    return accept_mode(.STOPPED)
         \\}
