@@ -3132,9 +3132,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           });
           return;
         }
+        const callerStack = new Error().stack;
+        const attachCallerStack = (err) => {
+          if (err && typeof err === 'object' && typeof callerStack === 'string') {
+            const frames = callerStack.split('\n').slice(2).join('\n');
+            if (frames) {
+              const cur = typeof err.stack === 'string' ? err.stack : `${err.name || 'Error'}: ${err.message || ''}`;
+              if (!cur.includes(frames.split('\n')[0])) {
+                try { err.stack = cur + '\n' + frames; } catch {}
+              }
+            }
+          }
+          return err;
+        };
         return origReadFile.call(this, pathStr, rest, (err, data) => {
           if (signal && signal.aborted) return cb(makeFsAbortError(signal));
-          if (err) return cb(err);
+          if (err) return cb(attachCallerStack(err));
           if (enc && !isUtf8Enc(enc) && enc !== 'buffer') return cb(null, Buffer.from(data).toString(enc));
           cb(null, data);
         });
@@ -21869,7 +21882,25 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const wrappedRealpathSync = function realpathSync(p, opts) {
         assertPathArg(p, 'path');
         const enc = validateRealpathEnc(opts);
-        const res = origRealpathSync.call(this, Buffer.isBuffer(p) ? p.toString('utf8') : p);
+        const pathStr = Buffer.isBuffer(p) ? p.toString('utf8') : (p instanceof URL ? p.pathname : String(p));
+        let res;
+        try {
+          res = origRealpathSync.call(this, Buffer.isBuffer(p) ? p.toString('utf8') : p);
+        } catch (err) {
+          if (err && err.code === 'ENOENT' && /^(?:\/dev\/(?:stdin|stdout|stderr|fd\/\d+)|\/proc\/(?:self|\d+)\/fd\/\d+)$/.test(pathStr) && typeof fs28.readlinkSync === 'function') {
+            let cur = pathStr;
+            for (let hops = 0; hops < 4; hops++) {
+              let link;
+              try { link = String(fs28.readlinkSync(cur)); } catch { break; }
+              if (/^(?:pipe|socket|anon_inode):\[/.test(link)) {
+                res = cur;
+                break;
+              }
+              cur = link.startsWith('/') ? link : (builtins.path ? builtins.path.resolve(builtins.path.dirname(cur), link) : link);
+            }
+          }
+          if (res === undefined) throw err;
+        }
         if (enc === 'buffer') return Buffer.from(res, 'utf8');
         if (enc && enc !== 'utf8' && enc !== 'utf-8') return Buffer.from(res, 'utf8').toString(enc);
         return res;

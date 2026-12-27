@@ -4743,6 +4743,37 @@
     }
     if (!bunApi.stdout) bunApi.stdout = process.stdout;
     if (!bunApi.stderr) bunApi.stderr = process.stderr;
+    const attachBunStdWriter = (target, fallbackStream) => {
+      if (!target || typeof target.writer === 'function') return;
+      target.writer = function writer() {
+        const dest = (fallbackStream && typeof fallbackStream.write === 'function') ? fallbackStream : target;
+        let buffered = [];
+        return {
+          write(chunk) {
+            if (chunk === undefined || chunk === null) return 0;
+            const bytes = typeof chunk === 'string' ? chunk : (ArrayBuffer.isView(chunk) ? BufferCtor.from(chunk.buffer, chunk.byteOffset, chunk.byteLength) : String(chunk));
+            buffered.push(bytes);
+            return typeof bytes === 'string' ? BufferCtor.byteLength(bytes, 'utf8') : bytes.byteLength;
+          },
+          flush() {
+            let total = 0;
+            while (buffered.length > 0) {
+              const item = buffered.shift();
+              total += typeof item === 'string' ? BufferCtor.byteLength(item, 'utf8') : item.byteLength;
+              if (dest && typeof dest.write === 'function') dest.write(item);
+            }
+            return total;
+          },
+          end() {
+            return this.flush();
+          },
+          ref() {},
+          unref() {},
+        };
+      };
+    };
+    attachBunStdWriter(bunApi.stdout, process.stdout);
+    attachBunStdWriter(bunApi.stderr, process.stderr);
 
     // Native Bun.listen (TCP listener / port probe)
     if (typeof tcpListenOpen === 'function' && (typeof bunApi.listen !== 'function' || fullAppMode)) {
