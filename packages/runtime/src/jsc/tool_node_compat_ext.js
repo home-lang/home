@@ -1918,7 +1918,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const ts = new globalThis.TransformStream({
           transform(chunk) { chunks.push(toStreamChunkBuf(chunk)); },
           flush(controller) {
-            const out = entry[1]()(Buffer.concat(chunks));
+            let out;
+            try {
+              out = entry[1]()(Buffer.concat(chunks));
+            } catch (err) {
+              const te = new TypeError(err && err.message ? err.message : 'Decompression failed');
+              if (err && err.code) te.code = err.code;
+              throw te;
+            }
             controller.enqueue(new Uint8Array(out.buffer, out.byteOffset, out.byteLength));
           },
         });
@@ -20617,6 +20624,154 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   // 24a. process.binding('constants' | 'uv' | 'buffer' | 'util')
   if (globalThis.process && typeof globalThis.process.binding === 'function') {
     const origBinding = globalThis.process.binding.bind(globalThis.process);
+    const httpMethodsList = (builtins.http && Array.isArray(builtins.http.METHODS))
+      ? builtins.http.METHODS.slice()
+      : ['DELETE', 'GET', 'HEAD', 'POST', 'PUT', 'CONNECT', 'OPTIONS', 'TRACE', 'PATCH'];
+    class NativeHTTPParser {
+      constructor() {
+        this._type = 0;
+        this._buf = Buffer.alloc(0);
+        this._headersDone = false;
+        this._bodyRemaining = -1;
+        this._complete = false;
+      }
+      initialize(type, _resource) {
+        this._type = type;
+        this._buf = Buffer.alloc(0);
+        this._headersDone = false;
+        this._bodyRemaining = -1;
+        this._complete = false;
+      }
+      execute(buf, start = 0, len) {
+        const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf.buffer, buf.byteOffset, buf.byteLength);
+        const end = len !== undefined ? Math.min(b.length, start + len) : b.length;
+        const slice = b.subarray(start, end);
+        if (slice.length > 0) {
+          this._buf = this._buf.length > 0 ? Buffer.concat([this._buf, slice]) : Buffer.from(slice);
+        }
+        if (!this._headersDone) {
+          const idx = this._buf.indexOf('\r\n\r\n');
+          if (idx === -1) return slice.length;
+          const headStr = this._buf.subarray(0, idx).toString('latin1');
+          const lines = headStr.split('\r\n');
+          const first = lines[0] || '';
+          const headers = [];
+          let contentLength = -1;
+          for (let i = 1; i < lines.length; i++) {
+            const colon = lines[i].indexOf(':');
+            if (colon > 0) {
+              const k = lines[i].slice(0, colon).trim();
+              const v = lines[i].slice(colon + 1).trim();
+              headers.push(k, v);
+              if (k.toLowerCase() === 'content-length') contentLength = Number(v);
+            }
+          }
+          let info;
+          if (this._type === NativeHTTPParser.RESPONSE) {
+            const m = /^HTTP\/(\d+)\.(\d+)\s+(\d+)(?:\s+(.*))?$/.exec(first);
+            info = {
+              versionMajor: m ? Number(m[1]) : 1,
+              versionMinor: m ? Number(m[2]) : 1,
+              statusCode: m ? Number(m[3]) : 200,
+              statusMessage: m && m[4] ? m[4] : '',
+              headers,
+              upgrade: false,
+              shouldKeepAlive: true,
+            };
+          } else {
+            const m = /^([A-Z-]+)\s+(\S+)\s+HTTP\/(\d+)\.(\d+)$/.exec(first);
+            const methodStr = m ? m[1] : 'GET';
+            const methodIdx = httpMethodsList.indexOf(methodStr);
+            info = {
+              versionMajor: m ? Number(m[3]) : 1,
+              versionMinor: m ? Number(m[4]) : 1,
+              url: m ? m[2] : '/',
+              method: methodIdx >= 0 ? methodIdx : 0,
+              headers,
+              upgrade: false,
+              shouldKeepAlive: true,
+            };
+          }
+          this._headersDone = true;
+          this._bodyRemaining = contentLength;
+          this._buf = this._buf.subarray(idx + 4);
+          if (typeof this[NativeHTTPParser.kOnHeadersComplete] === 'function') {
+            this[NativeHTTPParser.kOnHeadersComplete](info);
+          }
+        }
+        if (this._headersDone && !this._complete) {
+          if (this._bodyRemaining === 0) {
+            this._complete = true;
+            if (typeof this[NativeHTTPParser.kOnMessageComplete] === 'function') {
+              this[NativeHTTPParser.kOnMessageComplete]();
+            }
+          } else if (this._bodyRemaining > 0 && this._buf.length > 0) {
+            const take = Math.min(this._buf.length, this._bodyRemaining);
+            const bodyChunk = this._buf.subarray(0, take);
+            this._buf = this._buf.subarray(take);
+            this._bodyRemaining -= take;
+            if (typeof this[NativeHTTPParser.kOnBody] === 'function') {
+              this[NativeHTTPParser.kOnBody](bodyChunk, 0, bodyChunk.length);
+            }
+            if (this._bodyRemaining === 0) {
+              this._complete = true;
+              if (typeof this[NativeHTTPParser.kOnMessageComplete] === 'function') {
+                this[NativeHTTPParser.kOnMessageComplete]();
+              }
+            }
+          } else if (this._bodyRemaining < 0 && this._buf.length > 0) {
+            const bodyChunk = this._buf;
+            this._buf = Buffer.alloc(0);
+            if (typeof this[NativeHTTPParser.kOnBody] === 'function') {
+              this[NativeHTTPParser.kOnBody](bodyChunk, 0, bodyChunk.length);
+            }
+          }
+        }
+        return slice.length;
+      }
+      finish() {
+        if (this._headersDone && !this._complete) {
+          this._complete = true;
+          if (typeof this[NativeHTTPParser.kOnMessageComplete] === 'function') {
+            this[NativeHTTPParser.kOnMessageComplete]();
+          }
+        }
+        return 0;
+      }
+      close() {}
+      free() {}
+      pause() {}
+      resume() {}
+      reinitialize(type) { this.initialize(type); }
+    }
+    NativeHTTPParser.REQUEST = 1;
+    NativeHTTPParser.RESPONSE = 2;
+    NativeHTTPParser.kOnHeaders = 0;
+    NativeHTTPParser.kOnHeadersComplete = 1;
+    NativeHTTPParser.kOnBody = 2;
+    NativeHTTPParser.kOnMessageComplete = 3;
+    NativeHTTPParser.kOnExecute = 4;
+    const httpParserBindingObj = {
+      HTTPParser: NativeHTTPParser,
+      methods: httpMethodsList,
+    };
+    for (const hc of [builtins._http_common, builtins['node:_http_common']]) {
+      if (hc && typeof hc === 'object') {
+        Object.defineProperty(hc, 'HTTPParser', {
+          enumerable: true,
+          configurable: true,
+          get() { return httpParserBindingObj.HTTPParser; },
+          set(v) { httpParserBindingObj.HTTPParser = v; },
+        });
+        hc.parsers = {
+          alloc() {
+            const P = httpParserBindingObj.HTTPParser;
+            return new P();
+          },
+          free() {},
+        };
+      }
+    }
     globalThis.process.binding = function binding(name) {
       if (name === 'constants') {
         const toNullProto = (obj) => {
@@ -20720,6 +20875,25 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             return Boolean(v && builtins.crypto && typeof builtins.crypto.X509Certificate === 'function' && v instanceof builtins.crypto.X509Certificate);
           },
         };
+      }
+      if (name === 'stream_wrap') {
+        class ShutdownWrap {
+          constructor() {
+            this.handle = null;
+            this.oncomplete = null;
+          }
+        }
+        class WriteWrap {
+          constructor() {
+            this.handle = null;
+            this.oncomplete = null;
+            this.bytes = 0;
+          }
+        }
+        return { ShutdownWrap, WriteWrap };
+      }
+      if (name === 'http_parser') {
+        return httpParserBindingObj;
       }
       if (name === 'buffer') {
         return { kMaxLength: 0x7fffffff, kStringMaxLength: 0x7fffffff };
@@ -37846,8 +38020,58 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         constructor(stream) {
           super();
           this.stream = stream;
+          this._handleClosed = false;
+          const self = this;
+          this._handle = {
+            shutdown(req) {
+              if (self.destroyed || self._handleClosed) {
+                queueMicrotask(() => {
+                  if (req && typeof req.oncomplete === 'function') req.oncomplete(-1);
+                });
+                return 0;
+              }
+              const finishShutdown = () => {
+                if (stream && typeof stream.end === 'function' && !stream.writableEnded) {
+                  try { stream.end(); } catch {}
+                }
+                if (req && typeof req.oncomplete === 'function') req.oncomplete(0);
+              };
+              if (stream && stream.writableNeedDrain) {
+                stream.once('drain', finishShutdown);
+              } else {
+                queueMicrotask(finishShutdown);
+              }
+              return 0;
+            },
+            close(cb) {
+              self._handleClosed = true;
+              if (typeof cb === 'function') queueMicrotask(cb);
+            },
+          };
+          if (stream && typeof stream.on === 'function') {
+            stream.on('data', (chunk) => {
+              if (!(chunk instanceof Uint8Array)) {
+                self.emit('error', nodeErr('ERR_STREAM_WRAP', 'Stream has StringDecoder set or is in objectMode'));
+                return;
+              }
+              self.push(chunk);
+            });
+            stream.on('end', () => { self.push(null); });
+            stream.on('error', (err) => { self.emit('error', err); });
+          }
+        }
+        write(chunk, encoding, cb) {
+          if (this.stream && typeof this.stream.write === 'function') {
+            return this.stream.write(chunk, encoding, cb);
+          }
+          return super.write(chunk, encoding, cb);
+        }
+        destroy(err) {
+          this._handleClosed = true;
+          return super.destroy(err);
         }
       }
+      JSStreamSocket.StreamWrap = JSStreamSocket;
       exposed['internal/js_stream_socket'] = JSStreamSocket;
     }
     exposed['internal/deps/undici/undici'] = {
