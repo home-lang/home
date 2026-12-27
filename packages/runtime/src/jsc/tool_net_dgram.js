@@ -3258,8 +3258,12 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         sock.once('error', (err) => {
           if (!settled) {
             settled = true;
-            if (typeof handlers.connectError === 'function') handlers.connectError(w, err);
-            reject(err);
+            const bunErr = new Error('Failed to connect');
+            if (err && err.code) bunErr.code = err.code;
+            if (err && err.errno !== undefined) bunErr.errno = err.errno;
+            if (err && err.syscall) bunErr.syscall = err.syscall;
+            if (typeof handlers.connectError === 'function') handlers.connectError(w, bunErr);
+            reject(bunErr);
           }
         });
         if (opts.unix) sock.connect({ path: opts.unix });

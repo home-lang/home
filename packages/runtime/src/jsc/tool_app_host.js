@@ -2298,15 +2298,20 @@
     }
     stopHandle = rawHandle;
     const actualPort = unixPath ? undefined : rawHandle;
+    const hasTls = Boolean(options.tls);
+    if (hasTls && actualPort && typeof builtins._registerBunTlsServer === 'function') {
+      try { builtins._registerBunTlsServer(actualPort, options.tls); } catch {}
+    }
 
     const displayHost = hostname === '0.0.0.0' ? 'localhost' : hostname;
+    const urlScheme = hasTls ? 'https' : 'http';
     const server = {
       port: actualPort,
       hostname: unixPath ? undefined : hostname,
       unix: unixPath || undefined,
       url: unixPath
-        ? (typeof URL === 'function' ? new URL('http://localhost/') : 'http://localhost/')
-        : (typeof URL === 'function' ? new URL(`http://${displayHost}:${actualPort}/`) : `http://${displayHost}:${actualPort}/`),
+        ? (typeof URL === 'function' ? new URL(`${urlScheme}://localhost/`) : `${urlScheme}://localhost/`)
+        : (typeof URL === 'function' ? new URL(`${urlScheme}://${displayHost}:${actualPort}/`) : `${urlScheme}://${displayHost}:${actualPort}/`),
       development: Boolean(options.development),
       get pendingRequests() { return pendingReqs.size; },
       abortPendingRequests() {
@@ -2317,6 +2322,9 @@
         }
       },
       stop(closeActiveConnections) {
+        if (hasTls && actualPort && typeof builtins._unregisterBunTlsServer === 'function') {
+          try { builtins._unregisterBunTlsServer(actualPort); } catch {}
+        }
         if (serverStopped) {
           if (closeActiveConnections && stopHandle !== null) {
             const handle = stopHandle;

@@ -6369,6 +6369,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           let closed = false;
           let failed = false;
           let failErr = null;
+          let inFlight = 0;
+          let deferredClose = false;
+          const deferredWaiters = [];
           const toBuf = (c) => {
             if (Buffer.isBuffer(c)) return c;
             if (typeof c === 'string') return Buffer.from(c, 'utf8');
@@ -6391,24 +6394,48 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               self.emit('close');
             }
           };
+          const finishInFlight = () => {
+            inFlight--;
+            if (inFlight === 0 && deferredClose) {
+              deferredClose = false;
+              closeHandleSync();
+              while (deferredWaiters.length > 0) deferredWaiters.shift()();
+            }
+          };
           return {
             get desiredSize() { return (closed || failed) ? null : 1; },
             async write(chunk) {
               ensureWritable();
               const buf = toBuf(chunk);
               if (buf.byteLength === 0) return;
-              const { bytesWritten } = await self.write(buf, 0, buf.byteLength, pos);
-              if (pos !== null) pos += bytesWritten;
-              totalBytes += bytesWritten;
+              const writePos = pos;
+              if (pos !== null) pos += buf.byteLength;
+              inFlight++;
+              try {
+                const { bytesWritten } = await self.write(buf, 0, buf.byteLength, writePos);
+                totalBytes += bytesWritten;
+              } finally {
+                finishInFlight();
+              }
             },
             async writev(chunks) {
               ensureWritable();
               if (!Array.isArray(chunks)) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "chunks" argument must be an instance of Array.', TypeError);
               const bufs = chunks.map(toBuf).filter((b) => b.byteLength > 0);
               if (bufs.length === 0) return;
-              const { bytesWritten } = await self.writev(bufs, pos);
-              if (pos !== null) pos += bytesWritten;
-              totalBytes += bytesWritten;
+              const writePos = pos;
+              if (pos !== null) {
+                let sum = 0;
+                for (let i = 0; i < bufs.length; i++) sum += bufs[i].byteLength;
+                pos += sum;
+              }
+              inFlight++;
+              try {
+                const { bytesWritten } = await self.writev(bufs, writePos);
+                totalBytes += bytesWritten;
+              } finally {
+                finishInFlight();
+              }
             },
             writeSync(chunk) {
               ensureWritable();
@@ -6433,6 +6460,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               if (failed) throw failErr || nodeErr('ERR_INVALID_STATE', 'Writer has failed');
               if (closed) return totalBytes;
               closed = true;
+              if (inFlight > 0) {
+                deferredClose = true;
+                await new Promise((r) => deferredWaiters.push(r));
+                return totalBytes;
+              }
               self._writerLocked = false;
               if (autoClose && !self._closed) await self.close();
               return totalBytes;
@@ -6441,6 +6473,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               if (failed) throw failErr || nodeErr('ERR_INVALID_STATE', 'Writer has failed');
               if (closed) return totalBytes;
               closed = true;
+              if (inFlight > 0) { deferredClose = true; return totalBytes; }
               closeHandleSync();
               return totalBytes;
             },
@@ -6448,6 +6481,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               if (closed || failed) return;
               failed = true;
               failErr = reason instanceof Error ? reason : new Error(reason !== undefined ? String(reason) : 'Writer failed');
+              if (inFlight > 0) { deferredClose = true; return; }
               closeHandleSync();
             },
             async [Symbol.asyncDispose]() {
@@ -15796,6 +15830,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     const isWinDeviceRoot = (c) => (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
     const validatePathString = (v, name) => {
       if (typeof v !== 'string') {
+        if (typeof globalThis.Bun !== 'undefined' && typeof name === 'string' && name.startsWith('paths[')) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "${name}" property must be of type string, got ${typeof v}`, TypeError);
+        }
         throw nodeErr('ERR_INVALID_ARG_TYPE', `The "${name}" argument must be of type string.`, TypeError);
       }
     };
@@ -15861,7 +15898,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
     function formatPathObj(sep, pathObject) {
       if (pathObject === null || typeof pathObject !== 'object') {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "pathObject" argument must be of type object.', TypeError);
+        const msg = typeof globalThis.Bun !== 'undefined'
+          ? `The "pathObject" property must be of type object, got ${typeof pathObject}`
+          : 'The "pathObject" argument must be of type object.';
+        throw nodeErr('ERR_INVALID_ARG_TYPE', msg, TypeError);
       }
       const dir = pathObject.dir || pathObject.root;
       const base = pathObject.base || `${pathObject.name || ''}${formatExtNode(pathObject.ext)}`;
@@ -25437,6 +25477,37 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
 
     const tlsServerRegistry = new Map(); // port or pipe path -> { alpnProtocols, secureContext, pendingClients, ticketGeneration, serverOpts }
+    builtins._registerBunTlsServer = function registerBunTlsServer(port, tlsOpt) {
+      if (!port || !tlsOpt) return;
+      const list = Array.isArray(tlsOpt) ? tlsOpt : [tlsOpt];
+      const sniContexts = [];
+      let defaultOpt = null;
+      for (let i = 0; i < list.length; i++) {
+        const item = list[i];
+        if (!item || typeof item !== 'object') continue;
+        const sc = createSecureContext(item);
+        if (typeof item.serverName === 'string' && item.serverName.length > 0) {
+          sniContexts.push([item.serverName, sc]);
+          if (defaultOpt === null && list.length === 1) defaultOpt = item;
+        } else if (defaultOpt === null) {
+          defaultOpt = item;
+        }
+      }
+      const defaultCtx = defaultOpt ? createSecureContext(defaultOpt) : createSecureContext({});
+      tlsServerRegistry.set(port, {
+        alpnProtocols: [],
+        alpnCallback: null,
+        sniCallback: null,
+        secureContext: defaultCtx,
+        pendingClients: [],
+        ticketGeneration: 0,
+        serverOpts: defaultOpt || {},
+        server: { _sniContexts: sniContexts },
+      });
+    };
+    builtins._unregisterBunTlsServer = function unregisterBunTlsServer(port) {
+      if (port) tlsServerRegistry.delete(port);
+    };
     const tlsClientLocalPorts = new Set(); // localPort of active JS TLSSocket clients wrapping raw net.Socket
 
     class TLSServerImpl extends (netBase.Server || EventEmitter) {
