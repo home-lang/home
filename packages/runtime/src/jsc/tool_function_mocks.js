@@ -65,24 +65,36 @@ globalThis.__home_tool_function_mocks_factory = function() {
     const own = found;
     while (!found && (owner = prototype(owner)) !== null) found = descriptor(owner, key);
     if (!found) throw new TypeError('Spy property does not exist');
-    if (!('value' in found)) unsupported('Home function spies do not evaluate or replace accessors');
-    callable(found.value);
+    const isAccessor = !('value' in found);
+    if (isAccessor && !found.get) unsupported('Home function spies do not support write-only accessors');
+    const currentValue = isAccessor ? found.get.call(target) : found.value;
+    callable(currentValue);
     let entries = spies.get(target);
     if (entries && entries.has(key)) {
       const active = entries.get(key);
-      if (found.value === active) return active;
+      if (currentValue === active) return active;
       unsupported('An active Home spy was replaced externally');
     }
     // Preserve the complete own descriptor, or remove the shadow when the
-    // method was inherited. No getter is invoked to discover the method.
+    // method was inherited.
     let restored = false;
-    const fn = create(found.value, () => {
+    const fn = create(currentValue, () => {
       if (restored) return;
       if (own) define(target, key, own);
       else if (!delete target[key]) throw new TypeError('Cannot restore inherited spy');
       restored = true; entries.delete(key);
     });
-    define(target, key, own ? { ...own, value: fn } : { configurable: true, writable: true, enumerable: found.enumerable, value: fn });
+    if (isAccessor) {
+      if (!found.configurable) unsupported('Cannot spy on non-configurable accessor');
+      define(target, key, {
+        get() { return fn; },
+        set: found.set,
+        enumerable: found.enumerable,
+        configurable: true,
+      });
+    } else {
+      define(target, key, own ? { ...own, value: fn } : { configurable: true, writable: true, enumerable: found.enumerable, value: fn });
+    }
     if (!entries) { entries = new Map(); spies.set(target, entries); }
     entries.set(key, fn);
     return fn;

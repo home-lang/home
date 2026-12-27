@@ -1659,7 +1659,7 @@
         const err = makeErrnoError('EPIPE', 'write');
         if (cb) { setImmediate(() => cb(err)); return false; }
         if (pipe.listenerCount('error') > 0) { setImmediate(() => pipe.emit('error', err)); return false; }
-        throw err;
+        return false;
       }
       const bytes = typeof chunk === 'string' ? BufferCtor.from(chunk, enc || 'utf8') : toUint8(chunk);
       if (bytes.byteLength === 0) {
