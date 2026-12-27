@@ -15034,8 +15034,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             throw nodeErr('ERR_INVALID_ARG_VALUE', `The property '${propName}' cannot be an empty string.`, TypeError);
           }
           return (name) => {
-            if (builtins.path && typeof builtins.path.matchesGlob === 'function') {
-              return builtins.path.matchesGlob(name, item);
+            const pMod = builtins.path;
+            if (pMod && typeof pMod.matchesGlob === 'function') {
+              if (pMod.matchesGlob(name, item)) return true;
+              if (!item.includes('/') && !item.includes('\\')) {
+                const base = typeof pMod.basename === 'function' ? pMod.basename(name) : name.split(/[\\/]/).pop();
+                if (base && pMod.matchesGlob(base, item)) return true;
+              }
+              return false;
             }
             return name === item;
           };
@@ -15067,16 +15073,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._path = targetPath;
         this._encoding = (opts && opts.encoding) || 'utf8';
         this._persistent = !(opts && opts.persistent === false);
+        this._recursive = Boolean(opts && opts.recursive);
         this._ignoreMatcher = opts && typeof opts._ignoreMatcher === 'function' ? opts._ignoreMatcher : null;
         this._closed = false;
         this._handle = 0;
         this._timer = null;
         const baseName = targetPath.split(watchPlatform === 'win32' ? /[\\/]/ : '/').pop() || targetPath;
         this._baseName = baseName;
-        // A directory watcher names the entry that appeared or went away, so
-        // it needs the previous listing to compare with.
+        // A directory watcher tracks entry stats (recursively if requested) so
+        // additions, removals, and in-place file updates are all detected.
         this._entries = this._readEntries();
-        if (typeof nativeWatchOpen === 'function') {
+        if (typeof nativeWatchOpen === 'function' && !this._recursive) {
           const res = nativeWatchOpen(targetPath);
           if (!res || res.error) {
             const code = (res && res.error) || 'ENOENT';
@@ -15091,10 +15098,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             if (this._closed || !this._handle) return;
             const mask = nativeWatchPoll(this._handle);
             if (mask < 0) { this.close(); return; }
-            if (mask === 0) return;
-            if ((mask & 1) !== 0) this._report('rename', this._baseName);
-            if ((mask & 2) !== 0 && !this._reportEntries()) this._report('change', this._baseName);
-          }, 15);
+            if (mask === 0) {
+              if (this._entries) this._reportEntries();
+              return;
+            }
+            if ((mask & 1) !== 0 && !this._entries) this._report('rename', this._baseName);
+            if (!this._reportEntries() && (mask & 2) !== 0) this._report('change', this._baseName);
+          }, 25);
         } else {
           let last = this._stat();
           if (!last) {
@@ -15104,7 +15114,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             err.path = targetPath;
             throw err;
           }
-          const interval = Math.max(50, Number(opts && opts.interval) || 250);
+          const interval = Math.max(25, Number(opts && opts.interval) || 40);
           this._timer = setInterval(() => {
             if (this._closed) return;
             const now = this._stat();
@@ -15113,10 +15123,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               this.close();
               return;
             }
-            const changed = now.mtimeMs !== last.mtimeMs || now.size !== last.size;
+            const changed = now.mtimeMs !== last.mtimeMs || now.ctimeMs !== last.ctimeMs || now.size !== last.size;
             last = now;
-            // Listings are compared every time: two changes within one
-            // timestamp tick leave the directory's mtime as it was.
             if (!this._reportEntries() && changed) this._report('change', this._baseName);
           }, interval);
         }
@@ -15129,13 +15137,41 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }
         }
       }
-      _stat() {
-        try { return fsMod.statSync(this._path); } catch { return null; }
+      _stat(p) {
+        try { return fsMod.statSync(p === undefined ? this._path : p); } catch { return null; }
       }
       _readEntries() {
         const st = this._stat();
         if (!st || !st.isDirectory()) return null;
-        try { return new Set(fsMod.readdirSync(this._path)); } catch { return null; }
+        const map = new Map();
+        const sep = watchPlatform === 'win32' ? '\\' : '/';
+        const walk = (absDir, relPrefix, depth) => {
+          if (depth > 32 || map.size > 4096) return;
+          let names;
+          try { names = fsMod.readdirSync(absDir); } catch { return; }
+          for (let i = 0; i < names.length; i++) {
+            const name = names[i];
+            const rel = relPrefix ? `${relPrefix}${sep}${name}` : name;
+            const full = `${absDir}${sep}${name}`;
+            let childSt = null;
+            try { childSt = fsMod.lstatSync(full); } catch {}
+            const isDir = Boolean(childSt && typeof childSt.isDirectory === 'function' && childSt.isDirectory());
+            const isSymlink = Boolean(childSt && typeof childSt.isSymbolicLink === 'function' && childSt.isSymbolicLink());
+            map.set(rel, {
+              mtimeMs: childSt ? childSt.mtimeMs : 0,
+              ctimeMs: childSt ? childSt.ctimeMs : 0,
+              size: childSt ? childSt.size : 0,
+              isDir,
+            });
+            if (this._recursive && isDir && !isSymlink) {
+              if (!this._ignoreMatcher || !this._ignoreMatcher(rel)) {
+                walk(full, rel, depth + 1);
+              }
+            }
+          }
+        };
+        walk(this._path, '', 0);
+        return map;
       }
       _report(eventType, name) {
         if (this._closed) return;
@@ -15149,16 +15185,26 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         this.emit('change', eventType, outName);
       }
-      // Reports each entry added or removed since the last listing. True when
-      // the target is a directory, whose own name is never the changed file.
+      // Reports each entry added, removed, or modified since the last snapshot.
       _reportEntries() {
         const before = this._entries;
         if (!before) return false;
         const after = this._readEntries();
         if (!after) return true;
         this._entries = after;
-        for (const name of after) if (!before.has(name)) this._report('rename', name);
-        for (const name of before) if (!after.has(name)) this._report('rename', name);
+        for (const [rel, cur] of after) {
+          if (this._closed) return true;
+          const prev = before.get(rel);
+          if (!prev) {
+            this._report('rename', rel);
+          } else if (!cur.isDir && (cur.mtimeMs !== prev.mtimeMs || cur.ctimeMs !== prev.ctimeMs || cur.size !== prev.size)) {
+            this._report('change', rel);
+          }
+        }
+        for (const rel of before.keys()) {
+          if (this._closed) return true;
+          if (!after.has(rel)) this._report('rename', rel);
+        }
         return true;
       }
       ref() {
