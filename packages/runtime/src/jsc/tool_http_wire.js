@@ -966,7 +966,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         for (const item of arr) {
           validateHeaderValue(k, item);
           const s = String(item);
-          if (isLink && !/^<[^>]+>(?:\s*;\s*[^;=\s]+(?:=(?:"[^"]*"|[^;\s]+))?)+$/.test(s.trim())) {
+          if (isLink && !/^<[^>]+>(?:;\s*[^;=\s]+(?:=(?:"[^"]*"|[^;\s]+))?)+$/.test(s)) {
             throw makeErr('ERR_INVALID_ARG_VALUE', `The property 'hints.link' is invalid. Received '${s}'`, TypeError);
           }
           lines += `${k}: ${s}\r\n`;

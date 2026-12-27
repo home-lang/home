@@ -643,36 +643,37 @@
       },
     });
   }
-  class Stats {
-    constructor(dev, mode, nlink, uid, gid, rdev, blksize, ino, size, blocks, atimeMs, mtimeMs, ctimeMs, birthtimeMs) {
-      this.dev = dev || 0;
-      this.mode = mode || 0;
-      this.nlink = nlink || 0;
-      this.uid = uid || 0;
-      this.gid = gid || 0;
-      this.rdev = rdev || 0;
-      this.blksize = blksize || 0;
-      this.ino = ino || 0;
-      this.size = size || 0;
-      this.blocks = blocks || 0;
-      this.atimeMs = atimeMs || 0;
-      this.mtimeMs = mtimeMs || 0;
-      this.ctimeMs = ctimeMs || 0;
-      this.birthtimeMs = birthtimeMs || 0;
-      this.atime = new Date(Number(this.atimeMs));
-      this.mtime = new Date(Number(this.mtimeMs));
-      this.ctime = new Date(Number(this.ctimeMs));
-      this.birthtime = new Date(Number(this.birthtimeMs));
+  function Stats(dev, mode, nlink, uid, gid, rdev, blksize, ino, size, blocks, atimeMs, mtimeMs, ctimeMs, birthtimeMs) {
+    if (!(this instanceof Stats)) {
+      return new Stats(dev, mode, nlink, uid, gid, rdev, blksize, ino, size, blocks, atimeMs, mtimeMs, ctimeMs, birthtimeMs);
     }
-    _modeType() { return (Number(this.mode) & 0o170000); }
-    isFile() { return this._modeType() === 0o100000; }
-    isDirectory() { return this._modeType() === 0o040000; }
-    isSymbolicLink() { return this._modeType() === 0o120000; }
-    isBlockDevice() { return this._modeType() === 0o060000; }
-    isCharacterDevice() { return this._modeType() === 0o020000; }
-    isFIFO() { return this._modeType() === 0o010000; }
-    isSocket() { return this._modeType() === 0o140000; }
+    this.dev = dev || 0;
+    this.mode = mode || 0;
+    this.nlink = nlink || 0;
+    this.uid = uid || 0;
+    this.gid = gid || 0;
+    this.rdev = rdev || 0;
+    this.blksize = blksize || 0;
+    this.ino = ino || 0;
+    this.size = size || 0;
+    this.blocks = blocks || 0;
+    this.atimeMs = atimeMs || 0;
+    this.mtimeMs = mtimeMs || 0;
+    this.ctimeMs = ctimeMs || 0;
+    this.birthtimeMs = birthtimeMs || 0;
+    this.atime = new Date(Number(this.atimeMs));
+    this.mtime = new Date(Number(this.mtimeMs));
+    this.ctime = new Date(Number(this.ctimeMs));
+    this.birthtime = new Date(Number(this.birthtimeMs));
   }
+  Stats.prototype._modeType = function _modeType() { return (Number(this.mode) & 0o170000); };
+  Stats.prototype.isFile = function isFile() { return this._modeType() === 0o100000; };
+  Stats.prototype.isDirectory = function isDirectory() { return this._modeType() === 0o040000; };
+  Stats.prototype.isSymbolicLink = function isSymbolicLink() { return this._modeType() === 0o120000; };
+  Stats.prototype.isBlockDevice = function isBlockDevice() { return this._modeType() === 0o060000; };
+  Stats.prototype.isCharacterDevice = function isCharacterDevice() { return this._modeType() === 0o020000; };
+  Stats.prototype.isFIFO = function isFIFO() { return this._modeType() === 0o010000; };
+  Stats.prototype.isSocket = function isSocket() { return this._modeType() === 0o140000; };
   fs.Stats = Stats;
   fs.F_OK = 0;
   fs.R_OK = 4;

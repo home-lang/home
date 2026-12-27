@@ -217,6 +217,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
 
   function matchSubset(actual, subset) {
     if (subset && typeof subset === 'object' && subset[ASYM]) return subset.match(actual);
+    if (subset instanceof RegExp) return subset.test(String(actual));
     if (subset === null || typeof subset !== 'object') return Object.is(actual, subset);
     if (actual === null || typeof actual !== 'object') return false;
     if (Array.isArray(subset)) {
@@ -628,6 +629,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
           else if (expected instanceof RegExp) ok = expected.test(msg);
           else if (typeof expected === 'function') ok = err instanceof expected;
           else if (expected instanceof Error) ok = err === expected || (err instanceof expected.constructor && msg === expected.message);
+          else if (expected && typeof expected === 'object') ok = matchSubset(err, expected);
           check(ok, `Expected thrown error (${msg}) to match ${fmt(expected)}`);
         };
         let threw = false, err, ret;

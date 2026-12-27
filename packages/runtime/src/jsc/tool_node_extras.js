@@ -2602,15 +2602,20 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   if (typeof cryptoApi.pbkdf2 !== 'function') {
     cryptoApi.pbkdf2 = function pbkdf2(password, salt, iterations, keylen, digest, cb) {
       if (typeof digest === 'function') { cb = digest; digest = undefined; }
-      if (typeof cb !== 'function') argError('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function.${cryptoRecv(cb)}`);
       const { p, s, algId } = validatePbkdf2Args(password, salt, iterations, keylen, digest);
+      if (typeof cb !== 'function') argError('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function.${cryptoRecv(cb)}`);
       queueMicrotask(() => {
+        let out;
         try {
-          if (keylen === 0) { cb(null, Buffer.alloc(0)); return; }
-          const raw = nativePbkdf2(algId, p, s, iterations, keylen);
-          if (!(raw instanceof Uint8Array)) throw new Error('Native PBKDF2 failed');
-          cb(null, Buffer.from(raw));
-        } catch (e) { cb(e); }
+          if (keylen === 0) {
+            out = Buffer.alloc(0);
+          } else {
+            const raw = nativePbkdf2(algId, p, s, iterations, keylen);
+            if (!(raw instanceof Uint8Array)) throw new Error('Native PBKDF2 failed');
+            out = Buffer.from(raw);
+          }
+        } catch (e) { cb(e); return; }
+        cb(null, out);
       });
     };
   }
