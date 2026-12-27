@@ -797,7 +797,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         }
         const dnsMod = builtins.dns || {};
         const validMask = (dnsMod.ADDRCONFIG || 0) | (dnsMod.V4MAPPED || 0) | (dnsMod.ALL || 0);
-        if (!Number.isInteger(opts.hints) || opts.hints < 0 || (opts.hints !== 0 && validMask !== 0 && (opts.hints & ~validMask) !== 0)) {
+        if (!Number.isInteger(opts.hints) || opts.hints < 0 || (typeof opts.lookup !== 'function' && opts.hints !== 0 && validMask !== 0 && (opts.hints & ~validMask) !== 0)) {
           throw makeNodeError('ERR_INVALID_ARG_VALUE', `The argument 'hints' is invalid. Received ${opts.hints}`, TypeError);
         }
       }
@@ -866,7 +866,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       const useAutoSelect = opts.autoSelectFamily !== undefined ? opts.autoSelectFamily : (family === 0 && defaultAutoSelectFamily);
       if (typeof opts.lookup === 'function') {
         this.connecting = true;
-        const lookupOpts = { family, hints: opts.hints || 0 };
+        const lookupOpts = { family: rawFamily, hints: opts.hints || 0 };
         if (useAutoSelect && family === 0) lookupOpts.all = true;
         opts.lookup(String(host), lookupOpts, (err, address, resolvedFamily) => {
           if (this._destroyed || this._aborted) return;

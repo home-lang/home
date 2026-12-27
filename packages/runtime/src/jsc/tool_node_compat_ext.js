@@ -21600,6 +21600,27 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (opts.clientCertEngine !== undefined && opts.clientCertEngine !== null && typeof opts.clientCertEngine !== 'string') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.clientCertEngine" property must be of type string.${tlsRecv(opts.clientCertEngine)}`, TypeError);
         }
+        if (typeof opts.clientCertEngine === 'string' && opts.clientCertEngine.length > 0) {
+          const engErr = new Error(`could not load the shared library: ${opts.clientCertEngine}`);
+          engErr.opensslErrorStack = [`error:12800067:DSO support routines::could not load the shared library`];
+          throw engErr;
+        }
+        if (opts.pfx !== undefined && opts.pfx !== null) {
+          const pfxItems = Array.isArray(opts.pfx) ? opts.pfx : [opts.pfx];
+          const keyBagOid = Buffer.from([0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x0c, 0x0a, 0x01, 0x01]);
+          const shroudedKeyBagOid = Buffer.from([0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x0c, 0x0a, 0x01, 0x02]);
+          for (let i = 0; i < pfxItems.length; i++) {
+            const rawItem = pfxItems[i];
+            const val = (rawItem && typeof rawItem === 'object' && !ArrayBuffer.isView(rawItem) && rawItem.buf !== undefined) ? rawItem.buf : rawItem;
+            const buf = typeof val === 'string' ? Buffer.from(val) : (ArrayBuffer.isView(val) ? Buffer.from(val.buffer, val.byteOffset, val.byteLength) : null);
+            if (buf && buf.byteLength >= 4 && buf[0] === 0x30) {
+              if (buf.indexOf(keyBagOid) === -1 && buf.indexOf(shroudedKeyBagOid) === -1) {
+                throw new Error('Unable to load private key from PFX data');
+              }
+            }
+          }
+          this.pfx = opts.pfx;
+        }
         if (opts.passphrase !== undefined && opts.passphrase !== null && typeof opts.passphrase !== 'string') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.passphrase" property must be of type string.${tlsRecv(opts.passphrase)}`, TypeError);
         }
@@ -22150,6 +22171,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             tlsServerRegistry.set(key, {
               alpnProtocols: this._alpnProtocols,
               alpnCallback: this._alpnCallback,
+              sniCallback: typeof this._tlsOptions.SNICallback === 'function' ? this._tlsOptions.SNICallback : null,
               secureContext: this.secureContext,
               pendingClients: this._pendingClientMeta,
               ticketGeneration: this._ticketGeneration,
@@ -22174,7 +22196,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.on('connection', (rawSock) => {
           const clientMeta = this._pendingClientMeta.shift() || null;
           const sniName = clientMeta && clientMeta.servername ? clientMeta.servername : null;
-          let activeCtx = this.secureContext;
+          let activeCtx = (clientMeta && clientMeta.sniContext) ? clientMeta.sniContext : this.secureContext;
           if (sniName && this._sniContexts.length > 0) {
             for (let i = 0; i < this._sniContexts.length; i++) {
               if (matchDnsWildcard(sniName, this._sniContexts[i][0]) || this._sniContexts[i][0] === sniName) {
@@ -22459,9 +22481,47 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         negotiatedAlpn = peerMeta ? negotiateAlpn(peerMeta.alpnProtocols || [], clientAlpn) : (clientAlpn[0] || false);
       }
 
+      let sniSelectedCtx = null;
+      if (peerMeta && typeof peerMeta.sniCallback === 'function') {
+        let sniDone = false;
+        let sniFailedErr = null;
+        const handleSniResult = (sniErr, ctx) => {
+          if (sniDone) return;
+          sniDone = true;
+          if (sniErr) {
+            sniFailedErr = sniErr;
+            return;
+          }
+          const resolvedCtx = ctx instanceof SecureContext ? ctx : (ctx && typeof ctx === 'object' ? ctx : null);
+          const hasCert = resolvedCtx && Array.isArray(resolvedCtx.cert) && resolvedCtx.cert.length > 0;
+          const hasKey = resolvedCtx && Array.isArray(resolvedCtx.key) && resolvedCtx.key.length > 0;
+          const hasPfx = resolvedCtx && Boolean(resolvedCtx.pfx);
+          if (!resolvedCtx || (!hasCert && !hasKey && !hasPfx)) {
+            sniFailedErr = new Error('no suitable signature algorithm');
+            return;
+          }
+          sniSelectedCtx = resolvedCtx;
+        };
+        try {
+          peerMeta.sniCallback(opts.servername || '', handleSniResult);
+        } catch (err) {
+          handleSniResult(err);
+        }
+        if (sniFailedErr) {
+          const errSock = makeErrTlsSock(Object.assign({}, opts, { secureContext: sc, authorized: false }));
+          const cliErr = nodeErr('ERR_SSL_SSL/TLS_ALERT_HANDSHAKE_FAILURE', 'SSL routines::ssl/tls alert handshake failure');
+          if (peerMeta.server && typeof peerMeta.server.emit === 'function') {
+            queueMicrotask(() => peerMeta.server.emit('tlsClientError', sniFailedErr, errSock));
+          }
+          queueMicrotask(() => { if (!errSock.destroyed) errSock.destroy(cliErr); });
+          return errSock;
+        }
+      }
+
       if (peerMeta && Array.isArray(peerMeta.pendingClients)) {
         peerMeta.pendingClients.push({
           servername: opts.servername || null,
+          sniContext: sniSelectedCtx,
           ca: sc.ca,
           cert: sc.cert,
           alpn: clientAlpn,
@@ -22742,7 +22802,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const extraList = [];
         let m;
         while ((m = re.exec(raw)) !== null) {
-          const norm = m[0].replace(/\r\n/g, '\n').trim();
+          const norm = m[0].replace(/\r\n/g, '\n').trim() + '\n';
           if (!seen.has(norm)) {
             seen.add(norm);
             extraList.push(norm);
