@@ -5963,7 +5963,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             if (isSrcSubdir(resolvedDestTarget, pathMod.resolve(src))) {
               throw makeCpErr('ERR_FS_CP_SYMLINK_TO_SUBDIRECTORY', src, dest, `Cannot overwrite ${resolvedDestTarget} with ${src}`);
             }
-            if (resolvedSrcTarget === pathMod.resolve(dest)) {
+            if (resolvedSrcTarget === pathMod.resolve(dest) || isSrcSubdir(resolvedSrcTarget, pathMod.resolve(dest))) {
               throw makeCpErr('ERR_FS_CP_EINVAL', src, dest, `src and dest cannot be the same: ${src}`);
             }
             if (!o.force) {
@@ -10998,7 +10998,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       const out = Readable.from(gen(), { objectMode: true, signal: opts.signal });
       if (opts.signal) {
-        const onAbort = () => { if (typeof src.destroy === 'function' && !src.destroyed) src.destroy(makeHelperAbortErr(opts.signal)); };
+        const onAbort = () => {
+          const err = makeHelperAbortErr(opts.signal);
+          if (typeof src.destroy === 'function' && !src.destroyed) {
+            if (typeof src.listenerCount === 'function' && src.listenerCount('error') === 0) src.on('error', () => {});
+            src.destroy(err);
+          }
+          if (!out.destroyed) {
+            if (typeof out.listenerCount === 'function' && out.listenerCount('error') === 0) out.on('error', () => {});
+            out.destroy(err);
+          }
+        };
         if (opts.signal.aborted) onAbort();
         else {
           opts.signal.addEventListener('abort', onAbort, { once: true });
@@ -11025,7 +11035,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       const out = Readable.from(gen(), { objectMode: true, signal: opts.signal });
       if (opts.signal) {
-        const onAbort = () => { if (typeof src.destroy === 'function' && !src.destroyed) src.destroy(makeHelperAbortErr(opts.signal)); };
+        const onAbort = () => {
+          const err = makeHelperAbortErr(opts.signal);
+          if (typeof src.destroy === 'function' && !src.destroyed) {
+            if (typeof src.listenerCount === 'function' && src.listenerCount('error') === 0) src.on('error', () => {});
+            src.destroy(err);
+          }
+          if (!out.destroyed) {
+            if (typeof out.listenerCount === 'function' && out.listenerCount('error') === 0) out.on('error', () => {});
+            out.destroy(err);
+          }
+        };
         if (opts.signal.aborted) onAbort();
         else {
           opts.signal.addEventListener('abort', onAbort, { once: true });
@@ -11839,6 +11859,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         d.write = function(...args) { start(); return origWrite(...args); };
         const origEnd = d.end.bind(d);
         d.end = function(...args) { start(); return origEnd(...args); };
+        const origRead = d.read.bind(d);
+        d.read = function(...args) { start(); return origRead(...args); };
         return d;
       }
       if (body && (typeof body[Symbol.asyncIterator] === 'function' || typeof body[Symbol.iterator] === 'function')) {
@@ -12095,7 +12117,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     function isPipelineOptionsObj(val) {
       if (!val || typeof val !== 'object') return false;
       if (val instanceof stream.Stream) return false;
-      if (typeof val.on === 'function' || typeof val.pipe === 'function' || typeof val.write === 'function') return false;
+      if (typeof val.on === 'function' || typeof val.pipe === 'function' || typeof val.write === 'function' || typeof val.read === 'function' || typeof val.end === 'function') return false;
+      if (typeof val.then === 'function' || 'readable' in val || 'writable' in val) return false;
       if (typeof val[Symbol.asyncIterator] === 'function' || typeof val[Symbol.iterator] === 'function') return false;
       if (isWebStreamLike(val)) return false;
       return ('signal' in val || 'end' in val);
@@ -12104,7 +12127,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     async function enhancedPipelinePromise(...args) {
       let opts = {};
       let stages = args.slice();
-      if (Array.isArray(stages[0])) {
+      const isSecondStageStreamOrFn = stages.length > 1 && (
+        typeof stages[1] === 'function' ||
+        (stages[1] && typeof stages[1] === 'object' && (
+          stages[1] instanceof stream.Stream ||
+          typeof stages[1].pipe === 'function' ||
+          typeof stages[1].write === 'function' ||
+          typeof stages[1].on === 'function' ||
+          isWebStreamLike(stages[1]) ||
+          'readable' in stages[1] || 'writable' in stages[1] ||
+          typeof stages[1][Symbol.asyncIterator] === 'function' ||
+          typeof stages[1][Symbol.iterator] === 'function'
+        ))
+      );
+      if (Array.isArray(stages[0]) && stages.length <= 2 && !isSecondStageStreamOrFn) {
         if (stages.length > 1 && stages[1] !== undefined) {
           if (stages[1] === null || typeof stages[1] !== 'object') {
             throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
