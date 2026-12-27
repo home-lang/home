@@ -1235,7 +1235,7 @@ pub const Engine = struct {
                 try pending.appendSlice(self.gpa, self.interner.intersectionMembers(current));
             } else if (flags.is_tuple) {
                 const payload = self.pool().tuple_payloads.items[self.pool().payloadOf(current)];
-                for (self.pool().tuple_element_pool.items[payload.elems_start..][0..payload.elems_len]) |elem| {
+                for (self.pool().tuple_element_pool.items[payload.elements_start..][0..payload.elements_len]) |elem| {
                     try pending.append(self.gpa, elem.type);
                 }
             } else if (flags.is_instantiation) {
