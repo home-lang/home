@@ -17579,6 +17579,29 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return err;
     }
 
+    const vmDeadlineStack = [];
+    function runWithVmDeadline(timeoutMs, fn) {
+      const ownMs = (typeof timeoutMs === 'number' && timeoutMs > 0) ? timeoutMs : 0;
+      const now = Date.now();
+      let best = ownMs > 0 ? { deadline: now + ownMs, timeoutMs: ownMs } : null;
+      for (let i = 0; i < vmDeadlineStack.length; i++) {
+        const outer = vmDeadlineStack[i];
+        if (!best || outer.deadline < best.deadline) best = outer;
+      }
+      const effectiveMs = best ? Math.max(1, best.deadline - now) : 0;
+      if (ownMs > 0) vmDeadlineStack.push({ deadline: now + ownMs, timeoutMs: ownMs });
+      try {
+        return fn(effectiveMs);
+      } catch (err) {
+        if (err && typeof err === 'object' && err.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT' && best) {
+          try { err.message = `Script execution timed out after ${best.timeoutMs}ms`; } catch {}
+        }
+        throw err;
+      } finally {
+        if (ownMs > 0) vmDeadlineStack.pop();
+      }
+    }
+
     function evalInNativeRealm(entry, sandbox, code, filename, lineOffset, timeoutMs, importModuleDynamically, referrer, columnOffset, displayErrors) {
       const codeStr = String(code);
       let runCode = codeStr;
@@ -17618,7 +17641,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const beforeKeys = shouldSync ? new Set(Reflect.ownKeys(sandbox)) : null;
       const protoSnapshots = shouldSync ? syncInToRealm(sandbox, entry.global) : null;
       try {
-        return nativeEvalRealm(entry.id, runCode, filename || 'evalmachine.<anonymous>', lineOffset || 0, timeoutMs || 0);
+        return runWithVmDeadline(timeoutMs || 0, (effTimeout) =>
+          nativeEvalRealm(entry.id, runCode, filename || 'evalmachine.<anonymous>', lineOffset || 0, effTimeout)
+        );
       } catch (err) {
         throw formatVmThrownStack(err, codeStr, filename, lineOffset, columnOffset, displayErrors);
       } finally {
@@ -17703,7 +17728,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const dispErr = (options && typeof options === 'object') ? options.displayErrors : undefined;
       try {
         if (typeof nativeRunScript === 'function') {
-          return nativeRunScript(String(code), cOpts.filename, cOpts.lineOffset, eOpts.timeout);
+          return runWithVmDeadline(eOpts.timeout || 0, (effTimeout) =>
+            nativeRunScript(String(code), cOpts.filename, cOpts.lineOffset, effTimeout)
+          );
         }
         return origRunInThis(String(code), { filename: cOpts.filename });
       } catch (err) {

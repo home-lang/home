@@ -492,8 +492,13 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (err) this.errored = err;
       if (!this.complete) this.aborted = true;
       this._abortSignal();
-      if (err) queueMicrotask(() => this.emit('error', err));
-      if (this.socket && !this.socket.destroyed && !this.complete) this.socket.destroy();
+      const isActiveServerReq = Boolean(this._serverRes && !this._serverRes.writableEnded);
+      if (err && (!isActiveServerReq || this.listenerCount('error') > 0)) {
+        queueMicrotask(() => this.emit('error', err));
+      }
+      if (this.socket && !this.socket.destroyed && (!this.complete || isActiveServerReq)) {
+        this.socket.destroy();
+      }
       queueMicrotask(() => {
         if (!this._closeEmitted) {
           this._closeEmitted = true;
@@ -2068,6 +2073,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           }
 
           const res = new this._ServerResponse(req);
+          req._serverRes = res;
           res._server = this;
           res._rejectNonStandardBodyWrites = this._rejectNonStandardBodyWrites;
           if (this._uniqueHeaders) res._uniqueHeaders = this._uniqueHeaders;
