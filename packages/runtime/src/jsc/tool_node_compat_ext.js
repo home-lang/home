@@ -30671,6 +30671,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
     }
 
+    const kPushWriterBlockSync = Symbol('kPushWriterBlockSync');
     async function pipeTo(source, ...rest) {
       if (rest.length === 0) {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'A writer argument is required.', TypeError);
@@ -30694,11 +30695,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       const writeBatchAsync = async (batch) => {
         if (batch.length === 0) return;
+        const acceptsOnSyncFalse = Boolean(writer[kPushWriterBlockSync]);
         if (batch.length > 1 && typeof writer.writevSync === 'function') {
           if (writer.writevSync(batch) === true) return;
+          if (acceptsOnSyncFalse) {
+            await ondrain(writer);
+            return;
+          }
         }
         if (batch.length === 1 && typeof writer.writeSync === 'function') {
           if (writer.writeSync(batch[0]) === true) return;
+          if (acceptsOnSyncFalse) {
+            await ondrain(writer);
+            return;
+          }
         }
         if (batch.length > 1 && typeof writer.writev === 'function') {
           await writer.writev(batch);
@@ -30706,7 +30716,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         if (typeof writer.write === 'function') {
           for (let i = 0; i < batch.length; i++) {
-            if (typeof writer.writeSync === 'function' && writer.writeSync(batch[i]) === true) continue;
+            if (typeof writer.writeSync === 'function') {
+              if (writer.writeSync(batch[i]) === true) continue;
+              if (acceptsOnSyncFalse) {
+                await ondrain(writer);
+                continue;
+              }
+            }
             await writer.write(batch[i]);
           }
           return;
@@ -30725,7 +30741,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             typeof source[toAsyncStreamable] !== 'function' && typeof source[Symbol.iterator] === 'function') {
           for (const raw of source) {
             if (signal && signal.aborted) throw siAbortErr(signal);
-            const batch = normalizeTransformOutputSync(raw);
+            const resolved = (raw && (typeof raw === 'object' || typeof raw === 'function') && typeof raw.then === 'function') ? await raw : raw;
+            if (signal && signal.aborted) throw siAbortErr(signal);
+            const batch = normalizeTransformOutputSync(resolved);
             if (batch.length === 0) continue;
             for (let i = 0; i < batch.length; i++) totalBytes += batch[i].byteLength;
             await writeBatchAsync(batch);
@@ -30874,6 +30892,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       };
 
       const writer = {
+        [kPushWriterBlockSync]: backpressure === 'block',
         get desiredSize() {
           if (closed || failed || consumerClosed) return null;
           return Math.max(0, hwm - slots.length);
@@ -31742,6 +31761,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       });
     }
 
+    const fromWritableCache = new WeakMap();
     function fromWritable(writable, options = {}) {
       if (!writable || typeof writable !== 'object' || typeof writable.write !== 'function' || typeof writable.end !== 'function') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "writable" argument must be a Writable stream.', TypeError);
@@ -31754,6 +31774,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (backpressure === 'drop-oldest') {
         throw nodeErr('ERR_INVALID_ARG_VALUE', "The property \"options.backpressure\" cannot be 'drop-oldest' for fromWritable()", TypeError);
       }
+      const canCache = arguments.length === 1 || (opts.backpressure === undefined && Object.keys(opts).length === 0);
+      if (canCache && fromWritableCache.has(writable)) return fromWritableCache.get(writable);
       let totalBytes = 0;
       let sawEndSyncPending = false;
       let closed = false;
@@ -31783,7 +31805,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         writable.once('error', onE);
         writable.once('close', onC);
       });
-      return {
+      const wObj = {
         get desiredSize() {
           if (closed || failed || writable.destroyed || writable.writableEnded) return null;
           if (typeof writable.writableHighWaterMark === 'number' && typeof writable.writableLength === 'number') {
@@ -31817,9 +31839,36 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             if (backpressure === 'block') await waitDrain();
           }
         },
-        async writev(chunks) {
+        writev(chunks) {
           if (!Array.isArray(chunks)) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "chunks" argument must be an instance of Array.', TypeError);
-          for (let i = 0; i < chunks.length; i++) await this.write(chunks[i]);
+          const encoded = new Array(chunks.length);
+          for (let i = 0; i < chunks.length; i++) encoded[i] = encodeWriterChunk(chunks[i]);
+          return (async () => {
+            if (failed) throw failError;
+            if (closed || writable.destroyed || writable.writableEnded) {
+              throw nodeErr('ERR_INVALID_STATE', 'Writable stream is closed');
+            }
+            if (needDrain && backpressure === 'strict') {
+              throw nodeErr('ERR_INVALID_STATE', 'Backpressure queue limit exceeded', RangeError);
+            }
+            if (needDrain && backpressure === 'drop-newest') return;
+            const canCork = typeof writable.cork === 'function' && typeof writable.uncork === 'function';
+            let ok = true;
+            if (canCork) writable.cork();
+            try {
+              for (let i = 0; i < encoded.length; i++) {
+                const u8 = encoded[i];
+                totalBytes += u8.byteLength;
+                if (!writable.write(Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength))) ok = false;
+              }
+            } finally {
+              if (canCork) writable.uncork();
+            }
+            if (!ok) {
+              needDrain = true;
+              if (backpressure === 'block') await waitDrain();
+            }
+          })();
         },
         endSync() {
           return -1;
@@ -31849,6 +31898,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return waitDrain();
         },
       };
+      if (canCache) fromWritableCache.set(writable, wObj);
+      return wObj;
     }
 
     function toWritable(writer, options = {}) {
@@ -31861,7 +31912,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const opts = options || {};
       const WritableCtor = builtins.stream && builtins.stream.Writable;
       if (typeof WritableCtor !== 'function') throw new Error('stream.Writable is not available');
-      return new WritableCtor({
+      const w = new WritableCtor({
         highWaterMark: opts.highWaterMark,
         signal: opts.signal,
         write(chunk, encoding, cb) {
@@ -31869,7 +31920,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             const u8 = typeof chunk === 'string'
               ? Buffer.from(chunk, encoding || 'utf8')
               : encodeSiChunk(chunk);
-            const p = writer.write(new Uint8Array(u8.buffer, u8.byteOffset, u8.byteLength));
+            const view = new Uint8Array(u8.buffer, u8.byteOffset, u8.byteLength);
+            if (typeof writer.writeSync === 'function' && writer.writeSync(view) === true) {
+              cb();
+              return;
+            }
+            const p = writer.write(view);
             Promise.resolve(p).then(() => cb(), (err) => cb(err));
           } catch (err) {
             cb(err);
@@ -31884,6 +31940,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                 : encodeSiChunk(c);
               return new Uint8Array(u8.buffer, u8.byteOffset, u8.byteLength);
             });
+            if (typeof writer.writevSync === 'function' && writer.writevSync(list) === true) {
+              cb();
+              return;
+            }
             Promise.resolve(writer.writev(list)).then(() => cb(), (err) => cb(err));
           } catch (err) {
             cb(err);
@@ -31908,6 +31968,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           cb(err);
         },
       });
+      if (typeof writer.writev !== 'function') w._writev = null;
+      return w;
     }
 
     const hasStreamIterFlag2 = Boolean(
@@ -31924,9 +31986,41 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return {
             stream: self,
             async *[Symbol.asyncIterator]() {
-              for await (const chunk of self) {
-                const u8 = encodeSiChunk(chunk);
-                if (u8.byteLength > 0) yield [u8];
+              let ended = Boolean(self.readableEnded);
+              let streamErr = null;
+              let notify = null;
+              const wake = () => { if (notify) { const fn = notify; notify = null; fn(); } };
+              const onReadable = () => wake();
+              const onEnd = () => { ended = true; wake(); };
+              const onClose = () => { ended = true; wake(); };
+              const onError = (e) => { streamErr = e; ended = true; wake(); };
+              self.on('readable', onReadable);
+              self.once('end', onEnd);
+              self.once('close', onClose);
+              self.once('error', onError);
+              try {
+                while (true) {
+                  const batch = [];
+                  let chunk;
+                  while ((chunk = self.read()) !== null) {
+                    const u8 = encodeSiChunk(chunk);
+                    if (u8.byteLength > 0) batch.push(u8);
+                  }
+                  if (batch.length > 0) {
+                    yield batch;
+                    continue;
+                  }
+                  if (streamErr) throw streamErr;
+                  if (ended || self.readableEnded || self.destroyed) break;
+                  await new Promise((r) => { notify = r; });
+                }
+              } finally {
+                if (typeof self.removeListener === 'function') {
+                  self.removeListener('readable', onReadable);
+                  self.removeListener('end', onEnd);
+                  self.removeListener('close', onClose);
+                  self.removeListener('error', onError);
+                }
               }
             },
           };
