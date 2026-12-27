@@ -7352,6 +7352,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         throw nodeErr('ERR_UNCAUGHT_EXCEPTION_CAPTURE_ALREADY_SET', 'process.setupUncaughtExceptionCapture() was called while a capture callback was already active');
       }
       captureCb = fn;
+      globalThis.process._uncaughtExceptionCaptureCb = fn;
     };
     globalThis.process.hasUncaughtExceptionCaptureCallback = function hasUncaughtExceptionCaptureCallback() {
       return captureCb !== null;
@@ -30176,6 +30177,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             Http2Session: h2.Http2Session,
             Http2Stream: h2.Http2Stream,
           };
+        }
+        if (name === 'util') {
+          let baseUtil = {};
+          if (globalThis.process && typeof globalThis.process.binding === 'function') {
+            try { baseUtil = globalThis.process.binding('util') || {}; } catch {}
+          }
+          return Object.assign({}, baseUtil, {
+            arrayBufferViewHasBuffer(v) { return ArrayBuffer.isView(v); },
+          });
         }
         if (name === 'options') {
           const map = new Map();

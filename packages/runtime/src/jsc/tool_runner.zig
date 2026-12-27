@@ -2220,7 +2220,14 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             \\    }
             \\    ready = chain ? chain.then(startEntry) : startEntry();
             \\  } catch (syncErr) {
-            \\    if (_origProcess && typeof _origProcess.listenerCount === 'function' && _origProcess.listenerCount('uncaughtException') > 0) {
+            \\    if (_origProcess && typeof _origProcess._uncaughtExceptionCaptureCb === 'function') {
+            \\      try {
+            \\        _origProcess._uncaughtExceptionCaptureCb(syncErr);
+            \\        ready = Promise.resolve();
+            \\      } catch (handlerErr) {
+            \\        ready = Promise.reject(handlerErr);
+            \\      }
+            \\    } else if (_origProcess && typeof _origProcess.listenerCount === 'function' && _origProcess.listenerCount('uncaughtException') > 0) {
             \\      try {
             \\        _origProcess.emit('uncaughtExceptionMonitor', syncErr, 'uncaughtException');
             \\        _origProcess.emit('uncaughtException', syncErr, 'uncaughtException');
@@ -2266,7 +2273,15 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             \\    const totalCases = (stats.pass || 0) + (stats.fail || 0) + (stats.skip || 0) + (stats.todo || 0);
             \\    if (totalCases > 0 && typeof quiesceTestLoop === 'function') quiesceTestLoop();
             \\  }, err => {
-            \\    if (_origProcess && typeof _origProcess.listenerCount === 'function' && _origProcess.listenerCount('uncaughtException') > 0) {
+            \\    if (_origProcess && typeof _origProcess._uncaughtExceptionCaptureCb === 'function') {
+            \\      try {
+            \\        _origProcess._uncaughtExceptionCaptureCb(err);
+            \\        settled = true;
+            \\        return;
+            \\      } catch (handlerErr) {
+            \\        err = handlerErr;
+            \\      }
+            \\    } else if (_origProcess && typeof _origProcess.listenerCount === 'function' && _origProcess.listenerCount('uncaughtException') > 0) {
             \\      try {
             \\        _origProcess.emit('uncaughtExceptionMonitor', err, 'uncaughtException');
             \\        _origProcess.emit('uncaughtException', err, 'uncaughtException');

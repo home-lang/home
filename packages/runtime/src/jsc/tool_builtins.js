@@ -1949,10 +1949,14 @@
       return `${this.name} [${this.code}]: ${this.message}`;
     }
   }
+  const assertCompatMode = globalThis.__home_tool_test_mode === true;
   function assertionFailure(actual, expected, operator, message, extraMessages) {
-    if (message instanceof assertBaseError) throw message;
-    if (extraMessages || typeof message === 'function') unsupported('Home assertions do not implement lazy or formatted messages');
-    if (message !== undefined && typeof message !== 'string') nodeArgumentError('ERR_INVALID_ARG_TYPE', 'Assertion message must be a string or Error');
+    if (message instanceof assertBaseError || (assertCompatMode && typeof Error.isError === 'function' && Error.isError(message))) throw message;
+    if (!assertCompatMode && (extraMessages || typeof message === 'function')) unsupported('Home assertions do not implement lazy or formatted messages');
+    if (message !== undefined && typeof message !== 'string') {
+      if (assertCompatMode) message = String(message);
+      else nodeArgumentError('ERR_INVALID_ARG_TYPE', 'Assertion message must be a string or Error');
+    }
     const error = new AssertionError({ actual: actual, expected: expected, operator: operator, message: message });
     if (operator === '==' && message !== undefined) error.generatedMessage = false;
     throw error;

@@ -214,6 +214,14 @@
       return Module._resolveLookupPaths(moduleId(request), module);
     };
     localRequire.cache = Module._cache;
+    if (!Module._extensions) {
+      Module._extensions = Object.assign(Object.create(null), {
+        '.js': function defaultJsExtension() {},
+        '.json': function defaultJsonExtension() {},
+        '.node': function defaultNodeExtension() {},
+      });
+    }
+    localRequire.extensions = Module._extensions;
     Object.defineProperty(localRequire, 'main', { get: function() {
       return mainModule;
     } });

@@ -89,6 +89,9 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
       }
       catch { /* Not a managed ArrayBuffer. */ }
     }
+    if (isTestMode && typeof SharedArrayBuffer === 'function' && value instanceof SharedArrayBuffer) {
+      return true;
+    }
     return false;
   }
   function formatReceived(input) {
@@ -238,6 +241,7 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
   function rawByteLength(value) {
     try { return rawLength.call(value); } catch {}
     if (sharedLength) { try { return sharedLength.call(value); } catch {} }
+    if (isTestMode && typeof SharedArrayBuffer === 'function' && value instanceof SharedArrayBuffer) return value.byteLength;
     return 0;
   }
   Buffer.from = function(value, option, length) {

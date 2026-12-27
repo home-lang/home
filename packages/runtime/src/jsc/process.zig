@@ -431,6 +431,10 @@ const install_glue =
     \\    }
     \\    var code = 1;
     \\    try {
+    \\      if (typeof p._uncaughtExceptionCaptureCb === "function") {
+    \\        p._uncaughtExceptionCaptureCb(error);
+    \\        return;
+    \\      }
     \\      if (typeof p.emit === "function") {
     \\        p.emit("uncaughtExceptionMonitor", error, origin);
     \\        if (p.emit("uncaughtException", error, origin)) return;
