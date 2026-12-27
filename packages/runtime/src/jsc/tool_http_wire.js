@@ -550,7 +550,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     get writableAborted() { return !this.writableFinished && Boolean(this.destroyed || this.aborted); }
     get writableCorked() { return this._corked; }
     get writableNeedDrain() {
-      return Boolean(this.socket && this.socket.writableNeedDrain);
+      return Boolean(this._needDrain || (this.socket && this.socket.writableNeedDrain));
     }
     get writableHighWaterMark() {
       return (this.socket && typeof this.socket.writableHighWaterMark === 'number') ? this.socket.writableHighWaterMark : 16384;
@@ -1241,9 +1241,16 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         const unaccounted = Math.max(0, wireLen - Math.max(0, afterSockLen - beforeSockLen));
         if (unaccounted > 0) {
           this._pendingWriteBytes = (this._pendingWriteBytes || 0) + unaccounted;
+          const needsDrain = this.writableLength >= this.writableHighWaterMark;
+          if (needsDrain) this._needDrain = true;
           queueMicrotask(() => {
             this._pendingWriteBytes = Math.max(0, (this._pendingWriteBytes || 0) - unaccounted);
+            if (this._needDrain && !this.destroyed && !this.writableFinished && this.writableLength < this.writableHighWaterMark) {
+              this._needDrain = false;
+              this.emit('drain');
+            }
           });
+          if (needsDrain) return false;
         }
         return ret;
       }
