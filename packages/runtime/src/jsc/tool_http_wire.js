@@ -164,17 +164,26 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     return hasInvalidHeaderChar(val);
   }
 
-  function parseHeaderLines(lines, startIdx, maxHeadersCount, joinDuplicateHeaders) {
+  function parseHeaderLines(lines, startIdx, maxHeadersCount, joinDuplicateHeaders, insecureHTTPParser) {
     const headers = {};
     const headersDistinct = Object.create(null);
     const rawHeaders = [];
     const limit = (typeof maxHeadersCount === 'number' && maxHeadersCount > 0) ? maxHeadersCount : 0;
     let count = 0;
+    const rawEntries = [];
     for (let i = startIdx || 0; i < lines.length; i++) {
       const line = lines[i];
       if (!line) continue;
       if (line.indexOf('\r') !== -1 || line.indexOf('\n') !== -1) {
         return { error: makeErr('HPE_LF_EXPECTED', 'Parse Error: Expected LF after CR') };
+      }
+      if (insecureHTTPParser && (line[0] === ' ' || line[0] === '\t') && rawEntries.length > 0) {
+        const cont = line.replace(/^[ \t]+|[ \t]+$/g, '');
+        if (cont.length > 0) {
+          const prev = rawEntries[rawEntries.length - 1];
+          prev.value = prev.value ? `${prev.value} ${cont}` : cont;
+        }
+        continue;
       }
       const idx = line.indexOf(':');
       if (idx <= 0) return null;
@@ -183,7 +192,10 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (limit > 0 && count >= limit) continue;
       count++;
       const value = line.slice(idx + 1).replace(/^[ \t]+|[ \t]+$/g, '');
-      addParsedHeader(headers, headersDistinct, rawHeaders, name, value, joinDuplicateHeaders);
+      rawEntries.push({ name, value });
+    }
+    for (let i = 0; i < rawEntries.length; i++) {
+      addParsedHeader(headers, headersDistinct, rawHeaders, rawEntries[i].name, rawEntries[i].value, joinDuplicateHeaders);
     }
     return { headers, headersDistinct, rawHeaders };
   }
@@ -1751,7 +1763,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             }
           }
 
-          const parsed = parseHeaderLines(lines, 1, this.maxHeadersCount === null ? 2000 : this.maxHeadersCount, this.joinDuplicateHeaders);
+          const parsed = parseHeaderLines(lines, 1, this.maxHeadersCount === null ? 2000 : this.maxHeadersCount, this.joinDuplicateHeaders, this.insecureHTTPParser);
           if (!parsed) {
             handleClientError(makeErr('HPE_INVALID_HEADER_TOKEN', 'Parse Error: Invalid header'));
             return;
@@ -2278,6 +2290,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (opts.insecureHTTPParser !== undefined && typeof opts.insecureHTTPParser !== 'boolean') {
         throw makeErr('ERR_INVALID_ARG_TYPE', 'The "options.insecureHTTPParser" property must be of type boolean.', TypeError);
       }
+      this.insecureHTTPParser = Boolean(opts.insecureHTTPParser);
       if (opts.signal !== undefined) {
         if (opts.signal === null || typeof opts.signal !== 'object' || typeof opts.signal.aborted !== 'boolean' || typeof opts.signal.addEventListener !== 'function') {
           throw makeErr('ERR_INVALID_ARG_TYPE', 'The "options.signal" property must be an instance of AbortSignal.', TypeError);
@@ -2707,7 +2720,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             return;
           }
           const major = Number(m[1]), minor = Number(m[2]), statusCode = Number(m[3]), statusMessage = m[4] || '';
-          const parsed = parseHeaderLines(lines.slice(1), 0, this.maxHeadersCount === null ? 2000 : this.maxHeadersCount, this.joinDuplicateHeaders);
+          const parsed = parseHeaderLines(lines.slice(1), 0, this.maxHeadersCount === null ? 2000 : this.maxHeadersCount, this.joinDuplicateHeaders, this.insecureHTTPParser);
           if (!parsed) {
             failParse(makeErr('HPE_INVALID_HEADER_TOKEN', 'Parse Error: Invalid header'), packetSnap, statusLine.length + 2, 'Invalid header');
             return;
@@ -2894,7 +2907,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       this.headersSent = true;
       if (this._setDefaultHeaders && !this.hasHeader('content-length') && !this.hasHeader('transfer-encoding')) {
         if (typeof knownLength === 'number') {
-          if (knownLength > 0 || (this.method !== 'GET' && this.method !== 'HEAD' && this.method !== 'DELETE' && this.method !== 'OPTIONS')) {
+          if (knownLength > 0 || (this.method !== 'GET' && this.method !== 'HEAD' && this.method !== 'DELETE' && this.method !== 'OPTIONS' && this.method !== 'TRACE')) {
             this._hdrMap.set('content-length', { name: 'Content-Length', value: String(knownLength) });
           }
           this.chunkedEncoding = false;

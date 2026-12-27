@@ -23058,6 +23058,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.id = id;
         this._h2Closed = false;
         this._h2Destroyed = false;
+        this._asyncFrame = undefined;
+        this._asyncId = 0;
+        this._asyncTriggerId = 0;
         this._dcClosePublished = false;
         this._dcErrorPublished = false;
         this._dcBodySentPublished = false;
@@ -23204,6 +23207,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         hdrBlock.copy(payload, 4);
         this.session._sendFrame(FRAME_PUSH_PROMISE, FLAG_END_HEADERS, this.id, payload);
         queueMicrotask(() => cb(null, pushStream, validated));
+      }
+      emit(ev, ...args) {
+        const ah = globalThis.__home_async_hooks_internal;
+        if (ah && this._asyncFrame !== undefined) {
+          return ah.runWithScope(this._asyncId || 0, this._asyncTriggerId || 0, this, this._asyncFrame, super.emit, this, [ev, ...args]);
+        }
+        return super.emit(ev, ...args);
       }
       get state() {
         return {
@@ -24024,6 +24034,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const id = this._nextStreamId;
         this._nextStreamId += 2;
         const stream = new ClientHttp2Stream(this, id);
+        const ah = globalThis.__home_async_hooks_internal;
+        if (ah) {
+          stream._asyncFrame = ah.captureFrame();
+          stream._asyncId = ah.allocId();
+          stream._asyncTriggerId = ah.executionAsyncId();
+        }
         let wireRaw = inputRawPairs ? inputRawPairs.slice() : null;
         if (preservedSent) {
           for (const dk of [':method', ':path', ':scheme', ':authority']) {
@@ -24629,6 +24645,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return dest;
       }
       setEncoding(enc) { this.stream.setEncoding(enc); return this; }
+      setTimeout(msecs, cb) {
+        if (this.stream.closed || this.stream.destroyed || this.stream.writableEnded || this.stream._endRequested) return this;
+        if (typeof cb === 'function') this.once('timeout', cb);
+        this.stream.setTimeout(msecs, () => {
+          if (!this.stream.closed && !this.stream.destroyed && !this.stream._endRequested) this.emit('timeout');
+        });
+        return this;
+      }
     }
 
     class Http2ServerResponse extends EventEmitter {
