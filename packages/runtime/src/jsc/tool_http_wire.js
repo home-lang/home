@@ -1136,8 +1136,8 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         this._hdrMap.set('connection', { name: 'Connection', value: 'close' });
       }
       if (this.shouldKeepAlive && !this.hasHeader('keep-alive') && !this._removedHeaders.has('keep-alive')) {
-        const kaMs = this.socket && this.socket.server && typeof this.socket.server.keepAliveTimeout === 'number'
-          ? this.socket.server.keepAliveTimeout : 0;
+        const srv = this._server || (this.socket && this.socket.server);
+        const kaMs = srv && typeof srv.keepAliveTimeout === 'number' ? srv.keepAliveTimeout : 0;
         const kaSec = Math.trunc(kaMs / 1000);
         if (kaSec > 0) {
           this._hdrMap.set('keep-alive', { name: 'Keep-Alive', value: `timeout=${kaSec}` });
@@ -1507,7 +1507,6 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           if (!msg._closeEmitted) {
             msg._closeEmitted = true;
             msg.destroyed = true;
-            msg.readable = false;
             msg.closed = true;
             msg.emit('close');
           }
@@ -1927,6 +1926,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           }
 
           const res = new this._ServerResponse(req);
+          res._server = this;
           res._rejectNonStandardBodyWrites = this._rejectNonStandardBodyWrites;
           if (this._uniqueHeaders) res._uniqueHeaders = this._uniqueHeaders;
           if (this.maxRequestsPerSocket > 0 && socketReqCount >= this.maxRequestsPerSocket) {
@@ -3360,7 +3360,13 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
 
     _writeRaw(data, cb) {
       if (this.socket && !this.socket.destroyed) {
-        return this.socket.write(data, cb);
+        const onWriteDone = (err) => {
+          if (typeof cb === 'function') cb(err);
+          if (err && !this.destroyed) {
+            queueMicrotask(() => { if (!this.destroyed) this.destroy(err); });
+          }
+        };
+        return this.socket.write(data, onWriteDone);
       }
       if (!this.socket && !this.destroyed) {
         this._queuedBuffers.push(typeof data === 'string' ? Buffer.from(data, 'latin1') : data);
@@ -3380,7 +3386,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             this._hdrMap.set('content-length', { name: 'Content-Length', value: String(knownLength) });
           }
           this.chunkedEncoding = false;
-        } else if (this.method !== 'GET' && this.method !== 'HEAD' && this.method !== 'DELETE' && this.method !== 'OPTIONS' && this.method !== 'TRACE' && this.method !== 'CONNECT') {
+        } else if (this.method !== 'GET' && this.method !== 'HEAD' && this.method !== 'OPTIONS' && this.method !== 'TRACE' && this.method !== 'CONNECT') {
           this._hdrMap.set('transfer-encoding', { name: 'Transfer-Encoding', value: 'chunked' });
           this.chunkedEncoding = true;
         }

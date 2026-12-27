@@ -24831,25 +24831,32 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const avail = Math.min(this.remoteWindowSize, this.session.remoteWindowSize);
           if (avail <= 0) return false; // Flow-controlled! Wait for WINDOW_UPDATE (#422)
           const limit = Math.min(avail, maxFrame);
-          const item = this._pendingWrites[0];
-          let slice;
-          let doneCb = null;
-          if (item.buf.length <= limit) {
-            slice = item.buf;
-            this._pendingWrites.shift();
-            if (typeof item.cb === 'function') doneCb = item.cb;
-          } else {
-            slice = item.buf.subarray(0, limit);
-            item.buf = item.buf.subarray(limit);
+          const parts = [];
+          const doneCbs = [];
+          let takeTotal = 0;
+          while (this._pendingWrites.length > 0 && takeTotal < limit) {
+            const item = this._pendingWrites[0];
+            const rem = limit - takeTotal;
+            if (item.buf.length <= rem) {
+              parts.push(item.buf);
+              takeTotal += item.buf.length;
+              this._pendingWrites.shift();
+              if (typeof item.cb === 'function') doneCbs.push(item.cb);
+            } else {
+              parts.push(item.buf.subarray(0, rem));
+              item.buf = item.buf.subarray(rem);
+              takeTotal += rem;
+              break;
+            }
           }
-          const takeTotal = slice.length;
+          const slice = parts.length === 1 ? parts[0] : Buffer.concat(parts, takeTotal);
           this._bufferedBytes = Math.max(0, this._bufferedBytes - takeTotal);
           const isFinal = this._endRequested && this._pendingWrites.length === 0 && !this._waitForTrailers;
           this.remoteWindowSize -= takeTotal;
           this.session.remoteWindowSize -= takeTotal;
           this._bytesWritten += takeTotal;
           this.session._sendFrame(FRAME_DATA, isFinal ? FLAG_END_STREAM : 0, this.id, slice);
-          if (doneCb) queueMicrotask(doneCb);
+          for (const cb of doneCbs) queueMicrotask(cb);
           if (isFinal) {
             this._sentEndData = true;
             this._maybeClose();
@@ -26395,6 +26402,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return len;
       }
       cork() {
+        if (this._corkCount === 0 && this.stream && typeof this.stream._flushData === 'function') {
+          this.stream._flushData();
+        }
         this._corkCount++;
       }
       uncork() {

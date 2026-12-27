@@ -1217,7 +1217,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     if (val instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && val instanceof SharedArrayBuffer)) {
       return new Uint8Array(val);
     }
-    argError('ERR_INVALID_ARG_TYPE', `The "${name}" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, DataView, or KeyObject.${cryptoRecv(val)}`);
+    argError('ERR_INVALID_ARG_TYPE', `The "${name}" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, DataView, KeyObject, or CryptoKey.${cryptoRecv(val)}`);
   }
 
   function toCryptoInputBytes(val, name) {
@@ -3339,7 +3339,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
             derived = Buffer.concat([derived, prev]);
           }
           const encKey = derived.subarray(0, keyLen);
-          const c = cryptoApi.createCipheriv(cipherName, encKey, iv);
+          const cipherIv = /-ecb$/i.test(cipherName) ? Buffer.alloc(0) : iv;
+          const c = cryptoApi.createCipheriv(cipherName, encKey, cipherIv);
           const encDer = Buffer.concat([c.update(der), c.final()]);
           const b64Enc = encDer.toString('base64').replace(/.{1,64}/g, '$&\n');
           return `-----BEGIN ${label}-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: ${cipherName.toUpperCase()},${iv.toString('hex').toUpperCase()}\n\n${b64Enc}-----END ${label}-----\n`;
@@ -5107,7 +5108,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
             derived = Buffer.concat([derived, prev]);
           }
           const encKey = derived.subarray(0, keyLen);
-          const c = cryptoApi.createCipheriv(cipherName, encKey, iv);
+          const cipherIv = /-ecb$/i.test(cipherName) ? Buffer.alloc(0) : iv;
+          const c = cryptoApi.createCipheriv(cipherName, encKey, cipherIv);
           const encDer = Buffer.concat([c.update(der), c.final()]);
           const b64Enc = encDer.toString('base64').replace(/.{1,64}/g, '$&\n');
           return `-----BEGIN ${label}-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: ${cipherName.toUpperCase()},${iv.toString('hex').toUpperCase()}\n\n${b64Enc}-----END ${label}-----\n`;
@@ -5383,7 +5385,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           }
           const bodyB64 = pemStr.replace(/-----BEGIN [^-]+-----/, '').replace(/-----END [^-]+-----/, '').replace(/^(?:Proc-Type|DEK-Info):.*$/gm, '').replace(/\s+/g, '');
           const encDer = Buffer.from(bodyB64, 'base64');
-          const dec = cryptoApi.createDecipheriv(cipherName, derived.subarray(0, keyLen), iv);
+          const cipherIv = /-ecb$/i.test(cipherName) ? Buffer.alloc(0) : iv;
+          const dec = cryptoApi.createDecipheriv(cipherName, derived.subarray(0, keyLen), cipherIv);
           bytes = Buffer.concat([dec.update(encDer), dec.final()]);
         } else {
           bytes = decodePemOrDer(keyData);
@@ -5417,6 +5420,12 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       try { parsedRsa = parseRsaDer(bytes); } catch {}
       if (parsedRsa) {
         return makeRsaKeyObject('public', { n: parsedRsa.rsa.n, e: parsedRsa.rsa.e });
+      }
+      if (typeof cryptoApi.X509Certificate === 'function') {
+        try {
+          const x509 = new cryptoApi.X509Certificate(keyData);
+          if (x509 && x509.publicKey) return x509.publicKey;
+        } catch {}
       }
       throw new Error('Unsupported public key format');
     };
@@ -5482,7 +5491,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           }
           const bodyB64 = pemStr.replace(/-----BEGIN [^-]+-----/, '').replace(/-----END [^-]+-----/, '').replace(/^(?:Proc-Type|DEK-Info):.*$/gm, '').replace(/\s+/g, '');
           const encDer = Buffer.from(bodyB64, 'base64');
-          const dec = cryptoApi.createDecipheriv(cipherName, derived.subarray(0, keyLen), iv);
+          const cipherIv = /-ecb$/i.test(cipherName) ? Buffer.alloc(0) : iv;
+          const dec = cryptoApi.createDecipheriv(cipherName, derived.subarray(0, keyLen), cipherIv);
           bytes = Buffer.concat([dec.update(encDer), dec.final()]);
         } else {
           bytes = decodePemOrDer(keyData);

@@ -698,8 +698,11 @@
     delete result._mtimeNs;
     delete result._ctimeNs;
     delete result._birthtimeNs;
+    if (!('rdev' in result)) result.rdev = 0;
+    if (!('blksize' in result)) result.blksize = 4096;
+    if (!('blocks' in result)) result.blocks = Math.ceil((Number(result.size) || 0) / 512);
     if (asBigInt) {
-      for (const k of ['dev', 'mode', 'size', 'ino', 'nlink', 'uid', 'gid', 'blksize', 'blocks']) {
+      for (const k of ['dev', 'mode', 'size', 'ino', 'nlink', 'uid', 'gid', 'rdev', 'blksize', 'blocks']) {
         if (typeof result[k] === 'number' && Number.isFinite(result[k])) result[k] = BigInt(Math.trunc(result[k]));
       }
       result.atimeNs = atimeNs;
