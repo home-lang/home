@@ -12110,7 +12110,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (typeof Readable.prototype.iterator !== 'function') {
       Readable.prototype.iterator = function iterator(options) {
         if (options !== undefined && (typeof options !== 'object' || options === null)) {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+          const rec = options === null
+            ? ' Received null'
+            : (typeof options === 'string'
+              ? ` Received type string ('${options}')`
+              : (typeof options === 'function'
+                ? ` Received function ${options.name}`
+                : ` Received type ${typeof options} (${String(options)})`));
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${rec}`, TypeError);
         }
         return makeReadableAsyncIterator(this, options);
       };
@@ -27727,7 +27734,26 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         if (typeof cb === 'function') this.once('timeout', cb);
         if (this._timeoutTimer) { clearTimeout(this._timeoutTimer); this._timeoutTimer = null; }
-        this[Symbol.for('::buntimeout::')] = { _idleTimeout: msecs };
+        class TimersList {
+          constructor() {
+            this._idleNext = null;
+            this._idlePrev = null;
+          }
+        }
+        class Timeout {
+          constructor(ms) {
+            this._idleTimeout = ms;
+            this._idlePrev = null;
+            this._idleNext = null;
+          }
+        }
+        const tObj = new Timeout(msecs);
+        const tList = new TimersList();
+        tObj._idlePrev = tList;
+        tObj._idleNext = tList;
+        tList._idlePrev = tObj;
+        tList._idleNext = tObj;
+        this[Symbol.for('::buntimeout::')] = tObj;
         if (msecs > 0 && Number.isFinite(msecs)) {
           this._timeoutTimer = setTimeout(() => { if (!this.closed && !this.destroyed) this.emit('timeout'); }, msecs);
           if (this._timeoutTimer && typeof this._timeoutTimer.unref === 'function') this._timeoutTimer.unref();
@@ -29416,7 +29442,26 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         if (typeof cb === 'function') this.once('timeout', cb);
         if (this._timeoutTimer) { clearTimeout(this._timeoutTimer); this._timeoutTimer = null; }
-        this[Symbol.for('::buntimeout::')] = { _idleTimeout: msecs };
+        class TimersList {
+          constructor() {
+            this._idleNext = null;
+            this._idlePrev = null;
+          }
+        }
+        class Timeout {
+          constructor(ms) {
+            this._idleTimeout = ms;
+            this._idlePrev = null;
+            this._idleNext = null;
+          }
+        }
+        const tObj = new Timeout(msecs);
+        const tList = new TimersList();
+        tObj._idlePrev = tList;
+        tObj._idleNext = tList;
+        tList._idlePrev = tObj;
+        tList._idleNext = tObj;
+        this[Symbol.for('::buntimeout::')] = tObj;
         if (msecs > 0 && Number.isFinite(msecs)) {
           this._timeoutTimer = setTimeout(() => { if (!this.closed && !this.destroyed) this.emit('timeout'); }, msecs);
           if (this._timeoutTimer && typeof this._timeoutTimer.unref === 'function') this._timeoutTimer.unref();
@@ -29619,7 +29664,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       close(cb) {
         if (typeof cb === 'function') this.once('close', cb);
-        if (this.closed) return;
+        if (this.closed || this.destroyed) return;
         this.goaway(HTTP2_CONSTANTS.NGHTTP2_NO_ERROR);
         this.closed = true;
         this._closing = true;

@@ -6422,6 +6422,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (input instanceof KeyObject) {
         argError('ERR_INVALID_ARG_TYPE', 'The "key" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, DataView, or Object. Received an instance of KeyObject');
       }
+      if (input && typeof input === 'object' && input.format === 'der' && input.type !== undefined && input.type !== 'pkcs1' && input.type !== 'pkcs8' && input.type !== 'sec1') {
+        argError('ERR_INVALID_ARG_VALUE', `The property 'options.type' is invalid. Received '${String(input.type)}'`);
+      }
       if (input && typeof input === 'object' && input._ed25519Raw && input.type === 'private') return input;
       if (input && typeof input === 'object' && input._x25519Raw && input.type === 'private') return input;
       if (input && typeof input === 'object' && input._ec && input.type === 'private') return input;
@@ -6513,7 +6516,11 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (parsedRsa && parsedRsa.type === 'private') {
         return makeRsaKeyObject('private', parsedRsa.rsa);
       }
-      throw new Error('Unsupported private key format');
+      const err = new Error('error:1E08010C:DECODER routines::unsupported');
+      err.library = 'DECODER routines';
+      err.reason = 'unsupported';
+      err.code = 'ERR_OSSL_UNSUPPORTED';
+      throw err;
     };
 
     cryptoApi.generateKeyPairSync = function generateKeyPairSync(type, options = {}) {
