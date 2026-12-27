@@ -1257,6 +1257,7 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             std.mem.eql(u8, command, "--no-use-openssl-ca") or
             std.mem.eql(u8, command, "--use-bundled-ca") or
             std.mem.eql(u8, command, "--no-use-bundled-ca") or
+            std.mem.eql(u8, command, "--use-env-proxy") or
             std.mem.eql(u8, command, "--js-source-phase-imports") or
             std.mem.eql(u8, command, "--enable-sharedarraybuffer-per-context") or
             std.mem.startsWith(u8, command, "--title=") or

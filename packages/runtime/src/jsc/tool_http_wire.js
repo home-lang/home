@@ -1967,10 +1967,106 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       throw e;
     }
   }
+  function parseAndValidateProxyUrl(raw, asConfigError) {
+    const failProxy = () => {
+      if (asConfigError) {
+        throw makeErr('ERR_PROXY_INVALID_CONFIG', `Invalid proxy URL: ${raw}`, TypeError);
+      }
+      throw makeErr('ERR_INVALID_URL', `Invalid URL: ${raw}`, TypeError);
+    };
+    if (typeof raw !== 'string' || raw.length === 0) return null;
+    if (/[\r\n]/.test(raw)) failProxy();
+    const schemeMatch = /^(https?):\/\/(.*)$/i.exec(raw);
+    if (!schemeMatch) failProxy();
+    const rest = schemeMatch[2];
+    const slashIdx = rest.indexOf('/');
+    const authAndHost = slashIdx >= 0 ? rest.slice(0, slashIdx) : rest;
+    const atIdx = authAndHost.lastIndexOf('@');
+    const hostPort = atIdx >= 0 ? authAndHost.slice(atIdx + 1) : authAndHost;
+    if (!hostPort || hostPort.startsWith(':')) failProxy();
+    if (!hostPort.startsWith('[')) {
+      const colons = hostPort.split(':');
+      if (colons.length > 2) failProxy();
+      if (colons.length === 2 && !/^\d+$/.test(colons[1])) failProxy();
+      const h = colons[0];
+      if (/^\d+\.\d+\.\d+\.\d+$/.test(h)) {
+        if (h.split('.').some((o) => Number(o) > 255)) failProxy();
+      }
+    }
+    let u;
+    try {
+      u = new URL(raw);
+    } catch {
+      failProxy();
+    }
+    if (!u || !u.hostname || (u.protocol !== 'http:' && u.protocol !== 'https:')) failProxy();
+    let auth = null;
+    if (u.username || u.password) {
+      let user = u.username || '';
+      let pass = u.password || '';
+      try { user = decodeURIComponent(user); } catch {}
+      try { pass = decodeURIComponent(pass); } catch {}
+      if (/[\r\n]/.test(user) || /[\r\n]/.test(pass)) failProxy();
+      auth = 'Basic ' + Buffer.from(`${user}:${pass}`).toString('base64');
+    }
+    return {
+      url: u,
+      protocol: u.protocol,
+      hostname: u.hostname.startsWith('[') && u.hostname.endsWith(']') ? u.hostname.slice(1, -1) : u.hostname,
+      port: u.port ? Number(u.port) : (u.protocol === 'https:' ? 443 : 80),
+      auth,
+    };
+  }
+
+  function isProxyBypassed(noProxyStr, host, port) {
+    if (typeof noProxyStr !== 'string' || !noProxyStr.trim()) return false;
+    const h = String(host || '').toLowerCase();
+    const p = String(port || '');
+    const entries = noProxyStr.split(',');
+    for (let i = 0; i < entries.length; i++) {
+      let entry = entries[i].trim().toLowerCase();
+      if (!entry) continue;
+      if (entry === '*') return true;
+      let entryHost = entry;
+      let entryPort = '';
+      if (entry.startsWith('[')) {
+        const endBr = entry.indexOf(']');
+        if (endBr > 0) {
+          entryHost = entry.slice(1, endBr);
+          if (entry[endBr + 1] === ':') entryPort = entry.slice(endBr + 2);
+        }
+      } else {
+        const colon = entry.lastIndexOf(':');
+        if (colon > 0 && /^\d+$/.test(entry.slice(colon + 1))) {
+          entryHost = entry.slice(0, colon);
+          entryPort = entry.slice(colon + 1);
+        }
+      }
+      if (entryPort && entryPort !== p) continue;
+      if (entryHost.startsWith('.')) {
+        if (h === entryHost.slice(1) || h.endsWith(entryHost)) return true;
+      } else if (h === entryHost || h.endsWith('.' + entryHost)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   class AgentImpl extends EventEmitter {
     constructor(options = {}) {
       super();
       if (options === null || typeof options !== 'object') options = {};
+      if (options.proxyEnv !== undefined && options.proxyEnv !== null && typeof options.proxyEnv === 'object') {
+        const pe = options.proxyEnv;
+        for (const k of ['http_proxy', 'HTTP_PROXY', 'https_proxy', 'HTTPS_PROXY']) {
+          if (typeof pe[k] === 'string' && pe[k].length > 0) {
+            parseAndValidateProxyUrl(pe[k], true);
+          }
+        }
+        this.proxyEnv = Object.assign({}, pe);
+      } else {
+        this.proxyEnv = null;
+      }
       validateAgentPositiveNumber(options.maxSockets, 'maxSockets');
       validateAgentPositiveNumber(options.maxTotalSockets, 'maxTotalSockets');
       if (options.maxFreeSockets !== undefined) {
@@ -2242,6 +2338,11 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (opts.host !== undefined && opts.host !== null && typeof opts.host !== 'string') {
         throw makeErr('ERR_INVALID_ARG_TYPE', `The "options.host" property must be of type string, undefined, or null.${fmtHttpReceived(opts.host)}`, TypeError);
       }
+      if ((typeof opts.host === 'string' && /[\r\n]/.test(opts.host)) ||
+          (typeof opts.hostname === 'string' && /[\r\n]/.test(opts.hostname)) ||
+          (typeof opts.port === 'string' && /[\r\n]/.test(opts.port))) {
+        throw makeErr('ERR_INVALID_CHAR', 'Invalid character in host or port', TypeError);
+      }
       const rawHost = opts.hostname || opts.host || 'localhost';
       const bareHost = typeof rawHost === 'string' && rawHost.startsWith('[') && rawHost.endsWith(']')
         ? rawHost.slice(1, -1)
@@ -2376,9 +2477,51 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         }
       }
 
+      const isHttpsReq = this.protocol === 'https:';
+      let activeProxy = null;
+      if (!this._socketPath) {
+        const agentProxyEnv = this._agent && this._agent.proxyEnv ? this._agent.proxyEnv : null;
+        const envProxyEnabled = !agentProxyEnv && globalThis.process && (
+          globalThis.process.env.NODE_USE_ENV_PROXY === '1' ||
+          (Array.isArray(globalThis.process.execArgv) && globalThis.process.execArgv.includes('--use-env-proxy'))
+        );
+        const proxyEnvSrc = agentProxyEnv || (envProxyEnabled ? globalThis.process.env : null);
+        if (proxyEnvSrc) {
+          const noProxyVal = Object.prototype.hasOwnProperty.call(proxyEnvSrc, 'no_proxy')
+            ? proxyEnvSrc.no_proxy
+            : proxyEnvSrc.NO_PROXY;
+          if (!isProxyBypassed(noProxyVal, this.host, this._port)) {
+            const rawProxy = isHttpsReq
+              ? (proxyEnvSrc.https_proxy || proxyEnvSrc.HTTPS_PROXY)
+              : (proxyEnvSrc.http_proxy || proxyEnvSrc.HTTP_PROXY);
+            if (typeof rawProxy === 'string' && rawProxy.length > 0) {
+              activeProxy = parseAndValidateProxyUrl(rawProxy, Boolean(agentProxyEnv));
+            }
+          }
+        }
+      }
+      this._activeProxy = activeProxy;
+      this._proxyRequestTarget = null;
+      if (activeProxy && !isHttpsReq) {
+        const hdrHost = bareHost.includes(':') ? `[${bareHost}]` : bareHost;
+        const authority = (this._port && this._port !== 80) ? `${hdrHost}:${this._port}` : hdrHost;
+        this._proxyRequestTarget = `http://${authority}${this._path}`;
+        if (!this.hasHeader('proxy-connection')) {
+          const useKa = Boolean(this._agent && (this._agent.keepAlive || this._agent.maxSockets < Infinity));
+          this._hdrMap.set('proxy-connection', { name: 'Proxy-Connection', value: useKa ? 'keep-alive' : 'close' });
+        }
+        if (activeProxy.auth && !this.hasHeader('proxy-authorization')) {
+          this._hdrMap.set('proxy-authorization', { name: 'Proxy-Authorization', value: activeProxy.auth });
+        }
+      }
+
       const connOpts = Object.create(null);
       if (this._socketPath) {
         connOpts.path = this._socketPath;
+      } else if (activeProxy && !isHttpsReq) {
+        connOpts.host = activeProxy.hostname;
+        connOpts.port = activeProxy.port;
+        connOpts.noDelay = opts.noDelay !== undefined ? Boolean(opts.noDelay) : true;
       } else {
         connOpts.host = this.host;
         connOpts.port = this._port;
@@ -2505,6 +2648,84 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       this._attachQueuedSocket = attachSocket;
       this._openNewSocket = () => {
         if (this.destroyed || this.socket) return;
+        if (this._activeProxy && isHttpsReq) {
+          const px = this._activeProxy;
+          const hdrHost = bareHost.includes(':') ? `[${bareHost}]` : bareHost;
+          const targetAuthority = `${hdrHost}:${this._port}`;
+          const tlsMod = builtins.tls;
+          const pxConnOpts = { host: px.hostname, port: px.port, noDelay: true };
+          if (px.protocol === 'https:') {
+            if (connOpts.ca !== undefined) pxConnOpts.ca = connOpts.ca;
+            if (connOpts.rejectUnauthorized !== undefined) pxConnOpts.rejectUnauthorized = connOpts.rejectUnauthorized;
+          }
+          const pxSock = (px.protocol === 'https:' && tlsMod && typeof tlsMod.connect === 'function')
+            ? tlsMod.connect(pxConnOpts)
+            : net.createConnection(pxConnOpts);
+          let pxBuf = Buffer.alloc(0);
+          let settledTunnel = false;
+          const failTunnel = (err) => {
+            if (settledTunnel) return;
+            settledTunnel = true;
+            try { pxSock.destroy(); } catch {}
+            if (!this._errorEmitted && !this.destroyed) {
+              this._errorEmitted = true;
+              this.emit('error', err);
+            }
+            this.destroy();
+          };
+          pxSock.on('error', failTunnel);
+          pxSock.on('close', () => {
+            if (!settledTunnel) failTunnel(makeErr('ERR_PROXY_TUNNEL', 'Proxy tunnel closed before response headers completed'));
+          });
+          const tunnelTimeout = opts.timeout || this._pendingTimeout;
+          if (typeof tunnelTimeout === 'number' && tunnelTimeout > 0 && typeof pxSock.setTimeout === 'function') {
+            pxSock.setTimeout(tunnelTimeout, () => {
+              if (!settledTunnel) this.emit('timeout');
+            });
+          }
+          const sendConnect = () => {
+            if (settledTunnel) return;
+            let reqStr = `CONNECT ${targetAuthority} HTTP/1.1\r\nHost: ${targetAuthority}\r\nProxy-Connection: keep-alive\r\n`;
+            if (px.auth) reqStr += `Proxy-Authorization: ${px.auth}\r\n`;
+            reqStr += '\r\n';
+            pxSock.write(reqStr);
+          };
+          if (px.protocol === 'https:') pxSock.once('secureConnect', sendConnect);
+          else pxSock.once('connect', sendConnect);
+          const onPxData = (chunk) => {
+            if (settledTunnel) return;
+            const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            pxBuf = pxBuf.byteLength === 0 ? b : Buffer.concat([pxBuf, b]);
+            const endIdx = pxBuf.indexOf(CRLF2_BUF);
+            if (endIdx === -1) return;
+            settledTunnel = true;
+            pxSock.removeListener('data', onPxData);
+            pxSock.removeListener('error', failTunnel);
+            const headText = pxBuf.subarray(0, endIdx).toString('latin1');
+            const firstLine = headText.split('\r\n')[0] || '';
+            const m = /^HTTP\/\d+\.\d+\s+(\d{3})(?:\s+(.*))?$/.exec(firstLine);
+            const stCode = m ? Number(m[1]) : 0;
+            const stMsg = (m && m[2]) ? m[2] : '';
+            if (stCode !== 200) {
+              const err = makeErr('ERR_PROXY_TUNNEL', `Failed to establish tunnel: ${stCode} ${stMsg}`.trim());
+              try { pxSock.destroy(); } catch {}
+              if (!this._errorEmitted && !this.destroyed) {
+                this._errorEmitted = true;
+                this.emit('error', err);
+              }
+              this.destroy();
+              return;
+            }
+            attachSocket(pxSock);
+          };
+          pxSock.on('data', onPxData);
+          return;
+        }
+        if (this._activeProxy && !isHttpsReq && this._activeProxy.protocol === 'https:' && builtins.tls && typeof builtins.tls.connect === 'function') {
+          const pxSock = builtins.tls.connect(connOpts);
+          if (pxSock && typeof pxSock.on === 'function') attachSocket(pxSock);
+          return;
+        }
         if (this._agent && typeof this._agent.createSocket === 'function' && this._agent.createSocket !== AgentImpl.prototype.createSocket) {
           this._agent.createSocket(this, connOpts, (err, asyncSock) => {
             if (err) { this.destroy(err); return; }
@@ -2919,7 +3140,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         this.chunkedEncoding = true;
       }
 
-      let head = `${this.method} ${this.path} HTTP/1.1\r\n`;
+      let head = `${this.method} ${this._proxyRequestTarget || this.path} HTTP/1.1\r\n`;
       if (this._rawArrayHeaders) {
         const emittedLower = new Set();
         for (const [k, v] of this._rawArrayHeaders) {
