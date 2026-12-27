@@ -3618,6 +3618,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         if (this._sockOnErr) { sock.removeListener('error', this._sockOnErr); this._sockOnErr = null; }
         if (this._sockOnData) { sock.removeListener('data', this._sockOnData); this._sockOnData = null; }
         if (this._sockOnEnd) { sock.removeListener('end', this._sockOnEnd); this._sockOnEnd = null; }
+        if (sock.listenerCount('error') === 0) sock.on('error', () => {});
         if (this._agent && this._agentKey) {
           const agent = this._agent;
           const connOpts = this._connOpts;

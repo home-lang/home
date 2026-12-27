@@ -24198,43 +24198,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
     class NativeHttp2StreamHandle {}
     const NGHTTP2_ERR_CONSTANTS = Object.freeze({
-      NGHTTP2_ERR_INVALID_ARGUMENT: -501,
-      NGHTTP2_ERR_BUFFER_ERROR: -502,
-      NGHTTP2_ERR_UNSUPPORTED_VERSION: -503,
-      NGHTTP2_ERR_WOULDBLOCK: -504,
-      NGHTTP2_ERR_PROTO: -505,
-      NGHTTP2_ERR_INVALID_FRAME: -506,
-      NGHTTP2_ERR_EOF: -507,
       NGHTTP2_ERR_DEFERRED: -508,
-      NGHTTP2_ERR_STREAM_ID_NOT_AVAILABLE: -509,
-      NGHTTP2_ERR_STREAM_CLOSED: -510,
-      NGHTTP2_ERR_STREAM_CLOSING: -511,
-      NGHTTP2_ERR_STREAM_SHUT_WR: -512,
-      NGHTTP2_ERR_INVALID_STREAM_ID: -513,
-      NGHTTP2_ERR_INVALID_STREAM_STATE: -514,
-      NGHTTP2_ERR_DEFERRED_DATA_EXIST: -515,
-      NGHTTP2_ERR_START_STREAM_NOT_ALLOWED: -516,
-      NGHTTP2_ERR_GOAWAY_ALREADY_SENT: -517,
-      NGHTTP2_ERR_INVALID_HEADER_BLOCK: -518,
-      NGHTTP2_ERR_INVALID_STATE: -519,
-      NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE: -521,
-      NGHTTP2_ERR_FRAME_SIZE_ERROR: -522,
-      NGHTTP2_ERR_HEADER_COMP: -523,
-      NGHTTP2_ERR_FLOW_CONTROL: -524,
-      NGHTTP2_ERR_INSUFF_BUFSIZE: -525,
-      NGHTTP2_ERR_PAUSE: -526,
-      NGHTTP2_ERR_TOO_MANY_INFLIGHT_SETTINGS: -527,
-      NGHTTP2_ERR_PUSH_DISABLED: -528,
-      NGHTTP2_ERR_DATA_EXIST: -529,
-      NGHTTP2_ERR_SESSION_CLOSING: -530,
-      NGHTTP2_ERR_HTTP_HEADER: -531,
-      NGHTTP2_ERR_HTTP_MESSAGING: -532,
-      NGHTTP2_ERR_REFUSED_STREAM: -533,
-      NGHTTP2_ERR_INTERNAL: -534,
-      NGHTTP2_ERR_CANCEL: -535,
-      NGHTTP2_ERR_SETTINGS_EXPECTED: -536,
       NGHTTP2_ERR_NOMEM: -901,
-      NGHTTP2_ERR_CALLBACK_FAILURE: -902,
+      NGHTTP2_ERR_STREAM_ID_NOT_AVAILABLE: -509,
+      NGHTTP2_ERR_INVALID_ARGUMENT: -501,
+      NGHTTP2_ERR_STREAM_CLOSED: -510,
+      NGHTTP2_ERR_FRAME_SIZE_ERROR: -522,
     });
     const NGHTTP2_ERR_STRINGS = {
       [-501]: 'Invalid argument',
@@ -24808,6 +24777,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.id = id;
         this._h2Closed = false;
         this._h2Destroyed = false;
+        this.aborted = false;
         this._asyncFrame = undefined;
         this._asyncId = 0;
         this._asyncTriggerId = 0;
@@ -25038,20 +25008,28 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (headers && Array.isArray(headers[sensitiveHeaders])) merged[sensitiveHeaders] = headers[sensitiveHeaders];
         const strictSingle = !this.session || this.session._strictSingleValueFields !== false;
         const validated = validateH2Headers(merged, true, strictSingle);
-        if (!isRawArr && opts._sendDate !== false && validated.date === undefined) validated.date = new Date().toUTCString();
+        if (opts._sendDate !== false && validated.date === undefined) validated.date = new Date().toUTCString();
         const statusCode = Number(validated[':status']);
         const reqMethod = this._requestHeaders && this._requestHeaders[':method'];
         const noBody = reqMethod === 'HEAD' || statusCode === 204 || statusCode === 205 || statusCode === 304;
         this.headersSent = true;
         if (preservedSent) {
-          if (preservedSent[':status'] === undefined) preservedSent[':status'] = String(statusCode);
+          if (preservedSent[':status'] === undefined) preservedSent[':status'] = statusCode;
+          if (validated.date !== undefined && !Object.keys(preservedSent).some((k) => k.toLowerCase() === 'date')) {
+            preservedSent.date = validated.date;
+          }
           this.sentHeaders = preservedSent;
         } else {
           this.sentHeaders = validated;
         }
-        let wireRaw = rawPairs;
-        if (wireRaw && !wireRaw.includes(':status')) {
-          wireRaw = [':status', String(statusCode)].concat(wireRaw);
+        let wireRaw = rawPairs ? rawPairs.slice() : null;
+        if (wireRaw) {
+          if (!wireRaw.some((v, idx) => idx % 2 === 0 && v === ':status')) {
+            wireRaw = [':status', String(statusCode)].concat(wireRaw);
+          }
+          if (validated.date !== undefined && !wireRaw.some((v, idx) => idx % 2 === 0 && v === 'date')) {
+            wireRaw.push('date', String(validated.date));
+          }
         }
         if (opts && opts.waitForTrailers) this._waitForTrailers = true;
         const endStream = (Boolean(opts.endStream) || noBody) && !this._waitForTrailers;
@@ -25505,7 +25483,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (err && this.rstCode === HTTP2_CONSTANTS.NGHTTP2_NO_ERROR) {
             this.rstCode = HTTP2_CONSTANTS.NGHTTP2_INTERNAL_ERROR;
           }
-          if (this.session && !this.session.destroyed && this.id !== undefined) {
+          if (this.session && !this.session.destroyed && this.id !== undefined && this.session._streams.has(this.id)) {
             const payload = Buffer.alloc(4);
             payload.writeUInt32BE(this.rstCode >>> 0, 0);
             this.session._sendFrame(FRAME_RST_STREAM, 0, this.id, payload);
@@ -25887,8 +25865,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                 stream.emit('end');
               }
             } else {
+              stream.aborted = true;
               stream.emit('aborted');
-              if (stream.listenerCount('error') > 0) {
+              if (code !== HTTP2_CONSTANTS.NGHTTP2_CANCEL && stream.listenerCount('error') > 0) {
                 stream.emit('error', nodeErr('ERR_HTTP2_STREAM_ERROR', `Stream closed with error code ${nghttp2ErrorName(code)}`));
               }
             }
@@ -26062,6 +26041,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           stream.sentHeaders = validated;
         }
         if (o.waitForTrailers) stream._waitForTrailers = true;
+        if (o.signal && o.signal.aborted) {
+          const sig = o.signal;
+          const abortErr = new Error('The operation was aborted');
+          abortErr.name = 'AbortError';
+          abortErr.code = 'ABORT_ERR';
+          if (sig.reason !== undefined) abortErr.cause = sig.reason;
+          stream.rstCode = HTTP2_CONSTANTS.NGHTTP2_CANCEL;
+          stream.destroy(abortErr);
+          return stream;
+        }
         this._streams.set(id, stream);
         const dcHeaders = preservedSent || mergedRaw;
         publishH2Dc('http2.client.stream.created', { stream, headers: dcHeaders });
@@ -26109,11 +26098,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             stream.rstCode = HTTP2_CONSTANTS.NGHTTP2_CANCEL;
             stream.destroy(abortErr);
           };
-          if (sig.aborted) queueMicrotask(onAbort);
-          else {
-            sig.addEventListener('abort', onAbort, { once: true });
-            stream.once('close', () => { try { sig.removeEventListener('abort', onAbort); } catch {} });
-          }
+          const cleanupSig = () => { try { sig.removeEventListener('abort', onAbort); } catch {} };
+          sig.addEventListener('abort', onAbort, { once: true });
+          stream.once('close', cleanupSig);
+          this.once('close', cleanupSig);
+          this.prependOnceListener('error', cleanupSig);
         }
         return stream;
       }
@@ -26661,6 +26650,24 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (u.origin && u.origin !== 'null') session._originSet.add(u.origin);
       else session._originSet.add(`${session._scheme}://${session._authority}`);
       if (typeof listener === 'function') session.once('connect', listener);
+      if (opts.signal) {
+        const sig = opts.signal;
+        const onAbort = () => {
+          const abortErr = new Error('The operation was aborted');
+          abortErr.name = 'AbortError';
+          abortErr.code = 'ABORT_ERR';
+          if (sig.reason !== undefined) abortErr.cause = sig.reason;
+          session.destroy(abortErr);
+        };
+        if (sig.aborted) {
+          queueMicrotask(onAbort);
+        } else {
+          const cleanupSig = () => { try { sig.removeEventListener('abort', onAbort); } catch {} };
+          sig.addEventListener('abort', onAbort, { once: true });
+          session.once('close', cleanupSig);
+          session.prependOnceListener('error', cleanupSig);
+        }
+      }
       return session;
     }
     connectHttp2[Symbol.for('nodejs.util.promisify.custom')] = function connectHttp2Promisified(authority, opts) {

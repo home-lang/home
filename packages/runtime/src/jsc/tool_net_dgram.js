@@ -293,11 +293,11 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
   }
 
   function pumpOnce() {
-    pumpOnceInternal(4);
+    pumpOnceInternal(1);
   }
 
   globalThis.__home_tool_net_pump = function () {
-    return pumpOnceInternal(8);
+    return pumpOnceInternal(1);
   };
   globalThis.__home_tool_net_sync_host_mode = syncTimerRef;
 
