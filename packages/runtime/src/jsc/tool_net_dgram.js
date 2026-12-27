@@ -388,8 +388,16 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       this.remoteFamily = undefined;
       this.autoSelectFamilyAttemptedAddresses = [];
 
+      this._isStdioFd = false;
       if (typeof opts.fd === 'number' && opts.fd >= 0) {
-        this._attachFd(opts.fd, {});
+        if (opts.fd <= 2) {
+          this._isStdioFd = true;
+          this._fd = opts.fd;
+          this.pending = false;
+          this.connecting = false;
+        } else {
+          this._attachFd(opts.fd, {});
+        }
       }
       this._aborted = false;
       this._signal = null;
@@ -1127,6 +1135,22 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         if (typeof cb === 'function') queueMicrotask(() => cb(err));
         else queueMicrotask(() => this.emit('error', err));
         return false;
+      }
+      if (this._isStdioFd && this._fd >= 0) {
+        const buf = toBytes(chunk, encoding);
+        const fsMod = builtins.fs || builtins['node:fs'];
+        if (fsMod && typeof fsMod.writeSync === 'function') {
+          try {
+            const written = fsMod.writeSync(this._fd, buf, 0, buf.byteLength);
+            this._bytesWritten += typeof written === 'number' ? written : buf.byteLength;
+            if (typeof cb === 'function') cb(null);
+            return true;
+          } catch (err) {
+            if (typeof cb === 'function') cb(err);
+            this.destroy(err);
+            return false;
+          }
+        }
       }
       if (this._corked > 0) {
         const buf = toBytes(chunk, encoding);
@@ -2056,12 +2080,26 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       };
       const hasCustomLookup = Boolean(handle && typeof handle.lookup === 'function' && handle.lookup !== handle._defaultLookup);
       if (!this._connected && targetAddr && (hasCustomLookup || !this._isValidIpAddr(targetAddr))) {
+        const st = this[kDgramStateSymbol];
+        if (st) {
+          if (!Array.isArray(st.queue)) st.queue = [];
+          st.queue.push(doActualSend);
+        }
         handle.lookup(targetAddr, (err, ip) => {
           if (err) {
-            if (typeof callback === 'function') callback(err);
-            else this.emit('error', err);
+            if (typeof callback === 'function') {
+              if (st) st.queue = undefined;
+              callback(err);
+            } else {
+              if (st && typeof EventEmitter.errorMonitor === 'symbol') {
+                this.once(EventEmitter.errorMonitor, () => { st.queue = undefined; });
+              }
+              this.emit('error', err);
+              if (st) st.queue = undefined;
+            }
             return;
           }
+          if (st) st.queue = undefined;
           doActualSend(ip || targetAddr);
         });
       } else {

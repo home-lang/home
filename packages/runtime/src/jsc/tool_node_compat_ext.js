@@ -3105,6 +3105,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       isFIFO() { return this._kind === 'named_pipe'; }
       isSocket() { return this._kind === 'unix_domain_socket'; }
     }
+    fs._NativeDirentProto = NativeDirent.prototype;
     const formatBytesForEnc = (buf, enc) => {
       if (enc === 'buffer') return buf;
       if (!enc || isUtf8Enc(enc)) return buf.toString('utf8');
@@ -13154,6 +13155,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       isSocket() { return this._type === 'socket'; }
     };
     if (!fsMod.Dirent) fsMod.Dirent = DirentCtor;
+    if (fsMod._NativeDirentProto) {
+      Object.setPrototypeOf(fsMod._NativeDirentProto, fsMod.Dirent.prototype);
+      delete fsMod._NativeDirentProto;
+    }
 
     const nativeDirOpen = globalThis.__home_tool_dir_open;
     const nativeDirRead = globalThis.__home_tool_dir_read;
@@ -13954,11 +13959,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof command === 'string' && command.length > 0) {
           const prep = normalizeSyncOptions(command, effArgs, effOpts || {});
           if (typeof prep.effCmd === 'string' && !prep.effCmd.startsWith('/')) {
-            const enoent = new Error(`spawnSync ${command} ENOENT`);
+            const missingCmd = prep.effCmd || command;
+            const enoent = new Error(`spawnSync ${missingCmd} ENOENT`);
             enoent.errno = -2;
             enoent.code = 'ENOENT';
-            enoent.syscall = `spawnSync ${command}`;
-            enoent.path = command;
+            enoent.syscall = `spawnSync ${missingCmd}`;
+            enoent.path = missingCmd;
             enoent.spawnargs = prep.effArgs;
             throw enoent;
           }
@@ -13977,6 +13983,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const shellBin = typeof options.shell === 'string'
             ? resolveCommandOnPath(options.shell, options.env, typeof options.cwd === 'string' ? options.cwd : undefined)
             : '/bin/sh';
+          if (typeof shellBin === 'string' && !shellBin.startsWith('/')) {
+            const missingShell = typeof options.shell === 'string' ? options.shell : shellBin;
+            const enoent = new Error(`spawnSync ${missingShell} ENOENT`);
+            enoent.errno = -2;
+            enoent.code = 'ENOENT';
+            enoent.syscall = `spawnSync ${missingShell}`;
+            enoent.path = missingShell;
+            enoent.spawnargs = [missingShell, '-c', command];
+            throw enoent;
+          }
           const noShellOpts = Object.assign({}, options);
           delete noShellOpts.shell;
           const prep = normalizeSyncOptions(shellBin, ['-c', command], noShellOpts);

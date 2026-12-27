@@ -3556,7 +3556,14 @@
       childProc.execSync = function execSync(command, options) {
         const opts = options || {};
         const shellBin = typeof opts.shell === 'string' ? opts.shell : '/bin/sh';
-        return childProc.execFileSync(shellBin, ['-c', String(command)], opts);
+        try {
+          return childProc.execFileSync(shellBin, ['-c', String(command)], opts);
+        } catch (err) {
+          if (err && typeof err.message === 'string' && err.message.startsWith('Command failed: ')) {
+            err.message = `Command failed: ${String(command)}`;
+          }
+          throw err;
+        }
       };
     }
 
