@@ -1598,6 +1598,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       this.maxRequestsPerSocket = opts.maxRequestsPerSocket !== undefined ? opts.maxRequestsPerSocket : 0;
       this.requireHostHeader = opts.requireHostHeader !== false;
       this.joinDuplicateHeaders = Boolean(opts.joinDuplicateHeaders);
+      this.optimizeEmptyRequests = Boolean(opts.optimizeEmptyRequests);
       this._highWaterMark = opts.highWaterMark;
       this._uniqueHeaders = Array.isArray(opts.uniqueHeaders)
         ? new Set(opts.uniqueHeaders.map((h) => String(h).toLowerCase()))
@@ -2060,7 +2061,18 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           let deferredBodyErr = null;
           if (mode === 'none') {
             activeDecoder = null;
-            req._pushChunk(null);
+            if (
+              this.optimizeEmptyRequests &&
+              !Object.prototype.hasOwnProperty.call(req.headers, 'content-length') &&
+              !Object.prototype.hasOwnProperty.call(req.headers, 'transfer-encoding')
+            ) {
+              req._dumped = true;
+              req._readableEnded = true;
+              req._destroyed = true;
+              req.complete = true;
+            } else {
+              req._pushChunk(null);
+            }
           } else {
             const dec = createBodyDecoder(mode, cl, req, null);
             activeDecoder = dec;
