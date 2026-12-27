@@ -2864,6 +2864,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           });
           return;
         }
+        if (pathStr.startsWith('/proc/') || pathStr.startsWith('/sys/')) {
+          queueMicrotask(() => {
+            if (signal && signal.aborted) return cb(makeFsAbortError(signal));
+            try {
+              const fd = fs.openSync(pathStr, 'r');
+              try { cb(null, formatReadResult(readAllFromFdSync(fd), enc)); }
+              finally { try { fs.closeSync(fd); } catch {} }
+            } catch (err) { cb(err); }
+          });
+          return;
+        }
         return origReadFile.call(this, pathStr, rest, (err, data) => {
           if (signal && signal.aborted) return cb(makeFsAbortError(signal));
           if (err) return cb(err);

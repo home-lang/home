@@ -3550,6 +3550,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     'aes-128-cbc': { keyLen: 16, ivLen: 16, kind: 'cbc', aead: false },
     'aes-192-cbc': { keyLen: 24, ivLen: 16, kind: 'cbc', aead: false },
     'aes-256-cbc': { keyLen: 32, ivLen: 16, kind: 'cbc', aead: false },
+    'aes-128-ecb': { keyLen: 16, ivLen: 0, kind: 'ecb', aead: false },
+    'aes-192-ecb': { keyLen: 24, ivLen: 0, kind: 'ecb', aead: false },
+    'aes-256-ecb': { keyLen: 32, ivLen: 0, kind: 'ecb', aead: false },
     'aes-128-ctr': { keyLen: 16, ivLen: 16, kind: 'ctr', aead: false },
     'aes-192-ctr': { keyLen: 24, ivLen: 16, kind: 'ctr', aead: false },
     'aes-256-ctr': { keyLen: 32, ivLen: 16, kind: 'ctr', aead: false },
@@ -3584,7 +3587,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       e.code = 'ERR_CRYPTO_INVALID_KEYLEN';
       throw e;
     }
-    const ivBuf = iv instanceof ArrayBuffer ? Buffer.from(iv) : Buffer.from(toBytes(iv));
+    const ivBuf = (spec.ivLen === 0 && (iv === null || iv === undefined || iv === ''))
+      ? Buffer.alloc(0)
+      : (iv instanceof ArrayBuffer ? Buffer.from(iv) : Buffer.from(toBytes(iv)));
     if (spec.kind === 'gcm') {
       if (ivBuf.byteLength === 0) {
         const e = new RangeError('Invalid initialization vector: length must be at least 1');
@@ -3596,6 +3601,24 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       e.code = 'ERR_CRYPTO_INVALID_IV';
       throw e;
     }
+    const ZERO_IV_16 = new Uint8Array(16);
+    const makeWrongFinalBlockLenErr = () => {
+      const err = new Error('error:1C80006B:Provider routines::wrong final block length');
+      err.code = 'ERR_OSSL_WRONG_FINAL_BLOCK_LENGTH';
+      err.library = 'Provider routines';
+      err.reason = 'wrong final block length';
+      return err;
+    };
+    const runEcbBlocks = (encrypt, dataU8) => {
+      const out = new Uint8Array(dataU8.byteLength);
+      for (let off = 0; off < dataU8.byteLength; off += 16) {
+        const blk = dataU8.subarray(off, off + 16);
+        const res = nativeCipher(1, encrypt, keyU8, ZERO_IV_16, aadBuf, blk);
+        if (!(res instanceof Uint8Array)) throw new Error(encrypt ? `${alg} encryption failed` : 'bad decrypt');
+        out.set(res, off);
+      }
+      return out;
+    };
     const explicitAuthTagLength = options && options.authTagLength !== undefined ? Number(options.authTagLength) : null;
     const authTagLength = explicitAuthTagLength !== null ? explicitAuthTagLength : 16;
     const keyU8 = new Uint8Array(keyBuf.buffer, keyBuf.byteOffset, keyBuf.byteLength);
@@ -3690,8 +3713,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         const buf = typeof data === 'string'
           ? Buffer.from(data, inputEncoding || 'utf8')
           : (data instanceof ArrayBuffer ? Buffer.from(data) : Buffer.from(toBytes(data)));
-        if (spec.kind === 'cbc') {
-          if (typeof nativeCipher !== 'function') throw new Error('Native AES-CBC unavailable');
+        if (spec.kind === 'cbc' || spec.kind === 'ecb') {
+          if (typeof nativeCipher !== 'function') throw new Error(`Native AES-${spec.kind.toUpperCase()} unavailable`);
           if (buf.byteLength > 0) {
             pending = pending.byteLength === 0 ? buf : Buffer.concat([pending, buf]);
           }
@@ -3706,10 +3729,15 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           const blockSlice = pending.subarray(0, emitLen);
           pending = pending.subarray(emitLen);
           const blockU8 = new Uint8Array(blockSlice.buffer, blockSlice.byteOffset, blockSlice.byteLength);
-          const nextIv = isDecipher ? new Uint8Array(blockU8.subarray(blockU8.byteLength - 16)) : null;
-          const res = nativeCipher(1, !isDecipher, keyU8, cbcIv, aadBuf, blockU8);
-          if (!(res instanceof Uint8Array)) throw new Error(isDecipher ? 'bad decrypt' : `${alg} encryption failed`);
-          cbcIv = isDecipher ? nextIv : new Uint8Array(res.subarray(res.byteLength - 16));
+          let res;
+          if (spec.kind === 'ecb') {
+            res = runEcbBlocks(!isDecipher, blockU8);
+          } else {
+            const nextIv = isDecipher ? new Uint8Array(blockU8.subarray(blockU8.byteLength - 16)) : null;
+            res = nativeCipher(1, !isDecipher, keyU8, cbcIv, aadBuf, blockU8);
+            if (!(res instanceof Uint8Array)) throw new Error(isDecipher ? 'bad decrypt' : `${alg} encryption failed`);
+            cbcIv = isDecipher ? nextIv : new Uint8Array(res.subarray(res.byteLength - 16));
+          }
           const outBuf = Buffer.from(res);
           return outEnc ? outBuf.toString(outEnc) : outBuf;
         }
@@ -3766,35 +3794,38 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
             if (!(res instanceof Uint8Array)) throw new Error('Unsupported state or unable to authenticate data');
             outBuf = Buffer.from(res);
           }
-        } else if (spec.kind === 'cbc') {
-          if (typeof nativeCipher !== 'function') throw new Error('Native AES-CBC unavailable');
+        } else if (spec.kind === 'cbc' || spec.kind === 'ecb') {
+          if (typeof nativeCipher !== 'function') throw new Error(`Native AES-${spec.kind.toUpperCase()} unavailable`);
+          const runFinalBlocks = (encrypt, u8) => spec.kind === 'ecb'
+            ? runEcbBlocks(encrypt, u8)
+            : nativeCipher(1, encrypt, keyU8, cbcIv, aadBuf, u8);
           if (!isDecipher) {
             if (autoPadding) {
               const pad = 16 - (pending.byteLength % 16);
               const dataU8 = new Uint8Array(pending.byteLength + pad);
               dataU8.set(pending, 0);
               dataU8.fill(pad, pending.byteLength);
-              const res = nativeCipher(1, true, keyU8, cbcIv, aadBuf, dataU8);
+              const res = runFinalBlocks(true, dataU8);
               if (!(res instanceof Uint8Array)) throw new Error(`${alg} encryption failed`);
               outBuf = Buffer.from(res);
             } else {
-              if ((pending.byteLength % 16) !== 0) throw new Error('wrong final block length');
+              if ((pending.byteLength % 16) !== 0) throw makeWrongFinalBlockLenErr();
               if (pending.byteLength === 0) {
                 outBuf = Buffer.alloc(0);
               } else {
-                const res = nativeCipher(1, true, keyU8, cbcIv, aadBuf, new Uint8Array(pending.buffer, pending.byteOffset, pending.byteLength));
+                const res = runFinalBlocks(true, new Uint8Array(pending.buffer, pending.byteOffset, pending.byteLength));
                 if (!(res instanceof Uint8Array)) throw new Error(`${alg} encryption failed`);
                 outBuf = Buffer.from(res);
               }
             }
           } else {
             if ((pending.byteLength % 16) !== 0 || (autoPadding && pending.byteLength === 0)) {
-              throw new Error('wrong final block length');
+              throw makeWrongFinalBlockLenErr();
             }
             if (pending.byteLength === 0) {
               outBuf = Buffer.alloc(0);
             } else {
-              const res = nativeCipher(1, false, keyU8, cbcIv, aadBuf, new Uint8Array(pending.buffer, pending.byteOffset, pending.byteLength));
+              const res = runFinalBlocks(false, new Uint8Array(pending.buffer, pending.byteOffset, pending.byteLength));
               if (!(res instanceof Uint8Array)) throw new Error('bad decrypt');
               if (autoPadding) {
                 const pad = res[res.byteLength - 1];
@@ -8059,7 +8090,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   }
   if (typeof cryptoApi.getCiphers !== 'function') {
     cryptoApi.getCiphers = function getCiphers() {
-      return ['aes-128-cbc', 'aes-192-cbc', 'aes-256-cbc', 'aes-128-ctr', 'aes-192-ctr', 'aes-256-ctr', 'aes-128-gcm', 'aes-192-gcm', 'aes-256-gcm', 'chacha20-poly1305'];
+      return ['aes-128-cbc', 'aes-192-cbc', 'aes-256-cbc', 'aes-128-ecb', 'aes-192-ecb', 'aes-256-ecb', 'aes-128-ctr', 'aes-192-ctr', 'aes-256-ctr', 'aes-128-gcm', 'aes-192-gcm', 'aes-256-gcm', 'chacha20-poly1305'];
     };
   }
   if (typeof cryptoApi.getCurves !== 'function') {
@@ -8346,7 +8377,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       argError('ERR_INVALID_ARG_TYPE', 'Expected string, Buffer, TypedArray, or DataView.');
     };
     const fmtDhOut = (buf, enc) => (enc && enc !== 'buffer' ? buf.toString(enc) : Buffer.from(buf));
-    const validateDhGenerator = (genVal, genEnc) => {
+    const validateDhGenerator = (genVal, genEnc, allowBadGen = false) => {
       if (genVal === undefined) {
         return { gen: 2n, buf: Buffer.from([2]) };
       }
@@ -8355,6 +8386,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           argError('ERR_OUT_OF_RANGE', `The value of "generator" is out of range. It must be an integer. Received ${genVal}`, true);
         }
         if (genVal < 2) {
+          if (allowBadGen && genVal >= 0) {
+            return { gen: BigInt(genVal), buf: Buffer.from([genVal]) };
+          }
           throw Object.assign(new Error('bad generator'), { code: 'ERR_OSSL_DH_BAD_GENERATOR' });
         }
         const g = BigInt(genVal);
@@ -8363,6 +8397,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       const buf = toDhBuf(genVal, typeof genEnc === 'string' ? genEnc : undefined);
       const g = bytesToBigInt(buf);
       if (g < 2n) {
+        if (allowBadGen) return { gen: g, buf };
         throw Object.assign(new Error('bad generator'), { code: 'ERR_OSSL_DH_BAD_GENERATOR' });
       }
       return { gen: g, buf };
@@ -8370,6 +8405,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
 
     class DiffieHellmanImpl {
       constructor(sizeOrKey, keyEncoding, generator, genEncoding) {
+        let customVerifyError = 0;
         if (typeof sizeOrKey === 'number') {
           if (!Number.isInteger(sizeOrKey)) {
             argError('ERR_OUT_OF_RANGE', `The value of "sizeOrKey" is out of range. It must be an integer. Received ${sizeOrKey}`, true);
@@ -8377,7 +8413,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           if (sizeOrKey < 2) {
             throw Object.assign(new Error('modulus too small'), { code: 'ERR_OSSL_DH_MODULUS_TOO_SMALL' });
           }
-          const gInfo = validateDhGenerator(keyEncoding, generator);
+          const gInfo = validateDhGenerator(keyEncoding, generator, false);
           this._prime = cryptoApi.generatePrimeSync(sizeOrKey, { bigint: true });
           this._primeBuf = bigIntToBuffer(this._prime, Math.ceil(sizeOrKey / 8));
           this._gen = gInfo.gen;
@@ -8388,16 +8424,18 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           this._prime = bytesToBigInt(this._primeBuf);
           const genArg = hasKeyEnc ? generator : keyEncoding;
           const genEnc = hasKeyEnc ? genEncoding : generator;
-          const gInfo = validateDhGenerator(genArg, genEnc);
+          const gInfo = validateDhGenerator(genArg, genEnc, true);
           this._gen = gInfo.gen;
           this._genBuf = gInfo.buf;
+          if (this._gen < 2n) customVerifyError |= 4;
+          if (this._prime < 5n || (this._prime % 2n) === 0n) customVerifyError |= 1;
         }
         this._priv = null;
         this._privBuf = null;
         this._pub = null;
         this._pubBuf = null;
         this._pubDirty = false;
-        this.verifyError = 0;
+        this.verifyError = customVerifyError;
       }
       generateKeys(encoding) {
         if (this._priv !== null && this._pubBuf !== null && !this._pubDirty) {
