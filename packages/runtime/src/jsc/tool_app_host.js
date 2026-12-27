@@ -2582,7 +2582,7 @@
           }
         }
       }
-      if (!p._ended && p._fd >= 0) hasActive = true;
+      if (!p._ended && p._fd >= 0 && p._referenced !== false) hasActive = true;
     }
 
     // 3b. Active writable pipes (non-blocking EAGAIN drain)
@@ -5004,8 +5004,8 @@
         stdinStream.isRaw = Boolean(flag);
         return stdinStream;
       };
-      stdinStream.ref = function () { return stdinStream; };
-      stdinStream.unref = function () { return stdinStream; };
+      stdinStream.ref = function () { stdinStream._referenced = true; return stdinStream; };
+      stdinStream.unref = function () { stdinStream._referenced = false; return stdinStream; };
       const activateStdin = () => {
         if (stdinStream._started || stdinStream._ended) return;
         stdinStream._started = true;

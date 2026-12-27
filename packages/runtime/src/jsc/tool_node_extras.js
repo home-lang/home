@@ -8730,7 +8730,82 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     const uncloneable = new WeakSet();
     const SHARE_ENV = Symbol.for('nodejs.worker_threads.SHARE_ENV');
     const IPC_PREFIX = '__HOME_WT_MSG__:';
-    let nextThreadId = 1;
+    const isSubWorkerInit = Boolean(globalThis.process && globalThis.process.env && globalThis.process.env.HOME_WORKER_THREAD_ID);
+    let nextThreadId = isSubWorkerInit ? ((Number(globalThis.process.env.HOME_WORKER_THREAD_ID) || 1) + 1) : 1;
+    const activeWorkers = new Set();
+    let workerExitHookInstalled = false;
+    function installWorkerExitHook() {
+      if (workerExitHookInstalled || !globalThis.process || typeof globalThis.process.on !== 'function') return;
+      workerExitHookInstalled = true;
+      globalThis.process.on('exit', () => {
+        for (const w of activeWorkers) {
+          w._exitingParent = true;
+          w._terminated = true;
+          if (w._child && typeof w._child.kill === 'function') {
+            try { w._child.kill('SIGKILL'); } catch {}
+          }
+        }
+        activeWorkers.clear();
+      });
+    }
+    function encodeWorkerVal(val, seen) {
+      if (val === undefined) return { __home_wt: 'undef' };
+      if (val === null || typeof val !== 'object') return val;
+      if (val instanceof ArrayBuffer) {
+        return { __home_wt: 'ab', d: Buffer.from(new Uint8Array(val)).toString('base64') };
+      }
+      if (typeof SharedArrayBuffer === 'function' && val instanceof SharedArrayBuffer) {
+        return { __home_wt: 'sab', d: Buffer.from(new Uint8Array(val)).toString('base64') };
+      }
+      if (!seen) seen = new Set();
+      if (seen.has(val)) return null;
+      seen.add(val);
+      if (Array.isArray(val)) {
+        return val.map((item) => encodeWorkerVal(item, seen));
+      }
+      const proto = Object.getPrototypeOf(val);
+      if (proto === Object.prototype || proto === null) {
+        const out = {};
+        for (const k of Object.keys(val)) {
+          out[k] = encodeWorkerVal(val[k], seen);
+        }
+        return out;
+      }
+      return val;
+    }
+    function decodeWorkerVal(val) {
+      if (!val || typeof val !== 'object') return val;
+      if (val.__home_wt === 'undef' && Object.keys(val).length === 1) return undefined;
+      if (val.__home_wt === 'ab' && typeof val.d === 'string') {
+        const buf = Buffer.from(val.d, 'base64');
+        const ab = new ArrayBuffer(buf.length);
+        new Uint8Array(ab).set(buf);
+        return ab;
+      }
+      if (val.__home_wt === 'sab' && typeof val.d === 'string' && typeof SharedArrayBuffer === 'function') {
+        const buf = Buffer.from(val.d, 'base64');
+        const sab = new SharedArrayBuffer(buf.length);
+        new Uint8Array(sab).set(buf);
+        return sab;
+      }
+      if (Array.isArray(val)) {
+        for (let i = 0; i < val.length; i++) val[i] = decodeWorkerVal(val[i]);
+        return val;
+      }
+      const keys = Object.keys(val);
+      for (let i = 0; i < keys.length; i++) {
+        val[keys[i]] = decodeWorkerVal(val[keys[i]]);
+      }
+      return val;
+    }
+    function encodeWorkerMsg(val) {
+      if (val === undefined) return '__HOME_UNDEFINED__';
+      return JSON.stringify(encodeWorkerVal(val));
+    }
+    function decodeWorkerMsg(rawPayload) {
+      if (rawPayload === '__HOME_UNDEFINED__') return undefined;
+      return decodeWorkerVal(JSON.parse(rawPayload));
+    }
 
     function assertCloneable(value, seen) {
       if (!value || (typeof value !== 'object' && typeof value !== 'function')) return;
@@ -8832,9 +8907,11 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         if (typeof this.onmessage === 'function') this.onmessage({ data: msg });
         this.emit('message', msg);
       }
+      if (typeof this._onDrainComplete === 'function') this._onDrainComplete();
     };
     WorkerMessagePort.prototype.start = function start() {
       this._started = true;
+      this._explicitStart = true;
       queueMicrotask(() => this._drain());
     };
     Object.defineProperty(WorkerMessagePort.prototype, 'onmessage', {
@@ -8852,6 +8929,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     WorkerMessagePort.prototype.close = function close() {
       if (this._closed) return;
       this._closed = true;
+      if (typeof this._onDrainComplete === 'function') this._onDrainComplete();
       queueMicrotask(() => this.emit('close'));
     };
     WorkerMessagePort.prototype.ref = function ref() { this._refd = true; return this; };
@@ -8939,10 +9017,13 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           ? new streamMod.Readable({ read() {} })
           : null;
         this._terminated = false;
+        this._exitingParent = false;
         this._exitCode = null;
         this._child = null;
+        this._refd = true;
         this._pendingMessages = [];
         this._started = false;
+        installWorkerExitHook();
         if (globalThis.process && typeof globalThis.process.emit === 'function') {
           globalThis.process.emit('worker', this);
         }
@@ -8994,12 +9075,14 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           if (this._terminated) return;
           this._started = true;
           if (this._pendingMessages.length > 0) {
-            try { env.HOME_WORKER_INITIAL_MESSAGES = JSON.stringify(this._pendingMessages); } catch {}
+            try { env.HOME_WORKER_INITIAL_MESSAGES = JSON.stringify(this._pendingMessages.map((m) => encodeWorkerVal(m))); } catch {}
             this._pendingMessages.length = 0;
           }
           if (childProcess && typeof childProcess.spawn === 'function') {
-            const child = childProcess.spawn(globalThis.process.execPath, childArgs, { env });
+            const child = childProcess.spawn(globalThis.process.execPath, childArgs, { env, stdio: ['pipe', 'pipe', 'pipe'] });
             this._child = child;
+            activeWorkers.add(this);
+            this._applyRefState();
             let stdoutBuf = '';
             if (child.stdout && typeof child.stdout.on === 'function') {
               child.stdout.on('data', (chunk) => {
@@ -9010,14 +9093,10 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
                   stdoutBuf = stdoutBuf.slice(nl + 1);
                   if (line.startsWith(IPC_PREFIX)) {
                     const rawPayload = line.slice(IPC_PREFIX.length);
-                    if (rawPayload === '__HOME_UNDEFINED__') {
-                      this.emit('message', undefined);
-                    } else {
-                      try {
-                        this.emit('message', JSON.parse(rawPayload));
-                      } catch (e) {
-                        this.emit('messageerror', e);
-                      }
+                    try {
+                      this.emit('message', decodeWorkerMsg(rawPayload));
+                    } catch (e) {
+                      this.emit('messageerror', e);
                     }
                   } else if (this.stdout) {
                     this.stdout.push(Buffer.from(line + '\n', 'utf8'));
@@ -9029,11 +9108,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
               child.stdout.on('end', () => {
                 if (stdoutBuf.startsWith(IPC_PREFIX)) {
                   const rawPayload = stdoutBuf.slice(IPC_PREFIX.length);
-                  if (rawPayload === '__HOME_UNDEFINED__') {
-                    this.emit('message', undefined);
-                  } else {
-                    try { this.emit('message', JSON.parse(rawPayload)); } catch {}
-                  }
+                  try { this.emit('message', decodeWorkerMsg(rawPayload)); } catch {}
                 } else if (this.stdout) {
                   if (stdoutBuf.length > 0) this.stdout.push(Buffer.from(stdoutBuf, 'utf8'));
                   this.stdout.push(null);
@@ -9064,21 +9139,36 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
             }
             this.emit('online');
             child.on('close', (code) => {
+              activeWorkers.delete(this);
+              if (this._exitingParent) return;
               const wasTerminated = this._terminated;
               this._exitCode = code ?? 0;
               this._terminated = true;
               this.threadId = -1;
-              if (!wasTerminated && this._exitCode !== 0 && stderrBuf) {
-                const m = stderrBuf.match(/home-tool \([^)]+\): (?:Uncaught )?([A-Za-z_$][\w$]*Error): ?([^\r\n]*)/);
-                if (m) {
-                  const errName = m[1];
-                  const errMsg = m[2] || '';
-                  const ctors = { Error, TypeError, RangeError, SyntaxError, ReferenceError, URIError, EvalError };
-                  const Ctor = ctors[errName] || Error;
-                  const err = new Ctor(errMsg);
-                  err.name = errName;
-                  this.emit('error', err);
+              if (!wasTerminated && this._exitCode !== 0) {
+                let err = null;
+                if (stderrBuf) {
+                  const m = stderrBuf.match(/(?:home-tool \([^)]+\): |Uncaught (?:uncaughtException|unhandledRejection): )(?:Uncaught )?([A-Za-z_$][\w$]*Error): ?([^\r\n]*)/)
+                    || stderrBuf.match(/(?:^|\r?\n)([A-Za-z_$][\w$]*Error): ?([^\r\n]*)/);
+                  if (m) {
+                    const errName = m[1];
+                    const errMsg = m[2] || '';
+                    const ctors = { Error, TypeError, RangeError, SyntaxError, ReferenceError, URIError, EvalError };
+                    const Ctor = ctors[errName] || Error;
+                    err = new Ctor(errMsg);
+                    err.name = errName;
+                  }
                 }
+                if (!err && !isEval) {
+                  const fsMod = builtins['node:fs'] || builtins.fs;
+                  const missingByStderr = stderrBuf && /(?:Script not found|No such file|ENOENT|Cannot find module|ModuleNotFound|FileNotFound)/i.test(stderrBuf);
+                  const missingOnDisk = fsMod && typeof fsMod.existsSync === 'function' && !fsMod.existsSync(target);
+                  if (missingByStderr || missingOnDisk) {
+                    err = new Error(`Cannot find module '${target}'`);
+                    err.code = 'MODULE_NOT_FOUND';
+                  }
+                }
+                if (err) this.emit('error', err);
               }
               this.emit('exit', this._exitCode);
             });
@@ -9089,16 +9179,34 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           }
         });
       }
+      _applyRefState() {
+        const ch = this._child;
+        if (!ch) return;
+        if (this._refd) {
+          if (typeof ch.ref === 'function') ch.ref();
+          if (ch.stdout) ch.stdout._referenced = true;
+          if (ch.stderr) ch.stderr._referenced = true;
+        } else {
+          if (typeof ch.unref === 'function') ch.unref();
+          if (ch.stdout) ch.stdout._referenced = false;
+          if (ch.stderr) ch.stderr._referenced = false;
+        }
+      }
       postMessage(value, _transferList) {
         if (this._terminated) return;
         const cloned = cloneMessage(value);
         if (!this._started) {
           this._pendingMessages.push(cloned);
+        } else if (this._child && this._child.stdin && typeof this._child.stdin.write === 'function') {
+          try {
+            this._child.stdin.write(`${IPC_PREFIX}${encodeWorkerMsg(cloned)}\n`);
+          } catch {}
         }
       }
       terminate() {
         if (this._terminated) return Promise.resolve(undefined);
         this._terminated = true;
+        activeWorkers.delete(this);
         if (this._child && typeof this._child.kill === 'function') {
           try { this._child.kill('SIGKILL'); } catch {}
         }
@@ -9116,11 +9224,11 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       async [Symbol.asyncDispose]() {
         await this.terminate();
       }
-      ref() { return this; }
-      unref() { return this; }
+      ref() { this._refd = true; this._applyRefState(); return this; }
+      unref() { this._refd = false; this._applyRefState(); return this; }
     }
 
-    const isSubWorker = Boolean(globalThis.process && globalThis.process.env && globalThis.process.env.HOME_WORKER_THREAD_ID);
+    const isSubWorker = isSubWorkerInit;
     let parsedWorkerData = null;
     if (isSubWorker && globalThis.process.env.HOME_WORKER_DATA) {
       try { parsedWorkerData = JSON.parse(globalThis.process.env.HOME_WORKER_DATA); } catch {}
@@ -9136,18 +9244,82 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     if (isSubWorker) {
       parentPort = new WorkerMessagePort(kInternalPort, (msg) => {
         if (globalThis.process && globalThis.process.stdout) {
-          const encoded = msg === undefined ? '__HOME_UNDEFINED__' : JSON.stringify(msg);
-          globalThis.process.stdout.write(`\n${IPC_PREFIX}${encoded}\n`);
+          globalThis.process.stdout.write(`\n${IPC_PREFIX}${encodeWorkerMsg(msg)}\n`);
         }
       });
       if (globalThis.process.env.HOME_WORKER_INITIAL_MESSAGES) {
         try {
           const initial = JSON.parse(globalThis.process.env.HOME_WORKER_INITIAL_MESSAGES);
           if (Array.isArray(initial)) {
-            for (const msg of initial) parentPort._enqueue(msg);
+            for (const msg of initial) parentPort._enqueue(decodeWorkerVal(msg));
           }
         } catch {}
       }
+      let stdinIpcAttached = false;
+      let stdinIpcBuf = '';
+      const onStdinIpcData = (chunk) => {
+        stdinIpcBuf += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+        let nl;
+        while ((nl = stdinIpcBuf.indexOf('\n')) !== -1) {
+          const line = stdinIpcBuf.slice(0, nl);
+          stdinIpcBuf = stdinIpcBuf.slice(nl + 1);
+          if (line.startsWith(IPC_PREFIX)) {
+            try {
+              parentPort._enqueue(decodeWorkerMsg(line.slice(IPC_PREFIX.length)));
+            } catch (e) {
+              parentPort.emit('messageerror', e);
+            }
+          }
+        }
+      };
+      const syncParentPortStdin = () => {
+        const stdin = globalThis.process && globalThis.process.stdin;
+        if (!stdin || typeof stdin.on !== 'function') return;
+        const wantsMessages = !parentPort._closed && (
+          parentPort.listenerCount('message') > 0
+          || typeof parentPort._onmessage === 'function'
+          || Boolean(parentPort._explicitStart)
+        );
+        if (wantsMessages && !stdinIpcAttached) {
+          stdinIpcAttached = true;
+          stdin.on('data', onStdinIpcData);
+          if (typeof stdin.resume === 'function') stdin.resume();
+          if (parentPort._refd === false && typeof stdin.unref === 'function') stdin.unref();
+          else if (typeof stdin.ref === 'function') stdin.ref();
+        } else if (!wantsMessages && stdinIpcAttached) {
+          stdinIpcAttached = false;
+          if (typeof stdin.removeListener === 'function') stdin.removeListener('data', onStdinIpcData);
+          if (typeof stdin.pause === 'function') stdin.pause();
+        }
+      };
+      const origPortRef = parentPort.ref.bind(parentPort);
+      const origPortUnref = parentPort.unref.bind(parentPort);
+      parentPort.ref = function ref() {
+        origPortRef();
+        const stdin = globalThis.process && globalThis.process.stdin;
+        if (stdinIpcAttached && stdin && typeof stdin.ref === 'function') stdin.ref();
+        return parentPort;
+      };
+      parentPort.unref = function unref() {
+        origPortUnref();
+        const stdin = globalThis.process && globalThis.process.stdin;
+        if (stdinIpcAttached && stdin && typeof stdin.unref === 'function') stdin.unref();
+        return parentPort;
+      };
+      parentPort._onDrainComplete = syncParentPortStdin;
+      const origRemoveListener = parentPort.removeListener.bind(parentPort);
+      parentPort.removeListener = function removeListener(ev, fn) {
+        const r = origRemoveListener(ev, fn);
+        if (ev === 'message') syncParentPortStdin();
+        return r;
+      };
+      parentPort.off = parentPort.removeListener;
+      const origRemoveAllListeners = parentPort.removeAllListeners.bind(parentPort);
+      parentPort.removeAllListeners = function removeAllListeners(ev) {
+        const r = origRemoveAllListeners(ev);
+        if (!ev || ev === 'message') syncParentPortStdin();
+        return r;
+      };
     }
 
     const workerThreadsMod = {
