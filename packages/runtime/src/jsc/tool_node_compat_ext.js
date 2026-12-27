@@ -12465,7 +12465,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (destroyErr === undefined) {
           const hasReadable = typeof s.readableEnded === 'boolean' || typeof s.complete === 'boolean';
           const hasWritable = typeof s.writableFinished === 'boolean';
-          const readableDone = !hasReadable || Boolean(s.readableEnded || s.complete);
+          const readableDone = !hasReadable || (typeof s.readableEnded === 'boolean' ? s.readableEnded : Boolean(s.complete));
           const writableDone = !hasWritable || Boolean(s.writableFinished);
           const alreadyDone = (hasReadable || hasWritable) && readableDone && writableDone;
           if (!alreadyDone) {
