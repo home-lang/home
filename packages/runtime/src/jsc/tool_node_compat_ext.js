@@ -2180,7 +2180,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     class NodeAssertionError extends Error {
       constructor(options) {
         if (options === null || typeof options !== 'object') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+          const recv = options === null ? ' Received null'
+            : options === undefined ? ' Received undefined'
+            : typeof options === 'string' ? ` Received type string ('${options}')`
+            : typeof options === 'symbol' ? ` Received type symbol (${String(options)})`
+            : typeof options === 'bigint' ? ` Received type bigint (${options}n)`
+            : typeof options === 'function' ? ` Received function ${options.name}`
+            : ` Received type ${typeof options} (${String(options)})`;
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${recv}`, TypeError);
         }
         const hasMsg = options.message !== undefined;
         const safeStr = (v) => {
