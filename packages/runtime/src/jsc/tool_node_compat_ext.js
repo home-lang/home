@@ -13532,6 +13532,104 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return ret;
       },
     };
+    function compilePathGlobRegex(pattern, isWin32) {
+      const normPattern = isWin32 ? pattern.replace(/\\/g, '/') : pattern;
+      const expandBraces = (pat) => {
+        const open = pat.indexOf('{');
+        if (open === -1) return [pat];
+        let depth = 0;
+        let close = -1;
+        const parts = [];
+        let segStart = open + 1;
+        for (let i = open; i < pat.length; i++) {
+          const ch = pat[i];
+          if (!isWin32 && ch === '\\') { i++; continue; }
+          if (ch === '{') depth++;
+          else if (ch === '}') {
+            depth--;
+            if (depth === 0) {
+              parts.push(pat.slice(segStart, i));
+              close = i;
+              break;
+            }
+          } else if (ch === ',' && depth === 1) {
+            parts.push(pat.slice(segStart, i));
+            segStart = i + 1;
+          }
+        }
+        if (close === -1 || parts.length < 2) return [pat];
+        const prefix = pat.slice(0, open);
+        const suffix = pat.slice(close + 1);
+        const out = [];
+        for (const p of parts) {
+          for (const exp of expandBraces(prefix + p + suffix)) out.push(exp);
+        }
+        return out;
+      };
+      const toSingleRe = (pat) => {
+        let re = '^';
+        for (let i = 0; i < pat.length; i++) {
+          const ch = pat[i];
+          if (!isWin32 && ch === '\\' && i + 1 < pat.length) {
+            re += pat[++i].replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            continue;
+          }
+          if (ch === '*') {
+            if (pat[i + 1] === '*') {
+              while (pat[i + 1] === '*') i++;
+              if (pat[i + 1] === '/') {
+                i++;
+                re += '(?:.*/)?';
+              } else {
+                re += '.*';
+              }
+            } else {
+              re += '[^/]*';
+            }
+          } else if (ch === '?') {
+            re += '[^/]';
+          } else if (ch === '[') {
+            let j = i + 1;
+            let cls = '[';
+            if (j < pat.length && (pat[j] === '!' || pat[j] === '^')) {
+              cls += '^';
+              j++;
+            }
+            if (j < pat.length && pat[j] === ']') {
+              cls += '\\]';
+              j++;
+            }
+            while (j < pat.length && pat[j] !== ']') {
+              cls += pat[j] === '\\' ? '\\\\' : pat[j];
+              j++;
+            }
+            if (j < pat.length && pat[j] === ']') {
+              re += cls + ']';
+              i = j;
+            } else {
+              re += '\\[';
+            }
+          } else {
+            re += ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          }
+        }
+        return re + '$';
+      };
+      const alts = expandBraces(normPattern).map(toSingleRe);
+      return new RegExp(alts.length === 1 ? alts[0] : `(?:${alts.join('|')})`);
+    }
+    function matchesGlobImpl(p, pattern, isWin32) {
+      validatePathString(p, 'path');
+      validatePathString(pattern, 'pattern');
+      const target = isWin32 ? p.replace(/\\/g, '/') : p;
+      return compilePathGlobRegex(pattern, isWin32).test(target);
+    }
+    win32Impl.matchesGlob = function matchesGlob(p, pattern) {
+      return matchesGlobImpl(p, pattern, true);
+    };
+    posixImpl.matchesGlob = function matchesGlob(p, pattern) {
+      return matchesGlobImpl(p, pattern, false);
+    };
     posixImpl._makeLong = posixImpl.toNamespacedPath;
 
     const targetWin32 = pathMod.win32 || {};
@@ -13650,26 +13748,30 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
     }
 
-    // util.aborted(signal, resource) with resource validation & listener cleanup
-    utilMod.aborted = function aborted(signal, resource) {
+    // util.aborted(signal, resource) with resource validation & persistent listener cleanup
+    const abortedFinalizer = typeof FinalizationRegistry === 'function'
+      ? new FinalizationRegistry((entry) => {
+        if (entry && entry.signal && typeof entry.signal.removeEventListener === 'function') {
+          entry.signal.removeEventListener('abort', entry.onAbort);
+        }
+      })
+      : null;
+    utilMod.aborted = async function aborted(signal, resource) {
       if (!signal || typeof signal !== 'object' || typeof signal.aborted !== 'boolean' || typeof signal.addEventListener !== 'function') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "signal" argument must be an instance of AbortSignal.', TypeError);
       }
       if (resource === null || (typeof resource !== 'object' && typeof resource !== 'function')) {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "resource" argument must be of type object.', TypeError);
       }
-      if (signal.aborted) return Promise.resolve();
+      if (signal.aborted) return;
       return new Promise((resolve) => {
         const onAbort = () => {
           signal.removeEventListener('abort', onAbort);
           resolve();
         };
         signal.addEventListener('abort', onAbort, { once: true });
-        if (typeof FinalizationRegistry === 'function') {
-          const reg = new FinalizationRegistry(() => {
-            signal.removeEventListener('abort', onAbort);
-          });
-          reg.register(resource, undefined);
+        if (abortedFinalizer) {
+          abortedFinalizer.register(resource, { signal, onAbort });
         }
       });
     };
@@ -18784,7 +18886,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return Math.sqrt(sumSq / this._samples.length);
       }
       percentile(p) {
-        if (typeof p !== 'number' || Number.isNaN(p) || p <= 0 || p > 100) {
+        if (typeof p !== 'number') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "percentile" argument must be of type number.', TypeError);
+        }
+        if (Number.isNaN(p) || p <= 0 || p > 100) {
           throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "percentile" is out of range. It must be > 0 and <= 100.', RangeError);
         }
         if (this._samples.length === 0) return 0;
@@ -18866,9 +18971,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
       }
       const o = options || {};
+      if (o.lowest !== undefined && typeof o.lowest !== 'number' && typeof o.lowest !== 'bigint') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.lowest" property must be of type number or bigint.', TypeError);
+      }
+      if (o.highest !== undefined && typeof o.highest !== 'number' && typeof o.highest !== 'bigint') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.highest" property must be of type number or bigint.', TypeError);
+      }
+      if (o.figures !== undefined && typeof o.figures !== 'number') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.figures" property must be of type number.', TypeError);
+      }
       const lowest = o.lowest !== undefined ? Number(o.lowest) : 1;
       const highest = o.highest !== undefined ? Number(o.highest) : Number.MAX_SAFE_INTEGER;
-      const figures = o.figures !== undefined ? Number(o.figures) : 3;
+      const figures = o.figures !== undefined ? o.figures : 3;
       if (!Number.isFinite(lowest) || lowest < 1) {
         throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "options.lowest" is out of range.', RangeError);
       }
