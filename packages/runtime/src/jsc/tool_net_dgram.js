@@ -1224,8 +1224,12 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       if (typeof chunk === 'string' && (!encoding || encoding === 'utf8' || encoding === 'utf-8') &&
           this._writeQueue.length === 0 && !this.connecting && this._fd >= 0 &&
           typeof native.writeString === 'function') {
+        const schedCb = (fn, arg) => {
+          const nt = (globalThis.process && typeof globalThis.process.nextTick === 'function') ? globalThis.process.nextTick : queueMicrotask;
+          nt(() => fn(arg));
+        };
         if (chunk.length === 0) {
-          if (typeof cb === 'function') cb(null);
+          if (typeof cb === 'function') schedCb(cb, null);
           return true;
         }
         const res = native.writeString(this._fd, chunk);
@@ -1233,11 +1237,11 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           if (res >= 0) {
             this._bytesWritten += res;
             if (this._timeoutMs > 0 || this._timeoutTimer !== null) this._resetTimeout();
-            if (typeof cb === 'function') cb(null);
+            if (typeof cb === 'function') schedCb(cb, null);
             return true;
           }
           const err = makeSysError(res, 'write');
-          if (typeof cb === 'function') cb(err);
+          if (typeof cb === 'function') schedCb(cb, err);
           this.destroy(err);
           return false;
         }
@@ -1255,21 +1259,25 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       // Fast path: write directly when socket is connected and queue is empty
       // (avoids queue allocation, array shift, and redundant host poll sync).
       if (this._writeQueue.length === 0 && !this.connecting && this._fd >= 0) {
+        const schedCb = (fn, arg) => {
+          const nt = (globalThis.process && typeof globalThis.process.nextTick === 'function') ? globalThis.process.nextTick : queueMicrotask;
+          nt(() => fn(arg));
+        };
         const len = buf.byteLength;
         if (len === 0) {
-          if (typeof cb === 'function') cb(null);
+          if (typeof cb === 'function') schedCb(cb, null);
           return true;
         }
         const n = native.write(this._fd, buf, 0, len);
         if (n === len) {
           this._bytesWritten += n;
           if (this._timeoutMs > 0 || this._timeoutTimer !== null) this._resetTimeout();
-          if (typeof cb === 'function') cb(null);
+          if (typeof cb === 'function') schedCb(cb, null);
           return true;
         }
         if (typeof n === 'number' && n < 0) {
           const err = makeSysError(n, 'write');
-          if (typeof cb === 'function') cb(err);
+          if (typeof cb === 'function') schedCb(cb, err);
           this.destroy(err);
           return false;
         }

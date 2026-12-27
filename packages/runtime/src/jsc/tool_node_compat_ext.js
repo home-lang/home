@@ -23155,12 +23155,51 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
     }
 
+    const TLS_CIPHER_STANDARD_NAMES = {
+      'ECDHE-ECDSA-AES256-GCM-SHA384': 'TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384',
+      'ECDHE-RSA-AES256-GCM-SHA384': 'TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384',
+      'ECDHE-ECDSA-AES128-GCM-SHA256': 'TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256',
+      'ECDHE-RSA-AES128-GCM-SHA256': 'TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256',
+      'ECDHE-ECDSA-CHACHA20-POLY1305': 'TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256',
+      'ECDHE-RSA-CHACHA20-POLY1305': 'TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256',
+      'DHE-RSA-AES256-GCM-SHA384': 'TLS_DHE_RSA_WITH_AES_256_GCM_SHA384',
+      'DHE-RSA-AES128-GCM-SHA256': 'TLS_DHE_RSA_WITH_AES_128_GCM_SHA256',
+      'AES256-GCM-SHA384': 'TLS_RSA_WITH_AES_256_GCM_SHA384',
+      'AES128-GCM-SHA256': 'TLS_RSA_WITH_AES_128_GCM_SHA256',
+      'AES256-SHA256': 'TLS_RSA_WITH_AES_256_CBC_SHA256',
+      'AES128-SHA256': 'TLS_RSA_WITH_AES_128_CBC_SHA256',
+      'AES256-SHA': 'TLS_RSA_WITH_AES_256_CBC_SHA',
+      'AES128-SHA': 'TLS_RSA_WITH_AES_128_CBC_SHA',
+    };
+    function tlsCipherStdName(name) {
+      return TLS_CIPHER_STANDARD_NAMES[name] || name;
+    }
+    function selectTlsCertsForCipher(certList, cipherSpec) {
+      if (!Array.isArray(certList) || certList.length <= 1) return certList;
+      const spec = String(cipherSpec || '');
+      const wantEc = /ECDSA/i.test(spec);
+      const wantRsa = !wantEc && /RSA/i.test(spec);
+      if (!wantEc && !wantRsa) return certList;
+      const X509Ctor = builtins.crypto && typeof builtins.crypto.X509Certificate === 'function' ? builtins.crypto.X509Certificate : null;
+      if (!X509Ctor) return certList;
+      for (let i = 0; i < certList.length; i++) {
+        try {
+          const x = new X509Ctor(certList[i]);
+          const kt = x.publicKey && x.publicKey.asymmetricKeyType;
+          if ((wantEc && kt === 'ec') || (wantRsa && kt === 'rsa')) {
+            if (i === 0) return certList;
+            return [certList[i]].concat(certList.slice(0, i), certList.slice(i + 1));
+          }
+        } catch {}
+      }
+      return certList;
+    }
     function extractCertInfo(certBuf) {
       if (!certBuf) return { subject: { CN: 'localhost' }, valid_from: 'Jan 1 00:00:00 2020 GMT', valid_to: 'Dec 31 23:59:59 2035 GMT' };
       if (builtins.crypto && typeof builtins.crypto.X509Certificate === 'function') {
         try {
           const x = new builtins.crypto.X509Certificate(certBuf);
-          return {
+          const info = {
             subject: parseX509SubjectStr(x.subject),
             issuer: parseX509SubjectStr(x.issuer),
             subjectaltname: x.subjectAltName || undefined,
@@ -23171,6 +23210,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             raw: x.raw,
             _x509: x,
           };
+          const pk = x.publicKey;
+          if (pk && pk.asymmetricKeyType === 'rsa') {
+            const det = pk.asymmetricKeyDetails || {};
+            if (det.modulusLength) info.bits = det.modulusLength;
+            info.exponent = (pk._rsa && pk._rsa.e) ? ('0x' + Buffer.from(pk._rsa.e).toString('hex').replace(/^0+(?=.)/, '')) : '0x10001';
+            if (pk._rsa && pk._rsa.n) info.modulus = Buffer.from(pk._rsa.n).toString('hex').toUpperCase();
+          } else if (pk && pk.asymmetricKeyType === 'ec') {
+            const det = pk.asymmetricKeyDetails || {};
+            if (det.namedCurve) info.asn1Curve = det.namedCurve;
+            if (det.namedCurve === 'prime256v1') { info.nistCurve = 'P-256'; info.bits = 256; }
+            else if (det.namedCurve === 'secp384r1') { info.nistCurve = 'P-384'; info.bits = 384; }
+            else if (det.namedCurve === 'secp521r1') { info.nistCurve = 'P-521'; info.bits = 521; }
+          }
+          return info;
         } catch {}
       }
       const cn = extractCnFromPemFallback(certBuf);
@@ -23630,7 +23683,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const negProto = (clientMeta && clientMeta.protocol) || activeCtx.maxVersion;
           const negCipher = (clientMeta && clientMeta.cipher) || 'TLS_AES_256_GCM_SHA384';
           rawSock.getProtocol = () => (rawSock.destroyed || rawSock._closed) ? null : negProto;
-          rawSock.getCipher = () => ({ name: negCipher, standardName: negCipher, version: negProto });
+          rawSock.getCipher = () => ({ name: negCipher, standardName: tlsCipherStdName(negCipher), version: negProto });
           rawSock.getCertificate = () => (activeCtx && activeCtx.cert && activeCtx.cert.length > 0 ? extractCertInfo(activeCtx.cert[0]) : {});
           rawSock.getX509Certificate = () => (activeCtx ? extractX509Chain(activeCtx.cert) : undefined);
           rawSock.getPeerCertificate = () => (clientMeta && clientMeta.cert && clientMeta.cert.length > 0 ? extractCertInfo(clientMeta.cert[0]) : {});
@@ -23660,7 +23713,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               rawSock.emit('keylog', buf);
             }
           }
-          this.emit('secureConnection', rawSock);
+          if (clientMeta && clientMeta._fromGivenSocket) {
+            setImmediate(() => {
+              if (rawSock.destroyed || rawSock._closed) return;
+              if (clientMeta._clientSock && clientMeta._clientSock.destroyed && !clientMeta._clientSock._secureEstablished) return;
+              this.emit('secureConnection', rawSock);
+            });
+          } else {
+            this.emit('secureConnection', rawSock);
+          }
         });
       }
       addContext(servername, context) {
@@ -23780,17 +23841,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       let verifyErr = null;
       let peerCert = null;
 
+      let selectedPeerCerts = null;
       if (isPlainLocalHttp) {
         verifyErr = new Error('write EPROTO: wrong version number');
         verifyErr.code = 'ERR_SSL_WRONG_VERSION_NUMBER';
         authOk = false;
         authErr = verifyErr.code;
       } else if (peerMeta && peerMeta.secureContext && peerMeta.secureContext.cert && peerMeta.secureContext.cert.length > 0) {
-        peerCert = extractCertInfo(peerMeta.secureContext.cert[0]);
+        selectedPeerCerts = selectTlsCertsForCipher(peerMeta.secureContext.cert, opts.ciphers);
+        peerCert = extractCertInfo(selectedPeerCerts[0]);
         const rejectUnauth = opts.rejectUnauthorized !== undefined
           ? Boolean(opts.rejectUnauthorized)
           : (globalThis.process && globalThis.process.env && globalThis.process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0' ? false : true);
-        const trusted = certTrustedByCas(peerMeta.secureContext.cert, sc.ca);
+        const trusted = certTrustedByCas(selectedPeerCerts, sc.ca);
         if (!trusted) {
           authOk = false;
           authErr = 'UNABLE_TO_VERIFY_LEAF_SIGNATURE';
@@ -24002,6 +24065,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           cipher: negCipher,
           clientFinished,
           serverFinished,
+          _fromGivenSocket: Boolean(opts.socket),
+          _clientSock: null,
         };
         peerMeta.pendingClients.push(clientMetaObj);
       }
@@ -24072,13 +24137,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       sock._secureEstablished = false;
       sock._renegDisabled = false;
       sock._clientMeta = clientMetaObj;
+      if (clientMetaObj) clientMetaObj._clientSock = sock;
       sock.getProtocol = () => (sock.destroyed || sock._closed) ? null : negProto;
-      sock.getCipher = () => ({ name: negCipher, standardName: negCipher, version: negProto });
+      sock.getCipher = () => ({ name: negCipher, standardName: tlsCipherStdName(negCipher), version: negProto });
       sock.getCertificate = () => (sc && sc.cert && sc.cert.length > 0 ? extractCertInfo(sc.cert[0]) : {});
       sock.getX509Certificate = () => (sc ? extractX509Chain(sc.cert) : undefined);
       sock.getPeerCertificate = (detailed) => {
-        if (peerMeta && peerMeta.secureContext && peerMeta.secureContext.cert && peerMeta.secureContext.cert.length > 0) {
-          return extractCertChainInfo(peerMeta.secureContext.cert, sc.ca, detailed);
+        const certsToUse = selectedPeerCerts || (peerMeta && peerMeta.secureContext && peerMeta.secureContext.cert);
+        if (certsToUse && certsToUse.length > 0) {
+          return extractCertChainInfo(certsToUse, sc.ca, detailed);
         }
         return peerCert || { subject: { CN: sock.servername || 'localhost' }, valid_from: 'Jan 1 00:00:00 2020 GMT', valid_to: 'Dec 31 23:59:59 2035 GMT' };
       };
