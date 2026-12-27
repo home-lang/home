@@ -8622,26 +8622,38 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       }
       return res;
     }
-    function ecDecodePoint(buf, c) {
-      if (buf.length === 0) throw new Error('Invalid EC public key');
+    function ecDecodePoint(buf, c, forComputeSecret = false) {
+      const failPt = () => {
+        if (forComputeSecret) {
+          throw Object.assign(new Error('Public key is not valid for specified curve'), { code: 'ERR_CRYPTO_ECDH_INVALID_PUBLIC_KEY' });
+        }
+        throw new Error('Failed to convert Buffer to EC_POINT');
+      };
+      if (buf.length === 0) failPt();
       const prefix = buf[0];
       const L = c.byteLen;
+      let x, y;
       if (prefix === 4 || prefix === 6 || prefix === 7) {
-        if (buf.length !== 1 + 2 * L) throw new Error('Invalid uncompressed EC point length');
-        const x = bytesToBigInt(buf.subarray(1, 1 + L));
-        const y = bytesToBigInt(buf.subarray(1 + L, 1 + 2 * L));
-        return [x, y];
-      }
-      if (prefix === 2 || prefix === 3) {
-        if (buf.length !== 1 + L) throw new Error('Invalid compressed EC point length');
-        const x = bytesToBigInt(buf.subarray(1, 1 + L));
+        if (buf.length !== 1 + 2 * L) failPt();
+        x = bytesToBigInt(buf.subarray(1, 1 + L));
+        y = bytesToBigInt(buf.subarray(1 + L, 1 + 2 * L));
+        if (x >= c.p || y >= c.p) failPt();
+        if ((prefix === 6 && (y & 1n) !== 0n) || (prefix === 7 && (y & 1n) !== 1n)) failPt();
+      } else if (prefix === 2 || prefix === 3) {
+        if (buf.length !== 1 + L) failPt();
+        x = bytesToBigInt(buf.subarray(1, 1 + L));
+        if (x >= c.p) failPt();
         const rhs = ecMod(modPowBig(x, 3n, c.p) + c.a * x + c.b, c.p);
-        let y = modPowBig(rhs, (c.p + 1n) >> 2n, c.p);
+        y = modPowBig(rhs, (c.p + 1n) >> 2n, c.p);
         const wantOdd = prefix === 3;
         if (((y & 1n) === 1n) !== wantOdd) y = c.p - y;
-        return [x, y];
+      } else {
+        failPt();
       }
-      throw new Error('Unsupported EC point format');
+      const lhs = ecMod(y * y, c.p);
+      const rhsCheck = ecMod(modPowBig(x, 3n, c.p) + c.a * x + c.b, c.p);
+      if (lhs !== rhsCheck) failPt();
+      return [x, y];
     }
     function ecEncodePoint(pt, c, format = 'uncompressed') {
       if (format !== 'uncompressed' && format !== 'compressed' && format !== 'hybrid') {
@@ -8690,7 +8702,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       computeSecret(otherPublicKey, inputEncoding, outputEncoding) {
         if (this._priv === null) throw new Error('Private key is not set');
         const c = this._curve;
-        const pt = ecDecodePoint(toEcBuf(otherPublicKey, inputEncoding), c);
+        const pt = ecDecodePoint(toEcBuf(otherPublicKey, inputEncoding), c, true);
         const shared = ecMul(this._priv, pt, c);
         if (!shared) throw new Error('Invalid EC shared secret');
         const out = bigIntToBuffer(shared[0], c.byteLen);
