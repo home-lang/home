@@ -3227,14 +3227,128 @@
     return err;
   }
 
+  const CP_KNOWN_SIGNALS = {
+    SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGILL: 4, SIGTRAP: 5, SIGABRT: 6, SIGIOT: 6,
+    SIGBUS: 7, SIGFPE: 8, SIGKILL: 9, SIGUSR1: 10, SIGSEGV: 11, SIGUSR2: 12,
+    SIGPIPE: 13, SIGALRM: 14, SIGTERM: 15, SIGSTKFLT: 16, SIGCHLD: 17, SIGCONT: 18,
+    SIGSTOP: 19, SIGTSTP: 20, SIGTTIN: 21, SIGTTOU: 22, SIGURG: 23, SIGXCPU: 24,
+    SIGXFSZ: 25, SIGVTALRM: 26, SIGPROF: 27, SIGWINCH: 28, SIGIO: 29, SIGPOLL: 29,
+    SIGPWR: 30, SIGSYS: 31, SIGINFO: 29, SIGEMT: 7,
+  };
+  function makeCpErr(code, msg, Ctor = TypeError) {
+    const e = new Ctor(msg);
+    e.code = code;
+    return e;
+  }
+  function getKnownSignalTable() {
+    const osMod = builtins['node:os'] || builtins.os;
+    if (osMod && osMod.constants && osMod.constants.signals && typeof osMod.constants.signals === 'object') {
+      return osMod.constants.signals;
+    }
+    return CP_KNOWN_SIGNALS;
+  }
+  function validateSpawnArgsAndOptions(command, args, options) {
+    if (typeof command !== 'string') {
+      throw makeCpErr('ERR_INVALID_ARG_TYPE', 'The "file" argument must be of type string.');
+    }
+    if (command.length === 0) {
+      throw makeCpErr('ERR_INVALID_ARG_VALUE', 'The argument "file" cannot be empty.');
+    }
+    let normArgs;
+    let normOpts;
+    if (args === undefined || args === null) {
+      normArgs = [];
+      normOpts = options;
+    } else if (Array.isArray(args)) {
+      normArgs = args;
+      normOpts = options;
+    } else if (typeof args === 'object' && options === undefined) {
+      normArgs = [];
+      normOpts = args;
+    } else {
+      throw makeCpErr('ERR_INVALID_ARG_TYPE', 'The "args" argument must be an instance of Array.');
+    }
+    if (normOpts !== undefined) {
+      if (normOpts === null || typeof normOpts !== 'object' || Array.isArray(normOpts)) {
+        throw makeCpErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.');
+      }
+    }
+    const opts = Object.assign({}, normOpts || {});
+    if (opts.cwd !== undefined && opts.cwd !== null) {
+      const isUrl = typeof opts.cwd === 'object' && typeof URL === 'function' && opts.cwd instanceof URL;
+      if (typeof opts.cwd !== 'string' && !isUrl) {
+        throw makeCpErr('ERR_INVALID_ARG_TYPE', 'The "options.cwd" property must be of type string or an instance of URL.');
+      }
+    }
+    for (const bk of ['detached', 'windowsHide', 'windowsVerbatimArguments']) {
+      if (opts[bk] !== undefined && opts[bk] !== null && typeof opts[bk] !== 'boolean') {
+        throw makeCpErr('ERR_INVALID_ARG_TYPE', `The "options.${bk}" property must be of type boolean.`);
+      }
+    }
+    for (const ik of ['uid', 'gid']) {
+      if (opts[ik] !== undefined && opts[ik] !== null) {
+        const v = opts[ik];
+        if (typeof v !== 'number' || !Number.isInteger(v) || v < -2147483648 || v > 4294967295) {
+          throw makeCpErr('ERR_INVALID_ARG_TYPE', `The "options.${ik}" property must be a 32-bit integer.`);
+        }
+      }
+    }
+    if (opts.shell !== undefined && opts.shell !== null && typeof opts.shell !== 'boolean' && typeof opts.shell !== 'string') {
+      throw makeCpErr('ERR_INVALID_ARG_TYPE', 'The "options.shell" property must be of type boolean or string.');
+    }
+    if (opts.argv0 !== undefined && opts.argv0 !== null && typeof opts.argv0 !== 'string') {
+      throw makeCpErr('ERR_INVALID_ARG_TYPE', 'The "options.argv0" property must be of type string.');
+    }
+    if (opts.timeout !== undefined && opts.timeout !== null) {
+      const t = opts.timeout;
+      if (typeof t !== 'number' || !Number.isInteger(t) || t < 0 || t > 0xffffffff) {
+        throw makeCpErr('ERR_OUT_OF_RANGE', `The value of "options.timeout" is out of range. Received ${t}`, RangeError);
+      }
+    }
+    if (opts.maxBuffer !== undefined && opts.maxBuffer !== null) {
+      const mb = opts.maxBuffer;
+      if (typeof mb !== 'number' || Number.isNaN(mb) || mb < 0) {
+        throw makeCpErr('ERR_OUT_OF_RANGE', `The value of "options.maxBuffer" is out of range. Received ${mb}`, RangeError);
+      }
+    }
+    if (opts.killSignal !== undefined && opts.killSignal !== null) {
+      const ks = opts.killSignal;
+      const sigTable = getKnownSignalTable();
+      if (typeof ks === 'string') {
+        const up = ks.toUpperCase();
+        if (!Object.prototype.hasOwnProperty.call(sigTable, up)) {
+          throw makeCpErr('ERR_UNKNOWN_SIGNAL', `Unknown signal: ${ks}`);
+        }
+        opts.killSignal = up;
+      } else if (typeof ks === 'number') {
+        let found = false;
+        if (Number.isInteger(ks) && ks > 0) {
+          for (const k of Object.keys(sigTable)) {
+            if (sigTable[k] === ks) { found = true; break; }
+          }
+        }
+        if (!found) throw makeCpErr('ERR_UNKNOWN_SIGNAL', `Unknown signal: ${ks}`);
+      } else {
+        throw makeCpErr('ERR_INVALID_ARG_TYPE', 'The "options.killSignal" property must be of type string or number.');
+      }
+    }
+    if (Array.isArray(opts.stdio)) {
+      let ipcCount = 0;
+      for (let i = 0; i < opts.stdio.length; i++) {
+        if (opts.stdio[i] === 'ipc') ipcCount++;
+      }
+      if (ipcCount > 1) {
+        throw makeCpErr('ERR_IPC_ONE_PIPE', 'Child process can have only one IPC pipe', Error);
+      }
+    }
+    return { command, args: normArgs, opts };
+  }
+
   let nodeSpawnIpcSeq = 0;
   function nodeSpawn(command, args, options) {
-    if (args && !Array.isArray(args) && typeof args === 'object') {
-      options = args;
-      args = [];
-    }
-    const rawArgs = (args || []).map(String);
-    const opts = Object.assign({}, options || {});
+    const validated = validateSpawnArgsAndOptions(command, args, options);
+    const rawArgs = validated.args.map(String);
+    const opts = validated.opts;
     if (opts.env && typeof opts.env === 'object') {
       const flatEnv = {};
       for (const k in opts.env) {
@@ -3530,13 +3644,10 @@
         return ['pipe', 'pipe', 'pipe'];
       }
       childProc.spawnSync = function spawnSync(command, args, options) {
-        if (args && !Array.isArray(args) && typeof args === 'object') {
-          options = args;
-          args = [];
-        }
-        const opts = options || {};
-        let cmd = String(command);
-        let argv = (args || []).map(String);
+        const validated = validateSpawnArgsAndOptions(command, args, options);
+        const opts = validated.opts;
+        let cmd = String(validated.command);
+        let argv = validated.args.map(String);
         if (opts.shell) {
           const plat = globalThis.process && globalThis.process.platform;
           const defaultShell = plat === 'win32'
@@ -3550,14 +3661,21 @@
         const nativeOpts = {
           stdio: normalizeStdioSync(opts.stdio),
         };
-        if (opts.cwd !== undefined) nativeOpts.cwd = String(opts.cwd);
-        if (opts.env !== undefined) nativeOpts.env = normalizeEnv(opts.env);
-        if (opts.timeout !== undefined) nativeOpts.timeout = opts.timeout;
-        if (opts.killSignal !== undefined) nativeOpts.killSignal = opts.killSignal;
+        if (opts.cwd !== undefined && opts.cwd !== null) {
+          if (typeof opts.cwd === 'object' && typeof URL === 'function' && opts.cwd instanceof URL) {
+            const urlMod = builtins['node:url'] || builtins.url;
+            nativeOpts.cwd = (urlMod && typeof urlMod.fileURLToPath === 'function') ? urlMod.fileURLToPath(opts.cwd) : String(opts.cwd);
+          } else {
+            nativeOpts.cwd = String(opts.cwd);
+          }
+        }
+        if (opts.env !== undefined && opts.env !== null) nativeOpts.env = normalizeEnv(opts.env);
+        if (opts.timeout !== undefined && opts.timeout !== null) nativeOpts.timeout = opts.timeout;
+        if (opts.killSignal !== undefined && opts.killSignal !== null) nativeOpts.killSignal = opts.killSignal;
         if (opts.input !== undefined && opts.input !== null) {
           nativeOpts.input = typeof opts.input === 'string' ? BufferCtor.from(opts.input, 'utf8') : toUint8(opts.input);
         }
-        if (opts.maxBuffer !== undefined) {
+        if (opts.maxBuffer !== undefined && opts.maxBuffer !== null) {
           const mb = Number(opts.maxBuffer);
           nativeOpts.maxBuffer = Number.isFinite(mb) ? Math.min(Math.max(0, Math.trunc(mb)), 16 * 1024 * 1024) : 16 * 1024 * 1024;
         }
