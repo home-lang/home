@@ -2251,6 +2251,32 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           href: protoLower + rest,
         });
       }
+      if (isSlashProtoNoSlash && !rest.startsWith('/') && !rest.startsWith('\\')) {
+        const hIdx = rest.indexOf('#');
+        const beforeHash = hIdx >= 0 ? rest.slice(0, hIdx) : rest;
+        const hash = hIdx >= 0 ? escapeLegacyUrlPart(rest.slice(hIdx)) : null;
+        const qIdx = beforeHash.indexOf('?');
+        const beforeQuery = qIdx >= 0 ? beforeHash.slice(0, qIdx) : beforeHash;
+        const search = qIdx >= 0 ? escapeLegacyUrlPart(beforeHash.slice(qIdx)) : null;
+        const queryRaw = search ? search.slice(1) : null;
+        const pathname = beforeQuery.length > 0 ? escapeLegacyUrlPart(beforeQuery) : null;
+        const pathOut = (pathname === null && search === null) ? null : (pathname || '') + (search || '');
+        const hrefOut = `${protoLower}${pathname || ''}${search || ''}${hash || ''}`;
+        return wrapUrlObj({
+          protocol: protoLower,
+          slashes: null,
+          auth: null,
+          host: null,
+          port: null,
+          hostname: null,
+          hash,
+          search,
+          query: parseQueryString ? qsParse(queryRaw || '') : queryRaw,
+          pathname,
+          path: pathOut,
+          href: hrefOut,
+        });
+      }
       if (!isSlashProtoNoSlash) {
         const hIdx = rest.indexOf('#');
         const beforeHash = hIdx >= 0 ? rest.slice(0, hIdx) : rest;
