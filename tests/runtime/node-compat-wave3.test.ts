@@ -1846,5 +1846,68 @@ describe('Node.js compatibility wave 3', () => {
     const cppStats = v8Mod.getCppHeapStatistics('brief');
     expect(Object.getPrototypeOf(cppStats)).toBe(null);
     expect(Array.isArray(cppStats.type_names)).toBe(true);
+
+    // Wave F160: readline terminal reopen UTF-8 continuity, recursive writes, punycode leading hyphen
+    const punycodeMod = require('node:punycode');
+    const rlReopenIn = new stream.PassThrough();
+    const rlReopenOut = new stream.PassThrough();
+    const rl1 = readline.createInterface({ input: rlReopenIn, output: rlReopenOut, terminal: true });
+    const rlLines: string[] = [];
+    rl1.on('line', (l) => {
+      rlLines.push(l);
+      rl1.close();
+      const rl2 = readline.createInterface({ input: rlReopenIn, output: rlReopenOut, terminal: true });
+      rl2.on('line', (l2) => {
+        rlLines.push(l2);
+        rl2.close();
+      });
+      rlReopenIn.write(Buffer.from([0x98, 0x83]));
+      rlReopenIn.write('bar\n');
+    });
+    rlReopenIn.write(Buffer.concat([Buffer.from('foo\n'), Buffer.from([0xe2])]));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(rlLines).toEqual(['foo', '☃bar']);
+    expect(punycodeMod.decode('-with-SUPER-MONKEYS-pc58ag80a8qai00g7n9n')).toContain('-with-SUPER-MONKEYS');
+
+    // Wave F161: events.on iterable.throw delivers queued events before throwing
+    const eeOn = new events.EventEmitter();
+    const onIter = events.on(eeOn, 'ev');
+    const onErr = new Error('boom-on');
+    process.nextTick(() => {
+      eeOn.emit('ev', 'a');
+      onIter.throw(onErr);
+    });
+    const seenOn: any[] = [];
+    let caughtOn: any = null;
+    try {
+      for await (const ev of onIter) seenOn.push(ev);
+    } catch (e) {
+      caughtOn = e;
+    }
+    expect(seenOn).toEqual([['a']]);
+    expect(caughtOn).toBe(onErr);
+
+    // Wave F162: assert.rejects/doesNotReject non-Promise return value throws ERR_INVALID_RETURN_VALUE
+    await expect(assertMod.rejects(() => undefined as any, () => true)).rejects.toMatchObject({ code: 'ERR_INVALID_RETURN_VALUE' });
+    await expect(assertMod.doesNotReject(() => undefined as any)).rejects.toMatchObject({ code: 'ERR_INVALID_RETURN_VALUE' });
+
+    // Wave F163: timers Timeout/Immediate constructor names & AsyncLocalStorage propagation
+    const als163 = new asyncHooks.AsyncLocalStorage<string>();
+    const immResult = await new Promise<{ ctor: string; val: string | undefined }>((resolve) => {
+      als163.run('ctx-163', () => {
+        const imm = setImmediate(() => {
+          resolve({ ctor: imm.constructor.name, val: als163.getStore() });
+        });
+      });
+    });
+    expect(immResult).toEqual({ ctor: 'Immediate', val: 'ctx-163' });
+    const t163 = setTimeout(() => {}, 100);
+    expect(t163.constructor.name).toBe('Timeout');
+    clearTimeout(t163);
+
+    // Wave F164: url.format Received type message & urlToHttpOptions copied URL port NaN
+    expect(() => url.format(new URL('http://example.com'), 1 as any)).toThrow(/Received type number \(1\)/);
+    const copiedOpts = url.urlToHttpOptions({ ...new URL('http://example.com:8080/a') } as any);
+    expect(Number.isNaN(copiedOpts.port)).toBe(true);
   });
 });
