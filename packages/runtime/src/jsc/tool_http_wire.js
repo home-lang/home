@@ -2370,6 +2370,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     }
     keepSocketAlive(socket) {
       if (socket && typeof socket.setKeepAlive === 'function') socket.setKeepAlive(true, this.keepAliveMsecs);
+      if (socket && typeof socket.setTimeout === 'function' && this.options && typeof this.options.timeout === 'number' && this.options.timeout > 0) {
+        socket.setTimeout(this.options.timeout);
+      }
       if (socket && typeof socket.unref === 'function') socket.unref();
       return true;
     }
@@ -2389,6 +2392,10 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (s && s._homeIdleErrListener) {
         s.removeListener('error', s._homeIdleErrListener);
         s._homeIdleErrListener = null;
+      }
+      if (s && s._homeIdleTimeoutListener) {
+        s.removeListener('timeout', s._homeIdleTimeoutListener);
+        s._homeIdleTimeoutListener = null;
       }
       if (s && s._homeAgentRemoveListener) {
         s.removeListener('agentRemove', s._homeAgentRemoveListener);
@@ -2768,6 +2775,10 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         if (s._homeIdleEndListener) {
           s.removeListener('end', s._homeIdleEndListener);
           s._homeIdleEndListener = null;
+        }
+        if (s._homeIdleTimeoutListener) {
+          s.removeListener('timeout', s._homeIdleTimeoutListener);
+          s._homeIdleTimeoutListener = null;
         }
         if (!this._onSockTimeout) {
           this._onSockTimeout = () => {
@@ -3155,6 +3166,13 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             if (sock.listenerCount('end') === 0 && !sock._homeIdleEndListener) {
               sock._homeIdleEndListener = () => { if (!sock.destroyed) sock.destroy(); };
               sock.once('end', sock._homeIdleEndListener);
+            }
+            if (!sock._homeIdleTimeoutListener) {
+              sock._homeIdleTimeoutListener = () => {
+                agent.removeSocket(sock, connOpts);
+                if (!sock.destroyed) sock.destroy();
+              };
+              sock.on('timeout', sock._homeIdleTimeoutListener);
             }
             if (!this._sockFreeEmitted) {
               this._sockFreeEmitted = true;
