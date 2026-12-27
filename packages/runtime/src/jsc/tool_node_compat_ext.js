@@ -3279,15 +3279,27 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
     }
     if (typeof fs.readvSync !== 'function' && typeof fs.readSync === 'function') {
+      const checkVecFd = (fd) => {
+        if (typeof fd !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "fd" argument must be of type number.', TypeError);
+        if (!Number.isInteger(fd) || fd < 0 || fd > 2147483647) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "fd" is out of range. Received ${fd}`, RangeError);
+      };
+      const checkVecPos = (pos) => {
+        if (pos === null || pos === undefined) return null;
+        if (typeof pos !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "position" argument must be of type number.', TypeError);
+        if (!Number.isInteger(pos)) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "position" is out of range. It must be an integer. Received ${pos}`, RangeError);
+        return pos;
+      };
       fs.readvSync = function readvSync(fd, buffers, position = null) {
+        checkVecFd(fd);
         if (!Array.isArray(buffers)) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "buffers" argument must be an instance of Array.', TypeError);
+        let pos = checkVecPos(position);
         let total = 0;
-        let pos = position;
         for (const buf of buffers) {
           if (!ArrayBuffer.isView(buf)) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "buffers" elements must be ArrayBufferView.', TypeError);
+          if (buf.byteLength === 0) continue;
           const n = fs.readSync(fd, buf, 0, buf.byteLength, pos);
           total += n;
-          if (pos !== null && pos !== undefined) pos += n;
+          if (pos !== null) pos += n;
           if (n < buf.byteLength) break;
         }
         return total;
@@ -3295,28 +3307,52 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       fs.readv = function readv(fd, buffers, posOrCb, maybeCb) {
         const cb = typeof posOrCb === 'function' ? posOrCb : maybeCb;
         const pos = typeof posOrCb === 'function' ? null : posOrCb;
+        checkVecFd(fd);
+        if (!Array.isArray(buffers)) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "buffers" argument must be an instance of Array.', TypeError);
+        for (const buf of buffers) {
+          if (!ArrayBuffer.isView(buf)) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "buffers" elements must be ArrayBufferView.', TypeError);
+        }
+        const checkedPos = checkVecPos(pos);
         if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
-        queueMicrotask(() => { try { cb(null, fs.readvSync(fd, buffers, pos), buffers); } catch (e) { cb(e); } });
+        queueMicrotask(() => { try { cb(null, fs.readvSync(fd, buffers, checkedPos), buffers); } catch (e) { cb(e); } });
       };
     }
     if (typeof fs.writevSync !== 'function' && typeof fs.writeSync === 'function') {
+      const checkVecFd = (fd) => {
+        if (typeof fd !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "fd" argument must be of type number.', TypeError);
+        if (!Number.isInteger(fd) || fd < 0 || fd > 2147483647) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "fd" is out of range. Received ${fd}`, RangeError);
+      };
+      const checkVecPos = (pos) => {
+        if (pos === null || pos === undefined) return null;
+        if (typeof pos !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "position" argument must be of type number.', TypeError);
+        if (!Number.isInteger(pos)) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "position" is out of range. It must be an integer. Received ${pos}`, RangeError);
+        return pos;
+      };
       fs.writevSync = function writevSync(fd, buffers, position = null) {
+        checkVecFd(fd);
         if (!Array.isArray(buffers)) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "buffers" argument must be an instance of Array.', TypeError);
+        let pos = checkVecPos(position);
         let total = 0;
-        let pos = position;
         for (const buf of buffers) {
           if (!ArrayBuffer.isView(buf)) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "buffers" elements must be ArrayBufferView.', TypeError);
+          if (buf.byteLength === 0) continue;
           const n = fs.writeSync(fd, buf, 0, buf.byteLength, pos);
           total += n;
-          if (pos !== null && pos !== undefined) pos += n;
+          if (pos !== null) pos += n;
         }
         return total;
       };
       fs.writev = function writev(fd, buffers, posOrCb, maybeCb) {
         const cb = typeof posOrCb === 'function' ? posOrCb : maybeCb;
         const pos = typeof posOrCb === 'function' ? null : posOrCb;
+        checkVecFd(fd);
+        if (!Array.isArray(buffers)) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "buffers" argument must be an instance of Array.', TypeError);
+        for (const buf of buffers) {
+          if (!ArrayBuffer.isView(buf)) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "buffers" elements must be ArrayBufferView.', TypeError);
+        }
+        const checkedPos = checkVecPos(pos);
         if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
-        queueMicrotask(() => { try { cb(null, fs.writevSync(fd, buffers, pos), buffers); } catch (e) { cb(e); } });
+        queueMicrotask(() => { try { cb(null, fs.writevSync(fd, buffers, checkedPos), buffers); } catch (e) { cb(e); } });
       };
     }
   }
@@ -4929,18 +4965,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               checkAbort();
             }
             const chunks = [];
-            let pos = 0;
             const buf = Buffer.alloc(16384);
             while (true) {
               checkAbort();
-              const n = fs.readSync(this._ioFd(), buf, 0, buf.length, pos);
+              const n = fs.readSync(this._ioFd(), buf, 0, buf.length, null);
               if (n <= 0) break;
               chunks.push(Buffer.from(buf.subarray(0, n)));
-              pos += n;
             }
             const all = Buffer.concat(chunks);
             const enc = typeof opts === 'string' ? opts : (opts && opts.encoding);
-            return enc ? all.toString(enc) : all;
+            if (enc !== undefined && enc !== null && enc !== 'buffer') {
+              if (typeof enc !== 'string' || !Buffer.isEncoding(enc)) {
+                throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'encoding' is invalid encoding. Received '${enc}'`, TypeError);
+              }
+              return all.toString(enc);
+            }
+            return all;
           } finally {
             this._activeOps--;
           }
@@ -4999,17 +5039,53 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         async truncate(len = 0) { this._checkOpen('ftruncate'); if (typeof fs.ftruncateSync === 'function') fs.ftruncateSync(this._ioFd(), len); else fs.truncateSync(this._path, len); }
         async sync() { this._checkOpen('fsync'); if (typeof fs.fsyncSync === 'function') fs.fsyncSync(this._ioFd()); }
         async datasync() { this._checkOpen('fdatasync'); if (typeof fs.fdatasyncSync === 'function') fs.fdatasyncSync(this._ioFd()); }
-        async chmod(mode) { this._checkOpen('fchmod'); if (typeof fs.chmodSync === 'function') fs.chmodSync(this._path, mode); }
-        async utimes(a, m) { this._checkOpen('futime'); if (typeof fs.utimesSync === 'function') fs.utimesSync(this._path, a, m); }
-        createReadStream(opts) { return fs.createReadStream(this._path, opts); }
-        createWriteStream(opts) { return fs.createWriteStream(this._path, opts); }
-        readableWebStream() {
+        async chmod(mode) { this._checkOpen('fchmod'); if (typeof fs.fchmodSync === 'function') fs.fchmodSync(this._ioFd(), mode); else if (typeof fs.chmodSync === 'function') fs.chmodSync(this._path, mode); }
+        async chown(uid, gid) { this._checkOpen('fchown'); if (typeof fs.fchownSync === 'function') fs.fchownSync(this._ioFd(), uid, gid); else if (typeof fs.chownSync === 'function') fs.chownSync(this._path, uid, gid); }
+        async utimes(a, m) { this._checkOpen('futime'); if (typeof fs.futimesSync === 'function') fs.futimesSync(this._ioFd(), a, m); else if (typeof fs.utimesSync === 'function') fs.utimesSync(this._path, a, m); }
+        async appendFile(data, opts) { return this.writeFile(data, opts); }
+        async readv(buffers, position = null) {
+          this._checkOpen('read');
+          this._activeOps++;
+          try {
+            const bytesRead = fs.readvSync(this._ioFd(), buffers, position);
+            return { bytesRead, buffers };
+          } finally { this._activeOps--; }
+        }
+        async writev(buffers, position = null) {
+          this._checkOpen('write');
+          this._activeOps++;
+          try {
+            const bytesWritten = fs.writevSync(this._ioFd(), buffers, position);
+            return { bytesWritten, buffers };
+          } finally { this._activeOps--; }
+        }
+        createReadStream(opts) { return fs.createReadStream(null, Object.assign({}, opts || {}, { fd: this })); }
+        createWriteStream(opts) { return fs.createWriteStream(null, Object.assign({}, opts || {}, { fd: this })); }
+        readLines(opts) {
+          const rs = this.createReadStream(opts);
+          if (builtins.readline && typeof builtins.readline.createInterface === 'function') {
+            return builtins.readline.createInterface({ input: rs, crlfDelay: Infinity });
+          }
+          return rs;
+        }
+        readableWebStream(opts = {}) {
           const self = this;
+          const autoClose = !(opts && opts.autoClose === false);
           return new globalThis.ReadableStream({
-            async start(c) {
-              const data = await self.readFile();
-              if (data.byteLength > 0) c.enqueue(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
-              c.close();
+            type: (opts && opts.type === 'bytes') ? 'bytes' : undefined,
+            async pull(controller) {
+              if (self._closed) { controller.close(); return; }
+              const buf = Buffer.alloc(16384);
+              const { bytesRead } = await self.read(buf, 0, buf.length, null);
+              if (bytesRead <= 0) {
+                controller.close();
+                if (autoClose) await self.close();
+              } else {
+                controller.enqueue(new Uint8Array(buf.buffer, buf.byteOffset, bytesRead));
+              }
+            },
+            async cancel() {
+              if (autoClose && !self._closed) await self.close();
             },
           });
         }
@@ -5303,16 +5379,43 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (builtins['fs/promises']) builtins['fs/promises'].cp = cpAsync;
     }
 
-    if (typeof fs.openAsBlobSync !== 'function' && typeof globalThis.Blob === 'function') {
-      fs.openAsBlobSync = function openAsBlobSync(filePath, options) {
-        const p = (filePath && typeof filePath === 'object' && filePath.protocol === 'file:' && builtins.url && builtins.url.fileURLToPath)
-          ? builtins.url.fileURLToPath(filePath)
-          : (Buffer.isBuffer(filePath) || filePath instanceof Uint8Array ? Buffer.from(filePath).toString('utf8') : String(filePath));
-        const data = fs.readFileSync(p);
-        const type = options && typeof options === 'object' && options.type ? String(options.type) : '';
-        return new globalThis.Blob([data], type ? { type } : undefined);
+    if (typeof globalThis.Blob === 'function') {
+      const resolveBlobPath = (filePath) => {
+        if (typeof filePath === 'string') {
+          if (filePath.includes('\0')) throw nodeErr('ERR_INVALID_ARG_VALUE', "The argument 'path' must be a string, Uint8Array, or URL without null bytes.", TypeError);
+          return filePath;
+        }
+        if (Buffer.isBuffer(filePath) || ArrayBuffer.isView(filePath)) {
+          const s = Buffer.from(filePath.buffer, filePath.byteOffset, filePath.byteLength).toString('utf8');
+          if (s.includes('\0')) throw nodeErr('ERR_INVALID_ARG_VALUE', "The argument 'path' must be a string, Uint8Array, or URL without null bytes.", TypeError);
+          return s;
+        }
+        if (filePath && typeof filePath === 'object' && filePath.protocol === 'file:' && builtins.url && builtins.url.fileURLToPath) {
+          return builtins.url.fileURLToPath(filePath);
+        }
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "path" argument must be of type string or an instance of Buffer or URL.', TypeError);
       };
-      if (builtins['node:fs'] && builtins['node:fs'] !== fs) builtins['node:fs'].openAsBlobSync = fs.openAsBlobSync;
+      if (typeof fs.openAsBlobSync !== 'function') {
+        fs.openAsBlobSync = function openAsBlobSync(filePath, options) {
+          const p = resolveBlobPath(filePath);
+          const data = fs.readFileSync(p);
+          const type = options && typeof options === 'object' && options.type ? String(options.type) : '';
+          return new globalThis.Blob([data], type ? { type } : undefined);
+        };
+        if (builtins['node:fs'] && builtins['node:fs'] !== fs) builtins['node:fs'].openAsBlobSync = fs.openAsBlobSync;
+      }
+      if (typeof fs.openAsBlob !== 'function') {
+        fs.openAsBlob = async function openAsBlob(filePath, options) {
+          if (options !== undefined && (options === null || typeof options !== 'object')) {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+          }
+          const p = resolveBlobPath(filePath);
+          const data = fs.readFileSync(p);
+          const type = options && options.type !== undefined ? String(options.type) : '';
+          return new globalThis.Blob([data], type ? { type } : undefined);
+        };
+        if (builtins['node:fs'] && builtins['node:fs'] !== fs) builtins['node:fs'].openAsBlob = fs.openAsBlob;
+      }
     }
 
     if (typeof fs.lchmodSync !== 'function') {
@@ -5437,26 +5540,132 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (builtins['node:fs'] && builtins['node:fs'] !== fs) builtins['node:fs'].Utf8Stream = Utf8Stream;
     }
 
-    if (typeof fs.globSync !== 'function' && globalThis.Bun && typeof globalThis.Bun.Glob === 'function') {
-      fs.globSync = function globSync(pattern, opts = {}) {
+    {
+      const pathMod = builtins.path;
+      const globToRegExp = (pat) => {
+        let re = '^';
+        for (let i = 0; i < pat.length; i++) {
+          const ch = pat[i];
+          if (ch === '*') {
+            if (pat[i + 1] === '*') {
+              i++;
+              if (pat[i + 1] === '/') { i++; re += '(?:.*/)?'; }
+              else re += '.*';
+            } else {
+              re += '[^/]*';
+            }
+          } else if (ch === '?') {
+            re += '[^/]';
+          } else if ('\\^$.|+()[]{}'.includes(ch)) {
+            re += '\\' + ch;
+          } else {
+            re += ch;
+          }
+        }
+        return new RegExp(re + '$');
+      };
+      const walkDirRel = (baseDir, relDir, out) => {
+        const fullDir = relDir ? pathMod.join(baseDir, relDir) : baseDir;
+        let entries;
+        try { entries = fs.readdirSync(fullDir, { withFileTypes: true }); } catch { return; }
+        for (const ent of entries) {
+          const name = typeof ent === 'string' ? ent : ent.name;
+          const rel = relDir ? `${relDir}/${name}` : name;
+          out.push({ rel, ent });
+          const isDir = typeof ent === 'object' && typeof ent.isDirectory === 'function' ? ent.isDirectory() : false;
+          if (isDir) walkDirRel(baseDir, rel, out);
+        }
+      };
+      const runGlobSync = (pattern, opts = {}) => {
+        if (typeof pattern !== 'string' && !Array.isArray(pattern)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "pattern" argument must be of type string or an instance of Array.', TypeError);
+        }
         const patterns = Array.isArray(pattern) ? pattern : [pattern];
-        const cwd = (opts && opts.cwd) ? String(opts.cwd) : process.cwd();
+        for (let i = 0; i < patterns.length; i++) {
+          if (typeof patterns[i] !== 'string') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "pattern[${i}]" argument must be of type string.`, TypeError);
+          }
+        }
+        if (opts !== undefined && (opts === null || typeof opts !== 'object')) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+        }
+        const o = opts || {};
+        let cwd = process.cwd();
+        if (o.cwd !== undefined) {
+          if (typeof o.cwd === 'string') cwd = o.cwd;
+          else if (o.cwd && typeof o.cwd === 'object' && o.cwd.protocol === 'file:' && builtins.url && builtins.url.fileURLToPath) {
+            cwd = builtins.url.fileURLToPath(o.cwd);
+          } else {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.cwd" property must be of type string or an instance of URL.', TypeError);
+          }
+        }
+        let excludeFn = null;
+        if (o.exclude !== undefined) {
+          if (typeof o.exclude === 'function') {
+            excludeFn = o.exclude;
+          } else if (Array.isArray(o.exclude)) {
+            const exRegexes = o.exclude.map((p) => globToRegExp(String(p)));
+            excludeFn = (name) => exRegexes.some((rx) => rx.test(name));
+          } else {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.exclude" property must be of type function or an instance of Array.', TypeError);
+          }
+        }
+        const withFileTypes = Boolean(o.withFileTypes);
+        const seen = new Set();
         const out = [];
-        for (const pat of patterns) {
-          const g = new globalThis.Bun.Glob(String(pat));
-          for (const m of g.scanSync({ cwd })) {
-            if (opts && typeof opts.exclude === 'function' && opts.exclude(m)) continue;
-            out.push(m);
+        const addMatch = (rel) => {
+          if (seen.has(rel)) return;
+          if (excludeFn && excludeFn(rel)) return;
+          seen.add(rel);
+          if (withFileTypes) {
+            const full = pathMod ? pathMod.join(cwd, rel) : `${cwd}/${rel}`;
+            let st = null;
+            try { st = fs.lstatSync(full); } catch {}
+            const name = pathMod ? pathMod.basename(rel) : rel;
+            const parentPath = pathMod ? pathMod.dirname(full) : cwd;
+            out.push({
+              name,
+              parentPath,
+              path: parentPath,
+              isFile: () => Boolean(st && st.isFile && st.isFile()),
+              isDirectory: () => Boolean(st && st.isDirectory && st.isDirectory()),
+              isSymbolicLink: () => Boolean(st && st.isSymbolicLink && st.isSymbolicLink()),
+              isBlockDevice: () => Boolean(st && st.isBlockDevice && st.isBlockDevice()),
+              isCharacterDevice: () => Boolean(st && st.isCharacterDevice && st.isCharacterDevice()),
+              isFIFO: () => Boolean(st && st.isFIFO && st.isFIFO()),
+              isSocket: () => Boolean(st && st.isSocket && st.isSocket()),
+            });
+          } else {
+            out.push(rel);
+          }
+        };
+        if (globalThis.Bun && typeof globalThis.Bun.Glob === 'function') {
+          for (const pat of patterns) {
+            const g = new globalThis.Bun.Glob(pat);
+            for (const m of g.scanSync({ cwd, onlyFiles: false })) addMatch(m);
+          }
+        } else {
+          const all = [];
+          walkDirRel(cwd, '', all);
+          for (const pat of patterns) {
+            const rx = globToRegExp(pat);
+            for (const item of all) {
+              if (rx.test(item.rel)) addMatch(item.rel);
+            }
           }
         }
         return out;
       };
-      fs.glob = function glob(pattern, optsOrCb, maybeCb) {
-        const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
-        const opts = typeof optsOrCb === 'function' ? {} : optsOrCb;
-        queueMicrotask(() => { try { cb(null, fs.globSync(pattern, opts)); } catch (e) { cb(e); } });
-      };
-      if (fs.promises) {
+      if (typeof fs.globSync !== 'function') fs.globSync = runGlobSync;
+      if (typeof fs.glob !== 'function') {
+        fs.glob = function glob(pattern, optsOrCb, maybeCb) {
+          const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
+          const opts = typeof optsOrCb === 'function' ? {} : optsOrCb;
+          if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+          queueMicrotask(() => { try { cb(null, fs.globSync(pattern, opts)); } catch (e) { cb(e); } });
+        };
+      }
+      if (fs.promises && typeof fs.promises.glob !== 'function') {
         fs.promises.glob = async function*(pattern, opts) {
           for (const item of fs.globSync(pattern, opts)) yield item;
         };
@@ -10698,6 +10907,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "fd" argument must be of type number or FileHandle.', TypeError);
         }
       }
+      if (opts.encoding !== undefined && opts.encoding !== null) {
+        if (typeof opts.encoding !== 'string' || !Buffer.isEncoding(opts.encoding)) {
+          throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'encoding' is invalid encoding. Received '${opts.encoding}'`, TypeError);
+        }
+      }
+      if (customFs) {
+        if (typeof customFs !== 'object') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.fs" property must be of type object.', TypeError);
+        if (fdNum === null && typeof customFs.open !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.fs.open" property must be of type function.', TypeError);
+        if (typeof customFs.read !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.fs.read" property must be of type function.', TypeError);
+      }
       this.path = fdNum !== null && (filePath === null || filePath === undefined) ? undefined : normalizeFsPath(filePath);
       this.fd = fdNum;
       this._handle = handleObj;
@@ -10758,7 +10977,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     };
     ReadStream.prototype._construct = function _construct(cb) {
       if (typeof this.fd === 'number') {
-        cb();
+        process.nextTick(() => {
+          if (!this.destroyed) this.emit('ready');
+          cb();
+        });
         return;
       }
       this._constructCb = cb;
@@ -10845,6 +11067,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "fd" argument must be of type number or FileHandle.', TypeError);
         }
       }
+      if (opts.encoding !== undefined && opts.encoding !== null) {
+        if (typeof opts.encoding !== 'string' || !Buffer.isEncoding(opts.encoding)) {
+          throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'encoding' is invalid encoding. Received '${opts.encoding}'`, TypeError);
+        }
+      }
+      if (customFs) {
+        if (typeof customFs !== 'object') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.fs" property must be of type object.', TypeError);
+        if (fdNum === null && typeof customFs.open !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.fs.open" property must be of type function.', TypeError);
+        if (typeof customFs.write !== 'function' && typeof customFs.writev !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.fs.write" property must be of type function.', TypeError);
+      }
       this.path = fdNum !== null && (filePath === null || filePath === undefined) ? undefined : normalizeFsPath(filePath);
       this.fd = fdNum;
       this._handle = handleObj;
@@ -10908,7 +11140,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     };
     WriteStream.prototype._construct = function _construct(cb) {
       if (typeof this.fd === 'number') {
-        cb();
+        process.nextTick(() => {
+          if (!this.destroyed) this.emit('ready');
+          cb();
+        });
         return;
       }
       this._constructCb = cb;
