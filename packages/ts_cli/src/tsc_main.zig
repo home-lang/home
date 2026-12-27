@@ -17382,6 +17382,17 @@ test "tsc_main: inferred class members cross files that import each other" {
     });
 }
 
+test "tsc_main: another file's static members can refer to their own class" {
+    try expectProjectCodes(.{
+        .options = "\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"strict\":true",
+        .files = &.{
+            .{ "/proj/lib.ts", "export class A { static make(): typeof A { return A; } static self: typeof A = A; static n = 1; x = 's'; }\nexport class B { static peer(): typeof C { return C; } b = 1; }\nexport class C { static peer(): typeof B { return B; } c = 's'; }" },
+            .{ "/proj/use.ts", "import { A, B } from './lib';\nexport const n: number = A.make().self.make().n;\nexport const x: string = new (A.make().make())().x;\nexport const b: number = new (B.peer().peer())().b;\nexport const again: typeof A = A.make().make();\nexport const wrong: string = A.make().make().n;\nexport const wrong2: number = new (B.peer().peer().peer())().c;" },
+        },
+        .codes = &.{ 2322, 2322 },
+    });
+}
+
 test "tsc_main: another file's inferred class instances keep their own type arguments" {
     try expectProjectCodes(.{
         .options = "\"module\":\"esnext\",\"moduleResolution\":\"bundler\"",

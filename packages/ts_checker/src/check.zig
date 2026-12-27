@@ -4943,6 +4943,7 @@ pub const Checker = struct {
     /// body begins. A narrow at that depth or deeper was recorded in the
     /// loop itself (#1027).
     loop_flow_entries: std.ArrayListUnmanaged(LoopFlowEntry) = .empty,
+    in_progress: InProgress = .{},
     /// Memoized generic-type-alias instantiations, mirroring tsc's
     /// `getTypeAliasInstantiation` cache. Key: "<body_node>,<arg0>,<arg1>,…"
     /// (effective type arguments in declaration order, defaults filled).
@@ -7527,6 +7528,8 @@ pub const Checker = struct {
         }
         self.last_assignment_positions.deinit(self.gpa);
         self.loop_flow_entries.deinit(self.gpa);
+        self.in_progress.static_classes.deinit(self.gpa);
+        self.in_progress.flow_values.deinit(self.gpa);
         self.program_module_namespace_types.deinit(self.gpa);
         self.program_import_resolutions.deinit(self.gpa);
         self.clearProgramGenericInstances();
@@ -127896,6 +127899,7 @@ pub const Checker = struct {
                         if (position != class_declaration.position) continue;
                     }
                     const class_name = self.string_interner.intern(class_declaration.name) catch return error.OutOfMemory;
+                    if (try self.activeProgramClassStaticReference(exported_class, class_name)) |reference| return reference;
                     // Strict `typeof Class` references retain the existing
                     // source-owned-only route. Ordinary imported class values
                     // can combine supported source-owned members with legacy
@@ -128248,6 +128252,24 @@ pub const Checker = struct {
         };
     }
 
+    /// A class whose static side refers to itself, as in
+    /// `static make(): typeof C`, gets a reference there that stands for the
+    /// finished type.
+    fn activeProgramClassStaticReference(self: *Checker, class: ProgramExportedClass, class_name: hir_mod.StringId) CheckError!?TypeId {
+        for (self.in_progress.static_classes.items) |*active| {
+            if (active.class.declaration_pos != class.declaration_pos or
+                !std.mem.eql(u8, active.class.declaration_path, class.declaration_path) or
+                !std.mem.eql(u8, active.class.class_name, class.class_name)) continue;
+            if (active.definition == types.Primitive.none) active.definition = try self.interner.reserveGenericDefinition();
+            self.engine.type_resolver = .{ .context = self, .resolve = resolveGenericTypeForEngine };
+            self.engine.type_substitution = .{ .context = self, .substitute = substituteTypeForEngine };
+            const reference = try self.interner.internInstantiation(active.definition, &.{});
+            try self.class_name_by_static.put(self.gpa, reference, class_name);
+            return reference;
+        }
+        return null;
+    }
+
     fn syntheticProgramClassStaticTypeImpl(
         self: *Checker,
         exported_class: ProgramExportedClass,
@@ -128259,6 +128281,13 @@ pub const Checker = struct {
         _ = anchor;
         const watermark = self.interner.pool.typeCount();
         errdefer self.rollbackProgramGenericInstancesFrom(watermark);
+        const active_index = self.in_progress.static_classes.items.len;
+        try self.in_progress.static_classes.append(self.gpa, .{ .class = exported_class });
+        defer _ = self.in_progress.static_classes.pop();
+        errdefer {
+            const definition = self.in_progress.static_classes.items[active_index].definition;
+            if (definition != types.Primitive.none) self.interner.abandonGenericDefinition(definition);
+        }
         const origin = try self.syntheticProgramClassOrigin(exported_class);
         var class_params: std.ArrayListUnmanaged(TypeId) = .empty;
         defer class_params.deinit(self.gpa);
@@ -128522,6 +128551,14 @@ pub const Checker = struct {
             try self.program_class_declarations.put(self.gpa, instance_t, schema.declaration);
         }
         try self.class_name_by_static.put(self.gpa, static_t, class_name);
+        const definition = self.in_progress.static_classes.items[active_index].definition;
+        if (definition != types.Primitive.none) {
+            self.interner.completeGenericDefinition(definition, &.{}, static_t) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidTypeGraph => unreachable,
+            };
+            try self.generic_instances.put(self.gpa, try self.interner.internInstantiation(definition, &.{}), static_t);
+        }
         // Namespace members do not introduce unqualified names in the
         // importing scope. Only an actual local import binding does.
         if (local_name) |binding| {
@@ -152297,6 +152334,21 @@ pub const Checker = struct {
         }
         try self.finishStatementAssignmentJoin(node, &incoming);
     }
+
+    /// Work that can come back to itself. One struct, because each generic
+    /// field of `Checker` counts towards Zig's compile-time branch limit.
+    const InProgress = struct {
+        /// The imported classes whose static sides are being built.
+        static_classes: std.ArrayListUnmanaged(ActiveProgramStaticClass) = .empty,
+        /// The assigned identifiers whose own flow is being read.
+        flow_values: std.ArrayListUnmanaged(NodeId) = .empty,
+    };
+
+    const ActiveProgramStaticClass = struct {
+        class: ProgramExportedClass,
+        /// Reserved once the class refers to itself.
+        definition: TypeId = types.Primitive.none,
+    };
 
     const LoopFlowEntry = struct {
         loop: NodeId,
@@ -221258,6 +221310,11 @@ pub const Checker = struct {
                 break :blk flow_t;
             },
             .identifier => blk: {
+                // `a = b; b = a;` in a loop asks for each variable's flow in
+                // turn; the second time round adds nothing.
+                if (std.mem.indexOfScalar(NodeId, self.in_progress.flow_values.items, value_node) != null) break :blk fallback;
+                try self.in_progress.flow_values.append(self.gpa, value_node);
+                defer _ = self.in_progress.flow_values.pop();
                 const t = self.typeOfIdentifier(value_node);
                 if (t < self.interner.pool.typeCount() and self.interner.pool.flagsOf(t).is_literal) break :blk t;
                 break :blk fallback;
@@ -322974,6 +323031,32 @@ test "checker: a loop head joins computed values assigned in the body (#1027)" {
     try T.expectEqual(@as(usize, 3), checkerCountCode(s, TsCodes.object_possibly_undefined_18048));
     // The `while (e)` guard holds in the body.
     try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.argument_type_mismatch));
+}
+
+test "checker: no crash for loop variables assigned to each other" {
+    const s = try newSetup(
+        \\function swap(n: number): string {
+        \\  let a: string | null = "a";
+        \\  let b: string | null = null;
+        \\  for (let i = 0; i < n; i++) { b = a; a = b; }
+        \\  return a;
+        \\}
+        \\function rotate(n: number): number {
+        \\  let b: number | undefined;
+        \\  let c: number | undefined = 1;
+        \\  let d: number | undefined = 2;
+        \\  while (n) { b = c; c = d; d = b; }
+        \\  return d;
+        \\}
+        \\function self(n: number) {
+        \\  let a: string | null = null;
+        \\  while (n) { a = a; }
+        \\}
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 0), s.checker.diagnostics.items.len);
 }
 
 test "checker: no crash narrowing a union while types are added" {
