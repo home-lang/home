@@ -47,6 +47,10 @@ globalThis.__home_tool_v8_factory = function(Buffer, isProxy, isPromise) {
   const maxWireSize = 0x7fffffff;
   const viewNames = ['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array', 'DataView', 'Buffer', 'BigInt64Array', 'BigUint64Array'];
   const viewTypes = [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array, DataView, Buffer, BigInt64Array, BigUint64Array];
+  if (typeof Float16Array === 'function') {
+    viewNames.push('Float16Array');
+    viewTypes.push(Float16Array);
+  }
   const errorSubtypes = [
     [NativeEvalError, 69],
     [NativeRangeError, 82],

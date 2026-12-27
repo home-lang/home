@@ -19672,7 +19672,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           this[kSerHasHeader] = false;
           return out;
         }
-        transferArrayBuffer(_id, _arrayBuffer) {}
+        transferArrayBuffer(id, arrayBuffer) {
+          if (typeof id !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "id" argument must be of type number.', TypeError);
+          if (!(arrayBuffer instanceof ArrayBuffer)) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "arrayBuffer" argument must be an instance of ArrayBuffer.', TypeError);
+        }
         writeUint32(value) {
           if (typeof value !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "value" argument must be of type number.', TypeError);
           this[kSerChunks].push(encodeVarintBig(BigInt(value >>> 0)));
@@ -19731,7 +19734,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           st.pos = buf.length;
           return value;
         }
-        transferArrayBuffer(_id, _arrayBuffer) {}
+        transferArrayBuffer(id, arrayBuffer) {
+          if (typeof id !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "id" argument must be of type number.', TypeError);
+          if (!(arrayBuffer instanceof ArrayBuffer)) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "arrayBuffer" argument must be an instance of ArrayBuffer.', TypeError);
+        }
         getWireFormatVersion() { return this[kDeserVer]; }
         readUint32() {
           return Number(decodeVarintBig(this[kDeserBuf], this[kDeserPos]) & 0xffffffffn) >>> 0;
@@ -19751,7 +19757,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return v;
         }
         readRawBytes(length) {
-          if (typeof length !== 'number' || !Number.isInteger(length) || length < 0) {
+          if (typeof length !== 'number') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "length" argument must be of type number.', TypeError);
+          }
+          if (!Number.isInteger(length) || length < 0) {
             throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "length" is out of range.', RangeError);
           }
           const buf = this[kDeserBuf];
