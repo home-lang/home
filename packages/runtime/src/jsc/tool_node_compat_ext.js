@@ -16185,11 +16185,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
     }
 
+    globalThis.__home_vm_missing_import = function __home_vm_missing_import() {
+      return Promise.reject(nodeErr('ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING', 'A dynamic import callback was not specified.', Error));
+    };
     const scriptInstances = new WeakSet();
     class Script {
       constructor(code, options) {
         const o = parseScriptConstructOpts(options, true);
         this._code = String(code);
+        this._importModuleDynamically = o.importModuleDynamically;
+        this._execCode = (!this._importModuleDynamically && /\bimport\s*\(/.test(this._code))
+          ? this._code.replace(/\bimport\s*\(/g, 'globalThis.__home_vm_missing_import(')
+          : this._code;
         this._filename = o.filename;
         this._lineOffset = o.lineOffset;
         this._columnOffset = o.columnOffset;
@@ -16202,7 +16209,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         // Validate syntax at construction time (matching V8/Node Script)
         try {
           // eslint-disable-next-line no-new-func
-          new Function(this._code);
+          new Function(this._execCode);
         } catch (err) {
           if (err instanceof SyntaxError) throw err;
         }
@@ -16214,9 +16221,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         const e = parseScriptExecOpts(options, false);
         if (typeof nativeRunScript === 'function') {
-          return nativeRunScript(this._code, this._filename, this._lineOffset, e.timeout);
+          return nativeRunScript(this._execCode, this._filename, this._lineOffset, e.timeout);
         }
-        return origRunInThis(this._code, { filename: this._filename });
+        return origRunInThis(this._execCode, { filename: this._filename });
       }
       runInContext(contextifiedObject, options) {
         if (!scriptInstances.has(this)) {
@@ -16231,9 +16238,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const e = parseScriptExecOpts(options, false);
         const entry = contextMap.get(contextifiedObject);
         if (entry && entry.id > 0 && typeof nativeEvalRealm === 'function') {
-          return evalInNativeRealm(entry, contextifiedObject, this._code, this._filename, this._lineOffset, e.timeout);
+          return evalInNativeRealm(entry, contextifiedObject, this._execCode, this._filename, this._lineOffset, e.timeout);
         }
-        return vmMod.runInContext(this._code, contextifiedObject, { filename: this._filename });
+        return vmMod.runInContext(this._execCode, contextifiedObject, { filename: this._filename });
       }
       runInNewContext(contextObject, options) {
         if (!scriptInstances.has(this)) {
@@ -16243,7 +16250,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (contextObject !== undefined && contextObject !== DONT_CONTEXTIFY && contextObject !== null && typeof contextObject === 'object' && contextMap.has(contextObject)) {
           const entry = contextMap.get(contextObject);
           if (entry && entry.id > 0 && typeof nativeEvalRealm === 'function') {
-            return evalInNativeRealm(entry, contextObject, this._code, this._filename, this._lineOffset, e.timeout);
+            return evalInNativeRealm(entry, contextObject, this._execCode, this._filename, this._lineOffset, e.timeout);
           }
         }
         if (contextObject !== undefined && contextObject !== DONT_CONTEXTIFY && (typeof contextObject !== 'object' || contextObject === null)) {
@@ -16253,7 +16260,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (entry && typeof nativeEvalRealm === 'function') {
           const sandbox = (contextObject === undefined || contextObject === DONT_CONTEXTIFY) ? null : contextObject;
           try {
-            return evalInNativeRealm(entry, sandbox, this._code, this._filename, this._lineOffset, e.timeout);
+            return evalInNativeRealm(entry, sandbox, this._execCode, this._filename, this._lineOffset, e.timeout);
           } finally {
             if (typeof nativeReleaseRealm === 'function') nativeReleaseRealm(entry.id);
           }
@@ -16303,12 +16310,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
       }
       const paramList = params.join(', ');
-      const fnBodySrc = `(function(${paramList}) {\n${code}\n})`;
+      const execCode = (!o.importModuleDynamically && /\bimport\s*\(/.test(code))
+        ? code.replace(/\bimport\s*\(/g, 'globalThis.__home_vm_missing_import(')
+        : code;
+      const fnBodySrc = `(function(${paramList}) {\n${execCode}\n})`;
       let fn;
       if (contextExtensions && contextExtensions.length > 0) {
         // Validate syntax first so SyntaxError matches plain body
         // eslint-disable-next-line no-new-func
-        new Function(...params, code);
+        new Function(...params, execCode);
         let wrapped = `return (${fnBodySrc});`;
         for (let i = contextExtensions.length - 1; i >= 0; i--) {
           wrapped = `with (__exts[${i}]) { ${wrapped} }`;
@@ -16333,7 +16343,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
       } else {
         // eslint-disable-next-line no-new-func
-        fn = new Function(...params, code);
+        fn = new Function(...params, execCode);
       }
       const toStrVal = `function (${paramList}) {\n${code}\n}`;
       try {
@@ -23948,13 +23958,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return buf;
     }
 
-    function getUnpackedSettings(buf) {
+    function getUnpackedSettings(buf, opts) {
       if (!Buffer.isBuffer(buf) && !(ArrayBuffer.isView(buf) && !(buf instanceof DataView))) {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "buf" argument must be an instance of Buffer or TypedArray.', TypeError);
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "buf" argument must be an instance of Buffer or TypedArray.${h2FmtReceived(buf)}`, TypeError);
       }
-      const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf.buffer, buf.byteOffset, buf.byteLength);
+      const b = Buffer.isBuffer(buf)
+        ? buf
+        : (buf instanceof Uint8Array
+          ? Buffer.from(buf.buffer, buf.byteOffset, buf.byteLength)
+          : Buffer.from(buf));
       if (b.length % 6 !== 0) throw nodeErr('ERR_HTTP2_INVALID_PACKED_SETTINGS_LENGTH', 'Packed settings length must be a multiple of six', RangeError);
       const out = getDefaultSettings();
+      let custom = null;
       for (let i = 0; i < b.length; i += 6) {
         const id = b.readUInt16BE(i);
         const val = b.readUInt32BE(i + 2);
@@ -23965,6 +23980,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         else if (id === 5) out.maxFrameSize = val;
         else if (id === 6) { out.maxHeaderListSize = val; out.maxHeaderSize = val; }
         else if (id === 8) out.enableConnectProtocol = val !== 0;
+        else {
+          if (!custom) custom = {};
+          custom[String(id)] = val;
+        }
+      }
+      if (custom) out.customSettings = custom;
+      if (opts && typeof opts === 'object' && opts.validate) {
+        validateH2Settings(out);
       }
       return out;
     }
@@ -26465,7 +26488,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       writeHead(statusCode, statusMessage, headers) {
         if (this.destroyed || this.stream.closed || this.stream.destroyed) return this;
         if (this.headersSent || this._writeHeadCalled) throw nodeErr('ERR_HTTP2_HEADERS_SENT', 'Cannot write headers after they are sent to the client');
-        if (typeof statusMessage === 'object' && statusMessage !== null) { headers = statusMessage; statusMessage = ''; }
+        if (typeof statusMessage === 'string') {
+          this.statusMessage = statusMessage;
+        } else if (typeof statusMessage === 'object' && statusMessage !== null) {
+          headers = statusMessage; statusMessage = '';
+        }
         if (statusCode !== undefined) this.statusCode = statusCode;
         if (Array.isArray(headers)) {
           if (headers.length > 0 && Array.isArray(headers[0])) {
@@ -26565,8 +26592,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return this;
         }
         if (chunk === undefined || chunk === null) {
-          this._ensureHeaders(true);
-          queueMicrotask(emitFinish);
+          if (!this.headersSent) {
+            this._ensureHeaders(true);
+            queueMicrotask(emitFinish);
+          } else if (!this.stream.closed && !this.stream.destroyed) {
+            this.stream.end(emitFinish);
+          } else {
+            queueMicrotask(emitFinish);
+          }
           return this;
         }
         this._ensureHeaders(false);
