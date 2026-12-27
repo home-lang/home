@@ -15,20 +15,24 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
   const STATUS_CODES = {
     100: 'Continue', 101: 'Switching Protocols', 102: 'Processing', 103: 'Early Hints',
     200: 'OK', 201: 'Created', 202: 'Accepted', 203: 'Non-Authoritative Information',
-    204: 'No Content', 205: 'Reset Content', 206: 'Partial Content',
+    204: 'No Content', 205: 'Reset Content', 206: 'Partial Content', 207: 'Multi-Status',
+    208: 'Already Reported', 226: 'IM Used',
     300: 'Multiple Choices', 301: 'Moved Permanently', 302: 'Found', 303: 'See Other',
-    304: 'Not Modified', 307: 'Temporary Redirect', 308: 'Permanent Redirect',
+    304: 'Not Modified', 305: 'Use Proxy', 307: 'Temporary Redirect', 308: 'Permanent Redirect',
     400: 'Bad Request', 401: 'Unauthorized', 402: 'Payment Required', 403: 'Forbidden',
     404: 'Not Found', 405: 'Method Not Allowed', 406: 'Not Acceptable',
     407: 'Proxy Authentication Required', 408: 'Request Timeout', 409: 'Conflict',
     410: 'Gone', 411: 'Length Required', 412: 'Precondition Failed',
     413: 'Payload Too Large', 414: 'URI Too Long', 415: 'Unsupported Media Type',
     416: 'Range Not Satisfiable', 417: 'Expectation Failed', 418: "I'm a Teapot",
-    421: 'Misdirected Request', 422: 'Unprocessable Entity', 426: 'Upgrade Required',
+    421: 'Misdirected Request', 422: 'Unprocessable Entity', 423: 'Locked',
+    424: 'Failed Dependency', 425: 'Too Early', 426: 'Upgrade Required',
     428: 'Precondition Required', 429: 'Too Many Requests',
     431: 'Request Header Fields Too Large', 451: 'Unavailable For Legal Reasons',
     500: 'Internal Server Error', 501: 'Not Implemented', 502: 'Bad Gateway',
     503: 'Service Unavailable', 504: 'Gateway Timeout', 505: 'HTTP Version Not Supported',
+    506: 'Variant Also Negotiates', 507: 'Insufficient Storage', 508: 'Loop Detected',
+    509: 'Bandwidth Limit Exceeded', 510: 'Not Extended', 511: 'Network Authentication Required',
   };
 
   const METHODS = [
@@ -245,6 +249,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     get connection() { return this.socket; }
     set connection(val) { this.socket = val; }
     get readable() { return !this.destroyed && !this.readableEnded; }
+    get readableAborted() { return Boolean(this.aborted || (this.destroyed && !this.complete)); }
     get readableLength() {
       let total = 0;
       for (let i = 0; i < this._chunks.length; i++) total += this._chunks[i].byteLength;
@@ -476,6 +481,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     }
 
     get writable() { return !this.destroyed; }
+    get writableAborted() { return !this.writableFinished && Boolean(this.destroyed || this.aborted); }
     get writableCorked() { return this._corked; }
     get writableNeedDrain() {
       return Boolean(this.socket && this.socket.writableNeedDrain);
@@ -2183,10 +2189,13 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (opts._defaultProtocol !== undefined) connOpts._defaultProtocol = opts._defaultProtocol;
       this._highWaterMark = opts.highWaterMark;
       this.maxHeadersCount = null;
+      this.strictContentLength = Boolean(opts.strictContentLength);
+      this._bytesWritten = 0;
       this._connOpts = connOpts;
       this._agentKey = this._agent ? this._agent.getName(connOpts) : null;
       if (this._agentKey) connOpts._agentKey = this._agentKey;
       this._res = null;
+      this.res = null;
       this._queuedBuffers = [];
       this._closeEmitted = false;
       this._socketReleased = false;
@@ -2196,6 +2205,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         this.destroy(preAbortedErr);
         return;
       }
+
+      const expectHdr = this.getHeader('expect');
+      const wantsContinue = typeof expectHdr === 'string' && /^100-continue$/i.test(expectHdr.trim());
 
       const attachSocket = (s) => {
         if (!s || this.socket) return;
@@ -2267,6 +2279,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         s.on('close', onClose);
         if (this._queuedBuffers && this._queuedBuffers.length > 0) {
           for (const b of this._queuedBuffers.splice(0)) s.write(b);
+        }
+        if (wantsContinue && !this.headersSent) {
+          this._sendHead(undefined);
         }
         queueMicrotask(() => {
           if (!this.destroyed) this.emit('socket', s);
@@ -2564,6 +2579,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           const res = new IncomingMessage(sock);
           if (this._highWaterMark !== undefined) res.readableHighWaterMark = this._highWaterMark;
           this._res = res;
+          this.res = res;
           res.httpVersionMajor = major;
           res.httpVersionMinor = minor;
           res.httpVersion = `${major}.${minor}`;
@@ -2672,9 +2688,14 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           }
         }
       } else {
-        for (const { name, value } of this._headers.values()) {
+        const uniqueSet = this._uniqueHeaders;
+        for (const [lower, { name, value }] of this._headers.entries()) {
           if (Array.isArray(value)) {
-            for (const v of value) head += `${name}: ${v}\r\n`;
+            if (uniqueSet && uniqueSet.has(lower)) {
+              head += `${name}: ${value.join(lower === 'cookie' ? '; ' : ', ')}\r\n`;
+            } else {
+              for (const v of value) head += `${name}: ${v}\r\n`;
+            }
           } else {
             head += `${name}: ${value}\r\n`;
           }
@@ -2700,6 +2721,12 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       }
       if (!this.headersSent) this._sendHead(undefined);
       const buf = toBuf(chunk, encoding);
+      if (this.strictContentLength && this.hasHeader('content-length')) {
+        const expected = Number(this.getHeader('content-length'));
+        if (Number.isFinite(expected) && this._bytesWritten + buf.byteLength > expected) {
+          throw makeErr('ERR_HTTP_CONTENT_LENGTH_MISMATCH', `Request body larger than content-length header`);
+        }
+      }
       if (buf.byteLength === 0) {
         if (typeof cb === 'function') {
           if (this.socket && !this.socket.destroyed && typeof this.socket.write === 'function') {
@@ -2710,6 +2737,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         }
         return true;
       }
+      this._bytesWritten += buf.byteLength;
       if (this.chunkedEncoding) {
         this._writeRaw(`${buf.byteLength.toString(16)}\r\n`);
         this._writeRaw(buf);
@@ -2732,10 +2760,18 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         }
         return this;
       }
+      const buf = (chunk !== undefined && chunk !== null) ? toBuf(chunk, encoding) : null;
+      const chunkLen = buf ? buf.byteLength : 0;
+      if (this.strictContentLength && this.hasHeader('content-length')) {
+        const expected = Number(this.getHeader('content-length'));
+        if (Number.isFinite(expected) && this._bytesWritten + chunkLen !== expected) {
+          throw makeErr('ERR_HTTP_CONTENT_LENGTH_MISMATCH', `Request body length does not match content-length header`);
+        }
+      }
       if (typeof cb === 'function') this.once('finish', cb);
       this.writableEnded = true;
-      const buf = (chunk !== undefined && chunk !== null) ? toBuf(chunk, encoding) : null;
-      if (!this.headersSent) this._sendHead(buf ? buf.byteLength : 0);
+      if (chunkLen > 0) this._bytesWritten += chunkLen;
+      if (!this.headersSent) this._sendHead(chunkLen);
       if (buf && buf.byteLength > 0) {
         if (this.chunkedEncoding) {
           this._writeRaw(`${buf.byteLength.toString(16)}\r\n`);

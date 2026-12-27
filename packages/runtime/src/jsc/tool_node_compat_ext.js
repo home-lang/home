@@ -20746,6 +20746,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const sc = safeOpts.secureContext instanceof SecureContext ? safeOpts.secureContext : createSecureContext(safeOpts);
         const alpn = parseAlpnProtocols(safeOpts.ALPNProtocols);
         const srv = httpBase.createServer(safeOpts, listener);
+        Object.setPrototypeOf(srv, new.target ? new.target.prototype : HttpsServer.prototype);
         srv._isHttpsServer = true;
         srv.secureContext = sc;
         srv.alpnProtocols = alpn;
@@ -20790,18 +20791,31 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         });
         return srv;
       }
+      if (httpBase.Server && httpBase.Server.prototype) {
+        Object.setPrototypeOf(HttpsServer.prototype, httpBase.Server.prototype);
+        Object.setPrototypeOf(HttpsServer, httpBase.Server);
+      }
       function normalizeHttpsReqArgs(urlOrOpts, opts, cb) {
         let reqOpts;
         let callback = cb;
         if (typeof urlOrOpts === 'string' || urlOrOpts instanceof URL) {
           const u = typeof urlOrOpts === 'string' ? new URL(urlOrOpts) : urlOrOpts;
           if (typeof opts === 'function') { callback = opts; opts = {}; }
+          let auth;
+          if (u.username || u.password) {
+            let user = u.username || '';
+            let pass = u.password || '';
+            try { user = decodeURIComponent(user); } catch {}
+            try { pass = decodeURIComponent(pass); } catch {}
+            auth = `${user}:${pass}`;
+          }
           const extraFromUrl = urlOrOpts instanceof URL ? Object.assign({}, urlOrOpts) : {};
           reqOpts = Object.assign(extraFromUrl, {
             protocol: u.protocol || 'https:',
             hostname: u.hostname,
             port: u.port ? Number(u.port) : undefined,
             path: (u.pathname || '/') + (u.search || ''),
+            ...(auth !== undefined ? { auth } : {}),
           }, opts || {});
         } else {
           if (typeof opts === 'function') { callback = opts; }
