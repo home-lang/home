@@ -5,7 +5,7 @@ description: Live per-category pass counts across the complete upstream TypeScri
 
 # Compatibility & 100% Coverage Roadmap
 
-_Generated on 2026-12-27 07:29 UTC against commit `e3545d023` (`zig-js@0.2.4`) directly from the real upstream **TypeScript**, **Node.js**, **Bun**, and **Web Platform** test suites vendored in this repository._
+_Generated on 2026-12-27 07:47 UTC against commit `2fca43294` (`zig-js@0.2.4`) directly from the real upstream **TypeScript**, **Node.js**, **Bun**, and **Web Platform** test suites vendored in this repository._
 
 > **100% honest accounting:** Every upstream test suite required for true 100% compatibility is included in the denominator — including suites we have not wired yet (such as TypeScript `fourslash/`, Bun `napi/`, or Node.js `http2`/`tls`/`dgram`/`cluster`). Platform or environment skips (`1..0 # Skipped:`, Windows/Linux-only guards, or Bun `*.test.*` files with `0 pass`) are reported strictly under **Skipped** and are **never** counted as passing.
 
@@ -14,7 +14,7 @@ _Generated on 2026-12-27 07:29 UTC against commit `e3545d023` (`zig-js@0.2.4`) d
 | Ecosystem | Genuine Passed | Skipped / Env | Remaining to 100% | Full 100% Denominator | Runnable Pass Rate | Overall 100% Progress |
 |---|---:|---:|---:|---:|---:|---|
 | **TypeScript** (`tsc` / `tsgo` + LSP) | 5,522 | 354 | 5,241 | 10,763 | **53.1%** (wired) | `█████░░░░░` **51.3%** |
-| **Node.js** (`nodejs/node` + Bun `js/node`) | 1,822 | 136 | 1,311 | 3,133 | **60.8%** | `██████░░░░` **58.2%** |
+| **Node.js** (`nodejs/node` + Bun `js/node`) | 1,859 | 133 | 1,274 | 3,133 | **62.0%** | `██████░░░░` **59.3%** |
 | **Bun** (all 17 Bun suites) | 161 | 69 | 1,223 | 1,384 | **12.2%** | `█░░░░░░░░░` **11.6%** |
 | **Web Platform** (`js/web`) | 19 | 7 | 132 | 151 | **13.2%** | `█░░░░░░░░░` **12.6%** |
 
@@ -78,9 +78,9 @@ _Generated on 2026-12-27 07:29 UTC against commit `e3545d023` (`zig-js@0.2.4`) d
 
 | Suite | Source | Genuine Passed | Skipped | Failed | Total | Runnable Pass Rate | Overall Progress |
 |---|---|---:|---:|---:|---:|---:|---|
-| **Official Node.js (test/parallel)** | `packages/runtime/test/test/js/node/test/parallel/test-*` | 1,732 | 107 | 979 | 2,818 | **63.9%** | `██████░░░░` 61.5% |
+| **Official Node.js (test/parallel)** | `packages/runtime/test/test/js/node/test/parallel/test-*` | 1,770 | 104 | 944 | 2,818 | **65.2%** | `██████░░░░` 62.8% |
 | **Official Node.js (test/sequential)** | `packages/runtime/test/test/js/node/test/sequential/test-*` | 20 | 12 | 18 | 50 | **52.6%** | `████░░░░░░` 40.0% |
-| **Bun Node.js Compat (js/node)** | `packages/runtime/test/test/js/node/**/*.test.*` | 70 | 17 | 178 | 265 | **28.2%** | `███░░░░░░░` 26.4% |
+| **Bun Node.js Compat (js/node)** | `packages/runtime/test/test/js/node/**/*.test.*` | 69 | 17 | 179 | 265 | **27.8%** | `███░░░░░░░` 26.0% |
 
 ### Complete 47-Module Node.js Core Roadmap
 
@@ -88,43 +88,43 @@ _Generated on 2026-12-27 07:29 UTC against commit `e3545d023` (`zig-js@0.2.4`) d
 |---|---|---:|---:|---|
 | `node:assert` | 🟡 Partial | 8 / 0 / 15 | 2 / 5 | Complete strict/deepEqual/AssertionError error-code parity |
 | `node:async_hooks` | 🟡 Partial | 17 / 0 / 18 | 3 / 5 | AsyncResource lifecycle hooks & AsyncLocalStorage.disable() |
-| `node:buffer` | 🟡 Partial | 44 / 7 / 64 | — | Full Node error-code validation & edge encoding/indexOf specs |
-| `node:child_process` | 🟡 Partial | 25 / 3 / 89 | 1 / 8 | IPC channels (fork send/message), detached stdio & signal races |
+| `node:buffer` | 🟡 Partial | 45 / 7 / 64 | — | Full Node error-code validation & edge encoding/indexOf specs |
+| `node:child_process` | 🟡 Partial | 37 / 3 / 89 | 0 / 8 | IPC channels (fork send/message), detached stdio & signal races |
 | `node:cluster` | 🟡 Partial | 30 / 1 / 54 | — | Multi-worker process clustering & shared socket dispatch |
 | `node:console` | 🟢 High | 14 / 0 / 14 | 1 / 2 | Custom Console formatting, colors, inspect options & TTY width |
 | `node:constants` | 🟢 High | — | — | POSIX errno/fs flags verified via native_constants.mjs; crypto/zlib constants partial |
-| `node:crypto` | 🟡 Partial | 53 / 0 / 107 | 2 / 17 | OpenSSL-compat ciphers, sign/verify RSA/EC/Ed25519, X509, DH |
+| `node:crypto` | 🟡 Partial | 54 / 0 / 107 | 2 / 17 | OpenSSL-compat ciphers, sign/verify RSA/EC/Ed25519, X509, DH |
 | `node:dgram` | 🟡 Partial | 54 / 4 / 66 | 0 / 1 | Native UDP sockets (createSocket, bind, send, multicast) |
-| `node:diagnostics_channel` | 🟢 High | 35 / 0 / 35 | 0 / 1 | TracingChannel async store binding & built-in hooks |
+| `node:diagnostics_channel` | 🟢 High | 33 / 0 / 35 | 0 / 1 | TracingChannel async store binding & built-in hooks |
 | `node:dns` | 🟡 Partial | 22 / 0 / 23 | 1 / 3 | Full c-ares / native record resolvers (resolve4/6/MX/TXT/SRV/Resolver) |
 | `node:domain` | 🟢 High | 4 / 0 / 4 | — | Legacy domain error-catching context |
 | `node:events` | 🟢 High | 38 / 0 / 39 | 0 / 1 | EventEmitter errorMonitor, captureRejections, maxListeners warnings |
-| `node:fs` | 🟡 Partial | 238 / 10 / 328 | 6 / 21 | ReadStream/WriteStream, fs.watch/watchFile, FileHandle, full errno parity |
-| `node:fs/promises` | 🟡 Partial | 238 / 10 / 328 | 6 / 21 | FileHandle async methods, glob(), watch() async iterator (shares `fs` suite) |
-| `node:http` | 🟡 Partial | 255 / 2 / 357 | 6 / 22 | Streaming keep-alive parser, chunked trailers, upgrade/CONNECT, raw sockets |
-| `node:http2` | 🟡 Partial | 109 / 2 / 272 | 0 / 5 | HTTP/2 framing, multiplexing, HPACK, server/client sessions |
-| `node:https` | 🟡 Partial | 39 / 4 / 62 | — | TLS-wrapped HTTP server/client with custom certs & SNI (skips until TLS/OpenSSL) |
+| `node:fs` | 🟡 Partial | 244 / 10 / 328 | 6 / 21 | ReadStream/WriteStream, fs.watch/watchFile, FileHandle, full errno parity |
+| `node:fs/promises` | 🟡 Partial | 244 / 10 / 328 | 6 / 21 | FileHandle async methods, glob(), watch() async iterator (shares `fs` suite) |
+| `node:http` | 🟡 Partial | 250 / 2 / 357 | 6 / 22 | Streaming keep-alive parser, chunked trailers, upgrade/CONNECT, raw sockets |
+| `node:http2` | 🟡 Partial | 111 / 2 / 272 | 0 / 5 | HTTP/2 framing, multiplexing, HPACK, server/client sessions |
+| `node:https` | 🟡 Partial | 41 / 4 / 62 | — | TLS-wrapped HTTP server/client with custom certs & SNI (skips until TLS/OpenSSL) |
 | `node:inspector` | 🟡 Partial | 1 / 1 / 3 | 0 / 2 | V8/CDT debugging protocol session & profiler |
 | `node:module` | 🟡 Partial | 25 / 2 / 45 | 1 / 8 | register(), compile cache, findPackageJSON, full ESM/CJS interop |
-| `node:net` | 🟡 Partial | 79 / 2 / 143 | 1 / 7 | Native TCP Server/Socket (createServer, createConnection, IPC pipes) |
+| `node:net` | 🟡 Partial | 81 / 2 / 143 | 1 / 7 | Native TCP Server/Socket (createServer, createConnection, IPC pipes) |
 | `node:os` | 🟡 Partial | 5 / 0 / 5 | 0 / 1 | Native priority, userInfo edge options, Windows compat |
 | `node:path` | 🟢 High | 16 / 0 / 16 | 15 / 19 | Full win32 path surface (relative/resolve/parse/format/matchesGlob) |
 | `node:perf_hooks` | 🟡 Partial | 1 / 0 / 1 | 0 / 1 | PerformanceObserver, monitorEventLoopDelay, histogram |
-| `node:process` | 🟡 Partial | 66 / 1 / 84 | 4 / 17 | Full stdio TTY/pipe streams, warnings, POSIX signals, hrtime/dlopen |
+| `node:process` | 🟡 Partial | 70 / 1 / 84 | 3 / 17 | Full stdio TTY/pipe streams, warnings, POSIX signals, hrtime/dlopen |
 | `node:punycode` | 🟢 High | 1 / 0 / 1 | — | RFC 3492 IDNA punycode encode/decode |
 | `node:querystring` | 🟡 Partial | 3 / 0 / 4 | — | Surrogate pair & maxKeys edge cases |
 | `node:readline` | 🟡 Partial | 12 / 0 / 19 | 2 / 7 | Interactive TTY editing, history, readline/promises |
-| `node:repl` | 🟡 Partial | 1 / 0 / 5 | — | Interactive REPL server, custom eval & autocomplete |
+| `node:repl` | 🟡 Partial | 2 / 0 / 5 | — | Interactive REPL server, custom eval & autocomplete |
 | `node:sqlite` | 🟢 High | — | — | Native SQLite3 live via bun:sqlite (32/32 smoke checks); node:sqlite DatabaseSync alias planned |
-| `node:stream` | 🟡 Partial | 170 / 0 / 260 | 1 / 2 | Full Readable/Writable/Duplex/Transform backpressure, pipeline & web interop |
-| `node:stream/consumers` | 🟡 Partial | 170 / 0 / 260 | 1 / 2 | Streaming backpressure & abort handling (shares `stream` suite) |
-| `node:stream/promises` | 🟡 Partial | 170 / 0 / 260 | 1 / 2 | Async pipeline() and finished() with AbortSignal (shares `stream` suite) |
-| `node:stream/web` | 🟡 Partial | 170 / 0 / 260 | 1 / 2 | Full WHATWG ByteLength/CountQueuingStrategy, BYOB readers, pipeThrough (shares `stream` suite) |
+| `node:stream` | 🟡 Partial | 171 / 0 / 260 | 1 / 2 | Full Readable/Writable/Duplex/Transform backpressure, pipeline & web interop |
+| `node:stream/consumers` | 🟡 Partial | 171 / 0 / 260 | 1 / 2 | Streaming backpressure & abort handling (shares `stream` suite) |
+| `node:stream/promises` | 🟡 Partial | 171 / 0 / 260 | 1 / 2 | Async pipeline() and finished() with AbortSignal (shares `stream` suite) |
+| `node:stream/web` | 🟡 Partial | 171 / 0 / 260 | 1 / 2 | Full WHATWG ByteLength/CountQueuingStrategy, BYOB readers, pipeThrough (shares `stream` suite) |
 | `node:string_decoder` | 🟡 Partial | 3 / 0 / 3 | 0 / 1 | All multi-byte UTF-8/UTF-16/base64 chunk boundary edge cases |
 | `node:test` | 🟡 Partial | 4 / 0 / 7 | 0 / 1 | Subtests, reporters, coverage, concurrency, mock timers |
-| `node:timers` | 🟢 High | 52 / 2 / 56 | 0 / 1 | Full ref/unref/refresh/hasRef handle semantics |
-| `node:timers/promises` | 🟢 High | 52 / 2 / 56 | 0 / 1 | setInterval async iterator & AbortSignal cancellation |
-| `node:tls` | 🟡 Partial | 57 / 17 / 151 | 3 / 22 | Native TLS sockets, ALPN, SNI, mutual TLS, custom CA bundles |
+| `node:timers` | 🟢 High | 53 / 2 / 56 | 0 / 1 | Full ref/unref/refresh/hasRef handle semantics |
+| `node:timers/promises` | 🟢 High | 53 / 2 / 56 | 0 / 1 | setInterval async iterator & AbortSignal cancellation |
+| `node:tls` | 🟡 Partial | 65 / 14 / 151 | 4 / 22 | Native TLS sockets, ALPN, SNI, mutual TLS, custom CA bundles |
 | `node:trace_events` | 🔴 Planned | — | — | V8/runtime trace category recording |
 | `node:tty` | 🟢 High | 3 / 0 / 3 | — | ReadStream raw mode, WriteStream resize events |
 | `node:url` | 🟡 Partial | 28 / 0 / 38 | 5 / 17 | Full WHATWG URL / URLPattern / legacy url edge cases |
@@ -135,31 +135,31 @@ _Generated on 2026-12-27 07:29 UTC against commit `e3545d023` (`zig-js@0.2.4`) d
 | `node:worker_threads` | 🟡 Partial | 34 / 0 / 55 | 2 / 5 | Real OS-thread JS isolates, MessageChannel transferables, SharedArrayBuffer |
 | `node:zlib` | 🟡 Partial | 34 / 0 / 57 | 0 / 9 | Streaming Deflate/Inflate/Gzip/Gunzip/Brotli/Zstd classes & options |
 
-### Official Node.js `test/parallel` by Subsystem (1732/2711 runnable passed, 107 skipped)
+### Official Node.js `test/parallel` by Subsystem (1770/2714 runnable passed, 104 skipped)
 
 | Category | Passed | Skipped | Failed | Total | Runnable Pass Rate | Progress |
 |---|---:|---:|---:|---:|---:|---|
-| `http` | 255 | 2 | 100 | 357 | **71.8%** | `███████░░░` |
-| `fs` | 238 | 10 | 80 | 328 | **74.8%** | `███████░░░` |
-| `http2` | 109 | 2 | 161 | 272 | **40.4%** | `████░░░░░░` |
-| `stream` | 170 | 0 | 90 | 260 | **65.4%** | `███████░░░` |
-| `tls` | 57 | 17 | 77 | 151 | **42.5%** | `████░░░░░░` |
-| `net` | 79 | 2 | 62 | 143 | **56.0%** | `██████░░░░` |
-| `crypto` | 53 | 0 | 54 | 107 | **49.5%** | `█████░░░░░` |
+| `http` | 250 | 2 | 105 | 357 | **70.4%** | `███████░░░` |
+| `fs` | 244 | 10 | 74 | 328 | **76.7%** | `████████░░` |
+| `http2` | 111 | 2 | 159 | 272 | **41.1%** | `████░░░░░░` |
+| `stream` | 171 | 0 | 89 | 260 | **65.8%** | `███████░░░` |
+| `tls` | 65 | 14 | 72 | 151 | **47.4%** | `█████░░░░░` |
+| `net` | 81 | 2 | 60 | 143 | **57.4%** | `██████░░░░` |
+| `crypto` | 54 | 0 | 53 | 107 | **50.5%** | `█████░░░░░` |
 | `vm` | 60 | 0 | 37 | 97 | **61.9%** | `██████░░░░` |
-| `child_process` | 25 | 3 | 61 | 89 | **29.1%** | `███░░░░░░░` |
-| `process` | 66 | 1 | 17 | 84 | **79.5%** | `████████░░` |
+| `child_process` | 37 | 3 | 49 | 89 | **43.0%** | `████░░░░░░` |
+| `process` | 70 | 1 | 13 | 84 | **84.3%** | `████████░░` |
 | `dgram` | 54 | 4 | 8 | 66 | **87.1%** | `█████████░` |
-| `buffer` | 44 | 7 | 13 | 64 | **77.2%** | `████████░░` |
-| `https` | 39 | 4 | 19 | 62 | **67.2%** | `███████░░░` |
+| `buffer` | 45 | 7 | 12 | 64 | **78.9%** | `████████░░` |
+| `https` | 41 | 4 | 17 | 62 | **70.7%** | `███████░░░` |
 | `zlib` | 34 | 0 | 23 | 57 | **59.6%** | `██████░░░░` |
-| `timers` | 52 | 2 | 2 | 56 | **96.3%** | `██████████` |
+| `timers` | 53 | 2 | 1 | 56 | **98.1%** | `██████████` |
 | `worker_threads` | 34 | 0 | 21 | 55 | **61.8%** | `██████░░░░` |
 | `cluster` | 30 | 1 | 23 | 54 | **56.6%** | `██████░░░░` |
 | `module` | 25 | 2 | 18 | 45 | **58.1%** | `██████░░░░` |
 | `events` | 38 | 0 | 1 | 39 | **97.4%** | `██████████` |
 | `url` | 28 | 0 | 10 | 38 | **73.7%** | `███████░░░` |
-| `diagnostics_channel` | 35 | 0 | 0 | 35 | **100.0%** | `██████████` |
+| `diagnostics_channel` | 33 | 0 | 2 | 35 | **94.3%** | `█████████░` |
 | `eslint` | 0 | 24 | 0 | 24 | **0.0%** | `░░░░░░░░░░` |
 | `dns` | 22 | 0 | 1 | 23 | **95.7%** | `██████████` |
 | `util` | 12 | 4 | 6 | 22 | **66.7%** | `███████░░░` |
@@ -168,21 +168,21 @@ _Generated on 2026-12-27 07:29 UTC against commit `e3545d023` (`zig-js@0.2.4`) d
 | `path` | 16 | 0 | 0 | 16 | **100.0%** | `██████████` |
 | `assert` | 8 | 0 | 7 | 15 | **53.3%** | `█████░░░░░` |
 | `console` | 14 | 0 | 0 | 14 | **100.0%** | `██████████` |
-| `promise` | 4 | 0 | 6 | 10 | **40.0%** | `████░░░░░░` |
+| `promise` | 6 | 0 | 4 | 10 | **60.0%** | `██████░░░░` |
 | `whatwg` | 5 | 1 | 4 | 10 | **55.6%** | `██████░░░░` |
 | `encoding` | 8 | 0 | 0 | 8 | **100.0%** | `██████████` |
 | `debugger` | 0 | 7 | 0 | 7 | **0.0%** | `░░░░░░░░░░` |
 | `file` | 5 | 0 | 2 | 7 | **71.4%** | `███████░░░` |
-| `pipe` | 5 | 0 | 2 | 7 | **71.4%** | `███████░░░` |
+| `pipe` | 6 | 0 | 1 | 7 | **85.7%** | `█████████░` |
 | `test_runner` | 4 | 0 | 3 | 7 | **57.1%** | `██████░░░░` |
 | `os` | 5 | 0 | 0 | 5 | **100.0%** | `██████████` |
-| `repl` | 1 | 0 | 4 | 5 | **20.0%** | `██░░░░░░░░` |
+| `repl` | 2 | 0 | 3 | 5 | **40.0%** | `████░░░░░░` |
 | `shadow` | 1 | 0 | 4 | 5 | **20.0%** | `██░░░░░░░░` |
 | `v8` | 4 | 0 | 1 | 5 | **80.0%** | `████████░░` |
 | `common` | 2 | 0 | 2 | 4 | **50.0%** | `█████░░░░░` |
 | `domain` | 4 | 0 | 0 | 4 | **100.0%** | `██████████` |
 | `global` | 2 | 0 | 2 | 4 | **50.0%** | `█████░░░░░` |
-| `promises` | 0 | 0 | 4 | 4 | **0.0%** | `░░░░░░░░░░` |
+| `promises` | 1 | 0 | 3 | 4 | **25.0%** | `██░░░░░░░░` |
 | `querystring` | 3 | 0 | 1 | 4 | **75.0%** | `████████░░` |
 | `quic` | 0 | 4 | 0 | 4 | **0.0%** | `░░░░░░░░░░` |
 | `signal` | 2 | 0 | 2 | 4 | **50.0%** | `█████░░░░░` |
@@ -235,7 +235,7 @@ _Generated on 2026-12-27 07:29 UTC against commit `e3545d023` (`zig-js@0.2.4`) d
 |---|---|---:|---:|---:|---:|---:|---|
 | **Bun Core Runtime (js/bun)** | `packages/runtime/test/test/js/bun/**` | 78 | 19 | 331 | 428 | **19.1%** | `██░░░░░░░░` 18.2% |
 | **Bun Regressions (regression/)** | `packages/runtime/test/test/regression/**` | 62 | 18 | 316 | 396 | **16.4%** | `██░░░░░░░░` 15.7% |
-| **Bun Node.js Compat (js/node)** | `packages/runtime/test/test/js/node/**/*.test.*` | 70 | 17 | 178 | 265 | **28.2%** | `███░░░░░░░` 26.4% |
+| **Bun Node.js Compat (js/node)** | `packages/runtime/test/test/js/node/**/*.test.*` | 69 | 17 | 179 | 265 | **27.8%** | `███░░░░░░░` 26.0% |
 | **Bun CLI (cli/)** | `packages/runtime/test/test/cli/**` | 7 | 3 | 142 | 152 | **4.7%** | `░░░░░░░░░░` 4.6% |
 | **Web Platform APIs (js/web)** | `packages/runtime/test/test/js/web/**` | 19 | 7 | 125 | 151 | **13.2%** | `█░░░░░░░░░` 12.6% |
 | **Bun Third-Party Ecosystem (js/third_party/)** | `packages/runtime/test/test/js/third_party/**` | 0 | 2 | 118 | 120 | **0.0%** | `░░░░░░░░░░` 0.0% |
@@ -334,14 +334,14 @@ _Generated on 2026-12-27 07:29 UTC against commit `e3545d023` (`zig-js@0.2.4`) d
 
 | Count | Top Error |
 |---:|---|
-| 187 | `TIMEOUT (6.0s)` |
-| 107 | `at NodeAssertionError (<anonymous>:<line>)` |
-| 90 | `Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:` |
-| 24 | `_hadError: false,` |
-| 16 | `Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Assertion failed (deepStrictEqual)` |
-| 15 | `at AssertionError (<anonymous>:<line>)` |
-| 12 | `Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:` |
-| 11 | `Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Assertion failed (==)` |
+| 152 | `TIMEOUT (6.0s)` |
+| 111 | `at NodeAssertionError (<anonymous>:<line>)` |
+| 110 | `Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:` |
+| 22 | `_hadError: false,` |
+| 17 | `Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Assertion failed (deepStrictEqual)` |
+| 11 | `Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:` |
+| 11 | `at AssertionError (<anonymous>:<line>)` |
+| 11 | `Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Missing expected exception.` |
 
 ### Bun Core Runtime (js/bun)
 
@@ -377,10 +377,10 @@ _Generated on 2026-12-27 07:29 UTC against commit `e3545d023` (`zig-js@0.2.4`) d
 | 10 | `at NodeAssertionError (<anonymous>:<line>)` |
 | 6 | `Error: Expected function to throw` |
 | 4 | `home-tool (zig-js): Error: Test runner did not settle before exit` |
+| 4 | `Error: Inline snapshot mismatch:` |
 | 3 | `TypeError: (0, __home_cjs_import_3_0.expect)([(__home_cjs_import_5_0 && __home_cjs_import_5_0.__esModule ? __home_cjs_im` |
 | 3 | `Error: Expected {` |
-| 3 | `Error: Inline snapshot mismatch:` |
-| 2 | `Error: Expected thrown error (The "string" argument must be of type string) to match 'The "string" argument must be of t` |
+| 2 | `Error: Expected thrown error (The "string" argument must be of type string.) to match 'The "string" argument must be of ` |
 
 ### Official TypeScript Conformance Suite (coarse)
 
