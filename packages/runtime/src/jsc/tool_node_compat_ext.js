@@ -26073,6 +26073,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._explicitSettings = opts.settings && typeof opts.settings === 'object' ? opts.settings : null;
         this._maxSettings = typeof opts.maxSettings === 'number' && opts.maxSettings >= 0 ? opts.maxSettings : 32;
         this._maxOutstandingSettings = typeof opts.maxOutstandingSettings === 'number' && opts.maxOutstandingSettings >= 0 ? opts.maxOutstandingSettings : 10;
+        this._maxSessionInvalidFrames = typeof opts.maxSessionInvalidFrames === 'number' && opts.maxSessionInvalidFrames >= 0 ? opts.maxSessionInvalidFrames : 1000;
+        this._invalidFrames = 0;
+        this._processingFrames = false;
         this._pendingSettingsAckCount = 1;
         this.pendingSettingsAck = true;
         this._remoteCustomSettings = Array.isArray(opts.remoteCustomSettings) ? new Set(opts.remoteCustomSettings.map(Number)) : null;
@@ -26194,16 +26197,21 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           this._rxBuf = this._rxBuf.subarray(HTTP2_PREFACE.length);
           this._prefaceReceived = true;
         }
-        while (this._rxBuf.length >= 9) {
-          const len = (this._rxBuf[0] << 16) | (this._rxBuf[1] << 8) | this._rxBuf[2];
-          if (this._rxBuf.length < 9 + len) break;
-          const type = this._rxBuf[3];
-          const flags = this._rxBuf[4];
-          const streamId = this._rxBuf.readUInt32BE(5) & 0x7fffffff;
-          const payload = this._rxBuf.subarray(9, 9 + len);
-          this._rxBuf = this._rxBuf.subarray(9 + len);
-          this._framesReceived++;
-          this._dispatchFrame(type, flags, streamId, payload);
+        this._processingFrames = true;
+        try {
+          while (!this.destroyed && this._rxBuf.length >= 9) {
+            const len = (this._rxBuf[0] << 16) | (this._rxBuf[1] << 8) | this._rxBuf[2];
+            if (this._rxBuf.length < 9 + len) break;
+            const type = this._rxBuf[3];
+            const flags = this._rxBuf[4];
+            const streamId = this._rxBuf.readUInt32BE(5) & 0x7fffffff;
+            const payload = this._rxBuf.subarray(9, 9 + len);
+            this._rxBuf = this._rxBuf.subarray(9 + len);
+            this._framesReceived++;
+            this._dispatchFrame(type, flags, streamId, payload);
+          }
+        } finally {
+          this._processingFrames = false;
         }
       }
       _dispatchFrame(type, flags, streamId, payload) {
@@ -26407,8 +26415,26 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return;
         }
         if (type === FRAME_DATA) {
+          const isEnd = Boolean(flags & FLAG_END_STREAM);
+          if (payload.length === 0 && !isEnd) {
+            this._invalidFrames++;
+            if (this._invalidFrames > this._maxSessionInvalidFrames) {
+              const tooManyErr = nodeErr('ERR_HTTP2_TOO_MANY_INVALID_FRAMES', 'Too many invalid HTTP/2 frames');
+              for (const s of Array.from(this._streams.values())) {
+                if (!s.closed && !s.destroyed) {
+                  s.closed = true;
+                  s.destroyed = true;
+                  this._streams.delete(s.id);
+                  if (s.listenerCount('error') > 0) s.emit('error', tooManyErr);
+                  s.emit('close');
+                }
+              }
+              if (!this.destroyed) this.destroy(tooManyErr);
+              return;
+            }
+          }
           const stream = this._streams.get(streamId);
-          if (stream) stream._onRemoteData(payload, Boolean(flags & FLAG_END_STREAM));
+          if (stream) stream._onRemoteData(payload, isEnd);
           return;
         }
         if (type === FRAME_RST_STREAM) {
@@ -26455,6 +26481,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             if (!this.destroyed) {
               this.destroy(sessErr);
             }
+          } else if (this._streams.size === 0 && this._rawSocket && !this._rawSocket.destroyed && !this._rawSocket.writableEnded) {
+            this._rawSocket.end();
           }
           return;
         }
@@ -26643,7 +26671,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           });
           return stream;
         }
-        this._sendFrame(FRAME_HEADERS, flags, id, hdrBlock);
+        if (this._processingFrames) {
+          queueMicrotask(() => {
+            if (!this.destroyed && !this.closed && !stream.destroyed && !stream.closed) {
+              this._sendFrame(FRAME_HEADERS, flags, id, hdrBlock);
+            }
+          });
+        } else {
+          this._sendFrame(FRAME_HEADERS, flags, id, hdrBlock);
+        }
         if (endStream) {
           stream._endRequested = true;
           stream._sentEndData = true;
@@ -27227,6 +27263,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           host,
           ALPNProtocols: opts.ALPNProtocols || ['h2'],
         });
+        delete tlsOpts.signal;
         if (opts.servername !== undefined) {
           tlsOpts.servername = opts.servername || (isIpTarget ? undefined : host);
         } else if (!isIpTarget) {
