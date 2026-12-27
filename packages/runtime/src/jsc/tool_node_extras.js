@@ -1211,7 +1211,15 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     const len = size === undefined ? view.byteLength - offset : size;
     if (offset < 0 || len < 0 || offset + len > view.byteLength) argError('ERR_OUT_OF_RANGE', 'offset/size out of range', true);
     const sub = view.subarray(offset, offset + len);
-    if (len > 0 && !nativeRandomBytes(sub)) throw new Error('Native crypto entropy source failed');
+    if (len > 0) {
+      if (sub.byteOffset === 0) {
+        if (!nativeRandomBytes(sub)) throw new Error('Native crypto entropy source failed');
+      } else {
+        const tmp = new Uint8Array(len);
+        if (!nativeRandomBytes(tmp)) throw new Error('Native crypto entropy source failed');
+        sub.set(tmp);
+      }
+    }
     return buffer;
   };
 

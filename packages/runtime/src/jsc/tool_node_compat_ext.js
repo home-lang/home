@@ -4345,7 +4345,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const port = Number(ctx.socket.remotePort) || 0;
           return { address: String(addr), family: fam, port };
         },
-        timeout(_req, _seconds) {},
         upgrade(req, upgradeOpts) {
           const ctx = upgradeCtxMap.get(req);
           if (!ctx || ctx.upgraded || ctx.socket.destroyed) return false;
@@ -4456,7 +4455,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               }
             },
             isSubscribed(topic) { return subs.has(String(topic)); },
-            getBufferedAmount() { return (sock && typeof sock.writableLength === 'number') ? sock.writableLength : 0; },
             publish(topic, data) { return publishToTopic(topic, data, ws); },
             publishText(topic, str) { return publishToTopic(topic, String(str), ws); },
             publishBinary(topic, bytes) { return publishToTopic(topic, bytes, ws); },
@@ -4817,20 +4815,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       'cp1252': 'windows-1252', 'x-cp1252': 'windows-1252', 'ansi_x3.4-1968': 'windows-1252', 'cp819': 'windows-1252', 'ibm819': 'windows-1252',
       'utf-16le': 'utf-16le', 'utf-16': 'utf-16le', 'ucs-2': 'utf-16le', 'unicode': 'utf-16le', 'unicodefeff': 'utf-16le', 'iso-10646-ucs-2': 'utf-16le',
       'utf-16be': 'utf-16be', 'unicodefffe': 'utf-16be',
-      'gb18030': 'gb18030',
-      'gbk': 'gbk', 'gb2312': 'gbk', 'gb_2312': 'gbk', 'gb_2312-80': 'gbk', 'chinese': 'gbk', 'csgb2312': 'gbk', 'csiso58gb231280': 'gbk', 'iso-ir-58': 'gbk', 'x-gbk': 'gbk',
-      'euc-kr': 'euc-kr', 'cp949': 'euc-kr', 'cseuckr': 'euc-kr', 'csksc56011987': 'euc-kr', 'iso-ir-149': 'euc-kr', 'korean': 'euc-kr', 'ks_c_5601-1987': 'euc-kr', 'ks_c_5601-1989': 'euc-kr', 'ksc5601': 'euc-kr', 'ksc_5601': 'euc-kr', 'windows-949': 'euc-kr',
-      'shift_jis': 'shift_jis', 'shift-jis': 'shift_jis', 'sjis': 'shift_jis', 'csshiftjis': 'shift_jis', 'ms932': 'shift_jis', 'ms_kanji': 'shift_jis', 'windows-31j': 'shift_jis', 'x-sjis': 'shift_jis',
-      'big5': 'big5', 'big5-hkscs': 'big5', 'cn-big5': 'big5', 'csbig5': 'big5', 'x-x-big5': 'big5',
-      'euc-jp': 'euc-jp', 'cseucpkdfmtjapanese': 'euc-jp', 'x-euc-jp': 'euc-jp',
-    };
-    const ICONV_NAMES = {
-      'gb18030': 'GB18030',
-      'gbk': 'GBK',
-      'euc-kr': 'CP949',
-      'shift_jis': 'SHIFT_JIS',
-      'big5': 'BIG5',
-      'euc-jp': 'EUC-JP',
     };
     const tdState = new WeakMap();
     function getTdState(td) {
@@ -4876,20 +4860,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             out += String.fromCharCode(b >= 0x80 && b <= 0x9F ? CP1252_HIGH[b - 0x80] : b);
           }
           return out;
-        }
-        const iconvName = ICONV_NAMES[s.encoding];
-        if (iconvName) {
-          const iconvFn = builtins && typeof builtins._iconvDecode === 'function' ? builtins._iconvDecode : null;
-          if (!iconvFn) throw new TypeError(`Encoding "${s.encoding}" is not supported.`);
-          const stream = Boolean(options && options.stream);
-          const decoded = iconvFn(iconvName, u8, s.fatal, stream);
-          if (decoded === null) {
-            throw new TypeError(`The encoded data was not valid for encoding ${s.encoding}`);
-          }
-          if (decoded === undefined) {
-            throw new TypeError(`Encoding "${s.encoding}" is not supported.`);
-          }
-          return decoded;
         }
         // UTF-16LE / UTF-16BE
         const le = s.encoding === 'utf-16le';
@@ -5176,39 +5146,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             : (ArrayBuffer.isView(code) ? Buffer.from(code.buffer, code.byteOffset, code.byteLength).toString('utf8') : String(code));
           this.transformSync(s);
           const imports = this.scanImports(s);
-          const stripped = s
-            .replace(/\/\*[\s\S]*?\*\//g, ' ')
-            .replace(/(^|[^:\\])\/\/[^\n]*/g, '$1');
-          const seen = new Set();
           const exports = [];
-          const pushExport = (name) => {
-            if (name && !seen.has(name)) {
-              seen.add(name);
-              exports.push(name);
-            }
-          };
-          const declRe = /\bexport\s+(?:declare\s+)?(?:async\s+)?(?:function\*?|const|let|var|class|enum)\s+([A-Za-z_$][\w$]*)/g;
+          const expRe = /export\s+(?:async\s+)?(?:function|const|let|var|class)\s+([A-Za-z_$][\w$]*)/g;
           let m;
-          while ((m = declRe.exec(stripped)) !== null) pushExport(m[1]);
-          if (/\bexport\s+default\b/.test(stripped)) pushExport('default');
-          const nsRe = /\bexport\s+\*\s+as\s+([A-Za-z_$][\w$]*)\s+from\b/g;
-          while ((m = nsRe.exec(stripped)) !== null) pushExport(m[1]);
-          const braceRe = /\bexport\s+(type\s+)?\{([^}]*)\}/g;
-          while ((m = braceRe.exec(stripped)) !== null) {
-            if (m[1]) continue;
-            const items = m[2].split(',');
-            for (let i = 0; i < items.length; i++) {
-              const item = items[i].trim();
-              if (!item || /^type\s+/.test(item)) continue;
-              const asMatch = /\bas\s+([A-Za-z_$][\w$]*|"[^"]+"|'[^']+')\s*$/.exec(item);
-              if (asMatch) {
-                pushExport(asMatch[1].replace(/^['"]|['"]$/g, ''));
-              } else {
-                const idMatch = /^([A-Za-z_$][\w$]*)/.exec(item);
-                if (idMatch) pushExport(idMatch[1]);
-              }
-            }
-          }
+          while ((m = expRe.exec(s)) !== null) exports.push(m[1]);
           return { imports, exports };
         }
       };
@@ -24430,8 +24371,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._dataBuf = [];
         this._streamEnded = false;
         this._flowing = false;
+        this._paused = false;
         this.on('newListener', (ev) => {
-          if (ev === 'data' || ev === 'end') {
+          if ((ev === 'data' || ev === 'end') && !this._paused) {
             this._flowing = true;
             queueMicrotask(() => this._flushBuffered());
           }
@@ -24484,11 +24426,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
       }
       resume() {
+        this._paused = false;
         this._flowing = true;
         queueMicrotask(() => this._flushBuffered());
         return this;
       }
       pause() {
+        this._paused = true;
         this._flowing = false;
         return this;
       }

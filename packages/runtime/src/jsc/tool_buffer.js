@@ -266,6 +266,9 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
       return wrap(new Bytes(value, option, length));
     }
     if (ArrayBuffer.isView(value) || Array.isArray(value)) return wrap(new Bytes(value));
+    if (isTestMode && value instanceof Bytes && !ArrayBuffer.isView(value)) {
+      fail('ERR_INVALID_ARG_TYPE', `The first argument must be of type string, Buffer, ArrayBuffer, Array, or Array-like Object.${formatReceived(value)}`, TypeError);
+    }
     if (value && value.type === 'Buffer' && Array.isArray(value.data)) return wrap(new Bytes(value.data));
     if (isTestMode && value !== null && typeof value === 'object') {
       if (typeof value[Symbol.toPrimitive] === 'function') {
@@ -470,6 +473,9 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
     return parts.join('');
   }
   Buffer.prototype.toString = function(name, start, end) {
+    if (isTestMode && !byteView(this)) {
+      fail('ERR_INVALID_ARG_TYPE', `The "this" argument must be an instance of Buffer or Uint8Array.${formatReceived(this)}`, TypeError);
+    }
     if (isTestMode && this.length === 0) return '';
     start = start === undefined ? 0 : Math.max(0, Math.min(this.length, Math.trunc(Number(start)) || 0));
     end = end === undefined ? this.length : Math.max(0, Math.min(this.length, Math.trunc(Number(end)) || 0));
@@ -553,6 +559,9 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
   // offset validation before the short-buffer check, as Node does for invalid
   // types/fractions, without coercing strings or boxed numbers into offsets.
   function readInteger(buffer, offset, width, littleEndian, signed) {
+    if (isTestMode && !byteView(buffer)) {
+      fail('ERR_INVALID_ARG_TYPE', `The "this" argument must be an instance of Buffer or Uint8Array.${formatReceived(buffer)}`, TypeError);
+    }
     if (typeof offset !== 'number') {
       fail('ERR_INVALID_ARG_TYPE', isTestMode ? `The "offset" argument must be of type number.${formatReceived(offset)}` : 'Buffer offset must be a number', TypeError);
     }
@@ -639,6 +648,9 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
     Buffer.prototype[name.replace('UInt', 'Uint')] = Buffer.prototype[name];
   }
   function search(buffer, value, offset, name, reverse) {
+    if (isTestMode && !byteView(buffer)) {
+      fail('ERR_INVALID_ARG_TYPE', `The "this" argument must be an instance of Buffer or Uint8Array.${formatReceived(buffer)}`, TypeError);
+    }
     if (typeof offset === 'string') {
       name = offset;
       offset = undefined;
@@ -769,6 +781,9 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
     return true;
   };
   Buffer.prototype.fill = function(value, start, end, name) {
+    if (isTestMode && !byteView(this)) {
+      fail('ERR_INVALID_ARG_TYPE', `The "this" argument must be an instance of Buffer or Uint8Array.${formatReceived(this)}`, TypeError);
+    }
     if (typeof start === 'string') {
       name = start;
       start = 0;
@@ -889,6 +904,9 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
     });
 
     function checkFloatOffset(buf, offset, width) {
+      if (!byteView(buf)) {
+        fail('ERR_INVALID_ARG_TYPE', `The "this" argument must be an instance of Buffer or Uint8Array.${formatReceived(buf)}`, TypeError);
+      }
       if (typeof offset !== 'number') {
         fail('ERR_INVALID_ARG_TYPE', `The "offset" argument must be of type number.${formatReceived(offset)}`, TypeError);
       }
@@ -940,6 +958,9 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
     }
 
     function checkWriteFloatOffset(buf, offset, width) {
+      if (!byteView(buf)) {
+        fail('ERR_INVALID_ARG_TYPE', `The "this" argument must be an instance of Buffer or Uint8Array.${formatReceived(buf)}`, TypeError);
+      }
       if (typeof offset !== 'number') {
         fail('ERR_INVALID_ARG_TYPE', `The "offset" argument must be of type number.${formatReceived(offset)}`, TypeError);
       }
