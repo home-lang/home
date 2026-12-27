@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-27 20:47 UTC",
-  "git_sha": "45b2df4c4",
+  "generated_at": "2026-12-27 21:03 UTC",
+  "git_sha": "989e04d82",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1265,12 +1265,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 113,
+      "passed": 112,
       "skipped": 16,
-      "failed": 136,
-      "pass_rate_pct": 45.38,
-      "coverage_pct": 42.64,
-      "elapsed_sec": 81.6,
+      "failed": 137,
+      "pass_rate_pct": 44.98,
+      "coverage_pct": 42.26,
+      "elapsed_sec": 82.2,
       "categories": {
         "(root)": {
           "passed": 11,
@@ -1297,12 +1297,12 @@
           "coverage_pct": 60.0
         },
         "child_process": {
-          "passed": 2,
+          "passed": 1,
           "skipped": 0,
-          "failed": 6,
+          "failed": 7,
           "total": 8,
-          "pass_rate_pct": 25.0,
-          "coverage_pct": 25.0
+          "pass_rate_pct": 12.5,
+          "coverage_pct": 12.5
         },
         "console": {
           "passed": 2,
@@ -1571,10 +1571,6 @@
           "count": 3
         },
         {
-          "error": "Error: Inline snapshot mismatch:",
-          "count": 3
-        },
-        {
           "error": "Error: Failed to spawn process: null",
           "count": 2
         },
@@ -1588,6 +1584,10 @@
         },
         {
           "error": "Uncaught uncaughtException: Error: Failed to build native addon",
+          "count": 2
+        },
+        {
+          "error": "Error: Inline snapshot mismatch:",
           "count": 2
         },
         {
@@ -1607,7 +1607,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 'hellO\\nnOde\\nwOrld' to strictly equal 'hellO\\nnOde\\nwOrld\\n'",
+          "error": "Error: Expected 'hellO\\nnOdewOrld\\n' to strictly equal 'hellO\\nnOde\\nwOrld\\n'",
           "count": 1
         },
         {
@@ -1615,11 +1615,15 @@
           "count": 1
         },
         {
+          "error": "Error: Expected '2: a\\n2: b\\n2: c\\n2: d\\n163840: l\\n229376: y\\n163840: l\\n229376: y\\n' to end with 'disconnected\\n'",
+          "count": 1
+        },
+        {
           "error": "Error: Expected 0 to be 50",
           "count": 1
         },
         {
-          "error": "Error: Expected 56267571 >= 57263718",
+          "error": "Error: Expected 56244633 >= 57240780",
           "count": 1
         },
         {
@@ -1629,10 +1633,6 @@
         {
           "error": "Error: Expected NOT: Expected null to be null",
           "count": 1
-        },
-        {
-          "error": "TypeError: (0, __home_cjs_import_2_0.createStatsForIno) is not a function. (In '(0, __home_cjs_import_2_0.createStatsFor",
-          "count": 1
         }
       ],
       "title": "Bun Node.js Compat (js/node)",
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2414,
+      "passed": 2424,
       "skipped": 95,
-      "failed": 309,
-      "pass_rate_pct": 88.65,
-      "coverage_pct": 85.66,
-      "elapsed_sec": 345.6,
+      "failed": 299,
+      "pass_rate_pct": 89.02,
+      "coverage_pct": 86.02,
+      "elapsed_sec": 351.6,
       "categories": {
         "abortsignal": {
           "passed": 0,
@@ -1817,12 +1817,12 @@
           "coverage_pct": 0.0
         },
         "crypto": {
-          "passed": 92,
+          "passed": 90,
           "skipped": 0,
-          "failed": 15,
+          "failed": 17,
           "total": 107,
-          "pass_rate_pct": 86.0,
-          "coverage_pct": 86.0
+          "pass_rate_pct": 84.1,
+          "coverage_pct": 84.1
         },
         "datetime": {
           "passed": 0,
@@ -1953,12 +1953,12 @@
           "coverage_pct": 100.0
         },
         "events": {
-          "passed": 38,
+          "passed": 37,
           "skipped": 0,
-          "failed": 1,
+          "failed": 2,
           "total": 39,
-          "pass_rate_pct": 97.4,
-          "coverage_pct": 97.4
+          "pass_rate_pct": 94.9,
+          "coverage_pct": 94.9
         },
         "eventsource": {
           "passed": 1,
@@ -2009,12 +2009,12 @@
           "coverage_pct": 100.0
         },
         "fs": {
-          "passed": 292,
+          "passed": 294,
           "skipped": 11,
-          "failed": 25,
+          "failed": 23,
           "total": 328,
-          "pass_rate_pct": 92.1,
-          "coverage_pct": 89.0
+          "pass_rate_pct": 92.7,
+          "coverage_pct": 89.6
         },
         "global": {
           "passed": 4,
@@ -2033,20 +2033,20 @@
           "coverage_pct": 100.0
         },
         "http": {
-          "passed": 343,
+          "passed": 344,
           "skipped": 1,
-          "failed": 13,
+          "failed": 12,
           "total": 357,
-          "pass_rate_pct": 96.3,
-          "coverage_pct": 96.1
+          "pass_rate_pct": 96.6,
+          "coverage_pct": 96.4
         },
         "http2": {
-          "passed": 227,
+          "passed": 228,
           "skipped": 2,
-          "failed": 43,
+          "failed": 42,
           "total": 272,
-          "pass_rate_pct": 84.1,
-          "coverage_pct": 83.5
+          "pass_rate_pct": 84.4,
+          "coverage_pct": 83.8
         },
         "https": {
           "passed": 59,
@@ -2169,12 +2169,12 @@
           "coverage_pct": 82.2
         },
         "net": {
-          "passed": 133,
+          "passed": 134,
           "skipped": 0,
-          "failed": 10,
+          "failed": 9,
           "total": 143,
-          "pass_rate_pct": 93.0,
-          "coverage_pct": 93.0
+          "pass_rate_pct": 93.7,
+          "coverage_pct": 93.7
         },
         "no": {
           "passed": 1,
@@ -2353,12 +2353,12 @@
           "coverage_pct": 100.0
         },
         "repl": {
-          "passed": 2,
+          "passed": 1,
           "skipped": 0,
-          "failed": 3,
+          "failed": 4,
           "total": 5,
-          "pass_rate_pct": 40.0,
-          "coverage_pct": 40.0
+          "pass_rate_pct": 20.0,
+          "coverage_pct": 20.0
         },
         "resource": {
           "passed": 1,
@@ -2425,12 +2425,12 @@
           "coverage_pct": 100.0
         },
         "stream": {
-          "passed": 220,
+          "passed": 228,
           "skipped": 0,
-          "failed": 40,
+          "failed": 32,
           "total": 260,
-          "pass_rate_pct": 84.6,
-          "coverage_pct": 84.6
+          "pass_rate_pct": 87.7,
+          "coverage_pct": 87.7
         },
         "streams": {
           "passed": 1,
@@ -2489,12 +2489,12 @@
           "coverage_pct": 96.4
         },
         "tls": {
-          "passed": 118,
+          "passed": 119,
           "skipped": 13,
-          "failed": 20,
+          "failed": 19,
           "total": 151,
-          "pass_rate_pct": 85.5,
-          "coverage_pct": 78.1
+          "pass_rate_pct": 86.2,
+          "coverage_pct": 78.8
         },
         "tty": {
           "passed": 3,
@@ -2620,19 +2620,15 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 124
+          "count": 129
         },
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
-          "count": 56
+          "count": 48
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
-          "count": 19
-        },
-        {
-          "error": "at AssertionError (<anonymous>:<line>)",
-          "count": 5
+          "count": 18
         },
         {
           "error": "home-tool (zig-js): Error: Expected values to be strictly deep-equal:",
@@ -2643,12 +2639,16 @@
           "count": 4
         },
         {
-          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: function should not have been called at <anonymous>:<line>",
-          "count": 3
+          "error": "at AssertionError (<anonymous>:<line>)",
+          "count": 4
         },
         {
           "error": "authorizationError: null,",
           "count": 3
+        },
+        {
+          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: function should not have been called at <anonymous>:<line>",
+          "count": 2
         },
         {
           "error": "Uncaught unhandledRejection: TypeError: ShadowRealm module import is not available",
@@ -2705,12 +2705,12 @@
     "node_sequential": {
       "name": "node_sequential",
       "total": 50,
-      "passed": 26,
+      "passed": 24,
       "skipped": 12,
-      "failed": 12,
-      "pass_rate_pct": 68.42,
-      "coverage_pct": 52.0,
-      "elapsed_sec": 10.1,
+      "failed": 14,
+      "pass_rate_pct": 63.16,
+      "coverage_pct": 48.0,
+      "elapsed_sec": 10.2,
       "categories": {
         "buffer": {
           "passed": 0,
@@ -2769,12 +2769,12 @@
           "coverage_pct": 100.0
         },
         "http2": {
-          "passed": 1,
+          "passed": 0,
           "skipped": 0,
-          "failed": 0,
+          "failed": 1,
           "total": 1,
-          "pass_rate_pct": 100.0,
-          "coverage_pct": 100.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "init": {
           "passed": 0,
@@ -2833,12 +2833,12 @@
           "coverage_pct": 100.0
         },
         "tls": {
-          "passed": 2,
+          "passed": 1,
           "skipped": 2,
-          "failed": 0,
+          "failed": 1,
           "total": 4,
-          "pass_rate_pct": 100.0,
-          "coverage_pct": 50.0
+          "pass_rate_pct": 50.0,
+          "coverage_pct": 25.0
         },
         "vm": {
           "passed": 2,
@@ -2852,7 +2852,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 3
+          "count": 4
         },
         {
           "error": "Uncaught uncaughtException: RangeError: Invalid ArrayBuffer length",
@@ -2871,11 +2871,11 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:46571",
+          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:42395",
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: client should not have connected at <anonymous>:<line>",
+          "error": "PASS /root/home-compat/packages/runtime/test/test/js/node/test/sequential/test-net-server-address.js (0 pass, 0 skip, 0 ",
           "count": 1
         },
         {
@@ -2884,6 +2884,10 @@
         },
         {
           "error": "Uncaught uncaughtException: Error: cannot emit module /root/home-compat/packages/runtime/test/test/js/node/test/fixtures",
+          "count": 1
+        },
+        {
+          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: function should not have been called at <anonymous>:<line>",
           "count": 1
         },
         {
