@@ -1166,7 +1166,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         const kaMs = srv && typeof srv.keepAliveTimeout === 'number' ? srv.keepAliveTimeout : 0;
         const kaSec = Math.trunc(kaMs / 1000);
         if (kaSec > 0) {
-          this._hdrMap.set('keep-alive', { name: 'Keep-Alive', value: `timeout=${kaSec}` });
+          const maxReq = srv && typeof srv.maxRequestsPerSocket === 'number' && srv.maxRequestsPerSocket > 0 ? srv.maxRequestsPerSocket : 0;
+          const kaVal = maxReq > 0 ? `timeout=${kaSec}, max=${maxReq}` : `timeout=${kaSec}`;
+          this._hdrMap.set('keep-alive', { name: 'Keep-Alive', value: kaVal });
         }
       }
 
@@ -1830,10 +1832,21 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             activeDecoder = null;
             if (responsePending) {
             if (!activeDecoder && rawBuf.byteLength > 0) {
+              while (rawBuf.byteLength >= 2 && rawBuf[0] === 0x0d && rawBuf[1] === 0x0a) {
+                rawBuf = rawBuf.byteLength === 2 ? EMPTY_BUF : rawBuf.subarray(2);
+              }
+              if (rawBuf.byteLength === 0) break;
               const firstByte = rawBuf[0];
-              if (firstByte === 0x0d || firstByte === 0x0a) {
-                handleClientError(makeErr('HPE_INVALID_METHOD', 'Parse Error: Invalid HTTP request line'));
-                return;
+              if (firstByte < 0x41 || firstByte > 0x5a) {
+                if (firstByte !== 0x0d || rawBuf.byteLength > 1) {
+                  const pkt = rawBuf;
+                  rawBuf = EMPTY_BUF;
+                  const badErr = makeErr('HPE_INVALID_METHOD', 'Parse Error: Invalid method encountered');
+                  badErr.bytesParsed = 0;
+                  badErr.rawPacket = pkt;
+                  handleClientError(badErr);
+                  return;
+                }
               }
               const nlIdx = rawBuf.indexOf(0x0a);
               if (nlIdx !== -1) {
@@ -1852,10 +1865,21 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
 
           if (responsePending) {
             if (!activeDecoder && rawBuf.byteLength > 0) {
+              while (rawBuf.byteLength >= 2 && rawBuf[0] === 0x0d && rawBuf[1] === 0x0a) {
+                rawBuf = rawBuf.byteLength === 2 ? EMPTY_BUF : rawBuf.subarray(2);
+              }
+              if (rawBuf.byteLength === 0) break;
               const firstByte = rawBuf[0];
-              if (firstByte === 0x0d || firstByte === 0x0a) {
-                handleClientError(makeErr('HPE_INVALID_METHOD', 'Parse Error: Invalid HTTP request line'));
-                return;
+              if (firstByte < 0x41 || firstByte > 0x5a) {
+                if (firstByte !== 0x0d || rawBuf.byteLength > 1) {
+                  const pkt = rawBuf;
+                  rawBuf = EMPTY_BUF;
+                  const badErr = makeErr('HPE_INVALID_METHOD', 'Parse Error: Invalid method encountered');
+                  badErr.bytesParsed = 0;
+                  badErr.rawPacket = pkt;
+                  handleClientError(badErr);
+                  return;
+                }
               }
               const nlIdx = rawBuf.indexOf(0x0a);
               if (nlIdx !== -1) {
@@ -1869,6 +1893,11 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             }
             break;
           }
+          // RFC 7230 §3.5: ignore empty leading CRLF lines before request-line
+          while (rawBuf.byteLength >= 2 && rawBuf[0] === 0x0d && rawBuf[1] === 0x0a) {
+            rawBuf = rawBuf.byteLength === 2 ? EMPTY_BUF : rawBuf.subarray(2);
+          }
+          if (rawBuf.byteLength === 0) break;
           if (rawBuf.byteLength >= 24 && rawBuf.subarray(0, 24).toString('latin1') === 'PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n') {
             const h2Err = makeErr('HPE_PAUSED_H2_UPGRADE', 'Parse Error: Pause on PRI/Upgrade');
             h2Err.bytesParsed = 24;
@@ -1887,14 +1916,16 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           if (headEnd === -1) {
             if (rawBuf.byteLength > 0) {
               const firstByte = rawBuf[0];
-              if (firstByte === 0x0d || firstByte === 0x0a) {
-                const pkt = rawBuf;
-                rawBuf = EMPTY_BUF;
-                const badErr = makeErr('HPE_INVALID_METHOD', 'Parse Error: Invalid method encountered');
-                badErr.bytesParsed = 0;
-                badErr.rawPacket = pkt;
-                handleClientError(badErr);
-                return;
+              if (firstByte < 0x41 || firstByte > 0x5a) {
+                if (firstByte !== 0x0d || rawBuf.byteLength > 1) {
+                  const pkt = rawBuf;
+                  rawBuf = EMPTY_BUF;
+                  const badErr = makeErr('HPE_INVALID_METHOD', 'Parse Error: Invalid method encountered');
+                  badErr.bytesParsed = 0;
+                  badErr.rawPacket = pkt;
+                  handleClientError(badErr);
+                  return;
+                }
               }
               const nlIdx = rawBuf.indexOf(0x0a);
               if (nlIdx !== -1) {
@@ -2088,9 +2119,13 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             }
             keepAliveAfter = res.shouldKeepAlive;
             if (!keepAliveAfter || !this.listening) {
-              socket.end();
-              if (!this.listening) {
-                socket.once('finish', () => { if (!socket.destroyed) socket.destroy(); });
+              if (this.listening && rawBuf.byteLength > 0 && this.maxRequestsPerSocket > 0 && socketReqCount >= this.maxRequestsPerSocket) {
+                queueMicrotask(processBuffer);
+              } else {
+                socket.end();
+                if (!this.listening) {
+                  socket.once('finish', () => { if (!socket.destroyed) socket.destroy(); });
+                }
               }
             } else {
               this._idleSockets.add(socket);
@@ -2165,10 +2200,21 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
 
           if (responsePending) {
             if (!activeDecoder && rawBuf.byteLength > 0) {
+              while (rawBuf.byteLength >= 2 && rawBuf[0] === 0x0d && rawBuf[1] === 0x0a) {
+                rawBuf = rawBuf.byteLength === 2 ? EMPTY_BUF : rawBuf.subarray(2);
+              }
+              if (rawBuf.byteLength === 0) break;
               const firstByte = rawBuf[0];
-              if (firstByte === 0x0d || firstByte === 0x0a) {
-                handleClientError(makeErr('HPE_INVALID_METHOD', 'Parse Error: Invalid HTTP request line'));
-                return;
+              if (firstByte < 0x41 || firstByte > 0x5a) {
+                if (firstByte !== 0x0d || rawBuf.byteLength > 1) {
+                  const pkt = rawBuf;
+                  rawBuf = EMPTY_BUF;
+                  const badErr = makeErr('HPE_INVALID_METHOD', 'Parse Error: Invalid method encountered');
+                  badErr.bytesParsed = 0;
+                  badErr.rawPacket = pkt;
+                  handleClientError(badErr);
+                  return;
+                }
               }
               const nlIdx = rawBuf.indexOf(0x0a);
               if (nlIdx !== -1) {
