@@ -9873,16 +9873,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           clusterMod.emit('message', worker, msg, handle);
         });
         child.on('error', (err) => worker.emit('error', err));
-        child.on('disconnect', () => {
+        let disconnected = false;
+        const emitDisconnect = () => {
+          if (disconnected) return;
+          disconnected = true;
           if (worker.exitedAfterDisconnect === undefined) worker.exitedAfterDisconnect = false;
           worker._state = 'disconnected';
           delete clusterMod.workers[id];
           worker.emit('disconnect');
           clusterMod.emit('disconnect', worker);
-        });
+        };
+        child.on('disconnect', emitDisconnect);
         child.on('exit', (code, signal) => {
-          if (worker.exitedAfterDisconnect === undefined) worker.exitedAfterDisconnect = false;
-          delete clusterMod.workers[id];
+          emitDisconnect();
           worker._state = 'dead';
           worker.emit('exit', code, signal);
           clusterMod.emit('exit', worker, code, signal);

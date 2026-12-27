@@ -1745,7 +1745,8 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
             if (source.listenerCount('data') > 0 && srcState.awaitDrain.size === 0 && srcState.flowing === false) {
               source.resume();
             } else if (source.listenerCount('data') === 0) {
-              srcState.flowing = false;
+              if (srcState.flowing) source.pause();
+              else srcState.flowing = false;
               if (!srcState.eof && !srcState.reading && srcState.length < srcState.highWaterMark) {
                 maybeReadMore(source);
               }

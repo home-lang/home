@@ -3501,12 +3501,14 @@
             const item = pendingIpcOut.shift();
             try { sock.write(item.payload, item.cb); } catch (err) { if (item.cb) item.cb(err); }
           }
+          let ipcRecvRaw = BufferCtor.alloc(0);
           sock.on('data', (chunk) => {
-            ipcRecvBuf += BufferCtor.from(chunk).toString('utf8');
+            const b = BufferCtor.isBuffer(chunk) ? chunk : BufferCtor.from(chunk);
+            ipcRecvRaw = ipcRecvRaw.length === 0 ? b : BufferCtor.concat([ipcRecvRaw, b]);
             let nl;
-            while ((nl = ipcRecvBuf.indexOf('\n')) !== -1) {
-              const line = ipcRecvBuf.slice(0, nl);
-              ipcRecvBuf = ipcRecvBuf.slice(nl + 1);
+            while ((nl = ipcRecvRaw.indexOf(0x0a)) !== -1) {
+              const line = ipcRecvRaw.subarray(0, nl).toString('utf8');
+              ipcRecvRaw = ipcRecvRaw.subarray(nl + 1);
               if (!line) continue;
               try {
                 let parsed;
@@ -4233,10 +4235,11 @@
       if (netMod && typeof netMod.createConnection === 'function') {
         const sock = netMod.createConnection(ipcSockPath);
         sock.on('error', () => {});
+        let pendingIpcWrites = 0;
         const updateIpcRef = () => {
           const msgCount = typeof process.listenerCount === 'function' ? process.listenerCount('message') : 0;
           const discCount = typeof process.listenerCount === 'function' ? process.listenerCount('disconnect') : 0;
-          if (msgCount > 0 || discCount > 0) { if (typeof sock.ref === 'function') sock.ref(); }
+          if (msgCount > 0 || discCount > 0 || pendingIpcWrites > 0) { if (typeof sock.ref === 'function') sock.ref(); }
           else { if (typeof sock.unref === 'function') sock.unref(); }
         };
         updateIpcRef();
@@ -4258,13 +4261,14 @@
           enumerable: true,
           configurable: true,
         });
-        let recvBuf = '';
+        let recvRaw = BufferCtor.alloc(0);
         sock.on('data', (chunk) => {
-          recvBuf += BufferCtor.from(chunk).toString('utf8');
+          const b = BufferCtor.isBuffer(chunk) ? chunk : BufferCtor.from(chunk);
+          recvRaw = recvRaw.length === 0 ? b : BufferCtor.concat([recvRaw, b]);
           let nl;
-          while ((nl = recvBuf.indexOf('\n')) !== -1) {
-            const line = recvBuf.slice(0, nl);
-            recvBuf = recvBuf.slice(nl + 1);
+          while ((nl = recvRaw.indexOf(0x0a)) !== -1) {
+            const line = recvRaw.subarray(0, nl).toString('utf8');
+            recvRaw = recvRaw.subarray(nl + 1);
             if (!line) continue;
             try {
               let parsed;
@@ -4326,7 +4330,13 @@
           } else {
             payload = JSON.stringify(message) + '\n';
           }
-          sock.write(payload, cb || undefined);
+          pendingIpcWrites++;
+          if (typeof sock.ref === 'function') sock.ref();
+          sock.write(payload, (err) => {
+            pendingIpcWrites = Math.max(0, pendingIpcWrites - 1);
+            updateIpcRef();
+            if (cb) cb(err);
+          });
           return true;
         };
         process.disconnect = function disconnect() {
