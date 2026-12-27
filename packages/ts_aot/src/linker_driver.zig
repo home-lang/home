@@ -2568,3 +2568,128 @@ test "AOT native ARM64 E2E matches Node.js on Buffer writeVarInt/byteLength/equa
     ;
     try testing.expectEqualStrings(expected_stdout, aot_run.stdout);
 }
+
+test "AOT native ARM64 E2E matches Node.js on AEAD ciphers, assert, querystring, os version/loadavg, neg-flip/shift-chain/repeat/endsWith opts, and LDP/imm push" {
+    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return;
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var threaded = std.Io.Threaded.init(alloc, .{ .environ = std.testing.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    Io.Dir.cwd().access(io, "zig-out/lib/libhome-aot-rt.a", .{}) catch return;
+
+    const dir = "/tmp/home_aot_aead_assert_e2e_test";
+    Io.Dir.cwd().deleteTree(io, dir) catch {};
+    try Io.Dir.cwd().createDirPath(io, dir);
+    defer Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    const src =
+        \\import assert from "node:assert";
+        \\import crypto from "node:crypto";
+        \\import os from "node:os";
+        \\import querystring from "node:querystring";
+        \\
+        \\function aeadAssertQsAndOpts(x: number, fa: number, fb: number, s: string): string {
+        \\  const key32 = Buffer.from("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "hex");
+        \\  const key16 = Buffer.from("000102030405060708090a0b0c0d0e0f", "hex");
+        \\  const iv12 = Buffer.from("a0a1a2a3a4a5a6a7a8a9aaab", "hex");
+        \\
+        \\  const c256 = crypto.createCipheriv("aes-256-gcm", key32, iv12);
+        \\  c256.setAAD(Buffer.from("hdr"));
+        \\  const ct256 = Buffer.concat([c256.update(Buffer.from("hello aead")), c256.final()]);
+        \\  const tag256 = c256.getAuthTag();
+        \\  const d256 = crypto.createDecipheriv("aes-256-gcm", key32, iv12);
+        \\  d256.setAAD(Buffer.from("hdr"));
+        \\  d256.setAuthTag(tag256);
+        \\  const pt256 = Buffer.concat([d256.update(ct256), d256.final()]).toString("utf8");
+        \\
+        \\  let tamperedThrew = 0;
+        \\  try {
+        \\    const bad = crypto.createDecipheriv("aes-256-gcm", key32, iv12);
+        \\    bad.setAuthTag(tag256);
+        \\    bad.update(ct256);
+        \\    bad.final();
+        \\  } catch {
+        \\    tamperedThrew = 1;
+        \\  }
+        \\
+        \\  const c128 = crypto.createCipheriv("aes-128-gcm", key16, iv12);
+        \\  const ct128 = Buffer.concat([c128.update(Buffer.from("short")), c128.final()]);
+        \\  const tag128 = c128.getAuthTag();
+        \\
+        \\  const cCha = crypto.createCipheriv("chacha20-poly1305", key32, iv12, { authTagLength: 16 });
+        \\  cCha.setAAD(Buffer.from("aad"));
+        \\  const ctCha = Buffer.concat([cCha.update(Buffer.from("poly1305!")), cCha.final()]);
+        \\  const tagCha = cCha.getAuthTag();
+        \\  const aeadInfo = `${ct256.toString("hex")}:${tag256.toString("hex")}:${pt256}:${tamperedThrew}|${ct128.toString("hex")}:${tag128.toString("hex")}|${ctCha.toString("hex")}:${tagCha.toString("hex")}`;
+        \\
+        \\  assert.ok(x !== 0);
+        \\  assert.strictEqual(pt256, "hello aead");
+        \\  assert.notStrictEqual(x, 0);
+        \\  let assertThrew = 0;
+        \\  try {
+        \\    assert.strictEqual(1, 2);
+        \\  } catch {
+        \\    assertThrew = 1;
+        \\  }
+        \\  const qsInfo = `${querystring.escape("a b&c=1")}|${querystring.unescape("a+b%26c%3D1")}`;
+        \\  const sysInfo = `${assertThrew}:${os.version().length > 0 ? 1 : 0}:${os.loadavg().length}:${process.hrtime.bigint() > 0n ? 1 : 0}`;
+        \\
+        \\  const fSub = (-fa) - (-fb);
+        \\  const fAdd = (-fa) + fb;
+        \\  const shL = (x << 2) << 3;
+        \\  const shR = (x >> 1) >> 2;
+        \\  const repLen = s.repeat(2).repeat(3).length;
+        \\  const sufOk = (s + ".json").endsWith("json") ? 1 : 0;
+        \\  const sufNo = (s + ".json").endsWith(".toml") ? 1 : 0;
+        \\  const arr = [0, 42, 0];
+        \\  arr.push(0);
+        \\  arr.push(99);
+        \\  const optInfo = `${fSub}:${fAdd}:${shL}:${shR}:${repLen}:${sufOk}:${sufNo}:${arr[0]},${arr[1]},${arr[3]},${arr[4]},${arr[9] ?? 0}`;
+        \\  return [aeadInfo, qsInfo, sysInfo, optInfo].join("##");
+        \\}
+        \\console.log(aeadAssertQsAndOpts(16, 2.5, 6.0, "cfg"));
+        \\console.log(aeadAssertQsAndOpts(-24, -1.5, 3.5, "ab"));
+    ;
+    const entry_path = dir ++ "/aead_assert_opts.ts";
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = entry_path, .data = src });
+
+    const mg = @import("module_graph.zig");
+    const sema_mod = @import("sema.zig");
+    const cp_mod = @import("const_pool.zig");
+    const lower_mod = @import("lower.zig");
+
+    var graph = try mg.ModuleGraph.loadFromEntry(alloc, io, entry_path);
+    defer graph.deinit();
+    var sema = try sema_mod.ProgramSema.analyze(alloc, &graph);
+    defer sema.deinit();
+    var pool = cp_mod.ConstPool.init(alloc);
+    defer pool.deinit();
+    var mod_ir = try lower_mod.LowerContext.lowerGraph(alloc, &graph, &sema, &pool);
+    defer mod_ir.deinit();
+    _ = try opt_mod.optimizeModule(alloc, &mod_ir, .O2);
+    try mod_ir.verify();
+
+    const opts = LinkOptions{
+        .cache_dir = dir ++ "/cache",
+        .runtime_archive = "zig-out/lib/libhome-aot-rt.a",
+    };
+    var cached = try emitCachedObject(alloc, io, &mod_ir, src, entry_path, opts);
+    defer cached.deinit(alloc);
+
+    const exe_out = dir ++ "/aead_assert_opts_bin";
+    try linkExecutable(alloc, io, &.{cached.obj_path}, exe_out, opts);
+
+    const aot_run = try std.process.run(alloc, io, .{ .argv = &.{exe_out} });
+    defer alloc.free(aot_run.stdout);
+    defer alloc.free(aot_run.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, aot_run.term);
+
+    const expected_stdout =
+        \\8e7d10412aeb63da0301:68e946bcca353a729e939c465ef8a933:hello aead:1|d9ee57c90a:d906b04ab593047fd213c7e053b68d3e|7cc414267cd5f29881:531f4b4b11cd18a0b69cf610978c9d95##a%20b%26c%3D1|a+b&c=1##1:1:3:1##3.5:3.5:512:2:18:1:0:0,42,0,99,0
+        \\8e7d10412aeb63da0301:68e946bcca353a729e939c465ef8a933:hello aead:1|d9ee57c90a:d906b04ab593047fd213c7e053b68d3e|7cc414267cd5f29881:531f4b4b11cd18a0b69cf610978c9d95##a%20b%26c%3D1|a+b&c=1##1:1:3:1##5:5:-768:-3:12:1:0:0,42,0,99,0
+        \\
+    ;
+    try testing.expectEqualStrings(expected_stdout, aot_run.stdout);
+}

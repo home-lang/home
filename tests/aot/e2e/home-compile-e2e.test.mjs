@@ -1592,3 +1592,88 @@ console.log(scryptBufFsOsAndOpts(-8, 12, "xy", ""));
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('home compile AOT matches Node.js on AEAD ciphers, assert, querystring, os version/loadavg, neg-flip/shift-chain/repeat/endsWith opts, and LDP/imm push', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'home-compile-aead-assert-'))
+  try {
+    const src = `import assert from "node:assert";
+import crypto from "node:crypto";
+import os from "node:os";
+import querystring from "node:querystring";
+
+function aeadAssertQsAndOpts(x: number, fa: number, fb: number, s: string): string {
+  const key32 = Buffer.from("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "hex");
+  const key16 = Buffer.from("000102030405060708090a0b0c0d0e0f", "hex");
+  const iv12 = Buffer.from("a0a1a2a3a4a5a6a7a8a9aaab", "hex");
+
+  const c256 = crypto.createCipheriv("aes-256-gcm", key32, iv12);
+  c256.setAAD(Buffer.from("hdr"));
+  const ct256 = Buffer.concat([c256.update(Buffer.from("hello aead")), c256.final()]);
+  const tag256 = c256.getAuthTag();
+  const d256 = crypto.createDecipheriv("aes-256-gcm", key32, iv12);
+  d256.setAAD(Buffer.from("hdr"));
+  d256.setAuthTag(tag256);
+  const pt256 = Buffer.concat([d256.update(ct256), d256.final()]).toString("utf8");
+
+  let tamperedThrew = 0;
+  try {
+    const bad = crypto.createDecipheriv("aes-256-gcm", key32, iv12);
+    bad.setAuthTag(tag256);
+    bad.update(ct256);
+    bad.final();
+  } catch {
+    tamperedThrew = 1;
+  }
+
+  const c128 = crypto.createCipheriv("aes-128-gcm", key16, iv12);
+  const ct128 = Buffer.concat([c128.update(Buffer.from("short")), c128.final()]);
+  const tag128 = c128.getAuthTag();
+
+  const cCha = crypto.createCipheriv("chacha20-poly1305", key32, iv12, { authTagLength: 16 });
+  cCha.setAAD(Buffer.from("aad"));
+  const ctCha = Buffer.concat([cCha.update(Buffer.from("poly1305!")), cCha.final()]);
+  const tagCha = cCha.getAuthTag();
+  const aeadInfo = \`\${ct256.toString("hex")}:\${tag256.toString("hex")}:\${pt256}:\${tamperedThrew}|\${ct128.toString("hex")}:\${tag128.toString("hex")}|\${ctCha.toString("hex")}:\${tagCha.toString("hex")}\`;
+
+  assert.ok(x !== 0);
+  assert.strictEqual(pt256, "hello aead");
+  assert.notStrictEqual(x, 0);
+  let assertThrew = 0;
+  try {
+    assert.strictEqual(1, 2);
+  } catch {
+    assertThrew = 1;
+  }
+  const qsInfo = \`\${querystring.escape("a b&c=1")}|\${querystring.unescape("a+b%26c%3D1")}\`;
+  const sysInfo = \`\${assertThrew}:\${os.version().length > 0 ? 1 : 0}:\${os.loadavg().length}:\${process.hrtime.bigint() > 0n ? 1 : 0}\`;
+
+  const fSub = (-fa) - (-fb);
+  const fAdd = (-fa) + fb;
+  const shL = (x << 2) << 3;
+  const shR = (x >> 1) >> 2;
+  const repLen = s.repeat(2).repeat(3).length;
+  const sufOk = (s + ".json").endsWith("json") ? 1 : 0;
+  const sufNo = (s + ".json").endsWith(".toml") ? 1 : 0;
+  const arr = [0, 42, 0];
+  arr.push(0);
+  arr.push(99);
+  const optInfo = \`\${fSub}:\${fAdd}:\${shL}:\${shR}:\${repLen}:\${sufOk}:\${sufNo}:\${arr[0]},\${arr[1]},\${arr[3]},\${arr[4]},\${arr[9] ?? 0}\`;
+  return [aeadInfo, qsInfo, sysInfo, optInfo].join("##");
+}
+console.log(aeadAssertQsAndOpts(16, 2.5, 6.0, "cfg"));
+console.log(aeadAssertQsAndOpts(-24, -1.5, 3.5, "ab"));
+`
+    const tsFile = join(dir, 'aead_assert_opts.ts')
+    const outBin = join(dir, 'aead_assert_opts_aot')
+    writeFileSync(tsFile, src)
+
+    const nodeOut = runCmd(process.execPath, [tsFile], dir)
+    assert.equal(nodeOut.status, 0, nodeOut.stderr)
+
+    const { run } = compileAndRunAot(tsFile, outBin, ['--no-eval'])
+    assert.equal(run.stdout, nodeOut.stdout, 'AOT output must match Node.js byte-for-byte')
+  }
+  finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
