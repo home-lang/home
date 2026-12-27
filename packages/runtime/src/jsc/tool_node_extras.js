@@ -7487,7 +7487,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         const isEval = Boolean(options.eval);
         const target = filename instanceof URL ? urlApi.fileURLToPath(filename.href) : String(filename);
         const workerArgv = Array.isArray(options.argv) ? options.argv.map(String) : [];
-        const childArgs = isEval ? ['eval', target, ...workerArgv] : ['run', target, ...workerArgv];
+        const execArgv = Array.isArray(options.execArgv) ? options.execArgv.map(String) : [];
+        const childArgs = isEval ? [...execArgv, '-e', target, ...workerArgv] : [...execArgv, 'run', target, ...workerArgv];
         const env = Object.assign({}, globalThis.process.env, options.env && options.env !== SHARE_ENV ? options.env : {});
         env.HOME_WORKER_THREAD_ID = String(this.threadId);
         if (options.name !== undefined) env.HOME_WORKER_NAME = String(options.name);
@@ -7562,21 +7563,40 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
                 stdoutBuf = '';
               });
             }
+            let stderrBuf = '';
             if (child.stderr && typeof child.stderr.on === 'function') {
               if (this.stderr) {
-                child.stderr.on('data', (chunk) => this.stderr.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
-                child.stderr.on('end', () => this.stderr.push(null));
-              } else if (!options.stderr) {
                 child.stderr.on('data', (chunk) => {
-                  if (globalThis.process && globalThis.process.stderr) {
+                  const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+                  if (stderrBuf.length < 16384) stderrBuf += buf.toString('utf8');
+                  this.stderr.push(buf);
+                });
+                child.stderr.on('end', () => this.stderr.push(null));
+              } else {
+                child.stderr.on('data', (chunk) => {
+                  const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+                  if (stderrBuf.length < 16384) stderrBuf += text;
+                  if (!options.stderr && this.listenerCount('error') === 0 && globalThis.process && globalThis.process.stderr) {
                     globalThis.process.stderr.write(chunk);
                   }
                 });
               }
             }
             this.emit('online');
-            child.on('exit', (code) => {
+            child.on('close', (code) => {
               this._exitCode = code ?? 0;
+              if (!this._terminated && this._exitCode !== 0 && stderrBuf) {
+                const m = stderrBuf.match(/home-tool \([^)]+\): (?:Uncaught )?([A-Za-z_$][\w$]*Error): ?([^\r\n]*)/);
+                if (m) {
+                  const errName = m[1];
+                  const errMsg = m[2] || '';
+                  const ctors = { Error, TypeError, RangeError, SyntaxError, ReferenceError, URIError, EvalError };
+                  const Ctor = ctors[errName] || Error;
+                  const err = new Ctor(errMsg);
+                  err.name = errName;
+                  this.emit('error', err);
+                }
+              }
               this.emit('exit', this._exitCode);
             });
             child.on('error', (err) => this.emit('error', err));
