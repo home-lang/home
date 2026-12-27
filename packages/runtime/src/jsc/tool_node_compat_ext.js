@@ -11527,6 +11527,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                 };
               }
             }
+            let closeEventEmitted = false;
+            if (typeof handle.once === 'function') handle.once('close', () => { closeEventEmitted = true; });
             handle.close = async function close() {
               if (handle._homeClosed) return;
               handle._homeClosed = true;
@@ -11546,7 +11548,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                   try { Object.defineProperty(handle, 'fd', { value: -1, writable: true, configurable: true }); } catch {}
                 }
               }
-              if (!handle[kFileHandleBrand] && typeof handle.emit === 'function') handle.emit('close');
+              if (!closeEventEmitted && typeof handle.emit === 'function') {
+                closeEventEmitted = true;
+                handle.emit('close');
+              }
               return r;
             };
             if (typeof Symbol.asyncDispose === 'symbol' && typeof handle[Symbol.asyncDispose] !== 'function') {
@@ -11561,6 +11566,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             }
             handle.readFile = async function readFile(options) {
               assertOpenHandle('read');
+              const enc = typeof options === 'string' ? options : (options && typeof options === 'object' ? options.encoding : null);
+              if (enc !== undefined && enc !== null && enc !== 'buffer') {
+                if (typeof enc !== 'string' || !Buffer.isEncoding(enc)) {
+                  throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'encoding' is invalid encoding. Received '${enc}'`, TypeError);
+                }
+              }
               const signal = options && typeof options === 'object' ? options.signal : null;
               const checkAbort = () => {
                 if (signal && signal.aborted) {
@@ -11576,7 +11587,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                 await new Promise((r) => (typeof setImmediate === 'function' ? setImmediate(r) : setTimeout(r, 0)));
                 checkAbort();
               }
-              const enc = typeof options === 'string' ? options : (options && typeof options === 'object' ? options.encoding : null);
               const chunks = [];
               let total = 0;
               const bufSize = 16384;
@@ -11589,7 +11599,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                 total += n;
               }
               const out = Buffer.concat(chunks, total);
-              return enc ? out.toString(enc) : out;
+              return (enc && enc !== 'buffer') ? out.toString(enc) : out;
             };
             if (typeof handle.writeFile !== 'function') {
               handle.writeFile = async function writeFile(data, options) {
@@ -11701,6 +11711,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             o.fd = handle;
             return new WriteStream(null, o);
           };
+          if (typeof handle.readLines !== 'function') {
+            handle.readLines = function readLines(opts) {
+              const rs = handle.createReadStream(opts);
+              if (builtins.readline && typeof builtins.readline.createInterface === 'function') {
+                return builtins.readline.createInterface({ input: rs, crlfDelay: Infinity });
+              }
+              return rs;
+            };
+          }
         }
         return handle;
       };
@@ -11861,10 +11880,56 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (options !== undefined && options !== null && typeof options !== 'object' && typeof options !== 'string') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type string or an instance of Object.', TypeError);
       }
+      if (opts.encoding !== undefined && opts.encoding !== null && opts.encoding !== 'buffer') {
+        if (typeof opts.encoding !== 'string' || !Buffer.isEncoding(opts.encoding)) {
+          throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'encoding' is invalid encoding. Received '${opts.encoding}'`, TypeError);
+        }
+      }
+      if (opts.recursive !== undefined && typeof opts.recursive !== 'boolean') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.recursive" property must be of type boolean.', TypeError);
+      }
       if (opts.bufferSize !== undefined) {
-        if (typeof opts.bufferSize !== 'number' || !Number.isInteger(opts.bufferSize) || opts.bufferSize < 1 || opts.bufferSize > 0x7fffffff) {
+        if (typeof opts.bufferSize !== 'number') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.bufferSize" property must be of type number.', TypeError);
+        }
+        if (!Number.isInteger(opts.bufferSize) || opts.bufferSize < 1 || opts.bufferSize > 0x7fffffff) {
           throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "options.bufferSize" is out of range.', RangeError);
         }
+      }
+      const enc = opts.encoding || 'utf8';
+      if (opts.recursive) {
+        const stat = fsMod.statSync(p);
+        if (!stat.isDirectory()) {
+          const err = new Error(`ENOTDIR: not a directory, opendir '${p}'`);
+          err.code = 'ENOTDIR';
+          err.syscall = 'opendir';
+          err.path = p;
+          throw err;
+        }
+        const collected = [];
+        const walk = (dir) => {
+          const items = fsMod.readdirSync(dir, { withFileTypes: true });
+          for (const it of items) {
+            const rawName = typeof it === 'string' ? it : String(it.name);
+            const full = dir.endsWith('/') ? dir + rawName : dir + '/' + rawName;
+            let kind = 'file';
+            if (typeof it === 'object' && typeof it.isDirectory === 'function') {
+              kind = it.isDirectory() ? 'dir' : it.isSymbolicLink() ? 'symlink' : it.isFIFO && it.isFIFO() ? 'fifo' : it.isSocket && it.isSocket() ? 'socket' : it.isBlockDevice && it.isBlockDevice() ? 'block' : it.isCharacterDevice && it.isCharacterDevice() ? 'char' : 'file';
+            } else {
+              try {
+                const lst = fsMod.lstatSync(full);
+                kind = lst.isDirectory() ? 'dir' : lst.isSymbolicLink() ? 'symlink' : 'file';
+              } catch {}
+            }
+            const nameVal = enc === 'buffer' ? Buffer.from(rawName, 'utf8') : (enc === 'utf8' || enc === 'utf-8' ? rawName : Buffer.from(rawName, 'utf8').toString(enc));
+            collected.push(new DirentCtor(nameVal, dir, kind));
+            if (kind === 'dir') {
+              try { walk(full); } catch {}
+            }
+          }
+        };
+        walk(p);
+        return new Dir(p, collected, enc);
       }
       if (typeof nativeDirOpen === 'function') {
         const opened = nativeDirOpen(p);
@@ -11877,7 +11942,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (opened && opened.errno !== undefined) err.errno = opened.errno;
           throw err;
         }
-        return new Dir(p, opened.handle, opts.encoding || 'utf8');
+        return new Dir(p, opened.handle, enc);
       }
       let stat;
       try { stat = fsMod.statSync(p); } catch (e) { throw e; }
