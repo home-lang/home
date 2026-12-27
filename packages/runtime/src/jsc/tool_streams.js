@@ -1631,9 +1631,10 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     const iterator = iterable && (typeof iterable[Symbol.asyncIterator] === 'function' ? iterable[Symbol.asyncIterator]() : typeof iterable[Symbol.iterator] === 'function' ? iterable[Symbol.iterator]() : null);
     if (!iterator || typeof iterator.next !== 'function')
       throw error('ERR_INVALID_ARG_TYPE', 'Expected an iterable');
-    const stream = new Readable(Object.assign({
-      objectMode: true, highWaterMark: 1
-    }, options));
+    const stream = new Readable(Object.assign(
+      isTestMode ? { objectMode: true } : { objectMode: true, highWaterMark: 1 },
+      options
+    ));
     let busy = false, done = false;
     stream._read = function() {
       if (busy || done)

@@ -12478,7 +12478,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       _report(eventType, name) {
         if (this._closed) return;
-        this.emit('change', eventType, this._encoding === 'buffer' ? Buffer.from(name) : name);
+        let outName = name;
+        if (this._encoding === 'buffer') outName = Buffer.from(name, 'utf8');
+        else if (this._encoding && this._encoding !== 'utf8' && this._encoding !== 'utf-8') {
+          outName = Buffer.from(name, 'utf8').toString(this._encoding);
+        }
+        this.emit('change', eventType, outName);
       }
       // Reports each entry added or removed since the last listing. True when
       // the target is a directory, whose own name is never the changed file.
@@ -12516,13 +12521,28 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         this.emit('close');
       }
+      [Symbol.dispose]() {
+        this.close();
+      }
     }
     fsMod.FSWatcher = FSWatcher;
     fsMod.watch = function watch(filename, options, listener) {
       if (typeof options === 'function') { listener = options; options = {}; }
       else if (typeof options === 'string') { options = { encoding: options }; }
+      else if (options !== undefined && options !== null && typeof options !== 'object') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object or string.', TypeError);
+      }
       const p = normalizeFsPath(filename);
       const optsObj = options && typeof options === 'object' ? Object.assign({}, options) : {};
+      if (optsObj.persistent !== undefined && typeof optsObj.persistent !== 'boolean') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.persistent" property must be of type boolean.', TypeError);
+      }
+      if (optsObj.recursive !== undefined && typeof optsObj.recursive !== 'boolean') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.recursive" property must be of type boolean.', TypeError);
+      }
+      if (optsObj.signal !== undefined && (optsObj.signal === null || typeof optsObj.signal !== 'object' || typeof optsObj.signal.aborted !== 'boolean' || typeof optsObj.signal.addEventListener !== 'function')) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.signal" property must be an instance of AbortSignal.', TypeError);
+      }
       if (optsObj.encoding !== undefined && optsObj.encoding !== null && optsObj.encoding !== 'buffer') {
         if (typeof optsObj.encoding !== 'string' || (Buffer && typeof Buffer.isEncoding === 'function' && !Buffer.isEncoding(optsObj.encoding))) {
           throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'encoding' is invalid encoding. Received '${optsObj.encoding}'`, TypeError);
@@ -12535,11 +12555,36 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (fsMod.promises) {
       fsMod.promises.watch = async function* watchAsync(filename, options) {
         const opts = typeof options === 'string' ? { encoding: options } : (options || {});
+        const makeWatchAbortErr = (sig) => {
+          const e = new Error('The operation was aborted');
+          e.name = 'AbortError';
+          e.code = 'ABORT_ERR';
+          if (sig && sig.reason !== undefined) e.cause = sig.reason;
+          return e;
+        };
+        if (opts && opts.signal) {
+          if (typeof opts.signal !== 'object' || typeof opts.signal.aborted !== 'boolean' || typeof opts.signal.addEventListener !== 'function') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.signal" property must be an instance of AbortSignal.', TypeError);
+          }
+          if (opts.signal.aborted) throw makeWatchAbortErr(opts.signal);
+        }
         const queue = [];
         let notify = null;
         let done = false;
+        let watchErr = null;
         const watcher = fsMod.watch(filename, opts, (eventType, fname) => {
           queue.push({ eventType, filename: fname });
+          if (notify) { const n = notify; notify = null; n(); }
+        });
+        const onAbort = opts && opts.signal ? () => {
+          watchErr = makeWatchAbortErr(opts.signal);
+          done = true;
+          if (notify) { const n = notify; notify = null; n(); }
+        } : null;
+        if (onAbort) opts.signal.addEventListener('abort', onAbort, { once: true });
+        watcher.on('error', (err) => {
+          watchErr = err;
+          done = true;
           if (notify) { const n = notify; notify = null; n(); }
         });
         watcher.on('close', () => {
@@ -12548,10 +12593,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         });
         try {
           while (!done || queue.length > 0) {
+            if (watchErr) throw watchErr;
             if (queue.length > 0) { yield queue.shift(); continue; }
             await new Promise((r) => { notify = r; });
           }
+          if (watchErr) throw watchErr;
         } finally {
+          if (onAbort && opts.signal && typeof opts.signal.removeEventListener === 'function') {
+            opts.signal.removeEventListener('abort', onAbort);
+          }
           watcher.close();
         }
       };
