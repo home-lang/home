@@ -336,7 +336,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       const superOpts = opts.signal !== undefined ? Object.assign({}, opts, { signal: undefined }) : opts;
       super(superOpts);
       this._fd = -1;
-      this._handle = null;
+      this._handle = (opts && opts.handle) || null;
       this._refd = true;
       this._paused = false;
       this._encoding = null;
@@ -350,6 +350,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       this._server = null;
       this._timeoutMs = 0;
       this._timeoutTimer = null;
+      this._noDelayApplied = Boolean(opts && opts.noDelay);
       this._pendingNoDelay = opts.noDelay !== undefined ? Boolean(opts.noDelay) : undefined;
       this._pendingKeepAlive = opts.keepAlive !== undefined ? Boolean(opts.keepAlive) : undefined;
       this._decoder = null;
@@ -520,7 +521,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         clearTimeout(this._timeoutTimer);
         this._timeoutTimer = null;
       }
-      if (this._timeoutMs > 0 && !this.destroyed && this._fd >= 0) {
+      if (this._timeoutMs > 0 && !this.destroyed) {
         this._timeoutTimer = setTimeout(() => {
           this._timeoutTimer = null;
           this._onTimeout();
@@ -774,9 +775,21 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
     _closeNative(hadError) {
       if (this._destroyed) return;
       activeNetSockets.delete(this);
+      const wasConnecting = this.connecting;
       this._destroyed = true;
       this.connecting = false;
       this.pending = true;
+      if (Array.isArray(this._writeQueue) && this._writeQueue.length > 0) {
+        const pendingWrites = this._writeQueue.splice(0);
+        this._writeOffset = 0;
+        const writeErr = this._error || (wasConnecting
+          ? makeNodeError('ERR_SOCKET_CLOSED_BEFORE_CONNECTION', 'Socket closed before the connection was established')
+          : makeNodeError('ERR_STREAM_DESTROYED', 'Cannot call write after a stream was destroyed'));
+        for (let i = 0; i < pendingWrites.length; i++) {
+          const wcb = pendingWrites[i] && pendingWrites[i].cb;
+          if (typeof wcb === 'function') queueMicrotask(() => wcb(writeErr));
+        }
+      }
       if (this._timeoutTimer !== null) {
         clearTimeout(this._timeoutTimer);
         this._timeoutTimer = null;
@@ -2603,15 +2616,23 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       if (parts.length === 4 && parts.every((p) => /^\d+$/.test(p) && Number(p) >= 0 && Number(p) <= 255)) return true;
       return addr.includes(':');
     }
+    _isValidMulticastAddr(addr) {
+      if (!this._isValidIpAddr(addr)) return false;
+      if (addr.includes(':')) {
+        return /^ff[0-9a-f]{2}:/i.test(addr.trim());
+      }
+      const firstOctet = Number(addr.split('.')[0]);
+      return Number.isInteger(firstOctet) && firstOctet >= 224 && firstOctet <= 239;
+    }
     addMembership(multicastAddress, interfaceAddress) {
       if (this._closed || this._fd < 0) throw makeNodeError('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');
       if (!multicastAddress) throw makeNodeError('ERR_MISSING_ARGS', 'The "multicastAddress" argument must be specified', TypeError);
-      if (!this._isValidIpAddr(multicastAddress)) throw makeSysError('EINVAL', 'addMembership');
+      if (!this._isValidMulticastAddr(multicastAddress)) throw makeSysError('EINVAL', 'addMembership');
     }
     dropMembership(multicastAddress, interfaceAddress) {
       if (this._closed || this._fd < 0) throw makeNodeError('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');
       if (!multicastAddress) throw makeNodeError('ERR_MISSING_ARGS', 'The "multicastAddress" argument must be specified', TypeError);
-      if (!this._isValidIpAddr(multicastAddress)) throw makeSysError('EINVAL', 'dropMembership');
+      if (!this._isValidMulticastAddr(multicastAddress)) throw makeSysError('EINVAL', 'dropMembership');
     }
     addSourceSpecificMembership(sourceAddress, groupAddress, multicastInterface) {
       if (this._closed || this._fd < 0) throw makeNodeError('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');

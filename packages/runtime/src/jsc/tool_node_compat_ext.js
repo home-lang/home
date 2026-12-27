@@ -23954,7 +23954,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               }
             }
           }
-          let isAuthorized = true;
+          let isAuthorized = false;
           if (this._tlsOptions.requestCert) {
             const clientHasCert = clientMeta && clientMeta.cert && clientMeta.cert.length > 0;
             if (!clientHasCert) {
@@ -23971,7 +23971,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           rawSock.on('close', () => { rawSock._closed = true; });
           rawSock.servername = sniName;
           rawSock.authorized = isAuthorized;
-          rawSock.authorizationError = isAuthorized ? null : 'UNABLE_TO_VERIFY_LEAF_SIGNATURE';
+          rawSock.authorizationError = (this._tlsOptions.requestCert && !isAuthorized) ? 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' : null;
           rawSock.secureContext = activeCtx;
           rawSock._secureEstablished = true;
           rawSock._renegDisabled = false;
@@ -24026,6 +24026,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                 rawSock.secureContext = gate.ctx;
                 rawSock.getCertificate = () => (gate.ctx && gate.ctx.cert && gate.ctx.cert.length > 0 ? extractCertInfo(gate.ctx.cert[0]) : {});
                 rawSock.getX509Certificate = () => (gate.ctx ? extractX509Chain(gate.ctx.cert) : undefined);
+                if (this._tlsOptions.requestCert) {
+                  const clientHasCert = clientMeta && clientMeta.cert && clientMeta.cert.length > 0;
+                  const sniAuth = Boolean(clientHasCert && gate.ctx.ca && gate.ctx.ca.length > 0 && certTrustedByCas(clientMeta.cert, gate.ctx.ca));
+                  rawSock.authorized = sniAuth;
+                  rawSock.authorizationError = sniAuth ? null : 'UNABLE_TO_VERIFY_LEAF_SIGNATURE';
+                }
               }
               if (clientMeta._clientSock && clientMeta._clientSock.destroyed && !clientMeta._clientSock._secureEstablished) return;
               this.emit('secureConnection', rawSock);
@@ -24670,6 +24676,40 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return;
         }
         if (sniGate && sniGate.err) return;
+        if (sniGate && sniGate.ctx && sniGate.ctx.cert && sniGate.ctx.cert.length > 0) {
+          const sniCerts = selectTlsCertsForCipher(sniGate.ctx.cert, opts.ciphers);
+          selectedPeerCerts = sniCerts;
+          peerCert = extractCertInfo(sniCerts[0]);
+          const rejectUnauth = opts.rejectUnauthorized !== undefined
+            ? Boolean(opts.rejectUnauthorized)
+            : (globalThis.process && globalThis.process.env && globalThis.process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0' ? false : true);
+          const trusted = certTrustedByCas(sniCerts, sc.ca);
+          if (!trusted) {
+            sock.authorized = false;
+            sock.authorizationError = 'UNABLE_TO_VERIFY_LEAF_SIGNATURE';
+            if (rejectUnauth) {
+              const e = new Error('unable to verify the first certificate');
+              e.code = 'UNABLE_TO_VERIFY_LEAF_SIGNATURE';
+              sock.destroy(e);
+              return;
+            }
+          } else {
+            const checkFn = typeof opts.checkServerIdentity === 'function' ? opts.checkServerIdentity : checkServerIdentity;
+            const identityHost = opts.servername || opts.host || opts.hostname || 'localhost';
+            const idErr = checkFn(identityHost, peerCert);
+            if (idErr) {
+              sock.authorized = false;
+              sock.authorizationError = idErr.code || 'ERR_TLS_CERT_ALTNAME_INVALID';
+              if (rejectUnauth) {
+                sock.destroy(idErr);
+                return;
+              }
+            } else {
+              sock.authorized = true;
+              sock.authorizationError = null;
+            }
+          }
+        }
         sock._secureEstablished = true;
         if (sock.listenerCount('keylog') > 0) {
           for (const line of makeTlsKeylogLines(negProto)) {
