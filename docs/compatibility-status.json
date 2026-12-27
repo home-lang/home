@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-27 12:42 UTC",
-  "git_sha": "7de539fd8",
+  "generated_at": "2026-12-27 12:57 UTC",
+  "git_sha": "4d9eff8cd",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1265,12 +1265,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 98,
+      "passed": 99,
       "skipped": 17,
-      "failed": 150,
-      "pass_rate_pct": 39.52,
-      "coverage_pct": 36.98,
-      "elapsed_sec": 74.3,
+      "failed": 149,
+      "pass_rate_pct": 39.92,
+      "coverage_pct": 37.36,
+      "elapsed_sec": 75.3,
       "categories": {
         "(root)": {
           "passed": 9,
@@ -1505,12 +1505,12 @@
           "coverage_pct": 35.3
         },
         "util": {
-          "passed": 6,
+          "passed": 7,
           "skipped": 0,
-          "failed": 11,
+          "failed": 10,
           "total": 17,
-          "pass_rate_pct": 35.3,
-          "coverage_pct": 35.3
+          "pass_rate_pct": 41.2,
+          "coverage_pct": 41.2
         },
         "v8": {
           "passed": 0,
@@ -1607,7 +1607,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 57.25 < 40",
+          "error": "Error: Expected 57.125 < 40",
           "count": 1
         },
         {
@@ -1615,7 +1615,7 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: ExpectError: Expected 'hellOnOdewOrld\\n' to strictly equal 'hellO\\nnOde\\nwOrld\\n'",
+          "error": "Error: Expected thrown error (The \"modulePath\" argument must be of type string or an instance of URL. Received type symb",
           "count": 1
         },
         {
@@ -1627,11 +1627,11 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 'OK -7.604007296273107e-120 3.369583724575104e-89' to be 'OK 0 0'",
+          "error": "Error: Digest already called",
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: TypeError [ERR_INVALID_ARG_TYPE]: Data must be a string or ArrayBuffer view",
+          "error": "Error: Expected thrown error (RSA-OAEP decryption error) to match {",
           "count": 1
         }
       ],
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2144,
+      "passed": 2155,
       "skipped": 104,
-      "failed": 570,
-      "pass_rate_pct": 79.0,
-      "coverage_pct": 76.08,
-      "elapsed_sec": 359.6,
+      "failed": 559,
+      "pass_rate_pct": 79.4,
+      "coverage_pct": 76.47,
+      "elapsed_sec": 361.1,
       "categories": {
         "abortsignal": {
           "passed": 0,
@@ -1817,12 +1817,12 @@
           "coverage_pct": 0.0
         },
         "crypto": {
-          "passed": 83,
+          "passed": 88,
           "skipped": 0,
-          "failed": 24,
+          "failed": 19,
           "total": 107,
-          "pass_rate_pct": 77.6,
-          "coverage_pct": 77.6
+          "pass_rate_pct": 82.2,
+          "coverage_pct": 82.2
         },
         "datetime": {
           "passed": 0,
@@ -2009,12 +2009,12 @@
           "coverage_pct": 100.0
         },
         "fs": {
-          "passed": 275,
+          "passed": 276,
           "skipped": 10,
-          "failed": 43,
+          "failed": 42,
           "total": 328,
-          "pass_rate_pct": 86.5,
-          "coverage_pct": 83.8
+          "pass_rate_pct": 86.8,
+          "coverage_pct": 84.1
         },
         "global": {
           "passed": 2,
@@ -2425,12 +2425,12 @@
           "coverage_pct": 100.0
         },
         "stream": {
-          "passed": 194,
+          "passed": 198,
           "skipped": 0,
-          "failed": 66,
+          "failed": 62,
           "total": 260,
-          "pass_rate_pct": 74.6,
-          "coverage_pct": 74.6
+          "pass_rate_pct": 76.2,
+          "coverage_pct": 76.2
         },
         "streams": {
           "passed": 0,
@@ -2489,12 +2489,12 @@
           "coverage_pct": 96.4
         },
         "tls": {
-          "passed": 98,
+          "passed": 99,
           "skipped": 14,
-          "failed": 39,
+          "failed": 38,
           "total": 151,
-          "pass_rate_pct": 71.5,
-          "coverage_pct": 64.9
+          "pass_rate_pct": 72.3,
+          "coverage_pct": 65.6
         },
         "tty": {
           "passed": 3,
@@ -2620,19 +2620,19 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 162
+          "count": 161
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
-          "count": 79
+          "count": 77
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
-          "count": 38
+          "count": 34
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Missing expected exception.",
-          "count": 20
+          "count": 17
         },
         {
           "error": "_hadError: false,",
@@ -2675,10 +2675,6 @@
           "count": 3
         },
         {
-          "error": "home-tool (zig-js): Error: Expected values to be strictEqual:",
-          "count": 3
-        },
-        {
           "error": "Uncaught uncaughtException: TypeError: undefined is not an object (evaluating 'currentError.error')",
           "count": 3
         },
@@ -2691,11 +2687,15 @@
           "count": 2
         },
         {
-          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Missing expected exception (TypeError).",
+          "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Missing expected exception.",
           "count": 2
         },
         {
-          "error": "Uncaught uncaughtException: Error: Command failed: /root/home-compat/zig-out/bin/home /root/home-compat/packages/runtime",
+          "error": "home-tool (zig-js): Error: Expected values to be strictEqual:",
+          "count": 2
+        },
+        {
+          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Missing expected exception (TypeError).",
           "count": 2
         }
       ],
@@ -2706,11 +2706,11 @@
       "name": "node_sequential",
       "total": 50,
       "passed": 25,
-      "skipped": 13,
-      "failed": 12,
-      "pass_rate_pct": 67.57,
+      "skipped": 12,
+      "failed": 13,
+      "pass_rate_pct": 65.79,
       "coverage_pct": 50.0,
-      "elapsed_sec": 11.0,
+      "elapsed_sec": 10.2,
       "categories": {
         "buffer": {
           "passed": 0,
@@ -2793,12 +2793,12 @@
           "coverage_pct": 0.0
         },
         "net": {
-          "passed": 4,
-          "skipped": 1,
+          "passed": 5,
+          "skipped": 0,
           "failed": 5,
           "total": 10,
-          "pass_rate_pct": 44.4,
-          "coverage_pct": 40.0
+          "pass_rate_pct": 50.0,
+          "coverage_pct": 50.0
         },
         "perf_hooks": {
           "passed": 0,
@@ -2833,12 +2833,12 @@
           "coverage_pct": 100.0
         },
         "tls": {
-          "passed": 2,
+          "passed": 1,
           "skipped": 2,
-          "failed": 0,
+          "failed": 1,
           "total": 4,
-          "pass_rate_pct": 100.0,
-          "coverage_pct": 50.0
+          "pass_rate_pct": 50.0,
+          "coverage_pct": 25.0
         },
         "vm": {
           "passed": 2,
@@ -2871,7 +2871,7 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: client should not have connected at <anonymous>:<line>",
+          "error": "1..0 # Skipped: ipv6 part of test, no IPv6 support",
           "count": 1
         },
         {
@@ -2880,6 +2880,10 @@
         },
         {
           "error": "Uncaught uncaughtException: Error: cannot emit module /root/home-compat/packages/runtime/test/test/js/node/test/fixtures",
+          "count": 1
+        },
+        {
+          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: function should not have been called at <anonymous>:<line>",
           "count": 1
         },
         {
