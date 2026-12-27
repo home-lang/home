@@ -5271,7 +5271,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   }
   if (builtins.fs) {
     const fs = builtins.fs;
-    if (fs.promises && typeof fs.promises.open !== 'function' && typeof fs.openSync === 'function') {
+    if (fs.promises && typeof fs.openSync === 'function') {
       class FileHandle extends EventEmitter {
         constructor(fd, path) {
           super();
@@ -16737,10 +16737,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'family' must be one of 0, 4 or 6. Received ${options}`, TypeError);
         }
         family = options;
-      } else if (typeof options === 'string') {
-        if (options === 'IPv4') family = 4;
-        else if (options === 'IPv6') family = 6;
-        else throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'family' must be one of 0, 4 or 6. Received ${options}`, TypeError);
       } else if (typeof options === 'object') {
         if (options.family !== undefined) {
           let f = options.family;
@@ -25395,8 +25391,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (replMode !== undefined) opts.replMode = replMode;
         }
         this._prompt = opts.prompt !== undefined ? String(opts.prompt) : '> ';
-        this.input = opts.input || (globalThis.process ? globalThis.process.stdin : null);
-        this.output = opts.output || (opts.input && typeof opts.input.write === 'function' ? opts.input : (globalThis.process ? globalThis.process.stdout : null));
+        this.input = opts.input || opts.stream || (globalThis.process ? globalThis.process.stdin : null);
+        this.output = opts.output || opts.stream || (opts.input && typeof opts.input.write === 'function' ? opts.input : (globalThis.process ? globalThis.process.stdout : null));
+        this.inputStream = this.input;
+        this.outputStream = this.output;
         this.terminal = opts.terminal !== undefined ? Boolean(opts.terminal) : Boolean(this.output && this.output.isTTY);
         this.useColors = opts.useColors !== undefined ? Boolean(opts.useColors) : this.terminal;
         this.useGlobal = Boolean(opts.useGlobal);
