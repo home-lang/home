@@ -10296,8 +10296,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (stderr !== undefined && stderr !== null && typeof stderr.write !== 'function') {
         throw nodeErr('ERR_CONSOLE_WRITABLE_STREAM', 'Console expects a writable stream instance for stderr', TypeError);
       }
-      this._stdout = stdout;
-      this._stderr = stderr || stdout;
+      Object.defineProperty(this, '_stdout', { value: stdout, writable: true, enumerable: false, configurable: true });
+      Object.defineProperty(this, '_stderr', { value: stderr || stdout, writable: true, enumerable: false, configurable: true });
       this._ignoreErrors = Boolean(ignoreErrors);
       this._colorMode = colorMode;
       this._groupIndentation = groupIndentation;
@@ -10508,6 +10508,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (globalThis.console && typeof globalThis.console === 'object') {
       globalThis.console.Console = NodeConsole;
       try { Object.setPrototypeOf(globalThis.console, NodeConsole.prototype); } catch {}
+      try {
+        Object.defineProperty(globalThis.console, '_stdout', {
+          value: globalThis.process.stdout,
+          writable: true,
+          enumerable: false,
+          configurable: true,
+        });
+        Object.defineProperty(globalThis.console, '_stderr', {
+          value: globalThis.process.stderr,
+          writable: true,
+          enumerable: false,
+          configurable: true,
+        });
+      } catch {}
       builtins.console = globalThis.console;
       builtins['node:console'] = globalThis.console;
     }
@@ -21580,8 +21594,33 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.key = clonePemList(opts.key, 'key');
         this.ciphers = (opts.ciphers !== undefined && opts.ciphers !== null) ? opts.ciphers : 'TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256';
         if (typeof this.ciphers === 'string' && this.ciphers.trim().length > 0) {
-          if (!/(?:TLS_|AES|ECDHE|DHE|RSA|ECDSA|CHACHA|DEFAULT|HIGH|MEDIUM|LOW|ALL|COMPLEMENTOF|SHA|MD5|RC4|DES|CAMELLIA|ARIA|SEED|IDEA|PSK|SRP|NULL|@SECLEVEL|!)/i.test(this.ciphers)) {
-            throw new Error('error:0A0000B9:SSL routines::no cipher match');
+          const TLS13_SUITES = new Set([
+            'TLS_AES_256_GCM_SHA384',
+            'TLS_CHACHA20_POLY1305_SHA256',
+            'TLS_AES_128_GCM_SHA256',
+            'TLS_AES_128_CCM_SHA256',
+            'TLS_AES_128_CCM_8_SHA256',
+          ]);
+          const OPENSSL_CIPHER_RE = /^(?:@SECLEVEL=\d+|DEFAULT|HIGH|MEDIUM|LOW|ALL|COMPLEMENTOFDEFAULT|COMPLEMENTOFALL|STRENGTH|SUITEB128|SUITEB128ONLY|SUITEB192|SSLv3|TLSv1(?:\.[023])?|(?:[kae]?(?:ECDHE|ECDH|EECDH|DHE|EDH|DH[rd]?|RSA|DSS|ECDSA|PSK|ECDHEPSK|DHEPSK|RSAPSK|SRP|GOST(?:01)?|NULL|ADH|AECDH)|AES(?:128|256)?(?:GCM|CCM8?)?|CHACHA20|POLY1305|CAMELLIA(?:128|256)?|ARIA(?:128|256)?|SEED|IDEA|3DES|DES|RC4|RC2|CBC|GCM|CCM8?|EXP(?:ORT)?|MD5|SHA(?:1|256|384|512)?)(?:[-+@](?:[kae]?(?:ECDHE|ECDH|EECDH|DHE|EDH|DH[rd]?|RSA|DSS|ECDSA|PSK|SRP|NULL|ADH|AECDH)|AES(?:128|256)?(?:GCM|CCM8?)?|CHACHA20|POLY1305|CAMELLIA(?:128|256)?|ARIA(?:128|256)?|SEED|IDEA|3DES|DES|RC4|RC2|CBC|GCM|CCM8?|EXP(?:ORT)?|MD5|SHA(?:1|256|384|512)?|HIGH|MEDIUM|LOW|DEFAULT|ALL|SECLEVEL=\d+))*)$/;
+          const parts = this.ciphers.split(/[:,\s]+/).filter(Boolean);
+          let hasPositiveMatch = false;
+          for (let i = 0; i < parts.length; i++) {
+            const rawPart = parts[i];
+            const isNegated = rawPart[0] === '!' || rawPart[0] === '-';
+            const tok = (isNegated || rawPart[0] === '+') ? rawPart.slice(1) : rawPart;
+            if (!tok) continue;
+            const valid = tok.startsWith('TLS_') ? TLS13_SUITES.has(tok) : OPENSSL_CIPHER_RE.test(tok);
+            if (valid && !isNegated) {
+              hasPositiveMatch = true;
+              break;
+            }
+          }
+          if (!hasPositiveMatch) {
+            const err = new Error('No cipher match');
+            err.code = 'ERR_SSL_NO_CIPHER_MATCH';
+            err.library = 'SSL routines';
+            err.reason = 'no cipher match';
+            throw err;
           }
         }
         this.ecdhCurve = (opts.ecdhCurve !== undefined && opts.ecdhCurve !== null) ? opts.ecdhCurve : 'auto';
@@ -31574,6 +31613,23 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       builtins['node:buffer'].atob = atobSpec;
       builtins['node:buffer'].btoa = btoaSpec;
     }
+  }
+
+  // Expose Bun.CryptoHasher.algorithms for Bun Node-compat tests (crypto-hmac-algorithm, etc.).
+  if (globalThis.Bun && typeof globalThis.Bun.CryptoHasher === 'function' && !Array.isArray(globalThis.Bun.CryptoHasher.algorithms)) {
+    Object.defineProperty(globalThis.Bun.CryptoHasher, 'algorithms', {
+      value: Object.freeze([
+        'blake2b256', 'blake2b512', 'blake2s256',
+        'md4', 'md5',
+        'sha1', 'sha224', 'sha256', 'sha384', 'sha512',
+        'sha512-224', 'sha512-256',
+        'sha3-224', 'sha3-256', 'sha3-384', 'sha3-512',
+        'shake128', 'shake256',
+      ]),
+      writable: false,
+      enumerable: true,
+      configurable: true,
+    });
   }
 
   // Done.

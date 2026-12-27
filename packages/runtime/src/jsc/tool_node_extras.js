@@ -942,11 +942,6 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     }
     const norm = algorithm.toLowerCase();
     const TransformCtor = builtins.stream && builtins.stream.Transform;
-    if ((norm === 'sha256' || norm === 'sha-256') && !globalThis.__home_tool_test_mode) {
-      const h = origCreateHash('sha256', options);
-      if (h && typeof h === 'object') h[kHashBrand] = true;
-      return h;
-    }
     const algId = ALG_MAP[norm];
     if (!algId) {
       const err = new Error(`Digest method not supported: ${algorithm}`);
@@ -8920,6 +8915,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   }
   if (typeof cryptoApi.Hash !== 'function' && typeof cryptoApi.createHash === 'function') {
     cryptoApi.Hash = function Hash(algorithm, options) { return cryptoApi.createHash(algorithm, options); };
+    if (builtins.stream && typeof builtins.stream.Transform === 'function') {
+      Object.setPrototypeOf(cryptoApi.Hash.prototype, builtins.stream.Transform.prototype);
+    }
     Object.defineProperty(cryptoApi.Hash, Symbol.hasInstance, {
       configurable: true,
       value(v) { return Boolean(v && typeof v === 'object' && (v[kHashBrand] || (typeof v.update === 'function' && typeof v.digest === 'function' && typeof v.copy === 'function'))); },
@@ -8927,6 +8925,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   }
   if (typeof cryptoApi.Hmac !== 'function' && typeof cryptoApi.createHmac === 'function') {
     cryptoApi.Hmac = function Hmac(hmac, key, options) { return cryptoApi.createHmac(hmac, key, options); };
+    if (builtins.stream && typeof builtins.stream.Transform === 'function') {
+      Object.setPrototypeOf(cryptoApi.Hmac.prototype, builtins.stream.Transform.prototype);
+    }
     Object.defineProperty(cryptoApi.Hmac, Symbol.hasInstance, {
       configurable: true,
       value(v) { return Boolean(v && typeof v === 'object' && v[kHmacBrand]); },
