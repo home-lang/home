@@ -8244,10 +8244,10 @@ pub export fn __home_rt_os_loadavg() callconv(.c) ?*PackedArray {
 }
 
 pub const AotAeadCtx = struct {
-    alg: u8, // 0=aes-256-gcm, 1=aes-128-gcm, 2=chacha20-poly1305
+    alg: u8, // 0=aes-256-gcm, 1=aes-128-gcm, 2=chacha20-poly1305, 3=aes-256-cbc, 4=aes-128-cbc, 5=aes-256-ctr, 6=aes-128-ctr
     is_decipher: bool,
     key: [32]u8 = @splat(0),
-    iv: [12]u8 = @splat(0),
+    iv: [16]u8 = @splat(0),
     tag: [16]u8 = @splat(0),
     has_tag: bool = false,
     auth_failed: bool = false,
@@ -8320,10 +8320,147 @@ pub export fn __home_rt_crypto_aead_update_str(ctx_opt: ?*AotAeadCtx, s_opt: ?*c
     return __home_rt_packed_arr_new(0);
 }
 
+fn ctrIncBe128(ctr: *[16]u8) void {
+    var i: usize = 16;
+    while (i > 0) {
+        i -= 1;
+        const sum = @addWithOverflow(ctr[i], 1);
+        ctr[i] = sum[0];
+        if (sum[1] == 0) break;
+    }
+}
+
 pub export fn __home_rt_crypto_aead_final(ctx_opt: ?*AotAeadCtx) callconv(.c) ?*PackedArray {
     const ctx = ctx_opt orelse return __home_rt_packed_arr_new(0);
     const in_bytes = ctx.buf.items;
     const aad_bytes = ctx.aad.items;
+    // AES-256-CBC (3) & AES-128-CBC (4) with PKCS#7 padding
+    if (ctx.alg == 3 or ctx.alg == 4) {
+        const is_128 = (ctx.alg == 4);
+        if (!ctx.is_decipher) {
+            const pad: usize = 16 - (in_bytes.len % 16);
+            const total = in_bytes.len + pad;
+            const out = std.heap.c_allocator.alloc(u8, total) catch return __home_rt_packed_arr_new(0);
+            defer std.heap.c_allocator.free(out);
+            var prev = ctx.iv;
+            var off: usize = 0;
+            if (is_128) {
+                var k16: [16]u8 = undefined;
+                @memcpy(&k16, ctx.key[0..16]);
+                const enc = std.crypto.core.aes.Aes128.initEnc(k16);
+                while (off < total) : (off += 16) {
+                    var blk: [16]u8 = undefined;
+                    for (0..16) |j| {
+                        const b: u8 = if (off + j < in_bytes.len) in_bytes[off + j] else @intCast(pad);
+                        blk[j] = b ^ prev[j];
+                    }
+                    var ct_blk: [16]u8 = undefined;
+                    enc.encrypt(&ct_blk, &blk);
+                    @memcpy(out[off .. off + 16], &ct_blk);
+                    prev = ct_blk;
+                }
+            } else {
+                const enc = std.crypto.core.aes.Aes256.initEnc(ctx.key);
+                while (off < total) : (off += 16) {
+                    var blk: [16]u8 = undefined;
+                    for (0..16) |j| {
+                        const b: u8 = if (off + j < in_bytes.len) in_bytes[off + j] else @intCast(pad);
+                        blk[j] = b ^ prev[j];
+                    }
+                    var ct_blk: [16]u8 = undefined;
+                    enc.encrypt(&ct_blk, &blk);
+                    @memcpy(out[off .. off + 16], &ct_blk);
+                    prev = ct_blk;
+                }
+            }
+            const arr = __home_rt_packed_arr_new(@intCast(@max(out.len, 1))) orelse return null;
+            for (out) |b| _ = __home_rt_packed_arr_push(arr, b);
+            return arr;
+        } else {
+            if (in_bytes.len == 0 or (in_bytes.len % 16) != 0) {
+                ctx.auth_failed = true;
+                return __home_rt_packed_arr_new(0);
+            }
+            const out = std.heap.c_allocator.alloc(u8, in_bytes.len) catch return __home_rt_packed_arr_new(0);
+            defer std.heap.c_allocator.free(out);
+            var prev = ctx.iv;
+            var off: usize = 0;
+            if (is_128) {
+                var k16: [16]u8 = undefined;
+                @memcpy(&k16, ctx.key[0..16]);
+                const dec = std.crypto.core.aes.Aes128.initDec(k16);
+                while (off < in_bytes.len) : (off += 16) {
+                    var ct_blk: [16]u8 = undefined;
+                    @memcpy(&ct_blk, in_bytes[off .. off + 16]);
+                    var pt_blk: [16]u8 = undefined;
+                    dec.decrypt(&pt_blk, &ct_blk);
+                    for (0..16) |j| out[off + j] = pt_blk[j] ^ prev[j];
+                    prev = ct_blk;
+                }
+            } else {
+                const dec = std.crypto.core.aes.Aes256.initDec(ctx.key);
+                while (off < in_bytes.len) : (off += 16) {
+                    var ct_blk: [16]u8 = undefined;
+                    @memcpy(&ct_blk, in_bytes[off .. off + 16]);
+                    var pt_blk: [16]u8 = undefined;
+                    dec.decrypt(&pt_blk, &ct_blk);
+                    for (0..16) |j| out[off + j] = pt_blk[j] ^ prev[j];
+                    prev = ct_blk;
+                }
+            }
+            const pad_b = out[out.len - 1];
+            if (pad_b == 0 or pad_b > 16 or pad_b > out.len) {
+                ctx.auth_failed = true;
+                return __home_rt_packed_arr_new(0);
+            }
+            const pad: usize = pad_b;
+            for (out[out.len - pad ..]) |b| {
+                if (b != pad_b) {
+                    ctx.auth_failed = true;
+                    return __home_rt_packed_arr_new(0);
+                }
+            }
+            const pt_len = out.len - pad;
+            const arr = __home_rt_packed_arr_new(@intCast(@max(pt_len, 1))) orelse return null;
+            for (out[0..pt_len]) |b| _ = __home_rt_packed_arr_push(arr, b);
+            return arr;
+        }
+    }
+    // AES-256-CTR (5) & AES-128-CTR (6) (encrypt and decrypt are identical keystream XOR)
+    if (ctx.alg == 5 or ctx.alg == 6) {
+        const out = std.heap.c_allocator.alloc(u8, in_bytes.len) catch return __home_rt_packed_arr_new(0);
+        defer std.heap.c_allocator.free(out);
+        var ctr = ctx.iv;
+        var off: usize = 0;
+        if (ctx.alg == 6) {
+            var k16: [16]u8 = undefined;
+            @memcpy(&k16, ctx.key[0..16]);
+            const enc = std.crypto.core.aes.Aes128.initEnc(k16);
+            while (off < in_bytes.len) {
+                var ks: [16]u8 = undefined;
+                enc.encrypt(&ks, &ctr);
+                ctrIncBe128(&ctr);
+                const chunk = @min(16, in_bytes.len - off);
+                for (0..chunk) |j| out[off + j] = in_bytes[off + j] ^ ks[j];
+                off += chunk;
+            }
+        } else {
+            const enc = std.crypto.core.aes.Aes256.initEnc(ctx.key);
+            while (off < in_bytes.len) {
+                var ks: [16]u8 = undefined;
+                enc.encrypt(&ks, &ctr);
+                ctrIncBe128(&ctr);
+                const chunk = @min(16, in_bytes.len - off);
+                for (0..chunk) |j| out[off + j] = in_bytes[off + j] ^ ks[j];
+                off += chunk;
+            }
+        }
+        const arr = __home_rt_packed_arr_new(@intCast(@max(out.len, 1))) orelse return null;
+        for (out) |b| _ = __home_rt_packed_arr_push(arr, b);
+        return arr;
+    }
+    var iv12: [12]u8 = undefined;
+    @memcpy(&iv12, ctx.iv[0..12]);
     const out = std.heap.c_allocator.alloc(u8, in_bytes.len) catch return __home_rt_packed_arr_new(0);
     defer std.heap.c_allocator.free(out);
     if (!ctx.is_decipher) {
@@ -8331,13 +8468,13 @@ pub export fn __home_rt_crypto_aead_final(ctx_opt: ?*AotAeadCtx) callconv(.c) ?*
             1 => {
                 var k16: [16]u8 = undefined;
                 @memcpy(&k16, ctx.key[0..16]);
-                std.crypto.aead.aes_gcm.Aes128Gcm.encrypt(out, &ctx.tag, in_bytes, aad_bytes, ctx.iv, k16);
+                std.crypto.aead.aes_gcm.Aes128Gcm.encrypt(out, &ctx.tag, in_bytes, aad_bytes, iv12, k16);
             },
             2 => {
-                std.crypto.aead.chacha_poly.ChaCha20Poly1305.encrypt(out, &ctx.tag, in_bytes, aad_bytes, ctx.iv, ctx.key);
+                std.crypto.aead.chacha_poly.ChaCha20Poly1305.encrypt(out, &ctx.tag, in_bytes, aad_bytes, iv12, ctx.key);
             },
             else => {
-                std.crypto.aead.aes_gcm.Aes256Gcm.encrypt(out, &ctx.tag, in_bytes, aad_bytes, ctx.iv, ctx.key);
+                std.crypto.aead.aes_gcm.Aes256Gcm.encrypt(out, &ctx.tag, in_bytes, aad_bytes, iv12, ctx.key);
             },
         }
         ctx.has_tag = true;
@@ -8350,15 +8487,15 @@ pub export fn __home_rt_crypto_aead_final(ctx_opt: ?*AotAeadCtx) callconv(.c) ?*
             1 => blk: {
                 var k16: [16]u8 = undefined;
                 @memcpy(&k16, ctx.key[0..16]);
-                std.crypto.aead.aes_gcm.Aes128Gcm.decrypt(out, in_bytes, ctx.tag, aad_bytes, ctx.iv, k16) catch break :blk false;
+                std.crypto.aead.aes_gcm.Aes128Gcm.decrypt(out, in_bytes, ctx.tag, aad_bytes, iv12, k16) catch break :blk false;
                 break :blk true;
             },
             2 => blk: {
-                std.crypto.aead.chacha_poly.ChaCha20Poly1305.decrypt(out, in_bytes, ctx.tag, aad_bytes, ctx.iv, ctx.key) catch break :blk false;
+                std.crypto.aead.chacha_poly.ChaCha20Poly1305.decrypt(out, in_bytes, ctx.tag, aad_bytes, iv12, ctx.key) catch break :blk false;
                 break :blk true;
             },
             else => blk: {
-                std.crypto.aead.aes_gcm.Aes256Gcm.decrypt(out, in_bytes, ctx.tag, aad_bytes, ctx.iv, ctx.key) catch break :blk false;
+                std.crypto.aead.aes_gcm.Aes256Gcm.decrypt(out, in_bytes, ctx.tag, aad_bytes, iv12, ctx.key) catch break :blk false;
                 break :blk true;
             },
         };
@@ -8382,6 +8519,113 @@ pub export fn __home_rt_crypto_aead_get_tag(ctx_opt: ?*const AotAeadCtx) callcon
 pub export fn __home_rt_crypto_aead_failed(ctx_opt: ?*const AotAeadCtx) callconv(.c) i64 {
     const ctx = ctx_opt orelse return 1;
     return if (ctx.auth_failed) 1 else 0;
+}
+
+pub const AotEd25519Key = struct {
+    kp: std.crypto.sign.Ed25519.KeyPair,
+};
+
+pub export fn __home_rt_crypto_ed25519_keygen() callconv(.c) ?*AotEd25519Key {
+    var seed: [32]u8 = undefined;
+    fillCsprngBytes(&seed);
+    const kp = std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed) catch return null;
+    const obj = std.heap.c_allocator.create(AotEd25519Key) catch return null;
+    obj.* = .{ .kp = kp };
+    return obj;
+}
+
+fn ed25519SignSlice(key_opt: ?*const AotEd25519Key, msg: []const u8) ?*PackedArray {
+    const k = key_opt orelse return __home_rt_packed_arr_new(0);
+    const sig = k.kp.sign(msg, null) catch return __home_rt_packed_arr_new(0);
+    const sb = sig.toBytes();
+    const arr = __home_rt_packed_arr_new(64) orelse return null;
+    for (sb) |b| _ = __home_rt_packed_arr_push(arr, b);
+    return arr;
+}
+
+pub export fn __home_rt_crypto_ed25519_sign_str(key_opt: ?*const AotEd25519Key, s_opt: ?*const SimpleStr) callconv(.c) ?*PackedArray {
+    const msg = if (s_opt) |s| s.slice() else "";
+    return ed25519SignSlice(key_opt, msg);
+}
+
+pub export fn __home_rt_crypto_ed25519_sign_buf(key_opt: ?*const AotEd25519Key, buf_opt: ?*const PackedArray) callconv(.c) ?*PackedArray {
+    const buf = buf_opt orelse return ed25519SignSlice(key_opt, "");
+    const n: usize = @intCast(buf.len);
+    if (n == 0) return ed25519SignSlice(key_opt, "");
+    const d = buf.data orelse return ed25519SignSlice(key_opt, "");
+    const tmp = std.heap.c_allocator.alloc(u8, n) catch return __home_rt_packed_arr_new(0);
+    defer std.heap.c_allocator.free(tmp);
+    for (0..n) |i| tmp[i] = @truncate(d[i]);
+    return ed25519SignSlice(key_opt, tmp);
+}
+
+fn ed25519VerifySlice(key_opt: ?*const AotEd25519Key, msg: []const u8, sig_opt: ?*const PackedArray) i64 {
+    const k = key_opt orelse return 0;
+    const sig_arr = sig_opt orelse return 0;
+    if (sig_arr.len != 64) return 0;
+    const sd = sig_arr.data orelse return 0;
+    var sb: [64]u8 = undefined;
+    for (0..64) |i| sb[i] = @truncate(sd[i]);
+    const sig = std.crypto.sign.Ed25519.Signature.fromBytes(sb);
+    sig.verify(msg, k.kp.public_key) catch return 0;
+    return 1;
+}
+
+pub export fn __home_rt_crypto_ed25519_verify_str(key_opt: ?*const AotEd25519Key, s_opt: ?*const SimpleStr, sig_opt: ?*const PackedArray) callconv(.c) i64 {
+    const msg = if (s_opt) |s| s.slice() else "";
+    return ed25519VerifySlice(key_opt, msg, sig_opt);
+}
+
+pub export fn __home_rt_crypto_ed25519_verify_buf(key_opt: ?*const AotEd25519Key, buf_opt: ?*const PackedArray, sig_opt: ?*const PackedArray) callconv(.c) i64 {
+    const buf = buf_opt orelse return ed25519VerifySlice(key_opt, "", sig_opt);
+    const n: usize = @intCast(buf.len);
+    if (n == 0) return ed25519VerifySlice(key_opt, "", sig_opt);
+    const d = buf.data orelse return ed25519VerifySlice(key_opt, "", sig_opt);
+    const tmp = std.heap.c_allocator.alloc(u8, n) catch return 0;
+    defer std.heap.c_allocator.free(tmp);
+    for (0..n) |i| tmp[i] = @truncate(d[i]);
+    return ed25519VerifySlice(key_opt, tmp, sig_opt);
+}
+
+pub export fn __home_rt_util_format(fmt_opt: ?*const SimpleStr, args_opt: ?*const PackedArray) callconv(.c) ?*SimpleStr {
+    const fmt_s = if (fmt_opt) |s| s.slice() else return __home_rt_str_from_lit("", 0);
+    const args_len: usize = if (args_opt) |a| @intCast(a.len) else 0;
+    const args_data = if (args_opt) |a| a.data else null;
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    defer out.deinit(std.heap.c_allocator);
+    var ai: usize = 0;
+    var i: usize = 0;
+    while (i < fmt_s.len) {
+        if (fmt_s[i] == '%' and i + 1 < fmt_s.len) {
+            const spec = fmt_s[i + 1];
+            if (spec == '%') {
+                out.append(std.heap.c_allocator, '%') catch {};
+                i += 2;
+                continue;
+            }
+            if ((spec == 's' or spec == 'd' or spec == 'i' or spec == 'f' or spec == 'j' or spec == 'o' or spec == 'O') and ai < args_len and args_data != null) {
+                const raw_ptr = args_data.?[ai];
+                ai += 1;
+                if (raw_ptr != 0) {
+                    const ps: *const SimpleStr = @ptrFromInt(raw_ptr);
+                    out.appendSlice(std.heap.c_allocator, ps.slice()) catch {};
+                }
+                i += 2;
+                continue;
+            }
+        }
+        out.append(std.heap.c_allocator, fmt_s[i]) catch {};
+        i += 1;
+    }
+    while (ai < args_len and args_data != null) : (ai += 1) {
+        out.append(std.heap.c_allocator, ' ') catch {};
+        const raw_ptr = args_data.?[ai];
+        if (raw_ptr != 0) {
+            const ps: *const SimpleStr = @ptrFromInt(raw_ptr);
+            out.appendSlice(std.heap.c_allocator, ps.slice()) catch {};
+        }
+    }
+    return strCopyNursery(out.items);
 }
 
 // ---- 29 Feature-Gated Modular Builtin Shim Entrypoints (#109, `feature_mask.BUILTIN_SHIMS`) ----
@@ -8765,4 +9009,35 @@ test "AOT runtime multi-alg crypto hash/hmac, randomInt, timingSafeEqual, Uint8A
     _ = __home_rt_crypto_aead_update_buf(badDec, ct256);
     _ = __home_rt_crypto_aead_final(badDec);
     try testing.expectEqual(@as(i64, 1), __home_rt_crypto_aead_failed(badDec));
+    // AES-256-CBC, AES-128-CBC, AES-256-CTR, AES-128-CTR, Ed25519, and util.format
+    const iv16 = __home_rt_u8_from_hex(__home_rt_str_from_lit("00112233445566778899aabbccddeeff", 32)).?;
+    const cbc256 = __home_rt_crypto_aead_new(3, 0, k32, iv16).?;
+    _ = __home_rt_crypto_aead_update_str(cbc256, __home_rt_str_from_lit("hello cbc mode!", 15));
+    const cbc256_ct = __home_rt_crypto_aead_final(cbc256).?;
+    try testing.expectEqualStrings("ca1e058d1e4db400bcd80fdc388e93e2", __home_rt_u8_to_hex(cbc256_ct).?.slice());
+    const cbc256_d = __home_rt_crypto_aead_new(3, 1, k32, iv16).?;
+    _ = __home_rt_crypto_aead_update_buf(cbc256_d, cbc256_ct);
+    try testing.expectEqualStrings("hello cbc mode!", __home_rt_utf8_decode(__home_rt_crypto_aead_final(cbc256_d)).?.slice());
+    const cbc128 = __home_rt_crypto_aead_new(4, 0, k16, iv16).?;
+    _ = __home_rt_crypto_aead_update_str(cbc128, __home_rt_str_from_lit("0123456789abcdef", 16));
+    const cbc128_ct = __home_rt_crypto_aead_final(cbc128).?;
+    try testing.expectEqualStrings("c85ddd42116e27b8e80df1f0c9d7edebef9c30d350b976c493a53abc02b0a551", __home_rt_u8_to_hex(cbc128_ct).?.slice());
+    const ctr256 = __home_rt_crypto_aead_new(5, 0, k32, iv16).?;
+    _ = __home_rt_crypto_aead_update_str(ctr256, __home_rt_str_from_lit("stream ctr payload 12345", 24));
+    const ctr256_ct = __home_rt_crypto_aead_final(ctr256).?;
+    try testing.expectEqualStrings("fdd6c5af300a65dc9e8e69e02a300ce6971baec37ec2b8ff", __home_rt_u8_to_hex(ctr256_ct).?.slice());
+    const ctr128 = __home_rt_crypto_aead_new(6, 0, k16, iv16).?;
+    _ = __home_rt_crypto_aead_update_str(ctr128, __home_rt_str_from_lit("ctr128", 6));
+    try testing.expectEqualStrings("0ab092e95843", __home_rt_u8_to_hex(__home_rt_crypto_aead_final(ctr128)).?.slice());
+    const edkp = __home_rt_crypto_ed25519_keygen().?;
+    const edsig = __home_rt_crypto_ed25519_sign_str(edkp, __home_rt_str_from_lit("sign me", 7)).?;
+    try testing.expectEqual(@as(u64, 64), edsig.len);
+    try testing.expectEqual(@as(i64, 1), __home_rt_crypto_ed25519_verify_str(edkp, __home_rt_str_from_lit("sign me", 7), edsig));
+    try testing.expectEqual(@as(i64, 0), __home_rt_crypto_ed25519_verify_str(edkp, __home_rt_str_from_lit("tampered", 8), edsig));
+    const uargs = __home_rt_packed_arr_new(4).?;
+    _ = __home_rt_packed_arr_push(uargs, @intFromPtr(__home_rt_str_from_lit("home", 4)));
+    _ = __home_rt_packed_arr_push(uargs, @intFromPtr(__home_rt_str_from_lit("42", 2)));
+    _ = __home_rt_packed_arr_push(uargs, @intFromPtr(__home_rt_str_from_lit("3.5", 3)));
+    _ = __home_rt_packed_arr_push(uargs, @intFromPtr(__home_rt_str_from_lit("extra", 5)));
+    try testing.expectEqualStrings("hi home n=42 f=3.5 % extra", __home_rt_util_format(__home_rt_str_from_lit("hi %s n=%d f=%f %%", 18), uargs).?.slice());
 }
