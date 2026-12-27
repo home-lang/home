@@ -7628,6 +7628,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           [Symbol.asyncIterator]() { return this; },
         };
       }
+      [Symbol.dispose]() { this.close(); }
+      [Symbol.asyncDispose]() { this.close(); return Promise.resolve(); }
     }
 
     function createInterface(input, output, completer, terminal) {
@@ -7636,18 +7638,36 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
     class PromisesInterface extends Interface {
       question(query, options) {
+        if (options !== undefined && options !== null && typeof options !== 'object') {
+          return Promise.reject(nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError));
+        }
+        const sig = options && options.signal;
+        if (sig !== undefined && (sig === null || typeof sig !== 'object' || typeof sig.aborted !== 'boolean' || typeof sig.addEventListener !== 'function')) {
+          return Promise.reject(nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.signal" property must be an instance of AbortSignal.', TypeError));
+        }
+        const makeRlAbort = (s) => {
+          const e = nodeErr('ABORT_ERR', 'The operation was aborted');
+          e.name = 'AbortError';
+          if (s && s.reason !== undefined) e.cause = s.reason;
+          return e;
+        };
         return new Promise((resolve, reject) => {
-          if (options && options.signal) {
-            if (options.signal.aborted) {
-              reject(options.signal.reason || nodeErr('ABORT_ERR', 'The operation was aborted'));
-              return;
-            }
-            options.signal.addEventListener('abort', () => {
-              this._questionCallback = null;
-              reject(options.signal.reason || nodeErr('ABORT_ERR', 'The operation was aborted'));
-            }, { once: true });
+          if (sig && sig.aborted) {
+            reject(makeRlAbort(sig));
+            return;
           }
-          super.question(query, options, (answer) => resolve(answer));
+          let onAbort = null;
+          if (sig) {
+            onAbort = () => {
+              this._questionCallback = null;
+              reject(makeRlAbort(sig));
+            };
+            sig.addEventListener('abort', onAbort, { once: true });
+          }
+          super.question(query, options, (answer) => {
+            if (sig && onAbort) sig.removeEventListener('abort', onAbort);
+            resolve(answer);
+          });
         });
       }
     }
@@ -23914,6 +23934,45 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         moveCursor(dx, dy, callback) {
           return builtins.readline.moveCursor(this, dx, dy, callback);
+        }
+        getColorDepth(env) {
+          const e = (env !== undefined && env !== null && typeof env === 'object') ? env : ((globalThis.process && globalThis.process.env) || {});
+          if (e.FORCE_COLOR !== undefined) {
+            const fc = String(e.FORCE_COLOR).trim().toLowerCase();
+            if (fc === '' || fc === '1' || fc === 'true') return 4;
+            if (fc === '2') return 8;
+            if (fc === '3') return 24;
+            if (fc === '0' || fc === 'false') return 1;
+            return 4;
+          }
+          if ((e.NODE_DISABLE_COLORS !== undefined && e.NODE_DISABLE_COLORS !== '') ||
+              (e.NO_COLOR !== undefined && e.NO_COLOR !== '')) {
+            return 1;
+          }
+          const term = String(e.TERM || '').toLowerCase();
+          if (term === 'dumb') return 1;
+          const ct = String(e.COLORTERM || '').toLowerCase();
+          if (ct === 'truecolor' || ct === '24bit') return 24;
+          if (term.includes('256color') || term.includes('256')) return 8;
+          if (e.TERM_PROGRAM === 'iTerm.app') return 24;
+          if (e.TERM_PROGRAM === 'Apple_Terminal') return 8;
+          if (/^(?:screen|xterm|vt100|vt220|rxvt|linux|cygwin)|color|ansi|tmux/i.test(term)) return 4;
+          if (e.CI) return 4;
+          return 1;
+        }
+        hasColors(count, env) {
+          if (env === undefined && (count === undefined || (typeof count === 'object' && count !== null))) {
+            env = count;
+            count = 16;
+          }
+          if (typeof count !== 'number') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "count" argument must be of type number.', TypeError);
+          }
+          if (!Number.isInteger(count) || count < 2) {
+            throw nodeErr('ERR_OUT_OF_RANGE', `The value of "count" is out of range. It must be >= 2. Received ${count}`, RangeError);
+          }
+          const depth = this.getColorDepth(env);
+          return count <= Math.pow(2, depth);
         }
       }
       if (typeof OrigWriteStream === 'function') {
