@@ -2946,7 +2946,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (this._sockOnClose) { sock.removeListener('close', this._sockOnClose); this._sockOnClose = null; }
       if (this._onSockTimeout && this._sockTimeoutAttached) { sock.removeListener('timeout', this._onSockTimeout); this._sockTimeoutAttached = false; }
       if (sock._httpMessage === this) sock._httpMessage = null;
-      if (this.writableFinished && res && res.readableEnded) {
+      if ((this.writableFinished || this.writableEnded) && res && res.readableEnded) {
         this._completedCleanly = true;
         this.destroyed = true;
       }
@@ -3207,7 +3207,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           res._asyncId = this._asyncId;
           res._asyncTriggerId = this._asyncTriggerId;
           res._beforeEndEmit = () => {
-            if (this.writableFinished) {
+            if (this.writableFinished || this.writableEnded) {
               this._completedCleanly = true;
               this.destroyed = true;
             }
@@ -3433,9 +3433,11 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         tail += '\r\n';
         this._writeRaw(tail);
       }
-      this.writableFinished = true;
       this.finished = true;
-      queueMicrotask(() => this.emit('finish'));
+      queueMicrotask(() => {
+        this.writableFinished = true;
+        this.emit('finish');
+      });
       return this;
     }
 

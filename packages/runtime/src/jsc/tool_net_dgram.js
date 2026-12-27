@@ -1296,13 +1296,35 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
 
     get timeout() { return this._timeoutMs > 0 ? this._timeoutMs : undefined; }
     setTimeout(msecs, cb) {
-      if (msecs !== undefined && typeof msecs !== 'number') {
+      if (typeof msecs !== 'number') {
         throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "msecs" argument must be of type number.${fmtNetReceived(msecs)}`, TypeError);
       }
-      this._timeoutMs = Number(msecs) || 0;
+      if (!Number.isFinite(msecs) || msecs < 0) {
+        throw makeNodeError('ERR_OUT_OF_RANGE', `The value of "msecs" is out of range. It must be a non-negative finite number. Received ${msecs}`, RangeError);
+      }
+      if (cb !== undefined && typeof cb !== 'function') {
+        throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function.${fmtNetReceived(cb)}`, TypeError);
+      }
+      if (this._destroyed) return this;
+      this._timeoutMs = msecs;
       if (typeof cb === 'function') this.once('timeout', cb);
       this._resetTimeout();
       return this;
+    }
+
+    setTypeOfService(value) {
+      if (typeof value !== 'number' || Number.isNaN(value)) {
+        throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "value" argument must be of type number.${fmtNetReceived(value)}`, TypeError);
+      }
+      if (!Number.isInteger(value) || value < 0 || value > 255) {
+        throw makeNodeError('ERR_OUT_OF_RANGE', `The value of "value" is out of range. It must be >= 0 and <= 255. Received ${value}`, RangeError);
+      }
+      this._tos = value & 0xff;
+      return this;
+    }
+
+    getTypeOfService() {
+      return typeof this._tos === 'number' ? this._tos : 0;
     }
 
     setNoDelay(noDelay = true) {
