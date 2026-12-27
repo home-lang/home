@@ -2331,6 +2331,24 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         pathname, path: pathOut, href: hrefOut,
       });
     }
+    const noSlashSchemeMatch = !schemeMatch && /^([a-zA-Z][a-zA-Z0-9+.-]*):(\/(?!\/).*)$/.exec(urlStr);
+    if (noSlashSchemeMatch && /^(?:http|https|ws|wss|ftp|gopher|file)$/i.test(noSlashSchemeMatch[1])) {
+      const proto = noSlashSchemeMatch[1].toLowerCase() + ':';
+      const tail = escapeLegacyUrlPart(noSlashSchemeMatch[2]);
+      const hIdx = tail.indexOf('#');
+      const beforeHash = hIdx === -1 ? tail : tail.slice(0, hIdx);
+      const hash = hIdx === -1 ? null : tail.slice(hIdx);
+      const qIdx = beforeHash.indexOf('?');
+      const pathname = (qIdx === -1 ? beforeHash : beforeHash.slice(0, qIdx)) || null;
+      const search = qIdx === -1 ? null : beforeHash.slice(qIdx);
+      const queryRaw = search ? search.slice(1) : null;
+      const pathOut = pathname === null && search === null ? null : (pathname || '') + (search || '');
+      return wrapUrlObj({
+        protocol: proto, slashes: null, auth: null, host: null, port: null, hostname: null,
+        hash, search, query: parseQueryString ? qsParse(queryRaw || '') : queryRaw,
+        pathname, path: pathOut, href: proto + tail,
+      });
+    }
     const URLCtor = urlApi.URL || globalThis.URL;
     let parsed;
     try {
@@ -2405,6 +2423,24 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     if (urlObj === null || typeof urlObj !== 'object') {
       argError('ERR_INVALID_ARG_TYPE', 'The "urlObject" argument must be one of type Object or string.' + formatReceivedType(urlObj));
     }
+    const noSlashSchemeMatch = !schemeMatch && /^([a-zA-Z][a-zA-Z0-9+.-]*):(\/(?!\/).*)$/.exec(urlStr);
+    if (noSlashSchemeMatch && /^(?:http|https|ws|wss|ftp|gopher|file)$/i.test(noSlashSchemeMatch[1])) {
+      const proto = noSlashSchemeMatch[1].toLowerCase() + ':';
+      const tail = escapeLegacyUrlPart(noSlashSchemeMatch[2]);
+      const hIdx = tail.indexOf('#');
+      const beforeHash = hIdx === -1 ? tail : tail.slice(0, hIdx);
+      const hash = hIdx === -1 ? null : tail.slice(hIdx);
+      const qIdx = beforeHash.indexOf('?');
+      const pathname = (qIdx === -1 ? beforeHash : beforeHash.slice(0, qIdx)) || null;
+      const search = qIdx === -1 ? null : beforeHash.slice(qIdx);
+      const queryRaw = search ? search.slice(1) : null;
+      const pathOut = pathname === null && search === null ? null : (pathname || '') + (search || '');
+      return wrapUrlObj({
+        protocol: proto, slashes: null, auth: null, host: null, port: null, hostname: null,
+        hash, search, query: parseQueryString ? qsParse(queryRaw || '') : queryRaw,
+        pathname, path: pathOut, href: proto + tail,
+      });
+    }
     const URLCtor = urlApi.URL || globalThis.URL;
     if (URLCtor && urlObj instanceof URLCtor) {
       if (options !== undefined && (options === null || typeof options !== 'object')) {
@@ -2457,6 +2493,24 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   urlApi.resolve = function resolveUrl(from, to) {
     if (typeof from !== 'string') argError('ERR_INVALID_ARG_TYPE', 'The "from" argument must be of type string.');
     if (typeof to !== 'string') argError('ERR_INVALID_ARG_TYPE', 'The "to" argument must be of type string.');
+    const noSlashSchemeMatch = !schemeMatch && /^([a-zA-Z][a-zA-Z0-9+.-]*):(\/(?!\/).*)$/.exec(urlStr);
+    if (noSlashSchemeMatch && /^(?:http|https|ws|wss|ftp|gopher|file)$/i.test(noSlashSchemeMatch[1])) {
+      const proto = noSlashSchemeMatch[1].toLowerCase() + ':';
+      const tail = escapeLegacyUrlPart(noSlashSchemeMatch[2]);
+      const hIdx = tail.indexOf('#');
+      const beforeHash = hIdx === -1 ? tail : tail.slice(0, hIdx);
+      const hash = hIdx === -1 ? null : tail.slice(hIdx);
+      const qIdx = beforeHash.indexOf('?');
+      const pathname = (qIdx === -1 ? beforeHash : beforeHash.slice(0, qIdx)) || null;
+      const search = qIdx === -1 ? null : beforeHash.slice(qIdx);
+      const queryRaw = search ? search.slice(1) : null;
+      const pathOut = pathname === null && search === null ? null : (pathname || '') + (search || '');
+      return wrapUrlObj({
+        protocol: proto, slashes: null, auth: null, host: null, port: null, hostname: null,
+        hash, search, query: parseQueryString ? qsParse(queryRaw || '') : queryRaw,
+        pathname, path: pathOut, href: proto + tail,
+      });
+    }
     const URLCtor = urlApi.URL || globalThis.URL;
     if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(from)) {
       return new URLCtor(to, from).href;
@@ -3452,7 +3506,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           const ivLen = spec ? (spec.ivLen || 16) : 16;
           const keyLen = spec ? spec.keyLen : 16;
           const iv = cryptoApi.randomBytes(ivLen);
-          const passBuf = Buffer.isBuffer(opts.passphrase) ? opts.passphrase : Buffer.from(String(opts.passphrase), 'utf8');
+          const passBuf = Buffer.isBuffer(opts.passphrase) ? opts.passphrase : (ArrayBuffer.isView(opts.passphrase) ? Buffer.from(opts.passphrase.buffer, opts.passphrase.byteOffset, opts.passphrase.byteLength) : (opts.passphrase instanceof ArrayBuffer ? Buffer.from(opts.passphrase) : Buffer.from(String(opts.passphrase), 'utf8')));
           const salt = iv.subarray(0, Math.min(8, iv.length));
           let derived = Buffer.alloc(0);
           let prev = Buffer.alloc(0);
@@ -5349,7 +5403,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           const ivLen = spec ? (spec.ivLen || 16) : 16;
           const keyLen = spec ? spec.keyLen : 16;
           const iv = cryptoApi.randomBytes(ivLen);
-          const passBuf = Buffer.isBuffer(opts.passphrase) ? opts.passphrase : Buffer.from(String(opts.passphrase), 'utf8');
+          const passBuf = Buffer.isBuffer(opts.passphrase) ? opts.passphrase : (ArrayBuffer.isView(opts.passphrase) ? Buffer.from(opts.passphrase.buffer, opts.passphrase.byteOffset, opts.passphrase.byteLength) : (opts.passphrase instanceof ArrayBuffer ? Buffer.from(opts.passphrase) : Buffer.from(String(opts.passphrase), 'utf8')));
           const salt = iv.subarray(0, Math.min(8, iv.length));
           let derived = Buffer.alloc(0);
           let prev = Buffer.alloc(0);
@@ -5653,7 +5707,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           const iv = Buffer.from(dekMatch[2], 'hex');
           const spec = CIPHER_SPECS[cipherName];
           const keyLen = spec ? spec.keyLen : 16;
-          const passBuf = Buffer.isBuffer(passphrase) ? passphrase : Buffer.from(String(passphrase), 'utf8');
+          const passBuf = Buffer.isBuffer(passphrase) ? passphrase : (ArrayBuffer.isView(passphrase) ? Buffer.from(passphrase.buffer, passphrase.byteOffset, passphrase.byteLength) : (passphrase instanceof ArrayBuffer ? Buffer.from(passphrase) : Buffer.from(String(passphrase), 'utf8')));
           const salt = iv.subarray(0, Math.min(8, iv.length));
           let derived = Buffer.alloc(0);
           let prev = Buffer.alloc(0);
@@ -5766,7 +5820,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           const iv = Buffer.from(dekMatch[2], 'hex');
           const spec = CIPHER_SPECS[cipherName];
           const keyLen = spec ? spec.keyLen : 16;
-          const passBuf = Buffer.isBuffer(passphrase) ? passphrase : Buffer.from(String(passphrase), 'utf8');
+          const passBuf = Buffer.isBuffer(passphrase) ? passphrase : (ArrayBuffer.isView(passphrase) ? Buffer.from(passphrase.buffer, passphrase.byteOffset, passphrase.byteLength) : (passphrase instanceof ArrayBuffer ? Buffer.from(passphrase) : Buffer.from(String(passphrase), 'utf8')));
           const salt = iv.subarray(0, Math.min(8, iv.length));
           let derived = Buffer.alloc(0);
           let prev = Buffer.alloc(0);

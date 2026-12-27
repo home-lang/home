@@ -795,7 +795,7 @@ globalThis.__home_tool_inspect_factory = function(deps) {
       if (fn) {
         const customOpts = Object.assign({}, opts, {
           depth: maxDepth === Infinity ? null : maxDepth,
-          stylize(text, styleType) { return bunStylize(StringCtor(text), styleType, colors); },
+          stylize(text, styleType) { return utilStylize(StringCtor(text), styleType, { colors }); },
         });
         const res = fn.call(val, maxDepth - depth, customOpts, utilInspect);
         if (typeof res === 'string') return res;

@@ -3093,7 +3093,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const origReadFile = fs.readFile;
       fs.readFile = preserveProps(function readFile(p, opts, cb) {
         if (typeof opts === 'function') { cb = opts; opts = undefined; }
-        if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "cb" argument must be of type function.', TypeError);
+        if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
         const { enc, signal, flag, rest } = extractReadEncoding(opts);
         if (signal && signal.aborted) {
           queueMicrotask(() => cb(makeFsAbortError(signal)));
@@ -3190,7 +3190,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const orig = fs[name];
         fs[name] = preserveProps(function(p, data, opts, cb) {
           if (typeof opts === 'function') { cb = opts; opts = undefined; }
-          if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "cb" argument must be of type function.', TypeError);
+          if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
           const w = cleanWriteArgs(data, opts);
           if (w.signal && w.signal.aborted) {
             queueMicrotask(() => cb(makeFsAbortError(w.signal)));
@@ -4013,7 +4013,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       fs.cp = function cp(src, dest, optsOrCb, maybeCb) {
         const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
         const opts = typeof optsOrCb === 'function' ? undefined : optsOrCb;
-        if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+        if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "cb" argument must be of type function.', TypeError);
         const s = toPath(src);
         const d = toPath(dest);
         if (fs.promises && typeof fs.promises.cp === 'function') {
@@ -6516,7 +6516,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const opts = typeof optsOrCb === 'function' ? undefined : optsOrCb;
         if (typeof cb !== 'function') {
           const rec = cb === undefined ? 'undefined' : (cb === null ? 'null' : `type ${typeof cb} (${String(cb)})`);
-          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function. Received ${rec}`, TypeError);
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "cb" argument must be of type function. Received ${rec}`, TypeError);
         }
         const s0 = toCpPath(src, 'src');
         const d0 = toCpPath(dest, 'dest');
@@ -22851,6 +22851,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }
         }
         this.ciphers = (opts.ciphers !== undefined && opts.ciphers !== null) ? opts.ciphers : 'TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256';
+        this._explicitCiphers = opts.ciphers !== undefined && opts.ciphers !== null && opts.ciphers !== '';
         if (typeof this.ciphers === 'string' && this.ciphers.trim().length > 0) {
           const TLS13_SUITES = new Set([
             'TLS_AES_256_GCM_SHA384',
@@ -23447,8 +23448,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const srvFin = (clientMeta && clientMeta.serverFinished) || Buffer.alloc(12, 0xaa);
           const cliFin = (clientMeta && clientMeta.clientFinished) || Buffer.alloc(12, 0xbb);
           const negProto = (clientMeta && clientMeta.protocol) || activeCtx.maxVersion;
+          const negCipher = (clientMeta && clientMeta.cipher) || 'TLS_AES_256_GCM_SHA384';
           rawSock.getProtocol = () => (rawSock.destroyed || rawSock._closed) ? null : negProto;
-          rawSock.getCipher = () => ({ name: 'TLS_AES_256_GCM_SHA384', version: negProto });
+          rawSock.getCipher = () => ({ name: negCipher, standardName: negCipher, version: negProto });
           rawSock.getCertificate = () => (activeCtx && activeCtx.cert && activeCtx.cert.length > 0 ? extractCertInfo(activeCtx.cert[0]) : {});
           rawSock.getX509Certificate = () => (activeCtx ? extractX509Chain(activeCtx.cert) : undefined);
           rawSock.getPeerCertificate = () => (clientMeta && clientMeta.cert && clientMeta.cert.length > 0 ? extractCertInfo(clientMeta.cert[0]) : {});
@@ -23686,6 +23688,60 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return errSock;
       }
       const negProto = cMaxR <= sMaxR ? sc.maxVersion : srvMax;
+      const DEFAULT_TLS13_CIPHERS = ['TLS_AES_256_GCM_SHA384', 'TLS_CHACHA20_POLY1305_SHA256', 'TLS_AES_128_GCM_SHA256'];
+      const DEFAULT_TLS12_CIPHERS = ['ECDHE-RSA-AES256-GCM-SHA384', 'ECDHE-ECDSA-AES256-GCM-SHA384', 'ECDHE-RSA-AES128-GCM-SHA256', 'ECDHE-ECDSA-AES128-GCM-SHA256', 'AES256-GCM-SHA384', 'AES128-GCM-SHA256', 'AES256-SHA256', 'AES128-SHA256', 'AES256-SHA', 'AES128-SHA'];
+      const parseCipherSuiteList = (spec, isDefault) => {
+        if (!spec || typeof spec !== 'string' || spec.trim() === '' || isDefault) {
+          return { tls13: DEFAULT_TLS13_CIPHERS.slice(), tls12: DEFAULT_TLS12_CIPHERS.slice() };
+        }
+        const parts = spec.split(/[:,\s]+/).filter(Boolean);
+        const pos13 = [], pos12 = [], excl = new Set();
+        let hasGeneric = false;
+        for (let i = 0; i < parts.length; i++) {
+          const p = parts[i];
+          if (p[0] === '!' || p[0] === '-') { excl.add(p.slice(1)); continue; }
+          const tok = p[0] === '+' ? p.slice(1) : p;
+          if (!tok || tok.startsWith('@SECLEVEL=')) continue;
+          if (tok.startsWith('TLS_')) pos13.push(tok);
+          else if (/^(?:DEFAULT|HIGH|ALL|MEDIUM|LOW)(?:@|$)/i.test(tok)) hasGeneric = true;
+          else pos12.push(tok);
+        }
+        const tls13 = (pos13.length > 0 ? pos13 : DEFAULT_TLS13_CIPHERS).filter((c) => !excl.has(c));
+        const tls12 = (pos12.length > 0 ? (hasGeneric ? pos12.concat(DEFAULT_TLS12_CIPHERS) : pos12) : DEFAULT_TLS12_CIPHERS).filter((c) => !excl.has(c));
+        return { tls13, tls12 };
+      };
+      let negCipher = 'TLS_AES_256_GCM_SHA384';
+      if (peerMeta) {
+        const srvCtx = peerMeta.secureContext;
+        const cExplicit = opts.ciphers !== undefined && opts.ciphers !== null && opts.ciphers !== '';
+        const sExplicit = Boolean(srvCtx && srvCtx._explicitCiphers);
+        const cList = parseCipherSuiteList(cExplicit ? sc.ciphers : '', !cExplicit);
+        const sList = parseCipherSuiteList(sExplicit ? srvCtx.ciphers : '', !sExplicit);
+        let shared = null;
+        if (negProto === 'TLSv1.3') {
+          const s13 = new Set(sList.tls13);
+          for (let i = 0; i < cList.tls13.length; i++) {
+            if (s13.has(cList.tls13[i])) { shared = cList.tls13[i]; break; }
+          }
+        }
+        if (!shared && negProto !== 'TLSv1.3') {
+          const s12 = new Set(sList.tls12);
+          for (let i = 0; i < cList.tls12.length; i++) {
+            if (s12.has(cList.tls12[i])) { shared = cList.tls12[i]; break; }
+          }
+        }
+        if (!shared && (cExplicit || sExplicit)) {
+          const cliErr = nodeErr('ERR_SSL_SSL/TLS_ALERT_HANDSHAKE_FAILURE', 'SSL routines::ssl/tls alert handshake failure');
+          const srvErr = nodeErr('ERR_SSL_NO_SHARED_CIPHER', 'SSL routines::no shared cipher');
+          const errSock = new TLSSocket(null, { secureContext: sc, authorized: false, servername: opts.servername || opts.host || null });
+          if (peerMeta.server && typeof peerMeta.server.emit === 'function') {
+            queueMicrotask(() => peerMeta.server.emit('tlsClientError', srvErr, errSock));
+          }
+          queueMicrotask(() => { if (!errSock.destroyed) errSock.destroy(cliErr); });
+          return errSock;
+        }
+        if (shared) negCipher = shared;
+      }
       if (tlsKeylogFile && peerMeta) {
         const randHex = (builtins.crypto && typeof builtins.crypto.randomBytes === 'function' ? builtins.crypto.randomBytes(32) : Buffer.alloc(32, 0x42)).toString('hex');
         const secHex = (builtins.crypto && typeof builtins.crypto.randomBytes === 'function' ? builtins.crypto.randomBytes(48) : Buffer.alloc(48, 0x24)).toString('hex');
@@ -23754,6 +23810,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           alpn: clientAlpn,
           negotiatedAlpn,
           protocol: negProto,
+          cipher: negCipher,
           clientFinished,
           serverFinished,
         };
@@ -23827,7 +23884,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       sock._renegDisabled = false;
       sock._clientMeta = clientMetaObj;
       sock.getProtocol = () => (sock.destroyed || sock._closed) ? null : negProto;
-      sock.getCipher = () => ({ name: 'TLS_AES_256_GCM_SHA384', standardName: 'TLS_AES_256_GCM_SHA384', version: negProto });
+      sock.getCipher = () => ({ name: negCipher, standardName: negCipher, version: negProto });
       sock.getCertificate = () => (sc && sc.cert && sc.cert.length > 0 ? extractCertInfo(sc.cert[0]) : {});
       sock.getX509Certificate = () => (sc ? extractX509Chain(sc.cert) : undefined);
       sock.getPeerCertificate = (detailed) => {
@@ -25431,8 +25488,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
         if (this._endRequested && !this.destroyed) {
           const err = nodeErr('ERR_STREAM_WRITE_AFTER_END', 'write after end');
-          if (typeof cb === 'function') queueMicrotask(() => cb(err));
-          else queueMicrotask(() => this.emit('error', err));
+          const sched = typeof setImmediate === 'function' ? setImmediate : queueMicrotask;
+          if (typeof cb === 'function') sched(() => cb(err));
+          else sched(() => this.emit('error', err));
           return false;
         }
         if (this.destroyed || this.closed) {
