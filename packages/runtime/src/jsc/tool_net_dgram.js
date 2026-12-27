@@ -2126,16 +2126,6 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         targetAddr = '';
       }
 
-      if (!this._bound) {
-        const bres = parseJson(native.udpBind(this._fd, this._family === 6 ? '::' : '0.0.0.0', 0, this._family, this._dgramReuseAddr));
-        if (bres && !bres.errno) {
-          this._bound = true;
-          this._address = { address: bres.address, family: bres.family, port: bres.port };
-          this._ensureRegistered();
-          queueMicrotask(() => { if (!this._closed) this.emit('listening'); });
-        }
-      }
-
       const handle = this[kDgramStateSymbol] && this[kDgramStateSymbol].handle;
       const reportSendErr = (err) => {
         if (typeof callback === 'function') queueMicrotask(() => callback(err));
@@ -2145,6 +2135,15 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         if (this._closed || this._fd < 0) {
           reportSendErr(makeNodeError('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running'));
           return;
+        }
+        if (!this._bound) {
+          const bres = parseJson(native.udpBind(this._fd, this._family === 6 ? '::' : '0.0.0.0', 0, this._family, this._dgramReuseAddr));
+          if (bres && !bres.errno) {
+            this._bound = true;
+            this._address = { address: bres.address, family: bres.family, port: bres.port };
+            this._ensureRegistered();
+            queueMicrotask(() => { if (!this._closed) this.emit('listening'); });
+          }
         }
         let n;
         try {
