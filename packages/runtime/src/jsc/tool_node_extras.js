@@ -7651,7 +7651,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       terminate() {
         this._terminated = true;
         if (this._child && typeof this._child.kill === 'function') {
-          try { this._child.kill(); } catch {}
+          try { this._child.kill('SIGKILL'); } catch {}
         }
         return Promise.resolve(this._exitCode ?? 1);
       }
