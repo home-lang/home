@@ -23304,6 +23304,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.minVersion = minVersion;
         this.maxVersion = maxVersion;
         this.secureProtocol = opts.secureProtocol || null;
+        this.context = this;
         this.ca = clonePemList(opts.ca, 'ca');
         this.cert = clonePemList(opts.cert, 'cert');
         this.key = clonePemList(opts.key, 'key');
@@ -23898,6 +23899,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._tlsOptions = opts;
         this._sniContexts = [];
         this._pendingClientMeta = [];
+        this.cert = opts.cert;
+        this.key = opts.key;
+        this.ca = opts.ca;
+        this.ciphers = opts.ciphers;
         this.secureContext = opts.secureContext instanceof SecureContext ? opts.secureContext : createSecureContext(opts);
         this._ticketKeys = opts.ticketKeys
           ? Buffer.from(opts.ticketKeys.buffer, opts.ticketKeys.byteOffset, opts.ticketKeys.byteLength)
@@ -24095,6 +24100,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       setSecureContext(opts = {}) {
         this.secureContext = createSecureContext(opts);
+        this.cert = opts.cert;
+        this.key = opts.key;
+        this.ca = opts.ca;
+        this.ciphers = opts.ciphers;
         if (opts.ALPNProtocols !== undefined) this._alpnProtocols = parseAlpnProtocols(opts.ALPNProtocols);
         if (typeof this._registerTlsPort === 'function') this._registerTlsPort();
       }
@@ -24501,12 +24510,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             for (let i = 0; i < waiters.length; i++) waiters[i]();
           }
         };
+        const effectiveSniName = opts.servername || (opts.host && typeof netBase.isIP === 'function' && netBase.isIP(opts.host) === 0 ? opts.host : '');
         try {
-          peerMeta.sniCallback(opts.servername || '', handleSniResult);
+          peerMeta.sniCallback(effectiveSniName, handleSniResult);
         } catch (err) {
           handleSniResult(err);
         }
         inSniSync = false;
+        if (!sniFailedErr && sniSelectedCtx && sniSelectedCtx.cert && sniSelectedCtx.cert.length > 0) {
+          selectedPeerCerts = selectTlsCertsForCipher(sniSelectedCtx.cert, opts.ciphers);
+          peerCert = extractCertInfo(selectedPeerCerts[0]);
+        }
         if (sniFailedErr) {
           const errSock = makeErrTlsSock(Object.assign({}, opts, { secureContext: sc, authorized: false }));
           const cliErr = new Error('Client network socket disconnected before secure TLS connection was established');
@@ -26113,6 +26127,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         };
       }
       respond(headers = {}, opts = {}) {
+        if (this._headerCompError) return;
         if (this.destroyed || this.closed) throw nodeErr('ERR_HTTP2_INVALID_STREAM', 'The stream has been destroyed');
         if (this.headersSent) throw nodeErr('ERR_HTTP2_HEADERS_SENT', 'Response has already been initiated.');
         if (failWithNghttpHook(this, 'respond')) return;
@@ -26688,13 +26703,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.sentInfoHeaders.push(validated);
         const hdrBlock = encodeHeaderBlock(validated);
         if (hdrBlock.length > 65536) {
-          this.closed = true;
-          this.destroyed = true;
-          this.session._streams.delete(this.id);
+          this._headerCompError = true;
           const sessErr = nodeErr('ERR_HTTP2_SESSION_ERROR', 'Session closed with error code 9');
           const sess = this.session;
           sess.goaway(HTTP2_CONSTANTS.NGHTTP2_COMPRESSION_ERROR, this.id, Buffer.from('__H2_HEADER_COMP_ERR__'));
           queueMicrotask(() => {
+            this.closed = true;
+            this.destroyed = true;
+            sess._streams.delete(this.id);
             if (sess._server && typeof sess._server.emit === 'function') {
               sess._server.emit('sessionError', sessErr, sess);
             }

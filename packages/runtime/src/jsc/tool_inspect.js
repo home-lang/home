@@ -1347,11 +1347,11 @@ globalThis.__home_tool_inspect_factory = function(deps) {
     if (isPromiseValue(val)) {
       const pState = val[Symbol.for('home.promiseInspectState')];
       if (pState && pState.status === 'fulfilled') {
-        const inner = formatUtilValue(pState.value, depth - 1, indent, opts, seen);
+        const inner = utilInspectInternal(pState.value, opts, depth + 1, seen, circSet, circIds);
         return `Promise { ${inner} }`;
       }
       if (pState && pState.status === 'rejected') {
-        const inner = formatUtilValue(pState.reason, depth - 1, indent, opts, seen);
+        const inner = utilInspectInternal(pState.reason, opts, depth + 1, seen, circSet, circIds);
         return `Promise { <rejected> ${inner} }`;
       }
       return 'Promise { <pending> }';
