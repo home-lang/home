@@ -1416,6 +1416,12 @@ fn collectAmbientModules(
                         const first_value = values.items.len;
                         const first_type = types.items.len;
                         try appendNamespaceValueRoute(gpa, arena, builder, supported, key.source, sources[key.source], key.node, host.path, name.*, null, null, values);
+                        // Names alone do not model a namespace. Without one
+                        // declared member it is unmodeled as a whole.
+                        const has_declared_member = for (values.items[first_value..]) |route| {
+                            if (route.declaration != null or route.enum_members != null) break true;
+                        } else false;
+                        if (!has_declared_member) values.shrinkRetainingCapacity(first_value);
                         try appendNamespaceTypeRoute(gpa, arena, builder, supported, key.source, sources[key.source], key.node, host.path, name.*, types);
                         for (values.items[first_value..]) |*route| route.ambient_module_name = specifier;
                         for (types.items[first_type..]) |*route| route.ambient_module_name = specifier;
