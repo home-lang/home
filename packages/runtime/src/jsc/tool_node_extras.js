@@ -2017,7 +2017,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     const isSlashProto = /^(?:http|https|ws|wss|ftp|gopher|file):$/i.test(proto);
     const slashes = urlObj.slashes || (isSlashProto && (urlObj.host !== undefined && urlObj.host !== null || urlObj.hostname !== undefined && urlObj.hostname !== null)) ? '//' : '';
     const auth = urlObj.auth ? encodeURIComponent(String(urlObj.auth)).replace(/%3A/i, ':') + '@' : '';
-    const host = urlObj.host || (urlObj.hostname ? urlObj.hostname + (urlObj.port ? ':' + urlObj.port : '') : '');
+    let fmtHostname = urlObj.hostname || '';
+    if (fmtHostname.includes(':') && !fmtHostname.startsWith('[')) fmtHostname = `[${fmtHostname}]`;
+    const host = urlObj.host || (fmtHostname ? fmtHostname + (urlObj.port ? ':' + urlObj.port : '') : '');
     let pathname = urlObj.pathname || '';
     if (pathname && pathname[0] !== '/' && (host || slashes)) pathname = '/' + pathname;
     const search = urlObj.search ? (urlObj.search.startsWith('?') ? urlObj.search : '?' + urlObj.search)

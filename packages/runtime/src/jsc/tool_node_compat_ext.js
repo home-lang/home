@@ -2616,6 +2616,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof string !== 'string') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "string" argument must be of type string.${fmtReceived(string)}`, TypeError);
         }
+        let effOff = 0;
+        let effLen = this.length;
+        let effEnc = 'utf8';
         if (offset !== undefined && typeof offset !== 'string') {
           if (typeof offset !== 'number') {
             throw nodeErr('ERR_INVALID_ARG_TYPE', `The "offset" argument must be of type number.${fmtReceived(offset)}`, TypeError);
@@ -2623,6 +2626,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (!Number.isInteger(offset) || offset < 0 || offset > this.length) {
             throw nodeErr('ERR_OUT_OF_RANGE', `The value of "offset" is out of range. It must be >= 0 and <= ${this.length}. Received ${offset}`, RangeError);
           }
+          effOff = offset;
+          effLen = this.length - effOff;
           if (length !== undefined && typeof length !== 'string') {
             if (typeof length !== 'number') {
               throw nodeErr('ERR_INVALID_ARG_TYPE', `The "length" argument must be of type number.${fmtReceived(length)}`, TypeError);
@@ -2630,7 +2635,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             if (!Number.isInteger(length) || length < 0 || length > this.length) {
               throw nodeErr('ERR_OUT_OF_RANGE', `The value of "length" is out of range. It must be >= 0 and <= ${this.length}. Received ${length}`, RangeError);
             }
+            effLen = Math.min(length, this.length - effOff);
+            if (typeof encoding === 'string') effEnc = encoding;
+          } else if (typeof length === 'string') {
+            effEnc = length;
           }
+        } else if (typeof offset === 'string') {
+          effEnc = offset;
+        }
+        const encLow = effEnc.toLowerCase();
+        if (encLow === 'ucs2' || encLow === 'ucs-2' || encLow === 'utf16le' || encLow === 'utf-16le') {
+          const evenLen = effLen & ~1;
+          if (evenLen < 2) return 0;
+          return origBufWrite.call(this, string, effOff, evenLen, effEnc);
         }
         return origBufWrite.apply(this, arguments);
       };
@@ -22217,7 +22234,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (this.cert.length === 1 && this.key.length === 1 && builtins.crypto && typeof builtins.crypto.createPublicKey === 'function') {
           try {
             const keyPub = builtins.crypto.createPublicKey(this.key[0]);
-            const certPub = builtins.crypto.createPublicKey(this.cert[0]);
+            const certPub = typeof builtins.crypto.X509Certificate === 'function'
+              ? new builtins.crypto.X509Certificate(this.cert[0]).publicKey
+              : builtins.crypto.createPublicKey(this.cert[0]);
             const kDer = keyPub.export({ type: 'spki', format: 'der' });
             const cDer = certPub.export({ type: 'spki', format: 'der' });
             if (Buffer.isBuffer(kDer) && Buffer.isBuffer(cDer) && !kDer.equals(cDer)) {

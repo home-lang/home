@@ -1413,6 +1413,9 @@ globalThis.__home_tool_inspect_factory = function(deps) {
       if (isMapValue(val)) return utilStylize('[Map]', 'special', opts);
       if (isSetValue(val)) return utilStylize('[Set]', 'special', opts);
       const cn = getConstructorName(val) || 'Object';
+      if (cn === 'Object' && ObjectKeys(val).length === 0 && ObjectGetOwnPropertySymbols(val).length === 0) {
+        return '{}';
+      }
       return utilStylize(`[${cn}]`, 'special', opts);
     }
 

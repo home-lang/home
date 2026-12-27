@@ -788,9 +788,14 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     setTimeout(msecs, cb) {
       if (typeof cb === 'function') this.once('timeout', cb);
       this._pendingTimeout = msecs;
+      this._timeoutEmitted = false;
       if (this.socket && typeof this.socket.setTimeout === 'function') {
         if (!this._onSockTimeout) {
-          this._onSockTimeout = () => this.emit('timeout');
+          this._onSockTimeout = () => {
+            if (this._timeoutEmitted) return;
+            this._timeoutEmitted = true;
+            this.emit('timeout');
+          };
         }
         const applyTimeout = () => {
           if (!this.socket || this.socket.destroyed || typeof this.socket.setTimeout !== 'function') return;
@@ -2660,7 +2665,11 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           s._homeIdleEndListener = null;
         }
         if (!this._onSockTimeout) {
-          this._onSockTimeout = () => this.emit('timeout');
+          this._onSockTimeout = () => {
+            if (this._timeoutEmitted) return;
+            this._timeoutEmitted = true;
+            this.emit('timeout');
+          };
         }
         if (opts.timeout && typeof s.setTimeout === 'function') {
           this._sockTimeoutAttached = true;
