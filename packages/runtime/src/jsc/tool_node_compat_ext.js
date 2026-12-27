@@ -21579,6 +21579,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
 
     function createSecureContext(opts = {}) {
+      if (typeof ensureExtraCACertsLoaded === 'function') ensureExtraCACertsLoaded();
       return new SecureContext(opts);
     }
 
@@ -22244,6 +22245,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             if (rejectUnauth) verifyErr = idErr;
           }
         }
+      } else if (typeof opts.checkServerIdentity === 'function') {
+        const rejectUnauth = opts.rejectUnauthorized !== undefined
+          ? Boolean(opts.rejectUnauthorized)
+          : (globalThis.process && globalThis.process.env && globalThis.process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0' ? false : true);
+        const identityHost = opts.servername || opts.host || opts.hostname || 'localhost';
+        const fallbackCert = { subject: { CN: identityHost }, valid_from: 'Jan 1 00:00:00 2020 GMT', valid_to: 'Dec 31 23:59:59 2035 GMT' };
+        const idErr = opts.checkServerIdentity(identityHost, fallbackCert);
+        if (idErr) {
+          authOk = false;
+          authErr = idErr.code || 'ERR_TLS_CERT_ALTNAME_INVALID';
+          if (rejectUnauth) verifyErr = idErr;
+        }
       }
 
       if (verifyErr) {
@@ -22579,6 +22592,48 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     };
     const rootCertsFrozen = loadSystemRootCerts();
     let defaultCACerts = null;
+    let extraCACertsLoaded = false;
+    let extraCACertsFrozen = Object.freeze([]);
+    let defaultWithExtraFrozen = rootCertsFrozen;
+    function ensureExtraCACertsLoaded() {
+      if (extraCACertsLoaded) return;
+      extraCACertsLoaded = true;
+      const extraPath = globalThis.process && globalThis.process.env ? globalThis.process.env.NODE_EXTRA_CA_CERTS : undefined;
+      if (!extraPath || typeof extraPath !== 'string') return;
+      const fsM = builtins.fs || builtins['node:fs'];
+      if (!fsM || typeof fsM.readFileSync !== 'function') return;
+      try {
+        const raw = String(fsM.readFileSync(extraPath, 'utf8'));
+        const re = /-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g;
+        const seen = new Set();
+        const extraList = [];
+        let m;
+        while ((m = re.exec(raw)) !== null) {
+          const norm = m[0].replace(/\r\n/g, '\n').trim();
+          if (!seen.has(norm)) {
+            seen.add(norm);
+            extraList.push(norm);
+          }
+        }
+        extraCACertsFrozen = Object.freeze(extraList);
+        if (extraList.length > 0) {
+          const merged = rootCertsFrozen.slice();
+          const rootSet = new Set(rootCertsFrozen);
+          for (const c of extraList) {
+            if (!rootSet.has(c)) merged.push(c);
+          }
+          defaultWithExtraFrozen = Object.freeze(merged);
+        }
+      } catch (err) {
+        const reason = (err && err.code === 'ENOENT')
+          ? 'No such file or directory'
+          : (err && err.message ? err.message : String(err));
+        const msg = `Warning: Ignoring extra certs from \`${extraPath}\`, load failed: ${reason}\n`;
+        if (globalThis.process && globalThis.process.stderr && typeof globalThis.process.stderr.write === 'function') {
+          globalThis.process.stderr.write(msg);
+        }
+      }
+    }
     function getCACertificates(type = 'default') {
       if (typeof type !== 'string') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "type" argument must be of type string.', TypeError);
@@ -22586,9 +22641,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (type !== 'default' && type !== 'system' && type !== 'bundled' && type !== 'extra') {
         throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'type' must be 'default', 'system', 'bundled', or 'extra'. Received '${type}'`, TypeError);
       }
-      if (type === 'default') return defaultCACerts !== null ? defaultCACerts.slice() : rootCertsFrozen.slice();
-      if (type === 'bundled' || type === 'system') return rootCertsFrozen.slice();
-      return [];
+      if (type === 'bundled' || type === 'system') return rootCertsFrozen;
+      ensureExtraCACertsLoaded();
+      if (type === 'extra') return extraCACertsFrozen;
+      return defaultCACerts !== null ? defaultCACerts : defaultWithExtraFrozen;
     }
     function setDefaultCACertificates(certs) {
       if (!Array.isArray(certs)) {
@@ -22601,7 +22657,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         else if (ArrayBuffer.isView(c)) next.push(Buffer.from(c.buffer, c.byteOffset, c.byteLength).toString('utf8'));
         else throw nodeErr('ERR_INVALID_ARG_TYPE', 'Certificates must be strings or ArrayBufferViews.', TypeError);
       }
-      defaultCACerts = next;
+      defaultCACerts = Object.freeze(next);
     }
     function getCertificateCompressionAlgorithms() {
       return [];
