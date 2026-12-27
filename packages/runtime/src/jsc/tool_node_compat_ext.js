@@ -46,6 +46,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     const handleMap = new WeakMap();
     const idToWrapper = new Map();
     let nextTimerNumericId = 1;
+    class Timeout {}
+    class Immediate {}
     function wrapTimer(kind, fn, delay, args) {
       if (typeof fn !== 'function') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
@@ -70,13 +72,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       const effDelay = Number.isFinite(d) && d > 0 && d <= 2147483647 ? Math.trunc(d) : 1;
       const numericId = kind === 'immediate' ? 0 : nextTimerNumericId++;
+      const alsCtor = builtins.async_hooks && builtins.async_hooks.AsyncLocalStorage;
+      const alsRun = (alsCtor && typeof alsCtor.snapshot === 'function') ? alsCtor.snapshot() : null;
+      const invokeCb = (cbArgs) => (alsRun ? alsRun(() => Reflect.apply(fn, wrapper, cbArgs)) : Reflect.apply(fn, wrapper, cbArgs));
       const wrappedFn = kind === 'interval'
         ? (...cbArgs) => {
             if (wrapper._destroyed || wrapper._idleTimeout === -1 || wrapper._onTimeout === null) {
               wrapper.close();
               return;
             }
-            const res = Reflect.apply(fn, wrapper, cbArgs);
+            const res = invokeCb(cbArgs);
             if (wrapper._destroyed || wrapper._idleTimeout === -1 || wrapper._onTimeout === null) {
               wrapper.close();
             }
@@ -87,7 +92,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               wrapper.close();
               return;
             }
-            const res = Reflect.apply(fn, wrapper, cbArgs);
+            const res = invokeCb(cbArgs);
             if (kind === 'timeout' && !wrapper._destroyed && wrapper._idleTimeout !== -1 && wrapper._onTimeout !== null && wrapper._repeat && Number(wrapper._repeat) > 0) {
               const repDelay = Math.max(1, Math.trunc(Number(wrapper._repeat)));
               inner = origSetTimeout(wrappedFn, repDelay, ...args);
@@ -107,7 +112,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       let inner = createInner();
       let refd = true;
       const entry = { inner, kind, numericId };
-      const wrapper = {
+      const wrapper = kind === 'immediate' ? new Immediate() : new Timeout();
+      Object.assign(wrapper, {
         _destroyed: false,
         _idleTimeout: kind === 'immediate' ? -1 : effDelay,
         _onTimeout: fn,
@@ -146,9 +152,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           handleMap.set(wrapper, entry);
           return wrapper;
         },
-        [Symbol.toPrimitive]() {
-          return numericId;
-        },
         [Symbol.dispose]() {
           wrapper._destroyed = true;
           if (numericId) idToWrapper.delete(numericId);
@@ -156,7 +159,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           else if (kind === 'immediate') origClearImmediate(inner);
           else origClearTimeout(inner);
         },
-      };
+      });
+      if (kind !== 'immediate') {
+        wrapper[Symbol.toPrimitive] = () => numericId;
+      } else {
+        wrapper._onImmediate = fn;
+      }
       handleMap.set(wrapper, entry);
       if (numericId) idToWrapper.set(numericId, wrapper);
       return wrapper;
