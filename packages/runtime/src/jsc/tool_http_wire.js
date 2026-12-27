@@ -237,6 +237,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         ? socket.readableHighWaterMark
         : ((globalThis.process && globalThis.process.platform === 'win32') ? 16 * 1024 : 64 * 1024);
       this._didRead = false;
+      this._sawEmptyRead = false;
+      this._needEofReadable = false;
+      this._readableScheduled = false;
       this._chunks = [];
       this._encoding = null;
       this._decoder = null;
@@ -319,6 +322,17 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       return buf.toString(this._encoding);
     }
 
+    _scheduleReadable() {
+      if (this._readableScheduled || this.destroyed || this.readableEnded) return;
+      this._readableScheduled = true;
+      queueMicrotask(() => {
+        this._readableScheduled = false;
+        if (!this.destroyed && !this.readableEnded && !this._flowing && this.listenerCount('readable') > 0) {
+          this.emit('readable');
+        }
+      });
+    }
+
     _pushChunk(buf) {
       if (this.destroyed || this._ended) return;
       if (buf === null) {
@@ -327,17 +341,19 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         if (this._flowing && !this._paused) {
           this._flushData();
         } else if (this._chunks.length === 0) {
-          if (this._didRead) {
+          if (this._sawEmptyRead && this.listenerCount('readable') > 0) {
+            this._scheduleReadable();
+          } else if (this._didRead) {
             queueMicrotask(() => {
               if (!this.destroyed && !this.aborted && !this.readableEnded && this._chunks.length === 0) {
                 this._emitEnd();
               }
             });
           } else if (this.listenerCount('readable') > 0) {
-            queueMicrotask(() => {
-              if (!this.destroyed && !this.readableEnded) this.emit('readable');
-            });
+            this._scheduleReadable();
           }
+        } else if (this._sawEmptyRead && this.listenerCount('readable') > 0) {
+          this._needEofReadable = true;
         }
         return;
       }
@@ -347,7 +363,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (this._flowing && !this._paused) {
         this._flushData();
       } else if (this.listenerCount('readable') > 0) {
-        this.emit('readable');
+        this._scheduleReadable();
       }
     }
 
@@ -418,12 +434,16 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     on(ev, fn) {
       super.on(ev, fn);
       if (ev === 'data') {
-        if (!this._paused) {
+        if (!this._paused && this.listenerCount('readable') === 0) {
           this._flowing = true;
           queueMicrotask(() => this._flushData());
         }
-      } else if (ev === 'readable' && (this._chunks.length > 0 || (this._ended && !this.readableEnded))) {
-        queueMicrotask(() => this.emit('readable'));
+      } else if (ev === 'readable') {
+        this._paused = true;
+        this._flowing = false;
+        if (this._chunks.length > 0 || (this._ended && !this.readableEnded)) {
+          this._scheduleReadable();
+        }
       }
       return this;
     }
@@ -432,20 +452,37 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
 
     read(size) {
       if (this._chunks.length === 0) {
-        if (this._ended && !this.readableEnded) queueMicrotask(() => this._emitEnd());
+        if (this._ended && !this.readableEnded) {
+          if (this._needEofReadable && this.listenerCount('readable') > 0) {
+            this._needEofReadable = false;
+            this._scheduleReadable();
+          } else {
+            queueMicrotask(() => this._emitEnd());
+          }
+        } else if (!this._ended) {
+          this._sawEmptyRead = true;
+        }
         return null;
       }
       const all = this._chunks.length === 1 ? this._chunks[0] : Buffer.concat(this._chunks);
+      let decoded;
       if (typeof size === 'number' && size > 0 && size < all.byteLength) {
         this._didRead = true;
         const out = all.subarray(0, size);
         this._chunks = [all.subarray(size)];
-        return this._decodeBuf(out);
+        decoded = this._decodeBuf(out);
+      } else {
+        this._didRead = true;
+        this._chunks = [];
+        decoded = this._decodeBuf(all);
+        if (this._ended && !this.readableEnded && !this._needEofReadable && this.listenerCount('readable') === 0) {
+          queueMicrotask(() => this._emitEnd());
+        }
       }
-      this._didRead = true;
-      this._chunks = [];
-      if (this._ended && !this.readableEnded) queueMicrotask(() => this._emitEnd());
-      return this._decodeBuf(all);
+      if (decoded !== '' && this.listenerCount('data') > 0) {
+        this.emit('data', decoded);
+      }
+      return decoded;
     }
 
     pause() { this._paused = true; this._flowing = false; return this; }
@@ -1807,8 +1844,18 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             activeReq._closeEmitted = true;
             activeReq.emit('close');
           }
+          if (!activeRes._closeEmitted) {
+            activeRes._closeEmitted = true;
+            activeRes.closed = true;
+            activeRes.emit('close');
+          }
         } else if (activeReq && !activeReq._closeEmitted) {
           activeReq._abortSignal();
+        }
+        if (activeRes && !activeRes._closeEmitted && !activeRes.writableFinished) {
+          activeRes._closeEmitted = true;
+          activeRes.closed = true;
+          activeRes.emit('close');
         }
         activeReq = null;
         activeRes = null;

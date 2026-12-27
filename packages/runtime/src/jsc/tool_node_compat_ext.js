@@ -12854,9 +12854,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           let closed = false;
           nodeReadable.on('data', (chunk) => {
             if (closed) return;
-            const out = isBytes && !(chunk instanceof Uint8Array)
-              ? (typeof chunk === 'string' ? new TextEncoder().encode(chunk) : new Uint8Array(chunk))
-              : chunk;
+            const out = (!nodeReadable.readableObjectMode && Buffer.isBuffer(chunk))
+              ? new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+              : (isBytes && !(chunk instanceof Uint8Array)
+                ? (typeof chunk === 'string' ? new TextEncoder().encode(chunk) : new Uint8Array(chunk))
+                : chunk);
             try {
               controller.enqueue(out);
               if (controller.desiredSize !== null && controller.desiredSize <= 0 && typeof nodeReadable.pause === 'function') {
@@ -13622,6 +13624,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         for (const s of converted) s.on('error', onUpErr);
         try {
           finalResult = await lastStage(lastInput, { signal });
+          if (finalResult && typeof finalResult === 'object') {
+            if (typeof finalResult[Symbol.asyncIterator] === 'function') {
+              for await (const _ of finalResult) {}
+              finalResult = undefined;
+            } else if (typeof finalResult[Symbol.iterator] === 'function' && !Array.isArray(finalResult) && !ArrayBuffer.isView(finalResult) && typeof finalResult.next === 'function') {
+              for (const _ of finalResult) {}
+              finalResult = undefined;
+            }
+          }
           if (upstreamErr) throw upstreamErr;
           destroyAll();
           return finalResult;
