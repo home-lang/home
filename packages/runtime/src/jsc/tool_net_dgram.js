@@ -387,9 +387,9 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       this.localAddress = undefined;
       this.localPort = undefined;
       this.localFamily = undefined;
-      this.remoteAddress = undefined;
-      this.remotePort = undefined;
-      this.remoteFamily = undefined;
+      this._remoteAddress = undefined;
+      this._remotePort = undefined;
+      this._remoteFamily = undefined;
       this.autoSelectFamilyAttemptedAddresses = [];
 
       this._isStdioFd = false;
@@ -476,6 +476,13 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
     get readableLength() {
       return this._readByteLen;
     }
+
+    get remoteAddress() { return this.connecting ? undefined : this._remoteAddress; }
+    set remoteAddress(v) { this._remoteAddress = v; }
+    get remoteFamily() { return this.connecting ? undefined : this._remoteFamily; }
+    set remoteFamily(v) { this._remoteFamily = v; }
+    get remotePort() { return this.connecting ? undefined : this._remotePort; }
+    set remotePort(v) { this._remotePort = v; }
 
     get readableHighWaterMark() {
       return typeof this._readableHighWaterMark === 'number' ? this._readableHighWaterMark : 16384;
@@ -572,7 +579,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         if (st === 0) return;
         if (st < 0) {
           this.connecting = false;
-          this.destroy(makeSysError(st, 'connect', { address: this.remoteAddress, port: this.remotePort }));
+          this.destroy(makeSysError(st, 'connect', { address: this._remoteAddress, port: this._remotePort }));
           return;
         }
         this.connecting = false;

@@ -1528,9 +1528,40 @@
     ee.on = function (ev, fn) {
       const r = origOn(ev, fn);
       if (ev === 'data' && ee._queue.length > 0 && !ee._paused) queueMicrotask(flushQueue);
+      if (ev === 'readable' && ee._queue.length > 0) queueMicrotask(() => { if (ee._queue.length > 0 && ee.listenerCount('readable') > 0) ee.emit('readable'); });
       return r;
     };
     ee.addListener = ee.on;
+    ee.read = function (n) {
+      if (ee._queue.length === 0) {
+        if (ee._ended && !ee._endEmitted) {
+          ee._endEmitted = true;
+          ee.emit('end');
+          ee.emit('close');
+        }
+        return null;
+      }
+      let out;
+      if (n === undefined || n === null) {
+        const merged = ee._queue.length === 1 ? ee._queue.shift() : BufferCtor.concat(ee._queue.splice(0).map(b => BufferCtor.from(b)));
+        out = formatPipeBytes(merged);
+      } else {
+        const want = Math.max(0, Math.trunc(Number(n) || 0));
+        if (want === 0) return null;
+        const merged = ee._queue.length === 1 ? BufferCtor.from(ee._queue.shift()) : BufferCtor.concat(ee._queue.splice(0).map(b => BufferCtor.from(b)));
+        if (merged.byteLength <= want) {
+          out = formatPipeBytes(merged);
+        } else {
+          ee._queue.unshift(merged.subarray(want));
+          out = formatPipeBytes(merged.subarray(0, want));
+        }
+      }
+      if (ee._ended && ee._queue.length === 0 && !ee._endEmitted) {
+        ee._endEmitted = true;
+        queueMicrotask(() => { ee.emit('end'); ee.emit('close'); });
+      }
+      return out;
+    };
     ee.resume = function () {
       ee._paused = false;
       if (ee._queue.length > 0 && ee.listenerCount('data') > 0) queueMicrotask(flushQueue);
@@ -1584,6 +1615,7 @@
         ee._waiters.shift().resolve({ done: false, value: bytes });
       } else if (ee._paused || ee.listenerCount('data') === 0) {
         ee._queue.push(bytes);
+        if (ee.listenerCount('readable') > 0) ee.emit('readable');
       } else {
         ee.emit('data', formatPipeBytes(bytes));
       }
@@ -1601,7 +1633,10 @@
         flushQueue();
         return;
       }
-      if (!ee._endEmitted) {
+      if (ee._queue.length > 0 && ee.listenerCount('readable') > 0) {
+        ee.emit('readable');
+      }
+      if (!ee._endEmitted && (ee._queue.length === 0 || ee.listenerCount('readable') === 0)) {
         ee._endEmitted = true;
         if (ee._decoder && ee.listenerCount('data') > 0) {
           const tail = ee._decoder.decode();

@@ -8273,27 +8273,41 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
 
   // ---- crypto.generateKeySync / generateKey / randomFill / getCiphers / getCurves ----
   if (typeof cryptoApi.generateKeySync !== 'function') {
-    cryptoApi.generateKeySync = function generateKeySync(type, options) {
-      if (!options || typeof options !== 'object') argError('ERR_INVALID_ARG_TYPE', 'options must be an object');
-      const bits = Number(options.length);
+    function validateGenerateKeyArgs(type, options) {
+      if (typeof type !== 'string') argError('ERR_INVALID_ARG_TYPE', 'The "type" argument must be of type string.');
+      if (!options || typeof options !== 'object' || Array.isArray(options)) argError('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.');
+      if (typeof options.length !== 'number') argError('ERR_INVALID_ARG_TYPE', 'The "options.length" property must be of type number.');
+      const bits = options.length;
       if (type === 'aes') {
-        if (bits !== 128 && bits !== 192 && bits !== 256) argError('ERR_INVALID_ARG_VALUE', 'AES key length must be 128, 192, or 256', true);
-      } else if (type === 'hmac') {
-        if (!Number.isInteger(bits) || bits < 8 || bits > 0x7fffffff || (bits % 8) !== 0) argError('ERR_INVALID_ARG_VALUE', 'Invalid HMAC key length', true);
-      } else {
-        argError('ERR_INVALID_ARG_VALUE', `Unsupported key type: ${type}`, true);
+        if (bits !== 128 && bits !== 192 && bits !== 256) {
+          argError('ERR_INVALID_ARG_VALUE', "The property 'options.length' must be one of: 128, 192, 256");
+        }
+        return bits / 8;
       }
-      return cryptoApi.createSecretKey(cryptoApi.randomBytes(bits / 8));
+      if (type === 'hmac') {
+        if (!Number.isInteger(bits) || bits < 8 || bits > 0x7fffffff) {
+          argError('ERR_OUT_OF_RANGE', `The value of "options.length" is out of range. It must be >= 8 and <= 2147483647. Received ${bits}`, true);
+        }
+        return Math.floor(bits / 8);
+      }
+      argError('ERR_INVALID_ARG_VALUE', `The argument 'type' must be a supported key type. Received '${type}'`);
+    }
+    cryptoApi.generateKeySync = function generateKeySync(type, options) {
+      const byteLen = validateGenerateKeyArgs(type, options);
+      return cryptoApi.createSecretKey(cryptoApi.randomBytes(byteLen));
     };
-  }
-  if (typeof cryptoApi.generateKey !== 'function') {
-    cryptoApi.generateKey = function generateKey(type, options, callback) {
-      if (typeof callback !== 'function') argError('ERR_INVALID_ARG_TYPE', 'callback must be a function');
-      queueMicrotask(() => {
-        try { callback(null, cryptoApi.generateKeySync(type, options)); }
-        catch (err) { callback(err); }
-      });
-    };
+    if (typeof cryptoApi.generateKey !== 'function') {
+      cryptoApi.generateKey = function generateKey(type, options, callback) {
+        if (typeof callback !== 'function') argError('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.');
+        const byteLen = validateGenerateKeyArgs(type, options);
+        queueMicrotask(() => {
+          let key;
+          try { key = cryptoApi.createSecretKey(cryptoApi.randomBytes(byteLen)); }
+          catch (err) { callback(err); return; }
+          callback(null, key);
+        });
+      };
+    }
   }
   if (typeof cryptoApi.randomFill !== 'function') {
     cryptoApi.randomFill = function randomFill(buf, offset, size, callback) {
