@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-27 13:23 UTC",
-  "git_sha": "0ed37d683",
+  "generated_at": "2026-12-27 13:44 UTC",
+  "git_sha": "13d08a56d",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1265,12 +1265,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 100,
+      "passed": 102,
       "skipped": 17,
-      "failed": 148,
-      "pass_rate_pct": 40.32,
-      "coverage_pct": 37.74,
-      "elapsed_sec": 74.7,
+      "failed": 146,
+      "pass_rate_pct": 41.13,
+      "coverage_pct": 38.49,
+      "elapsed_sec": 75.2,
       "categories": {
         "(root)": {
           "passed": 9,
@@ -1353,12 +1353,12 @@
           "coverage_pct": 0.0
         },
         "fs": {
-          "passed": 9,
+          "passed": 10,
           "skipped": 2,
-          "failed": 10,
+          "failed": 9,
           "total": 21,
-          "pass_rate_pct": 47.4,
-          "coverage_pct": 42.9
+          "pass_rate_pct": 52.6,
+          "coverage_pct": 47.6
         },
         "http": {
           "passed": 7,
@@ -1425,12 +1425,12 @@
           "coverage_pct": 100.0
         },
         "process": {
-          "passed": 4,
+          "passed": 5,
           "skipped": 1,
-          "failed": 12,
+          "failed": 11,
           "total": 17,
-          "pass_rate_pct": 25.0,
-          "coverage_pct": 23.5
+          "pass_rate_pct": 31.2,
+          "coverage_pct": 29.4
         },
         "promise": {
           "passed": 0,
@@ -1571,15 +1571,15 @@
           "count": 4
         },
         {
-          "error": "Error: Expected function to throw",
-          "count": 3
-        },
-        {
           "error": "Error: Failed to spawn process: null",
           "count": 2
         },
         {
           "error": "Uncaught uncaughtException: Error: spawn node ENOENT",
+          "count": 2
+        },
+        {
+          "error": "Error: Expected function to throw",
           "count": 2
         },
         {
@@ -1615,7 +1615,7 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: ExpectError: Expected 'hellOnOde\\nwOrld\\n' to strictly equal 'hellO\\nnOde\\nwOrld\\n'",
+          "error": "Uncaught uncaughtException: ExpectError: Expected 'hellO\\nnOdewOrld' to strictly equal 'hellO\\nnOde\\nwOrld\\n'",
           "count": 1
         },
         {
@@ -1623,15 +1623,15 @@
           "count": 1
         },
         {
-          "error": "Error: Expected '2: a\\n2: b\\n2: c\\n2: d\\n163840: l\\n229376: y\\n' to end with 'disconnected\\n'",
+          "error": "Error: Expected '2: a\\n2: b\\n2: c\\n2: d\\n163840: l\\n229376: y\\n163840: l\\n' to end with 'disconnected\\n'",
+          "count": 1
+        },
+        {
+          "error": "Error: error:1C800064:Provider routines::bad decrypt",
           "count": 1
         },
         {
           "error": "Error: Digest already called",
-          "count": 1
-        },
-        {
-          "error": "Error: Expected thrown error (RSA-OAEP decryption error) to match {",
           "count": 1
         }
       ],
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2180,
+      "passed": 2202,
       "skipped": 104,
-      "failed": 534,
-      "pass_rate_pct": 80.32,
-      "coverage_pct": 77.36,
-      "elapsed_sec": 361.8,
+      "failed": 512,
+      "pass_rate_pct": 81.13,
+      "coverage_pct": 78.14,
+      "elapsed_sec": 356.9,
       "categories": {
         "abortsignal": {
           "passed": 0,
@@ -1753,12 +1753,12 @@
           "coverage_pct": 0.0
         },
         "child_process": {
-          "passed": 63,
+          "passed": 62,
           "skipped": 3,
-          "failed": 23,
+          "failed": 24,
           "total": 89,
-          "pass_rate_pct": 73.3,
-          "coverage_pct": 70.8
+          "pass_rate_pct": 72.1,
+          "coverage_pct": 69.7
         },
         "cli": {
           "passed": 2,
@@ -1817,12 +1817,12 @@
           "coverage_pct": 0.0
         },
         "crypto": {
-          "passed": 90,
+          "passed": 92,
           "skipped": 0,
-          "failed": 17,
+          "failed": 15,
           "total": 107,
-          "pass_rate_pct": 84.1,
-          "coverage_pct": 84.1
+          "pass_rate_pct": 86.0,
+          "coverage_pct": 86.0
         },
         "datetime": {
           "passed": 0,
@@ -2033,20 +2033,20 @@
           "coverage_pct": 100.0
         },
         "http": {
-          "passed": 296,
+          "passed": 301,
           "skipped": 2,
-          "failed": 59,
+          "failed": 54,
           "total": 357,
-          "pass_rate_pct": 83.4,
-          "coverage_pct": 82.9
+          "pass_rate_pct": 84.8,
+          "coverage_pct": 84.3
         },
         "http2": {
-          "passed": 183,
+          "passed": 193,
           "skipped": 2,
-          "failed": 87,
+          "failed": 77,
           "total": 272,
-          "pass_rate_pct": 67.8,
-          "coverage_pct": 67.3
+          "pass_rate_pct": 71.5,
+          "coverage_pct": 71.0
         },
         "https": {
           "passed": 56,
@@ -2425,12 +2425,12 @@
           "coverage_pct": 100.0
         },
         "stream": {
-          "passed": 200,
+          "passed": 203,
           "skipped": 0,
-          "failed": 60,
+          "failed": 57,
           "total": 260,
-          "pass_rate_pct": 76.9,
-          "coverage_pct": 76.9
+          "pass_rate_pct": 78.1,
+          "coverage_pct": 78.1
         },
         "streams": {
           "passed": 0,
@@ -2489,12 +2489,12 @@
           "coverage_pct": 96.4
         },
         "tls": {
-          "passed": 102,
+          "passed": 104,
           "skipped": 14,
-          "failed": 35,
+          "failed": 33,
           "total": 151,
-          "pass_rate_pct": 74.5,
-          "coverage_pct": 67.5
+          "pass_rate_pct": 75.9,
+          "coverage_pct": 68.9
         },
         "tty": {
           "passed": 3,
@@ -2513,12 +2513,12 @@
           "coverage_pct": 0.0
         },
         "url": {
-          "passed": 31,
+          "passed": 32,
           "skipped": 0,
-          "failed": 7,
+          "failed": 6,
           "total": 38,
-          "pass_rate_pct": 81.6,
-          "coverage_pct": 81.6
+          "pass_rate_pct": 84.2,
+          "coverage_pct": 84.2
         },
         "utf8": {
           "passed": 1,
@@ -2620,22 +2620,22 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 163
+          "count": 154
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
-          "count": 71
+          "count": 69
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
-          "count": 30
-        },
-        {
-          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Missing expected exception.",
-          "count": 13
+          "count": 29
         },
         {
           "error": "_hadError: false,",
+          "count": 13
+        },
+        {
+          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Missing expected exception.",
           "count": 12
         },
         {
@@ -2647,12 +2647,12 @@
           "count": 6
         },
         {
-          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Assertion failed (==)",
+          "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
           "count": 6
         },
         {
-          "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
-          "count": 6
+          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Assertion failed (==)",
+          "count": 5
         },
         {
           "error": "authorizationError: null,",
@@ -2661,10 +2661,6 @@
         {
           "error": "home-tool (zig-js): Error: Expected values to be strictly deep-equal:",
           "count": 5
-        },
-        {
-          "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Rejected error did not match expected specification",
-          "count": 4
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Expected values to be ==:",
@@ -2683,19 +2679,23 @@
           "count": 2
         },
         {
-          "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Missing expected exception.",
-          "count": 2
-        },
-        {
-          "error": "home-tool (zig-js): Error: Expected values to be strictEqual:",
-          "count": 2
-        },
-        {
           "error": "Uncaught uncaughtException: Error: Command failed: /root/home-compat/zig-out/bin/home /root/home-compat/packages/runtime",
           "count": 2
         },
         {
           "error": "Uncaught uncaughtException: Error: Test runner did not settle before exit",
+          "count": 2
+        },
+        {
+          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: ifError got unwanted exception: Command failed: /bin/sh -c \"",
+          "count": 2
+        },
+        {
+          "error": "Uncaught uncaughtException: Error: EPERM: operation not permitted, id",
+          "count": 2
+        },
+        {
+          "error": "Uncaught unhandledRejection: TypeError: ShadowRealm module import is not available",
           "count": 2
         }
       ],
@@ -2705,12 +2705,12 @@
     "node_sequential": {
       "name": "node_sequential",
       "total": 50,
-      "passed": 25,
-      "skipped": 13,
-      "failed": 12,
-      "pass_rate_pct": 67.57,
-      "coverage_pct": 50.0,
-      "elapsed_sec": 10.6,
+      "passed": 24,
+      "skipped": 12,
+      "failed": 14,
+      "pass_rate_pct": 63.16,
+      "coverage_pct": 48.0,
+      "elapsed_sec": 10.3,
       "categories": {
         "buffer": {
           "passed": 0,
@@ -2769,12 +2769,12 @@
           "coverage_pct": 100.0
         },
         "http2": {
-          "passed": 1,
+          "passed": 0,
           "skipped": 0,
-          "failed": 0,
+          "failed": 1,
           "total": 1,
-          "pass_rate_pct": 100.0,
-          "coverage_pct": 100.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "init": {
           "passed": 0,
@@ -2793,12 +2793,12 @@
           "coverage_pct": 0.0
         },
         "net": {
-          "passed": 4,
-          "skipped": 1,
+          "passed": 5,
+          "skipped": 0,
           "failed": 5,
           "total": 10,
-          "pass_rate_pct": 44.4,
-          "coverage_pct": 40.0
+          "pass_rate_pct": 50.0,
+          "coverage_pct": 50.0
         },
         "perf_hooks": {
           "passed": 0,
@@ -2833,12 +2833,12 @@
           "coverage_pct": 100.0
         },
         "tls": {
-          "passed": 2,
+          "passed": 1,
           "skipped": 2,
-          "failed": 0,
+          "failed": 1,
           "total": 4,
-          "pass_rate_pct": 100.0,
-          "coverage_pct": 50.0
+          "pass_rate_pct": 50.0,
+          "coverage_pct": 25.0
         },
         "vm": {
           "passed": 2,
@@ -2875,11 +2875,19 @@
           "count": 1
         },
         {
+          "error": "1..0 # Skipped: ipv6 part of test, no IPv6 support",
+          "count": 1
+        },
+        {
           "error": "Uncaught uncaughtException: TypeError: null is not an object (evaluating 'address.port')",
           "count": 1
         },
         {
           "error": "Uncaught uncaughtException: Error: cannot emit module /root/home-compat/packages/runtime/test/test/js/node/test/fixtures",
+          "count": 1
+        },
+        {
+          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: function should not have been called at <anonymous>:<line>",
           "count": 1
         },
         {
