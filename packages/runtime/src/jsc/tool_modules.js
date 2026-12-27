@@ -197,7 +197,8 @@
   // eslint-disable-next-line pickier/no-unused-vars
   Module._resolveFilename = function(request, parent, isMain, options) {
     moduleId(request);
-    if (options !== undefined && options !== null && (typeof options !== 'object' || options.paths !== undefined || Object.keys(options).length)) {
+    const hasCustomPaths = Boolean(isCompatMode() && options && typeof options === 'object' && Array.isArray(options.paths));
+    if (options !== undefined && options !== null && !hasCustomPaths && (typeof options !== 'object' || options.paths !== undefined || Object.keys(options).length)) {
       throw moduleError('ERR_HOME_UNSUPPORTED', 'Custom CommonJS resolution options are not implemented');
     }
     if (request.startsWith('node:')) {
@@ -205,6 +206,17 @@
       throw moduleError('ERR_UNKNOWN_BUILTIN_MODULE', `No such built-in module: ${request}`);
     }
     if (isBuiltin(request)) return request;
+    if (hasCustomPaths) {
+      for (let i = 0; i < options.paths.length; i++) {
+        const searchDir = String(options.paths[i]);
+        const syntheticParent = { filename: pathApi.join(searchDir, '__home_resolve_base__.js') };
+        const compatHit = resolveCompatExtensionPath(request, syntheticParent);
+        if (compatHit !== null) return compatHit;
+        const nativeHit = resolveNative(request, syntheticParent.filename, true);
+        if (nativeHit !== null) return nativeHit.path;
+      }
+      throw moduleError('MODULE_NOT_FOUND', `Cannot find module '${request}'`);
+    }
     if (isCompatMode()) {
       const compatFile = resolveCompatExtensionPath(request, parent);
       if (compatFile !== null) return compatFile;

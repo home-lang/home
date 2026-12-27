@@ -620,6 +620,8 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
         check(actual !== null && typeof actual === 'object' && !Array.isArray(actual) && Object.keys(actual).length === 0, `Expected ${fmt(actual)} to be an empty object`);
       },
       toSatisfy(pred) { check(Boolean(pred(actual)), `Expected ${fmt(actual)} to satisfy predicate`); },
+      pass() { check(true, 'Expected pass'); },
+      fail(msg) { check(false, msg !== undefined ? String(msg) : 'expect().fail() called'); },
       toThrow(expected) {
         const matchThrown = (err) => {
           if (expected === undefined) { check(true, 'Expected function not to throw'); return; }
@@ -737,6 +739,8 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
       toStartWith(prefix) { check(typeof actual === 'string' && actual.startsWith(prefix), `Expected ${fmt(actual)} to start with ${fmt(prefix)}`); },
       toEndWith(suffix) { check(typeof actual === 'string' && actual.endsWith(suffix), `Expected ${fmt(actual)} to end with ${fmt(suffix)}`); },
       toSatisfy(pred) { check(Boolean(pred(actual)), `Expected ${fmt(actual)} to satisfy predicate`); },
+      pass() { check(true, 'Expected pass'); },
+      fail(msg) { check(false, msg !== undefined ? String(msg) : 'expect().fail() called'); },
       toMatchSnapshot(propOrHint, maybeHint) {
         let propMatchers = null;
         let hint = '';

@@ -2843,10 +2843,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return { data, opts: cleaned, signal, enc };
     };
     const STAT_NANOS_SYM = Symbol.for('home.fs.statNanos');
+    function BigIntStats() {}
+    if (fs.Stats && fs.Stats.prototype) {
+      Object.setPrototypeOf(BigIntStats.prototype, fs.Stats.prototype);
+    }
     const toBigIntStats = (st) => {
       if (!st || typeof st !== 'object') return st;
       if (typeof st.atimeNs === 'bigint') return st;
-      const bi = Object.create(Object.getPrototypeOf(st));
+      const bi = Object.create(BigIntStats.prototype);
       for (const k of Object.keys(st)) {
         const v = st[k];
         if (typeof v === 'number' && Number.isFinite(v)) bi[k] = BigInt(Math.trunc(v));
@@ -20331,6 +20335,28 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       Object.defineProperty(wrapped, 'length', { value: fn.length, configurable: true });
       return wrapped;
     };
+    if (!perf.nodeTiming) {
+      Object.defineProperty(perf, 'nodeTiming', {
+        configurable: true,
+        enumerable: true,
+        get() {
+          const nowMs = Math.max(0, perf.now());
+          return {
+            name: 'node',
+            entryType: 'node',
+            startTime: 0,
+            duration: nowMs,
+            nodeStart: 0,
+            v8Start: 0,
+            bootstrapComplete: Math.min(nowMs, 1),
+            environment: 0,
+            loopStart: 0,
+            loopExit: -1,
+            idleTime: 0,
+          };
+        },
+      });
+    }
     perfProto.eventLoopUtilization = function eventLoopUtilization(u1, u2) {
       const wallMs = Math.max(0, perf.now());
       const ru = typeof nativeRusageMs === 'function' ? nativeRusageMs() : null;
@@ -32596,6 +32622,25 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       },
     });
     globalThis.Proxy = TrackedProxy;
+  }
+
+  // Ensure process.constructor is callable (process.constructor.call(obj)) with Process prototype.
+  if (globalThis.process && typeof globalThis.process === 'object') {
+    const curProcProto = Object.getPrototypeOf(globalThis.process);
+    if (!curProcProto || curProcProto === Object.prototype || curProcProto.constructor !== globalThis.__home_ProcessCtor) {
+      const Process = function Process() {
+        const target = (this && typeof this === 'object') ? this : Object.create(Process.prototype);
+        if (Object.getPrototypeOf(target) !== Process.prototype) {
+          Object.setPrototypeOf(target, Process.prototype);
+        }
+        return target;
+      };
+      if (curProcProto && curProcProto !== Object.prototype) {
+        Object.setPrototypeOf(Process.prototype, curProcProto);
+      }
+      globalThis.__home_ProcessCtor = Process;
+      Object.setPrototypeOf(globalThis.process, Process.prototype);
+    }
   }
 
   // Done.
