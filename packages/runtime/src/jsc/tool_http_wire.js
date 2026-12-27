@@ -468,6 +468,15 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       return this;
     }
     setTimeout(msecs, cb) {
+      if (typeof msecs === 'number' && msecs > 2147483647) {
+        if (globalThis.process && typeof globalThis.process.emitWarning === 'function') {
+          globalThis.process.emitWarning(
+            `${msecs} does not fit into a 32-bit signed integer.\nTimeout duration was set to 1.`,
+            'TimeoutOverflowWarning'
+          );
+        }
+        msecs = 1;
+      }
       if (typeof cb === 'function') this.once('timeout', cb);
       if (this.socket && typeof this.socket.setTimeout === 'function') {
         this.socket.setTimeout(msecs, () => this.emit('timeout'));
@@ -789,6 +798,15 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     }
 
     setTimeout(msecs, cb) {
+      if (typeof msecs === 'number' && msecs > 2147483647) {
+        if (globalThis.process && typeof globalThis.process.emitWarning === 'function') {
+          globalThis.process.emitWarning(
+            `${msecs} does not fit into a 32-bit signed integer.\nTimeout duration was set to 1.`,
+            'TimeoutOverflowWarning'
+          );
+        }
+        msecs = 1;
+      }
       if (typeof cb === 'function') this.once('timeout', cb);
       this._pendingTimeout = msecs;
       this._timeoutEmitted = false;

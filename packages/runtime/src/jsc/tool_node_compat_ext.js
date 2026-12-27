@@ -23064,6 +23064,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       getFinished() { return this._secureEstablished ? (this._finishedMsg || undefined) : undefined; }
       getPeerFinished() { return this._secureEstablished ? (this._peerFinishedMsg || undefined) : undefined; }
       getSession() { return this._session || null; }
+      getTLSTicket() { return this._session || null; }
       setSession(s) { this._session = s; }
       isSessionReused() { return Boolean(this._sessionReused); }
       getEphemeralKeyInfo() { return this._isServer ? null : {}; }
@@ -23636,6 +23637,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       sock.getFinished = () => (sock._secureEstablished ? clientFinished : undefined);
       sock.getPeerFinished = () => (sock._secureEstablished ? serverFinished : undefined);
       sock.getSession = () => sock._session || null;
+      sock.getTLSTicket = () => sock._session || null;
       sock.setSession = (s) => { sock._session = s; };
       sock.isSessionReused = () => Boolean(sock._sessionReused);
       sock.getEphemeralKeyInfo = () => computeEphemeralKeyInfo(peerMeta);
@@ -24088,6 +24090,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           registerHttpsPort();
         };
         srv.on('listening', registerHttpsPort);
+        if (typeof srv.prependListener === 'function') {
+          srv.prependListener('connection', (sock) => {
+            if (sock && typeof sock === 'object') {
+              sock.encrypted = true;
+              sock._secureEstablished = true;
+            }
+          });
+        }
         srv.on('close', () => {
           const addr = typeof srv.address === 'function' ? srv.address() : null;
           if (addr && addr.port) httpsServerRegistry.delete(addr.port);
