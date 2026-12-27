@@ -394,6 +394,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       return;
     if (isTestMode && state.notified && stream.listenerCount('readable') > 0) {
       state.notified = false;
+      if (!state.flowing) state.emittedReadable = true;
       stream.emit('readable');
       if (life(stream).destroyed) return;
     }
@@ -462,7 +463,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     }
     const SD = isTestMode ? globalThis.__home_string_decoder : null;
     readers.set(this, {
-      queue: [], length: 0, objectMode, highWaterMark: watermark(options, 'readable', objectMode, this instanceof Duplex), flowing: null, eof: false, endEmitted: false, reading: false, readingMore: false, needReadable: false, pushedCount: 0, awaitDrain: new Set(), scheduled: false, notified: false, demand: false, didRead: false, readableEnabled: options.readable !== false, allowHalfOpen: options.allowHalfOpen !== false, encoding: initEnc, defaultEncoding: defaultEnc, decoder: (initEnc && typeof SD === 'function') ? new SD(initEnc) : null
+      queue: [], length: 0, objectMode, highWaterMark: watermark(options, 'readable', objectMode, this instanceof Duplex), flowing: null, eof: false, endEmitted: false, reading: false, readingMore: false, needReadable: false, emittedReadable: false, pushedCount: 0, awaitDrain: new Set(), scheduled: false, notified: false, demand: false, didRead: false, readableEnabled: options.readable !== false, allowHalfOpen: options.allowHalfOpen !== false, encoding: initEnc, defaultEncoding: defaultEnc, decoder: (initEnc && typeof SD === 'function') ? new SD(initEnc) : null
     });
     if (typeof options.read === 'function')
       this._read = options.read;
@@ -608,11 +609,14 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       state.eof = true;
       state.needReadable = false;
       if (shouldEmitSyncReadable) {
+        if (!state.flowing) state.emittedReadable = true;
         this.emit('readable');
       } else {
         notifyReadable(this);
       }
-      scheduleRead(this);
+      if (!(isTestMode && state.highWaterMark === 0 && state.flowing !== true && this.listenerCount('readable') > 0)) {
+        scheduleRead(this);
+      }
       return false;
     }
     if (state.eof) {
@@ -639,8 +643,12 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     }
     const wasReading = state.reading;
     state.reading = false;
-    if (!state.objectMode && (typeof value === 'string' ? value.length === 0 : value.byteLength === 0))
+    if (!state.objectMode && (typeof value === 'string' ? value.length === 0 : value.byteLength === 0)) {
+      if (isTestMode && wasReading && state.length < state.highWaterMark) {
+        maybeReadMore(this);
+      }
       return state.length < state.highWaterMark;
+    }
     state.pushedCount++;
     if (isTestMode && state.objectMode && state.encoding && (Buffer.isBuffer(value) || ArrayBuffer.isView(value))) {
       const b = Buffer.isBuffer(value) ? value : Buffer.from(value.buffer, value.byteOffset, value.byteLength);
@@ -667,7 +675,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     notifyReadable(this);
     if (state.flowing)
       scheduleRead(this);
-    else if (isTestMode && (state.demand || this.listenerCount('readable') > 0) && state.length < state.highWaterMark)
+    else if (isTestMode && (state.demand || this.listenerCount('readable') > 0 || this._read !== Readable.prototype._read) && state.length < state.highWaterMark)
       maybeReadMore(this);
     return state.length < state.highWaterMark;
   };
@@ -693,6 +701,9 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       throw error('ERR_INVALID_ARG_VALUE', 'read size must be a non-negative integer');
     if (isTestMode && !state.objectMode && size !== undefined && size > state.highWaterMark) {
       state.highWaterMark = computeNewHighWaterMark(size);
+    }
+    if (isTestMode && size !== 0) {
+      state.emittedReadable = false;
     }
     if (!state.queue.length || (isTestMode && size === 0 && state.length < state.highWaterMark))
       requestRead(this);
@@ -830,7 +841,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       else if (isTestMode) {
         const self = this;
         tick(() => {
-          if (!life(self).destroyed && !state.reading && !state.eof && state.length < state.highWaterMark)
+          if (!life(self).destroyed && !state.reading && !state.eof && (state.length === 0 || state.length < state.highWaterMark))
             requestRead(self);
         });
       }
@@ -865,8 +876,10 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     state.notified = true;
     tick(function() {
       state.notified = false;
-      if (!life(stream).destroyed && (!isTestMode || state.queue.length > 0 || state.eof))
+      if (!life(stream).destroyed && (!isTestMode || (!state.flowing && (state.queue.length > 0 || state.eof)))) {
+        if (isTestMode && stream.listenerCount('readable') > 0) state.emittedReadable = true;
         stream.emit('readable');
+      }
     });
   }
   property(Readable.prototype, 'readable', function() {
@@ -925,6 +938,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         get ended() { return r.eof; },
         get endEmitted() { return r.endEmitted; },
         get reading() { return r.reading; },
+        get emittedReadable() { return r.emittedReadable; },
         get flowing() { return r.flowing; },
         get encoding() { return r.encoding; },
         get resumeScheduled() { return r.scheduled; },
