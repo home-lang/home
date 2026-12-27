@@ -7109,23 +7109,19 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         let ipcConnected = false;
         let recvBuf = '';
 
+        let child = null;
+        const cleanupSock = () => {
+          if (ipcServer) { try { ipcServer.close(); } catch {} ipcServer = null; }
+          if (ipcSockPath) { try { if (fsMod) fsMod.unlinkSync(ipcSockPath); } catch {} ipcSockPath = null; }
+        };
         if (netMod && typeof netMod.createServer === 'function' && osMod && pathMod) {
           ipcSockPath = pathMod.join(osMod.tmpdir(), `home-ipc-${process.pid}-${Date.now()}-${++forkSeq}.sock`);
           try { if (fsMod) fsMod.unlinkSync(ipcSockPath); } catch {}
           ipcConnected = true;
           o.env = Object.assign({}, o.env || process.env, { HOME_IPC_SOCKET: ipcSockPath });
-        }
-
-        const execPath = o.execPath || globalThis.process.execPath;
-        const child = childProcess.spawn(execPath, [...execArgv, modStr, ...a], o);
-
-        if (ipcSockPath && netMod) {
-          const cleanupSock = () => {
-            if (ipcServer) { try { ipcServer.close(); } catch {} ipcServer = null; }
-            if (ipcSockPath) { try { if (fsMod) fsMod.unlinkSync(ipcSockPath); } catch {} ipcSockPath = null; }
-          };
           ipcServer = netMod.createServer((sock) => {
             ipcSocket = sock;
+            sock.on('error', () => {});
             while (pendingOut.length > 0) {
               const item = pendingOut.shift();
               try { sock.write(item.payload, item.cb); } catch (err) { if (item.cb) item.cb(err); }
@@ -7137,18 +7133,24 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
                 const line = recvBuf.slice(0, nl);
                 recvBuf = recvBuf.slice(nl + 1);
                 if (!line) continue;
-                try { child.emit('message', JSON.parse(line)); } catch {}
+                try { if (child) child.emit('message', JSON.parse(line)); } catch {}
               }
             });
             sock.on('close', () => {
               if (ipcConnected) {
                 ipcConnected = false;
-                child.emit('disconnect');
+                if (child) child.emit('disconnect');
               }
               cleanupSock();
             });
           });
           ipcServer.listen(ipcSockPath);
+        }
+
+        const execPath = o.execPath || globalThis.process.execPath;
+        child = childProcess.spawn(execPath, [...execArgv, modStr, ...a], o);
+
+        if (ipcSockPath && netMod && typeof child.send !== 'function') {
           child.on('exit', () => {
             ipcConnected = false;
             cleanupSock();
@@ -7161,6 +7163,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           child.send = function send(message, sendHandle, options, callback) {
             if (message === undefined) {
               throw cpErr('ERR_MISSING_ARGS', 'The "message" argument must be specified', TypeError);
+            }
+            if (typeof message === 'symbol' || typeof message === 'function' || typeof message === 'bigint') {
+              throw cpErr('ERR_INVALID_ARG_TYPE', `The "message" argument must be one of type string, object, number, or boolean.${cpReceived(message)}`, TypeError);
             }
             const cb = typeof sendHandle === 'function' ? sendHandle
               : (typeof options === 'function' ? options : (typeof callback === 'function' ? callback : null));
@@ -7364,12 +7369,6 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (ev === 'message') { this._started = true; queueMicrotask(() => this._drain()); }
       return this;
     };
-    WorkerMessagePort.prototype.once = function once(ev, fn) {
-      EventEmitterCls.prototype.once.call(this, ev, fn);
-      if (ev === 'message') { this._started = true; queueMicrotask(() => this._drain()); }
-      return this;
-    };
-    WorkerMessagePort.prototype.addListener = WorkerMessagePort.prototype.on;
     WorkerMessagePort.prototype.once = function once(ev, fn) {
       EventEmitterCls.prototype.once.call(this, ev, fn);
       if (ev === 'message') { this._started = true; queueMicrotask(() => this._drain()); }

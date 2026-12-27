@@ -1498,7 +1498,44 @@
       ee._decoder = (typeof TextDecoder === 'function' && ee._encoding === 'utf8') ? new TextDecoder('utf-8') : null;
       return ee;
     };
-    ee.resume = function () { ee._paused = false; return ee; };
+    function formatPipeBytes(bytes) {
+      const bufCopy = BufferCtor.from(bytes);
+      if (ee._encoding) {
+        if (ee._encoding === 'utf8') {
+          return ee._decoder ? ee._decoder.decode(bytes, { stream: true }) : bufCopy.toString('utf8');
+        }
+        return bufCopy.toString(ee._encoding);
+      }
+      return bufCopy;
+    }
+    function flushQueue() {
+      if (ee._paused || ee.listenerCount('data') === 0) return;
+      while (!ee._paused && ee._queue.length > 0 && ee.listenerCount('data') > 0) {
+        const bytes = ee._queue.shift();
+        ee.emit('data', formatPipeBytes(bytes));
+      }
+      if (ee._ended && ee._queue.length === 0 && !ee._endEmitted) {
+        ee._endEmitted = true;
+        if (ee._decoder && ee.listenerCount('data') > 0) {
+          const tail = ee._decoder.decode();
+          if (tail) ee.emit('data', tail);
+        }
+        ee.emit('end');
+        ee.emit('close');
+      }
+    }
+    const origOn = ee.on.bind(ee);
+    ee.on = function (ev, fn) {
+      const r = origOn(ev, fn);
+      if (ev === 'data' && ee._queue.length > 0 && !ee._paused) queueMicrotask(flushQueue);
+      return r;
+    };
+    ee.addListener = ee.on;
+    ee.resume = function () {
+      ee._paused = false;
+      if (ee._queue.length > 0 && ee.listenerCount('data') > 0) queueMicrotask(flushQueue);
+      return ee;
+    };
     ee.pause = function () { ee._paused = true; return ee; };
     ee.destroy = function () {
       if (ee._fd >= 0) {
@@ -1543,24 +1580,12 @@
       return { next: () => reader.read() };
     };
     ee._pushBytes = function (bytes) {
-      const bufCopy = BufferCtor.from(bytes);
       if (ee._waiters.length > 0) {
         ee._waiters.shift().resolve({ done: false, value: bytes });
-      } else if (ee.listenerCount('data') === 0) {
+      } else if (ee._paused || ee.listenerCount('data') === 0) {
         ee._queue.push(bytes);
-      }
-      if (ee.listenerCount('data') > 0) {
-        let emitted;
-        if (ee._encoding) {
-          if (ee._encoding === 'utf8') {
-            emitted = ee._decoder ? ee._decoder.decode(bytes, { stream: true }) : bufCopy.toString('utf8');
-          } else {
-            emitted = bufCopy.toString(ee._encoding);
-          }
-        } else {
-          emitted = bufCopy;
-        }
-        ee.emit('data', emitted);
+      } else {
+        ee.emit('data', formatPipeBytes(bytes));
       }
     };
     ee._finish = function () {
@@ -1571,13 +1596,20 @@
       if (ee._ended) return;
       ee._ended = true;
       ee.readable = false;
-      if (ee._decoder && ee.listenerCount('data') > 0) {
-        const tail = ee._decoder.decode();
-        if (tail) ee.emit('data', tail);
-      }
       while (ee._waiters.length > 0) ee._waiters.shift().resolve({ done: true, value: undefined });
-      ee.emit('end');
-      ee.emit('close');
+      if (ee._queue.length > 0 && ee.listenerCount('data') > 0 && !ee._paused) {
+        flushQueue();
+        return;
+      }
+      if (!ee._endEmitted) {
+        ee._endEmitted = true;
+        if (ee._decoder && ee.listenerCount('data') > 0) {
+          const tail = ee._decoder.decode();
+          if (tail) ee.emit('data', tail);
+        }
+        ee.emit('end');
+        ee.emit('close');
+      }
     };
 
     if (fd >= 0) activePipes.push(ee);
@@ -1588,6 +1620,7 @@
   function createWritablePipe(fd) {
     let closed = fd < 0;
     let ending = false;
+    let needDrain = false;
     const queue = [];
     const flushWaiters = [];
 
@@ -1648,6 +1681,10 @@
       } else {
         const idx = activeWritablePipes.indexOf(pipe);
         if (idx >= 0) activeWritablePipes.splice(idx, 1);
+        if (needDrain && queue.length === 0) {
+          needDrain = false;
+          queueMicrotask(() => { if (!closed) pipe.emit('drain'); });
+        }
       }
       return progressed;
     }
@@ -1674,7 +1711,11 @@
       copy.set(bytes);
       queue.push({ bytes: copy, offset: 0, cb: typeof cb === 'function' ? cb : null });
       drain();
-      return queue.length === 0;
+      if (queue.length > 0) {
+        needDrain = true;
+        return false;
+      }
+      return true;
     };
     pipe.flush = function() {
       if (closed || fd < 0) return 0;
@@ -3151,17 +3192,168 @@
     return err;
   }
 
+  let nodeSpawnIpcSeq = 0;
   function nodeSpawn(command, args, options) {
     if (args && !Array.isArray(args) && typeof args === 'object') {
       options = args;
       args = [];
     }
-    const argv = [String(command)].concat((args || []).map(String));
-    const opts = options || {};
+    const rawArgs = (args || []).map(String);
+    const opts = Object.assign({}, options || {});
+    if (opts.stdio === undefined && opts.stdin === undefined) {
+      opts.stdin = 'pipe';
+    }
+    let resolvedCwd = undefined;
+    if (opts.cwd !== undefined && opts.cwd !== null && opts.cwd !== '') {
+      if (typeof opts.cwd === 'object' && typeof URL === 'function' && opts.cwd instanceof URL) {
+        const urlMod = builtins['node:url'] || builtins.url;
+        if (urlMod && typeof urlMod.fileURLToPath === 'function') {
+          resolvedCwd = urlMod.fileURLToPath(opts.cwd);
+        } else {
+          resolvedCwd = String(opts.cwd);
+        }
+      } else {
+        resolvedCwd = String(opts.cwd);
+      }
+      opts.cwd = resolvedCwd;
+    } else {
+      delete opts.cwd;
+    }
+
+    const argv = opts.shell
+      ? [typeof opts.shell === 'string' ? opts.shell : '/bin/sh', '-c', rawArgs.length > 0 ? String(command) + ' ' + rawArgs.join(' ') : String(command)]
+      : [String(command)].concat(rawArgs);
+
     const ee = new EventEmitter();
+    ee.spawnfile = String(command);
+    ee.spawnargs = [opts.argv0 !== undefined ? String(opts.argv0) : String(command)].concat(rawArgs);
+    ee.exitCode = null;
+    ee.signalCode = null;
+    ee.killed = false;
+    ee.connected = false;
+
+    const fsMod = builtins['node:fs'] || builtins.fs;
+    if (resolvedCwd !== undefined && fsMod && typeof fsMod.existsSync === 'function' && !fsMod.existsSync(resolvedCwd)) {
+      ee.pid = undefined;
+      ee.stdin = createWritablePipe(-1);
+      ee.stdout = createPipeStream(-1);
+      ee.stderr = createPipeStream(-1);
+      ee.stdio = [ee.stdin, ee.stdout, ee.stderr];
+      ee.kill = function () { ee.killed = true; return false; };
+      ee.unref = function () {};
+      ee.ref = function () {};
+      queueMicrotask(() => {
+        const err = makeSpawnError('ENOENT', -2, String(command), rawArgs);
+        ee.exitCode = -1;
+        ee.emit('error', err);
+        ee.emit('exit', -1, null);
+        ee.emit('close', -1, null);
+      });
+      return ee;
+    }
+
+    const wantsIpc = Array.isArray(opts.stdio) && opts.stdio.indexOf('ipc') !== -1;
+    let ipcServer = null;
+    let ipcSocket = null;
+    let ipcSockPath = null;
+    let ipcConnected = false;
+    const pendingIpcOut = [];
+    let ipcRecvBuf = '';
+    const existingIpcEnv = opts.env && opts.env.HOME_IPC_SOCKET;
+    if (wantsIpc && !existingIpcEnv) {
+      const netMod = builtins['node:net'] || builtins.net;
+      const osMod = builtins['node:os'] || builtins.os;
+      if (netMod && typeof netMod.createServer === 'function' && osMod && pathMod) {
+        ipcSockPath = pathMod.join(osMod.tmpdir(), `home-ipc-${process.pid}-${Date.now()}-${++nodeSpawnIpcSeq}.sock`);
+        try { if (fsMod) fsMod.unlinkSync(ipcSockPath); } catch {}
+        ipcConnected = true;
+        opts.env = Object.assign({}, opts.env || process.env, { HOME_IPC_SOCKET: ipcSockPath });
+        const cleanupIpc = () => {
+          if (ipcServer) { try { ipcServer.close(); } catch {} ipcServer = null; }
+          if (ipcSockPath) { try { if (fsMod) fsMod.unlinkSync(ipcSockPath); } catch {} ipcSockPath = null; }
+        };
+        ipcServer = netMod.createServer((sock) => {
+          ipcSocket = sock;
+          sock.on('error', () => {});
+          while (pendingIpcOut.length > 0) {
+            const item = pendingIpcOut.shift();
+            try { sock.write(item.payload, item.cb); } catch (err) { if (item.cb) item.cb(err); }
+          }
+          sock.on('data', (chunk) => {
+            ipcRecvBuf += BufferCtor.from(chunk).toString('utf8');
+            let nl;
+            while ((nl = ipcRecvBuf.indexOf('\n')) !== -1) {
+              const line = ipcRecvBuf.slice(0, nl);
+              ipcRecvBuf = ipcRecvBuf.slice(nl + 1);
+              if (!line) continue;
+              try { ee.emit('message', JSON.parse(line)); } catch {}
+            }
+          });
+          sock.on('close', () => {
+            if (ipcConnected) {
+              ipcConnected = false;
+              ee.emit('disconnect');
+            }
+            cleanupIpc();
+          });
+        });
+        ipcServer.listen(ipcSockPath);
+        ee._cleanupIpc = cleanupIpc;
+        Object.defineProperty(ee, 'connected', {
+          get() { return ipcConnected; },
+          enumerable: true,
+          configurable: true,
+        });
+        ee.send = function send(message, sendHandle, sendOpts, callback) {
+          if (message === undefined) {
+            const err = new TypeError('The "message" argument must be specified');
+            err.code = 'ERR_MISSING_ARGS';
+            throw err;
+          }
+          if (typeof message === 'symbol' || typeof message === 'function' || typeof message === 'bigint') {
+            const rec = typeof message === 'symbol' ? `type symbol (${String(message)})`
+              : (typeof message === 'bigint' ? `type bigint (${message}n)` : `function ${message.name}`);
+            const err = new TypeError(`The "message" argument must be one of type string, object, number, or boolean. Received ${rec}`);
+            err.code = 'ERR_INVALID_ARG_TYPE';
+            throw err;
+          }
+          const cb = typeof sendHandle === 'function' ? sendHandle
+            : (typeof sendOpts === 'function' ? sendOpts : (typeof callback === 'function' ? callback : null));
+          if (sendOpts && typeof sendOpts === 'object' && sendOpts.keepOpen !== undefined && typeof sendOpts.keepOpen !== 'boolean') {
+            const err = new TypeError('The "options.keepOpen" property must be of type boolean.');
+            err.code = 'ERR_INVALID_ARG_TYPE';
+            throw err;
+          }
+          if (!ipcConnected) {
+            const err = new Error('Channel closed');
+            err.code = 'ERR_IPC_CHANNEL_CLOSED';
+            if (cb) { queueMicrotask(() => cb(err)); return false; }
+            if (ee.listenerCount('error') > 0) { queueMicrotask(() => ee.emit('error', err)); return false; }
+            throw err;
+          }
+          const payload = JSON.stringify(message) + '\n';
+          if (ipcSocket) {
+            try { ipcSocket.write(payload, cb || undefined); } catch (err) { if (cb) cb(err); return false; }
+          } else {
+            pendingIpcOut.push({ payload, cb });
+          }
+          return true;
+        };
+        ee.disconnect = function disconnect() {
+          if (!ipcConnected) return;
+          ipcConnected = false;
+          if (ipcSocket) { try { ipcSocket.end(); } catch {} ipcSocket = null; }
+          cleanupIpc();
+          ee.emit('disconnect');
+        };
+      }
+    }
+
     const info = spawnAsyncCore(argv, opts);
 
     if (info.error) {
+      ipcConnected = false;
+      if (ee._cleanupIpc) ee._cleanupIpc();
       ee.pid = undefined;
       ee.exitCode = null;
       ee.signalCode = null;
@@ -3173,21 +3365,20 @@
       ee.stdin = wantsIn ? createWritablePipe(-1) : null;
       ee.stdout = wantsOut ? createPipeStream(-1) : null;
       ee.stderr = wantsErr ? createPipeStream(-1) : null;
+      ee.stdio = [ee.stdin, ee.stdout, ee.stderr];
       ee.kill = function () { return false; };
       ee.unref = function () {};
       ee.ref = function () {};
-      const err = makeSpawnError(info.error, info.errno, String(command), argv.slice(1));
+      const err = makeSpawnError(info.error, info.errno, String(command), rawArgs);
       setImmediate(() => ee.emit('error', err));
       return ee;
     }
 
     ee.pid = info.pid;
-    ee.exitCode = null;
-    ee.signalCode = null;
-    ee.killed = false;
     ee.stdin = info.stdinFd >= 0 ? createWritablePipe(info.stdinFd) : null;
     ee.stdout = info.stdoutFd >= 0 ? createPipeStream(info.stdoutFd) : null;
     ee.stderr = info.stderrFd >= 0 ? createPipeStream(info.stderrFd) : null;
+    ee.stdio = [ee.stdin, ee.stdout, ee.stderr];
 
     if (info.detached) {
       ee.kill = function (sig) {
@@ -3201,6 +3392,14 @@
       return ee;
     }
 
+    let timeoutTimer = null;
+    let onAbort = null;
+    const clearAux = () => {
+      if (timeoutTimer) { clearTimeout(timeoutTimer); timeoutTimer = null; }
+      if (opts.signal && onAbort && typeof opts.signal.removeEventListener === 'function') {
+        try { opts.signal.removeEventListener('abort', onAbort); } catch {}
+      }
+    };
     const record = {
       pid: info.pid,
       _exited: false,
@@ -3211,8 +3410,11 @@
       _stdoutPipe: ee.stdout,
       _stderrPipe: ee.stderr,
       _onExit(code, sig) {
+        clearAux();
         ee.exitCode = code;
         ee.signalCode = sig;
+        ipcConnected = false;
+        if (ee._cleanupIpc) ee._cleanupIpc();
         if (ee.stdin && typeof ee.stdin.destroy === 'function') ee.stdin.destroy();
         ee.emit('exit', code, sig);
       },
@@ -3229,6 +3431,25 @@
     };
     ee.unref = function () { record._referenced = false; };
     ee.ref = function () { record._referenced = true; };
+    if (opts.timeout > 0) {
+      timeoutTimer = setTimeout(() => { ee.kill(opts.killSignal || 'SIGTERM'); }, opts.timeout);
+      if (timeoutTimer && typeof timeoutTimer.unref === 'function') timeoutTimer.unref();
+    }
+    if (opts.signal) {
+      const makeAbortErr = () => {
+        const e = new Error('The operation was aborted');
+        e.name = 'AbortError';
+        e.code = 'ABORT_ERR';
+        if (opts.signal.reason !== undefined) e.cause = opts.signal.reason;
+        return e;
+      };
+      onAbort = () => {
+        ee.kill(opts.killSignal || 'SIGTERM');
+        ee.emit('error', makeAbortErr());
+      };
+      if (opts.signal.aborted) queueMicrotask(onAbort);
+      else if (typeof opts.signal.addEventListener === 'function') opts.signal.addEventListener('abort', onAbort, { once: true });
+    }
     setImmediate(() => ee.emit('spawn'));
     return ee;
   }
@@ -3516,6 +3737,21 @@
       const netMod = builtins['node:net'] || builtins.net;
       if (netMod && typeof netMod.createConnection === 'function') {
         const sock = netMod.createConnection(ipcSockPath);
+        sock.on('error', () => {});
+        const updateIpcRef = () => {
+          const count = typeof process.listenerCount === 'function' ? process.listenerCount('message') : 0;
+          if (count > 0) { if (typeof sock.ref === 'function') sock.ref(); }
+          else { if (typeof sock.unref === 'function') sock.unref(); }
+        };
+        updateIpcRef();
+        if (typeof process.on === 'function') {
+          process.on('newListener', (ev) => {
+            if (ev === 'message' && typeof sock.ref === 'function') sock.ref();
+          });
+          process.on('removeListener', (ev) => {
+            if (ev === 'message') updateIpcRef();
+          });
+        }
         process.connected = true;
         let recvBuf = '';
         sock.on('data', (chunk) => {
