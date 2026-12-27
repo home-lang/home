@@ -329,6 +329,7 @@ def run_suite_group(
     t0 = time.monotonic()
     cat_stats: dict[str, dict[str, int]] = defaultdict(lambda: {"passed": 0, "skipped": 0, "failed": 0, "total": 0})
     passed_files: list[str] = []
+    failed_files: list[dict[str, str]] = []
     skipped_count = 0
     error_counts: Counter[str] = Counter()
 
@@ -350,6 +351,7 @@ def run_suite_group(
                 skipped_count += 1
             else:
                 error_counts[reason] += 1
+                failed_files.append({"file": rel, "category": cat, "error": reason})
             done += 1
             if done % 250 == 0 or done == total:
                 p_now = len(passed_files)
@@ -391,6 +393,7 @@ def run_suite_group(
         "categories": categories_out,
         "top_errors": [{"error": k, "count": v} for k, v in error_counts.most_common(20)],
         "passed_files": passed_files,
+        "failed_files": sorted(failed_files, key=lambda item: (item["category"], item["file"])),
     }
 
 
@@ -1004,6 +1007,7 @@ def main() -> int:
     ap.add_argument("--md-out", default="docs/docs/COMPATIBILITY_STATUS.md")
     ap.add_argument("--node-md-out", default="")
     ap.add_argument("--also-md", default="")
+    ap.add_argument("--failures-out", default="", help="Optional JSON path to record per-suite failed file diagnostics")
     ap.add_argument("--surface-only", action="store_true", help="Refresh live Node.js API export surface % and regenerate docs without running heavy test suites")
     ap.add_argument("--update-passing", action="store_true")
     args = ap.parse_args()
@@ -1121,11 +1125,21 @@ def main() -> int:
         "node_api_surface": report.get("node_api_surface"),
         "suites": {},
     }
+    failures_report = {}
     for k, v in report["suites"].items():
         entry = dict(v)
         entry.pop("passed_files", None)
+        ff = entry.pop("failed_files", None)
+        if ff is not None:
+            failures_report[k] = ff
         compact_report["suites"][k] = entry
     json_path.write_text(json.dumps(compact_report, indent=2) + "\n", encoding="utf-8")
+    if args.failures_out and failures_report:
+        fail_path = Path(args.failures_out)
+        if not fail_path.is_absolute():
+            fail_path = ROOT / fail_path
+        fail_path.parent.mkdir(parents=True, exist_ok=True)
+        fail_path.write_text(json.dumps(failures_report, indent=2) + "\n", encoding="utf-8")
 
     md_content = render_markdown(compact_report, frontmatter=True)
     md_path = ROOT / args.md_out
