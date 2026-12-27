@@ -3910,15 +3910,20 @@ pub const Arm64SsaBackend = struct {
             },
             .packed_array_push => {
                 // Inline fast path: zero function call overhead when `len < cap` (99.999% of pushes!)
+                // Uses single `LDP x16, x17, [ra, #8]` for `(len, cap)` and zero-reg `STR XZR` when pushing `0`!
+                const is_zero_val = inst.b != ir.NONE_VAL and plan.locs[inst.b] == .inline_const and plan.locs[inst.b].inline_const == 0;
                 const ra = try self.loadValToReg(plan, inst.a, .x0);
-                const rb = try self.loadValToReg(plan, inst.b, .x1);
-                try self.asm_buf.ldrRegMem(.x16, ra, 8); // len
-                try self.asm_buf.ldrRegMem(.x17, ra, 16); // cap
+                const rb: arm64.Assembler.Register = if (is_zero_val) .x1 else try self.loadValToReg(plan, inst.b, .x1);
+                try self.emitRaw32(0xA940C410 | (@as(u32, @intFromEnum(ra)) << 5)); // ldp x16, x17, [ra, #8] (len, cap)
                 try self.asm_buf.cmpRegReg(.x16, .x17);
                 const br_slow = self.asm_buf.getPosition();
                 try self.asm_buf.bcond(.hs, 0);
                 try self.asm_buf.ldrRegMem(.x8, ra, 0); // data ptr
-                try self.emitRaw32(0xF8307900 | @as(u32, @intFromEnum(rb))); // str rb, [x8, x16, lsl #3]
+                if (is_zero_val) {
+                    try self.emitRaw32(0xF830791F); // str xzr, [x8, x16, lsl #3]
+                } else {
+                    try self.emitRaw32(0xF8307900 | @as(u32, @intFromEnum(rb))); // str rb, [x8, x16, lsl #3]
+                }
                 try self.asm_buf.addRegImm(.x16, .x16, 1);
                 try self.asm_buf.strRegMem(.x16, ra, 8);
                 const br_done = self.asm_buf.getPosition();
@@ -3927,7 +3932,11 @@ pub const Arm64SsaBackend = struct {
                 const slow_pos = self.asm_buf.getPosition();
                 try self.asm_buf.patchBcond(br_slow, .hs, slow_pos);
                 if (ra != .x0) try self.asm_buf.movRegReg(.x0, ra);
-                if (rb != .x1) try self.asm_buf.movRegReg(.x1, rb);
+                if (is_zero_val) {
+                    try self.asm_buf.movRegImm64(.x1, 0);
+                } else if (rb != .x1) {
+                    try self.asm_buf.movRegReg(.x1, rb);
+                }
                 try self.emitCallSymbol("__home_rt_packed_arr_push");
                 try self.asm_buf.patchB(br_done, self.asm_buf.getPosition());
             },
@@ -3968,24 +3977,24 @@ pub const Arm64SsaBackend = struct {
                             }
                             return;
                         }
-                        try self.asm_buf.ldrRegMem(.x17, ra, 8);
+                        // Load both `data` (x16) and `len` (x17) in a single `LDP x16, x17, [ra, #0]`!
+                        try self.emitRaw32(0xA9404410 | (@as(u32, @intFromEnum(ra)) << 5));
                         if (idx_i == 0) {
-                            // Single-instruction `cbz x17, +4` (`len == 0` -> oob zero, eliminates `cmp x17, #0`!)
-                            try self.emitRaw32(0xB4000091);
+                            // Single-instruction `cbz x17, +3` (`len == 0` -> oob zero, eliminates `cmp x17, #0`!)
+                            try self.emitRaw32(0xB4000071);
                         } else {
                             try self.asm_buf.cmpRegImm(.x17, @intCast(idx_i));
-                            try self.emitRaw32(0x54000089); // b.ls +4 (len <= idx -> oob zero)
+                            try self.emitRaw32(0x54000069); // b.ls +3 (len <= idx -> oob zero)
                         }
-                        try self.asm_buf.ldrRegMem(.x17, ra, 0);
                         if (inst.ty == .f64_t) {
                             const dst_d = destFpReg(plan, inst.id, FP_TMP_A);
-                            try self.emitRaw32(0xFD400000 | (imm12 << 10) | (@as(u32, @intFromEnum(arm64.Assembler.Register.x17)) << 5) | @as(u32, dst_d));
+                            try self.emitRaw32(0xFD400000 | (imm12 << 10) | (@as(u32, @intFromEnum(arm64.Assembler.Register.x16)) << 5) | @as(u32, dst_d));
                             try self.emitRaw32(0x14000002); // b +2 (skip 1-insn oob `fmov dst_d, xzr`)
                             try self.emitRaw32(0x9E6703E0 | @as(u32, dst_d)); // fmov dst_d, xzr
                             try self.storeFpRegToVal(plan, inst.id, dst_d);
                         } else {
                             const dst = destReg(plan, inst.id, .x16);
-                            try self.asm_buf.ldrRegMem(dst, .x17, byte_off);
+                            try self.asm_buf.ldrRegMem(dst, .x16, byte_off);
                             try self.emitRaw32(0x14000002); // b +2 (skip 1 oob insn)
                             try self.asm_buf.movRegImm64(dst, 0);
                             try self.storeRegToVal(plan, inst.id, dst);
@@ -4008,27 +4017,25 @@ pub const Arm64SsaBackend = struct {
                     }
                     return;
                 }
-                // Inline bounds-checked load (ZERO call overhead!):
-                //   ldr x17, [ra, #8]        ; len
+                // Inline bounds-checked load (ZERO call overhead, single `LDP` for data+len!):
+                //   ldp x16, x17, [ra, #0]   ; x16 = data, x17 = len
                 //   cmp ri, x17
-                //   b.hs +4 (oob -> 0)
-                //   ldr x17, [ra, #0]        ; data ptr
-                //   ldr dst, [x17, ri, lsl #3]
+                //   b.hs +3 (oob -> 0)
+                //   ldr dst, [x16, ri, lsl #3]
                 //   b +2 (done)
                 // oob: mov dst, #0  (or `fmov dst_d, xzr`)
-                try self.asm_buf.ldrRegMem(.x17, ra, 8);
+                try self.emitRaw32(0xA9404410 | (@as(u32, @intFromEnum(ra)) << 5));
                 try self.asm_buf.cmpRegReg(ri, .x17);
-                try self.emitRaw32(0x54000082); // b.hs +4 instructions (+16 bytes -> oob zero)
-                try self.asm_buf.ldrRegMem(.x17, ra, 0);
+                try self.emitRaw32(0x54000062); // b.hs +3 instructions (+12 bytes -> oob zero)
                 if (inst.ty == .f64_t) {
                     const dst_d = destFpReg(plan, inst.id, FP_TMP_A);
-                    try self.emitRaw32(0xFC607800 | (@as(u32, @intFromEnum(ri)) << 16) | (@as(u32, @intFromEnum(arm64.Assembler.Register.x17)) << 5) | @as(u32, dst_d));
+                    try self.emitRaw32(0xFC607800 | (@as(u32, @intFromEnum(ri)) << 16) | (@as(u32, @intFromEnum(arm64.Assembler.Register.x16)) << 5) | @as(u32, dst_d));
                     try self.emitRaw32(0x14000002); // b +2 (skip 1-insn oob `fmov dst_d, xzr`)
                     try self.emitRaw32(0x9E6703E0 | @as(u32, dst_d)); // fmov dst_d, xzr
                     try self.storeFpRegToVal(plan, inst.id, dst_d);
                 } else {
                     const dst = destReg(plan, inst.id, .x16);
-                    try self.emitRaw32(0xF8607800 | (@as(u32, @intFromEnum(ri)) << 16) | (@as(u32, @intFromEnum(arm64.Assembler.Register.x17)) << 5) | @as(u32, @intFromEnum(dst)));
+                    try self.emitRaw32(0xF8607800 | (@as(u32, @intFromEnum(ri)) << 16) | (@as(u32, @intFromEnum(arm64.Assembler.Register.x16)) << 5) | @as(u32, @intFromEnum(dst)));
                     try self.emitRaw32(0x14000002); // b +2 (skip 1 oob insn)
                     try self.asm_buf.movRegImm64(dst, 0);
                     try self.storeRegToVal(plan, inst.id, dst);
@@ -4144,8 +4151,7 @@ pub const Arm64SsaBackend = struct {
                 const arr_r = try self.loadValToReg(plan, inst.a, .x8);
                 // Inline 8-element (64-byte/iter) 4-accumulator 128-bit ARM64 NEON SIMD loop!
                 // Saturates all 4 Apple Silicon NEON pipes (`v2, v3, v4, v5`).
-                try self.asm_buf.ldrRegMem(.x16, arr_r, 0); // x16 = data
-                try self.asm_buf.ldrRegMem(.x17, arr_r, 8); // x17 = len
+                try self.emitRaw32(0xA9404410 | (@as(u32, @intFromEnum(arr_r)) << 5)); // ldp x16, x17, [arr_r, #0] (data, len)
                 try self.emitRaw32(0x6E221C42); // eor v2.16b, v2, v2
                 try self.emitRaw32(0x6E231C63); // eor v3.16b, v3, v3
                 try self.emitRaw32(0x6E241C84); // eor v4.16b, v4, v4
@@ -6083,4 +6089,39 @@ test "Arm64SsaBackend emits CBZ for index-0 packed array bounds checks" {
         if ((w & 0xFF00001F) == 0xB4000011) cbz_count += 1; // CBZ x17, target
     }
     try testing.expectEqual(@as(usize, 2), cbz_count);
+}
+
+test "Arm64SsaBackend emits LDP header loads and STR XZR zero push for packed arrays" {
+    const testing = std.testing;
+    var mod = ir.ModuleIr.init(testing.allocator);
+    defer mod.deinit();
+
+    var f = try ir.FunctionIr.init(testing.allocator, "ldpAndZeroPush", .i64_t);
+    try f.param_types.appendSlice(testing.allocator, &.{ .js_array_t, .i64_t });
+    const b0 = try f.addBlock();
+    const arr = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .js_array_t, .imm_i64 = 0 });
+    const idx = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 1 });
+    const z0 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+    _ = try f.emit(b0, .{ .id = 0, .op = .packed_array_push, .ty = .void_t, .a = arr, .b = z0 });
+    const e = try f.emit(b0, .{ .id = 0, .op = .get_packed_elem, .ty = .i64_t, .a = arr, .b = idx });
+    _ = try f.emit(b0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = e });
+    try mod.functions.append(testing.allocator, f);
+    try mod.verify();
+
+    var be = Arm64SsaBackend.init(testing.allocator, .macho);
+    defer be.deinit();
+    try be.emitFunction(&mod.functions.items[0], &mod);
+    var saw_ldp_len_cap = false;
+    var saw_ldp_data_len = false;
+    var saw_push_xzr = false;
+    var i: usize = 0;
+    while (i + 4 <= be.asm_buf.code.items.len) : (i += 4) {
+        const w = std.mem.readInt(u32, be.asm_buf.code.items[i..][0..4], .little);
+        if ((w & 0xFFFFFC1F) == 0xA940C410) saw_ldp_len_cap = true;
+        if ((w & 0xFFFFFC1F) == 0xA9404410) saw_ldp_data_len = true;
+        if (w == 0xF830791F) saw_push_xzr = true;
+    }
+    try testing.expect(saw_ldp_len_cap);
+    try testing.expect(saw_ldp_data_len);
+    try testing.expect(saw_push_xzr);
 }
