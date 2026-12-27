@@ -2333,6 +2333,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     const host = urlObj.host || (fmtHostname ? fmtHostname + (urlObj.port ? ':' + urlObj.port : '') : '');
     let pathname = urlObj.pathname || '';
     if (pathname && pathname[0] !== '/' && (host || slashes)) pathname = '/' + pathname;
+    if (pathname) pathname = pathname.replace(/#/g, '%23').replace(/\?/g, '%3F');
     const search = urlObj.search ? (urlObj.search.startsWith('?') ? urlObj.search : '?' + urlObj.search)
       : (urlObj.query && typeof urlObj.query === 'object' ? '?' + qsStringify(urlObj.query) : (typeof urlObj.query === 'string' ? '?' + urlObj.query : ''));
     const hash = urlObj.hash ? (urlObj.hash.startsWith('#') ? urlObj.hash : '#' + urlObj.hash) : '';

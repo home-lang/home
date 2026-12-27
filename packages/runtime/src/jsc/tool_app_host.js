@@ -3235,6 +3235,14 @@
     }
     const rawArgs = (args || []).map(String);
     const opts = Object.assign({}, options || {});
+    if (opts.env && typeof opts.env === 'object') {
+      const flatEnv = {};
+      for (const k in opts.env) {
+        const v = opts.env[k];
+        if (v !== undefined) flatEnv[k] = String(v);
+      }
+      opts.env = flatEnv;
+    }
     if (opts.stdio === undefined && opts.stdin === undefined) {
       opts.stdin = 'pipe';
     }

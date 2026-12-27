@@ -22295,8 +22295,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             throw nodeErr('ERR_TLS_INVALID_PROTOCOL_METHOD', `Unknown method: ${sp}`, TypeError);
           }
         }
-        const minVersion = opts.minVersion || spMin || defaultTlsMinVersion;
-        const maxVersion = opts.maxVersion || spMax || defaultTlsMaxVersion;
+        const minVersion = opts.minVersion || spMin || (builtins.tls && builtins.tls.DEFAULT_MIN_VERSION) || defaultTlsMinVersion;
+        const maxVersion = opts.maxVersion || spMax || (builtins.tls && builtins.tls.DEFAULT_MAX_VERSION) || defaultTlsMaxVersion;
         if (!(minVersion in TLS_VERSION_RANK)) {
           throw nodeErr('ERR_TLS_INVALID_PROTOCOL_VERSION', `Invalid minVersion: ${minVersion}`, TypeError);
         }
@@ -22319,7 +22319,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               : builtins.crypto.createPublicKey(this.cert[0]);
             const kDer = keyPub.export({ type: 'spki', format: 'der' });
             const cDer = certPub.export({ type: 'spki', format: 'der' });
-            if (Buffer.isBuffer(kDer) && Buffer.isBuffer(cDer) && !kDer.equals(cDer)) {
+            const kBuf = Buffer.isBuffer(kDer) ? kDer : (ArrayBuffer.isView(kDer) ? Buffer.from(kDer.buffer, kDer.byteOffset, kDer.byteLength) : null);
+            const cBuf = Buffer.isBuffer(cDer) ? cDer : (ArrayBuffer.isView(cDer) ? Buffer.from(cDer.buffer, cDer.byteOffset, cDer.byteLength) : null);
+            if (kBuf && cBuf && !kBuf.equals(cBuf)) {
               const err = new Error('error:05800074:x509 certificate routines::key values mismatch');
               err.code = 'ERR_OSSL_X509_KEY_VALUES_MISMATCH';
               err.library = 'x509 certificate routines';
@@ -22771,7 +22773,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           });
           return false;
         }
+        const peerSrv = this._clientMeta && this._clientMeta._serverSock;
+        if (peerSrv && peerSrv._renegDisabled) {
+          queueMicrotask(() => {
+            if (!peerSrv.destroyed) {
+              peerSrv.emit('error', nodeErr('ERR_TLS_RENEGOTIATION_DISABLED', 'TLS session renegotiation disabled for this socket'));
+            }
+          });
+          return true;
+        }
         queueMicrotask(() => {
+          if (peerSrv && !peerSrv.destroyed) {
+            if (peerSrv._handle) peerSrv._handle.handshakes = (peerSrv._handle.handshakes || 0) + 1;
+            peerSrv.emit('secure');
+          }
           this.emit('secure');
           if (!this._isServer) this.emit('secureConnect');
           callback(null);
@@ -22881,6 +22896,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           rawSock.secureContext = activeCtx;
           rawSock._secureEstablished = true;
           rawSock._renegDisabled = false;
+          rawSock._handle = { handshakes: 0 };
+          if (clientMeta) clientMeta._serverSock = rawSock;
           const srvFin = (clientMeta && clientMeta.serverFinished) || Buffer.alloc(12, 0xaa);
           const cliFin = (clientMeta && clientMeta.clientFinished) || Buffer.alloc(12, 0xbb);
           const negProto = (clientMeta && clientMeta.protocol) || activeCtx.maxVersion;
@@ -23181,8 +23198,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
       }
 
+      let clientMetaObj = null;
       if (peerMeta && Array.isArray(peerMeta.pendingClients)) {
-        peerMeta.pendingClients.push({
+        clientMetaObj = {
           servername: opts.servername || null,
           sniContext: sniSelectedCtx,
           ca: sc.ca,
@@ -23192,7 +23210,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           protocol: negProto,
           clientFinished,
           serverFinished,
-        });
+        };
+        peerMeta.pendingClients.push(clientMetaObj);
       }
 
       let sock;
@@ -23260,6 +23279,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       sock._sessionReused = sessionReused;
       sock._secureEstablished = false;
       sock._renegDisabled = false;
+      sock._clientMeta = clientMetaObj;
       sock.getProtocol = () => (sock.destroyed || sock._closed) ? null : negProto;
       sock.getCipher = () => ({ name: 'TLS_AES_256_GCM_SHA384', standardName: 'TLS_AES_256_GCM_SHA384', version: negProto });
       sock.getCertificate = () => (sc && sc.cert && sc.cert.length > 0 ? extractCertInfo(sc.cert[0]) : {});
@@ -32502,6 +32522,21 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const winFlag = validateWinOpt(options);
       const isWin = winFlag !== undefined ? winFlag : (globalThis.process && globalThis.process.platform === 'win32');
       if (!isWin) {
+        let uCheck = null;
+        if (typeof pathInput === 'string') {
+          try { uCheck = new URL(pathInput); } catch {}
+        } else if (pathInput instanceof URL) {
+          uCheck = pathInput;
+        }
+        if (uCheck) {
+          if (uCheck.protocol !== 'file:') {
+            throw nodeErr('ERR_INVALID_URL_SCHEME', 'The URL must be of scheme file', TypeError);
+          }
+          if (uCheck.hostname && uCheck.hostname !== 'localhost') {
+            const plat = (globalThis.process && globalThis.process.platform) || 'linux';
+            throw nodeErr('ERR_INVALID_FILE_URL_HOST', `File URL host must be "localhost" or empty on ${plat}`, TypeError);
+          }
+        }
         return origFileURLToPath.call(this, pathInput);
       }
       let u;
