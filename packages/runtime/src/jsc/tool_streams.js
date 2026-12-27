@@ -915,8 +915,8 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         get pipesCount() { return (pipes.get(self) || []).length; },
         get awaitDrainWriters() {
           const pCount = (pipes.get(self) || []).length;
+          if (pCount > 1 || (r.awaitDrain && r.awaitDrain.size > 1)) return r.awaitDrain;
           if (!r.awaitDrain || r.awaitDrain.size === 0) return null;
-          if (pCount > 1 || r.awaitDrain.size > 1) return r.awaitDrain;
           return r.awaitDrain.values().next().value;
         },
         get multiAwaitDrain() { return Boolean(r.awaitDrain && r.awaitDrain.size > 1); },
