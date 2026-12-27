@@ -9210,8 +9210,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
               if (!wasTerminated && this._exitCode !== 0) {
                 let err = null;
                 if (stderrBuf) {
-                  const m = stderrBuf.match(/(?:home-tool \([^)]+\): |Uncaught (?:uncaughtException|unhandledRejection): )(?:Uncaught )?([A-Za-z_$][\w$]*Error): ?([^\r\n]*)/)
-                    || stderrBuf.match(/(?:^|\r?\n)([A-Za-z_$][\w$]*Error): ?([^\r\n]*)/);
+                  const m = stderrBuf.match(/(?:home-tool \([^)]+\): |Uncaught (?:uncaughtException|unhandledRejection): )(?:Uncaught )?((?:[A-Za-z_$][\w$]*)?Error): ?([^\r\n]*)/)
+                    || stderrBuf.match(/(?:^|\r?\n)((?:[A-Za-z_$][\w$]*)?Error): ?([^\r\n]*)/);
                   if (m) {
                     const errName = m[1];
                     const errMsg = m[2] || '';

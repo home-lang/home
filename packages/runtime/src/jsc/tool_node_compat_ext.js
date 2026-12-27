@@ -27680,7 +27680,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (inFlightOut >= maxConc) {
           if (!this._pendingOutRequests) this._pendingOutRequests = [];
           this._pendingOutRequests.push(sendHeadersNow);
-        } else if (this._processingFrames) {
+        } else if (this._processingFrames || (this._rawSocket && this._rawSocket.connecting)) {
           stream._slotReserved = true;
           this._scheduledOutStreams = (this._scheduledOutStreams || 0) + 1;
           queueMicrotask(sendHeadersNow);
