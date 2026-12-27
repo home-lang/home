@@ -27108,10 +27108,30 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (this._trailersSent && !this._closeEmitted) throw nodeErr('ERR_HTTP2_TRAILERS_ALREADY_SENT', 'Trailing headers have already been sent');
         if (this.closed) throw nodeErr('ERR_HTTP2_INVALID_STREAM', 'The stream has been destroyed');
         if (this._waitForTrailers && !this._trailersReady) throw nodeErr('ERR_HTTP2_TRAILERS_NOT_READY', 'Trailing headers cannot be sent until after the wantTrailers event is emitted');
-        const validated = validateH2Headers(headers, true);
+        let rawPairs = null;
+        let normHeaders = headers;
+        if (headers && typeof headers === 'object' && !Array.isArray(headers)) {
+          rawPairs = [];
+          normHeaders = Object.create(null);
+          for (const [k, v] of Object.entries(headers)) {
+            const lk = String(k).toLowerCase();
+            if (Array.isArray(v)) {
+              for (const item of v) rawPairs.push(lk, String(item));
+            } else if (v !== undefined) {
+              rawPairs.push(lk, String(v));
+            }
+            if (Object.prototype.hasOwnProperty.call(normHeaders, lk)) {
+              const prev = normHeaders[lk];
+              normHeaders[lk] = Array.isArray(prev) ? prev.concat(v) : [prev, v];
+            } else {
+              normHeaders[lk] = v;
+            }
+          }
+        }
+        const validated = validateH2Headers(normHeaders, true);
         this._trailersSent = true;
         this.sentTrailers = validated;
-        this.session._sendFrame(FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, this.id, encodeHeaderBlock(validated));
+        this.session._sendFrame(FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, this.id, encodeHeaderBlock(validated, rawPairs));
         this._endRequested = true;
         this._sentEndData = true;
         this._maybeClose();
@@ -27145,6 +27165,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const pushStream = new ServerHttp2Stream(this.session, pushId);
         pushStream._isPush = true;
         pushStream._remoteEnded = true;
+        pushStream._requestHeaders = validated;
+        if (String(validated[':method'] || '').toUpperCase() === 'HEAD') {
+          pushStream._endRequested = true;
+        }
         this.session._streams.set(pushId, pushStream);
         const dcHeaders = Object.assign(Object.create(null), validated);
         publishH2Dc('http2.server.stream.created', { stream: pushStream, headers: dcHeaders });
@@ -27901,7 +27925,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
 
         socket.on('data', (chunk) => this._onSocketData(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
-        socket.on('error', (err) => { if (!this.destroyed) this.emit('error', err); });
+        socket.on('error', (err) => {
+          if (!this.destroyed) {
+            if (this.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_SERVER) {
+              this.destroy(err, HTTP2_CONSTANTS.NGHTTP2_INTERNAL_ERROR);
+            } else {
+              this.emit('error', err);
+            }
+          }
+        });
         socket.on('close', () => this._finalizeSession());
       }
       get socket() {
@@ -28066,18 +28098,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (type === FRAME_PING) {
           if (flags & FLAG_ACK) {
             const pending = this._pingQueue.shift();
-            if (pending) {
-              const dur = Math.max(0, (globalThis.performance ? globalThis.performance.now() : Date.now()) - pending.start);
-              const retBuf = Buffer.from(new Uint8Array(payload).buffer);
-              if (pending.ah && pending.asyncId > 0) {
-                try {
-                  pending.ah.runWithScope(pending.asyncId, pending.triggerId, pending.resource, pending.frame, pending.cb, this, [null, dur, retBuf]);
-                } finally {
-                  pending.ah.emitDestroy(pending.asyncId);
-                }
-              } else {
-                pending.cb(null, dur, retBuf);
+            if (!pending) {
+              this.destroy(nodeErr('ERR_HTTP2_ERROR', 'Protocol error'), HTTP2_CONSTANTS.NGHTTP2_PROTOCOL_ERROR);
+              return;
+            }
+            const dur = Math.max(0, (globalThis.performance ? globalThis.performance.now() : Date.now()) - pending.start);
+            const retBuf = Buffer.from(new Uint8Array(payload).buffer);
+            if (pending.ah && pending.asyncId > 0) {
+              try {
+                pending.ah.runWithScope(pending.asyncId, pending.triggerId, pending.resource, pending.frame, pending.cb, this, [null, dur, retBuf]);
+              } finally {
+                pending.ah.emitDestroy(pending.asyncId);
               }
+            } else {
+              pending.cb(null, dur, retBuf);
             }
           } else {
             this._sendFrame(FRAME_PING, FLAG_ACK, 0, payload);
@@ -28086,16 +28120,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return;
         }
         if (type === FRAME_WINDOW_UPDATE) {
-          if (payload.length !== 4) { this.goaway(HTTP2_CONSTANTS.NGHTTP2_FRAME_SIZE_ERROR); return; }
+          if (payload.length !== 4) {
+            this.destroy(nodeErr('ERR_HTTP2_ERROR', 'Frame size error'), HTTP2_CONSTANTS.NGHTTP2_FRAME_SIZE_ERROR);
+            return;
+          }
           const inc = payload.readUInt32BE(0) & 0x7fffffff;
           if (inc === 0) {
-            this.goaway(HTTP2_CONSTANTS.NGHTTP2_PROTOCOL_ERROR);
+            this.destroy(nodeErr('ERR_HTTP2_ERROR', 'Protocol error'), HTTP2_CONSTANTS.NGHTTP2_PROTOCOL_ERROR);
             return;
           }
           this._windowUpdatesReceived++;
           if (streamId === 0) {
             if (this.remoteWindowSize + inc > 0x7fffffff) {
-              this.goaway(HTTP2_CONSTANTS.NGHTTP2_FLOW_CONTROL_ERROR);
+              this.destroy(nodeErr('ERR_HTTP2_ERROR', 'Flow control error'), HTTP2_CONSTANTS.NGHTTP2_FLOW_CONTROL_ERROR);
               return;
             }
             this.remoteWindowSize += inc;
@@ -28878,28 +28915,57 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       destroy(err, code = HTTP2_CONSTANTS.NGHTTP2_NO_ERROR) {
         if (this.destroyed) return;
-        this._clientInitiatedDestroy = true;
-        if (err && typeof err === 'object') {
-          this._sessErrEmitted = true;
-          this.emit('error', err);
+        if (typeof err === 'number') {
+          code = err;
+          err = code !== HTTP2_CONSTANTS.NGHTTP2_NO_ERROR
+            ? nodeErr('ERR_HTTP2_SESSION_ERROR', `Session closed with error code ${code}`)
+            : undefined;
         }
+        this._clientInitiatedDestroy = true;
         if (code !== HTTP2_CONSTANTS.NGHTTP2_NO_ERROR) this.goaway(code);
-        if (this._rawSocket && !this._rawSocket.destroyed) this._rawSocket.destroy();
-        this._finalizeSession();
-      }
-      _finalizeSession() {
-        if (this.destroyed) return;
         this.destroyed = true;
-        this.closed = true;
-        if (this._timeoutTimer) { clearTimeout(this._timeoutTimer); this._timeoutTimer = null; }
-        activeH2Sessions.delete(this);
-        const pendingStreams = Array.from(this._streams.values());
+        const openStreams = Array.from(this._streams.values());
         this._streams.clear();
-        for (const s of pendingStreams) {
+        for (const s of openStreams) {
           s._wasOpenAtSessionClose = !s.closed && !s.destroyed;
+          if (code !== HTTP2_CONSTANTS.NGHTTP2_NO_ERROR) s.rstCode = code;
           s.closed = true;
           s.destroyed = true;
           s.session = undefined;
+        }
+        if (err && typeof err === 'object') {
+          this._sessErrEmitted = true;
+          this.emit('error', err);
+          for (const s of openStreams) {
+            if (s.listenerCount('error') > 0) s.emit('error', err);
+          }
+        }
+        if (this._rawSocket && !this._rawSocket.destroyed) {
+          if (code !== HTTP2_CONSTANTS.NGHTTP2_NO_ERROR) {
+            const raw = this._rawSocket;
+            const schedRaw = typeof setImmediate === 'function' ? setImmediate : queueMicrotask;
+            schedRaw(() => { if (!raw.destroyed) raw.destroy(); });
+          } else {
+            this._rawSocket.destroy();
+          }
+        }
+        this._finalizeSession(openStreams);
+      }
+      _finalizeSession(preCollectedStreams) {
+        if (this._finalized) return;
+        this._finalized = true;
+        this.destroyed = true;
+        if (this._timeoutTimer) { clearTimeout(this._timeoutTimer); this._timeoutTimer = null; }
+        activeH2Sessions.delete(this);
+        const pendingStreams = Array.isArray(preCollectedStreams) ? preCollectedStreams : Array.from(this._streams.values());
+        if (!Array.isArray(preCollectedStreams)) {
+          this._streams.clear();
+          for (const s of pendingStreams) {
+            s._wasOpenAtSessionClose = !s.closed && !s.destroyed;
+            s.closed = true;
+            s.destroyed = true;
+            s.session = undefined;
+          }
         }
         recordH2PerfEntry('Http2Session', this._startTime, {
           type: this.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_CLIENT ? 'client' : 'server',
@@ -28909,6 +28975,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           framesSent: this._framesSent,
         });
         queueMicrotask(() => {
+          this.closed = true;
           this.emit('close');
           for (const s of pendingStreams) {
             if (this.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_SERVER && s._wasOpenAtSessionClose && !s._sentEndData) {
@@ -28925,7 +28992,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               } else if (!s._remoteEnded && s._rxFlowing && !this._goawayReceived && !this._clientInitiatedDestroy) {
                 s._remoteEnded = true;
                 s.emit('end');
-              } else if (!s._responseReceived && s.listenerCount('error') > 0) {
+              } else if (!s._responseReceived && !this._sessErrEmitted && s.listenerCount('error') > 0) {
                 s.emit('error', nodeErr('ERR_HTTP2_STREAM_CANCEL', 'The pending stream has been canceled'));
               }
             }
