@@ -2604,6 +2604,80 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (!ArrayBuffer.isView(this) || !(this instanceof Uint8Array)) {
             throw nodeErr('ERR_INVALID_ARG_TYPE', `The "this" argument must be an instance of Buffer or Uint8Array.${fmtReceived(this)}`, TypeError);
           }
+          let offArg = byteOffset;
+          let encArg = encoding;
+          if (typeof offArg === 'string') {
+            encArg = offArg;
+            offArg = undefined;
+          }
+          if (encArg !== undefined) {
+            const normEnc = String(encArg).toLowerCase();
+            if (typeof Buffer.isEncoding === 'function' && !Buffer.isEncoding(normEnc)) {
+              throw nodeErr('ERR_UNKNOWN_ENCODING', `Unknown encoding: ${encArg}`, TypeError);
+            }
+            if ((normEnc === 'ucs2' || normEnc === 'ucs-2' || normEnc === 'utf16le' || normEnc === 'utf-16le') && typeof val !== 'number') {
+              const isInc = searchMethod === 'includes';
+              const isLast = searchMethod === 'lastIndexOf';
+              let needle;
+              if (typeof val === 'string') {
+                needle = Buffer.from(val, 'utf16le');
+              } else if (val instanceof Uint8Array) {
+                needle = val;
+              } else {
+                throw nodeErr('ERR_INVALID_ARG_TYPE', `The "value" argument must be of type number or string or an instance of Buffer or Uint8Array.${fmtReceived(val)}`, TypeError);
+              }
+              const hLen = this.length - (this.length & 1);
+              if (needle.length === 0) {
+                if (isInc) return true;
+                let off = offArg === undefined ? (isLast ? this.length : 0) : Number(offArg);
+                if (Number.isNaN(off)) off = isLast ? this.length : 0;
+                else if (off === Infinity) off = this.length;
+                else if (off === -Infinity) off = 0;
+                else off = Math.trunc(off);
+                if (off < 0) off = this.length + off;
+                if (off < 0) return isLast ? 0 : 0;
+                return Math.min(off, this.length);
+              }
+              if (needle.length < 2) return isInc ? false : -1;
+              const nLen = needle.length - (needle.length & 1);
+              if (nLen > hLen) return isInc ? false : -1;
+              let off = offArg === undefined ? (isLast ? this.length : 0) : Number(offArg);
+              if (Number.isNaN(off)) off = isLast ? this.length : 0;
+              else if (off === Infinity) {
+                if (!isLast) return isInc ? false : -1;
+                off = this.length;
+              } else if (off === -Infinity) {
+                off = 0;
+              } else {
+                off = Math.trunc(off);
+              }
+              if (off < 0) off = this.length + off;
+              if (isLast) {
+                if (off < 0) return -1;
+                let start = Math.min(off, hLen - nLen);
+                start &= ~1;
+                for (let i = start; i >= 0; i -= 2) {
+                  let match = true;
+                  for (let j = 0; j < nLen; j++) {
+                    if (this[i + j] !== needle[j]) { match = false; break; }
+                  }
+                  if (match) return i;
+                }
+                return -1;
+              }
+              if (off < 0) off = 0;
+              if (off + nLen > hLen) return isInc ? false : -1;
+              const start = off & ~1;
+              for (let i = start; i + nLen <= hLen; i += 2) {
+                let match = true;
+                for (let j = 0; j < nLen; j++) {
+                  if (this[i + j] !== needle[j]) { match = false; break; }
+                }
+                if (match) return isInc ? true : i;
+              }
+              return isInc ? false : -1;
+            }
+          }
           return origSearch.apply(this, arguments);
         };
       }
@@ -7780,23 +7854,59 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   if (builtins.stream) {
     const S = builtins.stream.Stream || builtins.stream;
     if (S && S.prototype && typeof S.prototype.pipe !== 'function') {
-      S.prototype.pipe = function pipe(dest, opts) {
-        const src = this;
-        const ondata = (chunk) => {
-          if (dest.writable !== false && typeof dest.write === 'function') {
-            if (dest.write(chunk) === false && typeof src.pause === 'function') src.pause();
+      S.prototype.pipe = function pipe(dest, options) {
+        const source = this;
+        function ondata(chunk) {
+          if (dest.writable && dest.write(chunk) === false && source.pause) {
+            source.pause();
           }
-        };
-        const ondrain = () => { if (typeof src.resume === 'function') src.resume(); };
-        const onend = () => {
-          if (!opts || opts.end !== false) {
-            if (typeof dest.end === 'function') dest.end();
+        }
+        source.on('data', ondata);
+        function ondrain() {
+          if (source.readable && source.resume) {
+            source.resume();
           }
-        };
-        src.on('data', ondata);
+        }
         if (typeof dest.on === 'function') dest.on('drain', ondrain);
-        src.once('end', onend);
-        if (typeof dest.emit === 'function') dest.emit('pipe', src);
+        let didOnEnd = false;
+        function onend() {
+          if (didOnEnd) return;
+          didOnEnd = true;
+          if (typeof dest.end === 'function') dest.end();
+        }
+        function onclose() {
+          if (didOnEnd) return;
+          didOnEnd = true;
+          if (typeof dest.destroy === 'function') dest.destroy();
+        }
+        if (!dest._isStdio && (!options || options.end !== false)) {
+          source.on('end', onend);
+          source.on('close', onclose);
+        }
+        function onerror(er) {
+          cleanup();
+          if (this.listenerCount('error') === 0) throw er;
+        }
+        source.on('error', onerror);
+        if (typeof dest.on === 'function') dest.on('error', onerror);
+        function cleanup() {
+          source.removeListener('data', ondata);
+          if (typeof dest.removeListener === 'function') {
+            dest.removeListener('drain', ondrain);
+            dest.removeListener('error', onerror);
+            dest.removeListener('end', cleanup);
+            dest.removeListener('close', cleanup);
+          }
+          source.removeListener('end', onend);
+          source.removeListener('close', onclose);
+          source.removeListener('error', onerror);
+          source.removeListener('end', cleanup);
+          source.removeListener('close', cleanup);
+        }
+        source.on('end', cleanup);
+        source.on('close', cleanup);
+        if (typeof dest.on === 'function') dest.on('close', cleanup);
+        if (typeof dest.emit === 'function') dest.emit('pipe', source);
         return dest;
       };
     }

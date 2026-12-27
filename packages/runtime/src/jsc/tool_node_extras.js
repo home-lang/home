@@ -2254,13 +2254,19 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     const hasBareQ = !parsed.search && rawBeforeHash.includes('?');
     const searchOut = parsed.search || (hasBareQ ? '?' : null);
     const queryRaw = parsed.search ? parsed.search.slice(1) : (hasBareQ ? '' : null);
-    const rawAuth = parsed.username ? (parsed.password ? `${parsed.username}:${parsed.password}` : parsed.username) : null;
+    const rawAuth = (parsed.username || parsed.password)
+      ? (parsed.password ? `${parsed.username}:${parsed.password}` : parsed.username)
+      : null;
     let auth = rawAuth;
     if (auth !== null && auth.includes('%')) {
       try { auth = decodeURIComponent(auth); } catch {}
     }
     const pathOut = parsed.pathname + (searchOut || '');
-    const hrefOut = hasBareQ ? (parsed.href.includes('#') ? parsed.href.replace('#', '?#') : parsed.href + '?') : parsed.href;
+    let hrefOut = hasBareQ ? (parsed.href.includes('#') ? parsed.href.replace('#', '?#') : parsed.href + '?') : parsed.href;
+    if (auth !== null && rawAuth !== null && rawAuth !== auth && hrefOut.includes(`${rawAuth}@`)) {
+      const fmtAuth = encodeURIComponent(auth).replace(/%3A/i, ':');
+      hrefOut = hrefOut.replace(`${rawAuth}@`, `${fmtAuth}@`);
+    }
     return wrapUrlObj({
       protocol: parsed.protocol,
       slashes: parseInput.includes('://'),
