@@ -86,7 +86,7 @@ pub const VP9Encoder = struct {
     last_keyframe: u64 = 0,
 
     // Reference frames
-    ref_frames: [8]?*VideoFrame = [_]?*VideoFrame{null} ** 8,
+    ref_frames: [8]?*VideoFrame = @splat(null),
 
     // Rate control
     rc_state: RateControlState,
@@ -174,33 +174,38 @@ pub const VP9Encoder = struct {
     fn buildSuperframe(self: *Self) ![]u8 {
         const num_frames = self.superframe_buffer.items.len;
         if (num_frames == 0) return error.NoFrames;
-        if (num_frames == 1) return self.superframe_buffer.items[0]; // No superframe for single frame
+        if (num_frames > 8) return error.TooManySuperframeFrames;
+        if (num_frames == 1) return try self.allocator.dupe(u8, self.superframe_buffer.items[0]);
 
         var output = std.ArrayList(u8).init(self.allocator);
         errdefer output.deinit();
 
-        // Calculate total size and frame sizes
-        var total_size: usize = 0;
+        // Calculate frame sizes and true maximum frame size across all frames in the superframe.
         var frame_sizes = std.ArrayList(u32).init(self.allocator);
         defer frame_sizes.deinit();
 
+        var max_frame_size: u32 = 0;
         for (self.superframe_buffer.items) |frame_data| {
-            try frame_sizes.append(@intCast(frame_data.len));
-            total_size += frame_data.len;
+            const sz = std.math.cast(u32, frame_data.len) orelse return error.FrameTooLarge;
+            try frame_sizes.append(sz);
+            if (sz > max_frame_size) max_frame_size = sz;
         }
 
-        // Determine bytes needed for frame sizes
-        const max_frame_size = frame_sizes.items[0]; // First frame is typically largest
+        // Determine bytes needed for frame sizes (1..4 bytes per entry).
         const bytes_per_size: u8 = if (max_frame_size < 256) 1
                                    else if (max_frame_size < 65536) 2
                                    else if (max_frame_size < 16777216) 3
                                    else 4;
 
-        // Write superframe marker
+        // Per VP9 spec Annex B: emit all frame payloads FIRST, then the superframe index
+        // (`marker`, little-endian frame sizes, trailing `marker`).
+        for (self.superframe_buffer.items) |frame_data| {
+            try output.appendSlice(frame_data);
+        }
+
         const marker: u8 = 0xC0 | ((bytes_per_size - 1) << 3) | (@as(u8, @intCast(num_frames - 1)));
         try output.append(marker);
 
-        // Write frame sizes
         for (frame_sizes.items) |size| {
             var i: u8 = 0;
             while (i < bytes_per_size) : (i += 1) {
@@ -208,12 +213,6 @@ pub const VP9Encoder = struct {
             }
         }
 
-        // Write all frame data
-        for (self.superframe_buffer.items) |frame_data| {
-            try output.appendSlice(frame_data);
-        }
-
-        // Write superframe marker again at end
         try output.append(marker);
 
         return output.toOwnedSlice();
@@ -354,10 +353,9 @@ pub const VP9Encoder = struct {
     fn writeTileInfo(self: *Self, writer: *BitstreamWriter) !void {
         // Calculate tile dimensions based on frame size
         const sb64_cols = (self.config.width + 63) / 64;
-        const sb64_rows = (self.config.height + 63) / 64;
 
         // Tile columns
-        var min_log2_tile_cols: u8 = 0;
+        const min_log2_tile_cols: u8 = 0;
         var max_log2_tile_cols: u8 = 0;
 
         var max_tiles: u32 = sb64_cols;
@@ -407,6 +405,7 @@ pub const VP9Encoder = struct {
     }
 
     fn writeLoopFilterParams(self: *Self, writer: *BitstreamWriter) !void {
+        _ = self;
         // Loop filter level
         try writer.writeBits(8, 6); // Moderate filtering
 
@@ -487,15 +486,15 @@ pub const VP9Encoder = struct {
     }
 
     fn updateReferenceFrames(self: *Self, new_frame: *const VideoFrame) !void {
-        // For keyframes, update all reference frame slots
-        // Simplified: just update LAST_FRAME (slot 0)
+        // Allocate and clone new reference BEFORE freeing existing slot so OOM never leaves a dangling pointer.
+        const ref_frame = try self.allocator.create(VideoFrame);
+        errdefer self.allocator.destroy(ref_frame);
+        ref_frame.* = try new_frame.clone(self.allocator);
+
         if (self.ref_frames[0]) |old_frame| {
             old_frame.deinit();
             self.allocator.destroy(old_frame);
         }
-
-        const ref_frame = try self.allocator.create(VideoFrame);
-        ref_frame.* = try new_frame.clone(self.allocator);
         self.ref_frames[0] = ref_frame;
     }
 };
@@ -524,7 +523,7 @@ const RateControlState = struct {
 const BitstreamWriter = struct {
     buffer: *std.ArrayList(u8),
     bit_buffer: u8 = 0,
-    bits_in_buffer: u3 = 0,
+    bits_in_buffer: u4 = 0,
 
     fn init(buffer: *std.ArrayList(u8)) BitstreamWriter {
         return .{ .buffer = buffer };
@@ -541,11 +540,12 @@ const BitstreamWriter = struct {
         }
     }
 
-    fn writeBits(self: *BitstreamWriter, value: u32, num_bits: u5) !void {
-        var i: u5 = num_bits;
+    fn writeBits(self: *BitstreamWriter, value: u32, num_bits: u6) !void {
+        var i: u6 = num_bits;
         while (i > 0) {
             i -= 1;
-            const bit: u1 = @intCast((value >> i) & 1);
+            const shift: u5 = @intCast(i);
+            const bit: u1 = @intCast((value >> shift) & 1);
             try self.writeBit(bit);
         }
     }

@@ -162,7 +162,7 @@ pub const AV1Encoder = struct {
     sequence_header: ?[]u8 = null,
 
     // Reference frames (8 slots in AV1)
-    ref_frames: [8]?*VideoFrame = [_]?*VideoFrame{null} ** 8,
+    ref_frames: [8]?*VideoFrame = @splat(null),
 
     // Rate control
     rc_state: RateControlState,
@@ -173,11 +173,15 @@ pub const AV1Encoder = struct {
     const Self = @This();
 
     pub fn init(allocator: std.mem.Allocator, config: AV1EncoderConfig) !Self {
+        if (config.width == 0 or config.height == 0 or config.tile_columns > 6 or config.tile_rows > 6) {
+            return error.InvalidConfig;
+        }
         var self = Self{
             .config = config,
             .allocator = allocator,
             .rc_state = RateControlState.init(config.target_bitrate),
         };
+        errdefer self.deinit();
 
         // Generate sequence header
         self.sequence_header = try self.generateSequenceHeader();
@@ -303,8 +307,8 @@ pub const AV1Encoder = struct {
 
         try writer.byteAlign();
 
-        const payload_data = try payload.toOwnedSlice();
-        return try self.writeOBU(.sequence_header, payload_data);
+        defer payload.deinit();
+        return try self.writeOBU(.sequence_header, payload.items);
     }
 
     fn writeColorConfig(self: *Self, writer: *BitstreamWriter) !void {
@@ -452,6 +456,7 @@ pub const AV1Encoder = struct {
     }
 
     fn writeInterFrameHeader(self: *Self, writer: *BitstreamWriter) !void {
+        _ = self;
         // refresh_frame_flags
         try writer.writeBits(0x01, 8); // Refresh LAST_FRAME only
 
@@ -494,6 +499,7 @@ pub const AV1Encoder = struct {
     }
 
     fn writeLoopFilterParams(self: *Self, writer: *BitstreamWriter) !void {
+        _ = self;
         // loop_filter_level[0], loop_filter_level[1]
         try writer.writeBits(8, 6);
         try writer.writeBits(8, 6);
@@ -513,6 +519,7 @@ pub const AV1Encoder = struct {
     }
 
     fn writeCDEFParams(self: *Self, writer: *BitstreamWriter) !void {
+        _ = self;
         // cdef_damping
         try writer.writeBits(3, 2);
 
@@ -527,6 +534,7 @@ pub const AV1Encoder = struct {
     }
 
     fn writeLoopRestorationParams(self: *Self, writer: *BitstreamWriter) !void {
+        _ = self;
         // Y plane
         try writer.writeBits(0, 2); // lr_type = RESTORE_NONE
 
@@ -568,7 +576,9 @@ pub const AV1Encoder = struct {
         }
 
         // context_update_tile_id
-        const num_tiles = (@as(u32, 1) << self.config.tile_columns) * (@as(u32, 1) << self.config.tile_rows);
+        const tc_shift: u5 = @intCast(@min(self.config.tile_columns, 6));
+        const tr_shift: u5 = @intCast(@min(self.config.tile_rows, 6));
+        const num_tiles = (@as(u32, 1) << tc_shift) * (@as(u32, 1) << tr_shift);
         if (num_tiles > 1) {
             const tile_bits = self.bitWidth(num_tiles - 1);
             try writer.writeBits(0, tile_bits);
@@ -579,7 +589,9 @@ pub const AV1Encoder = struct {
     }
 
     fn writeTileGroup(self: *Self, writer: *BitstreamWriter, input_frame: *const VideoFrame, is_keyframe: bool) !void {
-        const num_tiles = (@as(u32, 1) << self.config.tile_columns) * (@as(u32, 1) << self.config.tile_rows);
+        const tc_shift: u5 = @intCast(@min(self.config.tile_columns, 6));
+        const tr_shift: u5 = @intCast(@min(self.config.tile_rows, 6));
+        const num_tiles = (@as(u32, 1) << tc_shift) * (@as(u32, 1) << tr_shift);
 
         // tile_start_and_end_present_flag
         try writer.writeBit(0);
@@ -680,14 +692,15 @@ pub const AV1Encoder = struct {
     }
 
     fn updateReferenceFrames(self: *Self, new_frame: *const VideoFrame) !void {
-        // Update LAST_FRAME (slot 0)
+        // Clone new LAST_FRAME BEFORE freeing old slot so OOM never leaves a dangling pointer.
+        const ref_frame = try self.allocator.create(VideoFrame);
+        errdefer self.allocator.destroy(ref_frame);
+        ref_frame.* = try new_frame.clone(self.allocator);
+
         if (self.ref_frames[0]) |old_frame| {
             old_frame.deinit();
             self.allocator.destroy(old_frame);
         }
-
-        const ref_frame = try self.allocator.create(VideoFrame);
-        ref_frame.* = try new_frame.clone(self.allocator);
         self.ref_frames[0] = ref_frame;
     }
 };
@@ -716,7 +729,7 @@ const RateControlState = struct {
 const BitstreamWriter = struct {
     buffer: *std.ArrayList(u8),
     bit_buffer: u8 = 0,
-    bits_in_buffer: u3 = 0,
+    bits_in_buffer: u4 = 0,
 
     fn init(buffer: *std.ArrayList(u8)) BitstreamWriter {
         return .{ .buffer = buffer };
@@ -733,11 +746,12 @@ const BitstreamWriter = struct {
         }
     }
 
-    fn writeBits(self: *BitstreamWriter, value: u32, num_bits: u5) !void {
-        var i: u5 = num_bits;
+    fn writeBits(self: *BitstreamWriter, value: u32, num_bits: u6) !void {
+        var i: u6 = num_bits;
         while (i > 0) {
             i -= 1;
-            const bit: u1 = @intCast((value >> i) & 1);
+            const shift: u5 = @intCast(i);
+            const bit: u1 = @intCast((value >> shift) & 1);
             try self.writeBit(bit);
         }
     }
@@ -750,8 +764,8 @@ const BitstreamWriter = struct {
 
     fn flush(self: *BitstreamWriter) !void {
         if (self.bits_in_buffer > 0) {
-            const remaining_bits = 8 - self.bits_in_buffer;
-            self.bit_buffer <<= @intCast(remaining_bits);
+            const remaining_bits: u3 = @intCast(8 - self.bits_in_buffer);
+            self.bit_buffer <<= remaining_bits;
             try self.buffer.append(self.bit_buffer);
             self.bit_buffer = 0;
             self.bits_in_buffer = 0;

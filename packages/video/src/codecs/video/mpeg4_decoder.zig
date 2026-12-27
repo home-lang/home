@@ -68,7 +68,7 @@ pub const MPEG4Decoder = struct {
     vol_config: ?VOLConfig = null,
 
     // Reference frames
-    ref_frames: [2]?*VideoFrame = [_]?*VideoFrame{null} ** 2,
+    ref_frames: [2]?*VideoFrame = @splat(null),
 
     // Output
     output_format: frame.PixelFormat = .yuv420p,
@@ -180,7 +180,11 @@ pub const MPEG4Decoder = struct {
     }
 
     fn decodeVOL(self: *Self, reader: *BitstreamReader) !void {
-        var vol: VOLConfig = undefined;
+        var vol = VOLConfig{
+            .width = 0,
+            .height = 0,
+            .vop_time_increment_resolution = 0,
+        };
 
         // Random accessible vol
         _ = try reader.readBit();
@@ -233,6 +237,7 @@ pub const MPEG4Decoder = struct {
 
         // Time increment resolution
         vol.vop_time_increment_resolution = try reader.readBits(u16, 16);
+        if (vol.vop_time_increment_resolution == 0) return error.InvalidVOLHeader;
         _ = try reader.readBit(); // marker_bit
 
         // Fixed vop rate
@@ -247,6 +252,7 @@ pub const MPEG4Decoder = struct {
         vol.width = try reader.readBits(u32, 13);
         _ = try reader.readBit(); // marker_bit
         vol.height = try reader.readBits(u32, 13);
+        if (vol.width == 0 or vol.height == 0) return error.InvalidVOLHeader;
         _ = try reader.readBit(); // marker_bit
 
         vol.interlaced = try reader.readBit() == 1;
@@ -340,6 +346,7 @@ pub const MPEG4Decoder = struct {
             vol.height,
             self.output_format,
         );
+        errdefer output_frame.deinit();
 
         // Decode macroblock data (simplified)
         try self.decodeMacroblocks(reader, output_frame, &vop);
@@ -367,18 +374,17 @@ pub const MPEG4Decoder = struct {
 
     fn updateReferenceFrames(self: *Self, new_frame: *const VideoFrame, coding_type: VOPCodingType) !void {
         if (coding_type == .intra or coding_type == .predictive) {
-            // Free old reference
-            if (self.ref_frames[0]) |old_frame| {
-                old_frame.deinit();
-                self.allocator.destroy(old_frame);
-            }
-
-            // Shift reference frames
-            self.ref_frames[1] = self.ref_frames[0];
-
-            // Add new reference
+            // Allocate and clone new reference BEFORE mutating or freeing existing slots so OOM never leaves dangling pointers.
             const ref_frame = try self.allocator.create(VideoFrame);
+            errdefer self.allocator.destroy(ref_frame);
             ref_frame.* = try new_frame.clone(self.allocator);
+
+            // Free the oldest reference slot (ref_frames[1]), shift [0] -> [1], and install [0].
+            if (self.ref_frames[1]) |oldest_frame| {
+                oldest_frame.deinit();
+                self.allocator.destroy(oldest_frame);
+            }
+            self.ref_frames[1] = self.ref_frames[0];
             self.ref_frames[0] = ref_frame;
         }
         // B-frames don't update references
@@ -395,7 +401,7 @@ pub const MPEG4Decoder = struct {
 const BitstreamReader = struct {
     data: []const u8,
     byte_pos: usize = 0,
-    bit_pos: u3 = 0,
+    bit_pos: u4 = 0,
 
     fn init(data: []const u8) BitstreamReader {
         return .{ .data = data };
@@ -404,7 +410,8 @@ const BitstreamReader = struct {
     fn readBit(self: *BitstreamReader) !u1 {
         if (self.byte_pos >= self.data.len) return error.EndOfStream;
 
-        const bit: u1 = @intCast((self.data[self.byte_pos] >> (7 - self.bit_pos)) & 1);
+        const shift: u3 = @intCast(7 - self.bit_pos);
+        const bit: u1 = @intCast((self.data[self.byte_pos] >> shift) & 1);
 
         self.bit_pos += 1;
         if (self.bit_pos == 8) {

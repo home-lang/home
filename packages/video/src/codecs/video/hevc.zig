@@ -261,8 +261,8 @@ pub const Vps = struct {
     vps_video_parameter_set_id: u4,
     vps_base_layer_internal_flag: bool,
     vps_base_layer_available_flag: bool,
-    vps_max_layers: u6,
-    vps_max_sub_layers: u3,
+    vps_max_layers: u8,
+    vps_max_sub_layers: u8,
     vps_temporal_id_nesting_flag: bool,
     profile_tier_level: ProfileTierLevel,
 
@@ -275,11 +275,12 @@ pub const Vps = struct {
             .vps_video_parameter_set_id = @intCast(try reader.readBits(4)),
             .vps_base_layer_internal_flag = try reader.readBit() == 1,
             .vps_base_layer_available_flag = try reader.readBit() == 1,
-            .vps_max_layers = @intCast(try reader.readBits(6) + 1),
-            .vps_max_sub_layers = @intCast(try reader.readBits(3) + 1),
+            .vps_max_layers = @intCast((try reader.readBits(6)) + 1),
+            .vps_max_sub_layers = @intCast((try reader.readBits(3)) + 1),
             .vps_temporal_id_nesting_flag = try reader.readBit() == 1,
             .profile_tier_level = undefined,
         };
+        if (vps.vps_max_sub_layers > 7) return VideoError.InvalidHeader;
 
         // Reserved 16 bits (0xFFFF)
         _ = try reader.readBits(16);
@@ -296,7 +297,7 @@ pub const Vps = struct {
 
 pub const Sps = struct {
     sps_video_parameter_set_id: u4,
-    sps_max_sub_layers: u3,
+    sps_max_sub_layers: u8,
     sps_temporal_id_nesting_flag: bool,
     profile_tier_level: ProfileTierLevel,
     sps_seq_parameter_set_id: u8,
@@ -320,7 +321,7 @@ pub const Sps = struct {
 
         var sps = Self{
             .sps_video_parameter_set_id = @intCast(try reader.readBits(4)),
-            .sps_max_sub_layers = @intCast(try reader.readBits(3) + 1),
+            .sps_max_sub_layers = @intCast((try reader.readBits(3)) + 1),
             .sps_temporal_id_nesting_flag = try reader.readBit() == 1,
             .profile_tier_level = undefined,
             .sps_seq_parameter_set_id = 0,
@@ -337,11 +338,15 @@ pub const Sps = struct {
             .bit_depth_chroma = 8,
             .log2_max_pic_order_cnt_lsb = 0,
         };
+        if (sps.sps_max_sub_layers > 7) return VideoError.InvalidHeader;
 
         sps.profile_tier_level = try ProfileTierLevel.parse(&reader, true, sps.sps_max_sub_layers);
 
-        sps.sps_seq_parameter_set_id = @intCast(try reader.readUE());
-        sps.chroma_format_idc = @intCast(try reader.readUE());
+        const sps_id_raw = try reader.readUE();
+        const chroma_raw = try reader.readUE();
+        if (sps_id_raw > 15 or chroma_raw > 3) return VideoError.InvalidHeader;
+        sps.sps_seq_parameter_set_id = @intCast(sps_id_raw);
+        sps.chroma_format_idc = @intCast(chroma_raw);
 
         if (sps.chroma_format_idc == 3) {
             sps.separate_colour_plane_flag = try reader.readBit() == 1;
@@ -349,6 +354,7 @@ pub const Sps = struct {
 
         sps.pic_width_in_luma_samples = try reader.readUE();
         sps.pic_height_in_luma_samples = try reader.readUE();
+        if (sps.pic_width_in_luma_samples == 0 or sps.pic_height_in_luma_samples == 0) return VideoError.InvalidHeader;
 
         sps.conformance_window_flag = try reader.readBit() == 1;
         if (sps.conformance_window_flag) {
@@ -356,27 +362,38 @@ pub const Sps = struct {
             sps.conf_win_right_offset = try reader.readUE();
             sps.conf_win_top_offset = try reader.readUE();
             sps.conf_win_bottom_offset = try reader.readUE();
+            const sub_w: u64 = if (sps.chroma_format_idc == 1 or sps.chroma_format_idc == 2) 2 else 1;
+            const sub_h: u64 = if (sps.chroma_format_idc == 1) 2 else 1;
+            const crop_w: u64 = (@as(u64, sps.conf_win_left_offset) + @as(u64, sps.conf_win_right_offset)) * sub_w;
+            const crop_h: u64 = (@as(u64, sps.conf_win_top_offset) + @as(u64, sps.conf_win_bottom_offset)) * sub_h;
+            if (crop_w >= sps.pic_width_in_luma_samples or crop_h >= sps.pic_height_in_luma_samples) {
+                return VideoError.InvalidHeader;
+            }
         }
 
-        sps.bit_depth_luma = @intCast(try reader.readUE() + 8);
-        sps.bit_depth_chroma = @intCast(try reader.readUE() + 8);
-        sps.log2_max_pic_order_cnt_lsb = @intCast(try reader.readUE() + 4);
+        const bd_luma_m8 = try reader.readUE();
+        const bd_chroma_m8 = try reader.readUE();
+        const log2_poc_m4 = try reader.readUE();
+        if (bd_luma_m8 > 8 or bd_chroma_m8 > 8 or log2_poc_m4 > 12) return VideoError.InvalidHeader;
+        sps.bit_depth_luma = @intCast(bd_luma_m8 + 8);
+        sps.bit_depth_chroma = @intCast(bd_chroma_m8 + 8);
+        sps.log2_max_pic_order_cnt_lsb = @intCast(log2_poc_m4 + 4);
 
         return sps;
     }
 
     /// Get display width
     pub fn width(self: *const Self) u32 {
-        const sub_width_c: u32 = if (self.chroma_format_idc == 1 or self.chroma_format_idc == 2) 2 else 1;
-        return self.pic_width_in_luma_samples -
-            (self.conf_win_left_offset + self.conf_win_right_offset) * sub_width_c;
+        const sub_width_c: u64 = if (self.chroma_format_idc == 1 or self.chroma_format_idc == 2) 2 else 1;
+        const crop: u64 = (@as(u64, self.conf_win_left_offset) + @as(u64, self.conf_win_right_offset)) * sub_width_c;
+        return @intCast(@as(u64, self.pic_width_in_luma_samples) -| crop);
     }
 
     /// Get display height
     pub fn height(self: *const Self) u32 {
-        const sub_height_c: u32 = if (self.chroma_format_idc == 1) 2 else 1;
-        return self.pic_height_in_luma_samples -
-            (self.conf_win_top_offset + self.conf_win_bottom_offset) * sub_height_c;
+        const sub_height_c: u64 = if (self.chroma_format_idc == 1) 2 else 1;
+        const crop: u64 = (@as(u64, self.conf_win_top_offset) + @as(u64, self.conf_win_bottom_offset)) * sub_height_c;
+        return @intCast(@as(u64, self.pic_height_in_luma_samples) -| crop);
     }
 
     /// Get pixel format
@@ -424,9 +441,13 @@ pub const Pps = struct {
     pub fn parse(data: []const u8) !Self {
         var reader = BitstreamReader.init(data);
 
+        const pps_id_raw = try reader.readUE();
+        const sps_id_raw = try reader.readUE();
+        if (pps_id_raw > 63 or sps_id_raw > 15) return VideoError.InvalidHeader;
+
         var pps = Self{
-            .pps_pic_parameter_set_id = @intCast(try reader.readUE()),
-            .pps_seq_parameter_set_id = @intCast(try reader.readUE()),
+            .pps_pic_parameter_set_id = @intCast(pps_id_raw),
+            .pps_seq_parameter_set_id = @intCast(sps_id_raw),
             .dependent_slice_segments_enabled_flag = try reader.readBit() == 1,
             .output_flag_present_flag = try reader.readBit() == 1,
             .num_extra_slice_header_bits = @intCast(try reader.readBits(3)),
@@ -440,9 +461,13 @@ pub const Pps = struct {
             .cu_qp_delta_enabled_flag = false,
         };
 
-        pps.num_ref_idx_l0_default_active = @intCast(try reader.readUE() + 1);
-        pps.num_ref_idx_l1_default_active = @intCast(try reader.readUE() + 1);
-        pps.init_qp = @intCast(try reader.readSE() + 26);
+        const l0_m1 = try reader.readUE();
+        const l1_m1 = try reader.readUE();
+        if (l0_m1 > 14 or l1_m1 > 14) return VideoError.InvalidHeader;
+        pps.num_ref_idx_l0_default_active = @intCast(l0_m1 + 1);
+        pps.num_ref_idx_l1_default_active = @intCast(l1_m1 + 1);
+        const init_qp = std.math.add(i32, try reader.readSE(), 26) catch return VideoError.InvalidHeader;
+        pps.init_qp = std.math.cast(i8, init_qp) orelse return VideoError.InvalidHeader;
         pps.constrained_intra_pred_flag = try reader.readBit() == 1;
         pps.transform_skip_enabled_flag = try reader.readBit() == 1;
         pps.cu_qp_delta_enabled_flag = try reader.readBit() == 1;
@@ -466,8 +491,8 @@ pub const HvccRecord = struct {
     min_spatial_segmentation_idc: u12,
     parallelism_type: u2,
     chroma_format_idc: u2,
-    bit_depth_luma: u3,
-    bit_depth_chroma: u3,
+    bit_depth_luma: u8,
+    bit_depth_chroma: u8,
     avg_frame_rate: u16,
     constant_frame_rate: u2,
     num_temporal_layers: u3,
@@ -500,8 +525,8 @@ pub const HvccRecord = struct {
             .min_spatial_segmentation_idc = @intCast(std.mem.readInt(u16, data[13..15], .big) & 0x0FFF),
             .parallelism_type = @intCast(data[15] & 0x03),
             .chroma_format_idc = @intCast(data[16] & 0x03),
-            .bit_depth_luma = @intCast((data[17] & 0x07) + 8),
-            .bit_depth_chroma = @intCast((data[18] & 0x07) + 8),
+            .bit_depth_luma = (data[17] & 0x07) + 8,
+            .bit_depth_chroma = (data[18] & 0x07) + 8,
             .avg_frame_rate = std.mem.readInt(u16, data[19..21], .big),
             .constant_frame_rate = @intCast((data[21] >> 6) & 0x03),
             .num_temporal_layers = @intCast((data[21] >> 3) & 0x07),
@@ -510,6 +535,7 @@ pub const HvccRecord = struct {
             .nal_arrays = .empty,
             .allocator = allocator,
         };
+        errdefer config.deinit();
 
         const num_arrays = data[22];
         var offset: usize = 23;
@@ -523,6 +549,10 @@ pub const HvccRecord = struct {
                 .nal_unit_type = @enumFromInt(@as(u6, @truncate(data[offset] & 0x3F))),
                 .nal_units = .empty,
             };
+            errdefer {
+                for (array.nal_units.items) |nalu| allocator.free(nalu);
+                array.nal_units.deinit(allocator);
+            }
             offset += 1;
 
             const num_nalus = std.mem.readInt(u16, data[offset..][0..2], .big);
@@ -536,6 +566,7 @@ pub const HvccRecord = struct {
                 if (offset + nalu_len > data.len) break;
 
                 const nalu_data = try allocator.dupe(u8, data[offset .. offset + nalu_len]);
+                errdefer allocator.free(nalu_data);
                 try array.nal_units.append(allocator, nalu_data);
                 offset += nalu_len;
             }

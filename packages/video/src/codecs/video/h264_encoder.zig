@@ -149,12 +149,16 @@ pub const H264Encoder = struct {
     };
 
     pub fn init(allocator: std.mem.Allocator, config: H264EncoderConfig) !Self {
+        if (config.width == 0 or config.height == 0 or config.keyframe_interval == 0 or config.ref_frames == 0) {
+            return error.InvalidConfig;
+        }
         var encoder = Self{
             .config = config,
             .allocator = allocator,
             .ref_frames = std.ArrayList(EncodedFrame).init(allocator),
             .rc_state = RateControlState.init(&config),
         };
+        errdefer encoder.deinit();
 
         // Generate SPS and PPS
         try encoder.generateParameterSets();
@@ -179,9 +183,10 @@ pub const H264Encoder = struct {
     pub fn encode(self: *Self, input_frame: *const VideoFrame) ![]u8 {
         // Determine slice type
         const is_keyframe = (self.frame_num % self.config.keyframe_interval == 0);
+        const b_period: u32 = @as(u32, self.config.b_frames) + 1;
         const slice_type: SliceType = if (is_keyframe)
             .i
-        else if (self.frame_num % (self.config.b_frames + 1) == 0)
+        else if (self.frame_num % b_period == 0)
             .p
         else
             .b;
@@ -390,6 +395,7 @@ pub const H264Encoder = struct {
     }
 
     fn encodeSlice(self: *Self, input_frame: *const VideoFrame, slice_type: SliceType, is_idr: bool) ![]u8 {
+        _ = input_frame;
         var slice_data = std.ArrayList(u8).init(self.allocator);
         errdefer slice_data.deinit();
 
@@ -405,6 +411,7 @@ pub const H264Encoder = struct {
 
         // Simplified: write placeholder macroblock data
         const qp = try self.calculateQP(slice_type);
+        _ = qp;
 
         for (0..num_mbs) |_| {
             // In real implementation: encode macroblock with motion estimation,
@@ -524,7 +531,7 @@ pub const H264Encoder = struct {
 const BitstreamWriter = struct {
     buffer: *std.ArrayList(u8),
     bit_buffer: u8 = 0,
-    bits_in_buffer: u3 = 0,
+    bits_in_buffer: u4 = 0,
 
     fn init(buffer: *std.ArrayList(u8)) BitstreamWriter {
         return .{ .buffer = buffer };
@@ -541,10 +548,10 @@ const BitstreamWriter = struct {
         }
     }
 
-    fn writeBits(self: *BitstreamWriter, value: u32, num_bits: u5) !void {
+    fn writeBits(self: *BitstreamWriter, value: u32, num_bits: u6) !void {
         var remaining = num_bits;
         while (remaining > 0) {
-            const shift = remaining - 1;
+            const shift: u5 = @intCast(remaining - 1);
             const bit: u1 = @intCast((value >> shift) & 1);
             try self.writeBit(bit);
             remaining -= 1;
@@ -561,32 +568,39 @@ const BitstreamWriter = struct {
 
     fn writeUE(self: *BitstreamWriter, value: u32) !void {
         // Exp-Golomb coding
-        const val_plus_1 = value + 1;
-        const leading_zeros = 31 - @clz(val_plus_1);
+        const val_plus_1: u64 = @as(u64, value) + 1;
+        const leading_zeros: u6 = @intCast(63 - @clz(val_plus_1));
 
         // Write leading zeros
-        var i: u5 = 0;
+        var i: u6 = 0;
         while (i < leading_zeros) : (i += 1) {
             try self.writeBit(0);
         }
 
         // Write value
-        try self.writeBits(val_plus_1, leading_zeros + 1);
+        var rem: u6 = leading_zeros + 1;
+        while (rem > 0) {
+            const shift: u6 = rem - 1;
+            const bit: u1 = @intCast((val_plus_1 >> shift) & 1);
+            try self.writeBit(bit);
+            rem -= 1;
+        }
     }
 
     fn writeSE(self: *BitstreamWriter, value: i32) !void {
-        // Signed Exp-Golomb
-        const mapped: u32 = if (value <= 0)
-            @intCast(-value * 2)
+        // Signed Exp-Golomb computed in i64 to prevent overflow on minInt(i32).
+        const v64: i64 = value;
+        const mapped: u32 = if (v64 <= 0)
+            @intCast(-v64 * 2)
         else
-            @intCast(value * 2 - 1);
+            @intCast(v64 * 2 - 1);
         try self.writeUE(mapped);
     }
 
     fn flush(self: *BitstreamWriter) !void {
         if (self.bits_in_buffer > 0) {
-            const padding = 8 - self.bits_in_buffer;
-            self.bit_buffer <<= @intCast(padding);
+            const padding: u3 = @intCast(8 - self.bits_in_buffer);
+            self.bit_buffer <<= padding;
             try self.buffer.append(self.buffer.allocator, self.bit_buffer);
             self.bit_buffer = 0;
             self.bits_in_buffer = 0;

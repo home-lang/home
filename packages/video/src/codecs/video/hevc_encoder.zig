@@ -93,10 +93,14 @@ pub const HEVCEncoder = struct {
     const Self = @This();
 
     pub fn init(allocator: std.mem.Allocator, config: HEVCEncoderConfig) !Self {
+        if (config.width == 0 or config.height == 0 or config.keyframe_interval == 0) {
+            return error.InvalidConfig;
+        }
         var encoder = Self{
             .config = config,
             .allocator = allocator,
         };
+        errdefer encoder.deinit();
 
         try encoder.generateParameterSets();
         return encoder;
@@ -277,8 +281,7 @@ pub const HEVCEncoder = struct {
             try writer.writeBits(@intFromEnum(self.config.profile), 5); // general_profile_idc
 
             // general_profile_compatibility_flag[32]
-            var i: u5 = 0;
-            while (i < 32) : (i += 1) {
+            for (0..32) |i| {
                 const compat: u1 = if (i == @intFromEnum(self.config.profile)) 1 else 0;
                 try writer.writeBit(compat);
             }
@@ -346,7 +349,7 @@ pub const HEVCEncoder = struct {
         try writer.writeUE(slice_type); // slice_type
 
         // Simplified slice data (placeholder)
-        try writer.writeUE(self.config.qp - 26); // slice_qp_delta
+        try writer.writeSE(@as(i32, self.config.qp) - 26); // slice_qp_delta
 
         try writer.flush();
         return slice_data.toOwnedSlice();
@@ -379,7 +382,7 @@ pub const HEVCEncoder = struct {
 const BitstreamWriter = struct {
     buffer: *std.ArrayList(u8),
     bit_buffer: u8 = 0,
-    bits_in_buffer: u3 = 0,
+    bits_in_buffer: u4 = 0,
 
     fn init(buffer: *std.ArrayList(u8)) BitstreamWriter {
         return .{ .buffer = buffer };
@@ -395,10 +398,10 @@ const BitstreamWriter = struct {
         }
     }
 
-    fn writeBits(self: *BitstreamWriter, value: u32, num_bits: u5) !void {
+    fn writeBits(self: *BitstreamWriter, value: u32, num_bits: u6) !void {
         var remaining = num_bits;
         while (remaining > 0) {
-            const shift = remaining - 1;
+            const shift: u5 = @intCast(remaining - 1);
             const bit: u1 = @intCast((value >> shift) & 1);
             try self.writeBit(bit);
             remaining -= 1;
@@ -414,27 +417,34 @@ const BitstreamWriter = struct {
     }
 
     fn writeUE(self: *BitstreamWriter, value: u32) !void {
-        const val_plus_1 = value + 1;
-        const leading_zeros = 31 - @clz(val_plus_1);
-        var i: u5 = 0;
+        const val_plus_1: u64 = @as(u64, value) + 1;
+        const leading_zeros: u6 = @intCast(63 - @clz(val_plus_1));
+        var i: u6 = 0;
         while (i < leading_zeros) : (i += 1) {
             try self.writeBit(0);
         }
-        try self.writeBits(val_plus_1, leading_zeros + 1);
+        var rem: u6 = leading_zeros + 1;
+        while (rem > 0) {
+            const shift: u6 = rem - 1;
+            const bit: u1 = @intCast((val_plus_1 >> shift) & 1);
+            try self.writeBit(bit);
+            rem -= 1;
+        }
     }
 
     fn writeSE(self: *BitstreamWriter, value: i32) !void {
-        const mapped: u32 = if (value <= 0)
-            @intCast(-value * 2)
+        const v64: i64 = value;
+        const mapped: u32 = if (v64 <= 0)
+            @intCast(-v64 * 2)
         else
-            @intCast(value * 2 - 1);
+            @intCast(v64 * 2 - 1);
         try self.writeUE(mapped);
     }
 
     fn flush(self: *BitstreamWriter) !void {
         if (self.bits_in_buffer > 0) {
-            const padding = 8 - self.bits_in_buffer;
-            self.bit_buffer <<= @intCast(padding);
+            const padding: u3 = @intCast(8 - self.bits_in_buffer);
+            self.bit_buffer <<= padding;
             try self.buffer.append(self.buffer.allocator, self.bit_buffer);
             self.bit_buffer = 0;
             self.bits_in_buffer = 0;

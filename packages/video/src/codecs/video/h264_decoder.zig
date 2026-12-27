@@ -87,8 +87,8 @@ pub const H264Decoder = struct {
     allocator: std.mem.Allocator,
 
     // Parameter sets
-    sps_list: [32]?SPS = [_]?SPS{null} ** 32,
-    pps_list: [256]?PPS = [_]?PPS{null} ** 256,
+    sps_list: [32]?SPS = @splat(null),
+    pps_list: [256]?PPS = @splat(null),
     active_sps: ?*const SPS = null,
     active_pps: ?*const PPS = null,
 
@@ -131,6 +131,10 @@ pub const H264Decoder = struct {
         defer nal_units.deinit();
 
         var output_frame: ?*VideoFrame = null;
+        errdefer if (output_frame) |of| {
+            of.deinit();
+            self.allocator.destroy(of);
+        };
 
         // Process each NAL unit
         for (nal_units.items) |nal| {
@@ -140,7 +144,12 @@ pub const H264Decoder = struct {
                 .sps => try self.decodeSPS(nal.data),
                 .pps => try self.decodePPS(nal.data),
                 .slice_idr, .slice_non_idr => {
-                    output_frame = try self.decodeSlice(nal.data, nal_type == .slice_idr);
+                    const next_frame = try self.decodeSlice(nal.data, nal_type == .slice_idr);
+                    if (output_frame) |prev| {
+                        prev.deinit();
+                        self.allocator.destroy(prev);
+                    }
+                    output_frame = next_frame;
                 },
                 .sei => try self.decodeSEI(nal.data),
                 .aud => {}, // Access unit delimiter - ignore
@@ -217,6 +226,7 @@ pub const H264Decoder = struct {
         _ = try reader.readBits(u8, 8); // constraint_set_flags
         sps.level_idc = try reader.readBits(u8, 8);
         sps.sps_id = try reader.readUE();
+        if (sps.sps_id >= self.sps_list.len) return error.InvalidSPSId;
 
         // Chroma format
         if (sps.profile_idc == 100 or sps.profile_idc == 110 or
@@ -242,21 +252,29 @@ pub const H264Decoder = struct {
             sps.bit_depth_chroma = 8;
         }
 
-        sps.log2_max_frame_num = try reader.readUE() + 4;
+        const log2_fn_m4 = try reader.readUE();
+        if (log2_fn_m4 > 12) return error.InvalidSPS;
+        sps.log2_max_frame_num = log2_fn_m4 + 4;
         sps.pic_order_cnt_type = try reader.readUE();
 
         if (sps.pic_order_cnt_type == 0) {
-            sps.log2_max_pic_order_cnt_lsb = try reader.readUE() + 4;
+            const log2_poc_m4 = try reader.readUE();
+            if (log2_poc_m4 > 12) return error.InvalidSPS;
+            sps.log2_max_pic_order_cnt_lsb = log2_poc_m4 + 4;
         } else if (sps.pic_order_cnt_type == 1) {
             // POC type 1 parsing - skip for simplicity
             return error.POCType1NotSupported;
+        } else if (sps.pic_order_cnt_type != 2) {
+            return error.InvalidSPS;
         }
 
         sps.max_num_ref_frames = try reader.readUE();
         _ = try reader.readBit(); // gaps_in_frame_num_value_allowed_flag
 
-        sps.pic_width_in_mbs = try reader.readUE() + 1;
-        sps.pic_height_in_map_units = try reader.readUE() + 1;
+        const w_m1 = try reader.readUE();
+        const h_m1 = try reader.readUE();
+        sps.pic_width_in_mbs = std.math.add(u16, w_m1, 1) catch return error.InvalidSPS;
+        sps.pic_height_in_map_units = std.math.add(u16, h_m1, 1) catch return error.InvalidSPS;
         sps.frame_mbs_only_flag = try reader.readBit() == 1;
 
         if (!sps.frame_mbs_only_flag) {
@@ -265,16 +283,19 @@ pub const H264Decoder = struct {
 
         sps.direct_8x8_inference_flag = try reader.readBit() == 1;
 
+        // Validate output dimensions before committing SPS.
+        const out_w = std.math.mul(u32, @as(u32, sps.pic_width_in_mbs), 16) catch return error.InvalidSPS;
+        const height_mult: u32 = if (sps.frame_mbs_only_flag) 16 else 32;
+        const out_h = std.math.mul(u32, @as(u32, sps.pic_height_in_map_units), height_mult) catch return error.InvalidSPS;
+        if (out_w == 0 or out_h == 0 or out_w > 16384 or out_h > 16384) return error.InvalidSPS;
+
         // Store SPS
         self.sps_list[sps.sps_id] = sps;
         self.active_sps = &self.sps_list[sps.sps_id].?;
 
         // Update output dimensions
-        self.output_width = @as(u32, sps.pic_width_in_mbs) * 16;
-        self.output_height = @as(u32, sps.pic_height_in_map_units) * 16;
-        if (!sps.frame_mbs_only_flag) {
-            self.output_height *= 2;
-        }
+        self.output_width = out_w;
+        self.output_height = out_h;
     }
 
     fn decodePPS(self: *Self, data: []const u8) !void {
@@ -284,6 +305,7 @@ pub const H264Decoder = struct {
 
         pps.pps_id = try reader.readUE();
         pps.sps_id = try reader.readUE();
+        if (pps.pps_id >= self.pps_list.len or pps.sps_id >= self.sps_list.len) return error.InvalidPPS;
         pps.entropy_coding_mode_flag = try reader.readBit() == 1;
         pps.pic_order_present_flag = try reader.readBit() == 1;
 
@@ -296,7 +318,10 @@ pub const H264Decoder = struct {
         pps.num_ref_idx_l1_active = try reader.readUE() + 1;
         pps.weighted_pred_flag = try reader.readBit() == 1;
         pps.weighted_bipred_idc = try reader.readBits(u8, 2);
-        pps.pic_init_qp = @as(i8, @intCast(try reader.readSE())) + 26;
+        const init_qp_se = try reader.readSE();
+        const init_qp = std.math.add(i32, init_qp_se, 26) catch return error.InvalidPPS;
+        if (init_qp < -128 or init_qp > 127) return error.InvalidPPS;
+        pps.pic_init_qp = @intCast(init_qp);
         _ = try reader.readSE(); // pic_init_qs
         _ = try reader.readSE(); // chroma_qp_index_offset
 
@@ -310,61 +335,59 @@ pub const H264Decoder = struct {
     fn decodeSlice(self: *Self, data: []const u8, is_idr: bool) !*VideoFrame {
         var reader = BitstreamReader.init(data);
 
-        // Parse slice header
+        // Parse slice header (activates the slice's referenced PPS/SPS before reading SPS-dependent fields).
         const header = try self.parseSliceHeader(&reader, is_idr);
 
-        // Activate PPS and SPS
-        if (self.pps_list[header.pps_id]) |*pps| {
-            self.active_pps = pps;
-            if (self.sps_list[pps.sps_id]) |*sps| {
-                self.active_sps = sps;
-            } else {
-                return error.SPSNotFound;
-            }
-        } else {
-            return error.PPSNotFound;
-        }
+        const sps = self.active_sps orelse return error.NoActiveSPS;
+        const out_w: u32 = @as(u32, sps.pic_width_in_mbs) * 16;
+        const out_h: u32 = @as(u32, sps.pic_height_in_map_units) * (if (sps.frame_mbs_only_flag) @as(u32, 16) else 32);
 
         // Create output frame
         const output_frame = try self.allocator.create(VideoFrame);
+        errdefer self.allocator.destroy(output_frame);
         output_frame.* = try VideoFrame.init(
             self.allocator,
-            self.output_width,
-            self.output_height,
+            out_w,
+            out_h,
             self.output_format,
         );
+        errdefer output_frame.deinit();
 
         // Decode slice data
         try self.decodeSliceData(&reader, header, output_frame);
 
-        // Update DPB
+        // Update DPB (with a cloned reference so caller retains independent ownership of `output_frame`).
         try self.updateDPB(output_frame, header.frame_num, is_idr);
 
         return output_frame;
     }
 
     fn parseSliceHeader(self: *Self, reader: *BitstreamReader, is_idr: bool) !SliceHeader {
-        var header: SliceHeader = undefined;
+        var header: SliceHeader = std.mem.zeroes(SliceHeader);
 
         header.first_mb_in_slice = try reader.readUE();
         const slice_type_val = try reader.readUE();
         header.slice_type = @enumFromInt(slice_type_val % 5);
         header.pps_id = try reader.readUE();
 
-        if (self.active_sps) |sps| {
-            header.frame_num = try reader.readBits(u32, sps.log2_max_frame_num);
-        } else {
-            return error.NoActiveSPS;
-        }
+        // Activate PPS and its referenced SPS BEFORE reading `frame_num` / `pic_order_cnt_lsb`.
+        if (header.pps_id >= self.pps_list.len) return error.PPSNotFound;
+        const pps = if (self.pps_list[header.pps_id]) |*p| p else return error.PPSNotFound;
+        if (pps.sps_id >= self.sps_list.len) return error.SPSNotFound;
+        const sps = if (self.sps_list[pps.sps_id]) |*s| s else return error.SPSNotFound;
+        self.active_pps = pps;
+        self.active_sps = sps;
+
+        if (sps.log2_max_frame_num > 16) return error.InvalidSPS;
+        header.frame_num = try reader.readBits(u32, @intCast(sps.log2_max_frame_num));
 
         if (is_idr) {
             header.idr_pic_id = try reader.readUE();
         }
 
-        if (self.active_sps) |sps| {
-            if (sps.pic_order_cnt_type == 0) {
-                header.pic_order_cnt_lsb = try reader.readBits(u32, sps.log2_max_pic_order_cnt_lsb);
-            }
+        if (sps.pic_order_cnt_type == 0) {
+            if (sps.log2_max_pic_order_cnt_lsb > 16) return error.InvalidSPS;
+            header.pic_order_cnt_lsb = try reader.readBits(u32, @intCast(sps.log2_max_pic_order_cnt_lsb));
         }
 
         // Reference picture list modifications (skip)
@@ -380,8 +403,8 @@ pub const H264Decoder = struct {
         // Slice QP
         header.slice_qp_delta = try reader.readSE();
 
-        header.num_ref_idx_l0_active = if (self.active_pps) |pps| pps.num_ref_idx_l0_active else 1;
-        header.num_ref_idx_l1_active = if (self.active_pps) |pps| pps.num_ref_idx_l1_active else 1;
+        header.num_ref_idx_l0_active = pps.num_ref_idx_l0_active;
+        header.num_ref_idx_l1_active = pps.num_ref_idx_l1_active;
 
         return header;
     }
@@ -414,12 +437,17 @@ pub const H264Decoder = struct {
         // Skip for now - contains metadata like timecode, closed captions, etc.
     }
 
-    fn updateDPB(self: *Self, new_frame: *VideoFrame, frame_num: u32, is_reference: bool) !void {
+    fn updateDPB(self: *Self, new_frame: *const VideoFrame, frame_num: u32, is_reference: bool) !void {
         // Simplified DPB management
         if (is_reference) {
+            const ref_copy = try self.allocator.create(VideoFrame);
+            errdefer self.allocator.destroy(ref_copy);
+            ref_copy.* = try new_frame.clone(self.allocator);
+            errdefer ref_copy.deinit();
+
             // Add to DPB
             try self.dpb.append(.{
-                .frame = new_frame,
+                .frame = ref_copy,
                 .frame_num = frame_num,
                 .poc = 0, // Simplified POC
                 .is_reference = true,
@@ -446,7 +474,7 @@ const NALUnit = struct {
 const BitstreamReader = struct {
     data: []const u8,
     byte_pos: usize = 0,
-    bit_pos: u3 = 0,
+    bit_pos: u4 = 0,
 
     fn init(data: []const u8) BitstreamReader {
         return .{ .data = data };
@@ -455,7 +483,8 @@ const BitstreamReader = struct {
     fn readBit(self: *BitstreamReader) !u1 {
         if (self.byte_pos >= self.data.len) return error.EndOfStream;
 
-        const bit: u1 = @intCast((self.data[self.byte_pos] >> (7 - self.bit_pos)) & 1);
+        const shift: u3 = @intCast(7 - self.bit_pos);
+        const bit: u1 = @intCast((self.data[self.byte_pos] >> shift) & 1);
 
         self.bit_pos += 1;
         if (self.bit_pos == 8) {
@@ -477,6 +506,11 @@ const BitstreamReader = struct {
     }
 
     fn readUE(self: *BitstreamReader) !u8 {
+        const val = try self.readUE32();
+        return std.math.cast(u8, val) orelse error.InvalidExpGolomb;
+    }
+
+    fn readUE32(self: *BitstreamReader) !u32 {
         // Exp-Golomb unsigned
         var leading_zeros: u32 = 0;
         while (try self.readBit() == 0) {
@@ -493,16 +527,20 @@ const BitstreamReader = struct {
             value = (value << 1) | bit;
         }
 
-        return @intCast(value - 1);
+        return value - 1;
     }
 
     fn readSE(self: *BitstreamReader) !i32 {
-        // Exp-Golomb signed
-        const ue = try self.readUE();
-        const value: i32 = @intCast(ue);
-        return if (value & 1 == 1)
-            (value + 1) >> 1
-        else
-            -(value >> 1);
+        // Exp-Golomb signed computed in unsigned space to avoid signed overflow.
+        const ue: u32 = try self.readUE32();
+        if (ue == 0) return 0;
+        const mag: u32 = (ue >> 1) + (ue & 1);
+        if ((ue & 1) == 1) {
+            return std.math.cast(i32, mag) orelse error.InvalidExpGolomb;
+        } else {
+            if (mag == 0x8000_0000) return std.math.minInt(i32);
+            const pos = std.math.cast(i32, mag) orelse return error.InvalidExpGolomb;
+            return -pos;
+        }
     }
 };

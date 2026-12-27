@@ -210,11 +210,17 @@ pub const Sps = struct {
     pub fn parse(data: []const u8) !Self {
         var reader = BitstreamReader.init(data);
 
+        const profile_idc: u8 = @intCast(try reader.readBits(8));
+        const constraint_set_flags: u8 = @intCast(try reader.readBits(8));
+        const level_idc: u8 = @intCast(try reader.readBits(8));
+        const sps_id_raw = try reader.readUE();
+        if (sps_id_raw > 31) return VideoError.InvalidHeader;
+
         var sps = Self{
-            .profile_idc = @intCast(try reader.readBits(8)),
-            .constraint_set_flags = @intCast(try reader.readBits(8)),
-            .level_idc = @intCast(try reader.readBits(8)),
-            .seq_parameter_set_id = @intCast(try reader.readUE()),
+            .profile_idc = profile_idc,
+            .constraint_set_flags = constraint_set_flags,
+            .level_idc = level_idc,
+            .seq_parameter_set_id = @intCast(sps_id_raw),
             .chroma_format_idc = 1, // Default 4:2:0
             .separate_colour_plane_flag = false,
             .bit_depth_luma = 8,
@@ -252,12 +258,17 @@ pub const Sps = struct {
             sps.profile_idc == 128 or sps.profile_idc == 138 or
             sps.profile_idc == 139 or sps.profile_idc == 134)
         {
-            sps.chroma_format_idc = @intCast(try reader.readUE());
+            const chroma_raw = try reader.readUE();
+            if (chroma_raw > 3) return VideoError.InvalidHeader;
+            sps.chroma_format_idc = @intCast(chroma_raw);
             if (sps.chroma_format_idc == 3) {
                 sps.separate_colour_plane_flag = try reader.readBit() == 1;
             }
-            sps.bit_depth_luma = @intCast(try reader.readUE() + 8);
-            sps.bit_depth_chroma = @intCast(try reader.readUE() + 8);
+            const bd_luma_m8 = try reader.readUE();
+            const bd_chroma_m8 = try reader.readUE();
+            if (bd_luma_m8 > 6 or bd_chroma_m8 > 6) return VideoError.InvalidHeader;
+            sps.bit_depth_luma = @intCast(bd_luma_m8 + 8);
+            sps.bit_depth_chroma = @intCast(bd_chroma_m8 + 8);
             sps.qpprime_y_zero_transform_bypass_flag = try reader.readBit() == 1;
 
             // Scaling matrix
@@ -275,26 +286,38 @@ pub const Sps = struct {
             }
         }
 
-        sps.log2_max_frame_num = @intCast(try reader.readUE() + 4);
-        sps.pic_order_cnt_type = @intCast(try reader.readUE());
+        const log2_fn_m4 = try reader.readUE();
+        if (log2_fn_m4 > 12) return VideoError.InvalidHeader;
+        sps.log2_max_frame_num = @intCast(log2_fn_m4 + 4);
+        const poc_type = try reader.readUE();
+        if (poc_type > 2) return VideoError.InvalidHeader;
+        sps.pic_order_cnt_type = @intCast(poc_type);
 
         if (sps.pic_order_cnt_type == 0) {
-            sps.log2_max_pic_order_cnt_lsb = @intCast(try reader.readUE() + 4);
+            const log2_poc_m4 = try reader.readUE();
+            if (log2_poc_m4 > 12) return VideoError.InvalidHeader;
+            sps.log2_max_pic_order_cnt_lsb = @intCast(log2_poc_m4 + 4);
         } else if (sps.pic_order_cnt_type == 1) {
             sps.delta_pic_order_always_zero_flag = try reader.readBit() == 1;
             sps.offset_for_non_ref_pic = try reader.readSE();
             sps.offset_for_top_to_bottom_field = try reader.readSE();
-            sps.num_ref_frames_in_pic_order_cnt_cycle = @intCast(try reader.readUE());
-            var i: u8 = 0;
-            while (i < sps.num_ref_frames_in_pic_order_cnt_cycle) : (i += 1) {
+            const num_ref_cycle = try reader.readUE();
+            if (num_ref_cycle > sps.offset_for_ref_frame.len) return VideoError.InvalidHeader;
+            sps.num_ref_frames_in_pic_order_cnt_cycle = @intCast(num_ref_cycle);
+            var i: usize = 0;
+            while (i < num_ref_cycle) : (i += 1) {
                 sps.offset_for_ref_frame[i] = try reader.readSE();
             }
         }
 
-        sps.max_num_ref_frames = @intCast(try reader.readUE());
+        const max_refs = try reader.readUE();
+        if (max_refs > 16) return VideoError.InvalidHeader;
+        sps.max_num_ref_frames = @intCast(max_refs);
         sps.gaps_in_frame_num_value_allowed_flag = try reader.readBit() == 1;
-        sps.pic_width_in_mbs = @intCast(try reader.readUE() + 1);
-        sps.pic_height_in_map_units = @intCast(try reader.readUE() + 1);
+        const w_m1 = try reader.readUE();
+        const h_m1 = try reader.readUE();
+        sps.pic_width_in_mbs = std.math.cast(u16, std.math.add(u32, w_m1, 1) catch return VideoError.InvalidHeader) orelse return VideoError.InvalidHeader;
+        sps.pic_height_in_map_units = std.math.cast(u16, std.math.add(u32, h_m1, 1) catch return VideoError.InvalidHeader) orelse return VideoError.InvalidHeader;
         sps.frame_mbs_only_flag = try reader.readBit() == 1;
 
         if (!sps.frame_mbs_only_flag) {
@@ -305,10 +328,17 @@ pub const Sps = struct {
 
         sps.frame_cropping_flag = try reader.readBit() == 1;
         if (sps.frame_cropping_flag) {
-            sps.frame_crop_left_offset = @intCast(try reader.readUE());
-            sps.frame_crop_right_offset = @intCast(try reader.readUE());
-            sps.frame_crop_top_offset = @intCast(try reader.readUE());
-            sps.frame_crop_bottom_offset = @intCast(try reader.readUE());
+            sps.frame_crop_left_offset = try reader.readUE();
+            sps.frame_crop_right_offset = try reader.readUE();
+            sps.frame_crop_top_offset = try reader.readUE();
+            sps.frame_crop_bottom_offset = try reader.readUE();
+            const crop_unit_x: u64 = if (sps.chroma_format_idc == 0 or (sps.chroma_format_idc == 3 and sps.separate_colour_plane_flag)) 1 else 2;
+            const frame_h_factor: u64 = if (sps.frame_mbs_only_flag) 1 else 2;
+            const raw_w: u64 = @as(u64, sps.pic_width_in_mbs) * 16;
+            const raw_h: u64 = @as(u64, sps.pic_height_in_map_units) * 16 * frame_h_factor;
+            const crop_x: u64 = (@as(u64, sps.frame_crop_left_offset) + @as(u64, sps.frame_crop_right_offset)) * crop_unit_x;
+            const crop_y: u64 = (@as(u64, sps.frame_crop_top_offset) + @as(u64, sps.frame_crop_bottom_offset)) * crop_unit_x * frame_h_factor;
+            if (crop_x >= raw_w or crop_y >= raw_h) return VideoError.InvalidHeader;
         }
 
         sps.vui_parameters_present_flag = try reader.readBit() == 1;
@@ -334,19 +364,19 @@ pub const Sps = struct {
 
     /// Get width in pixels
     pub fn width(self: *const Self) u32 {
-        const crop_unit_x: u32 = if (self.chroma_format_idc == 0) 1 else if (self.chroma_format_idc == 3 and self.separate_colour_plane_flag) 1 else 2;
-        const raw_width = @as(u32, self.pic_width_in_mbs) * 16;
-        const crop = (self.frame_crop_left_offset + self.frame_crop_right_offset) * crop_unit_x;
-        return raw_width - crop;
+        const crop_unit_x: u64 = if (self.chroma_format_idc == 0 or (self.chroma_format_idc == 3 and self.separate_colour_plane_flag)) 1 else 2;
+        const raw_width: u64 = @as(u64, self.pic_width_in_mbs) * 16;
+        const crop: u64 = (@as(u64, self.frame_crop_left_offset) + @as(u64, self.frame_crop_right_offset)) * crop_unit_x;
+        return @intCast(raw_width -| crop);
     }
 
     /// Get height in pixels
     pub fn height(self: *const Self) u32 {
-        const crop_unit_y: u32 = if (self.chroma_format_idc == 0) 1 else if (self.chroma_format_idc == 3 and self.separate_colour_plane_flag) 1 else 2;
-        const frame_height_factor: u32 = if (self.frame_mbs_only_flag) 1 else 2;
-        const raw_height = @as(u32, self.pic_height_in_map_units) * 16 * frame_height_factor;
-        const crop = (self.frame_crop_top_offset + self.frame_crop_bottom_offset) * crop_unit_y * frame_height_factor;
-        return raw_height - crop;
+        const crop_unit_y: u64 = if (self.chroma_format_idc == 0 or (self.chroma_format_idc == 3 and self.separate_colour_plane_flag)) 1 else 2;
+        const frame_height_factor: u64 = if (self.frame_mbs_only_flag) 1 else 2;
+        const raw_height: u64 = @as(u64, self.pic_height_in_map_units) * 16 * frame_height_factor;
+        const crop: u64 = (@as(u64, self.frame_crop_top_offset) + @as(u64, self.frame_crop_bottom_offset)) * crop_unit_y * frame_height_factor;
+        return @intCast(raw_height -| crop);
     }
 
     /// Get pixel format
@@ -440,9 +470,13 @@ pub const Pps = struct {
     pub fn parse(data: []const u8) !Self {
         var reader = BitstreamReader.init(data);
 
+        const pps_id_raw = try reader.readUE();
+        const sps_id_raw = try reader.readUE();
+        if (pps_id_raw > 255 or sps_id_raw > 31) return VideoError.InvalidHeader;
+
         var pps = Self{
-            .pic_parameter_set_id = @intCast(try reader.readUE()),
-            .seq_parameter_set_id = @intCast(try reader.readUE()),
+            .pic_parameter_set_id = @intCast(pps_id_raw),
+            .seq_parameter_set_id = @intCast(sps_id_raw),
             .entropy_coding_mode_flag = try reader.readBit() == 1,
             .bottom_field_pic_order_in_frame_present_flag = try reader.readBit() == 1,
             .num_slice_groups = 1,
@@ -462,19 +496,28 @@ pub const Pps = struct {
             .second_chroma_qp_index_offset = 0,
         };
 
-        pps.num_slice_groups = @intCast(try reader.readUE() + 1);
+        const sg_m1 = try reader.readUE();
+        pps.num_slice_groups = std.math.cast(u8, std.math.add(u32, sg_m1, 1) catch return VideoError.InvalidHeader) orelse return VideoError.InvalidHeader;
         if (pps.num_slice_groups > 1) {
-            pps.slice_group_map_type = @intCast(try reader.readUE());
+            const sg_type = try reader.readUE();
+            if (sg_type > 6) return VideoError.InvalidHeader;
+            pps.slice_group_map_type = @intCast(sg_type);
             // Skip slice group mapping - complex and rarely used
         }
 
-        pps.num_ref_idx_l0_default_active = @intCast(try reader.readUE() + 1);
-        pps.num_ref_idx_l1_default_active = @intCast(try reader.readUE() + 1);
+        const l0_m1 = try reader.readUE();
+        const l1_m1 = try reader.readUE();
+        if (l0_m1 > 31 or l1_m1 > 31) return VideoError.InvalidHeader;
+        pps.num_ref_idx_l0_default_active = @intCast(l0_m1 + 1);
+        pps.num_ref_idx_l1_default_active = @intCast(l1_m1 + 1);
         pps.weighted_pred_flag = try reader.readBit() == 1;
         pps.weighted_bipred_idc = @intCast(try reader.readBits(2));
-        pps.pic_init_qp = @intCast(try reader.readSE() + 26);
-        pps.pic_init_qs = @intCast(try reader.readSE() + 26);
-        pps.chroma_qp_index_offset = @intCast(try reader.readSE());
+        const init_qp = std.math.add(i32, try reader.readSE(), 26) catch return VideoError.InvalidHeader;
+        const init_qs = std.math.add(i32, try reader.readSE(), 26) catch return VideoError.InvalidHeader;
+        const chroma_off = try reader.readSE();
+        pps.pic_init_qp = std.math.cast(i8, init_qp) orelse return VideoError.InvalidHeader;
+        pps.pic_init_qs = std.math.cast(i8, init_qs) orelse return VideoError.InvalidHeader;
+        pps.chroma_qp_index_offset = std.math.cast(i8, chroma_off) orelse return VideoError.InvalidHeader;
         pps.deblocking_filter_control_present_flag = try reader.readBit() == 1;
         pps.constrained_intra_pred_flag = try reader.readBit() == 1;
         pps.redundant_pic_cnt_present_flag = try reader.readBit() == 1;
@@ -486,7 +529,7 @@ pub const Pps = struct {
             if (pps.pic_scaling_matrix_present_flag) {
                 // Skip scaling matrices
             }
-            pps.second_chroma_qp_index_offset = @intCast(try reader.readSE());
+            pps.second_chroma_qp_index_offset = std.math.cast(i8, try reader.readSE()) orelse return VideoError.InvalidHeader;
         }
 
         return pps;
@@ -640,6 +683,7 @@ pub const AvcDecoderConfigRecord = struct {
             .sps_ext_list = null,
             .allocator = allocator,
         };
+        errdefer config.deinit();
 
         var offset: usize = 5;
 
@@ -652,9 +696,11 @@ pub const AvcDecoderConfigRecord = struct {
             if (offset + 2 > data.len) return VideoError.TruncatedData;
             const sps_len = std.mem.readInt(u16, data[offset..][0..2], .big);
             offset += 2;
+            if (sps_len == 0) return VideoError.InvalidHeader;
             if (offset + sps_len > data.len) return VideoError.TruncatedData;
 
             const sps_data = try allocator.dupe(u8, data[offset .. offset + sps_len]);
+            errdefer allocator.free(sps_data);
             try config.sps_list.append(allocator, sps_data);
             offset += sps_len;
         }
@@ -669,9 +715,11 @@ pub const AvcDecoderConfigRecord = struct {
             if (offset + 2 > data.len) return VideoError.TruncatedData;
             const pps_len = std.mem.readInt(u16, data[offset..][0..2], .big);
             offset += 2;
+            if (pps_len == 0) return VideoError.InvalidHeader;
             if (offset + pps_len > data.len) return VideoError.TruncatedData;
 
             const pps_data = try allocator.dupe(u8, data[offset .. offset + pps_len]);
+            errdefer allocator.free(pps_data);
             try config.pps_list.append(allocator, pps_data);
             offset += pps_len;
         }
@@ -720,6 +768,7 @@ pub const AvcDecoderConfigRecord = struct {
     /// Get first SPS (parsed)
     pub fn getSps(self: *const Self) !?Sps {
         if (self.sps_list.items.len == 0) return null;
+        if (self.sps_list.items[0].len < 2) return VideoError.InvalidHeader;
         const rbsp = try bitstream.removeEmulationPrevention(self.allocator, self.sps_list.items[0][1..]); // Skip NAL header
         defer self.allocator.free(rbsp);
         return try Sps.parse(rbsp);
@@ -728,6 +777,7 @@ pub const AvcDecoderConfigRecord = struct {
     /// Get first PPS (parsed)
     pub fn getPps(self: *const Self) !?Pps {
         if (self.pps_list.items.len == 0) return null;
+        if (self.pps_list.items[0].len < 2) return VideoError.InvalidHeader;
         const rbsp = try bitstream.removeEmulationPrevention(self.allocator, self.pps_list.items[0][1..]); // Skip NAL header
         defer self.allocator.free(rbsp);
         return try Pps.parse(rbsp);
