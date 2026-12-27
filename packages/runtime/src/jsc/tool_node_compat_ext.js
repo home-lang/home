@@ -16789,16 +16789,32 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return { id: created.id, global: created.global, name: name || 'VM Context', origin: origin || '', codeGeneration: codeGen, baselineKeys, initialValues };
     }
 
+    async function runVmDynamicImport(cb, specifier, referrer, importOpts, referrerPath) {
+      if (cb === USE_MAIN_CONTEXT_DEFAULT_LOADER) {
+        if (typeof globalThis.__home_dynamic_import === 'function') {
+          return await globalThis.__home_dynamic_import(specifier, referrerPath, importOpts);
+        }
+        throw new TypeError('dynamic import is not available in this context');
+      }
+      if (typeof cb !== 'function') {
+        throw nodeErr('ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING', 'A dynamic import callback was not specified.');
+      }
+      const attrs = Object.assign(Object.create(null), (importOpts && typeof importOpts === 'object' ? (importOpts.with || importOpts.assert) : null) || {});
+      const res = await cb(String(specifier), referrer, attrs, 'evaluation');
+      const resSt = (res && typeof res === 'object' && typeof vmModuleState !== 'undefined') ? vmModuleState.get(res) : null;
+      if (!resSt) {
+        throw nodeErr('ERR_VM_MODULE_NOT_MODULE', 'Provided module is not an instance of Module');
+      }
+      if (resSt.status === 'linked') await res.evaluate();
+      return res.namespace;
+    }
+
     function evalInNativeRealm(entry, sandbox, code, filename, lineOffset, timeoutMs, importModuleDynamically, referrer) {
       const codeStr = String(code);
       let runCode = codeStr;
       let installedDynImport = false;
       if (importModuleDynamically && /\bimport\s*\(/.test(codeStr)) {
-        const dynFn = importModuleDynamically === USE_MAIN_CONTEXT_DEFAULT_LOADER
-          ? (spec, importOpts) => (typeof globalThis.__home_dynamic_import === 'function'
-            ? globalThis.__home_dynamic_import(spec, filename, importOpts)
-            : Promise.reject(new TypeError('dynamic import is not available in this context')))
-          : (spec, importOpts) => Promise.resolve().then(() => importModuleDynamically(spec, referrer, importOpts || {}));
+        const dynFn = (spec, importOpts) => runVmDynamicImport(importModuleDynamically, spec, referrer, importOpts, filename);
         try {
           if (Object.isExtensible(entry.global)) {
             Object.defineProperty(entry.global, '__home_vm_dyn_import', {
@@ -16988,10 +17004,33 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           throw nodeErr('ERR_INVALID_THIS', 'Value of "this" must be of type Script', TypeError);
         }
         const e = parseScriptExecOpts(options, false);
-        if (typeof nativeRunScript === 'function') {
-          return nativeRunScript(this._execCode, this._filename, this._lineOffset, e.timeout);
+        let runCode = this._execCode;
+        let installedHostDyn = false;
+        let prevHostDyn;
+        if (this._importModuleDynamically && /\bimport\s*\(/.test(runCode)) {
+          prevHostDyn = globalThis.__home_vm_dyn_import;
+          try {
+            Object.defineProperty(globalThis, '__home_vm_dyn_import', {
+              value: (spec, importOpts) => runVmDynamicImport(this._importModuleDynamically, spec, this, importOpts, this._filename),
+              writable: true,
+              configurable: true,
+              enumerable: false,
+            });
+            installedHostDyn = true;
+            runCode = runCode.replace(/\bimport\s*\(/g, 'globalThis.__home_vm_dyn_import(');
+          } catch {}
         }
-        return origRunInThis(this._execCode, { filename: this._filename });
+        try {
+          if (typeof nativeRunScript === 'function') {
+            return nativeRunScript(runCode, this._filename, this._lineOffset, e.timeout);
+          }
+          return origRunInThis(runCode, { filename: this._filename });
+        } finally {
+          if (installedHostDyn) {
+            if (prevHostDyn === undefined) { try { delete globalThis.__home_vm_dyn_import; } catch {} }
+            else { try { globalThis.__home_vm_dyn_import = prevHostDyn; } catch {} }
+          }
+        }
       }
       runInContext(contextifiedObject, options) {
         if (!scriptInstances.has(this)) {
@@ -17078,11 +17117,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
       }
       const paramList = params.join(', ');
+      const hasCustomDyn = Boolean(o.importModuleDynamically && /\bimport\s*\(/.test(code));
       const execCode = (!o.importModuleDynamically && /\bimport\s*\(/.test(code))
         ? code.replace(/\bimport\s*\(/g, 'globalThis.__home_vm_missing_import(')
-        : code;
+        : (hasCustomDyn ? code.replace(/\bimport\s*\(/g, '__home_vm_cf_import(') : code);
       const fnBodySrc = `(function(${paramList}) {\n${execCode}\n})`;
       let fn;
+      const cfDynImporter = hasCustomDyn
+        ? (spec, importOpts) => runVmDynamicImport(o.importModuleDynamically, spec, fn, importOpts, o.filename)
+        : null;
       if (contextExtensions && contextExtensions.length > 0) {
         // Validate syntax first so SyntaxError matches plain body
         // eslint-disable-next-line no-new-func
@@ -17092,23 +17135,32 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           wrapped = `with (__exts[${i}]) { ${wrapped} }`;
         }
         if (parsingContext) {
-          const factorySrc = `(function(__exts) { ${wrapped} })`;
+          const factorySrc = `(function(__exts, __home_vm_cf_import) { ${wrapped} })`;
           const entry = contextMap.get(parsingContext);
           const factory = (entry && entry.id > 0 && typeof nativeEvalRealm === 'function')
             ? evalInNativeRealm(entry, parsingContext, factorySrc, o.filename, o.lineOffset, 0)
             : vmMod.runInContext(factorySrc, parsingContext, o);
-          fn = factory(contextExtensions);
+          fn = factory(contextExtensions, cfDynImporter);
         } else {
           // eslint-disable-next-line no-new-func
-          fn = (new Function('__exts', wrapped))(contextExtensions);
+          fn = (new Function('__exts', '__home_vm_cf_import', wrapped))(contextExtensions, cfDynImporter);
         }
       } else if (parsingContext) {
         const entry = contextMap.get(parsingContext);
-        if (entry && entry.id > 0 && typeof nativeEvalRealm === 'function') {
+        if (hasCustomDyn) {
+          const factorySrc = `(function(__home_vm_cf_import) { return ${fnBodySrc}; })`;
+          const factory = (entry && entry.id > 0 && typeof nativeEvalRealm === 'function')
+            ? evalInNativeRealm(entry, parsingContext, factorySrc, o.filename, o.lineOffset, 0)
+            : vmMod.runInContext(factorySrc, parsingContext, o);
+          fn = factory(cfDynImporter);
+        } else if (entry && entry.id > 0 && typeof nativeEvalRealm === 'function') {
           fn = evalInNativeRealm(entry, parsingContext, fnBodySrc, o.filename, o.lineOffset, 0);
         } else {
           fn = vmMod.runInContext(fnBodySrc, parsingContext, o);
         }
+      } else if (hasCustomDyn) {
+        // eslint-disable-next-line no-new-func
+        fn = (new Function('__home_vm_cf_import', `return ${fnBodySrc};`))(cfDynImporter);
       } else {
         // eslint-disable-next-line no-new-func
         fn = new Function(...params, execCode);
@@ -17875,24 +17927,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof st.initializeImportMeta === 'function') {
           st.initializeImportMeta(importMeta, this);
         }
-        const dynamicImport = async (specifier, importOpts) => {
-          if (st.importModuleDynamically === USE_MAIN_CONTEXT_DEFAULT_LOADER) {
-            if (typeof globalThis.__home_dynamic_import === 'function') {
-              return await globalThis.__home_dynamic_import(specifier, st.identifier, importOpts);
-            }
-            throw new TypeError('dynamic import is not available in this context');
-          }
-          if (typeof st.importModuleDynamically !== 'function') {
-            throw nodeErr('ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING', 'A dynamic import callback was not specified.');
-          }
-          const res = await st.importModuleDynamically(specifier, this, importOpts || {});
-          const resSt = (res && typeof res === 'object') ? vmModuleState.get(res) : null;
-          if (resSt) {
-            if (resSt.status === 'linked') await res.evaluate();
-            return res.namespace;
-          }
-          return res;
-        };
+        const dynamicImport = (specifier, importOpts) => runVmDynamicImport(st.importModuleDynamically, specifier, this, importOpts, st.identifier);
         const importScope = Object.create(null);
         let hasImports = false;
         for (const imp of st.parsed.imports) {
