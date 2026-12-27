@@ -297310,7 +297310,7 @@ test "checker: TS2529 not fired for top-level Promise binding without async func
 // has a `map` property) must NOT be treated as an array iteration
 // helper; the callback param stays implicit and no false TS2698
 // fires for the (now-`any`) spread.
-test "checker: TS2698 not triggered by map method on a non-array receiver" {
+test "checker: TS2698 uses the parameter type of a map method on a non-array receiver" {
     const s = try newSetup(
         \\const o = { map: function (cb: (x: number) => void) { cb(1); } };
         \\o.map(function (x) {
@@ -297319,9 +297319,8 @@ test "checker: TS2698 not triggered by map method on a non-array receiver" {
     );
     defer destroySetup(s);
     try s.checker.checkSourceFile(s.root);
-    for (s.checker.diagnostics.items) |d| {
-        try T.expect(d.code != TsCodes.spread_types_object_only);
-    }
+    try T.expectEqual(@as(usize, 1), s.checker.diagnostics.items.len);
+    try T.expectEqual(TsCodes.spread_types_object_only, s.checker.diagnostics.items[0].code);
 }
 
 // TS1119 ÃÂ¢ÃÂÃÂ an object literal cannot pair a data property with a
