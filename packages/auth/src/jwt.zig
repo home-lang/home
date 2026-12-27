@@ -69,6 +69,8 @@ pub const Jwt = struct {
         default_ttl: i64 = 3600, // 1 hour
     };
 
+    pub const MIN_SECRET_LEN: usize = 32;
+
     pub fn init(allocator: std.mem.Allocator, config: Config) Self {
         return .{
             .allocator = allocator,
@@ -78,6 +80,25 @@ pub const Jwt = struct {
         };
     }
 
+    pub fn initChecked(allocator: std.mem.Allocator, config: Config) !Self {
+        if (config.secret.len < MIN_SECRET_LEN) return error.WeakSecret;
+        if (config.default_ttl <= 0) return error.InvalidTtl;
+        return init(allocator, config);
+    }
+
+    pub const MAX_TOKEN_LEN: usize = 16 * 1024;
+
+    fn signPartsStack(self: *const Self, header_b64: []const u8, payload_b64: []const u8, out_b64: *[43]u8) []const u8 {
+        var mac = std.crypto.auth.hmac.sha2.HmacSha256.init(self.secret);
+        mac.update(header_b64);
+        mac.update(".");
+        mac.update(payload_b64);
+        var digest: [32]u8 = undefined;
+        defer std.crypto.secureZero(u8, &digest);
+        mac.final(&digest);
+        return std.base64.url_safe_no_pad.Encoder.encode(out_b64, &digest);
+    }
+
     /// Create a JWT token for a subject (usually user ID)
     pub fn create(self: *Self, subject: []const u8) ![]const u8 {
         return self.createWithClaims(subject, null);
@@ -85,7 +106,10 @@ pub const Jwt = struct {
 
     /// Create a JWT token with custom claims
     pub fn createWithClaims(self: *Self, subject: []const u8, custom_claims: ?std.StringHashMap([]const u8)) ![]const u8 {
+        if (self.secret.len < MIN_SECRET_LEN) return error.WeakSecret;
+        if (self.default_ttl <= 0) return error.InvalidTtl;
         const now = getTimestamp();
+        const exp = std.math.add(i64, now, self.default_ttl) catch return error.ExpirationOverflow;
 
         // Build header JSON
         const header_json = "{\"alg\":\"HS256\",\"typ\":\"JWT\"}";
@@ -97,7 +121,7 @@ pub const Jwt = struct {
 
         try payload_list.appendSlice(self.allocator, "{\"sub\":");
         try appendJsonEscapedString(self.allocator, &payload_list, subject);
-        try payload_list.print(self.allocator, ",\"iat\":{d},\"exp\":{d}", .{ now, now + self.default_ttl });
+        try payload_list.print(self.allocator, ",\"iat\":{d},\"exp\":{d}", .{ now, exp });
 
         // Issuer
         if (self.issuer) |iss| {
@@ -105,14 +129,15 @@ pub const Jwt = struct {
             try appendJsonEscapedString(self.allocator, &payload_list, iss);
         }
 
-        // Custom claims (reject reserved claim overrides)
+        // Custom claims (reject reserved RFC 7519 registered claim overrides)
         if (custom_claims) |claims| {
             var iter = claims.iterator();
             while (iter.next()) |entry| {
                 const k = entry.key_ptr.*;
                 if (std.mem.eql(u8, k, "sub") or std.mem.eql(u8, k, "iat") or
                     std.mem.eql(u8, k, "exp") or std.mem.eql(u8, k, "iss") or
-                    std.mem.eql(u8, k, "nbf")) continue;
+                    std.mem.eql(u8, k, "nbf") or std.mem.eql(u8, k, "aud") or
+                    std.mem.eql(u8, k, "jti")) continue;
                 try payload_list.append(self.allocator, ',');
                 try appendJsonEscapedString(self.allocator, &payload_list, k);
                 try payload_list.append(self.allocator, ':');
@@ -130,13 +155,9 @@ pub const Jwt = struct {
         const payload_b64 = try base64UrlEncode(self.allocator, payload_json);
         defer self.allocator.free(payload_b64);
 
-        // Create signing input
-        const signing_input = try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ header_b64, payload_b64 });
-        defer self.allocator.free(signing_input);
-
-        // Sign with HMAC-SHA256
-        const signature = try self.sign(signing_input);
-        defer self.allocator.free(signature);
+        // Stream HMAC-SHA256 directly without allocating an intermediate signing_input buffer
+        var sig_buf: [43]u8 = undefined;
+        const signature = self.signPartsStack(header_b64, payload_b64, &sig_buf);
 
         // Combine into final token
         return std.fmt.allocPrint(self.allocator, "{s}.{s}.{s}", .{ header_b64, payload_b64, signature });
@@ -144,6 +165,9 @@ pub const Jwt = struct {
 
     /// Verify and decode a JWT token
     pub fn verify(self: *Self, token: []const u8) !VerifyResult {
+        if (self.secret.len < MIN_SECRET_LEN) return error.WeakSecret;
+        if (token.len == 0 or token.len > MAX_TOKEN_LEN) return error.InvalidToken;
+
         // Split token into parts
         var parts = std.mem.splitScalar(u8, token, '.');
 
@@ -154,23 +178,21 @@ pub const Jwt = struct {
         // Verify no extra parts
         if (parts.next() != null) return error.InvalidToken;
 
-        // Verify signature first (constant time)
-        const signing_input = try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ header_b64, payload_b64 });
-        defer self.allocator.free(signing_input);
-
-        const expected_sig = try self.sign(signing_input);
-        defer self.allocator.free(expected_sig);
+        // Verify signature first (constant time, zero heap allocation)
+        var expected_sig_buf: [43]u8 = undefined;
+        const expected_sig = self.signPartsStack(header_b64, payload_b64, &expected_sig_buf);
 
         if (!hash.constantTimeCompare(signature_b64, expected_sig)) {
             return error.InvalidSignature;
         }
 
-        // Decode and validate header algorithm (`alg` must be strictly "HS256").
+        // Decode and validate header algorithm (`alg` must be strictly "HS256"; reject RFC 7515 `crit`).
         const header_json = try base64UrlDecode(self.allocator, header_b64);
         defer self.allocator.free(header_json);
         var parsed_header = std.json.parseFromSlice(std.json.Value, self.allocator, header_json, .{}) catch return error.InvalidToken;
         defer parsed_header.deinit();
         if (parsed_header.value != .object) return error.InvalidToken;
+        if (parsed_header.value.object.get("crit") != null) return error.InvalidToken;
         const alg_val = parsed_header.value.object.get("alg") orelse return error.InvalidToken;
         if (alg_val != .string or !std.mem.eql(u8, alg_val.string, "HS256")) {
             return error.InvalidToken;
@@ -203,13 +225,13 @@ pub const Jwt = struct {
             if (now < nbf) return error.InvalidToken;
         }
 
-        // Require and enforce expiration (`exp`)
+        // Require and enforce expiration (`exp`); RFC 7519 §4.1.4 rejects now >= exp
         const exp_val = obj.get("exp") orelse return error.TokenExpired;
         const exp: i64 = switch (exp_val) {
             .integer => |v| v,
             else => return error.InvalidToken,
         };
-        if (exp < now) {
+        if (exp <= now) {
             return error.TokenExpired;
         }
 
@@ -222,15 +244,13 @@ pub const Jwt = struct {
         errdefer if (result.subject) |s| self.allocator.free(s);
 
         if (obj.get("sub")) |sub_val| {
-            if (sub_val == .string) {
-                result.subject = try self.allocator.dupe(u8, sub_val.string);
-            }
+            if (sub_val != .string) return error.InvalidToken;
+            result.subject = try self.allocator.dupe(u8, sub_val.string);
         }
 
         if (obj.get("iat")) |iat_val| {
-            if (iat_val == .integer) {
-                result.issued_at = iat_val.integer;
-            }
+            if (iat_val != .integer) return error.InvalidToken;
+            result.issued_at = iat_val.integer;
         }
 
         return result;
@@ -248,6 +268,7 @@ pub const Jwt = struct {
     }
 
     fn sign(self: *Self, data: []const u8) ![]const u8 {
+        if (self.secret.len < MIN_SECRET_LEN) return error.WeakSecret;
         var mac: [32]u8 = undefined;
         var hmac = std.crypto.auth.hmac.sha2.HmacSha256.init(self.secret);
         hmac.update(data);
@@ -350,7 +371,7 @@ test "jwt create and verify" {
     const allocator = std.testing.allocator;
 
     var jwt = Jwt.init(allocator, .{
-        .secret = "super-secret-key",
+        .secret = "super-secret-key-with-at-least-32-bytes!",
         .issuer = "test-app",
         .default_ttl = 3600,
     });
@@ -379,11 +400,11 @@ test "jwt invalid signature" {
     const allocator = std.testing.allocator;
 
     var jwt = Jwt.init(allocator, .{
-        .secret = "secret-1",
+        .secret = "secret-1-padded-to-at-least-32-bytes-long",
     });
 
     var jwt2 = Jwt.init(allocator, .{
-        .secret = "secret-2",
+        .secret = "secret-2-padded-to-at-least-32-bytes-long",
     });
 
     const token = try jwt.create("user-123");

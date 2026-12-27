@@ -69,6 +69,70 @@ pub const UserProvider = struct {
     }
 };
 
+/// Constant-work dummy Authenticatable used when a user lookup misses so
+/// `provider.validateCredentials` executes identical verification cost and
+/// avoids account-enumeration timing side-channels.
+const DummyUser = struct {
+    dummy: u8 = 0,
+
+    // Valid RFC Argon2id hash shape so Argon2id providers perform real KDF work
+    const dummy_password_hash = "$argon2id$v=19$m=65536,t=3,p=4$AAAAAAAAAAAAAAAAAAAAAA==$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+    fn getId(_: *anyopaque) u64 {
+        return 0;
+    }
+    fn getIdentifier(_: *anyopaque) []const u8 {
+        return "";
+    }
+    fn getPassword(_: *anyopaque) []const u8 {
+        return dummy_password_hash;
+    }
+    fn getRememberToken(_: *anyopaque) ?[]const u8 {
+        return null;
+    }
+    fn setRememberToken(_: *anyopaque, _: ?[]const u8) anyerror!void {}
+
+    const vtable = Authenticatable.VTable{
+        .getId = getId,
+        .getIdentifier = getIdentifier,
+        .getPassword = getPassword,
+        .getRememberToken = getRememberToken,
+        .setRememberToken = setRememberToken,
+    };
+};
+
+var dummy_user_instance: DummyUser = .{};
+
+pub fn dummyVerifyCredentials(provider: UserProvider, password: []const u8) void {
+    const dummy_auth = Authenticatable{
+        .ptr = @ptrCast(&dummy_user_instance),
+        .vtable = &DummyUser.vtable,
+    };
+    const res = provider.validateCredentials(dummy_auth, password);
+    std.mem.doNotOptimizeAway(res);
+}
+
+/// Hash a raw remember token to a 64-byte lowercase hex SHA-256 digest so
+/// plaintext remember tokens are never stored in user records.
+pub fn hashRememberToken(raw_token: []const u8) [64]u8 {
+    const digest = hash.sha256(raw_token);
+    const hex_chars = "0123456789abcdef";
+    var out: [64]u8 = undefined;
+    for (digest, 0..) |b, i| {
+        out[i * 2] = hex_chars[b >> 4];
+        out[i * 2 + 1] = hex_chars[b & 0x0f];
+    }
+    return out;
+}
+
+fn parseStoredRememberToken(stored: []const u8) ?struct { exp: i64, digest: []const u8 } {
+    const colon = std.mem.indexOfScalar(u8, stored, ':') orelse return null;
+    const exp = std.fmt.parseInt(i64, stored[0..colon], 10) catch return null;
+    const digest = stored[colon + 1 ..];
+    if (digest.len != 64) return null;
+    return .{ .exp = exp, .digest = digest };
+}
+
 /// Authentication manager
 pub const Auth = struct {
     allocator: std.mem.Allocator,
@@ -76,6 +140,7 @@ pub const Auth = struct {
     current_user: ?Authenticatable,
     session_key: []const u8,
     remember_key: []const u8,
+    remember_duration: i64,
 
     const Self = @This();
 
@@ -92,12 +157,19 @@ pub const Auth = struct {
             .current_user = null,
             .session_key = config.session_key,
             .remember_key = config.remember_key,
+            .remember_duration = config.remember_duration,
         };
     }
 
     /// Attempt to authenticate a user with credentials
     pub fn attempt(self: *Self, identifier: []const u8, password: []const u8) !bool {
-        const found_user = try self.provider.findByCredentials(identifier) orelse return false;
+        // Clear any stale authenticated user before validating new credentials
+        self.current_user = null;
+
+        const found_user = try self.provider.findByCredentials(identifier) orelse {
+            dummyVerifyCredentials(self.provider, password);
+            return false;
+        };
 
         if (!self.provider.validateCredentials(found_user, password)) {
             return false;
@@ -114,6 +186,7 @@ pub const Auth = struct {
 
     /// Login by user ID
     pub fn loginById(self: *Self, user_id: u64) !bool {
+        self.current_user = null;
         const found_user = try self.provider.findById(user_id) orelse return false;
         self.current_user = found_user;
         return true;
@@ -169,27 +242,47 @@ pub const Auth = struct {
         return try self.allocator.dupe(u8, &token);
     }
 
-    /// Create remember token for current user
+    /// Create remember token for current user (stores hashed token + expiry timestamp)
     pub fn rememberUser(self: *Self) !?[]const u8 {
         if (self.current_user) |u| {
             const token = try self.generateRememberToken();
             errdefer self.allocator.free(token);
-            try u.setRememberToken(token);
+
+            const now = compat.timestamp();
+            const exp = std.math.add(i64, now, self.remember_duration) catch std.math.maxInt(i64);
+            const hashed = hashRememberToken(token);
+            const stored = try std.fmt.allocPrint(self.allocator, "{d}:{s}", .{ exp, hashed });
+            defer self.allocator.free(stored);
+
+            try u.setRememberToken(stored);
             return token;
         }
         return null;
     }
 
-    /// Attempt to login via remember token
+    /// Attempt to login via remember token (fails closed on missing/malformed/expired tokens)
     pub fn viaRemember(self: *Self, token: []const u8) !bool {
-        const found_user = try self.provider.findByToken(token) orelse return false;
+        self.current_user = null;
+        if (token.len == 0) return false;
+
+        const hashed = hashRememberToken(token);
+        const found_user = try self.provider.findByToken(&hashed) orelse return false;
+
+        const stored = found_user.getRememberToken() orelse return false;
+        const parsed = parseStoredRememberToken(stored) orelse return false;
+        if (compat.timestamp() >= parsed.exp) return false;
+        if (!hash.constantTimeCompare(parsed.digest, &hashed)) return false;
+
         self.current_user = found_user;
         return true;
     }
 
     /// Validate credentials without logging in
     pub fn validate(self: *Self, identifier: []const u8, password: []const u8) !bool {
-        const found_user = try self.provider.findByCredentials(identifier) orelse return false;
+        const found_user = try self.provider.findByCredentials(identifier) orelse {
+            dummyVerifyCredentials(self.provider, password);
+            return false;
+        };
         return self.provider.validateCredentials(found_user, password);
     }
 
@@ -203,8 +296,9 @@ pub const Auth = struct {
         return null;
     }
 
-    /// Restore user from session
+    /// Restore user from session (always clears stale authentication state first)
     pub fn restoreFromSession(self: *Self, user_id_str: []const u8) !bool {
+        self.current_user = null;
         const user_id = std.fmt.parseInt(u64, user_id_str, 10) catch return false;
         return self.loginById(user_id);
     }
@@ -337,8 +431,25 @@ pub const TestUserProvider = struct {
     }
 
     pub fn addUser(self: *Self, user: *TestUser) !void {
-        try self.users.put(user.id, user);
-        try self.users_by_email.put(user.email, user);
+        // Reserve capacity in both maps BEFORE mutating so OOM cannot leave half-inserted state
+        try self.users.ensureUnusedCapacity(1);
+        try self.users_by_email.ensureUnusedCapacity(1);
+
+        if (self.users.fetchRemove(user.id)) |old_kv| {
+            if (old_kv.value != user) {
+                _ = self.users_by_email.remove(old_kv.value.email);
+                old_kv.value.deinit();
+            }
+        }
+        if (self.users_by_email.fetchRemove(user.email)) |old_email_kv| {
+            if (old_email_kv.value != user) {
+                _ = self.users.remove(old_email_kv.value.id);
+                old_email_kv.value.deinit();
+            }
+        }
+
+        self.users.putAssumeCapacity(user.id, user);
+        self.users_by_email.putAssumeCapacity(user.email, user);
     }
 
     pub fn provider(self: *Self) UserProvider {
@@ -365,11 +476,15 @@ pub const TestUserProvider = struct {
     }
 
     fn findByToken(ptr: *anyopaque, token: []const u8) anyerror!?Authenticatable {
+        if (token.len == 0) return null;
         const self: *Self = @ptrCast(@alignCast(ptr));
+        const now = compat.timestamp();
         var iter = self.users.iterator();
         while (iter.next()) |entry| {
-            if (entry.value_ptr.*.remember_token) |t| {
-                if (hash.constantTimeCompare(t, token)) {
+            if (entry.value_ptr.*.remember_token) |stored| {
+                const parsed = parseStoredRememberToken(stored) orelse continue;
+                if (now >= parsed.exp) continue;
+                if (hash.constantTimeCompare(parsed.digest, token)) {
                     return entry.value_ptr.*.authenticatable();
                 }
             }

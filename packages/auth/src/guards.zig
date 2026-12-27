@@ -10,7 +10,7 @@ pub const Guard = struct {
     pub const VTable = struct {
         check: *const fn (ptr: *anyopaque) bool,
         user: *const fn (ptr: *anyopaque) ?auth.Authenticatable,
-        validate: *const fn (ptr: *anyopaque, credentials: anytype) bool,
+        validate: *const fn (ptr: *anyopaque, credentials: auth.Credentials) bool,
         setUser: *const fn (ptr: *anyopaque, user: auth.Authenticatable) void,
     };
 
@@ -20,6 +20,10 @@ pub const Guard = struct {
 
     pub fn user(self: Guard) ?auth.Authenticatable {
         return self.vtable.user(self.ptr);
+    }
+
+    pub fn validate(self: Guard, credentials: auth.Credentials) bool {
+        return self.vtable.validate(self.ptr, credentials);
     }
 
     pub fn setUser(self: Guard, u: auth.Authenticatable) void {
@@ -51,8 +55,13 @@ pub const SessionGuard = struct {
 
     /// Attempt to authenticate with credentials
     pub fn attempt(self: *Self, identifier: []const u8, password: []const u8) !bool {
+        self.current_user = null;
+
         const user_result = try self.provider.findByCredentials(identifier);
-        const u = user_result orelse return false;
+        const u = user_result orelse {
+            auth.dummyVerifyCredentials(self.provider, password);
+            return false;
+        };
 
         if (!self.provider.validateCredentials(u, password)) {
             return false;
@@ -82,8 +91,9 @@ pub const SessionGuard = struct {
         return self.current_user;
     }
 
-    /// Restore from session data
+    /// Restore from session data (always clears stale authentication state first)
     pub fn restoreFromSession(self: *Self, user_id_str: []const u8) !bool {
+        self.current_user = null;
         const user_id = std.fmt.parseInt(u64, user_id_str, 10) catch return false;
         const u = try self.provider.findById(user_id) orelse return false;
         self.current_user = u;
@@ -110,11 +120,13 @@ pub const SessionGuard = struct {
         return self.user();
     }
 
-    fn validateFn(ptr: *anyopaque, credentials: anytype) bool {
+    fn validateFn(ptr: *anyopaque, credentials: auth.Credentials) bool {
         const self: *Self = @ptrCast(@alignCast(ptr));
-        _ = self;
-        _ = credentials;
-        return false; // Not implemented for session guard via generic interface
+        const u = (self.provider.findByCredentials(credentials.identifier) catch return false) orelse {
+            auth.dummyVerifyCredentials(self.provider, credentials.password);
+            return false;
+        };
+        return self.provider.validateCredentials(u, credentials.password);
     }
 
     fn setUserFn(ptr: *anyopaque, u: auth.Authenticatable) void {
@@ -159,9 +171,12 @@ pub const TokenGuard = struct {
         };
     }
 
-    /// Authenticate via API token
+    /// Authenticate via API token (hashes bearer token with SHA-256 before lookup)
     pub fn authenticateToken(self: *Self, token: []const u8) !bool {
-        const u = try self.provider.findByToken(token) orelse return false;
+        self.current_user = null;
+        if (token.len == 0) return false;
+        const hashed = auth.hashRememberToken(token);
+        const u = try self.provider.findByToken(&hashed) orelse return false;
         self.current_user = u;
         return true;
     }
@@ -191,10 +206,12 @@ pub const TokenGuard = struct {
         return self.user();
     }
 
-    fn validateFn(ptr: *anyopaque, credentials: anytype) bool {
-        _ = ptr;
-        _ = credentials;
-        return false;
+    fn validateFn(ptr: *anyopaque, credentials: auth.Credentials) bool {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        if (credentials.password.len == 0) return false;
+        const hashed = auth.hashRememberToken(credentials.password);
+        const u = self.provider.findByToken(&hashed) catch return false;
+        return u != null;
     }
 
     fn setUserFn(ptr: *anyopaque, u: auth.Authenticatable) void {
@@ -247,24 +264,32 @@ pub const JwtGuard = struct {
 
     /// Attempt to authenticate and return JWT token
     pub fn attempt(self: *Self, identifier: []const u8, password: []const u8) !?[]const u8 {
+        self.current_user = null;
+
         const user_result = try self.provider.findByCredentials(identifier);
-        const u = user_result orelse return null;
+        const u = user_result orelse {
+            auth.dummyVerifyCredentials(self.provider, password);
+            return null;
+        };
 
         if (!self.provider.validateCredentials(u, password)) {
             return null;
         }
 
-        self.current_user = u;
-
-        // Generate JWT with user ID as subject
+        // Generate JWT with user ID as subject BEFORE marking current_user authenticated
         var id_buf: [20]u8 = undefined;
         const id_str = try std.fmt.bufPrint(&id_buf, "{d}", .{u.getId()});
 
-        return try self.jwt.create(id_str);
+        const token = try self.jwt.create(id_str);
+        self.current_user = u;
+        return token;
     }
 
     /// Authenticate from JWT token
     pub fn authenticateToken(self: *Self, token: []const u8) !bool {
+        self.current_user = null;
+        if (token.len == 0) return false;
+
         const result = self.jwt.verify(token) catch return false;
         defer if (result.subject) |s| self.allocator.free(s);
 
@@ -307,10 +332,13 @@ pub const JwtGuard = struct {
         return self.user();
     }
 
-    fn validateFn(ptr: *anyopaque, credentials: anytype) bool {
-        _ = ptr;
-        _ = credentials;
-        return false;
+    fn validateFn(ptr: *anyopaque, credentials: auth.Credentials) bool {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        const u = (self.provider.findByCredentials(credentials.identifier) catch return false) orelse {
+            auth.dummyVerifyCredentials(self.provider, credentials.password);
+            return false;
+        };
+        return self.provider.validateCredentials(u, credentials.password);
     }
 
     fn setUserFn(ptr: *anyopaque, u: auth.Authenticatable) void {
@@ -376,7 +404,7 @@ test "jwt guard basic" {
     try provider.addUser(user);
 
     var guard_inst = JwtGuard.init(allocator, provider.provider(), .{
-        .secret = "test-secret",
+        .secret = "test-secret-key-with-at-least-32-bytes!",
     });
 
     // Attempt login

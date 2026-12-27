@@ -23,10 +23,28 @@ pub const Hash = struct {
         };
     }
 
+    const MIN_SALT_LEN: usize = 16;
+    const MAX_SALT_LEN: usize = 64;
+    const MIN_HASH_LEN: usize = 16;
+    const MAX_HASH_LEN: usize = 128;
+    const MIN_P: u8 = 1;
+    const MAX_P: u8 = 16;
+    const MIN_T: u32 = 1;
+    const MAX_T: u32 = 16;
+    const MAX_M: u32 = 262144;
+
+    fn areParamsValid(m: u32, t: u32, p: u8) bool {
+        if (p < MIN_P or p > MAX_P) return false;
+        if (t < MIN_T or t > MAX_T) return false;
+        if (m < @as(u32, p) * 8 or m > MAX_M) return false;
+        return true;
+    }
+
     /// Hash a password
     pub fn make(self: *Self, password: []const u8) ![]const u8 {
         // Generate random salt
         var salt: [16]u8 = undefined;
+        defer std.crypto.secureZero(u8, &salt);
         try compat.randomSecure(&salt);
 
         return self.hashWithSalt(password, &salt);
@@ -34,15 +52,22 @@ pub const Hash = struct {
 
     /// Hash with a specific salt (for testing)
     pub fn hashWithSalt(self: *Self, password: []const u8, salt: []const u8) ![]const u8 {
-        if (salt.len < 16) return error.InvalidSalt;
-        var hash: [32]u8 = undefined;
+        if (salt.len < MIN_SALT_LEN or salt.len > MAX_SALT_LEN) return error.InvalidSalt;
+        if (self.config.hash_length < MIN_HASH_LEN or self.config.hash_length > MAX_HASH_LEN) return error.InvalidHashLength;
+        if (!areParamsValid(self.config.memory_cost, self.config.time_cost, self.config.parallelism)) {
+            return error.InvalidParameters;
+        }
 
-        // Use Argon2id
+        var hash_buf: [MAX_HASH_LEN]u8 = undefined;
+        defer std.crypto.secureZero(u8, &hash_buf);
+        const hash_slice = hash_buf[0..self.config.hash_length];
+
+        // Use Argon2id with full bounded salt (no 16-byte truncation)
         std.crypto.pwhash.argon2.kdf(
             self.allocator,
-            &hash,
+            hash_slice,
             password,
-            salt[0..16],
+            salt,
             .{
                 .t = self.config.time_cost,
                 .m = self.config.memory_cost,
@@ -53,12 +78,14 @@ pub const Hash = struct {
         ) catch return error.HashingFailed;
 
         // Format: $argon2id$v=19$m=65536,t=3,p=4$<salt>$<hash>
-        // Encode salt and hash to base64
-        const salt_b64 = try base64Encode(self.allocator, salt[0..16]);
+        const salt_b64 = try base64Encode(self.allocator, salt);
         defer self.allocator.free(salt_b64);
 
-        const hash_b64 = try base64Encode(self.allocator, &hash);
-        defer self.allocator.free(hash_b64);
+        const hash_b64 = try base64Encode(self.allocator, hash_slice);
+        defer {
+            std.crypto.secureZero(u8, hash_b64);
+            self.allocator.free(hash_b64);
+        }
 
         return std.fmt.allocPrint(
             self.allocator,
@@ -80,21 +107,31 @@ pub const Hash = struct {
 
         // Decode salt from base64
         const salt = base64Decode(self.allocator, params.salt) catch return false;
-        defer self.allocator.free(salt);
+        defer {
+            std.crypto.secureZero(u8, salt);
+            self.allocator.free(salt);
+        }
 
-        if (salt.len < 16) return false;
+        if (salt.len < MIN_SALT_LEN or salt.len > MAX_SALT_LEN) return false;
 
         // Decode expected hash
         const expected_hash = base64Decode(self.allocator, params.hash) catch return false;
-        defer self.allocator.free(expected_hash);
+        defer {
+            std.crypto.secureZero(u8, expected_hash);
+            self.allocator.free(expected_hash);
+        }
 
-        // Compute hash with same parameters
-        var computed: [32]u8 = undefined;
+        if (expected_hash.len < MIN_HASH_LEN or expected_hash.len > MAX_HASH_LEN) return false;
+
+        // Compute hash with same parameters, full salt, and output length
+        var computed_buf: [MAX_HASH_LEN]u8 = undefined;
+        defer std.crypto.secureZero(u8, &computed_buf);
+        const computed = computed_buf[0..expected_hash.len];
         std.crypto.pwhash.argon2.kdf(
             self.allocator,
-            &computed,
+            computed,
             password,
-            salt[0..16],
+            salt,
             .{
                 .t = params.t,
                 .m = params.m,
@@ -105,16 +142,24 @@ pub const Hash = struct {
         ) catch return false;
 
         // Constant-time comparison
-        return constantTimeCompare(&computed, expected_hash);
+        return constantTimeCompare(computed, expected_hash);
     }
 
-    /// Check if a hash needs to be rehashed (parameters changed)
+    /// Check if a hash needs to be rehashed (parameters or output hash length changed)
     pub fn needsRehash(self: *Self, hash_str: []const u8) bool {
         const params = parseHashString(hash_str) orelse return true;
-
-        return params.t != self.config.time_cost or
+        if (params.t != self.config.time_cost or
             params.m != self.config.memory_cost or
-            params.p != self.config.parallelism;
+            params.p != self.config.parallelism)
+        {
+            return true;
+        }
+        const decoded_hash = base64Decode(self.allocator, params.hash) catch return true;
+        defer {
+            std.crypto.secureZero(u8, decoded_hash);
+            self.allocator.free(decoded_hash);
+        }
+        return decoded_hash.len != self.config.hash_length;
     }
 };
 
@@ -160,10 +205,8 @@ fn parseHashString(hash_str: []const u8) ?HashParams {
     const m_val = m orelse return null;
     const t_val = t orelse return null;
     const p_val = p orelse return null;
-    // Enforce Argon2id RFC bounds and upper DoS caps (max 256 MiB, t<=16, p<=16).
-    if (p_val < 1 or p_val > 16) return null;
-    if (t_val < 1 or t_val > 16) return null;
-    if (m_val < @as(u32, p_val) * 8 or m_val > 262144) return null;
+    // Enforce Argon2id RFC bounds and upper DoS caps using shared validation constants.
+    if (!Hash.areParamsValid(m_val, t_val, p_val)) return null;
 
     // Get salt
     const salt = parts.next() orelse return null;
@@ -185,14 +228,14 @@ fn parseHashString(hash_str: []const u8) ?HashParams {
     };
 }
 
-fn base64Encode(allocator: std.mem.Allocator, data: []const u8) ![]const u8 {
+fn base64Encode(allocator: std.mem.Allocator, data: []const u8) ![]u8 {
     const encoded_len = std.base64.standard.Encoder.calcSize(data.len);
     const encoded = try allocator.alloc(u8, encoded_len);
     _ = std.base64.standard.Encoder.encode(encoded, data);
     return encoded;
 }
 
-fn base64Decode(allocator: std.mem.Allocator, data: []const u8) ![]const u8 {
+fn base64Decode(allocator: std.mem.Allocator, data: []const u8) ![]u8 {
     const decoded_len = std.base64.standard.Decoder.calcSizeForSlice(data) catch return error.InvalidBase64;
     const decoded = try allocator.alloc(u8, decoded_len);
     errdefer allocator.free(decoded);
@@ -202,12 +245,14 @@ fn base64Decode(allocator: std.mem.Allocator, data: []const u8) ![]const u8 {
 
 pub fn constantTimeCompare(a: []const u8, b: []const u8) bool {
     if (a.len != b.len) return false;
-
-    var result: u8 = 0;
-    for (a, b) |byte_a, byte_b| {
-        result |= byte_a ^ byte_b;
+    if (a.len == 0) return true;
+    if (a.len == 32) {
+        return std.crypto.timing_safe.eql([32]u8, a[0..32].*, b[0..32].*);
     }
-    return result == 0;
+    if (a.len == 64) {
+        return std.crypto.timing_safe.eql([64]u8, a[0..64].*, b[0..64].*);
+    }
+    return std.crypto.timing_safe.compare(u8, a, b, .big) == .eq;
 }
 
 /// Simple SHA256-based hash for non-password use cases
