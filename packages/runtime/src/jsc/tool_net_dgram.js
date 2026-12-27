@@ -1894,8 +1894,16 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       } else {
         const port = hasPort && opts.port !== undefined && opts.port !== null ? validatePort(opts.port, 'port', true) : 0;
         const host = opts.host !== undefined && opts.host !== null ? String(opts.host) : '';
-        const family = host.includes(':') ? 6 : (host ? 4 : 0);
-        const res = parseJson(native.tcpListen(host, port, family, backlog, true));
+        let res;
+        if (!host) {
+          res = parseJson(native.tcpListen('::', port, opts.ipv6Only ? 6 : 0, backlog, true));
+          if (!res || res.errno !== undefined) {
+            res = parseJson(native.tcpListen('0.0.0.0', port, 4, backlog, true));
+          }
+        } else {
+          const family = host.includes(':') ? (opts.ipv6Only ? 6 : 0) : 4;
+          res = parseJson(native.tcpListen(host, port, family, backlog, true));
+        }
         if (!res || res.errno !== undefined) {
           const err = makeSysError(res ? res.code : 'EADDRINUSE', 'listen', { address: host || '0.0.0.0', port });
           queueMicrotask(() => this.emit('error', err));

@@ -3785,7 +3785,15 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         this._res._abortSignal();
         this._res.destroy();
       }
-      const emitErr = err || (this.socket && !this._responseEmitted && !this.aborted ? makeErr('ECONNRESET', 'socket hang up') : null);
+      if (this._agent && this._agentKey && this._agent.requests && this._agent.requests[this._agentKey]) {
+        const q = this._agent.requests[this._agentKey];
+        const qi = q.indexOf(this);
+        if (qi >= 0) {
+          q.splice(qi, 1);
+          if (q.length === 0) delete this._agent.requests[this._agentKey];
+        }
+      }
+      const emitErr = err || ((this.socket || this.writableEnded) && !this._responseEmitted && !this.aborted && !this._completedCleanly ? makeErr('ECONNRESET', 'socket hang up') : null);
       if (emitErr && !this.errored) this.errored = emitErr;
       if (this.socket) {
         const sock = this.socket;
