@@ -1253,6 +1253,7 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             std.mem.eql(u8, command, "--preserve-symlinks") or
             std.mem.eql(u8, command, "--preserve-symlinks-main") or
             std.mem.eql(u8, command, "--use-system-ca") or
+            std.mem.eql(u8, command, "--no-use-system-ca") or
             std.mem.eql(u8, command, "--use-openssl-ca") or
             std.mem.eql(u8, command, "--no-use-openssl-ca") or
             std.mem.eql(u8, command, "--use-bundled-ca") or
@@ -1268,9 +1269,17 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             std.mem.eql(u8, command, "--frozen-intrinsics") or
             std.mem.eql(u8, command, "--abort-on-uncaught-exception") or
             std.mem.eql(u8, command, "--no-global-search-paths") or
+            std.mem.eql(u8, command, "--no-node-snapshot") or
+            std.mem.eql(u8, command, "--predictable-gc-schedule") or
+            std.mem.eql(u8, command, "--debug-arraybuffer-allocations") or
             std.mem.eql(u8, command, "--test") or
+            std.mem.eql(u8, command, "--test-only") or
+            std.mem.startsWith(u8, command, "--test-name-pattern") or
+            std.mem.startsWith(u8, command, "--test-reporter") or
+            std.mem.eql(u8, command, "--test-force-exit") or
             std.mem.startsWith(u8, command, "--experimental-") or
             std.mem.startsWith(u8, command, "--no-experimental-") or
+            std.mem.startsWith(u8, command, "--harmony-") or
             std.mem.startsWith(u8, command, "--max-old-space-size") or
             std.mem.startsWith(u8, command, "--max-http-header-size") or
             std.mem.startsWith(u8, command, "--dns-result-order") or

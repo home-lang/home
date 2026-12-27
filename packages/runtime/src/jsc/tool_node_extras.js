@@ -700,7 +700,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       failAssert(err, null, 'ifError', `ifError got unwanted exception: ${detail}`, ifError);
     }
   };
-  assert.fail = function fail(actual, expected, message, operator) {
+  let warnedAssertFailDep = false;
+  assert.fail = function fail(actual, expected, message, operator, stackStartFn) {
     const Ctor = (assert && typeof assert.AssertionError === 'function') ? assert.AssertionError : AssertionError;
     if (arguments.length <= 1) {
       if (actual instanceof Error) throw actual;
@@ -715,6 +716,16 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       err.generatedMessage = typeof actual !== 'string';
       throw err;
     }
+    if (!warnedAssertFailDep) {
+      warnedAssertFailDep = true;
+      if (globalThis.process && typeof globalThis.process.emitWarning === 'function') {
+        globalThis.process.emitWarning(
+          'assert.fail() with more than one argument is deprecated. Please use assert.strictEqual() instead or only pass a message.',
+          'DeprecationWarning',
+          'DEP0094',
+        );
+      }
+    }
     if (message instanceof Error) throw message;
     const fmtVal = v => typeof v === 'string' ? `'${v}'` : inspectValue(v, {}, 0, null);
     const op = operator !== undefined ? operator : (message !== undefined ? 'fail' : '!=');
@@ -724,7 +735,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     opts.expected = expected;
     opts.operator = op;
     opts.message = msg;
-    opts.stackStartFn = fail;
+    opts.stackStartFn = typeof stackStartFn === 'function' ? stackStartFn : fail;
     const err = new Ctor(opts);
     err.generatedMessage = typeof message !== 'string';
     throw err;

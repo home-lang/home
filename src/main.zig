@@ -6998,9 +6998,61 @@ pub fn main(init: std.process.Init) !void {
             std.mem.eql(u8, command, "exec") or
             std.mem.eql(u8, command, "--smol") or
             std.mem.eql(u8, command, "--no-warnings") or
+            std.mem.startsWith(u8, command, "--no-warnings=") or
             std.mem.eql(u8, command, "--expose-gc") or
+            std.mem.eql(u8, command, "--expose_gc") or
+            std.mem.eql(u8, command, "--expose-internals") or
             std.mem.eql(u8, command, "--no-deprecation") or
-            std.mem.eql(u8, command, "--experimental-vm-modules") or
+            std.mem.eql(u8, command, "--throw-deprecation") or
+            std.mem.eql(u8, command, "--pending-deprecation") or
+            std.mem.eql(u8, command, "--trace-warnings") or
+            std.mem.eql(u8, command, "--trace-deprecation") or
+            std.mem.eql(u8, command, "--zero-fill-buffers") or
+            std.mem.eql(u8, command, "--enable-source-maps") or
+            std.mem.eql(u8, command, "--preserve-symlinks") or
+            std.mem.eql(u8, command, "--preserve-symlinks-main") or
+            std.mem.eql(u8, command, "--use-system-ca") or
+            std.mem.eql(u8, command, "--no-use-system-ca") or
+            std.mem.eql(u8, command, "--use-openssl-ca") or
+            std.mem.eql(u8, command, "--no-use-openssl-ca") or
+            std.mem.eql(u8, command, "--use-bundled-ca") or
+            std.mem.eql(u8, command, "--no-use-bundled-ca") or
+            std.mem.eql(u8, command, "--use-env-proxy") or
+            std.mem.eql(u8, command, "--js-source-phase-imports") or
+            std.mem.eql(u8, command, "--enable-sharedarraybuffer-per-context") or
+            std.mem.startsWith(u8, command, "--title=") or
+            std.mem.eql(u8, command, "--permission") or
+            std.mem.eql(u8, command, "--no-addons") or
+            std.mem.eql(u8, command, "--disallow-code-generation-from-strings") or
+            std.mem.eql(u8, command, "--frozen-intrinsics") or
+            std.mem.eql(u8, command, "--abort-on-uncaught-exception") or
+            std.mem.eql(u8, command, "--no-global-search-paths") or
+            std.mem.eql(u8, command, "--no-node-snapshot") or
+            std.mem.eql(u8, command, "--predictable-gc-schedule") or
+            std.mem.eql(u8, command, "--debug-arraybuffer-allocations") or
+            std.mem.eql(u8, command, "--test") or
+            std.mem.eql(u8, command, "--test-only") or
+            std.mem.startsWith(u8, command, "--test-name-pattern") or
+            std.mem.startsWith(u8, command, "--test-reporter") or
+            std.mem.eql(u8, command, "--test-force-exit") or
+            std.mem.startsWith(u8, command, "--experimental-") or
+            std.mem.startsWith(u8, command, "--no-experimental-") or
+            std.mem.startsWith(u8, command, "--harmony-") or
+            std.mem.startsWith(u8, command, "--max-old-space-size") or
+            std.mem.startsWith(u8, command, "--max-http-header-size") or
+            std.mem.startsWith(u8, command, "--dns-result-order") or
+            std.mem.startsWith(u8, command, "--unhandled-rejections") or
+            std.mem.startsWith(u8, command, "--tls-min-v1.") or
+            std.mem.startsWith(u8, command, "--tls-max-v1.") or
+            std.mem.startsWith(u8, command, "--tls-cipher-list") or
+            std.mem.startsWith(u8, command, "--tls-keylog") or
+            std.mem.startsWith(u8, command, "--allow-") or
+            std.mem.startsWith(u8, command, "--disable-proto") or
+            std.mem.startsWith(u8, command, "--input-type") or
+            std.mem.startsWith(u8, command, "--v8-pool-size") or
+            std.mem.eql(u8, command, "--no-network-family-autoselection") or
+            std.mem.eql(u8, command, "--network-family-autoselection") or
+            std.mem.startsWith(u8, command, "--network-family-autoselection-attempt-timeout") or
             std.mem.eql(u8, command, "--filter") or
             std.mem.eql(u8, command, "-F") or
             std.mem.startsWith(u8, command, "--filter=") or
@@ -7008,8 +7060,7 @@ pub fn main(init: std.process.Init) !void {
             std.mem.eql(u8, command, "-c") or
             std.mem.eql(u8, command, "--config") or
             std.mem.startsWith(u8, command, "--config=") or
-            std.mem.eql(u8, command, "--no-config") or
-            std.mem.startsWith(u8, command, "--max-old-space-size");
+            std.mem.eql(u8, command, "--no-config");
 
         if (is_js_ts_file or is_runtime_flag) {
             try tool_runner.runUnifiedCli(init);

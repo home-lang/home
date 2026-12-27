@@ -1599,7 +1599,19 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
   netApi.createConnection = connect;
   netApi.connect = connect;
   netApi._normalizeArgs = normalizeArgs;
-  netApi._setSimultaneousAccepts = function() {};
+  let warnedSimultaneousAccepts = false;
+  netApi._setSimultaneousAccepts = function _setSimultaneousAccepts() {
+    if (!warnedSimultaneousAccepts) {
+      warnedSimultaneousAccepts = true;
+      if (globalThis.process && typeof globalThis.process.emitWarning === 'function') {
+        globalThis.process.emitWarning(
+          'net._setSimultaneousAccepts() is deprecated and will be removed.',
+          'DeprecationWarning',
+          'DEP0121',
+        );
+      }
+    }
+  };
   netApi.getDefaultAutoSelectFamily = () => defaultAutoSelectFamily;
   netApi.setDefaultAutoSelectFamily = (v) => {
     if (typeof v !== 'boolean') throw makeNodeError('ERR_INVALID_ARG_TYPE', 'The "value" argument must be of type boolean.', TypeError);
