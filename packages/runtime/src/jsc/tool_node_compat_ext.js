@@ -13453,10 +13453,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         ignoreStdout = true;
         ignoreStderr = true;
         callStdio = 'pipe';
+      } else if (callStdio === 'inherit') {
+        stdoutTarget = globalThis.process && globalThis.process.stdout ? globalThis.process.stdout : null;
+        stderrTarget = globalThis.process && globalThis.process.stderr ? globalThis.process.stderr : null;
+        callStdio = 'pipe';
       } else if (Array.isArray(callStdio)) {
-        if (callStdio[1] === 'ignore' || callStdio[1] === 'inherit') ignoreStdout = true;
+        if (callStdio[1] === 'ignore') ignoreStdout = true;
+        else if (callStdio[1] === 'inherit') stdoutTarget = globalThis.process && globalThis.process.stdout ? globalThis.process.stdout : null;
         else if (callStdio[1] && typeof callStdio[1] === 'object' && typeof callStdio[1].write === 'function') stdoutTarget = callStdio[1];
-        if (callStdio[2] === 'ignore' || callStdio[2] === 'inherit') ignoreStderr = true;
+        if (callStdio[2] === 'ignore') ignoreStderr = true;
+        else if (callStdio[2] === 'inherit') stderrTarget = globalThis.process && globalThis.process.stderr ? globalThis.process.stderr : null;
         else if (callStdio[2] && typeof callStdio[2] === 'object' && typeof callStdio[2].write === 'function') stderrTarget = callStdio[2];
         callStdio = 'pipe';
       }
@@ -13464,7 +13470,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (callStdio !== undefined) safeOpts.stdio = callStdio;
       if (cwdStr !== undefined) safeOpts.cwd = cwdStr;
       if (o.env !== undefined) safeOpts.env = o.env;
-      if (o.input !== undefined) safeOpts.input = o.input;
+      if (o.input !== undefined && o.input !== null) {
+        if (typeof o.input === 'string') {
+          safeOpts.input = o.input;
+        } else if (ArrayBuffer.isView(o.input)) {
+          safeOpts.input = new Uint8Array(o.input.buffer, o.input.byteOffset, o.input.byteLength);
+        } else {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.input" property must be of type string or an instance of Buffer, TypedArray, or DataView.', TypeError);
+        }
+      }
       if (o.windowsHide !== undefined) safeOpts.windowsHide = o.windowsHide;
       if (o.timeout !== undefined) safeOpts.timeout = o.timeout;
       if (o.killSignal !== undefined) safeOpts.killSignal = o.killSignal;
@@ -13492,7 +13506,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       if (typeof command === 'string' && command.length > 0 && effOpts && typeof effOpts === 'object') {
         const isExecStdin = command === globalThis.process.execPath && (!effArgs || effArgs.length === 0) && typeof effOpts.input === 'string';
-        const prep = normalizeSyncOptions(command, isExecStdin ? ['eval', effOpts.input] : effArgs, effOpts);
+        const prep = normalizeSyncOptions(command, isExecStdin ? ['-e', effOpts.input] : effArgs, effOpts);
         if (typeof prep.effCmd === 'string' && !prep.effCmd.startsWith('/')) {
           const enoent = new Error(`spawnSync ${command} ENOENT`);
           enoent.errno = -2;
@@ -13532,16 +13546,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         return res;
       }
+      const coercedArgs = Array.isArray(effArgs) ? effArgs.map((a) => String(a)) : [];
       if (typeof command === 'string' && command.length > 0 && !command.startsWith('/')) {
         const resolved = resolveCommandOnPath(command, undefined, undefined);
-        if (resolved.startsWith('/')) return origSpawnSync(resolved, effArgs || [], {});
+        if (resolved.startsWith('/')) return origSpawnSync(resolved, coercedArgs, {});
         const enoent = new Error(`spawnSync ${command} ENOENT`);
         enoent.errno = -2;
         enoent.code = 'ENOENT';
         enoent.syscall = `spawnSync ${command}`;
         enoent.path = command;
-        enoent.spawnargs = Array.isArray(effArgs) ? effArgs : [];
+        enoent.spawnargs = coercedArgs;
         return { pid: 0, output: [null, null, null], stdout: null, stderr: null, status: null, signal: null, error: enoent };
+      }
+      if (typeof command === 'string') {
+        return origSpawnSync(command, coercedArgs, effOpts || {});
       }
       return origSpawnSync.apply(cpMod, arguments);
     };

@@ -7095,12 +7095,27 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           throw cpErr('ERR_INVALID_ARG_TYPE', `The "modulePath" argument must be of type string or an instance of URL.${cpReceived(modulePath)}`, TypeError);
         }
         validateNoNullBytes(modStr, 'modulePath');
-        const a = Array.isArray(args) ? args.map((v, i) => {
+        let rawArgs = args;
+        let rawOpts = opts;
+        if (rawArgs === null || rawArgs === undefined) {
+          rawArgs = [];
+        } else if (Array.isArray(rawArgs)) {
+          // args array provided, third arg is opts
+        } else if (typeof rawArgs === 'object') {
+          rawOpts = rawArgs;
+          rawArgs = [];
+        } else {
+          throw cpErr('ERR_INVALID_ARG_TYPE', `The "args" argument must be an instance of Array.${cpReceived(rawArgs)}`, TypeError);
+        }
+        if (rawOpts !== undefined && rawOpts !== null && typeof rawOpts !== 'object') {
+          throw cpErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${cpReceived(rawOpts)}`, TypeError);
+        }
+        const a = rawArgs.map((v, i) => {
           const s = String(v);
           validateNoNullBytes(s, `args[${i}]`);
           return s;
-        }) : [];
-        const o = Array.isArray(args) ? Object.assign({}, opts || {}) : Object.assign({}, args || {});
+        });
+        const o = Object.assign({}, rawOpts || {});
         validateCpCommonOpts(o);
         if (o.execPath !== undefined) {
           if (typeof o.execPath !== 'string') throw cpErr('ERR_INVALID_ARG_TYPE', `The "options.execPath" property must be of type string.${cpReceived(o.execPath)}`, TypeError);
@@ -7114,6 +7129,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         }
         if (o.stdio === undefined) {
           o.stdio = o.silent ? ['pipe', 'pipe', 'pipe', 'ipc'] : ['inherit', 'inherit', 'inherit', 'ipc'];
+        } else if (typeof o.stdio === 'string') {
+          o.stdio = [o.stdio, o.stdio, o.stdio, 'ipc'];
         } else if (Array.isArray(o.stdio) && !o.stdio.includes('ipc')) {
           throw cpErr('ERR_CHILD_PROCESS_IPC_REQUIRED', 'Forked processes must have an IPC channel');
         }
@@ -7493,6 +7510,13 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         env.HOME_WORKER_THREAD_ID = String(this.threadId);
         if (options.name !== undefined) env.HOME_WORKER_NAME = String(options.name);
         if (options.workerData !== undefined) {
+          const isCloneableNativeObj = (val) => {
+            if (val instanceof Date || val instanceof RegExp || ArrayBuffer.isView(val) || val instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && val instanceof SharedArrayBuffer)) return true;
+            const tag = val[Symbol.toStringTag];
+            if (tag === 'CryptoKey' || tag === 'KeyObject' || tag === 'FileHandle') return true;
+            if ((val.type === 'secret' || val.type === 'public' || val.type === 'private') && typeof val.export === 'function') return true;
+            return false;
+          };
           const checkCloneable = (val, seen) => {
             if (val === null || val === undefined) return;
             const t = typeof val;
@@ -7507,7 +7531,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
             seen.add(val);
             if (Array.isArray(val)) {
               for (let i = 0; i < val.length; i++) checkCloneable(val[i], seen);
-            } else if (!(val instanceof Date || val instanceof RegExp || ArrayBuffer.isView(val) || val instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && val instanceof SharedArrayBuffer))) {
+            } else if (!isCloneableNativeObj(val)) {
               for (const k of Object.keys(val)) checkCloneable(val[k], seen);
             }
           };
