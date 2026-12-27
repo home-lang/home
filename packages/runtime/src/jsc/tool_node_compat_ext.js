@@ -2513,7 +2513,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return { enc, signal: null, flag: undefined, rest: isUtf8Enc(enc) ? opts : undefined };
       }
       if (opts && typeof opts === 'object') {
-        if (opts.flush !== undefined && typeof opts.flush !== 'boolean') {
+        if (opts.flush !== undefined && opts.flush !== null && typeof opts.flush !== 'boolean') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.flush" property must be of type boolean.${fsRecv(opts.flush)}`, TypeError);
         }
         const signal = validateAbortSignal(opts);
@@ -2536,7 +2536,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         enc = validateEnc(opts);
         cleaned = isUtf8Enc(enc) ? opts : undefined;
       } else if (opts && typeof opts === 'object') {
-        if (opts.flush !== undefined && typeof opts.flush !== 'boolean') {
+        if (opts.flush !== undefined && opts.flush !== null && typeof opts.flush !== 'boolean') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.flush" property must be of type boolean.${fsRecv(opts.flush)}`, TypeError);
         }
         signal = validateAbortSignal(opts);
@@ -21887,8 +21887,26 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       CLIENT_RENEG_WINDOW: 600,
       DEFAULT_CIPHERS: 'TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-GCM-SHA384',
       DEFAULT_ECDH_CURVE: 'auto',
-      DEFAULT_MIN_VERSION: 'TLSv1.2',
-      DEFAULT_MAX_VERSION: 'TLSv1.3',
+      DEFAULT_MIN_VERSION: (() => {
+        const ea = (globalThis.process && Array.isArray(globalThis.process.execArgv)) ? globalThis.process.execArgv : [];
+        let v = 'TLSv1.2';
+        for (const a of ea) {
+          if (a === '--tls-min-v1.0') v = 'TLSv1';
+          else if (a === '--tls-min-v1.1') v = 'TLSv1.1';
+          else if (a === '--tls-min-v1.2') v = 'TLSv1.2';
+          else if (a === '--tls-min-v1.3') v = 'TLSv1.3';
+        }
+        return v;
+      })(),
+      DEFAULT_MAX_VERSION: (() => {
+        const ea = (globalThis.process && Array.isArray(globalThis.process.execArgv)) ? globalThis.process.execArgv : [];
+        let v = 'TLSv1.3';
+        for (const a of ea) {
+          if (a === '--tls-max-v1.2') v = 'TLSv1.2';
+          else if (a === '--tls-max-v1.3') v = 'TLSv1.3';
+        }
+        return v;
+      })(),
       _parseAlpnProtocols: parseAlpnProtocols,
       _negotiateAlpn: negotiateAlpn,
     };

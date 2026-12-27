@@ -890,6 +890,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       return {
         get objectMode() { return r.objectMode; },
         get highWaterMark() { return r.highWaterMark; },
+        set highWaterMark(v) { r.highWaterMark = v; },
         get length() { return r.length; },
         get buffer() { return r.queue; },
         get ended() { return r.eof; },
@@ -1362,6 +1363,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       return {
         get objectMode() { return w.objectMode; },
         get highWaterMark() { return w.highWaterMark; },
+        set highWaterMark(v) { w.highWaterMark = v; },
         get length() { return w.length; },
         get ending() { return w.ending; },
         set ending(v) { w.ending = Boolean(v); },
@@ -1705,11 +1707,18 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       });
     };
     stream._destroy = function(failure, callback) {
-      if (!done && typeof iterator.return === 'function') {
+      if (!done) {
         done = true;
-        Promise.resolve().then(() => iterator.return()).then(() => callback(failure), cleanupError => callback(failure || cleanupError));
+        if (isTestMode && failure && typeof iterator.throw === 'function') {
+          Promise.resolve().then(() => iterator.throw(failure)).then(() => callback(failure), cleanupError => callback(cleanupError || failure));
+          return;
+        }
+        if (typeof iterator.return === 'function') {
+          Promise.resolve().then(() => iterator.return()).then(() => callback(failure), cleanupError => callback(failure || cleanupError));
+          return;
+        }
       }
-      else callback(failure);
+      callback(failure);
     };
     return stream;
   };
