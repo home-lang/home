@@ -622,6 +622,22 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
       toSatisfy(pred) { check(Boolean(pred(actual)), `Expected ${fmt(actual)} to satisfy predicate`); },
       pass() { check(true, 'Expected pass'); },
       fail(msg) { check(false, msg !== undefined ? String(msg) : 'expect().fail() called'); },
+      toRun(expectedStdout) {
+        const args = Array.isArray(actual) ? actual.map(String) : [String(actual)];
+        const proc = globalThis.Bun && typeof globalThis.Bun.spawnSync === 'function'
+          ? globalThis.Bun.spawnSync({ cmd: [process.execPath, ...args], stdout: 'pipe', stderr: 'pipe' })
+          : null;
+        if (!proc) {
+          check(false, 'toRun requires Bun.spawnSync');
+          return;
+        }
+        const out = proc.stdout ? proc.stdout.toString() : '';
+        const err = proc.stderr ? proc.stderr.toString() : '';
+        check(proc.exitCode === 0, `Expected [${args.join(', ')}] to exit 0, got ${proc.exitCode}\nstdout: ${out}\nstderr: ${err}`);
+        if (expectedStdout !== undefined) {
+          check(out === expectedStdout, `Expected stdout ${fmt(out)} to equal ${fmt(expectedStdout)}`);
+        }
+      },
       toThrow(expected) {
         const matchThrown = (err) => {
           if (expected === undefined) { check(true, 'Expected function not to throw'); return; }
@@ -741,6 +757,22 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
       toSatisfy(pred) { check(Boolean(pred(actual)), `Expected ${fmt(actual)} to satisfy predicate`); },
       pass() { check(true, 'Expected pass'); },
       fail(msg) { check(false, msg !== undefined ? String(msg) : 'expect().fail() called'); },
+      toRun(expectedStdout) {
+        const args = Array.isArray(actual) ? actual.map(String) : [String(actual)];
+        const proc = globalThis.Bun && typeof globalThis.Bun.spawnSync === 'function'
+          ? globalThis.Bun.spawnSync({ cmd: [process.execPath, ...args], stdout: 'pipe', stderr: 'pipe' })
+          : null;
+        if (!proc) {
+          check(false, 'toRun requires Bun.spawnSync');
+          return;
+        }
+        const out = proc.stdout ? proc.stdout.toString() : '';
+        const err = proc.stderr ? proc.stderr.toString() : '';
+        check(proc.exitCode === 0, `Expected [${args.join(', ')}] to exit 0, got ${proc.exitCode}\nstdout: ${out}\nstderr: ${err}`);
+        if (expectedStdout !== undefined) {
+          check(out === expectedStdout, `Expected stdout ${fmt(out)} to equal ${fmt(expectedStdout)}`);
+        }
+      },
       toMatchSnapshot(propOrHint, maybeHint) {
         let propMatchers = null;
         let hint = '';

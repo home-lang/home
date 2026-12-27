@@ -7874,14 +7874,31 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (typeof urlMod.domainToASCII !== 'function' && builtins.punycode) {
       urlMod.domainToASCII = function domainToASCII(domain) {
         const s = String(domain);
-        if (!s) return '';
+        if (!s || s.includes(':')) return '';
         try { return builtins.punycode.toASCII(s); } catch { return ''; }
       };
       urlMod.domainToUnicode = function domainToUnicode(domain) {
         const s = String(domain);
-        if (!s) return '';
+        if (!s || s.includes(':')) return '';
         try { return builtins.punycode.toUnicode(s); } catch { return ''; }
       };
+    } else if (typeof urlMod.domainToASCII === 'function') {
+      const origToASCII = urlMod.domainToASCII;
+      const origToUnicode = urlMod.domainToUnicode;
+      urlMod.domainToASCII = function domainToASCII(domain) {
+        if (arguments.length >= 1 && typeof domain === 'string' && domain.includes(':')) return '';
+        return origToASCII.apply(this, arguments);
+      };
+      if (typeof origToUnicode === 'function') {
+        urlMod.domainToUnicode = function domainToUnicode(domain) {
+          if (arguments.length >= 1 && typeof domain === 'string' && domain.includes(':')) return '';
+          return origToUnicode.apply(this, arguments);
+        };
+      }
+      if (builtins['node:url']) {
+        builtins['node:url'].domainToASCII = urlMod.domainToASCII;
+        if (urlMod.domainToUnicode) builtins['node:url'].domainToUnicode = urlMod.domainToUnicode;
+      }
     }
   }
 

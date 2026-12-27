@@ -49,9 +49,9 @@ globalThis.__home_tool_parse_args_factory = function(Process) {
       }
       if (fallback !== undefined) {
         if (multiple) {
-          if (!isArray(fallback)) fail('ERR_INVALID_ARG_TYPE', `options.${name}.default must be an array`);
-          for (let i = 0; i < fallback.length; i++) if (typeof fallback[i] !== type) fail('ERR_INVALID_ARG_TYPE', `options.${name}.default has an invalid value`);
-        } else if (typeof fallback !== type) fail('ERR_INVALID_ARG_TYPE', `options.${name}.default has an invalid type`);
+          if (!isArray(fallback)) fail('ERR_INVALID_ARG_TYPE', `The "options.${name}.default" property must be an instance of Array.`);
+          for (let i = 0; i < fallback.length; i++) if (typeof fallback[i] !== type) fail('ERR_INVALID_ARG_TYPE', `The "options.${name}.default[${i}]" property must be of type ${type}.`);
+        } else if (typeof fallback !== type) fail('ERR_INVALID_ARG_TYPE', `The "options.${name}.default" property must be of type ${type}.`);
       }
       definitions[name] = {type, multiple, fallback};
     }
