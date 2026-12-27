@@ -7908,12 +7908,21 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           source.on('end', onend);
           source.on('close', onclose);
         }
+        const EE = (builtins.events && builtins.events.EventEmitter) || null;
+        function errorListenerCount(ee) {
+          if (EE && typeof EE.listenerCount === 'function') return EE.listenerCount(ee, 'error');
+          if (typeof ee.listenerCount === 'function') return ee.listenerCount('error');
+          if (typeof ee.listeners === 'function') return ee.listeners('error').length;
+          return 0;
+        }
         function onerror(er) {
           cleanup();
-          if (this.listenerCount('error') === 0) throw er;
+          if (errorListenerCount(this) === 0) throw er;
         }
-        source.on('error', onerror);
-        if (typeof dest.on === 'function') dest.on('error', onerror);
+        if (typeof source.prependListener === 'function') source.prependListener('error', onerror);
+        else source.on('error', onerror);
+        if (typeof dest.prependListener === 'function') dest.prependListener('error', onerror);
+        else if (typeof dest.on === 'function') dest.on('error', onerror);
         function cleanup() {
           source.removeListener('data', ondata);
           if (typeof dest.removeListener === 'function') {

@@ -1543,11 +1543,11 @@
   // Node os.release reports the running kernel, independent of JS platform
   // metadata. Keep the native function captured for unbound/primitive calls.
   // https://nodejs.org/api/os.html#osrelease
-  const getOSRelease = () => {
+  function getOSRelease() {
     const release = nativeKernelRelease();
     if (release === null) throw new Error('Cannot query the native kernel release');
     return release;
-  };
+  }
   getOSRelease[Symbol.toPrimitive] = () => getOSRelease();
   const nativeUserInfo = globalThis.__home_tool_user_info;
   delete globalThis.__home_tool_user_info;

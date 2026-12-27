@@ -5474,9 +5474,16 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           if (parsedEcJwk) return makeEcKeyObject('public', parsedEcJwk.curve, null, parsedEcJwk.pub);
         }
       }
-      const keyData = (input && typeof input === 'object' && 'key' in input) ? input.key : input;
+      let keyData = (input && typeof input === 'object' && 'key' in input) ? input.key : input;
+      if (input && typeof input === 'object' && typeof input.encoding === 'string' && typeof keyData === 'string' && input.encoding !== 'utf8' && input.encoding !== 'utf-8') {
+        keyData = Buffer.from(keyData, input.encoding);
+      }
       const passphrase = (input && typeof input === 'object' && input.passphrase !== undefined) ? input.passphrase : undefined;
-      const pemStr = typeof keyData === 'string' ? keyData : (ArrayBuffer.isView(keyData) ? Buffer.from(keyData.buffer, keyData.byteOffset, keyData.byteLength).toString('utf8') : '');
+      const pemStr = typeof keyData === 'string'
+        ? keyData
+        : (keyData instanceof ArrayBuffer
+            ? Buffer.from(keyData).toString('utf8')
+            : (ArrayBuffer.isView(keyData) ? Buffer.from(keyData.buffer, keyData.byteOffset, keyData.byteLength).toString('utf8') : ''));
       let bytes;
       if (pemStr.includes('Proc-Type: 4,ENCRYPTED') || pemStr.includes('-----BEGIN ENCRYPTED PRIVATE KEY-----')) {
         if (passphrase === undefined || passphrase === null) {
@@ -5580,9 +5587,16 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           }
         }
       }
-      const keyData = (input && typeof input === 'object' && 'key' in input) ? input.key : input;
+      let keyData = (input && typeof input === 'object' && 'key' in input) ? input.key : input;
+      if (input && typeof input === 'object' && typeof input.encoding === 'string' && typeof keyData === 'string' && input.encoding !== 'utf8' && input.encoding !== 'utf-8') {
+        keyData = Buffer.from(keyData, input.encoding);
+      }
       const passphrase = (input && typeof input === 'object' && input.passphrase !== undefined) ? input.passphrase : undefined;
-      const pemStr = typeof keyData === 'string' ? keyData : (ArrayBuffer.isView(keyData) ? Buffer.from(keyData.buffer, keyData.byteOffset, keyData.byteLength).toString('utf8') : '');
+      const pemStr = typeof keyData === 'string'
+        ? keyData
+        : (keyData instanceof ArrayBuffer
+            ? Buffer.from(keyData).toString('utf8')
+            : (ArrayBuffer.isView(keyData) ? Buffer.from(keyData.buffer, keyData.byteOffset, keyData.byteLength).toString('utf8') : ''));
       let bytes;
       if (pemStr.includes('Proc-Type: 4,ENCRYPTED') || pemStr.includes('-----BEGIN ENCRYPTED PRIVATE KEY-----')) {
         if (passphrase === undefined || passphrase === null) {
@@ -5881,18 +5895,81 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       return verifyStream;
     };
 
+    const toRsaPayloadBuf = (val, enc) => {
+      if (Buffer.isBuffer(val)) return val;
+      if (typeof val === 'string') return Buffer.from(val, enc || 'utf8');
+      if (val instanceof ArrayBuffer) return Buffer.from(val);
+      if (ArrayBuffer.isView(val)) return Buffer.from(val.buffer, val.byteOffset, val.byteLength);
+      return Buffer.from(toBytes(val));
+    };
+    const rsaPkcs1v15Encrypt = (rsa, data) => {
+      const n = BigInt('0x' + rsa.n);
+      const e = BigInt('0x' + rsa.e);
+      const k = Math.ceil(n.toString(2).length / 8);
+      if (data.length > k - 11) throw new Error('Data too large for key size');
+      const psLen = k - data.length - 3;
+      const ps = Buffer.allocUnsafe(psLen);
+      for (let i = 0; i < psLen; i++) {
+        let b = 0;
+        while (b === 0) b = cryptoApi.randomBytes(1)[0];
+        ps[i] = b;
+      }
+      const em = Buffer.allocUnsafe(k);
+      em[0] = 0x00;
+      em[1] = 0x02;
+      ps.copy(em, 2);
+      em[2 + psLen] = 0x00;
+      data.copy(em, 3 + psLen);
+      const c = modPowBig(bytesToBigInt(em), e, n);
+      return bigIntToBuffer(c, k);
+    };
+    const rsaPkcs1v15Decrypt = (rsa, data) => {
+      const n = BigInt('0x' + rsa.n);
+      const d = BigInt('0x' + rsa.d);
+      const k = Math.ceil(n.toString(2).length / 8);
+      if (data.length !== k) throw new Error('Invalid ciphertext length');
+      const m = modPowBig(bytesToBigInt(data), d, n);
+      const em = bigIntToBuffer(m, k);
+      if (em.length < 11 || em[0] !== 0x00 || em[1] !== 0x02) throw new Error('Decryption failed: invalid PKCS#1 padding');
+      let sep = 2;
+      while (sep < em.length && em[sep] !== 0x00) sep++;
+      if (sep < 10 || sep >= em.length) throw new Error('Decryption failed: missing padding separator');
+      return Buffer.from(em.subarray(sep + 1));
+    };
     cryptoApi.publicEncrypt = function publicEncrypt(keyOrOpts, buffer) {
       const kObj = (keyOrOpts && keyOrOpts._rsa) ? keyOrOpts : cryptoApi.createPublicKey(keyOrOpts);
+      const enc = (keyOrOpts && typeof keyOrOpts === 'object' && typeof keyOrOpts.encoding === 'string') ? keyOrOpts.encoding : 'utf8';
+      const data = toRsaPayloadBuf(buffer, enc);
+      const padding = (keyOrOpts && typeof keyOrOpts === 'object' && keyOrOpts.padding !== undefined) ? keyOrOpts.padding : 4;
+      if (padding === 1) return rsaPkcs1v15Encrypt(kObj._rsa, data);
+      if (padding === 3) {
+        const n = BigInt('0x' + kObj._rsa.n);
+        const e = BigInt('0x' + kObj._rsa.e);
+        const k = Math.ceil(n.toString(2).length / 8);
+        if (data.length !== k) throw new Error('Data length must equal modulus size for RSA_NO_PADDING');
+        return bigIntToBuffer(modPowBig(bytesToBigInt(data), e, n), k);
+      }
       const oaepHash = (keyOrOpts && typeof keyOrOpts === 'object' && keyOrOpts.oaepHash) ? keyOrOpts.oaepHash : 'sha1';
-      const oaepLabel = (keyOrOpts && typeof keyOrOpts === 'object' && keyOrOpts.oaepLabel) ? Buffer.from(toBytes(keyOrOpts.oaepLabel)) : undefined;
-      return rsaOaepEncrypt(kObj._rsa, Buffer.from(toBytes(buffer)), oaepHash, oaepLabel);
+      const oaepLabel = (keyOrOpts && typeof keyOrOpts === 'object' && keyOrOpts.oaepLabel) ? toRsaPayloadBuf(keyOrOpts.oaepLabel, 'utf8') : undefined;
+      return rsaOaepEncrypt(kObj._rsa, data, oaepHash, oaepLabel);
     };
 
     cryptoApi.privateDecrypt = function privateDecrypt(keyOrOpts, buffer) {
       const kObj = (keyOrOpts && keyOrOpts._rsa && keyOrOpts.type === 'private') ? keyOrOpts : cryptoApi.createPrivateKey(keyOrOpts);
+      const enc = (keyOrOpts && typeof keyOrOpts === 'object' && typeof keyOrOpts.encoding === 'string') ? keyOrOpts.encoding : 'utf8';
+      const data = toRsaPayloadBuf(buffer, enc);
+      const padding = (keyOrOpts && typeof keyOrOpts === 'object' && keyOrOpts.padding !== undefined) ? keyOrOpts.padding : 4;
+      if (padding === 1) return rsaPkcs1v15Decrypt(kObj._rsa, data);
+      if (padding === 3) {
+        const n = BigInt('0x' + kObj._rsa.n);
+        const d = BigInt('0x' + kObj._rsa.d);
+        const k = Math.ceil(n.toString(2).length / 8);
+        if (data.length !== k) throw new Error('Data length must equal modulus size for RSA_NO_PADDING');
+        return bigIntToBuffer(modPowBig(bytesToBigInt(data), d, n), k);
+      }
       const oaepHash = (keyOrOpts && typeof keyOrOpts === 'object' && keyOrOpts.oaepHash) ? keyOrOpts.oaepHash : 'sha1';
-      const oaepLabel = (keyOrOpts && typeof keyOrOpts === 'object' && keyOrOpts.oaepLabel) ? Buffer.from(toBytes(keyOrOpts.oaepLabel)) : undefined;
-      return rsaOaepDecrypt(kObj._rsa, Buffer.from(toBytes(buffer)), oaepHash, oaepLabel);
+      const oaepLabel = (keyOrOpts && typeof keyOrOpts === 'object' && keyOrOpts.oaepLabel) ? toRsaPayloadBuf(keyOrOpts.oaepLabel, 'utf8') : undefined;
+      return rsaOaepDecrypt(kObj._rsa, data, oaepHash, oaepLabel);
     };
   }
 
@@ -9173,9 +9250,16 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         cand += diff;
         if ((cand & 1n) === 0n) cand += add;
         if (cand > mask) continue;
+        if (isProbablePrime(cand, 16) && (!safe || isProbablePrime((cand - 1n) >> 1n, 16))) {
+          if (wantBigInt) return cand;
+          const buf = bigIntToBuffer(cand, byteLen);
+          return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+        }
+        continue;
       }
-      if (isProbablePrime(cand, 16)) {
-        if (!safe || isProbablePrime((cand - 1n) >> 1n, 16)) {
+      const step = safe ? 4n : 2n;
+      for (let s = 0; s < 256 && cand <= mask; s++, cand += step) {
+        if (isProbablePrime(cand, 16) && (!safe || isProbablePrime((cand - 1n) >> 1n, 16))) {
           if (wantBigInt) return cand;
           const buf = bigIntToBuffer(cand, byteLen);
           return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);

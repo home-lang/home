@@ -53,7 +53,7 @@ globalThis.__home_tool_parse_args_factory = function(Process) {
           for (let i = 0; i < fallback.length; i++) if (typeof fallback[i] !== type) fail('ERR_INVALID_ARG_TYPE', `The "options.${name}.default[${i}]" property must be of type ${type}.`);
         } else if (typeof fallback !== type) fail('ERR_INVALID_ARG_TYPE', `The "options.${name}.default" property must be of type ${type}.`);
       }
-      definitions[name] = {type, multiple, fallback};
+      definitions[name] = {type, multiple, fallback, short};
     }
     const values = create(null), positionals = [], tokens = [];
     function positional(value, index) {
@@ -70,7 +70,15 @@ globalThis.__home_tool_parse_args_factory = function(Process) {
         if (!definition) fail('ERR_PARSE_ARGS_UNKNOWN_OPTION', `Unknown option '${rawName}'`);
         if (definition.type === 'string' && value === undefined) fail('ERR_PARSE_ARGS_INVALID_OPTION_VALUE', `Option '${rawName}' requires an argument`);
         if (definition.type === 'boolean' && value !== undefined) fail('ERR_PARSE_ARGS_INVALID_OPTION_VALUE', `Option '${rawName}' does not take an argument`);
-        if (definition.type === 'string' && !inlineValue && value.length > 1 && value[0] === '-') fail('ERR_PARSE_ARGS_INVALID_OPTION_VALUE', `Option '${rawName}' argument is ambiguous`);
+        if (definition.type === 'string' && !inlineValue && value.length > 1 && value[0] === '-') {
+          const example = rawName.startsWith('--')
+            ? `'${rawName}=-XYZ'`
+            : (definition.short ? `'--${checkName}=-XYZ' or '-${definition.short}-XYZ'` : `'${rawName}-XYZ'`);
+          fail(
+            'ERR_PARSE_ARGS_INVALID_OPTION_VALUE',
+            `Option '${rawName}' argument is ambiguous.\nDid you forget to specify the option argument for '${rawName}'?\nTo specify an option argument starting with a dash use ${example}.`
+          );
+        }
       }
       const negative = isNegatableBool && value === undefined;
       if (negative) name = base;
