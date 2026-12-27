@@ -19948,17 +19948,73 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       };
     }
     if (!proc.allowedNodeEnvironmentFlags) {
-      proc.allowedNodeEnvironmentFlags = new Set([
-        '--conditions', '-C', '--enable-source-maps', '--experimental-vm-modules',
-        '--expose-gc', '--icu-data-dir', '--input-type', '--inspect', '--inspect-brk',
-        '--inspect-port', '--max-http-header-size', '--max-old-space-size',
-        '--no-deprecation', '--no-warnings', '--pending-deprecation', '--preserve-symlinks',
-        '--preserve-symlinks-main', '--require', '-r', '--stack-trace-limit',
-        '--throw-deprecation', '--tls-cipher-list', '--tls-max-v1.2', '--tls-max-v1.3',
+      const baseFlags = [
+        '--conditions', '-C', '--diagnostic-dir', '--disable-proto', '--dns-result-order',
+        '--enable-fips', '--enable-source-maps', '--env-file', '--env-file-if-exists',
+        '--experimental-addon-modules', '--experimental-async-context-frame',
+        '--experimental-default-type', '--experimental-detect-module', '--experimental-import-meta-resolve',
+        '--experimental-loader', '--experimental-network-inspection', '--experimental-permission',
+        '--experimental-print-required-tla', '--experimental-require-module',
+        '--experimental-shadow-realm', '--experimental-specifier-resolution',
+        '--experimental-strip-types', '--experimental-test-coverage', '--experimental-test-module-mocks',
+        '--experimental-transform-types', '--experimental-vm-modules', '--experimental-wasm-modules',
+        '--expose-gc', '--force-context-aware', '--force-fips', '--force-node-api-uncaught-exceptions-policy',
+        '--frozen-intrinsics', '--heapsnapshot-near-heap-limit', '--heapsnapshot-signal',
+        '--http-max-http-header-size', '--icu-data-dir', '--import', '--input-type',
+        '--insecure-http-parser', '--inspect', '--inspect-brk', '--inspect-port', '--inspect-publish-uid',
+        '--max-http-header-size', '--max-old-space-size', '--network-family-autoselection-attempt-timeout',
+        '--no-addons', '--no-deprecation', '--no-experimental-detect-module', '--no-experimental-fetch',
+        '--no-experimental-global-customevent', '--no-experimental-global-webcrypto',
+        '--no-experimental-repl-await', '--no-experimental-require-module', '--no-experimental-sqlite',
+        '--no-experimental-strip-types', '--no-experimental-websocket', '--no-extra-info-on-fatal-exception',
+        '--no-force-async-hooks-checks', '--no-global-search-paths', '--no-network-family-autoselection',
+        '--no-warnings', '--openssl-config', '--openssl-legacy-provider', '--openssl-shared-config',
+        '--pending-deprecation', '--preserve-symlinks', '--preserve-symlinks-main', '--prof-process',
+        '--redirect-warnings', '--report-compact', '--report-dir', '--report-directory',
+        '--report-exclude-network', '--report-filename', '--report-on-fatalerror', '--report-on-signal',
+        '--report-signal', '--report-uncaught-exception', '--require', '-r', '--secure-heap',
+        '--secure-heap-min', '--stack-trace-limit', '--test-name-pattern', '--test-reporter',
+        '--test-reporter-destination', '--test-shard', '--throw-deprecation', '--title',
+        '--tls-cipher-list', '--tls-keylog', '--tls-max-v1.2', '--tls-max-v1.3',
         '--tls-min-v1.0', '--tls-min-v1.1', '--tls-min-v1.2', '--tls-min-v1.3',
-        '--trace-deprecation', '--trace-uncaught', '--trace-warnings',
-        '--unhandled-rejections', '--use-openssl-ca', '--use-system-ca',
-      ]);
+        '--trace-deprecation', '--trace-event-categories', '--trace-event-file-pattern',
+        '--trace-exit', '--trace-sigint', '--trace-sync-io', '--trace-tls', '--trace-uncaught',
+        '--trace-warnings', '--track-heap-objects', '--unhandled-rejections', '--use-bundled-ca',
+        '--use-largepages', '--use-openssl-ca', '--use-system-ca', '--v8-pool-size',
+        '--watch', '--watch-path', '--watch-preserve-output', '--zero-fill-buffers',
+      ];
+      class NodeEnvironmentFlagsSet extends Set {
+        constructor(items) {
+          super(items);
+          this._normalized = new Set();
+          for (const f of items) {
+            this._normalized.add(f);
+            if (f.startsWith('--')) this._normalized.add(f.slice(2));
+          }
+        }
+        has(key) {
+          if (typeof key !== 'string') return false;
+          let k = key;
+          const eq = k.indexOf('=');
+          if (eq !== -1) k = k.slice(0, eq);
+          if (k.startsWith('--')) k = '--' + k.slice(2).replace(/_/g, '-');
+          else if (!k.startsWith('-')) k = k.replace(/_/g, '-');
+          return this._normalized.has(k);
+        }
+        add() { return this; }
+        delete() { return false; }
+        clear() {}
+      }
+      proc.allowedNodeEnvironmentFlags = new NodeEnvironmentFlagsSet(baseFlags);
+    }
+    if (typeof proc.nextTick === 'function') {
+      const origNextTick = proc.nextTick.bind(proc);
+      proc.nextTick = function nextTick(cb, ...args) {
+        if (typeof cb !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+        }
+        return origNextTick(cb, ...args);
+      };
     }
     if (!Array.isArray(proc.moduleLoadList)) proc.moduleLoadList = [];
     if (typeof proc.threadCpuUsage !== 'function') {
@@ -23856,8 +23912,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   if (globalThis.process) {
     if (typeof globalThis.process.getBuiltinModule !== 'function') {
       globalThis.process.getBuiltinModule = function getBuiltinModule(id) {
-        const key = String(id);
-        return builtins[key] || builtins[key.replace(/^node:/, '')] || undefined;
+        if (typeof id !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "id" argument must be of type string.', TypeError);
+        }
+        if (builtins.module && typeof builtins.module.isBuiltin === 'function' && !builtins.module.isBuiltin(id)) {
+          return undefined;
+        }
+        return builtins[id] || builtins[id.replace(/^node:/, '')] || undefined;
       };
     }
     if (typeof globalThis.process.chdir === 'function') {
@@ -28618,6 +28679,70 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const byteLen = count * bpe;
       return Buffer.from(new Uint8Array(view.buffer, byteStart, byteLen));
     };
+  }
+
+  // ---- Wave F122: buffer.isUtf8(input) & buffer.isAscii(input) ----
+  if (builtins.buffer) {
+    const extractBytes = (input) => {
+      if (ArrayBuffer.isView(input)) {
+        return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+      }
+      if (input instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && input instanceof SharedArrayBuffer)) {
+        return new Uint8Array(input);
+      }
+      throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "input" argument must be an instance of SharedArrayBuffer, ArrayBuffer or ArrayBufferView.', TypeError);
+    };
+    if (typeof builtins.buffer.isAscii !== 'function') {
+      builtins.buffer.isAscii = function isAscii(input) {
+        const bytes = extractBytes(input);
+        for (let i = 0; i < bytes.length; i++) {
+          if (bytes[i] > 0x7f) return false;
+        }
+        return true;
+      };
+    }
+    if (typeof builtins.buffer.isUtf8 !== 'function') {
+      builtins.buffer.isUtf8 = function isUtf8(input) {
+        const bytes = extractBytes(input);
+        const len = bytes.length;
+        let i = 0;
+        while (i < len) {
+          const b0 = bytes[i];
+          if (b0 <= 0x7f) {
+            i++;
+          } else if (b0 >= 0xc2 && b0 <= 0xdf) {
+            if (i + 1 >= len) return false;
+            const b1 = bytes[i + 1];
+            if ((b1 & 0xc0) !== 0x80) return false;
+            i += 2;
+          } else if (b0 >= 0xe0 && b0 <= 0xef) {
+            if (i + 2 >= len) return false;
+            const b1 = bytes[i + 1];
+            const b2 = bytes[i + 2];
+            if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80) return false;
+            if (b0 === 0xe0 && b1 < 0xa0) return false; // overlong
+            if (b0 === 0xed && b1 >= 0xa0) return false; // UTF-16 surrogate
+            i += 3;
+          } else if (b0 >= 0xf0 && b0 <= 0xf4) {
+            if (i + 3 >= len) return false;
+            const b1 = bytes[i + 1];
+            const b2 = bytes[i + 2];
+            const b3 = bytes[i + 3];
+            if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80 || (b3 & 0xc0) !== 0x80) return false;
+            if (b0 === 0xf0 && b1 < 0x90) return false; // overlong
+            if (b0 === 0xf4 && b1 > 0x8f) return false; // > U+10FFFF
+            i += 4;
+          } else {
+            return false;
+          }
+        }
+        return true;
+      };
+    }
+    if (builtins['node:buffer'] && builtins['node:buffer'] !== builtins.buffer) {
+      builtins['node:buffer'].isAscii = builtins.buffer.isAscii;
+      builtins['node:buffer'].isUtf8 = builtins.buffer.isUtf8;
+    }
   }
 
   // Done.
