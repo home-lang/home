@@ -1414,7 +1414,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       this.maxHeaderSize = typeof opts.maxHeaderSize === 'number' ? opts.maxHeaderSize : 16384;
       this.timeout = 0;
       this.keepAliveTimeout = opts.keepAliveTimeout !== undefined ? opts.keepAliveTimeout : 5000;
-      this.keepAliveTimeoutBuffer = opts.keepAliveTimeoutBuffer !== undefined ? opts.keepAliveTimeoutBuffer : 0;
+      this.keepAliveTimeoutBuffer = opts.keepAliveTimeoutBuffer !== undefined ? opts.keepAliveTimeoutBuffer : 1000;
       this.requestTimeout = opts.requestTimeout !== undefined ? opts.requestTimeout : 300000;
       this.headersTimeout = opts.headersTimeout !== undefined
         ? opts.headersTimeout
@@ -2132,7 +2132,15 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       };
       let opts = {};
       if (typeof input === 'string') {
-        const u = new URL(input);
+        let u;
+        try {
+          u = new URL(input);
+        } catch {
+          throw makeErr('ERR_INVALID_URL', 'Invalid URL', TypeError);
+        }
+        if ((u.protocol === 'http:' || u.protocol === 'https:') && !u.hostname) {
+          throw makeErr('ERR_INVALID_URL', 'Invalid URL', TypeError);
+        }
         opts = {
           protocol: u.protocol,
           hostname: u.hostname,
@@ -3074,6 +3082,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     isValidHeaderValue(val) {
       return typeof val === 'string' && !hasInvalidHeaderChar(val);
     },
+    get WebSocket() { return globalThis.WebSocket; },
+    get CloseEvent() { return globalThis.CloseEvent; },
+    get MessageEvent() { return globalThis.MessageEvent; },
   };
   if (builtins.http && typeof builtins.http === 'object') {
     for (const k of Object.keys(builtins.http)) {
