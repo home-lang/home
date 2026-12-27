@@ -2902,9 +2902,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             configurable: true,
             enumerable: false,
             get() {
-              return globalThis.Temporal && globalThis.Temporal.Instant
-                ? globalThis.Temporal.Instant.fromEpochNanoseconds(ns)
-                : undefined;
+              if (globalThis.Temporal && globalThis.Temporal.Instant) {
+                const val = globalThis.Temporal.Instant.fromEpochNanoseconds(ns);
+                Object.defineProperty(this, prop, { value: val, writable: true, enumerable: true, configurable: true });
+                return val;
+              }
+              return undefined;
+            },
+            set(val) {
+              Object.defineProperty(this, prop, { value: val, writable: true, enumerable: true, configurable: true });
             },
           });
         }
@@ -3183,15 +3189,29 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }, origS);
       }
     }
+    const validateFsFd = (fd) => {
+      if (typeof fd !== 'number') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "fd" argument must be of type number.${fsRecv(fd)}`, TypeError);
+      }
+      if (!Number.isInteger(fd)) {
+        throw nodeErr('ERR_OUT_OF_RANGE', `The value of "fd" is out of range. It must be an integer. Received ${fd}`, RangeError);
+      }
+      if (fd < 0 || fd > 2147483647) {
+        throw nodeErr('ERR_OUT_OF_RANGE', `The value of "fd" is out of range. It must be >= 0 and <= 2147483647. Received ${fd}`, RangeError);
+      }
+    };
     if (typeof fs.fstat === 'function') {
       const origFstat = fs.fstat;
       fs.fstat = preserveProps(function fstat(fd, opts, cb) {
         if (typeof opts === 'function') { cb = opts; opts = undefined; }
-        if (typeof cb !== 'function') return origFstat.call(this, fd, opts, cb);
+        validateFsFd(fd);
+        if (typeof cb !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function.${fsRecv(cb)}`, TypeError);
+        }
         const wantBig = Boolean(opts && typeof opts === 'object' && opts.bigint);
         const clean = wantBig ? Object.assign({}, opts, { bigint: false }) : opts;
         return origFstat.call(this, fd, clean, (err, st) => {
-          if (err) return cb(err);
+          if (err) { cb(err); return; }
           cb(null, normalizeStatsEnum(wantBig ? toBigIntStats(st) : st));
         });
       }, origFstat);
@@ -3413,8 +3433,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         validateReaddirOpts(optsSnap);
         if (shouldUseRawReaddir(optsSnap)) {
           queueMicrotask(() => {
-            try { cb(null, runNativeReaddirRaw(p, optsSnap)); }
-            catch (err) { cb(err); }
+            let entries;
+            try { entries = runNativeReaddirRaw(p, optsSnap); }
+            catch (err) { cb(err); return; }
+            cb(null, entries);
           });
           return;
         }
@@ -3757,6 +3779,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (typeof fs.fstatSync === 'function') {
       const origFstatSync = fs.fstatSync;
       fs.fstatSync = preserveProps(function fstatSync(fd, opts) {
+        validateFsFd(fd);
         const wantBig = Boolean(opts && typeof opts === 'object' && opts.bigint);
         const clean = wantBig ? Object.assign({}, opts, { bigint: false }) : opts;
         const res = origFstatSync.call(this, fd, clean);
@@ -6397,7 +6420,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
     }
 
-    if (typeof fs.lchmodSync !== 'function') {
+    if (typeof fs.lchmodSync !== 'function' && globalThis.process && globalThis.process.platform === 'darwin') {
       fs.lchmodSync = function lchmodSync(filePath, mode) {
         const p = (filePath && typeof filePath === 'object' && filePath.protocol === 'file:' && builtins.url && builtins.url.fileURLToPath)
           ? builtins.url.fileURLToPath(filePath)
@@ -6405,7 +6428,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const st = fs.lstatSync(p);
         if (!st.isSymbolicLink || !st.isSymbolicLink()) {
           fs.chmodSync(p, mode);
-        } else if (globalThis.process && globalThis.process.platform === 'darwin') {
+        } else {
           const m = typeof mode === 'string' ? parseInt(mode, 8) : Number(mode);
           const cp = builtins.child_process || (typeof require === 'function' ? require('child_process') : null);
           if (cp && typeof cp.execFileSync === 'function' && Number.isInteger(m)) {
@@ -6415,7 +6438,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       };
       fs.lchmod = function lchmod(filePath, mode, cb) {
         if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
-        queueMicrotask(() => { try { fs.lchmodSync(filePath, mode); cb(null); } catch (e) { cb(e); } });
+        queueMicrotask(() => {
+          try { fs.lchmodSync(filePath, mode); }
+          catch (e) { cb(e); return; }
+          cb(null);
+        });
       };
       if (fs.promises) {
         fs.promises.lchmod = async function lchmodPromise(filePath, mode) { fs.lchmodSync(filePath, mode); };
@@ -6913,7 +6940,21 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       fs.fstat = function fstat(fd, optsOrCb, maybeCb) {
         const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
         const opts = typeof optsOrCb === 'function' ? undefined : optsOrCb;
-        queueMicrotask(() => { try { cb(null, fs.fstatSync(fd, opts)); } catch (e) { cb(e); } });
+        if (typeof fd !== 'number') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "fd" argument must be of type number.', TypeError);
+        }
+        if (!Number.isInteger(fd) || fd < 0 || fd > 2147483647) {
+          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "fd" is out of range. Received ${fd}`, RangeError);
+        }
+        if (typeof cb !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+        }
+        queueMicrotask(() => {
+          let st;
+          try { st = fs.fstatSync(fd, opts); }
+          catch (e) { cb(e); return; }
+          cb(null, st);
+        });
       };
     }
     if (typeof fs.ftruncate !== 'function' && typeof fs.ftruncateSync === 'function') {
@@ -12878,11 +12919,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     ReadStream.prototype.open = function open() {
       const openFn = (this._fs && this._fs.open) || fsMod.open;
       openFn(this.path, this.flags, this.mode, (err, fd) => {
-        if (this.destroyed) {
-          if (!err && typeof fd === 'number') {
-            const closeFn = (this._fs && this._fs.close) || fsMod.close;
-            try { closeFn(fd, () => {}); } catch {}
+        if (!err && typeof fd === 'number') {
+          this.fd = fd;
+          this.emit('open', fd);
+          if (this.destroyed) {
+            if (!this._closing && this.fd === fd) {
+              this._closing = true;
+              const closeFn = (this._fs && this._fs.close) || fsMod.close;
+              try { closeFn(fd, () => { this.fd = null; }); } catch { this.fd = null; }
+            }
+            if (this._constructCb) { const cb = this._constructCb; this._constructCb = null; cb(); }
+            return;
           }
+        } else if (this.destroyed) {
           if (this._constructCb) { const cb = this._constructCb; this._constructCb = null; cb(); }
           return;
         }
@@ -12896,8 +12945,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }
           return;
         }
-        this.fd = fd;
-        this.emit('open', fd);
         this.emit('ready');
         if (this._constructCb) {
           const cb = this._constructCb;
@@ -12907,10 +12954,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       });
     };
     ReadStream.prototype._construct = function _construct(cb) {
-      if (this.destroyed) {
-        cb();
-        return;
-      }
       if (typeof this.fd === 'number') {
         process.nextTick(() => {
           if (!this.destroyed) this.emit('ready');
@@ -13064,11 +13107,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     WriteStream.prototype.open = function open() {
       const openFn = (this._fs && this._fs.open) || fsMod.open;
       openFn(this.path, this.flags, this.mode, (err, fd) => {
-        if (this.destroyed) {
-          if (!err && typeof fd === 'number') {
-            const closeFn = (this._fs && this._fs.close) || fsMod.close;
-            try { closeFn(fd, () => {}); } catch {}
+        if (!err && typeof fd === 'number') {
+          this.fd = fd;
+          this.emit('open', fd);
+          if (this.destroyed) {
+            if (!this._closing && this.fd === fd) {
+              this._closing = true;
+              const closeFn = (this._fs && this._fs.close) || fsMod.close;
+              try { closeFn(fd, () => { this.fd = null; }); } catch { this.fd = null; }
+            }
+            if (this._constructCb) { const cb = this._constructCb; this._constructCb = null; cb(); }
+            return;
           }
+        } else if (this.destroyed) {
           if (this._constructCb) { const cb = this._constructCb; this._constructCb = null; cb(); }
           return;
         }
@@ -13082,8 +13133,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }
           return;
         }
-        this.fd = fd;
-        this.emit('open', fd);
         this.emit('ready');
         if (this._constructCb) {
           const cb = this._constructCb;

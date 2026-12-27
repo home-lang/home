@@ -637,9 +637,14 @@
       enumerable: false,
       get() {
         if (typeof globalThis.Temporal === 'object' && globalThis.Temporal && typeof globalThis.Temporal.Instant === 'function') {
-          return globalThis.Temporal.Instant.fromEpochNanoseconds(ns);
+          const val = globalThis.Temporal.Instant.fromEpochNanoseconds(ns);
+          Object.defineProperty(this, name, { value: val, writable: true, enumerable: true, configurable: true });
+          return val;
         }
         return undefined;
+      },
+      set(val) {
+        Object.defineProperty(this, name, { value: val, writable: true, enumerable: true, configurable: true });
       },
     });
   }
