@@ -4,6 +4,90 @@ const NotificationResult = notifications.NotificationResult;
 const Attachment = notifications.Attachment;
 const Priority = notifications.Priority;
 
+/// Validate that a raw JSON fragment (Slack blocks / Discord embeds / Teams card body)
+/// is a single well-formed top-level JSON array before splicing into an outgoing payload.
+fn validateJsonFragment(allocator: std.mem.Allocator, raw: []const u8) !void {
+    if (raw.len == 0 or raw.len > 256 * 1024) return error.InvalidJsonBlocks;
+    var scanner = std.json.Scanner.initCompleteInput(allocator, raw);
+    defer scanner.deinit();
+    const first = scanner.next() catch return error.InvalidJsonBlocks;
+    if (first != .array_begin) return error.InvalidJsonBlocks;
+    var depth: usize = 1;
+    while (true) {
+        const tok = scanner.next() catch return error.InvalidJsonBlocks;
+        switch (tok) {
+            .end_of_document => break,
+            .object_begin, .array_begin => {
+                if (depth == 0) return error.InvalidJsonBlocks;
+                depth += 1;
+                if (depth > 32) return error.InvalidJsonBlocks;
+            },
+            .object_end, .array_end => {
+                if (depth == 0) return error.InvalidJsonBlocks;
+                depth -= 1;
+            },
+            else => {
+                if (depth == 0) return error.InvalidJsonBlocks;
+            },
+        }
+    }
+    if (depth != 0) return error.InvalidJsonBlocks;
+}
+
+fn parseStrictWebhookUri(url: []const u8) ?struct { host: []const u8, path: []const u8 } {
+    if (!std.mem.startsWith(u8, url, "https://")) return null;
+    if (std.mem.indexOfAny(u8, url, "\r\n\x00\\@") != null) return null;
+    const uri = std.Uri.parse(url) catch return null;
+    if (!std.ascii.eqlIgnoreCase(uri.scheme, "https")) return null;
+    if (uri.user != null or uri.password != null) return null;
+    if (uri.port) |p| {
+        if (p != 443) return null;
+    }
+    const host = if (uri.host) |h| switch (h) {
+        .raw => |r| r,
+        .percent_encoded => |p| p,
+    } else return null;
+    if (host.len == 0) return null;
+    const path = switch (uri.path) {
+        .raw => |r| r,
+        .percent_encoded => |p| p,
+    };
+    var segs = std.mem.splitScalar(u8, path, '/');
+    while (segs.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return null;
+    }
+    return .{ .host = host, .path = path };
+}
+
+fn hostHasSuffixWithSubdomain(host: []const u8, suffix: []const u8) bool {
+    return host.len > suffix.len and std.ascii.endsWithIgnoreCase(host, suffix);
+}
+
+fn isValidSlackWebhookUrl(url: []const u8) bool {
+    const parsed = parseStrictWebhookUri(url) orelse return false;
+    return std.ascii.eqlIgnoreCase(parsed.host, "hooks.slack.com") and
+        std.mem.startsWith(u8, parsed.path, "/services/");
+}
+
+fn isValidDiscordWebhookUrl(url: []const u8) bool {
+    const parsed = parseStrictWebhookUri(url) orelse return false;
+    const ok_host = std.ascii.eqlIgnoreCase(parsed.host, "discord.com") or
+        std.ascii.eqlIgnoreCase(parsed.host, "discordapp.com") or
+        std.ascii.eqlIgnoreCase(parsed.host, "ptb.discord.com") or
+        std.ascii.eqlIgnoreCase(parsed.host, "canary.discord.com");
+    return ok_host and std.mem.startsWith(u8, parsed.path, "/api/webhooks/");
+}
+
+/// Restrict Microsoft Teams webhooks to HTTPS + approved Microsoft webhook hosts
+/// to prevent SSRF against internal/cloud-metadata endpoints.
+fn isValidTeamsWebhookUrl(url: []const u8) bool {
+    const parsed = parseStrictWebhookUri(url) orelse return false;
+    return hostHasSuffixWithSubdomain(parsed.host, ".webhook.office.com") or
+        hostHasSuffixWithSubdomain(parsed.host, ".office365.com") or
+        hostHasSuffixWithSubdomain(parsed.host, ".logic.azure.com") or
+        hostHasSuffixWithSubdomain(parsed.host, ".powerplatform.com");
+}
+
 /// Chat notification driver types
 pub const ChatDriverType = enum {
     slack,
@@ -361,7 +445,7 @@ pub const SlackDriver = struct {
     }
 
     fn isWebhookUrl(token: []const u8) bool {
-        return std.mem.startsWith(u8, token, "https://hooks.slack.com/");
+        return std.mem.startsWith(u8, token, "https://");
     }
 
     fn escapeJsonString(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
@@ -417,8 +501,9 @@ pub const SlackDriver = struct {
             try json.appendSlice(allocator, "\"");
         }
 
-        // Add blocks if provided
+        // Validate and add blocks if provided (prevents raw JSON injection)
         if (message.blocks) |blocks| {
+            try validateJsonFragment(allocator, blocks);
             try json.appendSlice(allocator, ",\"blocks\":");
             try json.appendSlice(allocator, blocks);
         }
@@ -470,8 +555,9 @@ pub const SlackDriver = struct {
             try json.appendSlice(allocator, "\"");
         }
 
-        // Add blocks if provided
+        // Validate and add blocks if provided (prevents raw JSON injection)
         if (message.blocks) |blocks| {
+            try validateJsonFragment(allocator, blocks);
             try json.appendSlice(allocator, ",\"blocks\":");
             try json.appendSlice(allocator, blocks);
         }
@@ -510,8 +596,8 @@ pub const SlackDriver = struct {
         };
         defer self.allocator.free(json_body);
 
-        if (!isValidHttpsUrl(webhook_url)) {
-            return NotificationResult.err("slack", "Webhook URL must use HTTPS");
+        if (!isValidSlackWebhookUrl(webhook_url)) {
+            return NotificationResult.err("slack", "Invalid Slack webhook URL");
         }
 
         var resp = notifications.httpFetch(self.allocator, .POST, webhook_url, json_body, &[_]std.http.Header{
@@ -535,6 +621,9 @@ pub const SlackDriver = struct {
         };
         defer self.allocator.free(json_body);
 
+        if (!notifications.isValidHeaderValue(token)) {
+            return NotificationResult.err("slack", "Invalid Slack token");
+        }
         // Build auth header
         var auth_buf: [256]u8 = undefined;
         const auth_header = std.fmt.bufPrint(&auth_buf, "Bearer {s}", .{token}) catch {
@@ -551,38 +640,30 @@ pub const SlackDriver = struct {
         };
         defer resp.deinit(self.allocator);
 
-        const response_str = resp.body;
+        const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, resp.body, .{}) catch {
+            return NotificationResult.err("slack", "Invalid API response");
+        };
+        defer parsed.deinit();
 
-        // Check for API success (Slack returns {"ok":true,...})
-        if (std.mem.indexOf(u8, response_str, "\"ok\":true")) |_| {
-            // Try to extract message timestamp (ts) as message ID
-            if (std.mem.indexOf(u8, response_str, "\"ts\":\"")) |ts_start| {
-                const ts_begin = ts_start + 6;
-                if (std.mem.indexOfPos(u8, response_str, ts_begin, "\"")) |ts_end| {
-                    const duped = self.allocator.dupe(u8, response_str[ts_begin..ts_end]) catch null;
-                    const message_ts: ?[]const u8 = if (duped) |d| blk: {
-                        self.owned_strings.append(self.allocator, d) catch {
-                            self.allocator.free(d);
-                            break :blk null;
-                        };
-                        break :blk d;
-                    } else null;
+        if (parsed.value == .object) {
+            if (parsed.value.object.get("ok")) |ok_val| {
+                if (ok_val == .bool and ok_val.bool) {
+                    const message_ts: ?[]const u8 = if (parsed.value.object.get("ts")) |ts_val|
+                        if (ts_val == .string) notifications.storeBoundedString(self.allocator, &self.owned_strings, ts_val.string) else null
+                    else
+                        null;
                     self.sent_count += 1;
                     return NotificationResult.ok("slack", message_ts);
                 }
             }
-            self.sent_count += 1;
-            return NotificationResult.ok("slack", null);
-        } else {
-            // Extract error message if present
-            if (std.mem.indexOf(u8, response_str, "\"error\":\"")) |err_start| {
-                const err_begin = err_start + 9;
-                if (std.mem.indexOfPos(u8, response_str, err_begin, "\"")) |err_end| {
-                    _ = response_str[err_begin..err_end];
+            if (parsed.value.object.get("error")) |err_val| {
+                if (err_val == .string) {
+                    const err_msg = notifications.storeBoundedString(self.allocator, &self.owned_strings, err_val.string) orelse "API request failed";
+                    return NotificationResult.err("slack", err_msg);
                 }
             }
-            return NotificationResult.err("slack", "API request failed");
         }
+        return NotificationResult.err("slack", "API request failed");
     }
 
     fn sendToThread(ptr: *anyopaque, channel: []const u8, thread_id: []const u8, message: ChatMessage) NotificationResult {
@@ -863,8 +944,9 @@ pub const DiscordDriver = struct {
             try json.appendSlice(allocator, "\"");
         }
 
-        // Add embeds if blocks are provided (Discord uses embeds)
+        // Validate and add embeds if blocks are provided (Discord uses embeds)
         if (message.blocks) |embeds| {
+            try validateJsonFragment(allocator, embeds);
             try json.appendSlice(allocator, ",\"embeds\":");
             try json.appendSlice(allocator, embeds);
         }
@@ -885,8 +967,9 @@ pub const DiscordDriver = struct {
         try json.appendSlice(allocator, escaped_text);
         try json.appendSlice(allocator, "\"");
 
-        // Add embeds if blocks are provided
+        // Validate and add embeds if blocks are provided
         if (message.blocks) |embeds| {
+            try validateJsonFragment(allocator, embeds);
             try json.appendSlice(allocator, ",\"embeds\":");
             try json.appendSlice(allocator, embeds);
         }
@@ -925,8 +1008,8 @@ pub const DiscordDriver = struct {
         };
         defer self.allocator.free(json_body);
 
-        if (!isValidHttpsUrl(webhook_url)) {
-            return NotificationResult.err("discord", "Webhook URL must use HTTPS");
+        if (!isValidDiscordWebhookUrl(webhook_url)) {
+            return NotificationResult.err("discord", "Invalid Discord webhook URL");
         }
 
         var resp = notifications.httpFetch(self.allocator, .POST, webhook_url, json_body, &[_]std.http.Header{
@@ -951,6 +1034,9 @@ pub const DiscordDriver = struct {
         };
         defer self.allocator.free(json_body);
 
+        if (!notifications.isValidHeaderValue(token)) {
+            return NotificationResult.err("discord", "Invalid Discord token");
+        }
         // Build auth header
         var auth_buf: [256]u8 = undefined;
         const auth_header = std.fmt.bufPrint(&auth_buf, "Bot {s}", .{token}) catch {
@@ -975,27 +1061,20 @@ pub const DiscordDriver = struct {
         defer resp.deinit(self.allocator);
 
         if (resp.status == .ok or resp.status == .created) {
-            const response_str = resp.body;
-
-            // Extract message ID from response
-            if (std.mem.indexOf(u8, response_str, "\"id\":\"")) |id_start| {
-                const id_begin = id_start + 6;
-                if (std.mem.indexOfPos(u8, response_str, id_begin, "\"")) |id_end| {
-                    const duped = self.allocator.dupe(u8, response_str[id_begin..id_end]) catch null;
-                    const message_id: ?[]const u8 = if (duped) |d| blk: {
-                        self.owned_strings.append(self.allocator, d) catch {
-                            self.allocator.free(d);
-                            break :blk null;
-                        };
-                        break :blk d;
-                    } else null;
-                    self.sent_count += 1;
-                    return NotificationResult.ok("discord", message_id);
+            var message_id: ?[]const u8 = null;
+            if (std.json.parseFromSlice(std.json.Value, self.allocator, resp.body, .{})) |parsed| {
+                defer parsed.deinit();
+                if (parsed.value == .object) {
+                    if (parsed.value.object.get("id")) |id_val| {
+                        if (id_val == .string) {
+                            message_id = notifications.storeBoundedString(self.allocator, &self.owned_strings, id_val.string);
+                        }
+                    }
                 }
-            }
+            } else |_| {}
 
             self.sent_count += 1;
-            return NotificationResult.ok("discord", null);
+            return NotificationResult.ok("discord", message_id);
         }
 
         return NotificationResult.err("discord", "API request failed");
@@ -1073,7 +1152,8 @@ pub const DiscordDriver = struct {
         defer resp.deinit(self.allocator);
 
         if (resp.status == .ok) {
-            return NotificationResult.ok("discord", message_id);
+            const owned_id = notifications.storeBoundedString(self.allocator, &self.owned_strings, message_id);
+            return NotificationResult.ok("discord", owned_id);
         }
         return NotificationResult.err("discord", "Update failed");
     }
@@ -1233,15 +1313,19 @@ pub const TeamsDriver = struct {
             \\{"type":"message","attachments":[{"contentType":"application/vnd.microsoft.card.adaptive","content":{
         );
         try json.appendSlice(allocator,
-            \\"type":"AdaptiveCard","$schema":"http://adaptivecards.io/schemas/adaptive-card.json","version":"1.4","body":[
+            \\"type":"AdaptiveCard","$schema":"http://adaptivecards.io/schemas/adaptive-card.json","version":"1.4","body":
         );
 
-        // Add text block
-        try json.appendSlice(allocator, "{\"type\":\"TextBlock\",\"text\":\"");
-        try json.appendSlice(allocator, escaped_text);
-        try json.appendSlice(allocator, "\",\"wrap\":true}");
+        if (message.blocks) |blocks| {
+            try validateJsonFragment(allocator, blocks);
+            try json.appendSlice(allocator, blocks);
+        } else {
+            try json.appendSlice(allocator, "[{\"type\":\"TextBlock\",\"text\":\"");
+            try json.appendSlice(allocator, escaped_text);
+            try json.appendSlice(allocator, "\",\"wrap\":true}]");
+        }
 
-        try json.appendSlice(allocator, "]}}]}");
+        try json.appendSlice(allocator, "}}]}");
 
         return json.toOwnedSlice(allocator);
     }
@@ -1280,8 +1364,8 @@ pub const TeamsDriver = struct {
             };
         defer self.allocator.free(json_body);
 
-        if (!isValidHttpsUrl(webhook_url)) {
-            return NotificationResult.err("teams", "Webhook URL must use HTTPS");
+        if (!isValidTeamsWebhookUrl(webhook_url)) {
+            return NotificationResult.err("teams", "Webhook URL must be a valid Microsoft Teams HTTPS webhook");
         }
 
         var resp = notifications.httpFetch(self.allocator, .POST, webhook_url, json_body, &[_]std.http.Header{
@@ -1464,11 +1548,32 @@ pub const TelegramDriver = struct {
         errdefer resp.deinit(self.allocator);
 
         if (resp.status != .ok) {
-            resp.deinit(self.allocator);
             return error.RequestFailed;
         }
 
         return resp.body;
+    }
+
+    fn parseTelegramOkAndMessageId(self: *Self, response: []const u8) struct { ok: bool, message_id: ?[]const u8 } {
+        const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, response, .{}) catch return .{ .ok = false, .message_id = null };
+        defer parsed.deinit();
+        if (parsed.value != .object) return .{ .ok = false, .message_id = null };
+        const ok_val = parsed.value.object.get("ok") orelse return .{ .ok = false, .message_id = null };
+        if (ok_val != .bool or !ok_val.bool) return .{ .ok = false, .message_id = null };
+        var msg_id: ?[]const u8 = null;
+        if (parsed.value.object.get("result")) |res_val| {
+            if (res_val == .object) {
+                if (res_val.object.get("message_id")) |id_val| {
+                    if (id_val == .integer) {
+                        var id_buf: [32]u8 = undefined;
+                        if (std.fmt.bufPrint(&id_buf, "{d}", .{id_val.integer})) |s| {
+                            msg_id = notifications.storeBoundedString(self.allocator, &self.owned_strings, s);
+                        } else |_| {}
+                    }
+                }
+            }
+        }
+        return .{ .ok = true, .message_id = msg_id };
     }
 
     fn send(ptr: *anyopaque, message: ChatMessage) NotificationResult {
@@ -1488,29 +1593,10 @@ pub const TelegramDriver = struct {
         };
         defer self.allocator.free(response);
 
-        // Check for success and extract message_id
-        if (std.mem.indexOf(u8, response, "\"ok\":true")) |_| {
-            if (std.mem.indexOf(u8, response, "\"message_id\":")) |id_start| {
-                const id_begin = id_start + 13;
-                var id_end = id_begin;
-                while (id_end < response.len and response[id_end] >= '0' and response[id_end] <= '9') {
-                    id_end += 1;
-                }
-                if (id_end > id_begin) {
-                    const duped = self.allocator.dupe(u8, response[id_begin..id_end]) catch null;
-                    const message_id: ?[]const u8 = if (duped) |d| blk: {
-                        self.owned_strings.append(self.allocator, d) catch {
-                            self.allocator.free(d);
-                            break :blk null;
-                        };
-                        break :blk d;
-                    } else null;
-                    self.sent_count += 1;
-                    return NotificationResult.ok("telegram", message_id);
-                }
-            }
+        const parsed = self.parseTelegramOkAndMessageId(response);
+        if (parsed.ok) {
             self.sent_count += 1;
-            return NotificationResult.ok("telegram", null);
+            return NotificationResult.ok("telegram", parsed.message_id);
         }
 
         return NotificationResult.err("telegram", "API request failed");
@@ -1518,14 +1604,18 @@ pub const TelegramDriver = struct {
 
     fn sendToThread(ptr: *anyopaque, channel: []const u8, thread_id: []const u8, message: ChatMessage) NotificationResult {
         const self: *Self = @ptrCast(@alignCast(ptr));
-        _ = channel;
 
         if (self.config.telegram_token == null) {
             return NotificationResult.err("telegram", "No Telegram token configured");
         }
 
+        var thread_msg = message;
+        if (channel.len > 0) {
+            thread_msg.channel = channel;
+        }
+
         // Telegram uses reply_to_message_id for threading
-        const json_body = buildSendMessagePayload(self.allocator, message, thread_id) catch |err| {
+        const json_body = buildSendMessagePayload(self.allocator, thread_msg, thread_id) catch |err| {
             return NotificationResult.err("telegram", @errorName(err));
         };
         defer self.allocator.free(json_body);
@@ -1535,9 +1625,10 @@ pub const TelegramDriver = struct {
         };
         defer self.allocator.free(response);
 
-        if (std.mem.indexOf(u8, response, "\"ok\":true")) |_| {
+        const parsed = self.parseTelegramOkAndMessageId(response);
+        if (parsed.ok) {
             self.sent_count += 1;
-            return NotificationResult.ok("telegram", null);
+            return NotificationResult.ok("telegram", parsed.message_id);
         }
 
         return NotificationResult.err("telegram", "API request failed");
@@ -1594,8 +1685,10 @@ pub const TelegramDriver = struct {
         };
         defer self.allocator.free(response);
 
-        if (std.mem.indexOf(u8, response, "\"ok\":true")) |_| {
-            return NotificationResult.ok("telegram", message_id);
+        const parsed = self.parseTelegramOkAndMessageId(response);
+        if (parsed.ok) {
+            const owned_id = parsed.message_id orelse notifications.storeBoundedString(self.allocator, &self.owned_strings, message_id);
+            return NotificationResult.ok("telegram", owned_id);
         }
 
         return NotificationResult.err("telegram", "Update failed");

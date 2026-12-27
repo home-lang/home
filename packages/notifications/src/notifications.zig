@@ -1,12 +1,44 @@
 const std = @import("std");
 
-fn runtimeIo() std.Io {
-    return std.Io.Threaded.global_single_threaded.io();
+/// Thread-safe timestamp helper using a local `std.Io.Threaded` (never `global_single_threaded`).
+fn getTimestamp() i64 {
+    var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{ .environ = std.process.Environ.empty });
+    defer threaded.deinit();
+    return std.Io.Clock.real.now(threaded.io()).toSeconds();
 }
 
-/// Get the current Unix timestamp through Zig's I/O capability.
-fn getTimestamp() i64 {
-    return std.Io.Clock.real.now(runtimeIo()).toSeconds();
+/// Validates an HTTP header name (RFC 9110 tchar, no CR/LF/colon/CTL).
+pub fn isValidHeaderName(name: []const u8) bool {
+    if (name.len == 0) return false;
+    for (name) |c| {
+        if (c <= 0x20 or c >= 0x7f or c == ':') return false;
+    }
+    return true;
+}
+
+/// Validates an HTTP header value / credential (rejects CR/LF/NUL/CTL to prevent CRLF injection).
+pub fn isValidHeaderValue(val: []const u8) bool {
+    for (val) |c| {
+        if ((c < 0x20 and c != '\t') or c == 0x7f) return false;
+    }
+    return true;
+}
+
+/// Maximum number of retained response/error strings per driver instance.
+pub const MAX_OWNED_STRINGS: usize = 1024;
+
+/// Bounded helper for retaining owned response/error strings without unbounded memory growth.
+pub fn storeBoundedString(allocator: std.mem.Allocator, list: *std.ArrayList([]u8), s: []const u8) ?[]const u8 {
+    const duped = allocator.dupe(u8, s) catch return null;
+    if (list.items.len >= MAX_OWNED_STRINGS) {
+        const oldest = list.orderedRemove(0);
+        allocator.free(oldest);
+    }
+    list.append(allocator, duped) catch {
+        allocator.free(duped);
+        return null;
+    };
+    return duped;
 }
 
 pub const HttpResponse = struct {
@@ -18,7 +50,72 @@ pub const HttpResponse = struct {
     }
 };
 
-/// Perform a one-shot HTTP request using Zig 0.18 std.http.Client.fetch.
+/// Maximum HTTP response body size buffered by `httpFetch` (4 MiB) to defend against OOM.
+pub const MAX_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+const BoundedAllocating = struct {
+    allocator: std.mem.Allocator,
+    list: std.ArrayListUnmanaged(u8) = .empty,
+    max_bytes: usize,
+    overflowed: bool = false,
+    writer: std.Io.Writer,
+
+    fn init(allocator: std.mem.Allocator, max_bytes: usize, buf: []u8) BoundedAllocating {
+        return .{
+            .allocator = allocator,
+            .max_bytes = max_bytes,
+            .writer = .{
+                .vtable = &.{ .drain = drain },
+                .buffer = buf,
+            },
+        };
+    }
+
+    fn deinit(self: *BoundedAllocating) void {
+        self.list.deinit(self.allocator);
+    }
+
+    fn appendBounded(self: *BoundedAllocating, chunk: []const u8) std.Io.Writer.Error!void {
+        if (chunk.len == 0) return;
+        const avail = self.max_bytes -| self.list.items.len;
+        if (chunk.len > avail) {
+            self.overflowed = true;
+            return error.WriteFailed;
+        }
+        self.list.appendSlice(self.allocator, chunk) catch return error.WriteFailed;
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *BoundedAllocating = @fieldParentPtr("writer", w);
+        try self.appendBounded(w.buffered());
+        w.end = 0;
+
+        var total: usize = 0;
+        if (data.len > 1) {
+            for (data[0 .. data.len - 1]) |slice| {
+                try self.appendBounded(slice);
+                total += slice.len;
+            }
+        }
+        if (data.len > 0) {
+            const pattern = data[data.len - 1];
+            for (0..splat) |_| {
+                try self.appendBounded(pattern);
+                total += pattern.len;
+            }
+        }
+        return total;
+    }
+
+    fn finish(self: *BoundedAllocating) ![]u8 {
+        try self.appendBounded(self.writer.buffered());
+        self.writer.end = 0;
+        return self.list.toOwnedSlice(self.allocator);
+    }
+};
+
+/// Perform a one-shot HTTP request using std.http.Client.fetch with streaming response-size
+/// enforcement, disabled unvalidated redirects, strict header validation, and thread-safe I/O.
 pub fn httpFetch(
     allocator: std.mem.Allocator,
     method: std.http.Method,
@@ -26,26 +123,45 @@ pub fn httpFetch(
     payload: ?[]const u8,
     extra_headers: []const std.http.Header,
 ) !HttpResponse {
+    for (extra_headers) |h| {
+        if (!isValidHeaderName(h.name) or !isValidHeaderValue(h.value)) {
+            return error.InvalidHeaderValue;
+        }
+    }
+
+    var threaded = std.Io.Threaded.init(allocator, .{ .environ = std.process.Environ.empty });
+    defer threaded.deinit();
+
     var http_client = std.http.Client{
         .allocator = allocator,
-        .io = runtimeIo(),
+        .io = threaded.io(),
     };
     defer http_client.deinit();
 
-    var aw: std.Io.Writer.Allocating = .init(allocator);
-    errdefer aw.deinit();
+    var scratch_buf: [8192]u8 = undefined;
+    var bounded = BoundedAllocating.init(allocator, MAX_HTTP_RESPONSE_BYTES, &scratch_buf);
+    defer bounded.deinit();
 
-    const result = try http_client.fetch(.{
+    const result = http_client.fetch(.{
         .location = .{ .url = url },
         .method = method,
         .payload = payload,
         .extra_headers = extra_headers,
-        .response_writer = &aw.writer,
-    });
+        .redirect_behavior = .not_allowed,
+        .response_writer = &bounded.writer,
+    }) catch |err| {
+        if (bounded.overflowed) return error.ResponseTooLarge;
+        return err;
+    };
+
+    const body = bounded.finish() catch |err| {
+        if (bounded.overflowed) return error.ResponseTooLarge;
+        return err;
+    };
 
     return .{
         .status = result.status,
-        .body = try aw.toOwnedSlice(),
+        .body = body,
     };
 }
 
@@ -181,26 +297,38 @@ pub const NotificationManager = struct {
         }
     }
 
-    /// Set the email driver
+    /// Set the email driver (deinits any previously installed driver to prevent leaks)
     pub fn useEmail(self: *Self, driver: *email.EmailDriver) *Self {
+        if (self.email_driver) |old| {
+            if (old != driver) old.deinit();
+        }
         self.email_driver = driver;
         return self;
     }
 
-    /// Set the SMS driver
+    /// Set the SMS driver (deinits any previously installed driver to prevent leaks)
     pub fn useSms(self: *Self, driver: *sms.SmsDriver) *Self {
+        if (self.sms_driver) |old| {
+            if (old != driver) old.deinit();
+        }
         self.sms_driver = driver;
         return self;
     }
 
-    /// Set the push notification driver
+    /// Set the push notification driver (deinits any previously installed driver to prevent leaks)
     pub fn usePush(self: *Self, driver: *push.PushDriver) *Self {
+        if (self.push_driver) |old| {
+            if (old != driver) old.deinit();
+        }
         self.push_driver = driver;
         return self;
     }
 
-    /// Set the chat driver
+    /// Set the chat driver (deinits any previously installed driver to prevent leaks)
     pub fn useChat(self: *Self, driver: *chat.ChatDriver) *Self {
+        if (self.chat_driver) |old| {
+            if (old != driver) old.deinit();
+        }
         self.chat_driver = driver;
         return self;
     }

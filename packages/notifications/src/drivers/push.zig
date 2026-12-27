@@ -345,6 +345,12 @@ pub const FcmDriver = struct {
             try json.appendSlice(allocator, "\"to\":\"/topics/");
             try json.appendSlice(allocator, escaped_topic);
             try json.appendSlice(allocator, "\"");
+        } else if (message.condition) |cond| {
+            const escaped_cond = try escapeJsonString(allocator, cond);
+            defer allocator.free(escaped_cond);
+            try json.appendSlice(allocator, "\"condition\":\"");
+            try json.appendSlice(allocator, escaped_cond);
+            try json.appendSlice(allocator, "\"");
         } else if (message.tokens.len == 1) {
             const escaped_token = try escapeJsonString(allocator, message.tokens[0]);
             defer allocator.free(escaped_token);
@@ -362,6 +368,8 @@ pub const FcmDriver = struct {
                 try json.appendSlice(allocator, "\"");
             }
             try json.appendSlice(allocator, "]");
+        } else {
+            return error.NoRecipients;
         }
 
         // Notification payload
@@ -395,15 +403,66 @@ pub const FcmDriver = struct {
             try json.appendSlice(allocator, "\"");
         }
 
-        try json.appendSlice(allocator, "}");
+        if (message.badge) |badge| {
+            var badge_buf: [20]u8 = undefined;
+            const badge_str = std.fmt.bufPrint(&badge_buf, "{d}", .{badge}) catch "0";
+            try json.appendSlice(allocator, ",\"badge\":");
+            try json.appendSlice(allocator, badge_str);
+        }
 
-        // Android specific
         if (message.android_channel_id) |channel| {
             const escaped_channel = try escapeJsonString(allocator, channel);
             defer allocator.free(escaped_channel);
-            try json.appendSlice(allocator, ",\"android\":{\"notification\":{\"channel_id\":\"");
+            try json.appendSlice(allocator, ",\"android_channel_id\":\"");
             try json.appendSlice(allocator, escaped_channel);
-            try json.appendSlice(allocator, "\"}}");
+            try json.appendSlice(allocator, "\"");
+        }
+
+        if (message.ios_thread_id) |tid| {
+            const escaped_tid = try escapeJsonString(allocator, tid);
+            defer allocator.free(escaped_tid);
+            try json.appendSlice(allocator, ",\"thread_id\":\"");
+            try json.appendSlice(allocator, escaped_tid);
+            try json.appendSlice(allocator, "\"");
+        }
+
+        if (message.ios_category) |cat| {
+            const escaped_cat = try escapeJsonString(allocator, cat);
+            defer allocator.free(escaped_cat);
+            try json.appendSlice(allocator, ",\"category\":\"");
+            try json.appendSlice(allocator, escaped_cat);
+            try json.appendSlice(allocator, "\"");
+        }
+
+        try json.appendSlice(allocator, "}");
+
+        if (message.content_available) {
+            try json.appendSlice(allocator, ",\"content_available\":true");
+        }
+        if (message.mutable_content) {
+            try json.appendSlice(allocator, ",\"mutable_content\":true");
+        }
+
+        if (message.data) |data_map| {
+            if (data_map.count() > 0) {
+                try json.appendSlice(allocator, ",\"data\":{");
+                var it = data_map.iterator();
+                var first = true;
+                while (it.next()) |entry| {
+                    if (!first) try json.appendSlice(allocator, ",");
+                    first = false;
+                    const ek = try escapeJsonString(allocator, entry.key_ptr.*);
+                    defer allocator.free(ek);
+                    const ev = try escapeJsonString(allocator, entry.value_ptr.*);
+                    defer allocator.free(ev);
+                    try json.appendSlice(allocator, "\"");
+                    try json.appendSlice(allocator, ek);
+                    try json.appendSlice(allocator, "\":\"");
+                    try json.appendSlice(allocator, ev);
+                    try json.appendSlice(allocator, "\"");
+                }
+                try json.appendSlice(allocator, "}");
+            }
         }
 
         // Priority
@@ -434,7 +493,11 @@ pub const FcmDriver = struct {
     }
 
     fn sendLegacy(self: *Self, server_key: []const u8, json_body: []const u8) NotificationResult {
+        if (!notifications.isValidHeaderValue(server_key)) {
+            return NotificationResult.err("fcm", "Invalid server key");
+        }
         var auth_buf: [512]u8 = undefined;
+        defer std.crypto.secureZero(u8, &auth_buf);
         const auth_header = std.fmt.bufPrint(&auth_buf, "key={s}", .{server_key}) catch {
             return NotificationResult.err("fcm", "Server key too long");
         };
@@ -1111,8 +1174,12 @@ pub const OneSignalDriver = struct {
         const api_key = self.config.onesignal_api_key orelse {
             return NotificationResult.err("onesignal", "No API key configured");
         };
+        if (!notifications.isValidHeaderValue(api_key)) {
+            return NotificationResult.err("onesignal", "Invalid API key");
+        }
 
         var auth_buf: [512]u8 = undefined;
+        defer std.crypto.secureZero(u8, &auth_buf);
         const auth_header = std.fmt.bufPrint(&auth_buf, "Basic {s}", .{api_key}) catch {
             return NotificationResult.err("onesignal", "API key too long");
         };

@@ -60,7 +60,8 @@ pub const SmsMessage = struct {
     pub fn segmentCount(self: *const SmsMessage) u32 {
         if (self.body.len <= 160) return 1;
         // Multipart messages have 153 chars per segment due to UDH header
-        return @intCast((self.body.len + 152) / 153);
+        const segments = std.math.divCeil(usize, self.body.len, 153) catch std.math.maxInt(usize);
+        return std.math.cast(u32, segments) orelse std.math.maxInt(u32);
     }
 };
 
@@ -199,12 +200,7 @@ pub const TwilioDriver = struct {
     }
 
     fn storeOwnedString(self: *Self, s: []const u8) ?[]const u8 {
-        const duped = self.allocator.dupe(u8, s) catch return null;
-        self.owned_strings.append(self.allocator, duped) catch {
-            self.allocator.free(duped);
-            return null;
-        };
-        return duped;
+        return notifications.storeBoundedString(self.allocator, &self.owned_strings, s);
     }
 
     pub fn driver(self: *Self) SmsDriver {
@@ -245,8 +241,9 @@ pub const TwilioDriver = struct {
         };
         defer self.allocator.free(form_body);
 
-        // Build Basic auth header
+        // Build Basic auth header (zeroize stack credential buffers on exit)
         var credentials_buf: [256]u8 = undefined;
+        defer std.crypto.secureZero(u8, &credentials_buf);
         const credentials = std.fmt.bufPrint(&credentials_buf, "{s}:{s}", .{ account_sid, auth_token }) catch {
             return NotificationResult.err("twilio", "Failed to build credentials");
         };
@@ -254,9 +251,11 @@ pub const TwilioDriver = struct {
         // Base64 encode credentials
         const encoder = std.base64.standard.Encoder;
         var encoded_buf: [512]u8 = undefined;
+        defer std.crypto.secureZero(u8, &encoded_buf);
         const encoded = encoder.encode(&encoded_buf, credentials);
 
         var auth_buf: [600]u8 = undefined;
+        defer std.crypto.secureZero(u8, &auth_buf);
         const auth_header = std.fmt.bufPrint(&auth_buf, "Basic {s}", .{encoded}) catch {
             return NotificationResult.err("twilio", "Failed to build auth header");
         };
@@ -273,15 +272,19 @@ pub const TwilioDriver = struct {
         if (status >= 200 and status < 300) {
             self.sent_count += 1;
 
-            // Extract "sid" from JSON response (simple parsing)
-            if (std.mem.indexOf(u8, resp.body, "\"sid\":\"")) |sid_start| {
-                const start = sid_start + 7;
-                if (std.mem.indexOf(u8, resp.body[start..], "\"")) |sid_end| {
-                    const sid = self.storeOwnedString(resp.body[start .. start + sid_end]);
-                    return NotificationResult.ok("twilio", sid);
+            // Extract "sid" from JSON response via std.json
+            var sid: ?[]const u8 = null;
+            if (std.json.parseFromSlice(std.json.Value, self.allocator, resp.body, .{})) |parsed| {
+                defer parsed.deinit();
+                if (parsed.value == .object) {
+                    if (parsed.value.object.get("sid")) |sid_val| {
+                        if (sid_val == .string) {
+                            sid = self.storeOwnedString(sid_val.string);
+                        }
+                    }
                 }
-            }
-            return NotificationResult.ok("twilio", null);
+            } else |_| {}
+            return NotificationResult.ok("twilio", sid);
         } else {
             var error_msg_buf: [256]u8 = undefined;
             const formatted = std.fmt.bufPrint(&error_msg_buf, "HTTP {d}: {s}", .{ status, resp.body[0..@min(resp.body.len, 100)] }) catch "Request failed";
@@ -307,6 +310,13 @@ pub const TwilioDriver = struct {
         if (message.media_url) |media| {
             try writer.writeAll("&MediaUrl=");
             try urlEncode(writer, media);
+        }
+        if (message.callback_url) |cb| {
+            try writer.writeAll("&StatusCallback=");
+            try urlEncode(writer, cb);
+        }
+        if (message.validity_period) |vp| {
+            try writer.print("&ValidityPeriod={d}", .{vp});
         }
 
         return aw.toOwnedSlice();
@@ -363,10 +373,12 @@ pub const TwilioDriver = struct {
         const api_url = std.fmt.bufPrint(&url_buf, "https://api.twilio.com/2010-04-01/Accounts/{s}/Balance.json", .{account_sid}) catch return null;
 
         var credentials_buf: [256]u8 = undefined;
+        defer std.crypto.secureZero(u8, &credentials_buf);
         const credentials = std.fmt.bufPrint(&credentials_buf, "{s}:{s}", .{ account_sid, auth_token }) catch return null;
 
         const encoder = std.base64.standard.Encoder;
         var encoded_buf: [512]u8 = undefined;
+        defer std.crypto.secureZero(u8, &encoded_buf);
         const encoded = encoder.encode(&encoded_buf, credentials);
 
         var auth_buf: [600]u8 = undefined;

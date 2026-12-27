@@ -146,7 +146,7 @@ pub const EmailDriver = struct {
 
     pub const VTable = struct {
         send: *const fn (ptr: *anyopaque, message: EmailMessage) NotificationResult,
-        sendBatch: *const fn (ptr: *anyopaque, messages: []const EmailMessage) []NotificationResult,
+        sendBatch: *const fn (ptr: *anyopaque, messages: []const EmailMessage) std.mem.Allocator.Error![]NotificationResult,
         deinit: *const fn (ptr: *anyopaque) void,
         getDriverName: *const fn () []const u8,
     };
@@ -155,7 +155,7 @@ pub const EmailDriver = struct {
         return self.vtable.send(self.ptr, message);
     }
 
-    pub fn sendBatch(self: *EmailDriver, messages: []const EmailMessage) []NotificationResult {
+    pub fn sendBatch(self: *EmailDriver, messages: []const EmailMessage) std.mem.Allocator.Error![]NotificationResult {
         return self.vtable.sendBatch(self.ptr, messages);
     }
 
@@ -193,12 +193,7 @@ pub const SendGridDriver = struct {
     }
 
     fn storeOwnedString(self: *Self, s: []const u8) ?[]const u8 {
-        const duped = self.allocator.dupe(u8, s) catch return null;
-        self.owned_strings.append(self.allocator, duped) catch {
-            self.allocator.free(duped);
-            return null;
-        };
-        return duped;
+        return notifications.storeBoundedString(self.allocator, &self.owned_strings, s);
     }
 
     pub fn driver(self: *Self) EmailDriver {
@@ -225,9 +220,13 @@ pub const SendGridDriver = struct {
         const api_key = self.config.api_key orelse {
             return NotificationResult.err("sendgrid", "API key not configured");
         };
+        if (!notifications.isValidHeaderValue(api_key)) {
+            return NotificationResult.err("sendgrid", "Invalid API key");
+        }
 
         // Prepare authorization header
         var auth_buf: [512]u8 = undefined;
+        defer std.crypto.secureZero(u8, &auth_buf);
         const auth_header = std.fmt.bufPrint(&auth_buf, "Bearer {s}", .{api_key}) catch {
             return NotificationResult.err("sendgrid", "Failed to build auth header");
         };
@@ -253,6 +252,11 @@ pub const SendGridDriver = struct {
     }
 
     fn buildSendGridPayload(allocator: std.mem.Allocator, message: EmailMessage) ![]u8 {
+        if (message.to.len == 0) return error.NoRecipients;
+        if (message.text == null and message.html == null and message.template_id == null) {
+            return error.NoContent;
+        }
+
         // Build SendGrid v3 API JSON payload
         var aw: std.Io.Writer.Allocating = .init(allocator);
         errdefer aw.deinit();
@@ -276,28 +280,63 @@ pub const SendGridDriver = struct {
         }
         try writer.writeAll("]");
 
-        // CC
+        // CC (omit empty array)
         if (message.cc) |cc_list| {
-            try writer.writeAll(",\"cc\":[");
-            for (cc_list, 0..) |cc, i| {
-                if (i > 0) try writer.writeAll(",");
-                try writer.writeAll("{\"email\":\"");
-                try writeJsonEscaped(writer, cc.address);
-                try writer.writeAll("\"}");
+            if (cc_list.len > 0) {
+                try writer.writeAll(",\"cc\":[");
+                for (cc_list, 0..) |cc, i| {
+                    if (i > 0) try writer.writeAll(",");
+                    try writer.writeAll("{\"email\":\"");
+                    try writeJsonEscaped(writer, cc.address);
+                    try writer.writeAll("\"");
+                    if (cc.name) |name| {
+                        try writer.writeAll(",\"name\":\"");
+                        try writeJsonEscaped(writer, name);
+                        try writer.writeAll("\"");
+                    }
+                    try writer.writeAll("}");
+                }
+                try writer.writeAll("]");
             }
-            try writer.writeAll("]");
         }
 
-        // BCC
+        // BCC (omit empty array)
         if (message.bcc) |bcc_list| {
-            try writer.writeAll(",\"bcc\":[");
-            for (bcc_list, 0..) |bcc, i| {
-                if (i > 0) try writer.writeAll(",");
-                try writer.writeAll("{\"email\":\"");
-                try writeJsonEscaped(writer, bcc.address);
-                try writer.writeAll("\"}");
+            if (bcc_list.len > 0) {
+                try writer.writeAll(",\"bcc\":[");
+                for (bcc_list, 0..) |bcc, i| {
+                    if (i > 0) try writer.writeAll(",");
+                    try writer.writeAll("{\"email\":\"");
+                    try writeJsonEscaped(writer, bcc.address);
+                    try writer.writeAll("\"");
+                    if (bcc.name) |name| {
+                        try writer.writeAll(",\"name\":\"");
+                        try writeJsonEscaped(writer, name);
+                        try writer.writeAll("\"");
+                    }
+                    try writer.writeAll("}");
+                }
+                try writer.writeAll("]");
             }
-            try writer.writeAll("]");
+        }
+
+        // Dynamic template data
+        if (message.template_data) |tpl_data| {
+            if (tpl_data.count() > 0) {
+                try writer.writeAll(",\"dynamic_template_data\":{");
+                var it = tpl_data.iterator();
+                var first = true;
+                while (it.next()) |entry| {
+                    if (!first) try writer.writeAll(",");
+                    first = false;
+                    try writer.writeAll("\"");
+                    try writeJsonEscaped(writer, entry.key_ptr.*);
+                    try writer.writeAll("\":\"");
+                    try writeJsonEscaped(writer, entry.value_ptr.*);
+                    try writer.writeAll("\"");
+                }
+                try writer.writeAll("}");
+            }
         }
 
         try writer.writeAll("}],\"from\":{\"email\":\"");
@@ -308,25 +347,104 @@ pub const SendGridDriver = struct {
             try writeJsonEscaped(writer, name);
             try writer.writeAll("\"");
         }
-        try writer.writeAll("},\"subject\":\"");
+        try writer.writeAll("}");
+
+        if (message.reply_to) |rt| {
+            try writer.writeAll(",\"reply_to\":{\"email\":\"");
+            try writeJsonEscaped(writer, rt.address);
+            try writer.writeAll("\"");
+            if (rt.name) |name| {
+                try writer.writeAll(",\"name\":\"");
+                try writeJsonEscaped(writer, name);
+                try writer.writeAll("\"");
+            }
+            try writer.writeAll("}");
+        }
+
+        try writer.writeAll(",\"subject\":\"");
         try writeJsonEscaped(writer, message.subject);
-        try writer.writeAll("\",\"content\":[");
+        try writer.writeAll("\"");
 
-        var has_content = false;
-        if (message.text) |text| {
-            try writer.writeAll("{\"type\":\"text/plain\",\"value\":\"");
-            try writeJsonEscaped(writer, text);
-            try writer.writeAll("\"}");
-            has_content = true;
-        }
-        if (message.html) |html| {
-            if (has_content) try writer.writeAll(",");
-            try writer.writeAll("{\"type\":\"text/html\",\"value\":\"");
-            try writeJsonEscaped(writer, html);
-            try writer.writeAll("\"}");
+        if (message.template_id) |tid| {
+            try writer.writeAll(",\"template_id\":\"");
+            try writeJsonEscaped(writer, tid);
+            try writer.writeAll("\"");
         }
 
-        try writer.writeAll("]}");
+        if (message.text != null or message.html != null) {
+            try writer.writeAll(",\"content\":[");
+            var has_content = false;
+            if (message.text) |text| {
+                try writer.writeAll("{\"type\":\"text/plain\",\"value\":\"");
+                try writeJsonEscaped(writer, text);
+                try writer.writeAll("\"}");
+                has_content = true;
+            }
+            if (message.html) |html| {
+                if (has_content) try writer.writeAll(",");
+                try writer.writeAll("{\"type\":\"text/html\",\"value\":\"");
+                try writeJsonEscaped(writer, html);
+                try writer.writeAll("\"}");
+            }
+            try writer.writeAll("]");
+        }
+
+        if (message.headers) |hdrs| {
+            if (hdrs.count() > 0) {
+                try writer.writeAll(",\"headers\":{");
+                var it = hdrs.iterator();
+                var first = true;
+                while (it.next()) |entry| {
+                    if (!notifications.isValidHeaderName(entry.key_ptr.*) or !notifications.isValidHeaderValue(entry.value_ptr.*)) {
+                        return error.InvalidHeaderValue;
+                    }
+                    if (!first) try writer.writeAll(",");
+                    first = false;
+                    try writer.writeAll("\"");
+                    try writeJsonEscaped(writer, entry.key_ptr.*);
+                    try writer.writeAll("\":\"");
+                    try writeJsonEscaped(writer, entry.value_ptr.*);
+                    try writer.writeAll("\"");
+                }
+                try writer.writeAll("}");
+            }
+        }
+
+        if (message.attachments) |atts| {
+            if (atts.len > 0) {
+                try writer.writeAll(",\"attachments\":[");
+                for (atts, 0..) |att, i| {
+                    if (i > 0) try writer.writeAll(",");
+                    const enc_len = std.base64.standard.Encoder.calcSize(att.content.len);
+                    const b64 = try allocator.alloc(u8, enc_len);
+                    defer allocator.free(b64);
+                    _ = std.base64.standard.Encoder.encode(b64, att.content);
+                    try writer.writeAll("{\"content\":\"");
+                    try writer.writeAll(b64);
+                    try writer.writeAll("\",\"filename\":\"");
+                    try writeJsonEscaped(writer, att.filename);
+                    try writer.writeAll("\",\"type\":\"");
+                    try writeJsonEscaped(writer, att.content_type);
+                    try writer.writeAll("\"}");
+                }
+                try writer.writeAll("]");
+            }
+        }
+
+        if (message.tags) |tags| {
+            if (tags.len > 0) {
+                try writer.writeAll(",\"categories\":[");
+                for (tags, 0..) |tag, i| {
+                    if (i > 0) try writer.writeAll(",");
+                    try writer.writeAll("\"");
+                    try writeJsonEscaped(writer, tag);
+                    try writer.writeAll("\"");
+                }
+                try writer.writeAll("]");
+            }
+        }
+
+        try writer.writeAll("}");
 
         return aw.toOwnedSlice();
     }
@@ -352,11 +470,9 @@ pub const SendGridDriver = struct {
         }
     }
 
-    fn sendBatch(ptr: *anyopaque, messages: []const EmailMessage) []NotificationResult {
+    fn sendBatch(ptr: *anyopaque, messages: []const EmailMessage) std.mem.Allocator.Error![]NotificationResult {
         const self: *Self = @ptrCast(@alignCast(ptr));
-        var results = self.allocator.alloc(NotificationResult, messages.len) catch {
-            return &[_]NotificationResult{};
-        };
+        const results = try self.allocator.alloc(NotificationResult, messages.len);
 
         for (messages, 0..) |msg, i| {
             results[i] = send(ptr, msg);
@@ -417,11 +533,9 @@ pub const MailgunDriver = struct {
         return NotificationResult.err("mailgun", "Mailgun driver not implemented");
     }
 
-    fn sendBatch(ptr: *anyopaque, messages: []const EmailMessage) []NotificationResult {
+    fn sendBatch(ptr: *anyopaque, messages: []const EmailMessage) std.mem.Allocator.Error![]NotificationResult {
         const self: *Self = @ptrCast(@alignCast(ptr));
-        var results = self.allocator.alloc(NotificationResult, messages.len) catch {
-            return &[_]NotificationResult{};
-        };
+        const results = try self.allocator.alloc(NotificationResult, messages.len);
 
         for (messages, 0..) |msg, i| {
             results[i] = send(ptr, msg);
@@ -478,11 +592,9 @@ pub const SesDriver = struct {
         return NotificationResult.err("ses", "AWS SES driver not implemented");
     }
 
-    fn sendBatch(ptr: *anyopaque, messages: []const EmailMessage) []NotificationResult {
+    fn sendBatch(ptr: *anyopaque, messages: []const EmailMessage) std.mem.Allocator.Error![]NotificationResult {
         const self: *Self = @ptrCast(@alignCast(ptr));
-        var results = self.allocator.alloc(NotificationResult, messages.len) catch {
-            return &[_]NotificationResult{};
-        };
+        const results = try self.allocator.alloc(NotificationResult, messages.len);
 
         for (messages, 0..) |msg, i| {
             results[i] = send(ptr, msg);
@@ -539,11 +651,9 @@ pub const SmtpDriver = struct {
         return NotificationResult.err("smtp", "SMTP driver not implemented");
     }
 
-    fn sendBatch(ptr: *anyopaque, messages: []const EmailMessage) []NotificationResult {
+    fn sendBatch(ptr: *anyopaque, messages: []const EmailMessage) std.mem.Allocator.Error![]NotificationResult {
         const self: *Self = @ptrCast(@alignCast(ptr));
-        var results = self.allocator.alloc(NotificationResult, messages.len) catch {
-            return &[_]NotificationResult{};
-        };
+        const results = try self.allocator.alloc(NotificationResult, messages.len);
 
         for (messages, 0..) |msg, i| {
             results[i] = send(ptr, msg);
@@ -600,11 +710,9 @@ pub const PostmarkDriver = struct {
         return NotificationResult.err("postmark", "Postmark driver not implemented");
     }
 
-    fn sendBatch(ptr: *anyopaque, messages: []const EmailMessage) []NotificationResult {
+    fn sendBatch(ptr: *anyopaque, messages: []const EmailMessage) std.mem.Allocator.Error![]NotificationResult {
         const self: *Self = @ptrCast(@alignCast(ptr));
-        var results = self.allocator.alloc(NotificationResult, messages.len) catch {
-            return &[_]NotificationResult{};
-        };
+        const results = try self.allocator.alloc(NotificationResult, messages.len);
 
         for (messages, 0..) |msg, i| {
             results[i] = send(ptr, msg);
@@ -661,11 +769,9 @@ pub const ResendDriver = struct {
         return NotificationResult.err("resend", "Resend driver not implemented");
     }
 
-    fn sendBatch(ptr: *anyopaque, messages: []const EmailMessage) []NotificationResult {
+    fn sendBatch(ptr: *anyopaque, messages: []const EmailMessage) std.mem.Allocator.Error![]NotificationResult {
         const self: *Self = @ptrCast(@alignCast(ptr));
-        var results = self.allocator.alloc(NotificationResult, messages.len) catch {
-            return &[_]NotificationResult{};
-        };
+        const results = try self.allocator.alloc(NotificationResult, messages.len);
 
         for (messages, 0..) |msg, i| {
             results[i] = send(ptr, msg);
@@ -720,11 +826,9 @@ pub const MemoryDriver = struct {
         return NotificationResult.ok("memory", "mem_msg_12345");
     }
 
-    fn sendBatch(ptr: *anyopaque, messages: []const EmailMessage) []NotificationResult {
+    fn sendBatch(ptr: *anyopaque, messages: []const EmailMessage) std.mem.Allocator.Error![]NotificationResult {
         const self: *Self = @ptrCast(@alignCast(ptr));
-        var results = self.allocator.alloc(NotificationResult, messages.len) catch {
-            return &[_]NotificationResult{};
-        };
+        const results = try self.allocator.alloc(NotificationResult, messages.len);
 
         for (messages, 0..) |msg, i| {
             results[i] = send(ptr, msg);
