@@ -789,11 +789,22 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     if (isTestMode && life(this).destroyed) return this;
     const state = readers.get(this);
     state.demand = true;
-    if (state.flowing !== true) {
+    const shouldEmitResume = state.flowing !== true;
+    if (shouldEmitResume) {
       state.flowing = true;
-      tick(() => this.emit('resume'));
     }
-    scheduleRead(this);
+    if (!state.scheduled) {
+      state.scheduled = true;
+      tick(() => {
+        state.scheduled = false;
+        if (shouldEmitResume && !life(this).destroyed) this.emit('resume');
+        pumpRead(this);
+      });
+    } else if (shouldEmitResume) {
+      tick(() => {
+        if (!life(this).destroyed) this.emit('resume');
+      });
+    }
     return this;
   };
   Readable.prototype.isPaused = function() {

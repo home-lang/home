@@ -536,11 +536,16 @@ const install_glue =
     \\      var special = /^(https?|wss?|ftp|file):$/.test(this._protocol);
     \\      if (!special) return "null";
     \\      if (this._protocol === "file:") return "null";
-    \\      return this._protocol + "//" + this.host;
+    \\      return this._protocol + "//" + this._hostname + (this._port ? ":" + this._port : "");
     \\    }
     \\    get href() {
     \\      var auth = this._username ? (this._username + (this._password ? ":" + this._password : "") + "@") : "";
-    \\      return this._protocol + "//" + auth + this.host + this._pathname + this.search + this.hash;
+    \\      var host = this._hostname + (this._port ? ":" + this._port : "");
+    \\      var s = this._searchParams.toString();
+    \\      var search = s ? "?" + s : "";
+    \\      var h = this._hash;
+    \\      var hash = h && h.charAt(0) !== "#" ? "#" + h : h;
+    \\      return this._protocol + "//" + auth + host + this._pathname + search + hash;
     \\    }
     \\    set href(v) { var u = new URL(String(v)); Object.assign(this, { _protocol: u._protocol, _username: u._username, _password: u._password, _hostname: u._hostname, _port: u._port, _pathname: u._pathname, _hash: u._hash, _searchParams: u._searchParams }); }
     \\    toString() { return this.href; }
