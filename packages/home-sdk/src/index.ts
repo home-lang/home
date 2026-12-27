@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
-import { dirname, join, resolve } from 'node:path'
+import { homedir } from 'node:os'
+import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 export type HomeCompilerTarget =
@@ -98,14 +99,34 @@ export function aotRuntimeArchiveName(target: AotRuntimeTarget): string {
   return `libhome-aot-rt-${target}.tar.gz`
 }
 
+const COMPILER_TARGET_TO_ZIG_TRIPLE: Record<HomeCompilerTarget, string> = {
+  'linux-x64': 'x86_64-linux-gnu',
+  'linux-arm64': 'aarch64-linux-gnu',
+  'darwin-x64': 'x86_64-macos',
+  'darwin-arm64': 'aarch64-macos',
+  'windows-x64': 'x86_64-windows-msvc',
+  'windows-arm64': 'aarch64-windows-msvc',
+}
+
 export function compileAot(
   entrypoint: string,
   options: { outfile?: string, target?: HomeCompilerTarget, trim?: boolean, binaryPath?: string, cwd?: string } = {},
 ): RunHomeResult {
-  const args = ['compile', entrypoint]
+  const args = ['compile']
   if (options.outfile) args.push('-o', options.outfile)
-  if (options.target) args.push('--target', options.target)
-  if (options.trim !== false) args.push('--trim')
+  if (options.target) {
+    const zigTriple = COMPILER_TARGET_TO_ZIG_TRIPLE[options.target]
+    if (!zigTriple) {
+      throw new Error(`Unsupported Home compiler target: ${String(options.target)}`)
+    }
+    args.push('--target', zigTriple)
+  }
+  if (options.trim === false) {
+    args.push('--trim=off')
+  } else {
+    args.push('--trim')
+  }
+  args.push('--', entrypoint)
   return runHome(args, { binaryPath: options.binaryPath, cwd: options.cwd })
 }
 
@@ -136,15 +157,40 @@ export function verifyReleaseManifest(manifest: ReleaseManifest): void {
   }
 
   const compilerTargets = new Set<string>()
+  const aotRuntimeTargets = new Set<string>()
+  const seenKeys = new Set<string>()
   for (const artifact of manifest.artifacts) {
+    if (
+      typeof artifact.filename !== 'string'
+      || !artifact.filename
+      || artifact.filename === '.'
+      || artifact.filename === '..'
+      || artifact.filename.includes('/')
+      || artifact.filename.includes('\\')
+      || artifact.filename.includes('\0')
+      || artifact.filename.includes('..')
+      || basename(artifact.filename) !== artifact.filename
+    ) {
+      throw new Error(`Invalid artifact filename in release manifest: ${String(artifact.filename)}`)
+    }
+    if (artifact.kind !== 'compiler' && artifact.kind !== 'aot-rt') {
+      throw new Error(`Unknown artifact kind in release manifest: ${String(artifact.kind)}`)
+    }
+    const key = `${artifact.kind}:${artifact.target}`
+    if (seenKeys.has(key)) {
+      throw new Error(`Duplicate artifact entry in release manifest: ${key}`)
+    }
+    seenKeys.add(key)
     if (!/^[0-9a-f]{64}$/i.test(artifact.sha256)) {
       throw new Error(`Invalid sha256 digest for ${artifact.filename}`)
     }
-    if (typeof artifact.size !== 'number' || artifact.size <= 0) {
+    if (typeof artifact.size !== 'number' || !Number.isFinite(artifact.size) || artifact.size <= 0) {
       throw new Error(`Invalid artifact size for ${artifact.filename}`)
     }
     if (artifact.kind === 'compiler') {
       compilerTargets.add(artifact.target)
+    } else {
+      aotRuntimeTargets.add(artifact.target)
     }
   }
 
@@ -153,15 +199,33 @@ export function verifyReleaseManifest(manifest: ReleaseManifest): void {
       throw new Error(`Release manifest is missing required compiler target: ${target}`)
     }
   }
+  if (aotRuntimeTargets.size > 0) {
+    for (const target of REQUIRED_AOT_RUNTIME_TARGETS) {
+      if (!aotRuntimeTargets.has(target)) {
+        throw new Error(`Release manifest is missing required AOT runtime target: ${target}`)
+      }
+    }
+  }
+}
+
+function getUserHomeDir(): string | undefined {
+  return process.env.HOME || process.env.USERPROFILE || homedir() || undefined
 }
 
 export function resolveHomeBinary(options: { binaryPath?: string } = {}): string {
+  if (options.binaryPath !== undefined) {
+    if (!options.binaryPath || !existsSync(options.binaryPath)) {
+      throw new Error(`Explicit Home binaryPath does not exist: ${String(options.binaryPath)}`)
+    }
+    return options.binaryPath
+  }
+
   const ext = process.platform === 'win32' ? '.exe' : ''
+  const userHome = getUserHomeDir()
   const candidates = [
-    options.binaryPath,
     process.env.HOME_BIN_PATH,
     process.env.HOME_BIN_DIR ? join(process.env.HOME_BIN_DIR, `home${ext}`) : undefined,
-    process.env.HOME ? join(process.env.HOME, '.home', 'bin', `home${ext}`) : undefined,
+    userHome ? join(userHome, '.home', 'bin', `home${ext}`) : undefined,
     join(PACKAGE_ROOT, 'bin', `home-native${ext}`),
   ].filter((value): value is string => Boolean(value))
 
@@ -212,12 +276,19 @@ export interface EditConfigSourceResult {
 }
 
 export function resolveHomeTscBinary(options: { binaryPath?: string } = {}): { bin: string, prefixArgs: string[] } {
+  if (options.binaryPath !== undefined) {
+    if (!options.binaryPath || !existsSync(options.binaryPath)) {
+      throw new Error(`Explicit Home tsc binaryPath does not exist: ${String(options.binaryPath)}`)
+    }
+    return { bin: options.binaryPath, prefixArgs: [] }
+  }
+
   const ext = process.platform === 'win32' ? '.exe' : ''
+  const userHome = getUserHomeDir()
   const tscCandidates = [
-    options.binaryPath,
     process.env.HOME_TSC_BIN_PATH,
     process.env.HOME_BIN_DIR ? join(process.env.HOME_BIN_DIR, `home-tsc${ext}`) : undefined,
-    process.env.HOME ? join(process.env.HOME, '.home', 'bin', `home-tsc${ext}`) : undefined,
+    userHome ? join(userHome, '.home', 'bin', `home-tsc${ext}`) : undefined,
   ].filter((value): value is string => Boolean(value))
 
   for (const candidate of tscCandidates) {
@@ -244,6 +315,8 @@ export function editConfigSource(options: EditConfigSourceOptions): EditConfigSo
   const result = spawnSync(bin, [...prefixArgs, '--edit-config-source'], {
     input: payload,
     encoding: 'utf8',
+    timeout: 30_000,
+    maxBuffer: 32 * 1024 * 1024,
   })
   if (result.error) {
     throw result.error
@@ -252,7 +325,14 @@ export function editConfigSource(options: EditConfigSourceOptions): EditConfigSo
   if (!stdout) {
     throw new Error(`Native config editor returned no output (exit ${result.status ?? 1}): ${result.stderr ?? ''}`)
   }
-  const parsed = JSON.parse(stdout) as { ok: boolean, source?: string, error?: string }
+  let parsed: { ok: boolean, source?: string, error?: string }
+  try {
+    parsed = JSON.parse(stdout) as { ok: boolean, source?: string, error?: string }
+  } catch (err) {
+    throw new Error(
+      `Native config editor returned invalid JSON (exit ${result.status ?? 1}): ${err instanceof Error ? err.message : String(err)}; stderr=${result.stderr ?? ''}`,
+    )
+  }
   if (!parsed.ok || typeof parsed.source !== 'string') {
     throw new Error(`Config source edit failed: ${parsed.error ?? `exit ${result.status ?? 1}`}`)
   }
