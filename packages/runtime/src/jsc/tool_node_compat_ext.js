@@ -12990,7 +12990,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         typeof s.read === 'function' ||
         typeof s.destroy === 'function' ||
         typeof s.end === 'function' ||
-        typeof s.resume === 'function'
+        typeof s.resume === 'function' ||
+        Boolean(s._readableState || s._writableState)
       );
     }
 
@@ -13078,10 +13079,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       return new Promise((resolve, reject) => {
         let settled = false;
-        let ended = Boolean(s.readableEnded);
-        let finished = Boolean(s.writableFinished);
-        const wantR = opts.readable !== false && ('readable' in s || 'readableEnded' in s);
-        const wantW = opts.writable !== false && ('writable' in s || 'writableFinished' in s);
+        let ended = Boolean(s.readableEnded || (s._readableState && s._readableState.endEmitted));
+        let finished = Boolean(s.writableFinished || (s._writableState && s._writableState.finished));
+        const wantR = opts.readable !== false && ('readable' in s || 'readableEnded' in s || Boolean(s._readableState));
+        const wantW = opts.writable !== false && ('writable' in s || 'writableFinished' in s || Boolean(s._writableState));
         const cleanup = () => {
           s.removeListener('end', onEnd);
           s.removeListener('finish', onFinish);
@@ -13104,6 +13105,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const onFinish = () => { finished = true; checkDone(); };
         const onError = (err) => { if (opts.error !== false) settle(err || nodeErr('ERR_STREAM_DESTROYED', 'Stream failed')); };
         const onClose = () => {
+          const stateErrored = Boolean(
+            (wantW && s._writableState && s._writableState.errored)
+            || (wantR && s._readableState && s._readableState.errored)
+          );
+          if (stateErrored) {
+            settle(opts.error === false ? undefined : nodeErr('ERR_STREAM_PREMATURE_CLOSE', 'Premature close'));
+            return;
+          }
           if ((!wantR || ended) && (!wantW || finished)) settle();
           else settle(nodeErr('ERR_STREAM_PREMATURE_CLOSE', 'Premature close'));
         };
@@ -26227,6 +26236,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             'DEP0194'
           );
         }
+        if (this.destroyed || this.closed || !this.session || this.session.destroyed) {
+          throw nodeErr('ERR_HTTP2_INVALID_STREAM', 'The stream has been destroyed');
+        }
         if (opts && typeof opts === 'object') {
           if (opts.weight !== undefined && typeof opts.weight !== 'number') {
             throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.weight" property must be of type number.', TypeError);
@@ -26261,7 +26273,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof cb !== 'function') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
         }
-        if (!this.pushAllowed) {
+        if (!this.pushAllowed || !this.session || this.session.destroyed) {
           throw nodeErr('ERR_HTTP2_PUSH_DISABLED', 'HTTP/2 client has disabled push streams');
         }
         if (this.closed || this.destroyed || !this.session || this.session.destroyed || this.session.closed) {
@@ -26304,6 +26316,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return super.emit(ev, ...args);
       }
       get state() {
+        if (this.destroyed || !this.session || this.session.destroyed) return {};
         return {
           localWindowSize: this.localWindowSize,
           remoteWindowSize: this.remoteWindowSize,
@@ -26579,7 +26592,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return false;
         }
         if (this.destroyed || this.closed) {
-          if (typeof cb === 'function') queueMicrotask(() => cb(nodeErr('ERR_HTTP2_INVALID_STREAM', 'Stream is closed')));
+          if (typeof cb === 'function') queueMicrotask(() => cb(nodeErr('ERR_STREAM_WRITE_AFTER_END', 'write after end')));
           return false;
         }
         const isClient = this.session && this.session.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_CLIENT;
@@ -27686,6 +27699,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return stream;
       }
       get state() {
+        if (this.destroyed) return {};
         return {
           effectiveLocalWindowSize: this._effectiveLocalWindowSize,
           effectiveRecvDataLength: 0,
@@ -27948,6 +27962,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           s._wasOpenAtSessionClose = !s.closed && !s.destroyed;
           s.closed = true;
           s.destroyed = true;
+          s.session = undefined;
         }
         recordH2PerfEntry('Http2Session', this._startTime, {
           type: this.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_CLIENT ? 'client' : 'server',
@@ -28089,8 +28104,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               if (hasCompatListeners) {
                 const req = new this._Http2ServerRequest(stream, headers);
                 const res = new this._Http2ServerResponse(stream);
-                if (isConnect && this.listenerCount('connect') > 0) {
-                  this.emit('connect', req, res);
+                if (isConnect) {
+                  if (this.listenerCount('connect') > 0) {
+                    this.emit('connect', req, res);
+                  } else {
+                    res.statusCode = 405;
+                    res.end();
+                  }
                   return;
                 }
                 const expectHdr = headers && headers.expect !== undefined ? String(headers.expect) : undefined;
@@ -34596,11 +34616,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     for (const fnName of ['createCipheriv', 'createDecipheriv']) {
       if (typeof cr[fnName] === 'function') {
         const origFn = cr[fnName].bind(cr);
-        cr[fnName] = function(...args) {
+        const wrappedCipherFactory = function(...args) {
           const inst = origFn(...args);
           if (inst && typeof inst.update === 'function') {
             const origUpdate = inst.update.bind(inst);
-            inst.update = function(...uArgs) {
+            inst.update = function update(...uArgs) {
               try {
                 return origUpdate(...uArgs);
               } catch (err) {
@@ -34613,7 +34633,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }
           if (inst && typeof inst.final === 'function') {
             const origFinal = inst.final.bind(inst);
-            inst.final = function(...fArgs) {
+            inst.final = function final(...fArgs) {
               try {
                 return origFinal(...fArgs);
               } catch (err) {
@@ -34626,6 +34646,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }
           return inst;
         };
+        try { Object.defineProperty(wrappedCipherFactory, 'name', { value: fnName, configurable: true }); } catch {}
+        cr[fnName] = wrappedCipherFactory;
       }
     }
   }
