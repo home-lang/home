@@ -1808,14 +1808,23 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   }
 
   // ---- 5. Web CompressionStream/DecompressionStream, stream/web, _stream_*, stream/iter ----
-  if (typeof globalThis.CompressionStream !== 'function' && builtins.zlib && typeof globalThis.TransformStream === 'function') {
+  if (builtins.zlib && typeof globalThis.TransformStream === 'function') {
     const FORMATS = {
       gzip: [() => builtins.zlib.gzipSync, () => builtins.zlib.gunzipSync],
       deflate: [() => builtins.zlib.deflateSync, () => builtins.zlib.inflateSync],
       'deflate-raw': [() => builtins.zlib.deflateRawSync, () => builtins.zlib.inflateRawSync],
       brotli: [() => builtins.zlib.brotliCompressSync, () => builtins.zlib.brotliDecompressSync],
+      zstd: [() => builtins.zlib.zstdCompressSync, () => builtins.zlib.zstdDecompressSync],
     };
-    globalThis.CompressionStream = class CompressionStream extends globalThis.TransformStream {
+    const compState = new WeakMap();
+    const decompState = new WeakMap();
+    const toStreamChunkBuf = (chunk) => {
+      if (Buffer.isBuffer(chunk)) return chunk;
+      if (ArrayBuffer.isView(chunk)) return Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+      if (chunk instanceof ArrayBuffer) return Buffer.from(chunk);
+      return Buffer.from(String(chunk), 'utf8');
+    };
+    globalThis.CompressionStream = class CompressionStream {
       constructor(format) {
         const key = String(format);
         const entry = Object.prototype.hasOwnProperty.call(FORMATS, key) ? FORMATS[key] : null;
@@ -1823,16 +1832,30 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           throw nodeErr('ERR_INVALID_ARG_VALUE', `Failed to construct 'CompressionStream': 1st argument '${key}' is not a valid enum value of type CompressionFormat.`, TypeError);
         }
         const chunks = [];
-        super({
-          transform(chunk) { chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)); },
+        const ts = new globalThis.TransformStream({
+          transform(chunk) { chunks.push(toStreamChunkBuf(chunk)); },
           flush(controller) {
             const out = entry[0]()(Buffer.concat(chunks));
             controller.enqueue(new Uint8Array(out.buffer, out.byteOffset, out.byteLength));
           },
         });
+        compState.set(this, ts);
+      }
+      get readable() {
+        const ts = compState.get(this);
+        if (!ts) throw nodeErr('ERR_INVALID_THIS', 'Value of "this" must be of type CompressionStream', TypeError);
+        return ts.readable;
+      }
+      get writable() {
+        const ts = compState.get(this);
+        if (!ts) throw nodeErr('ERR_INVALID_THIS', 'Value of "this" must be of type CompressionStream', TypeError);
+        return ts.writable;
       }
     };
-    globalThis.DecompressionStream = class DecompressionStream extends globalThis.TransformStream {
+    Object.defineProperty(globalThis.CompressionStream.prototype, Symbol.toStringTag, {
+      value: 'CompressionStream', configurable: true,
+    });
+    globalThis.DecompressionStream = class DecompressionStream {
       constructor(format) {
         const key = String(format);
         const entry = Object.prototype.hasOwnProperty.call(FORMATS, key) ? FORMATS[key] : null;
@@ -1840,15 +1863,29 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           throw nodeErr('ERR_INVALID_ARG_VALUE', `Failed to construct 'DecompressionStream': 1st argument '${key}' is not a valid enum value of type CompressionFormat.`, TypeError);
         }
         const chunks = [];
-        super({
-          transform(chunk) { chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)); },
+        const ts = new globalThis.TransformStream({
+          transform(chunk) { chunks.push(toStreamChunkBuf(chunk)); },
           flush(controller) {
             const out = entry[1]()(Buffer.concat(chunks));
             controller.enqueue(new Uint8Array(out.buffer, out.byteOffset, out.byteLength));
           },
         });
+        decompState.set(this, ts);
+      }
+      get readable() {
+        const ts = decompState.get(this);
+        if (!ts) throw nodeErr('ERR_INVALID_THIS', 'Value of "this" must be of type DecompressionStream', TypeError);
+        return ts.readable;
+      }
+      get writable() {
+        const ts = decompState.get(this);
+        if (!ts) throw nodeErr('ERR_INVALID_THIS', 'Value of "this" must be of type DecompressionStream', TypeError);
+        return ts.writable;
       }
     };
+    Object.defineProperty(globalThis.DecompressionStream.prototype, Symbol.toStringTag, {
+      value: 'DecompressionStream', configurable: true,
+    });
   }
 
   const streamWeb = {
@@ -19436,7 +19473,31 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         throw nodeErr('ERR_INVALID_THIS', `Can only call URLSearchParams.${methodName} on instances of URLSearchParams`, TypeError);
       }
     };
-    const toWebString = (v) => `${v}`;
+    const toWebString = (v) => {
+      const s = `${v}`;
+      let out = null;
+      for (let i = 0; i < s.length; i++) {
+        const c = s.charCodeAt(i);
+        if (c >= 0xd800 && c <= 0xdbff) {
+          if (i + 1 < s.length) {
+            const n = s.charCodeAt(i + 1);
+            if (n >= 0xdc00 && n <= 0xdfff) {
+              if (out !== null) out += s[i] + s[i + 1];
+              i++;
+              continue;
+            }
+          }
+          if (out === null) out = s.slice(0, i);
+          out += '\ufffd';
+        } else if (c >= 0xdc00 && c <= 0xdfff) {
+          if (out === null) out = s.slice(0, i);
+          out += '\ufffd';
+        } else if (out !== null) {
+          out += s[i];
+        }
+      }
+      return out === null ? s : out;
+    };
     const iterInnerMap = new WeakMap();
     const baseIterProto = Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]()));
     const uspIteratorProto = Object.create(baseIterProto, {
