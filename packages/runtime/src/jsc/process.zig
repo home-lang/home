@@ -416,6 +416,36 @@ const install_glue =
     \\  }
     \\  hrtime.bigint = function() { return nowNs(); };
     \\  var unhandledWarnSeq = 0;
+    \\  var unhandledPromises = typeof WeakMap === "function" ? new WeakMap() : null;
+    \\  var unhandledPromiseCount = 0;
+    \\  var origPromiseThen = typeof Promise === "function" && Promise.prototype && Promise.prototype.then;
+    \\  if (origPromiseThen && unhandledPromises) {
+    \\    Promise.prototype.then = function then(onFulfilled, onRejected) {
+    \\      if (unhandledPromiseCount > 0 && typeof onRejected === "function" && unhandledPromises.has(this)) {
+    \\        var entry = unhandledPromises.get(this);
+    \\        unhandledPromises.delete(this);
+    \\        unhandledPromiseCount--;
+    \\        var selfPromise = this;
+    \\        var scheduleHandled = function() {
+    \\          var proc = globalThis.process;
+    \\          if (!proc) return;
+    \\          var handled = false;
+    \\          try { if (typeof proc.emit === "function") handled = proc.emit("rejectionHandled", selfPromise); } catch (ignored) { void ignored; }
+    \\          if (!handled && (entry.mode === "warn" || entry.mode === "warn-with-error-code") && typeof proc.emitWarning === "function") {
+    \\            try {
+    \\              proc.emitWarning(
+    \\                "Promise rejection was handled asynchronously (rejection id: " + entry.seq + ")",
+    \\                "PromiseRejectionHandledWarning"
+    \\              );
+    \\            } catch (ignored) { void ignored; }
+    \\          }
+    \\        };
+    \\        if (typeof queueMicrotask === "function") queueMicrotask(scheduleHandled);
+    \\        else scheduleHandled();
+    \\      }
+    \\      return origPromiseThen.call(this, onFulfilled, onRejected);
+    \\    };
+    \\  }
     \\  function uncaughtTick(error, origin, rejectedPromise) {
     \\    var p = globalThis.process;
     \\    if (origin === undefined) origin = "uncaughtException";
@@ -429,15 +459,21 @@ const install_glue =
     \\          }
     \\        }
     \\      }
-    \\      if (urMode === "none") return;
-    \\      if (urMode !== "strict") {
-    \\        try { if (typeof p.emit === "function" && p.emit("unhandledRejection", error, rejectedPromise)) return; }
-    \\        catch (handlerError) { error = handlerError; origin = "uncaughtException"; }
+    \\      var handledByListener = false;
+    \\      try { if (typeof p.emit === "function") handledByListener = p.emit("unhandledRejection", error, rejectedPromise); }
+    \\      catch (handlerError) { error = handlerError; origin = "uncaughtException"; }
+    \\      if (origin === "unhandledRejection") {
+    \\        unhandledWarnSeq++;
+    \\        if (unhandledPromises && rejectedPromise && (typeof rejectedPromise === "object" || typeof rejectedPromise === "function")) {
+    \\          if (!unhandledPromises.has(rejectedPromise)) unhandledPromiseCount++;
+    \\          unhandledPromises.set(rejectedPromise, { seq: unhandledWarnSeq, mode: urMode });
+    \\        }
+    \\        if (urMode === "none") return;
+    \\        if (handledByListener && urMode !== "strict") return;
     \\      }
     \\      if (origin === "unhandledRejection" && (urMode === "warn" || urMode === "warn-with-error-code")) {
     \\        try {
     \\          if (typeof p.emitWarning === "function") {
-    \\            unhandledWarnSeq++;
     \\            var wtext;
     \\            try { wtext = (error instanceof Error && error.stack) ? String(error.stack) : String(error); } catch (ignored) { wtext = "<unprintable rejection>"; }
     \\            p.emitWarning(wtext, "UnhandledPromiseRejectionWarning");

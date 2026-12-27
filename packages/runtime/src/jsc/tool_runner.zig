@@ -1296,6 +1296,21 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             std.mem.eql(u8, command, "--network-family-autoselection") or
             std.mem.startsWith(u8, command, "--network-family-autoselection-attempt-timeout"))
         {
+            if (std.mem.startsWith(u8, command, "--unhandled-rejections=")) {
+                const val = command["--unhandled-rejections=".len..];
+                if (!std.mem.eql(u8, val, "strict") and
+                    !std.mem.eql(u8, val, "throw") and
+                    !std.mem.eql(u8, val, "warn") and
+                    !std.mem.eql(u8, val, "none") and
+                    !std.mem.eql(u8, val, "warn-with-error-code"))
+                {
+                    const stderr = std.Io.File.stderr();
+                    var err_buf: [256]u8 = undefined;
+                    const err_msg = std.fmt.bufPrint(&err_buf, "Invalid value for --unhandled-rejections: \"{s}\". Must be one of \"strict\", \"throw\", \"warn\", \"none\", \"warn-with-error-code\"\n", .{val}) catch "Invalid value for --unhandled-rejections\n";
+                    stderr.writeStreamingAll(g_io, err_msg) catch {};
+                    std.process.exit(9);
+                }
+            }
             try exec_argv.append(allocator, command);
         } else break;
         command = iterator.next() orelse usage();
