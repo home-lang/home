@@ -147,6 +147,21 @@ pub const CfValue = union(enum) {
                     vars.deinit();
                 }
             },
+            .join => |j| {
+                for (j.values) |item| {
+                    var val = item;
+                    val.deinit(allocator);
+                }
+                allocator.free(j.values);
+            },
+            .cf_if => |i| {
+                var t = i.if_true.*;
+                t.deinit(allocator);
+                allocator.destroy(i.if_true);
+                var f = i.if_false.*;
+                f.deinit(allocator);
+                allocator.destroy(i.if_false);
+            },
             else => {},
         }
     }
@@ -299,20 +314,44 @@ pub const Template = struct {
         self.outputs.deinit();
     }
 
+    fn deinitResource(allocator: Allocator, resource: *Resource) void {
+        var prop_iter = resource.properties.valueIterator();
+        while (prop_iter.next()) |val| {
+            val.deinit(allocator);
+        }
+        resource.properties.deinit();
+        if (resource.metadata) |*meta| {
+            var meta_iter = meta.valueIterator();
+            while (meta_iter.next()) |val| {
+                val.deinit(allocator);
+            }
+            meta.deinit();
+        }
+    }
+
     pub fn addParameter(self: *Template, name: []const u8, param: Parameter) !void {
-        try self.parameters.put(name, param);
+        if (try self.parameters.fetchPut(name, param)) |old| {
+            var old_param = old.value;
+            if (old_param.default) |*def| def.deinit(self.allocator);
+        }
     }
 
     pub fn addCondition(self: *Template, name: []const u8, condition: Condition) !void {
-        try self.conditions.put(name, condition);
+        _ = try self.conditions.fetchPut(name, condition);
     }
 
     pub fn addResource(self: *Template, logical_id: []const u8, resource: Resource) !void {
-        try self.resources.put(logical_id, resource);
+        if (try self.resources.fetchPut(logical_id, resource)) |old| {
+            var old_res = old.value;
+            deinitResource(self.allocator, &old_res);
+        }
     }
 
     pub fn addOutput(self: *Template, name: []const u8, output: Output) !void {
-        try self.outputs.put(name, output);
+        if (try self.outputs.fetchPut(name, output)) |old| {
+            var old_val = old.value.value;
+            old_val.deinit(self.allocator);
+        }
     }
 
     /// Generate JSON representation of the CloudFormation template
@@ -339,6 +378,40 @@ pub const Template = struct {
                 if (!first) try writer.writeAll(",\n");
                 first = false;
                 try self.writeParameter(writer, entry.key_ptr.*, entry.value_ptr.*);
+            }
+            try writer.writeAll("\n  }");
+        }
+
+        // Mappings
+        if (self.mappings.count() > 0) {
+            try writer.writeAll(",\n  \"Mappings\": {\n");
+            var first_top = true;
+            var map_iter = self.mappings.iterator();
+            while (map_iter.next()) |top_entry| {
+                if (!first_top) try writer.writeAll(",\n");
+                first_top = false;
+                try writer.writeAll("    ");
+                try writeJsonString(writer, top_entry.key_ptr.*);
+                try writer.writeAll(": {");
+                var first_mid = true;
+                var mid_iter = top_entry.value_ptr.iterator();
+                while (mid_iter.next()) |mid_entry| {
+                    if (!first_mid) try writer.writeAll(", ");
+                    first_mid = false;
+                    try writeJsonString(writer, mid_entry.key_ptr.*);
+                    try writer.writeAll(": {");
+                    var first_leaf = true;
+                    var leaf_iter = mid_entry.value_ptr.iterator();
+                    while (leaf_iter.next()) |leaf_entry| {
+                        if (!first_leaf) try writer.writeAll(", ");
+                        first_leaf = false;
+                        try writeJsonString(writer, leaf_entry.key_ptr.*);
+                        try writer.writeAll(": ");
+                        try writeJsonString(writer, leaf_entry.value_ptr.*);
+                    }
+                    try writer.writeAll("}");
+                }
+                try writer.writeAll("}");
             }
             try writer.writeAll("\n  }");
         }
@@ -403,6 +476,36 @@ pub const Template = struct {
             try writeValue(writer, def, 6);
         }
 
+        if (param.allowed_values) |vals| {
+            try writer.writeAll(",\n      \"AllowedValues\": [");
+            for (vals, 0..) |v, i| {
+                if (i > 0) try writer.writeAll(", ");
+                try writeJsonString(writer, v);
+            }
+            try writer.writeAll("]");
+        }
+
+        if (param.min_length) |ml| {
+            try writer.print(",\n      \"MinLength\": {d}", .{ml});
+        }
+
+        if (param.max_length) |ml| {
+            try writer.print(",\n      \"MaxLength\": {d}", .{ml});
+        }
+
+        if (param.min_value) |mv| {
+            try writer.print(",\n      \"MinValue\": {d}", .{mv});
+        }
+
+        if (param.max_value) |mv| {
+            try writer.print(",\n      \"MaxValue\": {d}", .{mv});
+        }
+
+        if (param.constraint_description) |cd| {
+            try writer.writeAll(",\n      \"ConstraintDescription\": ");
+            try writeJsonString(writer, cd);
+        }
+
         if (param.no_echo) {
             try writer.writeAll(",\n      \"NoEcho\": true");
         }
@@ -465,6 +568,27 @@ pub const Template = struct {
         if (resource.deletion_policy) |policy| {
             try writer.writeAll(",\n      \"DeletionPolicy\": ");
             try writeJsonString(writer, policy.toString());
+        }
+
+        if (resource.update_replace_policy) |policy| {
+            try writer.writeAll(",\n      \"UpdateReplacePolicy\": ");
+            try writeJsonString(writer, policy.toString());
+        }
+
+        if (resource.metadata) |meta| {
+            if (meta.count() > 0) {
+                try writer.writeAll(",\n      \"Metadata\": {");
+                var first_m = true;
+                var m_iter = meta.iterator();
+                while (m_iter.next()) |entry| {
+                    if (!first_m) try writer.writeAll(", ");
+                    first_m = false;
+                    try writeJsonString(writer, entry.key_ptr.*);
+                    try writer.writeAll(": ");
+                    try writeValue(writer, entry.value_ptr.*, 8);
+                }
+                try writer.writeAll("}");
+            }
         }
 
         if (resource.depends_on) |deps| {
@@ -553,6 +677,7 @@ fn writeValue(writer: anytype, value: CfValue, indent: usize) !void {
             try writer.print("{d}", .{i});
         },
         .float => |f| {
+            if (!std.math.isFinite(f)) return error.InvalidFloat;
             try writer.print("{d}", .{f});
         },
         .boolean => |b| {
@@ -592,14 +717,30 @@ fn writeValue(writer: anytype, value: CfValue, indent: usize) !void {
             try writer.writeAll("]}");
         },
         .sub => |s| {
-            try writer.writeAll("{\"Fn::Sub\": \"");
-            try writer.writeAll(s.template);
-            try writer.writeAll("\"}");
+            if (s.variables) |vars| {
+                try writer.writeAll("{\"Fn::Sub\": [");
+                try writeJsonString(writer, s.template);
+                try writer.writeAll(", {");
+                var first = true;
+                var iter = vars.iterator();
+                while (iter.next()) |entry| {
+                    if (!first) try writer.writeAll(", ");
+                    first = false;
+                    try writeJsonString(writer, entry.key_ptr.*);
+                    try writer.writeAll(": ");
+                    try writeValue(writer, entry.value_ptr.*, 0);
+                }
+                try writer.writeAll("}]}");
+            } else {
+                try writer.writeAll("{\"Fn::Sub\": ");
+                try writeJsonString(writer, s.template);
+                try writer.writeAll("}");
+            }
         },
         .join => |j| {
-            try writer.writeAll("{\"Fn::Join\": [\"");
-            try writer.writeAll(j.delimiter);
-            try writer.writeAll("\", [");
+            try writer.writeAll("{\"Fn::Join\": [");
+            try writeJsonString(writer, j.delimiter);
+            try writer.writeAll(", [");
             for (j.values, 0..) |v, idx| {
                 if (idx > 0) try writer.writeAll(", ");
                 try writeValue(writer, v, 0);
@@ -607,9 +748,9 @@ fn writeValue(writer: anytype, value: CfValue, indent: usize) !void {
             try writer.writeAll("]]}");
         },
         .cf_if => |i| {
-            try writer.writeAll("{\"Fn::If\": [\"");
-            try writer.writeAll(i.condition);
-            try writer.writeAll("\", ");
+            try writer.writeAll("{\"Fn::If\": [");
+            try writeJsonString(writer, i.condition);
+            try writer.writeAll(", ");
             try writeValue(writer, i.if_true.*, 0);
             try writer.writeAll(", ");
             try writeValue(writer, i.if_false.*, 0);
@@ -632,6 +773,7 @@ pub const Builder = struct {
     project_name: []const u8,
     environment: []const u8,
     owned_strings: std.ArrayList([]u8) = .empty,
+    owned_string_slices: std.ArrayList([]const []const u8) = .empty,
 
     pub fn init(allocator: Allocator, project_name: []const u8, environment: []const u8) Builder {
         var template = Template.init(allocator);
@@ -643,6 +785,7 @@ pub const Builder = struct {
             .project_name = project_name,
             .environment = environment,
             .owned_strings = .empty,
+            .owned_string_slices = .empty,
         };
     }
 
@@ -652,6 +795,18 @@ pub const Builder = struct {
             self.allocator.free(s);
         }
         self.owned_strings.deinit(self.allocator);
+        for (self.owned_string_slices.items) |sl| {
+            self.allocator.free(sl);
+        }
+        self.owned_string_slices.deinit(self.allocator);
+    }
+
+    /// Heap-allocate a `DependsOn` slice owned by this Builder (avoids stack UAR).
+    pub fn ownedDependsOn(self: *Builder, deps: []const []const u8) ![]const []const u8 {
+        const duped = try self.allocator.dupe([]const u8, deps);
+        errdefer self.allocator.free(duped);
+        try self.owned_string_slices.append(self.allocator, duped);
+        return duped;
     }
 
     pub fn withDescription(self: *Builder, description: []const u8) *Builder {
@@ -659,52 +814,33 @@ pub const Builder = struct {
         return self;
     }
 
-    /// Generate a logical ID from a resource name
+    /// Generate a valid CloudFormation alphanumeric logical ID from a resource name
     pub fn logicalId(self: *Builder, suffix: []const u8) ![]const u8 {
-        // Convert to PascalCase and remove invalid characters
         var aw: std.Io.Writer.Allocating = .init(self.allocator);
         errdefer aw.deinit();
         const writer = &aw.writer;
 
-        // Add project name
-        var cap_next = true;
-        for (self.project_name) |c| {
-            if (c == '-' or c == '_' or c == ' ') {
-                cap_next = true;
-            } else if (cap_next) {
-                try writer.writeByte(std.ascii.toUpper(c));
-                cap_next = false;
-            } else {
-                try writer.writeByte(c);
+        const parts = [_][]const u8{ self.project_name, self.environment, suffix };
+        for (parts) |part| {
+            var cap_next = true;
+            for (part) |c| {
+                if (!std.ascii.isAlphanumeric(c)) {
+                    cap_next = true;
+                } else if (cap_next) {
+                    try writer.writeByte(std.ascii.toUpper(c));
+                    cap_next = false;
+                } else {
+                    try writer.writeByte(c);
+                }
             }
         }
 
-        // Add environment
-        cap_next = true;
-        for (self.environment) |c| {
-            if (c == '-' or c == '_' or c == ' ') {
-                cap_next = true;
-            } else if (cap_next) {
-                try writer.writeByte(std.ascii.toUpper(c));
-                cap_next = false;
-            } else {
-                try writer.writeByte(c);
-            }
+        const out = aw.written();
+        if (out.len == 0 or !std.ascii.isAlphabetic(out[0])) {
+            const prefixed = try std.fmt.allocPrint(self.allocator, "R{s}", .{out});
+            aw.deinit();
+            return prefixed;
         }
-
-        // Add suffix
-        cap_next = true;
-        for (suffix) |c| {
-            if (c == '-' or c == '_' or c == ' ') {
-                cap_next = true;
-            } else if (cap_next) {
-                try writer.writeByte(std.ascii.toUpper(c));
-                cap_next = false;
-            } else {
-                try writer.writeByte(c);
-            }
-        }
-
         return try aw.toOwnedSlice();
     }
 
@@ -798,6 +934,7 @@ pub const Fn = struct {
     /// Conditional value
     pub fn ifCond(allocator: Allocator, condition: []const u8, if_true: CfValue, if_false: CfValue) !CfValue {
         const true_ptr = try allocator.create(CfValue);
+        errdefer allocator.destroy(true_ptr);
         true_ptr.* = if_true;
         const false_ptr = try allocator.create(CfValue);
         false_ptr.* = if_false;

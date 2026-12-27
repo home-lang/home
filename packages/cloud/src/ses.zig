@@ -82,38 +82,31 @@ pub const Client = struct {
         _ = destination;
         _ = source;
 
-        // Build request
         const timestamp = std.Io.Clock.real.now(self.io).toSeconds();
+        var host_buf: [128]u8 = undefined;
+        const host = self.getHost(&host_buf);
 
-        // Sign the request
         var signed = try self.signer.sign(
             "POST",
             "/",
             "",
             &[_][2][]const u8{
                 .{ "Content-Type", "application/x-www-form-urlencoded" },
-                .{ "Host", self.getHost() },
+                .{ "Host", host },
             },
             "",
             timestamp,
         );
         defer signed.deinit();
 
-        // Return mock response
-        return SendEmailResult{
-            .message_id = try self.allocator.dupe(u8, "ses-mock-message-id-12345"),
-            .allocator = self.allocator,
-        };
+        return error.NotImplemented;
     }
 
     /// Send a raw email (MIME format)
     pub fn sendRawEmail(self: *Self, raw_message: []const u8) !SendRawEmailResult {
+        _ = self;
         _ = raw_message;
-
-        return SendRawEmailResult{
-            .message_id = try self.allocator.dupe(u8, "ses-raw-mock-message-id"),
-            .allocator = self.allocator,
-        };
+        return error.NotImplemented;
     }
 
     /// Send a templated email
@@ -123,14 +116,11 @@ pub const Client = struct {
         destination: Destination,
         template_data: TemplateData,
     ) !SendEmailResult {
+        _ = self;
         _ = template_data;
         _ = destination;
         _ = source;
-
-        return SendEmailResult{
-            .message_id = try self.allocator.dupe(u8, "ses-template-mock-message-id"),
-            .allocator = self.allocator,
-        };
+        return error.NotImplemented;
     }
 
     /// Send bulk templated emails
@@ -140,40 +130,39 @@ pub const Client = struct {
         _: []const u8,
         _: []const struct { destination: Destination, replacement_data: []const u8 },
     ) ![]SendEmailResult {
-        return &[_]SendEmailResult{};
+        return error.NotImplemented;
     }
 
     /// Verify an email address
     pub fn verifyEmailIdentity(self: *Self, email_address: []const u8) !void {
         _ = self;
         _ = email_address;
+        return error.NotImplemented;
     }
 
     /// Verify a domain
     pub fn verifyDomainIdentity(self: *Self, domain: []const u8) ![]const u8 {
+        _ = self;
         _ = domain;
-        return try self.allocator.dupe(u8, "verification-token-12345");
+        return error.NotImplemented;
     }
 
     /// List verified identities
     pub fn listIdentities(_: *Self) ![][]const u8 {
-        return &[_][]const u8{};
+        return error.NotImplemented;
     }
 
     /// Delete an identity
     pub fn deleteIdentity(self: *Self, identity: []const u8) !void {
         _ = self;
         _ = identity;
+        return error.NotImplemented;
     }
 
     /// Get send quota
     pub fn getSendQuota(self: *Self) !SendQuota {
         _ = self;
-        return SendQuota{
-            .max_24_hour_send = 50000,
-            .max_send_rate = 14,
-            .sent_last_24_hours = 0,
-        };
+        return error.NotImplemented;
     }
 
     /// Create an email template
@@ -189,6 +178,7 @@ pub const Client = struct {
         _ = subject_part;
         _ = html_part;
         _ = text_part;
+        return error.NotImplemented;
     }
 
     /// Update an email template
@@ -204,17 +194,19 @@ pub const Client = struct {
         _ = subject_part;
         _ = html_part;
         _ = text_part;
+        return error.NotImplemented;
     }
 
     /// Delete an email template
     pub fn deleteTemplate(self: *Self, template_name: []const u8) !void {
         _ = self;
         _ = template_name;
+        return error.NotImplemented;
     }
 
-    fn getHost(self: *Self) []const u8 {
-        _ = self;
-        return "email.us-east-1.amazonaws.com";
+    fn getHost(self: *Self, buf: *[128]u8) []const u8 {
+        if (self.config.endpoint) |ep| return ep;
+        return std.fmt.bufPrint(buf, "email.{s}.amazonaws.com", .{self.config.region.toString()}) catch "email.us-east-1.amazonaws.com";
     }
 };
 
@@ -235,22 +227,19 @@ test "ses client init" {
     _ = &client;
 }
 
-test "ses send email" {
+test "ses send email fails closed without live transport" {
     const creds = aws.Credentials.init("key", "secret");
     const config = aws.Config.init(creds, .us_east_1);
     const allocator = std.testing.allocator;
 
     var client = Client.init(std.testing.io, allocator, config);
 
-    var result = try client.sendEmail(
+    try std.testing.expectError(error.NotImplemented, client.sendEmail(
         "sender@example.com",
         .{ .to_addresses = &[_][]const u8{"recipient@example.com"} },
         .{
             .subject = .{ .data = "Test Subject" },
             .body = .{ .text = .{ .data = "Hello World" } },
         },
-    );
-    defer result.deinit();
-
-    try std.testing.expect(result.message_id.len > 0);
+    ));
 }

@@ -311,9 +311,13 @@ pub const Database = struct {
 
         try props.put("MasterUsername", CfValue.str(options.master_username));
 
-        // Password handling
+        // Password handling: parameter names use Fn::Ref; dynamic references (${...} or {{resolve:...}}) use Fn::Sub/string
         if (options.master_password_ref) |ref| {
-            try props.put("MasterUserPassword", .{ .sub = cf.Sub.init(ref) });
+            if (std.mem.indexOf(u8, ref, "${") != null) {
+                try props.put("MasterUserPassword", .{ .sub = cf.Sub.init(ref) });
+            } else {
+                try props.put("MasterUserPassword", Fn.ref(ref));
+            }
         } else if (options.master_password) |pwd| {
             try props.put("MasterUserPassword", CfValue.str(pwd));
         }
@@ -438,9 +442,16 @@ pub const Database = struct {
         };
     }
 
+    fn deinitProps(allocator: Allocator, props: *std.StringHashMap(CfValue)) void {
+        var it = props.valueIterator();
+        while (it.next()) |v| v.deinit(allocator);
+        props.deinit();
+    }
+
     /// Create a DynamoDB table resource
     pub fn createDynamoDbTable(allocator: Allocator, options: DynamoDbOptions) !Resource {
         var props = std.StringHashMap(CfValue).init(allocator);
+        errdefer deinitProps(allocator, &props);
 
         if (options.table_name) |name| {
             try props.put("TableName", CfValue.str(name));
@@ -451,81 +462,74 @@ pub const Database = struct {
         if (options.sort_key != null) key_count = 2;
 
         const key_schema = try allocator.alloc(CfValue, key_count);
+        var keys_built: usize = 0;
+        errdefer {
+            for (key_schema[0..keys_built]) |*item| item.deinit(allocator);
+            allocator.free(key_schema);
+        }
         var pk = std.StringHashMap(CfValue).init(allocator);
+        errdefer deinitProps(allocator, &pk);
         try pk.put("AttributeName", CfValue.str(options.partition_key.name));
         try pk.put("KeyType", CfValue.str("HASH"));
         key_schema[0] = .{ .object = pk };
+        pk = std.StringHashMap(CfValue).init(allocator);
+        keys_built = 1;
 
         if (options.sort_key) |sk| {
             var sk_obj = std.StringHashMap(CfValue).init(allocator);
+            errdefer deinitProps(allocator, &sk_obj);
             try sk_obj.put("AttributeName", CfValue.str(sk.name));
             try sk_obj.put("KeyType", CfValue.str("RANGE"));
             key_schema[1] = .{ .object = sk_obj };
+            sk_obj = std.StringHashMap(CfValue).init(allocator);
+            keys_built = 2;
         }
         try props.put("KeySchema", .{ .array = key_schema });
 
-        // Attribute definitions
-        var attr_count: usize = 1;
-        if (options.sort_key != null) attr_count += 1;
-        for (options.global_secondary_indexes) |gsi| {
-            attr_count += 1;
-            if (gsi.sort_key != null) attr_count += 1;
-        }
-        for (options.local_secondary_indexes) |_| {
-            attr_count += 1;
+        // Deduplicated AttributeDefinitions (table PK/SK + all GSI/LSI keys)
+        var seen_attrs = std.StringHashMap(void).init(allocator);
+        defer seen_attrs.deinit();
+        var attr_list: std.ArrayList(CfValue) = .empty;
+        errdefer {
+            for (attr_list.items) |*item| item.deinit(allocator);
+            attr_list.deinit(allocator);
         }
 
-        const attr_defs = try allocator.alloc(CfValue, attr_count);
-        var attr_idx: usize = 0;
-
-        // Primary key attributes
-        var pk_attr = std.StringHashMap(CfValue).init(allocator);
-        try pk_attr.put("AttributeName", CfValue.str(options.partition_key.name));
-        try pk_attr.put("AttributeType", CfValue.str(options.partition_key.type.toString()));
-        attr_defs[attr_idx] = .{ .object = pk_attr };
-        attr_idx += 1;
-
-        if (options.sort_key) |sk| {
-            var sk_attr = std.StringHashMap(CfValue).init(allocator);
-            try sk_attr.put("AttributeName", CfValue.str(sk.name));
-            try sk_attr.put("AttributeType", CfValue.str(sk.type.toString()));
-            attr_defs[attr_idx] = .{ .object = sk_attr };
-            attr_idx += 1;
-        }
-
-        // GSI attributes
-        for (options.global_secondary_indexes) |gsi| {
-            var gsi_pk_attr = std.StringHashMap(CfValue).init(allocator);
-            try gsi_pk_attr.put("AttributeName", CfValue.str(gsi.partition_key.name));
-            try gsi_pk_attr.put("AttributeType", CfValue.str(gsi.partition_key.type.toString()));
-            attr_defs[attr_idx] = .{ .object = gsi_pk_attr };
-            attr_idx += 1;
-
-            if (gsi.sort_key) |sk| {
-                var gsi_sk_attr = std.StringHashMap(CfValue).init(allocator);
-                try gsi_sk_attr.put("AttributeName", CfValue.str(sk.name));
-                try gsi_sk_attr.put("AttributeType", CfValue.str(sk.type.toString()));
-                attr_defs[attr_idx] = .{ .object = gsi_sk_attr };
-                attr_idx += 1;
+        const addUniqueAttr = struct {
+            fn call(alloc: Allocator, seen: *std.StringHashMap(void), list: *std.ArrayList(CfValue), attr: DynamoDbOptions.KeyAttribute) !void {
+                if (seen.contains(attr.name)) return;
+                try seen.put(attr.name, {});
+                var obj = std.StringHashMap(CfValue).init(alloc);
+                errdefer deinitProps(alloc, &obj);
+                try obj.put("AttributeName", CfValue.str(attr.name));
+                try obj.put("AttributeType", CfValue.str(attr.type.toString()));
+                try list.append(alloc, .{ .object = obj });
             }
-        }
+        }.call;
 
-        // LSI attributes
+        try addUniqueAttr(allocator, &seen_attrs, &attr_list, options.partition_key);
+        if (options.sort_key) |sk| try addUniqueAttr(allocator, &seen_attrs, &attr_list, sk);
+        for (options.global_secondary_indexes) |gsi| {
+            try addUniqueAttr(allocator, &seen_attrs, &attr_list, gsi.partition_key);
+            if (gsi.sort_key) |sk| try addUniqueAttr(allocator, &seen_attrs, &attr_list, sk);
+        }
         for (options.local_secondary_indexes) |lsi| {
-            var lsi_sk_attr = std.StringHashMap(CfValue).init(allocator);
-            try lsi_sk_attr.put("AttributeName", CfValue.str(lsi.sort_key.name));
-            try lsi_sk_attr.put("AttributeType", CfValue.str(lsi.sort_key.type.toString()));
-            attr_defs[attr_idx] = .{ .object = lsi_sk_attr };
-            attr_idx += 1;
+            try addUniqueAttr(allocator, &seen_attrs, &attr_list, lsi.sort_key);
         }
 
-        try props.put("AttributeDefinitions", .{ .array = attr_defs[0..attr_idx] });
+        const attr_defs = try attr_list.toOwnedSlice(allocator);
+        errdefer {
+            for (attr_defs) |*item| item.deinit(allocator);
+            allocator.free(attr_defs);
+        }
+        try props.put("AttributeDefinitions", .{ .array = attr_defs });
 
         // Billing mode
         try props.put("BillingMode", CfValue.str(options.billing_mode.toString()));
 
         if (options.billing_mode == .PROVISIONED) {
             var throughput = std.StringHashMap(CfValue).init(allocator);
+            errdefer deinitProps(allocator, &throughput);
             try throughput.put("ReadCapacityUnits", CfValue.int(@intCast(options.read_capacity orelse 5)));
             try throughput.put("WriteCapacityUnits", CfValue.int(@intCast(options.write_capacity orelse 5)));
             try props.put("ProvisionedThroughput", .{ .object = throughput });
@@ -534,43 +538,132 @@ pub const Database = struct {
         // GSIs
         if (options.global_secondary_indexes.len > 0) {
             const gsis = try allocator.alloc(CfValue, options.global_secondary_indexes.len);
+            var gsis_built: usize = 0;
+            errdefer {
+                for (gsis[0..gsis_built]) |*item| item.deinit(allocator);
+                allocator.free(gsis);
+            }
             for (options.global_secondary_indexes, 0..) |gsi, i| {
                 var gsi_obj = std.StringHashMap(CfValue).init(allocator);
+                errdefer deinitProps(allocator, &gsi_obj);
                 try gsi_obj.put("IndexName", CfValue.str(gsi.index_name));
 
                 // Key schema
                 var gsi_key_count: usize = 1;
                 if (gsi.sort_key != null) gsi_key_count = 2;
                 const gsi_keys = try allocator.alloc(CfValue, gsi_key_count);
+                var gsi_keys_built: usize = 0;
+                errdefer {
+                    for (gsi_keys[0..gsi_keys_built]) |*item| item.deinit(allocator);
+                    allocator.free(gsi_keys);
+                }
 
                 var gsi_pk = std.StringHashMap(CfValue).init(allocator);
+                errdefer deinitProps(allocator, &gsi_pk);
                 try gsi_pk.put("AttributeName", CfValue.str(gsi.partition_key.name));
                 try gsi_pk.put("KeyType", CfValue.str("HASH"));
                 gsi_keys[0] = .{ .object = gsi_pk };
+                gsi_pk = std.StringHashMap(CfValue).init(allocator);
+                gsi_keys_built = 1;
 
                 if (gsi.sort_key) |sk| {
                     var gsi_sk = std.StringHashMap(CfValue).init(allocator);
+                    errdefer deinitProps(allocator, &gsi_sk);
                     try gsi_sk.put("AttributeName", CfValue.str(sk.name));
                     try gsi_sk.put("KeyType", CfValue.str("RANGE"));
                     gsi_keys[1] = .{ .object = gsi_sk };
+                    gsi_sk = std.StringHashMap(CfValue).init(allocator);
+                    gsi_keys_built = 2;
                 }
                 try gsi_obj.put("KeySchema", .{ .array = gsi_keys });
 
                 // Projection
                 var projection = std.StringHashMap(CfValue).init(allocator);
+                errdefer deinitProps(allocator, &projection);
                 try projection.put("ProjectionType", CfValue.str(gsi.projection_type.toString()));
                 if (gsi.projection_type == .INCLUDE and gsi.non_key_attributes.len > 0) {
                     const attrs = try allocator.alloc(CfValue, gsi.non_key_attributes.len);
+                    errdefer allocator.free(attrs);
                     for (gsi.non_key_attributes, 0..) |attr, j| {
                         attrs[j] = CfValue.str(attr);
                     }
                     try projection.put("NonKeyAttributes", .{ .array = attrs });
                 }
                 try gsi_obj.put("Projection", .{ .object = projection });
+                projection = std.StringHashMap(CfValue).init(allocator);
+
+                if (options.billing_mode == .PROVISIONED) {
+                    var gsi_tp = std.StringHashMap(CfValue).init(allocator);
+                    errdefer deinitProps(allocator, &gsi_tp);
+                    try gsi_tp.put("ReadCapacityUnits", CfValue.int(@intCast(gsi.read_capacity orelse options.read_capacity orelse 5)));
+                    try gsi_tp.put("WriteCapacityUnits", CfValue.int(@intCast(gsi.write_capacity orelse options.write_capacity orelse 5)));
+                    try gsi_obj.put("ProvisionedThroughput", .{ .object = gsi_tp });
+                    gsi_tp = std.StringHashMap(CfValue).init(allocator);
+                }
 
                 gsis[i] = .{ .object = gsi_obj };
+                gsi_obj = std.StringHashMap(CfValue).init(allocator);
+                gsis_built += 1;
             }
             try props.put("GlobalSecondaryIndexes", .{ .array = gsis });
+        }
+
+        // LSIs
+        if (options.local_secondary_indexes.len > 0) {
+            const lsis = try allocator.alloc(CfValue, options.local_secondary_indexes.len);
+            var lsis_built: usize = 0;
+            errdefer {
+                for (lsis[0..lsis_built]) |*item| item.deinit(allocator);
+                allocator.free(lsis);
+            }
+            for (options.local_secondary_indexes, 0..) |lsi, i| {
+                var lsi_obj = std.StringHashMap(CfValue).init(allocator);
+                errdefer deinitProps(allocator, &lsi_obj);
+                try lsi_obj.put("IndexName", CfValue.str(lsi.index_name));
+
+                const lsi_keys = try allocator.alloc(CfValue, 2);
+                var lsi_keys_built: usize = 0;
+                errdefer {
+                    for (lsi_keys[0..lsi_keys_built]) |*item| item.deinit(allocator);
+                    allocator.free(lsi_keys);
+                }
+                var lsi_pk = std.StringHashMap(CfValue).init(allocator);
+                errdefer deinitProps(allocator, &lsi_pk);
+                try lsi_pk.put("AttributeName", CfValue.str(options.partition_key.name));
+                try lsi_pk.put("KeyType", CfValue.str("HASH"));
+                lsi_keys[0] = .{ .object = lsi_pk };
+                lsi_pk = std.StringHashMap(CfValue).init(allocator);
+                lsi_keys_built = 1;
+
+                var lsi_sk = std.StringHashMap(CfValue).init(allocator);
+                errdefer deinitProps(allocator, &lsi_sk);
+                try lsi_sk.put("AttributeName", CfValue.str(lsi.sort_key.name));
+                try lsi_sk.put("KeyType", CfValue.str("RANGE"));
+                lsi_keys[1] = .{ .object = lsi_sk };
+                lsi_sk = std.StringHashMap(CfValue).init(allocator);
+                lsi_keys_built = 2;
+
+                try lsi_obj.put("KeySchema", .{ .array = lsi_keys });
+
+                var projection = std.StringHashMap(CfValue).init(allocator);
+                errdefer deinitProps(allocator, &projection);
+                try projection.put("ProjectionType", CfValue.str(lsi.projection_type.toString()));
+                if (lsi.projection_type == .INCLUDE and lsi.non_key_attributes.len > 0) {
+                    const attrs = try allocator.alloc(CfValue, lsi.non_key_attributes.len);
+                    errdefer allocator.free(attrs);
+                    for (lsi.non_key_attributes, 0..) |attr, j| {
+                        attrs[j] = CfValue.str(attr);
+                    }
+                    try projection.put("NonKeyAttributes", .{ .array = attrs });
+                }
+                try lsi_obj.put("Projection", .{ .object = projection });
+                projection = std.StringHashMap(CfValue).init(allocator);
+
+                lsis[i] = .{ .object = lsi_obj };
+                lsi_obj = std.StringHashMap(CfValue).init(allocator);
+                lsis_built += 1;
+            }
+            try props.put("LocalSecondaryIndexes", .{ .array = lsis });
         }
 
         // Stream specification

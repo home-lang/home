@@ -243,7 +243,8 @@ pub const ListenerOptions = struct {
     certificates: []const Certificate = &[_]Certificate{},
 
     pub const Certificate = struct {
-        certificate_arn: []const u8,
+        certificate_arn: []const u8 = "",
+        certificate_ref: ?[]const u8 = null,
     };
 };
 
@@ -685,9 +686,16 @@ pub const Network = struct {
         };
     }
 
+    fn deinitProps(allocator: Allocator, props: *std.StringHashMap(CfValue)) void {
+        var it = props.valueIterator();
+        while (it.next()) |v| v.deinit(allocator);
+        props.deinit();
+    }
+
     /// Create an ALB Listener resource
     pub fn createListener(allocator: Allocator, options: ListenerOptions) !Resource {
         var props = std.StringHashMap(CfValue).init(allocator);
+        errdefer deinitProps(allocator, &props);
 
         // Load balancer
         if (options.load_balancer_ref) |lb_ref| {
@@ -701,6 +709,7 @@ pub const Network = struct {
 
         // Default action
         var action = std.StringHashMap(CfValue).init(allocator);
+        errdefer deinitProps(allocator, &action);
         try action.put("Type", CfValue.str("forward"));
 
         if (options.default_target_group_ref) |tg_ref| {
@@ -710,20 +719,36 @@ pub const Network = struct {
         }
 
         const actions = try allocator.alloc(CfValue, 1);
+        errdefer allocator.free(actions);
         actions[0] = .{ .object = action };
+        action = std.StringHashMap(CfValue).init(allocator);
         try props.put("DefaultActions", .{ .array = actions });
 
-        // SSL
+        // SSL policy (default to TLS 1.3 for HTTPS listeners)
         if (options.ssl_policy) |ssl| {
             try props.put("SslPolicy", CfValue.str(ssl));
+        } else if (options.protocol == .HTTPS) {
+            try props.put("SslPolicy", CfValue.str("ELBSecurityPolicy-TLS13-1-2-2021-06"));
         }
 
         if (options.certificates.len > 0) {
             const certs = try allocator.alloc(CfValue, options.certificates.len);
+            var built: usize = 0;
+            errdefer {
+                for (certs[0..built]) |*c| c.deinit(allocator);
+                allocator.free(certs);
+            }
             for (options.certificates, 0..) |cert, i| {
                 var cert_obj = std.StringHashMap(CfValue).init(allocator);
-                try cert_obj.put("CertificateArn", CfValue.str(cert.certificate_arn));
+                errdefer deinitProps(allocator, &cert_obj);
+                if (cert.certificate_ref) |ref| {
+                    try cert_obj.put("CertificateArn", Fn.ref(ref));
+                } else {
+                    try cert_obj.put("CertificateArn", CfValue.str(cert.certificate_arn));
+                }
                 certs[i] = .{ .object = cert_obj };
+                cert_obj = std.StringHashMap(CfValue).init(allocator);
+                built += 1;
             }
             try props.put("Certificates", .{ .array = certs });
         }
@@ -737,6 +762,7 @@ pub const Network = struct {
     /// Create an HTTP API (API Gateway v2) resource
     pub fn createHttpApi(allocator: Allocator, options: HttpApiOptions) !Resource {
         var props = std.StringHashMap(CfValue).init(allocator);
+        errdefer deinitProps(allocator, &props);
 
         if (options.name) |name| {
             try props.put("Name", CfValue.str(name));

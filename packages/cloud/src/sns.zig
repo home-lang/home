@@ -29,6 +29,13 @@ pub const TopicAttributes = struct {
     subscriptions_confirmed: u32 = 0,
     subscriptions_pending: u32 = 0,
     subscriptions_deleted: u32 = 0,
+
+    pub fn deinit(self: *TopicAttributes, allocator: std.mem.Allocator) void {
+        allocator.free(self.topic_arn);
+        if (self.display_name) |d| allocator.free(d);
+        if (self.delivery_policy) |d| allocator.free(d);
+        if (self.effective_delivery_policy) |d| allocator.free(d);
+    }
 };
 
 /// Subscription
@@ -110,6 +117,8 @@ pub const Client = struct {
         _ = topic_arn;
 
         const timestamp = std.Io.Clock.real.now(self.io).toSeconds();
+        var host_buf: [128]u8 = undefined;
+        const host = self.getHost(&host_buf);
 
         var signed = try self.signer.sign(
             "POST",
@@ -117,53 +126,41 @@ pub const Client = struct {
             "",
             &[_][2][]const u8{
                 .{ "Content-Type", "application/x-www-form-urlencoded" },
-                .{ "Host", self.getHost() },
+                .{ "Host", host },
             },
             "",
             timestamp,
         );
         defer signed.deinit();
 
-        return PublishResult{
-            .message_id = try self.allocator.dupe(u8, "sns-mock-message-id-12345"),
-            .allocator = self.allocator,
-        };
+        return error.NotImplemented;
     }
 
     /// Publish to a phone number (SMS)
     pub fn publishSms(self: *Self, phone_number: []const u8, message: []const u8) !PublishResult {
+        _ = self;
         _ = phone_number;
         _ = message;
-
-        return PublishResult{
-            .message_id = try self.allocator.dupe(u8, "sns-sms-mock-message-id"),
-            .allocator = self.allocator,
-        };
+        return error.NotImplemented;
     }
 
     /// Create a new topic
     pub fn createTopic(self: *Self, name: []const u8) ![]const u8 {
-        var arn: std.Io.Writer.Allocating = .init(self.allocator);
-        defer arn.deinit();
-        const writer = &arn.writer;
-
-        try writer.print("arn:aws:sns:{s}:123456789012:{s}", .{
-            self.config.region.toString(),
-            name,
-        });
-
-        return arn.toOwnedSlice();
+        _ = self;
+        _ = name;
+        return error.NotImplemented;
     }
 
     /// Delete a topic
     pub fn deleteTopic(self: *Self, topic_arn: []const u8) !void {
         _ = self;
         _ = topic_arn;
+        return error.NotImplemented;
     }
 
     /// List all topics
     pub fn listTopics(_: *Self) ![][]const u8 {
-        return &[_][]const u8{};
+        return error.NotImplemented;
     }
 
     /// Subscribe to a topic
@@ -173,11 +170,11 @@ pub const Client = struct {
         protocol: Protocol,
         endpoint: []const u8,
     ) ![]const u8 {
+        _ = self;
         _ = endpoint;
         _ = protocol;
         _ = topic_arn;
-
-        return try self.allocator.dupe(u8, "arn:aws:sns:us-east-1:123456789012:mock-subscription");
+        return error.NotImplemented;
     }
 
     /// Confirm a subscription
@@ -186,28 +183,29 @@ pub const Client = struct {
         topic_arn: []const u8,
         token: []const u8,
     ) ![]const u8 {
+        _ = self;
         _ = token;
         _ = topic_arn;
-
-        return try self.allocator.dupe(u8, "arn:aws:sns:us-east-1:123456789012:confirmed-subscription");
+        return error.NotImplemented;
     }
 
     /// Unsubscribe from a topic
     pub fn unsubscribe(self: *Self, subscription_arn: []const u8) !void {
         _ = self;
         _ = subscription_arn;
+        return error.NotImplemented;
     }
 
     /// List subscriptions for a topic
     pub fn listSubscriptionsByTopic(_: *Self, _: []const u8) ![]Subscription {
-        return &[_]Subscription{};
+        return error.NotImplemented;
     }
 
     /// Get topic attributes
     pub fn getTopicAttributes(self: *Self, topic_arn: []const u8) !TopicAttributes {
-        return TopicAttributes{
-            .topic_arn = try self.allocator.dupe(u8, topic_arn),
-        };
+        _ = self;
+        _ = topic_arn;
+        return error.NotImplemented;
     }
 
     /// Set topic attributes
@@ -221,6 +219,7 @@ pub const Client = struct {
         _ = topic_arn;
         _ = attribute_name;
         _ = attribute_value;
+        return error.NotImplemented;
     }
 
     /// Create a platform endpoint for push notifications
@@ -229,16 +228,17 @@ pub const Client = struct {
         platform_application_arn: []const u8,
         token: []const u8,
     ) ![]const u8 {
+        _ = self;
         _ = token;
         _ = platform_application_arn;
-
-        return try self.allocator.dupe(u8, "arn:aws:sns:us-east-1:123456789012:endpoint/mock");
+        return error.NotImplemented;
     }
 
     /// Delete a platform endpoint
     pub fn deleteEndpoint(self: *Self, endpoint_arn: []const u8) !void {
         _ = self;
         _ = endpoint_arn;
+        return error.NotImplemented;
     }
 
     /// Publish to an endpoint (push notification)
@@ -247,18 +247,15 @@ pub const Client = struct {
         endpoint_arn: []const u8,
         message: []const u8,
     ) !PublishResult {
+        _ = self;
         _ = endpoint_arn;
         _ = message;
-
-        return PublishResult{
-            .message_id = try self.allocator.dupe(u8, "sns-push-mock-message-id"),
-            .allocator = self.allocator,
-        };
+        return error.NotImplemented;
     }
 
-    fn getHost(self: *Self) []const u8 {
-        _ = self;
-        return "sns.us-east-1.amazonaws.com";
+    fn getHost(self: *Self, buf: *[128]u8) []const u8 {
+        if (self.config.endpoint) |ep| return ep;
+        return std.fmt.bufPrint(buf, "sns.{s}.amazonaws.com", .{self.config.region.toString()}) catch "sns.us-east-1.amazonaws.com";
     }
 };
 
@@ -272,26 +269,12 @@ test "sns client init" {
     _ = &client;
 }
 
-test "sns publish" {
+test "sns publish and create topic fail closed without live transport" {
     const creds = aws.Credentials.init("key", "secret");
     const config = aws.Config.init(creds, .us_east_1);
     const allocator = std.testing.allocator;
 
     var client = Client.init(std.testing.io, allocator, config);
-    var result = try client.publish("arn:aws:sns:us-east-1:123:test", "Hello");
-    defer result.deinit();
-
-    try std.testing.expect(result.message_id.len > 0);
-}
-
-test "sns create topic" {
-    const creds = aws.Credentials.init("key", "secret");
-    const config = aws.Config.init(creds, .us_east_1);
-    const allocator = std.testing.allocator;
-
-    var client = Client.init(std.testing.io, allocator, config);
-    const arn = try client.createTopic("my-topic");
-    defer allocator.free(arn);
-
-    try std.testing.expect(std.mem.indexOf(u8, arn, "my-topic") != null);
+    try std.testing.expectError(error.NotImplemented, client.publish("arn:aws:sns:us-east-1:123:test", "Hello"));
+    try std.testing.expectError(error.NotImplemented, client.createTopic("my-topic"));
 }

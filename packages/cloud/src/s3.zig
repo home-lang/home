@@ -196,37 +196,28 @@ pub const Client = struct {
 
     pub fn putObjectWithOptions(
         self: *Self,
-        _: []const u8,
-        _: []const u8,
+        bucket: []const u8,
+        key: []const u8,
         body: []const u8,
-        _: PutObjectOptions,
+        options: PutObjectOptions,
     ) !PutObjectResult {
-        // Calculate mock ETag
-        var hash: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(body, &hash, .{});
-
-        var etag_buf: [34]u8 = undefined;
-        _ = std.fmt.bufPrint(&etag_buf, "\"{x}\"", .{hash[0..16]}) catch {};
-
-        return PutObjectResult{
-            .etag = try self.allocator.dupe(u8, etag_buf[0..34]),
-            .allocator = self.allocator,
-        };
+        _ = self;
+        _ = bucket;
+        _ = key;
+        _ = body;
+        _ = options;
+        return error.NotImplemented;
     }
 
-    /// Get an object
+    /// Get an object (requires live AWS HTTPS transport)
     pub fn getObject(self: *Self, bucket: []const u8, key: []const u8) !GetObjectResult {
+        _ = self;
         _ = key;
         _ = bucket;
-
-        return GetObjectResult{
-            .body = try self.allocator.dupe(u8, ""),
-            .metadata = .{},
-            .allocator = self.allocator,
-        };
+        return error.NotImplemented;
     }
 
-    /// Get object with byte range
+    /// Get object with byte range (requires live AWS HTTPS transport)
     pub fn getObjectRange(
         self: *Self,
         bucket: []const u8,
@@ -234,34 +225,31 @@ pub const Client = struct {
         start: u64,
         end: ?u64,
     ) !GetObjectResult {
+        _ = self;
         _ = end;
         _ = start;
         _ = key;
         _ = bucket;
-
-        return GetObjectResult{
-            .body = try self.allocator.dupe(u8, ""),
-            .metadata = .{},
-            .allocator = self.allocator,
-        };
+        return error.NotImplemented;
     }
 
-    /// Delete an object
+    /// Delete an object (requires live AWS HTTPS transport)
     pub fn deleteObject(self: *Self, bucket: []const u8, key: []const u8) !void {
         _ = self;
         _ = bucket;
         _ = key;
+        return error.NotImplemented;
     }
 
-    /// Delete multiple objects
+    /// Delete multiple objects (requires live AWS HTTPS transport)
     pub fn deleteObjects(self: *Self, bucket: []const u8, keys: []const []const u8) ![]DeleteError {
         _ = self;
         _ = bucket;
         _ = keys;
-        return &[_]DeleteError{};
+        return error.NotImplemented;
     }
 
-    /// Copy an object
+    /// Copy an object (requires live AWS HTTPS transport)
     pub fn copyObject(
         self: *Self,
         source_bucket: []const u8,
@@ -269,27 +257,23 @@ pub const Client = struct {
         dest_bucket: []const u8,
         dest_key: []const u8,
     ) !CopyObjectResult {
+        _ = self;
         _ = dest_key;
         _ = dest_bucket;
         _ = source_key;
         _ = source_bucket;
-
-        return CopyObjectResult{
-            .etag = try self.allocator.dupe(u8, "\"mock-etag\""),
-            .last_modified = std.Io.Clock.real.now(self.io).toSeconds(),
-            .allocator = self.allocator,
-        };
+        return error.NotImplemented;
     }
 
-    /// Check if object exists
+    /// Check if object exists (requires live AWS HTTPS transport)
     pub fn headObject(self: *Self, bucket: []const u8, key: []const u8) !?ObjectMetadata {
         _ = self;
         _ = bucket;
         _ = key;
-        return null;
+        return error.NotImplemented;
     }
 
-    /// List objects in a bucket
+    /// List objects in a bucket (requires live AWS HTTPS transport)
     pub fn listObjects(self: *Self, bucket: []const u8) !ListObjectsResult {
         return self.listObjectsWithOptions(bucket, .{});
     }
@@ -310,15 +294,38 @@ pub const Client = struct {
         _ = self;
         _ = bucket;
         _ = options;
-
-        return ListObjectsResult{
-            .contents = &[_]Object{},
-            .is_truncated = false,
-            .key_count = 0,
-        };
+        return error.NotImplemented;
     }
 
-    /// Build a genuine SigV4 query-string presigned URL for S3.
+    fn isValidBucketName(bucket: []const u8) bool {
+        if (bucket.len < 3 or bucket.len > 63) return false;
+        if (!std.ascii.isAlphanumeric(bucket[0]) or !std.ascii.isAlphanumeric(bucket[bucket.len - 1])) return false;
+        if (std.mem.indexOf(u8, bucket, "..") != null) return false;
+        for (bucket) |c| {
+            const ok = (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '-' or c == '.';
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    fn uriEncodeS3Path(allocator: std.mem.Allocator, key: []const u8, encode_slash: bool) ![]u8 {
+        const hex = "0123456789ABCDEF";
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        for (key) |c| {
+            if (std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.' or c == '~' or (!encode_slash and c == '/')) {
+                try out.append(allocator, c);
+            } else {
+                try out.append(allocator, '%');
+                try out.append(allocator, hex[c >> 4]);
+                try out.append(allocator, hex[c & 0x0F]);
+            }
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
+    /// Build a genuine SigV4 query-string presigned URL for S3 (validates bucket, encodes credentials,
+    /// honors custom endpoint & PresignOptions, strips leading `/`, and zeroizes signing keys).
     fn presignRequest(
         self: *Self,
         method: []const u8,
@@ -326,38 +333,83 @@ pub const Client = struct {
         key: []const u8,
         options: PresignOptions,
     ) ![]const u8 {
+        if (!isValidBucketName(bucket)) return error.InvalidBucketName;
         const region = self.config.region.toString();
         const expires: u32 = if (options.expires_in_seconds == 0) 3600 else @min(options.expires_in_seconds, 604800);
-        const now = std.Io.Clock.real.now(self.io).toSeconds();
+        const now = @max(std.Io.Clock.real.now(self.io).toSeconds(), 0);
 
         var dt_buf: [16]u8 = undefined;
         const datetime = formatSigV4Iso8601(&dt_buf, now);
         const datestamp = datetime[0..8];
 
-        const host = try std.fmt.allocPrint(self.allocator, "{s}.s3.{s}.amazonaws.com", .{ bucket, region });
+        const trimmed_key = std.mem.trimStart(u8, key, "/");
+        const encoded_key = try uriEncodeS3Path(self.allocator, trimmed_key, false);
+        defer self.allocator.free(encoded_key);
+
+        const use_custom_endpoint = self.config.endpoint != null;
+        var host: []u8 = undefined;
+        var canonical_uri: []u8 = undefined;
+        if (self.config.endpoint) |ep| {
+            var ep_host = ep;
+            if (std.mem.startsWith(u8, ep_host, "https://")) ep_host = ep_host["https://".len..] else if (std.mem.startsWith(u8, ep_host, "http://")) return error.InsecureEndpoint;
+            ep_host = std.mem.trimEnd(u8, ep_host, "/");
+            if (ep_host.len == 0 or std.mem.indexOfAny(u8, ep_host, "/\\@? \r\n\x00") != null) return error.InvalidEndpoint;
+            host = try self.allocator.dupe(u8, ep_host);
+            canonical_uri = try std.fmt.allocPrint(self.allocator, "/{s}/{s}", .{ bucket, encoded_key });
+        } else {
+            host = try std.fmt.allocPrint(self.allocator, "{s}.s3.{s}.amazonaws.com", .{ bucket, region });
+            canonical_uri = try std.fmt.allocPrint(self.allocator, "/{s}", .{encoded_key});
+        }
         defer self.allocator.free(host);
+        defer self.allocator.free(canonical_uri);
+        _ = use_custom_endpoint;
 
         const credential_scope = try std.fmt.allocPrint(self.allocator, "{s}/{s}/s3/aws4_request", .{ datestamp, region });
         defer self.allocator.free(credential_scope);
 
+        const encoded_access_key = try uriEncodeS3Path(self.allocator, self.config.credentials.access_key_id, true);
+        defer self.allocator.free(encoded_access_key);
+
         const credential_encoded = try std.fmt.allocPrint(
             self.allocator,
             "{s}%2F{s}%2F{s}%2Fs3%2Faws4_request",
-            .{ self.config.credentials.access_key_id, datestamp, region },
+            .{ encoded_access_key, datestamp, region },
         );
         defer self.allocator.free(credential_encoded);
 
-        const canonical_query = try std.fmt.allocPrint(
-            self.allocator,
-            "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential={s}&X-Amz-Date={s}&X-Amz-Expires={d}&X-Amz-SignedHeaders=host",
+        const signed_headers_str: []const u8 = if (options.content_type != null) "content-type;host" else "host";
+        const signed_headers_enc: []const u8 = if (options.content_type != null) "content-type%3Bhost" else "host";
+
+        var query_aw: std.Io.Writer.Allocating = .init(self.allocator);
+        defer query_aw.deinit();
+        const qw = &query_aw.writer;
+        try qw.print(
+            "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential={s}&X-Amz-Date={s}&X-Amz-Expires={d}",
             .{ credential_encoded, datetime, expires },
         );
-        defer self.allocator.free(canonical_query);
+        if (self.config.credentials.session_token) |tok| {
+            const encoded_tok = try uriEncodeS3Path(self.allocator, tok, true);
+            defer self.allocator.free(encoded_tok);
+            try qw.print("&X-Amz-Security-Token={s}", .{encoded_tok});
+        }
+        try qw.print("&X-Amz-SignedHeaders={s}", .{signed_headers_enc});
+        if (options.content_disposition) |disp| {
+            const encoded_disp = try uriEncodeS3Path(self.allocator, disp, true);
+            defer self.allocator.free(encoded_disp);
+            try qw.print("&response-content-disposition={s}", .{encoded_disp});
+        }
+        const canonical_query = query_aw.written();
+
+        const canonical_headers = if (options.content_type) |ct|
+            try std.fmt.allocPrint(self.allocator, "content-type:{s}\nhost:{s}\n", .{ ct, host })
+        else
+            try std.fmt.allocPrint(self.allocator, "host:{s}\n", .{host});
+        defer self.allocator.free(canonical_headers);
 
         const canonical_request = try std.fmt.allocPrint(
             self.allocator,
-            "{s}\n/{s}\n{s}\nhost:{s}\n\nhost\nUNSIGNED-PAYLOAD",
-            .{ method, key, canonical_query, host },
+            "{s}\n{s}\n{s}\n{s}\n{s}\nUNSIGNED-PAYLOAD",
+            .{ method, canonical_uri, canonical_query, canonical_headers, signed_headers_str },
         );
         defer self.allocator.free(canonical_request);
 
@@ -374,12 +426,19 @@ pub const Client = struct {
         defer self.allocator.free(string_to_sign);
 
         const k_secret = try std.fmt.allocPrint(self.allocator, "AWS4{s}", .{self.config.credentials.secret_access_key});
-        defer self.allocator.free(k_secret);
+        defer {
+            std.crypto.secureZero(u8, k_secret);
+            self.allocator.free(k_secret);
+        }
 
         var k_date: [32]u8 = undefined;
+        defer std.crypto.secureZero(u8, &k_date);
         var k_region: [32]u8 = undefined;
+        defer std.crypto.secureZero(u8, &k_region);
         var k_service: [32]u8 = undefined;
+        defer std.crypto.secureZero(u8, &k_service);
         var k_signing: [32]u8 = undefined;
+        defer std.crypto.secureZero(u8, &k_signing);
         var sig_bytes: [32]u8 = undefined;
         hmacSha256Raw(k_secret, datestamp, &k_date);
         hmacSha256Raw(&k_date, region, &k_region);
@@ -392,8 +451,8 @@ pub const Client = struct {
 
         return std.fmt.allocPrint(
             self.allocator,
-            "https://{s}/{s}?{s}&X-Amz-Signature={s}",
-            .{ host, key, canonical_query, &sig_hex },
+            "https://{s}{s}?{s}&X-Amz-Signature={s}",
+            .{ host, canonical_uri, canonical_query, &sig_hex },
         );
     }
 
@@ -531,29 +590,26 @@ test "s3 client init" {
     _ = &client;
 }
 
-test "s3 put object" {
+test "s3 put and copy fail closed without live transport" {
     const creds = aws.Credentials.init("key", "secret");
     const config = aws.Config.init(creds, .us_east_1);
     const allocator = std.testing.allocator;
 
     var client = Client.init(std.testing.io, allocator, config);
-    var result = try client.putObject("my-bucket", "my-key", "Hello World");
-    defer result.deinit();
-
-    try std.testing.expectEqualStrings("\"a591a6d40bf420404a011733cfb7b190\"", result.etag);
+    try std.testing.expectError(error.NotImplemented, client.putObject("my-bucket", "my-key", "Hello World"));
+    try std.testing.expectError(error.NotImplemented, client.copyObject("source", "key", "destination", "copy"));
 }
 
-test "s3 copy object and presigned URLs use runtime io" {
+test "s3 presigned URLs validate buckets, strip leading slash, and sign verb" {
     const creds = aws.Credentials.init("key", "secret");
     const config = aws.Config.init(creds, .us_east_1);
     const allocator = std.testing.allocator;
 
     var client = Client.init(std.testing.io, allocator, config);
-    var copied = try client.copyObject("source", "key", "destination", "copy");
-    defer copied.deinit();
-    try std.testing.expect(copied.last_modified > 0);
 
-    const get_url = try client.presignGetObject("my-bucket", "my-key", .{ .expires_in_seconds = 900 });
+    try std.testing.expectError(error.InvalidBucketName, client.presignGetObject("evil.com/inject#", "my-key", .{}));
+
+    const get_url = try client.presignGetObject("my-bucket", "/my-key", .{ .expires_in_seconds = 900 });
     defer allocator.free(get_url);
     try std.testing.expect(std.mem.startsWith(u8, get_url, "https://my-bucket.s3.us-east-1.amazonaws.com/my-key?X-Amz-Algorithm=AWS4-HMAC-SHA256&"));
     try std.testing.expect(std.mem.indexOf(u8, get_url, "X-Amz-Expires=900") != null);

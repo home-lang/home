@@ -169,6 +169,86 @@ pub const Signer = struct {
         };
     }
 
+    fn hasControlChars(s: []const u8) bool {
+        for (s) |c| {
+            if (c == '\r' or c == '\n' or c == 0) return true;
+        }
+        return false;
+    }
+
+    fn writeUriEncoded(writer: *std.Io.Writer, input: []const u8, encode_slash: bool) !void {
+        const hex = "0123456789ABCDEF";
+        for (input) |c| {
+            if (std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.' or c == '~' or (!encode_slash and c == '/')) {
+                try writer.writeByte(c);
+            } else {
+                try writer.writeByte('%');
+                try writer.writeByte(hex[c >> 4]);
+                try writer.writeByte(hex[c & 0x0F]);
+            }
+        }
+    }
+
+    fn writeCanonicalQuery(self: *const Self, writer: *std.Io.Writer, query: []const u8) !void {
+        if (query.len == 0) return;
+        const Pair = struct { key: []u8, val: []u8 };
+        var pairs: std.ArrayList(Pair) = .empty;
+        defer {
+            for (pairs.items) |p| {
+                self.allocator.free(p.key);
+                self.allocator.free(p.val);
+            }
+            pairs.deinit(self.allocator);
+        }
+        var it = std.mem.splitScalar(u8, query, '&');
+        while (it.next()) |part| {
+            if (part.len == 0) continue;
+            const eq = std.mem.indexOfScalar(u8, part, '=');
+            const raw_k = if (eq) |i| part[0..i] else part;
+            const raw_v = if (eq) |i| part[i + 1 ..] else "";
+            var kb: std.Io.Writer.Allocating = .init(self.allocator);
+            errdefer kb.deinit();
+            try writeUriEncoded(&kb.writer, raw_k, true);
+            const ek = try kb.toOwnedSlice();
+            errdefer self.allocator.free(ek);
+            var vb: std.Io.Writer.Allocating = .init(self.allocator);
+            errdefer vb.deinit();
+            try writeUriEncoded(&vb.writer, raw_v, true);
+            const ev = try vb.toOwnedSlice();
+            errdefer self.allocator.free(ev);
+            try pairs.append(self.allocator, .{ .key = ek, .val = ev });
+        }
+        std.mem.sort(Pair, pairs.items, {}, struct {
+            fn lessThan(_: void, a: Pair, b: Pair) bool {
+                const ord = std.mem.order(u8, a.key, b.key);
+                if (ord != .eq) return ord == .lt;
+                return std.mem.lessThan(u8, a.val, b.val);
+            }
+        }.lessThan);
+        for (pairs.items, 0..) |p, idx| {
+            if (idx > 0) try writer.writeByte('&');
+            try writer.writeAll(p.key);
+            try writer.writeByte('=');
+            try writer.writeAll(p.val);
+        }
+    }
+
+    fn writeNormalizedHeaderValue(writer: *std.Io.Writer, raw: []const u8) !void {
+        const trimmed = std.mem.trim(u8, raw, " \t");
+        var prev_space = false;
+        for (trimmed) |c| {
+            if (c == ' ' or c == '\t') {
+                if (!prev_space) {
+                    try writer.writeByte(' ');
+                    prev_space = true;
+                }
+            } else {
+                try writer.writeByte(c);
+                prev_space = false;
+            }
+        }
+    }
+
     /// Sign a request with AWS Signature Version 4
     pub fn sign(
         self: *Self,
@@ -179,6 +259,20 @@ pub const Signer = struct {
         payload: []const u8,
         timestamp: i64,
     ) !SignedRequest {
+        if (hasControlChars(method) or hasControlChars(uri) or hasControlChars(query) or
+            hasControlChars(self.region) or hasControlChars(self.service))
+        {
+            return error.InvalidRequest;
+        }
+        for (headers) |h| {
+            if (h[0].len == 0 or hasControlChars(h[0]) or hasControlChars(h[1])) {
+                return error.InvalidHeader;
+            }
+        }
+        if (self.credentials.session_token) |tok| {
+            if (hasControlChars(tok)) return error.InvalidHeader;
+        }
+
         var datetime_buf: [16]u8 = undefined;
         var date_buf: [8]u8 = undefined;
 
@@ -195,52 +289,78 @@ pub const Signer = struct {
         try cw.writeAll(method);
         try cw.writeAll("\n");
 
-        // URI
-        try cw.writeAll(uri);
+        // Canonical URI
+        if (uri.len == 0) {
+            try cw.writeAll("/");
+        } else {
+            try writeUriEncoded(cw, uri, false);
+        }
         try cw.writeAll("\n");
 
-        // Query string
-        try cw.writeAll(query);
+        // Canonical Query string (URI-encoded & sorted)
+        try self.writeCanonicalQuery(cw, query);
         try cw.writeAll("\n");
 
-        // Canonical headers (sorted by name)
-        var header_names: std.ArrayList([]const u8) = .empty;
-        defer header_names.deinit(self.allocator);
-
-        for (headers) |h| {
-            try header_names.append(self.allocator, h[0]);
+        // Collect all headers, ensuring x-amz-date and x-amz-security-token (when present) are signed.
+        const HdrPair = struct { lower_name: []u8, value: []const u8 };
+        var all_headers: std.ArrayList(HdrPair) = .empty;
+        defer {
+            for (all_headers.items) |h| self.allocator.free(h.lower_name);
+            all_headers.deinit(self.allocator);
         }
 
-        // Sort headers
-        std.mem.sort([]const u8, header_names.items, {}, struct {
-            pub fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-                return std.ascii.lessThanIgnoreCase(a, b);
+        var has_sec_token = false;
+        var has_amz_date = false;
+        for (headers) |h| {
+            const lower = try std.ascii.allocLowerString(self.allocator, std.mem.trim(u8, h[0], " \t"));
+            errdefer self.allocator.free(lower);
+            if (std.mem.eql(u8, lower, "x-amz-security-token")) has_sec_token = true;
+            if (std.mem.eql(u8, lower, "x-amz-date")) has_amz_date = true;
+            try all_headers.append(self.allocator, .{ .lower_name = lower, .value = h[1] });
+        }
+        if (!has_amz_date) {
+            const lower = try self.allocator.dupe(u8, "x-amz-date");
+            errdefer self.allocator.free(lower);
+            try all_headers.append(self.allocator, .{ .lower_name = lower, .value = datetime });
+        }
+        if (self.credentials.session_token) |tok| {
+            if (!has_sec_token and tok.len > 0) {
+                const lower = try self.allocator.dupe(u8, "x-amz-security-token");
+                errdefer self.allocator.free(lower);
+                try all_headers.append(self.allocator, .{ .lower_name = lower, .value = tok });
+            }
+        }
+
+        // Sort headers by lowercase name; combine duplicates with commas per AWS SigV4 spec.
+        std.mem.sort(HdrPair, all_headers.items, {}, struct {
+            fn lessThan(_: void, a: HdrPair, b: HdrPair) bool {
+                return std.mem.lessThan(u8, a.lower_name, b.lower_name);
             }
         }.lessThan);
 
-        // Write canonical headers
-        for (header_names.items) |name| {
-            for (headers) |h| {
-                if (std.ascii.eqlIgnoreCase(h[0], name)) {
-                    try writeLowerAscii(cw, name);
-                    try cw.writeAll(":");
-                    try cw.writeAll(h[1]);
-                    try cw.writeAll("\n");
-                    break;
-                }
-            }
-        }
-        try cw.writeAll("\n");
-
-        // Signed headers
         var signed_headers: std.Io.Writer.Allocating = .init(self.allocator);
         defer signed_headers.deinit();
         const shw = &signed_headers.writer;
 
-        for (header_names.items, 0..) |name, i| {
-            if (i > 0) try shw.writeAll(";");
-            try writeLowerAscii(shw, name);
+        var idx: usize = 0;
+        var unique_count: usize = 0;
+        while (idx < all_headers.items.len) {
+            const name = all_headers.items[idx].lower_name;
+            if (unique_count > 0) try shw.writeByte(';');
+            try shw.writeAll(name);
+            unique_count += 1;
+
+            try cw.writeAll(name);
+            try cw.writeByte(':');
+            try writeNormalizedHeaderValue(cw, all_headers.items[idx].value);
+            idx += 1;
+            while (idx < all_headers.items.len and std.mem.eql(u8, all_headers.items[idx].lower_name, name)) : (idx += 1) {
+                try cw.writeByte(',');
+                try writeNormalizedHeaderValue(cw, all_headers.items[idx].value);
+            }
+            try cw.writeByte('\n');
         }
+        try cw.writeByte('\n');
 
         try cw.writeAll(signed_headers.written());
         try cw.writeAll("\n");
@@ -265,13 +385,18 @@ pub const Signer = struct {
         try stsw.print("{s}/{s}/{s}/aws4_request\n", .{ &date_buf, self.region, self.service });
         try stsw.writeAll(&canonical_hash);
 
-        // Calculate signing key
+        // Calculate signing key (zeroize all key material on exit)
         var k_date: [32]u8 = undefined;
+        defer std.crypto.secureZero(u8, &k_date);
         var k_region: [32]u8 = undefined;
+        defer std.crypto.secureZero(u8, &k_region);
         var k_service: [32]u8 = undefined;
+        defer std.crypto.secureZero(u8, &k_service);
         var k_signing: [32]u8 = undefined;
+        defer std.crypto.secureZero(u8, &k_signing);
 
         var key_buf: [256]u8 = undefined;
+        defer std.crypto.secureZero(u8, &key_buf);
         const aws4_key = std.fmt.bufPrint(&key_buf, "AWS4{s}", .{self.credentials.secret_access_key}) catch return error.KeyTooLong;
 
         hmacSha256(aws4_key, &date_buf, &k_date);
@@ -319,7 +444,7 @@ pub const Signer = struct {
     }
 
     fn formatIso8601(buf: *[16]u8, timestamp: i64) []const u8 {
-        const epoch_secs: u64 = @intCast(timestamp);
+        const epoch_secs: u64 = if (timestamp < 0) 0 else @intCast(timestamp);
         const days_since_epoch = epoch_secs / 86400;
         const time_of_day = epoch_secs % 86400;
 
@@ -384,10 +509,10 @@ pub const SignedRequest = struct {
     }
 };
 
-/// HTTP client for AWS services
+/// HTTP client for AWS services (enforces HTTPS/TLS, full request transmission, and bounded responses)
 pub const HttpClient = struct {
     allocator: std.mem.Allocator,
-    socket: ?posix.socket_t = null,
+    max_response_bytes: usize = 16 * 1024 * 1024,
 
     const Self = @This();
 
@@ -396,17 +521,87 @@ pub const HttpClient = struct {
     }
 
     pub fn deinit(self: *Self) void {
-        if (self.socket) |sock| {
-            posix.close(sock);
-        }
+        _ = self;
     }
 
     fn hasControlOrCrlf(s: []const u8) bool {
         for (s) |c| {
-            if (c == '\r' or c == '\n' or c == 0) return true;
+            if ((c < 0x20 and c != '\t') or c == 0x7f) return true;
         }
         return false;
     }
+
+    fn parseHttpMethod(method: []const u8) !std.http.Method {
+        if (std.mem.eql(u8, method, "GET")) return .GET;
+        if (std.mem.eql(u8, method, "HEAD")) return .HEAD;
+        if (std.mem.eql(u8, method, "POST")) return .POST;
+        if (std.mem.eql(u8, method, "PUT")) return .PUT;
+        if (std.mem.eql(u8, method, "DELETE")) return .DELETE;
+        if (std.mem.eql(u8, method, "PATCH")) return .PATCH;
+        if (std.mem.eql(u8, method, "OPTIONS")) return .OPTIONS;
+        return error.UnsupportedMethod;
+    }
+
+    const BoundedResponseWriter = struct {
+        allocator: std.mem.Allocator,
+        list: std.ArrayListUnmanaged(u8) = .empty,
+        max_bytes: usize,
+        overflowed: bool = false,
+        writer: std.Io.Writer,
+
+        fn init(allocator: std.mem.Allocator, max_bytes: usize, buf: []u8) BoundedResponseWriter {
+            return .{
+                .allocator = allocator,
+                .max_bytes = max_bytes,
+                .writer = .{
+                    .vtable = &.{ .drain = drain },
+                    .buffer = buf,
+                },
+            };
+        }
+
+        fn deinit(self: *BoundedResponseWriter) void {
+            self.list.deinit(self.allocator);
+        }
+
+        fn appendBounded(self: *BoundedResponseWriter, chunk: []const u8) std.Io.Writer.Error!void {
+            if (chunk.len == 0) return;
+            const avail = self.max_bytes -| self.list.items.len;
+            if (chunk.len > avail) {
+                self.overflowed = true;
+                return error.WriteFailed;
+            }
+            self.list.appendSlice(self.allocator, chunk) catch return error.WriteFailed;
+        }
+
+        fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+            const self: *BoundedResponseWriter = @fieldParentPtr("writer", w);
+            try self.appendBounded(w.buffered());
+            w.end = 0;
+
+            var total: usize = 0;
+            if (data.len > 1) {
+                for (data[0 .. data.len - 1]) |slice| {
+                    try self.appendBounded(slice);
+                    total += slice.len;
+                }
+            }
+            if (data.len > 0) {
+                const pattern = data[data.len - 1];
+                for (0..splat) |_| {
+                    try self.appendBounded(pattern);
+                    total += pattern.len;
+                }
+            }
+            return total;
+        }
+
+        fn finish(self: *BoundedResponseWriter) ![]u8 {
+            try self.appendBounded(self.writer.buffered());
+            self.writer.end = 0;
+            return self.list.toOwnedSlice(self.allocator);
+        }
+    };
 
     pub fn request(
         self: *Self,
@@ -417,74 +612,66 @@ pub const HttpClient = struct {
         headers: []const [2][]const u8,
         body: []const u8,
     ) !Response {
-        // Reject CRLF / NUL injection in request line and headers.
-        if (hasControlOrCrlf(method) or hasControlOrCrlf(host) or hasControlOrCrlf(path)) {
+        // Reject CRLF / NUL / control-char injection in request line and headers.
+        if (host.len == 0 or hasControlOrCrlf(method) or hasControlOrCrlf(host) or hasControlOrCrlf(path)) {
             return error.InvalidHeader;
         }
-        for (headers) |h| {
-            if (hasControlOrCrlf(h[0]) or hasControlOrCrlf(h[1])) return error.InvalidHeader;
+        if (std.mem.indexOfAny(u8, host, "/\\@? ") != null) {
+            return error.InvalidHost;
+        }
+        const http_method = try parseHttpMethod(method);
+
+        var extra_headers = try self.allocator.alloc(std.http.Header, headers.len);
+        defer self.allocator.free(extra_headers);
+        for (headers, 0..) |h, i| {
+            if (h[0].len == 0 or hasControlOrCrlf(h[0]) or hasControlOrCrlf(h[1]) or
+                std.mem.indexOfScalar(u8, h[0], ':') != null)
+            {
+                return error.InvalidHeader;
+            }
+            extra_headers[i] = .{ .name = h[0], .value = h[1] };
         }
 
-        // Parse numeric IPv4 host explicitly instead of silently sending traffic
-        // to hardcoded 127.0.0.1. Non-IP hostnames require DNS + TLS support.
-        const parsed_ip = std.Io.net.Ip4Address.parse(host, port) catch return error.UnsupportedHost;
-        var addr: posix.sockaddr.in = .{
-            .family = posix.AF.INET,
-            .port = std.mem.nativeToBig(u16, port),
-            .addr = @bitCast(parsed_ip.bytes),
+        const norm_path: []const u8 = if (path.len == 0) "/" else path;
+        const url = if (port == 443 or port == 0)
+            try std.fmt.allocPrint(self.allocator, "https://{s}{s}", .{ host, norm_path })
+        else
+            try std.fmt.allocPrint(self.allocator, "https://{s}:{d}{s}", .{ host, port, norm_path });
+        defer self.allocator.free(url);
+
+        var threaded = std.Io.Threaded.init(self.allocator, .{ .environ = std.process.Environ.empty });
+        defer threaded.deinit();
+
+        var client = std.http.Client{
+            .allocator = self.allocator,
+            .io = threaded.io(),
+        };
+        defer client.deinit();
+
+        var scratch: [8192]u8 = undefined;
+        var bounded = BoundedResponseWriter.init(self.allocator, self.max_response_bytes, &scratch);
+        defer bounded.deinit();
+
+        const fetch_res = client.fetch(.{
+            .location = .{ .url = url },
+            .method = http_method,
+            .payload = if (body.len > 0) body else null,
+            .extra_headers = extra_headers,
+            .redirect_behavior = .not_allowed,
+            .response_writer = &bounded.writer,
+        }) catch |err| {
+            if (bounded.overflowed) return error.ResponseTooLarge;
+            return err;
         };
 
-        // Create socket
-        const sock = posix.socket(posix.AF.INET, posix.SOCK.STREAM, 0) catch return error.SocketError;
-        defer posix.close(sock);
-
-        posix.connect(sock, @ptrCast(&addr), @sizeOf(posix.sockaddr.in)) catch return error.ConnectionFailed;
-
-        // Build HTTP request
-        var req_buf: [8192]u8 = undefined;
-        var pos: usize = 0;
-
-        pos += (std.fmt.bufPrint(req_buf[pos..], "{s} {s} HTTP/1.1\r\n", .{ method, path }) catch return error.BufferOverflow).len;
-        pos += (std.fmt.bufPrint(req_buf[pos..], "Host: {s}\r\n", .{host}) catch return error.BufferOverflow).len;
-        pos += (std.fmt.bufPrint(req_buf[pos..], "Content-Length: {d}\r\n", .{body.len}) catch return error.BufferOverflow).len;
-
-        for (headers) |h| {
-            pos += (std.fmt.bufPrint(req_buf[pos..], "{s}: {s}\r\n", .{ h[0], h[1] }) catch return error.BufferOverflow).len;
-        }
-
-        pos += (std.fmt.bufPrint(req_buf[pos..], "\r\n", .{}) catch return error.BufferOverflow).len;
-
-        // Send request
-        _ = posix.send(sock, req_buf[0..pos], 0) catch return error.SendFailed;
-
-        if (body.len > 0) {
-            _ = posix.send(sock, body, 0) catch return error.SendFailed;
-        }
-
-        // Read response
-        var response_buf: [16384]u8 = undefined;
-        const n = posix.recv(sock, &response_buf, 0) catch return error.RecvFailed;
-
-        // Parse response safely (bounds-checked status slice)
-        const response_data = response_buf[0..n];
-
-        // Find status code
-        var status: u16 = 0;
-        if (std.mem.indexOf(u8, response_data, "HTTP/1.1 ")) |idx| {
-            if (idx + 12 <= response_data.len) {
-                status = std.fmt.parseInt(u16, response_data[idx + 9 .. idx + 12], 10) catch 0;
-            }
-        }
-
-        // Find body start
-        var response_body: []const u8 = "";
-        if (std.mem.indexOf(u8, response_data, "\r\n\r\n")) |body_start| {
-            response_body = response_data[body_start + 4 ..];
-        }
+        const resp_body = bounded.finish() catch |err| {
+            if (bounded.overflowed) return error.ResponseTooLarge;
+            return err;
+        };
 
         return Response{
-            .status = status,
-            .body = try self.allocator.dupe(u8, response_body),
+            .status = @intFromEnum(fetch_res.status),
+            .body = resp_body,
             .allocator = self.allocator,
         };
     }

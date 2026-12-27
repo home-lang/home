@@ -68,6 +68,7 @@ pub const FullStackOptions = struct {
     enable_cdn: bool = true,
     static_bucket: bool = true,
     vpc_cidr: []const u8 = "10.0.0.0/16",
+    certificate_arn: ?[]const u8 = null,
 };
 
 /// Microservices preset options
@@ -98,6 +99,10 @@ pub const Presets = struct {
     pub fn createStaticSite(allocator: Allocator, options: StaticSiteOptions) !*Builder {
         var builder = try allocator.create(Builder);
         builder.* = Builder.init(allocator, options.project.slug, options.project.environment);
+        errdefer {
+            builder.deinit();
+            allocator.destroy(builder);
+        }
 
         _ = builder.withDescription("Static website infrastructure");
 
@@ -112,15 +117,16 @@ pub const Presets = struct {
             .website = true,
             .website_index = options.index_document,
             .website_error = options.error_document,
-            .public = !options.enable_cdn, // If CDN, bucket is private with OAI
+            .public = false, // Policy attached explicitly below with exact bucket_id
             .cors_enabled = true,
             .block_public_access = options.enable_cdn,
         });
         try template.addResource(bucket_id, bucket_result.bucket);
 
-        // Bucket policy
-        if (bucket_result.bucket_policy) |policy| {
+        // Public bucket policy when not fronted by CloudFront OAI
+        if (!options.enable_cdn) {
             const policy_id = try builder.ownedLogicalId("WebsiteBucketPolicy");
+            const policy = try resources.Storage.createPublicBucketPolicyForRef(allocator, bucket_id);
             try template.addResource(policy_id, policy);
         }
 
@@ -136,6 +142,11 @@ pub const Presets = struct {
                 .type = "AWS::CloudFront::CloudFrontOriginAccessIdentity",
                 .properties = oai_props,
             });
+
+            // Grant CloudFront OAI read access to the private S3 bucket (prevents 403)
+            const oai_policy_id = try builder.ownedLogicalId("WebsiteBucketPolicy");
+            const oai_policy = try resources.Storage.createOaiBucketPolicy(allocator, bucket_id, oai_id);
+            try template.addResource(oai_policy_id, oai_policy);
 
             // CloudFront distribution
             const dist_id = try builder.ownedLogicalId("CloudFrontDistribution");
@@ -228,6 +239,10 @@ pub const Presets = struct {
     pub fn createServerlessApi(allocator: Allocator, options: ServerlessApiOptions) !*Builder {
         var builder = try allocator.create(Builder);
         builder.* = Builder.init(allocator, options.project.slug, options.project.environment);
+        errdefer {
+            builder.deinit();
+            allocator.destroy(builder);
+        }
 
         _ = builder.withDescription("Serverless API infrastructure");
 
@@ -401,6 +416,10 @@ pub const Presets = struct {
     pub fn createFullStackApp(allocator: Allocator, options: FullStackOptions) !*Builder {
         var builder = try allocator.create(Builder);
         builder.* = Builder.init(allocator, options.project.slug, options.project.environment);
+        errdefer {
+            builder.deinit();
+            allocator.destroy(builder);
+        }
 
         _ = builder.withDescription("Full-stack application infrastructure");
 
@@ -490,7 +509,7 @@ pub const Presets = struct {
         const route_id = try builder.ownedLogicalId("DefaultRoute");
         const route = try resources.Network.createRoute(allocator, rt_id, "0.0.0.0/0", igw_id);
         var route_resource = route;
-        route_resource.depends_on = &[_][]const u8{attach_id};
+        route_resource.depends_on = try builder.ownedDependsOn(&[_][]const u8{attach_id});
         try template.addResource(route_id, route_resource);
 
         // Route table associations
@@ -547,14 +566,14 @@ pub const Presets = struct {
             .min_length = 16,
         });
 
-        // RDS Instance
+        // RDS Instance (master password wired via Fn::Ref to the NoEcho DatabaseMasterPassword parameter)
         const rds_id = try builder.ownedLogicalId("Database");
         const rds = try resources.Database.createRdsInstance(allocator, .{
             .db_instance_identifier = try builder.ownedResourceName("db"),
             .engine = options.database_engine,
             .instance_class = options.database_instance_class,
             .master_username = "admin",
-            .master_password = "{{resolve:secretsmanager:db-master-password:SecretString:password}}",
+            .master_password_ref = "DatabaseMasterPassword",
             .db_subnet_group_ref = db_subnet_group_id,
             .vpc_security_group_refs = &[_][]const u8{db_sg_id},
             .multi_az = std.mem.eql(u8, options.project.environment, "production"),
@@ -643,17 +662,32 @@ pub const Presets = struct {
         });
         try template.addResource(tg_id, target_group);
 
-        // Listener (HTTPS on port 443 by default)
+        // ACM Certificate parameter when not explicitly supplied (HTTPS 443 listener requires a cert)
+        if (options.certificate_arn == null) {
+            try template.addParameter("AcmCertificateArn", .{
+                .type = .String,
+                .description = "ARN of the ACM TLS certificate for the HTTPS ALB listener",
+                .min_length = 20,
+            });
+        }
+
+        // Listener (HTTPS on port 443 with TLS 1.3 policy and ACM certificate)
         const listener_id = try builder.ownedLogicalId("Listener");
+        const cert_entry: resources.ListenerOptions.Certificate = if (options.certificate_arn) |arn|
+            .{ .certificate_arn = arn }
+        else
+            .{ .certificate_ref = "AcmCertificateArn" };
         const listener = try resources.Network.createListener(allocator, .{
             .load_balancer_ref = alb_id,
             .port = 443,
             .protocol = .HTTPS,
+            .ssl_policy = "ELBSecurityPolicy-TLS13-1-2-2021-06",
+            .certificates = &[_]resources.ListenerOptions.Certificate{cert_entry},
             .default_target_group_ref = tg_id,
         });
         try template.addResource(listener_id, listener);
 
-        // ECS Service (tasks placed in private subnets with no public IP)
+        // ECS Service (tasks use Fn::Ref for subnets/security groups and assign public IP for IGW-backed public subnets)
         const service_id = try builder.ownedLogicalId("ECSService");
         var service = try resources.Compute.createEcsService(allocator, .{
             .service_name = try builder.ownedResourceName("service"),
@@ -661,16 +695,16 @@ pub const Presets = struct {
             .task_definition_ref = task_id,
             .desired_count = options.desired_count,
             .network_configuration = .{
-                .subnets = &[_][]const u8{ subnet1_id, subnet2_id },
-                .security_groups = &[_][]const u8{app_sg_id},
-                .assign_public_ip = false,
+                .subnet_refs = &[_][]const u8{ subnet1_id, subnet2_id },
+                .security_group_refs = &[_][]const u8{app_sg_id},
+                .assign_public_ip = true,
             },
             .load_balancers = &[_]resources.EcsServiceOptions.LoadBalancerConfig{
                 .{ .container_name = "app", .container_port = options.container_port, .target_group_ref = tg_id },
             },
             .health_check_grace_period = 60,
         });
-        service.depends_on = &[_][]const u8{listener_id};
+        service.depends_on = try builder.ownedDependsOn(&[_][]const u8{listener_id});
         try template.addResource(service_id, service);
 
         // CloudWatch Log Group

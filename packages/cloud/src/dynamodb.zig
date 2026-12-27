@@ -223,7 +223,7 @@ pub const Client = struct {
         _ = table_name;
         _ = item;
         _ = options;
-        return null;
+        return error.NotImplemented;
     }
 
     /// Get an item
@@ -231,7 +231,7 @@ pub const Client = struct {
         _ = self;
         _ = table_name;
         _ = key;
-        return null;
+        return error.NotImplemented;
     }
 
     /// Get an item with options
@@ -251,7 +251,7 @@ pub const Client = struct {
         _ = table_name;
         _ = key;
         _ = options;
-        return null;
+        return error.NotImplemented;
     }
 
     /// Delete an item
@@ -259,6 +259,7 @@ pub const Client = struct {
         _ = self;
         _ = table_name;
         _ = key;
+        return error.NotImplemented;
     }
 
     /// Update an item
@@ -280,7 +281,7 @@ pub const Client = struct {
         _ = table_name;
         _ = key;
         _ = options;
-        return null;
+        return error.NotImplemented;
     }
 
     /// Query items
@@ -301,13 +302,7 @@ pub const Client = struct {
         _ = self;
         _ = table_name;
         _ = options;
-
-        return QueryResult{
-            .items = &[_]Item{},
-            .count = 0,
-            .scanned_count = 0,
-            .last_evaluated_key = null,
-        };
+        return error.NotImplemented;
     }
 
     /// Scan all items
@@ -328,13 +323,7 @@ pub const Client = struct {
         _ = self;
         _ = table_name;
         _ = options;
-
-        return QueryResult{
-            .items = &[_]Item{},
-            .count = 0,
-            .scanned_count = 0,
-            .last_evaluated_key = null,
-        };
+        return error.NotImplemented;
     }
 
     /// Batch get items
@@ -342,7 +331,8 @@ pub const Client = struct {
         self: *Self,
         _: std.StringHashMap(BatchGetRequest),
     ) !std.StringHashMap([]Item) {
-        return std.StringHashMap([]Item).init(self.allocator);
+        _ = self;
+        return error.NotImplemented;
     }
 
     /// Batch write items
@@ -352,19 +342,21 @@ pub const Client = struct {
     ) !void {
         _ = self;
         _ = request_items;
+        return error.NotImplemented;
     }
 
     /// Transaction write
     pub fn transactWriteItems(self: *Self, items: []const TransactWriteItem) !void {
         _ = self;
         _ = items;
+        return error.NotImplemented;
     }
 
     /// Transaction get
     pub fn transactGetItems(self: *Self, items: []const TransactGetItem) ![]?Item {
         _ = self;
         _ = items;
-        return &[_]?Item{};
+        return error.NotImplemented;
     }
 };
 

@@ -361,8 +361,10 @@ pub const EcsServiceOptions = struct {
     };
 
     pub const NetworkConfig = struct {
-        subnets: []const []const u8,
-        security_groups: []const []const u8,
+        subnets: []const []const u8 = &[_][]const u8{},
+        subnet_refs: []const []const u8 = &[_][]const u8{},
+        security_groups: []const []const u8 = &[_][]const u8{},
+        security_group_refs: []const []const u8 = &[_][]const u8{},
         assign_public_ip: bool = false,
     };
 
@@ -533,8 +535,15 @@ pub const Compute = struct {
         }
 
         if (options.user_data) |user_data| {
-            // Base64 encode user data
-            try props.put("UserData", .{ .sub = cf.Sub.init(user_data) });
+            // EC2 UserData must be Base64-encoded via Fn::Base64
+            var b64_obj = std.StringHashMap(CfValue).init(allocator);
+            errdefer {
+                var it = b64_obj.valueIterator();
+                while (it.next()) |v| v.deinit(allocator);
+                b64_obj.deinit();
+            }
+            try b64_obj.put("Fn::Base64", .{ .sub = cf.Sub.init(user_data) });
+            try props.put("UserData", .{ .object = b64_obj });
         }
 
         if (options.ebs_optimized) {
@@ -698,9 +707,16 @@ pub const Compute = struct {
         };
     }
 
+    fn deinitProps(allocator: Allocator, props: *std.StringHashMap(CfValue)) void {
+        var it = props.valueIterator();
+        while (it.next()) |v| v.deinit(allocator);
+        props.deinit();
+    }
+
     /// Create an ECS Service
     pub fn createEcsService(allocator: Allocator, options: EcsServiceOptions) !Resource {
         var props = std.StringHashMap(CfValue).init(allocator);
+        errdefer deinitProps(allocator, &props);
 
         if (options.service_name) |name| {
             try props.put("ServiceName", CfValue.str(name));
@@ -729,24 +745,48 @@ pub const Compute = struct {
         // Network configuration
         if (options.network_configuration) |network| {
             var net_config = std.StringHashMap(CfValue).init(allocator);
+            errdefer deinitProps(allocator, &net_config);
             var awsvpc = std.StringHashMap(CfValue).init(allocator);
+            errdefer deinitProps(allocator, &awsvpc);
 
-            const subnets = try allocator.alloc(CfValue, network.subnets.len);
-            for (network.subnets, 0..) |subnet, i| {
-                subnets[i] = CfValue.str(subnet);
+            if (network.subnet_refs.len > 0) {
+                const subnets = try allocator.alloc(CfValue, network.subnet_refs.len);
+                errdefer allocator.free(subnets);
+                for (network.subnet_refs, 0..) |subnet_ref, i| {
+                    subnets[i] = Fn.ref(subnet_ref);
+                }
+                try awsvpc.put("Subnets", .{ .array = subnets });
+            } else {
+                const subnets = try allocator.alloc(CfValue, network.subnets.len);
+                errdefer allocator.free(subnets);
+                for (network.subnets, 0..) |subnet, i| {
+                    subnets[i] = CfValue.str(subnet);
+                }
+                try awsvpc.put("Subnets", .{ .array = subnets });
             }
-            try awsvpc.put("Subnets", .{ .array = subnets });
 
-            const sgs = try allocator.alloc(CfValue, network.security_groups.len);
-            for (network.security_groups, 0..) |sg, i| {
-                sgs[i] = CfValue.str(sg);
+            if (network.security_group_refs.len > 0) {
+                const sgs = try allocator.alloc(CfValue, network.security_group_refs.len);
+                errdefer allocator.free(sgs);
+                for (network.security_group_refs, 0..) |sg_ref, i| {
+                    sgs[i] = Fn.ref(sg_ref);
+                }
+                try awsvpc.put("SecurityGroups", .{ .array = sgs });
+            } else {
+                const sgs = try allocator.alloc(CfValue, network.security_groups.len);
+                errdefer allocator.free(sgs);
+                for (network.security_groups, 0..) |sg, i| {
+                    sgs[i] = CfValue.str(sg);
+                }
+                try awsvpc.put("SecurityGroups", .{ .array = sgs });
             }
-            try awsvpc.put("SecurityGroups", .{ .array = sgs });
 
             try awsvpc.put("AssignPublicIp", CfValue.str(if (network.assign_public_ip) "ENABLED" else "DISABLED"));
 
             try net_config.put("AwsvpcConfiguration", .{ .object = awsvpc });
+            awsvpc = std.StringHashMap(CfValue).init(allocator);
             try props.put("NetworkConfiguration", .{ .object = net_config });
+            net_config = std.StringHashMap(CfValue).init(allocator);
         }
 
         // Load balancers

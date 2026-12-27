@@ -79,9 +79,16 @@ pub const LifecycleRule = struct {
 
 /// Storage module for creating S3 resources
 pub const Storage = struct {
+    fn deinitProps(allocator: Allocator, props: *std.StringHashMap(CfValue)) void {
+        var it = props.valueIterator();
+        while (it.next()) |v| v.deinit(allocator);
+        props.deinit();
+    }
+
     /// Create an S3 bucket resource
     pub fn createBucket(allocator: Allocator, options: BucketOptions) !BucketResult {
         var props = std.StringHashMap(CfValue).init(allocator);
+        errdefer deinitProps(allocator, &props);
 
         // Bucket name
         if (options.name) |name| {
@@ -132,33 +139,39 @@ pub const Storage = struct {
         // CORS configuration
         if (options.cors_enabled) {
             var cors_config = std.StringHashMap(CfValue).init(allocator);
+            errdefer deinitProps(allocator, &cors_config);
             var cors_rule = std.StringHashMap(CfValue).init(allocator);
+            errdefer deinitProps(allocator, &cors_rule);
 
             // AllowedOrigins
             const origins = try allocator.alloc(CfValue, options.cors_origins.len);
+            errdefer allocator.free(origins);
             for (options.cors_origins, 0..) |origin, i| {
                 origins[i] = CfValue.str(origin);
             }
             try cors_rule.put("AllowedOrigins", .{ .array = origins });
 
-            // AllowedMethods
-            const methods = try allocator.alloc(CfValue, 4);
+            // AllowedMethods: default to safe read-only methods (GET, HEAD) for static CORS
+            const methods = try allocator.alloc(CfValue, 2);
+            errdefer allocator.free(methods);
             methods[0] = CfValue.str("GET");
-            methods[1] = CfValue.str("PUT");
-            methods[2] = CfValue.str("POST");
-            methods[3] = CfValue.str("DELETE");
+            methods[1] = CfValue.str("HEAD");
             try cors_rule.put("AllowedMethods", .{ .array = methods });
 
             // AllowedHeaders
             const headers = try allocator.alloc(CfValue, 1);
+            errdefer allocator.free(headers);
             headers[0] = CfValue.str("*");
             try cors_rule.put("AllowedHeaders", .{ .array = headers });
 
             const cors_rules = try allocator.alloc(CfValue, 1);
+            errdefer allocator.free(cors_rules);
             cors_rules[0] = .{ .object = cors_rule };
+            cors_rule = std.StringHashMap(CfValue).init(allocator);
             try cors_config.put("CorsRules", .{ .array = cors_rules });
 
             try props.put("CorsConfiguration", .{ .object = cors_config });
+            cors_config = std.StringHashMap(CfValue).init(allocator);
         }
 
         // Lifecycle rules
@@ -225,32 +238,84 @@ pub const Storage = struct {
 
         return BucketResult{
             .bucket = bucket,
-            .bucket_policy = if (options.public) try createPublicBucketPolicy(allocator) else null,
+            .bucket_policy = if (options.public) try createPublicBucketPolicyForRef(allocator, options.name orelse "WebsiteBucket") else null,
         };
     }
 
-    /// Create a bucket policy for public read access
-    fn createPublicBucketPolicy(allocator: Allocator) !Resource {
+    /// Create a bucket policy for public read access attached to `bucket_ref`
+    pub fn createPublicBucketPolicyForRef(allocator: Allocator, bucket_ref: []const u8) !Resource {
         var props = std.StringHashMap(CfValue).init(allocator);
+        errdefer deinitProps(allocator, &props);
 
-        // This will be linked to the bucket via Ref
-        // The actual bucket reference needs to be set by the builder
+        try props.put("Bucket", Fn.ref(bucket_ref));
 
         var policy_doc = std.StringHashMap(CfValue).init(allocator);
+        errdefer deinitProps(allocator, &policy_doc);
         try policy_doc.put("Version", CfValue.str("2012-10-17"));
 
         var statement = std.StringHashMap(CfValue).init(allocator);
+        errdefer deinitProps(allocator, &statement);
         try statement.put("Sid", CfValue.str("PublicReadGetObject"));
         try statement.put("Effect", CfValue.str("Allow"));
         try statement.put("Principal", CfValue.str("*"));
         try statement.put("Action", CfValue.str("s3:GetObject"));
-        // Resource will be set when attaching to bucket
+
+        const arn_sub = try std.fmt.allocPrint(allocator, "arn:aws:s3:::${{{s}}}/*", .{bucket_ref});
+        errdefer allocator.free(arn_sub);
+        try statement.put("Resource", .{ .sub = cf.Sub.initOwned(arn_sub) });
 
         const statements = try allocator.alloc(CfValue, 1);
+        errdefer allocator.free(statements);
         statements[0] = .{ .object = statement };
+        statement = std.StringHashMap(CfValue).init(allocator);
         try policy_doc.put("Statement", .{ .array = statements });
 
         try props.put("PolicyDocument", .{ .object = policy_doc });
+        policy_doc = std.StringHashMap(CfValue).init(allocator);
+
+        return Resource{
+            .type = "AWS::S3::BucketPolicy",
+            .properties = props,
+        };
+    }
+
+    /// Create a CloudFront Origin Access Identity (OAI) bucket policy granting `s3:GetObject`
+    /// to the OAI's `S3CanonicalUserId` so CloudFront can read from a private S3 bucket.
+    pub fn createOaiBucketPolicy(allocator: Allocator, bucket_ref: []const u8, oai_ref: []const u8) !Resource {
+        var props = std.StringHashMap(CfValue).init(allocator);
+        errdefer deinitProps(allocator, &props);
+
+        try props.put("Bucket", Fn.ref(bucket_ref));
+
+        var policy_doc = std.StringHashMap(CfValue).init(allocator);
+        errdefer deinitProps(allocator, &policy_doc);
+        try policy_doc.put("Version", CfValue.str("2012-10-17"));
+
+        var statement = std.StringHashMap(CfValue).init(allocator);
+        errdefer deinitProps(allocator, &statement);
+        try statement.put("Sid", CfValue.str("AllowCloudFrontOAIRead"));
+        try statement.put("Effect", CfValue.str("Allow"));
+
+        var principal = std.StringHashMap(CfValue).init(allocator);
+        errdefer deinitProps(allocator, &principal);
+        try principal.put("CanonicalUser", Fn.getAtt(oai_ref, "S3CanonicalUserId"));
+        try statement.put("Principal", .{ .object = principal });
+        principal = std.StringHashMap(CfValue).init(allocator);
+
+        try statement.put("Action", CfValue.str("s3:GetObject"));
+
+        const arn_sub = try std.fmt.allocPrint(allocator, "arn:aws:s3:::${{{s}}}/*", .{bucket_ref});
+        errdefer allocator.free(arn_sub);
+        try statement.put("Resource", .{ .sub = cf.Sub.initOwned(arn_sub) });
+
+        const statements = try allocator.alloc(CfValue, 1);
+        errdefer allocator.free(statements);
+        statements[0] = .{ .object = statement };
+        statement = std.StringHashMap(CfValue).init(allocator);
+        try policy_doc.put("Statement", .{ .array = statements });
+
+        try props.put("PolicyDocument", .{ .object = policy_doc });
+        policy_doc = std.StringHashMap(CfValue).init(allocator);
 
         return Resource{
             .type = "AWS::S3::BucketPolicy",

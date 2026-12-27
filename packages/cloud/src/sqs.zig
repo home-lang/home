@@ -15,7 +15,14 @@ pub const Message = struct {
         self.allocator.free(self.receipt_handle);
         self.allocator.free(self.body);
         if (self.md5_of_body) |md5| self.allocator.free(md5);
-        if (self.attributes) |*attrs| attrs.deinit();
+        if (self.attributes) |*attrs| {
+            var it = attrs.iterator();
+            while (it.next()) |entry| {
+                self.allocator.free(entry.key_ptr.*);
+                self.allocator.free(entry.value_ptr.*);
+            }
+            attrs.deinit();
+        }
     }
 };
 
@@ -83,8 +90,10 @@ pub const Client = struct {
         try urlEncode(writer, message_body);
         try writer.writeAll("&Version=2012-11-05");
 
-        // Get current timestamp
+        // Get current timestamp and host
         const timestamp = std.Io.Clock.real.now(self.io).toSeconds();
+        var host_buf: [128]u8 = undefined;
+        const host = self.getHost(&host_buf);
 
         // Sign the request
         var signed = try self.signer.sign(
@@ -93,20 +102,14 @@ pub const Client = struct {
             "",
             &[_][2][]const u8{
                 .{ "Content-Type", "application/x-www-form-urlencoded" },
-                .{ "Host", self.getHost() },
+                .{ "Host", host },
             },
             body.written(),
             timestamp,
         );
         defer signed.deinit();
 
-        // In a real implementation, we'd make the HTTP request here
-        // For now, return a mock response
-        return SendMessageResult{
-            .message_id = try self.allocator.dupe(u8, "mock-message-id-12345"),
-            .md5_of_message_body = try self.allocator.dupe(u8, "d41d8cd98f00b204e9800998ecf8427e"),
-            .allocator = self.allocator,
-        };
+        return error.NotImplemented;
     }
 
     /// Receive messages from an SQS queue
@@ -127,9 +130,7 @@ pub const Client = struct {
         _: []const u8,
         _: ReceiveMessageOptions,
     ) ![]Message {
-        // In a real implementation, we'd make the HTTP request and parse XML response
-        // For now, return empty array
-        return &[_]Message{};
+        return error.NotImplemented;
     }
 
     /// Delete a message from an SQS queue
@@ -137,50 +138,47 @@ pub const Client = struct {
         _ = self;
         _ = queue_url;
         _ = receipt_handle;
-        // In a real implementation, we'd make the HTTP request
+        return error.NotImplemented;
     }
 
     /// Create a new SQS queue
     pub fn createQueue(self: *Self, queue_name: []const u8) ![]const u8 {
+        _ = self;
         _ = queue_name;
-        return try self.allocator.dupe(u8, "https://sqs.us-east-1.amazonaws.com/123456789/mock-queue");
+        return error.NotImplemented;
     }
 
     /// Delete an SQS queue
     pub fn deleteQueue(self: *Self, queue_url: []const u8) !void {
         _ = self;
         _ = queue_url;
+        return error.NotImplemented;
     }
 
     /// Get the queue URL for a queue name
     pub fn getQueueUrl(self: *Self, queue_name: []const u8) ![]const u8 {
-        var url: std.Io.Writer.Allocating = .init(self.allocator);
-        defer url.deinit();
-        const writer = &url.writer;
-
-        try writer.print("https://sqs.{s}.amazonaws.com/account/{s}", .{
-            self.config.region.toString(),
-            queue_name,
-        });
-
-        return url.toOwnedSlice();
+        _ = self;
+        _ = queue_name;
+        return error.NotImplemented;
     }
 
     /// Purge all messages from a queue
     pub fn purgeQueue(self: *Self, queue_url: []const u8) !void {
         _ = self;
         _ = queue_url;
+        return error.NotImplemented;
     }
 
     /// Get queue attributes
     pub fn getQueueAttributes(self: *Self, queue_url: []const u8) !std.StringHashMap([]const u8) {
+        _ = self;
         _ = queue_url;
-        return std.StringHashMap([]const u8).init(self.allocator);
+        return error.NotImplemented;
     }
 
-    fn getHost(self: *Self) []const u8 {
-        _ = self;
-        return "sqs.us-east-1.amazonaws.com";
+    fn getHost(self: *Self, buf: *[128]u8) []const u8 {
+        if (self.config.endpoint) |ep| return ep;
+        return std.fmt.bufPrint(buf, "sqs.{s}.amazonaws.com", .{self.config.region.toString()}) catch "sqs.us-east-1.amazonaws.com";
     }
 
     fn urlEncode(writer: anytype, str: []const u8) !void {
@@ -207,14 +205,11 @@ test "sqs client init" {
     _ = &client;
 }
 
-test "sqs send message" {
+test "sqs send message fails closed without live transport" {
     const creds = aws.Credentials.init("key", "secret");
     const config = aws.Config.init(creds, .us_east_1);
     const allocator = std.testing.allocator;
 
     var client = Client.init(std.testing.io, allocator, config);
-    var result = try client.sendMessage("https://sqs.us-east-1.amazonaws.com/123/test", "Hello");
-    defer result.deinit();
-
-    try std.testing.expect(result.message_id.len > 0);
+    try std.testing.expectError(error.NotImplemented, client.sendMessage("https://sqs.us-east-1.amazonaws.com/123/test", "Hello"));
 }
