@@ -30027,11 +30027,54 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     exposed['internal/test/binding'] = {
       internalBinding(name) {
         if (name === 'http2') {
+          const NGHTTP2_ERR_STRINGS = {
+            [-501]: 'Invalid argument',
+            [-502]: 'Buffer is too small',
+            [-503]: 'The user callback function failed',
+            [-504]: 'The user callback function failed due to the temporal error',
+            [-505]: 'Invalid frame size',
+            [-506]: 'Header block inflation failed',
+            [-507]: 'Flow control error',
+            [-508]: 'Stream is not in half-closed state',
+            [-509]: 'Stream was already closed or invalid',
+            [-510]: 'Stream ID is too small',
+            [-511]: 'Stream ID is already in use',
+            [-512]: 'The stream is already closed',
+            [-513]: 'Invalid HTTP header field was received',
+            [-514]: 'Violation in HTTP messaging rule',
+            [-515]: 'Stream cannot be closed because it is not open',
+            [-516]: 'GOAWAY has already been received',
+            [-517]: 'GOAWAY has already been sent',
+            [-518]: 'The received frame contains the invalid header block',
+            [-519]: 'Session is closing',
+            [-520]: 'Protocol error',
+            [-521]: 'Out of memory',
+            [-522]: 'Stream is not open',
+            [-523]: 'Insufficient buffer size',
+            [-524]: 'Cancel',
+            [-525]: 'Invalid state',
+            [-526]: 'Internal error',
+            [-527]: 'The client magic is bad',
+            [-528]: 'Flooded',
+            [-529]: 'Settings expected',
+            [-530]: 'Push disabled',
+            [-531]: 'Data exist',
+            [-532]: 'Session closing',
+            [-533]: 'HTTP header',
+            [-534]: 'HTTP messaging',
+            [-535]: 'Refused stream',
+            [-536]: 'Internal error',
+            [-901]: 'Out of memory',
+            [-902]: 'The user callback function failed',
+          };
           return {
             constants: h2.constants || {},
             getDefaultSettings: h2.getDefaultSettings,
             packSettings: h2.getPackedSettings,
             unpackSettings: h2.getUnpackedSettings,
+            nghttp2ErrorString(code) {
+              return NGHTTP2_ERR_STRINGS[Number(code)] || `Unknown error (${code})`;
+            },
             Http2Session: h2.Http2Session,
             Http2Stream: h2.Http2Stream,
           };
@@ -30093,7 +30136,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (builtins.stream) {
       exposed['internal/streams/add-abort-signal'] = {
         addAbortSignal: builtins.stream.addAbortSignal,
-        addAbortSignalNoValidate: builtins.stream.addAbortSignal,
+        addAbortSignalNoValidate(signal, s) {
+          if (!signal || typeof signal !== 'object' || typeof signal.addEventListener !== 'function') return s;
+          return builtins.stream.addAbortSignal(signal, s);
+        },
       };
     }
     exposed['internal/util/inspector'] = {

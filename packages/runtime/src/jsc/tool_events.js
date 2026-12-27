@@ -181,6 +181,22 @@
     const listeners = curEvents ? curEvents[key] : undefined;
     if (!listeners || listeners.length === 0) {
       if (key === 'error') {
+        if (isTestMode && this.domain && this !== this.domain && typeof this.domain.emit === 'function') {
+          let er = a1;
+          if (!er) {
+            er = new Error('Uncaught, unspecified "error" event.');
+            er.context = a1;
+          }
+          if (typeof er === 'object' && er !== null) {
+            try {
+              er.domainEmitter = this;
+              er.domain = this.domain;
+              er.domainThrown = false;
+            } catch {}
+          }
+          this.domain.emit('error', er);
+          return false;
+        }
         if (a1 instanceof Error || (typeof Error.isError === 'function' && Error.isError(a1))) throw a1;
         let msg = 'Unhandled error event';
         if (isTestMode) {

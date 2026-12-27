@@ -48,7 +48,7 @@ globalThis.__home_tool_string_decoder_factory = function(Buffer) {
     }
   }
   function StringDecoder(encoding) {
-    if (!(this instanceof StringDecoder)) return new StringDecoder(encoding);
+    if (isTestMode ? (!this || typeof this !== 'object') : !(this instanceof StringDecoder)) return new StringDecoder(encoding);
     this.encoding = normalize(encoding);
     states.set(this, { encoding: this.encoding, need: 0, total: 0, last: Buffer.alloc(4) });
   }

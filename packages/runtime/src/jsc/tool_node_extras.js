@@ -1348,7 +1348,11 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   }
   function qsStringifyPrimitive(v, encode) {
     if (typeof v === 'string') return v.length ? encode(v) : '';
-    if (typeof v === 'number') return Number.isFinite(v) ? '' + v : '';
+    if (typeof v === 'number') {
+      if (!Number.isFinite(v)) return '';
+      const s = '' + v;
+      return s.indexOf('+') !== -1 ? encode(s) : s;
+    }
     if (typeof v === 'bigint') return '' + v;
     if (typeof v === 'boolean') return v ? 'true' : 'false';
     return '';
@@ -1667,8 +1671,13 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (typeof opts.groupIndentation !== 'number') {
         argError('ERR_INVALID_ARG_TYPE', 'The "groupIndentation" argument must be of type number.');
       }
-      if (!Number.isInteger(opts.groupIndentation) || opts.groupIndentation < 0 || opts.groupIndentation > 1000) {
-        const e = new RangeError(`The value of "groupIndentation" is out of range. It must be >= 0 && <= 1000. Received ${opts.groupIndentation}`);
+      if (!Number.isInteger(opts.groupIndentation)) {
+        const e = new RangeError(`The value of "groupIndentation" is out of range. It must be an integer. Received ${opts.groupIndentation}`);
+        e.code = 'ERR_OUT_OF_RANGE';
+        throw e;
+      }
+      if (opts.groupIndentation < 0 || opts.groupIndentation > 1000) {
+        const e = new RangeError(`The value of "groupIndentation" is out of range. It must be >= 0 and <= 1000. Received ${opts.groupIndentation}`);
         e.code = 'ERR_OUT_OF_RANGE';
         throw e;
       }
@@ -1678,7 +1687,11 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     }
     if (opts.inspectOptions !== undefined) {
       if (opts.inspectOptions === null || typeof opts.inspectOptions !== 'object') {
-        argError('ERR_INVALID_ARG_TYPE', 'The "options.inspectOptions" property must be of type object.');
+        const received = opts.inspectOptions === null ? 'null'
+          : typeof opts.inspectOptions === 'string' ? `type string ('${opts.inspectOptions}')`
+          : typeof opts.inspectOptions === 'symbol' ? `type symbol (${String(opts.inspectOptions)})`
+          : `type ${typeof opts.inspectOptions} (${String(opts.inspectOptions)})`;
+        argError('ERR_INVALID_ARG_TYPE', `The "options.inspectOptions" property must be of type object. Received ${received}`);
       }
       this._inspectOptions = Object.assign({}, opts.inspectOptions);
     } else {
