@@ -856,11 +856,32 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     return nativeTimingSafeEqual(ua, ub) === true;
   };
 
-  cryptoApi.pbkdf2Sync = function pbkdf2Sync(password, salt, iterations, keylen, digest) {
-    const algId = ALG_MAP[String(digest || 'sha256').toLowerCase()];
+  function validatePbkdf2Args(password, salt, iterations, keylen, digest) {
+    const p = toCryptoInputBytes(password, 'password');
+    const s = toCryptoInputBytes(salt, 'salt');
+    if (typeof iterations !== 'number') {
+      argError('ERR_INVALID_ARG_TYPE', `The "iterations" argument must be of type number.${cryptoRecv(iterations)}`);
+    }
+    if (!Number.isInteger(iterations) || iterations < 1 || iterations > 2147483647) {
+      argError('ERR_OUT_OF_RANGE', `The value of "iterations" is out of range. It must be >= 1 and <= 2147483647. Received ${iterations}`, true);
+    }
+    if (typeof keylen !== 'number') {
+      argError('ERR_INVALID_ARG_TYPE', `The "keylen" argument must be of type number.${cryptoRecv(keylen)}`);
+    }
+    if (!Number.isInteger(keylen) || keylen < 0 || keylen > K_MAX_BUFFER_LEN) {
+      argError('ERR_OUT_OF_RANGE', `The value of "keylen" is out of range. It must be >= 0 and <= ${K_MAX_BUFFER_LEN}. Received ${keylen}`, true);
+    }
+    if (typeof digest !== 'string') {
+      argError('ERR_INVALID_ARG_TYPE', `The "digest" argument must be of type string.${cryptoRecv(digest)}`);
+    }
+    const algId = ALG_MAP[digest.toLowerCase()];
     if (!algId || algId === 5) argError('ERR_CRYPTO_INVALID_DIGEST', `Invalid digest: ${digest}`);
-    const p = toBytes(password);
-    const s = toBytes(salt);
+    return { p, s, algId };
+  }
+
+  cryptoApi.pbkdf2Sync = function pbkdf2Sync(password, salt, iterations, keylen, digest) {
+    const { p, s, algId } = validatePbkdf2Args(password, salt, iterations, keylen, digest);
+    if (keylen === 0) return Buffer.alloc(0);
     const raw = nativePbkdf2(algId, p, s, iterations, keylen);
     if (!(raw instanceof Uint8Array)) throw new Error('Native PBKDF2 failed');
     return Buffer.from(raw);
@@ -2175,9 +2196,16 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   }
   if (typeof cryptoApi.pbkdf2 !== 'function') {
     cryptoApi.pbkdf2 = function pbkdf2(password, salt, iterations, keylen, digest, cb) {
-      if (typeof cb !== 'function') argError('ERR_INVALID_ARG_TYPE', 'callback must be a function');
+      if (typeof digest === 'function') { cb = digest; digest = undefined; }
+      if (typeof cb !== 'function') argError('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function.${cryptoRecv(cb)}`);
+      const { p, s, algId } = validatePbkdf2Args(password, salt, iterations, keylen, digest);
       queueMicrotask(() => {
-        try { cb(null, cryptoApi.pbkdf2Sync(password, salt, iterations, keylen, digest)); } catch (e) { cb(e); }
+        try {
+          if (keylen === 0) { cb(null, Buffer.alloc(0)); return; }
+          const raw = nativePbkdf2(algId, p, s, iterations, keylen);
+          if (!(raw instanceof Uint8Array)) throw new Error('Native PBKDF2 failed');
+          cb(null, Buffer.from(raw));
+        } catch (e) { cb(e); }
       });
     };
   }
@@ -4218,19 +4246,39 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   }, cryptoApi.constants || {});
 
   if (typeof nativeScrypt === 'function') {
-    cryptoApi.scryptSync = function scryptSync(password, salt, keylen, options = {}) {
-      const pwBytes = toBytes(password);
-      const saltBytes = toBytes(salt);
-      const klen = Number(keylen);
-      if (!Number.isInteger(klen) || klen < 0) {
-        argError('ERR_INVALID_ARG_VALUE', 'Invalid keylen', true);
+    function validateScryptArgs(password, salt, keylen, options) {
+      const pwBytes = toCryptoInputBytes(password, 'password');
+      const saltBytes = toCryptoInputBytes(salt, 'salt');
+      if (typeof keylen !== 'number') {
+        argError('ERR_INVALID_ARG_TYPE', `The "keylen" argument must be of type number.${cryptoRecv(keylen)}`);
       }
-      const opts = options && typeof options === 'object' ? options : {};
-      const N = Number(opts.N !== undefined ? opts.N : (opts.cost !== undefined ? opts.cost : 16384));
-      const r = Number(opts.r !== undefined ? opts.r : (opts.blockSize !== undefined ? opts.blockSize : 8));
-      const p = Number(opts.p !== undefined ? opts.p : (opts.parallelization !== undefined ? opts.parallelization : 1));
-      const maxmem = Number(opts.maxmem !== undefined ? opts.maxmem : 32 * 1024 * 1024);
-      if (!Number.isInteger(N) || N < 2 || (N & (N - 1)) !== 0 || !Number.isInteger(r) || r < 1 || !Number.isInteger(p) || p < 1) {
+      if (!Number.isInteger(keylen) || keylen < 0 || keylen > K_MAX_BUFFER_LEN) {
+        argError('ERR_OUT_OF_RANGE', `The value of "keylen" is out of range. It must be >= 0 and <= ${K_MAX_BUFFER_LEN}. Received ${keylen}`, true);
+      }
+      if (options !== undefined && (options === null || typeof options !== 'object')) {
+        argError('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${cryptoRecv(options)}`);
+      }
+      const opts = options || {};
+      if (opts.N !== undefined && opts.cost !== undefined) {
+        argError('ERR_INCOMPATIBLE_OPTION_PAIR', 'Option "N" cannot be used in combination with option "cost"');
+      }
+      if (opts.r !== undefined && opts.blockSize !== undefined) {
+        argError('ERR_INCOMPATIBLE_OPTION_PAIR', 'Option "r" cannot be used in combination with option "blockSize"');
+      }
+      if (opts.p !== undefined && opts.parallelization !== undefined) {
+        argError('ERR_INCOMPATIBLE_OPTION_PAIR', 'Option "p" cannot be used in combination with option "parallelization"');
+      }
+      const checkOptNum = (val, name, def) => {
+        if (val === undefined) return def;
+        if (typeof val !== 'number') argError('ERR_INVALID_ARG_TYPE', `The "options.${name}" property must be of type number.${cryptoRecv(val)}`);
+        if (!Number.isInteger(val) || val < 0) argError('ERR_OUT_OF_RANGE', `The value of "options.${name}" is out of range. Received ${val}`, true);
+        return val;
+      };
+      const N = checkOptNum(opts.N !== undefined ? opts.N : opts.cost, opts.N !== undefined ? 'N' : 'cost', 16384);
+      const r = checkOptNum(opts.r !== undefined ? opts.r : opts.blockSize, opts.r !== undefined ? 'r' : 'blockSize', 8);
+      const p = checkOptNum(opts.p !== undefined ? opts.p : opts.parallelization, opts.p !== undefined ? 'p' : 'parallelization', 1);
+      const maxmem = checkOptNum(opts.maxmem, 'maxmem', 32 * 1024 * 1024);
+      if (N < 2 || (N & (N - 1)) !== 0 || r < 1 || p < 1) {
         argError('ERR_CRYPTO_INVALID_SCRYPT_PARAMS', 'Invalid scrypt params', true);
       }
       if (128 * N * r > maxmem) {
@@ -4238,6 +4286,12 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         err.code = 'ERR_CRYPTO_INVALID_SCRYPT_PARAMS';
         throw err;
       }
+      return { pwBytes, saltBytes, klen: keylen, N, r, p, maxmem };
+    }
+
+    cryptoApi.scryptSync = function scryptSync(password, salt, keylen, options = {}) {
+      const { pwBytes, saltBytes, klen, N, r, p, maxmem } = validateScryptArgs(password, salt, keylen, options);
+      if (klen === 0) return Buffer.alloc(0);
       const out = nativeScrypt(pwBytes, saltBytes, klen, N, r, p, maxmem);
       if (!(out instanceof Uint8Array)) throw new Error('scrypt derivation failed');
       return Buffer.from(out);
@@ -4246,9 +4300,13 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     cryptoApi.scrypt = function scrypt(password, salt, keylen, options, callback) {
       if (typeof options === 'function') { callback = options; options = {}; }
       if (typeof callback !== 'function') argError('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function');
+      const { pwBytes, saltBytes, klen, N, r, p, maxmem } = validateScryptArgs(password, salt, keylen, options);
       queueMicrotask(() => {
         try {
-          callback(null, cryptoApi.scryptSync(password, salt, keylen, options));
+          if (klen === 0) { callback(null, Buffer.alloc(0)); return; }
+          const out = nativeScrypt(pwBytes, saltBytes, klen, N, r, p, maxmem);
+          if (!(out instanceof Uint8Array)) throw new Error('scrypt derivation failed');
+          callback(null, Buffer.from(out));
         } catch (err) {
           callback(err);
         }
@@ -7277,19 +7335,30 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     argError('ERR_INVALID_ARG_TYPE', 'The "candidate" argument must be of type bigint or an instance of ArrayBuffer, Buffer, TypedArray, or DataView.');
   }
 
+  function validateCheckPrimeArgs(candidate, options) {
+    if (typeof candidate === 'bigint' && candidate < 0n) {
+      argError('ERR_OUT_OF_RANGE', 'The value of "candidate" is out of range. It must be >= 0.', true);
+    }
+    const n = parseCandidateBigInt(candidate);
+    let checks = 16;
+    if (options !== undefined) {
+      if (typeof options !== 'object' || options === null) argError('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.');
+      if (options.checks !== undefined) {
+        if (typeof options.checks !== 'number') {
+          argError('ERR_INVALID_ARG_TYPE', 'The "options.checks" property must be of type number.');
+        }
+        if (!Number.isInteger(options.checks) || options.checks < 0 || options.checks > 2147483647) {
+          argError('ERR_OUT_OF_RANGE', 'The value of "options.checks" is out of range.', true);
+        }
+        checks = options.checks || 16;
+      }
+    }
+    return { n, checks };
+  }
+
   if (typeof cryptoApi.checkPrimeSync !== 'function') {
     cryptoApi.checkPrimeSync = function checkPrimeSync(candidate, options) {
-      const n = parseCandidateBigInt(candidate);
-      let checks = 16;
-      if (options !== undefined) {
-        if (typeof options !== 'object' || options === null) argError('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.');
-        if (options.checks !== undefined) {
-          if (typeof options.checks !== 'number' || !Number.isInteger(options.checks) || options.checks < 0) {
-            argError('ERR_OUT_OF_RANGE', 'The value of "options.checks" is out of range.', true);
-          }
-          checks = options.checks || 16;
-        }
-      }
+      const { n, checks } = validateCheckPrimeArgs(candidate, options);
       return isProbablePrime(n, checks);
     };
   }
@@ -7298,8 +7367,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       const cb = typeof optionsOrCb === 'function' ? optionsOrCb : maybeCb;
       const opts = typeof optionsOrCb === 'function' ? undefined : optionsOrCb;
       if (typeof cb !== 'function') argError('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.');
+      const { n, checks } = validateCheckPrimeArgs(candidate, opts);
       queueMicrotask(() => {
-        try { cb(null, cryptoApi.checkPrimeSync(candidate, opts)); }
+        try { cb(null, isProbablePrime(n, checks)); }
         catch (err) { cb(err); }
       });
     };
@@ -7311,7 +7381,16 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (!Number.isInteger(size) || size < 2 || size > 4096) {
         argError('ERR_OUT_OF_RANGE', 'The value of "size" is out of range.', true);
       }
-      const opts = options && typeof options === 'object' ? options : {};
+      if (options !== undefined && (typeof options !== 'object' || options === null)) {
+        argError('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.');
+      }
+      const opts = options || {};
+      if (opts.safe !== undefined && typeof opts.safe !== 'boolean') {
+        argError('ERR_INVALID_ARG_TYPE', 'The "options.safe" property must be of type boolean.');
+      }
+      if (opts.bigint !== undefined && typeof opts.bigint !== 'boolean') {
+        argError('ERR_INVALID_ARG_TYPE', 'The "options.bigint" property must be of type boolean.');
+      }
       const safe = Boolean(opts.safe);
       const wantBigInt = Boolean(opts.bigint);
       const add = opts.add !== undefined ? parseCandidateBigInt(opts.add) : null;
