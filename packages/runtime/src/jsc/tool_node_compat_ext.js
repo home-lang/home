@@ -1452,8 +1452,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       try {
         const all = this._zlibChunks.length === 0 ? Buffer.alloc(0) : Buffer.concat(this._zlibChunks);
         this._zlibChunks = [];
+        if (all.byteLength === 0 && (this._zlibMode === 'Gunzip' || this._zlibMode === 'Inflate' || this._zlibMode === 'InflateRaw' || this._zlibMode === 'Unzip')) {
+          cb();
+          return;
+        }
         const out = this._zlibSyncFn(all, { ...this._zlibOpts, info: false });
-        this.bytesRead = out.byteLength;
+        if (typeof this._zlibOpts.maxOutputLength === 'number' && out.byteLength > this._zlibOpts.maxOutputLength) {
+          const err = nodeErr('ERR_BUFFER_TOO_LARGE', `Cannot create a Buffer larger than ${this._zlibOpts.maxOutputLength} bytes`, RangeError);
+          this._closed = true;
+          cb(err);
+          return;
+        }
+        this.bytesRead += out.byteLength;
         if (out.byteLength > 0) this.push(out);
         cb();
       } catch (err) {
@@ -1468,6 +1478,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (!Number.isFinite(kind)) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "kind" is out of range. It must be a finite number. Received ${kind}`, RangeError);
         if (kind < 0 || kind > 5) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "kind" is out of range. It must be >= 0 and <= 5. Received ${kind}`, RangeError);
       }
+      if (cb !== undefined && typeof cb !== 'function') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function. Received ${fmtZlibReceived(cb)}`, TypeError);
+      }
+      if (this.destroyed || this._closed) {
+        if (typeof cb === 'function') queueMicrotask(() => cb());
+        return;
+      }
       if (typeof cb === 'function') queueMicrotask(() => cb());
     };
     ZlibBase.prototype.params = function params(level, strategy, cb) {
@@ -1477,20 +1494,37 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (typeof strategy !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "strategy" argument must be of type number. Received ${fmtZlibReceived(strategy)}`, TypeError);
       if (!Number.isFinite(strategy)) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "strategy" is out of range. It must be a finite number. Received ${strategy}`, RangeError);
       if (strategy < 0 || strategy > 4) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "strategy" is out of range. It must be >= 0 and <= 4. Received ${strategy}`, RangeError);
+      if (cb !== undefined && typeof cb !== 'function') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function. Received ${fmtZlibReceived(cb)}`, TypeError);
+      }
+      if (!this._handle || this._closed) {
+        throw nodeErr('ERR_INVALID_STATE', 'zlib binding closed');
+      }
+      this._level = level;
+      this._strategy = strategy;
+      this._zlibOpts = Object.assign({}, this._zlibOpts, { level, strategy });
       if (typeof cb === 'function') queueMicrotask(() => cb());
     };
     ZlibBase.prototype.reset = function reset() {
+      if (!this._handle || this._closed) {
+        throw nodeErr('ERR_INVALID_STATE', 'zlib binding closed');
+      }
       this._zlibChunks = [];
       this._zlibHeaderChecked = false;
+      this.bytesWritten = 0;
+      this.bytesRead = 0;
     };
     ZlibBase.prototype._processChunk = function _processChunk(chunk, _flushFlag) {
       const b = toZlibInput(chunk);
       this.bytesWritten += b.byteLength;
       const out = this._zlibSyncFn(b, Object.assign({}, this._zlibOpts, { info: false }));
-      this.bytesRead = out.byteLength;
+      this.bytesRead += out.byteLength;
       return out;
     };
     ZlibBase.prototype.close = function close(cb) {
+      if (cb !== undefined && typeof cb !== 'function') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function. Received ${fmtZlibReceived(cb)}`, TypeError);
+      }
       this.destroy();
       if (typeof cb === 'function') queueMicrotask(() => cb());
     };
@@ -1619,13 +1653,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       crcTable[i] = c >>> 0;
     }
     zlib.crc32 = function crc32(data, value = 0) {
+      if (typeof data !== 'string' && !ArrayBuffer.isView(data)) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "data" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received ${fmtZlibReceived(data)}`, TypeError);
+      }
       if (typeof value !== 'number') {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "value" argument must be of type number.', TypeError);
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "value" argument must be of type number. Received ${fmtZlibReceived(value)}`, TypeError);
       }
       if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) {
-        throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "value" is out of range. It must be >= 0 and <= 4294967295.', RangeError);
+        throw nodeErr('ERR_OUT_OF_RANGE', `The value of "value" is out of range. It must be >= 0 and <= 4294967295. Received ${value}`, RangeError);
       }
-      const buf = toZlibInput(data);
+      const buf = typeof data === 'string' ? Buffer.from(data, 'utf8') : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
       let crc = (value ^ 0xffffffff) >>> 0;
       for (let i = 0; i < buf.byteLength; i++) {
         crc = (crcTable[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8)) >>> 0;
