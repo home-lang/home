@@ -486,6 +486,31 @@ pub const Interner = struct {
     /// deduplication; this reverse map lets transfer preserve it by TypeId.
     /// Checker reads use `unionAliasInfo` because writers may rehash the map.
     union_alias_info: std.AutoHashMapUnmanaged(TypeId, types.UnionAliasIdentity) = .empty,
+    /// Buffers that `reserveLent` has replaced.
+    outgrown: std.ArrayListUnmanaged(struct { bytes: []u8, alignment: std.mem.Alignment }) = .empty,
+
+    /// Make room in a pool whose slices are lent out, as by `unionMembers`.
+    /// Callers walk such a slice while relating or resolving types, which can
+    /// add types, so a buffer that has to move is kept until `deinit`. Growing
+    /// by doubling keeps those below the size of the pool itself.
+    pub fn reserveLent(self: *Interner, comptime column: std.meta.FieldEnum(Pool), additional: usize) error{OutOfMemory}!void {
+        const list = &@field(self.pool, @tagName(column));
+        const needed = list.items.len + additional;
+        if (needed <= list.capacity) return;
+        const capacity = @max(needed, list.capacity * 2);
+        const old = list.allocatedSlice();
+        if (self.gpa.resize(old, capacity)) {
+            list.capacity = capacity;
+            return;
+        }
+        const Element = std.meta.Elem(@TypeOf(list.items));
+        try self.outgrown.ensureUnusedCapacity(self.gpa, 1);
+        const grown = try self.gpa.alloc(Element, capacity);
+        @memcpy(grown[0..list.items.len], list.items);
+        if (old.len != 0) self.outgrown.appendAssumeCapacity(.{ .bytes = std.mem.sliceAsBytes(old), .alignment = .of(Element) });
+        list.items.ptr = grown.ptr;
+        list.capacity = capacity;
+    }
 
     inline fn lockPool(self: *Interner) void {
         if (!self.exclusive) self.pool_mu.lock();
@@ -500,8 +525,7 @@ pub const Interner = struct {
     }
 
     /// Demand-sized storage for an exclusively owned compilation. The caller
-    /// must serialize mutation and must not retain borrowed pool slices across
-    /// interning operations. Completed source owners may then be shared read-only.
+    /// must serialize mutation; completed source owners may then be shared read-only.
     /// Unlike the shared-reader mode, preparing many files does not reserve a
     /// million headers for each file before any types have been checked.
     pub fn initExclusive(gpa: std.mem.Allocator) !Interner {
@@ -535,6 +559,8 @@ pub const Interner = struct {
         }
         self.enum_literal_info.deinit(self.gpa);
         self.union_alias_info.deinit(self.gpa);
+        for (self.outgrown.items) |buffer| self.gpa.rawFree(buffer.bytes, buffer.alignment, @returnAddress());
+        self.outgrown.deinit(self.gpa);
         self.pool.deinit();
     }
 
@@ -816,7 +842,7 @@ pub const Interner = struct {
         defer self.gpa.free(owned);
         self.lockPool();
         defer self.unlockPool();
-        try self.pool.type_arg_pool.ensureUnusedCapacity(self.gpa, owned.len);
+        try self.reserveLent(.type_arg_pool, owned.len);
         const start: u32 = @intCast(self.pool.type_arg_pool.items.len);
         self.pool.type_arg_pool.appendSliceAssumeCapacity(owned);
         self.pool.generic_definition_payloads.items[self.pool.payloadOf(definition)] = .{
@@ -1175,7 +1201,7 @@ pub const Interner = struct {
         };
         // Reserve every column before publishing any lengths. Failed
         // allocation may retain capacity but cannot expose a partial type.
-        try self.pool.type_arg_pool.ensureUnusedCapacity(self.gpa, param_types.len);
+        try self.reserveLent(.type_arg_pool, param_types.len);
         try self.pool.signature_payloads.ensureUnusedCapacity(self.gpa, 1);
         try self.pool.headers.ensureUnusedCapacity(self.gpa, 1);
         const start: u32 = @intCast(self.pool.type_arg_pool.items.len);
@@ -1252,7 +1278,8 @@ pub const Interner = struct {
         const members = try self.gpa.dupe(types.ObjectMember, source_members);
         defer self.gpa.free(members);
         payload.members_start = @intCast(self.pool.object_member_pool.items.len);
-        try self.pool.object_member_pool.appendSlice(self.gpa, members);
+        try self.reserveLent(.object_member_pool, members.len);
+        self.pool.object_member_pool.appendSliceAssumeCapacity(members);
         const payload_idx: u32 = @intCast(self.pool.object_type_payloads.items.len);
         try self.pool.object_type_payloads.append(self.gpa, payload);
         const clone: TypeId = @intCast(self.pool.headers.items.len);
@@ -1292,7 +1319,8 @@ pub const Interner = struct {
         const index = self.pool.payloadOf(id);
         std.debug.assert(self.pool.object_type_payloads.items[index].members_len == 0);
         const start: u32 = @intCast(self.pool.object_member_pool.items.len);
-        try self.pool.object_member_pool.appendSlice(self.gpa, members);
+        try self.reserveLent(.object_member_pool, members.len);
+        self.pool.object_member_pool.appendSliceAssumeCapacity(members);
         self.pool.object_type_payloads.items[index].members_start = start;
         self.pool.object_type_payloads.items[index].members_len = @intCast(members.len);
         self.pool.object_type_payloads.items[index].string_index_type = string_index_type;
@@ -1352,7 +1380,8 @@ pub const Interner = struct {
         const borrowed = members.len != 0 and member_address >= pool_start and member_address < pool_end;
         const stable_members = if (borrowed) try self.gpa.dupe(types.ObjectMember, members) else members;
         defer if (borrowed) self.gpa.free(stable_members);
-        try self.pool.object_member_pool.appendSlice(self.gpa, stable_members);
+        try self.reserveLent(.object_member_pool, stable_members.len);
+        self.pool.object_member_pool.appendSliceAssumeCapacity(stable_members);
         const payload_idx: u32 = @intCast(self.pool.object_type_payloads.items.len);
         try self.pool.object_type_payloads.append(self.gpa, .{
             .members_start = member_start,
@@ -1651,7 +1680,8 @@ pub const Interner = struct {
             },
             .union_t => |u| blk: {
                 const start: u32 = @intCast(self.pool.member_pool.items.len);
-                try self.pool.member_pool.appendSlice(self.gpa, u.members);
+                try self.reserveLent(.member_pool, u.members.len);
+                self.pool.member_pool.appendSliceAssumeCapacity(u.members);
                 const idx: u32 = @intCast(self.pool.union_payloads.items.len);
                 try self.pool.union_payloads.append(self.gpa, .{
                     .members_start = start,
@@ -1661,7 +1691,8 @@ pub const Interner = struct {
             },
             .intersection => |members| blk: {
                 const start: u32 = @intCast(self.pool.member_pool.items.len);
-                try self.pool.member_pool.appendSlice(self.gpa, members);
+                try self.reserveLent(.member_pool, members.len);
+                self.pool.member_pool.appendSliceAssumeCapacity(members);
                 const idx: u32 = @intCast(self.pool.intersection_payloads.items.len);
                 try self.pool.intersection_payloads.append(self.gpa, .{
                     .members_start = start,
@@ -1691,9 +1722,11 @@ pub const Interner = struct {
             },
             .template_literal => |tl| blk: {
                 const texts_start: u32 = @intCast(self.pool.string_id_pool.items.len);
-                try self.pool.string_id_pool.appendSlice(self.gpa, tl.texts);
+                try self.reserveLent(.string_id_pool, tl.texts.len);
+                self.pool.string_id_pool.appendSliceAssumeCapacity(tl.texts);
                 const types_start: u32 = @intCast(self.pool.type_arg_pool.items.len);
-                try self.pool.type_arg_pool.appendSlice(self.gpa, tl.types);
+                try self.reserveLent(.type_arg_pool, tl.types.len);
+                self.pool.type_arg_pool.appendSliceAssumeCapacity(tl.types);
                 const idx: u32 = @intCast(self.pool.template_literal_payloads.items.len);
                 try self.pool.template_literal_payloads.append(self.gpa, .{
                     .texts_start = texts_start,
@@ -1710,7 +1743,8 @@ pub const Interner = struct {
             },
             .tuple => |elems| blk: {
                 const start: u32 = @intCast(self.pool.tuple_element_pool.items.len);
-                try self.pool.tuple_element_pool.appendSlice(self.gpa, elems);
+                try self.reserveLent(.tuple_element_pool, elems.len);
+                self.pool.tuple_element_pool.appendSliceAssumeCapacity(elems);
                 const idx: u32 = @intCast(self.pool.tuple_payloads.items.len);
                 try self.pool.tuple_payloads.append(self.gpa, .{
                     .elements_start = start,
@@ -1725,7 +1759,8 @@ pub const Interner = struct {
             },
             .instantiation => |inst| blk: {
                 const start: u32 = @intCast(self.pool.type_arg_pool.items.len);
-                try self.pool.type_arg_pool.appendSlice(self.gpa, inst.args);
+                try self.reserveLent(.type_arg_pool, inst.args.len);
+                self.pool.type_arg_pool.appendSliceAssumeCapacity(inst.args);
                 const idx: u32 = @intCast(self.pool.instantiation_payloads.items.len);
                 try self.pool.instantiation_payloads.append(self.gpa, .{
                     .origin = inst.origin,

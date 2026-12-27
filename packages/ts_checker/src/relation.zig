@@ -2712,7 +2712,8 @@ pub const Engine = struct {
             metadata.has_parameter_declaration_origin = payload.has_parameter_declaration_origin;
             if (preserved.items.len != 0) {
                 const start: u32 = @intCast(self.interner.pool.type_arg_pool.items.len);
-                try self.interner.pool.type_arg_pool.appendSlice(self.interner.gpa, preserved.items);
+                try self.interner.reserveLent(.type_arg_pool, preserved.items.len);
+                self.interner.pool.type_arg_pool.appendSliceAssumeCapacity(preserved.items);
                 const destination = &self.interner.pool.signature_payloads.items[self.interner.pool.payloadOf(result)];
                 destination.type_params_start = start;
                 destination.type_params_len = @intCast(preserved.items.len);

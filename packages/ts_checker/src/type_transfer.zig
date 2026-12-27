@@ -432,7 +432,8 @@ const Builder = struct {
                         existing.has_parameter_declaration_origin != p.has_parameter_declaration_origin) return error.InvalidTypeGraph;
                 } else if (generics.len != 0) {
                     const start: u32 = @intCast(target.pool.type_arg_pool.items.len);
-                    try target.pool.type_arg_pool.appendSlice(allocator, generics);
+                    try target.reserveLent(.type_arg_pool, generics.len);
+                    target.pool.type_arg_pool.appendSliceAssumeCapacity(generics);
                     target.pool.signature_payloads.items[index].type_params_start = start;
                     target.pool.signature_payloads.items[index].type_params_len = @intCast(generics.len);
                 }
@@ -488,7 +489,7 @@ const Builder = struct {
                 const members_start: u32 = @intCast(target.pool.object_member_pool.items.len);
                 // Name/provenance callbacks cannot mutate either type pool.
                 // Reserve once while retaining rollback on every callback error.
-                try target.pool.object_member_pool.ensureUnusedCapacity(target.gpa, source_members.len);
+                try target.reserveLent(.object_member_pool, source_members.len);
                 for (source_members) |member| {
                     var mapped = member;
                     mapped.name = try self.string(member.name);

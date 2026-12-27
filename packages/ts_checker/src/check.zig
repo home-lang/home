@@ -322976,6 +322976,43 @@ test "checker: a loop head joins computed values assigned in the body (#1027)" {
     try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.argument_type_mismatch));
 }
 
+test "checker: no crash narrowing a union while types are added" {
+    const s = try newSetup(
+        \\interface Box<T> { value?: T; pick<K extends keyof T>(key: K): T[K]; self(): Box<T | null> }
+        \\interface Other<T> { value?: T; pick<K extends keyof T>(key: K): T[K]; self(): Other<T | undefined> }
+        \\declare const first: Box<string> | Box<{ a: 1 }> | Box<number[]> | string | null;
+        \\declare const second: Box<Date1> | Box<{ b: 1 }> | Box<string[]> | string | null;
+        \\interface Date1 { x: number }
+        \\declare const target: Other<{ a: 1; b?: 2 }>;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    var unions: [2]TypeId = undefined;
+    var target: TypeId = types.Primitive.none;
+    var found: usize = 0;
+    for (hir_mod.blockStmts(&s.hir, s.root)) |statement| {
+        if (s.hir.kindOf(statement) == .interface_decl) continue;
+        const declared = s.hir.typeOf(hir_mod.varDeclOf(&s.hir, statement).name);
+        if (found < unions.len) unions[found] = declared else target = declared;
+        found += 1;
+    }
+    try T.expectEqual(@as(usize, 3), found);
+    const pool = &s.ti.pool;
+    // Without spare room, the next union or intersection moves the members.
+    for (unions, 0..) |current, index| {
+        try T.expect(pool.flagsOf(current).is_union);
+        pool.member_pool.shrinkAndFree(s.ti.gpa, pool.member_pool.items.len);
+        const before = pool.member_pool.items.ptr;
+        const result = if (index == 0)
+            try s.checker.narrowTypeByPredicate(current, target)
+        else
+            try s.checker.subtractTypeByPredicate(current, target);
+        try T.expect(before != pool.member_pool.items.ptr);
+        try T.expect(result < pool.typeCount());
+    }
+}
+
 test "checker: a compound assignment reads and leaves its target's flow type (#1028)" {
     const s = try newSetup(
         \\declare const items: number[];
