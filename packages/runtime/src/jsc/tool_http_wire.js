@@ -482,7 +482,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       super();
       this.socket = null;
       this.connection = null;
-      this._headers = new Map(); // lower -> { name, value }
+      this._hdrMap = new Map(); // lower -> { name, value }
       this._removedHeaders = new Set();
       this._trailers = [];
       this.headersSent = false;
@@ -639,7 +639,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       validateHeaderValue(name, value);
       const lower = name.toLowerCase();
       this._removedHeaders.delete(lower);
-      this._headers.set(lower, { name, value: Array.isArray(value) ? value.map(String) : String(value) });
+      this._hdrMap.set(lower, { name, value: Array.isArray(value) ? value.map(String) : String(value) });
       return this;
     }
 
@@ -665,7 +665,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
 
     appendHeader(name, value) {
       const lower = String(name).toLowerCase();
-      const existing = this._headers.get(lower);
+      const existing = this._hdrMap.get(lower);
       if (!existing) return this.setHeader(name, value);
       const next = Array.isArray(existing.value) ? existing.value.concat(value) : [existing.value].concat(value);
       return this.setHeader(name, next);
@@ -675,29 +675,29 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (typeof name !== 'string') {
         throw makeErr('ERR_INVALID_ARG_TYPE', `The "name" argument must be of type string.${fmtHttpReceived(name)}`, TypeError);
       }
-      const entry = this._headers.get(name.toLowerCase());
+      const entry = this._hdrMap.get(name.toLowerCase());
       return entry ? entry.value : undefined;
     }
 
     getHeaders() {
       const out = Object.create(null);
-      for (const [k, v] of this._headers) out[k] = v.value;
+      for (const [k, v] of this._hdrMap) out[k] = v.value;
       return out;
     }
 
     getHeaderNames() {
-      return Array.from(this._headers.keys());
+      return Array.from(this._hdrMap.keys());
     }
 
     getRawHeaderNames() {
-      return Array.from(this._headers.values()).map(v => v.name);
+      return Array.from(this._hdrMap.values()).map(v => v.name);
     }
 
     hasHeader(name) {
       if (typeof name !== 'string') {
         throw makeErr('ERR_INVALID_ARG_TYPE', `The "name" argument must be of type string.${fmtHttpReceived(name)}`, TypeError);
       }
-      return this._headers.has(name.toLowerCase());
+      return this._hdrMap.has(name.toLowerCase());
     }
 
     removeHeader(name) {
@@ -707,7 +707,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       }
       validateHeaderName(name);
       const lower = name.toLowerCase();
-      this._headers.delete(lower);
+      this._hdrMap.delete(lower);
       this._removedHeaders.add(lower);
     }
 
@@ -745,6 +745,59 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         this.socket.setTimeout(msecs, () => this.emit('timeout'));
       }
       return this;
+    }
+
+    clearTimeout(cb) {
+      if (typeof cb === 'function') this.removeListener('timeout', cb);
+      this._pendingTimeout = 0;
+      if (this.socket && typeof this.socket.setTimeout === 'function') {
+        this.socket.setTimeout(0);
+      }
+      return this;
+    }
+
+    get _headers() {
+      if (!OutgoingMessage._warnedHeaders && globalThis.process && typeof globalThis.process.emitWarning === 'function') {
+        OutgoingMessage._warnedHeaders = true;
+        globalThis.process.emitWarning('OutgoingMessage.prototype._headers is deprecated', 'DeprecationWarning', 'DEP0066');
+      }
+      return this.getHeaders();
+    }
+
+    set _headers(val) {
+      if (!OutgoingMessage._warnedHeaders && globalThis.process && typeof globalThis.process.emitWarning === 'function') {
+        OutgoingMessage._warnedHeaders = true;
+        globalThis.process.emitWarning('OutgoingMessage.prototype._headers is deprecated', 'DeprecationWarning', 'DEP0066');
+      }
+      this._hdrMap.clear();
+      if (val && typeof val === 'object') {
+        for (const [k, v] of Object.entries(val)) {
+          this._hdrMap.set(k.toLowerCase(), { name: k, value: Array.isArray(v) ? v.map(String) : String(v) });
+        }
+      }
+    }
+
+    get _headerNames() {
+      if (!OutgoingMessage._warnedHeaderNames && globalThis.process && typeof globalThis.process.emitWarning === 'function') {
+        OutgoingMessage._warnedHeaderNames = true;
+        globalThis.process.emitWarning('OutgoingMessage.prototype._headerNames is deprecated', 'DeprecationWarning', 'DEP0066');
+      }
+      const out = Object.create(null);
+      for (const [k, v] of this._hdrMap) out[k] = v.name;
+      return out;
+    }
+
+    set _headerNames(val) {
+      if (!OutgoingMessage._warnedHeaderNames && globalThis.process && typeof globalThis.process.emitWarning === 'function') {
+        OutgoingMessage._warnedHeaderNames = true;
+        globalThis.process.emitWarning('OutgoingMessage.prototype._headerNames is deprecated', 'DeprecationWarning', 'DEP0066');
+      }
+      if (val && typeof val === 'object') {
+        for (const [k, v] of Object.entries(val)) {
+          const entry = this._hdrMap.get(k.toLowerCase());
+          if (entry) entry.name = String(v);
+        }
+      }
     }
   }
   if (typeof Stream === 'function' && Stream.prototype) {
@@ -954,30 +1007,30 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       this._headSentToSocket = true;
       this.headersSent = true;
       if (this.sendDate && !this.hasHeader('date') && !this._removedHeaders.has('date')) {
-        this._headers.set('date', { name: 'Date', value: getHttpDateHeader() });
+        this._hdrMap.set('date', { name: 'Date', value: getHttpDateHeader() });
       }
       const connHeader = this.getHeader('connection');
       if (connHeader !== undefined) {
         this.shouldKeepAlive = String(connHeader).toLowerCase() !== 'close';
       } else if (!this._removedHeaders.has('connection')) {
-        this._headers.set('connection', { name: 'Connection', value: this.shouldKeepAlive ? 'keep-alive' : 'close' });
+        this._hdrMap.set('connection', { name: 'Connection', value: this.shouldKeepAlive ? 'keep-alive' : 'close' });
       }
       const hasBody = this._hasBody();
       const teReq = this.req && this.req.headers ? this.req.headers.te : '';
       const clientAcceptsChunked = Boolean(teReq && String(teReq).toLowerCase().includes('chunked'));
       if (hasBody && !this.hasHeader('content-length') && !this.hasHeader('transfer-encoding')) {
         if (typeof knownLength === 'number' && !this._explicitWriteHead && !this._removedHeaders.has('content-length')) {
-          this._headers.set('content-length', { name: 'Content-Length', value: String(knownLength) });
+          this._hdrMap.set('content-length', { name: 'Content-Length', value: String(knownLength) });
           this.chunkedEncoding = false;
         } else if ((this._httpVersionMinor >= 1 || clientAcceptsChunked) && !this._removedHeaders.has('transfer-encoding')) {
-          this._headers.set('transfer-encoding', { name: 'Transfer-Encoding', value: 'chunked' });
+          this._hdrMap.set('transfer-encoding', { name: 'Transfer-Encoding', value: 'chunked' });
           this.chunkedEncoding = true;
         } else {
           // No Content-Length and no Transfer-Encoding: must close on EOF.
           this.chunkedEncoding = false;
           this.shouldKeepAlive = false;
           if (!this._removedHeaders.has('connection')) {
-            this._headers.set('connection', { name: 'Connection', value: 'close' });
+            this._hdrMap.set('connection', { name: 'Connection', value: 'close' });
           }
         }
       } else if (hasBody && this.hasHeader('transfer-encoding') && String(this.getHeader('transfer-encoding')).toLowerCase().includes('chunked')) {
@@ -985,12 +1038,12 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       } else if (!hasBody && (this.statusCode === 204 || this.statusCode === 304) && this.hasHeader('transfer-encoding')) {
         this.chunkedEncoding = false;
         this.shouldKeepAlive = false;
-        this._headers.set('connection', { name: 'Connection', value: 'close' });
+        this._hdrMap.set('connection', { name: 'Connection', value: 'close' });
       }
 
       let head = `HTTP/1.1 ${this.statusCode} ${msg}\r\n`;
       const uniqueSet = this._uniqueHeaders;
-      for (const [lower, { name, value }] of this._headers.entries()) {
+      for (const [lower, { name, value }] of this._hdrMap.entries()) {
         if (Array.isArray(value)) {
           if (uniqueSet && uniqueSet.has(lower)) {
             head += `${name}: ${value.join(lower === 'cookie' ? '; ' : ', ')}\r\n`;
@@ -2230,14 +2283,14 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (!headersIsArray && shouldSetHost && !this.hasHeader('host')) {
         const hdrHost = bareHost.includes(':') ? `[${bareHost}]` : bareHost;
         const hostHeader = (this._port && this._port !== this._defaultPort && this._port !== 80 && this._port !== 443) ? `${hdrHost}:${this._port}` : hdrHost;
-        this._headers.set('host', { name: 'Host', value: hostHeader });
+        this._hdrMap.set('host', { name: 'Host', value: hostHeader });
       }
       if (!headersIsArray && opts.auth && !this.hasHeader('authorization')) {
-        this._headers.set('authorization', { name: 'Authorization', value: 'Basic ' + Buffer.from(opts.auth).toString('base64') });
+        this._hdrMap.set('authorization', { name: 'Authorization', value: 'Basic ' + Buffer.from(opts.auth).toString('base64') });
       }
       if (this._setDefaultHeaders && !this.hasHeader('connection')) {
         const useKeepAlive = Boolean(this._agent && (this._agent.keepAlive || this._agent.maxSockets < Infinity));
-        this._headers.set('connection', { name: 'Connection', value: useKeepAlive ? 'keep-alive' : 'close' });
+        this._hdrMap.set('connection', { name: 'Connection', value: useKeepAlive ? 'keep-alive' : 'close' });
       }
 
       if (typeof cb === 'function') this.once('response', cb);
@@ -2776,11 +2829,11 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (this._setDefaultHeaders && !this.hasHeader('content-length') && !this.hasHeader('transfer-encoding')) {
         if (typeof knownLength === 'number') {
           if (knownLength > 0 || (this.method !== 'GET' && this.method !== 'HEAD' && this.method !== 'DELETE' && this.method !== 'OPTIONS')) {
-            this._headers.set('content-length', { name: 'Content-Length', value: String(knownLength) });
+            this._hdrMap.set('content-length', { name: 'Content-Length', value: String(knownLength) });
           }
           this.chunkedEncoding = false;
         } else {
-          this._headers.set('transfer-encoding', { name: 'Transfer-Encoding', value: 'chunked' });
+          this._hdrMap.set('transfer-encoding', { name: 'Transfer-Encoding', value: 'chunked' });
           this.chunkedEncoding = true;
         }
       } else if (/chunked/i.test(String(this.getHeader('transfer-encoding') || ''))) {
@@ -2794,7 +2847,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           head += `${k}: ${v}\r\n`;
           emittedLower.add(k.toLowerCase());
         }
-        for (const [lower, { name, value }] of this._headers.entries()) {
+        for (const [lower, { name, value }] of this._hdrMap.entries()) {
           if (emittedLower.has(lower)) continue;
           if (Array.isArray(value)) {
             for (const v of value) head += `${name}: ${v}\r\n`;
@@ -2804,7 +2857,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         }
       } else {
         const uniqueSet = this._uniqueHeaders;
-        for (const [lower, { name, value }] of this._headers.entries()) {
+        for (const [lower, { name, value }] of this._hdrMap.entries()) {
           if (Array.isArray(value)) {
             if (uniqueSet && uniqueSet.has(lower)) {
               head += `${name}: ${value.join(lower === 'cookie' ? '; ' : ', ')}\r\n`;
