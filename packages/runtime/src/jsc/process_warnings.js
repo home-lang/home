@@ -12,6 +12,9 @@
     throw error;
   }
   p.on('warning', function(warning) {
+    if (!(warning instanceof NativeError)) return;
+    if (p.noProcessWarnings) return;
+    if (isArray(p.execArgv) && p.execArgv.indexOf('--no-warnings') !== -1) return;
     const name = String(warning.name || 'Warning');
     const prefix = '(home:' + p.pid + ') ' + (warning.code === undefined ? '' : '[' + String(warning.code) + '] ');
     const trace = p.traceProcessWarnings || (name === 'DeprecationWarning' && p.traceDeprecation);

@@ -988,15 +988,16 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
       const effectiveOnly = parentOnly || suite.only;
       if (hasOnly && !effectiveOnly && !suiteHasOnly(suite)) return;
 
-      const myBeforeEach = [...inheritedBeforeEach, ...suite.beforeEach];
-      const myAfterEach = [...suite.afterEach, ...inheritedAfterEach];
+      const myBeforeEach = inheritedBeforeEach.concat(suite.beforeEach);
+      const myAfterEach = suite.afterEach.concat(inheritedAfterEach);
 
       if (!effectiveSkip) {
-        for (const h of suite.beforeAll) await invokeHookOrTest(h);
+        for (let i = 0; i < suite.beforeAll.length; i++) await invokeHookOrTest(suite.beforeAll[i]);
       }
 
       try {
-        for (const t of suite.tests) {
+        for (let ti = 0; ti < suite.tests.length; ti++) {
+          const t = suite.tests[ti];
           if (stats.bailed) break;
           const label = fullPrefix ? `${fullPrefix} > ${t.name}` : t.name;
           if (nameRegex && !nameRegex.test(label)) {
@@ -1017,7 +1018,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
             if (stats.bailed) break;
             const caseStart = Date.now();
             try {
-              for (const h of myBeforeEach) await invokeHookOrTest(h);
+              for (let hi = 0; hi < myBeforeEach.length; hi++) await invokeHookOrTest(myBeforeEach[hi]);
               assertionCount = 0;
               expectedAssertionCount = null;
               requireAtLeastOneAssertion = false;
@@ -1038,7 +1039,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
                 if (t.failing) throw new Error('Expected failing test to fail, but it passed');
               } finally {
                 currentTestSnapBase = '';
-                for (const h of myAfterEach) await invokeHookOrTest(h);
+                for (let hi = 0; hi < myAfterEach.length; hi++) await invokeHookOrTest(myAfterEach[hi]);
               }
               stats.pass++;
               stats.cases.push({ classname: fullPrefix || 'root', name: t.name, status: 'pass', durationMs: Date.now() - caseStart });
@@ -1061,13 +1062,14 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
           }
         }
 
-        for (const child of suite.suites) {
+        for (let ci = 0; ci < suite.suites.length; ci++) {
+          const child = suite.suites[ci];
           if (stats.bailed) break;
           await runSuite(child, fullPrefix, fullSnapPrefix, myBeforeEach, myAfterEach, effectiveOnly, effectiveSkip);
         }
       } finally {
         if (!effectiveSkip) {
-          for (const h of suite.afterAll) await invokeHookOrTest(h);
+          for (let i = 0; i < suite.afterAll.length; i++) await invokeHookOrTest(suite.afterAll[i]);
         }
       }
     }

@@ -44,7 +44,7 @@
     this.id = id;
     this.path = pathApi.dirname(id);
     Object.defineProperty(this, 'exports', { value: {}, writable: true, enumerable: true, configurable: true });
-    moduleParents.set(this, parent);
+    moduleParents.set(this, parent || null);
     attachChild(parent, this);
     this.filename = null;
     this.loaded = false;
@@ -92,8 +92,11 @@
   }).sort());
   // Report the Node namespaces actually registered in this host. Missing
   // modules stay absent; Bun-only namespaces are not Node builtins.
+  const SCHEME_ONLY_BUILTINS = new Set(['test', 'sea', 'sqlite', 'quic']);
   Module.isBuiltin = function(request) {
-    return typeof request === 'string' && isBuiltin(request)
+    if (typeof request !== 'string' || request.startsWith('internal/')) return false;
+    if (SCHEME_ONLY_BUILTINS.has(request)) return false;
+    return isBuiltin(request)
       && (request.startsWith('node:') || isBuiltin(`node:${request}`));
   };
   Module.Module = Module;

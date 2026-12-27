@@ -45,7 +45,12 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   }
 
   function ownComparableKeys(obj, strictMode) {
-    const keys = Object.keys(obj);
+    let keys = Object.keys(obj);
+    if (obj instanceof Map || obj instanceof Set ||
+        Object.prototype.toString.call(obj) === '[object Map]' ||
+        Object.prototype.toString.call(obj) === '[object Set]') {
+      keys = keys.filter(k => !(/^(?:0|[1-9]\d*)$/.test(k) && obj[k] === undefined));
+    }
     if (strictMode) {
       for (const sym of Object.getOwnPropertySymbols(obj)) {
         if (Object.prototype.propertyIsEnumerable.call(obj, sym)) keys.push(sym);
@@ -2043,12 +2048,12 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         const idx = lines.findIndex(line => line.includes(constructorOpt.name));
         if (idx >= 0) stack = lines.slice(idx + 1).join('\n');
       }
-      Object.defineProperty(targetObject, 'stack', {
-        value: stack,
-        writable: true,
-        enumerable: false,
-        configurable: true,
-      });
+      const desc = Object.create(null);
+      desc.value = stack;
+      desc.writable = true;
+      desc.enumerable = false;
+      desc.configurable = true;
+      Object.defineProperty(targetObject, 'stack', desc);
     };
   }
 

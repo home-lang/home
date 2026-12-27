@@ -741,7 +741,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof content !== 'string') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "content" argument must be of type string.', TypeError);
         }
-        const out = Object.create(null);
+        const out = {};
         const text = content.replace(/\r\n?/g, '\n');
         let i = 0;
         const len = text.length;
@@ -2196,6 +2196,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.generatedMessage = !hasMsg;
         if (options.stackStartFn && typeof Error.captureStackTrace === 'function') {
           Error.captureStackTrace(this, options.stackStartFn);
+        }
+        const header = `${this.name} [${this.code}]: ${this.message}`;
+        if (typeof this.stack !== 'string' || !this.stack.includes(this.message)) {
+          const desc = Object.create(null);
+          desc.value = this.stack ? `${header}\n${this.stack}` : header;
+          desc.writable = true;
+          desc.enumerable = false;
+          desc.configurable = true;
+          Object.defineProperty(this, 'stack', desc);
         }
       }
       toString() {
@@ -14677,6 +14686,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         } else if (!(warning instanceof Error)) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "warning" argument must be of type string or an instance of Error.', TypeError);
         }
+        if (warning.name === 'DeprecationWarning') {
+          if (proc.noDeprecation) return;
+          if (proc.throwDeprecation) {
+            proc.nextTick(() => { throw warning; });
+            return;
+          }
+        }
         if (typeof proc.emit === 'function') {
           proc.nextTick(() => {
             const handled = proc.emit('warning', warning);
@@ -14692,6 +14708,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         target_defaults: Object.freeze({ default_configuration: 'Release' }),
         variables: Object.freeze({
           v8_enable_i18n_support: typeof Intl === 'object' ? 1 : 0,
+          v8_enable_temporal_support: typeof globalThis.Temporal !== 'undefined' ? 1 : 0,
+          node_module_version: 131,
+          asan: 0,
         }),
       });
       Object.defineProperty(proc, 'config', { value: cfg, writable: false, enumerable: true, configurable: false });
