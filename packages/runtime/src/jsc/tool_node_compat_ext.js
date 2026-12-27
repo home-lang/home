@@ -3140,12 +3140,44 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const d = toPath(dest, false, 'dest');
       return [s, d];
     };
+    const formatCopyFileErr = (err, s, d) => {
+      if (!err || typeof err !== 'object') return err;
+      const code = err.code;
+      if (code === 'EEXIST' || code === 'ENOENT') {
+        const desc = code === 'EEXIST' ? 'file already exists' : 'no such file or directory';
+        err.syscall = 'copyfile';
+        err.path = s;
+        err.dest = d;
+        err.message = `${code}: ${desc}, copyfile '${s}' -> '${d}'`;
+        if (globalThis.process && typeof globalThis.process.binding === 'function') {
+          try {
+            const uv = globalThis.process.binding('uv');
+            if (uv && typeof uv[`UV_${code}`] === 'number') err.errno = uv[`UV_${code}`];
+          } catch {}
+        }
+      }
+      return err;
+    };
+    const preserveCopyMode = (s, d) => {
+      try {
+        if (typeof fs.statSync === 'function' && typeof fs.chmodSync === 'function') {
+          const st = fs.statSync(s);
+          if (st && typeof st.mode === 'number') fs.chmodSync(d, st.mode & 0o777);
+        }
+      } catch {}
+    };
     if (typeof fs.copyFileSync === 'function') {
       const origCopySync = fs.copyFileSync;
       fs.copyFileSync = preserveProps(function copyFileSync(src, dest, mode) {
         const [s, d] = validateCopyPaths(src, dest);
         const effMode = validateCopyMode(s, d, mode);
-        return origCopySync.call(this, s, d, effMode);
+        try {
+          const r = origCopySync.call(this, s, d, effMode);
+          preserveCopyMode(s, d);
+          return r;
+        } catch (err) {
+          throw formatCopyFileErr(err, s, d);
+        }
       }, origCopySync);
     }
     if (typeof fs.copyFile === 'function') {
@@ -3161,7 +3193,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (err && err.code === 'ENOTSUP') { queueMicrotask(() => cb(err)); return; }
           throw err;
         }
-        return origCopy.call(this, s, d, effMode, cb);
+        return origCopy.call(this, s, d, effMode, (err) => {
+          if (err) { cb(formatCopyFileErr(err, s, d)); return; }
+          preserveCopyMode(s, d);
+          cb(null);
+        });
       }, origCopy);
     }
     if (fs.promises && typeof fs.promises.copyFile === 'function') {
@@ -3169,7 +3205,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       fs.promises.copyFile = async function copyFile(src, dest, mode) {
         const [s, d] = validateCopyPaths(src, dest);
         const effMode = validateCopyMode(s, d, mode);
-        return origPCopy.call(this, s, d, effMode);
+        try {
+          const r = await origPCopy.call(this, s, d, effMode);
+          preserveCopyMode(s, d);
+          return r;
+        } catch (err) {
+          throw formatCopyFileErr(err, s, d);
+        }
       };
     }
     if (typeof fs.mkdtempSync === 'function') {

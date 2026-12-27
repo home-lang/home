@@ -119,7 +119,9 @@
     moduleId(request);
     if (isBuiltin(request)) return null;
     const isRelative = request === '.' || request === '..' ||
-      request.startsWith('./') || request.startsWith('../');
+      request.startsWith('./') || request.startsWith('../') ||
+      (isWindows && (request.startsWith('.\\') || request.startsWith('..\\')));
+    if (isRelative && (!parent || (!parent.filename && !parent.path))) return ['.'];
     const baseDir = parent && typeof parent.filename === 'string' && parent.filename.length > 0
       ? pathApi.dirname(parent.filename)
       : (parent && typeof parent.path === 'string' && parent.path.length > 0
@@ -1026,7 +1028,13 @@
     // A cached module's exports may be replaced without executing its source.
     const filename = Module._resolveFilename(specifier, parent, asMain);
     if (typeof filename !== 'string') throw new TypeError('Module resolution must return a filename string');
-    if (isBuiltin(filename)) return builtins[filename];
+    if (isBuiltin(filename)) {
+      const cachedBuiltin = Module._cache[filename];
+      if (cachedBuiltin && Object.prototype.hasOwnProperty.call(cachedBuiltin, 'exports')) {
+        return cachedBuiltin.exports;
+      }
+      return builtins[filename];
+    }
     const known = records[filename];
     if (known && known.asynchronous) throw moduleError('ERR_REQUIRE_ASYNC_MODULE', `require() cannot evaluate an async module graph: ${filename}`);
     if (known && known.state === 'failed' && known.payload.esModule) throw known.error;
