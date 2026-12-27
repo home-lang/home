@@ -27,6 +27,7 @@ pub const DataFrame = struct {
     stream_id: u32,
     end_stream: bool,
     padded: bool,
+    pad_length: u8 = 0,
     data: []const u8,
 
     pub fn init(stream_id: u32) DataFrame {
@@ -34,14 +35,17 @@ pub const DataFrame = struct {
             .stream_id = stream_id,
             .end_stream = false,
             .padded = false,
+            .pad_length = 0,
             .data = &.{},
         };
     }
 
     pub fn encode(self: DataFrame, allocator: std.mem.Allocator) ![]u8 {
+        const extra_len: usize = if (self.padded) 1 + @as(usize, self.pad_length) else 0;
+        const payload_len = std.math.add(usize, self.data.len, extra_len) catch return error.FrameTooLarge;
         // HTTP/2 length field is 24 bits; reject oversized payloads
         // here so @intCast doesn't panic on truncation.
-        if (self.data.len > std.math.maxInt(u24)) return error.FrameTooLarge;
+        if (payload_len > std.math.maxInt(u24)) return error.FrameTooLarge;
         var buffer = std.ArrayList(u8).init(allocator);
         errdefer buffer.deinit();
 
@@ -49,14 +53,20 @@ pub const DataFrame = struct {
         if (self.end_stream) flags |= 0x01;
         if (self.padded) flags |= 0x08;
 
-        // Frame header
-        try buffer.writer().writeInt(u24, @intCast(self.data.len), .big);
+        // Frame header (RFC 7540 §4.1: reserved bit of stream_id MUST be 0)
+        try buffer.writer().writeInt(u24, @intCast(payload_len), .big);
         try buffer.append(@intFromEnum(FrameType.DATA));
         try buffer.append(flags);
-        try buffer.writer().writeInt(u32, self.stream_id, .big);
+        try buffer.writer().writeInt(u32, self.stream_id & 0x7FFFFFFF, .big);
 
         // Payload
+        if (self.padded) {
+            try buffer.append(self.pad_length);
+        }
         try buffer.appendSlice(self.data);
+        if (self.padded and self.pad_length > 0) {
+            try buffer.appendNTimes(0, self.pad_length);
+        }
 
         return buffer.toOwnedSlice();
     }
@@ -67,7 +77,11 @@ pub const HeadersFrame = struct {
     end_stream: bool,
     end_headers: bool,
     padded: bool,
+    pad_length: u8 = 0,
     priority: bool,
+    exclusive: bool = false,
+    stream_dependency: u32 = 0,
+    weight: u8 = 0,
     fragment: []const u8,
 
     pub fn init(stream_id: u32) HeadersFrame {
@@ -76,13 +90,21 @@ pub const HeadersFrame = struct {
             .end_stream = false,
             .end_headers = false,
             .padded = false,
+            .pad_length = 0,
             .priority = false,
+            .exclusive = false,
+            .stream_dependency = 0,
+            .weight = 0,
             .fragment = &.{},
         };
     }
 
     pub fn encode(self: HeadersFrame, allocator: std.mem.Allocator) ![]u8 {
-        if (self.fragment.len > std.math.maxInt(u24)) return error.FrameTooLarge;
+        var extra_len: usize = 0;
+        if (self.padded) extra_len += 1 + @as(usize, self.pad_length);
+        if (self.priority) extra_len += 5;
+        const payload_len = std.math.add(usize, self.fragment.len, extra_len) catch return error.FrameTooLarge;
+        if (payload_len > std.math.maxInt(u24)) return error.FrameTooLarge;
         var buffer = std.ArrayList(u8).init(allocator);
         errdefer buffer.deinit();
 
@@ -93,13 +115,24 @@ pub const HeadersFrame = struct {
         if (self.priority) flags |= 0x20;
 
         // Frame header
-        try buffer.writer().writeInt(u24, @intCast(self.fragment.len), .big);
+        try buffer.writer().writeInt(u24, @intCast(payload_len), .big);
         try buffer.append(@intFromEnum(FrameType.HEADERS));
         try buffer.append(flags);
-        try buffer.writer().writeInt(u32, self.stream_id, .big);
+        try buffer.writer().writeInt(u32, self.stream_id & 0x7FFFFFFF, .big);
 
         // Payload
+        if (self.padded) {
+            try buffer.append(self.pad_length);
+        }
+        if (self.priority) {
+            const dep = (self.stream_dependency & 0x7FFFFFFF) | (if (self.exclusive) @as(u32, 0x80000000) else 0);
+            try buffer.writer().writeInt(u32, dep, .big);
+            try buffer.append(self.weight);
+        }
         try buffer.appendSlice(self.fragment);
+        if (self.padded and self.pad_length > 0) {
+            try buffer.appendNTimes(0, self.pad_length);
+        }
 
         return buffer.toOwnedSlice();
     }
@@ -220,6 +253,9 @@ pub const WindowUpdateFrame = struct {
     increment: u32,
 
     pub fn encode(self: WindowUpdateFrame, allocator: std.mem.Allocator) ![]u8 {
+        const inc = self.increment & 0x7FFFFFFF;
+        if (inc == 0) return error.InvalidWindowIncrement;
+
         var buffer = std.ArrayList(u8).init(allocator);
         errdefer buffer.deinit();
 
@@ -227,10 +263,10 @@ pub const WindowUpdateFrame = struct {
         try buffer.writer().writeInt(u24, 4, .big);
         try buffer.append(@intFromEnum(FrameType.WINDOW_UPDATE));
         try buffer.append(0); // No flags
-        try buffer.writer().writeInt(u32, self.stream_id, .big);
+        try buffer.writer().writeInt(u32, self.stream_id & 0x7FFFFFFF, .big);
 
         // Payload (increment with reserved bit cleared)
-        try buffer.writer().writeInt(u32, self.increment & 0x7FFFFFFF, .big);
+        try buffer.writer().writeInt(u32, inc, .big);
 
         return buffer.toOwnedSlice();
     }

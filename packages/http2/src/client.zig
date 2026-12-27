@@ -135,10 +135,18 @@ pub const HTTP2Client = struct {
         const stream_id = self.next_stream_id;
         self.next_stream_id += 2; // Client uses odd stream IDs
 
-        // Create stream
+        // Create stream and always remove+destroy it once this request completes or fails.
         const stream_ptr = try self.allocator.create(Stream);
+        errdefer self.allocator.destroy(stream_ptr);
         stream_ptr.* = Stream.init(self.allocator, stream_id);
+        errdefer stream_ptr.deinit();
         try self.streams.put(stream_id, stream_ptr);
+        defer {
+            if (self.streams.fetchRemove(stream_id)) |kv| {
+                kv.value.deinit();
+                self.allocator.destroy(kv.value);
+            }
+        }
 
         // Send HEADERS frame
         try self.sendHeaders(stream_id, req);
@@ -202,13 +210,46 @@ pub const HTTP2Client = struct {
     }
 
     fn sendData(self: *HTTP2Client, stream_id: u32, data: []const u8, end_stream: bool) !void {
-        var data_frame = frame.DataFrame.init(stream_id);
-        data_frame.end_stream = end_stream;
-        data_frame.data = data;
+        const max_chunk: usize = @max(@as(usize, 16384), @as(usize, self.settings.max_frame_size));
+        if (data.len == 0) {
+            var data_frame = frame.DataFrame.init(stream_id);
+            data_frame.end_stream = end_stream;
+            data_frame.data = data;
+            const encoded = try data_frame.encode(self.allocator);
+            defer self.allocator.free(encoded);
+            try self.stream.writeAll(encoded);
+            return;
+        }
+        const stream_ptr = self.streams.get(stream_id);
+        var offset: usize = 0;
+        while (offset < data.len) {
+            const stream_win: usize = if (stream_ptr) |sp| sp.window_size else self.window_size;
+            const avail_win: usize = @min(@as(usize, self.window_size), stream_win);
+            if (avail_win == 0) return error.FlowControlError;
 
-        const encoded = try data_frame.encode(self.allocator);
+            const chunk_len = @min(data.len - offset, @min(max_chunk, avail_win));
+            const end = offset + chunk_len;
+            const is_last = end == data.len;
+            var data_frame = frame.DataFrame.init(stream_id);
+            data_frame.end_stream = end_stream and is_last;
+            data_frame.data = data[offset..end];
+
+            const encoded = try data_frame.encode(self.allocator);
+            defer self.allocator.free(encoded);
+            try self.stream.writeAll(encoded);
+            self.window_size -= @intCast(chunk_len);
+            if (stream_ptr) |sp| sp.window_size -= @intCast(chunk_len);
+            offset = end;
+        }
+    }
+
+    fn sendWindowUpdate(self: *HTTP2Client, stream_id: u32, increment: u32) !void {
+        const wu = frame.WindowUpdateFrame{
+            .stream_id = stream_id,
+            .increment = increment,
+        };
+        const encoded = try wu.encode(self.allocator);
         defer self.allocator.free(encoded);
-
         try self.stream.writeAll(encoded);
     }
 
@@ -231,15 +272,17 @@ pub const HTTP2Client = struct {
             .body = try stream_ptr.data.toOwnedSlice(),
             .allocator = self.allocator,
         };
+        errdefer response.deinit();
 
         // Copy headers (excluding pseudo-headers)
         var it = stream_ptr.headers.iterator();
         while (it.next()) |entry| {
             if (!std.mem.startsWith(u8, entry.key_ptr.*, ":")) {
-                try response.headers.put(
-                    try self.allocator.dupe(u8, entry.key_ptr.*),
-                    try self.allocator.dupe(u8, entry.value_ptr.*),
-                );
+                const k = try self.allocator.dupe(u8, entry.key_ptr.*);
+                errdefer self.allocator.free(k);
+                const v = try self.allocator.dupe(u8, entry.value_ptr.*);
+                errdefer self.allocator.free(v);
+                try response.headers.put(k, v);
             }
         }
 
@@ -319,7 +362,12 @@ pub const HTTP2Client = struct {
                     errdefer self.allocator.free(name_copy);
                     const value_copy = try self.allocator.dupe(u8, header.value);
                     errdefer self.allocator.free(value_copy);
-                    try stream_ptr.headers.put(name_copy, value_copy);
+                    try stream_ptr.headers.ensureUnusedCapacity(1);
+                    if (stream_ptr.headers.fetchRemove(name_copy)) |old| {
+                        self.allocator.free(old.key);
+                        self.allocator.free(old.value);
+                    }
+                    stream_ptr.headers.putAssumeCapacity(name_copy, value_copy);
                 }
 
                 if ((received_frame.flags & 0x01) != 0) { // END_STREAM
@@ -338,7 +386,16 @@ pub const HTTP2Client = struct {
                 }
                 try stream_ptr.data.appendSlice(data_slice);
 
-                if ((received_frame.flags & 0x01) != 0) { // END_STREAM
+                const is_end_stream = (received_frame.flags & 0x01) != 0;
+                if (received_frame.payload.len > 0) {
+                    const inc: u32 = @intCast(received_frame.payload.len);
+                    try self.sendWindowUpdate(0, inc);
+                    if (!is_end_stream) {
+                        try self.sendWindowUpdate(received_frame.stream_id, inc);
+                    }
+                }
+
+                if (is_end_stream) { // END_STREAM
                     stream_ptr.response_complete = true;
                 }
             },
@@ -374,6 +431,8 @@ pub const HTTP2Client = struct {
             },
             .PING => {
                 if (received_frame.payload.len != 8) return error.MalformedFrame;
+                // Never reply to PING ACK frames (RFC 7540 §6.7)
+                if ((received_frame.flags & 0x01) != 0) return;
                 // Send PING ACK
                 var pong_frame = frame.PingFrame.init();
                 pong_frame.ack = true;

@@ -191,10 +191,12 @@ pub const Decoder = struct {
 
         var reader = SliceReader{ .data = data };
         var total_decoded_bytes: usize = 0;
+        var saw_header = false;
 
         while (reader.remaining() > 0) {
-            const maybe_header = try self.decodeHeader(&reader);
+            const maybe_header = try self.decodeHeader(&reader, !saw_header);
             if (maybe_header) |header| {
+                saw_header = true;
                 if (headers.items.len >= MAX_HEADER_COUNT) {
                     self.allocator.free(header.name);
                     self.allocator.free(header.value);
@@ -230,7 +232,7 @@ pub const Decoder = struct {
         return @constCast(entry.name);
     }
 
-    fn decodeHeader(self: *Decoder, reader: *SliceReader) !?Header {
+    fn decodeHeader(self: *Decoder, reader: *SliceReader, allow_table_size_update: bool) !?Header {
         const first_byte = try reader.readByte();
 
         if ((first_byte & 0x80) != 0) {
@@ -249,7 +251,9 @@ pub const Decoder = struct {
             try self.addToDynamicTable(header);
             return header;
         } else if ((first_byte & 0xE0) == 0x20) {
-            // Dynamic table size update (RFC 7541 §6.3, 5-bit prefix)
+            // Dynamic table size update (RFC 7541 §4.2 / §6.3): MUST occur only at
+            // the beginning of the first header block following a SETTINGS change.
+            if (!allow_table_size_update) return error.InvalidTableSizeUpdate;
             const new_size = try self.decodeInteger(reader, 5, first_byte & 0x1F);
             if (new_size > self.protocol_max_table_size) {
                 return error.InvalidTableSize;

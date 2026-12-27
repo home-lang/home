@@ -25,6 +25,8 @@ pub const WebSocket = struct {
     is_client: bool,
     closed: bool,
     ping_interval_ms: u64,
+    read_buf: std.ArrayListUnmanaged(u8) = .empty,
+    read_pos: usize = 0,
 
     pub const Frame = struct {
         fin: bool,
@@ -65,10 +67,13 @@ pub const WebSocket = struct {
             .is_client = is_client,
             .closed = false,
             .ping_interval_ms = 30000,
+            .read_buf = .empty,
+            .read_pos = 0,
         };
     }
 
     pub fn deinit(self: *WebSocket) void {
+        self.read_buf.deinit(self.allocator);
         posix.close(self.socket);
     }
 
@@ -143,21 +148,45 @@ pub const WebSocket = struct {
             .{ path, host, key_b64 },
         );
 
-        _ = try posix.send(self.socket, request, 0);
+        try sendAll(self.socket, request);
 
-        // Read handshake response
-        var buf: [1024]u8 = undefined;
-        const n = try posix.recv(self.socket, &buf, 0);
-        const response = buf[0..n];
+        // Read handshake response across TCP segments until \r\n\r\n
+        var buf: [4096]u8 = undefined;
+        var total_read: usize = 0;
+        var header_end: ?usize = null;
+        while (total_read < buf.len) {
+            const n = try posix.recv(self.socket, buf[total_read..], 0);
+            if (n == 0) return error.HandshakeFailed;
+            total_read += n;
+            if (std.mem.indexOf(u8, buf[0..total_read], "\r\n\r\n")) |idx| {
+                header_end = idx;
+                break;
+            }
+        }
+        const hend = header_end orelse return error.HandshakeFailed;
+        const headers = buf[0 .. hend + 4];
+        const status_line_end = std.mem.indexOf(u8, headers, "\r\n") orelse return error.HandshakeFailed;
+        const status_line = headers[0..status_line_end];
 
-        if (std.mem.indexOf(u8, response, "101 Switching Protocols") == null) {
+        // Strictly validate RFC 6455 §4.1 server handshake status line and headers.
+        if (!std.mem.startsWith(u8, status_line, "HTTP/1.1 101 ") and !std.mem.eql(u8, status_line, "HTTP/1.1 101")) {
             return error.HandshakeFailed;
         }
+        const upgrade_val = compat.httpHeaderValue(headers, "Upgrade") orelse return error.HandshakeFailed;
+        if (!std.ascii.eqlIgnoreCase(upgrade_val, "websocket")) return error.HandshakeFailed;
+        const conn_val = compat.httpHeaderValue(headers, "Connection") orelse return error.HandshakeFailed;
+        if (std.ascii.indexOfIgnoreCase(conn_val, "upgrade") == null) return error.HandshakeFailed;
 
-        const accept_value = compat.httpHeaderValue(response, "Sec-WebSocket-Accept") orelse return error.HandshakeFailed;
+        const accept_value = compat.httpHeaderValue(headers, "Sec-WebSocket-Accept") orelse return error.HandshakeFailed;
         const expected_accept = try compat.websocketAccept(&key_b64);
         if (!std.mem.eql(u8, accept_value, &expected_accept)) {
             return error.HandshakeFailed;
+        }
+
+        // Preserve any coalesced early frame bytes that arrived in the same TCP segment.
+        const leftover = buf[hend + 4 .. total_read];
+        if (leftover.len > 0) {
+            try self.read_buf.appendSlice(self.allocator, leftover);
         }
     }
 
@@ -191,8 +220,9 @@ pub const WebSocket = struct {
         });
     }
 
-    /// Send a ping frame
+    /// Send a ping frame (RFC 6455 §5.5: control frame payload MUST be <= 125 bytes)
     pub fn sendPing(self: *WebSocket, data: []const u8) !void {
+        if (data.len > 125) return error.InvalidFrame;
         try self.sendFrame(.{
             .fin = true,
             .rsv1 = false,
@@ -262,6 +292,10 @@ pub const WebSocket = struct {
             if (frame_data.fin) break;
         }
 
+        if (message_opcode == .text and !std.unicode.utf8ValidateSlice(fragments.items)) {
+            return error.InvalidUtf8;
+        }
+
         return Message{
             .opcode = message_opcode,
             .data = try fragments.toOwnedSlice(self.allocator),
@@ -329,65 +363,95 @@ pub const WebSocket = struct {
             buf_len += frame_info.payload.len;
         }
 
-        _ = try posix.send(self.socket, buffer[0..buf_len], 0);
+        try sendAll(self.socket, buffer[0..buf_len]);
+    }
+
+    fn sendAll(socket: posix.socket_t, data: []const u8) !void {
+        var sent: usize = 0;
+        while (sent < data.len) {
+            const n = try posix.send(socket, data[sent..], 0);
+            if (n == 0) return error.ConnectionClosed;
+            sent += n;
+        }
+    }
+
+    fn readExact(self: *WebSocket, dst: []u8) !void {
+        var offset: usize = 0;
+        const avail = self.read_buf.items.len - self.read_pos;
+        if (avail > 0) {
+            const take = @min(avail, dst.len);
+            @memcpy(dst[0..take], self.read_buf.items[self.read_pos .. self.read_pos + take]);
+            self.read_pos += take;
+            offset += take;
+            if (self.read_pos == self.read_buf.items.len) {
+                self.read_buf.clearRetainingCapacity();
+                self.read_pos = 0;
+            }
+        }
+        while (offset < dst.len) {
+            const n = try posix.recv(self.socket, dst[offset..], 0);
+            if (n == 0) return error.ConnectionClosed;
+            offset += n;
+        }
     }
 
     fn receiveFrame(self: *WebSocket) !Frame {
         var header: [2]u8 = undefined;
-        var total_read: usize = 0;
-        while (total_read < 2) {
-            const n = try posix.recv(self.socket, header[total_read..], 0);
-            if (n == 0) return error.ConnectionClosed;
-            total_read += n;
-        }
+        try self.readExact(&header);
 
         const fin = (header[0] & 0x80) != 0;
         const rsv1 = (header[0] & 0x40) != 0;
         const rsv2 = (header[0] & 0x20) != 0;
         const rsv3 = (header[0] & 0x10) != 0;
-        const opcode: Frame.Opcode = @enumFromInt(header[0] & 0x0F);
+        // RFC 6455 §5.2: RSV1-3 MUST be 0 unless an extension is negotiated.
+        if (rsv1 or rsv2 or rsv3) return error.InvalidFrame;
+
+        const raw_opcode = header[0] & 0x0F;
+        const opcode: Frame.Opcode = switch (raw_opcode) {
+            0x0 => .continuation,
+            0x1 => .text,
+            0x2 => .binary,
+            0x8 => .close,
+            0x9 => .ping,
+            0xA => .pong,
+            else => return error.InvalidFrame,
+        };
 
         const mask = (header[1] & 0x80) != 0;
+        // RFC 6455 §5.1: server->client MUST be unmasked; client->server MUST be masked.
+        if (self.is_client and mask) return error.ProtocolError;
+        if (!self.is_client and !mask) return error.ProtocolError;
+
         var payload_len: u64 = header[1] & 0x7F;
 
         if (payload_len == 126) {
             var len_bytes: [2]u8 = undefined;
-            total_read = 0;
-            while (total_read < 2) {
-                const n = try posix.recv(self.socket, len_bytes[total_read..], 0);
-                if (n == 0) return error.ConnectionClosed;
-                total_read += n;
-            }
+            try self.readExact(&len_bytes);
             payload_len = (@as(u64, len_bytes[0]) << 8) | @as(u64, len_bytes[1]);
         } else if (payload_len == 127) {
             var len_bytes: [8]u8 = undefined;
-            total_read = 0;
-            while (total_read < 8) {
-                const n = try posix.recv(self.socket, len_bytes[total_read..], 0);
-                if (n == 0) return error.ConnectionClosed;
-                total_read += n;
-            }
+            try self.readExact(&len_bytes);
+            // RFC 6455 §5.2: MSB of 64-bit extended payload length MUST be 0.
+            if ((len_bytes[0] & 0x80) != 0) return error.InvalidFrame;
             payload_len = 0;
             for (len_bytes) |byte| {
                 payload_len = (payload_len << 8) | @as(u64, byte);
             }
         }
 
+        // RFC 6455 §5.5: control frames MUST have FIN=1 and payload length <= 125.
+        if (raw_opcode >= 0x8 and (!fin or payload_len > 125)) {
+            return error.InvalidFrame;
+        }
+
         var masking_key: ?[4]u8 = null;
         if (mask) {
             var key: [4]u8 = undefined;
-            total_read = 0;
-            while (total_read < 4) {
-                const n = try posix.recv(self.socket, key[total_read..], 0);
-                if (n == 0) return error.ConnectionClosed;
-                total_read += n;
-            }
+            try self.readExact(&key);
             masking_key = key;
         }
 
-        // Guard against payloads too large for the address space (e.g. u64
-        // value > usize max on 32-bit targets) and enforce a reasonable
-        // maximum to prevent denial-of-service via huge frames.
+        // Guard against payloads too large for the address space and DoS frames.
         const max_payload: u64 = 16 * 1024 * 1024; // 16 MiB limit
         if (payload_len > max_payload) {
             return error.PayloadTooLarge;
@@ -396,12 +460,7 @@ pub const WebSocket = struct {
         errdefer self.allocator.free(payload);
 
         if (payload_len > 0) {
-            total_read = 0;
-            while (total_read < payload_len) {
-                const n = try posix.recv(self.socket, payload[total_read..], 0);
-                if (n == 0) return error.ConnectionClosed;
-                total_read += n;
-            }
+            try self.readExact(payload);
 
             // Unmask if needed
             if (masking_key) |key| {

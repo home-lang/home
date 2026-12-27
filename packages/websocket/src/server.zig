@@ -10,7 +10,9 @@ pub const Server = struct {
     clients: std.AutoHashMap(u64, *Client),
     channels: std.StringHashMap(*Channel),
     next_client_id: u64,
+    max_connections: u32,
     max_message_size: usize,
+    on_origin: ?*const fn (?[]const u8) bool = null,
     on_connect: ?*const fn (*Client) void,
     on_disconnect: ?*const fn (*Client) void,
     on_message: ?*const fn (*Client, Message) void,
@@ -57,7 +59,9 @@ pub const Server = struct {
             .clients = std.AutoHashMap(u64, *Client).init(allocator),
             .channels = std.StringHashMap(*Channel).init(allocator),
             .next_client_id = 1,
+            .max_connections = config.max_connections,
             .max_message_size = config.max_message_size,
+            .on_origin = null,
             .on_connect = null,
             .on_disconnect = null,
             .on_message = null,
@@ -98,6 +102,12 @@ pub const Server = struct {
             return err;
         };
 
+        // Enforce max_connections cap before allocating client state
+        if (self.clients.count() >= self.max_connections) {
+            posix.close(client_socket);
+            return error.MaxConnectionsReached;
+        }
+
         // Perform WebSocket handshake — clean up client/FD on any failure
         const client = self.createClient(client_socket) catch |err| {
             posix.close(client_socket);
@@ -132,14 +142,37 @@ pub const Server = struct {
         return client;
     }
 
+    fn sendAll(socket: posix.socket_t, data: []const u8) !void {
+        var sent: usize = 0;
+        while (sent < data.len) {
+            const n = try posix.send(socket, data[sent..], 0);
+            if (n == 0) return error.ConnectionClosed;
+            sent += n;
+        }
+    }
+
     fn performHandshake(self: *Self, client: *Client) !void {
-        _ = self;
-
+        // Loop recv until full HTTP request headers (\r\n\r\n) arrive across TCP segments
         var buf: [4096]u8 = undefined;
-        const bytes_read = try posix.recv(client.socket, &buf, 0);
-        if (bytes_read == 0) return error.ConnectionClosed;
+        var total_read: usize = 0;
+        var header_end: ?usize = null;
+        while (total_read < buf.len) {
+            const bytes_read = try posix.recv(client.socket, buf[total_read..], 0);
+            if (bytes_read == 0) return error.ConnectionClosed;
+            total_read += bytes_read;
+            if (std.mem.indexOf(u8, buf[0..total_read], "\r\n\r\n")) |idx| {
+                header_end = idx;
+                break;
+            }
+        }
+        const hend = header_end orelse return error.InvalidHandshake;
+        const request = buf[0 .. hend + 4];
 
-        const request = buf[0..bytes_read];
+        // Preserve any coalesced early WebSocket frames sent immediately after the handshake.
+        const leftover = buf[hend + 4 .. total_read];
+        if (leftover.len > 0) {
+            try client.read_buf.appendSlice(client.allocator, leftover);
+        }
 
         // Validate RFC 6455 §4.2.1 client opening handshake headers
         if (!std.mem.startsWith(u8, request, "GET ")) return error.InvalidHandshake;
@@ -149,6 +182,12 @@ pub const Server = struct {
         if (std.ascii.indexOfIgnoreCase(conn_val, "upgrade") == null) return error.InvalidHandshake;
         const ver_val = compat.httpHeaderValue(request, "Sec-WebSocket-Version") orelse return error.InvalidHandshake;
         if (!std.mem.eql(u8, ver_val, "13")) return error.InvalidHandshake;
+
+        // Optional Origin validation (Cross-Site WebSocket Hijacking protection)
+        if (self.on_origin) |check_origin| {
+            const origin = compat.httpHeaderValue(request, "Origin");
+            if (!check_origin(origin)) return error.ForbiddenOrigin;
+        }
 
         // Find Sec-WebSocket-Key header (HTTP field names are case-insensitive).
         const ws_key = compat.httpHeaderValue(request, "Sec-WebSocket-Key") orelse return error.InvalidHandshake;
@@ -166,7 +205,7 @@ pub const Server = struct {
         );
         defer client.allocator.free(response);
 
-        _ = try posix.send(client.socket, response, 0);
+        try sendAll(client.socket, response);
     }
 
     /// Broadcast a message to all connected clients
@@ -249,6 +288,11 @@ pub const Client = struct {
     server: *Server,
     channels: std.StringHashMap(void),
     user_data: ?*anyopaque,
+    read_buf: std.ArrayListUnmanaged(u8) = .empty,
+    read_pos: usize = 0,
+    frag_buf: std.ArrayListUnmanaged(u8) = .empty,
+    in_fragment: bool = false,
+    frag_is_binary: bool = false,
 
     const Self = @This();
 
@@ -258,6 +302,8 @@ pub const Client = struct {
             self.allocator.free(key.*);
         }
         self.channels.deinit();
+        self.read_buf.deinit(self.allocator);
+        self.frag_buf.deinit(self.allocator);
         posix.close(self.socket);
     }
 
@@ -311,99 +357,195 @@ pub const Client = struct {
             frame_len = pos;
         }
 
-        // Send frame header
-        _ = try posix.send(self.socket, frame_buf[0..frame_len], 0);
+        // RFC 6455 §5.1: Server-to-client frames MUST NOT be masked; if caller
+        // passes masked=true, write a real 4-byte masking key and mask payload.
+        if (masked) {
+            var mask: [4]u8 = undefined;
+            try compat.randomSecure(&mask);
+            @memcpy(frame_buf[frame_len .. frame_len + 4], &mask);
+            frame_len += 4;
 
-        // Send payload
-        _ = try posix.send(self.socket, data, 0);
+            try Server.sendAll(self.socket, frame_buf[0..frame_len]);
+            const masked_payload = try self.allocator.alloc(u8, data.len);
+            defer self.allocator.free(masked_payload);
+            for (data, 0..) |b, idx| {
+                masked_payload[idx] = b ^ mask[idx % 4];
+            }
+            try Server.sendAll(self.socket, masked_payload);
+            return;
+        }
+
+        // Send frame header & payload completely (looping over short writes)
+        try Server.sendAll(self.socket, frame_buf[0..frame_len]);
+        try Server.sendAll(self.socket, data);
     }
 
-    fn recvExact(socket: posix.socket_t, buf: []u8) !void {
-        var offset: usize = 0;
-        while (offset < buf.len) {
-            const n = try posix.recv(socket, buf[offset..], 0);
+    fn compactReadBuf(self: *Self) void {
+        if (self.read_pos == 0) return;
+        const remaining = self.read_buf.items.len - self.read_pos;
+        if (remaining == 0) {
+            self.read_buf.clearRetainingCapacity();
+            self.read_pos = 0;
+        } else if (self.read_pos >= 4096) {
+            std.mem.copyForwards(u8, self.read_buf.items[0..remaining], self.read_buf.items[self.read_pos..]);
+            self.read_buf.shrinkRetainingCapacity(remaining);
+            self.read_pos = 0;
+        }
+    }
+
+    fn pollSocketNonBlocking(self: *Self) !void {
+        const max_buf = self.server.max_message_size + 16;
+        var tmp: [4096]u8 = undefined;
+        while (self.read_buf.items.len - self.read_pos < max_buf) {
+            const avail_space = max_buf - (self.read_buf.items.len - self.read_pos);
+            const to_read = @min(tmp.len, avail_space);
+            const n = posix.recv(self.socket, tmp[0..to_read], posix.MSG.DONTWAIT) catch |err| {
+                if (err == error.WouldBlock) return;
+                return err;
+            };
             if (n == 0) return error.ConnectionClosed;
-            offset += n;
+            try self.read_buf.appendSlice(self.allocator, tmp[0..n]);
         }
     }
 
-    /// Receive a message (non-blocking)
+    /// Receive a message fully non-blocking (never blocks on partial frames or
+    /// continuations, preventing single-client Slowloris freezes).
     pub fn receive(self: *Self) !?Server.Message {
-        var header: [2]u8 = undefined;
-        const bytes_read = posix.recv(self.socket, &header, posix.MSG.DONTWAIT) catch |err| {
-            if (err == error.WouldBlock) return null;
-            return err;
-        };
+        while (true) {
+            // Try parsing a complete frame from buffered bytes before polling the socket.
+            var buf = self.read_buf.items[self.read_pos..];
+            if (buf.len < 2) {
+                try self.pollSocketNonBlocking();
+                buf = self.read_buf.items[self.read_pos..];
+                if (buf.len < 2) return null;
+            }
 
-        if (bytes_read == 0) return error.ConnectionClosed;
-        if (bytes_read == 1) {
-            try recvExact(self.socket, header[1..2]);
-        }
+            const fin = (buf[0] & 0x80) != 0;
+            // RFC 6455 §5.2: RSV1-3 MUST be 0 when no extension is negotiated.
+            if ((buf[0] & 0x70) != 0) return error.InvalidFrame;
 
-        const opcode = header[0] & 0x0F;
-        const masked = (header[1] & 0x80) != 0;
-        // RFC 6455 §5.1: client-to-server frames MUST be masked
-        if (!masked) return error.UnmaskedClientFrame;
+            const opcode = buf[0] & 0x0F;
+            switch (opcode) {
+                0x0, 0x1, 0x2, 0x8, 0x9, 0xA => {},
+                else => return error.InvalidFrame,
+            }
 
-        var payload_len: u64 = header[1] & 0x7F;
+            const masked = (buf[1] & 0x80) != 0;
+            // RFC 6455 §5.1: client-to-server frames MUST be masked
+            if (!masked) return error.UnmaskedClientFrame;
 
-        // Extended payload length
-        if (payload_len == 126) {
-            var len_bytes: [2]u8 = undefined;
-            try recvExact(self.socket, &len_bytes);
-            payload_len = (@as(u64, len_bytes[0]) << 8) | @as(u64, len_bytes[1]);
-        } else if (payload_len == 127) {
-            var len_bytes: [8]u8 = undefined;
-            try recvExact(self.socket, &len_bytes);
-            if ((len_bytes[0] & 0x80) != 0) return error.InvalidFrame;
-            payload_len = 0;
-            for (len_bytes) |byte| {
-                payload_len = (payload_len << 8) | @as(u64, byte);
+            var header_len: usize = 2;
+            var payload_len: u64 = buf[1] & 0x7F;
+            if (payload_len == 126) {
+                header_len = 4;
+                if (buf.len < header_len) {
+                    try self.pollSocketNonBlocking();
+                    buf = self.read_buf.items[self.read_pos..];
+                    if (buf.len < header_len) return null;
+                }
+                payload_len = (@as(u64, buf[2]) << 8) | @as(u64, buf[3]);
+            } else if (payload_len == 127) {
+                header_len = 10;
+                if (buf.len < header_len) {
+                    try self.pollSocketNonBlocking();
+                    buf = self.read_buf.items[self.read_pos..];
+                    if (buf.len < header_len) return null;
+                }
+                if ((buf[2] & 0x80) != 0) return error.InvalidFrame;
+                payload_len = 0;
+                for (buf[2..10]) |byte| {
+                    payload_len = (payload_len << 8) | @as(u64, byte);
+                }
+            }
+
+            // RFC 6455 §5.5: control frames must have payload <= 125 bytes and FIN=1
+            if (opcode >= 0x8 and (payload_len > 125 or !fin)) return error.InvalidFrame;
+            // Enforce server max_message_size BEFORE @intCast / buffering
+            const max_len = self.server.max_message_size;
+            if (payload_len > max_len or payload_len > max_len - self.frag_buf.items.len) return error.FrameTooLarge;
+
+            const frame_total = header_len + 4 + @as(usize, @intCast(payload_len));
+            if (buf.len < frame_total) {
+                try self.pollSocketNonBlocking();
+                buf = self.read_buf.items[self.read_pos..];
+                if (buf.len < frame_total) return null;
+            }
+
+            const mask: [4]u8 = buf[header_len .. header_len + 4][0..4].*;
+            const raw_payload = buf[header_len + 4 .. frame_total];
+
+            const payload = try self.allocator.alloc(u8, raw_payload.len);
+            errdefer self.allocator.free(payload);
+            for (raw_payload, 0..) |b, i| {
+                payload[i] = b ^ mask[i % 4];
+            }
+
+            // Advance buffered stream past this frame
+            self.read_pos += frame_total;
+            self.compactReadBuf();
+
+            // Handle control frames (may be interleaved between fragments)
+            switch (opcode) {
+                0x8 => {
+                    self.allocator.free(payload);
+                    return error.ConnectionClosed;
+                },
+                0x9 => { // ping
+                    try self.sendFrame(payload, false, 0xA); // pong
+                    self.allocator.free(payload);
+                    continue;
+                },
+                0xA => { // pong
+                    self.allocator.free(payload);
+                    continue;
+                },
+                else => {},
+            }
+
+            if (!self.in_fragment) {
+                if (opcode == 0x0) {
+                    self.allocator.free(payload);
+                    return error.InvalidFrame;
+                }
+                const is_binary = (opcode == 0x2);
+                if (fin) {
+                    if (!is_binary and !std.unicode.utf8ValidateSlice(payload)) {
+                        self.allocator.free(payload);
+                        return error.InvalidUtf8;
+                    }
+                    return .{
+                        .data = payload,
+                        .is_binary = is_binary,
+                    };
+                }
+                self.in_fragment = true;
+                self.frag_is_binary = is_binary;
+                self.frag_buf.clearRetainingCapacity();
+                try self.frag_buf.appendSlice(self.allocator, payload);
+                self.allocator.free(payload);
+            } else {
+                if (opcode != 0x0) {
+                    self.allocator.free(payload);
+                    return error.InvalidFrame;
+                }
+                try self.frag_buf.appendSlice(self.allocator, payload);
+                self.allocator.free(payload);
+
+                if (fin) {
+                    self.in_fragment = false;
+                    const is_binary = self.frag_is_binary;
+                    const msg_data = try self.frag_buf.toOwnedSlice(self.allocator);
+                    if (!is_binary and !std.unicode.utf8ValidateSlice(msg_data)) {
+                        self.allocator.free(msg_data);
+                        return error.InvalidUtf8;
+                    }
+                    return .{
+                        .data = msg_data,
+                        .is_binary = is_binary,
+                    };
+                }
             }
         }
-
-        // RFC 6455 §5.5: control frames must have payload <= 125 bytes
-        if (opcode >= 0x8 and payload_len > 125) return error.InvalidFrame;
-        // Enforce server max_message_size BEFORE @intCast / allocation
-        const max_len = self.server.max_message_size;
-        if (payload_len > max_len) return error.FrameTooLarge;
-
-        // Masking key
-        var mask: [4]u8 = undefined;
-        try recvExact(self.socket, &mask);
-
-        // Payload
-        const payload = try self.allocator.alloc(u8, @intCast(payload_len));
-        errdefer self.allocator.free(payload);
-
-        if (payload_len > 0) {
-            try recvExact(self.socket, payload);
-
-            // Unmask
-            for (payload, 0..) |*byte, i| {
-                byte.* ^= mask[i % 4];
-            }
-        }
-
-        // Handle control frames
-        switch (opcode) {
-            0x8 => return error.ConnectionClosed, // close
-            0x9 => { // ping
-                try self.sendFrame(payload, false, 0xA); // pong
-                self.allocator.free(payload);
-                return null;
-            },
-            0xA => { // pong
-                self.allocator.free(payload);
-                return null;
-            },
-            else => {},
-        }
-
-        return .{
-            .data = payload,
-            .is_binary = opcode == 0x2,
-        };
     }
 
     /// Join a channel
@@ -429,10 +571,10 @@ pub const Client = struct {
         }
     }
 
-    /// Close the connection
+    /// Close the connection (always removes/frees Client even if close frame send fails)
     pub fn close(self: *Self) !void {
+        defer self.server.removeClient(self);
         try self.sendFrame(&[_]u8{}, false, 0x8); // close frame
-        self.server.removeClient(self);
     }
 
     /// Set user data (e.g., user ID, session info)

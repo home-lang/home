@@ -67,6 +67,10 @@ pub const HTTP2Server = struct {
             };
         }
 
+        pub fn deinit(self: *Response) void {
+            self.headers.deinit();
+        }
+
         pub fn setBody(self: *Response, body: []const u8) void {
             self.body = body;
         }
@@ -88,8 +92,16 @@ pub const HTTP2Server = struct {
         streams: std.AutoHashMap(u32, *Stream),
         next_stream_id: u32,
         window_size: u32,
+        /// Server's own receive-side limits (immutable by peer SETTINGS frames per RFC 7540 §6.5).
         settings: Settings,
+        /// Peer's advertised receive-side limits (updated by incoming SETTINGS frames).
+        peer_settings: Settings = .{},
+        /// Cumulative buffered request body bytes across active streams on this connection.
+        buffered_body_bytes: usize = 0,
         handler: RequestHandler,
+
+        const MAX_STREAM_BODY_BYTES: usize = 16 * 1024 * 1024;
+        const MAX_CONN_BODY_BYTES: usize = 64 * 1024 * 1024;
 
         const Stream = struct {
             id: u32,
@@ -276,6 +288,12 @@ pub const HTTP2Server = struct {
 
             // Get or create stream
             const stream_ptr = try self.getOrCreateStream(stream_id);
+            if (stream_ptr.state == .closed or stream_ptr.state == .half_closed_remote) {
+                return error.StreamClosed;
+            }
+            if (stream_ptr.state == .idle) {
+                stream_ptr.state = .open;
+            }
 
             // Decode HPACK headers
             const headers = try self.hpack_decoder.decode(fragment);
@@ -295,6 +313,10 @@ pub const HTTP2Server = struct {
                 errdefer self.allocator.free(name_copy);
                 const value_copy = try self.allocator.dupe(u8, header.value);
                 errdefer self.allocator.free(value_copy);
+                if (stream_ptr.headers.fetchRemove(name_copy)) |old| {
+                    self.allocator.free(old.key);
+                    self.allocator.free(old.value);
+                }
                 try stream_ptr.headers.put(name_copy, value_copy);
             }
 
@@ -303,18 +325,19 @@ pub const HTTP2Server = struct {
                 stream_ptr.headers_complete = true;
             }
 
-            // Check if request is complete
+            // Check if request is complete (do NOT overwrite `.closed` back to `.open`)
             if ((received_frame.flags & 0x01) != 0) { // END_STREAM
+                stream_ptr.state = .half_closed_remote;
                 stream_ptr.request_complete = true;
                 try self.handleRequest(stream_id);
             }
-
-            stream_ptr.state = .open;
         }
 
         fn handleDataFrame(self: *Connection, received_frame: frame.Frame) !void {
             const stream_id = received_frame.stream_id;
-            const stream_ptr = self.streams.get(stream_id) orelse return;
+            if (stream_id == 0) return error.ProtocolError;
+            const stream_ptr = self.streams.get(stream_id) orelse return error.StreamClosed;
+            if (stream_ptr.state != .open) return error.StreamClosed;
 
             // Strip optional PADDED (0x08) bytes per RFC 7540 §6.1
             var data_slice = received_frame.payload;
@@ -326,18 +349,34 @@ pub const HTTP2Server = struct {
                 data_slice = data_slice[0 .. data_slice.len - pad_len];
             }
 
-            // Append data
-            try stream_ptr.data.appendSlice(data_slice);
-
-            // Check if request is complete
-            if ((received_frame.flags & 0x01) != 0) { // END_STREAM
-                stream_ptr.request_complete = true;
-                try self.handleRequest(stream_id);
+            // Enforce per-stream and per-connection body caps before buffering
+            if (stream_ptr.data.items.len + data_slice.len > MAX_STREAM_BODY_BYTES or
+                self.buffered_body_bytes + data_slice.len > MAX_CONN_BODY_BYTES)
+            {
+                return error.PayloadTooLarge;
             }
 
-            // Send WINDOW_UPDATE to allow more data (increment must be > 0)
+            // Append data
+            try stream_ptr.data.appendSlice(data_slice);
+            self.buffered_body_bytes += data_slice.len;
+
+            const is_end_stream = (received_frame.flags & 0x01) != 0;
+
+            // Always replenish the connection-level flow-control window (stream 0)
+            // for flow-controlled DATA frames, and replenish the stream window while open.
             if (received_frame.payload.len > 0) {
-                try self.sendWindowUpdate(stream_id, @intCast(received_frame.payload.len));
+                const inc: u32 = @intCast(received_frame.payload.len);
+                try self.sendWindowUpdate(0, inc);
+                if (!is_end_stream) {
+                    try self.sendWindowUpdate(stream_id, inc);
+                }
+            }
+
+            // Check if request is complete
+            if (is_end_stream) {
+                stream_ptr.state = .half_closed_remote;
+                stream_ptr.request_complete = true;
+                try self.handleRequest(stream_id);
             }
         }
 
@@ -348,7 +387,7 @@ pub const HTTP2Server = struct {
             }
             if (received_frame.payload.len % 6 != 0) return error.MalformedFrame;
 
-            // Parse settings
+            // Update `peer_settings` (never overwrite server receive-side `self.settings`!)
             var i: usize = 0;
             while (i + 6 <= received_frame.payload.len) : (i += 6) {
                 const id = (@as(u16, received_frame.payload[i]) << 8) |
@@ -359,21 +398,21 @@ pub const HTTP2Server = struct {
                     @as(u32, received_frame.payload[i + 5]);
 
                 switch (id) {
-                    0x01 => self.settings.header_table_size = value,
+                    0x01 => self.peer_settings.header_table_size = value,
                     0x02 => {
                         if (value > 1) return error.ProtocolError;
-                        self.settings.enable_push = (value != 0);
+                        self.peer_settings.enable_push = (value != 0);
                     },
-                    0x03 => self.settings.max_concurrent_streams = value,
+                    0x03 => self.peer_settings.max_concurrent_streams = value,
                     0x04 => {
                         if (value > 0x7FFFFFFF) return error.FlowControlError;
-                        self.settings.initial_window_size = value;
+                        self.peer_settings.initial_window_size = value;
                     },
                     0x05 => {
                         if (value < 16384 or value > 16777215) return error.ProtocolError;
-                        self.settings.max_frame_size = value;
+                        self.peer_settings.max_frame_size = value;
                     },
-                    0x06 => self.settings.max_header_list_size = value,
+                    0x06 => self.peer_settings.max_header_list_size = value,
                     else => {},
                 }
             }
@@ -409,7 +448,9 @@ pub const HTTP2Server = struct {
 
         fn handlePingFrame(self: *Connection, received_frame: frame.Frame) !void {
             // PING frames carry exactly 8 opaque bytes (RFC 7540 §6.7).
-            if (received_frame.payload.len < 8) return error.MalformedFrame;
+            if (received_frame.payload.len != 8) return error.MalformedFrame;
+            // Never reply to PING ACK frames (prevents infinite amplification loop).
+            if ((received_frame.flags & 0x01) != 0) return;
             // Send PING ACK
             var pong_frame = frame.PingFrame.init();
             pong_frame.ack = true;
@@ -421,7 +462,11 @@ pub const HTTP2Server = struct {
 
         fn handleRstStreamFrame(self: *Connection, received_frame: frame.Frame) !void {
             const stream_id = received_frame.stream_id;
+            if (stream_id == 0) return error.ProtocolError;
+            if (received_frame.payload.len != 4) return error.MalformedFrame;
             if (self.streams.get(stream_id)) |stream_ptr| {
+                self.buffered_body_bytes -|= stream_ptr.data.items.len;
+                stream_ptr.data.clearAndFree();
                 stream_ptr.state = .closed;
             }
         }
@@ -460,8 +505,10 @@ pub const HTTP2Server = struct {
                 }
             }
 
-            // Call handler
-            const response = try self.handler(&request);
+            // Call handler and always release Response header map
+            self.buffered_body_bytes -|= request.body.len;
+            var response = try self.handler(&request);
+            defer response.deinit();
 
             // Send response
             try self.sendResponse(stream_id, response);
@@ -517,14 +564,37 @@ pub const HTTP2Server = struct {
         }
 
         fn sendData(self: *Connection, stream_id: u32, data: []const u8, end_stream: bool) !void {
-            var data_frame = frame.DataFrame.init(stream_id);
-            data_frame.end_stream = end_stream;
-            data_frame.data = data;
+            const max_chunk: usize = @max(@as(usize, 16384), @as(usize, self.peer_settings.max_frame_size));
+            if (data.len == 0) {
+                var data_frame = frame.DataFrame.init(stream_id);
+                data_frame.end_stream = end_stream;
+                data_frame.data = data;
+                const encoded = try data_frame.encode(self.allocator);
+                defer self.allocator.free(encoded);
+                try self.stream.writeAll(encoded);
+                return;
+            }
+            const stream_ptr = self.streams.get(stream_id);
+            var offset: usize = 0;
+            while (offset < data.len) {
+                const stream_win: usize = if (stream_ptr) |sp| sp.window_size else self.window_size;
+                const avail_win: usize = @min(@as(usize, self.window_size), stream_win);
+                if (avail_win == 0) return error.FlowControlError;
 
-            const encoded = try data_frame.encode(self.allocator);
-            defer self.allocator.free(encoded);
+                const chunk_len = @min(data.len - offset, @min(max_chunk, avail_win));
+                const end = offset + chunk_len;
+                const is_last = end == data.len;
+                var data_frame = frame.DataFrame.init(stream_id);
+                data_frame.end_stream = end_stream and is_last;
+                data_frame.data = data[offset..end];
 
-            try self.stream.writeAll(encoded);
+                const encoded = try data_frame.encode(self.allocator);
+                defer self.allocator.free(encoded);
+                try self.stream.writeAll(encoded);
+                self.window_size -= @intCast(chunk_len);
+                if (stream_ptr) |sp| sp.window_size -= @intCast(chunk_len);
+                offset = end;
+            }
         }
 
         fn sendWindowUpdate(self: *Connection, stream_id: u32, increment: u32) !void {
@@ -568,6 +638,7 @@ pub const HTTP2Server = struct {
                 }
                 for (to_remove[0..n_remove]) |id| {
                     if (self.streams.fetchRemove(id)) |kv| {
+                        self.buffered_body_bytes -|= kv.value.data.items.len;
                         kv.value.deinit();
                         self.allocator.destroy(kv.value);
                     }
@@ -592,8 +663,7 @@ pub const HTTP2Server = struct {
             promised_method: []const u8,
             promised_path: []const u8,
         ) !u32 {
-            const promised_stream_id = self.next_stream_id;
-            self.next_stream_id += 2;
+            if (!self.peer_settings.enable_push) return error.PushDisabled;
 
             // Encode push promise headers
             var headers = std.ArrayList(hpack.Header).init(self.allocator);
@@ -607,12 +677,19 @@ pub const HTTP2Server = struct {
             const encoded_headers = try self.hpack_encoder.encode(headers.items);
             defer self.allocator.free(encoded_headers);
 
+            const payload_len = 4 + encoded_headers.len;
+            const max_frame = @min(@as(usize, self.peer_settings.max_frame_size), std.math.maxInt(u24));
+            if (payload_len > max_frame) return error.FrameTooLarge;
+
+            const promised_stream_id = self.next_stream_id;
+            self.next_stream_id += 2;
+
             // Build PUSH_PROMISE frame
             var buffer = std.ArrayList(u8).init(self.allocator);
             defer buffer.deinit();
 
-            // Promised stream ID (4 bytes)
-            try buffer.writer().writeInt(u32, promised_stream_id, .big);
+            // Promised stream ID (4 bytes, reserved bit masked)
+            try buffer.writer().writeInt(u32, promised_stream_id & 0x7FFFFFFF, .big);
 
             // Header block fragment
             try buffer.appendSlice(encoded_headers);
@@ -627,7 +704,7 @@ pub const HTTP2Server = struct {
             try frame_buf.writer().writeInt(u24, @intCast(payload.len), .big);
             try frame_buf.append(@intFromEnum(frame.FrameType.PUSH_PROMISE));
             try frame_buf.append(0x04); // END_HEADERS flag
-            try frame_buf.writer().writeInt(u32, stream_id, .big);
+            try frame_buf.writer().writeInt(u32, stream_id & 0x7FFFFFFF, .big);
             try frame_buf.appendSlice(payload);
 
             const encoded = try frame_buf.toOwnedSlice();
@@ -673,6 +750,7 @@ pub const HTTP2Server = struct {
 
         while (self.running) {
             const client_connection = try self.listener.?.accept();
+            errdefer client_connection.stream.close();
 
             // Handle connection in a separate thread (for production, use thread pool)
             const thread = try std.Thread.spawn(.{}, handleConnection, .{
@@ -693,6 +771,7 @@ pub const HTTP2Server = struct {
     ) void {
         var conn = Connection.init(allocator, stream, settings, handler) catch |err| {
             std.log.err("Failed to initialize connection: {}", .{err});
+            stream.close();
             return;
         };
         defer conn.deinit();
