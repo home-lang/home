@@ -1634,9 +1634,24 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       ZSTD_c_compressionLevel: 100, ZSTD_c_windowLog: 101, ZSTD_c_hashLog: 102,
       ZSTD_c_chainLog: 103, ZSTD_c_searchLog: 104, ZSTD_c_minMatch: 105,
       ZSTD_c_targetLength: 106, ZSTD_c_strategy: 107,
+      ZSTD_c_enableLongDistanceMatching: 160, ZSTD_c_ldmHashLog: 161, ZSTD_c_ldmMinMatch: 162,
+      ZSTD_c_ldmBucketSizeLog: 163, ZSTD_c_ldmHashRateLog: 164,
       ZSTD_c_contentSizeFlag: 200, ZSTD_c_checksumFlag: 201, ZSTD_c_dictIDFlag: 202,
       ZSTD_c_nbWorkers: 400, ZSTD_c_jobSize: 401, ZSTD_c_overlapLog: 402,
-      ZSTD_d_windowLogMax: 100, ZSTD_CLEVEL_DEFAULT: 3, ZSTD_error_no_error: 0,
+      ZSTD_d_windowLogMax: 100, ZSTD_CLEVEL_DEFAULT: 3,
+      ZSTD_error_no_error: 0, ZSTD_error_GENERIC: 1, ZSTD_error_prefix_unknown: 10,
+      ZSTD_error_version_unsupported: 12, ZSTD_error_frameParameter_unsupported: 14,
+      ZSTD_error_frameParameter_windowTooLarge: 16, ZSTD_error_corruption_detected: 20,
+      ZSTD_error_checksum_wrong: 22, ZSTD_error_literals_headerWrong: 24,
+      ZSTD_error_dictionary_corrupted: 30, ZSTD_error_dictionary_wrong: 32,
+      ZSTD_error_dictionaryCreation_failed: 34, ZSTD_error_parameter_unsupported: 40,
+      ZSTD_error_parameter_combination_unsupported: 41, ZSTD_error_parameter_outOfBound: 42,
+      ZSTD_error_tableLog_tooLarge: 44, ZSTD_error_maxSymbolValue_tooLarge: 46,
+      ZSTD_error_maxSymbolValue_tooSmall: 48, ZSTD_error_stabilityCondition_notRespected: 50,
+      ZSTD_error_stage_wrong: 60, ZSTD_error_init_missing: 62, ZSTD_error_memory_allocation: 64,
+      ZSTD_error_workSpace_tooSmall: 66, ZSTD_error_dstSize_tooSmall: 70,
+      ZSTD_error_srcSize_wrong: 72, ZSTD_error_dstBuffer_null: 74,
+      ZSTD_error_noForwardProgress_destFull: 80, ZSTD_error_noForwardProgress_inputEmpty: 82,
       BROTLI_OPERATION_PROCESS: 0, BROTLI_OPERATION_FLUSH: 1, BROTLI_OPERATION_FINISH: 2, BROTLI_OPERATION_EMIT_METADATA: 3,
       BROTLI_PARAM_MODE: 0, BROTLI_PARAM_QUALITY: 1, BROTLI_PARAM_LGWIN: 2, BROTLI_PARAM_LGBLOCK: 3,
       BROTLI_PARAM_DISABLE_LITERAL_CONTEXT_MODELING: 4, BROTLI_PARAM_SIZE_HINT: 5,
@@ -19891,15 +19906,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (typeof v8_29.getCppHeapStatistics !== 'function') {
       v8_29.getCppHeapStatistics = function getCppHeapStatistics(detailLevel = 'detailed') {
         if (detailLevel !== 'brief' && detailLevel !== 'detailed') {
-          throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'detailLevel' must be 'brief' or 'detailed'. Received '${detailLevel}'`, TypeError);
+          throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'type' must be one of: 'brief', 'detailed'. Received '${detailLevel}'`, TypeError);
         }
-        return {
+        return Object.assign(Object.create(null), {
           committed_size_bytes: 0,
-          used_size_bytes: 0,
           resident_size_bytes: 0,
-          detail_level: detailLevel,
+          used_size_bytes: 0,
           space_statistics: [],
-        };
+          type_names: [],
+          detail_level: detailLevel,
+        });
       };
     }
     if (typeof v8_29.setFlagsFromString !== 'function') {
@@ -26897,6 +26913,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       if (builtins['node:dns/promises'] && builtins.dns.promises) {
         builtins['node:dns/promises'].resolveTlsa = builtins.dns.promises.resolveTlsa;
+      }
+      if (builtins.dns.Resolver && builtins.dns.Resolver.prototype && typeof builtins.dns.Resolver.prototype.resolveTlsa !== 'function') {
+        builtins.dns.Resolver.prototype.resolveTlsa = function resolveTlsa(hostname, cb) {
+          return this.resolve(hostname, 'TLSA', cb);
+        };
+      }
+      if (builtins.dns.promises && builtins.dns.promises.Resolver && builtins.dns.promises.Resolver.prototype && typeof builtins.dns.promises.Resolver.prototype.resolveTlsa !== 'function') {
+        builtins.dns.promises.Resolver.prototype.resolveTlsa = function resolveTlsa(hostname) {
+          return this.resolve(hostname, 'TLSA');
+        };
       }
     }
 
