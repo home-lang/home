@@ -26054,6 +26054,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     class Assert {
       constructor(options = {}) {
         const opts = options && typeof options === 'object' ? options : {};
+        if (opts.diff !== undefined && opts.diff !== 'simple' && opts.diff !== 'full') {
+          throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'options.diff' must be one of: 'simple', 'full'. Received '${opts.diff}'`, TypeError);
+        }
         const strictMode = opts.strict !== false;
         const src = strictMode ? assertStrictBase : assertBase;
         this.ok = src.ok;
@@ -26772,7 +26775,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (count > 0) yield '\n';
     }
     function spec(source) {
-      if (source && typeof source[Symbol.asyncIterator] === 'function') {
+      if (!(this instanceof spec) && source && typeof source[Symbol.asyncIterator] === 'function') {
         return (async function* () {
           for await (const event of source) {
             if (!event || typeof event !== 'object') continue;
@@ -26799,6 +26802,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       });
       return tr;
     }
+    Object.setPrototypeOf(spec.prototype, Transform.prototype);
     async function* junit(source) {
       const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
       yield '<?xml version="1.0" encoding="utf-8"?>\n<testsuites>\n';
@@ -26831,7 +26835,24 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         },
       });
     }
+    Object.setPrototypeOf(lcov.prototype, Transform.prototype);
     builtins['node:test/reporters'] = { dot, junit, spec, tap, lcov };
+  }
+
+  // node:sea (prefix-only module: Single Executable Applications API)
+  if (!builtins['node:sea']) {
+    const notSeaErr = () => nodeErr(
+      'ERR_NOT_IN_SINGLE_EXECUTABLE_APPLICATION',
+      'Operation cannot be invoked when not in a single-executable application',
+      Error
+    );
+    builtins['node:sea'] = {
+      isSea() { return false; },
+      getAsset() { throw notSeaErr(); },
+      getAssetAsBlob() { throw notSeaErr(); },
+      getRawAsset() { throw notSeaErr(); },
+      getAssetKeys() { throw notSeaErr(); },
+    };
   }
 
     if (builtins.dns) {
