@@ -6991,7 +6991,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           try { st = fs.lstatSync(full); } catch {}
           const name = pathMod ? pathMod.basename(rel) : rel;
           const parentPath = pathMod ? pathMod.dirname(full) : cwd;
-          const d = {
+          const d = fs.Dirent && fs.Dirent.prototype ? Object.create(fs.Dirent.prototype) : {};
+          Object.assign(d, {
             name,
             parentPath,
             path: parentPath,
@@ -7002,7 +7003,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             isCharacterDevice: () => Boolean(st && st.isCharacterDevice && st.isCharacterDevice()),
             isFIFO: () => Boolean(st && st.isFIFO && st.isFIFO()),
             isSocket: () => Boolean(st && st.isSocket && st.isSocket()),
-          };
+          });
           direntCache.set(rel, d);
           return d;
         };
@@ -7054,7 +7055,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
           const opts = typeof optsOrCb === 'function' ? {} : optsOrCb;
           if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
-          queueMicrotask(() => {
+          const sched = (globalThis.process && typeof globalThis.process.nextTick === 'function')
+            ? globalThis.process.nextTick
+            : queueMicrotask;
+          sched(() => {
             let res;
             try {
               res = fs.globSync(pattern, opts);
@@ -14068,6 +14072,25 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         cb();
         return;
       }
+      if (this.open !== ReadStream.prototype.open) {
+        let settled = false;
+        const onOpen = () => {
+          if (settled) return;
+          settled = true;
+          this.removeListener('error', onErr);
+          cb();
+        };
+        const onErr = () => {
+          if (settled) return;
+          settled = true;
+          this.removeListener('open', onOpen);
+          cb();
+        };
+        this.once('open', onOpen);
+        this.once('error', onErr);
+        this.open();
+        return;
+      }
       this._constructCb = cb;
       this.open();
     };
@@ -14265,6 +14288,25 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (!this.destroyed) this.emit('ready');
           cb();
         });
+        return;
+      }
+      if (this.open !== WriteStream.prototype.open) {
+        let settled = false;
+        const onOpen = () => {
+          if (settled) return;
+          settled = true;
+          this.removeListener('error', onErr);
+          cb();
+        };
+        const onErr = () => {
+          if (settled) return;
+          settled = true;
+          this.removeListener('open', onOpen);
+          cb();
+        };
+        this.once('open', onOpen);
+        this.once('error', onErr);
+        this.open();
         return;
       }
       this._constructCb = cb;
