@@ -375,14 +375,14 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         }
         this.readableEnded = true;
         this.complete = true;
-        this.emit('end');
-        for (const entry of this._pipes) {
-          if (entry.end !== false && typeof entry.dest.end === 'function') entry.dest.end();
-        }
         if (typeof this._onEndCleanup === 'function') {
           const fn = this._onEndCleanup;
           this._onEndCleanup = null;
           fn();
+        }
+        this.emit('end');
+        for (const entry of this._pipes) {
+          if (entry.end !== false && typeof entry.dest.end === 'function') entry.dest.end();
         }
         if (!this._closeEmitted) {
           this._closeEmitted = true;
@@ -2488,8 +2488,10 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         ? (opts.setHost === undefined ? true : Boolean(opts.setHost))
         : Boolean(opts.setHost);
       if (!headersIsArray && shouldSetHost && !this.hasHeader('host')) {
-        const hdrHost = bareHost.includes(':') ? `[${bareHost}]` : bareHost;
-        const hostHeader = (this._port && this._port !== this._defaultPort && this._port !== 80 && this._port !== 443) ? `${hdrHost}:${this._port}` : hdrHost;
+        const isV6Host = typeof net.isIPv6 === 'function' ? net.isIPv6(bareHost) : (bareHost.indexOf(':') !== bareHost.lastIndexOf(':'));
+        const hdrHost = isV6Host ? `[${bareHost}]` : bareHost;
+        const omitPort = this._agent ? (this._port === this._defaultPort) : (this._port === 80 && !opts.createConnection);
+        const hostHeader = (this._port && !omitPort) ? `${hdrHost}:${this._port}` : hdrHost;
         this._hdrMap.set('host', { name: 'Host', value: hostHeader });
       }
       if (!headersIsArray && opts.auth && !this.hasHeader('authorization')) {
@@ -2901,6 +2903,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         const key = this._agentKey;
         const connOpts = this._connOpts;
         const finishFree = () => {
+          sock.emit('free');
           agent.emit('free', sock, connOpts);
           if (sock.destroyed) {
             agent.removeSocket(sock, connOpts);
