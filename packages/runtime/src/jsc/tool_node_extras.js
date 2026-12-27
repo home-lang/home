@@ -631,7 +631,10 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       this.type = type || 'secret';
     }
     equals(other) {
-      if (!(other instanceof KeyObject) || this.type !== other.type) return false;
+      if (!(other instanceof KeyObject)) {
+        argError('ERR_INVALID_ARG_TYPE', 'The "otherKeyObject" argument must be an instance of KeyObject.');
+      }
+      if (this.type !== other.type) return false;
       if (this.type === 'secret') {
         const a = this.export();
         const b = other.export();
@@ -647,6 +650,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         return false;
       }
     }
+    get [Symbol.toStringTag]() { return 'KeyObject'; }
     static from(key) {
       if (key instanceof KeyObject) return key;
       if (key && typeof key === 'object' && key._raw && key.type === 'secret') {
@@ -672,6 +676,12 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     const copy = Buffer.from(raw);
     ko.symmetricKeySize = copy.byteLength;
     ko.export = function exportSecret(opts) {
+      if (opts !== undefined && (opts === null || typeof opts !== 'object')) {
+        argError('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.');
+      }
+      if (opts && opts.format !== undefined && opts.format !== 'buffer' && opts.format !== 'jwk') {
+        argError('ERR_INVALID_ARG_VALUE', `The property 'options.format' must be 'buffer' or 'jwk'. Received '${opts.format}'`);
+      }
       if (opts && opts.format === 'jwk') {
         return { kty: 'oct', k: copy.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '') };
       }
@@ -3694,7 +3704,20 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
 
       const rawCopy = Buffer.from(der.subarray(0, certTlv.end));
       const spkiDer = Buffer.from(der.subarray(spkiTlv.start, spkiTlv.end));
+      const tbsDer = Buffer.from(der.subarray(certFields[0].start, certFields[0].end));
+      let sigAlgOid = '';
+      try {
+        const algChildren = x509Children(der, certFields[1].valueStart, certFields[1].valueEnd);
+        if (algChildren.length > 0 && algChildren[0].tag === 0x06) {
+          sigAlgOid = x509DecodeOid(der, algChildren[0].valueStart, algChildren[0].valueEnd);
+        }
+      } catch {}
+      let sigBytes = Buffer.alloc(0);
+      if (certFields[2] && certFields[2].tag === 0x03 && certFields[2].valueEnd > certFields[2].valueStart) {
+        sigBytes = Buffer.from(der.subarray(certFields[2].valueStart + 1, certFields[2].valueEnd));
+      }
       this.raw = rawCopy;
+      this.issuerCertificate = undefined;
       this.subject = subjectInfo.text;
       this.issuer = issuerInfo.text;
       this.serialNumber = serialNumber;
@@ -3716,6 +3739,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       this._skiHex = skiHex;
       this._akiKeyIdHex = akiKeyIdHex;
       this._spkiDer = spkiDer;
+      this._tbsDer = tbsDer;
+      this._sigAlgOid = sigAlgOid;
+      this._sigBytes = sigBytes;
     }
     get publicKey() {
       if (typeof cryptoApi.createPublicKey === 'function') {
@@ -3775,10 +3801,48 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       return undefined;
     }
     checkIssued(otherCert) {
-      if (!(otherCert instanceof X509Certificate)) return false;
+      if (!(otherCert instanceof X509Certificate)) {
+        argError('ERR_INVALID_ARG_TYPE', 'The "otherCert" argument must be an instance of X509Certificate.');
+      }
       if (this.issuer !== otherCert.subject) return false;
       if (this._akiKeyIdHex && otherCert._skiHex && this._akiKeyIdHex !== otherCert._skiHex) return false;
       return true;
+    }
+    checkPrivateKey(privateKey) {
+      if (!(privateKey instanceof KeyObject) || privateKey.type !== 'private') {
+        argError('ERR_INVALID_ARG_TYPE', 'The "privateKey" argument must be a private KeyObject.');
+      }
+      try {
+        const derivedPub = cryptoApi.createPublicKey(privateKey);
+        const ownPub = this.publicKey;
+        return Boolean(ownPub && derivedPub && ownPub.equals(derivedPub));
+      } catch {
+        return false;
+      }
+    }
+    verify(publicKey) {
+      if (!(publicKey instanceof KeyObject) || publicKey.type !== 'public') {
+        argError('ERR_INVALID_ARG_TYPE', 'The "publicKey" argument must be a public KeyObject.');
+      }
+      const oidHashMap = {
+        '1.2.840.113549.1.1.5': 'sha1',
+        '1.2.840.113549.1.1.11': 'sha256',
+        '1.2.840.113549.1.1.12': 'sha384',
+        '1.2.840.113549.1.1.13': 'sha512',
+        '1.2.840.10045.4.1': 'sha1',
+        '1.2.840.10045.4.3.2': 'sha256',
+        '1.2.840.10045.4.3.3': 'sha384',
+        '1.2.840.10045.4.3.4': 'sha512',
+        '1.3.101.112': null, // Ed25519
+      };
+      if (!Object.prototype.hasOwnProperty.call(oidHashMap, this._sigAlgOid)) return false;
+      const hashAlg = oidHashMap[this._sigAlgOid];
+      try {
+        if (typeof cryptoApi.verify === 'function') {
+          return Boolean(cryptoApi.verify(hashAlg, this._tbsDer, publicKey, this._sigBytes));
+        }
+      } catch {}
+      return false;
     }
   }
   cryptoApi.X509Certificate = X509Certificate;
