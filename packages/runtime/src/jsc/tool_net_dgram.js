@@ -587,6 +587,8 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           if (addrInfo.remoteFamily) this.remoteFamily = addrInfo.remoteFamily;
         }
         this._resetTimeout();
+        this._emitPendingLocalLookup();
+        this._applyConnectSocketOpts();
         this.emit('connect');
         this.emit('ready');
       }
@@ -825,6 +827,12 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           throw makeNodeError('ERR_OUT_OF_RANGE', `The value of "options.autoSelectFamilyAttemptTimeout" is out of range. Received ${opts.autoSelectFamilyAttemptTimeout}`, RangeError);
         }
       }
+      if (opts.localAddress !== undefined && (typeof opts.localAddress !== 'string' || isIP(opts.localAddress) === 0)) {
+        throw makeNodeError('ERR_INVALID_IP_ADDRESS', `Invalid IP address: ${opts.localAddress}`, TypeError);
+      }
+      if (opts.localPort !== undefined && typeof opts.localPort !== 'number') {
+        throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "options.localPort" property must be of type number.${fmtNetReceived(opts.localPort)}`, TypeError);
+      }
       const localAddr = opts.localAddress || '';
       const localPort = opts.localPort ? validatePort(opts.localPort, 'localPort', true) : 0;
 
@@ -856,8 +864,18 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           return;
         }
 
-        if (opts.noDelay) native.setOpt(res.fd, 'noDelay', 1);
-        if (opts.keepAlive) native.setOpt(res.fd, 'keepAlive', 1);
+        if (opts.noDelay) this._pendingConnectNoDelay = true;
+        if (opts.keepAlive) {
+          this._pendingConnectKeepAlive = true;
+          this._pendingConnectKeepAliveDelay = opts.keepAliveInitialDelay;
+        }
+        if (host === 'localhost' && typeof opts.lookup !== 'function') {
+          this._pendingLocalLookup = {
+            address: (res.remoteAddress && res.remoteAddress !== 'localhost') ? res.remoteAddress : (family === 6 ? '::1' : '127.0.0.1'),
+            family: res.remoteFamily === 'IPv6' ? 6 : (family === 6 ? 6 : 4),
+            host: 'localhost',
+          };
+        }
 
         const alreadyConnected = !res.connecting;
         this.connecting = true;
@@ -867,6 +885,8 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
             if (!this._destroyed && this.connecting) {
               this.connecting = false;
               this.pending = Boolean(this.connecting);
+              this._emitPendingLocalLookup();
+              this._applyConnectSocketOpts();
               this.emit('connect');
               this.emit('ready');
               this._flushWrites();
@@ -1238,6 +1258,34 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       return this._writeQueue.length === 0;
     }
 
+    _emitPendingLocalLookup() {
+      if (this._pendingLocalLookup) {
+        const info = this._pendingLocalLookup;
+        this._pendingLocalLookup = null;
+        this.emit('lookup', null, info.address, info.family, info.host);
+      }
+    }
+
+    _applyConnectSocketOpts() {
+      if (this._pendingConnectNoDelay) {
+        this._pendingConnectNoDelay = false;
+        if (this._handle && typeof this._handle.setNoDelay === 'function') {
+          this._handle.setNoDelay(true);
+        } else if (this._fd >= 0) {
+          native.setOpt(this._fd, 'noDelay', 1);
+        }
+      }
+      if (this._pendingConnectKeepAlive) {
+        this._pendingConnectKeepAlive = false;
+        const delaySec = Math.max(0, Math.floor((Number(this._pendingConnectKeepAliveDelay) || 0) / 1000));
+        if (this._handle && typeof this._handle.setKeepAlive === 'function') {
+          this._handle.setKeepAlive(true, delaySec);
+        } else if (this._fd >= 0) {
+          native.setOpt(this._fd, 'keepAlive', 1);
+        }
+      }
+    }
+
     end(chunk, encoding, cb) {
       if (typeof chunk === 'function') { cb = chunk; chunk = undefined; encoding = undefined; }
       else if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
@@ -1254,6 +1302,11 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       if (!this.connecting && this._fd >= 0) {
         this._flushWrites();
         scheduleBurst();
+      } else if (!this.connecting && this._fd < 0 && !this._writableFinished) {
+        this._writableFinished = true;
+        queueMicrotask(() => {
+          if (!this._destroyed) this.emit('finish');
+        });
       }
       return this;
     }
@@ -1507,7 +1560,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         }
         this._fd = res.fd;
         this._address = { address: res.address, family: res.family, port: res.port };
-        this._connectionKey = `${res.family === 'IPv6' ? '6' : '4'}:${res.address || (res.family === 'IPv6' ? '::' : '0.0.0.0')}:${res.port}`;
+        this._connectionKey = `${res.family === 'IPv6' ? '6' : '4'}:${res.address || (res.family === 'IPv6' ? '::' : '0.0.0.0')}:${port}`;
       }
 
       this.listening = true;
