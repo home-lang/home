@@ -16153,6 +16153,57 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return String(str).replace(/[\\^$+?.()|[\]{}]/g, '\\$&').replace(/\*/g, '.*').replace(/-/g, '\\x2d');
       };
     }
+    if (typeof target.canonicalizeIP !== 'function') {
+      target.canonicalizeIP = function canonicalizeIP(ip) {
+        if (typeof ip !== 'string') return ip;
+        const s = ip.trim();
+        if (/^\d+\.\d+\.\d+\.\d+$/.test(s)) return s;
+        if (!s.includes(':')) return s;
+        let work = s.toLowerCase();
+        // Handle embedded IPv4 suffix
+        const v4Match = work.match(/^(.*:)(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+        if (v4Match) {
+          const b1 = Number(v4Match[2]), b2 = Number(v4Match[3]), b3 = Number(v4Match[4]), b4 = Number(v4Match[5]);
+          if (b1 <= 255 && b2 <= 255 && b3 <= 255 && b4 <= 255) {
+            work = `${v4Match[1]}${((b1 << 8) | b2).toString(16)}:${((b3 << 8) | b4).toString(16)}`;
+          }
+        }
+        const halves = work.split('::');
+        if (halves.length > 2) return s;
+        const left = halves[0] ? halves[0].split(':') : [];
+        const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+        const missing = 8 - (left.length + right.length);
+        if (missing < 0 || (halves.length === 1 && missing !== 0)) return s;
+        const groups = [];
+        for (let i = 0; i < left.length; i++) groups.push(parseInt(left[i], 16) & 0xffff);
+        for (let i = 0; i < missing; i++) groups.push(0);
+        for (let i = 0; i < right.length; i++) groups.push(parseInt(right[i], 16) & 0xffff);
+        if (groups.length !== 8 || groups.some((g) => Number.isNaN(g))) return s;
+        // IPv4-mapped IPv6 ::ffff:a.b.c.d
+        if (groups[0] === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0 && groups[4] === 0 && groups[5] === 0xffff) {
+          return `::ffff:${groups[6] >> 8}.${groups[6] & 0xff}.${groups[7] >> 8}.${groups[7] & 0xff}`;
+        }
+        // RFC 5952 longest run of >= 2 zero groups (first wins ties)
+        let bestStart = -1, bestLen = 1;
+        let curStart = -1, curLen = 0;
+        for (let i = 0; i < 8; i++) {
+          if (groups[i] === 0) {
+            if (curStart === -1) curStart = i;
+            curLen++;
+            if (curLen > bestLen) { bestStart = curStart; bestLen = curLen; }
+          } else {
+            curStart = -1;
+            curLen = 0;
+          }
+        }
+        if (bestStart !== -1) {
+          const pre = groups.slice(0, bestStart).map((g) => g.toString(16)).join(':');
+          const post = groups.slice(bestStart + bestLen).map((g) => g.toString(16)).join(':');
+          return `${pre}::${post}`;
+        }
+        return groups.map((g) => g.toString(16)).join(':');
+      };
+    }
   }
 
   // ---- 23. Batch 23: vm.Script/compileFunction/constants/measureMemory, dns.Resolver/lookupService/Bun.dns, process.*, os.priority, URL.canParse ----
@@ -24242,15 +24293,73 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
       let negotiatedAlpn;
       if (peerMeta && typeof peerMeta.alpnCallback === 'function') {
-        const cbRes = peerMeta.alpnCallback({
-          servername: opts.servername || null,
-          protocols: clientAlpn.slice(),
-        });
-        negotiatedAlpn = (typeof cbRes === 'string' && cbRes.length > 0 && (clientAlpn.length === 0 || clientAlpn.includes(cbRes)))
-          ? cbRes
-          : (typeof cbRes === 'string' && cbRes.length > 0 ? cbRes : false);
+        let alpnCbErr = null;
+        let cbRes;
+        try {
+          cbRes = peerMeta.alpnCallback({
+            servername: opts.servername || null,
+            protocols: clientAlpn.slice(),
+          });
+        } catch (err) {
+          alpnCbErr = err;
+        }
+        if (!alpnCbErr && cbRes !== undefined && typeof cbRes !== 'string' && !Buffer.isBuffer(cbRes)) {
+          alpnCbErr = nodeErr('ERR_INVALID_ARG_TYPE', `The "ALPNCallback" return value must be of type string, Buffer, or undefined.${tlsRecv(cbRes)}`, TypeError);
+        }
+        if (!alpnCbErr && cbRes !== undefined) {
+          const protoStr = Buffer.isBuffer(cbRes) ? cbRes.toString('utf8') : cbRes;
+          if (clientAlpn.length > 0 && !clientAlpn.includes(protoStr)) {
+            alpnCbErr = nodeErr('ERR_TLS_ALPN_CALLBACK_INVALID_RESULT', `ALPN callback returned invalid protocol: ${protoStr}`);
+          } else {
+            negotiatedAlpn = protoStr.length > 0 ? protoStr : false;
+          }
+        } else if (!alpnCbErr) {
+          negotiatedAlpn = false;
+        }
+        if (alpnCbErr) {
+          const errSock = makeErrTlsSock(Object.assign({}, opts, { secureContext: sc, authorized: false }));
+          const cliErr = nodeErr('ERR_SSL_TLSV1_ALERT_NO_APPLICATION_PROTOCOL', 'SSL routines::tlsv1 alert no application protocol');
+          if (peerMeta.server && typeof peerMeta.server.emit === 'function') {
+            queueMicrotask(() => peerMeta.server.emit('tlsClientError', alpnCbErr, errSock));
+          }
+          queueMicrotask(() => { if (!errSock.destroyed) errSock.destroy(cliErr); });
+          return errSock;
+        }
       } else {
         negotiatedAlpn = peerMeta ? negotiateAlpn(peerMeta.alpnProtocols || [], clientAlpn) : (clientAlpn[0] || false);
+      }
+
+      if (peerMeta && peerMeta.serverOpts && typeof peerMeta.serverOpts.pskCallback === 'function') {
+        let pskErr = null;
+        let clientIdentity = '';
+        if (typeof opts.pskCallback === 'function') {
+          try {
+            const cPsk = opts.pskCallback(peerMeta.serverOpts.pskIdentityHint || null);
+            if (cPsk && typeof cPsk === 'object' && typeof cPsk.identity === 'string') clientIdentity = cPsk.identity;
+          } catch (err) {
+            const errSock = makeErrTlsSock(Object.assign({}, opts, { secureContext: sc, authorized: false }));
+            queueMicrotask(() => { if (!errSock.destroyed) errSock.destroy(err); });
+            return errSock;
+          }
+        }
+        const dummySrvSock = makeErrTlsSock(Object.assign({}, opts, { secureContext: peerMeta.secureContext, authorized: false }));
+        try {
+          const sPsk = peerMeta.serverOpts.pskCallback(dummySrvSock, clientIdentity);
+          if (sPsk !== undefined && sPsk !== null && !ArrayBuffer.isView(sPsk)) {
+            pskErr = nodeErr('ERR_INVALID_ARG_TYPE', `The "pskCallback" return value must be an instance of Buffer, TypedArray, or DataView.${tlsRecv(sPsk)}`, TypeError);
+          }
+        } catch (err) {
+          pskErr = err;
+        }
+        if (pskErr) {
+          const errSock = makeErrTlsSock(Object.assign({}, opts, { secureContext: sc, authorized: false }));
+          const cliErr = nodeErr('ERR_SSL_SSL/TLS_ALERT_HANDSHAKE_FAILURE', 'SSL routines::ssl/tls alert handshake failure');
+          if (peerMeta.server && typeof peerMeta.server.emit === 'function') {
+            queueMicrotask(() => peerMeta.server.emit('tlsClientError', pskErr, dummySrvSock));
+          }
+          queueMicrotask(() => { if (!errSock.destroyed) errSock.destroy(cliErr); });
+          return errSock;
+        }
       }
 
       let sniSelectedCtx = null;
@@ -24264,15 +24373,21 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             sniFailedErr = sniErr;
             return;
           }
-          const resolvedCtx = ctx instanceof SecureContext ? ctx : (ctx && typeof ctx === 'object' ? ctx : null);
-          const hasCert = resolvedCtx && Array.isArray(resolvedCtx.cert) && resolvedCtx.cert.length > 0;
-          const hasKey = resolvedCtx && Array.isArray(resolvedCtx.key) && resolvedCtx.key.length > 0;
-          const hasPfx = resolvedCtx && Boolean(resolvedCtx.pfx);
-          if (!resolvedCtx || (!hasCert && !hasKey && !hasPfx)) {
+          if (ctx === undefined || ctx === null) {
+            return;
+          }
+          if (!(ctx instanceof SecureContext)) {
+            sniFailedErr = new TypeError('Invalid SNI context');
+            return;
+          }
+          const hasCert = Array.isArray(ctx.cert) && ctx.cert.length > 0;
+          const hasKey = Array.isArray(ctx.key) && ctx.key.length > 0;
+          const hasPfx = Boolean(ctx.pfx);
+          if (!hasCert && !hasKey && !hasPfx) {
             sniFailedErr = new Error('no suitable signature algorithm');
             return;
           }
-          sniSelectedCtx = resolvedCtx;
+          sniSelectedCtx = ctx;
         };
         try {
           peerMeta.sniCallback(opts.servername || '', handleSniResult);
@@ -24281,7 +24396,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         if (sniFailedErr) {
           const errSock = makeErrTlsSock(Object.assign({}, opts, { secureContext: sc, authorized: false }));
-          const cliErr = nodeErr('ERR_SSL_SSL/TLS_ALERT_HANDSHAKE_FAILURE', 'SSL routines::ssl/tls alert handshake failure');
+          const cliErr = new Error('Client network socket disconnected before secure TLS connection was established');
+          cliErr.code = 'ECONNRESET';
           if (peerMeta.server && typeof peerMeta.server.emit === 'function') {
             queueMicrotask(() => peerMeta.server.emit('tlsClientError', sniFailedErr, errSock));
           }
