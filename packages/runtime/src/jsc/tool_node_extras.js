@@ -2224,6 +2224,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     let parseInput = urlStr;
     let stripLeadingPathSlash = false;
     let clearOversizedHost = false;
+    let explicitRawPort = null;
     if (schemeMatch) {
       const protoLower = schemeMatch[1].toLowerCase();
       const rest = urlStr.slice(schemeMatch[0].length);
@@ -2233,6 +2234,17 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       const tail = authEnd === -1 ? '' : rest.slice(authEnd);
       const atIdx0 = authority.lastIndexOf('@');
       const hostPort0 = atIdx0 !== -1 ? authority.slice(atIdx0 + 1) : authority;
+      if (isSlashProto && hostPort0.startsWith('[')) {
+        const rb = hostPort0.indexOf(']');
+        if (rb > 0 && hostPort0[rb + 1] === ':') {
+          const rawPortStr = hostPort0.slice(rb + 2);
+          if (/^\d+$/.test(rawPortStr)) explicitRawPort = rawPortStr;
+        }
+      } else if (isSlashProto && hostPort0.includes(':')) {
+        const cIdx = hostPort0.indexOf(':');
+        const rawPortStr = hostPort0.slice(cIdx + 1);
+        if (/^\d+$/.test(rawPortStr)) explicitRawPort = rawPortStr;
+      }
       const hostOnly0 = hostPort0.startsWith('[')
         ? hostPort0
         : (hostPort0.includes(':') ? hostPort0.slice(0, hostPort0.indexOf(':')) : hostPort0);
@@ -2407,12 +2419,22 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     if (typeof hostnameOut === 'string' && hostnameOut.startsWith('[') && hostnameOut.endsWith(']')) {
       hostnameOut = hostnameOut.slice(1, -1);
     }
+    let portOut = clearOversizedHost ? null : (parsed.port || explicitRawPort || null);
+    let hostOut = clearOversizedHost ? '' : (parsed.host || (hasSlashes ? '' : null));
+    if (!clearOversizedHost && !parsed.port && explicitRawPort && hostOut) {
+      hostOut = `${hostOut}:${explicitRawPort}`;
+      const authPart = rawAuth !== null ? `${rawAuth}@` : '';
+      const beforeHost = `${parsed.protocol}//${authPart}${parsed.host}`;
+      if (hrefOut.startsWith(beforeHost)) {
+        hrefOut = `${parsed.protocol}//${authPart}${hostOut}${hrefOut.slice(beforeHost.length)}`;
+      }
+    }
     return wrapUrlObj({
       protocol: parsed.protocol,
       slashes: hasSlashes,
       auth,
-      host: clearOversizedHost ? '' : (parsed.host || (hasSlashes ? '' : null)),
-      port: clearOversizedHost ? null : (parsed.port || null),
+      host: hostOut,
+      port: portOut,
       hostname: hostnameOut,
       hash: parsed.hash || null,
       search: searchOut,
@@ -9980,7 +10002,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       const parsed = validateGeneratePrimeArgs(size, opts);
       if (typeof cb !== 'function') argError('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.');
       setTimeout(() => {
-        try { cb(null, generatePrimeImpl(parsed)); }
+        try { cb(undefined, generatePrimeImpl(parsed)); }
         catch (err) { cb(err); }
       }, 0);
     };

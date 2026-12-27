@@ -35290,21 +35290,73 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
   }
 
-  // Expose Bun.CryptoHasher.algorithms for Bun Node-compat tests (crypto-hmac-algorithm, etc.).
-  if (globalThis.Bun && typeof globalThis.Bun.CryptoHasher === 'function' && !Array.isArray(globalThis.Bun.CryptoHasher.algorithms)) {
-    Object.defineProperty(globalThis.Bun.CryptoHasher, 'algorithms', {
-      value: Object.freeze([
-        'blake2b256', 'blake2b512', 'blake2s256',
-        'md4', 'md5',
-        'sha1', 'sha224', 'sha256', 'sha384', 'sha512',
-        'sha512-224', 'sha512-256',
-        'sha3-224', 'sha3-256', 'sha3-384', 'sha3-512',
-        'shake128', 'shake256',
-      ]),
+  // Expose Bun.CryptoHasher with .algorithm, reset-on-digest, and .algorithms for Bun Node-compat tests.
+  if (globalThis.Bun && builtins.crypto && typeof builtins.crypto.createHash === 'function') {
+    const CH_ALGS = Object.freeze([
+      'blake2b256', 'blake2b512', 'blake2s256',
+      'md4', 'md5',
+      'sha1', 'sha224', 'sha256', 'sha384', 'sha512',
+      'sha512-224', 'sha512-256',
+      'sha3-224', 'sha3-256', 'sha3-384', 'sha3-512',
+      'shake128', 'shake256',
+    ]);
+    const CH_BYTE_LENGTHS = {
+      md4: 16, md5: 16, ripemd160: 20, sha1: 20, 'sha-1': 20,
+      sha224: 28, 'sha-224': 28, sha256: 32, 'sha-256': 32,
+      sha384: 48, 'sha-384': 48, sha512: 64, 'sha-512': 64,
+      'sha512-224': 28, 'sha512-256': 32, sha512_256: 32,
+      'sha3-224': 28, 'sha3-256': 32, 'sha3-384': 48, 'sha3-512': 64,
+      blake2b256: 32, blake2b512: 64, blake2s256: 32,
+      shake128: 16, shake256: 32,
+    };
+    const makeInnerHasher = (alg, hmacKey) => (hmacKey !== undefined && hmacKey !== null
+      ? builtins.crypto.createHmac(alg, hmacKey)
+      : builtins.crypto.createHash(alg));
+    class CompatCryptoHasher {
+      constructor(algorithm, hmacKey) {
+        this._alg = String(algorithm);
+        this._hmacKey = hmacKey;
+        this._inner = makeInnerHasher(this._alg, this._hmacKey);
+      }
+      get algorithm() { return this._alg; }
+      get byteLength() { return CH_BYTE_LENGTHS[this._alg.toLowerCase()] || 32; }
+      update(data, encoding) {
+        const input = (data instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && data instanceof SharedArrayBuffer))
+          ? new Uint8Array(data)
+          : data;
+        this._inner.update(input, encoding);
+        return this;
+      }
+      digest(encoding) {
+        const prev = this._inner;
+        this._inner = makeInnerHasher(this._alg, this._hmacKey);
+        if (encoding === undefined) return prev.digest();
+        if (ArrayBuffer.isView(encoding)) {
+          const res = prev.digest();
+          const out = new Uint8Array(encoding.buffer, encoding.byteOffset, encoding.byteLength);
+          out.set(res.subarray(0, out.length));
+          return encoding;
+        }
+        return prev.digest(encoding);
+      }
+      copy() {
+        const c = Object.create(CompatCryptoHasher.prototype);
+        c._alg = this._alg;
+        c._hmacKey = this._hmacKey;
+        c._inner = this._inner.copy();
+        return c;
+      }
+      static hash(algorithm, data, encoding) {
+        return new CompatCryptoHasher(algorithm).update(data).digest(encoding);
+      }
+    }
+    Object.defineProperty(CompatCryptoHasher, 'algorithms', {
+      value: CH_ALGS,
       writable: false,
       enumerable: true,
       configurable: true,
     });
+    globalThis.Bun.CryptoHasher = CompatCryptoHasher;
   }
 
   // WebCrypto getRandomValues: enforce ERR_INVALID_THIS, DOMException(TypeMismatchError, code=17), and TypedArray support.
