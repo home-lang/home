@@ -20631,10 +20631,25 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (!URLCtor.__home_subclass_proxy) {
       const ProxiedURL = new Proxy(URLCtor, {
         construct(target, args, newTarget) {
-          if (args.length > 0 && typeof args[0] !== 'symbol' && hasInvalidXnHost(String(args[0]))) {
-            throw nodeErr('ERR_INVALID_URL', 'Invalid URL', TypeError);
+          if (args.length === 0) {
+            throw nodeErr('ERR_MISSING_ARGS', 'The "input" argument must be specified', TypeError);
           }
-          const inst = Reflect.construct(target, args, newTarget);
+          if (typeof args[0] !== 'symbol' && hasInvalidXnHost(String(args[0]))) {
+            const e = nodeErr('ERR_INVALID_URL', 'Invalid URL', TypeError);
+            e.input = String(args[0]);
+            throw e;
+          }
+          let inst;
+          try {
+            inst = Reflect.construct(target, args, newTarget);
+          } catch (err) {
+            if (err instanceof TypeError) {
+              const e = nodeErr('ERR_INVALID_URL', 'Invalid URL', TypeError);
+              try { e.input = String(args[0]); } catch {}
+              throw e;
+            }
+            throw err;
+          }
           if (newTarget && newTarget !== target && newTarget.prototype && Object.getPrototypeOf(inst) !== newTarget.prototype) {
             Object.setPrototypeOf(inst, newTarget.prototype);
           }
@@ -25260,6 +25275,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       constructor(session, id) {
         super({
           autoDestroy: false,
+          decodeStrings: false,
           read() {},
           write(_c, _e, cb) { cb(); },
         });

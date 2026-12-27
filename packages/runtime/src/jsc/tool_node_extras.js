@@ -2292,7 +2292,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         }
       }
     }
-    if (slashesDenoteHost && urlStr.startsWith('//') && !schemeMatch) {
+    if ((slashesDenoteHost || /^\/\/[^/?#]*@/.test(urlStr)) && urlStr.startsWith('//') && !schemeMatch) {
       const rest = urlStr.slice(2);
       const pathIdx = rest.search(/[/?#]/);
       const authority = pathIdx === -1 ? rest : rest.slice(0, pathIdx);

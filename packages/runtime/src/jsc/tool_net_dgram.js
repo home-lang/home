@@ -1348,11 +1348,23 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
     }
 
     destroy(err) {
-      if (this._destroyed) return this;
+      const sched = (globalThis.process && typeof globalThis.process.nextTick === 'function')
+        ? globalThis.process.nextTick
+        : queueMicrotask;
+      if (this._destroyed) {
+        if (err && !this._errorEmitted) {
+          this._error = err;
+          this._hadError = true;
+          this._errorEmitted = true;
+          sched(() => this.emit('error', err));
+        }
+        return this;
+      }
       if (err) {
         this._error = err;
         this._hadError = true;
-        queueMicrotask(() => this.emit('error', err));
+        this._errorEmitted = true;
+        sched(() => this.emit('error', err));
       }
       this._closeNative(Boolean(err));
       return this;

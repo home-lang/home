@@ -2815,7 +2815,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         }
         this._attachResponseParser(s);
         const onErr = (err) => {
-          if (!this._errorEmitted && !this.destroyed) {
+          if (!this._errorEmitted && (!this.destroyed || this.aborted)) {
             this._errorEmitted = true;
             this.emit('error', err);
           }
@@ -3633,7 +3633,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (this.socket) {
         const sock = this.socket;
         if (this._sockOnClose) { sock.removeListener('close', this._sockOnClose); this._sockOnClose = null; }
-        if (this._sockOnErr) { sock.removeListener('error', this._sockOnErr); this._sockOnErr = null; }
+        if (this._sockOnErr && (!this.aborted || err)) { sock.removeListener('error', this._sockOnErr); this._sockOnErr = null; }
         if (this._sockOnData) { sock.removeListener('data', this._sockOnData); this._sockOnData = null; }
         if (this._sockOnEnd) { sock.removeListener('end', this._sockOnEnd); this._sockOnEnd = null; }
         if (this._onSockTimeout && this._sockTimeoutAttached) { sock.removeListener('timeout', this._onSockTimeout); this._sockTimeoutAttached = false; }
