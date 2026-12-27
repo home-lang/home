@@ -2735,11 +2735,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         const signal = validateAbortSignal(opts);
         const enc = validateEnc(opts.encoding);
-        const flag = opts.flag !== undefined ? numericFlagToString(opts.flag) : undefined;
+        const flag = (opts.flag !== undefined && opts.flag !== null) ? numericFlagToString(opts.flag) : undefined;
         const copy = Object.assign({}, opts);
         delete copy.flush;
         delete copy.signal;
         if (flag !== undefined) copy.flag = flag;
+        else delete copy.flag;
         if (enc && !isUtf8Enc(enc)) delete copy.encoding;
         return { enc, signal, flag, rest: copy };
       }
@@ -2761,7 +2762,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         cleaned = Object.assign({}, opts);
         delete cleaned.flush;
         delete cleaned.signal;
-        if (cleaned.flag !== undefined) cleaned.flag = numericFlagToString(cleaned.flag);
+        if (cleaned.flag === null || cleaned.flag === undefined) delete cleaned.flag;
+        else cleaned.flag = numericFlagToString(cleaned.flag);
         if (enc && !isUtf8Enc(enc)) delete cleaned.encoding;
       }
       if (allowIterable) {
@@ -2787,13 +2789,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       const modeNum = Number(bi.mode || 0);
       const S_IFMT = 0o170000;
-      bi.isFile = () => (modeNum & S_IFMT) === 0o100000;
-      bi.isDirectory = () => (modeNum & S_IFMT) === 0o040000;
-      bi.isBlockDevice = () => (modeNum & S_IFMT) === 0o060000;
-      bi.isCharacterDevice = () => (modeNum & S_IFMT) === 0o020000;
-      bi.isSymbolicLink = () => (modeNum & S_IFMT) === 0o120000;
-      bi.isFIFO = () => (modeNum & S_IFMT) === 0o010000;
-      bi.isSocket = () => (modeNum & S_IFMT) === 0o140000;
+      for (const [mName, mFn] of [
+        ['isFile', () => (modeNum & S_IFMT) === 0o100000],
+        ['isDirectory', () => (modeNum & S_IFMT) === 0o040000],
+        ['isBlockDevice', () => (modeNum & S_IFMT) === 0o060000],
+        ['isCharacterDevice', () => (modeNum & S_IFMT) === 0o020000],
+        ['isSymbolicLink', () => (modeNum & S_IFMT) === 0o120000],
+        ['isFIFO', () => (modeNum & S_IFMT) === 0o010000],
+        ['isSocket', () => (modeNum & S_IFMT) === 0o140000],
+      ]) {
+        Object.defineProperty(bi, mName, { value: mFn, writable: true, configurable: true, enumerable: false });
+      }
       const exact = st[STAT_NANOS_SYM];
       if (exact) {
         bi.atimeNs = exact.atimeNs;
@@ -2898,6 +2904,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (flag !== undefined && flag !== 'r') {
           return readWithCustomFlagSync(pathStr, flag, enc);
         }
+        if (pathStr.startsWith('/proc/') || pathStr.startsWith('/sys/')) {
+          const fd = fs.openSync(pathStr, 'r');
+          try { return formatReadResult(readAllFromFdSync(fd), enc); }
+          finally { try { fs.closeSync(fd); } catch {} }
+        }
         const raw = origReadFileSync.call(this, pathStr, rest);
         if (enc && !isUtf8Enc(enc) && enc !== 'buffer') return Buffer.from(raw).toString(enc);
         return raw;
@@ -2926,19 +2937,23 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (flag !== undefined && flag !== 'r') {
           queueMicrotask(() => {
             if (signal && signal.aborted) return cb(makeFsAbortError(signal));
-            try { cb(null, readWithCustomFlagSync(pathStr, flag, enc)); }
-            catch (err) { cb(err); }
+            let res;
+            try { res = readWithCustomFlagSync(pathStr, flag, enc); }
+            catch (err) { cb(err); return; }
+            cb(null, res);
           });
           return;
         }
         if (pathStr.startsWith('/proc/') || pathStr.startsWith('/sys/')) {
           queueMicrotask(() => {
             if (signal && signal.aborted) return cb(makeFsAbortError(signal));
+            let res;
             try {
               const fd = fs.openSync(pathStr, 'r');
-              try { cb(null, formatReadResult(readAllFromFdSync(fd), enc)); }
+              try { res = formatReadResult(readAllFromFdSync(fd), enc); }
               finally { try { fs.closeSync(fd); } catch {} }
-            } catch (err) { cb(err); }
+            } catch (err) { cb(err); return; }
+            cb(null, res);
           });
           return;
         }
@@ -6674,8 +6689,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       fs.read = function read(fd, buffer, offset, length, position, cb) {
         if (typeof buffer === 'function') {
           cb = buffer; buffer = Buffer.alloc(16384); offset = 0; length = 16384; position = null;
-        } else if (buffer && typeof buffer === 'object' && !ArrayBuffer.isView(buffer)) {
-          const o = buffer;
+        } else if (buffer === null || buffer === undefined || (typeof buffer === 'object' && !ArrayBuffer.isView(buffer))) {
+          const o = buffer || {};
           cb = offset;
           buffer = o.buffer || Buffer.alloc(16384);
           offset = o.offset ?? 0;
