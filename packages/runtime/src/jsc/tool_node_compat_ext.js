@@ -8101,11 +8101,60 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         };
       }
       if (typeof RP.compose !== 'function') {
-        RP.compose = function compose(target) {
-          if (typeof target === 'function') {
-            return Readable.from(target(this));
+        RP.compose = function compose(target, options) {
+          if (target === undefined || target === null || (typeof target !== 'function' && typeof target !== 'object')) {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "stream" argument must be an instance of Stream, Readable, Writable, or function.', TypeError);
           }
-          return this.pipe(target);
+          if (options !== undefined && options !== null && typeof options !== 'object') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+          }
+          const sig = options && options.signal;
+          if (sig !== undefined) {
+            if (sig === null || typeof sig !== 'object' || typeof sig.aborted !== 'boolean' || typeof sig.addEventListener !== 'function') {
+              throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.signal" property must be an instance of AbortSignal.', TypeError);
+            }
+          }
+          const makeAbort = () => {
+            const e = nodeErr('ABORT_ERR', 'The operation was aborted');
+            e.name = 'AbortError';
+            if (sig && sig.reason !== undefined) e.cause = sig.reason;
+            return e;
+          };
+          let out;
+          if (typeof target === 'function') {
+            const self = this;
+            const gen = (async function* () {
+              if (sig && sig.aborted) throw makeAbort();
+              const res = target(self, options ? { signal: sig } : undefined);
+              if (res && typeof res[Symbol.asyncIterator] === 'function') {
+                for await (const item of res) {
+                  if (sig && sig.aborted) throw makeAbort();
+                  yield item;
+                }
+              } else if (res && typeof res[Symbol.iterator] === 'function') {
+                for (const item of res) {
+                  if (sig && sig.aborted) throw makeAbort();
+                  yield item;
+                }
+              }
+            })();
+            out = Readable.from(gen, sig ? { signal: sig } : undefined);
+          } else {
+            if (typeof target.write !== 'function') {
+              throw nodeErr('ERR_INVALID_ARG_VALUE', 'The argument \'stream\' must be writable.', TypeError);
+            }
+            out = this.pipe(target);
+          }
+          if (sig) {
+            const onAbort = () => {
+              const err = makeAbort();
+              if (typeof out.destroy === 'function' && !out.destroyed) out.destroy(err);
+              if (typeof this.destroy === 'function' && !this.destroyed) this.destroy(err);
+            };
+            if (sig.aborted) onAbort();
+            else sig.addEventListener('abort', onAbort, { once: true });
+          }
+          return out;
         };
       }
     }
