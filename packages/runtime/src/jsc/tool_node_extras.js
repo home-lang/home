@@ -6968,14 +6968,21 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           }, opts.timeout);
           if (timeoutId && typeof timeoutId.unref === 'function') timeoutId.unref();
         }
+        const hasExplicitEncOpt = Object.prototype.hasOwnProperty.call(opts, 'encoding');
+        const rawStreamEnc = hasExplicitEncOpt ? opts.encoding : 'utf8';
+        const streamEnc = (typeof rawStreamEnc === 'string' && rawStreamEnc !== 'buffer' && Buffer.isEncoding(rawStreamEnc)) ? rawStreamEnc : null;
+        if (streamEnc) {
+          if (cp.stdout && typeof cp.stdout.setEncoding === 'function') cp.stdout.setEncoding(streamEnc);
+          if (cp.stderr && typeof cp.stderr.setEncoding === 'function') cp.stderr.setEncoding(streamEnc);
+        }
         if (cp.stdout) cp.stdout.on('data', c => {
-          const b = Buffer.isBuffer(c) ? c : Buffer.from(c);
+          const b = Buffer.isBuffer(c) ? c : Buffer.from(c, streamEnc || 'utf8');
           outChunks.push(b);
           outBytes += b.byteLength;
           if (outBytes > maxBuffer) { try { cp.kill(killSignal); } catch {} }
         });
         if (cp.stderr) cp.stderr.on('data', c => {
-          const b = Buffer.isBuffer(c) ? c : Buffer.from(c);
+          const b = Buffer.isBuffer(c) ? c : Buffer.from(c, streamEnc || 'utf8');
           errChunks.push(b);
           errBytes += b.byteLength;
           if (errBytes > maxBuffer) { try { cp.kill(killSignal); } catch {} }
