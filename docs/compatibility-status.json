@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-27 09:20 UTC",
-  "git_sha": "dcd91737a",
+  "generated_at": "2026-12-27 09:33 UTC",
+  "git_sha": "fff0321cc",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1270,7 +1270,7 @@
       "failed": 177,
       "pass_rate_pct": 28.63,
       "coverage_pct": 26.79,
-      "elapsed_sec": 66.2,
+      "elapsed_sec": 69.7,
       "categories": {
         "(root)": {
           "passed": 7,
@@ -1556,7 +1556,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 36
+          "count": 39
         },
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
@@ -1568,11 +1568,11 @@
         },
         {
           "error": "Uncaught uncaughtException: Error: Test runner did not settle before exit",
-          "count": 5
+          "count": 4
         },
         {
           "error": "Error: Inline snapshot mismatch:",
-          "count": 3
+          "count": 4
         },
         {
           "error": "TypeError: (0, __home_cjs_import_3_0.expect)([(__home_cjs_import_5_0 && __home_cjs_import_5_0.__esModule ? __home_cjs_im",
@@ -1591,15 +1591,19 @@
           "count": 2
         },
         {
+          "error": "Uncaught uncaughtException: Error: spawn node ENOENT",
+          "count": 2
+        },
+        {
           "error": "Uncaught uncaughtException: Error: Failed to build native addon",
           "count": 2
         },
         {
-          "error": "Uncaught unhandledRejection: RangeError: Readable byte streams are not implemented",
+          "error": "Error: Expected 65536 to be 16",
           "count": 1
         },
         {
-          "error": "Error: Expected 65536 to be 16",
+          "error": "Uncaught unhandledRejection: RangeError: Readable byte streams are not implemented",
           "count": 1
         },
         {
@@ -1615,15 +1619,7 @@
           "count": 1
         },
         {
-          "error": "Error: Command failed: /bin/sh -c /bin/sh -c /root/home-compat/zig-out/bin/home /root/home-compat/packages/runtime/test/",
-          "count": 1
-        },
-        {
-          "error": "Uncaught uncaughtException: ExpectError: Expected '' to strictly equal 'hellO\\nnOde\\nwOrld\\n'",
-          "count": 1
-        },
-        {
-          "error": "cb ERR_IPC_CHANNEL_CLOSED",
+          "error": "Uncaught uncaughtException: ExpectError: Expected 'hellO\\nnOdewOrld' to strictly equal 'hellO\\nnOde\\nwOrld\\n'",
           "count": 1
         },
         {
@@ -1631,7 +1627,11 @@
           "count": 1
         },
         {
-          "error": "Error: Expected '2: a\\n2: b\\n2: c\\n2: d\\n163840: l\\n229376: y\\n' to end with 'disconnected\\n'",
+          "error": "cb ERR_IPC_CHANNEL_CLOSED",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected '2: a\\n2: b\\n2: c\\n2: d\\n163840: l\\n229376: y\\n163840: l\\n' to end with 'disconnected\\n'",
           "count": 1
         }
       ],
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 1906,
-      "skipped": 103,
-      "failed": 809,
-      "pass_rate_pct": 70.2,
-      "coverage_pct": 67.64,
-      "elapsed_sec": 364.5,
+      "passed": 1937,
+      "skipped": 104,
+      "failed": 777,
+      "pass_rate_pct": 71.37,
+      "coverage_pct": 68.74,
+      "elapsed_sec": 360.8,
       "categories": {
         "abortsignal": {
           "passed": 0,
@@ -1753,12 +1753,12 @@
           "coverage_pct": 0.0
         },
         "child_process": {
-          "passed": 44,
+          "passed": 47,
           "skipped": 3,
-          "failed": 42,
+          "failed": 39,
           "total": 89,
-          "pass_rate_pct": 51.2,
-          "coverage_pct": 49.4
+          "pass_rate_pct": 54.7,
+          "coverage_pct": 52.8
         },
         "cli": {
           "passed": 1,
@@ -1777,12 +1777,12 @@
           "coverage_pct": 100.0
         },
         "cluster": {
-          "passed": 33,
+          "passed": 34,
           "skipped": 1,
-          "failed": 20,
+          "failed": 19,
           "total": 54,
-          "pass_rate_pct": 62.3,
-          "coverage_pct": 61.1
+          "pass_rate_pct": 64.2,
+          "coverage_pct": 63.0
         },
         "common": {
           "passed": 2,
@@ -1817,12 +1817,12 @@
           "coverage_pct": 0.0
         },
         "crypto": {
-          "passed": 57,
+          "passed": 58,
           "skipped": 0,
-          "failed": 50,
+          "failed": 49,
           "total": 107,
-          "pass_rate_pct": 53.3,
-          "coverage_pct": 53.3
+          "pass_rate_pct": 54.2,
+          "coverage_pct": 54.2
         },
         "datetime": {
           "passed": 0,
@@ -1865,12 +1865,12 @@
           "coverage_pct": 0.0
         },
         "dgram": {
-          "passed": 58,
+          "passed": 59,
           "skipped": 4,
-          "failed": 4,
+          "failed": 3,
           "total": 66,
-          "pass_rate_pct": 93.5,
-          "coverage_pct": 87.9
+          "pass_rate_pct": 95.2,
+          "coverage_pct": 89.4
         },
         "diagnostics_channel": {
           "passed": 35,
@@ -2009,12 +2009,12 @@
           "coverage_pct": 100.0
         },
         "fs": {
-          "passed": 255,
+          "passed": 254,
           "skipped": 10,
-          "failed": 63,
+          "failed": 64,
           "total": 328,
-          "pass_rate_pct": 80.2,
-          "coverage_pct": 77.7
+          "pass_rate_pct": 79.9,
+          "coverage_pct": 77.4
         },
         "global": {
           "passed": 2,
@@ -2033,20 +2033,20 @@
           "coverage_pct": 100.0
         },
         "http": {
-          "passed": 269,
+          "passed": 270,
           "skipped": 2,
-          "failed": 86,
+          "failed": 85,
           "total": 357,
-          "pass_rate_pct": 75.8,
-          "coverage_pct": 75.4
+          "pass_rate_pct": 76.1,
+          "coverage_pct": 75.6
         },
         "http2": {
-          "passed": 138,
-          "skipped": 1,
-          "failed": 133,
+          "passed": 143,
+          "skipped": 2,
+          "failed": 127,
           "total": 272,
-          "pass_rate_pct": 50.9,
-          "coverage_pct": 50.7
+          "pass_rate_pct": 53.0,
+          "coverage_pct": 52.6
         },
         "https": {
           "passed": 56,
@@ -2169,12 +2169,12 @@
           "coverage_pct": 68.9
         },
         "net": {
-          "passed": 90,
+          "passed": 95,
           "skipped": 2,
-          "failed": 51,
+          "failed": 46,
           "total": 143,
-          "pass_rate_pct": 63.8,
-          "coverage_pct": 62.9
+          "pass_rate_pct": 67.4,
+          "coverage_pct": 66.4
         },
         "no": {
           "passed": 0,
@@ -2273,12 +2273,12 @@
           "coverage_pct": 0.0
         },
         "process": {
-          "passed": 71,
+          "passed": 75,
           "skipped": 1,
-          "failed": 12,
+          "failed": 8,
           "total": 84,
-          "pass_rate_pct": 85.5,
-          "coverage_pct": 84.5
+          "pass_rate_pct": 90.4,
+          "coverage_pct": 89.3
         },
         "promise": {
           "passed": 7,
@@ -2353,12 +2353,12 @@
           "coverage_pct": 100.0
         },
         "repl": {
-          "passed": 1,
+          "passed": 2,
           "skipped": 0,
-          "failed": 4,
+          "failed": 3,
           "total": 5,
-          "pass_rate_pct": 20.0,
-          "coverage_pct": 20.0
+          "pass_rate_pct": 40.0,
+          "coverage_pct": 40.0
         },
         "resource": {
           "passed": 1,
@@ -2489,20 +2489,20 @@
           "coverage_pct": 94.6
         },
         "tls": {
-          "passed": 75,
+          "passed": 82,
           "skipped": 14,
-          "failed": 62,
+          "failed": 55,
           "total": 151,
-          "pass_rate_pct": 54.7,
-          "coverage_pct": 49.7
+          "pass_rate_pct": 59.9,
+          "coverage_pct": 54.3
         },
         "tty": {
-          "passed": 2,
+          "passed": 3,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 3,
-          "pass_rate_pct": 66.7,
-          "coverage_pct": 66.7
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "tz": {
           "passed": 0,
@@ -2601,12 +2601,12 @@
           "coverage_pct": 0.0
         },
         "worker_threads": {
-          "passed": 37,
+          "passed": 39,
           "skipped": 0,
-          "failed": 18,
+          "failed": 16,
           "total": 55,
-          "pass_rate_pct": 67.3,
-          "coverage_pct": 67.3
+          "pass_rate_pct": 70.9,
+          "coverage_pct": 70.9
         },
         "zlib": {
           "passed": 34,
@@ -2620,15 +2620,15 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 174
+          "count": 170
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
-          "count": 138
+          "count": 121
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
-          "count": 54
+          "count": 53
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Missing expected exception.",
@@ -2636,11 +2636,11 @@
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Assertion failed (deepStrictEqual)",
-          "count": 17
+          "count": 16
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Assertion failed (==)",
-          "count": 14
+          "count": 13
         },
         {
           "error": "_hadError: false,",
@@ -2660,10 +2660,6 @@
         },
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
-          "count": 6
-        },
-        {
-          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: function should not have been called at <anonymous>:<line>",
           "count": 6
         },
         {
@@ -2697,6 +2693,10 @@
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Expected values to be notStrictEqual:",
           "count": 2
+        },
+        {
+          "error": "PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-crypto-keygen-async-explicit-elliptic-curve",
+          "count": 2
         }
       ],
       "title": "Official Node.js (test/parallel)",
@@ -2710,7 +2710,7 @@
       "failed": 17,
       "pass_rate_pct": 55.26,
       "coverage_pct": 42.0,
-      "elapsed_sec": 9.7,
+      "elapsed_sec": 9.6,
       "categories": {
         "buffer": {
           "passed": 0,
