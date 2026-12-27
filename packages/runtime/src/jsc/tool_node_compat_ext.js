@@ -8425,8 +8425,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       cursorTo(x, y) {
         if (typeof x !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "x" argument must be of type number.', TypeError);
         if (y !== undefined && typeof y !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "y" argument must be of type number.', TypeError);
-        if (Number.isNaN(x)) throw nodeErr('ERR_INVALID_ARG_VALUE', 'The argument \'x\' is invalid. Received NaN', TypeError);
-        if (y !== undefined && Number.isNaN(y)) throw nodeErr('ERR_INVALID_ARG_VALUE', 'The argument \'y\' is invalid. Received NaN', TypeError);
+        if (!Number.isInteger(x)) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "x" is out of range. It must be an integer. Received ${x}`, RangeError);
+        if (y !== undefined && !Number.isInteger(y)) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "y" is out of range. It must be an integer. Received ${y}`, RangeError);
         this._ops.push(typeof y === 'number' ? CSI`${y + 1};${x + 1}H` : CSI`${x + 1}G`);
         if (this._autoCommit) this.commit();
         return this;
