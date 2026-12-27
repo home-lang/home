@@ -7464,6 +7464,8 @@ pub const Program = struct {
         const cfg = options.pub_tsconfig orelse return 0;
         var added: usize = 0;
         const containing_file = compilerOptionContainingFile(cfg, self.files.items);
+        // Like TypeScript 7, load no `@types` package unless `types` names it
+        // or holds "*".
         if (cfg.compiler_options.types) |types| {
             const types_containing_file = try compilerTypesContainingFile(self.gpa, cfg, self.files.items);
             defer self.gpa.free(types_containing_file);
@@ -7482,8 +7484,6 @@ pub const Program = struct {
                 if (admission.target_id) |target| try self.recordReferenceIncludeReason(target, .compiler_type_reference, 0, type_name, res.package_id orelse "", 0);
                 if (admission.added) added += 1;
             }
-        } else if (!self.no_resolve) {
-            added += try self.loadImplicitTypeLibraries(cfg, containing_file, options);
         }
         // The pinned file loader gates both an explicit `lib` list and the
         // target-selected default behind `noLib`. Type references remain
@@ -12827,9 +12827,9 @@ test "Program: cyclic, forward, and duplicate enum fragments stay unresolved" {
     defer graph.deinit();
     for (graph.values) |route| {
         if (!std.mem.eql(u8, route.export_name, "Mode")) continue;
-        try T.expect(!std.mem.eql(u8, route.ambient_module_name, "cycle") and
-            !std.mem.eql(u8, route.ambient_module_name, "forward") and
-            !std.mem.eql(u8, route.ambient_module_name, "duplicate"));
+        // The name stays visible to importers, but never with member values.
+        try T.expect(route.projection_only and route.enum_members == null);
+        try T.expect(route.declaration == null);
     }
 }
 
@@ -16430,11 +16430,11 @@ test "Program: loadImportClosure follows compilerOptions.types (TS1417/TS1418 re
     try T.expectEqualStrings("File is entry point of type library specified here.", type_file.include_reason.?.relatedDiagnosticMessage().?);
 }
 
-test "Program: loadImportClosure follows implicit @types package (TS1420/TS1421 reason)" {
+test "Program: loadImportClosure follows wildcard @types package (TS1420/TS1421 reason)" {
     var arena = std.heap.ArenaAllocator.init(T.allocator);
     defer arena.deinit();
     var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(),
-        \\{"compilerOptions":{}}
+        \\{"compilerOptions":{"types":["*"]}}
     );
     cfg.file_path = "/proj/tsconfig.json";
 
@@ -16509,12 +16509,14 @@ test "Program: imported sibling @types declaration supersedes JavaScript impleme
     }
 }
 
-test "Program: loadImportClosure skips implicit @types when compilerOptions.types is empty" {
+test "Program: loadImportClosure skips @types when compilerOptions.types is unset or empty" {
+    for ([_][]const u8{ "{\"compilerOptions\":{}}", "{\"compilerOptions\":{\"types\":[]}}" }) |config| try expectNoTypeLibrariesLoaded(config);
+}
+
+fn expectNoTypeLibrariesLoaded(config: []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(T.allocator);
     defer arena.deinit();
-    var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(),
-        \\{"compilerOptions":{"types":[]}}
-    );
+    var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), config);
     cfg.file_path = "/proj/tsconfig.json";
 
     var vfs = ts_resolver.VirtualFs.init(T.allocator);

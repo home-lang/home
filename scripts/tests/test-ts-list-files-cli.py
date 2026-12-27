@@ -163,6 +163,11 @@ def cases() -> list[dict]:
         "dep.ts": "export const value: number = 1;",
     }, {"noResolve": True, "types": []}, controls=(2307,),
         expected_graph=["globals.d.ts", "main.ts"])
+    for mode, options in (("unset", {}), ("wildcard", {"types": ["*"]})):
+        add(f"{mode}-types-packages", {
+            "main.ts": "export {};",
+            "node_modules/@types/kit/index.d.ts": "interface Kit {}",
+        }, options, expected_graph=["globals.d.ts", "main.ts"] if mode == "unset" else None)
     for mode, options in (("automatic", {"noResolve": True}),
                           ("configured", {"noResolve": True, "types": ["kit"]})):
         add("no-resolve-" + ("suppresses-" if mode == "automatic" else "keeps-") + mode + "-type-roots", {

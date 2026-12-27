@@ -4135,10 +4135,9 @@ test "conformance: wildcard configured types expand without a literal missing-ty
     try T.expectEqual(Outcome.passed, result.outcome);
 }
 
-test "conformance: noImplicitReferences suppresses automatic type directive discovery" {
+test "conformance: unset types loads no visible type packages" {
     const raw =
         \\// @module: commonjs
-        \\// @noImplicitReferences: true
         \\// @currentDirectory: /
         \\// @filename: /node_modules/@types/lquery/package.json
         \\{ "typings": "lquery" }
@@ -4765,15 +4764,7 @@ fn runProgram(gpa: std.mem.Allocator, c: Case) !?Result {
         raw_configured_type_names
     else
         tsconfig_options.types;
-    const automatic_type_names = [_][]const u8{"*"};
-    const suppress_automatic_types = directiveBool(directive_source, "noImplicitReferences") orelse false;
-    const uses_automatic_type_names = !types_directive_present and
-        !tsconfig_options.types_configured and
-        !suppress_automatic_types;
-    const type_names_to_expand = if (uses_automatic_type_names)
-        automatic_type_names[0..]
-    else
-        explicit_type_names;
+    const types_configured = types_directive_present or tsconfig_options.types_configured;
     const module_kind_label = selectedModuleKind(c, directive_source, tsconfig_options.module);
     const resolver_strategy = if (tsconfig_options.module_resolution.len > 0)
         (strategyFromLabel(tsconfig_options.module_resolution) orelse resolverStrategyFromCase(c, module_kind_label))
@@ -4797,14 +4788,10 @@ fn runProgram(gpa: std.mem.Allocator, c: Case) !?Result {
     const current_directory = directiveValue(directive_source, "currentDirectory") orelse "/";
     const configured_type_names = try resolver.expandTypeDirectiveNames(
         gpa,
-        type_names_to_expand,
+        explicit_type_names,
         current_directory,
     );
     defer freeStringList(gpa, configured_type_names);
-    const diagnostic_type_names: []const []const u8 = if (uses_automatic_type_names)
-        &.{}
-    else
-        configured_type_names;
 
     const directive_libs = try dupeDirectiveStringList(gpa, directive_source, "lib");
     defer freeStringList(gpa, directive_libs);
@@ -4821,7 +4808,7 @@ fn runProgram(gpa: std.mem.Allocator, c: Case) !?Result {
             .target = effective_target,
             .lib = if (effective_libs_configured) @constCast(effective_libs) else null,
             .no_lib = effective_no_lib,
-            .types = if (uses_automatic_type_names) null else @constCast(configured_type_names),
+            .types = if (types_configured) @constCast(configured_type_names) else null,
             .type_roots = if (tsconfig_options.type_roots.len == 0) null else @constCast(tsconfig_options.type_roots),
             .skip_lib_check = c.skip_lib_check orelse configured.skip_lib_check,
             .skip_default_lib_check = effective_skip_default_lib_check,
@@ -5018,7 +5005,7 @@ fn runProgram(gpa: std.mem.Allocator, c: Case) !?Result {
         .option_directive_source = directive_source,
         .known_reference_paths = known_reference_paths.items,
         .known_type_reference_names = known_type_reference_names.items,
-        .compiler_type_reference_names = diagnostic_type_names,
+        .compiler_type_reference_names = configured_type_names,
         .deduplicate_packages = c.deduplicate_packages,
     };
     if (compiler_config.compiler_options.jsx_factory) |factory| compile_options.emit.jsx_factory = factory;
@@ -5216,7 +5203,7 @@ fn runProgram(gpa: std.mem.Allocator, c: Case) !?Result {
     actual_count += try appendExplicitRootDirDiagnostics(gpa, virtual_files.items, tsconfig_options, &actual_lines);
     actual_count += try appendMissingConfiguredTypeDiagnostics(
         gpa,
-        diagnostic_type_names,
+        configured_type_names,
         known_type_reference_names.items,
         &actual_lines,
     );
