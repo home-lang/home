@@ -24674,6 +24674,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         };
       }
       respond(headers = {}, opts = {}) {
+        if (this.destroyed || this.closed) throw nodeErr('ERR_HTTP2_INVALID_STREAM', 'The stream has been destroyed');
         if (this.headersSent) throw nodeErr('ERR_HTTP2_HEADERS_SENT', 'Response has already been initiated.');
         const isRawArr = Array.isArray(headers);
         const normIn = normalizeH2InputHeaders(headers);
@@ -26407,10 +26408,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             queueMicrotask(() => this._flushBuffered());
           }
         });
-        stream.on('trailers', (hdrs) => {
+        stream.on('trailers', (hdrs, _flags, rawPairs) => {
           if (hdrs && typeof hdrs === 'object') {
             for (const [k, v] of Object.entries(hdrs)) {
               this.trailers[k] = v;
+            }
+          }
+          if (Array.isArray(rawPairs) && rawPairs.length > 0) {
+            for (let i = 0; i < rawPairs.length; i++) this.rawTrailers.push(rawPairs[i]);
+          } else if (hdrs && typeof hdrs === 'object') {
+            for (const [k, v] of Object.entries(hdrs)) {
               this.rawTrailers.push(k, String(v));
             }
           }
@@ -26433,7 +26440,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }
           this.emit('close');
         });
-        stream.on('error', (e) => { if (this.listenerCount('error') > 0) this.emit('error', e); });
+        const onStreamError = (e) => {
+          if (stream.listenerCount('error') === 1 && this.listenerCount('error') > 0) {
+            this.emit('error', e);
+          }
+        };
+        stream.on('error', onStreamError);
       }
       get socket() { return this._socketProxy; }
       get connection() { return this.socket; }
@@ -29915,6 +29927,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (!socket || typeof socket !== 'object') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "socket" argument must be an instance of net.Socket.', TypeError);
       }
+      if (socket._http2Bound) {
+        throw nodeErr('ERR_HTTP2_SOCKET_BOUND', 'The socket is already bound to an Http2Session');
+      }
+      socket._http2Bound = true;
       const SessionCtor = builtins.http2.Http2Session;
       if (typeof SessionCtor === 'function') {
         return new SessionCtor(0, socket, options);
