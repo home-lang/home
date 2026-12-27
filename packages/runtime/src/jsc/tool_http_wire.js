@@ -2262,14 +2262,25 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           if (opts.headers.length > 0 && Array.isArray(opts.headers[0])) {
             for (const pair of opts.headers) {
               if (Array.isArray(pair) && pair.length >= 2) {
-                this.appendHeader(String(pair[0]), pair[1]);
-                this._rawArrayHeaders.push([String(pair[0]), String(pair[1])]);
+                const hk = String(pair[0]);
+                this.appendHeader(hk, pair[1]);
+                if (Array.isArray(pair[1])) {
+                  for (const hv of pair[1]) this._rawArrayHeaders.push([hk, String(hv)]);
+                } else {
+                  this._rawArrayHeaders.push([hk, String(pair[1])]);
+                }
               }
             }
           } else {
             for (let i = 0; i + 1 < opts.headers.length; i += 2) {
-              this.appendHeader(String(opts.headers[i]), opts.headers[i + 1]);
-              this._rawArrayHeaders.push([String(opts.headers[i]), String(opts.headers[i + 1])]);
+              const hk = String(opts.headers[i]);
+              const hv = opts.headers[i + 1];
+              this.appendHeader(hk, hv);
+              if (Array.isArray(hv)) {
+                for (const item of hv) this._rawArrayHeaders.push([hk, String(item)]);
+              } else {
+                this._rawArrayHeaders.push([hk, String(hv)]);
+              }
             }
           }
         } else {
