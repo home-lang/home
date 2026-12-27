@@ -7510,7 +7510,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       constructor(filename, options = {}) {
         super();
         if (typeof filename !== 'string' && !(filename instanceof URL)) {
-          const err = new TypeError('The "filename" argument must be of type string or an instance of URL.');
+          const err = new TypeError('The "filename" argument must be of type string or an instance of URL.' + formatReceivedType(filename));
           err.code = 'ERR_INVALID_ARG_TYPE';
           throw err;
         }
@@ -7652,8 +7652,11 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
             }
             this.emit('online');
             child.on('close', (code) => {
+              const wasTerminated = this._terminated;
               this._exitCode = code ?? 0;
-              if (!this._terminated && this._exitCode !== 0 && stderrBuf) {
+              this._terminated = true;
+              this.threadId = -1;
+              if (!wasTerminated && this._exitCode !== 0 && stderrBuf) {
                 const m = stderrBuf.match(/home-tool \([^)]+\): (?:Uncaught )?([A-Za-z_$][\w$]*Error): ?([^\r\n]*)/);
                 if (m) {
                   const errName = m[1];
