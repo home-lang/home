@@ -23758,13 +23758,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         buf[4] = Math.max(0, Math.min(255, ((opts && opts.weight !== undefined ? opts.weight : 16) - 1) | 0));
         this.session._sendFrame(FRAME_PRIORITY, 0, this.id, buf);
       }
-      additionalHeaders(headers = {}) {
-        if (this.closed || this.destroyed) throw nodeErr('ERR_HTTP2_INVALID_STREAM', 'The stream has been destroyed');
-        const validated = validateH2Headers(headers, true);
-        if (!this.sentInfoHeaders) this.sentInfoHeaders = [];
-        this.sentInfoHeaders.push(validated);
-        this.session._sendFrame(FRAME_HEADERS, FLAG_END_HEADERS, this.id, encodeHeaderBlock(validated));
-      }
       sendTrailers(headers = {}) {
         if (this.destroyed) throw nodeErr('ERR_HTTP2_INVALID_STREAM', 'The stream has been destroyed');
         if (this._trailersSent && !this._closeEmitted) throw nodeErr('ERR_HTTP2_TRAILERS_ALREADY_SENT', 'Trailing headers have already been sent');
@@ -23995,11 +23988,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
         }
         const opts = (options && typeof options === 'object') ? Object.assign({}, options) : {};
+        const fmtFileOptVal = (v) => (builtins.util && typeof builtins.util.inspect === 'function' ? builtins.util.inspect(v) : String(v));
+        if (opts.offset !== undefined && typeof opts.offset !== 'number') {
+          throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'options.offset' is invalid. Received ${fmtFileOptVal(opts.offset)}`, TypeError);
+        }
+        if (opts.length !== undefined && typeof opts.length !== 'number') {
+          throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'options.length' is invalid. Received ${fmtFileOptVal(opts.length)}`, TypeError);
+        }
         if (opts.statCheck !== undefined && typeof opts.statCheck !== 'function') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.statCheck" property must be of type function.', TypeError);
+          throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'options.statCheck' is invalid. Received ${fmtFileOptVal(opts.statCheck)}`, TypeError);
         }
         if (opts.onError !== undefined && typeof opts.onError !== 'function') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.onError" property must be of type function.', TypeError);
+          throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'options.onError' is invalid. Received ${fmtFileOptVal(opts.onError)}`, TypeError);
         }
         const hdrs = Object.assign({ ':status': 200 }, headers || {});
         const stCode = Number(hdrs[':status']);
@@ -24290,7 +24290,32 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
 
     class ClientHttp2Stream extends Http2Stream {}
-    class ServerHttp2Stream extends Http2Stream {}
+    class ServerHttp2Stream extends Http2Stream {
+      additionalHeaders(headers = {}) {
+        if (this.closed || this.destroyed) throw nodeErr('ERR_HTTP2_INVALID_STREAM', 'The stream has been destroyed');
+        if (this.headersSent) throw nodeErr('ERR_HTTP2_HEADERS_AFTER_RESPOND', 'Cannot specify additional headers after response initiated');
+        if (headers && typeof headers === 'object') {
+          for (const k of Object.keys(headers)) {
+            if (k.startsWith(':') && k !== ':status') {
+              throw nodeErr('ERR_HTTP2_INVALID_PSEUDOHEADER', `"${k}" is an invalid pseudoheader or is used incorrectly`, TypeError);
+            }
+          }
+          if (headers[':status'] !== undefined) {
+            const st = Number(headers[':status']);
+            if (st === 101) {
+              throw nodeErr('ERR_HTTP2_STATUS_101', 'HTTP status code 101 (Switching Protocols) is forbidden in HTTP/2');
+            }
+            if (!Number.isInteger(st) || st < 100 || st >= 200) {
+              throw nodeErr('ERR_HTTP2_INVALID_INFO_STATUS', `Invalid informational status code: ${headers[':status']}`, RangeError);
+            }
+          }
+        }
+        const validated = validateH2Headers(headers, true);
+        if (!this.sentInfoHeaders) this.sentInfoHeaders = [];
+        this.sentInfoHeaders.push(validated);
+        this.session._sendFrame(FRAME_HEADERS, FLAG_END_HEADERS, this.id, encodeHeaderBlock(validated));
+      }
+    }
 
     class Http2Session extends EventEmitter {
       constructor(type, socket, opts = {}) {
@@ -24305,6 +24330,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._explicitSettings = opts.settings && typeof opts.settings === 'object' ? opts.settings : null;
         this._maxSettings = typeof opts.maxSettings === 'number' && opts.maxSettings >= 0 ? opts.maxSettings : 32;
         this._maxSendHeaderBlockLength = typeof opts.maxSendHeaderBlockLength === 'number' && opts.maxSendHeaderBlockLength >= 0 ? opts.maxSendHeaderBlockLength : Infinity;
+        this._maxOutstandingPings = typeof opts.maxOutstandingPings === 'number' && opts.maxOutstandingPings >= 0 ? opts.maxOutstandingPings : 10;
         this.remoteSettings = getDefaultSettings();
         this.localWindowSize = this.localSettings.initialWindowSize;
         this._effectiveLocalWindowSize = this.localSettings.initialWindowSize;
@@ -24439,7 +24465,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (type === FRAME_PING) {
           if (flags & FLAG_ACK) {
             const pending = this._pingQueue.shift();
-            if (pending) pending.cb(null, Math.max(0, (globalThis.performance ? globalThis.performance.now() : Date.now()) - pending.start), payload);
+            if (pending) {
+              const dur = Math.max(0, (globalThis.performance ? globalThis.performance.now() : Date.now()) - pending.start);
+              const retBuf = Buffer.from(new Uint8Array(payload).buffer);
+              if (pending.ah && pending.asyncId > 0) {
+                try {
+                  pending.ah.runWithScope(pending.asyncId, pending.triggerId, pending.resource, pending.frame, pending.cb, this, [null, dur, retBuf]);
+                } finally {
+                  pending.ah.emitDestroy(pending.asyncId);
+                }
+              } else {
+                pending.cb(null, dur, retBuf);
+              }
+            }
           } else {
             this._sendFrame(FRAME_PING, FLAG_ACK, 0, payload);
             this.emit('ping', payload);
@@ -24902,12 +24940,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       origin(...origins) {
         if (this.destroyed || this.closed) throw nodeErr('ERR_HTTP2_INVALID_SESSION', 'The session has been destroyed');
+        if (origins.length === 0) return;
         const bufs = [];
         let totalLen = 0;
         for (const item of origins) {
           let str = '';
           if (typeof item === 'string') {
-            try { str = new URL(item).origin; } catch { throw nodeErr('ERR_HTTP2_INVALID_ORIGIN', 'HTTP/2 ORIGIN frames require a valid origin', TypeError); }
+            let parsedUrl;
+            try { parsedUrl = new URL(item); } catch { throw nodeErr('ERR_INVALID_URL', `Invalid URL: ${item}`, TypeError); }
+            str = parsedUrl.origin;
           } else if (item && typeof item === 'object' && typeof item.origin === 'string') {
             str = item.origin;
           } else {
@@ -24926,7 +24967,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (totalLen > 16384) {
           throw nodeErr('ERR_HTTP2_ORIGIN_LENGTH', 'HTTP/2 ORIGIN frames are limited to 16384 bytes', TypeError);
         }
-        this._sendFrame(0x0c, 0, 0, bufs.length ? Buffer.concat(bufs, totalLen) : Buffer.alloc(0));
+        this._sendFrame(0x0c, 0, 0, Buffer.concat(bufs, totalLen));
       }
       settings(newSettings = {}, cb) {
         if (this.destroyed || this.closed) throw nodeErr('ERR_HTTP2_INVALID_SESSION', 'The session has been destroyed');
@@ -24950,8 +24991,26 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         const p = Buffer.isBuffer(payload) ? payload : (ArrayBuffer.isView(payload) ? Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength) : Buffer.alloc(8));
         if (p.length !== 8) throw nodeErr('ERR_HTTP2_PING_LENGTH', 'HTTP2 ping payload must be 8 bytes', RangeError);
+        const ah = globalThis.__home_async_hooks_internal;
+        const asyncId = ah ? ah.allocId() : 0;
+        const triggerId = ah ? ah.executionAsyncId() : 0;
+        const frame = ah ? ah.captureFrame() : undefined;
+        const resource = {};
+        if (ah && asyncId > 0) ah.emitInit(asyncId, 'HTTP2PING', triggerId, resource);
+        if (this._pingQueue.length >= this._maxOutstandingPings) {
+          const cancelErr = nodeErr('ERR_HTTP2_PING_CANCEL', 'HTTP2 ping cancelled');
+          queueMicrotask(() => {
+            if (ah && asyncId > 0) {
+              try { ah.runWithScope(asyncId, triggerId, resource, frame, cb, this, [cancelErr, 0, Buffer.alloc(0)]); }
+              finally { ah.emitDestroy(asyncId); }
+            } else {
+              cb(cancelErr, 0, Buffer.alloc(0));
+            }
+          });
+          return false;
+        }
         const start = globalThis.performance ? globalThis.performance.now() : Date.now();
-        this._pingQueue.push({ cb, start });
+        this._pingQueue.push({ cb, start, ah, asyncId, triggerId, frame, resource });
         this._sendFrame(FRAME_PING, 0, 0, p);
         return true;
       }
