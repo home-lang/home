@@ -305,6 +305,19 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
   class NetSocket extends Duplex {
     constructor(options) {
       const opts = options && typeof options === 'object' && !Array.isArray(options) ? options : {};
+      for (const k of ['objectMode', 'readableObjectMode', 'writableObjectMode']) {
+        if (opts[k]) {
+          throw makeNodeError('ERR_INVALID_ARG_VALUE', `The property 'options.${k}' is not supported. Received ${opts[k]}`, TypeError);
+        }
+      }
+      if (opts.fd !== undefined) {
+        if (typeof opts.fd !== 'number') {
+          throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "options.fd" property must be of type number.${fmtNetReceived(opts.fd)}`, TypeError);
+        }
+        if (!Number.isInteger(opts.fd) || opts.fd < 0) {
+          throw makeNodeError('ERR_OUT_OF_RANGE', `The value of "options.fd" is out of range. Received ${opts.fd}`, RangeError);
+        }
+      }
       const superOpts = opts.signal !== undefined ? Object.assign({}, opts, { signal: undefined }) : opts;
       super(superOpts);
       this._fd = -1;
@@ -705,6 +718,9 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         this._attachAbortSignal(opts.signal);
       }
 
+      if (opts.host !== undefined && typeof opts.host !== 'string') {
+        throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "options.host" property must be of type string.${fmtNetReceived(opts.host)}`, TypeError);
+      }
       if (opts.path === undefined && opts.port === undefined) {
         throw makeNodeError('ERR_MISSING_ARGS', 'The "options" or "port" or "path" argument must be specified', TypeError);
       }
@@ -1199,8 +1215,10 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       let listener = connectionListener;
       if (typeof options === 'function') {
         listener = options;
-      } else if (options && typeof options === 'object') {
+      } else if (options !== undefined && options !== null && typeof options === 'object') {
         opts = options;
+      } else if (options !== undefined) {
+        throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${fmtNetReceived(options)}`, TypeError);
       }
       this._fd = -1;
       this._handle = null;
