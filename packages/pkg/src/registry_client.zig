@@ -40,26 +40,78 @@ pub const RegistryClient = struct {
             self.entries.deinit();
         }
 
+        pub const MAX_ENTRIES: usize = 256;
+
         pub fn get(self: *MetadataCache, key: []const u8) ?PackageMetadata {
             const entry = self.entries.get(key) orelse return null;
 
-            // Check if cache is still valid
+            // Check if cache is still valid; evict expired entry immediately
             const now = std.time.timestamp();
             if (now - entry.timestamp > entry.ttl) {
-                // Cache expired
+                if (self.entries.fetchRemove(key)) |removed| {
+                    self.allocator.free(removed.key);
+                    var removed_data = removed.value.data;
+                    removed_data.deinit(self.allocator);
+                }
                 return null;
             }
 
             return entry.data;
         }
 
+        fn evictExpiredOrOldest(self: *MetadataCache, now: i64) void {
+            var expired_keys: [64][]const u8 = undefined;
+            var expired_count: usize = 0;
+            var oldest_key: ?[]const u8 = null;
+            var oldest_ts: i64 = std.math.maxInt(i64);
+
+            var it = self.entries.iterator();
+            while (it.next()) |entry| {
+                if (now - entry.value_ptr.timestamp > entry.value_ptr.ttl) {
+                    if (expired_count < expired_keys.len) {
+                        expired_keys[expired_count] = entry.key_ptr.*;
+                        expired_count += 1;
+                    }
+                }
+                if (entry.value_ptr.timestamp < oldest_ts) {
+                    oldest_ts = entry.value_ptr.timestamp;
+                    oldest_key = entry.key_ptr.*;
+                }
+            }
+            for (expired_keys[0..expired_count]) |k| {
+                if (self.entries.fetchRemove(k)) |removed| {
+                    self.allocator.free(removed.key);
+                    var removed_data = removed.value.data;
+                    removed_data.deinit(self.allocator);
+                }
+            }
+            if (self.entries.count() >= MAX_ENTRIES) {
+                if (oldest_key) |k| {
+                    if (self.entries.fetchRemove(k)) |removed| {
+                        self.allocator.free(removed.key);
+                        var removed_data = removed.value.data;
+                        removed_data.deinit(self.allocator);
+                    }
+                }
+            }
+        }
+
         pub fn put(self: *MetadataCache, key: []const u8, metadata: PackageMetadata, ttl: i64) !void {
+            const now = std.time.timestamp();
+            if (self.entries.count() >= MAX_ENTRIES and !self.entries.contains(key)) {
+                self.evictExpiredOrOldest(now);
+            }
             const cache_key = try self.allocator.dupe(u8, key);
-            try self.entries.put(cache_key, .{
+            errdefer self.allocator.free(cache_key);
+            if (try self.entries.fetchPut(cache_key, .{
                 .data = metadata,
-                .timestamp = std.time.timestamp(),
+                .timestamp = now,
                 .ttl = ttl,
-            });
+            })) |old| {
+                self.allocator.free(old.key);
+                var old_data = old.value.data;
+                old_data.deinit(self.allocator);
+            }
         }
     };
 
@@ -134,10 +186,49 @@ pub const RegistryClient = struct {
         downloads: u64,
     };
 
+    fn isValidHeaderValue(val: []const u8) bool {
+        for (val) |c| {
+            if ((c < 0x20 and c != '\t') or c == 0x7f) return false;
+        }
+        return true;
+    }
+
+    fn appendOwnedHeader(allocator: Allocator, headers: *std.ArrayList(http.Header), name: []const u8, value: []const u8) !void {
+        if (!isValidHeaderValue(name) or !isValidHeaderValue(value)) return error.InvalidHeaderValue;
+        const name_copy = try allocator.dupe(u8, name);
+        errdefer allocator.free(name_copy);
+        const value_copy = try allocator.dupe(u8, value);
+        errdefer allocator.free(value_copy);
+        try headers.append(.{
+            .name = name_copy,
+            .value = value_copy,
+        });
+    }
+
+    fn appendBearerAuth(self: *const RegistryClient, headers: *std.ArrayList(http.Header), target_url: []const u8, token: []const u8) !void {
+        if (!std.ascii.startsWithIgnoreCase(target_url, "https://")) {
+            return error.InsecureRegistryUrl;
+        }
+        if (!isValidHeaderValue(token)) return error.InvalidAuthToken;
+        const name_copy = try self.allocator.dupe(u8, "Authorization");
+        errdefer self.allocator.free(name_copy);
+        const val_copy = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{token});
+        errdefer self.allocator.free(val_copy);
+        try headers.append(.{
+            .name = name_copy,
+            .value = val_copy,
+        });
+    }
+
     pub fn init(allocator: Allocator, registry_url: ?[]const u8, auth_token: ?[]const u8) !*RegistryClient {
+        if (auth_token) |token| {
+            if (!isValidHeaderValue(token)) return error.InvalidAuthToken;
+        }
         const client = try allocator.create(RegistryClient);
+        errdefer allocator.destroy(client);
 
         const http_client = try http.Client.init(allocator);
+        errdefer http_client.deinit();
 
         client.* = .{
             .allocator = allocator,
@@ -161,10 +252,12 @@ pub const RegistryClient = struct {
 
     /// Set authentication token
     pub fn setAuthToken(self: *RegistryClient, token: []const u8) !void {
+        if (!isValidHeaderValue(token)) return error.InvalidAuthToken;
+        const new_token = try self.allocator.dupe(u8, token);
         if (self.auth_token) |old_token| {
             self.allocator.free(old_token);
         }
-        self.auth_token = try self.allocator.dupe(u8, token);
+        self.auth_token = new_token;
     }
 
     fn percentEncode(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
@@ -232,16 +325,10 @@ pub const RegistryClient = struct {
         var headers = std.ArrayList(http.Header).init(self.allocator);
         defer freeHeaders(self.allocator, &headers);
 
-        try headers.append(.{
-            .name = try self.allocator.dupe(u8, "Accept"),
-            .value = try self.allocator.dupe(u8, "application/json"),
-        });
+        try appendOwnedHeader(self.allocator, &headers, "Accept", "application/json");
 
         if (self.auth_token) |token| {
-            try headers.append(.{
-                .name = try self.allocator.dupe(u8, "Authorization"),
-                .value = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{token}),
-            });
+            try self.appendBearerAuth(&headers, url, token);
         }
 
         const response = try self.client.get(url, headers.items);
@@ -261,11 +348,11 @@ pub const RegistryClient = struct {
         );
         defer parsed.deinit();
 
-        const metadata = try self.parsePackageMetadata(parsed.value);
+        var metadata = try self.parsePackageMetadata(parsed.value);
         errdefer metadata.deinit(self.allocator);
 
         // Store an independent deep copy in the cache (TTL: 5 minutes) so cache and caller own separate memory
-        const cached_copy = try self.clonePackageMetadata(metadata);
+        var cached_copy = try self.clonePackageMetadata(metadata);
         errdefer cached_copy.deinit(self.allocator);
         try self.cache.put(package_name, cached_copy, 300);
 
@@ -289,7 +376,7 @@ pub const RegistryClient = struct {
         var versions = try self.allocator.alloc(VersionInfo, src.versions.len);
         var v_built: usize = 0;
         errdefer {
-            for (versions[0..v_built]) |v| v.deinit(self.allocator);
+            for (versions[0..v_built]) |*v| v.deinit(self.allocator);
             self.allocator.free(versions);
         }
         for (src.versions, 0..) |v, idx| {
@@ -399,11 +486,16 @@ pub const RegistryClient = struct {
 
         // Parse versions
         var versions = std.ArrayList(VersionInfo).init(self.allocator);
-        errdefer versions.deinit();
+        errdefer {
+            for (versions.items) |*v| v.deinit(self.allocator);
+            versions.deinit();
+        }
         if (obj.get("versions")) |versions_arr| {
             if (versions_arr != .array) return error.InvalidRegistryResponse;
             for (versions_arr.array.items) |version_obj| {
-                try versions.append(try self.parseVersionInfo(version_obj));
+                var ver = try self.parseVersionInfo(version_obj);
+                errdefer ver.deinit(self.allocator);
+                try versions.append(ver);
             }
         }
 
@@ -417,19 +509,28 @@ pub const RegistryClient = struct {
             if (keywords_arr != .array) return error.InvalidRegistryResponse;
             for (keywords_arr.array.items) |kw| {
                 if (kw != .string) return error.InvalidRegistryResponse;
-                try keywords.append(try self.allocator.dupe(u8, kw.string));
+                const kw_copy = try self.allocator.dupe(u8, kw.string);
+                errdefer self.allocator.free(kw_copy);
+                try keywords.append(kw_copy);
             }
         }
+
+        const versions_slice = try versions.toOwnedSlice();
+        errdefer {
+            for (versions_slice) |*v| v.deinit(self.allocator);
+            self.allocator.free(versions_slice);
+        }
+        const keywords_slice = try keywords.toOwnedSlice();
 
         return PackageMetadata{
             .name = name,
             .description = description,
-            .versions = try versions.toOwnedSlice(),
+            .versions = versions_slice,
             .latest_version = latest_version,
             .repository = repository,
             .homepage = homepage,
             .license = license,
-            .keywords = try keywords.toOwnedSlice(),
+            .keywords = keywords_slice,
         };
     }
 
@@ -449,15 +550,25 @@ pub const RegistryClient = struct {
 
         // Parse dependencies
         var dependencies = std.ArrayList(Dependency).init(self.allocator);
-        errdefer dependencies.deinit();
+        errdefer {
+            for (dependencies.items) |dep| {
+                self.allocator.free(dep.name);
+                self.allocator.free(dep.version_constraint);
+            }
+            dependencies.deinit();
+        }
         if (obj.get("dependencies")) |deps_obj| {
             if (deps_obj != .object) return error.InvalidRegistryResponse;
             var it = deps_obj.object.iterator();
             while (it.next()) |entry| {
                 if (entry.value_ptr.* != .string) return error.InvalidRegistryResponse;
+                const dep_name = try self.allocator.dupe(u8, entry.key_ptr.*);
+                errdefer self.allocator.free(dep_name);
+                const dep_constraint = try self.allocator.dupe(u8, entry.value_ptr.string);
+                errdefer self.allocator.free(dep_constraint);
                 try dependencies.append(.{
-                    .name = try self.allocator.dupe(u8, entry.key_ptr.*),
-                    .version_constraint = try self.allocator.dupe(u8, entry.value_ptr.string),
+                    .name = dep_name,
+                    .version_constraint = dep_constraint,
                 });
             }
         }
@@ -479,7 +590,7 @@ pub const RegistryClient = struct {
         dest_path: []const u8,
     ) !void {
         // Get metadata to find download URL
-        const metadata = try self.getPackageMetadata(package_name);
+        var metadata = try self.getPackageMetadata(package_name);
         defer metadata.deinit(self.allocator);
 
         // Find the version and its expected checksum
@@ -504,14 +615,7 @@ pub const RegistryClient = struct {
 
         if (self.auth_token) |token| {
             if (sameOrigin(url, self.registry_url)) {
-                const name_copy = try self.allocator.dupe(u8, "Authorization");
-                errdefer self.allocator.free(name_copy);
-                const val_copy = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{token});
-                errdefer self.allocator.free(val_copy);
-                try headers.append(.{
-                    .name = name_copy,
-                    .value = val_copy,
-                });
+                try self.appendBearerAuth(&headers, url, token);
             }
         }
 
@@ -565,10 +669,7 @@ pub const RegistryClient = struct {
         var headers = std.ArrayList(http.Header).init(self.allocator);
         defer freeHeaders(self.allocator, &headers);
 
-        try headers.append(.{
-            .name = try self.allocator.dupe(u8, "Accept"),
-            .value = try self.allocator.dupe(u8, "application/json"),
-        });
+        try appendOwnedHeader(self.allocator, &headers, "Accept", "application/json");
 
         const response = try self.client.get(url, headers.items);
         defer response.deinit();
@@ -596,20 +697,35 @@ pub const RegistryClient = struct {
         if (results_val != .array) return error.InvalidRegistryResponse;
 
         var packages = std.ArrayList(PackageSearchHit).init(self.allocator);
-        errdefer packages.deinit();
+        errdefer {
+            for (packages.items) |pkg| {
+                self.allocator.free(pkg.name);
+                if (pkg.description) |desc| self.allocator.free(desc);
+                self.allocator.free(pkg.version);
+            }
+            packages.deinit();
+        }
 
         for (results_val.array.items) |result_obj| {
             if (result_obj != .object) return error.InvalidRegistryResponse;
             const obj = result_obj.object;
 
+            const hit_name = try self.allocator.dupe(u8, try jsonRequiredString(obj, "name"));
+            errdefer self.allocator.free(hit_name);
+            const hit_desc = if (try jsonOptionalString(obj, "description")) |desc|
+                try self.allocator.dupe(u8, desc)
+            else
+                null;
+            errdefer if (hit_desc) |d| self.allocator.free(d);
+            const hit_ver = try self.allocator.dupe(u8, try jsonRequiredString(obj, "version"));
+            errdefer self.allocator.free(hit_ver);
+            const hit_downloads = try jsonRequiredU64(obj, "downloads");
+
             try packages.append(.{
-                .name = try self.allocator.dupe(u8, try jsonRequiredString(obj, "name")),
-                .description = if (try jsonOptionalString(obj, "description")) |desc|
-                    try self.allocator.dupe(u8, desc)
-                else
-                    null,
-                .version = try self.allocator.dupe(u8, try jsonRequiredString(obj, "version")),
-                .downloads = try jsonRequiredU64(obj, "downloads"),
+                .name = hit_name,
+                .description = hit_desc,
+                .version = hit_ver,
+                .downloads = hit_downloads,
             });
         }
 
@@ -644,19 +760,31 @@ pub const RegistryClient = struct {
         );
         defer self.allocator.free(url);
 
-        // Prepare multipart form data
-        const boundary = "----HomePackageUpload";
-
-        var body = std.ArrayList(u8).init(self.allocator);
-        defer body.deinit();
-
-        // Add metadata as JSON
+        // Add metadata as JSON first so we can verify the random boundary does not collide
         const metadata_json = try std.json.stringifyAlloc(
             self.allocator,
             metadata,
             .{},
         );
         defer self.allocator.free(metadata_json);
+
+        // Prepare random 128-bit multipart boundary verified absent from both parts
+        var boundary_buf: [48]u8 = undefined;
+        var boundary: []const u8 = undefined;
+        while (true) {
+            var rand_bytes: [16]u8 = undefined;
+            std.crypto.random.bytes(&rand_bytes);
+            const hex_rand = std.fmt.bytesToHex(rand_bytes, .lower);
+            boundary = std.fmt.bufPrint(&boundary_buf, "----HomePkg-{s}", .{hex_rand}) catch unreachable;
+            if (std.mem.indexOf(u8, metadata_json, boundary) == null and
+                std.mem.indexOf(u8, tarball, boundary) == null)
+            {
+                break;
+            }
+        }
+
+        var body = std.ArrayList(u8).init(self.allocator);
+        defer body.deinit();
 
         const part1 = try std.fmt.allocPrint(
             self.allocator,
@@ -687,15 +815,11 @@ pub const RegistryClient = struct {
         var headers = std.ArrayList(http.Header).init(self.allocator);
         defer freeHeaders(self.allocator, &headers);
 
-        try headers.append(.{
-            .name = try self.allocator.dupe(u8, "Authorization"),
-            .value = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{self.auth_token.?}),
-        });
+        try self.appendBearerAuth(&headers, url, self.auth_token.?);
 
-        try headers.append(.{
-            .name = try self.allocator.dupe(u8, "Content-Type"),
-            .value = try std.fmt.allocPrint(self.allocator, "multipart/form-data; boundary={s}", .{boundary}),
-        });
+        const ct_val = try std.fmt.allocPrint(self.allocator, "multipart/form-data; boundary={s}", .{boundary});
+        defer self.allocator.free(ct_val);
+        try appendOwnedHeader(self.allocator, &headers, "Content-Type", ct_val);
 
         // Make HTTP POST request
         const response = try self.client.post(url, headers.items, body.items);
@@ -725,10 +849,7 @@ pub const RegistryClient = struct {
         var headers = std.ArrayList(http.Header).init(self.allocator);
         defer freeHeaders(self.allocator, &headers);
 
-        try headers.append(.{
-            .name = try self.allocator.dupe(u8, "Accept"),
-            .value = try self.allocator.dupe(u8, "application/json"),
-        });
+        try appendOwnedHeader(self.allocator, &headers, "Accept", "application/json");
 
         const response = try self.client.get(url, headers.items);
         defer response.deinit();

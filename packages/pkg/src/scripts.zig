@@ -74,10 +74,15 @@ pub const ScriptRunner = struct {
 
     /// Execute a shell command
     fn executeCommand(self: *Self, command: []const u8) !void {
+        const argv: []const []const u8 = if (comptime @import("builtin").os.tag == .windows)
+            &.{ "cmd.exe", "/C", command }
+        else
+            &.{ "sh", "-c", command };
         var child = try std.process.spawn(self.io, .{
-            .argv = &.{ "sh", "-c", command },
+            .argv = argv,
             .cwd = .{ .path = self.cwd },
         });
+        errdefer _ = child.kill(self.io) catch {};
         const term = try child.wait(self.io);
 
         if (!term.success()) {

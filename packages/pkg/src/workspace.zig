@@ -144,6 +144,21 @@ pub const Workspace = struct {
         packages.deinit(allocator);
     }
 
+    fn readManifestContent(self: *Self, pkg_path: []const u8) !?[]u8 {
+        const manifests = [_][]const u8{ "home.toml", "package.toml", "home.json", "package.json", "package.jsonc" };
+        for (manifests) |mf| {
+            const full_path = try std.fs.path.join(self.allocator, &[_][]const u8{ self.root_dir, pkg_path, mf });
+            defer self.allocator.free(full_path);
+            if (Io.Dir.cwd().readFileAlloc(self.io, full_path, self.allocator, .limited(1024 * 1024))) |content| {
+                return content;
+            } else |err| switch (err) {
+                error.FileNotFound => continue,
+                else => return err,
+            }
+        }
+        return null;
+    }
+
     /// Install all workspace packages
     pub fn installAll(self: *Self) !void {
         std.debug.print("📦 Installing workspace packages...\n\n", .{});
@@ -151,13 +166,11 @@ pub const Workspace = struct {
         for (self.packages.items) |*pkg| {
             std.debug.print("  Installing {s}...\n", .{pkg.name});
 
-            // Parse config file to extract dependencies
-            const toml_path = try std.fs.path.join(self.allocator, &[_][]const u8{ self.root_dir, pkg.path, "home.toml" });
-            defer self.allocator.free(toml_path);
-
-            // Read home.toml
-            const content = Io.Dir.cwd().readFileAlloc(self.io, toml_path, self.allocator, .limited(1024 * 1024)) catch |err| {
-                std.debug.print("    ⚠️  Warning: Could not read {s}: {s}\n", .{ toml_path, @errorName(err) });
+            const content = (self.readManifestContent(pkg.path) catch |err| {
+                std.debug.print("    ⚠️  Warning: Could not read manifest for {s}: {s}\n", .{ pkg.path, @errorName(err) });
+                continue;
+            }) orelse {
+                std.debug.print("    ⚠️  Warning: No manifest found in {s}\n", .{pkg.path});
                 continue;
             };
             defer self.allocator.free(content);
@@ -273,12 +286,18 @@ pub const Workspace = struct {
 
                 // Check if this dependency is a workspace package
                 if (pkg_map.get(dep_name)) |dep_path| {
-                    // Create symlink to workspace package
-                    const link_target = try std.fs.path.join(self.allocator, &[_][]const u8{ self.root_dir, dep_path });
+                    // Canonicalize symlink target so relative root_dir never produces broken links
+                    const raw_target = try std.fs.path.join(self.allocator, &[_][]const u8{ self.root_dir, dep_path });
+                    defer self.allocator.free(raw_target);
+                    const link_target = Io.Dir.cwd().realPathFileAlloc(self.io, raw_target, self.allocator) catch
+                        try self.allocator.dupe(u8, raw_target);
                     defer self.allocator.free(link_target);
 
                     const link_path = try std.fs.path.join(self.allocator, &[_][]const u8{ node_modules_path, dep_name });
                     defer self.allocator.free(link_path);
+                    if (std.fs.path.dirname(link_path)) |link_parent| {
+                        try Io.Dir.cwd().createDirPath(self.io, link_parent);
+                    }
 
                     // Remove existing symlink if it exists
                     try removePathIfExists(self.io, link_path);
@@ -302,16 +321,16 @@ pub const Workspace = struct {
     /// Run a script in all workspace packages
     pub fn runAll(self: *Self, script_name: []const u8) !void {
         std.debug.print("🚀 Running '{s}' in all packages...\n\n", .{script_name});
+        var failed_count: usize = 0;
 
         for (self.packages.items) |pkg| {
             std.debug.print("  {s}:\n", .{pkg.name});
 
-            // Read home.toml to get scripts
-            const toml_path = try std.fs.path.join(self.allocator, &[_][]const u8{ self.root_dir, pkg.path, "home.toml" });
-            defer self.allocator.free(toml_path);
-
-            const content = Io.Dir.cwd().readFileAlloc(self.io, toml_path, self.allocator, .limited(1024 * 1024)) catch |err| {
-                std.debug.print("    ⚠️  Warning: Could not read {s}: {s}\n", .{ toml_path, @errorName(err) });
+            const content = (self.readManifestContent(pkg.path) catch |err| {
+                std.debug.print("    ⚠️  Warning: Could not read manifest for {s}: {s}\n", .{ pkg.path, @errorName(err) });
+                continue;
+            }) orelse {
+                std.debug.print("    ⚠️  Warning: No manifest found in {s}\n", .{pkg.path});
                 continue;
             };
             defer self.allocator.free(content);
@@ -327,25 +346,37 @@ pub const Workspace = struct {
 
                 std.debug.print("    $ {s}\n", .{cmd});
 
-                // Execute using sh -c
+                const argv: []const []const u8 = if (comptime @import("builtin").os.tag == .windows)
+                    &.{ "cmd.exe", "/C", cmd }
+                else
+                    &.{ "sh", "-c", cmd };
                 var child = std.process.spawn(self.io, .{
-                    .argv = &.{ "sh", "-c", cmd },
+                    .argv = argv,
                     .cwd = .{ .path = pkg_dir },
                 }) catch |err| {
                     std.debug.print("    ❌ Error: {s}\n", .{@errorName(err)});
+                    failed_count += 1;
                     continue;
                 };
+                errdefer _ = child.kill(self.io) catch {};
                 const term = child.wait(self.io) catch |err| {
                     std.debug.print("    ❌ Error: {s}\n", .{@errorName(err)});
+                    failed_count += 1;
                     continue;
                 };
 
-                if (term.success()) std.debug.print("    ✓ Success\n", .{}) else std.debug.print("    ❌ Process terminated: {any}\n", .{term});
+                if (term.success()) {
+                    std.debug.print("    ✓ Success\n", .{});
+                } else {
+                    std.debug.print("    ❌ Process terminated: {any}\n", .{term});
+                    failed_count += 1;
+                }
             } else {
                 std.debug.print("    ⚠️  Script '{s}' not found\n", .{script_name});
             }
         }
 
+        if (failed_count > 0) return error.WorkspaceScriptFailed;
         std.debug.print("\n✓ Script completed in all packages\n", .{});
     }
 

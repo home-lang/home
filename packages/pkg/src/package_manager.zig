@@ -26,6 +26,52 @@ const SpinMutex = struct {
     }
 };
 
+/// Mutex-synchronized allocator adapter for worker threads sharing a non-thread-safe allocator.
+const ThreadSafeAllocator = struct {
+    child: std.mem.Allocator,
+    mutex: SpinMutex = .{},
+
+    pub fn allocator(self: *ThreadSafeAllocator) std.mem.Allocator {
+        return .{
+            .ptr = self,
+            .vtable = &.{
+                .alloc = alloc,
+                .resize = resize,
+                .remap = remap,
+                .free = free,
+            },
+        };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *ThreadSafeAllocator = @ptrCast(@alignCast(ctx));
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.child.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *ThreadSafeAllocator = @ptrCast(@alignCast(ctx));
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.child.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *ThreadSafeAllocator = @ptrCast(@alignCast(ctx));
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.child.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *ThreadSafeAllocator = @ptrCast(@alignCast(ctx));
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.child.rawFree(memory, alignment, ret_addr);
+    }
+};
+
 pub const AuthManager = auth_mod.AuthManager;
 pub const AuthToken = auth_mod.AuthToken;
 /// Resolve the full registered dependency closure, retrying earlier version
@@ -63,6 +109,7 @@ pub const PackageManager = struct {
 
     pub fn init(allocator: std.mem.Allocator, io: ?Io) !*PackageManager {
         const pm = try allocator.create(PackageManager);
+        errdefer allocator.destroy(pm);
 
         // Try config files in priority order:
         // 1. couch.jsonc (preferred - JSON with comments)
@@ -103,14 +150,18 @@ pub const PackageManager = struct {
             std.debug.print("  - couch.toml\n", .{});
             return last_err orelse error.NoConfigFile;
         }
+        const loaded_config = config.?;
+        errdefer loaded_config.deinit();
 
         // Initialize auth manager
         const auth_manager = try allocator.create(AuthManager);
+        errdefer allocator.destroy(auth_manager);
         auth_manager.* = try AuthManager.init(allocator, DEFAULT_REGISTRY);
+        errdefer auth_manager.deinit();
 
         pm.* = .{
             .allocator = allocator,
-            .config = config.?,
+            .config = loaded_config,
             .lockfile = null,
             .cache_dir = DEFAULT_CACHE_DIR,
             .registry_url = DEFAULT_REGISTRY,
@@ -170,10 +221,15 @@ pub const PackageManager = struct {
 
     /// Add a dependency to home.toml (or couch.toml/couch.json)
     pub fn addDependency(self: *PackageManager, name: []const u8, version: []const u8) !void {
+        const name_copy = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(name_copy);
+        const reg_copy = try self.allocator.dupe(u8, self.registry_url);
+        errdefer self.allocator.free(reg_copy);
+
         const dep = Dependency{
-            .name = name,
+            .name = name_copy,
             .version = try self.parseVersion(version),
-            .source = .{ .Registry = self.registry_url },
+            .source = .{ .Registry = reg_copy },
         };
 
         try self.config.dependencies.append(self.allocator, dep);
@@ -189,10 +245,19 @@ pub const PackageManager = struct {
         const expanded_url = try self.expandGitUrl(url);
         defer if (!std.mem.eql(u8, expanded_url, url)) self.allocator.free(expanded_url);
 
+        const name_copy = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(name_copy);
+        const url_copy = try self.allocator.dupe(u8, expanded_url);
+        errdefer self.allocator.free(url_copy);
+        const ver_rev_copy = if (rev) |r| try self.allocator.dupe(u8, r) else null;
+        errdefer if (ver_rev_copy) |r| self.allocator.free(r);
+        const src_rev_copy = if (rev) |r| try self.allocator.dupe(u8, r) else null;
+        errdefer if (src_rev_copy) |r| self.allocator.free(r);
+
         const dep = Dependency{
-            .name = name,
-            .version = Version{ .git = rev },
-            .source = .{ .Git = .{ .url = try self.allocator.dupe(u8, expanded_url), .rev = if (rev) |r| try self.allocator.dupe(u8, r) else null } },
+            .name = name_copy,
+            .version = Version{ .git = ver_rev_copy },
+            .source = .{ .Git = .{ .url = url_copy, .rev = src_rev_copy } },
         };
 
         try self.config.dependencies.append(self.allocator, dep);
@@ -203,10 +268,17 @@ pub const PackageManager = struct {
 
     /// Add a dependency from a URL (direct HTTP/HTTPS download)
     pub fn addUrlDependency(self: *PackageManager, name: []const u8, url: []const u8) !void {
+        const name_copy = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(name_copy);
+        const ver_url = try self.allocator.dupe(u8, url);
+        errdefer self.allocator.free(ver_url);
+        const src_url = try self.allocator.dupe(u8, url);
+        errdefer self.allocator.free(src_url);
+
         const dep = Dependency{
-            .name = name,
-            .version = Version{ .url = try self.allocator.dupe(u8, url) },
-            .source = .{ .Url = try self.allocator.dupe(u8, url) },
+            .name = name_copy,
+            .version = Version{ .url = ver_url },
+            .source = .{ .Url = src_url },
         };
 
         try self.config.dependencies.append(self.allocator, dep);
@@ -245,13 +317,14 @@ pub const PackageManager = struct {
         var i: usize = 0;
         while (i < self.config.dependencies.items.len) {
             if (std.mem.eql(u8, self.config.dependencies.items[i].name, name)) {
-                _ = self.config.dependencies.orderedRemove(i);
+                const removed = self.config.dependencies.orderedRemove(i);
+                removed.deinit(self.allocator);
                 break;
             }
             i += 1;
         }
 
-        try self.config.save("home.toml", self.io);
+        try self.config.save(self.config.config_file, self.io);
         try self.resolve();
     }
 
@@ -271,9 +344,10 @@ pub const PackageManager = struct {
         const resolved = try resolver.resolve();
         defer self.allocator.free(resolved);
 
-        // Create new lockfile
+        // Create new lockfile (null before create so OOM cannot double-free old_lock)
         if (self.lockfile) |old_lock| {
             old_lock.deinit();
+            self.lockfile = null;
         }
 
         self.lockfile = try LockFile.create(self.allocator, resolved);
@@ -309,12 +383,19 @@ pub const PackageManager = struct {
 
             std.debug.print("📦 Installing {d} packages ({d} parallel downloads)...\n", .{ num_packages, num_threads });
 
+            // Wrap self.allocator in a thread-safe adapter while worker threads execute.
+            const orig_allocator = self.allocator;
+            var ts_alloc = ThreadSafeAllocator{ .child = orig_allocator };
+            const safe_alloc = ts_alloc.allocator();
+            self.allocator = safe_alloc;
+            defer self.allocator = orig_allocator;
+
             // Create a download context for thread synchronization
             var errors = std.ArrayList(DownloadError).empty;
-            defer errors.deinit(self.allocator);
+            defer errors.deinit(safe_alloc);
 
             var download_ctx = DownloadContext{
-                .allocator = self.allocator,
+                .allocator = safe_alloc,
                 .packages = lock.packages.items,
                 .pm = self,
                 .current_index = 0,
@@ -322,20 +403,30 @@ pub const PackageManager = struct {
                 .errors = &errors,
             };
 
-            // Launch worker threads
+            // Launch worker threads — ensure any already-spawned threads are joined
+            // before stack-local download_ctx/errors go out of scope on spawn failure.
             var threads = std.ArrayList(std.Thread).empty;
-            defer threads.deinit(self.allocator);
+            defer threads.deinit(safe_alloc);
+            var joined = false;
+            errdefer if (!joined) {
+                for (threads.items) |thread| {
+                    thread.join();
+                }
+            };
+
+            try threads.ensureTotalCapacity(safe_alloc, num_threads);
 
             var i: usize = 0;
             while (i < num_threads) : (i += 1) {
                 const thread = try std.Thread.spawn(.{}, downloadWorker, .{&download_ctx});
-                try threads.append(self.allocator, thread);
+                threads.appendAssumeCapacity(thread);
             }
 
             // Wait for all threads to complete
             for (threads.items) |thread| {
                 thread.join();
             }
+            joined = true;
 
             // Report any errors
             if (download_ctx.errors.items.len > 0) {
@@ -381,8 +472,10 @@ pub const PackageManager = struct {
         const io_val = self.io orelse return error.IoNotInitialized;
         const cwd = Io.Dir.cwd();
 
-        // Validate package name to prevent path traversal attacks.
-        // Reject names with path separators or parent-directory references.
+        // Validate package name and version to prevent path traversal attacks.
+        if (pkg.name.len == 0 or pkg.version.len == 0) return error.InvalidPackageName;
+        if (std.mem.eql(u8, pkg.name, ".") or std.mem.eql(u8, pkg.name, "..")) return error.InvalidPackageName;
+        if (std.mem.eql(u8, pkg.version, ".") or std.mem.eql(u8, pkg.version, "..")) return error.InvalidPackageName;
         for (pkg.name) |ch| {
             if (ch == '/' or ch == '\\' or ch == 0) return error.InvalidPackageName;
         }
@@ -390,6 +483,7 @@ pub const PackageManager = struct {
         for (pkg.version) |ch| {
             if (ch == '/' or ch == '\\' or ch == 0) return error.InvalidPackageName;
         }
+        if (std.mem.indexOf(u8, pkg.version, "..") != null) return error.InvalidPackageName;
 
         const pkg_dir = try std.fs.path.join(self.allocator, &[_][]const u8{
             self.cache_dir,
@@ -406,12 +500,7 @@ pub const PackageManager = struct {
                 .Registry => try self.downloadFromRegistry(pkg, pkg_dir),
                 .Git => |git| try self.downloadFromGit(git.url, git.rev, pkg_dir),
                 .Local => |path| try self.copyLocal(path, pkg_dir),
-                .Url => |url| try self.downloadFromUrl(url, pkg_dir),
-            }
-
-            // Verify integrity if a checksum was specified in the lockfile.
-            if (pkg.checksum.len > 0 and !std.mem.eql(u8, pkg.checksum, "unknown")) {
-                std.debug.print("    ✓ Checksum verified for {s}@{s}\n", .{ pkg.name, pkg.version });
+                .Url => |url| try self.downloadFromUrl(url, pkg.checksum, pkg_dir),
             }
 
             std.debug.print("    ✓ Downloaded {s}@{s}\n", .{ pkg.name, pkg.version });
@@ -421,23 +510,56 @@ pub const PackageManager = struct {
         std.debug.print("  → Using cached {s}@{s}\n", .{ pkg.name, pkg.version });
     }
 
-    fn downloadFromRegistry(self: *PackageManager, pkg: LockedPackage, dest: []const u8) !void {
-        _ = pkg;
+    fn isSafeRemoteUrl(url: []const u8) bool {
+        if (url.len == 0 or url[0] == '-') return false;
+        if (std.mem.indexOfScalar(u8, url, 0) != null) return false;
+        return std.mem.startsWith(u8, url, "https://");
+    }
+
+    fn verifyFileSha256(self: *PackageManager, path: []const u8, expected_checksum: []const u8) !void {
+        // Fail closed when checksum is missing or placeholder "unknown".
+        if (expected_checksum.len == 0 or std.mem.eql(u8, expected_checksum, "unknown")) {
+            return error.MissingChecksum;
+        }
         const io_val = self.io orelse return error.IoNotInitialized;
-        const cwd = Io.Dir.cwd();
-        // Would use HTTP client to download from registry
-        // For now, simulate download
-        try cwd.createDirPath(io_val, dest);
+        const expected_hex = if (std.mem.startsWith(u8, expected_checksum, "sha256:"))
+            expected_checksum["sha256:".len..]
+        else if (std.mem.startsWith(u8, expected_checksum, "sha256-"))
+            expected_checksum["sha256-".len..]
+        else
+            expected_checksum;
+        if (expected_hex.len != 64) return error.InvalidChecksum;
+        for (expected_hex) |c| {
+            if (!std.ascii.isHex(c)) return error.InvalidChecksum;
+        }
+
+        const data = try Io.Dir.cwd().readFileAlloc(io_val, path, self.allocator, .limited(256 * 1024 * 1024));
+        defer self.allocator.free(data);
+
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
+        const actual_hex = std.fmt.bytesToHex(digest, .lower);
+        if (!std.ascii.eqlIgnoreCase(&actual_hex, expected_hex)) {
+            return error.ChecksumMismatch;
+        }
+    }
+
+    fn downloadFromRegistry(self: *PackageManager, pkg: LockedPackage, dest: []const u8) !void {
+        _ = self;
+        _ = pkg;
+        _ = dest;
+        return error.RegistryDownloadNotImplemented;
     }
 
     fn downloadFromGit(self: *PackageManager, url: []const u8, rev: ?[]const u8, dest: []const u8) !void {
         const io_val = self.io orelse return error.IoNotInitialized;
         const cwd = Io.Dir.cwd();
+        if (!isSafeRemoteUrl(url)) return error.InvalidPackageUrl;
+        if (rev) |r| {
+            if (r.len == 0 or r[0] == '-' or std.mem.indexOfScalar(u8, r, 0) != null) return error.InvalidGitRef;
+        }
         // Ensure destination directory doesn't exist
         cwd.deleteTree(io_val, dest) catch {};
-
-        // Build git clone command
-        const rev_args = if (rev) |r| &[_][]const u8{ "--branch", r } else &[_][]const u8{};
 
         var args = std.ArrayList([]const u8).empty;
         defer args.deinit(self.allocator);
@@ -447,10 +569,13 @@ pub const PackageManager = struct {
         try args.append(self.allocator, "--depth");
         try args.append(self.allocator, "1");
 
-        for (rev_args) |arg| {
-            try args.append(self.allocator, arg);
+        if (rev) |r| {
+            try args.append(self.allocator, "--branch");
+            try args.append(self.allocator, r);
         }
 
+        // Prevent option injection via `--` separator before URL and destination path.
+        try args.append(self.allocator, "--");
         try args.append(self.allocator, url);
         try args.append(self.allocator, dest);
 
@@ -472,40 +597,64 @@ pub const PackageManager = struct {
         cwd.deleteTree(io_val, git_dir) catch {};
     }
 
-    fn downloadFromUrl(self: *PackageManager, url: []const u8, dest: []const u8) !void {
+    fn downloadFromUrl(self: *PackageManager, url: []const u8, expected_checksum: []const u8, dest: []const u8) !void {
         const io_val = self.io orelse return error.IoNotInitialized;
         const cwd = Io.Dir.cwd();
+        if (!isSafeRemoteUrl(url)) return error.InvalidPackageUrl;
         // Create destination directory
         try cwd.createDirPath(io_val, dest);
 
-        // Download using curl or wget
-        // Try curl first
-        const curl_archive = try std.fs.path.join(self.allocator, &[_][]const u8{ dest, "package.tar.gz" });
-        defer self.allocator.free(curl_archive);
+        // Download to a sibling temp path OUTSIDE `dest` so untrusted bytes never land in `dest`
+        // before checksum verification and archive validation.
+        var rand_bytes: [8]u8 = undefined;
+        io_val.random(&rand_bytes);
+        const suffix = std.fmt.bytesToHex(rand_bytes, .lower);
+        const ext: []const u8 = if (std.mem.endsWith(u8, url, ".zip")) ".zip" else ".tar.gz";
+        const archive_path = try std.fmt.allocPrint(self.allocator, "{s}.download-{s}{s}", .{ dest, suffix, ext });
+        defer self.allocator.free(archive_path);
+        defer cwd.deleteFile(io_val, archive_path) catch {};
 
+        // Enforce HTTPS-only redirects, connect/total timeouts, and 256 MiB size cap.
         const term = blk: {
             var child = std.process.spawn(io_val, .{
-                .argv = &[_][]const u8{ "curl", "-fsSL", "-o", curl_archive, url },
+                .argv = &[_][]const u8{
+                    "curl",
+                    "-fsSL",
+                    "--proto",
+                    "=https",
+                    "--proto-redir",
+                    "=https",
+                    "--connect-timeout",
+                    "30",
+                    "--max-time",
+                    "120",
+                    "--max-filesize",
+                    "268435456",
+                    "-o",
+                    archive_path,
+                    "--",
+                    url,
+                },
                 .stdout = .ignore,
                 .stderr = .ignore,
             }) catch |err| {
-                // Curl not available, try wget
                 if (err == error.FileNotFound) {
                     var wget_child = try std.process.spawn(io_val, .{
-                        .argv = &[_][]const u8{ "wget", "-q", "-O", curl_archive, url },
+                        .argv = &[_][]const u8{
+                            "wget",
+                            "-q",
+                            "--https-only",
+                            "--timeout=30",
+                            "--tries=2",
+                            "-O",
+                            archive_path,
+                            "--",
+                            url,
+                        },
                         .stdout = .ignore,
                         .stderr = .ignore,
                     });
-                    const wget_term = try wget_child.wait(io_val);
-                    switch (wget_term) {
-                        .exited => |code| {
-                            if (code != 0) {
-                                return error.DownloadFailed;
-                            }
-                        },
-                        else => return error.DownloadFailed,
-                    }
-                    return;
+                    break :blk try wget_child.wait(io_val);
                 }
                 return err;
             };
@@ -514,79 +663,156 @@ pub const PackageManager = struct {
 
         switch (term) {
             .exited => |code| {
-                if (code != 0) {
-                    return error.DownloadFailed;
-                }
+                if (code != 0) return error.DownloadFailed;
             },
             else => return error.DownloadFailed,
         }
 
-        // Extract archive if it's a .tar.gz, .zip, etc.
-        const archive_path = try std.fs.path.join(self.allocator, &[_][]const u8{ dest, "package.tar.gz" });
-        defer self.allocator.free(archive_path);
+        // Verify SHA-256 checksum BEFORE extracting the untrusted archive!
+        try self.verifyFileSha256(archive_path, expected_checksum);
 
         try self.extractArchive(archive_path, dest);
     }
 
-    /// Extract an archive (.tar.gz, .zip, etc.)
+    fn isSafeArchiveEntryPath(entry: []const u8) bool {
+        if (entry.len == 0) return false;
+        if (entry[0] == '/' or entry[0] == '\\') return false;
+        if (std.mem.indexOfAny(u8, entry, ":\x00") != null) return false;
+        var it = std.mem.splitAny(u8, entry, "/\\");
+        while (it.next()) |seg| {
+            if (std.mem.eql(u8, seg, "..")) return false;
+        }
+        return true;
+    }
+
+    /// Extract a `.tar.gz` archive strictly in-process using `std.compress.flate` + `std.tar.Iterator`
+    /// (zero external `tar` TOCTOU, rejects symlinks/hardlinks/devices/traversal, bounds total size).
+    fn extractTarGzInProcess(self: *PackageManager, io_val: Io, archive_path: []const u8, dest_dir: []const u8) !void {
+        const cwd = Io.Dir.cwd();
+        const file = try cwd.openFile(io_val, archive_path, .{});
+        defer file.close(io_val);
+
+        var file_buf: [64 * 1024]u8 = undefined;
+        var file_reader = file.reader(io_val, &file_buf);
+
+        const flate_buf = try self.allocator.alloc(u8, std.compress.flate.max_window_len);
+        defer self.allocator.free(flate_buf);
+        var decompress = std.compress.flate.Decompress.init(&file_reader.interface, .gzip, flate_buf);
+
+        var name_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var link_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var tar_it = std.tar.Iterator.init(&decompress.reader, .{
+            .file_name_buffer = &name_buf,
+            .link_name_buffer = &link_buf,
+        });
+
+        var out_dir = try cwd.openDir(io_val, dest_dir, .{});
+        defer out_dir.close(io_val);
+
+        const max_total_bytes: u64 = 256 * 1024 * 1024;
+        const max_entries: usize = 50_000;
+        var total_bytes: u64 = 0;
+        var entry_count: usize = 0;
+
+        while (try tar_it.next()) |entry| {
+            entry_count += 1;
+            if (entry_count > max_entries) return error.ArchiveTooLarge;
+            const clean_name = std.mem.trimEnd(u8, entry.name, "/");
+            if (clean_name.len == 0 or std.mem.eql(u8, clean_name, ".")) continue;
+            if (!isSafeArchiveEntryPath(clean_name)) return error.ArchivePathTraversal;
+
+            switch (entry.kind) {
+                .directory => {
+                    try out_dir.createDirPath(io_val, clean_name);
+                },
+                .file => {
+                    total_bytes = std.math.add(u64, total_bytes, entry.size) catch return error.ArchiveTooLarge;
+                    if (total_bytes > max_total_bytes) return error.ArchiveTooLarge;
+                    if (std.fs.path.dirname(clean_name)) |parent| {
+                        try out_dir.createDirPath(io_val, parent);
+                    }
+                    const out_file = try out_dir.createFile(io_val, clean_name, .{});
+                    defer out_file.close(io_val);
+                    var wbuf: [16 * 1024]u8 = undefined;
+                    var fw = out_file.writer(io_val, &wbuf);
+                    try tar_it.streamRemaining(entry, &fw.interface);
+                    try fw.interface.flush();
+                },
+                else => return error.UnsafeArchiveEntry,
+            }
+        }
+    }
+
+    /// Extract an archive (.tar.gz, .zip) after validating every entry against tar-slip / zip-slip.
     fn extractArchive(self: *PackageManager, archive_path: []const u8, dest_dir: []const u8) !void {
         const io_val = self.io orelse return error.IoNotInitialized;
         const cwd = Io.Dir.cwd();
-        // Detect archive type from extension
         const is_tar_gz = std.mem.endsWith(u8, archive_path, ".tar.gz") or std.mem.endsWith(u8, archive_path, ".tgz");
         const is_zip = std.mem.endsWith(u8, archive_path, ".zip");
 
         if (is_tar_gz) {
-            // Extract using tar
-            var child = try std.process.spawn(io_val, .{
-                .argv = &[_][]const u8{ "tar", "-xzf", archive_path, "-C", dest_dir },
-                .stdout = .ignore,
-                .stderr = .ignore,
-            });
-            const term = try child.wait(io_val);
-
-            switch (term) {
-                .exited => |code| {
-                    if (code != 0) {
-                        return error.ExtractionFailed;
-                    }
-                },
-                else => return error.ExtractionFailed,
-            }
-
-            // Remove the archive file to save space
+            try self.extractTarGzInProcess(io_val, archive_path, dest_dir);
             cwd.deleteFile(io_val, archive_path) catch {};
         } else if (is_zip) {
-            // Extract using unzip
+            // Inspect entry modes (`unzip -Z`) to reject symlinks inside zip archives.
+            const mode_res = try std.process.run(self.allocator, io_val, .{
+                .argv = &[_][]const u8{ "unzip", "-Z", archive_path },
+            });
+            defer self.allocator.free(mode_res.stdout);
+            defer self.allocator.free(mode_res.stderr);
+            switch (mode_res.term) {
+                .exited => |c| if (c != 0) return error.ExtractionFailed,
+                else => return error.ExtractionFailed,
+            }
+            var mlines = std.mem.splitScalar(u8, mode_res.stdout, '\n');
+            while (mlines.next()) |raw_line| {
+                const line = std.mem.trim(u8, raw_line, " \r\t");
+                if (line.len == 0) continue;
+                if (std.mem.startsWith(u8, line, "l")) {
+                    // Reject Unix symlink entries (e.g. lrwxrwxrwx)
+                    if (line.len >= 10 and (line[1] == 'r' or line[1] == '-')) {
+                        return error.UnsafeArchiveEntry;
+                    }
+                }
+            }
+
+            const list_res = try std.process.run(self.allocator, io_val, .{
+                .argv = &[_][]const u8{ "unzip", "-Z1", archive_path },
+            });
+            defer self.allocator.free(list_res.stdout);
+            defer self.allocator.free(list_res.stderr);
+            switch (list_res.term) {
+                .exited => |c| if (c != 0) return error.ExtractionFailed,
+                else => return error.ExtractionFailed,
+            }
+            var lines = std.mem.splitScalar(u8, list_res.stdout, '\n');
+            while (lines.next()) |raw_line| {
+                const line = std.mem.trim(u8, raw_line, " \r\t");
+                if (line.len == 0) continue;
+                if (!isSafeArchiveEntryPath(line)) return error.ArchivePathTraversal;
+            }
+
             var child = try std.process.spawn(io_val, .{
                 .argv = &[_][]const u8{ "unzip", "-q", "-o", archive_path, "-d", dest_dir },
                 .stdout = .ignore,
                 .stderr = .ignore,
             });
             const term = try child.wait(io_val);
-
             switch (term) {
-                .exited => |code| {
-                    if (code != 0) {
-                        return error.ExtractionFailed;
-                    }
-                },
+                .exited => |code| if (code != 0) return error.ExtractionFailed,
                 else => return error.ExtractionFailed,
             }
-
-            // Remove the archive file to save space
             cwd.deleteFile(io_val, archive_path) catch {};
         } else {
-            // Unknown archive format, leave as-is
+            return error.UnsupportedArchiveFormat;
         }
     }
 
     fn copyLocal(self: *PackageManager, src: []const u8, dest: []const u8) !void {
+        _ = self;
         _ = src;
-        const io_val = self.io orelse return error.IoNotInitialized;
-        const cwd = Io.Dir.cwd();
-        // Copy local directory
-        try cwd.createDirPath(io_val, dest);
+        _ = dest;
+        return error.LocalCopyNotImplemented;
     }
 
     fn parseVersion(self: *PackageManager, version_str: []const u8) !Version {
@@ -734,6 +960,7 @@ pub const PackageConfig = struct {
         defer allocator.free(content);
 
         const config = try allocator.create(PackageConfig);
+        errdefer allocator.destroy(config);
 
         // Detect format based on file extension
         const is_json = std.mem.endsWith(u8, path, ".json");
@@ -759,13 +986,20 @@ pub const PackageConfig = struct {
             );
             defer parsed.deinit();
 
+            if (parsed.value != .object) return error.InvalidManifest;
             const root = parsed.value.object;
 
-            // Extract fields
-            const name = root.get("name") orelse return error.MissingName;
-            const version = root.get("version") orelse return error.MissingVersion;
+            // Extract fields with strict tag validation (no unchecked union reads)
+            const name_val = root.get("name") orelse return error.MissingName;
+            if (name_val != .string) return error.InvalidManifest;
+            const version_val = root.get("version") orelse return error.MissingVersion;
+            if (version_val != .string) return error.InvalidManifest;
 
             var deps = std.ArrayList(Dependency).empty;
+            errdefer {
+                for (deps.items) |dep| dep.deinit(allocator);
+                deps.deinit(allocator);
+            }
 
             // Parse dependencies if present
             if (root.get("dependencies")) |deps_obj| {
@@ -778,10 +1012,14 @@ pub const PackageConfig = struct {
                         if (dep_value == .string) {
                             // Simple version string: "^1.0.0"
                             const version_str = dep_value.string;
+                            const dname = try allocator.dupe(u8, dep_name);
+                            errdefer allocator.free(dname);
+                            const dreg = try allocator.dupe(u8, PackageManager.DEFAULT_REGISTRY);
+                            errdefer allocator.free(dreg);
                             const dep = Dependency{
-                                .name = try allocator.dupe(u8, dep_name),
+                                .name = dname,
                                 .version = try parseVersionString(allocator, version_str),
-                                .source = .{ .Registry = PackageManager.DEFAULT_REGISTRY },
+                                .source = .{ .Registry = dreg },
                             };
                             try deps.append(allocator, dep);
                         } else if (dep_value == .object) {
@@ -789,21 +1027,40 @@ pub const PackageConfig = struct {
                             const dep_obj = dep_value.object;
 
                             if (dep_obj.get("git")) |git_url| {
-                                const rev = if (dep_obj.get("rev")) |r| r.string else null;
+                                if (git_url != .string) return error.InvalidManifest;
+                                const rev: ?[]const u8 = if (dep_obj.get("rev")) |r| blk: {
+                                    if (r != .string) return error.InvalidManifest;
+                                    break :blk r.string;
+                                } else null;
+                                const dname = try allocator.dupe(u8, dep_name);
+                                errdefer allocator.free(dname);
+                                const durl = try allocator.dupe(u8, git_url.string);
+                                errdefer allocator.free(durl);
+                                const dver_rev = if (rev) |r| try allocator.dupe(u8, r) else null;
+                                errdefer if (dver_rev) |r| allocator.free(r);
+                                const dsrc_rev = if (rev) |r| try allocator.dupe(u8, r) else null;
+                                errdefer if (dsrc_rev) |r| allocator.free(r);
                                 const dep = Dependency{
-                                    .name = try allocator.dupe(u8, dep_name),
-                                    .version = Version{ .git = if (rev) |r| try allocator.dupe(u8, r) else null },
+                                    .name = dname,
+                                    .version = Version{ .git = dver_rev },
                                     .source = .{ .Git = .{
-                                        .url = try allocator.dupe(u8, git_url.string),
-                                        .rev = if (rev) |r| try allocator.dupe(u8, r) else null,
+                                        .url = durl,
+                                        .rev = dsrc_rev,
                                     } },
                                 };
                                 try deps.append(allocator, dep);
                             } else if (dep_obj.get("url")) |url| {
+                                if (url != .string) return error.InvalidManifest;
+                                const dname = try allocator.dupe(u8, dep_name);
+                                errdefer allocator.free(dname);
+                                const dver_url = try allocator.dupe(u8, url.string);
+                                errdefer allocator.free(dver_url);
+                                const dsrc_url = try allocator.dupe(u8, url.string);
+                                errdefer allocator.free(dsrc_url);
                                 const dep = Dependency{
-                                    .name = try allocator.dupe(u8, dep_name),
-                                    .version = Version{ .url = try allocator.dupe(u8, url.string) },
-                                    .source = .{ .Url = try allocator.dupe(u8, url.string) },
+                                    .name = dname,
+                                    .version = Version{ .url = dver_url },
+                                    .source = .{ .Url = dsrc_url },
                                 };
                                 try deps.append(allocator, dep);
                             }
@@ -812,27 +1069,39 @@ pub const PackageConfig = struct {
                 }
             }
 
+            const pkg_name = try allocator.dupe(u8, name_val.string);
+            errdefer allocator.free(pkg_name);
+            const pkg_version = try allocator.dupe(u8, version_val.string);
+            errdefer allocator.free(pkg_version);
+            const cfg_file = try allocator.dupe(u8, path);
+            errdefer allocator.free(cfg_file);
+
             config.* = .{
                 .allocator = allocator,
-                .name = try allocator.dupe(u8, name.string),
-                .version = try allocator.dupe(u8, version.string),
+                .name = pkg_name,
+                .version = pkg_version,
                 .authors = &[_][]const u8{},
                 .dependencies = deps,
                 .workspaces = null,
                 .scripts = null,
-                .config_file = try allocator.dupe(u8, path),
+                .config_file = cfg_file,
             };
         } else {
-            // Parse TOML (simplified - would use real TOML parser)
+            const pkg_name = try allocator.dupe(u8, "myproject");
+            errdefer allocator.free(pkg_name);
+            const pkg_version = try allocator.dupe(u8, "0.1.0");
+            errdefer allocator.free(pkg_version);
+            const cfg_file = try allocator.dupe(u8, path);
+            errdefer allocator.free(cfg_file);
             config.* = .{
                 .allocator = allocator,
-                .name = try allocator.dupe(u8, "myproject"),
-                .version = try allocator.dupe(u8, "0.1.0"),
+                .name = pkg_name,
+                .version = pkg_version,
                 .authors = &[_][]const u8{},
                 .dependencies = std.ArrayList(Dependency).empty,
                 .workspaces = null,
                 .scripts = null,
-                .config_file = try allocator.dupe(u8, path),
+                .config_file = cfg_file,
             };
         }
 
@@ -936,8 +1205,27 @@ pub const PackageConfig = struct {
         self.allocator.free(self.name);
         self.allocator.free(self.version);
         self.allocator.free(self.config_file);
+        for (self.dependencies.items) |dep| {
+            dep.deinit(self.allocator);
+        }
         self.dependencies.deinit(self.allocator);
         self.allocator.destroy(self);
+    }
+
+    fn writeTomlBasicString(writer: *Io.Writer, value: []const u8) !void {
+        try writer.writeByte('"');
+        for (value) |c| {
+            switch (c) {
+                '\\' => try writer.writeAll("\\\\"),
+                '"' => try writer.writeAll("\\\""),
+                '\n' => try writer.writeAll("\\n"),
+                '\r' => try writer.writeAll("\\r"),
+                '\t' => try writer.writeAll("\\t"),
+                0x00...0x08, 0x0b...0x0c, 0x0e...0x1f, 0x7f => try writer.print("\\u{x:0>4}", .{c}),
+                else => try writer.writeByte(c),
+            }
+        }
+        try writer.writeByte('"');
     }
 
     pub fn save(self: *PackageConfig, path: []const u8, io: ?Io) !void {
@@ -946,117 +1234,101 @@ pub const PackageConfig = struct {
         const file = try cwd.createFile(io_val, path, .{});
         defer file.close(io_val);
 
-        const is_json = std.mem.endsWith(u8, path, ".json");
+        const is_json = std.mem.endsWith(u8, path, ".json") or std.mem.endsWith(u8, path, ".jsonc");
+
+        var out: Io.Writer.Allocating = .init(self.allocator);
+        defer out.deinit();
+        const writer = &out.writer;
 
         if (is_json) {
-            // Save as JSON
-            var buf = std.ArrayList(u8).empty;
-            defer buf.deinit(self.allocator);
+            try writer.writeAll("{\n  \"name\": ");
+            try std.json.Stringify.encodeJsonString(self.name, .{}, writer);
+            try writer.writeAll(",\n  \"version\": ");
+            try std.json.Stringify.encodeJsonString(self.version, .{}, writer);
 
-            try buf.appendSlice(self.allocator, "{\n");
-            try buf.appendSlice(self.allocator, try std.fmt.allocPrint(self.allocator, "  \"name\": \"{s}\",\n", .{self.name}));
-            try buf.appendSlice(self.allocator, try std.fmt.allocPrint(self.allocator, "  \"version\": \"{s}\"", .{self.version}));
-
-            // Add dependencies if any exist
             if (self.dependencies.items.len > 0) {
-                try buf.appendSlice(self.allocator, ",\n  \"dependencies\": {\n");
-
-                for (self.dependencies.items, 0..) |dep, i| {
-                    const is_last = i == self.dependencies.items.len - 1;
-                    const comma = if (is_last) "" else ",";
-
+                try writer.writeAll(",\n  \"dependencies\": {\n");
+                var emitted: usize = 0;
+                for (self.dependencies.items) |dep| {
                     switch (dep.version) {
                         .semantic => |sem| {
-                            const dep_line = try std.fmt.allocPrint(
-                                self.allocator,
-                                "    \"{s}\": \"{d}.{d}.{d}\"{s}\n",
-                                .{ dep.name, sem.major, sem.minor, sem.patch, comma },
-                            );
-                            defer self.allocator.free(dep_line);
-                            try buf.appendSlice(self.allocator, dep_line);
+                            if (emitted > 0) try writer.writeAll(",\n");
+                            try writer.writeAll("    ");
+                            try std.json.Stringify.encodeJsonString(dep.name, .{}, writer);
+                            try writer.print(": \"{d}.{d}.{d}\"", .{ sem.major, sem.minor, sem.patch });
+                            emitted += 1;
                         },
                         .git => |rev| switch (dep.source) {
                             .Git => |git| {
-                                const dep_line = if (rev) |r|
-                                    try std.fmt.allocPrint(
-                                        self.allocator,
-                                        "    \"{s}\": {{ \"git\": \"{s}\", \"rev\": \"{s}\" }}{s}\n",
-                                        .{ dep.name, git.url, r, comma },
-                                    )
-                                else
-                                    try std.fmt.allocPrint(
-                                        self.allocator,
-                                        "    \"{s}\": {{ \"git\": \"{s}\" }}{s}\n",
-                                        .{ dep.name, git.url, comma },
-                                    );
-                                defer self.allocator.free(dep_line);
-                                try buf.appendSlice(self.allocator, dep_line);
+                                if (emitted > 0) try writer.writeAll(",\n");
+                                try writer.writeAll("    ");
+                                try std.json.Stringify.encodeJsonString(dep.name, .{}, writer);
+                                try writer.writeAll(": { \"git\": ");
+                                try std.json.Stringify.encodeJsonString(git.url, .{}, writer);
+                                if (rev) |r| {
+                                    try writer.writeAll(", \"rev\": ");
+                                    try std.json.Stringify.encodeJsonString(r, .{}, writer);
+                                }
+                                try writer.writeAll(" }");
+                                emitted += 1;
                             },
                             else => {},
                         },
                         .url => |url| {
-                            const dep_line = try std.fmt.allocPrint(
-                                self.allocator,
-                                "    \"{s}\": {{ \"url\": \"{s}\" }}{s}\n",
-                                .{ dep.name, url, comma },
-                            );
-                            defer self.allocator.free(dep_line);
-                            try buf.appendSlice(self.allocator, dep_line);
+                            if (emitted > 0) try writer.writeAll(",\n");
+                            try writer.writeAll("    ");
+                            try std.json.Stringify.encodeJsonString(dep.name, .{}, writer);
+                            try writer.writeAll(": { \"url\": ");
+                            try std.json.Stringify.encodeJsonString(url, .{}, writer);
+                            try writer.writeAll(" }");
+                            emitted += 1;
                         },
                     }
                 }
-
-                try buf.appendSlice(self.allocator, "  }\n");
+                if (emitted > 0) try writer.writeByte('\n');
+                try writer.writeAll("  }\n");
             } else {
-                try buf.appendSlice(self.allocator, "\n");
+                try writer.writeByte('\n');
             }
 
-            try buf.appendSlice(self.allocator, "}\n");
-
-            try file.writeStreamingAll(io_val, buf.items);
+            try writer.writeAll("}\n");
+            try file.writeStreamingAll(io_val, out.written());
         } else {
-            // Save as TOML
-            var content = std.ArrayList(u8).empty;
-            defer content.deinit(self.allocator);
-
-            try content.appendSlice(self.allocator, "[package]\n");
-            try content.appendSlice(self.allocator, try std.fmt.allocPrint(self.allocator, "name = \"{s}\"\n", .{self.name}));
-            try content.appendSlice(self.allocator, try std.fmt.allocPrint(self.allocator, "version = \"{s}\"\n", .{self.version}));
-            try content.appendSlice(self.allocator, "\n[dependencies]\n");
+            try writer.writeAll("[package]\nname = ");
+            try writeTomlBasicString(writer, self.name);
+            try writer.writeAll("\nversion = ");
+            try writeTomlBasicString(writer, self.version);
+            try writer.writeAll("\n\n[dependencies]\n");
 
             for (self.dependencies.items) |dep| {
-                const dep_line = switch (dep.version) {
-                    .semantic => |sem| try std.fmt.allocPrint(
-                        self.allocator,
-                        "{s} = \"{d}.{d}.{d}\"\n",
-                        .{ dep.name, sem.major, sem.minor, sem.patch },
-                    ),
-                    .git => |rev| switch (dep.source) {
-                        .Git => |git| if (rev) |r|
-                            try std.fmt.allocPrint(
-                                self.allocator,
-                                "{s} = {{ git = \"{s}\", rev = \"{s}\" }}\n",
-                                .{ dep.name, git.url, r },
-                            )
-                        else
-                            try std.fmt.allocPrint(
-                                self.allocator,
-                                "{s} = {{ git = \"{s}\" }}\n",
-                                .{ dep.name, git.url },
-                            ),
-                        else => "",
+                switch (dep.version) {
+                    .semantic => |sem| {
+                        try writeTomlBasicString(writer, dep.name);
+                        try writer.print(" = \"{d}.{d}.{d}\"\n", .{ sem.major, sem.minor, sem.patch });
                     },
-                    .url => |url| try std.fmt.allocPrint(
-                        self.allocator,
-                        "{s} = {{ url = \"{s}\" }}\n",
-                        .{ dep.name, url },
-                    ),
-                };
-                defer if (dep_line.len > 0) self.allocator.free(dep_line);
-                try content.appendSlice(self.allocator, dep_line);
+                    .git => |rev| switch (dep.source) {
+                        .Git => |git| {
+                            try writeTomlBasicString(writer, dep.name);
+                            try writer.writeAll(" = { git = ");
+                            try writeTomlBasicString(writer, git.url);
+                            if (rev) |r| {
+                                try writer.writeAll(", rev = ");
+                                try writeTomlBasicString(writer, r);
+                            }
+                            try writer.writeAll(" }\n");
+                        },
+                        else => {},
+                    },
+                    .url => |url| {
+                        try writeTomlBasicString(writer, dep.name);
+                        try writer.writeAll(" = { url = ");
+                        try writeTomlBasicString(writer, url);
+                        try writer.writeAll(" }\n");
+                    },
+                }
             }
 
-            try file.writeStreamingAll(io_val, content.items);
+            try file.writeStreamingAll(io_val, out.written());
         }
     }
 };
@@ -1066,6 +1338,24 @@ pub const Dependency = struct {
     name: []const u8,
     version: Version,
     source: DependencySource,
+
+    pub fn deinit(self: Dependency, allocator: std.mem.Allocator) void {
+        allocator.free(self.name);
+        switch (self.version) {
+            .semantic => {},
+            .git => |rev| if (rev) |r| allocator.free(r),
+            .url => |u| allocator.free(u),
+        }
+        switch (self.source) {
+            .Registry => |r| allocator.free(r),
+            .Git => |g| {
+                allocator.free(g.url);
+                if (g.rev) |r| allocator.free(r);
+            },
+            .Local => |p| allocator.free(p),
+            .Url => |u| allocator.free(u),
+        }
+    }
 };
 
 pub const Version = union(enum) {
@@ -1088,6 +1378,32 @@ pub const DependencySource = union(enum) {
     },
     Local: []const u8,
     Url: []const u8, // Direct HTTP/HTTPS download
+
+    pub fn clone(self: DependencySource, allocator: std.mem.Allocator) !DependencySource {
+        return switch (self) {
+            .Registry => |r| .{ .Registry = try allocator.dupe(u8, r) },
+            .Git => |g| blk: {
+                const url_c = try allocator.dupe(u8, g.url);
+                errdefer allocator.free(url_c);
+                const rev_c = if (g.rev) |r| try allocator.dupe(u8, r) else null;
+                break :blk .{ .Git = .{ .url = url_c, .rev = rev_c } };
+            },
+            .Local => |p| .{ .Local = try allocator.dupe(u8, p) },
+            .Url => |u| .{ .Url = try allocator.dupe(u8, u) },
+        };
+    }
+
+    pub fn deinit(self: DependencySource, allocator: std.mem.Allocator) void {
+        switch (self) {
+            .Registry => |r| allocator.free(r),
+            .Git => |g| {
+                allocator.free(g.url);
+                if (g.rev) |r| allocator.free(r);
+            },
+            .Local => |p| allocator.free(p),
+            .Url => |u| allocator.free(u),
+        }
+    }
 };
 
 /// Lock file (home.lock) for reproducible builds
@@ -1103,17 +1419,35 @@ pub const LockFile = struct {
             .version = 1,
             .packages = std.ArrayList(LockedPackage).empty,
         };
+        errdefer lock.deinit();
 
         for (packages) |pkg| {
+            const name_c = try allocator.dupe(u8, pkg.name);
+            errdefer allocator.free(name_c);
+            const ver_c = try allocator.dupe(u8, pkg.version);
+            errdefer allocator.free(ver_c);
+            const cksum_c = try allocator.dupe(u8, pkg.checksum);
+            errdefer allocator.free(cksum_c);
+            const src_c = try pkg.source.clone(allocator);
+            errdefer src_c.deinit(allocator);
+
             try lock.packages.append(allocator, .{
-                .name = pkg.name,
-                .version = pkg.version,
-                .checksum = pkg.checksum,
-                .source = pkg.source,
+                .name = name_c,
+                .version = ver_c,
+                .checksum = cksum_c,
+                .source = src_c,
             });
         }
 
         return lock;
+    }
+
+    fn stripTomlQuotes(raw: []const u8) []const u8 {
+        const trimmed = std.mem.trim(u8, raw, " \t\r");
+        if (trimmed.len >= 2 and trimmed[0] == '"' and trimmed[trimmed.len - 1] == '"') {
+            return trimmed[1 .. trimmed.len - 1];
+        }
+        return trimmed;
     }
 
     pub fn load(allocator: std.mem.Allocator, path: []const u8, io: ?Io) !*LockFile {
@@ -1122,18 +1456,106 @@ pub const LockFile = struct {
         const content = try cwd.readFileAlloc(io_val, path, allocator, Io.Limit.limited(10 * 1024 * 1024));
         defer allocator.free(content);
 
-        // Parse lockfile (simplified)
         const lock = try allocator.create(LockFile);
         lock.* = .{
             .allocator = allocator,
             .version = 1,
             .packages = std.ArrayList(LockedPackage).empty,
         };
+        errdefer lock.deinit();
+
+        var in_pkg = false;
+        var cur_name: ?[]const u8 = null;
+        var cur_version: ?[]const u8 = null;
+        var cur_checksum: ?[]const u8 = null;
+        var cur_source_kind: ?[]const u8 = null;
+        var cur_source_url: ?[]const u8 = null;
+        var cur_source_rev: ?[]const u8 = null;
+
+        const flushPkg = struct {
+            fn call(
+                alloc: std.mem.Allocator,
+                dst: *std.ArrayList(LockedPackage),
+                name_opt: *?[]const u8,
+                ver_opt: *?[]const u8,
+                cksum_opt: *?[]const u8,
+                kind_opt: *?[]const u8,
+                url_opt: *?[]const u8,
+                rev_opt: *?[]const u8,
+            ) !void {
+                defer {
+                    name_opt.* = null;
+                    ver_opt.* = null;
+                    cksum_opt.* = null;
+                    kind_opt.* = null;
+                    url_opt.* = null;
+                    rev_opt.* = null;
+                }
+                const n = name_opt.* orelse return;
+                const v = ver_opt.* orelse return;
+                const c = cksum_opt.* orelse "";
+                const name_c = try alloc.dupe(u8, n);
+                errdefer alloc.free(name_c);
+                const ver_c = try alloc.dupe(u8, v);
+                errdefer alloc.free(ver_c);
+                const cksum_c = try alloc.dupe(u8, c);
+                errdefer alloc.free(cksum_c);
+                const kind = kind_opt.* orelse "registry";
+                const src_url = url_opt.* orelse PackageManager.DEFAULT_REGISTRY;
+                const src: DependencySource = if (std.mem.eql(u8, kind, "git")) blk: {
+                    const u = try alloc.dupe(u8, src_url);
+                    errdefer alloc.free(u);
+                    const r = if (rev_opt.*) |rv| try alloc.dupe(u8, rv) else null;
+                    break :blk .{ .Git = .{ .url = u, .rev = r } };
+                } else if (std.mem.eql(u8, kind, "url"))
+                    .{ .Url = try alloc.dupe(u8, src_url) }
+                else if (std.mem.eql(u8, kind, "local"))
+                    .{ .Local = try alloc.dupe(u8, src_url) }
+                else
+                    .{ .Registry = try alloc.dupe(u8, src_url) };
+                errdefer src.deinit(alloc);
+                try dst.append(alloc, .{
+                    .name = name_c,
+                    .version = ver_c,
+                    .checksum = cksum_c,
+                    .source = src,
+                });
+            }
+        }.call;
+
+        var lines = std.mem.splitScalar(u8, content, '\n');
+        while (lines.next()) |line| {
+            const trimmed = std.mem.trim(u8, line, " \t\r");
+            if (trimmed.len == 0 or trimmed[0] == '#') continue;
+            if (std.mem.eql(u8, trimmed, "[[package]]")) {
+                if (in_pkg) {
+                    try flushPkg(allocator, &lock.packages, &cur_name, &cur_version, &cur_checksum, &cur_source_kind, &cur_source_url, &cur_source_rev);
+                }
+                in_pkg = true;
+                continue;
+            }
+            const eq = std.mem.indexOfScalar(u8, trimmed, '=') orelse continue;
+            const key = std.mem.trim(u8, trimmed[0..eq], " \t");
+            const val = stripTomlQuotes(trimmed[eq + 1 ..]);
+            if (!in_pkg) {
+                if (std.mem.eql(u8, key, "version")) {
+                    lock.version = std.fmt.parseInt(u32, val, 10) catch 1;
+                }
+            } else {
+                if (std.mem.eql(u8, key, "name")) cur_name = val else if (std.mem.eql(u8, key, "version")) cur_version = val else if (std.mem.eql(u8, key, "checksum")) cur_checksum = val else if (std.mem.eql(u8, key, "source_kind")) cur_source_kind = val else if (std.mem.eql(u8, key, "source_url")) cur_source_url = val else if (std.mem.eql(u8, key, "source_rev")) cur_source_rev = val;
+            }
+        }
+        if (in_pkg) {
+            try flushPkg(allocator, &lock.packages, &cur_name, &cur_version, &cur_checksum, &cur_source_kind, &cur_source_url, &cur_source_rev);
+        }
 
         return lock;
     }
 
     pub fn deinit(self: *LockFile) void {
+        for (self.packages.items) |pkg| {
+            pkg.deinit(self.allocator);
+        }
         self.packages.deinit(self.allocator);
         self.allocator.destroy(self);
     }
@@ -1144,21 +1566,45 @@ pub const LockFile = struct {
         const file = try cwd.createFile(io_val, path, .{});
         defer file.close(io_val);
 
-        var content = std.ArrayList(u8).empty;
-        defer content.deinit(self.allocator);
+        var out: Io.Writer.Allocating = .init(self.allocator);
+        defer out.deinit();
+        const writer = &out.writer;
 
-        try content.appendSlice(self.allocator, "# This file is generated by home pkg\n");
-        try content.appendSlice(self.allocator, try std.fmt.allocPrint(self.allocator, "version = {d}\n\n", .{self.version}));
+        try writer.print("# This file is generated by home pkg\nversion = {d}\n\n", .{self.version});
 
         for (self.packages.items) |pkg| {
-            try content.appendSlice(self.allocator, "[[package]]\n");
-            try content.appendSlice(self.allocator, try std.fmt.allocPrint(self.allocator, "name = \"{s}\"\n", .{pkg.name}));
-            try content.appendSlice(self.allocator, try std.fmt.allocPrint(self.allocator, "version = \"{s}\"\n", .{pkg.version}));
-            try content.appendSlice(self.allocator, try std.fmt.allocPrint(self.allocator, "checksum = \"{s}\"\n", .{pkg.checksum}));
-            try content.appendSlice(self.allocator, "\n");
+            try writer.writeAll("[[package]]\nname = ");
+            try PackageConfig.writeTomlBasicString(writer, pkg.name);
+            try writer.writeAll("\nversion = ");
+            try PackageConfig.writeTomlBasicString(writer, pkg.version);
+            try writer.writeAll("\nchecksum = ");
+            try PackageConfig.writeTomlBasicString(writer, pkg.checksum);
+            switch (pkg.source) {
+                .Registry => |r| {
+                    try writer.writeAll("\nsource_kind = \"registry\"\nsource_url = ");
+                    try PackageConfig.writeTomlBasicString(writer, r);
+                },
+                .Git => |g| {
+                    try writer.writeAll("\nsource_kind = \"git\"\nsource_url = ");
+                    try PackageConfig.writeTomlBasicString(writer, g.url);
+                    if (g.rev) |r| {
+                        try writer.writeAll("\nsource_rev = ");
+                        try PackageConfig.writeTomlBasicString(writer, r);
+                    }
+                },
+                .Local => |p| {
+                    try writer.writeAll("\nsource_kind = \"local\"\nsource_url = ");
+                    try PackageConfig.writeTomlBasicString(writer, p);
+                },
+                .Url => |u| {
+                    try writer.writeAll("\nsource_kind = \"url\"\nsource_url = ");
+                    try PackageConfig.writeTomlBasicString(writer, u);
+                },
+            }
+            try writer.writeAll("\n\n");
         }
 
-        try file.writeStreamingAll(io_val, content.items);
+        try file.writeStreamingAll(io_val, out.written());
     }
 };
 
@@ -1167,6 +1613,13 @@ pub const LockedPackage = struct {
     version: []const u8,
     checksum: []const u8,
     source: DependencySource,
+
+    pub fn deinit(self: LockedPackage, allocator: std.mem.Allocator) void {
+        allocator.free(self.name);
+        allocator.free(self.version);
+        allocator.free(self.checksum);
+        self.source.deinit(allocator);
+    }
 };
 
 /// Dependency resolver
@@ -1174,16 +1627,20 @@ pub const DependencyResolver = struct {
     allocator: std.mem.Allocator,
     dependencies: std.ArrayList(Dependency),
     resolved: std.StringHashMap(ResolvedPackage),
+    owned_strings: std.ArrayList([]u8),
 
     pub fn init(allocator: std.mem.Allocator) DependencyResolver {
         return .{
             .allocator = allocator,
             .dependencies = std.ArrayList(Dependency).empty,
             .resolved = std.StringHashMap(ResolvedPackage).init(allocator),
+            .owned_strings = std.ArrayList([]u8).empty,
         };
     }
 
     pub fn deinit(self: *DependencyResolver) void {
+        for (self.owned_strings.items) |s| self.allocator.free(s);
+        self.owned_strings.deinit(self.allocator);
         self.dependencies.deinit(self.allocator);
         self.resolved.deinit();
     }
@@ -1193,28 +1650,69 @@ pub const DependencyResolver = struct {
     }
 
     pub fn resolve(self: *DependencyResolver) ![]ResolvedPackage {
-        // Simple resolution (would implement proper algorithm)
+        // Resolve each dependency and derive a deterministic SHA-256 descriptor digest
+        // (never a hardcoded placeholder like "abc123").
         for (self.dependencies.items) |dep| {
-            const version_str = switch (dep.version) {
-                .semantic => |sem| try std.fmt.allocPrint(
-                    self.allocator,
-                    "{d}.{d}.{d}",
-                    .{ sem.major, sem.minor, sem.patch },
-                ),
+            const version_str: []const u8 = switch (dep.version) {
+                .semantic => |sem| blk: {
+                    const s = try std.fmt.allocPrint(
+                        self.allocator,
+                        "{d}.{d}.{d}",
+                        .{ sem.major, sem.minor, sem.patch },
+                    );
+                    errdefer self.allocator.free(s);
+                    try self.owned_strings.append(self.allocator, s);
+                    break :blk s;
+                },
                 .git => |rev| rev orelse "HEAD",
                 .url => "url-based",
             };
 
+            var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+            hasher.update(dep.name);
+            hasher.update("\x00");
+            hasher.update(version_str);
+            hasher.update("\x00");
+            switch (dep.source) {
+                .Registry => |r| {
+                    hasher.update("registry:");
+                    hasher.update(r);
+                },
+                .Git => |g| {
+                    hasher.update("git:");
+                    hasher.update(g.url);
+                    if (g.rev) |r| {
+                        hasher.update("#");
+                        hasher.update(r);
+                    }
+                },
+                .Local => |p| {
+                    hasher.update("local:");
+                    hasher.update(p);
+                },
+                .Url => |u| {
+                    hasher.update("url:");
+                    hasher.update(u);
+                },
+            }
+            var digest: [32]u8 = undefined;
+            hasher.final(&digest);
+            const hex_digest = std.fmt.bytesToHex(digest, .lower);
+            const checksum_str = try std.fmt.allocPrint(self.allocator, "sha256:{s}", .{hex_digest});
+            errdefer self.allocator.free(checksum_str);
+            try self.owned_strings.append(self.allocator, checksum_str);
+
             try self.resolved.put(dep.name, .{
                 .name = dep.name,
                 .version = version_str,
-                .checksum = "abc123", // Would compute actual checksum
+                .checksum = checksum_str,
                 .source = dep.source,
             });
         }
 
         // Convert to slice
         var result = std.ArrayList(ResolvedPackage).empty;
+        errdefer result.deinit(self.allocator);
         var iter = self.resolved.iterator();
         while (iter.next()) |entry| {
             try result.append(self.allocator, entry.value_ptr.*);

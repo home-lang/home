@@ -31,6 +31,12 @@ fn sequenceLength(first_byte: u8) u8 {
     return std.unicode.utf8ByteSequenceLength(first_byte) catch 1;
 }
 
+fn clampedSequenceLength(slice: []const u8) u8 {
+    if (slice.len == 0) return 0;
+    const raw = sequenceLength(slice[0]);
+    return @intCast(@min(@as(usize, raw), slice.len));
+}
+
 fn decodeRune(bytes: []const u8, len: u8) u32 {
     if (len > bytes.len) return 0xFFFD;
     return switch (len) {
@@ -155,6 +161,7 @@ const Wildcard = struct {
 // TODO: consider just taking arena and resetting to initial state,
 // all usages of this function pass in Arena.allocator()
 pub fn match(glob: []const u8, path: []const u8) MatchResult {
+    if (glob.len > std.math.maxInt(u32) or path.len > std.math.maxInt(u32)) return .no_match;
     var state = State{};
 
     var negated = false;
@@ -192,7 +199,7 @@ inline fn globMatchImpl(state: *State, glob: []const u8, glob_start: u32, path: 
                         }
 
                         state.wildcard.glob_index = state.glob_index;
-                        state.wildcard.path_index = state.path_index + if (state.path_index < path.len) sequenceLength(path[state.path_index]) else 1;
+                        state.wildcard.path_index = state.path_index + if (state.path_index < path.len) clampedSequenceLength(path[state.path_index..]) else 1;
                         state.wildcard.brace_depth = state.brace_depth;
 
                         var in_globstar = false;
@@ -231,7 +238,7 @@ inline fn globMatchImpl(state: *State, glob: []const u8, glob_start: u32, path: 
                     '?' => if (state.path_index < path.len) {
                         if (!isSeparator(path[state.path_index])) {
                             state.glob_index += 1;
-                            state.path_index += sequenceLength(path[state.path_index]);
+                            state.path_index += clampedSequenceLength(path[state.path_index..]);
                             continue;
                         }
                         break :fallthrough;
@@ -248,8 +255,8 @@ inline fn globMatchImpl(state: *State, glob: []const u8, glob_start: u32, path: 
                         var first = true;
                         var is_match = false;
 
-                        // length of the unicode char in the path
-                        const len = sequenceLength(path[state.path_index]);
+                        // length of the unicode char in the path (clamped for truncated UTF-8)
+                        const len = clampedSequenceLength(path[state.path_index..]);
                         // source unicode char to match against the target
                         const c = decodeRune(path[state.path_index..], len);
 
@@ -503,9 +510,9 @@ inline fn getUnicode(c: *u32, clen: *u8, glob: []const u8, glob_index: *u32) boo
                 'r' => '\r',
                 't' => '\t',
                 else => |cc| brk: {
-                    const len = sequenceLength(cc);
+                    const len = clampedSequenceLength(glob[glob_index.*..]);
                     clen.* = len;
-                    if (len == 1) {
+                    if (len <= 1) {
                         break :brk cc;
                     }
 
@@ -515,7 +522,7 @@ inline fn getUnicode(c: *u32, clen: *u8, glob: []const u8, glob_index: *u32) boo
         },
         // multi-byte sequences
         else => {
-            const len = sequenceLength(@truncate(c.*));
+            const len = clampedSequenceLength(glob[glob_index.*..]);
             clen.* = len;
 
             c.* = decodeRune(glob[glob_index.*..], len);

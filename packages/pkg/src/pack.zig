@@ -231,7 +231,7 @@ pub const Packer = struct {
     package_dir: []const u8 = "",
     root: Io.Dir = undefined,
     bundled_deps: std.ArrayListUnmanaged(BundledDep) = .empty,
-    unpacked_size: usize = 0,
+    unpacked_size: u64 = 0,
     total_files: usize = 0,
     bundled_count: usize = 0,
 
@@ -300,9 +300,11 @@ pub const Packer = struct {
         var queue: Queue = .empty;
         for (bins) |bin| switch (bin.type) {
             .file => {
-                // `"bin": ""` and the like name a directory, which is not packed.
-                if (self.root.statFile(self.io, bin.path, .{})) |stat| {
-                    if (stat.kind == .directory) continue;
+                // `"bin": ""` and the like name a directory, or a symlink escaping the package root.
+                if (self.root.statFile(self.io, bin.path, .{ .follow_symlinks = false })) |stat| {
+                    if (stat.kind != .file) continue;
+                    const resolved = self.root.realPathFileAlloc(self.io, bin.path, arena) catch continue;
+                    if (!isStrictlyInsideDir(resolved, self.package_dir)) continue;
                 } else |_| {}
                 try queue.append(arena, .{ .path = bin.path, .optional = true });
             },
@@ -402,7 +404,7 @@ pub const Packer = struct {
         const version = root.get("version") orelse return self.fail("package.json must have `name` and `version` fields", .{});
         const name_text = name.asString() orelse "";
         const version_text = version.asString() orelse "";
-        if (!isSafeFilenamePart(name_text) or !isSafeFilenamePart(version_text)) {
+        if (!isSafePackageName(name_text) or !isSafeVersionPart(version_text)) {
             return self.fail("package.json `name` and `version` fields must be non-empty strings", .{});
         }
         return .{ name_text, version_text };
@@ -756,6 +758,9 @@ pub const Packer = struct {
         for ([_][]const u8{ "dependencies", "optionalDependencies" }) |group| {
             const dependencies = (document.root.get(group) orelse continue).asObject() orelse continue;
             for (dependencies.properties.items) |dependency| {
+                if (!isSafePackageName(dependency.key)) {
+                    return self.fail("unsafe transitive bundled dependency name: \"{s}\"", .{dependency.key});
+                }
                 var parent: []const u8 = try std.mem.concat(arena, u8, &.{ dep_dir, "/" });
                 while (true) {
                     const candidate = try std.mem.concat(arena, u8, &.{ parent, "node_modules/", dependency.key });
@@ -840,6 +845,22 @@ pub const Packer = struct {
         return digests;
     }
 
+    fn assertContainedRegularFile(self: *Packer, rel_path: []const u8) Error!Io.File.Stat {
+        const lstat = self.root.statFile(self.io, rel_path, .{ .follow_symlinks = false }) catch |e|
+            return self.fail("failed to stat file: \"{s}\": {s}", .{ rel_path, @errorName(e) });
+        if (lstat.kind != .file) {
+            return self.fail("refusing to pack non-regular file or symlink: \"{s}\"", .{rel_path});
+        }
+        const resolved = self.root.realPathFileAlloc(self.io, rel_path, self.arena) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return self.fail("failed to resolve path: \"{s}\": {s}", .{ rel_path, @errorName(e) }),
+        };
+        if (!isStrictlyInsideDir(resolved, self.package_dir)) {
+            return self.fail("refusing to pack file outside package root: \"{s}\"", .{rel_path});
+        }
+        return lstat;
+    }
+
     fn writeEntries(
         self: *Packer,
         writer: *Io.Writer,
@@ -849,18 +870,46 @@ pub const Packer = struct {
         bins: []const Bin,
     ) Error!void {
         var tar: std.tar.Writer = .{ .underlying_writer = writer };
-        const manifest_stat = self.root.statFile(self.io, "package.json", .{}) catch |e|
-            return self.fail("failed to stat package.json: {s}", .{@errorName(e)});
+        const manifest_stat = try self.assertContainedRegularFile("package.json");
         tar.writeFileBytes(package_prefix ++ "package.json", manifest, .{ .mode = fileMode(manifest_stat), .mtime = entry_mtime }) catch |e|
             return self.archiveError("package.json", e);
-        self.unpacked_size += manifest.len;
+        self.unpacked_size = std.math.add(u64, self.unpacked_size, @as(u64, manifest.len)) catch
+            return self.fail("package unpacked size overflow", .{});
         if (self.prints()) {
             try self.out.writeByte('\n');
-            try self.printPacked(manifest.len, "package.json");
+            try self.printPacked(@as(u64, manifest.len), "package.json");
         }
 
         for ([_][]const QueueItem{ queue, bundled }, 0..) |items, group| {
             for (items) |item| {
+                const lstat = self.root.statFile(self.io, item.path, .{ .follow_symlinks = false }) catch |e| {
+                    if (item.optional) {
+                        self.total_files -= 1;
+                        continue;
+                    }
+                    return self.fail("failed to stat file: \"{s}\": {s}", .{ item.path, @errorName(e) });
+                };
+                if (lstat.kind != .file) {
+                    if (item.optional) {
+                        self.total_files -= 1;
+                        continue;
+                    }
+                    return self.fail("refusing to pack non-regular file or symlink: \"{s}\"", .{item.path});
+                }
+                const resolved = self.root.realPathFileAlloc(self.io, item.path, self.arena) catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => {
+                        if (item.optional) {
+                            self.total_files -= 1;
+                            continue;
+                        }
+                        return self.fail("failed to resolve path: \"{s}\": {s}", .{ item.path, @errorName(e) });
+                    },
+                };
+                if (!isStrictlyInsideDir(resolved, self.package_dir)) {
+                    return self.fail("refusing to pack file outside package root: \"{s}\"", .{item.path});
+                }
+
                 const file = self.root.openFile(self.io, item.path, .{}) catch |e| {
                     if (item.optional) {
                         self.total_files -= 1;
@@ -870,6 +919,9 @@ pub const Packer = struct {
                 };
                 defer file.close(self.io);
                 const stat = file.stat(self.io) catch |e| return self.fail("failed to stat file: \"{s}\": {s}", .{ item.path, @errorName(e) });
+                if (stat.kind != .file) {
+                    return self.fail("refusing to pack non-regular file: \"{s}\"", .{item.path});
+                }
 
                 var mode = fileMode(stat);
                 if (isPackageBin(bins, item.path)) mode |= 0o111;
@@ -878,8 +930,9 @@ pub const Packer = struct {
                 const entry_path = try std.mem.concat(self.arena, u8, &.{ package_prefix, item.path });
                 tar.writeFileStream(entry_path, stat.size, &reader.interface, .{ .mode = mode, .mtime = entry_mtime }) catch |e|
                     return self.archiveError(item.path, e);
-                self.unpacked_size += @intCast(stat.size);
-                if (group == 0) try self.printPacked(@intCast(stat.size), item.path);
+                self.unpacked_size = std.math.add(u64, self.unpacked_size, stat.size) catch
+                    return self.fail("package unpacked size overflow", .{});
+                if (group == 0) try self.printPacked(stat.size, item.path);
             }
         }
         // End of archive: two zero blocks.
@@ -896,28 +949,43 @@ pub const Packer = struct {
     }
 
     fn printDryRun(self: *Packer, queue: []const QueueItem) Error!void {
-        const manifest_stat = self.root.statFile(self.io, "package.json", .{}) catch |e|
-            return self.fail("failed to stat package.json: {s}", .{@errorName(e)});
-        self.unpacked_size += @intCast(manifest_stat.size);
+        const manifest_stat = try self.assertContainedRegularFile("package.json");
+        self.unpacked_size = std.math.add(u64, self.unpacked_size, manifest_stat.size) catch
+            return self.fail("package unpacked size overflow", .{});
         if (self.prints()) {
             try self.out.writeByte('\n');
-            try self.printPacked(@intCast(manifest_stat.size), "package.json");
+            try self.printPacked(manifest_stat.size, "package.json");
         }
         for (queue) |item| {
-            const stat = self.root.statFile(self.io, item.path, .{}) catch |e| {
+            const stat = self.root.statFile(self.io, item.path, .{ .follow_symlinks = false }) catch |e| {
                 if (item.optional) {
                     self.total_files -= 1;
                     continue;
                 }
                 return self.fail("failed to stat file: \"{s}\": {s}", .{ item.path, @errorName(e) });
             };
-            self.unpacked_size += @intCast(stat.size);
-            try self.printPacked(@intCast(stat.size), item.path);
+            if (stat.kind != .file) {
+                if (item.optional) {
+                    self.total_files -= 1;
+                    continue;
+                }
+                return self.fail("refusing to pack non-regular file or symlink: \"{s}\"", .{item.path});
+            }
+            const resolved = self.root.realPathFileAlloc(self.io, item.path, self.arena) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return self.fail("failed to resolve path: \"{s}\": {s}", .{ item.path, @errorName(e) }),
+            };
+            if (!isStrictlyInsideDir(resolved, self.package_dir)) {
+                return self.fail("refusing to pack file outside package root: \"{s}\"", .{item.path});
+            }
+            self.unpacked_size = std.math.add(u64, self.unpacked_size, stat.size) catch
+                return self.fail("package unpacked size overflow", .{});
+            try self.printPacked(stat.size, item.path);
         }
         try self.printBundled();
     }
 
-    fn printPacked(self: *Packer, size: usize, path: []const u8) Error!void {
+    fn printPacked(self: *Packer, size: u64, path: []const u8) Error!void {
         if (!self.prints()) return;
         try self.out.print("{s} {f} {s}\n", .{ self.paint("\x1b[1m\x1b[36m", "packed"), Size{ .bytes = size }, path });
     }
@@ -961,13 +1029,13 @@ pub const Packer = struct {
 };
 
 const Size = struct {
-    bytes: usize,
+    bytes: u64,
 
     pub fn format(self: Size, writer: *Io.Writer) Io.Writer.Error!void {
         if (self.bytes == 0) return writer.writeAll("0KB");
         if (self.bytes < 512) return writer.print("{d}B", .{self.bytes});
         const suffixes = " KMGTPEZY";
-        const magnitude = @min(std.math.log2(self.bytes) / comptime std.math.log2(1000), suffixes.len - 1);
+        const magnitude: usize = @intCast(@min(std.math.log2(self.bytes) / comptime std.math.log2(@as(u64, 1000)), suffixes.len - 1));
         const value = @as(f64, @floatFromInt(self.bytes)) / std.math.pow(f64, 1000, @floatFromInt(magnitude));
         const precision: usize = if (std.math.approxEqAbs(f64, value, @trunc(value), 0.100)) 1 else 2;
         try writer.print("{d:.[1]}{[2]c}B", .{ value, precision, suffixes[magnitude] });
@@ -1032,19 +1100,22 @@ fn isSafePackageName(name: []const u8) bool {
     return slash_count == 1;
 }
 
-/// The tarball is named after `name` and `version`, so neither may steer it
-/// outside the destination directory (rejects leading `/`, `..`, `\`, `:`, NUL, and multi-slash).
-fn isSafeFilenamePart(value: []const u8) bool {
-    if (value.len == 0 or value[0] == '/' or value[0] == '\\') return false;
-    if (std.mem.indexOfAny(u8, value, "\\:\x00") != null) return false;
-    var slash_count: usize = 0;
-    var components = std.mem.splitScalar(u8, value, '/');
-    while (components.next()) |component| {
-        if (component.len == 0 or std.mem.eql(u8, component, ".") or std.mem.eql(u8, component, "..")) return false;
-        slash_count += 1;
-    }
-    // Only scoped package names (`@scope/pkg`) may contain a single `/`
-    if (slash_count > 1 and (value[0] != '@' or slash_count != 2)) return false;
+/// Validates that a canonicalized file path stays strictly inside `root_dir`.
+fn isStrictlyInsideDir(resolved: []const u8, root_dir: []const u8) bool {
+    const trimmed_root = std.mem.trimEnd(u8, root_dir, "/\\");
+    if (trimmed_root.len == 0) return false;
+    if (resolved.len <= trimmed_root.len) return false;
+    if (!std.mem.startsWith(u8, resolved, trimmed_root)) return false;
+    const sep = resolved[trimmed_root.len];
+    return sep == '/' or sep == '\\';
+}
+
+/// Validates a package `version` component: forbids ALL path separators, colons, NULs, and `.`/`..`.
+fn isSafeVersionPart(value: []const u8) bool {
+    if (value.len == 0) return false;
+    if (std.mem.eql(u8, value, ".") or std.mem.eql(u8, value, "..")) return false;
+    if (std.mem.indexOfAny(u8, value, "/\\:\x00") != null) return false;
+    if (std.mem.indexOf(u8, value, "..") != null) return false;
     return true;
 }
 

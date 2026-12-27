@@ -8,12 +8,14 @@ pub fn currentArchitecture() []const u8 {
         .x86 => "ia32",
         .arm => "arm",
         .riscv64 => "riscv64",
+        .loongarch64 => "loong64",
         .powerpc64le, .powerpc64 => "ppc64",
         else => @tagName(builtin.cpu.arch),
     };
 }
 
 pub fn currentOperatingSystem() []const u8 {
+    if (std.mem.eql(u8, @tagName(builtin.os.tag), "solaris")) return "sunos";
     return switch (builtin.os.tag) {
         .macos => "darwin",
         .linux => "linux",
@@ -46,13 +48,16 @@ fn isPlatformListMatch(list: []const []const u8, current: []const u8) bool {
     if (list.len == 0) return true;
 
     for (list) |entry| {
-        if (entry.len > 1 and entry[0] == '!' and std.mem.eql(u8, entry[1..], current)) return false;
+        if (entry.len > 1 and entry[0] == '!') {
+            const negated = entry[1..];
+            if (std.mem.eql(u8, negated, "any") or std.mem.eql(u8, negated, current)) return false;
+        }
     }
 
     for (list) |entry| {
         if (std.mem.eql(u8, entry, "any")) return true;
         if (std.mem.eql(u8, entry, current)) return true;
-        if (entry.len > 0 and entry[0] == '!') return true;
+        if (entry.len > 1 and entry[0] == '!') return true;
     }
 
     return false;
