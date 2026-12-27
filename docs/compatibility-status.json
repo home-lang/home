@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-27 22:59 UTC",
-  "git_sha": "fdccdce51",
+  "generated_at": "2026-12-27 23:21 UTC",
+  "git_sha": "66ab04ba4",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1265,12 +1265,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 114,
+      "passed": 117,
       "skipped": 16,
-      "failed": 135,
-      "pass_rate_pct": 45.78,
-      "coverage_pct": 43.02,
-      "elapsed_sec": 78.1,
+      "failed": 132,
+      "pass_rate_pct": 46.99,
+      "coverage_pct": 44.15,
+      "elapsed_sec": 77.2,
       "categories": {
         "(root)": {
           "passed": 11,
@@ -1409,12 +1409,12 @@
           "coverage_pct": 100.0
         },
         "path": {
-          "passed": 15,
+          "passed": 17,
           "skipped": 1,
-          "failed": 3,
+          "failed": 1,
           "total": 19,
-          "pass_rate_pct": 83.3,
-          "coverage_pct": 78.9
+          "pass_rate_pct": 94.4,
+          "coverage_pct": 89.5
         },
         "perf_hooks": {
           "passed": 1,
@@ -1489,12 +1489,12 @@
           "coverage_pct": 100.0
         },
         "tls": {
-          "passed": 8,
+          "passed": 9,
           "skipped": 3,
-          "failed": 11,
+          "failed": 10,
           "total": 22,
-          "pass_rate_pct": 42.1,
-          "coverage_pct": 36.4
+          "pass_rate_pct": 47.4,
+          "coverage_pct": 40.9
         },
         "url": {
           "passed": 8,
@@ -1556,7 +1556,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 40
+          "count": 39
         },
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
@@ -1595,11 +1595,11 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 57.25 < 40",
+          "error": "Error: Expected 1000 to be 50",
           "count": 1
         },
         {
-          "error": "Error: Expected 1000 to be 50",
+          "error": "Error: Expected 57.25 < 40",
           "count": 1
         },
         {
@@ -1623,15 +1623,15 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 57106432 >= 58102579",
+          "error": "Error: Expected thrown error (Failed to convert Buffer to EC_POINT) to match \"The argument 'encoding' is invalid for dat",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected 57081856 >= 58078003",
           "count": 1
         },
         {
           "error": "Error: Expected '[]' to be '[[\"hello\"]]'",
-          "count": 1
-        },
-        {
-          "error": "Error: Expected NOT: Expected null to be null",
           "count": 1
         }
       ],
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2502,
+      "passed": 2515,
       "skipped": 95,
-      "failed": 221,
-      "pass_rate_pct": 91.88,
-      "coverage_pct": 88.79,
-      "elapsed_sec": 302.4,
+      "failed": 208,
+      "pass_rate_pct": 92.36,
+      "coverage_pct": 89.25,
+      "elapsed_sec": 286.9,
       "categories": {
         "abortsignal": {
           "passed": 0,
@@ -1777,12 +1777,12 @@
           "coverage_pct": 100.0
         },
         "cluster": {
-          "passed": 50,
+          "passed": 51,
           "skipped": 0,
-          "failed": 4,
+          "failed": 3,
           "total": 54,
-          "pass_rate_pct": 92.6,
-          "coverage_pct": 92.6
+          "pass_rate_pct": 94.4,
+          "coverage_pct": 94.4
         },
         "common": {
           "passed": 2,
@@ -1817,12 +1817,12 @@
           "coverage_pct": 0.0
         },
         "crypto": {
-          "passed": 94,
+          "passed": 96,
           "skipped": 0,
-          "failed": 13,
+          "failed": 11,
           "total": 107,
-          "pass_rate_pct": 87.9,
-          "coverage_pct": 87.9
+          "pass_rate_pct": 89.7,
+          "coverage_pct": 89.7
         },
         "datetime": {
           "passed": 0,
@@ -2009,12 +2009,12 @@
           "coverage_pct": 100.0
         },
         "fs": {
-          "passed": 307,
+          "passed": 306,
           "skipped": 11,
-          "failed": 10,
+          "failed": 11,
           "total": 328,
-          "pass_rate_pct": 96.8,
-          "coverage_pct": 93.6
+          "pass_rate_pct": 96.5,
+          "coverage_pct": 93.3
         },
         "global": {
           "passed": 4,
@@ -2041,12 +2041,12 @@
           "coverage_pct": 96.4
         },
         "http2": {
-          "passed": 242,
+          "passed": 248,
           "skipped": 2,
-          "failed": 28,
+          "failed": 22,
           "total": 272,
-          "pass_rate_pct": 89.6,
-          "coverage_pct": 89.0
+          "pass_rate_pct": 91.9,
+          "coverage_pct": 91.2
         },
         "https": {
           "passed": 59,
@@ -2377,12 +2377,12 @@
           "coverage_pct": 0.0
         },
         "shadow": {
-          "passed": 0,
+          "passed": 2,
           "skipped": 0,
-          "failed": 5,
+          "failed": 3,
           "total": 5,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 40.0,
+          "coverage_pct": 40.0
         },
         "sigint": {
           "passed": 0,
@@ -2425,12 +2425,12 @@
           "coverage_pct": 100.0
         },
         "stream": {
-          "passed": 234,
+          "passed": 235,
           "skipped": 0,
-          "failed": 26,
+          "failed": 25,
           "total": 260,
-          "pass_rate_pct": 90.0,
-          "coverage_pct": 90.0
+          "pass_rate_pct": 90.4,
+          "coverage_pct": 90.4
         },
         "streams": {
           "passed": 1,
@@ -2489,12 +2489,12 @@
           "coverage_pct": 96.4
         },
         "tls": {
-          "passed": 127,
+          "passed": 129,
           "skipped": 13,
-          "failed": 11,
+          "failed": 9,
           "total": 151,
-          "pass_rate_pct": 92.0,
-          "coverage_pct": 84.1
+          "pass_rate_pct": 93.5,
+          "coverage_pct": 85.4
         },
         "tty": {
           "passed": 3,
@@ -2620,11 +2620,11 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 78
+          "count": 69
         },
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
-          "count": 38
+          "count": 37
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
@@ -2632,26 +2632,30 @@
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Missing expected exception.",
-          "count": 5
-        },
-        {
-          "error": "at AssertionError (<anonymous>:<line>)",
-          "count": 5
+          "count": 6
         },
         {
           "error": "home-tool (zig-js): Error: Expected values to be strictly deep-equal:",
           "count": 5
         },
         {
+          "error": "at AssertionError (<anonymous>:<line>)",
+          "count": 4
+        },
+        {
           "error": "Uncaught uncaughtException: Error: error:1E08010C:DECODER routines::unsupported",
           "count": 2
         },
         {
-          "error": "Uncaught unhandledRejection: TypeError: realm.importValue is not a function. (In 'realm.importValue(mod, \"getCounter\")',",
+          "error": "Uncaught uncaughtException: RangeError: evaluation step budget exceeded",
           "count": 2
         },
         {
-          "error": "Uncaught uncaughtException: Error: Client network socket disconnected before secure TLS connection was established",
+          "error": "Uncaught uncaughtException: Error: write ECONNRESET",
+          "count": 2
+        },
+        {
+          "error": "Uncaught unhandledRejection: TypeError: WrappedFunction: the wrapped target threw",
           "count": 2
         },
         {
@@ -2693,10 +2697,6 @@
         {
           "error": "Uncaught uncaughtException: Error: cannot emit module /root/home-compat/packages/runtime/test/test/js/node/test/fixtures",
           "count": 1
-        },
-        {
-          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:12345",
-          "count": 1
         }
       ],
       "title": "Official Node.js (test/parallel)",
@@ -2710,7 +2710,7 @@
       "failed": 10,
       "pass_rate_pct": 73.68,
       "coverage_pct": 56.0,
-      "elapsed_sec": 54.2,
+      "elapsed_sec": 53.3,
       "categories": {
         "buffer": {
           "passed": 0,
@@ -2871,7 +2871,7 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:38843",
+          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:45021",
           "count": 1
         },
         {
