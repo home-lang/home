@@ -2913,6 +2913,27 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         const out = rsaOaepEncrypt(key._rsa, plain, key.algorithm.hash, label);
         return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
       }
+      if (name === 'AES-CBC') {
+        if (typeof nativeCipher !== 'function') throw new Error('Native AES-CBC unavailable');
+        const iv = algorithm.iv instanceof ArrayBuffer ? new Uint8Array(algorithm.iv) : toBytes(algorithm.iv);
+        if (iv.byteLength !== 16) throw new Error('AES-CBC IV must be 16 bytes');
+        // PKCS#7 padding for WebCrypto AES-CBC
+        const padLen = 16 - (plain.byteLength % 16);
+        const padded = new Uint8Array(plain.byteLength + padLen);
+        padded.set(plain);
+        padded.fill(padLen, plain.byteLength);
+        const res = nativeCipher(1, true, key._raw, iv, new Uint8Array(0), padded);
+        if (!(res instanceof Uint8Array)) throw new Error('AES-CBC encryption failed');
+        return res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength);
+      }
+      if (name === 'AES-CTR') {
+        if (typeof nativeCipher !== 'function') throw new Error('Native AES-CTR unavailable');
+        const counter = algorithm.counter instanceof ArrayBuffer ? new Uint8Array(algorithm.counter) : toBytes(algorithm.counter);
+        if (counter.byteLength !== 16) throw new Error('AES-CTR counter must be 16 bytes');
+        const res = nativeCipher(2, true, key._raw, counter, new Uint8Array(0), new Uint8Array(plain.buffer, plain.byteOffset, plain.byteLength));
+        if (!(res instanceof Uint8Array)) throw new Error('AES-CTR encryption failed');
+        return res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength);
+      }
       if (name !== 'AES-GCM') throw new Error(`Unsupported SubtleCrypto encrypt algorithm: ${name}`);
       if (typeof nativeAesGcm !== 'function') throw new Error('Native AES-GCM unavailable');
       const iv = algorithm.iv instanceof ArrayBuffer ? new Uint8Array(algorithm.iv) : toBytes(algorithm.iv);
@@ -2930,6 +2951,29 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         const label = algorithm && algorithm.label ? Buffer.from(algorithm.label instanceof ArrayBuffer ? algorithm.label : toBytes(algorithm.label)) : undefined;
         const out = rsaOaepDecrypt(key._rsa, cipher, key.algorithm.hash, label);
         return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+      }
+      if (name === 'AES-CBC') {
+        if (typeof nativeCipher !== 'function') throw new Error('Native AES-CBC unavailable');
+        const iv = algorithm.iv instanceof ArrayBuffer ? new Uint8Array(algorithm.iv) : toBytes(algorithm.iv);
+        if (iv.byteLength !== 16) throw new Error('AES-CBC IV must be 16 bytes');
+        if (cipher.byteLength === 0 || (cipher.byteLength % 16) !== 0) throw new Error('Invalid AES-CBC ciphertext length');
+        const res = nativeCipher(1, false, key._raw, iv, new Uint8Array(0), new Uint8Array(cipher.buffer, cipher.byteOffset, cipher.byteLength));
+        if (!(res instanceof Uint8Array) || res.byteLength === 0) throw new Error('AES-CBC decryption failed');
+        const padLen = res[res.byteLength - 1];
+        if (padLen < 1 || padLen > 16 || padLen > res.byteLength) throw new Error('Invalid AES-CBC PKCS#7 padding');
+        for (let i = res.byteLength - padLen; i < res.byteLength; i++) {
+          if (res[i] !== padLen) throw new Error('Invalid AES-CBC PKCS#7 padding');
+        }
+        const unpaddedLen = res.byteLength - padLen;
+        return res.buffer.slice(res.byteOffset, res.byteOffset + unpaddedLen);
+      }
+      if (name === 'AES-CTR') {
+        if (typeof nativeCipher !== 'function') throw new Error('Native AES-CTR unavailable');
+        const counter = algorithm.counter instanceof ArrayBuffer ? new Uint8Array(algorithm.counter) : toBytes(algorithm.counter);
+        if (counter.byteLength !== 16) throw new Error('AES-CTR counter must be 16 bytes');
+        const res = nativeCipher(2, false, key._raw, counter, new Uint8Array(0), new Uint8Array(cipher.buffer, cipher.byteOffset, cipher.byteLength));
+        if (!(res instanceof Uint8Array)) throw new Error('AES-CTR decryption failed');
+        return res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength);
       }
       if (name !== 'AES-GCM') throw new Error(`Unsupported SubtleCrypto decrypt algorithm: ${name}`);
       if (typeof nativeAesGcm !== 'function') throw new Error('Native AES-GCM unavailable');
@@ -5645,7 +5689,122 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         }
       }
       if (opts.killSignal !== undefined) validateCpSignalName(opts.killSignal);
+      if (opts.uid !== undefined) {
+        if (typeof opts.uid !== 'number') {
+          throw cpErr('ERR_INVALID_ARG_TYPE', `The "options.uid" property must be of type number.${cpReceived(opts.uid)}`, TypeError);
+        }
+        if (!Number.isInteger(opts.uid) || opts.uid < -2147483648 || opts.uid > 4294967295) {
+          throw cpErr('ERR_OUT_OF_RANGE', 'The value of "options.uid" is out of range.', RangeError);
+        }
+      }
+      if (opts.gid !== undefined) {
+        if (typeof opts.gid !== 'number') {
+          throw cpErr('ERR_INVALID_ARG_TYPE', `The "options.gid" property must be of type number.${cpReceived(opts.gid)}`, TypeError);
+        }
+        if (!Number.isInteger(opts.gid) || opts.gid < -2147483648 || opts.gid > 4294967295) {
+          throw cpErr('ERR_OUT_OF_RANGE', 'The value of "options.gid" is out of range.', RangeError);
+        }
+      }
+      for (const boolKey of ['detached', 'windowsHide', 'windowsVerbatimArguments']) {
+        if (opts[boolKey] !== undefined && typeof opts[boolKey] !== 'boolean') {
+          throw cpErr('ERR_INVALID_ARG_TYPE', `The "options.${boolKey}" property must be of type boolean.${cpReceived(opts[boolKey])}`, TypeError);
+        }
+      }
+      if (opts.argv0 !== undefined) {
+        if (typeof opts.argv0 !== 'string') {
+          throw cpErr('ERR_INVALID_ARG_TYPE', `The "options.argv0" property must be of type string.${cpReceived(opts.argv0)}`, TypeError);
+        }
+        validateNoNullBytes(opts.argv0, 'options.argv0');
+      }
+      if (opts.serialization !== undefined && opts.serialization !== 'json' && opts.serialization !== 'advanced') {
+        throw cpErr('ERR_INVALID_ARG_VALUE', `The property 'options.serialization' must be 'json' or 'advanced'. Received ${JSON.stringify(opts.serialization)}`, TypeError);
+      }
       validateAbortSignal(opts.signal);
+    }
+
+    function normalizeCpStdio(stdio) {
+      const validStrings = new Set(['pipe', 'overlapped', 'ignore', 'inherit']);
+      if (stdio === undefined || stdio === null) return ['pipe', 'pipe', 'pipe'];
+      if (typeof stdio === 'string') {
+        if (!validStrings.has(stdio)) {
+          throw cpErr('ERR_INVALID_ARG_VALUE', `The argument 'stdio' is invalid. Received '${stdio}'`, TypeError);
+        }
+        return [stdio, stdio, stdio];
+      }
+      if (!Array.isArray(stdio)) {
+        throw cpErr('ERR_INVALID_ARG_TYPE', `The "stdio" argument must be an instance of Array or of type string.${cpReceived(stdio)}`, TypeError);
+      }
+      const len = Math.max(3, stdio.length);
+      const out = new Array(len);
+      for (let i = 0; i < len; i++) {
+        const s = i < stdio.length ? stdio[i] : undefined;
+        if (s === undefined || s === null) {
+          out[i] = i < 3 ? 'pipe' : 'ignore';
+        } else if (typeof s === 'string') {
+          if (s === 'ipc' || validStrings.has(s)) out[i] = s;
+          else throw cpErr('ERR_INVALID_ARG_VALUE', `The argument 'stdio[${i}]' is invalid. Received '${s}'`, TypeError);
+        } else if (typeof s === 'number') {
+          if (!Number.isInteger(s) || s < 0) {
+            throw cpErr('ERR_OUT_OF_RANGE', `The value of "stdio[${i}]" is out of range.`, RangeError);
+          }
+          out[i] = s;
+        } else if (typeof s === 'object') {
+          out[i] = s;
+        } else {
+          throw cpErr('ERR_INVALID_ARG_TYPE', `The "stdio[${i}]" argument is invalid.${cpReceived(s)}`, TypeError);
+        }
+      }
+      return out;
+    }
+
+    function makeCpReadableStream() {
+      const streamMod = builtins && builtins.stream;
+      if (streamMod && typeof streamMod.Readable === 'function') {
+        const r = new streamMod.Readable({ read() {} });
+        return r;
+      }
+      const s = new EventEmitterBase();
+      s._enc = null;
+      s.setEncoding = enc => { s._enc = enc; return s; };
+      s.resume = () => s;
+      s.pause = () => s;
+      s.destroy = () => s;
+      s.push = (chunk) => {
+        if (chunk === null) { s.emit('end'); s.emit('close'); }
+        else if (chunk.length > 0) s.emit('data', s._enc ? Buffer.from(chunk).toString(s._enc) : chunk);
+        return true;
+      };
+      return s;
+    }
+
+    function makeCpWritableStream(stdinChunks) {
+      const streamMod = builtins && builtins.stream;
+      if (streamMod && typeof streamMod.Writable === 'function') {
+        return new streamMod.Writable({
+          write(chunk, enc, cb) {
+            if (chunk !== undefined && chunk !== null) {
+              stdinChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), typeof enc === 'string' && enc !== 'buffer' ? enc : 'utf8'));
+            }
+            cb();
+          },
+        });
+      }
+      return {
+        write(chunk, enc) {
+          if (chunk !== undefined && chunk !== null) {
+            stdinChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), typeof enc === 'string' ? enc : 'utf8'));
+          }
+          return true;
+        },
+        end(chunk, enc, cb) {
+          if (typeof chunk === 'function') { cb = chunk; chunk = undefined; }
+          else if (typeof enc === 'function') { cb = enc; enc = undefined; }
+          if (chunk !== undefined && chunk !== null) this.write(chunk, enc);
+          if (typeof cb === 'function') queueMicrotask(cb);
+          return this;
+        },
+        destroy() {},
+      };
     }
 
     class ChildProcess extends EventEmitterBase {
@@ -5689,33 +5848,31 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           validateNoNullBytes(s, `options.args[${i}]`);
           return s;
         }) : [];
+        const stdioNorm = normalizeCpStdio(options.stdio);
         this.spawnfile = options.file;
         this.spawnargs = args.length > 0 && args[0] === options.file ? args.slice() : [options.file, ...args];
         this.pid = (globalThis.process && typeof globalThis.process.pid === 'number' ? globalThis.process.pid : 1000) + Math.floor(Math.random() * 10000) + 1;
-        const makePipe = () => {
-          const s = new EventEmitterBase();
-          s._enc = null;
-          s.setEncoding = enc => { s._enc = enc; return s; };
-          s.resume = () => s;
-          s.pause = () => s;
-          s.destroy = () => s;
-          return s;
-        };
-        if (options.stdio !== 'ignore') {
-          this.stdin = { write() { return true; }, end(c, e, cb) { if (typeof c === 'function') cb = c; else if (typeof e === 'function') cb = e; if (typeof cb === 'function') queueMicrotask(cb); return this; }, destroy() {} };
-          this.stdout = makePipe();
-          this.stderr = makePipe();
-        }
+        this.stdio = new Array(stdioNorm.length).fill(null);
+        const stdinChunks = [];
+        if (stdioNorm[0] === 'pipe' || stdioNorm[0] === 'overlapped') this.stdin = makeCpWritableStream(stdinChunks);
+        if (stdioNorm[1] === 'pipe' || stdioNorm[1] === 'overlapped') this.stdout = makeCpReadableStream();
+        if (stdioNorm[2] === 'pipe' || stdioNorm[2] === 'overlapped') this.stderr = makeCpReadableStream();
         return this;
       }
       kill(signal) {
         if (signal !== undefined) validateCpSignalName(signal);
-        this.killed = true;
+        if (this.exitCode !== null || this.signalCode !== null) return false;
+        if (signal !== 0 && signal !== '0') this.killed = true;
         return true;
       }
       ref() { return this; }
       unref() { return this; }
       disconnect() { this.connected = false; }
+      [Symbol.dispose]() {
+        if (!this.killed && this.exitCode === null && this.signalCode === null) {
+          try { this.kill(); } catch {}
+        }
+      }
       send(_msg, sendHandle, options, callback) {
         const cb = typeof sendHandle === 'function' ? sendHandle
           : (typeof options === 'function' ? options : (typeof callback === 'function' ? callback : null));
@@ -5774,37 +5931,18 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           opts = argsOrOpts;
         }
         validateCpCommonOpts(opts);
+        const stdioNorm = normalizeCpStdio(opts.stdio);
         const cp = new ChildProcess();
         cp.spawnfile = String(command);
-        cp.spawnargs = [String(command), ...args];
-        const makeOutStream = () => {
-          const s = new EventEmitterBase();
-          s._enc = null;
-          s.setEncoding = enc => { s._enc = enc; return s; };
-          s.resume = () => s;
-          s.pause = () => s;
-          s.destroy = () => s;
-          return s;
-        };
-        cp.stdout = makeOutStream();
-        cp.stderr = makeOutStream();
+        cp.spawnargs = [opts.argv0 !== undefined ? String(opts.argv0) : String(command), ...args];
+        cp.stdio = new Array(stdioNorm.length).fill(null);
         const stdinChunks = [];
-        cp.stdin = {
-          write(chunk, enc) {
-            if (chunk !== undefined && chunk !== null) {
-              stdinChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), typeof enc === 'string' ? enc : 'utf8'));
-            }
-            return true;
-          },
-          end(chunk, enc, cb) {
-            if (typeof chunk === 'function') { cb = chunk; chunk = undefined; }
-            else if (typeof enc === 'function') { cb = enc; enc = undefined; }
-            if (chunk !== undefined && chunk !== null) this.write(chunk, enc);
-            if (typeof cb === 'function') queueMicrotask(cb);
-            return this;
-          },
-          destroy() {},
-        };
+        if (stdioNorm[0] === 'pipe' || stdioNorm[0] === 'overlapped') cp.stdin = makeCpWritableStream(stdinChunks);
+        if (stdioNorm[1] === 'pipe' || stdioNorm[1] === 'overlapped') cp.stdout = makeCpReadableStream();
+        if (stdioNorm[2] === 'pipe' || stdioNorm[2] === 'overlapped') cp.stderr = makeCpReadableStream();
+        for (let i = 3; i < stdioNorm.length; i++) {
+          if (stdioNorm[i] === 'pipe' || stdioNorm[i] === 'overlapped') cp.stdio[i] = makeCpReadableStream();
+        }
         const resolvedCwd = (opts.cwd !== undefined && opts.cwd !== null && opts.cwd !== '')
           ? ((typeof opts.cwd === 'object' && opts.cwd instanceof URL) ? urlApi.fileURLToPath(opts.cwd) : String(opts.cwd))
           : undefined;
@@ -5877,14 +6015,14 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
                 const sig = res.signal || opts.killSignal || 'SIGTERM';
                 cp.signalCode = sig;
                 cp.exitCode = null;
-                if (res.stdout && res.stdout.length > 0) {
-                  cp.stdout.emit('data', cp.stdout._enc ? res.stdout.toString(cp.stdout._enc) : res.stdout);
+                if (cp.stdout) {
+                  if (res.stdout && res.stdout.length > 0) cp.stdout.push(res.stdout);
+                  cp.stdout.push(null);
                 }
-                cp.stdout.emit('end');
-                if (res.stderr && res.stderr.length > 0) {
-                  cp.stderr.emit('data', cp.stderr._enc ? res.stderr.toString(cp.stderr._enc) : res.stderr);
+                if (cp.stderr) {
+                  if (res.stderr && res.stderr.length > 0) cp.stderr.push(res.stderr);
+                  cp.stderr.push(null);
                 }
-                cp.stderr.emit('end');
                 cp.emit('exit', null, sig);
                 cp.emit('close', null, sig);
                 return;
@@ -5895,16 +6033,15 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
               cp.emit('close', -1, null);
               return;
             }
-            if (res.stdout && res.stdout.length > 0) {
-              const chunk = cp.stdout._enc ? res.stdout.toString(cp.stdout._enc) : res.stdout;
-              cp.stdout.emit('data', chunk);
+            cp.emit('spawn');
+            if (cp.stdout) {
+              if (res.stdout && res.stdout.length > 0) cp.stdout.push(res.stdout);
+              cp.stdout.push(null);
             }
-            cp.stdout.emit('end');
-            if (res.stderr && res.stderr.length > 0) {
-              const chunk = cp.stderr._enc ? res.stderr.toString(cp.stderr._enc) : res.stderr;
-              cp.stderr.emit('data', chunk);
+            if (cp.stderr) {
+              if (res.stderr && res.stderr.length > 0) cp.stderr.push(res.stderr);
+              cp.stderr.push(null);
             }
-            cp.stderr.emit('end');
             cp.emit('exit', res.status, res.signal);
             cp.emit('close', res.status, res.signal);
           } catch (err) {
@@ -5935,8 +6072,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         });
         const cp = childProcess.spawn(file, args, spawnOpts);
         const outChunks = [], errChunks = [];
-        cp.stdout.on('data', c => outChunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
-        cp.stderr.on('data', c => errChunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+        if (cp.stdout) cp.stdout.on('data', c => outChunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+        if (cp.stderr) cp.stderr.on('data', c => errChunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
         let settled = false;
         cp.on('error', err => {
           if (settled) return;
@@ -6061,6 +6198,17 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         if (o.execPath !== undefined) {
           if (typeof o.execPath !== 'string') throw cpErr('ERR_INVALID_ARG_TYPE', `The "options.execPath" property must be of type string.${cpReceived(o.execPath)}`, TypeError);
           validateNoNullBytes(o.execPath, 'options.execPath');
+        }
+        if (o.execArgv !== undefined && !Array.isArray(o.execArgv)) {
+          throw cpErr('ERR_INVALID_ARG_TYPE', `The "options.execArgv" property must be of type Array.${cpReceived(o.execArgv)}`, TypeError);
+        }
+        if (o.silent !== undefined && typeof o.silent !== 'boolean') {
+          throw cpErr('ERR_INVALID_ARG_TYPE', `The "options.silent" property must be of type boolean.${cpReceived(o.silent)}`, TypeError);
+        }
+        if (o.stdio === undefined) {
+          o.stdio = o.silent ? ['pipe', 'pipe', 'pipe', 'ipc'] : ['inherit', 'inherit', 'inherit', 'ipc'];
+        } else if (Array.isArray(o.stdio) && !o.stdio.includes('ipc')) {
+          throw cpErr('ERR_CHILD_PROCESS_IPC_REQUIRED', 'Forked processes must have an IPC channel');
         }
         const execArgv = Array.isArray(o.execArgv) ? o.execArgv.map((v, i) => {
           const s = String(v);

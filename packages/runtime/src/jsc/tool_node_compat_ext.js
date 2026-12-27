@@ -11657,61 +11657,225 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
   }
 
-  // Support Writable stream / fd descriptors in child_process.spawnSync stdio
+  // Full Node.js compatibility wrapper for child_process.{spawnSync, execFileSync, execSync} in test_mode:
+  // PATH resolution, URL cwd, all Buffer encodings, shell option, array/stream/ignore stdio, maxBuffer clamping,
+  // and stripping of auxiliary Node options before calling Home's bounded native tool_exec.js backend.
   if (builtins.child_process && typeof builtins.child_process.spawnSync === 'function') {
-    const origSpawnSync = builtins.child_process.spawnSync;
-    builtins.child_process.spawnSync = function spawnSync(command, args, options) {
+    const cpMod = builtins.child_process;
+    const origSpawnSync = cpMod.spawnSync.bind(cpMod);
+    const origExecFileSync = typeof cpMod.execFileSync === 'function' ? cpMod.execFileSync.bind(cpMod) : null;
+    const origExecSync = typeof cpMod.execSync === 'function' ? cpMod.execSync.bind(cpMod) : null;
+
+    const resolveCommandOnPath = (cmd, envObj, cwdStr) => {
+      if (typeof cmd !== 'string' || cmd.length === 0) return cmd;
+      if (cmd.startsWith('/')) return cmd;
+      const fsMod = builtins.fs;
+      const pathMod = builtins.path;
+      if (!fsMod || !pathMod) return cmd;
+      if (cmd.includes('/')) {
+        const base = cwdStr || (globalThis.process && typeof globalThis.process.cwd === 'function' ? globalThis.process.cwd() : '/');
+        const resolved = pathMod.resolve(base, cmd);
+        return resolved;
+      }
+      const pathEnv = (envObj && (envObj.PATH || envObj.Path)) || (globalThis.process && globalThis.process.env && globalThis.process.env.PATH) || '/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin';
+      const dirs = String(pathEnv).split(':');
+      for (let i = 0; i < dirs.length; i++) {
+        const dir = dirs[i];
+        if (!dir) continue;
+        const full = pathMod.join(dir, cmd);
+        try {
+          const st = fsMod.statSync(full);
+          if (st && typeof st.isFile === 'function' && st.isFile() && ((st.mode & 0o111) !== 0 || st.mode === 0)) {
+            return full;
+          }
+        } catch {}
+      }
+      return cmd;
+    };
+
+    const normalizeSyncOptions = (command, args, opts) => {
+      const o = opts && typeof opts === 'object' ? Object.assign({}, opts) : {};
+      let cwdStr;
+      if (o.cwd !== undefined && o.cwd !== null) {
+        if (typeof o.cwd === 'object' && o.cwd instanceof URL && builtins.url && typeof builtins.url.fileURLToPath === 'function') {
+          cwdStr = builtins.url.fileURLToPath(o.cwd);
+        } else if (typeof o.cwd === 'string') {
+          cwdStr = o.cwd;
+        } else {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.cwd" property must be of type string or an instance of URL.', TypeError);
+        }
+      }
+      const origEnc = o.encoding;
+      let targetEnc = null;
+      if (origEnc !== undefined && origEnc !== null && origEnc !== 'buffer') {
+        if (typeof origEnc !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.encoding" property must be of type string.', TypeError);
+        }
+        const lower = origEnc.toLowerCase();
+        if (lower !== 'utf8' && lower !== 'utf-8') {
+          if (!Buffer.isEncoding(origEnc)) {
+            throw nodeErr('ERR_UNKNOWN_ENCODING', `Unknown encoding: ${origEnc}`, TypeError);
+          }
+          targetEnc = origEnc;
+        }
+      }
+      let effCmd = command;
+      let effArgs = Array.isArray(args) ? args.map((a) => String(a)) : [];
+      if (o.shell) {
+        const shellPath = typeof o.shell === 'string' ? resolveCommandOnPath(o.shell, o.env, cwdStr) : '/bin/sh';
+        const cmdLine = effArgs.length > 0 ? `${effCmd} ${effArgs.join(' ')}` : String(effCmd);
+        effCmd = shellPath;
+        effArgs = ['-c', cmdLine];
+      } else if (typeof effCmd === 'string' && !effCmd.startsWith('/')) {
+        const resolved = resolveCommandOnPath(effCmd, o.env, cwdStr);
+        if (resolved.startsWith('/')) effCmd = resolved;
+      }
+      let stdoutTarget = null;
+      let stderrTarget = null;
+      let ignoreStdout = false;
+      let ignoreStderr = false;
+      let callStdio = o.stdio;
+      if (callStdio === 'ignore') {
+        ignoreStdout = true;
+        ignoreStderr = true;
+        callStdio = 'pipe';
+      } else if (Array.isArray(callStdio)) {
+        if (callStdio[1] === 'ignore' || callStdio[1] === 'inherit') ignoreStdout = true;
+        else if (callStdio[1] && typeof callStdio[1] === 'object' && typeof callStdio[1].write === 'function') stdoutTarget = callStdio[1];
+        if (callStdio[2] === 'ignore' || callStdio[2] === 'inherit') ignoreStderr = true;
+        else if (callStdio[2] && typeof callStdio[2] === 'object' && typeof callStdio[2].write === 'function') stderrTarget = callStdio[2];
+        callStdio = 'pipe';
+      }
+      const safeOpts = {};
+      if (callStdio !== undefined) safeOpts.stdio = callStdio;
+      if (cwdStr !== undefined) safeOpts.cwd = cwdStr;
+      if (o.env !== undefined) safeOpts.env = o.env;
+      if (o.input !== undefined) safeOpts.input = o.input;
+      if (o.windowsHide !== undefined) safeOpts.windowsHide = o.windowsHide;
+      if (o.timeout !== undefined) safeOpts.timeout = o.timeout;
+      if (o.killSignal !== undefined) safeOpts.killSignal = o.killSignal;
+      if (o.maxBuffer !== undefined) {
+        if (typeof o.maxBuffer !== 'number' || Number.isNaN(o.maxBuffer) || o.maxBuffer < 0) {
+          throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "options.maxBuffer" is out of range.', RangeError);
+        }
+        safeOpts.maxBuffer = Math.min(32 * 1024 * 1024, Number.isFinite(o.maxBuffer) ? Math.trunc(o.maxBuffer) : 32 * 1024 * 1024);
+      }
+      safeOpts.encoding = targetEnc ? 'buffer' : (origEnc !== undefined ? origEnc : undefined);
+      return { effCmd, effArgs, safeOpts, targetEnc, stdoutTarget, stderrTarget, ignoreStdout, ignoreStderr, origEnc };
+    };
+
+    const decodeSyncBuf = (val, targetEnc) => {
+      if (val === null || val === undefined || !targetEnc) return val;
+      return Buffer.isBuffer(val) ? val.toString(targetEnc) : Buffer.from(val).toString(targetEnc);
+    };
+
+    cpMod.spawnSync = function spawnSync(command, args, options) {
       let effArgs = args;
       let effOpts = options;
       if (effArgs !== undefined && effArgs !== null && !Array.isArray(effArgs) && typeof effArgs === 'object') {
         effOpts = effArgs;
         effArgs = undefined;
       }
-      if (effOpts && typeof effOpts === 'object') {
+      if (typeof command === 'string' && command.length > 0 && effOpts && typeof effOpts === 'object') {
         const isExecStdin = command === globalThis.process.execPath && (!effArgs || effArgs.length === 0) && typeof effOpts.input === 'string';
-        const hasStreamStdio = Array.isArray(effOpts.stdio) && (
-          (effOpts.stdio[1] && typeof effOpts.stdio[1] === 'object' && typeof effOpts.stdio[1].write === 'function') ||
-          (effOpts.stdio[2] && typeof effOpts.stdio[2] === 'object' && typeof effOpts.stdio[2].write === 'function')
-        );
-        if (isExecStdin || hasStreamStdio) {
-          const callArgs = isExecStdin ? ['eval', effOpts.input] : (effArgs || []);
-          let callOpts = effOpts;
-          let stdoutTarget = null;
-          let stderrTarget = null;
-          if (hasStreamStdio) {
-            const patchedStdio = effOpts.stdio.slice();
-            if (effOpts.stdio[1] && typeof effOpts.stdio[1] === 'object' && typeof effOpts.stdio[1].write === 'function') {
-              stdoutTarget = effOpts.stdio[1];
-              patchedStdio[1] = 'pipe';
-            }
-            if (effOpts.stdio[2] && typeof effOpts.stdio[2] === 'object' && typeof effOpts.stdio[2].write === 'function') {
-              stderrTarget = effOpts.stdio[2];
-              patchedStdio[2] = 'pipe';
-            }
-            callOpts = Object.assign({}, effOpts, { stdio: patchedStdio });
-          }
-          const res = origSpawnSync.call(this, command, callArgs, callOpts);
-          if (stdoutTarget && res && res.stdout && res.stdout.length > 0) {
-            if (typeof stdoutTarget.fd === 'number' && builtins.fs && typeof builtins.fs.writeSync === 'function') {
-              builtins.fs.writeSync(stdoutTarget.fd, res.stdout);
+        const prep = normalizeSyncOptions(command, isExecStdin ? ['eval', effOpts.input] : effArgs, effOpts);
+        if (typeof prep.effCmd === 'string' && !prep.effCmd.startsWith('/')) {
+          const enoent = new Error(`spawnSync ${command} ENOENT`);
+          enoent.errno = -2;
+          enoent.code = 'ENOENT';
+          enoent.syscall = `spawnSync ${command}`;
+          enoent.path = command;
+          enoent.spawnargs = prep.effArgs;
+          return { pid: 0, output: [null, null, null], stdout: null, stderr: null, status: null, signal: null, error: enoent };
+        }
+        const res = origSpawnSync(prep.effCmd, prep.effArgs, prep.safeOpts);
+        if (res && typeof res === 'object') {
+          if (prep.stdoutTarget && res.stdout && res.stdout.length > 0) {
+            if (typeof prep.stdoutTarget.fd === 'number' && builtins.fs && typeof builtins.fs.writeSync === 'function') {
+              builtins.fs.writeSync(prep.stdoutTarget.fd, res.stdout);
             } else {
-              stdoutTarget.write(res.stdout);
+              prep.stdoutTarget.write(res.stdout);
             }
             res.stdout = null;
+          } else if (prep.ignoreStdout) {
+            res.stdout = null;
+          } else if (prep.targetEnc) {
+            res.stdout = decodeSyncBuf(res.stdout, prep.targetEnc);
           }
-          if (stderrTarget && res && res.stderr && res.stderr.length > 0) {
-            if (typeof stderrTarget.fd === 'number' && builtins.fs && typeof builtins.fs.writeSync === 'function') {
-              builtins.fs.writeSync(stderrTarget.fd, res.stderr);
+          if (prep.stderrTarget && res.stderr && res.stderr.length > 0) {
+            if (typeof prep.stderrTarget.fd === 'number' && builtins.fs && typeof builtins.fs.writeSync === 'function') {
+              builtins.fs.writeSync(prep.stderrTarget.fd, res.stderr);
             } else {
-              stderrTarget.write(res.stderr);
+              prep.stderrTarget.write(res.stderr);
             }
             res.stderr = null;
+          } else if (prep.ignoreStderr) {
+            res.stderr = null;
+          } else if (prep.targetEnc) {
+            res.stderr = decodeSyncBuf(res.stderr, prep.targetEnc);
           }
-          return res;
+          res.output = [null, res.stdout, res.stderr];
         }
+        return res;
       }
-      return origSpawnSync.apply(this, arguments);
+      if (typeof command === 'string' && command.length > 0 && !command.startsWith('/')) {
+        const resolved = resolveCommandOnPath(command, undefined, undefined);
+        if (resolved.startsWith('/')) return origSpawnSync(resolved, effArgs || [], {});
+        const enoent = new Error(`spawnSync ${command} ENOENT`);
+        enoent.errno = -2;
+        enoent.code = 'ENOENT';
+        enoent.syscall = `spawnSync ${command}`;
+        enoent.path = command;
+        enoent.spawnargs = Array.isArray(effArgs) ? effArgs : [];
+        return { pid: 0, output: [null, null, null], stdout: null, stderr: null, status: null, signal: null, error: enoent };
+      }
+      return origSpawnSync.apply(cpMod, arguments);
     };
+
+    if (origExecFileSync) {
+      cpMod.execFileSync = function execFileSync(command, args, options) {
+        let effArgs = args;
+        let effOpts = options;
+        if (effArgs !== undefined && effArgs !== null && !Array.isArray(effArgs) && typeof effArgs === 'object') {
+          effOpts = effArgs;
+          effArgs = undefined;
+        }
+        if (typeof command === 'string' && command.length > 0) {
+          const prep = normalizeSyncOptions(command, effArgs, effOpts || {});
+          if (typeof prep.effCmd === 'string' && !prep.effCmd.startsWith('/')) {
+            const enoent = new Error(`spawnSync ${command} ENOENT`);
+            enoent.errno = -2;
+            enoent.code = 'ENOENT';
+            enoent.syscall = `spawnSync ${command}`;
+            enoent.path = command;
+            enoent.spawnargs = prep.effArgs;
+            throw enoent;
+          }
+          const out = origExecFileSync(prep.effCmd, prep.effArgs, prep.safeOpts);
+          if (prep.ignoreStdout) return null;
+          return prep.targetEnc ? decodeSyncBuf(out, prep.targetEnc) : out;
+        }
+        return origExecFileSync.apply(cpMod, arguments);
+      };
+    }
+
+    if (origExecSync) {
+      cpMod.execSync = function execSync(command, options) {
+        if (typeof command === 'string' && options && typeof options === 'object') {
+          const shellBin = typeof options.shell === 'string'
+            ? resolveCommandOnPath(options.shell, options.env, typeof options.cwd === 'string' ? options.cwd : undefined)
+            : '/bin/sh';
+          const noShellOpts = Object.assign({}, options);
+          delete noShellOpts.shell;
+          const prep = normalizeSyncOptions(shellBin, ['-c', command], noShellOpts);
+          const callOpts = Object.assign({}, prep.safeOpts, { shell: shellBin });
+          const out = origExecSync(command, callOpts);
+          if (prep.ignoreStdout) return null;
+          return prep.targetEnc ? decodeSyncBuf(out, prep.targetEnc) : out;
+        }
+        return origExecSync.apply(cpMod, arguments);
+      };
+    }
   }
 
   // ---- 22. Batch 22: Full Node path.win32/posix, util.MIMEType/MIMEParams, util.aborted/promisify, bun:internal-for-testing ----
