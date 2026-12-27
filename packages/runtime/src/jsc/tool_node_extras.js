@@ -5496,32 +5496,45 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         argError('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${cryptoRecv(options)}`);
       }
       const opts = options || {};
-      if (opts.N !== undefined && opts.cost !== undefined) {
+      const optN = opts.N;
+      const optCost = opts.cost;
+      const optR = opts.r;
+      const optBlockSize = opts.blockSize;
+      const optP = opts.p;
+      const optParallelization = opts.parallelization;
+      const optMaxmem = opts.maxmem;
+      if (optN !== undefined && optCost !== undefined) {
         argError('ERR_INCOMPATIBLE_OPTION_PAIR', 'Option "N" cannot be used in combination with option "cost"');
       }
-      if (opts.r !== undefined && opts.blockSize !== undefined) {
+      if (optR !== undefined && optBlockSize !== undefined) {
         argError('ERR_INCOMPATIBLE_OPTION_PAIR', 'Option "r" cannot be used in combination with option "blockSize"');
       }
-      if (opts.p !== undefined && opts.parallelization !== undefined) {
+      if (optP !== undefined && optParallelization !== undefined) {
         argError('ERR_INCOMPATIBLE_OPTION_PAIR', 'Option "p" cannot be used in combination with option "parallelization"');
       }
       const checkOptNum = (val, name, def) => {
         if (val === undefined) return def;
         if (typeof val !== 'number') argError('ERR_INVALID_ARG_TYPE', `The "options.${name}" property must be of type number.${cryptoRecv(val)}`);
-        if (!Number.isInteger(val) || val < 0) argError('ERR_OUT_OF_RANGE', `The value of "options.${name}" is out of range. Received ${val}`, true);
+        if (!Number.isSafeInteger(val) || val < 0) argError('ERR_OUT_OF_RANGE', `The value of "options.${name}" is out of range. Received ${val}`, true);
         return val;
       };
-      const N = checkOptNum(opts.N !== undefined ? opts.N : opts.cost, opts.N !== undefined ? 'N' : 'cost', 16384);
-      const r = checkOptNum(opts.r !== undefined ? opts.r : opts.blockSize, opts.r !== undefined ? 'r' : 'blockSize', 8);
-      const p = checkOptNum(opts.p !== undefined ? opts.p : opts.parallelization, opts.p !== undefined ? 'p' : 'parallelization', 1);
-      const maxmem = checkOptNum(opts.maxmem, 'maxmem', 32 * 1024 * 1024);
-      if (N < 2 || (N & (N - 1)) !== 0 || r < 1 || p < 1) {
-        argError('ERR_CRYPTO_INVALID_SCRYPT_PARAMS', 'Invalid scrypt params', true);
-      }
-      if (128 * N * r > maxmem) {
-        const err = new Error('Memory limit exceeded');
+      const N = checkOptNum(optN !== undefined ? optN : optCost, optN !== undefined ? 'N' : 'cost', 16384);
+      const r = checkOptNum(optR !== undefined ? optR : optBlockSize, optR !== undefined ? 'r' : 'blockSize', 8);
+      const p = checkOptNum(optP !== undefined ? optP : optParallelization, optP !== undefined ? 'p' : 'parallelization', 1);
+      const maxmem = checkOptNum(optMaxmem, 'maxmem', 32 * 1024 * 1024);
+      const invalidScrypt = () => {
+        const err = new Error('Invalid scrypt params');
         err.code = 'ERR_CRYPTO_INVALID_SCRYPT_PARAMS';
         throw err;
+      };
+      if (N < 2 || (N & (N - 1)) !== 0 || r < 1 || p < 1) {
+        invalidScrypt();
+      }
+      if (r * p > 0x3fffffff || (r < 2 && N >= (2 ** (r * 16)))) {
+        invalidScrypt();
+      }
+      if (128 * N * r > maxmem) {
+        invalidScrypt();
       }
       return { pwBytes, saltBytes, klen: keylen, N, r, p, maxmem };
     }
@@ -5536,8 +5549,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
 
     cryptoApi.scrypt = function scrypt(password, salt, keylen, options, callback) {
       if (typeof options === 'function') { callback = options; options = {}; }
-      if (typeof callback !== 'function') argError('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function');
       const { pwBytes, saltBytes, klen, N, r, p, maxmem } = validateScryptArgs(password, salt, keylen, options);
+      if (typeof callback !== 'function') argError('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function.${cryptoRecv(callback)}`);
       queueMicrotask(() => {
         try {
           if (klen === 0) { callback(null, Buffer.alloc(0)); return; }

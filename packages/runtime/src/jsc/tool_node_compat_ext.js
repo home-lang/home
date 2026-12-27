@@ -3914,6 +3914,55 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
       }, origTruncSync0);
     }
+    if (typeof fs.truncate === 'function') {
+      const origTrunc0 = fs.truncate;
+      fs.truncate = preserveProps(function truncate(p, lenOrCb, maybeCb) {
+        const cb = typeof lenOrCb === 'function' ? lenOrCb : maybeCb;
+        const len = typeof lenOrCb === 'function' ? undefined : lenOrCb;
+        if (typeof cb !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function.${fsRecv(cb)}`, TypeError);
+        }
+        const resolved = typeof p === 'number' ? p : toPath(p);
+        const validLen = validateTruncateLen(len);
+        queueMicrotask(() => {
+          try { fs.truncateSync(resolved, validLen); cb(null); }
+          catch (e) { cb(e); }
+        });
+      }, origTrunc0);
+    }
+    if (typeof fs.futimesSync === 'function') {
+      const origFutimesSync = fs.futimesSync;
+      fs.futimesSync = preserveProps(function futimesSync(fd, atime, mtime) {
+        validateFsFd(fd);
+        return origFutimesSync.call(this, fd, atime, mtime);
+      }, origFutimesSync);
+    }
+    if (typeof fs.futimes === 'function') {
+      const origFutimes = fs.futimes;
+      fs.futimes = preserveProps(function futimes(fd, atime, mtime, cb) {
+        validateFsFd(fd);
+        if (typeof cb !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function.${fsRecv(cb)}`, TypeError);
+        }
+        return origFutimes.call(this, fd, atime, mtime, cb);
+      }, origFutimes);
+    }
+    if (typeof fs.lutimesSync === 'function') {
+      const origLutimesSync = fs.lutimesSync;
+      fs.lutimesSync = preserveProps(function lutimesSync(p, atime, mtime) {
+        return origLutimesSync.call(this, toPath(p), atime, mtime);
+      }, origLutimesSync);
+    }
+    if (typeof fs.lutimes === 'function') {
+      const origLutimes = fs.lutimes;
+      fs.lutimes = preserveProps(function lutimes(p, atime, mtime, cb) {
+        const resolved = toPath(p);
+        if (typeof cb !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function.${fsRecv(cb)}`, TypeError);
+        }
+        return origLutimes.call(this, resolved, atime, mtime, cb);
+      }, origLutimes);
+    }
     for (const name of ['renameSync', 'symlinkSync', 'linkSync', 'cpSync', 'rename', 'symlink', 'link']) {
       if (typeof fs[name] === 'function') {
         const orig = fs[name];
