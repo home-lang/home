@@ -27517,5 +27517,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     };
   }
 
+  // ---- Wave F101: WHATWG URL.parse(input, base) ----
+  if (typeof globalThis.URL === 'function' && typeof globalThis.URL.parse !== 'function') {
+    globalThis.URL.parse = function parse(input, base) {
+      if (arguments.length === 0) {
+        throw nodeErr('ERR_MISSING_ARGS', 'The "input" argument must be specified', TypeError);
+      }
+      try {
+        return arguments.length >= 2 && base !== undefined ? new globalThis.URL(input, base) : new globalThis.URL(input);
+      } catch {
+        return null;
+      }
+    };
+    if (builtins.url && builtins.url.URL && typeof builtins.url.URL.parse !== 'function') {
+      builtins.url.URL.parse = globalThis.URL.parse;
+    }
+  }
+
   // Done.
 };

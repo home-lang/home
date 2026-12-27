@@ -1634,21 +1634,39 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     return proto + slashes + auth + host + pathname + search + hash;
   };
   urlApi.resolve = function resolveUrl(from, to) {
+    if (typeof from !== 'string') argError('ERR_INVALID_ARG_TYPE', 'The "from" argument must be of type string.');
+    if (typeof to !== 'string') argError('ERR_INVALID_ARG_TYPE', 'The "to" argument must be of type string.');
     const URLCtor = urlApi.URL || globalThis.URL;
-    return new URLCtor(to, from).href;
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(from)) {
+      return new URLCtor(to, from).href;
+    }
+    const SENTINEL = 'http://__home_rel_resolve__.invalid';
+    const base = from.startsWith('/') ? `${SENTINEL}${from}` : `${SENTINEL}/${from}`;
+    const resolved = new URLCtor(to, base).href;
+    if (resolved.startsWith(SENTINEL)) {
+      const rel = resolved.slice(SENTINEL.length);
+      return from.startsWith('/') ? rel : (rel.startsWith('/') ? rel.slice(1) : rel);
+    }
+    return resolved;
   };
   urlApi.urlToHttpOptions = function urlToHttpOptions(u) {
     const opts = {
       protocol: u.protocol,
-      hostname: u.hostname && u.hostname.startsWith('[') ? u.hostname.slice(1, -1) : u.hostname,
+      hostname: typeof u.hostname === 'string' && u.hostname.startsWith('[') ? u.hostname.slice(1, -1) : u.hostname,
       hash: u.hash,
       search: u.search,
       pathname: u.pathname,
       path: `${u.pathname || ''}${u.search || ''}`,
       href: u.href,
     };
-    if (u.port !== '') opts.port = Number(u.port);
-    if (u.username || u.password) opts.auth = `${decodeURIComponent(u.username)}:${decodeURIComponent(u.password)}`;
+    if (u.port !== '' && u.port !== undefined) opts.port = Number(u.port);
+    if (u.username || u.password) {
+      let user = u.username || '';
+      let pass = u.password || '';
+      try { user = decodeURIComponent(user); } catch {}
+      try { pass = decodeURIComponent(pass); } catch {}
+      opts.auth = `${user}:${pass}`;
+    }
     return opts;
   };
 
