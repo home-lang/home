@@ -7622,6 +7622,21 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           visited.set(v, out);
           return out;
         }
+        if (v.constructor && v.constructor.name === 'CryptoKey') {
+          const CryptoKeyCtor = globalThis.CryptoKey || v.constructor;
+          const out = Object.create(CryptoKeyCtor.prototype);
+          visited.set(v, out);
+          out.type = v.type;
+          out.extractable = Boolean(v.extractable);
+          out.algorithm = cloneNode(v.algorithm);
+          out.usages = Array.isArray(v.usages) ? v.usages.slice() : [];
+          for (const k of ['_raw', '_ec', '_ecdh', '_rsa', '_ed25519Raw', '_ed25519Pub', '_x25519Raw', '_x25519Pub', '_x448Raw', '_x448Pub']) {
+            if (Object.prototype.hasOwnProperty.call(v, k)) {
+              Object.defineProperty(out, k, { value: cloneNode(v[k]), enumerable: false, configurable: true, writable: false });
+            }
+          }
+          return out;
+        }
         const out = {};
         visited.set(v, out);
         for (const k of Object.keys(v)) {
@@ -14012,7 +14027,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         signal: opts.signal,
       });
       if (handleObj && typeof handleObj.on === 'function') {
+        let handleReleased = false;
+        const releaseHandle = () => {
+          if (handleReleased) return;
+          handleReleased = true;
+          if (typeof handleObj._activeOps === 'number' && handleObj._activeOps > 0) {
+            handleObj._activeOps--;
+          }
+        };
+        if (typeof handleObj._activeOps === 'number') {
+          handleObj._activeOps++;
+        } else {
+          handleObj._activeOps = 1;
+        }
+        this.once('close', releaseHandle);
         handleObj.once('close', () => {
+          releaseHandle();
           this.fd = null;
           if (!this.destroyed) this.destroy();
         });

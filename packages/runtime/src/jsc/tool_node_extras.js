@@ -3969,6 +3969,55 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     return out.buffer;
   }
 
+  function x448ScalarMult(kBytes, uBytes) {
+    const P = (1n << 448n) - (1n << 224n) - 1n;
+    const A24 = 39081n;
+    const mod = (x) => { const r = x % P; return r < 0n ? r + P : r; };
+    const modPow = (b, e) => {
+      let r = 1n, base = mod(b), exp = e;
+      while (exp > 0n) {
+        if (exp & 1n) r = (r * base) % P;
+        base = (base * base) % P;
+        exp >>= 1n;
+      }
+      return r;
+    };
+    const kArr = new Uint8Array(kBytes);
+    kArr[0] &= 252;
+    kArr[55] |= 128;
+    let k = 0n;
+    for (let i = 55; i >= 0; i--) k = (k << 8n) | BigInt(kArr[i]);
+    let u = 0n;
+    for (let i = 55; i >= 0; i--) u = (u << 8n) | BigInt(uBytes[i]);
+    u %= P;
+    let x1 = u, x2 = 1n, z2 = 0n, x3 = u, z3 = 1n, swap = 0n;
+    for (let t = 447; t >= 0; t--) {
+      const kt = (k >> BigInt(t)) & 1n;
+      swap ^= kt;
+      if (swap) { let tmp = x2; x2 = x3; x3 = tmp; tmp = z2; z2 = z3; z3 = tmp; }
+      swap = kt;
+      const A = mod(x2 + z2);
+      const AA = (A * A) % P;
+      const B = mod(x2 - z2);
+      const BB = (B * B) % P;
+      const E = mod(AA - BB);
+      const C = mod(x3 + z3);
+      const D = mod(x3 - z3);
+      const DA = (D * A) % P;
+      const CB = (C * B) % P;
+      x3 = mod(DA + CB); x3 = (x3 * x3) % P;
+      z3 = mod(DA - CB); z3 = (x1 * ((z3 * z3) % P)) % P;
+      x2 = (AA * BB) % P;
+      z2 = (E * mod(AA + ((A24 * E) % P))) % P;
+    }
+    if (swap) { let tmp = x2; x2 = x3; x3 = tmp; tmp = z2; z2 = z3; z3 = tmp; }
+    const res = (x2 * modPow(z2, P - 2n)) % P;
+    const out = new Uint8Array(56);
+    let v = res;
+    for (let i = 0; i < 56; i++) { out[i] = Number(v & 0xffn); v >>= 8n; }
+    return out;
+  }
+
   function subtleErr(msg, name = 'OperationError') {
     if (typeof globalThis.DOMException === 'function') {
       return new globalThis.DOMException(msg, name);
@@ -4240,6 +4289,35 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         return {
           publicKey: makeCryptoKey('public', true, { name: 'X25519' }, [], { _x25519Raw: pub }),
           privateKey: makeCryptoKey('private', Boolean(extractable), { name: 'X25519' }, usages.filter(u => u === 'deriveKey' || u === 'deriveBits'), { _x25519Raw: priv, _x25519Pub: pub }),
+        };
+      }
+      if (algName === 'X448') {
+        const priv = new Uint8Array(cryptoApi.randomBytes(56));
+        const baseU = new Uint8Array(56);
+        baseU[0] = 5;
+        const pub = x448ScalarMult(priv, baseU);
+        const usages = Array.from(keyUsages || []);
+        return {
+          publicKey: makeCryptoKey('public', true, { name: 'X448' }, [], { _x448Raw: pub }),
+          privateKey: makeCryptoKey('private', Boolean(extractable), { name: 'X448' }, usages.filter(u => u === 'deriveKey' || u === 'deriveBits'), { _x448Raw: priv, _x448Pub: pub }),
+        };
+      }
+      if (algName === 'ECDH') {
+        const namedCurve = String(algObj.namedCurve || '');
+        const curveMap = { 'P-256': 'prime256v1', 'P-384': 'secp384r1', 'P-521': 'secp521r1' };
+        const nodeCurve = curveMap[namedCurve];
+        if (!nodeCurve || typeof cryptoApi.createECDH !== 'function') {
+          throw subtleErr(`Unsupported ECDH curve: ${namedCurve}`, 'NotSupportedError');
+        }
+        const ecdh = cryptoApi.createECDH(nodeCurve);
+        ecdh.generateKeys();
+        const priv = new Uint8Array(ecdh.getPrivateKey());
+        const pub = new Uint8Array(ecdh.getPublicKey());
+        const fullAlg = { name: 'ECDH', namedCurve };
+        const usages = Array.from(keyUsages || []);
+        return {
+          publicKey: makeCryptoKey('public', true, fullAlg, [], { _ecdh: { nodeCurve, namedCurve, pub } }),
+          privateKey: makeCryptoKey('private', Boolean(extractable), fullAlg, usages.filter(u => u === 'deriveKey' || u === 'deriveBits'), { _ecdh: { nodeCurve, namedCurve, priv, pub } }),
         };
       }
       if (algName === 'AES-GCM' || algName === 'AES-KW' || algName === 'AES-CBC' || algName === 'AES-CTR') {
@@ -4595,6 +4673,34 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         if (byteLen < 0 || byteLen > 32) throw subtleErr('X25519 deriveBits length must be between 0 and 256 bits', 'OperationError');
         return shared.buffer.slice(shared.byteOffset, shared.byteOffset + byteLen);
       }
+      if (name === 'X448') {
+        const peer = algorithm && algorithm.public;
+        if (!baseKey || !baseKey._x448Raw || baseKey.type !== 'private') throw subtleErr('X448 deriveBits requires a private X448 key', 'InvalidAccessError');
+        if (!peer || !peer._x448Raw || peer.type !== 'public') throw subtleErr('X448 deriveBits requires a public X448 peer key', 'InvalidAccessError');
+        const shared = x448ScalarMult(baseKey._x448Raw, peer._x448Raw);
+        if (length === null || length === undefined) {
+          return shared.buffer.slice(shared.byteOffset, shared.byteOffset + shared.byteLength);
+        }
+        const byteLen = Math.ceil(Number(length) / 8);
+        if (byteLen < 0 || byteLen > 56) throw subtleErr('X448 deriveBits length must be between 0 and 448 bits', 'OperationError');
+        return shared.buffer.slice(shared.byteOffset, shared.byteOffset + byteLen);
+      }
+      if (name === 'ECDH') {
+        const peer = algorithm && algorithm.public;
+        if (!baseKey || !baseKey._ecdh || baseKey.type !== 'private') throw subtleErr('ECDH deriveBits requires a private ECDH key', 'InvalidAccessError');
+        if (!peer || !peer._ecdh || peer.type !== 'public') throw subtleErr('ECDH deriveBits requires a public ECDH peer key', 'InvalidAccessError');
+        if (baseKey._ecdh.nodeCurve !== peer._ecdh.nodeCurve) throw subtleErr('ECDH key curves do not match', 'InvalidAccessError');
+        const ecdh = cryptoApi.createECDH(baseKey._ecdh.nodeCurve);
+        ecdh.setPrivateKey(Buffer.from(baseKey._ecdh.priv));
+        const secret = ecdh.computeSecret(Buffer.from(peer._ecdh.pub));
+        const shared = new Uint8Array(secret.buffer, secret.byteOffset, secret.byteLength);
+        if (length === null || length === undefined) {
+          return shared.buffer.slice(shared.byteOffset, shared.byteOffset + shared.byteLength);
+        }
+        const byteLen = Math.ceil(Number(length) / 8);
+        if (byteLen < 0 || byteLen > shared.byteLength) throw subtleErr(`ECDH deriveBits length out of range: ${length}`, 'OperationError');
+        return shared.buffer.slice(shared.byteOffset, shared.byteOffset + byteLen);
+      }
       if (typeof length !== 'number' || !Number.isInteger(length) || length < 0 || (length % 8) !== 0) {
         throw subtleErr(`Invalid deriveBits length: ${length}`, 'OperationError');
       }
@@ -4618,8 +4724,20 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     async deriveKey(algorithm, baseKey, derivedKeyType, extractable, keyUsages) {
       checkKeyUsage(baseKey, 'deriveKey');
       const dAlg = typeof derivedKeyType === 'string' ? { name: derivedKeyType } : { ...derivedKeyType };
-      const bitLen = Number(dAlg.length || 256);
-      const deriveKeyProxy = Object.assign({}, baseKey, { usages: ['deriveBits'] });
+      const dAlgName = String(dAlg.name || '').toUpperCase();
+      let bitLen;
+      if (dAlgName === 'PBKDF2' || dAlgName === 'HKDF') {
+        bitLen = null;
+      } else if (dAlgName === 'HMAC') {
+        const normHash = normalizeWebCryptoHash(dAlg.hash);
+        const defaultHmacBits = (normHash === 'SHA-384' || normHash === 'SHA-512') ? 1024 : 512;
+        bitLen = dAlg.length !== undefined ? Number(dAlg.length) : defaultHmacBits;
+      } else {
+        bitLen = Number(dAlg.length || 256);
+      }
+      const deriveKeyProxy = Object.create(baseKey, {
+        usages: { value: ['deriveBits'], enumerable: true, configurable: true },
+      });
       const bits = await subtleCrypto.deriveBits(algorithm, deriveKeyProxy, bitLen);
       return subtleCrypto.importKey('raw', bits, dAlg, extractable, keyUsages);
     },
