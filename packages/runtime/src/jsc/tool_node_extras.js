@@ -436,7 +436,13 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     if (message instanceof Error) throw message;
     const msg = typeof message === 'string' ? message : `Assertion failed (${operator})`;
     const Ctor = (assert && typeof assert.AssertionError === 'function') ? assert.AssertionError : AssertionError;
-    const err = new Ctor({ actual, expected, operator, message: msg, stackStartFn });
+    const opts = Object.create(null);
+    opts.actual = actual;
+    opts.expected = expected;
+    opts.operator = operator;
+    opts.message = msg;
+    opts.stackStartFn = stackStartFn;
+    const err = new Ctor(opts);
     if (typeof message !== 'string') err.generatedMessage = true;
     if (stackStartFn && typeof Error.captureStackTrace === 'function') {
       Error.captureStackTrace(err, stackStartFn);
@@ -577,20 +583,38 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   function isThenableObj(v) {
     return v !== null && typeof v === 'object' && typeof v.then === 'function' && typeof v.catch === 'function';
   }
+  function formatInvalidReturnVal(v) {
+    if (v === undefined) return 'undefined';
+    if (v === null) return 'null';
+    if (typeof v === 'function') return `function ${v.name || ''}`.trim();
+    if (typeof v === 'object') return `an instance of ${(v.constructor && v.constructor.name) || 'Object'}`;
+    return `type ${typeof v} (${String(v)})`;
+  }
   assert.rejects = async function rejects(asyncFn, error, message) {
     if (typeof error === 'string') { message = error; error = undefined; }
     validateErrorSpecArg(error);
     if (typeof asyncFn !== 'function' && !isThenableObj(asyncFn)) {
-      argError('ERR_INVALID_ARG_TYPE', `The "asyncFn" argument must be of type function or an instance of Promise. Received ${formatInvalidTypeVal(asyncFn)}`);
+      argError('ERR_INVALID_ARG_TYPE', `The "promiseFn" argument must be of type function or an instance of Promise. Received ${formatInvalidTypeVal(asyncFn)}`);
     }
-    let caught = false, thrown;
-    try {
-      const promise = typeof asyncFn === 'function' ? asyncFn() : asyncFn;
-      if (!isThenableObj(promise)) {
-        argError('ERR_INVALID_RETURN_VALUE', 'Expected instance of Promise to be returned from the "asyncFn" function.');
+    let caught = false, thrown, promise;
+    if (typeof asyncFn === 'function') {
+      try {
+        promise = asyncFn();
+      } catch (e) {
+        caught = true;
+        thrown = e;
       }
-      await promise;
-    } catch (e) { caught = true; thrown = e; }
+      if (!caught && !isThenableObj(promise)) {
+        argError('ERR_INVALID_RETURN_VALUE', `Expected instance of Promise to be returned from the "promiseFn" function but got ${formatInvalidReturnVal(promise)}.`);
+      }
+    } else {
+      promise = asyncFn;
+    }
+    if (!caught) {
+      try {
+        await promise;
+      } catch (e) { caught = true; thrown = e; }
+    }
     if (!caught) {
       const nameTag = (typeof error === 'function' && error.name) ? ` (${error.name})` : '';
       failAssert(undefined, error, 'rejects', message || `Missing expected rejection${nameTag}.`, rejects);
@@ -619,13 +643,26 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       argError('ERR_INVALID_ARG_TYPE', 'The "error" argument must be of type function or an instance of RegExp.');
     }
     if (typeof asyncFn !== 'function' && !isThenableObj(asyncFn)) {
-      argError('ERR_INVALID_ARG_TYPE', `The "asyncFn" argument must be of type function or an instance of Promise. Received ${formatInvalidTypeVal(asyncFn)}`);
+      argError('ERR_INVALID_ARG_TYPE', `The "promiseFn" argument must be of type function or an instance of Promise. Received ${formatInvalidTypeVal(asyncFn)}`);
+    }
+    let promise;
+    let syncErr;
+    let hasSyncErr = false;
+    if (typeof asyncFn === 'function') {
+      try {
+        promise = asyncFn();
+      } catch (e) {
+        hasSyncErr = true;
+        syncErr = e;
+      }
+      if (!hasSyncErr && !isThenableObj(promise)) {
+        argError('ERR_INVALID_RETURN_VALUE', `Expected instance of Promise to be returned from the "promiseFn" function but got ${formatInvalidReturnVal(promise)}.`);
+      }
+    } else {
+      promise = asyncFn;
     }
     try {
-      const promise = typeof asyncFn === 'function' ? asyncFn() : asyncFn;
-      if (!isThenableObj(promise)) {
-        argError('ERR_INVALID_RETURN_VALUE', 'Expected instance of Promise to be returned from the "asyncFn" function.');
-      }
+      if (hasSyncErr) throw syncErr;
       await promise;
     } catch (e) {
       if (error === undefined || matchesErrorSpec(e, error)) {
@@ -666,10 +703,17 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     }
   };
   assert.fail = function fail(actual, expected, message, operator) {
+    const Ctor = (assert && typeof assert.AssertionError === 'function') ? assert.AssertionError : AssertionError;
     if (arguments.length <= 1) {
       if (actual instanceof Error) throw actual;
       const msg = typeof actual === 'string' ? actual : 'Failed';
-      const err = new AssertionError({ actual: undefined, expected: undefined, operator: 'fail', message: msg });
+      const opts = Object.create(null);
+      opts.actual = undefined;
+      opts.expected = undefined;
+      opts.operator = 'fail';
+      opts.message = msg;
+      opts.stackStartFn = fail;
+      const err = new Ctor(opts);
       err.generatedMessage = typeof actual !== 'string';
       throw err;
     }
@@ -677,7 +721,13 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     const fmtVal = v => typeof v === 'string' ? `'${v}'` : inspectValue(v, {}, 0, null);
     const op = operator !== undefined ? operator : (message !== undefined ? 'fail' : '!=');
     const msg = typeof message === 'string' ? message : `${fmtVal(actual)} ${op} ${fmtVal(expected)}`;
-    const err = new AssertionError({ actual, expected, operator: op, message: msg });
+    const opts = Object.create(null);
+    opts.actual = actual;
+    opts.expected = expected;
+    opts.operator = op;
+    opts.message = msg;
+    opts.stackStartFn = fail;
+    const err = new Ctor(opts);
     err.generatedMessage = typeof message !== 'string';
     throw err;
   };
@@ -2059,12 +2109,21 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       return out;
     }
     verify() {
+      const Ctor = (assert && typeof assert.AssertionError === 'function') ? assert.AssertionError : AssertionError;
       const errors = this.report();
       if (errors.length === 1) {
-        throw new AssertionError({ message: errors[0].message, actual: errors[0].actual, expected: errors[0].expected, operator: errors[0].operator });
+        const opts = Object.create(null);
+        opts.message = errors[0].message;
+        opts.actual = errors[0].actual;
+        opts.expected = errors[0].expected;
+        opts.operator = errors[0].operator;
+        throw new Ctor(opts);
       }
       if (errors.length > 1) {
-        throw new AssertionError({ message: 'Functions were not called the expected number of times', operator: 'CallTracker' });
+        const opts = Object.create(null);
+        opts.message = 'Functions were not called the expected number of times';
+        opts.operator = 'CallTracker';
+        throw new Ctor(opts);
       }
     }
     reset(fn) {
