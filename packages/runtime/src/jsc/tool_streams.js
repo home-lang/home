@@ -437,8 +437,9 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       state.notified = false;
       if (!state.flowing) state.emittedReadable = true;
       stream.emit('readable');
-      if (life(stream).destroyed) return;
+      if (life(stream).destroyed || state.queue.length || state.endEmitted) return;
     }
+    state.readingMore = false;
     state.endEmitted = true;
     stream.emit('end');
     const writer = writers.get(stream);
@@ -481,7 +482,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       stream.emit('data', out);
     }
     if (state.eof) {
-      if (isTestMode && state.flowing === true && state.pushedCount === 0 && !state.didRead && !state.endEmitted && !state.endScheduled) {
+      if (isTestMode && state.flowing === true && !(stream instanceof Transform) && state.pushedCount === 0 && !state.didRead && !state.endEmitted && !state.endScheduled) {
         state.endScheduled = true;
         tick(function() {
           state.endScheduled = false;

@@ -2444,7 +2444,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         const authPrefix = atIdx0 !== -1 ? authority.slice(0, atIdx0 + 1) : '';
         const normTail = tail.length > 0 && !/^[/?#\\]/.test(tail) ? '/' + tail : (tail || '/');
         parseInput = `${protoLower}://${authPrefix}placeholder.invalid${normTail}`;
-      } else if (isSlashProto && (schemeMatch[2] !== '//' || rawAuthority !== authority || (tail.length > 0 && !/^[/?#\\]/.test(tail)))) {
+      } else if (isSlashProto && (schemeMatch[2] !== '//' || rawAuthority !== authority || (tail.length > 0 && (!/^[/?#\\]/.test(tail) || /[<> "`'\r\n\t{}|\\^]/.test(tail))))) {
         if (tail.length > 0 && !/^[/?#\\]/.test(tail)) stripLeadingPathSlash = true;
         const normTail = tail.length > 0 && !/^[/?#\\]/.test(tail) ? '/' + tail : tail;
         const hashIdx = normTail.indexOf('#');
@@ -2741,7 +2741,10 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           to = toRest;
         }
         if (to.startsWith('//')) return fromProto + to;
-        if (to.startsWith('#')) return from.split('#')[0] + to;
+        if (to.startsWith('#')) {
+          if (fromProto === 'file:' && fromRest.startsWith('/')) return 'file://' + fromRest.split('#')[0] + to;
+          return from.split('#')[0] + to;
+        }
         if (to.startsWith('?')) return from.split(/[?#]/)[0] + to;
         const fromPath = fromRest.split(/[?#]/)[0];
         const toHashIdx = to.indexOf('#');
@@ -2791,7 +2794,10 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           if (isSpecialSlash && !/^\/\/[^/?#]+\//.test(to)) return `${fromProto}${to}/`;
           return fromProto + to;
         }
-        if (to.startsWith('#')) return from.split('#')[0] + to;
+        if (to.startsWith('#')) {
+          if (fromProto === 'file:' && fromRest.startsWith('/')) return 'file://' + fromRest.split('#')[0] + to;
+          return from.split('#')[0] + to;
+        }
         if (to.startsWith('?')) return from.split(/[?#]/)[0] + to;
         const fromPath = fromRest.slice(2).split(/[?#]/)[0];
         const toHashIdx = to.indexOf('#');

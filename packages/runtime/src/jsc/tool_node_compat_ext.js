@@ -13017,7 +13017,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return new globalThis.WritableStream({
         write(chunk) {
           return new Promise((resolve, reject) => {
-            nodeWritable.write(chunk, (err) => err ? reject(err) : resolve());
+            let out = chunk;
+            if (!nodeWritable.writableObjectMode && (
+              out instanceof ArrayBuffer ||
+              (typeof SharedArrayBuffer === 'function' && out instanceof SharedArrayBuffer)
+            )) {
+              out = Buffer.from(out);
+            }
+            nodeWritable.write(out, (err) => err ? reject(err) : resolve());
           });
         },
         close() {
@@ -13512,7 +13519,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             cleanup: opts.cleanup,
           });
         } catch (err) {
-          if (!err || (err.code !== 'ERR_HOME_UNSUPPORTED' && err.message !== 'Expected an owned Home stream')) throw err;
+          if (!err || (err.code !== 'ERR_HOME_UNSUPPORTED' && err.message !== 'Expected an owned Home stream' && err.message !== 'Expected a Readable or Writable')) throw err;
         }
       }
       if (!s || typeof s.on !== 'function') {
@@ -30622,14 +30629,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const self = this;
           const entry = { wrapper: null, removed: false, signal, onAbort: null };
           const invokeReal = (ev) => {
-            try {
-              if (typeof listener === 'function') return listener.call(self, ev);
-              if (typeof listener.handleEvent === 'function') return listener.handleEvent(ev);
-            } catch (listenerErr) {
+            const reportErr = (listenerErr) => {
               const sched = (globalThis.process && typeof globalThis.process.nextTick === 'function')
                 ? globalThis.process.nextTick
                 : queueMicrotask;
               sched(() => { throw listenerErr; });
+            };
+            try {
+              const ret = typeof listener === 'function'
+                ? listener.call(self, ev)
+                : (typeof listener.handleEvent === 'function' ? listener.handleEvent(ev) : undefined);
+              if (ret && typeof ret.then === 'function') {
+                ret.then(undefined, reportErr);
+              }
+              return ret;
+            } catch (listenerErr) {
+              reportErr(listenerErr);
             }
           };
           const cleanupEntry = () => {
