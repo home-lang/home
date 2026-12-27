@@ -26211,10 +26211,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         const fsApi = builtins.fs;
         const closeOwned = () => {
-          if (_ownedFd && fdNum >= 0 && fsApi && typeof fsApi.closeSync === 'function') {
+          if (_ownedFd && fdNum >= 0 && fsApi) {
             const toClose = fdNum;
             fdNum = -1;
-            try { fsApi.closeSync(toClose); } catch {}
+            if (typeof fsApi.close === 'function') {
+              try { fsApi.close(toClose, () => {}); } catch {}
+            } else if (typeof fsApi.closeSync === 'function') {
+              try { fsApi.closeSync(toClose); } catch {}
+            }
           }
         };
         const handleErr = (err) => {
@@ -26231,6 +26235,27 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           try {
             stat = fsApi.fstatSync(fdNum);
           } catch (err) {
+            if (!_ownedFd && typeof opts.statCheck !== 'function' && typeof opts.onError !== 'function') {
+              if (!this.headersSent) {
+                try { this.respond(hdrs); } catch {}
+              }
+              const stErr = nodeErr('ERR_HTTP2_STREAM_ERROR', 'Stream closed with error code NGHTTP2_INTERNAL_ERROR');
+              queueMicrotask(() => {
+                if (this.closed || this.destroyed) return;
+                this.rstCode = HTTP2_CONSTANTS.NGHTTP2_INTERNAL_ERROR;
+                this.closed = true;
+                this.destroyed = true;
+                if (this.session) {
+                  this.session._streams.delete(this.id);
+                  const rstBuf = Buffer.alloc(4);
+                  rstBuf.writeUInt32BE(HTTP2_CONSTANTS.NGHTTP2_INTERNAL_ERROR, 0);
+                  this.session._sendFrame(FRAME_RST_STREAM, 0, this.id, rstBuf);
+                }
+                if (this.listenerCount('error') > 0) this.emit('error', stErr);
+                this.emit('close');
+              });
+              return;
+            }
             handleErr(err);
             return;
           }
@@ -27439,6 +27464,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           stream._endRequested = true;
           stream._sentEndData = true;
         }
+        queueMicrotask(() => {
+          if (!stream.destroyed && !stream.closed) stream.emit('ready');
+        });
         if (o.signal) {
           const sig = o.signal;
           const onAbort = () => {
