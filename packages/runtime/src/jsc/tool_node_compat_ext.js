@@ -18843,6 +18843,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         return { TTY, isTTY };
       }
+      if (name === 'crypto/x509') {
+        return {
+          isX509Certificate(v) {
+            return Boolean(v && builtins.crypto && typeof builtins.crypto.X509Certificate === 'function' && v instanceof builtins.crypto.X509Certificate);
+          },
+        };
+      }
       if (name === 'buffer') {
         return { kMaxLength: 0x7fffffff, kStringMaxLength: 0x7fffffff };
       }

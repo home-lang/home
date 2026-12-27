@@ -5557,7 +5557,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (r * p > 0x3fffffff || (r < 2 && N >= (2 ** (r * 16)))) {
         invalidScrypt();
       }
-      if (128 * N * r > maxmem) {
+      if (128 * r * (N + p + 2) > maxmem) {
         invalidScrypt();
       }
       return { pwBytes, saltBytes, klen: keylen, N, r, p, maxmem };
