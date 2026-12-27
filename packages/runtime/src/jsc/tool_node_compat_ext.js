@@ -23367,6 +23367,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       get writableEnded() { return Boolean(this._endRequested); }
       get readableEnded() { return Boolean(this._remoteEnded); }
+      get readable() { return this._readableOverride !== undefined ? this._readableOverride : (!this.destroyed && !this._remoteEnded); }
+      set readable(v) { this._readableOverride = Boolean(v); }
+      get writable() { return this._writableOverride !== undefined ? this._writableOverride : (!this.destroyed && !this._endRequested); }
+      set writable(v) { this._writableOverride = Boolean(v); }
       get bufferSize() { return this._bufferedBytes; }
       get pending() { return this.id === undefined; }
       get pushAllowed() { return Boolean(this.session && this.session.remoteSettings && this.session.remoteSettings.enablePush); }
@@ -23387,6 +23391,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         if (typeof cb === 'function') this.once('timeout', cb);
         if (this._timeoutTimer) { clearTimeout(this._timeoutTimer); this._timeoutTimer = null; }
+        this[Symbol.for('::buntimeout::')] = { _idleTimeout: msecs };
         if (msecs > 0 && Number.isFinite(msecs)) {
           this._timeoutTimer = setTimeout(() => { if (!this.closed && !this.destroyed) this.emit('timeout'); }, msecs);
           if (this._timeoutTimer && typeof this._timeoutTimer.unref === 'function') this._timeoutTimer.unref();
@@ -23733,7 +23738,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             if (!this.destroyed && !this.closed) this._flushData();
           });
         }
-        return this._bufferedBytes < (this.writableHighWaterMark || 16384);
+        const hwm = (this._writableState && typeof this._writableState.highWaterMark === 'number')
+          ? this._writableState.highWaterMark
+          : (this.writableHighWaterMark || 16384);
+        const ok = this._bufferedBytes < hwm;
+        if (!ok) this._needDrain = true;
+        return ok;
       }
       end(chunk, encoding, cb) {
         if (typeof chunk === 'function') { cb = chunk; chunk = undefined; }
@@ -23788,6 +23798,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             this._sentEndData = true;
             this._maybeClose();
           }
+        }
+        if (this._pendingWrites.length === 0 && this._needDrain) {
+          this._needDrain = false;
+          queueMicrotask(() => { if (!this.destroyed) this.emit('drain'); });
         }
         if (this._endRequested && !this._sentEndData && this._pendingWrites.length === 0) {
           if (this._waitForTrailers && !this._trailersSent) {
@@ -24401,6 +24415,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         if (typeof cb === 'function') this.once('timeout', cb);
         if (this._timeoutTimer) { clearTimeout(this._timeoutTimer); this._timeoutTimer = null; }
+        this[Symbol.for('::buntimeout::')] = { _idleTimeout: msecs };
         if (msecs > 0 && Number.isFinite(msecs)) {
           this._timeoutTimer = setTimeout(() => { if (!this.closed && !this.destroyed) this.emit('timeout'); }, msecs);
           if (this._timeoutTimer && typeof this._timeoutTimer.unref === 'function') this._timeoutTimer.unref();
@@ -24873,11 +24888,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     };
 
     function makeH2CompatSocketProxy(stream) {
+      if (stream._compatSocketProxy) return stream._compatSocketProxy;
       const target = stream.session && stream.session.socket ? stream.session.socket : Object.create(null);
       const streamProps = new Set(['destroyed', 'readable', 'writable', 'on', 'once', 'end', 'emit', 'destroy']);
       const blockedSet = new Set(['read', 'write', 'pause', 'resume']);
-      return new Proxy(target, {
+      const proxy = new Proxy(target, {
         get(t, prop, receiver) {
+          if (blockedSet.has(prop)) {
+            return () => {
+              throw nodeErr('ERR_HTTP2_NO_SOCKET_MANIPULATION', 'HTTP/2 sockets should not be directly manipulated (e.g. read and written)');
+            };
+          }
           if (streamProps.has(prop)) {
             const v = stream[prop];
             return typeof v === 'function' ? v.bind(stream) : v;
@@ -24906,6 +24927,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return true;
         },
       });
+      stream._compatSocketProxy = proxy;
+      return proxy;
     }
 
     class Http2ServerRequest extends EventEmitter {
@@ -25037,7 +25060,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._headers = {};
         this._trailers = null;
         this._finishEmitted = false;
-        stream.on('close', () => this.emit('close'));
+        stream.on('drain', () => this.emit('drain'));
+        stream.on('close', () => {
+          if (!this._finishEmitted) {
+            this._finishEmitted = true;
+            this.emit('finish');
+          }
+          this.emit('close');
+        });
       }
       get socket() { return (this._finishEmitted || this.destroyed) ? undefined : this._socket; }
       get connection() { return this.socket; }
