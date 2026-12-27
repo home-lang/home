@@ -796,10 +796,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           if (!this.socket || this.socket.destroyed || typeof this.socket.setTimeout !== 'function') return;
           if (!this._sockTimeoutAttached) {
             this._sockTimeoutAttached = true;
-            this.socket.setTimeout(msecs, this._onSockTimeout);
-          } else {
-            this.socket.setTimeout(msecs);
+            this.socket.on('timeout', this._onSockTimeout);
           }
+          this.socket.setTimeout(msecs);
         };
         if (this.socket.connecting) {
           this.socket.once('connect', () => { if (!this.destroyed) applyTimeout(); });
@@ -2665,7 +2664,8 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         }
         if (opts.timeout && typeof s.setTimeout === 'function') {
           this._sockTimeoutAttached = true;
-          s.setTimeout(opts.timeout, this._onSockTimeout);
+          s.on('timeout', this._onSockTimeout);
+          s.setTimeout(opts.timeout);
         }
         if (this._pendingTimeout !== undefined && typeof s.setTimeout === 'function') {
           const pendingMs = this._pendingTimeout;
@@ -2673,10 +2673,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             if (this.destroyed || !this.socket || typeof this.socket.setTimeout !== 'function') return;
             if (!this._sockTimeoutAttached) {
               this._sockTimeoutAttached = true;
-              this.socket.setTimeout(pendingMs, this._onSockTimeout);
-            } else {
-              this.socket.setTimeout(pendingMs);
+              this.socket.on('timeout', this._onSockTimeout);
             }
+            this.socket.setTimeout(pendingMs);
           };
           if (opts.timeout && s.connecting) {
             s.once('connect', applyPending);
@@ -2738,7 +2737,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           this._sendHead(undefined);
         }
         queueMicrotask(() => {
-          if (!this.destroyed) this.emit('socket', s);
+          if (!this.destroyed || this._completedCleanly) this.emit('socket', s);
         });
       };
       this._attachQueuedSocket = attachSocket;

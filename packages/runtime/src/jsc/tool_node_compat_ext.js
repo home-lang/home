@@ -8322,7 +8322,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           this.emit('error', err);
         };
         const onClose = () => {
-          if (!this.closed) this.close();
+          if (!this.closed) {
+            if (this._pendingBuf.length > 0 && this.input && this.input.readableEnded) {
+              const line = this._pendingBuf;
+              this._pendingBuf = '';
+              this._emitLine(line);
+            }
+            this.close();
+          }
         };
         this._onData = onData;
         this._onKeypress = onKeypress;
@@ -32522,6 +32529,40 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     globalThis.crypto.getRandomValues = webGetRandomValues;
     if (builtins.crypto.webcrypto) builtins.crypto.webcrypto.getRandomValues = webGetRandomValues;
     builtins.crypto.getRandomValues = webGetRandomValues;
+  }
+
+  // Track Proxy target/handler/revoked metadata so util.inspect({ showProxy }) works without invoking traps.
+  if (!globalThis.__home_proxy_details && typeof globalThis.Proxy === 'function') {
+    const proxyDetails = new WeakMap();
+    globalThis.__home_proxy_details = proxyDetails;
+    const OrigProxy = globalThis.Proxy;
+    const origRevocable = OrigProxy.revocable;
+    const TrackedProxy = new OrigProxy(OrigProxy, {
+      construct(target, args, newTarget) {
+        const p = Reflect.construct(target, args, newTarget);
+        proxyDetails.set(p, { target: args[0], handler: args[1], revoked: false });
+        return p;
+      },
+      get(target, prop, receiver) {
+        if (prop === 'revocable') {
+          return function revocable(t, h) {
+            const res = origRevocable.call(OrigProxy, t, h);
+            const entry = { target: t, handler: h, revoked: false };
+            proxyDetails.set(res.proxy, entry);
+            const origRevoke = res.revoke;
+            const revokeFn = () => {
+              entry.revoked = true;
+              return origRevoke.call(res);
+            };
+            Object.defineProperty(revokeFn, 'name', { value: '', configurable: true });
+            res.revoke = revokeFn;
+            return res;
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    globalThis.Proxy = TrackedProxy;
   }
 
   // Done.

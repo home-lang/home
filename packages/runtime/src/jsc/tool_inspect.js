@@ -1252,8 +1252,50 @@ globalThis.__home_tool_inspect_factory = function(deps) {
     if (t === 'bigint') return utilStylize(formatBigIntPlain(val, numericSeparator), 'bigint', opts);
     if (t === 'symbol') return utilStylize(SymbolPrototypeToString.call(val), 'symbol', opts);
     if (t === 'string') return utilStylize(formatUtilString(val, maxStringLength), 'string', opts);
+    const proxyMap = globalThis.__home_proxy_details;
+    const pInfo = proxyMap && (t === 'object' || t === 'function') ? proxyMap.get(val) : null;
+    if (pInfo) {
+      if (pInfo.revoked) return '<Revoked Proxy>';
+      if (opts.showProxy) {
+        if (depth > maxDepth) return utilStylize('Proxy [Array]', 'special', opts);
+        const tStr = utilInspectInternal(pInfo.target, opts, depth + 1, seen, circSet, circIds);
+        const hStr = utilInspectInternal(pInfo.handler, opts, depth + 1, seen, circSet, circIds);
+        const single = `Proxy [ ${tStr}, ${hStr} ]`;
+        if (tStr.indexOf('\n') === -1 && hStr.indexOf('\n') === -1 && stripAnsi(single).length <= breakLength) {
+          return single;
+        }
+        return `Proxy [\n${nextIndent}${tStr},\n${nextIndent}${hStr}\n${indentStr}]`;
+      }
+      let inner = pInfo.target;
+      while (inner && (typeof inner === 'object' || typeof inner === 'function')) {
+        const nextInfo = proxyMap.get(inner);
+        if (!nextInfo) break;
+        if (nextInfo.revoked) return '<Revoked Proxy>';
+        inner = nextInfo.target;
+      }
+      if (customInspect && inner && (typeof inner === 'object' || typeof inner === 'function')) {
+        let fn = null;
+        try {
+          if (typeof inner[CUSTOM_INSPECT] === 'function') fn = inner[CUSTOM_INSPECT];
+        } catch {}
+        if (fn) {
+          try {
+            const customOpts = Object.assign({}, utilDefaultOptions, opts, {
+              depth: maxDepth === Infinity ? null : maxDepth - depth,
+              stylize(text, styleType) { return utilStylize(StringCtor(text), styleType, opts); },
+            });
+            const res = fn.call(val, maxDepth - depth, customOpts, utilInspect);
+            if (typeof res === 'string') return res;
+            if (res !== val) return utilInspectInternal(res, opts, depth + 1, seen, circSet, circIds);
+          } catch {}
+        }
+      }
+      return utilInspectInternal(inner, opts, depth, seen, circSet, circIds);
+    }
     if (t === 'function') return utilStylize(formatFunctionTag(val, false), 'special', opts);
-    try { ObjectGetPrototypeOf(val); } catch { return '<Revoked Proxy>'; }
+    try { ObjectGetPrototypeOf(val); } catch (e) {
+      if (e instanceof TypeError && /revoked/i.test(String(e.message || ''))) return '<Revoked Proxy>';
+    }
 
     if (customInspect) {
       let fn = null;
