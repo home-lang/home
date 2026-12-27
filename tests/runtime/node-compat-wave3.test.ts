@@ -1909,5 +1909,44 @@ describe('Node.js compatibility wave 3', () => {
     expect(() => url.format(new URL('http://example.com'), 1 as any)).toThrow(/Received type number \(1\)/);
     const copiedOpts = url.urlToHttpOptions({ ...new URL('http://example.com:8080/a') } as any);
     expect(Number.isNaN(copiedOpts.port)).toBe(true);
+
+    // Wave F166: dns.setServers IP/port validation & zlib async sync-option validation
+    expect(() => dns.setServers(['not-an-ip'])).toThrow(/ERR_INVALID_IP_ADDRESS|Invalid IP address/);
+    expect(() => dns.setServers(['127.0.0.1:65536'])).toThrow(/ERR_SOCKET_BAD_PORT|Port should be/);
+    expect(() => zlib.deflate('hi', { level: 99 }, () => {})).toThrow();
+
+    // Wave F167: FileHandle.prototype.pull, pullSync, and writer for stream/iter
+    const streamIter = require('node:stream/iter');
+    const fhPath = path.join(os.tmpdir(), `home-fh-iter-${process.pid}-${Date.now()}.txt`);
+    try {
+      const wfh = await fs.promises.open(fhPath, 'w');
+      const writer = (wfh as any).writer({ autoClose: true });
+      await writer.write('hello ');
+      await writer.writev([Buffer.from('stream'), Buffer.from('/iter')]);
+      const totalWritten = await writer.end();
+      expect(totalWritten).toBe(17);
+
+      const rfh = await fs.promises.open(fhPath, 'r');
+      const pulledText = await streamIter.text((rfh as any).pull({ autoClose: true }));
+      expect(pulledText).toBe('hello stream/iter');
+
+      const rfhSync = await fs.promises.open(fhPath, 'r');
+      const syncText = streamIter.textSync((rfhSync as any).pullSync({ autoClose: true }));
+      expect(syncText).toBe('hello stream/iter');
+    } finally {
+      try { fs.unlinkSync(fhPath); } catch {}
+    }
+
+    // Wave F168: fs.watch & fs.promises.watch ignore option validation
+    await expect((async () => {
+      for await (const _ of (fs.promises.watch as any)(os.tmpdir(), { ignore: 123 })) {
+        break;
+      }
+    })()).rejects.toMatchObject({ code: 'ERR_INVALID_ARG_TYPE' });
+    await expect((async () => {
+      for await (const _ of (fs.promises.watch as any)(os.tmpdir(), { ignore: '' })) {
+        break;
+      }
+    })()).rejects.toMatchObject({ code: 'ERR_INVALID_ARG_VALUE' });
   });
 });
