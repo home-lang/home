@@ -1184,6 +1184,8 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
     defer conditions.deinit(allocator);
     var env_files: std.ArrayListUnmanaged([]const u8) = .empty;
     defer env_files.deinit(allocator);
+    var top_preloads: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer top_preloads.deinit(allocator);
     var exec_argv: std.ArrayListUnmanaged([]const u8) = .empty;
     defer exec_argv.deinit(allocator);
     defer g_exec_argv = &.{};
@@ -1241,6 +1243,15 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             g_tsconfig_override = command["--tsconfig-override=".len..];
         } else if (std.mem.eql(u8, command, "-i") or std.mem.eql(u8, command, "--interactive")) {
             interactive_mode = true;
+            try exec_argv.append(allocator, command);
+        } else if (std.mem.eql(u8, command, "-r") or std.mem.eql(u8, command, "--require")) {
+            const preload = iterator.next() orelse usage();
+            try top_preloads.append(allocator, preload);
+            try exec_argv.append(allocator, command);
+            try exec_argv.append(allocator, preload);
+        } else if (std.mem.startsWith(u8, command, "--require=")) {
+            const preload = command["--require=".len..];
+            try top_preloads.append(allocator, preload);
             try exec_argv.append(allocator, command);
         } else if (std.mem.eql(u8, command, "--smol") or
             std.mem.eql(u8, command, "--no-warnings") or
@@ -2331,7 +2342,8 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             \\      console.log(`PASS ${_entryPath} (${stats.pass} pass, ${stats.skip} skip, ${stats.todo} todo${filt})`);
             \\    }
             \\    const totalCases = (stats.pass || 0) + (stats.fail || 0) + (stats.skip || 0) + (stats.todo || 0);
-            \\    if (totalCases > 0 && typeof quiesceTestLoop === 'function') quiesceTestLoop();
+            \\    const allowNodeTestDrain = stats.fail === 0 && _origProcess && _origProcess._homeNodeTestUsed;
+            \\    if (totalCases > 0 && !allowNodeTestDrain && typeof quiesceTestLoop === 'function') quiesceTestLoop();
             \\  }, err => {
             \\    if (_origProcess && typeof _origProcess._uncaughtExceptionCaptureCb === 'function') {
             \\      try {
@@ -2440,6 +2452,21 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
         try argv.append(allocator, "home");
         try argv.append(allocator, entry_path);
         while (iterator.next()) |arg| try argv.append(allocator, arg);
+        if (top_preloads.items.len > 0) {
+            var preload_driver: std.ArrayListUnmanaged(u8) = .empty;
+            defer preload_driver.deinit(allocator);
+            for (top_preloads.items) |mod_spec| {
+                const mod_json = try std.json.Stringify.valueAlloc(allocator, mod_spec, .{});
+                defer allocator.free(mod_json);
+                try preload_driver.appendSlice(allocator, "Home.require(");
+                try preload_driver.appendSlice(allocator, mod_json);
+                try preload_driver.appendSlice(allocator, ");\n");
+            }
+            try preload_driver.appendSlice(allocator, "Home.runModule(process.argv[1]);\n");
+            const code = try runSource(allocator, preload_driver.items, entry_path, argv.items, false, false, conditions.items, true);
+            if (code != 0) std.process.exit(code);
+            return;
+        }
         const code = try runSource(allocator, "Home.startModule(process.argv[1]);", entry_path, argv.items, false, true, conditions.items, true);
         if (code != 0) std.process.exit(code);
         return;

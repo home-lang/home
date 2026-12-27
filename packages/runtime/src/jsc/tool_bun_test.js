@@ -1594,6 +1594,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
   }
 
   function nodeTest(name, optsOrFn, maybeFn) {
+    if (typeof process !== 'undefined' && process) process._homeNodeTestUsed = true;
     let fn = typeof optsOrFn === 'function' ? optsOrFn : maybeFn;
     const opts = typeof optsOrFn === 'object' && optsOrFn !== null ? optsOrFn : {};
     if (typeof name === 'function') { fn = name; name = fn.name || 'anonymous'; }

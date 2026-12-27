@@ -249,6 +249,14 @@
     }
     return null;
   }
+  function isPreserveSymlinks() {
+    return Boolean(
+      globalThis.process && (
+        (Array.isArray(globalThis.process.execArgv) && globalThis.process.execArgv.includes('--preserve-symlinks'))
+        || (globalThis.process.env && globalThis.process.env.NODE_PRESERVE_SYMLINKS === '1')
+      )
+    );
+  }
   // Keep Node's hook signature; this host has no main-only symlink policy.
   // eslint-disable-next-line pickier/no-unused-vars
   Module._resolveFilename = function(request, parent, isMain, options) {
@@ -297,13 +305,7 @@
     if (isCompatMode()) {
       const compatFile = resolveCompatExtensionPath(request, parent);
       if (compatFile !== null) return compatFile;
-      const preserveSymlinks = Boolean(
-        globalThis.process && (
-          (Array.isArray(globalThis.process.execArgv) && globalThis.process.execArgv.includes('--preserve-symlinks'))
-          || (globalThis.process.env && globalThis.process.env.NODE_PRESERVE_SYMLINKS === '1')
-        )
-      );
-      if (preserveSymlinks && !isRelOrAbs) {
+      if (isPreserveSymlinks() && !isRelOrAbs) {
         const bareDirs = Module._resolveLookupPaths(request, parent);
         const bareHit = resolveCompatBareFromDirs(request, bareDirs);
         if (bareHit !== null) return bareHit;
@@ -448,7 +450,10 @@
     const resolved = resolveNative(specifier, parentPath || '', true, importMode);
     if (resolved === null) throw moduleError(importMode ? 'ERR_MODULE_NOT_FOUND' : 'MODULE_NOT_FOUND', `cannot resolve module ${specifier} from ${parentPath}`);
     const suffix = urlSuffix || '';
-    const cacheKey = suffix ? `${resolved.path}${suffix}` : resolved.path;
+    const logicalPath = (isCompatMode() && isPreserveSymlinks() && typeof specifier === 'string' && pathApi.isAbsolute(specifier) && statIsFile(specifier))
+      ? specifier
+      : resolved.path;
+    const cacheKey = suffix ? `${logicalPath}${suffix}` : logicalPath;
     if (Object.prototype.hasOwnProperty.call(records, cacheKey)) {
       if (isCompatMode()) {
         const existing = records[cacheKey];
@@ -460,7 +465,7 @@
     }
     const payload = resolveNative(resolved.path, '');
     if (payload === null) throw new Error(`cannot emit module ${resolved.path}`);
-    const record = { payload: payload, cacheKey: cacheKey, urlSuffix: suffix, dependencies: [], asynchronous: !!(payload.esModule && payload.topLevelAwait), state: 'linked' };
+    const record = { payload: payload, logicalPath: logicalPath, cacheKey: cacheKey, urlSuffix: suffix, dependencies: [], asynchronous: !!(payload.esModule && payload.topLevelAwait), state: 'linked' };
     records[cacheKey] = record;
     try {
       JSON.parse(payload.staticImports || '[]').forEach(function(request) {
@@ -498,23 +503,24 @@
   let instantiatingGraph = false;
   function prepare(record, asMain, parent) {
     const payload = record.payload;
-    const module = new Module(payload.path, parent);
-    module.filename = payload.path;
+    const modPath = record.logicalPath || payload.path;
+    const module = new Module(modPath, parent);
+    module.filename = modPath;
     if (asMain) module.id = '.';
     if (payload.esModule) Object.defineProperty(module.exports, '__esModule', { value: true });
     record.module = module;
-    Module._cache[record.cacheKey || payload.path] = module;
+    Module._cache[record.cacheKey || modPath] = module;
     if (asMain) mainModule = module;
-    const slash = lastSeparator(payload.path);
-    const directory = slash < 0 ? '.' : payload.path.slice(0, slash);
+    const slash = lastSeparator(modPath);
+    const directory = slash < 0 ? '.' : modPath.slice(0, slash);
     const localRequire = makeRequire(module);
     const metadata = Object.create(null);
-    metadata.url = fileURL(payload.path) + (record.urlSuffix || '');
-    metadata.path = payload.path;
+    metadata.url = fileURL(modPath) + (record.urlSuffix || '');
+    metadata.path = modPath;
     metadata.dir = directory;
-    metadata.file = payload.path.slice(slash + 1);
+    metadata.file = modPath.slice(slash + 1);
     metadata.dirname = directory;
-    metadata.filename = payload.path;
+    metadata.filename = modPath;
     metadata.env = process.env;
     metadata.main = !!asMain;
     metadata.require = localRequire;
@@ -687,7 +693,7 @@
       // its enclosing evaluation budget remains shared across module loads.
       const factory = rawEvaluate ? rawEvaluate(factorySource, `${metadata.url}?home-emitted`) : (0, eval)(factorySource);
       const wrapper = factory(metadata, module, staticImport, dynamicImport, evalDepsFn || function() {});
-      return wrapper.call(payload.esModule ? undefined : module.exports, module.exports, localRequire, module, payload.path, directory);
+      return wrapper.call(payload.esModule ? undefined : module.exports, module.exports, localRequire, module, modPath, directory);
     };
   }
   function hasHoistHook(record) {

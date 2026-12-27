@@ -20338,7 +20338,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
     if (typeof modMod.wrap !== 'function') {
       modMod.wrap = function wrap(script) {
-        return modMod.wrapper[0] + script + modMod.wrapper[1];
+        const w = (this && this.wrapper) || (builtins.module && builtins.module.wrapper) || modMod.wrapper;
+        return w[0] + script + w[1];
       };
     }
     modMod._defaultWrap = modMod.wrap;
@@ -30577,6 +30578,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             }
             return invokeReal(ev);
           };
+          entry.wrapper.__home_orig_listener = listener;
           map.set(listener, entry);
           if (signal) {
             entry.onAbort = () => {

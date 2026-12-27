@@ -7161,7 +7161,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           if (!map) return [];
           const out = [];
           for (const [listener, set] of map) {
-            for (let i = 0; i < set.size; i++) out.push(listener);
+            const orig = (listener && listener.__home_orig_listener) ? listener.__home_orig_listener : listener;
+            for (let i = 0; i < set.size; i++) out.push(orig);
           }
           return out;
         }
