@@ -24985,10 +24985,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.localSettings = Object.assign(getDefaultSettings(), opts.settings || {});
         this._explicitSettings = opts.settings && typeof opts.settings === 'object' ? opts.settings : null;
         this._maxSettings = typeof opts.maxSettings === 'number' && opts.maxSettings >= 0 ? opts.maxSettings : 32;
+        this._maxOutstandingSettings = typeof opts.maxOutstandingSettings === 'number' && opts.maxOutstandingSettings >= 0 ? opts.maxOutstandingSettings : 10;
+        this._pendingSettingsAckCount = 0;
+        this.pendingSettingsAck = false;
+        this._remoteCustomSettings = Array.isArray(opts.remoteCustomSettings) ? new Set(opts.remoteCustomSettings.map(Number)) : null;
         this._strictSingleValueFields = opts.strictSingleValueFields !== false;
         this._maxSendHeaderBlockLength = typeof opts.maxSendHeaderBlockLength === 'number' && opts.maxSendHeaderBlockLength >= 0 ? opts.maxSendHeaderBlockLength : Infinity;
         this._maxOutstandingPings = typeof opts.maxOutstandingPings === 'number' && opts.maxOutstandingPings >= 0 ? opts.maxOutstandingPings : 10;
         this.remoteSettings = getDefaultSettings();
+        if (this._remoteCustomSettings) this.remoteSettings.customSettings = {};
+        if (opts.settings && opts.settings.customSettings && typeof opts.settings.customSettings === 'object') {
+          this.localSettings.customSettings = Object.assign({}, opts.settings.customSettings);
+        }
         this.localWindowSize = this.localSettings.initialWindowSize;
         this._effectiveLocalWindowSize = this.localSettings.initialWindowSize;
         this.remoteWindowSize = this.remoteSettings.initialWindowSize;
@@ -25081,6 +25089,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       _dispatchFrame(type, flags, streamId, payload) {
         if (type === FRAME_SETTINGS) {
           if (flags & FLAG_ACK) {
+            this._pendingSettingsAckCount = Math.max(0, this._pendingSettingsAckCount - 1);
+            this.pendingSettingsAck = this._pendingSettingsAckCount > 0;
             this.emit('localSettings', this.localSettings);
             return;
           }
@@ -25109,7 +25119,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               }
             }
             else if (id === 5) this.remoteSettings.maxFrameSize = val;
-            else if (id === 6) this.remoteSettings.maxHeaderListSize = val;
+            else if (id === 6) { this.remoteSettings.maxHeaderListSize = val; this.remoteSettings.maxHeaderSize = val; }
             else if (id === 8) {
               if ((val !== 0 && val !== 1) || (this.remoteSettings.enableConnectProtocol === true && val === 0)) {
                 this.goaway(HTTP2_CONSTANTS.NGHTTP2_PROTOCOL_ERROR);
@@ -25117,6 +25127,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                 return;
               }
               this.remoteSettings.enableConnectProtocol = val === 1;
+            } else if (this._remoteCustomSettings && this._remoteCustomSettings.has(id)) {
+              if (!this.remoteSettings.customSettings) this.remoteSettings.customSettings = {};
+              this.remoteSettings.customSettings[id] = val;
             }
           }
           this._sendFrame(FRAME_SETTINGS, FLAG_ACK, 0, Buffer.alloc(0));
@@ -25659,6 +25672,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         const packed = getPackedSettings(newSettings || {});
         Object.assign(this.localSettings, newSettings || {});
+        this._pendingSettingsAckCount++;
+        this.pendingSettingsAck = true;
+        if (this._pendingSettingsAckCount >= this._maxOutstandingSettings) {
+          const err = nodeErr('ERR_HTTP2_MAX_PENDING_SETTINGS_ACK', 'Maximum number of pending settings acknowledgements exceeded');
+          this.goaway(HTTP2_CONSTANTS.NGHTTP2_INTERNAL_ERROR);
+          queueMicrotask(() => {
+            if (!this.destroyed) this.destroy(err);
+          });
+          return;
+        }
         this._sendFrame(FRAME_SETTINGS, 0, 0, packed);
         if (typeof cb === 'function') this.once('localSettings', () => cb(null, this.localSettings, 0));
       }

@@ -1071,6 +1071,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           }
         }
       }
+      if (this.hasHeader('trailer') && this.hasHeader('content-length')) {
+        throw makeErr('ERR_HTTP_TRAILER_INVALID', 'Trailers are invalid with this transfer encoding');
+      }
       this.headersSent = true;
       return this;
     }
