@@ -32859,6 +32859,35 @@ test "Program: an ambient class keeps its type parameters before it is checked" 
     );
 }
 
+test "Program: a subclass inherits the constructor of an imported generic class" {
+    try expectDeclarationFileDiagnostics(
+        &.{
+            .{ .path = "/proj/lib.ts", .source =
+            \\export class Plain<T> { constructor(public v: T) {} static make() { return 1; } }
+            \\export class Over<T> { constructor(a: T); constructor(a: T, b: string); constructor(a: any, b?: any) {} }
+            },
+            .{ .path = "/proj/m.ts", .source =
+            \\import { Plain as P, Over } from "./lib";
+            \\import * as L from "./lib";
+            \\class A extends P<number> {}
+            \\class B extends Over<number> {}
+            \\class C extends L.Plain<number> {}
+            \\new A(1).v.toFixed(); A.make().toFixed(); new B(1); new B(1, "x"); new C(1).v.toFixed(); C.make().toFixed();
+            \\new A("x");
+            \\new A();
+            \\new B("x");
+            \\new C("x");
+            },
+        },
+        &.{
+            "m.ts(7,7): TS2345",
+            "m.ts(8,1): TS2554",
+            "m.ts(9,7): TS2345",
+            "m.ts(10,7): TS2345",
+        },
+    );
+}
+
 test "Program: a namespace interface can extend the global of the same name" {
     try expectDeclarationFileDiagnostics(
         &.{

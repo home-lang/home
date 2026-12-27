@@ -61393,6 +61393,11 @@ pub const Checker = struct {
                 if (r.qualifier_len == 0 and r.args_len > 0) {
                     if (try self.instantiateClassInstanceHeritageType(r.name, extends_expr)) |t| break :blk t;
                 }
+                if (r.qualifier_len != 0 and r.args_len > 0) {
+                    if (try self.qualifiedHeritageStaticType(extends_expr)) |static_t| {
+                        if (try self.constructReturnType(static_t)) |instance_t| break :blk instance_t;
+                    }
+                }
                 break :blk try self.lowererLowerWithTypeParams(extends_expr);
             },
             .class_decl, .class_expr => blk: {
@@ -62601,12 +62606,13 @@ pub const Checker = struct {
             },
             .type_ref => blk: {
                 const r = hir_mod.typeRefOf(self.hir, extends_expr);
-                if (r.qualifier_len != 0) break :blk null;
+                if (r.qualifier_len != 0) break :blk try self.qualifiedHeritageStaticType(extends_expr);
                 if (self.visibleValueOnlyDeclarationExistsAt(extends_expr, r.name)) {
                     if (try self.heritageValueType(extends_expr, r.name)) |value_t| {
                         if (try self.constructReturnType(value_t)) |_| break :blk value_t;
                     }
                 }
+                try self.registerImportedHeritageClass(r.name, extends_expr);
                 if (r.args_len > 0) {
                     const name_str = self.string_interner.get(r.name);
                     if (!self.typeRefNameAcceptsTypeArgsAt(extends_expr, r.name, name_str) and self.typeRefNameExists(r.name)) {
@@ -62642,6 +62648,64 @@ pub const Checker = struct {
         };
         if (result) |resolved| self.class_extends_static_type_cache.put(self.gpa, extends_expr, resolved) catch {};
         return result;
+    }
+
+    /// The static side of `extends N.Base<T>`, where `N` is a namespace or a
+    /// module namespace import, with the heritage type arguments applied.
+    fn qualifiedHeritageStaticType(self: *Checker, extends_expr: NodeId) CheckError!?TypeId {
+        const r = hir_mod.typeRefOf(self.hir, extends_expr);
+        const qualifiers = self.hir.childSlice(r.qualifier_start, r.qualifier_len);
+        var path: std.ArrayListUnmanaged(u8) = .empty;
+        defer path.deinit(self.gpa);
+        for (qualifiers) |qualifier| {
+            if (self.hir.kindOf(qualifier) != .identifier) return null;
+            try path.appendSlice(self.gpa, self.string_interner.get(hir_mod.identifierOf(self.hir, qualifier).name));
+            try path.append(self.gpa, '.');
+        }
+        try path.appendSlice(self.gpa, self.string_interner.get(r.name));
+        const value_t = (try self.typeOfQualifiedNamespaceValue(path.items, extends_expr)) orelse blk: {
+            const root_name = hir_mod.identifierOf(self.hir, qualifiers[0]).name;
+            var owner_t = (try self.heritageValueType(extends_expr, root_name)) orelse return null;
+            for (qualifiers[1..]) |qualifier| {
+                owner_t = (try self.lookupObjectMember(owner_t, hir_mod.identifierOf(self.hir, qualifier).name)) orelse return null;
+            }
+            break :blk (try self.lookupObjectMember(owner_t, r.name)) orelse return null;
+        };
+        var signatures: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer signatures.deinit(self.gpa);
+        try self.collectConstructSignatures(value_t, &signatures);
+        if (signatures.items.len == 0) return null;
+        const args = hir_mod.typeRefArgs(self.hir, extends_expr);
+        if (args.len == 0) return value_t;
+        const recorded = self.generic_signature_params.get(signatures.items[0]) orelse
+            if (self.generic_aliases.get(r.name)) |info| info.params else return value_t;
+        const params = try self.gpa.dupe(TypeId, recorded);
+        defer self.gpa.free(params);
+        var subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+        defer subs.deinit(self.gpa);
+        for (params, 0..) |param, i| {
+            if (i < args.len) {
+                try subs.put(self.gpa, param, try self.lowererLowerWithTypeParams(args[i]));
+            } else if (self.interner.isDirectTypeParameter(param)) {
+                const default = self.interner.pool.type_parameter_payloads.items[self.interner.pool.payloadOf(param)].default;
+                if (default != types.Primitive.none) try subs.put(self.gpa, param, try self.substituteTypeNoCycles(default, &subs));
+            }
+        }
+        return try self.substituteTypeNoCycles(value_t, &subs);
+    }
+
+    /// `extends Base<T>` can be the first use of an imported class value. Its
+    /// instance side resolves without a local binding, so request the static
+    /// side here to inherit the declared constructor instead of `any`.
+    fn registerImportedHeritageClass(self: *Checker, name: hir_mod.StringId, anchor: NodeId) CheckError!void {
+        if (self.class_static_types.contains(name) or self.findVisibleNamedClassDecl(anchor, name) != null) return;
+        const root = self.rootBlockFor(anchor);
+        if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return;
+        const section = self.virtualSectionStartForNode(anchor);
+        for (self.importDeclsInScope(anchor, root)) |stmt| {
+            if (self.hir.kindOf(stmt) != .import_decl or self.virtualSectionStartForNode(stmt) != section) continue;
+            if (try self.programExportedClassTypeForImportBinding(stmt, name, anchor)) |_| return;
+        }
     }
 
     fn instantiateProgramClassHeritageDefaults(self: *Checker, static_type: TypeId) CheckError!TypeId {
