@@ -2122,7 +2122,24 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           cb();
           return;
         }
-        const out = this._zlibSyncFn(all, { ...this._zlibOpts, info: false });
+        let out;
+        try {
+          out = this._zlibSyncFn(all, { ...this._zlibOpts, info: false });
+        } catch (flushErr) {
+          if (
+            this._zlibMode === 'Gunzip' &&
+            this._gunzipEmittedLen > 0 &&
+            all.byteLength >= 4 &&
+            all[all.byteLength - 4] === 0x00 &&
+            all[all.byteLength - 3] === 0x00 &&
+            all[all.byteLength - 2] === 0xff &&
+            all[all.byteLength - 1] === 0xff
+          ) {
+            cb();
+            return;
+          }
+          throw flushErr;
+        }
         const effMaxOut = typeof this._zlibOpts.maxOutputLength === 'number'
           ? this._zlibOpts.maxOutputLength
           : (typeof zlib._capturedMaxLength === 'number' ? zlib._capturedMaxLength : Infinity);
@@ -12301,63 +12318,72 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this[kByobInner] = NativeRS.prototype.getReader.call(stream);
         this[kByobLeftover] = null;
         this[kByobReleased] = false;
+        this._readChain = Promise.resolve();
         this._stream = stream;
       }
       get closed() { return this[kByobInner].closed; }
-      async read(view) {
+      read(view) {
         if (this[kByobReleased]) {
-          throw nodeErr('ERR_INVALID_STATE', 'Invalid state: Reader is released', TypeError);
+          return Promise.reject(nodeErr('ERR_INVALID_STATE', 'Invalid state: Reader is released', TypeError));
         }
         if (!ArrayBuffer.isView(view)) {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "view" argument must be an instance of ArrayBufferView.', TypeError);
+          return Promise.reject(nodeErr('ERR_INVALID_ARG_TYPE', 'The "view" argument must be an instance of ArrayBufferView.', TypeError));
         }
         if (view.byteLength === 0) {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "view" argument must have a non-zero byteLength.', TypeError);
+          return Promise.reject(nodeErr('ERR_INVALID_ARG_TYPE', 'The "view" argument must have a non-zero byteLength.', TypeError));
         }
-        const ViewCtor = view.constructor;
-        const dst = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
-        let chunk = this[kByobLeftover];
-        this[kByobLeftover] = null;
-        if (!chunk || chunk.byteLength === 0) {
-          const st = this._stream && this._stream[kByobStateSym];
-          if (st) st.pendingReadView = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
-          let r;
-          try {
-            if (st && typeof st.deferredPull === 'function') {
-              const runDeferred = st.deferredPull;
-              st.deferredPull = null;
-              await runDeferred();
+        const doRead = async () => {
+          if (this[kByobReleased]) {
+            throw nodeErr('ERR_INVALID_STATE', 'Invalid state: Reader is released', TypeError);
+          }
+          const ViewCtor = view.constructor;
+          const dst = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+          let chunk = this[kByobLeftover];
+          this[kByobLeftover] = null;
+          if (!chunk || chunk.byteLength === 0) {
+            const st = this._stream && this._stream[kByobStateSym];
+            if (st) st.pendingReadView = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+            let r;
+            try {
+              if (st && typeof st.deferredPull === 'function') {
+                const runDeferred = st.deferredPull;
+                st.deferredPull = null;
+                await runDeferred();
+              }
+              r = await this[kByobInner].read();
+            } finally {
+              if (st) st.pendingReadView = null;
             }
-            r = await this[kByobInner].read();
-          } finally {
-            if (st) st.pendingReadView = null;
+            if (r.done) {
+              return {
+                done: true,
+                value: ViewCtor === DataView
+                  ? new DataView(view.buffer, view.byteOffset, 0)
+                  : new ViewCtor(view.buffer, view.byteOffset, 0),
+              };
+            }
+            const raw = r.value;
+            chunk = raw instanceof Uint8Array
+              ? raw
+              : (ArrayBuffer.isView(raw) ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength) : new Uint8Array(raw));
           }
-          if (r.done) {
-            return {
-              done: true,
-              value: ViewCtor === DataView
-                ? new DataView(view.buffer, view.byteOffset, 0)
-                : new ViewCtor(view.buffer, view.byteOffset, 0),
-            };
+          const elemSize = ViewCtor.BYTES_PER_ELEMENT || 1;
+          const avail = Math.min(dst.byteLength, chunk.byteLength);
+          const toCopy = avail - (avail % elemSize);
+          if (toCopy > 0) {
+            dst.set(chunk.subarray(0, toCopy), 0);
           }
-          const raw = r.value;
-          chunk = raw instanceof Uint8Array
-            ? raw
-            : (ArrayBuffer.isView(raw) ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength) : new Uint8Array(raw));
-        }
-        const elemSize = ViewCtor.BYTES_PER_ELEMENT || 1;
-        const avail = Math.min(dst.byteLength, chunk.byteLength);
-        const toCopy = avail - (avail % elemSize);
-        if (toCopy > 0) {
-          dst.set(chunk.subarray(0, toCopy), 0);
-        }
-        if (toCopy < chunk.byteLength) {
-          this[kByobLeftover] = chunk.subarray(toCopy);
-        }
-        const outView = ViewCtor === DataView
-          ? new DataView(view.buffer, view.byteOffset, toCopy)
-          : new ViewCtor(view.buffer, view.byteOffset, toCopy / elemSize);
-        return { done: false, value: outView };
+          if (toCopy < chunk.byteLength) {
+            this[kByobLeftover] = chunk.subarray(toCopy);
+          }
+          const outView = ViewCtor === DataView
+            ? new DataView(view.buffer, view.byteOffset, toCopy)
+            : new ViewCtor(view.buffer, view.byteOffset, toCopy / elemSize);
+          return { done: false, value: outView };
+        };
+        const p = this._readChain.then(doRead, doRead);
+        this._readChain = p.catch(() => {});
+        return p;
       }
       cancel(reason) {
         if (this[kByobReleased]) {

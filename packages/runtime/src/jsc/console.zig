@@ -49,9 +49,11 @@ fn writeAll(fd: c_int, bytes: []const u8) void {
 /// the JSC C-ABI callback carries no host allocator.
 fn emit(ctx: *JSContextRef, fd: c_int, argument_count: usize, arguments: [*c]const ?*JSValue) void {
     const allocator = std.heap.page_allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
     var i: usize = 0;
     while (i < argument_count) : (i += 1) {
-        if (i != 0) writeAll(fd, " ");
+        if (i != 0) out.append(allocator, ' ') catch return;
         const value = arguments[i] orelse continue;
         const string = extern_fns.JSValueToStringCopy(ctx, value, null) orelse continue;
         defer extern_fns.JSStringRelease(string);
@@ -66,9 +68,10 @@ fn emit(ctx: *JSContextRef, fd: c_int, argument_count: usize, arguments: [*c]con
         for (chars) |*char| char.* = std.mem.nativeToLittle(u16, char.*);
         const bytes = std.fmt.allocPrint(allocator, "{f}", .{std.unicode.fmtUtf16Le(chars)}) catch continue;
         defer allocator.free(bytes);
-        writeAll(fd, bytes);
+        out.appendSlice(allocator, bytes) catch return;
     }
-    writeAll(fd, "\n");
+    out.append(allocator, '\n') catch return;
+    writeAll(fd, out.items);
 }
 
 fn logNative(
