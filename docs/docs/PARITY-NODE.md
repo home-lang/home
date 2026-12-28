@@ -5,9 +5,9 @@ description: Live Node.js compatibility pass rates across the official Node.js t
 
 # Node.js Compatibility
 
-_Automatically updated on 2026-12-28 13:59 UTC against commit `0a3e493bb` (`zig-js@0.2.4`) from the official `nodejs/node` (`test/parallel`, `test/sequential`) and Bun `js/node` test suites._
+_Automatically updated on 2026-12-28 14:22 UTC against commit `4196511fe` (`zig-js@0.2.4`) from the official `nodejs/node` (`test/parallel`, `test/sequential`) and Bun `js/node` test suites._
 
-> **Overall Node.js Test Parity:** **94.5%** runnable pass rate (2,845 / 3,009 runnable tests) · **90.8%** overall 100%-denominator progress (2,845 / 3,133 total, 124 skipped) `█████████░`
+> **Overall Node.js Test Parity:** **94.6%** runnable pass rate (2,848 / 3,009 runnable tests) · **90.9%** overall 100%-denominator progress (2,848 / 3,133 total, 124 skipped) `█████████░`
 >
 > **Core API Export Surface (v26.13.1):** **100.0%** (1,243 / 1,243 core exports across 53 `node:*` modules) `██████████`
 
@@ -17,19 +17,19 @@ See the cross-ecosystem dashboard in [Compatibility & 100% Coverage Roadmap](/do
 
 | Suite | Source | Passed | Skipped | Failed | Total | Runnable Pass % | Overall Progress |
 |---|---|---:|---:|---:|---:|---:|---|
-| **Official Node.js (test/parallel)** | `packages/runtime/test/test/js/node/test/parallel/test-*` | 2,655 | 96 | 67 | 2,818 | **97.5%** | `█████████░` **94.2%** |
+| **Official Node.js (test/parallel)** | `packages/runtime/test/test/js/node/test/parallel/test-*` | 2,657 | 96 | 65 | 2,818 | **97.6%** | `█████████░` **94.3%** |
 | **Official Node.js (test/sequential)** | `packages/runtime/test/test/js/node/test/sequential/test-*` | 35 | 12 | 3 | 50 | **92.1%** | `███████░░░` **70.0%** |
-| **Bun Node.js Compat (js/node)** | `packages/runtime/test/test/js/node/**/*.test.*` | 155 | 16 | 94 | 265 | **62.2%** | `██████░░░░` **58.5%** |
+| **Bun Node.js Compat (js/node)** | `packages/runtime/test/test/js/node/**/*.test.*` | 156 | 16 | 93 | 265 | **62.6%** | `██████░░░░` **58.9%** |
 
 ## Core Built-in Modules (48 Modules)
 
 | Module | Status | API Surface % | `test/parallel` (Pass / Skip / Total) | Bun `js/node` (Pass / Total) | Runnable Pass % | Progress | Notes |
 |---|---|---:|---:|---:|---:|---|---|
-| `node:assert` | 🟢 High | **100.0%** (21/21) | 14 / 0 / 15 | 5 / 5 | **95.0%** | `██████████` | Complete strict/deepEqual/AssertionError error-code parity |
+| `node:assert` | 🟢 High | **100.0%** (21/21) | 15 / 0 / 15 | 5 / 5 | **100.0%** | `██████████` | Complete strict/deepEqual/AssertionError error-code parity |
 | `node:async_hooks` | 🟢 High | **100.0%** (7/7) | 18 / 0 / 18 | 4 / 5 | **95.7%** | `██████████` | AsyncResource lifecycle hooks & AsyncLocalStorage.disable() |
 | `node:buffer` | 🟢 High | **100.0%** (14/14) | 53 / 7 / 64 | — | **93.0%** | `█████████░` | Full Node error-code validation & edge encoding/indexOf specs |
 | `node:child_process` | 🟢 High | **100.0%** (8/8) | 83 / 3 / 89 | 7 / 8 | **95.7%** | `██████████` | IPC channels (fork send/message), detached stdio & signal races |
-| `node:cluster` | 🟢 High | **100.0%** (13/13) | 52 / 0 / 54 | — | **96.3%** | `██████████` | Multi-worker process clustering & shared socket dispatch |
+| `node:cluster` | 🟢 High | **100.0%** (13/13) | 51 / 0 / 54 | — | **94.4%** | `█████████░` | Multi-worker process clustering & shared socket dispatch |
 | `node:console` | 🟢 High | **100.0%** (25/25) | 14 / 0 / 14 | 2 / 2 | **100.0%** | `██████████` | Custom Console formatting, colors, inspect options & TTY width |
 | `node:constants` | 🟢 High | **100.0%** (236/236) | — | — | — | — | POSIX errno/fs flags verified via native_constants.mjs; crypto/zlib constants partial |
 | `node:crypto` | 🟢 High | **100.0%** (73/73) | 99 / 1 / 107 | 14 / 17 | **91.9%** | `█████████░` | OpenSSL-compat ciphers, sign/verify RSA/EC/Ed25519, X509, DH |
@@ -49,25 +49,25 @@ See the cross-ecosystem dashboard in [Compatibility & 100% Coverage Roadmap](/do
 | `node:os` | 🟢 High | **100.0%** (23/23) | 5 / 0 / 5 | 1 / 1 | **100.0%** | `██████████` | Native priority, userInfo edge options, Windows compat |
 | `node:path` | 🟢 High | **100.0%** (16/16) | 16 / 0 / 16 | 18 / 19 | **100.0%** | `██████████` | Full win32 path surface (relative/resolve/parse/format/matchesGlob) |
 | `node:perf_hooks` | 🟢 High | **100.0%** (15/15) | 1 / 0 / 1 | 1 / 1 | **100.0%** | `██████████` | PerformanceObserver, monitorEventLoopDelay, histogram |
-| `node:process` | 🟡 Partial | **100.0%** (68/68) | 82 / 1 / 84 | 7 / 17 | **89.9%** | `█████████░` | Full stdio TTY/pipe streams, warnings, POSIX signals, hrtime/dlopen |
+| `node:process` | 🟡 Partial | **100.0%** (68/68) | 81 / 1 / 84 | 7 / 17 | **88.9%** | `█████████░` | Full stdio TTY/pipe streams, warnings, POSIX signals, hrtime/dlopen |
 | `node:punycode` | 🟢 High | **100.0%** (6/6) | 1 / 0 / 1 | — | **100.0%** | `██████████` | RFC 3492 IDNA punycode encode/decode |
 | `node:querystring` | 🟢 High | **100.0%** (7/7) | 4 / 0 / 4 | — | **100.0%** | `██████████` | Surrogate pair & maxKeys edge cases |
 | `node:readline` | 🟢 High | **100.0%** (8/8) | 19 / 0 / 19 | 5 / 7 | **92.3%** | `█████████░` | Interactive TTY editing, history, readline/promises |
 | `node:repl` | 🟢 High | **100.0%** (7/7) | 5 / 0 / 5 | — | **100.0%** | `██████████` | Interactive REPL server, custom eval & autocomplete |
 | `node:sqlite` | 🟢 High | **100.0%** (7/7) | — | — | — | — | Native SQLite3 live via bun:sqlite (32/32 smoke checks); node:sqlite DatabaseSync alias planned |
-| `node:stream` | 🟢 High | **100.0%** (20/20) | 253 / 0 / 260 | 1 / 2 | **96.9%** | `██████████` | Full Readable/Writable/Duplex/Transform backpressure, pipeline & web interop |
-| `node:stream/consumers` | 🟢 High | **100.0%** (6/6) | 253 / 0 / 260 | 1 / 2 | **96.9%** | `██████████` | Streaming backpressure & abort handling (shares `stream` suite) |
-| `node:stream/promises` | 🟢 High | **100.0%** (2/2) | 253 / 0 / 260 | 1 / 2 | **96.9%** | `██████████` | Async pipeline() and finished() with AbortSignal (shares `stream` suite) |
-| `node:stream/web` | 🟢 High | **100.0%** (18/18) | 253 / 0 / 260 | 1 / 2 | **96.9%** | `██████████` | Full WHATWG ByteLength/CountQueuingStrategy, BYOB readers, pipeThrough (shares `stream` suite) |
+| `node:stream` | 🟢 High | **100.0%** (20/20) | 255 / 0 / 260 | 1 / 2 | **97.7%** | `██████████` | Full Readable/Writable/Duplex/Transform backpressure, pipeline & web interop |
+| `node:stream/consumers` | 🟢 High | **100.0%** (6/6) | 255 / 0 / 260 | 1 / 2 | **97.7%** | `██████████` | Streaming backpressure & abort handling (shares `stream` suite) |
+| `node:stream/promises` | 🟢 High | **100.0%** (2/2) | 255 / 0 / 260 | 1 / 2 | **97.7%** | `██████████` | Async pipeline() and finished() with AbortSignal (shares `stream` suite) |
+| `node:stream/web` | 🟢 High | **100.0%** (18/18) | 255 / 0 / 260 | 1 / 2 | **97.7%** | `██████████` | Full WHATWG ByteLength/CountQueuingStrategy, BYOB readers, pipeThrough (shares `stream` suite) |
 | `node:string_decoder` | 🟡 Partial | **100.0%** (1/1) | 3 / 0 / 3 | 0 / 1 | **75.0%** | `████████░░` | All multi-byte UTF-8/UTF-16/base64 chunk boundary edge cases |
 | `node:test` | 🟡 Partial | — | 7 / 0 / 7 | 0 / 1 | **87.5%** | `█████████░` | Subtests, reporters, coverage, concurrency, mock timers |
 | `node:timers` | 🟢 High | **100.0%** (7/7) | 54 / 2 / 56 | 0 / 1 | **98.2%** | `██████████` | Full ref/unref/refresh/hasRef handle semantics |
 | `node:timers/promises` | 🟢 High | **100.0%** (4/4) | 54 / 2 / 56 | 1 / 1 | **100.0%** | `██████████` | setInterval async iterator & AbortSignal cancellation |
-| `node:tls` | 🟢 High | **100.0%** (19/19) | 134 / 13 / 151 | 10 / 22 | **91.7%** | `█████████░` | Native TLS sockets, ALPN, SNI, mutual TLS, custom CA bundles |
+| `node:tls` | 🟢 High | **100.0%** (19/19) | 134 / 13 / 151 | 11 / 22 | **92.4%** | `█████████░` | Native TLS sockets, ALPN, SNI, mutual TLS, custom CA bundles |
 | `node:trace_events` | 🔴 Planned | **100.0%** (2/2) | — | — | — | — | V8/runtime trace category recording |
 | `node:tty` | 🟢 High | **100.0%** (3/3) | 3 / 0 / 3 | — | **100.0%** | `██████████` | ReadStream raw mode, WriteStream resize events |
 | `node:url` | 🟢 High | **100.0%** (14/14) | 37 / 0 / 38 | 9 / 17 | **92.0%** | `█████████░` | Full WHATWG URL / URLPattern / legacy url edge cases |
-| `node:util` | 🟡 Partial | **100.0%** (35/35) | 15 / 4 / 22 | 8 / 17 | **65.7%** | `███████░░░` | util.inspect formatting parity, MIMEType, parseEnv, full util.types |
+| `node:util` | 🟡 Partial | **100.0%** (35/35) | 16 / 4 / 22 | 8 / 17 | **68.6%** | `███████░░░` | util.inspect formatting parity, MIMEType, parseEnv, full util.types |
 | `node:v8` | 🟡 Partial | **100.0%** (25/25) | 4 / 0 / 5 | 0 / 2 | **57.1%** | `██████░░░░` | Serializer/Deserializer, heap snapshot/statistics, startup snapshot |
 | `node:vm` | 🟡 Partial | **100.0%** (10/10) | 91 / 0 / 97 | 2 / 7 | **89.4%** | `█████████░` | Isolated realms/contexts, SourceTextModule, timeout interrupts |
 | `node:wasi` | 🔴 Planned | **100.0%** (1/1) | — | — | — | — | WASI preview1 syscall host bindings |
@@ -82,14 +82,14 @@ See the cross-ecosystem dashboard in [Compatibility & 100% Coverage Roadmap](/do
 | 18 | `at NodeAssertionError (<anonymous>:<line>)` |
 | 2 | `AssertionError: Expected values to be strictly deep-equal:` |
 | 2 | `Uncaught uncaughtException: Error: error:1E08010C:DECODER routines::unsupported` |
-| 1 | `"Error: Expected values to be strictly deep-equal:\n+ actual - expected\n... Skipped lines\n\n+ [\n+   1,\n+   1,\n+   1` |
 | 1 | `'RangeError: Invalid string length'` |
 | 1 | `PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-common-gc.js (0 pass, 0 skip, 0 todo)` |
 | 1 | `TypeError: The "val" argument must be of type boolean. Received type number (1)` |
 | 1 | `PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-http-server-connections-checking-leak.js (0` |
 | 1 | `Uncaught uncaughtException: Error: Cannot find module '../common/websocket-server'` |
 | 1 | `PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-https-server-connections-checking-leak.js (` |
-| 1 | `Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:41739` |
+| 1 | `Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:45851` |
+| 1 | `Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:32999` |
 
 ## Updating Locally
 

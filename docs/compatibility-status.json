@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-28 13:59 UTC",
-  "git_sha": "0a3e493bb",
+  "generated_at": "2026-12-28 14:22 UTC",
+  "git_sha": "4196511fe",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1265,12 +1265,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 155,
+      "passed": 156,
       "skipped": 16,
-      "failed": 94,
-      "pass_rate_pct": 62.25,
-      "coverage_pct": 58.49,
-      "elapsed_sec": 111.3,
+      "failed": 93,
+      "pass_rate_pct": 62.65,
+      "coverage_pct": 58.87,
+      "elapsed_sec": 109.6,
       "categories": {
         "(root)": {
           "passed": 14,
@@ -1489,12 +1489,12 @@
           "coverage_pct": 100.0
         },
         "tls": {
-          "passed": 10,
+          "passed": 11,
           "skipped": 3,
-          "failed": 9,
+          "failed": 8,
           "total": 22,
-          "pass_rate_pct": 52.6,
-          "coverage_pct": 45.5
+          "pass_rate_pct": 57.9,
+          "coverage_pct": 50.0
         },
         "url": {
           "passed": 9,
@@ -1583,7 +1583,7 @@
           "count": 2
         },
         {
-          "error": "Error: Expected 57.125 < 40",
+          "error": "Error: Expected 57.25 < 40",
           "count": 1
         },
         {
@@ -1595,11 +1595,11 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 61498982 >= 62495129",
+          "error": "Error: Expected 61518643 >= 62514790",
           "count": 1
         },
         {
-          "error": "Error: getnameinfo ENOTFOUND 1.1.1.1",
+          "error": "Error: Expected { address: '2a00:<line>:c1f::71', family: 6 } to equal { address: '2a00:<line>:c1f::8a', family: 6 }",
           "count": 1
         },
         {
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2655,
+      "passed": 2657,
       "skipped": 96,
-      "failed": 67,
-      "pass_rate_pct": 97.54,
-      "coverage_pct": 94.22,
-      "elapsed_sec": 397.5,
+      "failed": 65,
+      "pass_rate_pct": 97.61,
+      "coverage_pct": 94.29,
+      "elapsed_sec": 382.2,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -1665,12 +1665,12 @@
           "coverage_pct": 100.0
         },
         "assert": {
-          "passed": 14,
+          "passed": 15,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 15,
-          "pass_rate_pct": 93.3,
-          "coverage_pct": 93.3
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "async_hooks": {
           "passed": 18,
@@ -1777,12 +1777,12 @@
           "coverage_pct": 100.0
         },
         "cluster": {
-          "passed": 52,
+          "passed": 51,
           "skipped": 0,
-          "failed": 2,
+          "failed": 3,
           "total": 54,
-          "pass_rate_pct": 96.3,
-          "coverage_pct": 96.3
+          "pass_rate_pct": 94.4,
+          "coverage_pct": 94.4
         },
         "common": {
           "passed": 2,
@@ -2273,12 +2273,12 @@
           "coverage_pct": 0.0
         },
         "process": {
-          "passed": 82,
+          "passed": 81,
           "skipped": 1,
-          "failed": 1,
+          "failed": 2,
           "total": 84,
-          "pass_rate_pct": 98.8,
-          "coverage_pct": 97.6
+          "pass_rate_pct": 97.6,
+          "coverage_pct": 96.4
         },
         "promise": {
           "passed": 10,
@@ -2425,12 +2425,12 @@
           "coverage_pct": 100.0
         },
         "stream": {
-          "passed": 253,
+          "passed": 255,
           "skipped": 0,
-          "failed": 7,
+          "failed": 5,
           "total": 260,
-          "pass_rate_pct": 97.3,
-          "coverage_pct": 97.3
+          "pass_rate_pct": 98.1,
+          "coverage_pct": 98.1
         },
         "streams": {
           "passed": 1,
@@ -2529,12 +2529,12 @@
           "coverage_pct": 100.0
         },
         "util": {
-          "passed": 15,
+          "passed": 16,
           "skipped": 4,
-          "failed": 3,
+          "failed": 2,
           "total": 22,
-          "pass_rate_pct": 83.3,
-          "coverage_pct": 68.2
+          "pass_rate_pct": 88.9,
+          "coverage_pct": 72.7
         },
         "v8": {
           "passed": 4,
@@ -2635,10 +2635,6 @@
           "count": 2
         },
         {
-          "error": "\"Error: Expected values to be strictly deep-equal:\\n+ actual - expected\\n... Skipped lines\\n\\n+ [\\n+   1,\\n+   1,\\n+   1",
-          "count": 1
-        },
-        {
           "error": "'RangeError: Invalid string length'",
           "count": 1
         },
@@ -2663,15 +2659,11 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:41739",
+          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:45851",
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:42077",
-          "count": 1
-        },
-        {
-          "error": "PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-stream-readable-emit-readable-short-stream.",
+          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:32999",
           "count": 1
         },
         {
@@ -2697,6 +2689,14 @@
         {
           "error": "Uncaught uncaughtException: TypeError: async context belongs to another active realm",
           "count": 1
+        },
+        {
+          "error": "'/root/home-compat/packages/runtime/test/test/js/node/test/fixtures/keys/rsa_cert.crt:2: Expression expected. (TS1109)\\n",
+          "count": 1
+        },
+        {
+          "error": "-   code: 'ERR_SCRIPT_EXECUTION_INTERRUPTED',",
+          "count": 1
         }
       ],
       "title": "Official Node.js (test/parallel)",
@@ -2710,7 +2710,7 @@
       "failed": 3,
       "pass_rate_pct": 92.11,
       "coverage_pct": 70.0,
-      "elapsed_sec": 43.8,
+      "elapsed_sec": 42.5,
       "categories": {
         "buffer": {
           "passed": 0,
@@ -2855,7 +2855,7 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:45663",
+          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:37587",
           "count": 1
         },
         {
