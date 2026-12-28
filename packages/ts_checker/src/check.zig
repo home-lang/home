@@ -36626,11 +36626,15 @@ pub const Checker = struct {
                 }
             }
             if (arg_index == 0 or
-                self.hir.kindOf(callee_node) != .member_access or
+                (self.hir.kindOf(callee_node) != .member_access and !self.callCalleeHasOverloadSet(callee_node)) or
                 self.generic_signature_params.get(sig) == null) break :blk sig;
             var stable_count = arg_index;
             for (args[0..arg_index], 0..) |prior_arg, prior_index| {
                 if (!self.expressionHasContextSensitiveFunction(prior_arg)) continue;
+                // A callback that already has its context fixes the type
+                // parameters its result infers.
+                const prior_t = self.hir.typeOf(prior_arg);
+                if (self.interner.isSignature(prior_t) and !self.containsFreeTypeParameter(prior_t)) continue;
                 stable_count = prior_index;
                 break;
             }
@@ -325729,6 +325733,19 @@ test "checker: a tuple's optional elements may be left out before a rest element
     s.checker.setStrictFlags(.{ .strict_null_checks = true });
     try s.checker.checkSourceFile(s.root);
     try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: overloaded generic calls type their later callbacks" {
+    const s = try newSetup(
+        \\declare function pipe<A, B>(a: A, ab: (a: A) => B): B;
+        \\declare function pipe<A, B, C>(a: A, ab: (a: A) => B, bc: (b: B) => C): C;
+        \\const n: number = pipe(1, (x) => String(x), (s) => s.length);
+        \\const t: string = pipe(1, (x) => String(x), (s) => s.length);
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try expectOnlyDiagnosticOnLine(s, 4);
 }
 
 test "checker: weak references and finalizers keep their type argument" {
