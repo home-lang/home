@@ -181868,7 +181868,7 @@ pub const Checker = struct {
             }
             return true;
         }
-        if (f.is_type_parameter) return true;
+        if (f.is_type_parameter or f.is_indexed_access) return true;
         if (f.is_null or f.is_undefined) return true;
         if (f.is_object or f.is_object_type or f.is_signature or f.is_tuple or f.is_intersection) return true;
         return f.is_string or f.is_number or f.is_bigint or f.is_boolean or f.is_void;
@@ -182633,6 +182633,14 @@ pub const Checker = struct {
 
     fn relationalComparisonInvalid(self: *Checker, lhs: TypeId, rhs: TypeId) bool {
         if (self.typeIsAnyLike(lhs) or self.typeIsAnyLike(rhs)) return false;
+        // `a[k] < b[k]` with a generic key: both sides number-like, or neither
+        // and comparable.
+        if (self.interner.pool.flagsOf(lhs).is_indexed_access or self.interner.pool.flagsOf(rhs).is_indexed_access) {
+            const lhs_number = self.typeAssignableToNumeric(lhs);
+            if (lhs_number != self.typeAssignableToNumeric(rhs)) return true;
+            return !lhs_number and !(self.engine.isComparableTo(lhs, rhs) catch true) and
+                !(self.engine.isComparableTo(rhs, lhs) catch true);
+        }
         const lhs_tp = self.isUnconstrainedTypeParameter(lhs);
         const rhs_tp = self.isUnconstrainedTypeParameter(rhs);
         if (lhs_tp and rhs_tp and lhs != rhs) return true;
@@ -182686,6 +182694,11 @@ pub const Checker = struct {
             return true;
         }
         return false;
+    }
+
+    fn typeAssignableToNumeric(self: *Checker, t: TypeId) bool {
+        const numeric = self.interner.internUnion(&.{ types.Primitive.number_t, types.Primitive.bigint_t }) catch return false;
+        return self.checkerAssignableTo(t, numeric) catch false;
     }
 
     fn relationalTypeHasStringOrBooleanLike(self: *Checker, t: TypeId) bool {
@@ -329723,4 +329736,18 @@ test "checker: the rest of a union keeps each member" {
     try T.expect(s.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.property_does_not_exist, s.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(s, 2);
+}
+
+test "checker: values read with a generic key can be compared" {
+    const s = try newSetup(
+        \\const s = <T, K extends keyof T>(xs: T[], k: K) => [...xs].sort((a, b) => (a[k] > b[k] ? 1 : a[k] < b[k] ? -1 : 0)); s([{ n: 1 }], "n");
+        \\function f<T extends Record<K, number>, K extends string>(a: T, k: K) { return a[k] > 1; }
+        \\function g<T, K extends keyof T>(a: T, k: K) { return a[k] > 1; }
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expect(s.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.operator_cannot_be_applied, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 3);
 }
