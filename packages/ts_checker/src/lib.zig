@@ -424,11 +424,11 @@ pub fn stringProto(
     const regexp_match_array = try internRegExpMatchArray(ti, sint);
     const regexp_match_result = try ti.internUnion(&[_]TypeId{ regexp_match_array, types.Primitive.null_t });
     const sig_match = try ti.internSignature(&[_]TypeId{any_t}, regexp_match_result, false);
-    // `matchAll(regexp): IterableIterator<RegExpMatchArray>` — Home models
-    // iterables as arrays on the iteration path, so `RegExpMatchArray[]`
+    // `matchAll(regexp): RegExpStringIterator<RegExpExecArray>` — Home models
+    // iterables as arrays on the iteration path, so `RegExpExecArray[]`
     // is the closest faithful approximation (each yielded match has the
     // precise shape). Better than `any` for `for (const m of s.matchAll(...))`.
-    const match_array_arr = try ti.internArrayType(sint, regexp_match_array);
+    const match_array_arr = try ti.internArrayType(sint, try internRegExpExecArray(ti, sint));
     const sig_match_all = try ti.internSignature(&[_]TypeId{any_t}, match_array_arr, false);
     // `search(pattern): number`.
     const sig_search = try ti.internSignature(&[_]TypeId{any_t}, number_t, false);
@@ -1459,17 +1459,19 @@ pub fn jsonGlobal(
     const undef_t = types.Primitive.undefined_t;
 
     const optional_any = try ti.internUnion(&[_]TypeId{ any_t, undef_t });
-    // The third arg to `JSON.stringify` is `string | number | undefined`.
+    // The third arg to `JSON.stringify` is `string | number | null | undefined`.
     const string_or_number = try ti.internUnion(&[_]TypeId{ string_t, number_t });
-    const optional_string_or_number = try ti.internUnion(&[_]TypeId{ string_or_number, undef_t });
+    const null_t = types.Primitive.null_t;
+    const replacer_t = try ti.internUnion(&[_]TypeId{ any_t, null_t, undef_t });
+    const optional_string_or_number = try ti.internUnion(&[_]TypeId{ string_or_number, null_t, undef_t });
 
     // `parse(text: string, reviver?: any): any`
     const sig_parse = try ti.internSignature(&[_]TypeId{ string_t, optional_any }, any_t, false);
     // `stringify(value: any, replacer?: any, space?: string | number): string`
     // Upstream has 4 overloads; the most-used 3-arg shape covers the
-    // common cases. `replacer` is unioned with `undefined` so the
+    // common cases. `replacer` is unioned with `null | undefined` so the
     // single-arg form (`JSON.stringify(x)`) still typechecks.
-    const sig_stringify = try ti.internSignature(&[_]TypeId{ any_t, optional_any, optional_string_or_number }, string_t, false);
+    const sig_stringify = try ti.internSignature(&[_]TypeId{ any_t, replacer_t, optional_string_or_number }, string_t, false);
 
     const m = [_]types.ObjectMember{
         .{ .name = try sint.intern("parse"), .type = sig_parse, .is_optional = false, .is_readonly = false, .is_method = true },

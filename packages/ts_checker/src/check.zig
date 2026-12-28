@@ -161565,13 +161565,27 @@ pub const Checker = struct {
             .{ .name = self.string_interner.intern("allSettled") catch return error.OutOfMemory, .type = sig_one, .is_optional = false, .is_readonly = false, .is_method = true },
             .{ .name = self.string_interner.intern("race") catch return error.OutOfMemory, .type = sig_one, .is_optional = false, .is_readonly = false, .is_method = true },
             .{ .name = self.string_interner.intern("any") catch return error.OutOfMemory, .type = sig_one, .is_optional = false, .is_readonly = false, .is_method = true },
-            // ES2024: `Promise.withResolvers()` returns
-            // `{ promise: Promise<T>, resolve, reject }`. Modeled as
-            // `(): any` until tuple-of-named-fields landing is wired.
-            .{ .name = self.string_interner.intern("withResolvers") catch return error.OutOfMemory, .type = sig_zero, .is_optional = false, .is_readonly = false, .is_method = true },
+            // ES2024: `withResolvers<T>(): PromiseWithResolvers<T>`.
+            .{ .name = self.string_interner.intern("withResolvers") catch return error.OutOfMemory, .type = try self.promiseWithResolversSignature(), .is_optional = false, .is_readonly = false, .is_method = true },
         };
         self.promise_global_t = self.interner.internObjectType(&m) catch return error.OutOfMemory;
         return self.promise_global_t;
+    }
+
+    fn promiseWithResolversSignature(self: *Checker) CheckError!TypeId {
+        const param_t = try self.builtinSignatureTypeParameter(types.Primitive.none);
+        const value_t = self.interner.internUnion(&.{ param_t, try self.buildStructuralPromiseLike(param_t) }) catch return error.OutOfMemory;
+        const resolve_sig = self.interner.internSignature(&.{value_t}, types.Primitive.void_t, false) catch return error.OutOfMemory;
+        const reject_sig = self.interner.internSignature(&.{types.Primitive.any}, types.Primitive.void_t, false) catch return error.OutOfMemory;
+        try self.recordSignatureMinArgs(reject_sig, &.{true});
+        const result_t = self.interner.internObjectType(&.{
+            .{ .name = self.string_interner.intern("promise") catch return error.OutOfMemory, .type = try self.buildStructuralPromise(param_t), .is_optional = false, .is_readonly = false, .is_method = false },
+            .{ .name = self.string_interner.intern("resolve") catch return error.OutOfMemory, .type = resolve_sig, .is_optional = false, .is_readonly = false, .is_method = false },
+            .{ .name = self.string_interner.intern("reject") catch return error.OutOfMemory, .type = reject_sig, .is_optional = false, .is_readonly = false, .is_method = false },
+        }) catch return error.OutOfMemory;
+        const sig = self.interner.internSignature(&.{}, result_t, false) catch return error.OutOfMemory;
+        try self.recordGenericSignatureParams(sig, &.{param_t});
+        return sig;
     }
 
     // ---- Intl namespace (ECMA-402) ---------------------------------
@@ -165579,12 +165593,15 @@ pub const Checker = struct {
         );
         const call_sig = try self.interner.internSignature(&[_]TypeId{}, string_t, false);
         const date_instance_t = self.lowerBuiltinObjectType("Date") orelse types.Primitive.any;
+        const construct_sig = try self.interner.internSignature(&.{try self.internMutableArrayType(types.Primitive.any)}, date_instance_t, true);
+        try self.rest_signatures.put(self.gpa, construct_sig, {});
         const m = [_]types.ObjectMember{
             .{ .name = self.string_interner.intern("UTC") catch return error.OutOfMemory, .type = utc_sig, .is_optional = false, .is_readonly = false, .is_method = true },
             .{ .name = self.string_interner.intern("now") catch return error.OutOfMemory, .type = try self.seedAnySig0(number_t), .is_optional = false, .is_readonly = false, .is_method = true },
             .{ .name = self.string_interner.intern("parse") catch return error.OutOfMemory, .type = try self.seedAnySig1(number_t), .is_optional = false, .is_readonly = false, .is_method = true },
             .{ .name = self.string_interner.intern("prototype") catch return error.OutOfMemory, .type = date_instance_t, .is_optional = false, .is_readonly = false, .is_method = false },
             .{ .name = self.string_interner.intern("__call") catch return error.OutOfMemory, .type = call_sig, .is_optional = false, .is_readonly = false, .is_method = true },
+            .{ .name = self.string_interner.intern("__construct") catch return error.OutOfMemory, .type = construct_sig, .is_optional = false, .is_readonly = true, .is_method = true },
         };
         return self.interner.internObjectType(&m) catch return error.OutOfMemory;
     }
@@ -325618,6 +325635,23 @@ test "checker: weak references and finalizers keep their type argument" {
     s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
     try s.checker.checkSourceFile(s.root);
     try expectOnlyDiagnosticOnLine(s, 5);
+}
+
+test "checker: library calls accept null, Date and typed parts" {
+    const s = try newSetup(
+        \\JSON.stringify({}, null, 2);
+        \\declare function make<T>(c: new (...a: any[]) => T): T;
+        \\make(Date).getTime();
+        \\for (const m of "abc".matchAll(/./g)) m.index.toFixed();
+        \\const parts: string[] = new Intl.NumberFormat("en").formatToParts(1).map((p) => p.value);
+        \\const r = Promise.withResolvers<number>();
+        \\r.resolve(1);
+        \\r.resolve("x");
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try expectOnlyDiagnosticOnLine(s, 8);
 }
 
 test "checker: Intl formatters are typed as values and as types" {
