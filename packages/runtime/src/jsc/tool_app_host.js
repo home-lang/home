@@ -3423,12 +3423,23 @@
     const resolveStdioFd = (m) => {
       if (typeof m === 'number' && Number.isInteger(m) && m >= 0) return m;
       if (m && typeof m === 'object' && typeof m.fd === 'number' && Number.isInteger(m.fd) && m.fd >= 0) return m.fd;
+      if (m && typeof m === 'object' && m._handle && typeof m._handle.fd === 'number' && Number.isInteger(m._handle.fd) && m._handle.fd >= 0) return m._handle.fd;
       return -1;
     };
+    if (stdinMode === 0) stdinMode = 'inherit';
+    if (stdoutMode === 1) stdoutMode = 'inherit';
+    if (stderrMode === 2) stderrMode = 'inherit';
     const outTargetFd = resolveStdioFd(stdoutMode);
     if (outTargetFd >= 0) stdoutMode = 'pipe';
     const errTargetFd = resolveStdioFd(stderrMode);
     if (errTargetFd >= 0) stderrMode = 'pipe';
+    const extraFds = [];
+    if (Array.isArray(stdio)) {
+      for (let i = 3; i < stdio.length; i++) {
+        const srcFd = resolveStdioFd(stdio[i]);
+        if (srcFd >= 0) extraFds.push({ target: i, src: srcFd });
+      }
+    }
 
     const nativeOpts = {
       cwd: o.cwd ? String(o.cwd) : undefined,
@@ -3437,13 +3448,14 @@
       stderr: stderrMode,
       detached: Boolean(o.detached),
       env: o.env ? normalizeEnv(o.env) : undefined,
+      extraFds: extraFds.length > 0 ? extraFds : undefined,
     };
 
-    // Only double-fork orphan when detached AND no pipes are requested; when
-    // pipes are requested with detached:true (Node process-group pattern),
-    // fork+setsid keeps pipes and waitpid intact so kill(-pid) cancels subtrees.
+    // Only double-fork orphan when detached AND no pipes/extraFds are requested; when
+    // pipes or extraFds are requested with detached:true (Node process-group / fd-inherit pattern),
+    // fork+setsid keeps pipes/fds and waitpid/kill(pid) intact.
     const hasIpcStdio = Boolean(o.env && (o.env.HOME_IPC_SOCKET || o.env.HOME_IPC_SOCK)) || (Array.isArray(o.stdio) && o.stdio.indexOf('ipc') !== -1);
-    const wantsPipes = stdinMode === 'pipe' || stdoutMode === 'pipe' || stderrMode === 'pipe' || hasIpcStdio;
+    const wantsPipes = stdinMode === 'pipe' || stdoutMode === 'pipe' || stderrMode === 'pipe' || hasIpcStdio || extraFds.length > 0;
     if (o.detached && !wantsPipes) {
       const dpid = spawnDetachedNative(JSON.stringify(argv), JSON.stringify(nativeOpts));
       return { detached: true, pid: dpid, stdinFd: -1, stdoutFd: -1, stderrFd: -1, outTargetFd: -1, errTargetFd: -1 };

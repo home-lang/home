@@ -52,6 +52,7 @@ const TCP_NODELAY: c_int = 1;
 const IPV6_V6ONLY: c_int = if (builtin.os.tag == .macos) 27 else 26;
 const IP_TTL_OPT: c_int = if (builtin.os.tag == .macos) 4 else 2;
 const SO_NOSIGPIPE_OPT: c_int = 0x1022;
+const SO_REUSEPORT_OPT: c_int = if (@hasDecl(c.SO, "REUSEPORT")) c.SO.REUSEPORT else if (builtin.os.tag == .macos) 0x0200 else 15;
 const MSG_NOSIGNAL_FLAG: c_int = if (builtin.os.tag == .linux) 0x4000 else 0;
 const O_NONBLOCK_BIT: c_int = if (builtin.os.tag == .macos) 0x0004 else 0x0800;
 
@@ -259,6 +260,7 @@ fn tcpListen(
     const req_family = argInt(cx, count, args, 2, 0);
     const backlog = argInt(cx, count, args, 3, 511);
     const reuse_addr = argBool(cx, count, args, 4, true);
+    const reuse_port = argBool(cx, count, args, 5, false);
 
     const ep = parseEndpoint(host, @intCast(port_i), req_family) orelse return errnoJson(cx, @intFromEnum(c.E.INVAL));
     const fd = socket(ep.family, c.SOCK.STREAM, 0);
@@ -268,6 +270,14 @@ fn tcpListen(
     if (reuse_addr) {
         var one: c_int = 1;
         _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.REUSEADDR, &one, @sizeOf(c_int));
+    }
+    if (reuse_port) {
+        var one: c_int = 1;
+        if (c.setsockopt(fd, c.SOL.SOCKET, SO_REUSEPORT_OPT, &one, @sizeOf(c_int)) != 0) {
+            const err = getErrno();
+            _ = c.close(fd);
+            return errnoJson(cx, err);
+        }
     }
     if (ep.family == c.AF.INET6 and req_family == 6) {
         var one: c_int = 1;
@@ -1026,10 +1036,17 @@ fn udpBind(
     if (port_i < 0 or port_i > 65535) return errnoJson(cx, @intFromEnum(c.E.INVAL));
     const fam = argInt(cx, count, args, 3, 4);
     const reuse_addr = argBool(cx, count, args, 4, false);
+    const reuse_port = argBool(cx, count, args, 5, false);
 
     if (reuse_addr) {
         var one: c_int = 1;
         _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.REUSEADDR, &one, @sizeOf(c_int));
+    }
+    if (reuse_port) {
+        var one: c_int = 1;
+        if (c.setsockopt(fd, c.SOL.SOCKET, SO_REUSEPORT_OPT, &one, @sizeOf(c_int)) != 0) {
+            return errnoJson(cx, getErrno());
+        }
     }
 
     const ep = parseEndpoint(host, @intCast(port_i), fam) orelse return errnoJson(cx, @intFromEnum(c.E.INVAL));

@@ -1990,18 +1990,19 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           } catch {}
         }
       } else {
-        this._clusterExclusive = Boolean(opts.exclusive);
+        this._clusterExclusive = Boolean(opts.exclusive || opts.reusePort);
+        const reusePort = Boolean(opts.reusePort);
         const port = hasPort && opts.port !== undefined && opts.port !== null ? validatePort(opts.port, 'port', true) : 0;
         const host = opts.host !== undefined && opts.host !== null ? String(opts.host) : '';
         let res;
         if (!host) {
-          res = parseJson(native.tcpListen('::', port, opts.ipv6Only ? 6 : 0, backlog, true));
+          res = parseJson(native.tcpListen('::', port, opts.ipv6Only ? 6 : 0, backlog, true, reusePort));
           if (!res || res.errno !== undefined) {
-            res = parseJson(native.tcpListen('0.0.0.0', port, 4, backlog, true));
+            res = parseJson(native.tcpListen('0.0.0.0', port, 4, backlog, true, reusePort));
           }
         } else {
           const family = host.includes(':') ? (opts.ipv6Only ? 6 : 0) : 4;
-          res = parseJson(native.tcpListen(host, port, family, backlog, true));
+          res = parseJson(native.tcpListen(host, port, family, backlog, true, reusePort));
         }
         if (!res || res.errno !== undefined) {
           const errCode = res ? res.code : 'EADDRINUSE';
@@ -2348,6 +2349,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       this._type = opts.type;
       this._family = opts.type === 'udp6' ? 6 : 4;
       this._dgramReuseAddr = Boolean(opts.reuseAddr);
+      this._dgramReusePort = Boolean(opts.reusePort);
       this._dgramReceiving = false;
       this._dgramBindState = 0;
       this._dgramQueue = undefined;
@@ -2386,7 +2388,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           _defaultSend: defaultSocketSend,
         },
         bind(ip, port) {
-          return parseJson(native.udpBind(self._fd, ip, port, self._family, self._dgramReuseAddr));
+          return parseJson(native.udpBind(self._fd, ip, port, self._family, self._dgramReuseAddr, self._dgramReusePort));
         },
         onmessage(nread, _handle, buf, rinfo) {
           if (nread < 0) {
@@ -2483,7 +2485,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           }
           const res = handle && typeof handle.bind === 'function'
             ? handle.bind(resolvedHost, p)
-            : parseJson(native.udpBind(this._fd, resolvedHost, p, this._family, this._dgramReuseAddr));
+            : parseJson(native.udpBind(this._fd, resolvedHost, p, this._family, this._dgramReuseAddr, this._dgramReusePort));
           if (!res || res.errno !== undefined) {
             if (clusterHandle && typeof clusterHandle.close === 'function') clusterHandle.close();
             const err = makeSysError(res ? res.code : 'EADDRINUSE', 'bind', { address: resolvedHost, port: p });
@@ -2499,7 +2501,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           });
         };
         const clusterMod = builtins.cluster || builtins['node:cluster'];
-        if (clusterMod && clusterMod.isWorker && typeof clusterMod._getServer === 'function' && !opts.exclusive) {
+        if (clusterMod && clusterMod.isWorker && typeof clusterMod._getServer === 'function' && !opts.exclusive && !this._dgramReusePort) {
           clusterMod._getServer(this, {
             address: resolvedHost,
             port: p,
@@ -2546,7 +2548,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       if (this._connecting || this._connected) throw makeNodeError('ERR_SOCKET_DGRAM_IS_CONNECTED', 'Already connected');
       const host = address ? String(address) : (this._family === 6 ? '::1' : '127.0.0.1');
       if (!this._bound) {
-        const bres = parseJson(native.udpBind(this._fd, this._family === 6 ? '::' : '0.0.0.0', 0, this._family, this._dgramReuseAddr));
+        const bres = parseJson(native.udpBind(this._fd, this._family === 6 ? '::' : '0.0.0.0', 0, this._family, this._dgramReuseAddr, this._dgramReusePort));
         if (bres && !bres.errno) {
           this._bound = true;
           this._address = { address: bres.address, family: bres.family, port: bres.port };
@@ -2692,7 +2694,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           return;
         }
         if (!this._bound) {
-          const bres = parseJson(native.udpBind(this._fd, this._family === 6 ? '::' : '0.0.0.0', 0, this._family, this._dgramReuseAddr));
+          const bres = parseJson(native.udpBind(this._fd, this._family === 6 ? '::' : '0.0.0.0', 0, this._family, this._dgramReuseAddr, this._dgramReusePort));
           if (bres && !bres.errno) {
             this._bound = true;
             this._address = { address: bres.address, family: bres.family, port: bres.port };

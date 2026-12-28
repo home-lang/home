@@ -1381,7 +1381,7 @@ globalThis.__home_tool_inspect_factory = function(deps) {
           stylize(text, styleType) { return utilStylize(StringCtor(text), styleType, opts); },
         });
         const res = fn.call(val, maxDepth - depth, customOpts, utilInspect);
-        if (typeof res === 'string') return res;
+        if (typeof res === 'string') return depth > 0 && res.includes('\n') ? res.replace(/\n/g, '\n' + indentStr) : res;
         if (res !== val) return utilInspectInternal(res, opts, depth, seen, circSet, circIds);
       }
     }
@@ -1681,6 +1681,10 @@ globalThis.__home_tool_inspect_factory = function(deps) {
       const k = extraKeys[j];
       const keyStr = isValidIdentifierKey(k) ? k : formatUtilString(k, 10000);
       items.push(`${keyStr}: ${utilInspectInternal(arr[k], opts, depth + 1, seen, circSet, circIds)}`);
+    }
+    if (opts.showHidden) {
+      allSimplePrimitives = false;
+      items.push(`[length]: ${utilStylize(formatNumberPlain(len, Boolean(opts.numericSeparator)), 'number', opts)}`);
     }
 
     const single = `[ ${items.join(', ')} ]`;

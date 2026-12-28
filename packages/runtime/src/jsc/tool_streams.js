@@ -1034,6 +1034,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     }
     if (name === 'readable') {
       const wasListening = isTestMode ? state.readableListening : false;
+      state.suppressNextReadableTick = false;
       if (isTestMode) {
         state.readableListening = true;
         state.flowing = false;

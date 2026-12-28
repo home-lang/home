@@ -2448,6 +2448,8 @@ fn fetchPollNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usiz
 // Native Callbacks — Async Process Spawn, Pipes, Detached Spawn, Signals
 // ---------------------------------------------------------------------------
 
+const ExtraFdSpec = struct { target: c_int, src: c_int };
+
 fn parseArgvAndEnv(
     arena: std.mem.Allocator,
     argv_json: []const u8,
@@ -2460,6 +2462,7 @@ fn parseArgvAndEnv(
     stderr_mode: []const u8,
     detached: bool,
     env_pairs: ?[][*:0]const u8,
+    extra_fds: []const ExtraFdSpec,
 } {
     const parsed_argv = try std.json.parseFromSlice(std.json.Value, arena, argv_json, .{});
     if (parsed_argv.value != .array or parsed_argv.value.array.items.len == 0) return error.InvalidArgv;
@@ -2477,6 +2480,7 @@ fn parseArgvAndEnv(
     var stderr_mode: []const u8 = "pipe";
     var detached = false;
     var env_pairs: ?[][*:0]const u8 = null;
+    var extra_fds_list: std.ArrayListUnmanaged(ExtraFdSpec) = .empty;
 
     if (opts_json.len > 2) {
         if (std.json.parseFromSlice(std.json.Value, arena, opts_json, .{})) |po| {
@@ -2495,6 +2499,21 @@ fn parseArgvAndEnv(
                 }
                 if (po.value.object.get("detached")) |v| {
                     if (v == .bool) detached = v.bool;
+                }
+                if (po.value.object.get("extraFds")) |v| {
+                    if (v == .array) {
+                        for (v.array.items) |item| {
+                            if (item != .object) continue;
+                            const tgt_v = item.object.get("target") orelse continue;
+                            const src_v = item.object.get("src") orelse continue;
+                            if (tgt_v == .integer and src_v == .integer and tgt_v.integer >= 3 and src_v.integer >= 0) {
+                                try extra_fds_list.append(arena, .{
+                                    .target = @intCast(tgt_v.integer),
+                                    .src = @intCast(src_v.integer),
+                                });
+                            }
+                        }
+                    }
                 }
                 if (po.value.object.get("env")) |v| {
                     if (v == .object) {
@@ -2520,6 +2539,7 @@ fn parseArgvAndEnv(
         .stderr_mode = stderr_mode,
         .detached = detached,
         .env_pairs = env_pairs,
+        .extra_fds = extra_fds_list.items,
     };
 }
 
@@ -2650,6 +2670,15 @@ fn spawnAsyncNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
             if (devnull >= 0) {
                 _ = c.dup2(devnull, 2);
                 _ = c.close(devnull);
+            }
+        }
+        for (spec.extra_fds) |ef| {
+            if (ef.target >= 3 and ef.src >= 0) {
+                if (ef.src != ef.target) {
+                    _ = c.dup2(ef.src, ef.target);
+                } else {
+                    _ = c.fcntl(ef.target, c.F.SETFD, @as(c_int, 0));
+                }
             }
         }
 

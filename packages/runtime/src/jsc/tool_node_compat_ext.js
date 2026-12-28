@@ -29863,9 +29863,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const negCipher = (clientMeta && clientMeta.cipher) || 'TLS_AES_256_GCM_SHA384';
           rawSock.getProtocol = () => (rawSock.destroyed || rawSock._closed) ? null : negProto;
           rawSock.getCipher = () => ({ name: negCipher, standardName: tlsCipherStdName(negCipher), version: negProto });
-          rawSock.getCertificate = () => (activeCtx && activeCtx.cert && activeCtx.cert.length > 0 ? extractCertInfo(activeCtx.cert[0]) : {});
+          let cachedSrvCertInfo = null;
+          let cachedPeerCertInfo = null;
+          rawSock.getCertificate = () => {
+            if (cachedSrvCertInfo !== null) return cachedSrvCertInfo;
+            cachedSrvCertInfo = (activeCtx && activeCtx.cert && activeCtx.cert.length > 0 ? extractCertInfo(activeCtx.cert[0]) : {});
+            return cachedSrvCertInfo;
+          };
           rawSock.getX509Certificate = () => (activeCtx ? extractX509Chain(activeCtx.cert) : undefined);
-          rawSock.getPeerCertificate = () => (clientMeta && clientMeta.cert && clientMeta.cert.length > 0 ? extractCertInfo(clientMeta.cert[0]) : {});
+          rawSock.getPeerCertificate = () => {
+            if (cachedPeerCertInfo !== null) return cachedPeerCertInfo;
+            cachedPeerCertInfo = (clientMeta && clientMeta.cert && clientMeta.cert.length > 0 ? extractCertInfo(clientMeta.cert[0]) : {});
+            return cachedPeerCertInfo;
+          };
           rawSock.getPeerX509Certificate = () => (clientMeta ? extractX509Chain(clientMeta.cert) : undefined);
           rawSock.getFinished = () => (rawSock._secureEstablished ? srvFin : undefined);
           rawSock.getPeerFinished = () => (rawSock._secureEstablished ? cliFin : undefined);
