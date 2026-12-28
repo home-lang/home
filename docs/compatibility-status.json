@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-28 16:56 UTC",
-  "git_sha": "8f5e6edd3",
+  "generated_at": "2026-12-28 17:58 UTC",
+  "git_sha": "ad218b568",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1265,12 +1265,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 158,
+      "passed": 157,
       "skipped": 16,
-      "failed": 91,
-      "pass_rate_pct": 63.45,
-      "coverage_pct": 59.62,
-      "elapsed_sec": 110.6,
+      "failed": 92,
+      "pass_rate_pct": 63.05,
+      "coverage_pct": 59.25,
+      "elapsed_sec": 109.4,
       "categories": {
         "(root)": {
           "passed": 14,
@@ -1337,12 +1337,12 @@
           "coverage_pct": 0.0
         },
         "dns": {
-          "passed": 3,
+          "passed": 2,
           "skipped": 0,
-          "failed": 0,
+          "failed": 1,
           "total": 3,
-          "pass_rate_pct": 100.0,
-          "coverage_pct": 100.0
+          "pass_rate_pct": 66.7,
+          "coverage_pct": 66.7
         },
         "events": {
           "passed": 1,
@@ -1595,7 +1595,11 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 61525196 >= 62783488",
+          "error": "Error: Expected 61770956 >= 63029248",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected { address: '2a00:<line>:c25::8b', family: 6 } to equal { address: '2a00:<line>:c25::71', family: 6 }",
           "count": 1
         },
         {
@@ -1629,10 +1633,6 @@
         {
           "error": "Error: Cannot find package 'node-fetch' from '/root/home-compat/packages/runtime/test/test/js/node/http/node-fetch-primo",
           "count": 1
-        },
-        {
-          "error": "Uncaught uncaughtException: Error: Cannot find package '@vercel/fetch' from '/root/home-compat/packages/runtime/test/tes",
-          "count": 1
         }
       ],
       "title": "Bun Node.js Compat (js/node)",
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2664,
+      "passed": 2667,
       "skipped": 96,
-      "failed": 58,
-      "pass_rate_pct": 97.87,
-      "coverage_pct": 94.54,
-      "elapsed_sec": 401.7,
+      "failed": 55,
+      "pass_rate_pct": 97.98,
+      "coverage_pct": 94.64,
+      "elapsed_sec": 391.0,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -1817,12 +1817,12 @@
           "coverage_pct": 0.0
         },
         "crypto": {
-          "passed": 102,
+          "passed": 104,
           "skipped": 1,
-          "failed": 4,
+          "failed": 2,
           "total": 107,
-          "pass_rate_pct": 96.2,
-          "coverage_pct": 95.3
+          "pass_rate_pct": 98.1,
+          "coverage_pct": 97.2
         },
         "datetime": {
           "passed": 1,
@@ -2425,12 +2425,12 @@
           "coverage_pct": 100.0
         },
         "stream": {
-          "passed": 257,
+          "passed": 258,
           "skipped": 0,
-          "failed": 3,
+          "failed": 2,
           "total": 260,
-          "pass_rate_pct": 98.8,
-          "coverage_pct": 98.8
+          "pass_rate_pct": 99.2,
+          "coverage_pct": 99.2
         },
         "streams": {
           "passed": 1,
@@ -2620,11 +2620,11 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 20
+          "count": 19
         },
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
-          "count": 17
+          "count": 15
         },
         {
           "error": "AssertionError: Expected values to be strictly deep-equal:",
@@ -2655,11 +2655,11 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect ECONNRESET 127.0.0.1:42147",
+          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:41831",
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect ECONNRESET 127.0.0.1:39067",
+          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:35057",
           "count": 1
         },
         {
@@ -2687,11 +2687,11 @@
           "count": 1
         },
         {
-          "error": "-   code: 'ERR_SCRIPT_EXECUTION_INTERRUPTED',",
+          "error": "AssertionError: function should not have been called at /root/home-compat/packages/runtime/test/test/js/node/test/parall",
           "count": 1
         },
         {
-          "error": "AssertionError: function should not have been called at /root/home-compat/packages/runtime/test/test/js/node/test/parall",
+          "error": "-   code: 'ERR_SCRIPT_EXECUTION_INTERRUPTED',",
           "count": 1
         },
         {
@@ -2710,7 +2710,7 @@
       "failed": 3,
       "pass_rate_pct": 92.11,
       "coverage_pct": 70.0,
-      "elapsed_sec": 46.6,
+      "elapsed_sec": 43.4,
       "categories": {
         "buffer": {
           "passed": 0,
@@ -2855,7 +2855,7 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:35575",
+          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:40517",
           "count": 1
         },
         {
