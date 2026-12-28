@@ -2477,9 +2477,9 @@ pub fn emitWithCache(
         },
     );
     defer gpa.free(source_config);
-    const effective_config = try std.fmt.allocPrint(
+    const emit_config = try std.fmt.allocPrint(
         gpa,
-        "{s};udcf={d};edec={d};edmeta={d};imph={d};noeh={d};rmc={d};astr={d};vms={c};str={c};nchk={d};esmi={d};dli={d};rrie={d};pdi={d};fme={d};iso={c};ajs={d};cjs={d};ocdec={c};ocmeta={c}",
+        "{s};udcf={d};edec={d};edmeta={d};imph={d};noeh={d};rmc={d}",
         .{
             source_config,
             @intFromBool(options.emit.use_define_for_class_fields),
@@ -2488,6 +2488,14 @@ pub fn emitWithCache(
             @intFromBool(options.emit.import_helpers),
             @intFromBool(options.emit.no_emit_helpers),
             @intFromBool(options.emit.remove_comments),
+        },
+    );
+    defer gpa.free(emit_config);
+    const effective_config = try std.fmt.allocPrint(
+        gpa,
+        "{s};astr={d};vms={c};str={c};nchk={d};esmi={d};dli={d};rrie={d};pdi={d};fme={d};iso={c};ajs={d};cjs={d};cjsd={d};ocdec={c};ocmeta={c};snd={c};lua={c};od={s};de={d};ne={d};jsxp={d};jsxpr={d};es15={d};orrie={d};aite={d};tla={d}",
+        .{
+            emit_config,
             @intFromBool(options.always_strict),
             optBool(options.verbatim_module_syntax),
             optBool(options.strict),
@@ -2500,8 +2508,20 @@ pub fn emitWithCache(
             optBool(options.isolated_modules),
             @intFromBool(options.allow_js),
             @intFromBool(options.check_js),
+            @intFromBool(options.check_js_disabled),
             optBool(options.experimental_decorators),
             optBool(options.emit_decorator_metadata),
+            optBool(options.home_options.sound),
+            optBool(options.home_options.list_unmodeled_any),
+            if (options.home_options.overload_diagnostics) |od| @tagName(od) else "_",
+            @intFromBool(options.declaration_emit),
+            @intFromBool(options.no_emit),
+            @intFromBool(options.jsx_option_present),
+            @intFromBool(options.jsx_preserve_option),
+            @intFromBool(options.syntax_target_es2015),
+            @intFromBool(options.rewrite_relative_import_extensions),
+            @intFromBool(options.allow_importing_ts_extensions),
+            @intFromBool(options.allow_top_level_await),
         },
     );
     defer gpa.free(effective_config);
@@ -2637,6 +2657,16 @@ pub fn prepareSource(
         .references = .empty,
         .has_errors = false,
     };
+    errdefer {
+        for (c.diagnostics.items) |d| {
+            gpa.free(d.message);
+            freeDiagnosticChain(gpa, d.chain);
+            freeDiagnosticRelated(gpa, d.related);
+        }
+        c.diagnostics.deinit(gpa);
+        for (c.references.items) |r| gpa.free(r.name);
+        c.references.deinit(gpa);
+    }
 
     c.interner = if (options.shared_strings) |shared|
         shared.share()
@@ -2649,13 +2679,15 @@ pub fn prepareSource(
 
     const directive_source = if (c.source_markers.contains("@")) source else "";
     if (options.report_deprecated_target_es5 and !ignoresTypeScriptSixDeprecations(directive_source, options)) {
+        const msg = try gpa.dupe(u8, "Option 'target=ES5' is deprecated and will stop functioning in TypeScript 7.0. Specify compilerOption '\"ignoreDeprecations\": \"6.0\"' to silence this error.");
+        errdefer gpa.free(msg);
         try c.diagnostics.append(gpa, .{
             .phase = .parse,
             .pos = 0,
             .line = 0,
             .code = 5107,
             .is_global = true,
-            .message = try gpa.dupe(u8, "Option 'target=ES5' is deprecated and will stop functioning in TypeScript 7.0. Specify compilerOption '\"ignoreDeprecations\": \"6.0\"' to silence this error."),
+            .message = msg,
         });
         c.has_errors = true;
     }
@@ -2703,12 +2735,14 @@ pub fn prepareSource(
                 {
                     continue;
                 }
+                const msg = try gpa.dupe(u8, normalized.message);
+                errdefer gpa.free(msg);
                 try c.diagnostics.append(gpa, .{
                     .phase = .lex,
                     .pos = tsxScannerDiagnosticPos(source, options.is_tsx, normalized.code, d.pos),
                     .line = d.line,
                     .code = normalized.code,
-                    .message = try gpa.dupe(u8, normalized.message),
+                    .message = msg,
                 });
             }
             var bind = binder.Binder.init(gpa, &c.hir, &c.interner, options.file_id) catch return error.OutOfMemory;
@@ -2749,12 +2783,14 @@ pub fn prepareSource(
         {
             continue;
         }
+        const msg = try gpa.dupe(u8, normalized.message);
+        errdefer gpa.free(msg);
         try c.diagnostics.append(gpa, .{
             .phase = .lex,
             .pos = tsxScannerDiagnosticPos(source, options.is_tsx, normalized.code, d.pos),
             .line = d.line,
             .code = normalized.code,
-            .message = try gpa.dupe(u8, normalized.message),
+            .message = msg,
         });
         c.has_errors = true;
     }
@@ -2817,6 +2853,9 @@ pub fn prepareSource(
         const related: []const RelatedInfo = blk: {
             if (d.related.len == 0) break :blk &.{};
             const out = try gpa.alloc(RelatedInfo, d.related.len);
+            errdefer gpa.free(out);
+            var filled: usize = 0;
+            errdefer for (out[0..filled]) |r| gpa.free(r.message);
             for (d.related, 0..) |r, i| {
                 out[i] = .{
                     .code = r.code,
@@ -2824,9 +2863,13 @@ pub fn prepareSource(
                     .pos = r.pos,
                     .span_len = r.span_len,
                 };
+                filled = i + 1;
             }
             break :blk out;
         };
+        errdefer freeDiagnosticRelated(gpa, related);
+        const msg = try gpa.dupe(u8, d.message);
+        errdefer gpa.free(msg);
         try c.diagnostics.append(gpa, .{
             .phase = .parse,
             // JS-only syntax has its own upstream syntactic bucket even
@@ -2836,7 +2879,7 @@ pub fn prepareSource(
             .line = d.line,
             .code = d.code,
             .span_len = d.span_len,
-            .message = try gpa.dupe(u8, d.message),
+            .message = msg,
             .related = related,
         });
         c.has_errors = true;
@@ -3278,6 +3321,32 @@ pub fn checkPreparedSource(c: *Compilation, options: CompileOptions) CompileErro
             break;
         }
     }
+    const SyntacticDiagKey = struct {
+        code: u32,
+        pos: u32,
+        message: []const u8,
+    };
+    const SyntacticDiagCtx = struct {
+        pub fn hash(_: @This(), k: SyntacticDiagKey) u64 {
+            var h = std.hash.Wyhash.init(@as(u64, k.code) ^ (@as(u64, k.pos) << 32));
+            h.update(k.message);
+            return h.final();
+        }
+        pub fn eql(_: @This(), a: SyntacticDiagKey, b: SyntacticDiagKey) bool {
+            return a.code == b.code and a.pos == b.pos and std.mem.eql(u8, a.message, b.message);
+        }
+    };
+    var syntactic_diags: std.HashMapUnmanaged(SyntacticDiagKey, void, SyntacticDiagCtx, 80) = .empty;
+    defer syntactic_diags.deinit(gpa);
+    for (c.diagnostics.items) |existing| {
+        if (existing.isSyntactic()) {
+            try syntactic_diags.put(gpa, .{
+                .code = existing.code,
+                .pos = existing.pos,
+                .message = existing.message,
+            }, {});
+        }
+    }
     const suppress_declaration_semantic_diagnostics = options.skip_lib_check and c.is_declaration_file;
     checker_diagnostics: for (checker.diagnostics.items) |d| {
         // `skipLibCheck` skips semantic diagnostics originating in `.d.ts`
@@ -3297,11 +3366,8 @@ pub fn checkPreparedSource(c: *Compilation, options: CompileOptions) CompileErro
         }
         // Discovery already owns syntactic diagnostics. Legacy checker paths
         // can inspect the same syntax, but must not publish it a second time.
-        for (c.diagnostics.items) |existing| {
-            if (existing.isSyntactic() and existing.code == d.code and
-                existing.pos == diag_pos and std.mem.eql(u8, existing.message, diagnostic_message))
-                continue :checker_diagnostics;
-        }
+        if (syntactic_diags.contains(.{ .code = d.code, .pos = diag_pos, .message = diagnostic_message }))
+            continue :checker_diagnostics;
         const suppress_js_check_diagnostics = options.suppress_js_check_diagnostics or
             sourceIsUncheckedJsAtPos(source, diag_pos, options.allow_js, options.check_js);
         if (suppress_js_check_diagnostics and options.check_js_disabled) continue;
@@ -3332,6 +3398,11 @@ pub fn checkPreparedSource(c: *Compilation, options: CompileOptions) CompileErro
             while (pi < c.diagnostics.items.len) {
                 const existing = c.diagnostics.items[pi];
                 if (existing.code == 2300 and existing.pos == diag_pos) {
+                    _ = syntactic_diags.remove(.{
+                        .code = existing.code,
+                        .pos = existing.pos,
+                        .message = existing.message,
+                    });
                     gpa.free(existing.message);
                     freeDiagnosticChain(gpa, existing.chain);
                     freeDiagnosticRelated(gpa, existing.related);
@@ -3342,6 +3413,12 @@ pub fn checkPreparedSource(c: *Compilation, options: CompileOptions) CompileErro
             }
         }
 
+        const msg = try gpa.dupe(u8, diagnostic_message);
+        errdefer gpa.free(msg);
+        const chain = try dupeCheckerChain(gpa, d.chain);
+        errdefer freeDiagnosticChain(gpa, chain);
+        const related = try dupeCheckerRelated(gpa, &c.hir, d.related);
+        errdefer freeDiagnosticRelated(gpa, related);
         try c.diagnostics.append(gpa, .{
             .phase = if (isDeclarationEmitDiagnostic(d.code)) .emit else .bind,
             .pos = diag_pos,
@@ -3352,9 +3429,9 @@ pub fn checkPreparedSource(c: *Compilation, options: CompileOptions) CompileErro
                 .TS => .TS,
                 .HM => .HM,
             },
-            .message = try gpa.dupe(u8, diagnostic_message),
-            .chain = try dupeCheckerChain(gpa, d.chain),
-            .related = try dupeCheckerRelated(gpa, &c.hir, d.related),
+            .message = msg,
+            .chain = chain,
+            .related = related,
             .category = switch (d.category) {
                 .error_ => .error_,
                 .warning => .warning,
@@ -4449,58 +4526,354 @@ fn tsxScannerDiagnosticPos(source: []const u8, is_tsx: bool, code: u32, original
     return @intCast(pos);
 }
 
-fn sanitizeTsxLexSource(gpa: std.mem.Allocator, source: []const u8) ![]u8 {
-    var out = try gpa.dupe(u8, source);
-    var i: usize = 0;
-    var in_jsx_tag = false;
-    var in_jsx_text = false;
-    var tag_expr_depth: u32 = 0;
-    var quote: u8 = 0;
-    while (i < out.len) : (i += 1) {
-        const c = out[i];
-        if (quote != 0) {
-            if (c == '\\' and i + 1 < out.len and out[i + 1] == quote) {
-                out[i] = ' ';
+fn isJsxTagNameStart(c: u8) bool {
+    return std.ascii.isAlphabetic(c) or c == '_' or c == '$';
+}
+
+fn isJsxTagNameCont(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_' or c == '$' or c == '-' or c == '.' or c == ':';
+}
+
+fn prevAllowsJsxOrRegex(source: []const u8, pos: usize) bool {
+    var j = pos;
+    while (j > 0 and (source[j - 1] == ' ' or source[j - 1] == '\t' or source[j - 1] == '\r' or source[j - 1] == '\n')) {
+        j -= 1;
+    }
+    if (j == 0) return true;
+    const prev = source[j - 1];
+    switch (prev) {
+        '(', '[', '{', ',', ';', ':', '?', '!', '&', '|', '^', '+', '-', '*', '%', '~', '=', '>' => return true,
+        else => {},
+    }
+    if (std.ascii.isAlphanumeric(prev) or prev == '_' or prev == '$') {
+        var start = j;
+        while (start > 0 and (std.ascii.isAlphanumeric(source[start - 1]) or source[start - 1] == '_' or source[start - 1] == '$')) {
+            start -= 1;
+        }
+        const word = source[start..j];
+        const kws = [_][]const u8{ "return", "yield", "await", "throw", "case", "default", "of", "in", "else", "do", "export", "void", "typeof", "delete", "new" };
+        for (kws) |kw| {
+            if (std.mem.eql(u8, word, kw)) return true;
+        }
+    }
+    return false;
+}
+
+fn jsxOpeningTagHasClosingOrSelfClose(source: []const u8, lt_pos: usize) bool {
+    if (lt_pos + 1 >= source.len) return false;
+    if (source[lt_pos + 1] == '>') {
+        // Fragment `<>`: check for a matching `</>` later in the source.
+        return std.mem.indexOf(u8, source[lt_pos + 2 ..], "</>") != null;
+    }
+    if (!isJsxTagNameStart(source[lt_pos + 1])) return false;
+    var name_end = lt_pos + 2;
+    while (name_end < source.len and isJsxTagNameCont(source[name_end])) : (name_end += 1) {}
+    const tag_name = source[lt_pos + 1 .. name_end];
+    if (name_end < source.len) {
+        const after = source[name_end];
+        if (after != '>' and after != '/' and after != '<' and
+            after != ' ' and after != '\t' and after != '\r' and after != '\n')
+        {
+            return false;
+        }
+    }
+    // Scan forward through the opening tag (respecting strings and `{...}` / `<...>`).
+    var k = name_end;
+    var angle_depth: u32 = 0;
+    var brace_depth: u32 = 0;
+    var q: u8 = 0;
+    while (k < source.len) : (k += 1) {
+        const ch = source[k];
+        if (q != 0) {
+            if (brace_depth > 0 and ch == '\\' and k + 1 < source.len) {
+                k += 1;
+            } else if (ch == q) {
+                q = 0;
+            }
+            continue;
+        }
+        if (ch == '"' or ch == '\'' or (brace_depth > 0 and ch == '`')) {
+            q = ch;
+            continue;
+        }
+        if (ch == '{') {
+            brace_depth += 1;
+            continue;
+        }
+        if (ch == '}' and brace_depth > 0) {
+            brace_depth -= 1;
+            continue;
+        }
+        if (brace_depth > 0) continue;
+        if (ch == '<') {
+            angle_depth += 1;
+            continue;
+        }
+        if (ch == '>') {
+            if (angle_depth > 0) {
+                angle_depth -= 1;
                 continue;
             }
-            if (c == quote) quote = 0;
-            continue;
-        }
-        if (in_jsx_tag) {
-            if (tag_expr_depth > 0) {
-                if (c == '{') {
-                    tag_expr_depth += 1;
-                } else if (c == '}') {
-                    tag_expr_depth -= 1;
+            // Self-closing tag `<Tag ... />`: unconditionally JSX!
+            if (k > lt_pos and source[k - 1] == '/') return true;
+            // Opening tag `<Tag ...>`: require a matching `</Tag` later so
+            // TypeScript type assertions (`<Foo>x`) and generic arrows
+            // (`<T>(x) => x`) are not mistaken for JSX.
+            var search = k + 1;
+            while (std.mem.indexOfPos(u8, source, search, "</")) |close_idx| {
+                const rest = source[close_idx + 2 ..];
+                if (std.mem.startsWith(u8, rest, tag_name)) {
+                    const after_close = close_idx + 2 + tag_name.len;
+                    if (after_close < source.len) {
+                        const ac = source[after_close];
+                        if (ac == '>' or ac == ' ' or ac == '\t' or ac == '\r' or ac == '\n') return true;
+                    }
                 }
-            } else if (c == '{') {
-                tag_expr_depth = 1;
-            } else if (c == '"' or c == '\'') {
-                quote = c;
-            } else if (c == '>') {
-                in_jsx_tag = false;
-                in_jsx_text = true;
+                search = close_idx + 2;
             }
-            continue;
+            return false;
         }
-        if (in_jsx_text) {
-            if (c == '<') {
-                in_jsx_text = false;
-                in_jsx_tag = true;
-            } else if (c == '{') {
-                in_jsx_text = false;
-            } else if (c == '\\') {
-                out[i] = ' ';
-            }
-            continue;
-        }
-        if (c == '<' and i + 1 < out.len) {
-            const next = out[i + 1];
-            if (next == '/' or next == '>' or next == '_' or std.ascii.isAlphabetic(next)) {
-                in_jsx_tag = true;
-            }
-        } else if (c == '}') {
-            in_jsx_text = true;
+    }
+    return false;
+}
+
+/// Sanitize backslashes that appear strictly inside genuine JSX text regions
+/// or before closing quotes of JSX attribute string literals, without ever
+/// mutating ordinary TypeScript strings, template literals, comments, or
+/// regex literals.
+fn sanitizeTsxLexSource(gpa: std.mem.Allocator, source: []const u8) ![]u8 {
+    var out = try gpa.dupe(u8, source);
+    errdefer gpa.free(out);
+
+    const Mode = enum { code, jsx_tag, jsx_text, template };
+    const Frame = struct {
+        mode: Mode,
+        brace_depth: u32 = 0,
+        jsx_depth: u32 = 0,
+    };
+
+    var stack: std.ArrayListUnmanaged(Frame) = .empty;
+    defer stack.deinit(gpa);
+
+    var mode: Mode = .code;
+    var brace_depth: u32 = 0;
+    var jsx_depth: u32 = 0;
+    var jsx_attr_quote: u8 = 0;
+    var tag_angle_depth: u32 = 0;
+
+    var i: usize = 0;
+    while (i < out.len) {
+        const c = out[i];
+        switch (mode) {
+            .code => {
+                // Skip single-line comments.
+                if (c == '/' and i + 1 < out.len and out[i + 1] == '/') {
+                    i += 2;
+                    while (i < out.len and out[i] != '\n' and out[i] != '\r') : (i += 1) {}
+                    continue;
+                }
+                // Skip block comments.
+                if (c == '/' and i + 1 < out.len and out[i + 1] == '*') {
+                    i += 2;
+                    while (i + 1 < out.len and !(out[i] == '*' and out[i + 1] == '/')) : (i += 1) {}
+                    if (i + 1 < out.len) i += 2 else i = out.len;
+                    continue;
+                }
+                // Skip JS string literals completely untouched (respecting `\` escapes).
+                if (c == '"' or c == '\'') {
+                    const q = c;
+                    i += 1;
+                    while (i < out.len) : (i += 1) {
+                        if (out[i] == '\\') {
+                            i += 1;
+                            if (i >= out.len) break;
+                            continue;
+                        }
+                        if (out[i] == q or out[i] == '\n' or out[i] == '\r') {
+                            if (out[i] == q) i += 1;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                // Enter template literal mode so `${...}` interpolations are tracked properly.
+                if (c == '`') {
+                    try stack.append(gpa, .{ .mode = .code, .brace_depth = brace_depth, .jsx_depth = jsx_depth });
+                    mode = .template;
+                    i += 1;
+                    continue;
+                }
+                // Skip regex literals completely untouched when `/` starts an expression.
+                if (c == '/' and prevAllowsJsxOrRegex(out, i)) {
+                    var j = i + 1;
+                    var in_class = false;
+                    var closed = false;
+                    while (j < out.len) : (j += 1) {
+                        const rc = out[j];
+                        if (rc == '\n' or rc == '\r') break;
+                        if (rc == '\\') {
+                            j += 1;
+                            if (j >= out.len) break;
+                            continue;
+                        }
+                        if (rc == '[') {
+                            in_class = true;
+                        } else if (rc == ']' and in_class) {
+                            in_class = false;
+                        } else if (rc == '/' and !in_class) {
+                            closed = true;
+                            j += 1;
+                            break;
+                        }
+                    }
+                    if (closed) {
+                        i = j;
+                        continue;
+                    }
+                }
+                if (c == '{') {
+                    brace_depth += 1;
+                    i += 1;
+                    continue;
+                }
+                if (c == '}') {
+                    if (brace_depth > 0) {
+                        brace_depth -= 1;
+                    } else if (stack.items.len > 0) {
+                        const parent = stack.pop().?;
+                        mode = parent.mode;
+                        brace_depth = parent.brace_depth;
+                        jsx_depth = parent.jsx_depth;
+                    }
+                    // Ordinary unmatched or top-level `}` in TS code stays in `.code`.
+                    i += 1;
+                    continue;
+                }
+                if (c == '<' and prevAllowsJsxOrRegex(out, i) and jsxOpeningTagHasClosingOrSelfClose(out, i)) {
+                    if (i + 1 < out.len and out[i + 1] == '>') {
+                        jsx_depth += 1;
+                        mode = .jsx_text;
+                        i += 2;
+                        continue;
+                    }
+                    mode = .jsx_tag;
+                    jsx_attr_quote = 0;
+                    tag_angle_depth = 0;
+                    i += 1;
+                    continue;
+                }
+                i += 1;
+            },
+            .template => {
+                if (c == '\\') {
+                    i += 2;
+                    continue;
+                }
+                if (c == '`') {
+                    if (stack.items.len > 0) {
+                        const parent = stack.pop().?;
+                        mode = parent.mode;
+                        brace_depth = parent.brace_depth;
+                        jsx_depth = parent.jsx_depth;
+                    } else {
+                        mode = .code;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if (c == '$' and i + 1 < out.len and out[i + 1] == '{') {
+                    try stack.append(gpa, .{ .mode = .template, .brace_depth = brace_depth, .jsx_depth = jsx_depth });
+                    mode = .code;
+                    brace_depth = 0;
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+            },
+            .jsx_tag => {
+                if (jsx_attr_quote != 0) {
+                    if (c == '\\' and i + 1 < out.len and out[i + 1] == jsx_attr_quote) {
+                        out[i] = ' ';
+                        i += 1;
+                        continue;
+                    }
+                    if (c == jsx_attr_quote) jsx_attr_quote = 0;
+                    i += 1;
+                    continue;
+                }
+                if (c == '"' or c == '\'') {
+                    jsx_attr_quote = c;
+                    i += 1;
+                    continue;
+                }
+                if (c == '{') {
+                    try stack.append(gpa, .{ .mode = .jsx_tag, .brace_depth = brace_depth, .jsx_depth = jsx_depth });
+                    mode = .code;
+                    brace_depth = 0;
+                    i += 1;
+                    continue;
+                }
+                if (c == '<') {
+                    tag_angle_depth += 1;
+                    i += 1;
+                    continue;
+                }
+                if (c == '>') {
+                    if (tag_angle_depth > 0) {
+                        tag_angle_depth -= 1;
+                        i += 1;
+                        continue;
+                    }
+                    const self_closing = i > 0 and out[i - 1] == '/';
+                    if (self_closing) {
+                        mode = if (jsx_depth > 0) .jsx_text else .code;
+                    } else {
+                        jsx_depth += 1;
+                        mode = .jsx_text;
+                    }
+                    i += 1;
+                    continue;
+                }
+                i += 1;
+            },
+            .jsx_text => {
+                if (c == '<') {
+                    if (i + 1 < out.len and out[i + 1] == '/') {
+                        // Closing JSX tag `</...>`: advance to `>` and pop a JSX element level.
+                        i += 2;
+                        while (i < out.len and out[i] != '>') : (i += 1) {}
+                        if (i < out.len) i += 1;
+                        if (jsx_depth > 0) jsx_depth -= 1;
+                        if (jsx_depth == 0) mode = .code;
+                        continue;
+                    }
+                    if (i + 1 < out.len and out[i + 1] == '>') {
+                        jsx_depth += 1;
+                        i += 2;
+                        continue;
+                    }
+                    if (i + 1 < out.len and isJsxTagNameStart(out[i + 1])) {
+                        mode = .jsx_tag;
+                        jsx_attr_quote = 0;
+                        tag_angle_depth = 0;
+                        i += 1;
+                        continue;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if (c == '{') {
+                    try stack.append(gpa, .{ .mode = .jsx_text, .brace_depth = brace_depth, .jsx_depth = jsx_depth });
+                    mode = .code;
+                    brace_depth = 0;
+                    i += 1;
+                    continue;
+                }
+                if (c == '\\') {
+                    out[i] = ' ';
+                }
+                i += 1;
+            },
         }
     }
     return out;
