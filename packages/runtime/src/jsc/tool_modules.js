@@ -290,6 +290,7 @@
       )
     );
   }
+  Module._pathCache = Object.create(null);
   // Keep Node's hook signature; this host has no main-only symlink policy.
   // eslint-disable-next-line pickier/no-unused-vars
   Module._resolveFilename = function(request, parent, isMain, options) {
@@ -315,6 +316,15 @@
       throw moduleError('ERR_UNKNOWN_BUILTIN_MODULE', `No such built-in module: ${request}`);
     }
     if (isBuiltin(request)) return request;
+    const pCacheKey = (!hasCustomPaths && !isPreserveSymlinks()) ? `${request}\x00${parentPath(parent) || ''}` : null;
+    if (pCacheKey !== null && Object.prototype.hasOwnProperty.call(Module._pathCache, pCacheKey)) {
+      const cachedPath = Module._pathCache[pCacheKey];
+      if (Object.prototype.hasOwnProperty.call(Module._cache, cachedPath)) return cachedPath;
+    }
+    const cachePathResult = (res) => {
+      if (pCacheKey !== null && typeof res === 'string') Module._pathCache[pCacheKey] = res;
+      return res;
+    };
     const isRelOrAbs = pathApi.isAbsolute(request) || request === '.' || request === '..' ||
       request.startsWith('./') || request.startsWith('../') ||
       (isWindows && (request.startsWith('.\\') || request.startsWith('..\\')));
@@ -337,11 +347,11 @@
     }
     if (isCompatMode()) {
       const compatFile = resolveCompatExtensionPath(request, parent);
-      if (compatFile !== null) return compatFile;
+      if (compatFile !== null) return cachePathResult(compatFile);
       if (isPreserveSymlinks() && !isRelOrAbs) {
         const bareDirs = Module._resolveLookupPaths(request, parent);
         const bareHit = resolveCompatBareFromDirs(request, bareDirs);
-        if (bareHit !== null) return bareHit;
+        if (bareHit !== null) return cachePathResult(bareHit);
       }
     }
     const resolved = resolveNative(request, parentPath(parent), true);
@@ -350,7 +360,7 @@
         if (!isRelOrAbs) {
           const bareDirs = Module._resolveLookupPaths(request, parent);
           const bareHit = resolveCompatBareFromDirs(request, bareDirs);
-          if (bareHit !== null) return bareHit;
+          if (bareHit !== null) return cachePathResult(bareHit);
           if (request === 'stream/iter') {
             throw moduleError('MODULE_NOT_FOUND', `Cannot find module '${request}'`);
           }
@@ -360,7 +370,7 @@
       }
       throw moduleError('MODULE_NOT_FOUND', `cannot resolve module ${request} from ${parentPath(parent)}`);
     }
-    return resolved.path;
+    return cachePathResult(resolved.path);
   };
   builtins.module = builtins['node:module'] = Module;
   let mainModule = null;

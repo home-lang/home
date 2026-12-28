@@ -16451,7 +16451,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.close();
       }
     }
-    fsMod.FSWatcher = FSWatcher;
+    Object.defineProperty(fsMod, 'FSWatcher', {
+      value: FSWatcher,
+      writable: true,
+      configurable: true,
+      enumerable: false,
+    });
+    if (builtins['node:fs'] && builtins['node:fs'] !== fsMod) {
+      Object.defineProperty(builtins['node:fs'], 'FSWatcher', {
+        value: FSWatcher,
+        writable: true,
+        configurable: true,
+        enumerable: false,
+      });
+    }
     fsMod.watch = function watch(filename, options, listener) {
       if (typeof options === 'function') { listener = options; options = {}; }
       else if (typeof options === 'string') { options = { encoding: options }; }

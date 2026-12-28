@@ -8179,9 +8179,11 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         : null;
       const TrackedArrayBuffer = new Proxy(NativeArrayBuffer, {
         construct(target, args, newTarget) {
-          const inst = Reflect.construct(target, args, newTarget);
+          const inst = newTarget === TrackedArrayBuffer
+            ? new NativeArrayBuffer(...args)
+            : Reflect.construct(target, args, newTarget);
           const len = inst && typeof inst.byteLength === 'number' ? inst.byteLength : 0;
-          if (len > 0) {
+          if (len >= 1048576) {
             trackedArrayBufferBytes += len;
             if (abRegistry) {
               try { abRegistry.register(inst, len); } catch {}
@@ -8191,14 +8193,6 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         },
       });
       try { Object.defineProperty(NativeArrayBuffer, '__home_ab_tracked', { value: true, configurable: true }); } catch {}
-      try {
-        Object.defineProperty(NativeArrayBuffer.prototype, 'constructor', {
-          value: TrackedArrayBuffer,
-          writable: true,
-          configurable: true,
-          enumerable: false,
-        });
-      } catch {}
       globalThis.ArrayBuffer = TrackedArrayBuffer;
     }
     const readMem = function memoryUsage() {

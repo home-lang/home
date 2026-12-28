@@ -1338,14 +1338,15 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
           syncDone = true;
           const callback = item.callback;
           if (!failure) {
+            const needPending = Boolean(callback || (state.needDrain && state.length === 0 && !state.ending));
             if (!state.afterWriteTickInfo) {
-              const info = { callbacks: [] };
+              const info = { callbacks: [], hasPending: needPending };
               if (callback) info.callbacks.push(callback);
               state.afterWriteTickInfo = info;
-              state.pendingCallbacks++;
+              if (needPending) state.pendingCallbacks++;
               tick(function afterWriteTick() {
                 state.afterWriteTickInfo = null;
-                state.pendingCallbacks--;
+                if (info.hasPending) state.pendingCallbacks--;
                 let shouldDrain = false;
                 if (!life(stream).destroyed && state.needDrain && state.length === 0 && !state.ending) {
                   state.needDrain = false;
@@ -1366,8 +1367,12 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
                 pumpWrite(stream);
                 finishWritable(stream);
               });
-            } else if (callback) {
-              state.afterWriteTickInfo.callbacks.push(callback);
+            } else {
+              if (callback) state.afterWriteTickInfo.callbacks.push(callback);
+              if (needPending && !state.afterWriteTickInfo.hasPending) {
+                state.afterWriteTickInfo.hasPending = true;
+                state.pendingCallbacks++;
+              }
             }
           } else {
             state.pendingCallbacks++;
@@ -1522,7 +1527,10 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       if (state.finished) {
         deferCallback(callback, isTestMode ? error('ERR_STREAM_ALREADY_FINISHED', 'Cannot call end after a stream was finished') : undefined);
       } else if (isTestMode && (life(this).destroyed || life(this).error !== null)) {
-        deferCallback(callback, life(this).error || error('ERR_STREAM_DESTROYED', 'Cannot call end after a stream was destroyed'));
+        const endErr = (life(this).error && !life(this).errorEmitted)
+          ? life(this).error
+          : error('ERR_STREAM_DESTROYED', 'Cannot call end after a stream was destroyed');
+        deferCallback(callback, endErr);
       } else if (isTestMode) {
         let done = false;
         state.endCallbacks.push((err) => {
