@@ -468,7 +468,14 @@ fn parseTypeExpression(gpa: std.mem.Allocator, text: []const u8) !?TypeExpressio
     return parseTypeExpressionWithParameters(gpa, text, &.{});
 }
 
+const max_type_expression_depth: u32 = 128;
+
 fn parseTypeExpressionWithParameters(gpa: std.mem.Allocator, text: []const u8, parameter_names: []const []const u8) error{OutOfMemory}!?TypeExpression {
+    return parseTypeExpressionWithParametersDepth(gpa, text, parameter_names, 0);
+}
+
+fn parseTypeExpressionWithParametersDepth(gpa: std.mem.Allocator, text: []const u8, parameter_names: []const []const u8, depth: u32) error{OutOfMemory}!?TypeExpression {
+    if (depth >= max_type_expression_depth) return null;
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
     if (topLevelUnionEnd(trimmed)) |first_end| {
         var members: std.ArrayListUnmanaged(TypeExpression) = .empty;
@@ -479,7 +486,7 @@ fn parseTypeExpressionWithParameters(gpa: std.mem.Allocator, text: []const u8, p
         var start: usize = 0;
         var end = first_end;
         while (true) {
-            const member = try parseTypeExpressionWithParameters(gpa, trimmed[start..end], parameter_names) orelse {
+            const member = try parseTypeExpressionWithParametersDepth(gpa, trimmed[start..end], parameter_names, depth + 1) orelse {
                 for (members.items) |item| item.deinit(gpa);
                 members.deinit(gpa);
                 return null;
@@ -494,8 +501,10 @@ fn parseTypeExpressionWithParameters(gpa: std.mem.Allocator, text: []const u8, p
         }
         return .{ .base = .{ .union_type = try members.toOwnedSlice(gpa) } };
     }
-    if (nullableBody(trimmed)) |body| {
-        const value = try parseTypeExpressionWithParameters(gpa, body, parameter_names) orelse return null;
+    if (nullableBody(trimmed)) |first_body| {
+        var body = first_body;
+        while (nullableBody(body)) |next_body| body = next_body;
+        const value = try parseTypeExpressionWithParametersDepth(gpa, body, parameter_names, depth + 1) orelse return null;
         errdefer value.deinit(gpa);
         const members = try gpa.alloc(TypeExpression, 2);
         members[0] = value;
@@ -531,17 +540,17 @@ fn parseTypeExpressionWithParameters(gpa: std.mem.Allocator, text: []const u8, p
         .{ .base = .{ .primitive = primitive } }
     else if (try parseLiteral(gpa, current)) |literal|
         literal
-    else if (try parseObjectType(gpa, current, parameter_names)) |object|
+    else if (try parseObjectType(gpa, current, parameter_names, depth + 1)) |object|
         object
     else if (matchingParameter(current, parameter_names)) |name|
         .{ .base = .{ .parameter = name } }
     else if (outerGroupBody(current)) |body|
-        (try parseTypeExpressionWithParameters(gpa, body, parameter_names) orelse {
+        (try parseTypeExpressionWithParametersDepth(gpa, body, parameter_names, depth + 1) orelse {
             containers.deinit(gpa);
             return null;
         })
     else if (topLevelUnionEnd(current) != null or nullableBody(current) != null)
-        (try parseTypeExpressionWithParameters(gpa, current, parameter_names) orelse {
+        (try parseTypeExpressionWithParametersDepth(gpa, current, parameter_names, depth + 1) orelse {
             containers.deinit(gpa);
             return null;
         })
@@ -563,7 +572,8 @@ fn parseTypeExpressionWithParameters(gpa: std.mem.Allocator, text: []const u8, p
 /// JSDoc object types retain named members and open string/number/symbol index
 /// signatures. Methods, computed keys, and malformed members leave the whole
 /// declaration unsupported rather than publishing a partial shape.
-fn parseObjectType(gpa: std.mem.Allocator, text: []const u8, parameter_names: []const []const u8) error{OutOfMemory}!?TypeExpression {
+fn parseObjectType(gpa: std.mem.Allocator, text: []const u8, parameter_names: []const []const u8, depth: u32) error{OutOfMemory}!?TypeExpression {
+    if (depth >= max_type_expression_depth) return null;
     if (text.len < 2 or text[0] != '{' or text[text.len - 1] != '}') return null;
     const body = std.mem.trim(u8, text[1 .. text.len - 1], " \t\r\n");
     var members: std.ArrayListUnmanaged(ObjectMember) = .empty;
@@ -601,7 +611,7 @@ fn parseObjectType(gpa: std.mem.Allocator, text: []const u8, parameter_names: []
             const key_type = parsePrimitive(domain) orelse return null;
             if (key_type != .string_t and key_type != .number_t and key_type != .symbol_t) return null;
             for (indices.items) |index| if (index.key.base.primitive == key_type) return null;
-            const value = try parseTypeExpressionWithParameters(gpa, segment[colon + 1 ..], parameter_names) orelse return null;
+            const value = try parseTypeExpressionWithParametersDepth(gpa, segment[colon + 1 ..], parameter_names, depth + 1) orelse return null;
             indices.append(gpa, .{
                 .name = parameter,
                 .key = .{ .base = .{ .primitive = key_type } },
@@ -618,7 +628,7 @@ fn parseObjectType(gpa: std.mem.Allocator, text: []const u8, parameter_names: []
         if (optional) key = std.mem.trimEnd(u8, key[0 .. key.len - 1], " \t\r\n");
         if (!isObjectMemberName(key)) return null;
         for (members.items) |member| if (std.mem.eql(u8, member.name, key)) return null;
-        const value = try parseTypeExpressionWithParameters(gpa, segment[colon + 1 ..], parameter_names) orelse return null;
+        const value = try parseTypeExpressionWithParametersDepth(gpa, segment[colon + 1 ..], parameter_names, depth + 1) orelse return null;
         members.append(gpa, .{
             .name = key,
             .type_expression = value,
@@ -784,10 +794,49 @@ fn topLevelUnionEnd(text: []const u8) ?usize {
 
 fn outerGroupBody(text: []const u8) ?[]const u8 {
     if (text.len < 2 or text[0] != '(' or text[text.len - 1] != ')') return null;
-    var depth: usize = 0;
+    // Count leading '(' and trailing ')' (skipping whitespace) and peel all
+    // redundant enclosing paren pairs in a single O(N) pass.
+    var lead_count: usize = 0;
+    var lead_pos: usize = 0;
+    while (lead_pos < text.len) : (lead_pos += 1) {
+        const b = text[lead_pos];
+        if (b == '(') {
+            lead_count += 1;
+        } else if (b == ' ' or b == '\t' or b == '\r' or b == '\n') {
+            continue;
+        } else break;
+    }
+    var trail_count: usize = 0;
+    var trail_pos: usize = text.len;
+    while (trail_pos > lead_pos) {
+        const b = text[trail_pos - 1];
+        if (b == ')') {
+            trail_count += 1;
+            trail_pos -= 1;
+        } else if (b == ' ' or b == '\t' or b == '\r' or b == '\n') {
+            trail_pos -= 1;
+        } else break;
+    }
+    const max_peel = @min(lead_count, trail_count);
+    if (max_peel == 0) return null;
+
+    var mid_start: usize = 0;
+    var seen_open: usize = 0;
+    while (mid_start < text.len and seen_open < max_peel) : (mid_start += 1) {
+        if (text[mid_start] == '(') seen_open += 1;
+    }
+    var mid_end: usize = text.len;
+    var seen_close: usize = 0;
+    while (mid_end > mid_start and seen_close < max_peel) {
+        mid_end -= 1;
+        if (text[mid_end] == ')') seen_close += 1;
+    }
+
+    var depth: usize = max_peel;
+    var min_depth: usize = max_peel;
     var quote: u8 = 0;
     var escaped = false;
-    for (text, 0..) |byte, index| {
+    for (text[mid_start..mid_end]) |byte| {
         if (quote != 0) {
             if (escaped) {
                 escaped = false;
@@ -807,13 +856,25 @@ fn outerGroupBody(text: []const u8) ?[]const u8 {
             ')' => {
                 if (depth == 0) return null;
                 depth -= 1;
-                if (depth == 0 and index + 1 != text.len) return null;
+                if (depth < min_depth) min_depth = depth;
             },
             else => {},
         }
     }
-    if (depth != 0) return null;
-    return std.mem.trim(u8, text[1 .. text.len - 1], " \t\r\n");
+    if (quote != 0 or depth != max_peel or min_depth == 0) return null;
+
+    var strip_start: usize = 0;
+    var stripped_open: usize = 0;
+    while (strip_start < text.len and stripped_open < min_depth) : (strip_start += 1) {
+        if (text[strip_start] == '(') stripped_open += 1;
+    }
+    var strip_end: usize = text.len;
+    var stripped_close: usize = 0;
+    while (strip_end > strip_start and stripped_close < min_depth) {
+        strip_end -= 1;
+        if (text[strip_end] == ')') stripped_close += 1;
+    }
+    return std.mem.trim(u8, text[strip_start..strip_end], " \t\r\n");
 }
 
 fn parameterTypeExpression(gpa: std.mem.Allocator, text: []const u8, rest: bool) !?TypeExpression {
