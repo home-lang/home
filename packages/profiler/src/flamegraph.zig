@@ -40,11 +40,13 @@ pub const FlameGraph = struct {
         }
 
         pub fn addChild(self: *Node, name: []const u8) !*Node {
-            const entry = try self.children.getOrPut(name);
-            if (!entry.found_existing) {
-                entry.value_ptr.* = try Node.init(self.allocator, name);
-            }
-            return entry.value_ptr.*;
+            if (self.children.get(name)) |existing| return existing;
+            const child = try Node.init(self.allocator, name);
+            errdefer child.deinit();
+            // Key the map by `child.name` (owned by `child`) rather than the
+            // caller's temporary slice so lookups never UAF.
+            try self.children.put(child.name, child);
+            return child;
         }
     };
 
@@ -160,6 +162,44 @@ pub const FlameGraph = struct {
         return try buffer.toOwnedSlice();
     }
 
+    fn writeXmlEscaped(writer: anytype, text: []const u8) !void {
+        for (text) |c| {
+            switch (c) {
+                '&' => try writer.writeAll("&amp;"),
+                '<' => try writer.writeAll("&lt;"),
+                '>' => try writer.writeAll("&gt;"),
+                '"' => try writer.writeAll("&quot;"),
+                '\'' => try writer.writeAll("&#39;"),
+                else => try writer.writeByte(c),
+            }
+        }
+    }
+
+    fn writeJsonEscaped(writer: anytype, text: []const u8) !void {
+        try writer.writeByte('"');
+        for (text) |c| {
+            switch (c) {
+                '"' => try writer.writeAll("\\\""),
+                '\\' => try writer.writeAll("\\\\"),
+                '\n' => try writer.writeAll("\\n"),
+                '\r' => try writer.writeAll("\\r"),
+                '\t' => try writer.writeAll("\\t"),
+                0x08 => try writer.writeAll("\\b"),
+                0x0C => try writer.writeAll("\\f"),
+                '<' => try writer.writeAll("\\u003c"),
+                '>' => try writer.writeAll("\\u003e"),
+                else => {
+                    if (c < 0x20) {
+                        try writer.print("\\u{x:0>4}", .{c});
+                    } else {
+                        try writer.writeByte(c);
+                    }
+                },
+            }
+        }
+        try writer.writeByte('"');
+    }
+
     fn generateSVGNode(
         self: *FlameGraph,
         writer: anytype,
@@ -169,8 +209,11 @@ pub const FlameGraph = struct {
         y: usize,
         frame_height: usize,
     ) !void {
+        if (self.total_samples == 0) return;
+
         if (node == self.root) {
-            // Skip root, process children
+            // Skip root, lay out top-level children side-by-side without overlapping at x=0.
+            var child_x = x;
             var it = node.children.valueIterator();
             while (it.next()) |child| {
                 const child_width = @as(f64, @floatFromInt(child.*.value)) /
@@ -179,46 +222,35 @@ pub const FlameGraph = struct {
                 try self.generateSVGNode(
                     writer,
                     child.*,
-                    x,
+                    child_x,
                     child_width,
                     y,
                     frame_height,
                 );
+                child_x += child_width;
             }
             return;
         }
 
-        // Generate rectangle for this node
+        // Generate rectangle for this node (XML-escaping name to prevent SVG/XSS injection)
         const percentage = @as(f64, @floatFromInt(node.value)) /
             @as(f64, @floatFromInt(self.total_samples)) * 100.0;
 
         const color = self.getColor(node.name);
 
+        try writer.writeAll("<g class=\"func_g\">\n  <title>");
+        try writeXmlEscaped(writer, node.name);
+        try writer.print(" ({d} samples, {d:.2}%)</title>\n", .{ node.value, percentage });
         try writer.print(
-            \\<g class="func_g">
-            \\  <title>{s} ({d} samples, {d:.2}%)</title>
-            \\  <rect x="{d:.1}" y="{d}" width="{d:.1}" height="{d}" fill="rgb({d},{d},{d})"/>
-            \\  <text x="{d:.1}" y="{d}" font-size="12" font-family="Verdana" fill="rgb(0,0,0)">{s}</text>
-            \\</g>
-            \\
-        , .{
-            node.name,
-            node.value,
-            percentage,
-            x,
-            y,
-            width,
-            frame_height - 1,
-            color[0],
-            color[1],
-            color[2],
-            x + 3,
-            y + 12,
-            node.name,
-        });
+            "  <rect x=\"{d:.1}\" y=\"{d}\" width=\"{d:.1}\" height=\"{d}\" fill=\"rgb({d},{d},{d})\"/>\n",
+            .{ x, y, width, frame_height - 1, color[0], color[1], color[2] },
+        );
+        try writer.print("  <text x=\"{d:.1}\" y=\"{d}\" font-size=\"12\" font-family=\"Verdana\" fill=\"rgb(0,0,0)\">", .{ x + 3, y + 12 });
+        try writeXmlEscaped(writer, node.name);
+        try writer.writeAll("</text>\n</g>\n");
 
         // Process children
-        if (node.children.count() > 0) {
+        if (node.children.count() > 0 and node.value > 0) {
             var child_x = x;
             var it = node.children.valueIterator();
             while (it.next()) |child| {
@@ -269,7 +301,6 @@ pub const FlameGraph = struct {
     }
 
     fn writeNodeJSON(self: *FlameGraph, writer: anytype, node: *Node, indent: usize) !void {
-        _ = self;
         try writer.writeAll("{\n");
 
         // Indent
@@ -278,7 +309,9 @@ pub const FlameGraph = struct {
             try writer.writeByte(' ');
         }
 
-        try writer.print("\"name\": \"{s}\",\n", .{node.name});
+        try writer.writeAll("\"name\": ");
+        try writeJsonEscaped(writer, node.name);
+        try writer.writeAll(",\n");
 
         i = 0;
         while (i < indent + 2) : (i += 1) {
@@ -366,8 +399,6 @@ pub const DiffFlameGraph = struct {
         after_node: *FlameGraph.Node,
         stack: []const []const u8,
     ) !void {
-        _ = self;
-
         const before_total = @as(f64, @floatFromInt(before_node.value));
         const after_total = @as(f64, @floatFromInt(after_node.value));
 

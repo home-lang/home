@@ -38,13 +38,11 @@ pub const DocGenerator = struct {
 
         // Read source file
         const source = try std.fs.cwd().readFileAlloc(self.allocator, file_path, 10 * 1024 * 1024);
-        errdefer self.allocator.free(source);
         defer self.allocator.free(source);
 
         // Parse file
         var lex = lexer.Lexer.init(source);
         var tokens = std.ArrayList(lexer.Token).init(self.allocator);
-        errdefer tokens.deinit();
         defer tokens.deinit();
 
         while (true) {
@@ -248,6 +246,42 @@ pub const DocGenerator = struct {
         std.debug.print("✓ Generated: {s}\n", .{output_path});
     }
 
+    fn writeHtmlEscaped(writer: anytype, text: []const u8) !void {
+        for (text) |c| {
+            switch (c) {
+                '&' => try writer.writeAll("&amp;"),
+                '<' => try writer.writeAll("&lt;"),
+                '>' => try writer.writeAll("&gt;"),
+                '"' => try writer.writeAll("&quot;"),
+                '\'' => try writer.writeAll("&#39;"),
+                else => try writer.writeByte(c),
+            }
+        }
+    }
+
+    fn writeJsonEscaped(writer: anytype, text: []const u8) !void {
+        try writer.writeByte('"');
+        for (text) |c| {
+            switch (c) {
+                '"' => try writer.writeAll("\\\""),
+                '\\' => try writer.writeAll("\\\\"),
+                '\n' => try writer.writeAll("\\n"),
+                '\r' => try writer.writeAll("\\r"),
+                '\t' => try writer.writeAll("\\t"),
+                0x08 => try writer.writeAll("\\b"),
+                0x0C => try writer.writeAll("\\f"),
+                else => {
+                    if (c < 0x20) {
+                        try writer.print("\\u{x:0>4}", .{c});
+                    } else {
+                        try writer.writeByte(c);
+                    }
+                },
+            }
+        }
+        try writer.writeByte('"');
+    }
+
     fn writeHTML(self: *DocGenerator) !void {
         const output_path = try std.fs.path.join(self.allocator, &[_][]const u8{ self.output_dir, "index.html" });
         defer self.allocator.free(output_path);
@@ -280,13 +314,15 @@ pub const DocGenerator = struct {
         for (self.items.items) |item| {
             if (!item.is_public) continue;
 
-            try writer.writeAll("  <div class=\"item\">\n");
-            try writer.print("    <h2>{s}</h2>\n", .{item.name});
-            try writer.print("    <div class=\"kind\">{s}</div>\n", .{@tagName(item.kind)});
-            try writer.print("    <pre class=\"signature\">{s}</pre>\n", .{item.signature});
-            try writer.print("    <p>{s}</p>\n", .{item.doc});
-            try writer.print("    <div class=\"location\">Defined in {s}:{d}</div>\n", .{ item.file_path, item.line });
-            try writer.writeAll("  </div>\n");
+            try writer.writeAll("  <div class=\"item\">\n    <h2>");
+            try writeHtmlEscaped(writer, item.name);
+            try writer.print("</h2>\n    <div class=\"kind\">{s}</div>\n    <pre class=\"signature\">", .{@tagName(item.kind)});
+            try writeHtmlEscaped(writer, item.signature);
+            try writer.writeAll("</pre>\n    <p>");
+            try writeHtmlEscaped(writer, item.doc);
+            try writer.writeAll("</p>\n    <div class=\"location\">Defined in ");
+            try writeHtmlEscaped(writer, item.file_path);
+            try writer.print(":{d}</div>\n  </div>\n", .{item.line});
         }
 
         try writer.writeAll(
@@ -309,24 +345,23 @@ pub const DocGenerator = struct {
 
         try writer.writeAll("{\n  \"items\": [\n");
 
-        for (self.items.items, 0..) |item, i| {
+        var emitted: usize = 0;
+        for (self.items.items) |item| {
             if (!item.is_public) continue;
+            if (emitted > 0) try writer.writeAll(",\n");
+            emitted += 1;
 
-            try writer.writeAll("    {\n");
-            try writer.print("      \"name\": \"{s}\",\n", .{item.name});
-            try writer.print("      \"kind\": \"{s}\",\n", .{@tagName(item.kind)});
-            try writer.print("      \"signature\": \"{s}\",\n", .{item.signature});
-            try writer.print("      \"doc\": \"{s}\",\n", .{item.doc});
-            try writer.print("      \"file\": \"{s}\",\n", .{item.file_path});
-            try writer.print("      \"line\": {d}\n", .{item.line});
-            try writer.writeAll("    }");
-
-            if (i < self.items.items.len - 1) {
-                try writer.writeAll(",\n");
-            } else {
-                try writer.writeAll("\n");
-            }
+            try writer.writeAll("    {\n      \"name\": ");
+            try writeJsonEscaped(writer, item.name);
+            try writer.print(",\n      \"kind\": \"{s}\",\n      \"signature\": ", .{@tagName(item.kind)});
+            try writeJsonEscaped(writer, item.signature);
+            try writer.writeAll(",\n      \"doc\": ");
+            try writeJsonEscaped(writer, item.doc);
+            try writer.writeAll(",\n      \"file\": ");
+            try writeJsonEscaped(writer, item.file_path);
+            try writer.print(",\n      \"line\": {d}\n    }}", .{item.line});
         }
+        if (emitted > 0) try writer.writeAll("\n");
 
         try writer.writeAll("  ]\n}\n");
 

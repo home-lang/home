@@ -88,14 +88,26 @@ pub const HTMLGenerator = struct {
     fn sanitizeFilename(allocator: std.mem.Allocator, name: []const u8) ![]u8 {
         var out = std.ArrayList(u8).init(allocator);
         errdefer out.deinit();
+        var replaced = false;
         for (name) |c| {
             if (std.ascii.isAlphanumeric(c) or c == '_' or c == '-') {
                 try out.append(c);
             } else {
                 try out.append('_');
+                replaced = true;
             }
         }
         if (out.items.len == 0) try out.appendSlice("item");
+        // Append a short hash suffix whenever characters were replaced so
+        // distinct identifiers like `foo.bar` and `foo_bar` never collide.
+        if (replaced) {
+            var h: u32 = 2166136261;
+            for (name) |b| {
+                h ^= b;
+                h *%= 16777619;
+            }
+            try out.writer().print("_{x:0>8}", .{h});
+        }
         return out.toOwnedSlice();
     }
 
@@ -114,10 +126,14 @@ pub const HTMLGenerator = struct {
         try writeEscapedHtml(writer, self.title);
         try writer.writeAll("</h1>\n");
 
-        // Group by kind
+        // Group by kind (all ItemKind variants)
+        try self.writeSection(writer, "Modules", items, .module);
         try self.writeSection(writer, "Functions", items, .function);
         try self.writeSection(writer, "Types", items, .struct_type);
         try self.writeSection(writer, "Enums", items, .enum_type);
+        try self.writeSection(writer, "Traits", items, .trait_type);
+        try self.writeSection(writer, "Type Aliases", items, .type_alias);
+        try self.writeSection(writer, "Constants", items, .constant);
 
         try writer.writeAll("</main>\n");
         try self.writeFooter(writer);
