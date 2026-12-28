@@ -106246,7 +106246,7 @@ pub const Checker = struct {
         if (try self.patternIndexSignaturesAssignable(source_t, target_t)) |ok| return ok;
         if (try self.genericIndexSignatureRelationMismatch(source_t, target_t)) return false;
         if (self.stringLiteralValueFromType(source_t)) |sid| {
-            if (try self.stringLiteralAssignableToType(sid, target_t)) return true;
+            if (try self.stringLiteralMatchesType(sid, target_t, self.interner.enumLiteralInfo(source_t) != null)) return true;
         }
         if (self.numberLikeAssignableToNumericEnum(source_t, target_t)) return true;
         if (try self.booleanPrimitiveAssignableToApparentObjectTarget(source_t, target_t)) return true;
@@ -107930,7 +107930,7 @@ pub const Checker = struct {
                 continue;
             }
             if (self.stringLiteralValueFromType(sm_t)) |sid| {
-                if (try self.stringLiteralAssignableToType(sid, tm.type)) {
+                if (try self.stringLiteralMatchesType(sid, tm.type, self.interner.enumLiteralInfo(sm_t) != null)) {
                     used_class_static_relation = true;
                     continue;
                 }
@@ -326375,4 +326375,16 @@ test "checker: a generic guard takes its type from a constructor argument" {
     s.checker.setStrictFlags(.{ .strict_null_checks = true });
     try s.checker.checkSourceFile(s.root);
     try expectOnlyDiagnosticOnLine(s, 5);
+}
+
+test "checker: a string with an enum member's value is not that member" {
+    const s = try newSetup(
+        \\enum St { X = "x", Y = "y" } declare const x: "x"; declare const m: { s: St.X };
+        \\const ok: { s: St } = { s: St.X }; const ok2: { s: St } = m; const ok3: St[] = [St.X]; const ok4: { s: string } = m;
+        \\const a: { s: St } = { s: "x" };
+    );
+    defer destroySetup(s);
+    try s.checker.checkSourceFile(s.root);
+    try expectOnlyDiagnosticOnLine(s, 3);
+    try T.expectEqualStrings("Type '\"x\"' is not assignable to type 'St'.", s.checker.diagnostics.items[0].message);
 }
