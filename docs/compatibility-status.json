@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-28 05:28 UTC",
-  "git_sha": "a5316a578",
+  "generated_at": "2026-12-28 05:40 UTC",
+  "git_sha": "38a1fb106",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1265,12 +1265,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 141,
+      "passed": 142,
       "skipped": 16,
-      "failed": 108,
-      "pass_rate_pct": 56.63,
-      "coverage_pct": 53.21,
-      "elapsed_sec": 88.5,
+      "failed": 107,
+      "pass_rate_pct": 57.03,
+      "coverage_pct": 53.58,
+      "elapsed_sec": 85.9,
       "categories": {
         "(root)": {
           "passed": 14,
@@ -1385,12 +1385,12 @@
           "coverage_pct": 100.0
         },
         "module": {
-          "passed": 2,
+          "passed": 3,
           "skipped": 0,
-          "failed": 6,
+          "failed": 5,
           "total": 8,
-          "pass_rate_pct": 25.0,
-          "coverage_pct": 25.0
+          "pass_rate_pct": 37.5,
+          "coverage_pct": 37.5
         },
         "net": {
           "passed": 3,
@@ -1556,7 +1556,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 46
+          "count": 45
         },
         {
           "error": "Uncaught uncaughtException: Error: Test runner did not settle before exit",
@@ -1583,7 +1583,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 41 < 40",
+          "error": "Error: Expected 40.875 < 40",
           "count": 1
         },
         {
@@ -1595,7 +1595,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 58571161 >= 59410022",
+          "error": "Error: Expected 58884096 >= 59722956",
           "count": 1
         },
         {
@@ -1603,11 +1603,11 @@
           "count": 1
         },
         {
-          "error": "Error: Expected NOT: Expected null to be null",
+          "error": "Error: Expected thrown error (a830d7beb04eb7549ce990fb7dc962e499a272) to match Error: Digest already called",
           "count": 1
         },
         {
-          "error": "Error: Expected function to throw",
+          "error": "Error: Expected NOT: Expected null to be null",
           "count": 1
         },
         {
@@ -1623,11 +1623,11 @@
           "count": 1
         },
         {
-          "error": "TypeError: (0, __home_cjs_import_2_0.translateUVErrorToE) is not a function. (In '(0, __home_cjs_import_2_0.translateUVE",
+          "error": "Error: Expected 'Uncaught uncaughtException: Error: expected readdirSync to throw (symlink loop not triggering error pat",
           "count": 1
         },
         {
-          "error": "Error: Expected 'Uncaught uncaughtException: Error: expected readdirSync to throw (symlink loop not triggering error pat",
+          "error": "TypeError: (0, __home_cjs_import_2_0.translateUVErrorToE) is not a function. (In '(0, __home_cjs_import_2_0.translateUVE",
           "count": 1
         },
         {
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2538,
+      "passed": 2546,
       "skipped": 95,
-      "failed": 185,
-      "pass_rate_pct": 93.21,
-      "coverage_pct": 90.06,
-      "elapsed_sec": 367.8,
+      "failed": 177,
+      "pass_rate_pct": 93.5,
+      "coverage_pct": 90.35,
+      "elapsed_sec": 315.8,
       "categories": {
         "abortsignal": {
           "passed": 0,
@@ -1665,12 +1665,12 @@
           "coverage_pct": 100.0
         },
         "assert": {
-          "passed": 13,
+          "passed": 14,
           "skipped": 0,
-          "failed": 2,
+          "failed": 1,
           "total": 15,
-          "pass_rate_pct": 86.7,
-          "coverage_pct": 86.7
+          "pass_rate_pct": 93.3,
+          "coverage_pct": 93.3
         },
         "async_hooks": {
           "passed": 17,
@@ -1753,12 +1753,12 @@
           "coverage_pct": 100.0
         },
         "child_process": {
-          "passed": 75,
+          "passed": 76,
           "skipped": 3,
-          "failed": 11,
+          "failed": 10,
           "total": 89,
-          "pass_rate_pct": 87.2,
-          "coverage_pct": 84.3
+          "pass_rate_pct": 88.4,
+          "coverage_pct": 85.4
         },
         "cli": {
           "passed": 2,
@@ -1817,12 +1817,12 @@
           "coverage_pct": 0.0
         },
         "crypto": {
-          "passed": 97,
+          "passed": 95,
           "skipped": 0,
-          "failed": 10,
+          "failed": 12,
           "total": 107,
-          "pass_rate_pct": 90.7,
-          "coverage_pct": 90.7
+          "pass_rate_pct": 88.8,
+          "coverage_pct": 88.8
         },
         "datetime": {
           "passed": 0,
@@ -1889,12 +1889,12 @@
           "coverage_pct": 100.0
         },
         "domain": {
-          "passed": 3,
+          "passed": 4,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 4,
-          "pass_rate_pct": 75.0,
-          "coverage_pct": 75.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "domexception": {
           "passed": 1,
@@ -2081,12 +2081,12 @@
           "coverage_pct": 100.0
         },
         "internal": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 1,
-          "failed": 1,
+          "failed": 0,
           "total": 2,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 50.0
         },
         "intl": {
           "passed": 1,
@@ -2137,12 +2137,12 @@
           "coverage_pct": 100.0
         },
         "messageevent": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 1,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "microtask": {
           "passed": 3,
@@ -2169,12 +2169,12 @@
           "coverage_pct": 91.1
         },
         "net": {
-          "passed": 136,
+          "passed": 135,
           "skipped": 0,
-          "failed": 7,
+          "failed": 8,
           "total": 143,
-          "pass_rate_pct": 95.1,
-          "coverage_pct": 95.1
+          "pass_rate_pct": 94.4,
+          "coverage_pct": 94.4
         },
         "no": {
           "passed": 1,
@@ -2193,12 +2193,12 @@
           "coverage_pct": 100.0
         },
         "outgoing": {
-          "passed": 1,
+          "passed": 2,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 2,
-          "pass_rate_pct": 50.0,
-          "coverage_pct": 50.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "parse": {
           "passed": 0,
@@ -2401,36 +2401,36 @@
           "coverage_pct": 100.0
         },
         "socket": {
-          "passed": 2,
-          "skipped": 0,
-          "failed": 1,
-          "total": 3,
-          "pass_rate_pct": 66.7,
-          "coverage_pct": 66.7
-        },
-        "socketaddress": {
-          "passed": 0,
-          "skipped": 0,
-          "failed": 1,
-          "total": 1,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
-        },
-        "stdio": {
           "passed": 3,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
+          "total": 3,
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
+        },
+        "socketaddress": {
+          "passed": 1,
+          "skipped": 0,
+          "failed": 0,
+          "total": 1,
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
+        },
+        "stdio": {
+          "passed": 4,
+          "skipped": 0,
+          "failed": 0,
           "total": 4,
-          "pass_rate_pct": 75.0,
-          "coverage_pct": 75.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "stream": {
-          "passed": 236,
+          "passed": 237,
           "skipped": 0,
-          "failed": 24,
+          "failed": 23,
           "total": 260,
-          "pass_rate_pct": 90.8,
-          "coverage_pct": 90.8
+          "pass_rate_pct": 91.2,
+          "coverage_pct": 91.2
         },
         "streams": {
           "passed": 1,
@@ -2553,12 +2553,12 @@
           "coverage_pct": 75.3
         },
         "warn": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 1,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "weakref": {
           "passed": 0,
@@ -2627,20 +2627,12 @@
           "count": 29
         },
         {
-          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
-          "count": 7
-        },
-        {
           "error": "at AssertionError (<anonymous>:<line>)",
           "count": 5
         },
         {
-          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Missing expected exception.",
-          "count": 3
-        },
-        {
-          "error": "NOTE: The test started as a child_process using these flags: [ '--experimental-stream-iter' ] Use NODE_SKIP_FLAG_CHECK t",
-          "count": 3
+          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
+          "count": 4
         },
         {
           "error": "Uncaught uncaughtException: Error: Decompression failed: invalid Brotli metablock",
@@ -2652,6 +2644,10 @@
         },
         {
           "error": "Uncaught unhandledRejection: TypeError: WrappedFunction: the wrapped target threw",
+          "count": 2
+        },
+        {
+          "error": "NOTE: The test started as a child_process using these flags: [ '--experimental-stream-iter' ] Use NODE_SKIP_FLAG_CHECK t",
           "count": 2
         },
         {
@@ -2697,6 +2693,10 @@
         {
           "error": "PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-http2-server-errors.js (0 pass, 0 skip, 0 t",
           "count": 1
+        },
+        {
+          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:45161",
+          "count": 1
         }
       ],
       "title": "Official Node.js (test/parallel)",
@@ -2710,7 +2710,7 @@
       "failed": 9,
       "pass_rate_pct": 76.32,
       "coverage_pct": 58.0,
-      "elapsed_sec": 56.5,
+      "elapsed_sec": 56.3,
       "categories": {
         "buffer": {
           "passed": 0,
@@ -2871,7 +2871,7 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:35487",
+          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:38673",
           "count": 1
         },
         {
