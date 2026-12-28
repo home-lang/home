@@ -337,7 +337,10 @@ pub const Parser = struct {
                         }
                         try unesc.append('$');
                     },
-                    ';', '#' => break,
+                    ';', '#' => {
+                        did_any_escape = true;
+                        break;
+                    },
                     '\\' => {
                         esc = true;
                         did_any_escape = true;
@@ -466,18 +469,28 @@ pub const Parser = struct {
     /// Supports ${VAR} and ${VAR?} syntax:
     /// - ${VAR} - if undefined, returns null (leaves as-is)
     /// - ${VAR?} - if undefined, expands to empty string
-    fn parseEnvSubstitution(this: *Parser, val: []const u8, start: usize, i: usize, unesc: *std.array_list.Managed(u8)) OOM!?usize {
-        bun.debugAssert(val[i] == '$');
-        var esc = false;
-        if (i + "{}".len < val.len and val[i + 1] == '{') {
+    fn parseEnvSubstitution(this: *Parser, val: []const u8, start: usize, i_: usize, unesc: *std.array_list.Managed(u8)) OOM!?usize {
+        var cur = i_;
+        outer: while (true) {
+            bun.debugAssert(val[cur] == '$');
+            if (cur + "{}".len >= val.len or val[cur + 1] != '{') return null;
+
+            var esc = false;
             var found_closing = false;
-            var j = i + 2;
+            var j = cur + 2;
             while (j < val.len) : (j += 1) {
+                if (esc) {
+                    esc = false;
+                    continue;
+                }
                 switch (val[j]) {
-                    '\\' => esc = !esc,
-                    '$' => if (!esc) return this.parseEnvSubstitution(val, start, j, unesc),
-                    '{' => if (!esc) return null,
-                    '}' => if (!esc) {
+                    '\\' => esc = true,
+                    '$' => {
+                        cur = j;
+                        continue :outer;
+                    },
+                    '{' => return null,
+                    '}' => {
                         found_closing = true;
                         break;
                     },
@@ -487,27 +500,27 @@ pub const Parser = struct {
 
             if (!found_closing) return null;
 
-            if (start != i) {
-                const missed = val[start..i];
-                try unesc.appendSlice(missed);
-            }
-
-            const env_var_raw = val[i + 2 .. j];
+            const env_var_raw = val[cur + 2 .. j];
             const optional = env_var_raw.len > 0 and env_var_raw[env_var_raw.len - 1] == '?';
             const env_var = if (optional) env_var_raw[0 .. env_var_raw.len - 1] else env_var_raw;
 
             // https://github.com/npm/cli/blob/534ad7789e5c61f579f44d782bdd18ea3ff1ee20/workspaces/config/lib/env-replace.js#L6
             if (this.env.get(env_var)) |expanded| {
+                if (start != cur) {
+                    try unesc.appendSlice(val[start..cur]);
+                }
                 try unesc.appendSlice(expanded);
-            } else if (!optional) {
-                // Not found and not optional: return null to leave as-is
-                return null;
+                return j;
+            } else if (optional) {
+                if (start != cur) {
+                    try unesc.appendSlice(val[start..cur]);
+                }
+                // Optional and not found: expand to empty string (append nothing)
+                return j;
             }
-            // If optional and not found: expand to empty string (append nothing)
-
-            return j;
+            // Not found and not optional: return null without modifying `unesc`
+            return null;
         }
-        return null;
     }
 
     fn singleStrRope(ropealloc: Allocator, str: []const u8) OOM!*Rope {

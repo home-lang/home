@@ -114,7 +114,11 @@ pub const TOML = struct {
         while (p.lexer.token == .t_dot) {
             try p.lexer.next();
 
-            rope = try rope.append((try p.parseKeySegment()) orelse break, allocator);
+            const seg = (try p.parseKeySegment()) orelse {
+                try p.lexer.expectedString("key");
+                return error.SyntaxError;
+            };
+            rope = try rope.append(seg, allocator);
         }
 
         return head;
@@ -207,27 +211,24 @@ pub const TOML = struct {
         const rope = try p.parseKey(allocator);
         const rope_end = p.lexer.start;
 
-        const is_array = p.lexer.token == .t_empty_array;
-        if (is_array) {
-            try p.lexer.next();
-        }
-
         try p.lexer.expectAssignment();
-        if (!is_array) {
-            obj.setRope(rope, p.allocator, try p.parseValue()) catch |err| {
-                switch (err) {
-                    error.Clobber => {
-                        const loc = rope.head.loc;
-                        assert(loc.start > 0);
+        obj.setRope(rope, p.allocator, try p.parseValue()) catch |err| {
+            switch (err) {
+                error.Clobber => {
+                    const loc = rope.head.loc;
+                    const contents = p.source().contents;
+                    if (loc.start >= 0 and @as(usize, @intCast(loc.start)) <= rope_end and rope_end <= contents.len) {
                         const start: u32 = @intCast(loc.start);
-                        const key_name = std.mem.trimEnd(u8, p.source().contents[start..rope_end], &std.ascii.whitespace);
+                        const key_name = std.mem.trimEnd(u8, contents[start..rope_end], &std.ascii.whitespace);
                         p.lexer.addError(start, "Cannot redefine key '{s}'", .{key_name});
-                        return error.SyntaxError;
-                    },
-                    else => return err,
-                }
-            };
-        }
+                    } else {
+                        try p.lexer.addDefaultError("Cannot redefine key");
+                    }
+                    return error.SyntaxError;
+                },
+                else => return err,
+            }
+        };
         p.lexer.allow_double_bracket = true;
     }
 
@@ -344,7 +345,7 @@ pub const TOML = struct {
                         }
                     }
 
-                    array.push(allocator, try p.parseValue()) catch unreachable;
+                    try array.push(allocator, try p.parseValue());
                 }
 
                 if (p.lexer.has_newline_before) {

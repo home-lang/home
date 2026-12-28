@@ -854,6 +854,7 @@ pub const Loader = struct {
 
                 // prevent retrying
                 @field(this, base) = logger.Source.initPathString(base, "");
+                this.allocator.free(buf);
                 return;
             },
             else => {
@@ -927,6 +928,7 @@ pub const Loader = struct {
 
                 // prevent retrying
                 try this.custom_files_loaded.put(file_path, logger.Source.initPathString(file_path, ""));
+                this.allocator.free(buf);
                 return;
             },
             else => {
@@ -1127,47 +1129,56 @@ const Parser = struct {
 
         this.value_buffer.clearRetainingCapacity();
 
-        var pos = value.len - 2;
-        var last = value.len;
-        while (true) : (pos -= 1) {
+        var did_expand = false;
+        var chunk_start: usize = 0;
+        var pos: usize = 0;
+        while (pos + 1 < value.len) {
+            if (value[pos] == '\\' and value[pos + 1] == '$' and pos + 2 < value.len) {
+                if (pos > chunk_start) {
+                    try this.value_buffer.appendSlice(value[chunk_start..pos]);
+                }
+                try this.value_buffer.append('$');
+                did_expand = true;
+                pos += 2;
+                chunk_start = pos;
+                continue;
+            }
             if (value[pos] == '$') {
-                if (pos > 0 and value[pos - 1] == '\\') {
-                    try this.value_buffer.insertSlice(0, value[pos..last]);
-                    pos -= 1;
-                } else {
-                    var end = if (value[pos + 1] == '{') pos + 2 else pos + 1;
-                    const key_start = end;
+                if (pos > chunk_start) {
+                    try this.value_buffer.appendSlice(value[chunk_start..pos]);
+                }
+                var end = if (value[pos + 1] == '{') pos + 2 else pos + 1;
+                const key_start = end;
+                while (end < value.len) : (end += 1) {
+                    switch (value[end]) {
+                        'a'...'z', 'A'...'Z', '0'...'9', '_' => continue,
+                        else => break,
+                    }
+                }
+                const lookup_value = map.get(value[key_start..end]);
+                const default_value = if (strings.hasPrefixComptime(value[end..], ":-")) brk: {
+                    end += ":-".len;
+                    const value_start = end;
                     while (end < value.len) : (end += 1) {
                         switch (value[end]) {
-                            'a'...'z', 'A'...'Z', '0'...'9', '_' => continue,
-                            else => break,
+                            '}', '\\' => break,
+                            else => continue,
                         }
                     }
-                    const lookup_value = map.get(value[key_start..end]);
-                    const default_value = if (strings.hasPrefixComptime(value[end..], ":-")) brk: {
-                        end += ":-".len;
-                        const value_start = end;
-                        while (end < value.len) : (end += 1) {
-                            switch (value[end]) {
-                                '}', '\\' => break,
-                                else => continue,
-                            }
-                        }
-                        break :brk value[value_start..end];
-                    } else "";
-                    if (end < value.len and value[end] == '}') end += 1;
-                    try this.value_buffer.insertSlice(0, value[end..last]);
-                    try this.value_buffer.insertSlice(0, lookup_value orelse default_value);
-                }
-                last = pos;
+                    break :brk value[value_start..end];
+                } else "";
+                if (end < value.len and value[end] == '}') end += 1;
+                try this.value_buffer.appendSlice(lookup_value orelse default_value);
+                did_expand = true;
+                pos = end;
+                chunk_start = end;
+                continue;
             }
-            if (pos == 0) {
-                if (last == value.len) return null;
-                break;
-            }
+            pos += 1;
         }
-        if (last > 0) {
-            try this.value_buffer.insertSlice(0, value[0..last]);
+        if (!did_expand) return null;
+        if (chunk_start < value.len) {
+            try this.value_buffer.appendSlice(value[chunk_start..]);
         }
         return this.value_buffer.items;
     }
@@ -1431,24 +1442,55 @@ pub const Map = struct {
     }
 
     pub fn jsonStringify(self: *const @This(), writer: anytype) !void {
-        var iter = self.map.iterator();
-
-        _ = try writer.write("{");
-        while (iter.next()) |entry| {
-            _ = try writer.write("\n    ");
-
-            try writer.write(entry.key_ptr.*);
-
-            _ = try writer.write(": ");
-
-            try writer.write(entry.value_ptr.*);
-
-            if (iter.index <= self.map.count() - 1) {
-                _ = try writer.write(", ");
+        const WriterType = switch (@typeInfo(@TypeOf(writer))) {
+            .pointer => |p| p.child,
+            else => @TypeOf(writer),
+        };
+        if (comptime @hasDecl(WriterType, "beginObject")) {
+            try writer.beginObject();
+            var iter = self.map.iterator();
+            while (iter.next()) |entry| {
+                try writer.objectField(entry.key_ptr.*);
+                try writer.write(entry.value_ptr.value);
             }
+            try writer.endObject();
+            return;
         }
 
-        try writer.write("\n}");
+        var iter = self.map.iterator();
+        try writer.writeAll("{");
+        var first = true;
+        while (iter.next()) |entry| {
+            if (!first) try writer.writeAll(",");
+            first = false;
+            try writer.writeAll("\n    ");
+            try writeJsonEscapedString(writer, entry.key_ptr.*);
+            try writer.writeAll(": ");
+            try writeJsonEscapedString(writer, entry.value_ptr.value);
+        }
+        try writer.writeAll("\n}");
+    }
+
+    fn writeJsonEscapedString(writer: anytype, str: []const u8) !void {
+        try writer.writeAll("\"");
+        for (str) |ch| {
+            switch (ch) {
+                '"' => try writer.writeAll("\\\""),
+                '\\' => try writer.writeAll("\\\\"),
+                '\x08' => try writer.writeAll("\\b"),
+                '\x0c' => try writer.writeAll("\\f"),
+                '\n' => try writer.writeAll("\\n"),
+                '\r' => try writer.writeAll("\\r"),
+                '\t' => try writer.writeAll("\\t"),
+                0x00...0x07, 0x0b, 0x0e...0x1f => {
+                    const hex = "0123456789abcdef";
+                    const esc = [6]u8{ '\\', 'u', '0', '0', hex[ch >> 4], hex[ch & 0x0f] };
+                    try writer.writeAll(&esc);
+                },
+                else => try writer.writeAll(&[_]u8{ch}),
+            }
+        }
+        try writer.writeAll("\"");
     }
 
     pub inline fn get(

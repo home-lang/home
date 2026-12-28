@@ -239,6 +239,11 @@ fn JSONLikeParser_(
                             }
                         }
 
+                        if (p.lexer.token != .t_string_literal) {
+                            try p.lexer.expect(.t_string_literal);
+                            return error.SyntaxError;
+                        }
+
                         const str = if (comptime force_utf8)
                             try p.lexer.toUTF8EString()
                         else
@@ -246,7 +251,7 @@ fn JSONLikeParser_(
 
                         const key_range = p.lexer.range();
                         const key = newExpr(str, key_range.loc);
-                        try p.lexer.expect(.t_string_literal);
+                        try p.lexer.next();
 
                         if (comptime opts.json_warn_duplicate_keys) {
                             const hash_key = str.hash();
