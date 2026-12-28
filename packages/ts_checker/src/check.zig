@@ -155232,6 +155232,10 @@ pub const Checker = struct {
                 // Continue to the bare-identifier truthy/falsy narrow
                 // for `cond` itself rather than returning here.
             }
+            // `const { ok } = result; if (ok)` narrows `result` by `ok`.
+            if (self.disc_aliases.get(id.name)) |alias| {
+                try self.applyTruthyDiscriminantAlias(alias, when_true);
+            }
         }
         // `if (Array.isArray(x))` ÃÂ¢ÃÂÃÂ built-in narrowing for the
         // canonical array predicate. Preserve array and non-array union
@@ -156910,6 +156914,25 @@ pub const Checker = struct {
         if (keep.items.len == 0) return types.Primitive.never;
         if (keep.items.len == 1) return keep.items[0];
         return self.interner.internUnion(keep.items) catch null;
+    }
+
+    fn applyTruthyDiscriminantAlias(self: *Checker, alias: DiscAlias, when_true: bool) CheckError!void {
+        switch (self.hir.kindOf(alias.object)) {
+            .identifier => {
+                const object_id = hir_mod.identifierOf(self.hir, alias.object);
+                const current = self.lookupNarrow(object_id.name) orelse self.typeOfIdentifier(alias.object);
+                const narrowed = (try self.narrowUnionByPropertyTruthiness(try self.resolveGenericType(current), alias.prop, when_true)) orelse return;
+                if (narrowed != current) try self.recordNarrow(object_id.name, narrowed);
+            },
+            .member_access => {
+                const key = self.identifierRootedMemberKey(alias.object) orelse return;
+                const current = self.lookupMemberNarrow(key) orelse
+                    (try self.identifierRootedMemberStaticType(alias.object)) orelse return;
+                const narrowed = (try self.narrowUnionByPropertyTruthiness(try self.resolveGenericType(current), alias.prop, when_true)) orelse return;
+                if (narrowed != current) try self.recordMemberNarrow(key, narrowed);
+            },
+            else => {},
+        }
     }
 
     fn applyTruthyDiscriminantGuard(self: *Checker, member_node: NodeId, when_true: bool) !void {
@@ -326698,4 +326721,17 @@ test "checker: a fallback literal drops out of a union that covers it" {
     try s.checker.checkSourceFile(s.root);
     try expectOnlyDiagnosticOnLine(s, 4);
     try T.expectEqualStrings("Type 'Record<string, number>' is not assignable to type '1'.", s.checker.diagnostics.items[0].message);
+}
+
+test "checker: a truthy destructured discriminant narrows its source" {
+    const s = try newSetup(
+        \\declare const r: { ok: true; value: number } | { ok: false; error: string };
+        \\const { ok } = r; if (ok) r.value; else r.error;
+        \\const { ok: other } = r; if (!other) r.error;
+        \\if (ok) r.error;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try expectOnlyDiagnosticOnLine(s, 4);
 }
