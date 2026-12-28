@@ -1896,7 +1896,22 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       const backlog = typeof opts.backlog === 'number' ? opts.backlog : 511;
 
       const hasPort = 'port' in opts && (opts.port !== undefined || !opts.path);
-      if (opts.path && !('port' in opts)) {
+      if ('fd' in opts && !('port' in opts) && !('path' in opts)) {
+        const fd = opts.fd;
+        const addrInfo = parseJson(native.sockAddr(fd));
+        if (!addrInfo || (!addrInfo.localFamily && !addrInfo.localAddress && !addrInfo.localPort)) {
+          const err = makeSysError('EINVAL', 'listen');
+          queueMicrotask(() => this.emit('error', err));
+          return this;
+        }
+        this._fd = fd;
+        this._address = {
+          address: addrInfo.localAddress || (addrInfo.localFamily === 'IPv6' ? '::' : '0.0.0.0'),
+          family: addrInfo.localFamily || 'IPv4',
+          port: addrInfo.localPort || 0,
+        };
+        this._connectionKey = `${this._address.family === 'IPv6' ? '6' : '4'}:${this._address.address}:${this._address.port}`;
+      } else if (opts.path && !('port' in opts)) {
         const res = parseJson(native.ipcListen(String(opts.path), backlog));
         if (!res || res.errno !== undefined) {
           const err = makeSysError(res ? res.code : 'EADDRINUSE', 'listen', { address: String(opts.path) });

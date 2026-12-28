@@ -1061,8 +1061,9 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     property(Readable.prototype, '_readableState', function() {
       const self = this;
       const r = readers.get(this);
+      if (r._stateProxy) return r._stateProxy;
       const l = lives.get(this);
-      return {
+      r._stateProxy = {
         get objectMode() { return r.objectMode; },
         get highWaterMark() { return r.highWaterMark; },
         set highWaterMark(v) { r.highWaterMark = v; },
@@ -1090,6 +1091,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         get errored() { return l ? l.error : null; },
         get errorEmitted() { return l ? l.errorEmitted : false; },
       };
+      return r._stateProxy;
     });
   }
   function initWritable(stream, options) {
@@ -1616,8 +1618,9 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     });
     property(Writable.prototype, '_writableState', function() {
       const w = writers.get(this);
+      if (w._stateProxy) return w._stateProxy;
       const l = lives.get(this);
-      return {
+      w._stateProxy = {
         get objectMode() { return w.objectMode; },
         get highWaterMark() { return w.highWaterMark; },
         set highWaterMark(v) { w.highWaterMark = v; },
@@ -1637,6 +1640,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         get errored() { return l ? l.error : null; },
         get errorEmitted() { return l ? l.errorEmitted : false; },
       };
+      return w._stateProxy;
     });
   }
   property(Writable.prototype, 'writable', function() {
@@ -2040,7 +2044,9 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     return stream;
   };
   function terminal(stream, readable, writable) {
-    return (!readable || readers.get(stream).endEmitted) && (!writable || writers.get(stream).finished);
+    const w = writable ? writers.get(stream) : null;
+    const wDone = !writable || w.finished || (w.ending && w._stateProxy && !('pendingcb' in w._stateProxy));
+    return (!readable || readers.get(stream).endEmitted) && wDone;
   }
   async function finishedPromise(stream, options) {
     const state = life(stream);
