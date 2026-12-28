@@ -8688,6 +8688,44 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       };
     }
     if (typeof fs.write !== 'function' && typeof fs.writeSync === 'function') {
+      const fsWriteQueue = [];
+      let fsWriteHead = 0;
+      let fsWriteScheduled = false;
+      const schedWrite = typeof setImmediate === 'function' ? setImmediate : (fn) => setTimeout(fn, 0);
+      const drainFsWriteQueue = () => {
+        fsWriteScheduled = false;
+        let processed = 0;
+        try {
+          while (fsWriteHead < fsWriteQueue.length && processed < 128) {
+            const job = fsWriteQueue[fsWriteHead];
+            fsWriteQueue[fsWriteHead++] = undefined;
+            processed++;
+            let n;
+            let err = null;
+            try {
+              n = fs.writeSync(...job.callArgs);
+            } catch (e) {
+              err = e;
+            }
+            if (err !== null) job.cb(err);
+            else job.cb(null, n, job.data);
+          }
+        } finally {
+          if (fsWriteHead >= fsWriteQueue.length) {
+            fsWriteQueue.length = 0;
+            fsWriteHead = 0;
+          } else {
+            if (fsWriteHead >= 256 && (fsWriteHead << 1) >= fsWriteQueue.length) {
+              fsWriteQueue.splice(0, fsWriteHead);
+              fsWriteHead = 0;
+            }
+            if (!fsWriteScheduled) {
+              fsWriteScheduled = true;
+              schedWrite(drainFsWriteQueue);
+            }
+          }
+        }
+      };
       fs.write = function write(fd, data, ...rest) {
         const cb = typeof rest[rest.length - 1] === 'function' ? rest.pop() : null;
         if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
@@ -8703,13 +8741,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const norm = normalizeFsWriteBufferArgs(data, rest[0], rest[1], rest[2]);
           callArgs = [fd, data, norm.offset, norm.length, norm.position];
         }
-        const sched = typeof setImmediate === 'function' ? setImmediate : (fn) => setTimeout(fn, 0);
-        sched(() => {
-          try {
-            const n = fs.writeSync(...callArgs);
-            cb(null, n, data);
-          } catch (e) { cb(e); }
-        });
+        fsWriteQueue.push({ callArgs, data, cb });
+        if (!fsWriteScheduled) {
+          fsWriteScheduled = true;
+          schedWrite(drainFsWriteQueue);
+        }
       };
     }
     if (typeof fs.fstat !== 'function' && typeof fs.fstatSync === 'function') {
