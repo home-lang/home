@@ -9920,7 +9920,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         }
 
         const isEval = Boolean(options.eval);
-        const target = filename instanceof URL ? urlApi.fileURLToPath(filename.href) : String(filename);
+        const target = filename instanceof URL
+          ? urlApi.fileURLToPath(filename.href)
+          : (!isEval && typeof filename === 'string' && filename.startsWith('file://') ? urlApi.fileURLToPath(filename) : String(filename));
         const workerArgv = Array.isArray(options.argv) ? options.argv.map(String) : [];
         const execArgv = Array.isArray(options.execArgv) ? options.execArgv.map(String) : [];
         const childArgs = isEval ? [...execArgv, '-e', target, ...workerArgv] : [...execArgv, 'run', target, ...workerArgv];
@@ -11410,7 +11412,16 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     }
     function toEcBuf(val, enc) {
       if (Buffer.isBuffer(val)) return val;
-      if (typeof val === 'string') return Buffer.from(val, enc || 'utf8');
+      if (typeof val === 'string') {
+        const effEnc = enc === undefined || enc === null || enc === 'buffer' ? 'utf8' : enc;
+        if (typeof effEnc !== 'string' || (typeof Buffer.isEncoding === 'function' && !Buffer.isEncoding(effEnc))) {
+          argError('ERR_UNKNOWN_ENCODING', `Unknown encoding: ${effEnc}`);
+        }
+        if (effEnc.toLowerCase() === 'hex' && val.length > 0 && (val.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(val))) {
+          argError('ERR_INVALID_ARG_VALUE', `The argument 'encoding' is invalid for data of length ${val.length}. Received '${effEnc}'`);
+        }
+        return Buffer.from(val, effEnc);
+      }
       if (ArrayBuffer.isView(val)) return Buffer.from(val.buffer, val.byteOffset, val.byteLength);
       if (val instanceof ArrayBuffer) return Buffer.from(val);
       argError('ERR_INVALID_ARG_TYPE', 'Expected string, Buffer, TypedArray, or DataView.');

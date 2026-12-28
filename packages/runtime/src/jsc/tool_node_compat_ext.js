@@ -185,8 +185,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (entry.kind === 'interval') return origClearInterval(entry.inner);
         return origClearTimeout(entry.inner);
       }
-      if (!isImmediate && (typeof id === 'number' || (typeof id === 'string' && /^[1-9]\d*$/.test(id)))) {
-        const num = Number(id);
+      const strId = typeof id === 'string' ? id : (id instanceof String ? id.valueOf() : null);
+      if (!isImmediate && (typeof id === 'number' || (strId !== null && /^[1-9]\d*$/.test(strId)))) {
+        const num = Number(strId !== null ? strId : id);
         if (!Number.isSafeInteger(num) || num > 2147483647) return;
         const w = idToWrapper.get(num);
         if (w) {
@@ -201,14 +202,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
       }
       if (isImmediate) return origClearImmediate(id);
-      if (typeof id === 'string' && !/^[1-9]\d*$/.test(id)) return;
-      origClearTimeout(id);
-      try { origClearInterval(id); } catch {}
+      if (strId !== null && !/^[1-9]\d*$/.test(strId)) return;
+      origClearTimeout(strId !== null ? strId : id);
+      try { origClearInterval(strId !== null ? strId : id); } catch {}
     }
 
     const wrappedSetTimeout = function setTimeout(fn, delay, ...args) {
       return wrapTimer('timeout', fn, delay, args);
     };
+    wrappedSetTimeout.__homeCompatTimers = true;
     const wrappedClearTimeout = function clearTimeout(id) {
       return clearTimerAny(id, false);
     };
@@ -8042,7 +8044,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._exitCode = null;
         this._child = null;
 
-        const target = filename instanceof URL ? builtins.url.fileURLToPath(filename.href) : String(filename);
+        const target = filename instanceof URL
+          ? builtins.url.fileURLToPath(filename.href)
+          : (!isEval && typeof filename === 'string' && filename.startsWith('file://') && builtins.url && typeof builtins.url.fileURLToPath === 'function'
+            ? builtins.url.fileURLToPath(filename)
+            : String(filename));
         const extraArgv = Array.isArray(options.argv) ? options.argv.map((a) => String(a)) : [];
         const childArgs = isEval ? ['-e', target, ...extraArgv] : [target, ...extraArgv];
         const env = Object.assign({}, process.env, options.env && options.env !== SHARE_ENV ? options.env : {});
@@ -20828,6 +20834,32 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     const httpMethodsList = (builtins.http && Array.isArray(builtins.http.METHODS))
       ? builtins.http.METHODS.slice()
       : ['DELETE', 'GET', 'HEAD', 'POST', 'PUT', 'CONNECT', 'OPTIONS', 'TRACE', 'PATCH'];
+    class NativeConnectionsList {
+      constructor() {
+        this._items = [];
+        this._active = new Set();
+      }
+      _add(p) {
+        if (!this._items.includes(p)) this._items.push(p);
+        this._active.add(p);
+      }
+      _remove(p) {
+        const idx = this._items.indexOf(p);
+        if (idx >= 0) this._items.splice(idx, 1);
+        this._active.delete(p);
+      }
+      _touch(p) {
+        const idx = this._items.indexOf(p);
+        if (idx >= 0) {
+          this._items.splice(idx, 1);
+          this._items.push(p);
+        }
+      }
+      all() { return this._items.slice(); }
+      active() { return this._items.filter((p) => this._active.has(p)); }
+      idle() { return this._items.filter((p) => !this._active.has(p)); }
+      expired() { return []; }
+    }
     class NativeHTTPParser {
       constructor() {
         this._type = 0;
@@ -20835,115 +20867,224 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._headersDone = false;
         this._bodyRemaining = -1;
         this._complete = false;
+        this._closed = false;
+        this._executing = false;
+        this._paused = false;
+        this._inMessage = false;
+        this._currentBuf = Buffer.alloc(0);
+        this._startTime = 0;
+        this._connList = null;
       }
-      initialize(type, _resource) {
+      initialize(type, _resource, _maxHeaderSize, _flags, connList) {
+        if (this._closed) return undefined;
         this._type = type;
         this._buf = Buffer.alloc(0);
         this._headersDone = false;
         this._bodyRemaining = -1;
         this._complete = false;
+        this._paused = false;
+        this._inMessage = false;
+        this._currentBuf = Buffer.alloc(0);
+        this._startTime = globalThis.performance ? globalThis.performance.now() : Date.now();
+        if (connList && typeof connList._add === 'function') {
+          this._connList = connList;
+          connList._add(this);
+        }
       }
       execute(buf, start = 0, len) {
+        if (this._closed) return undefined;
+        if (this._executing) {
+          throw new Error('HTTPParser.execute is not reentrant');
+        }
         const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf.buffer, buf.byteOffset, buf.byteLength);
         const end = len !== undefined ? Math.min(b.length, start + len) : b.length;
         const slice = b.subarray(start, end);
-        if (slice.length > 0) {
-          this._buf = this._buf.length > 0 ? Buffer.concat([this._buf, slice]) : Buffer.from(slice);
+        const prevBuf = this._currentBuf;
+        this._currentBuf = slice;
+        this._executing = true;
+        this._inMessage = true;
+        this._startTime = globalThis.performance ? globalThis.performance.now() : Date.now();
+        const ab = b.buffer;
+        let origTransferDesc = null;
+        let patchedTransfer = false;
+        if (ab && typeof ab.transfer === 'function') {
+          try {
+            origTransferDesc = Object.getOwnPropertyDescriptor(ab, 'transfer') || null;
+            Object.defineProperty(ab, 'transfer', {
+              value() { return new ArrayBuffer(0); },
+              configurable: true,
+              writable: true,
+            });
+            patchedTransfer = true;
+          } catch {}
         }
-        if (!this._headersDone) {
-          const idx = this._buf.indexOf('\r\n\r\n');
-          if (idx === -1) return slice.length;
-          const headStr = this._buf.subarray(0, idx).toString('latin1');
-          const lines = headStr.split('\r\n');
-          const first = lines[0] || '';
-          const headers = [];
-          let contentLength = -1;
-          for (let i = 1; i < lines.length; i++) {
-            const colon = lines[i].indexOf(':');
-            if (colon > 0) {
-              const k = lines[i].slice(0, colon).trim();
-              const v = lines[i].slice(colon + 1).trim();
-              headers.push(k, v);
-              if (k.toLowerCase() === 'content-length') contentLength = Number(v);
+        try {
+          if (this._complete) {
+            this._headersDone = false;
+            this._bodyRemaining = -1;
+            this._complete = false;
+            this._buf = Buffer.alloc(0);
+          }
+          if (slice.length > 0) {
+            this._buf = this._buf.length > 0 ? Buffer.concat([this._buf, slice]) : Buffer.from(slice);
+          }
+          if (!this._headersDone) {
+            const idx = this._buf.indexOf('\r\n\r\n');
+            if (idx === -1) return slice.length;
+            const headStr = this._buf.subarray(0, idx).toString('latin1');
+            const lines = headStr.split('\r\n');
+            const first = lines[0] || '';
+            const headers = [];
+            let contentLength = -1;
+            for (let i = 1; i < lines.length; i++) {
+              const colon = lines[i].indexOf(':');
+              if (colon > 0) {
+                const k = lines[i].slice(0, colon).trim();
+                const v = lines[i].slice(colon + 1).trim();
+                headers.push(k, v);
+                if (k.toLowerCase() === 'content-length') contentLength = Number(v);
+              }
+            }
+            let info;
+            if (this._type === NativeHTTPParser.RESPONSE) {
+              const m = /^HTTP\/(\d+)\.(\d+)\s+(\d+)(?:\s+(.*))?$/.exec(first);
+              info = {
+                versionMajor: m ? Number(m[1]) : 1,
+                versionMinor: m ? Number(m[2]) : 1,
+                statusCode: m ? Number(m[3]) : 200,
+                statusMessage: m && m[4] ? m[4] : '',
+                headers,
+                upgrade: false,
+                shouldKeepAlive: true,
+              };
+            } else {
+              const m = /^([A-Z-]+)\s+(\S+)\s+HTTP\/(\d+)\.(\d+)$/.exec(first);
+              const methodStr = m ? m[1] : 'GET';
+              const methodIdx = httpMethodsList.indexOf(methodStr);
+              info = {
+                versionMajor: m ? Number(m[3]) : 1,
+                versionMinor: m ? Number(m[4]) : 1,
+                url: m ? m[2] : '/',
+                method: methodIdx >= 0 ? methodIdx : 0,
+                headers,
+                upgrade: false,
+                shouldKeepAlive: true,
+              };
+            }
+            if (typeof this[NativeHTTPParser.kOnHeaders] === 'function') {
+              this[NativeHTTPParser.kOnHeaders](headers, info.url || '');
+            }
+            this._headersDone = true;
+            this._bodyRemaining = contentLength >= 0 ? contentLength : (this._type === NativeHTTPParser.REQUEST ? 0 : -1);
+            this._buf = this._buf.subarray(idx + 4);
+            if (typeof this[NativeHTTPParser.kOnHeadersComplete] === 'function') {
+              const hcRes = this[NativeHTTPParser.kOnHeadersComplete](info);
+              if (hcRes === 21) {
+                this._paused = true;
+                const pe = new Error('Parse Error: PAUSED');
+                pe.code = 'HPE_PAUSED';
+                pe.bytesParsed = idx + 4;
+                return pe;
+              }
             }
           }
-          let info;
-          if (this._type === NativeHTTPParser.RESPONSE) {
-            const m = /^HTTP\/(\d+)\.(\d+)\s+(\d+)(?:\s+(.*))?$/.exec(first);
-            info = {
-              versionMajor: m ? Number(m[1]) : 1,
-              versionMinor: m ? Number(m[2]) : 1,
-              statusCode: m ? Number(m[3]) : 200,
-              statusMessage: m && m[4] ? m[4] : '',
-              headers,
-              upgrade: false,
-              shouldKeepAlive: true,
-            };
-          } else {
-            const m = /^([A-Z-]+)\s+(\S+)\s+HTTP\/(\d+)\.(\d+)$/.exec(first);
-            const methodStr = m ? m[1] : 'GET';
-            const methodIdx = httpMethodsList.indexOf(methodStr);
-            info = {
-              versionMajor: m ? Number(m[3]) : 1,
-              versionMinor: m ? Number(m[4]) : 1,
-              url: m ? m[2] : '/',
-              method: methodIdx >= 0 ? methodIdx : 0,
-              headers,
-              upgrade: false,
-              shouldKeepAlive: true,
-            };
-          }
-          this._headersDone = true;
-          this._bodyRemaining = contentLength;
-          this._buf = this._buf.subarray(idx + 4);
-          if (typeof this[NativeHTTPParser.kOnHeadersComplete] === 'function') {
-            this[NativeHTTPParser.kOnHeadersComplete](info);
-          }
-        }
-        if (this._headersDone && !this._complete) {
-          if (this._bodyRemaining === 0) {
-            this._complete = true;
-            if (typeof this[NativeHTTPParser.kOnMessageComplete] === 'function') {
-              this[NativeHTTPParser.kOnMessageComplete]();
-            }
-          } else if (this._bodyRemaining > 0 && this._buf.length > 0) {
-            const take = Math.min(this._buf.length, this._bodyRemaining);
-            const bodyChunk = this._buf.subarray(0, take);
-            this._buf = this._buf.subarray(take);
-            this._bodyRemaining -= take;
-            if (typeof this[NativeHTTPParser.kOnBody] === 'function') {
-              this[NativeHTTPParser.kOnBody](bodyChunk, 0, bodyChunk.length);
-            }
+          if (this._headersDone && !this._complete) {
             if (this._bodyRemaining === 0) {
               this._complete = true;
+              this._inMessage = false;
               if (typeof this[NativeHTTPParser.kOnMessageComplete] === 'function') {
                 this[NativeHTTPParser.kOnMessageComplete]();
               }
-            }
-          } else if (this._bodyRemaining < 0 && this._buf.length > 0) {
-            const bodyChunk = this._buf;
-            this._buf = Buffer.alloc(0);
-            if (typeof this[NativeHTTPParser.kOnBody] === 'function') {
-              this[NativeHTTPParser.kOnBody](bodyChunk, 0, bodyChunk.length);
+            } else if (this._bodyRemaining > 0 && this._buf.length > 0) {
+              const take = Math.min(this._buf.length, this._bodyRemaining);
+              const bodyChunk = this._buf.subarray(0, take);
+              this._buf = this._buf.subarray(take);
+              this._bodyRemaining -= take;
+              if (typeof this[NativeHTTPParser.kOnBody] === 'function') {
+                this[NativeHTTPParser.kOnBody](bodyChunk, 0, bodyChunk.length);
+              }
+              if (this._bodyRemaining === 0) {
+                this._complete = true;
+                this._inMessage = false;
+                if (typeof this[NativeHTTPParser.kOnMessageComplete] === 'function') {
+                  this[NativeHTTPParser.kOnMessageComplete]();
+                }
+              }
+            } else if (this._bodyRemaining < 0 && this._buf.length > 0) {
+              const bodyChunk = this._buf;
+              this._buf = Buffer.alloc(0);
+              if (typeof this[NativeHTTPParser.kOnBody] === 'function') {
+                this[NativeHTTPParser.kOnBody](bodyChunk, 0, bodyChunk.length);
+              }
             }
           }
+          if (this._connList) this._connList._touch(this);
+          return slice.length;
+        } finally {
+          if (patchedTransfer) {
+            try {
+              if (origTransferDesc) Object.defineProperty(ab, 'transfer', origTransferDesc);
+              else delete ab.transfer;
+            } catch {}
+          }
+          this._executing = false;
+          this._currentBuf = prevBuf;
         }
-        return slice.length;
       }
       finish() {
-        if (this._headersDone && !this._complete) {
-          this._complete = true;
-          if (typeof this[NativeHTTPParser.kOnMessageComplete] === 'function') {
-            this[NativeHTTPParser.kOnMessageComplete]();
-          }
+        if (this._closed) return undefined;
+        if (this._executing || this._paused || (this._inMessage && !this._complete)) {
+          const err = new Error('Parse Error: Invalid EOF state');
+          err.code = 'HPE_INVALID_EOF_STATE';
+          err.reason = 'Invalid EOF state';
+          err.bytesParsed = 0;
+          return err;
         }
-        return 0;
+        return undefined;
       }
-      close() {}
-      free() {}
-      pause() {}
-      resume() {}
-      reinitialize(type) { this.initialize(type); }
+      close() {
+        if (this._closed) return undefined;
+        this._closed = true;
+        this._connList = null;
+        return undefined;
+      }
+      free() { return undefined; }
+      remove() {
+        if (this._closed) return undefined;
+        if (this._connList) {
+          this._connList._remove(this);
+          this._connList = null;
+        }
+        return undefined;
+      }
+      pause() {
+        if (this._closed) return undefined;
+        this._paused = true;
+        return undefined;
+      }
+      resume() {
+        if (this._closed) return undefined;
+        this._paused = false;
+        return undefined;
+      }
+      consume() { return undefined; }
+      unconsume() { return undefined; }
+      getCurrentBuffer() {
+        if (this._closed) return undefined;
+        return this._executing ? this._currentBuf : Buffer.alloc(0);
+      }
+      duration() {
+        if (this._closed) return undefined;
+        const now = globalThis.performance ? globalThis.performance.now() : Date.now();
+        return Math.max(1, (now - this._startTime) * 1e6);
+      }
+      headersCompleted() {
+        if (this._closed) return undefined;
+        return Boolean(this._headersDone);
+      }
+      reinitialize(type, resource, maxHeaderSize, flags, connList) {
+        return this.initialize(type, resource, maxHeaderSize, flags, connList);
+      }
     }
     NativeHTTPParser.REQUEST = 1;
     NativeHTTPParser.RESPONSE = 2;
@@ -20954,7 +21095,33 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     NativeHTTPParser.kOnExecute = 4;
     const httpParserBindingObj = {
       HTTPParser: NativeHTTPParser,
+      ConnectionsList: NativeConnectionsList,
       methods: httpMethodsList,
+    };
+    const defaultParserOnHeaders = function parserOnHeaders(headers, url) {
+      if (this._url !== undefined && url) this._url += url;
+      if (!Array.isArray(this._headers)) this._headers = [];
+      if (Array.isArray(headers) && headers.length > 0) {
+        const max = typeof this.maxHeaderPairs === 'number' ? this.maxHeaderPairs : 2000;
+        if (max > 0) {
+          const remaining = max - this._headers.length;
+          if (remaining > 0) {
+            const limit = Math.min(headers.length, remaining);
+            for (let i = 0; i < limit; i++) this._headers.push(headers[i]);
+          }
+        } else {
+          for (let i = 0; i < headers.length; i++) this._headers.push(headers[i]);
+        }
+      }
+    };
+    const attachDefaultParserHooks = (p) => {
+      if (p && typeof p === 'object') {
+        if (p[NativeHTTPParser.kOnHeaders] === undefined) {
+          p[NativeHTTPParser.kOnHeaders] = defaultParserOnHeaders;
+        }
+        if (typeof p.close !== 'function') p.close = () => undefined;
+      }
+      return p;
     };
     for (const hc of [builtins._http_common, builtins['node:_http_common']]) {
       if (hc && typeof hc === 'object') {
@@ -20968,14 +21135,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const origAlloc = typeof hc.parsers.alloc === 'function' ? hc.parsers.alloc.bind(hc.parsers) : null;
           hc.parsers.alloc = function alloc() {
             const P = httpParserBindingObj.HTTPParser;
-            if (P !== NativeHTTPParser) return new P();
-            return origAlloc ? origAlloc() : new P();
+            if (P !== NativeHTTPParser) return attachDefaultParserHooks(new P());
+            return attachDefaultParserHooks(origAlloc ? origAlloc() : new P());
           };
         } else {
           hc.parsers = {
             alloc() {
               const P = httpParserBindingObj.HTTPParser;
-              return new P();
+              return attachDefaultParserHooks(new P());
             },
             free() {},
           };

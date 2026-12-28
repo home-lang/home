@@ -5247,7 +5247,7 @@
     if (osMod && typeof osMod.networkInterfaces !== 'function') {
       osMod.networkInterfaces = () => ({});
     }
-    if (typeof globalThis.setTimeout === 'function' && typeof globalThis.clearTimeout === 'function') {
+    if (typeof globalThis.setTimeout === 'function' && typeof globalThis.clearTimeout === 'function' && !globalThis.setTimeout.__homeCompatTimers) {
       const origST = globalThis.setTimeout;
       const origCT = globalThis.clearTimeout;
       const origSI = globalThis.setInterval;
