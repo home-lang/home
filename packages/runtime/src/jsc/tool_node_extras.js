@@ -6410,6 +6410,12 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (typeof options === 'function') { callback = options; options = {}; }
       const { pwBytes, saltBytes, klen, N, r, p, maxmem } = validateScryptArgs(password, salt, keylen, options);
       if (typeof callback !== 'function') argError('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function.${cryptoRecv(callback)}`);
+      const synMemLim = globalThis.process && globalThis.process.env && globalThis.process.env.BUN_FEATURE_FLAG_SYNTHETIC_MEMORY_LIMIT
+        ? Number(globalThis.process.env.BUN_FEATURE_FLAG_SYNTHETIC_MEMORY_LIMIT)
+        : 0;
+      if (synMemLim > 0 && klen > synMemLim) {
+        throw new RangeError('Out of memory');
+      }
       queueMicrotask(() => {
         try {
           if (klen === 0) { callback(null, Buffer.alloc(0)); return; }

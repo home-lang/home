@@ -31920,45 +31920,47 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
     }
 
-    const inspectorConsole = {
-      log(...args) { pushConsoleMessage('log', args); },
-      info(...args) { pushConsoleMessage('info', args); },
-      warn(...args) { pushConsoleMessage('warning', args); },
-      error(...args) { pushConsoleMessage('error', args); },
-      debug(...args) { pushConsoleMessage('debug', args); },
-      count(label = 'default') {
-        const k = String(label);
-        const n = (consoleCounters.get(k) || 0) + 1;
-        consoleCounters.set(k, n);
-        pushConsoleMessage('log', [`${k}: ${n}`]);
-      },
-      countReset(label = 'default') {
-        const k = String(label);
-        consoleCounters.delete(k);
-      },
-      time(label = 'default') {
-        const k = String(label);
-        consoleTimers.set(k, Date.now());
-      },
-      timeLog(label = 'default', ...rest) {
-        const k = String(label);
-        const start = consoleTimers.get(k);
-        const elapsed = start !== undefined ? (Date.now() - start) : 0;
-        pushConsoleMessage('log', [`${k}: ${elapsed}ms`, ...rest]);
-      },
-      timeEnd(label = 'default') {
-        const k = String(label);
-        const start = consoleTimers.get(k);
-        const elapsed = start !== undefined ? (Date.now() - start) : 0;
-        consoleTimers.delete(k);
-        pushConsoleMessage('log', [`${k}: ${elapsed}ms`]);
-      },
-      clear() {
-        consoleBuffer.length = 0;
-        consoleCounters.clear();
-        consoleTimers.clear();
-      },
-    };
+    const inspectorConsole = (globalThis.console && typeof globalThis.console === 'object')
+      ? globalThis.console
+      : {
+          log(...args) { pushConsoleMessage('log', args); },
+          info(...args) { pushConsoleMessage('info', args); },
+          warn(...args) { pushConsoleMessage('warning', args); },
+          error(...args) { pushConsoleMessage('error', args); },
+          debug(...args) { pushConsoleMessage('debug', args); },
+          count(label = 'default') {
+            const k = String(label);
+            const n = (consoleCounters.get(k) || 0) + 1;
+            consoleCounters.set(k, n);
+            pushConsoleMessage('log', [`${k}: ${n}`]);
+          },
+          countReset(label = 'default') {
+            const k = String(label);
+            consoleCounters.delete(k);
+          },
+          time(label = 'default') {
+            const k = String(label);
+            consoleTimers.set(k, Date.now());
+          },
+          timeLog(label = 'default', ...rest) {
+            const k = String(label);
+            const start = consoleTimers.get(k);
+            const elapsed = start !== undefined ? (Date.now() - start) : 0;
+            pushConsoleMessage('log', [`${k}: ${elapsed}ms`, ...rest]);
+          },
+          timeEnd(label = 'default') {
+            const k = String(label);
+            const start = consoleTimers.get(k);
+            const elapsed = start !== undefined ? (Date.now() - start) : 0;
+            consoleTimers.delete(k);
+            pushConsoleMessage('log', [`${k}: ${elapsed}ms`]);
+          },
+          clear() {
+            consoleBuffer.length = 0;
+            consoleCounters.clear();
+            consoleTimers.clear();
+          },
+        };
 
     class BaseSession extends EventEmitter {
       constructor() {
@@ -31967,6 +31969,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._nextMsgId = 1;
         this._connected = false;
         this._profilerEnabled = false;
+        this._profilerStarted = false;
         this._profilerIntervalUs = 1000;
         this._consoleEnabled = false;
       }
@@ -31985,6 +31988,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       disconnect() {
         if (!this._connected) return;
         this._connected = false;
+        if (this._profilerStarted) {
+          this._profilerStarted = false;
+          if (typeof inspCpuStop === 'function') {
+            try { inspCpuStop(); } catch {}
+          }
+        }
+        this._profilerEnabled = false;
         this._consoleEnabled = false;
         consoleSessions.delete(this);
         if (this._sessionId > 0 && typeof inspDisconnect === 'function') {
@@ -32005,25 +32015,82 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return { err: null, result: {} };
         }
         if (method === 'Profiler.disable') {
+          if (this._profilerStarted) {
+            this._profilerStarted = false;
+            if (typeof inspCpuStop === 'function') {
+              try { inspCpuStop(); } catch {}
+            }
+          }
           this._profilerEnabled = false;
           return { err: null, result: {} };
         }
         if (method === 'Profiler.setSamplingInterval') {
-          const interval = params && typeof params.interval === 'number' ? params.interval : 1000;
+          if (this._profilerStarted) {
+            return { err: new Error('Cannot change sampling interval while profiler is running'), result: undefined };
+          }
+          const interval = params && typeof params.interval === 'number' ? params.interval : NaN;
+          if (!Number.isFinite(interval) || interval <= 0) {
+            return { err: new Error('Sampling interval must be a positive number'), result: undefined };
+          }
           this._profilerIntervalUs = Math.max(10, Math.floor(interval));
           return { err: null, result: {} };
         }
         if (method === 'Profiler.start') {
+          if (!this._profilerEnabled) {
+            return { err: new Error('Profiler is not enabled'), result: undefined };
+          }
+          if (this._profilerStarted) {
+            return { err: null, result: {} };
+          }
+          this._profilerStarted = true;
           if (typeof inspCpuStart === 'function') inspCpuStart(this._profilerIntervalUs);
           return { err: null, result: {} };
         }
         if (method === 'Profiler.stop') {
+          if (!this._profilerStarted) {
+            return { err: new Error('Profiler is not started'), result: undefined };
+          }
+          this._profilerStarted = false;
           const raw = typeof inspCpuStop === 'function' ? inspCpuStop() : null;
           let profile = { nodes: [{ id: 1, callFrame: { functionName: '(root)', scriptId: '0', url: '', lineNumber: -1, columnNumber: -1 }, hitCount: 0 }], startTime: 0, endTime: 0, samples: [], timeDeltas: [] };
           if (typeof raw === 'string' && raw.length > 0) {
-            try { profile = JSON.parse(raw); } catch {}
+            try {
+              const parsed = JSON.parse(raw);
+              if (parsed && typeof parsed === 'object' && Array.isArray(parsed.nodes) && parsed.nodes.length > 0) {
+                profile = parsed;
+              }
+            } catch {}
           }
+          if (!Array.isArray(profile.nodes) || profile.nodes.length === 0) {
+            profile.nodes = [{ id: 1, callFrame: { functionName: '(root)', scriptId: '0', url: '', lineNumber: -1, columnNumber: -1 }, hitCount: 0 }];
+          } else {
+            const r0 = profile.nodes[0];
+            if (!r0 || r0.id !== 1 || !r0.callFrame || r0.callFrame.functionName !== '(root)') {
+              profile.nodes[0] = {
+                id: 1,
+                callFrame: { functionName: '(root)', scriptId: '0', url: '', lineNumber: -1, columnNumber: -1 },
+                hitCount: (r0 && typeof r0.hitCount === 'number') ? r0.hitCount : 0,
+              };
+            }
+          }
+          if (!Array.isArray(profile.samples)) profile.samples = [];
+          if (!Array.isArray(profile.timeDeltas)) profile.timeDeltas = [];
+          const validIds = new Set(profile.nodes.map((n) => n && n.id));
+          const minLen = Math.min(profile.samples.length, profile.timeDeltas.length);
+          profile.samples = profile.samples.slice(0, minLen).map((s) => (validIds.has(s) ? s : 1));
+          profile.timeDeltas = profile.timeDeltas.slice(0, minLen);
+          if (typeof profile.startTime !== 'number') profile.startTime = 0;
+          if (typeof profile.endTime !== 'number') profile.endTime = profile.startTime;
           return { err: null, result: { profile } };
+        }
+        if (
+          method === 'Profiler.getBestEffortCoverage' ||
+          method === 'Profiler.startPreciseCoverage' ||
+          method === 'Profiler.stopPreciseCoverage' ||
+          method === 'Profiler.takePreciseCoverage' ||
+          method === 'Runtime.evaluate'
+        ) {
+          return { err: new Error(`Method '${method}' is not supported`), result: undefined };
         }
         if (method === 'HeapProfiler.enable' || method === 'HeapProfiler.disable') {
           return { err: null, result: {} };
@@ -32095,10 +32162,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (callback !== undefined && typeof callback !== 'function') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
         }
-        const { err, result } = this._dispatchSync(method, params);
         if (typeof callback === 'function') {
-          callback(err, err ? undefined : result);
+          try {
+            const { err, result } = this._dispatchSync(method, params);
+            callback(err, err ? undefined : result);
+          } catch (err) {
+            callback(err, undefined);
+          }
+          return undefined;
         }
+        const { err, result } = this._dispatchSync(method, params);
+        if (err) throw err;
+        return result;
       }
       [Symbol.dispose]() { this.disconnect(); }
     }
@@ -32121,27 +32196,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       [Symbol.dispose]() { this.disconnect(); }
     }
 
-    function open(port, host, wait) {
-      if (port !== undefined) {
-        if (typeof port !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "port" argument must be of type number.', TypeError);
-        if (!Number.isInteger(port) || port < 0 || port > 65535) throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "port" is out of range.', RangeError);
-      }
-      if (host !== undefined && typeof host !== 'string') {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "host" argument must be of type string.', TypeError);
-      }
-      if (wait !== undefined && typeof wait !== 'boolean') {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "wait" argument must be of type boolean.', TypeError);
-      }
-      if (openUrl === undefined) {
-        const p = port !== undefined ? port : 9229;
-        const h = host !== undefined ? host : '127.0.0.1';
-        openUrl = `ws://${h}:${p}/${Math.random().toString(16).slice(2)}`;
-      }
-      return { [Symbol.dispose]() { close(); } };
+    function open() {
+      throw new Error('inspector.open() is not yet implemented');
     }
-    function close() { openUrl = undefined; }
+    function close() {
+      throw new Error('inspector.close() is not yet implemented');
+    }
     function url() { return openUrl; }
-    function waitForDebugger() {}
+    function waitForDebugger() {
+      throw new Error('inspector.waitForDebugger() is not yet implemented');
+    }
     const Network = {
       requestWillBeSent() {},
       responseReceived() {},
