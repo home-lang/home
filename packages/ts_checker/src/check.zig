@@ -62601,8 +62601,9 @@ pub const Checker = struct {
                     if (static_t != value_t) {
                         if (try self.constructReturnType(value_t)) |_| break :blk value_t;
                     }
+                    break :blk null;
                 }
-                break :blk null;
+                break :blk try self.typedArrayGlobalType(self.string_interner.get(id.name));
             },
             .type_ref => blk: {
                 const r = hir_mod.typeRefOf(self.hir, extends_expr);
@@ -62619,7 +62620,8 @@ pub const Checker = struct {
                         break :blk self.type_names.get(r.name) orelse types.Primitive.unknown;
                     }
                 }
-                const static_t = self.class_static_types.get(r.name) orelse break :blk null;
+                const static_t = self.class_static_types.get(r.name) orelse
+                    break :blk try self.typedArrayGlobalType(self.string_interner.get(r.name));
                 break :blk try self.instantiateClassStaticHeritageType(r.name, static_t, extends_expr);
             },
             .class_decl, .class_expr => blk: {
@@ -94805,14 +94807,188 @@ pub const Checker = struct {
 
     fn builtinTypedArrayInstanceType(self: *Checker, name: []const u8) ?TypeId {
         const element_t = builtinTypedArrayElementType(name) orelse return null;
+        const iterator_name = self.string_interner.intern("Symbol.iterator") catch return types.Primitive.unknown;
+        const values_t = blk: {
+            if (self.effectiveLibraryExcludes("es2015")) break :blk null;
+            const array_t = self.internMutableArrayType(element_t) catch return types.Primitive.unknown;
+            break :blk self.lookupArrayLikePrototypeMember(array_t, iterator_name) catch return types.Primitive.unknown;
+        };
         const members = [_]types.ObjectMember{
             .{ .name = self.string_interner.intern("length") catch return types.Primitive.unknown, .type = types.Primitive.number_t, .is_optional = false, .is_readonly = true, .is_method = false },
             .{ .name = self.string_interner.intern("byteLength") catch return types.Primitive.unknown, .type = types.Primitive.number_t, .is_optional = false, .is_readonly = true, .is_method = false },
             .{ .name = self.string_interner.intern("byteOffset") catch return types.Primitive.unknown, .type = types.Primitive.number_t, .is_optional = false, .is_readonly = true, .is_method = false },
             .{ .name = self.string_interner.intern("buffer") catch return types.Primitive.unknown, .type = types.Primitive.any, .is_optional = false, .is_readonly = true, .is_method = false },
             .{ .name = self.string_interner.intern("BYTES_PER_ELEMENT") catch return types.Primitive.unknown, .type = types.Primitive.number_t, .is_optional = false, .is_readonly = true, .is_method = false },
+            // The tag keeps the otherwise identical views apart.
+            .{
+                .name = self.string_interner.intern("Symbol.toStringTag") catch return types.Primitive.unknown,
+                .type = self.interner.internStringLiteral(self.string_interner.intern(name) catch return types.Primitive.unknown) catch return types.Primitive.unknown,
+                .is_optional = false,
+                .is_readonly = true,
+                .is_method = false,
+            },
+            .{ .name = iterator_name, .type = values_t orelse types.Primitive.any, .is_optional = false, .is_readonly = false, .is_method = true },
         };
-        return self.interner.internObjectTypeWithIndex(&members, types.Primitive.none, element_t) catch types.Primitive.unknown;
+        const present = if (values_t == null) members[0 .. members.len - 1] else members[0..];
+        return self.interner.internObjectTypeWithIndex(present, types.Primitive.none, element_t) catch types.Primitive.unknown;
+    }
+
+    /// The typed array `t` is, or extends, read from its `Symbol.toStringTag`.
+    fn typedArrayName(self: *Checker, t: TypeId) CheckError!?[]const u8 {
+        if (t >= self.interner.pool.typeCount()) return null;
+        const flags = self.interner.pool.flagsOf(t);
+        if (!flags.is_object_type or flags.is_union or flags.is_intersection) return null;
+        if (self.interner.objectNumberIndex(t) == types.Primitive.none) return null;
+        const tag_t = self.interner.objectMember(t, self.string_interner.intern("Symbol.toStringTag") catch return error.OutOfMemory) orelse return null;
+        const literal = self.interner.literalOfOrNull(tag_t) orelse return null;
+        const name = switch (literal) {
+            .string_lit => |text| self.string_interner.get(text),
+            else => return null,
+        };
+        return if (builtinTypedArrayElementType(name) != null) name else null;
+    }
+
+    fn typedArrayMethod(self: *Checker, params: []const TypeId, min_required: usize, result: TypeId) CheckError!TypeId {
+        const signature = self.interner.internSignature(params, result, false) catch return error.OutOfMemory;
+        try self.signature_min_args.put(self.gpa, signature, min_required);
+        return signature;
+    }
+
+    /// Prototype methods of the typed arrays, resolved on lookup because most
+    /// of them mention the array itself. Those that do not are the same as
+    /// `Array`'s for the element type.
+    fn typedArrayMember(self: *Checker, receiver: TypeId, array_name: []const u8, name: hir_mod.StringId) CheckError!?TypeId {
+        const element = builtinTypedArrayElementType(array_name) orelse return null;
+        const self_t = self.lowerBuiltinObjectType(array_name) orelse receiver;
+        const method = self.string_interner.get(name);
+        const number_t = types.Primitive.number_t;
+        const unknown_t = types.Primitive.unknown;
+        const optional_number = try self.unionWithUndefined(number_t);
+        const Kind = enum {
+            range, // slice(start?, end?), subarray(begin?, end?)
+            fill,
+            same, // reverse(), toReversed()
+            sort, // sort(compare?), toSorted(compare?)
+            copy_within,
+            set,
+            map,
+            filter,
+            for_each,
+            test_all, // some, every
+            find,
+            find_index,
+            with,
+            reduce,
+            array,
+        };
+        const entries = [_]struct { []const u8, Kind, []const u8 }{
+            .{ "slice", .range, "es5" },
+            .{ "subarray", .range, "es5" },
+            .{ "fill", .fill, "es5" },
+            .{ "reverse", .same, "es5" },
+            .{ "toReversed", .same, "es2023" },
+            .{ "sort", .sort, "es5" },
+            .{ "toSorted", .sort, "es2023" },
+            .{ "copyWithin", .copy_within, "es5" },
+            .{ "set", .set, "es5" },
+            .{ "map", .map, "es5" },
+            .{ "filter", .filter, "es5" },
+            .{ "forEach", .for_each, "es5" },
+            .{ "some", .test_all, "es5" },
+            .{ "every", .test_all, "es5" },
+            .{ "find", .find, "es5" },
+            .{ "findLast", .find, "es2023" },
+            .{ "findIndex", .find_index, "es5" },
+            .{ "findLastIndex", .find_index, "es2023" },
+            .{ "with", .with, "es2023" },
+            .{ "reduce", .reduce, "es5" },
+            .{ "reduceRight", .reduce, "es5" },
+            .{ "indexOf", .array, "es5" },
+            .{ "lastIndexOf", .array, "es5" },
+            .{ "join", .array, "es5" },
+            .{ "toString", .array, "es5" },
+            .{ "toLocaleString", .array, "es5" },
+            .{ "includes", .array, "es2016" },
+            .{ "at", .array, "es2022" },
+            .{ "entries", .array, "es2015" },
+            .{ "keys", .array, "es2015" },
+            .{ "values", .array, "es2015" },
+        };
+        const kind: Kind = for (entries) |entry| {
+            if (!std.mem.eql(u8, method, entry[0])) continue;
+            if (!std.mem.eql(u8, entry[2], "es5") and self.effectiveLibraryExcludes(entry[2])) return null;
+            break entry[1];
+        } else return null;
+        const callback_result: TypeId = switch (kind) {
+            .map => element,
+            .for_each => types.Primitive.void_t,
+            .filter, .test_all, .find, .find_index => unknown_t,
+            else => types.Primitive.none,
+        };
+        if (callback_result != types.Primitive.none) {
+            const callback = self.interner.internSignature(&.{ element, number_t, self_t }, callback_result, false) catch
+                return error.OutOfMemory;
+            const result: TypeId = switch (kind) {
+                .map, .filter => self_t,
+                .for_each => types.Primitive.void_t,
+                .test_all => types.Primitive.boolean_t,
+                .find => try self.unionWithUndefined(element),
+                else => number_t,
+            };
+            return try self.typedArrayMethod(&.{ callback, types.Primitive.any }, 1, result);
+        }
+        return switch (kind) {
+            .range => try self.typedArrayMethod(&.{ optional_number, optional_number }, 0, self_t),
+            .fill => try self.typedArrayMethod(&.{ element, optional_number, optional_number }, 1, self_t),
+            .same => try self.typedArrayMethod(&.{}, 0, self_t),
+            .sort => blk: {
+                const compare = self.interner.internSignature(
+                    &.{ element, element },
+                    if (element == number_t) number_t else self.interner.internUnion(&.{ number_t, element }) catch return error.OutOfMemory,
+                    false,
+                ) catch return error.OutOfMemory;
+                break :blk try self.typedArrayMethod(&.{try self.unionWithUndefined(compare)}, 0, self_t);
+            },
+            .copy_within => try self.typedArrayMethod(&.{ number_t, optional_number, optional_number }, 1, self_t),
+            .set => blk: {
+                const source = self.interner.internObjectTypeWithIndex(&.{.{
+                    .name = self.string_interner.intern("length") catch return error.OutOfMemory,
+                    .type = number_t,
+                    .is_optional = false,
+                    .is_readonly = true,
+                    .is_method = false,
+                }}, types.Primitive.none, element) catch return error.OutOfMemory;
+                break :blk try self.typedArrayMethod(&.{ source, optional_number }, 1, types.Primitive.void_t);
+            },
+            .with => try self.typedArrayMethod(&.{ number_t, element }, 2, self_t),
+            .reduce => try self.reduceSignature(element, &.{ number_t, self_t }),
+            .array => try self.lookupArrayLikePrototypeMember(try self.internMutableArrayType(element), name),
+            else => unreachable,
+        };
+    }
+
+    /// `Uint8Array` and its siblings as values: `new`, `from`, `of`.
+    fn typedArrayGlobalType(self: *Checker, name: []const u8) CheckError!?TypeId {
+        const element = builtinTypedArrayElementType(name) orelse return null;
+        const instance_t = self.lowerBuiltinObjectType(name) orelse return null;
+        const any_t = types.Primitive.any;
+        const number_t = types.Primitive.number_t;
+        const any_rest = try self.internMutableArrayType(any_t);
+        const construct = self.interner.internSignature(&.{any_rest}, instance_t, true) catch return error.OutOfMemory;
+        try self.rest_signatures.put(self.gpa, construct, {});
+        const element_rest = try self.internMutableArrayType(element);
+        const of = self.interner.internSignature(&.{element_rest}, instance_t, false) catch return error.OutOfMemory;
+        try self.rest_signatures.put(self.gpa, of, {});
+        const mapper = self.interner.internSignature(&.{ any_t, number_t }, element, false) catch return error.OutOfMemory;
+        const from = try self.typedArrayMethod(&.{ any_t, try self.unionWithUndefined(mapper), any_t }, 1, instance_t);
+        const members = [_]types.ObjectMember{
+            .{ .name = self.string_interner.intern("prototype") catch return error.OutOfMemory, .type = instance_t, .is_optional = false, .is_readonly = true, .is_method = false },
+            .{ .name = self.string_interner.intern("BYTES_PER_ELEMENT") catch return error.OutOfMemory, .type = number_t, .is_optional = false, .is_readonly = true, .is_method = false },
+            .{ .name = self.string_interner.intern("of") catch return error.OutOfMemory, .type = of, .is_optional = false, .is_readonly = false, .is_method = true },
+            .{ .name = self.string_interner.intern("from") catch return error.OutOfMemory, .type = from, .is_optional = false, .is_readonly = false, .is_method = true },
+            .{ .name = self.string_interner.intern("__construct") catch return error.OutOfMemory, .type = construct, .is_optional = false, .is_readonly = true, .is_method = true },
+        };
+        return self.interner.internObjectType(&members) catch return error.OutOfMemory;
     }
 
     fn populateFunctionStandardMembers(
@@ -122865,11 +123041,14 @@ pub const Checker = struct {
         const call = hir_mod.callOf(self.hir, node);
         if (call.args_len != 1) return callee_t;
         const elem = self.lib_cache.iterator_reduce_signatures.get(callee_t) orelse return callee_t;
-        const callback = self.interner.internSignature(
-            &.{ elem, elem, types.Primitive.number_t },
-            elem,
-            false,
-        ) catch return error.OutOfMemory;
+        const callback_params = try self.gpa.dupe(
+            TypeId,
+            self.interner.signatureParams(self.interner.signatureParams(callee_t)[0]),
+        );
+        defer self.gpa.free(callback_params);
+        callback_params[0] = elem;
+        const callback = self.interner.internSignature(callback_params, elem, false) catch
+            return error.OutOfMemory;
         const selected = self.interner.internSignature(&.{callback}, elem, false) catch
             return error.OutOfMemory;
         // Contextual typing of the callback reads the callee node's recorded
@@ -123335,40 +123514,45 @@ pub const Checker = struct {
             try self.registerIteratorHelperTypeParameter(signature, result);
             return signature;
         }
-        if (std.mem.eql(u8, method, "reduce")) {
-            // TypeScript declares three overloads. The first two accumulate in
-            // `T`; the third accumulates in its own `U`, inferred from the
-            // initial value. One signature whose accumulator defaults to `T`
-            // covers all three: inference from `initialValue` wins when it is
-            // present, and the default applies when it is omitted.
-            const accumulator = self.interner.internTypeParameter(
-                self.string_interner.intern("U") catch return error.OutOfMemory,
-                types.Primitive.none,
-                elem,
-            ) catch return error.OutOfMemory;
-            const callback = self.interner.internSignature(
-                &.{ accumulator, elem, number_t },
-                accumulator,
-                false,
-            ) catch return error.OutOfMemory;
-            const optional_initial = self.interner.internUnion(
-                &.{ accumulator, types.Primitive.undefined_t },
-            ) catch return error.OutOfMemory;
-            const signature = self.interner.internSignature(
-                &.{ callback, optional_initial },
-                accumulator,
-                false,
-            ) catch return error.OutOfMemory;
-            try self.signature_min_args.put(self.gpa, signature, 1);
-            try self.registerIteratorHelperTypeParameter(signature, accumulator);
-            // A call without an initial value accumulates in `T` instead; the
-            // call site swaps this signature out before the callback is
-            // contextually typed. Keeping the two-parameter signature here
-            // also keeps the `1-2` argument range in an arity diagnostic.
-            try self.lib_cache.iterator_reduce_signatures.put(self.gpa, signature, elem);
-            return signature;
-        }
+        if (std.mem.eql(u8, method, "reduce")) return try self.reduceSignature(elem, &.{number_t});
         return null;
+    }
+
+    /// `reduce` over `elem`, whose callback takes `callback_tail` after the
+    /// accumulator and the element.
+    fn reduceSignature(self: *Checker, elem: TypeId, callback_tail: []const TypeId) CheckError!TypeId {
+        // TypeScript declares three overloads. The first two accumulate in
+        // `T`; the third accumulates in its own `U`, inferred from the
+        // initial value. One signature whose accumulator defaults to `T`
+        // covers all three: inference from `initialValue` wins when it is
+        // present, and the default applies when it is omitted.
+        const accumulator = self.interner.internTypeParameter(
+            self.string_interner.intern("U") catch return error.OutOfMemory,
+            types.Primitive.none,
+            elem,
+        ) catch return error.OutOfMemory;
+        var callback_params: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer callback_params.deinit(self.gpa);
+        try callback_params.appendSlice(self.gpa, &.{ accumulator, elem });
+        try callback_params.appendSlice(self.gpa, callback_tail);
+        const callback = self.interner.internSignature(callback_params.items, accumulator, false) catch
+            return error.OutOfMemory;
+        const optional_initial = self.interner.internUnion(
+            &.{ accumulator, types.Primitive.undefined_t },
+        ) catch return error.OutOfMemory;
+        const signature = self.interner.internSignature(
+            &.{ callback, optional_initial },
+            accumulator,
+            false,
+        ) catch return error.OutOfMemory;
+        try self.signature_min_args.put(self.gpa, signature, 1);
+        try self.registerIteratorHelperTypeParameter(signature, accumulator);
+        // A call without an initial value accumulates in `T` instead; the
+        // call site swaps this signature out before the callback is
+        // contextually typed. Keeping the two-parameter signature here
+        // also keeps the `1-2` argument range in an arity diagnostic.
+        try self.lib_cache.iterator_reduce_signatures.put(self.gpa, signature, elem);
+        return signature;
     }
 
     fn iteratorHelpersAvailable(self: *Checker) bool {
@@ -123474,6 +123658,7 @@ pub const Checker = struct {
         }
         if (!flags.is_object_type or flags.is_intersection) return null;
         if (try self.isIteratorObjectType(t)) return try self.iteratorHelperMember(t, name);
+        if (try self.typedArrayName(t)) |typed_array| return try self.typedArrayMember(t, typed_array, name);
         if (!self.typeHasArrayPrototype(t)) return null;
         const elem_t = try self.arrayElementType(t);
         if (elem_t == types.Primitive.none) return null;
@@ -159000,6 +159185,9 @@ pub const Checker = struct {
         }
         if (std.mem.eql(u8, name_str, "Iterator")) {
             return self.iteratorGlobalType() catch types.Primitive.any;
+        }
+        if (builtinTypedArrayElementType(name_str) != null) {
+            return (self.typedArrayGlobalType(name_str) catch null) orelse types.Primitive.any;
         }
         if (std.mem.eql(u8, name_str, "TextEncoder")) {
             return self.textEncoderGlobalType() catch types.Primitive.any;
@@ -325007,6 +325195,30 @@ test "checker: a class from a later block of the same namespace is a type" {
     try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.cannot_find_name));
     try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.type_not_assignable));
     try T.expectEqual(@as(usize, 1), s.checker.diagnostics.items.len);
+}
+
+test "checker: typed arrays have their prototype methods" {
+    const source =
+        \\declare const u: Uint8Array;
+        \\const mapped: Uint8Array = u.map((x) => x + 1).slice(1).sort();
+        \\const total: number = u.reduce((a, b) => a + b) + u.reduce((a, b, i, all) => a + b + all.length, 0);
+        \\const text: string = u.reduce((s, x) => s + x, "") + u.join("-");
+        \\u.forEach((x, i, all) => { x.toFixed(); all.set([x], i); });
+        \\const made: Uint8Array = Uint8Array.from([1, 2]);
+        \\const values: Iterable<number> = u;
+        \\class Buf extends Uint8Array { extra = 1; }
+        \\new Buf(4).map((x) => x).length;
+        \\u.map((x) => "a");
+        \\u.fill("a");
+        \\u.nope;
+    ;
+    const s = try newSetup(source);
+    defer destroySetup(s);
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.type_not_assignable));
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.argument_type_mismatch));
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.property_does_not_exist));
+    try T.expectEqual(@as(usize, 3), s.checker.diagnostics.items.len);
 }
 
 test "checker: call and apply keep optional and rest parameters" {
