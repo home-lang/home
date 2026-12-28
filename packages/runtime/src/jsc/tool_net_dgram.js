@@ -2402,21 +2402,52 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       const handle = this[kDgramStateSymbol] && this[kDgramStateSymbol].handle;
       const doBind = (resolvedHost) => {
         if (this._closed || this._fd < 0) return;
-        const res = handle && typeof handle.bind === 'function'
-          ? handle.bind(resolvedHost, p)
-          : parseJson(native.udpBind(this._fd, resolvedHost, p, this._family, this._dgramReuseAddr));
-        if (!res || res.errno !== undefined) {
-          const err = makeSysError(res ? res.code : 'EADDRINUSE', 'bind', { address: resolvedHost, port: p });
-          if (typeof cb === 'function') this.removeListener('listening', cb);
-          queueMicrotask(() => this.emit('error', err));
+        const finishBind = (clusterHandle) => {
+          if (this._closed || this._fd < 0) {
+            if (clusterHandle && typeof clusterHandle.close === 'function') clusterHandle.close();
+            return;
+          }
+          const res = handle && typeof handle.bind === 'function'
+            ? handle.bind(resolvedHost, p)
+            : parseJson(native.udpBind(this._fd, resolvedHost, p, this._family, this._dgramReuseAddr));
+          if (!res || res.errno !== undefined) {
+            if (clusterHandle && typeof clusterHandle.close === 'function') clusterHandle.close();
+            const err = makeSysError(res ? res.code : 'EADDRINUSE', 'bind', { address: resolvedHost, port: p });
+            if (typeof cb === 'function') this.removeListener('listening', cb);
+            queueMicrotask(() => this.emit('error', err));
+            return;
+          }
+          this._bound = true;
+          this._address = { address: res.address, family: res.family, port: res.port };
+          this._ensureRegistered();
+          queueMicrotask(() => {
+            if (!this._closed) this.emit('listening');
+          });
+        };
+        const clusterMod = builtins.cluster || builtins['node:cluster'];
+        if (clusterMod && clusterMod.isWorker && typeof clusterMod._getServer === 'function' && !opts.exclusive) {
+          clusterMod._getServer(this, {
+            address: resolvedHost,
+            port: p,
+            addressType: this._family === 6 ? 'udp6' : 'udp4',
+            fd: -1,
+            flags: this._dgramReuseAddr ? 1 : 0,
+          }, (err, clusterHandle) => {
+            if (this._closed || this._fd < 0) {
+              if (clusterHandle && typeof clusterHandle.close === 'function') clusterHandle.close();
+              return;
+            }
+            if (err) {
+              const bindErr = typeof err === 'object' ? err : makeSysError('EADDRINUSE', 'bind', { address: resolvedHost, port: p });
+              if (typeof cb === 'function') this.removeListener('listening', cb);
+              queueMicrotask(() => this.emit('error', bindErr));
+              return;
+            }
+            finishBind(clusterHandle);
+          });
           return;
         }
-        this._bound = true;
-        this._address = { address: res.address, family: res.family, port: res.port };
-        this._ensureRegistered();
-        queueMicrotask(() => {
-          if (!this._closed) this.emit('listening');
-        });
+        finishBind(null);
       };
       if (handle && typeof handle.lookup === 'function') {
         handle.lookup(host, (err, ip) => {

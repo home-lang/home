@@ -11599,6 +11599,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           queueMicrotask(() => cb(null));
         }
       };
+      clusterMod._getServer = function _getServer(obj, options, cb) {
+        const handle = {
+          closed: false,
+          close(closeCb) {
+            this.closed = true;
+            if (typeof closeCb === 'function') queueMicrotask(closeCb);
+          },
+          unref() { return this; },
+          ref() { return this; },
+        };
+        queueMicrotask(() => {
+          if (typeof cb === 'function') cb(0, handle);
+        });
+      };
       clusterMod._notifyListening = (srv) => {
         if (!srv) return;
         workerServers.add(srv);

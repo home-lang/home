@@ -10315,7 +10315,17 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
             const pendingCopy = this._pendingMessages.slice();
             this._pendingMessages.length = 0;
             const wtBase = (builtins && (builtins['node:worker_threads'] || builtins.worker_threads)) || {};
+            const nestedWorkers = new Set();
+            const BaseWorkerCtor = wtBase.Worker || Worker;
+            class ScopedWorker extends BaseWorkerCtor {
+              constructor(fn2, opts2) {
+                super(fn2, opts2);
+                nestedWorkers.add(this);
+                this.once('exit', () => nestedWorkers.delete(this));
+              }
+            }
             const scopedWt = Object.assign(Object.create(null), wtBase, {
+              Worker: ScopedWorker,
               isMainThread: false,
               threadId: this.threadId,
               parentPort: inProcPort,
@@ -10330,15 +10340,34 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
               if (builtins && builtins[id]) return builtins[id];
               throw new Error(`Cannot find module '${id}'`);
             };
+            let inSyncEval = true;
+            const killNestedSilently = () => {
+              for (const nw of Array.from(nestedWorkers)) {
+                nw._exitingParent = true;
+                nw._terminated = true;
+                nw.threadId = -1;
+                activeWorkers.delete(nw);
+                if (nw._child) {
+                  try { nw._child.kill('SIGKILL'); } catch {}
+                  try { if (typeof nw._child.unref === 'function') nw._child.unref(); } catch {}
+                }
+                if (typeof nw._killNested === 'function') {
+                  try { nw._killNested(); } catch {}
+                }
+              }
+              nestedWorkers.clear();
+            };
+            selfWorker._killNested = killNestedSilently;
             const scopedProcess = Object.create(globalThis.process);
             scopedProcess.exit = (code = 0) => {
+              killNestedSilently();
               if (!selfWorker._terminated) {
                 selfWorker._terminated = true;
                 selfWorker._exitCode = Number(code) | 0;
                 selfWorker.threadId = -1;
                 queueMicrotask(() => selfWorker.emit('exit', selfWorker._exitCode));
               }
-              throw kWorkerExit;
+              if (inSyncEval) throw kWorkerExit;
             };
             this.emit('online');
             try {
@@ -10348,6 +10377,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
               // eslint-disable-next-line no-new-func
               const fn = new Function('require', 'process', '__filename', '__dirname', 'postMessage', rawCode);
               fn(scopedRequire, scopedProcess, isEval ? '[worker eval]' : target, dirName, inProcPort.postMessage.bind(inProcPort));
+              inSyncEval = false;
               for (let i = 0; i < pendingCopy.length; i++) {
                 const msgItem = pendingCopy[i];
                 queueMicrotask(() => {
@@ -10355,7 +10385,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
                 });
               }
             } catch (err) {
+              inSyncEval = false;
               if (err === kWorkerExit) return;
+              killNestedSilently();
               this._terminated = true;
               this._exitCode = 1;
               this.threadId = -1;
