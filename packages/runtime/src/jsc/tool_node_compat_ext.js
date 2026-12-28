@@ -19616,15 +19616,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               segStart = i + 1;
             }
           }
-          const regCalls = [];
           for (let i = 0; i < parts.length; i++) {
             const m = /^([A-Za-z_$][\w$]*)/.exec(parts[i]);
             if (m) {
               exportNames.add(m[1]);
-              regCalls.push(`__vmExportGetters[${JSON.stringify(m[1])}] = () => ${m[1]};`);
+              hoistedLines.push(`__vmExportGetters[${JSON.stringify(m[1])}] = () => ${m[1]};`);
             }
           }
-          return `${lead}${kw} ${rest}; ${regCalls.join(' ')}`;
+          return `${lead}${kw} ${rest}`;
         }
       );
 
@@ -39566,7 +39565,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
     exposed['internal/util/inspector'] = {
       isInspectorMessage: () => false,
-      sendInspectorCommand: () => {},
+      sendInspectorCommand: (cb, onError) => {
+        if (!globalThis.process || !globalThis.process.features || !globalThis.process.features.inspector) {
+          if (typeof onError === 'function') return onError();
+          return;
+        }
+        if (typeof cb === 'function') return cb();
+      },
     };
     if (builtins.net && builtins.net.Socket) {
       class JSStreamSocket extends builtins.net.Socket {
@@ -39899,6 +39904,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       };
     }
     Object.defineProperty(Date.prototype, '__home_tz_locale_wrapped', { value: true });
+  }
+
+  // Emit stderr warning if NODE_V8_COVERAGE is set while inspector is disabled
+  if (globalThis.process && globalThis.process.env && globalThis.process.env.NODE_V8_COVERAGE && globalThis.process.features && !globalThis.process.features.inspector) {
+    try {
+      if (globalThis.process.stderr && typeof globalThis.process.stderr.write === 'function') {
+        globalThis.process.stderr.write('Warning: The inspector is disabled, coverage could not be collected\n');
+      }
+    } catch {}
   }
 
   // Done.
