@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-28 08:31 UTC",
-  "git_sha": "62904ddaa",
+  "generated_at": "2026-12-28 08:43 UTC",
+  "git_sha": "749ca2ca7",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1265,12 +1265,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 145,
+      "passed": 146,
       "skipped": 16,
-      "failed": 104,
-      "pass_rate_pct": 58.23,
-      "coverage_pct": 54.72,
-      "elapsed_sec": 87.3,
+      "failed": 103,
+      "pass_rate_pct": 58.63,
+      "coverage_pct": 55.09,
+      "elapsed_sec": 80.2,
       "categories": {
         "(root)": {
           "passed": 14,
@@ -1313,12 +1313,12 @@
           "coverage_pct": 100.0
         },
         "crypto": {
-          "passed": 12,
+          "passed": 13,
           "skipped": 0,
-          "failed": 5,
+          "failed": 4,
           "total": 17,
-          "pass_rate_pct": 70.6,
-          "coverage_pct": 70.6
+          "pass_rate_pct": 76.5,
+          "coverage_pct": 76.5
         },
         "dgram": {
           "passed": 1,
@@ -1556,7 +1556,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 42
+          "count": 40
         },
         {
           "error": "Uncaught uncaughtException: Error: Test runner did not settle before exit",
@@ -1565,6 +1565,10 @@
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
           "count": 3
+        },
+        {
+          "error": "Error: Failed to spawn process: null",
+          "count": 2
         },
         {
           "error": "Uncaught uncaughtException: Error: spawn node ENOENT",
@@ -1591,7 +1595,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 59410022 >= 60353740",
+          "error": "Error: Expected 59562393 >= 60506112",
           "count": 1
         },
         {
@@ -1615,11 +1619,11 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 'Uncaught uncaughtException: Error: expected readdirSync to throw (symlink loop not triggering error pat",
+          "error": "TypeError: (0, __home_cjs_import_2_0.translateUVErrorToE) is not a function. (In '(0, __home_cjs_import_2_0.translateUVE",
           "count": 1
         },
         {
-          "error": "TypeError: (0, __home_cjs_import_2_0.translateUVErrorToE) is not a function. (In '(0, __home_cjs_import_2_0.translateUVE",
+          "error": "Error: Expected 'Uncaught uncaughtException: Error: expected readdirSync to throw (symlink loop not triggering error pat",
           "count": 1
         },
         {
@@ -1629,10 +1633,6 @@
         {
           "error": "Error: Cannot find package 'node-fetch' from '/root/home-compat/packages/runtime/test/test/js/node/http/node-fetch-primo",
           "count": 1
-        },
-        {
-          "error": "Uncaught uncaughtException: Error: Cannot find package '@vercel/fetch' from '/root/home-compat/packages/runtime/test/tes",
-          "count": 1
         }
       ],
       "title": "Bun Node.js Compat (js/node)",
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2613,
+      "passed": 2615,
       "skipped": 96,
-      "failed": 109,
-      "pass_rate_pct": 96.0,
-      "coverage_pct": 92.73,
-      "elapsed_sec": 319.3,
+      "failed": 107,
+      "pass_rate_pct": 96.07,
+      "coverage_pct": 92.8,
+      "elapsed_sec": 286.6,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -1753,12 +1753,12 @@
           "coverage_pct": 100.0
         },
         "child_process": {
-          "passed": 78,
+          "passed": 77,
           "skipped": 3,
-          "failed": 8,
+          "failed": 9,
           "total": 89,
-          "pass_rate_pct": 90.7,
-          "coverage_pct": 87.6
+          "pass_rate_pct": 89.5,
+          "coverage_pct": 86.5
         },
         "cli": {
           "passed": 2,
@@ -1817,12 +1817,12 @@
           "coverage_pct": 0.0
         },
         "crypto": {
-          "passed": 97,
+          "passed": 98,
           "skipped": 1,
-          "failed": 9,
+          "failed": 8,
           "total": 107,
-          "pass_rate_pct": 91.5,
-          "coverage_pct": 90.7
+          "pass_rate_pct": 92.5,
+          "coverage_pct": 91.6
         },
         "datetime": {
           "passed": 1,
@@ -2009,12 +2009,12 @@
           "coverage_pct": 100.0
         },
         "fs": {
-          "passed": 310,
+          "passed": 311,
           "skipped": 11,
-          "failed": 7,
+          "failed": 6,
           "total": 328,
-          "pass_rate_pct": 97.8,
-          "coverage_pct": 94.5
+          "pass_rate_pct": 98.1,
+          "coverage_pct": 94.8
         },
         "global": {
           "passed": 4,
@@ -2417,12 +2417,12 @@
           "coverage_pct": 100.0
         },
         "stdio": {
-          "passed": 3,
+          "passed": 4,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 4,
-          "pass_rate_pct": 75.0,
-          "coverage_pct": 75.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "stream": {
           "passed": 246,
@@ -2620,22 +2620,26 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 60
+          "count": 58
         },
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
-          "count": 16
+          "count": 14
         },
         {
           "error": "AssertionError: Thrown error did not match expected specification",
-          "count": 5
+          "count": 6
         },
         {
           "error": "at AssertionError (<anonymous>:<line>)",
-          "count": 2
+          "count": 3
         },
         {
           "error": "Uncaught uncaughtException: Error: error:1E08010C:DECODER routines::unsupported",
+          "count": 2
+        },
+        {
+          "error": "Uncaught uncaughtException: Error: write ECONNRESET",
           "count": 2
         },
         {
@@ -2675,14 +2679,6 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:38789",
-          "count": 1
-        },
-        {
-          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:45009",
-          "count": 1
-        },
-        {
           "error": "Uncaught uncaughtException: Error: Test runner did not settle before exit",
           "count": 1
         },
@@ -2696,6 +2692,10 @@
         },
         {
           "error": "PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-stream2-writable.js (0 pass, 0 skip, 0 todo",
+          "count": 1
+        },
+        {
+          "error": "Uncaught uncaughtException: Error: read ECONNRESET",
           "count": 1
         }
       ],
@@ -2855,7 +2855,7 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:37273",
+          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:36625",
           "count": 1
         },
         {

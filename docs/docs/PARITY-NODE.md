@@ -5,9 +5,9 @@ description: Live Node.js compatibility pass rates across the official Node.js t
 
 # Node.js Compatibility
 
-_Automatically updated on 2026-12-28 08:31 UTC against commit `62904ddaa` (`zig-js@0.2.4`) from the official `nodejs/node` (`test/parallel`, `test/sequential`) and Bun `js/node` test suites._
+_Automatically updated on 2026-12-28 08:43 UTC against commit `749ca2ca7` (`zig-js@0.2.4`) from the official `nodejs/node` (`test/parallel`, `test/sequential`) and Bun `js/node` test suites._
 
-> **Overall Node.js Test Parity:** **92.8%** runnable pass rate (2,793 / 3,009 runnable tests) · **89.1%** overall 100%-denominator progress (2,793 / 3,133 total, 124 skipped) `█████████░`
+> **Overall Node.js Test Parity:** **92.9%** runnable pass rate (2,796 / 3,009 runnable tests) · **89.2%** overall 100%-denominator progress (2,796 / 3,133 total, 124 skipped) `█████████░`
 >
 > **Core API Export Surface (v26.13.1):** **100.0%** (1,243 / 1,243 core exports across 53 `node:*` modules) `██████████`
 
@@ -17,9 +17,9 @@ See the cross-ecosystem dashboard in [Compatibility & 100% Coverage Roadmap](/do
 
 | Suite | Source | Passed | Skipped | Failed | Total | Runnable Pass % | Overall Progress |
 |---|---|---:|---:|---:|---:|---:|---|
-| **Official Node.js (test/parallel)** | `packages/runtime/test/test/js/node/test/parallel/test-*` | 2,613 | 96 | 109 | 2,818 | **96.0%** | `█████████░` **92.7%** |
+| **Official Node.js (test/parallel)** | `packages/runtime/test/test/js/node/test/parallel/test-*` | 2,615 | 96 | 107 | 2,818 | **96.1%** | `█████████░` **92.8%** |
 | **Official Node.js (test/sequential)** | `packages/runtime/test/test/js/node/test/sequential/test-*` | 35 | 12 | 3 | 50 | **92.1%** | `███████░░░` **70.0%** |
-| **Bun Node.js Compat (js/node)** | `packages/runtime/test/test/js/node/**/*.test.*` | 145 | 16 | 104 | 265 | **58.2%** | `█████░░░░░` **54.7%** |
+| **Bun Node.js Compat (js/node)** | `packages/runtime/test/test/js/node/**/*.test.*` | 146 | 16 | 103 | 265 | **58.6%** | `██████░░░░` **55.1%** |
 
 ## Core Built-in Modules (48 Modules)
 
@@ -28,18 +28,18 @@ See the cross-ecosystem dashboard in [Compatibility & 100% Coverage Roadmap](/do
 | `node:assert` | 🟢 High | **100.0%** (21/21) | 14 / 0 / 15 | 4 / 5 | **90.0%** | `█████████░` | Complete strict/deepEqual/AssertionError error-code parity |
 | `node:async_hooks` | 🟡 Partial | **100.0%** (7/7) | 17 / 0 / 18 | 3 / 5 | **87.0%** | `█████████░` | AsyncResource lifecycle hooks & AsyncLocalStorage.disable() |
 | `node:buffer` | 🟢 High | **100.0%** (14/14) | 53 / 7 / 64 | — | **93.0%** | `█████████░` | Full Node error-code validation & edge encoding/indexOf specs |
-| `node:child_process` | 🟡 Partial | **100.0%** (8/8) | 78 / 3 / 89 | 5 / 8 | **88.3%** | `█████████░` | IPC channels (fork send/message), detached stdio & signal races |
+| `node:child_process` | 🟡 Partial | **100.0%** (8/8) | 77 / 3 / 89 | 5 / 8 | **87.2%** | `█████████░` | IPC channels (fork send/message), detached stdio & signal races |
 | `node:cluster` | 🟢 High | **100.0%** (13/13) | 52 / 0 / 54 | — | **96.3%** | `██████████` | Multi-worker process clustering & shared socket dispatch |
 | `node:console` | 🟢 High | **100.0%** (25/25) | 14 / 0 / 14 | 2 / 2 | **100.0%** | `██████████` | Custom Console formatting, colors, inspect options & TTY width |
 | `node:constants` | 🟢 High | **100.0%** (236/236) | — | — | — | — | POSIX errno/fs flags verified via native_constants.mjs; crypto/zlib constants partial |
-| `node:crypto` | 🟡 Partial | **100.0%** (73/73) | 97 / 1 / 107 | 12 / 17 | **88.6%** | `█████████░` | OpenSSL-compat ciphers, sign/verify RSA/EC/Ed25519, X509, DH |
+| `node:crypto` | 🟢 High | **100.0%** (73/73) | 98 / 1 / 107 | 13 / 17 | **90.2%** | `█████████░` | OpenSSL-compat ciphers, sign/verify RSA/EC/Ed25519, X509, DH |
 | `node:dgram` | 🟢 High | **100.0%** (2/2) | 63 / 1 / 66 | 1 / 1 | **97.0%** | `██████████` | Native UDP sockets (createSocket, bind, send, multicast) |
 | `node:diagnostics_channel` | 🟢 High | **100.0%** (8/8) | 35 / 0 / 35 | 0 / 1 | **97.2%** | `██████████` | TracingChannel async store binding & built-in hooks |
 | `node:dns` | 🟢 High | **100.0%** (50/50) | 23 / 0 / 23 | 2 / 3 | **96.2%** | `██████████` | Full c-ares / native record resolvers (resolve4/6/MX/TXT/SRV/Resolver) |
 | `node:domain` | 🟢 High | **100.0%** (4/4) | 4 / 0 / 4 | — | **100.0%** | `██████████` | Legacy domain error-catching context |
 | `node:events` | 🟢 High | **100.0%** (15/15) | 39 / 0 / 39 | 1 / 1 | **100.0%** | `██████████` | EventEmitter errorMonitor, captureRejections, maxListeners warnings |
-| `node:fs` | 🟢 High | **100.0%** (104/104) | 310 / 11 / 328 | 11 / 21 | **95.5%** | `██████████` | ReadStream/WriteStream, fs.watch/watchFile, FileHandle, full errno parity |
-| `node:fs/promises` | 🟢 High | **100.0%** (33/33) | 310 / 11 / 328 | 11 / 21 | **95.5%** | `██████████` | FileHandle async methods, glob(), watch() async iterator (shares `fs` suite) |
+| `node:fs` | 🟢 High | **100.0%** (104/104) | 311 / 11 / 328 | 11 / 21 | **95.8%** | `██████████` | ReadStream/WriteStream, fs.watch/watchFile, FileHandle, full errno parity |
+| `node:fs/promises` | 🟢 High | **100.0%** (33/33) | 311 / 11 / 328 | 11 / 21 | **95.8%** | `██████████` | FileHandle async methods, glob(), watch() async iterator (shares `fs` suite) |
 | `node:http` | 🟢 High | **100.0%** (24/24) | 348 / 1 / 357 | 8 / 22 | **94.4%** | `█████████░` | Streaming keep-alive parser, chunked trailers, upgrade/CONNECT, raw sockets |
 | `node:http2` | 🟢 High | **100.0%** (11/11) | 263 / 2 / 272 | 1 / 5 | **96.0%** | `██████████` | HTTP/2 framing, multiplexing, HPACK, server/client sessions |
 | `node:https` | 🟢 High | **100.0%** (6/6) | 59 / 2 / 62 | — | **98.3%** | `██████████` | TLS-wrapped HTTP server/client with custom certs & SNI (skips until TLS/OpenSSL) |
@@ -78,18 +78,18 @@ See the cross-ecosystem dashboard in [Compatibility & 100% Coverage Roadmap](/do
 
 | Count | Top Error |
 |---:|---|
-| 60 | `TIMEOUT (6.0s)` |
-| 16 | `at NodeAssertionError (<anonymous>:<line>)` |
-| 5 | `AssertionError: Thrown error did not match expected specification` |
-| 2 | `at AssertionError (<anonymous>:<line>)` |
+| 58 | `TIMEOUT (6.0s)` |
+| 14 | `at NodeAssertionError (<anonymous>:<line>)` |
+| 6 | `AssertionError: Thrown error did not match expected specification` |
+| 3 | `at AssertionError (<anonymous>:<line>)` |
 | 2 | `Uncaught uncaughtException: Error: error:1E08010C:DECODER routines::unsupported` |
+| 2 | `Uncaught uncaughtException: Error: write ECONNRESET` |
 | 1 | `Error: This error originated either by throwing inside of an async function without a catch block, or by rejecting a pro` |
 | 1 | `'RangeError: Invalid string length'` |
 | 1 | `PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-common-gc.js (0 pass, 0 skip, 0 todo)` |
 | 1 | `TypeError: The "val" argument must be of type boolean. Received type number (1)` |
 | 1 | `Uncaught uncaughtException: RangeError: evaluation step budget exceeded` |
 | 1 | `PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-http-server-connections-checking-leak.js (0` |
-| 1 | `PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-http-writable-true-after-close.js (0 pass, ` |
 
 ## Updating Locally
 
