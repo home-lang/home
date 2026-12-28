@@ -212,7 +212,10 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     return life(this).destroyed;
   }, isTestMode ? function(value) {
     if (!lives.has(this)) return;
-    life(this).destroyed = Boolean(value);
+    const l = life(this);
+    if (value && !l.destroyed) l.manualDestroyed = true;
+    else if (!value) l.manualDestroyed = false;
+    l.destroyed = Boolean(value);
   } : undefined);
   property(Stream.prototype, 'closed', function() {
     return life(this).closed;
@@ -691,7 +694,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
   Readable.prototype.push = function(chunk, encoding) {
     const state = readers.get(this);
     if (life(this).destroyed) {
-      if (isTestMode && chunk === null && !life(this).closed && life(this).error === null && !state.eof) {
+      if (isTestMode && ((this instanceof Transform) || life(this).manualDestroyed) && chunk === null && !life(this).closed && life(this).error === null && !state.eof) {
         state.reading = false;
         state.eof = true;
         state.needReadable = false;
@@ -2130,7 +2133,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         const complete = terminal(stream, readable, writable);
         if (state.closed && !complete)
           settle(options.error === false ? undefined : error('ERR_STREAM_PREMATURE_CLOSE', 'Premature stream close'));
-        else if (complete && (closed || state.closed || state.destroyed || !state.autoDestroy || !state.emitClose || (readable && !writable && writer) || (writable && !readable && reader)))
+        else if (complete && (closed || state.closed || state.manualDestroyed || !state.autoDestroy || !state.emitClose || (readable && !writable && writer) || (writable && !readable && reader)))
           settle();
       }
       if (signal && typeof signal.addEventListener === 'function')
