@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-28 10:26 UTC",
-  "git_sha": "390920eea",
+  "generated_at": "2026-12-28 11:20 UTC",
+  "git_sha": "0befdccba",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1265,12 +1265,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 151,
+      "passed": 152,
       "skipped": 16,
-      "failed": 98,
-      "pass_rate_pct": 60.64,
-      "coverage_pct": 56.98,
-      "elapsed_sec": 78.5,
+      "failed": 97,
+      "pass_rate_pct": 61.04,
+      "coverage_pct": 57.36,
+      "elapsed_sec": 78.2,
       "categories": {
         "(root)": {
           "passed": 14,
@@ -1289,12 +1289,12 @@
           "coverage_pct": 100.0
         },
         "async_hooks": {
-          "passed": 3,
+          "passed": 4,
           "skipped": 0,
-          "failed": 2,
+          "failed": 1,
           "total": 5,
-          "pass_rate_pct": 60.0,
-          "coverage_pct": 60.0
+          "pass_rate_pct": 80.0,
+          "coverage_pct": 80.0
         },
         "child_process": {
           "passed": 7,
@@ -1556,7 +1556,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 37
+          "count": 36
         },
         {
           "error": "Uncaught uncaughtException: Error: Test runner did not settle before exit",
@@ -1579,11 +1579,11 @@
           "count": 2
         },
         {
-          "error": "Error: Expected 57.25 < 40",
-          "count": 1
+          "error": "Error: Inline snapshot mismatch:",
+          "count": 2
         },
         {
-          "error": "TypeError: Object not disposable",
+          "error": "Error: Expected 57.125 < 40",
           "count": 1
         },
         {
@@ -1595,7 +1595,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 59970355 >= 60914073",
+          "error": "Error: Expected 60753510 >= 61749657",
           "count": 1
         },
         {
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2645,
+      "passed": 2648,
       "skipped": 96,
-      "failed": 77,
-      "pass_rate_pct": 97.17,
-      "coverage_pct": 93.86,
-      "elapsed_sec": 263.2,
+      "failed": 74,
+      "pass_rate_pct": 97.28,
+      "coverage_pct": 93.97,
+      "elapsed_sec": 260.5,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -2009,12 +2009,12 @@
           "coverage_pct": 100.0
         },
         "fs": {
-          "passed": 315,
+          "passed": 316,
           "skipped": 11,
-          "failed": 2,
+          "failed": 1,
           "total": 328,
-          "pass_rate_pct": 99.4,
-          "coverage_pct": 96.0
+          "pass_rate_pct": 99.7,
+          "coverage_pct": 96.3
         },
         "global": {
           "passed": 4,
@@ -2169,12 +2169,12 @@
           "coverage_pct": 95.6
         },
         "net": {
-          "passed": 138,
+          "passed": 139,
           "skipped": 0,
-          "failed": 5,
+          "failed": 4,
           "total": 143,
-          "pass_rate_pct": 96.5,
-          "coverage_pct": 96.5
+          "pass_rate_pct": 97.2,
+          "coverage_pct": 97.2
         },
         "no": {
           "passed": 2,
@@ -2425,12 +2425,12 @@
           "coverage_pct": 100.0
         },
         "stream": {
-          "passed": 248,
+          "passed": 250,
           "skipped": 0,
-          "failed": 12,
+          "failed": 10,
           "total": 260,
-          "pass_rate_pct": 95.4,
-          "coverage_pct": 95.4
+          "pass_rate_pct": 96.2,
+          "coverage_pct": 96.2
         },
         "streams": {
           "passed": 1,
@@ -2489,12 +2489,12 @@
           "coverage_pct": 96.4
         },
         "tls": {
-          "passed": 134,
+          "passed": 133,
           "skipped": 13,
-          "failed": 4,
+          "failed": 5,
           "total": 151,
-          "pass_rate_pct": 97.1,
-          "coverage_pct": 88.7
+          "pass_rate_pct": 96.4,
+          "coverage_pct": 88.1
         },
         "tty": {
           "passed": 3,
@@ -2620,7 +2620,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 32
+          "count": 28
         },
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
@@ -2667,11 +2667,11 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:43551",
+          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:45825",
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:42357",
+          "error": "Uncaught uncaughtException: Error: connect ECONNRESET 127.0.0.1:42579",
           "count": 1
         },
         {
@@ -2691,11 +2691,11 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: Client network socket disconnected before secure TLS connection was established",
+          "error": "PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-tls-disable-renegotiation.js (0 pass, 0 ski",
           "count": 1
         },
         {
-          "error": "TypeError: The \"key\" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, DataView, KeyObj",
+          "error": "Uncaught uncaughtException: Error: Client network socket disconnected before secure TLS connection was established",
           "count": 1
         }
       ],
@@ -2710,7 +2710,7 @@
       "failed": 3,
       "pass_rate_pct": 92.11,
       "coverage_pct": 70.0,
-      "elapsed_sec": 41.7,
+      "elapsed_sec": 41.5,
       "categories": {
         "buffer": {
           "passed": 0,
@@ -2855,7 +2855,7 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:38151",
+          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:41335",
           "count": 1
         },
         {
