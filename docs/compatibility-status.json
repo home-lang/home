@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-28 13:00 UTC",
-  "git_sha": "fd5c10dcc",
+  "generated_at": "2026-12-28 13:56 UTC",
+  "git_sha": "2e40cc6f5",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1265,12 +1265,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 151,
+      "passed": 155,
       "skipped": 16,
-      "failed": 98,
-      "pass_rate_pct": 60.64,
-      "coverage_pct": 56.98,
-      "elapsed_sec": 80.5,
+      "failed": 94,
+      "pass_rate_pct": 62.25,
+      "coverage_pct": 58.49,
+      "elapsed_sec": 106.2,
       "categories": {
         "(root)": {
           "passed": 14,
@@ -1313,12 +1313,12 @@
           "coverage_pct": 100.0
         },
         "crypto": {
-          "passed": 13,
+          "passed": 14,
           "skipped": 0,
-          "failed": 4,
+          "failed": 3,
           "total": 17,
-          "pass_rate_pct": 76.5,
-          "coverage_pct": 76.5
+          "pass_rate_pct": 82.4,
+          "coverage_pct": 82.4
         },
         "dgram": {
           "passed": 1,
@@ -1361,20 +1361,20 @@
           "coverage_pct": 47.6
         },
         "http": {
-          "passed": 8,
+          "passed": 9,
           "skipped": 1,
-          "failed": 13,
+          "failed": 12,
           "total": 22,
-          "pass_rate_pct": 38.1,
-          "coverage_pct": 36.4
+          "pass_rate_pct": 42.9,
+          "coverage_pct": 40.9
         },
         "http2": {
-          "passed": 1,
+          "passed": 2,
           "skipped": 0,
-          "failed": 4,
+          "failed": 3,
           "total": 5,
-          "pass_rate_pct": 20.0,
-          "coverage_pct": 20.0
+          "pass_rate_pct": 40.0,
+          "coverage_pct": 40.0
         },
         "inspector": {
           "passed": 2,
@@ -1409,12 +1409,12 @@
           "coverage_pct": 100.0
         },
         "path": {
-          "passed": 17,
+          "passed": 18,
           "skipped": 1,
-          "failed": 1,
+          "failed": 0,
           "total": 19,
-          "pass_rate_pct": 94.4,
-          "coverage_pct": 89.5
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 94.7
         },
         "perf_hooks": {
           "passed": 1,
@@ -1556,15 +1556,19 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 38
+          "count": 32
         },
         {
           "error": "Uncaught uncaughtException: Error: Test runner did not settle before exit",
-          "count": 4
+          "count": 3
         },
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
           "count": 3
+        },
+        {
+          "error": "Error: Failed to spawn process: null",
+          "count": 2
         },
         {
           "error": "Uncaught uncaughtException: Error: spawn node ENOENT",
@@ -1575,11 +1579,11 @@
           "count": 2
         },
         {
-          "error": "Error: Expected 57.125 < 40",
-          "count": 1
+          "error": "Error: Inline snapshot mismatch:",
+          "count": 2
         },
         {
-          "error": "Error: Expected function to throw",
+          "error": "Error: Expected 57.125 < 40",
           "count": 1
         },
         {
@@ -1587,15 +1591,15 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 61267968 >= 62211686",
+          "error": "Error: Expected function to throw",
           "count": 1
         },
         {
-          "error": "Error: Expected NOT: Expected null to be null",
+          "error": "Error: Expected 61433446 >= 62429593",
           "count": 1
         },
         {
-          "error": "TypeError: (0, __home_cjs_import_2_0.createStatsForIno) is not a function. (In '(0, __home_cjs_import_2_0.createStatsFor",
+          "error": "Error: Expected { address: '2a00:<line>:c0f::8a', family: 6 } to equal { address: '2a00:<line>:c0f::8b', family: 6 }",
           "count": 1
         },
         {
@@ -1603,15 +1607,19 @@
           "count": 1
         },
         {
+          "error": "TypeError: (0, __home_cjs_import_2_0.createStatsForIno) is not a function. (In '(0, __home_cjs_import_2_0.createStatsFor",
+          "count": 1
+        },
+        {
           "error": "Error: Expected \"Error: ENOENT: no such file or directory, stat '/nonexistent-path/does-not-exist.txt'\\n    at fsOperati",
           "count": 1
         },
         {
-          "error": "Error: Expected 'undefined' to be 'function'",
+          "error": "Error: Expected 'Uncaught uncaughtException: Error: expected readdirSync to throw (symlink loop not triggering error pat",
           "count": 1
         },
         {
-          "error": "Error: Expected 'Uncaught uncaughtException: Error: expected readdirSync to throw (symlink loop not triggering error pat",
+          "error": "Error: Expected 'undefined' to be 'function'",
           "count": 1
         },
         {
@@ -1625,14 +1633,6 @@
         {
           "error": "Error: Cannot find package 'node-fetch' from '/root/home-compat/packages/runtime/test/test/js/node/http/node-fetch-primo",
           "count": 1
-        },
-        {
-          "error": "Uncaught uncaughtException: Error: Cannot find package '@vercel/fetch' from '/root/home-compat/packages/runtime/test/tes",
-          "count": 1
-        },
-        {
-          "error": "Uncaught uncaughtException: RangeError: Array buffer allocation failed",
-          "count": 1
         }
       ],
       "title": "Bun Node.js Compat (js/node)",
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2653,
+      "passed": 2654,
       "skipped": 96,
-      "failed": 69,
-      "pass_rate_pct": 97.47,
-      "coverage_pct": 94.14,
-      "elapsed_sec": 279.1,
+      "failed": 68,
+      "pass_rate_pct": 97.5,
+      "coverage_pct": 94.18,
+      "elapsed_sec": 371.5,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -2009,12 +2009,12 @@
           "coverage_pct": 100.0
         },
         "fs": {
-          "passed": 315,
+          "passed": 316,
           "skipped": 11,
-          "failed": 2,
+          "failed": 1,
           "total": 328,
-          "pass_rate_pct": 99.4,
-          "coverage_pct": 96.0
+          "pass_rate_pct": 99.7,
+          "coverage_pct": 96.3
         },
         "global": {
           "passed": 4,
@@ -2041,12 +2041,12 @@
           "coverage_pct": 98.3
         },
         "http2": {
-          "passed": 267,
+          "passed": 268,
           "skipped": 2,
-          "failed": 3,
+          "failed": 2,
           "total": 272,
-          "pass_rate_pct": 98.9,
-          "coverage_pct": 98.2
+          "pass_rate_pct": 99.3,
+          "coverage_pct": 98.5
         },
         "https": {
           "passed": 59,
@@ -2489,12 +2489,12 @@
           "coverage_pct": 96.4
         },
         "tls": {
-          "passed": 134,
+          "passed": 133,
           "skipped": 13,
-          "failed": 4,
+          "failed": 5,
           "total": 151,
-          "pass_rate_pct": 97.1,
-          "coverage_pct": 88.7
+          "pass_rate_pct": 96.4,
+          "coverage_pct": 88.1
         },
         "tty": {
           "passed": 3,
@@ -2620,23 +2620,23 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 24
+          "count": 20
         },
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
-          "count": 19
+          "count": 18
         },
         {
           "error": "AssertionError: Expected values to be strictly deep-equal:",
-          "count": 2
+          "count": 3
         },
         {
           "error": "Uncaught uncaughtException: Error: error:1E08010C:DECODER routines::unsupported",
           "count": 2
         },
         {
-          "error": "code: 'ERR_INVALID_ARG_VALUE',",
-          "count": 1
+          "error": "Uncaught uncaughtException: Error: Client network socket disconnected before secure TLS connection was established",
+          "count": 2
         },
         {
           "error": "'RangeError: Invalid string length'",
@@ -2648,6 +2648,10 @@
         },
         {
           "error": "TypeError: The \"val\" argument must be of type boolean. Received type number (1)",
+          "count": 1
+        },
+        {
+          "error": "-   code: 'ERR_OSSL_ILLEGAL_OR_UNSUPPORTED_PADDING_MODE',",
           "count": 1
         },
         {
@@ -2663,11 +2667,11 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:39051",
+          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:37225",
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:43069",
+          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:35835",
           "count": 1
         },
         {
@@ -2680,10 +2684,6 @@
         },
         {
           "error": "PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-stream2-writable.js (0 pass, 0 skip, 0 todo",
-          "count": 1
-        },
-        {
-          "error": "Uncaught uncaughtException: Error: Client network socket disconnected before secure TLS connection was established",
           "count": 1
         },
         {
@@ -2710,7 +2710,7 @@
       "failed": 3,
       "pass_rate_pct": 92.11,
       "coverage_pct": 70.0,
-      "elapsed_sec": 44.6,
+      "elapsed_sec": 41.3,
       "categories": {
         "buffer": {
           "passed": 0,
@@ -2855,7 +2855,7 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:38383",
+          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:46483",
           "count": 1
         },
         {
