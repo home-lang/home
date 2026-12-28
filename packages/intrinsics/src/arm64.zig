@@ -227,30 +227,56 @@ pub const Cache = struct {
         );
     }
 
-    /// Clean entire data cache
+    fn dcacheAllSetWay(comptime op: []const u8) void {
+        if (!comptime isARM64()) return;
+        const clidr = SysReg.read("clidr_el1");
+        const loc: u32 = @intCast((clidr >> 24) & 0x7);
+        var level: u32 = 0;
+        while (level < loc) : (level += 1) {
+            const ctype = (clidr >> @intCast(level * 3)) & 0x7;
+            // Cache types 2 (D-only), 3 (I+D), 4 (Unified) have a data cache
+            if (ctype < 2 or ctype > 4) continue;
+
+            SysReg.write("csselr_el1", @as(u64, level) << 1);
+            isb();
+            const ccsidr = SysReg.read("ccsidr_el1");
+            const line_shift: u6 = @intCast((ccsidr & 0x7) + 4);
+            const max_way: u32 = @intCast((ccsidr >> 3) & 0x3FF);
+            const max_set: u32 = @intCast((ccsidr >> 13) & 0x7FFF);
+            const way_shift: u5 = @intCast(@clz(max_way));
+
+            var way: u32 = 0;
+            while (way <= max_way) : (way += 1) {
+                var set: u32 = 0;
+                while (set <= max_set) : (set += 1) {
+                    const sw: u64 = (@as(u64, way) << way_shift) |
+                        (@as(u64, set) << line_shift) |
+                        (@as(u64, level) << 1);
+                    asm volatile ("dc " ++ op ++ ", %[sw]"
+                        :
+                        : [sw] "r" (sw),
+                        : .{ .memory = true }
+                    );
+                }
+            }
+        }
+        dsb();
+        isb();
+    }
+
+    /// Clean entire data cache across all cache levels, sets, and ways
     pub fn cleanDCacheAll() void {
-        if (!comptime isARM64()) return;
-
-        // This is a simplified version
-        // In production, you'd walk the cache levels
-        asm volatile ("dc cisw, xzr" ::: .{ .memory = true });
-        dsb();
+        dcacheAllSetWay("csw");
     }
 
-    /// Invalidate entire data cache
+    /// Invalidate entire data cache across all cache levels, sets, and ways
     pub fn invalidateDCacheAll() void {
-        if (!comptime isARM64()) return;
-
-        asm volatile ("dc isw, xzr" ::: .{ .memory = true });
-        dsb();
+        dcacheAllSetWay("isw");
     }
 
-    /// Clean and invalidate entire data cache
+    /// Clean and invalidate entire data cache across all cache levels, sets, and ways
     pub fn cleanInvalidateDCacheAll() void {
-        if (!comptime isARM64()) return;
-
-        asm volatile ("dc cisw, xzr" ::: .{ .memory = true });
-        dsb();
+        dcacheAllSetWay("cisw");
     }
 };
 
@@ -288,10 +314,10 @@ pub const TLB = struct {
         isb();
     }
 
-    /// Invalidate TLB by VA and ASID
+    /// Invalidate TLB by VA and ASID (mask VA bits [43:0] so TTBR1 upper bits never clobber ASID)
     pub fn invalidateVA_ASID(addr: u64, asid: u16) void {
         if (!comptime isARM64()) return;
-        const val = (@as(u64, asid) << 48) | (addr >> 12);
+        const val = (@as(u64, asid) << 48) | ((addr >> 12) & 0x0000_0FFF_FFFF_FFFF);
         asm volatile ("tlbi vae1is, %[val]"
             :
             : [val] "r" (val),
@@ -446,16 +472,16 @@ pub const NEON = struct {
     pub const v4f32 = @Vector(4, f32);
     pub const v2f64 = @Vector(2, f64);
 
-    /// Load aligned
+    /// Load 128-bit vector safely (supports unaligned pointers without UB)
     pub fn load(comptime T: type, ptr: [*]const T) @Vector(16 / @sizeOf(T), T) {
         if (!comptime isARM64()) @compileError("NEON only available on ARM64");
-        return @as(*align(16) const @Vector(16 / @sizeOf(T), T), @ptrCast(ptr)).*;
+        return @as(*align(1) const @Vector(16 / @sizeOf(T), T), @ptrCast(ptr)).*;
     }
 
-    /// Store aligned
+    /// Store 128-bit vector safely (supports unaligned pointers without UB)
     pub fn store(comptime T: type, ptr: [*]T, value: @Vector(16 / @sizeOf(T), T)) void {
         if (!comptime isARM64()) @compileError("NEON only available on ARM64");
-        @as(*align(16) @Vector(16 / @sizeOf(T), T), @ptrCast(ptr)).* = value;
+        @as(*align(1) @Vector(16 / @sizeOf(T), T), @ptrCast(ptr)).* = value;
     }
 
     /// Saturating add

@@ -33,8 +33,7 @@ const MIN_BLOCK_SIZE = 32;
 const ALIGNMENT = 16;
 
 const GrowthSegment = struct {
-    ptr: [*]u8,
-    len: usize,
+    slice: []align(@alignOf(BlockHeader)) u8,
 };
 
 /// Kernel heap allocator with full std.mem.Allocator interface
@@ -85,7 +84,7 @@ pub const KernelHeap = struct {
     pub fn deinit(self: *KernelHeap) void {
         if (self.parent_allocator) |parent| {
             for (self.grown_segments.items) |segment| {
-                parent.free(segment.ptr[0..segment.len]);
+                parent.free(segment.slice);
             }
             self.grown_segments.deinit(parent);
         }
@@ -134,6 +133,25 @@ pub const KernelHeap = struct {
             };
 
             if (block.size >= total_needed) {
+                // Split the free block if enough aligned space remains for a new block
+                const block_end = data_addr + block.size;
+                const alloc_end = aligned_addr + len;
+                const split_addr = std.mem.alignForward(usize, alloc_end, @alignOf(BlockHeader));
+                if (split_addr < block_end and block_end - split_addr >= BLOCK_HEADER_SIZE + MIN_BLOCK_SIZE) {
+                    const new_block: *BlockHeader = @ptrFromInt(split_addr);
+                    new_block.* = .{
+                        .size = block_end - split_addr - BLOCK_HEADER_SIZE,
+                        .is_free = true,
+                        .prev = block,
+                        .next = block.next,
+                    };
+                    if (block.next) |next| {
+                        next.prev = new_block;
+                    }
+                    block.next = new_block;
+                    block.size = split_addr - data_addr;
+                }
+
                 // Mark block as allocated and store header back-pointer immediately before aligned_addr
                 block.is_free = false;
                 const back_ptr: *align(1) usize = @ptrFromInt(aligned_addr - @sizeOf(usize));
@@ -177,11 +195,11 @@ pub const KernelHeap = struct {
     fn isAddressInHeap(self: *const KernelHeap, addr: usize) bool {
         var grown_total: usize = 0;
         for (self.grown_segments.items) |seg| {
-            const seg_start = @intFromPtr(seg.ptr);
-            if (addr >= seg_start and addr + BLOCK_HEADER_SIZE <= seg_start + seg.len) {
+            const seg_start = @intFromPtr(seg.slice.ptr);
+            if (addr >= seg_start and addr + BLOCK_HEADER_SIZE <= seg_start + seg.slice.len) {
                 return true;
             }
-            grown_total += seg.len;
+            grown_total += seg.slice.len;
         }
         const initial_size = if (self.current_size >= grown_total) self.current_size - grown_total else 0;
         return addr >= self.base_address and addr + BLOCK_HEADER_SIZE <= self.base_address + initial_size;
@@ -243,20 +261,20 @@ pub const KernelHeap = struct {
     }
 
     fn growHeap(self: *KernelHeap, size: usize) bool {
+        if (size <= BLOCK_HEADER_SIZE) return false;
         if (self.parent_allocator) |parent| {
-            const new_memory = parent.alloc(u8, size) catch return false;
+            const new_memory = parent.alignedAlloc(u8, .fromByteUnits(@alignOf(BlockHeader)), size) catch return false;
             const new_base = @intFromPtr(new_memory.ptr);
 
             // Track this segment for later freeing
             self.grown_segments.append(parent, .{
-                .ptr = new_memory.ptr,
-                .len = new_memory.len,
+                .slice = new_memory,
             }) catch {
                 parent.free(new_memory);
                 return false;
             };
 
-            // Create a new free block at the end of current heap
+            // Create a new free block at the front of the free list
             const new_block: *BlockHeader = @ptrFromInt(new_base);
             new_block.* = .{
                 .size = size - BLOCK_HEADER_SIZE,
@@ -294,10 +312,9 @@ pub const KernelHeap = struct {
                 return false;
             }
 
-            // Check block is within heap bounds
+            // Check block is within initial heap or any grown segment
             const block_addr = @intFromPtr(block);
-            if (block_addr < self.base_address or
-                block_addr + BLOCK_HEADER_SIZE + block.size > self.base_address + self.current_size) {
+            if (!self.isAddressInHeap(block_addr)) {
                 return false;
             }
 

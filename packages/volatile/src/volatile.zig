@@ -7,6 +7,15 @@ const std = @import("std");
 // Volatile Pointer Wrapper
 // ============================================================================
 
+fn validateAddr(comptime T: type, addr: usize) void {
+    if (addr == 0) {
+        @panic("Null volatile/MMIO address");
+    }
+    if (@alignOf(T) > 1 and (addr % @alignOf(T)) != 0) {
+        @panic("Misaligned volatile/MMIO address");
+    }
+}
+
 /// Safe wrapper for volatile memory access
 pub fn Volatile(comptime T: type) type {
     return struct {
@@ -19,6 +28,7 @@ pub fn Volatile(comptime T: type) type {
         }
 
         pub fn initFromAddr(addr: usize) Self {
+            validateAddr(T, addr);
             return .{ .ptr = @ptrFromInt(addr) };
         }
 
@@ -169,11 +179,29 @@ pub fn MmioRegister(comptime T: type) type {
         }
 
         pub fn setBits(self: Self, bits: T) void {
+            if (@typeInfo(T) != .int) {
+                @compileError("setBits requires integer type");
+            }
+            if (self.read_only) {
+                @panic("Attempt to write read-only register");
+            }
+            if (self.write_only) {
+                @panic("Attempt to read write-only register");
+            }
             const old = self.read();
             self.write(old | bits);
         }
 
         pub fn clearBits(self: Self, bits: T) void {
+            if (@typeInfo(T) != .int) {
+                @compileError("clearBits requires integer type");
+            }
+            if (self.read_only) {
+                @panic("Attempt to write read-only register");
+            }
+            if (self.write_only) {
+                @panic("Attempt to read write-only register");
+            }
             const old = self.read();
             self.write(old & ~bits);
         }
@@ -198,6 +226,12 @@ pub const MmioRegion = struct {
     name: []const u8,
 
     pub fn init(base_addr: usize, size: usize, name: []const u8) MmioRegion {
+        if (base_addr == 0) {
+            @panic("Null MMIO region base address");
+        }
+        _ = std.math.add(usize, base_addr, size) catch {
+            @panic("MMIO region base_addr + size overflow");
+        };
         return .{
             .base_addr = base_addr,
             .size = size,
@@ -205,25 +239,27 @@ pub const MmioRegion = struct {
         };
     }
 
-    pub fn getRegister(self: MmioRegion, comptime T: type, offset: usize, name: []const u8) MmioRegister(T) {
+    fn checkedRegisterAddr(self: MmioRegion, comptime T: type, offset: usize) usize {
         if (offset > self.size or @sizeOf(T) > self.size - offset) {
             @panic("Register offset exceeds MMIO region size");
         }
-        return MmioRegister(T).init(self.base_addr + offset, name);
+        const addr = std.math.add(usize, self.base_addr, offset) catch {
+            @panic("MMIO register address overflow");
+        };
+        validateAddr(T, addr);
+        return addr;
+    }
+
+    pub fn getRegister(self: MmioRegion, comptime T: type, offset: usize, name: []const u8) MmioRegister(T) {
+        return MmioRegister(T).init(self.checkedRegisterAddr(T, offset), name);
     }
 
     pub fn getRegisterReadOnly(self: MmioRegion, comptime T: type, offset: usize, name: []const u8) MmioRegister(T) {
-        if (offset > self.size or @sizeOf(T) > self.size - offset) {
-            @panic("Register offset exceeds MMIO region size");
-        }
-        return MmioRegister(T).initReadOnly(self.base_addr + offset, name);
+        return MmioRegister(T).initReadOnly(self.checkedRegisterAddr(T, offset), name);
     }
 
     pub fn getRegisterWriteOnly(self: MmioRegion, comptime T: type, offset: usize, name: []const u8) MmioRegister(T) {
-        if (offset > self.size or @sizeOf(T) > self.size - offset) {
-            @panic("Register offset exceeds MMIO region size");
-        }
-        return MmioRegister(T).initWriteOnly(self.base_addr + offset, name);
+        return MmioRegister(T).initWriteOnly(self.checkedRegisterAddr(T, offset), name);
     }
 
     pub fn contains(self: MmioRegion, addr: usize) bool {
@@ -238,33 +274,42 @@ pub const MmioRegion = struct {
 pub const Barrier = struct {
     const builtin = @import("builtin");
 
-    /// Full memory barrier (read and write)
+    /// Full memory + device I/O barrier (read and write)
     pub fn full() void {
         switch (builtin.cpu.arch) {
             .x86_64, .x86 => asm volatile ("mfence" ::: .{ .memory = true }),
-            .aarch64, .aarch64_be => asm volatile ("dmb sy" ::: .{ .memory = true }),
-            .riscv64, .riscv32 => asm volatile ("fence rw, rw" ::: .{ .memory = true }),
-            else => std.atomic.compilerFence(.seq_cst),
+            .aarch64, .aarch64_be => asm volatile ("dsb sy" ::: .{ .memory = true }),
+            .arm, .armeb, .thumb, .thumbeb => asm volatile ("dsb sy" ::: .{ .memory = true }),
+            .riscv64, .riscv32 => asm volatile ("fence iorw, iorw" ::: .{ .memory = true }),
+            .powerpc, .powerpcle, .powerpc64, .powerpc64le => asm volatile ("sync" ::: .{ .memory = true }),
+            .mips, .mipsel, .mips64, .mips64el => asm volatile ("sync" ::: .{ .memory = true }),
+            else => @compileError("Hardware MMIO memory barrier not implemented for target architecture"),
         }
     }
 
-    /// Read memory barrier
+    /// Read memory + device input barrier
     pub fn read() void {
         switch (builtin.cpu.arch) {
             .x86_64, .x86 => asm volatile ("lfence" ::: .{ .memory = true }),
-            .aarch64, .aarch64_be => asm volatile ("dmb ld" ::: .{ .memory = true }),
-            .riscv64, .riscv32 => asm volatile ("fence r, r" ::: .{ .memory = true }),
-            else => std.atomic.compilerFence(.acquire),
+            .aarch64, .aarch64_be => asm volatile ("dsb ld" ::: .{ .memory = true }),
+            .arm, .armeb, .thumb, .thumbeb => asm volatile ("dsb" ::: .{ .memory = true }),
+            .riscv64, .riscv32 => asm volatile ("fence ir, ir" ::: .{ .memory = true }),
+            .powerpc, .powerpcle, .powerpc64, .powerpc64le => asm volatile ("sync" ::: .{ .memory = true }),
+            .mips, .mipsel, .mips64, .mips64el => asm volatile ("sync" ::: .{ .memory = true }),
+            else => @compileError("Hardware MMIO read barrier not implemented for target architecture"),
         }
     }
 
-    /// Write memory barrier
+    /// Write memory + device output barrier
     pub fn write() void {
         switch (builtin.cpu.arch) {
             .x86_64, .x86 => asm volatile ("sfence" ::: .{ .memory = true }),
-            .aarch64, .aarch64_be => asm volatile ("dmb st" ::: .{ .memory = true }),
-            .riscv64, .riscv32 => asm volatile ("fence w, w" ::: .{ .memory = true }),
-            else => std.atomic.compilerFence(.release),
+            .aarch64, .aarch64_be => asm volatile ("dsb st" ::: .{ .memory = true }),
+            .arm, .armeb, .thumb, .thumbeb => asm volatile ("dsb st" ::: .{ .memory = true }),
+            .riscv64, .riscv32 => asm volatile ("fence ow, ow" ::: .{ .memory = true }),
+            .powerpc, .powerpcle, .powerpc64, .powerpc64le => asm volatile ("sync" ::: .{ .memory = true }),
+            .mips, .mipsel, .mips64, .mips64el => asm volatile ("sync" ::: .{ .memory = true }),
+            else => @compileError("Hardware MMIO write barrier not implemented for target architecture"),
         }
     }
 };
@@ -286,6 +331,13 @@ pub fn VolatileBuffer(comptime T: type) type {
         }
 
         pub fn initFromAddr(addr: usize, len: usize) Self {
+            validateAddr(T, addr);
+            const byte_len = std.math.mul(usize, len, @sizeOf(T)) catch {
+                @panic("Volatile buffer byte length overflow");
+            };
+            _ = std.math.add(usize, addr, byte_len) catch {
+                @panic("Volatile buffer address range overflow");
+            };
             return .{
                 .ptr = @ptrFromInt(addr),
                 .len = len,
@@ -343,18 +395,21 @@ pub fn VolatileBuffer(comptime T: type) type {
 pub const VolatileOps = struct {
     /// Read from volatile address
     pub fn read(comptime T: type, addr: usize) T {
+        validateAddr(T, addr);
         const ptr: *volatile T = @ptrFromInt(addr);
         return ptr.*;
     }
 
     /// Write to volatile address
     pub fn write(comptime T: type, addr: usize, value: T) void {
+        validateAddr(T, addr);
         const ptr: *volatile T = @ptrFromInt(addr);
         ptr.* = value;
     }
 
     /// Read-modify-write at volatile address
     pub fn modify(comptime T: type, addr: usize, comptime func: fn (T) T) void {
+        validateAddr(T, addr);
         const ptr: *volatile T = @ptrFromInt(addr);
         const old = ptr.*;
         const new = func(old);
