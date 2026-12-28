@@ -150446,11 +150446,15 @@ pub const Checker = struct {
             const params = try self.gpa.dupe(TypeId, self.interner.signatureParams(contextual_t));
             defer self.gpa.free(params);
             const target_t = self.interner.internSignature(params, types.Primitive.unknown, false) catch return error.OutOfMemory;
-            const diagnostic_start = self.diagnostics.items.len;
+            // The selected overload checks the callback again and reports then,
+            // so this trial leaves the list as it was. It also drops earlier
+            // reports, which a shorter list alone would not bring back.
+            const reported = try self.gpa.dupe(Diagnostic, self.diagnostics.items);
+            defer self.gpa.free(reported);
             var evidence: TypeId = types.Primitive.none;
             try self.checkFunctionWithContextualSignatureMode(arg, target_t, false, &evidence);
-            // The selected overload checks the callback again and reports then.
-            self.diagnostics.shrinkRetainingCapacity(diagnostic_start);
+            self.diagnostics.clearRetainingCapacity();
+            try self.diagnostics.appendSlice(self.gpa, reported);
         }
     }
 
@@ -329622,4 +329626,18 @@ test "checker: a collection built from a mapped array fits its declared type" {
     try T.expect(s.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(s, 2);
+}
+
+test "checker: trying an overload keeps earlier reports" {
+    const s = try newSetup(
+        \\interface S { items: { id: number; text: string }[] } type A = { t: "add"; text: string } | { t: "del"; id: number };
+        \\const r = (s: S, a: A): S => { switch (a.t) { case "add": return s; case "del": return { ...s, items: s.items.filter(i => i.id !== a.id) }; } }; declare const l: A[]; l.reduce(r, { items: [] }).items[0].text;
+        \\declare function take(n: number): void; take("x");
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expect(s.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.argument_type_mismatch, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 3);
 }
