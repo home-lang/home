@@ -8218,17 +8218,25 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         const writer = {
           get ready() { return s.errored ? Promise.reject(s.storedError) : Promise.resolve(undefined); },
           closed: closedPromise,
-          async write(chunk) {
-            if (s.errored) throw s.storedError;
-            if (s.closed) throw new TypeError('Stream is closed');
+          write(chunk) {
+            if (s.errored) return Promise.reject(s.storedError);
+            if (s.closed) return Promise.reject(new TypeError('Stream is closed'));
             if (typeof s.sink.write === 'function') {
               try {
-                await s.sink.write(chunk, s.controller);
+                const p = s.sink.write(chunk, s.controller);
+                if (p && typeof p.then === 'function') {
+                  return p.catch((e) => {
+                    errorWs(s, e);
+                    throw e;
+                  });
+                }
+                return Promise.resolve();
               } catch (e) {
                 errorWs(s, e);
-                throw e;
+                return Promise.reject(e);
               }
             }
+            return Promise.resolve();
           },
           async close() {
             if (s.errored) throw s.storedError;
@@ -8273,13 +8281,21 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           start(controller) { ctrl = controller; },
         });
         const writable = new globalThis.WritableStream({
-          async write(chunk) {
+          write(chunk) {
             try {
-              if (typeof transformer.transform === 'function') await transformer.transform(chunk, ctrl);
-              else ctrl.enqueue(chunk);
+              const res = typeof transformer.transform === 'function'
+                ? transformer.transform(chunk, ctrl)
+                : (ctrl.enqueue(chunk), undefined);
+              if (res && typeof res.then === 'function') {
+                return res.catch((e) => {
+                  queueMicrotask(() => { try { ctrl.error(e); } catch {} });
+                  throw e;
+                });
+              }
+              return Promise.resolve();
             } catch (e) {
-              try { ctrl.error(e); } catch {}
-              throw e;
+              queueMicrotask(() => { try { ctrl.error(e); } catch {} });
+              return Promise.reject(e);
             }
           },
           async close() {

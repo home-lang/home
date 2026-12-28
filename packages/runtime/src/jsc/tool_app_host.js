@@ -4937,8 +4937,8 @@
     attachBunStdWriter(bunApi.stdout, process.stdout);
     attachBunStdWriter(bunApi.stderr, process.stderr);
 
-    // Native Bun.listen (TCP listener / port probe)
-    if (typeof tcpListenOpen === 'function' && (typeof bunApi.listen !== 'function' || fullAppMode)) {
+    // Native Bun.listen (TCP listener / port probe fallback — preserve full tool_net_dgram Bun.listen if installed)
+    if (typeof tcpListenOpen === 'function' && typeof bunApi.listen !== 'function') {
       bunApi.listen = function bunListen(opts) {
         const hostname = (opts && opts.hostname) ? String(opts.hostname) : '0.0.0.0';
         const port = (opts && opts.port !== undefined) ? Number(opts.port) : 0;
@@ -4960,6 +4960,8 @@
           },
           ref() {},
           unref() {},
+          [Symbol.dispose]() { this.stop(); },
+          async [Symbol.asyncDispose]() { this.stop(); },
         };
       };
     }

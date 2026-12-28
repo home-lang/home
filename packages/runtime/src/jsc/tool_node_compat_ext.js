@@ -1874,6 +1874,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (chunk === null) {
         throw nodeErr('ERR_STREAM_NULL_VALUES', 'May not write null values to stream', TypeError);
       }
+      if (typeof chunk === 'string') return Buffer.from(chunk, 'utf8');
       if (Buffer.isBuffer(chunk)) {
         if (typeof SharedArrayBuffer === 'function' && chunk.buffer instanceof SharedArrayBuffer) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "chunk" argument must be an instance of ArrayBuffer or ArrayBufferView.', TypeError);
@@ -2697,86 +2698,88 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     for (const searchMethod of ['indexOf', 'lastIndexOf', 'includes']) {
       const origSearch = Buffer.prototype[searchMethod];
       if (typeof origSearch === 'function') {
-        Buffer.prototype[searchMethod] = function(val, byteOffset, encoding) {
-          if (!ArrayBuffer.isView(this) || !(this instanceof Uint8Array)) {
-            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "this" argument must be an instance of Buffer or Uint8Array.${fmtReceived(this)}`, TypeError);
-          }
-          let offArg = byteOffset;
-          let encArg = encoding;
-          if (typeof offArg === 'string') {
-            encArg = offArg;
-            offArg = undefined;
-          }
-          if (encArg !== undefined) {
-            const normEnc = String(encArg).toLowerCase();
-            if (typeof Buffer.isEncoding === 'function' && !Buffer.isEncoding(normEnc)) {
-              throw nodeErr('ERR_UNKNOWN_ENCODING', `Unknown encoding: ${encArg}`, TypeError);
+        Buffer.prototype[searchMethod] = ({
+          [searchMethod](val, byteOffset, encoding) {
+            if (!ArrayBuffer.isView(this) || !(this instanceof Uint8Array)) {
+              throw nodeErr('ERR_INVALID_ARG_TYPE', `The "this" argument must be an instance of Buffer or Uint8Array.${fmtReceived(this)}`, TypeError);
             }
-            if ((normEnc === 'ucs2' || normEnc === 'ucs-2' || normEnc === 'utf16le' || normEnc === 'utf-16le') && typeof val !== 'number') {
-              const isInc = searchMethod === 'includes';
-              const isLast = searchMethod === 'lastIndexOf';
-              let needle;
-              if (typeof val === 'string') {
-                needle = Buffer.from(val, 'utf16le');
-              } else if (val instanceof Uint8Array) {
-                needle = val;
-              } else {
-                throw nodeErr('ERR_INVALID_ARG_TYPE', `The "value" argument must be of type number, string, Buffer, or Uint8Array.${fmtReceived(val)}`, TypeError);
+            let offArg = byteOffset;
+            let encArg = encoding;
+            if (typeof offArg === 'string') {
+              encArg = offArg;
+              offArg = undefined;
+            }
+            if (encArg !== undefined) {
+              const normEnc = String(encArg).toLowerCase();
+              if (typeof Buffer.isEncoding === 'function' && !Buffer.isEncoding(normEnc)) {
+                throw nodeErr('ERR_UNKNOWN_ENCODING', `Unknown encoding: ${encArg}`, TypeError);
               }
-              const hLen = this.length - (this.length & 1);
-              if (needle.length === 0) {
-                if (isInc) return true;
+              if ((normEnc === 'ucs2' || normEnc === 'ucs-2' || normEnc === 'utf16le' || normEnc === 'utf-16le') && typeof val !== 'number') {
+                const isInc = searchMethod === 'includes';
+                const isLast = searchMethod === 'lastIndexOf';
+                let needle;
+                if (typeof val === 'string') {
+                  needle = Buffer.from(val, 'utf16le');
+                } else if (val instanceof Uint8Array) {
+                  needle = val;
+                } else {
+                  throw nodeErr('ERR_INVALID_ARG_TYPE', `The "value" argument must be of type number, string, Buffer, or Uint8Array.${fmtReceived(val)}`, TypeError);
+                }
+                const hLen = this.length - (this.length & 1);
+                if (needle.length === 0) {
+                  if (isInc) return true;
+                  let off = offArg === undefined ? (isLast ? this.length : 0) : Number(offArg);
+                  if (Number.isNaN(off)) off = isLast ? this.length : 0;
+                  else if (off === Infinity) off = this.length;
+                  else if (off === -Infinity) off = 0;
+                  else off = Math.trunc(off);
+                  if (off < 0) off = this.length + off;
+                  if (off < 0) return isLast ? 0 : 0;
+                  return Math.min(off, this.length);
+                }
+                if (needle.length < 2) return isInc ? false : -1;
+                const nLen = needle.length - (needle.length & 1);
+                if (nLen > hLen) return isInc ? false : -1;
                 let off = offArg === undefined ? (isLast ? this.length : 0) : Number(offArg);
                 if (Number.isNaN(off)) off = isLast ? this.length : 0;
-                else if (off === Infinity) off = this.length;
-                else if (off === -Infinity) off = 0;
-                else off = Math.trunc(off);
+                else if (off === Infinity) {
+                  if (!isLast) return isInc ? false : -1;
+                  off = this.length;
+                } else if (off === -Infinity) {
+                  off = 0;
+                } else {
+                  off = Math.trunc(off);
+                }
                 if (off < 0) off = this.length + off;
-                if (off < 0) return isLast ? 0 : 0;
-                return Math.min(off, this.length);
-              }
-              if (needle.length < 2) return isInc ? false : -1;
-              const nLen = needle.length - (needle.length & 1);
-              if (nLen > hLen) return isInc ? false : -1;
-              let off = offArg === undefined ? (isLast ? this.length : 0) : Number(offArg);
-              if (Number.isNaN(off)) off = isLast ? this.length : 0;
-              else if (off === Infinity) {
-                if (!isLast) return isInc ? false : -1;
-                off = this.length;
-              } else if (off === -Infinity) {
-                off = 0;
-              } else {
-                off = Math.trunc(off);
-              }
-              if (off < 0) off = this.length + off;
-              if (isLast) {
-                if (off < 0) return -1;
-                let start = Math.min(off, hLen - nLen);
-                start &= ~1;
-                for (let i = start; i >= 0; i -= 2) {
+                if (isLast) {
+                  if (off < 0) return -1;
+                  let start = Math.min(off, hLen - nLen);
+                  start &= ~1;
+                  for (let i = start; i >= 0; i -= 2) {
+                    let match = true;
+                    for (let j = 0; j < nLen; j++) {
+                      if (this[i + j] !== needle[j]) { match = false; break; }
+                    }
+                    if (match) return i;
+                  }
+                  return -1;
+                }
+                if (off < 0) off = 0;
+                const start = (off + 1) & ~1;
+                if (start + nLen > hLen) return isInc ? false : -1;
+                for (let i = start; i + nLen <= hLen; i += 2) {
                   let match = true;
                   for (let j = 0; j < nLen; j++) {
                     if (this[i + j] !== needle[j]) { match = false; break; }
                   }
-                  if (match) return i;
+                  if (match) return isInc ? true : i;
                 }
-                return -1;
+                return isInc ? false : -1;
               }
-              if (off < 0) off = 0;
-              const start = (off + 1) & ~1;
-              if (start + nLen > hLen) return isInc ? false : -1;
-              for (let i = start; i + nLen <= hLen; i += 2) {
-                let match = true;
-                for (let j = 0; j < nLen; j++) {
-                  if (this[i + j] !== needle[j]) { match = false; break; }
-                }
-                if (match) return isInc ? true : i;
-              }
-              return isInc ? false : -1;
             }
-          }
-          return origSearch.apply(this, arguments);
-        };
+            return origSearch.apply(this, arguments);
+          },
+        })[searchMethod];
       }
     }
     const origBufWrite = Buffer.prototype.write;
@@ -7195,6 +7198,82 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return arguments.length <= 1 ? origOpenSync.call(this, resolved)
           : (arguments.length === 2 || m === undefined ? origOpenSync.call(this, resolved, flags) : origOpenSync.call(this, resolved, flags, m));
       };
+      const fifoCoords = new Map();
+      const fifoWriteFds = new Map();
+      const getFifoCoord = (p) => {
+        const key = String(p);
+        let st = fifoCoords.get(key);
+        if (!st) {
+          st = {
+            path: key,
+            readerFd: null,
+            readerReady: false,
+            readerClosed: false,
+            writerFds: new Set(),
+            bytesWritten: 0,
+            bytesRead: 0,
+            writerClosed: false,
+            pendingWriters: [],
+            onDataWaiters: [],
+          };
+          fifoCoords.set(key, st);
+        }
+        return st;
+      };
+      const wakeFifoData = (st) => {
+        const ws = st.onDataWaiters.splice(0);
+        for (let i = 0; i < ws.length; i++) ws[i]();
+      };
+      const makeFifoEpipe = (p) => {
+        const ep = new Error(`EPIPE: broken pipe, open '${p}'`);
+        ep.code = 'EPIPE';
+        ep.errno = -32;
+        ep.syscall = 'open';
+        return ep;
+      };
+      fs._homeFifoCoord = {
+        get: getFifoCoord,
+        wakeData: wakeFifoData,
+        notifyReaderReady(st) {
+          st.readerReady = true;
+          const pw = st.pendingWriters.splice(0);
+          for (let i = 0; i < pw.length; i++) pw[i](null);
+        },
+        notifyReaderClosed(st) {
+          st.readerClosed = true;
+          st.readerFd = null;
+          const pw = st.pendingWriters.splice(0);
+          const ep = makeFifoEpipe(st.path);
+          for (let i = 0; i < pw.length; i++) pw[i](ep);
+        },
+      };
+      if (typeof fs.writeSync === 'function') {
+        const origFifoWriteSync = fs.writeSync;
+        fs.writeSync = function writeSync(fd) {
+          const n = origFifoWriteSync.apply(this, arguments);
+          const fSt = fifoWriteFds.get(fd);
+          if (fSt && typeof n === 'number' && n > 0) {
+            fSt.bytesWritten += n;
+            wakeFifoData(fSt);
+          }
+          return n;
+        };
+      }
+      if (typeof fs.closeSync === 'function') {
+        const origFifoCloseSync = fs.closeSync;
+        fs.closeSync = function closeSync(fd) {
+          const fSt = fifoWriteFds.get(fd);
+          if (fSt) {
+            fifoWriteFds.delete(fd);
+            fSt.writerFds.delete(fd);
+            if (fSt.writerFds.size === 0) {
+              fSt.writerClosed = true;
+              wakeFifoData(fSt);
+            }
+          }
+          return origFifoCloseSync.apply(this, arguments);
+        };
+      }
       fs.open = function open(p, flags, mode, cb) {
         if (typeof flags === 'function') { cb = flags; flags = 'r'; mode = 0o666; }
         else if (typeof mode === 'function') { cb = mode; mode = 0o666; }
@@ -7202,36 +7281,42 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const resolved = checkOpenPath(p);
         const m = validateOpenFlagsAndMode(flags, mode);
         let isFifoWrite = false;
-        const oNonblock = (fs.constants && typeof fs.constants.O_NONBLOCK === 'number') ? fs.constants.O_NONBLOCK : 0;
         const oWronly = (fs.constants && typeof fs.constants.O_WRONLY === 'number') ? fs.constants.O_WRONLY : 1;
-        if (oNonblock && (flags === 'w' || flags === 'a' || flags === oWronly)) {
+        if (flags === 'w' || flags === 'a' || flags === oWronly) {
           try {
             const st = fs.statSync(resolved);
             if (st && typeof st.isFIFO === 'function' && st.isFIFO()) isFifoWrite = true;
           } catch {}
         }
         if (isFifoWrite) {
-          let attempts = 0;
-          const tryOpenFifo = () => {
+          const fSt = getFifoCoord(resolved);
+          let settled = false;
+          const finishWriter = (err) => {
+            if (settled) return;
+            settled = true;
+            if (err) { cb(err); return; }
             try {
-              const fd = m === undefined ? fs.openSync(resolved, oWronly | oNonblock) : fs.openSync(resolved, oWronly | oNonblock, m);
+              const fd = m === undefined ? fs.openSync(resolved, 'r+') : fs.openSync(resolved, 'r+', m);
+              fSt.writerFds.add(fd);
+              fifoWriteFds.set(fd, fSt);
               cb(null, fd);
             } catch (e) {
-              if (e && e.code === 'ENXIO' && attempts < 150) {
-                attempts++;
-                setTimeout(tryOpenFifo, 5);
-                return;
-              }
-              if (e && e.code === 'ENXIO') {
-                const ep = new Error(`EPIPE: broken pipe, open '${resolved}'`);
-                ep.code = 'EPIPE';
-                cb(ep);
-                return;
-              }
               cb(e);
             }
           };
-          setTimeout(tryOpenFifo, 2);
+          if (fSt.readerReady) {
+            queueMicrotask(() => finishWriter(null));
+          } else if (fSt.readerClosed) {
+            queueMicrotask(() => finishWriter(makeFifoEpipe(resolved)));
+          } else {
+            fSt.pendingWriters.push(finishWriter);
+            const fallbackTimer = setTimeout(() => {
+              const idx = fSt.pendingWriters.indexOf(finishWriter);
+              if (idx >= 0) fSt.pendingWriters.splice(idx, 1);
+              finishWriter(makeFifoEpipe(resolved));
+            }, 3000);
+            if (fallbackTimer && typeof fallbackTimer.unref === 'function') fallbackTimer.unref();
+          }
           return;
         }
         queueMicrotask(() => {
@@ -12090,6 +12175,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           cleaned = true;
         }
         let nextTail = Promise.resolve();
+        let inFlight = 0;
         let errConsumed = false;
         const nextPull = async () => {
           while (true) {
@@ -12133,8 +12219,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return {
           stream: readable,
           next() {
-            const p = nextTail.then(nextPull);
-            nextTail = p.then(() => {}, () => {});
+            const p = inFlight === 0 ? nextPull() : nextTail.then(nextPull);
+            inFlight++;
+            nextTail = p.then(() => { inFlight--; }, () => { inFlight--; });
             return p;
           },
           async return(value) {
@@ -28042,11 +28129,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     function recordH2PerfEntry(name, startTime, extra) {
       if (globalThis.performance && typeof globalThis.performance._recordEntry === 'function') {
         const duration = Math.max(0, globalThis.performance.now() - startTime);
+        const detail = extra && typeof extra === 'object' ? Object.assign({}, extra) : {};
         globalThis.performance._recordEntry(Object.assign({
           name,
           entryType: 'http2',
           startTime,
           duration,
+          detail,
         }, extra));
       }
     }
@@ -28548,6 +28637,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             length: typeof opts.length === 'number' ? opts.length : -1,
           };
           if (!isFile && (opts.offset !== undefined || opts.length !== undefined)) {
+            if (opts._fifoCoord && fsApi._homeFifoCoord) fsApi._homeFifoCoord.notifyReaderClosed(opts._fifoCoord);
             handleErr(nodeErr('ERR_HTTP2_SEND_FILE_NOSEEK', 'Offset or length can only be specified for regular files'));
             return;
           }
@@ -28560,46 +28650,66 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (typeof opts.statCheck === 'function') {
             let ret;
             try { ret = opts.statCheck(stat, hdrs, statOpts); }
-            catch (err) { handleErr(err); return; }
-            if (ret === false) { closeOwned(); return; }
+            catch (err) {
+              if (opts._fifoCoord && fsApi._homeFifoCoord) fsApi._homeFifoCoord.notifyReaderClosed(opts._fifoCoord);
+              handleErr(err);
+              return;
+            }
+            if (ret === false) {
+              if (opts._fifoCoord && fsApi._homeFifoCoord) fsApi._homeFifoCoord.notifyReaderClosed(opts._fifoCoord);
+              closeOwned();
+              return;
+            }
           }
           if (!this.headersSent) {
             try { this.respond(hdrs); }
-            catch (err) { handleErr(err); return; }
+            catch (err) {
+              if (opts._fifoCoord && fsApi._homeFifoCoord) fsApi._homeFifoCoord.notifyReaderClosed(opts._fifoCoord);
+              handleErr(err);
+              return;
+            }
           }
-          if (this._endRequested) { closeOwned(); return; }
-          if (!isFile && stat.isFIFO && stat.isFIFO()) {
-            let sawData = false;
-            let emptyEofRetries = 0;
-            const pumpFifo = () => {
-              if (this.closed || this.destroyed) { closeOwned(); return; }
-              const buf = Buffer.alloc(16384);
-              let n;
-              try {
-                n = fsApi.readSync(fdNum, buf, 0, buf.length, null);
-              } catch (err) {
-                if (err && (err.code === 'EAGAIN' || err.code === 'EWOULDBLOCK')) {
-                  setTimeout(pumpFifo, 5);
+          if (this._endRequested) {
+            if (opts._fifoCoord && fsApi._homeFifoCoord) fsApi._homeFifoCoord.notifyReaderClosed(opts._fifoCoord);
+            closeOwned();
+            return;
+          }
+          if (!isFile && stat.isFIFO && stat.isFIFO() && opts._fifoCoord) {
+            const fSt = opts._fifoCoord;
+            if (fsApi._homeFifoCoord) fsApi._homeFifoCoord.notifyReaderReady(fSt);
+            const drainFifo = () => {
+              if (this.closed || this.destroyed) {
+                if (fsApi._homeFifoCoord) fsApi._homeFifoCoord.notifyReaderClosed(fSt);
+                closeOwned();
+                return;
+              }
+              while (fSt.bytesWritten > fSt.bytesRead && !this.closed && !this.destroyed) {
+                const toRead = Math.min(16384, fSt.bytesWritten - fSt.bytesRead);
+                const buf = Buffer.alloc(toRead);
+                let n = 0;
+                try {
+                  n = fsApi.readSync(fdNum, buf, 0, toRead, null);
+                } catch (err) {
+                  if (fsApi._homeFifoCoord) fsApi._homeFifoCoord.notifyReaderClosed(fSt);
+                  handleErr(err);
                   return;
                 }
-                handleErr(err);
+                if (n > 0) {
+                  fSt.bytesRead += n;
+                  this.write(n === toRead ? buf : buf.subarray(0, n));
+                } else {
+                  break;
+                }
+              }
+              if (fSt.writerClosed && fSt.bytesRead >= fSt.bytesWritten) {
+                if (fsApi._homeFifoCoord) fsApi._homeFifoCoord.notifyReaderClosed(fSt);
+                closeOwned();
+                if (!this.closed && !this.destroyed) this.end();
                 return;
               }
-              if (n > 0) {
-                sawData = true;
-                this.write(n === buf.length ? buf : buf.subarray(0, n));
-                setTimeout(pumpFifo, 2);
-                return;
-              }
-              if (!sawData && emptyEofRetries < 200) {
-                emptyEofRetries++;
-                setTimeout(pumpFifo, 5);
-                return;
-              }
-              closeOwned();
-              if (!this.closed && !this.destroyed) this.end();
+              fSt.onDataWaiters.push(drainFifo);
             };
-            setTimeout(pumpFifo, 2);
+            queueMicrotask(drainFifo);
             return;
           }
           try {
@@ -28657,19 +28767,23 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         queueMicrotask(() => {
           if (this.closed || this.destroyed) return;
           let fd;
+          let fifoCoord = null;
           try {
-            const oNonblock = (fsApi.constants && typeof fsApi.constants.O_NONBLOCK === 'number') ? fsApi.constants.O_NONBLOCK : 0;
-            const oRdonly = (fsApi.constants && typeof fsApi.constants.O_RDONLY === 'number') ? fsApi.constants.O_RDONLY : 0;
             let openFlags = 'r';
-            if (oNonblock) {
-              try {
-                const preStat = fsApi.statSync(filePath);
-                if (preStat && typeof preStat.isFIFO === 'function' && preStat.isFIFO()) {
-                  openFlags = oRdonly | oNonblock;
+            try {
+              const preStat = fsApi.statSync(filePath);
+              if (preStat && typeof preStat.isFIFO === 'function' && preStat.isFIFO()) {
+                openFlags = 'r+';
+                if (fsApi._homeFifoCoord) {
+                  fifoCoord = fsApi._homeFifoCoord.get(filePath instanceof URL ? filePath.pathname : String(filePath));
                 }
-              } catch {}
-            }
+              }
+            } catch {}
             fd = fsApi.openSync(filePath, openFlags);
+            if (fifoCoord) {
+              fifoCoord.readerFd = fd;
+              opts._fifoCoord = fifoCoord;
+            }
           } catch (err) {
             if (typeof opts.onError === 'function') {
               try { opts.onError(err); } catch (e) { this.destroy(e); }
@@ -28896,11 +29010,25 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           this._bytesRead += payload.length;
           this.localWindowSize -= payload.length;
           this.session.localWindowSize -= payload.length;
-          // Emit WINDOW_UPDATE back to peer as data is consumed (#422)
-          this.session._sendWindowUpdate(this.id, payload.length);
-          this.session._sendWindowUpdate(0, payload.length);
-          this.localWindowSize += payload.length;
-          this.session.localWindowSize += payload.length;
+          // Coalesce WINDOW_UPDATE frames like nghttp2 (only replenish once >= half window consumed)
+          this._unackedRecvBytes = (this._unackedRecvBytes || 0) + payload.length;
+          this.session._unackedRecvBytes = (this.session._unackedRecvBytes || 0) + payload.length;
+          const streamInitWin = (this.session.localSettings && this.session.localSettings.initialWindowSize) || 65535;
+          const streamThresh = Math.max(16384, streamInitWin >> 1);
+          if (!endStream && this._unackedRecvBytes >= streamThresh) {
+            const inc = this._unackedRecvBytes;
+            this._unackedRecvBytes = 0;
+            this.session._sendWindowUpdate(this.id, inc);
+            this.localWindowSize += inc;
+          }
+          const sessInitWin = this.session._effectiveLocalWindowSize || streamInitWin;
+          const sessThresh = Math.max(16384, sessInitWin >> 1);
+          if (this.session._unackedRecvBytes >= sessThresh) {
+            const inc = this.session._unackedRecvBytes;
+            this.session._unackedRecvBytes = 0;
+            this.session._sendWindowUpdate(0, inc);
+            this.session.localWindowSize += inc;
+          }
           if (!flowing) {
             if (!this._rxChunks) this._rxChunks = [];
             this._rxChunks.push(payload);
@@ -29184,6 +29312,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (type === HTTP2_CONSTANTS.NGHTTP2_SESSION_CLIENT) {
           this._rawWrite(HTTP2_PREFACE);
           this._sendFrame(FRAME_SETTINGS, 0, 0, initSettingsPayload);
+          const connEvt = socket.encrypted ? 'secureConnect' : 'connect';
+          const onClientSockConnect = () => {
+            if (!this._connectedEmitted && !this.destroyed) {
+              this._connectedEmitted = true;
+              this.emit('connect', this, this.socket);
+            }
+          };
+          if ((!socket.encrypted && socket.readyState === 'open') || (socket.encrypted && socket._secureEstablished)) {
+            queueMicrotask(onClientSockConnect);
+          } else {
+            socket.once(connEvt, onClientSockConnect);
+          }
         } else {
           this._sendFrame(FRAME_SETTINGS, 0, 0, initSettingsPayload);
         }
@@ -32351,6 +32491,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const origStopImm = EP.stopImmediatePropagation;
         EP.stopImmediatePropagation = function stopImmediatePropagation() {
           this._stopPropagation = true;
+          this._homeStopImmediate = true;
           return origStopImm.call(this);
         };
       }
@@ -32469,7 +32610,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             }
           };
           entry.wrapper = function wrappedEventListener(ev) {
-            if (entry.removed || (signal && signal.aborted)) return;
+            if (entry.removed || (signal && signal.aborted) || (ev && ev._homeStopImmediate)) return;
             if (once) cleanupEntry();
             if (passive && ev && typeof ev === 'object') {
               ev._homePassiveDepth = (ev._homePassiveDepth || 0) + 1;
