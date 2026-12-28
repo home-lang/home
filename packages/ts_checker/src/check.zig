@@ -95705,6 +95705,15 @@ pub const Checker = struct {
             };
             return self.interner.internObjectType(&members) catch types.Primitive.unknown;
         }
+        if (std.mem.eql(u8, name, "ErrorOptions")) {
+            return self.interner.internObjectType(&.{.{
+                .name = self.string_interner.intern("cause") catch return types.Primitive.unknown,
+                .type = types.Primitive.unknown,
+                .is_optional = true,
+                .is_readonly = false,
+                .is_method = false,
+            }}) catch types.Primitive.unknown;
+        }
         if (std.mem.eql(u8, name, "ErrorConstructor")) {
             return self.errorConstructorGlobalType() catch types.Primitive.unknown;
         }
@@ -161487,6 +161496,7 @@ pub const Checker = struct {
         const names = [_][]const u8{
             "PropertyDescriptor",
             "PropertyDescriptorMap",
+            "ErrorOptions",
             "DecoratorContext",
             "ClassDecorator",
             "PropertyDecorator",
@@ -326734,4 +326744,15 @@ test "checker: a truthy destructured discriminant narrows its source" {
     s.checker.setStrictFlags(.{ .strict_null_checks = true });
     try s.checker.checkSourceFile(s.root);
     try expectOnlyDiagnosticOnLine(s, 4);
+}
+
+test "checker: ErrorOptions is a known type" {
+    const s = try newSetup(
+        \\const o: ErrorOptions = { cause: 1 }; new Error("a", o);
+        \\o.nope;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try expectOnlyDiagnosticOnLine(s, 2);
 }
