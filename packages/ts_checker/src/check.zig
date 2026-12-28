@@ -133094,6 +133094,9 @@ pub const Checker = struct {
                 if (try self.builtinPromiseStaticCallType(node, c.callee, args, arg_types.items)) |promise_t| {
                     break :blk try self.optionalChainResult(promise_t, call_is_optional_chain);
                 }
+                if (try self.objectFromEntriesCallType(node, c.callee, args, arg_types.items)) |record_t| {
+                    break :blk try self.optionalChainResult(record_t, call_is_optional_chain);
+                }
                 try self.checkRewriteRelativeImportCall(node, c.callee, args);
                 try self.checkBareRequireCallImport(c.callee, args);
                 if (try self.virtualCommonJsRequireCallType(c.callee, args)) |require_t| {
@@ -168942,6 +168945,71 @@ pub const Checker = struct {
             return try self.checkerAssignableTo(constraint, constraint_t);
         }
         return try self.checkerAssignableTo(target_t, constraint_t);
+    }
+
+    /// `Object.fromEntries<T>(entries: Iterable<readonly [PropertyKey, T]>):
+    /// { [k: string]: T }`. The entries of `xs.map(x => [k, v])` are pairs only
+    /// because this parameter expects them, so `T` is read from the literal.
+    /// With a contextual type, which also takes part in inferring `T`, the
+    /// declared `any` record stays.
+    fn objectFromEntriesCallType(
+        self: *Checker,
+        node: NodeId,
+        callee: NodeId,
+        args: []const NodeId,
+        arg_types: []const TypeId,
+    ) CheckError!?TypeId {
+        if (args.len != 1 or arg_types.len != 1 or self.hir.kindOf(callee) != .member_access) return null;
+        const member = hir_mod.memberOf(self.hir, callee);
+        if (!std.mem.eql(u8, self.string_interner.get(member.name), "fromEntries") or
+            self.hir.kindOf(member.object) != .identifier) return null;
+        const object_name = hir_mod.identifierOf(self.hir, member.object).name;
+        if (!std.mem.eql(u8, self.string_interner.get(object_name), "Object") or
+            self.hir.typeOf(member.object) != (lib.objectGlobal(&self.lib_cache, self.interner, self.string_interner) catch return error.OutOfMemory)) return null;
+        if (hir_mod.callTypeArgs(self.hir, node).len > 0 or try self.promiseStaticCallHasContextualType(node)) return null;
+        const value_t = (try self.entriesValueType(args[0], arg_types[0])) orelse return null;
+        if (self.typeIsAnyLike(value_t) or value_t == types.Primitive.unknown) return null;
+        return self.interner.internObjectTypeWithIndex(&.{}, value_t, types.Primitive.none) catch return error.OutOfMemory;
+    }
+
+    fn entriesValueType(self: *Checker, entries: NodeId, entries_t: TypeId) CheckError!?TypeId {
+        if (self.typeIsAnyLike(entries_t)) return null;
+        if (self.isIterableLikeType(entries_t)) {
+            const entry_t = try self.iterableElementType(entries_t);
+            if (self.isTupleShapedTarget(entry_t)) {
+                const value_t = self.tupleElementType(entry_t, 1);
+                return if (value_t == types.Primitive.none) null else value_t;
+            }
+        }
+        if (self.hir.kindOf(entries) == .array_literal) {
+            var values: std.ArrayListUnmanaged(TypeId) = .empty;
+            defer values.deinit(self.gpa);
+            for (hir_mod.arrayLiteralElements(self.hir, entries)) |entry| {
+                try values.append(self.gpa, (try self.pairLiteralValueType(entry)) orelse return null);
+            }
+            if (values.items.len == 0) return null;
+            for (values.items[1..]) |value_t| {
+                if (value_t != values.items[0]) return null;
+            }
+            return values.items[0];
+        }
+        if (self.hir.kindOf(entries) == .call_expr) {
+            const call = hir_mod.callOf(self.hir, entries);
+            const args = hir_mod.callArgs(self.hir, entries);
+            if (args.len != 1 or self.hir.kindOf(call.callee) != .member_access or
+                !std.mem.eql(u8, self.string_interner.get(hir_mod.memberOf(self.hir, call.callee).name), "map") or
+                self.hir.kindOf(args[0]) != .arrow_fn) return null;
+            return self.pairLiteralValueType(hir_mod.fnDeclOf(self.hir, args[0]).body);
+        }
+        return null;
+    }
+
+    fn pairLiteralValueType(self: *Checker, pair: NodeId) CheckError!?TypeId {
+        if (pair == hir_mod.none_node_id or self.hir.kindOf(pair) != .array_literal) return null;
+        const elements = hir_mod.arrayLiteralElements(self.hir, pair);
+        if (elements.len != 2 or elements[0] == hir_mod.none_node_id or elements[1] == hir_mod.none_node_id) return null;
+        if (self.hir.kindOf(elements[0]) == .spread or self.hir.kindOf(elements[1]) == .spread) return null;
+        return try self.checkedTypeOf(elements[1]);
     }
 
     fn objectAssignIntersection(self: *Checker, members: []const TypeId) CheckError!TypeId {
@@ -329858,6 +329926,20 @@ test "checker: inferring from a union of functions intersects parameters" {
         \\type I<U> = (U extends any ? (k: U) => void : never) extends (k: infer R) => void ? R : never; declare const a: I<{ a: number } | { b: string }>; a.a.toFixed(); a.b.trim();
         \\declare function m<T extends object[]>(...t: T): I<T[number]>; const r = m({ a: 1 }, { b: "x" }); r.a.toFixed(); r.b.trim();
         \\r.c;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expect(s.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: Object.fromEntries keeps the value type" {
+    const s = try newSetup(
+        \\const a = Object.fromEntries([1, 2].map(n => [String(n), n * 2])); a["1"].toFixed(); declare const es: [string, number][]; Object.fromEntries(es).x.toFixed(); Object.fromEntries(new Map([["a", 1]])).a.toFixed();
+        \\const e: Record<string, "p"> = Object.fromEntries(["a"].map(k => [k, "p"])); Object.fromEntries([["a", 1], ["b", 2]]).a.toFixed();
+        \\a["1"].trim();
     );
     defer destroySetup(s);
     s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
