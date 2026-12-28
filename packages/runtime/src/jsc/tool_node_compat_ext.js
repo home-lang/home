@@ -21665,6 +21665,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           throw nodeErr('ERR_VM_MODULE_LINK_FAILURE', 'Module requests have not been linked');
         }
         visited.add(this);
+        for (let i = 0; i < st.parsed.moduleRequests.length; i++) {
+          const spec = st.parsed.moduleRequests[i].specifier;
+          if (!st.linkedDeps.has(spec)) {
+            throw nodeErr('ERR_VM_MODULE_LINK_FAILURE', `request for '${spec}' is not in cache`);
+          }
+        }
         for (const dep of st.linkedDeps.values()) {
           const depSt = vmModuleState.get(dep);
           if (depSt && depSt.kind === 'SourceTextModule') {
@@ -31407,6 +31413,142 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       ['strict-transport-security', ''], ['transfer-encoding', ''], ['user-agent', ''],
       ['vary', ''], ['via', ''], ['www-authenticate', ''],
     ];
+    const HPACK_HUFF_ASCII = [
+      [0x14,6],[0x3f8,10],[0x3f9,10],[0xffa,12],[0x1ff9,13],[0x15,6],[0xf8,8],[0x7fa,11],
+      [0x3fa,10],[0x3fb,10],[0xf9,8],[0x7fb,11],[0xfa,8],[0x16,6],[0x17,6],[0x18,6],
+      [0x0,5],[0x1,5],[0x2,5],[0x19,6],[0x1a,6],[0x1b,6],[0x1c,6],[0x1d,6],
+      [0x1e,6],[0x1f,6],[0x5c,7],[0xfb,8],[0x7ffc,15],[0x20,6],[0xffb,12],[0x3fc,10],
+      [0x1ffa,13],[0x21,6],[0x5d,7],[0x5e,7],[0x5f,7],[0x60,7],[0x61,7],[0x62,7],
+      [0x63,7],[0x64,7],[0x65,7],[0x66,7],[0x67,7],[0x68,7],[0x69,7],[0x6a,7],
+      [0x6b,7],[0x6c,7],[0x6d,7],[0x6e,7],[0x6f,7],[0x70,7],[0x71,7],[0x72,7],
+      [0xfc,8],[0x73,7],[0xfd,8],[0x1ffb,13],[0x7fff0,19],[0x1ffc,13],[0x3ffc,14],[0x22,6],
+      [0x7ffd,15],[0x3,5],[0x23,6],[0x4,5],[0x24,6],[0x5,5],[0x25,6],[0x26,6],
+      [0x27,6],[0x6,5],[0x74,7],[0x75,7],[0x28,6],[0x29,6],[0x2a,6],[0x7,5],
+      [0x2b,6],[0x76,7],[0x2c,6],[0x8,5],[0x9,5],[0x2d,6],[0x77,7],[0x78,7],
+      [0x79,7],[0x7a,7],[0x7b,7],[0x7ffe,15],[0x7fc,11],[0x3ffd,14],[0x1ffd,13],
+    ];
+    let hpackHuffTrie = null;
+    function getHpackHuffTrie() {
+      if (hpackHuffTrie) return hpackHuffTrie;
+      const root = Object.create(null);
+      for (let i = 0; i < HPACK_HUFF_ASCII.length; i++) {
+        const entry = HPACK_HUFF_ASCII[i];
+        const code = entry[0];
+        const bits = entry[1];
+        let node = root;
+        for (let b = bits - 1; b >= 0; b--) {
+          const bit = (code >>> b) & 1;
+          if (!node[bit]) node[bit] = Object.create(null);
+          node = node[bit];
+        }
+        node.ch = i + 0x20;
+      }
+      hpackHuffTrie = root;
+      return root;
+    }
+    function hpackHuffEncode(str) {
+      const out = [];
+      let acc = 0;
+      let accBits = 0;
+      for (let i = 0; i < str.length; i++) {
+        const c = str.charCodeAt(i);
+        if (c < 0x20 || c > 0x7e) return null;
+        const entry = HPACK_HUFF_ASCII[c - 0x20];
+        const bits = entry[1];
+        const mul = 1 << bits;
+        acc = acc * mul + entry[0];
+        accBits += bits;
+        while (accBits >= 8) {
+          accBits -= 8;
+          const div = 1 << accBits;
+          out.push(Math.floor(acc / div) & 0xff);
+          acc = acc % div;
+        }
+      }
+      if (accBits > 0) {
+        out.push(((acc << (8 - accBits)) | ((1 << (8 - accBits)) - 1)) & 0xff);
+      }
+      return Buffer.from(out);
+    }
+    function hpackHuffDecode(buf) {
+      const root = getHpackHuffTrie();
+      let out = '';
+      let node = root;
+      for (let i = 0; i < buf.length; i++) {
+        const byte = buf[i];
+        for (let b = 7; b >= 0; b--) {
+          const bit = (byte >> b) & 1;
+          node = node[bit];
+          if (!node) return buf.toString('hex');
+          if (node.ch !== undefined) {
+            out += String.fromCharCode(node.ch);
+            node = root;
+          }
+        }
+      }
+      return out;
+    }
+    function hpackWriteInt(out, prefixBits, firstByteMask, val) {
+      const maxPrefix = (1 << prefixBits) - 1;
+      if (val < maxPrefix) {
+        out.push(firstByteMask | val);
+        return;
+      }
+      out.push(firstByteMask | maxPrefix);
+      let rem = val - maxPrefix;
+      while (rem >= 128) {
+        out.push((rem & 0x7f) | 0x80);
+        rem = Math.floor(rem / 128);
+      }
+      out.push(rem & 0x7f);
+    }
+    function hpackWriteStr(out, str) {
+      const s = String(str);
+      const huff = hpackHuffEncode(s);
+      if (huff && huff.length <= s.length) {
+        hpackWriteInt(out, 7, 0x80, huff.length);
+        for (let i = 0; i < huff.length; i++) out.push(huff[i]);
+      } else {
+        const raw = Buffer.from(s, 'latin1');
+        hpackWriteInt(out, 7, 0x00, raw.length);
+        for (let i = 0; i < raw.length; i++) out.push(raw[i]);
+      }
+    }
+    function encodeHpackHeaderBlock(headers) {
+      const out = [];
+      const keys = Object.keys(headers || {});
+      const ordered = [];
+      for (let i = 0; i < keys.length; i++) { if (keys[i].startsWith(':')) ordered.push(keys[i]); }
+      for (let i = 0; i < keys.length; i++) { if (!keys[i].startsWith(':')) ordered.push(keys[i]); }
+      for (let i = 0; i < ordered.length; i++) {
+        const k = ordered[i];
+        const rawVal = headers[k];
+        const vals = Array.isArray(rawVal) ? rawVal : [rawVal];
+        for (let vi = 0; vi < vals.length; vi++) {
+          const v = String(vals[vi]);
+          let exactIdx = 0;
+          let nameIdx = 0;
+          for (let si = 1; si < HPACK_STATIC_TABLE.length; si++) {
+            const st = HPACK_STATIC_TABLE[si];
+            if (st[0] === k) {
+              if (nameIdx === 0) nameIdx = si;
+              if (st[1] === v) { exactIdx = si; break; }
+            }
+          }
+          if (exactIdx > 0) {
+            hpackWriteInt(out, 7, 0x80, exactIdx);
+          } else if (nameIdx > 0) {
+            hpackWriteInt(out, 6, 0x40, nameIdx);
+            hpackWriteStr(out, v);
+          } else {
+            out.push(0x40);
+            hpackWriteStr(out, k);
+            hpackWriteStr(out, v);
+          }
+        }
+      }
+      return Buffer.from(out);
+    }
     function decodeHpackHeaderBlock(buf) {
       const out = Object.create(null);
       const raw = [];
@@ -31431,7 +31573,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (pos + len > buf.length) throw new Error('Truncated HPACK string');
         const slice = buf.subarray(pos, pos + len);
         pos += len;
-        return huff ? slice.toString('hex') : slice.toString('latin1');
+        return huff ? hpackHuffDecode(slice) : slice.toString('latin1');
       };
       const addPair = (k, v) => {
         if (!k) return;
@@ -31905,7 +32047,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const endStream = (Boolean(opts.endStream) || noBody) && !this._waitForTrailers;
         const flags = FLAG_END_HEADERS | (endStream ? FLAG_END_STREAM : 0);
         publishH2Dc('http2.server.stream.finish', { stream: this, headers: Object.assign(Object.create(null), validated), flags });
-        this.session._sendFrame(FRAME_HEADERS, flags, this.id, encodeHeaderBlock(validated, wireRaw));
+        const respPadStrategy = this.session ? this.session._paddingStrategy : 0;
+        const respHdrBlock = respPadStrategy === HTTP2_CONSTANTS.PADDING_STRATEGY_ALIGNED
+          ? encodeHpackHeaderBlock(validated)
+          : encodeHeaderBlock(validated, wireRaw);
+        this.session._sendFrame(FRAME_HEADERS, flags, this.id, respHdrBlock, respPadStrategy);
         if (endStream) {
           this._endRequested = true;
           this._sentEndData = true;
@@ -32326,7 +32472,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           this.remoteWindowSize -= takeTotal;
           this.session.remoteWindowSize -= takeTotal;
           this._bytesWritten += takeTotal;
-          this.session._sendFrame(FRAME_DATA, isFinal ? FLAG_END_STREAM : 0, this.id, slice);
+          const streamPadStrategy = this._paddingStrategy !== undefined ? this._paddingStrategy : (this.session ? this.session._paddingStrategy : 0);
+          this.session._sendFrame(FRAME_DATA, isFinal ? FLAG_END_STREAM : 0, this.id, slice, streamPadStrategy);
           if (doneCbs.length > 0) {
             queueMicrotask(() => { for (let ci = 0; ci < doneCbs.length; ci++) doneCbs[ci](); });
           }
@@ -32677,6 +32824,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._strictFieldWhitespaceValidation = opts.strictFieldWhitespaceValidation !== false;
         this._maxSendHeaderBlockLength = typeof opts.maxSendHeaderBlockLength === 'number' && opts.maxSendHeaderBlockLength >= 0 ? opts.maxSendHeaderBlockLength : Infinity;
         this._maxOutstandingPings = typeof opts.maxOutstandingPings === 'number' && opts.maxOutstandingPings >= 0 ? opts.maxOutstandingPings : 10;
+        this._paddingStrategy = typeof opts.paddingStrategy === 'number' ? opts.paddingStrategy : 0;
+        this._remoteSettingsReceived = false;
+        this._pendingRemoteSettingsQueue = null;
+        this._partialData = null;
         this.remoteSettings = getDefaultSettings();
         if (this._remoteCustomSettings) this.remoteSettings.customSettings = {};
         if (opts.settings && opts.settings.customSettings && typeof opts.settings.customSettings === 'object') {
@@ -32845,10 +32996,57 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         this.emit('error', err);
       }
-      _sendFrame(type, flags, streamId, payload) {
+      _failSession(errCode, errName) {
+        if (this.destroyed) return;
+        try { this.goaway(errCode); } catch {}
+        const err = nodeErr('ERR_HTTP2_SESSION_ERROR', `Session closed with error code ${errName}`);
+        this.destroy(err, errCode);
+      }
+      _sendFrame(type, flags, streamId, payload, paddingStrategy) {
         if (this.destroyed) return;
         this._framesSent++;
-        this._rawWrite(encodeH2Frame(type, flags, streamId, payload));
+        const padStrat = paddingStrategy !== undefined ? paddingStrategy : this._paddingStrategy;
+        const body = payload ? (Buffer.isBuffer(payload) ? payload : Buffer.from(payload)) : Buffer.alloc(0);
+        if (padStrat === HTTP2_CONSTANTS.PADDING_STRATEGY_ALIGNED && (type === FRAME_HEADERS || (type === FRAME_DATA && body.length > 0))) {
+          if ((9 + body.length) % 8 !== 0) {
+            const padLen = (8 - ((9 + 1 + body.length) % 8)) % 8;
+            const totalPayloadLen = 1 + body.length + padLen;
+            const header = Buffer.alloc(9);
+            header[0] = (totalPayloadLen >> 16) & 0xff;
+            header[1] = (totalPayloadLen >> 8) & 0xff;
+            header[2] = totalPayloadLen & 0xff;
+            header[3] = type & 0xff;
+            header[4] = (flags | 0x08) & 0xff;
+            header.writeUInt32BE(streamId & 0x7fffffff, 5);
+            if (type === FRAME_DATA) {
+              this._rawWrite(header);
+              this._rawWrite(Buffer.from([padLen]));
+              this._rawWrite(body);
+              if (padLen > 0) this._rawWrite(Buffer.alloc(padLen));
+            } else {
+              this._rawWrite(padLen > 0
+                ? Buffer.concat([header, Buffer.from([padLen]), body, Buffer.alloc(padLen)])
+                : Buffer.concat([header, Buffer.from([0]), body]));
+            }
+            return;
+          }
+        } else if (padStrat === HTTP2_CONSTANTS.PADDING_STRATEGY_MAX && type === FRAME_DATA && body.length > 0) {
+          const maxFrame = (this.remoteSettings && this.remoteSettings.maxFrameSize) || 16384;
+          const padLen = Math.min(255, Math.max(0, maxFrame - body.length - 1));
+          if (padLen > 0) {
+            const totalPayloadLen = 1 + body.length + padLen;
+            const header = Buffer.alloc(9);
+            header[0] = (totalPayloadLen >> 16) & 0xff;
+            header[1] = (totalPayloadLen >> 8) & 0xff;
+            header[2] = totalPayloadLen & 0xff;
+            header[3] = type & 0xff;
+            header[4] = (flags | 0x08) & 0xff;
+            header.writeUInt32BE(streamId & 0x7fffffff, 5);
+            this._rawWrite(Buffer.concat([header, Buffer.from([padLen]), body, Buffer.alloc(padLen)]));
+            return;
+          }
+        }
+        this._rawWrite(encodeH2Frame(type, flags, streamId, body));
       }
       _sendWindowUpdate(streamId, increment) {
         if (increment <= 0) return;
@@ -32883,10 +33081,83 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         this._processingFrames = true;
         try {
+          const drainPartialData = () => {
+            while (!this.destroyed && this._partialData) {
+              const pd = this._partialData;
+              if (pd.needPadByte) {
+                if (this._rxBuf.length < 1) return false;
+                const padLen = this._rxBuf[0];
+                this._rxBuf = this._rxBuf.subarray(1);
+                pd.totalRemaining -= 1;
+                if (padLen > pd.totalRemaining) {
+                  this._partialData = null;
+                  this._failSession(HTTP2_CONSTANTS.NGHTTP2_PROTOCOL_ERROR, 'NGHTTP2_PROTOCOL_ERROR');
+                  return false;
+                }
+                pd.dataRemaining = pd.totalRemaining - padLen;
+                pd.padRemaining = padLen;
+                pd.needPadByte = false;
+              }
+              if (pd.dataRemaining > 0) {
+                if (this._rxBuf.length === 0) return false;
+                const take = Math.min(pd.dataRemaining, this._rxBuf.length);
+                const dataSlice = this._rxBuf.subarray(0, take);
+                this._rxBuf = this._rxBuf.subarray(take);
+                pd.dataRemaining -= take;
+                pd.totalRemaining -= take;
+                const endNow = pd.isEnd && pd.dataRemaining === 0 && pd.padRemaining === 0;
+                if (endNow) pd.endDelivered = true;
+                const stream = this._streams.get(pd.streamId);
+                if (stream) stream._onRemoteData(dataSlice, endNow);
+                if (this.destroyed) return false;
+              }
+              if (pd.dataRemaining === 0 && pd.padRemaining > 0) {
+                if (this._rxBuf.length === 0) return false;
+                const skip = Math.min(pd.padRemaining, this._rxBuf.length);
+                this._rxBuf = this._rxBuf.subarray(skip);
+                pd.padRemaining -= skip;
+                pd.totalRemaining -= skip;
+              }
+              if (pd.dataRemaining === 0 && pd.padRemaining === 0) {
+                this._partialData = null;
+                this._framesReceived++;
+                if (pd.isEnd && !pd.endDelivered) {
+                  const stream = this._streams.get(pd.streamId);
+                  if (stream) stream._onRemoteData(Buffer.alloc(0), true);
+                }
+              }
+            }
+            return !this.destroyed;
+          };
+          if (this._partialData && !drainPartialData()) return;
           while (!this.destroyed && this._rxBuf.length >= 9) {
-            const len = (this._rxBuf[0] << 16) | (this._rxBuf[1] << 8) | this._rxBuf[2];
+            const len = (this._rxBuf[0] << 16) | (this._rxBuf[1] << 8) | (this._rxBuf[2]);
             const maxRxFrame = (this.localSettings && this.localSettings.maxFrameSize) || 16384;
+            const type = this._rxBuf[3];
+            const flags = this._rxBuf[4];
+            const streamId = this._rxBuf.readUInt32BE(5) & 0x7fffffff;
             if (this._rxBuf.length < 9 + len) {
+              if (type === FRAME_DATA && len <= maxRxFrame && this._rxBuf.length > 9) {
+                const isPadded = Boolean(flags & 0x08);
+                if (isPadded && len === 0) {
+                  this._rxBuf = this._rxBuf.subarray(9);
+                  this._failSession(HTTP2_CONSTANTS.NGHTTP2_FRAME_SIZE_ERROR, 'NGHTTP2_FRAME_SIZE_ERROR');
+                  return;
+                }
+                this._rxBuf = this._rxBuf.subarray(9);
+                this._partialData = {
+                  streamId,
+                  flags,
+                  isEnd: Boolean(flags & FLAG_END_STREAM),
+                  totalRemaining: len,
+                  dataRemaining: isPadded ? 0 : len,
+                  padRemaining: 0,
+                  needPadByte: isPadded,
+                  endDelivered: false,
+                };
+                if (!drainPartialData()) return;
+                continue;
+              }
               if (len > maxRxFrame && this._rxBuf.length === 9 && !this._oversizedFrameTimer) {
                 this._oversizedFrameTimer = setTimeout(() => {
                   this._oversizedFrameTimer = null;
@@ -32903,9 +33174,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               break;
             }
             if (this._oversizedFrameTimer) { clearTimeout(this._oversizedFrameTimer); this._oversizedFrameTimer = null; }
-            const type = this._rxBuf[3];
-            const flags = this._rxBuf[4];
-            const streamId = this._rxBuf.readUInt32BE(5) & 0x7fffffff;
             const payload = this._rxBuf.subarray(9, 9 + len);
             this._rxBuf = this._rxBuf.subarray(9 + len);
             this._framesReceived++;
@@ -32963,6 +33231,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             }
           }
           this._sendFrame(FRAME_SETTINGS, FLAG_ACK, 0, Buffer.alloc(0));
+          this._remoteSettingsReceived = true;
+          if (Array.isArray(this._pendingRemoteSettingsQueue) && this._pendingRemoteSettingsQueue.length > 0) {
+            const queued = this._pendingRemoteSettingsQueue.splice(0);
+            this._pendingRemoteSettingsQueue = null;
+            for (let qi = 0; qi < queued.length; qi++) {
+              if (!this.destroyed) queued[qi]();
+            }
+          }
           this.emit('remoteSettings', this.remoteSettings);
           if (!this._connectedEmitted) {
             this._connectedEmitted = true;
@@ -33029,16 +33305,25 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           let hdrPayload = payload;
           let padLen = 0;
           if (flags & 0x08) {
-            if (hdrPayload.length < 1) { this.goaway(HTTP2_CONSTANTS.NGHTTP2_PROTOCOL_ERROR); return; }
+            if (hdrPayload.length < 1) {
+              this._failSession(HTTP2_CONSTANTS.NGHTTP2_FRAME_SIZE_ERROR, 'NGHTTP2_FRAME_SIZE_ERROR');
+              return;
+            }
             padLen = hdrPayload[0];
             hdrPayload = hdrPayload.subarray(1);
           }
           if (flags & 0x20) {
-            if (hdrPayload.length < 5) { this.goaway(HTTP2_CONSTANTS.NGHTTP2_PROTOCOL_ERROR); return; }
+            if (hdrPayload.length < 5) {
+              this._failSession(HTTP2_CONSTANTS.NGHTTP2_FRAME_SIZE_ERROR, 'NGHTTP2_FRAME_SIZE_ERROR');
+              return;
+            }
             hdrPayload = hdrPayload.subarray(5);
           }
           if (padLen > 0) {
-            if (padLen > hdrPayload.length) { this.goaway(HTTP2_CONSTANTS.NGHTTP2_PROTOCOL_ERROR); return; }
+            if (padLen > hdrPayload.length) {
+              this._failSession(HTTP2_CONSTANTS.NGHTTP2_PROTOCOL_ERROR, 'NGHTTP2_PROTOCOL_ERROR');
+              return;
+            }
             hdrPayload = hdrPayload.subarray(0, hdrPayload.length - padLen);
           }
           let headers;
@@ -33224,7 +33509,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         if (type === FRAME_DATA) {
           const isEnd = Boolean(flags & FLAG_END_STREAM);
-          if (payload.length === 0 && !isEnd) {
+          let dataPayload = payload;
+          if (flags & 0x08) {
+            if (dataPayload.length < 1) {
+              this._failSession(HTTP2_CONSTANTS.NGHTTP2_FRAME_SIZE_ERROR, 'NGHTTP2_FRAME_SIZE_ERROR');
+              return;
+            }
+            const padLen = dataPayload[0];
+            if (padLen > dataPayload.length - 1) {
+              this._failSession(HTTP2_CONSTANTS.NGHTTP2_PROTOCOL_ERROR, 'NGHTTP2_PROTOCOL_ERROR');
+              return;
+            }
+            dataPayload = dataPayload.subarray(1, dataPayload.length - padLen);
+          }
+          if (dataPayload.length === 0 && !isEnd) {
             this._invalidFrames++;
             if (this._invalidFrames > this._maxSessionInvalidFrames) {
               const tooManyErr = nodeErr('ERR_HTTP2_TOO_MANY_INVALID_FRAMES', 'Too many invalid HTTP/2 frames');
@@ -33240,7 +33538,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               if (!this.destroyed) this.destroy(tooManyErr);
               return;
             }
-          } else if (payload.length > 0) {
+          } else if (dataPayload.length > 0) {
             this._invalidFrames = 0;
           }
           const stream = this._streams.get(streamId);
@@ -33254,7 +33552,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                 this._debugNative(`HttpStream ${streamId} (${pid}) [Http2Session ${role} (${pid})] reading starting`);
               }
             }
-            stream._onRemoteData(payload, isEnd);
+            stream._onRemoteData(dataPayload, isEnd);
           }
           return;
         }
@@ -33524,7 +33822,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return stream;
         }
         const flags = FLAG_END_HEADERS | (endStream ? FLAG_END_STREAM : 0);
-        const hdrBlock = encodeHeaderBlock(validated, wireRaw);
+        const reqPadStrategy = typeof o.paddingStrategy === 'number' ? o.paddingStrategy : this._paddingStrategy;
+        stream._paddingStrategy = reqPadStrategy;
+        const hdrBlock = reqPadStrategy === HTTP2_CONSTANTS.PADDING_STRATEGY_ALIGNED
+          ? encodeHpackHeaderBlock(validated)
+          : encodeHeaderBlock(validated, wireRaw);
         if (hdrBlock.length > this._maxSendHeaderBlockLength) {
           this._streams.delete(id);
           stream.rstCode = HTTP2_CONSTANTS.NGHTTP2_REFUSED_STREAM;
@@ -33586,7 +33888,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               }
             }
           });
-          this._sendFrame(FRAME_HEADERS, flags, id, hdrBlock);
+          this._sendFrame(FRAME_HEADERS, flags, id, hdrBlock, reqPadStrategy);
           if (stream._pendingWrites.length > 0 || (stream._endRequested && !stream._sentEndData)) {
             if (deferDataFlush) {
               queueMicrotask(() => {
@@ -33638,6 +33940,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           stream._slotReserved = true;
           this._scheduledOutStreams = (this._scheduledOutStreams || 0) + 1;
           queueMicrotask(sendHeadersNow);
+        } else if (reqPadStrategy === HTTP2_CONSTANTS.PADDING_STRATEGY_ALIGNED && !this._remoteSettingsReceived) {
+          if (!this._pendingRemoteSettingsQueue) this._pendingRemoteSettingsQueue = [];
+          let fired = false;
+          const runOnce = () => {
+            if (fired) return;
+            fired = true;
+            sendHeadersNow();
+          };
+          this._pendingRemoteSettingsQueue.push(runOnce);
+          if (typeof setImmediate === 'function') setImmediate(runOnce);
+          else queueMicrotask(runOnce);
         } else {
           sendHeadersNow();
         }
