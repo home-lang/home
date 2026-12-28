@@ -59,6 +59,7 @@ pub const CompileError = error{
     TooManyArguments,
     FrameTooLarge,
     InvalidOffset,
+    BranchOutOfRange,
     FileSystemAccessDenied,
 } || std.mem.Allocator.Error;
 

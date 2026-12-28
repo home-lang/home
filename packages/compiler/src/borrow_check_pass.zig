@@ -468,8 +468,8 @@ pub const BorrowCheckPass = struct {
                     defer arm_snap.deinit();
                     var ait = arm_snap.states.iterator();
                     while (ait.next()) |e| {
-                        if (e.value_ptr.* == .Moved) {
-                            if (merged.states.getPtr(e.key_ptr.*)) |mp| mp.* = .Moved;
+                        if (e.value_ptr.state == .Moved) {
+                            if (merged.states.getPtr(e.key_ptr.*)) |mp| mp.state = .Moved;
                         }
                     }
                 }
@@ -493,8 +493,8 @@ pub const BorrowCheckPass = struct {
                     defer case_snap.deinit();
                     var cit = case_snap.states.iterator();
                     while (cit.next()) |e| {
-                        if (e.value_ptr.* == .Moved) {
-                            if (merged.states.getPtr(e.key_ptr.*)) |mp| mp.* = .Moved;
+                        if (e.value_ptr.state == .Moved) {
+                            if (merged.states.getPtr(e.key_ptr.*)) |mp| mp.state = .Moved;
                         }
                     }
                 }

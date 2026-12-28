@@ -1893,10 +1893,10 @@ pub const X64SsaBackend = struct {
         // overwrites `xmm0..xmm7`. Exclude `.rax` from staging so the GPR parallel-move
         // cycle breaker (`.rax`) never clobbers a staged argument.
         var live_gpr_mask: u16 = 0;
-        for (gpr_moves[0..n_gpr_moves]) |m| live_gpr_mask |= (@as(u16, 1) << @as(u4, @intFromEnum(m.src)));
+        for (gpr_moves[0..n_gpr_moves]) |m| live_gpr_mask |= (@as(u16, 1) << @as(u4, @intCast(@intFromEnum(m.src))));
         for (deferred[0..n_deferred]) |d| {
             if (d.av != ir.NONE_VAL and plan.locs[d.av] == .reg) {
-                live_gpr_mask |= (@as(u16, 1) << @as(u4, @intFromEnum(plan.locs[d.av].reg)));
+                live_gpr_mask |= (@as(u16, 1) << @as(u4, @intCast(@intFromEnum(plan.locs[d.av].reg))));
             }
         }
         const sysv_stage_gprs = [_]x64.Register{ .r10, .r11, .rdi, .rsi, .rdx, .rcx, .r8, .r9 };
@@ -1907,11 +1907,11 @@ pub const X64SsaBackend = struct {
         for (deferred[0..n_deferred], 0..) |*d, di| {
             if (d.av != ir.NONE_VAL and !d.is_fp and plan.locs[d.av] == .xmm_reg) {
                 var stage_r: ?x64.Register = null;
-                if (d.dst_gpr != .rax and (live_gpr_mask & (@as(u16, 1) << @as(u4, @intFromEnum(d.dst_gpr)))) == 0) {
+                if (d.dst_gpr != .rax and (live_gpr_mask & (@as(u16, 1) << @as(u4, @intCast(@intFromEnum(d.dst_gpr))))) == 0) {
                     stage_r = d.dst_gpr;
                 } else {
                     for (stage_gprs) |cand| {
-                        if ((live_gpr_mask & (@as(u16, 1) << @as(u4, @intFromEnum(cand)))) == 0) {
+                        if ((live_gpr_mask & (@as(u16, 1) << @as(u4, @intCast(@intFromEnum(cand))))) == 0) {
                             stage_r = cand;
                             break;
                         }
@@ -1920,7 +1920,7 @@ pub const X64SsaBackend = struct {
                 if (stage_r) |target_r| {
                     const loaded = try self.loadValToReg(plan, d.av, target_r);
                     if (loaded != target_r) try self.asm_buf.movRegReg(target_r, loaded);
-                    live_gpr_mask |= (@as(u16, 1) << @as(u4, @intFromEnum(target_r)));
+                    live_gpr_mask |= (@as(u16, 1) << @as(u4, @intCast(@intFromEnum(target_r))));
                     if (target_r != d.dst_gpr) {
                         gpr_moves[n_gpr_moves] = .{ .dst = d.dst_gpr, .src = target_r, .done = false };
                         n_gpr_moves += 1;

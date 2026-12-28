@@ -184,14 +184,14 @@ pub const OwnershipTracker = struct {
         return .{ .states = states, .allocator = self.allocator };
     }
 
-    pub fn restoreStates(self: *OwnershipTracker, snap: *const StateSnapshot) !void {
+    pub fn restoreStates(self: *OwnershipTracker, snap: *const StateSnapshot) void {
         var it = self.variables.iterator();
         while (it.next()) |entry| {
             if (snap.states.get(entry.key_ptr.*)) |saved| {
                 entry.value_ptr.state = saved.state;
                 entry.value_ptr.location = saved.location;
                 entry.value_ptr.borrows.clearRetainingCapacity();
-                try entry.value_ptr.borrows.appendSlice(self.allocator, saved.borrows.items);
+                entry.value_ptr.borrows.appendSlice(self.allocator, saved.borrows.items) catch {};
             }
         }
     }
@@ -208,7 +208,7 @@ pub const OwnershipTracker = struct {
     /// Conservatively join another branch's ownership & borrow state into `self`
     /// using the full lattice (`Owned < Borrowed < MutBorrowed < Moved`) and
     /// merging active `BorrowRecord`s from both branches.
-    pub fn joinMovedFrom(self: *OwnershipTracker, other: *const StateSnapshot) !void {
+    pub fn joinMovedFrom(self: *OwnershipTracker, other: *const StateSnapshot) void {
         var it = self.variables.iterator();
         while (it.next()) |entry| {
             if (other.states.get(entry.key_ptr.*)) |saved| {
@@ -231,7 +231,7 @@ pub const OwnershipTracker = struct {
                         }
                     }
                     if (!exists) {
-                        try entry.value_ptr.borrows.append(self.allocator, sb);
+                        entry.value_ptr.borrows.append(self.allocator, sb) catch {};
                     }
                 }
             }
@@ -575,44 +575,6 @@ pub const OwnershipTracker = struct {
                 try self.recordError(msg, loc);
                 return error.UseAfterMove;
             },
-        }
-    }
-
-    pub const StateSnapshot = struct {
-        states: std.StringHashMap(OwnershipState),
-
-        pub fn deinit(self: *StateSnapshot) void {
-            self.states.deinit();
-        }
-    };
-
-    pub fn snapshotStates(self: *const OwnershipTracker) !StateSnapshot {
-        var states = std.StringHashMap(OwnershipState).init(self.allocator);
-        errdefer states.deinit();
-        var it = self.variables.iterator();
-        while (it.next()) |entry| {
-            try states.put(entry.key_ptr.*, entry.value_ptr.state);
-        }
-        return .{ .states = states };
-    }
-
-    pub fn restoreStates(self: *OwnershipTracker, snapshot: *const StateSnapshot) void {
-        var it = snapshot.states.iterator();
-        while (it.next()) |entry| {
-            if (self.variables.getPtr(entry.key_ptr.*)) |info| {
-                info.state = entry.value_ptr.*;
-            }
-        }
-    }
-
-    pub fn joinMovedFrom(self: *OwnershipTracker, other: *const StateSnapshot) void {
-        var it = other.states.iterator();
-        while (it.next()) |entry| {
-            if (entry.value_ptr.* == .Moved) {
-                if (self.variables.getPtr(entry.key_ptr.*)) |info| {
-                    info.state = .Moved;
-                }
-            }
         }
     }
 
