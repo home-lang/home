@@ -5246,26 +5246,60 @@
       const origResume = stdinStream.resume.bind(stdinStream);
       const origPause = stdinStream.pause.bind(stdinStream);
       const origGetReader = stdinStream.getReader.bind(stdinStream);
+      stdinStream.readableFlowing = null;
+      stdinStream._resumeScheduled = false;
       stdinStream.on = function (ev, fn) {
         const res = origOn(ev, fn);
-        if (ev === 'data' || ev === 'readable') activateStdin();
+        if (ev === 'data') {
+          if (stdinStream.readableFlowing !== false) stdinStream.resume();
+          else activateStdin();
+        } else if (ev === 'readable') {
+          activateStdin();
+        }
         return res;
       };
       stdinStream.once = function (ev, fn) {
         const res = origOnce(ev, fn);
-        if (ev === 'data' || ev === 'readable') activateStdin();
+        if (ev === 'data') {
+          if (stdinStream.readableFlowing !== false) stdinStream.resume();
+          else activateStdin();
+        } else if (ev === 'readable') {
+          activateStdin();
+        }
         return res;
       };
       stdinStream.addListener = function (ev, fn) {
         const res = origAddListener(ev, fn);
-        if (ev === 'data' || ev === 'readable') activateStdin();
+        if (ev === 'data') {
+          if (stdinStream.readableFlowing !== false) stdinStream.resume();
+          else activateStdin();
+        } else if (ev === 'readable') {
+          activateStdin();
+        }
         return res;
       };
       stdinStream.resume = function () {
+        if (stdinStream.readableFlowing !== true) {
+          stdinStream.readableFlowing = true;
+          if (!stdinStream._resumeScheduled) {
+            stdinStream._resumeScheduled = true;
+            const emitResume = () => {
+              stdinStream._resumeScheduled = false;
+              stdinStream.emit('resume');
+            };
+            if (globalThis.process && typeof globalThis.process.nextTick === 'function') {
+              globalThis.process.nextTick(emitResume);
+            } else {
+              queueMicrotask(emitResume);
+            }
+          }
+        }
         activateStdin();
         return origResume();
       };
       stdinStream.pause = function () {
+        const shouldEmitPause = stdinStream.readableFlowing !== false;
+        stdinStream.readableFlowing = false;
         const res = origPause();
         if (stdinStream._fd === 0 && typeof unregisterPipeFdNative === 'function') {
           unregisterPipeFdNative(0);
@@ -5274,6 +5308,7 @@
         if (idx >= 0) activePipes.splice(idx, 1);
         stdinStream._started = false;
         stdinStream._fd = -1;
+        if (shouldEmitPause) stdinStream.emit('pause');
         return res;
       };
       stdinStream.getReader = function () {

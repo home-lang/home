@@ -242,11 +242,20 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       const pending = writer.queue.splice(0);
       for (const item of pending) {
         writer.length -= item.length;
-        if (item.callback)
-          deferCallback(item.callback, failure || error('ERR_STREAM_DESTROYED', 'Stream was destroyed'));
+      }
+      if (isTestMode && writer.writing && pending.length > 0) {
+        if (!writer.destroyPending) writer.destroyPending = [];
+        for (const item of pending) {
+          if (item.callback) writer.destroyPending.push(item.callback);
+        }
+      } else {
+        for (const item of pending) {
+          if (item.callback)
+            deferCallback(item.callback, failure || error('ERR_STREAM_DESTROYED', 'Cannot call write after a stream was destroyed'));
+        }
       }
       for (const cb of writer.endCallbacks.splice(0))
-        deferCallback(cb, failure || error('ERR_STREAM_DESTROYED', 'Stream was destroyed'));
+        deferCallback(cb, failure || error('ERR_STREAM_DESTROYED', 'Cannot call end after a stream was destroyed'));
     }
     let called = false;
     const stream = this;
@@ -1328,31 +1337,49 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       if (isTestMode && inCall) {
           syncDone = true;
           const callback = item.callback;
-          if (!callback && !failure && !(state.needDrain && state.length === 0 && !state.ending)) {
-            // Let the outer pumpWrite loop continue or finish after _write returns
-            // so synchronous cb() never re-enters _write before it unwinds.
+          if (!failure) {
+            if (!state.afterWriteTickInfo) {
+              const info = { callbacks: [] };
+              if (callback) info.callbacks.push(callback);
+              state.afterWriteTickInfo = info;
+              state.pendingCallbacks++;
+              tick(function afterWriteTick() {
+                state.afterWriteTickInfo = null;
+                state.pendingCallbacks--;
+                let shouldDrain = false;
+                if (!life(stream).destroyed && state.needDrain && state.length === 0 && !state.ending) {
+                  state.needDrain = false;
+                  shouldDrain = true;
+                }
+                for (let i = 0; i < info.callbacks.length; i++) {
+                  info.callbacks[i](undefined);
+                }
+                if (state.destroyPending && state.destroyPending.length > 0) {
+                  const destroyErr = life(stream).error || error('ERR_STREAM_DESTROYED', 'Cannot call write after a stream was destroyed');
+                  for (const dcb of state.destroyPending.splice(0)) dcb(destroyErr);
+                }
+                if (life(stream).destroyed)
+                  return;
+                if (shouldDrain) {
+                  stream.emit('drain');
+                }
+                pumpWrite(stream);
+                finishWritable(stream);
+              });
+            } else if (callback) {
+              state.afterWriteTickInfo.callbacks.push(callback);
+            }
           } else {
             state.pendingCallbacks++;
             tick(function() {
               state.pendingCallbacks--;
-              let shouldDrain = false;
-              if (!failure && !life(stream).destroyed && state.needDrain && state.length === 0 && !state.ending) {
-                state.needDrain = false;
-                shouldDrain = true;
-              }
               if (callback)
-                callback(failure || undefined);
-              if (failure) {
-                stream.destroy(failure);
-                return;
+                callback(failure);
+              if (state.destroyPending && state.destroyPending.length > 0) {
+                const destroyErr = life(stream).error || failure;
+                for (const dcb of state.destroyPending.splice(0)) dcb(destroyErr);
               }
-              if (life(stream).destroyed)
-                return;
-              if (shouldDrain) {
-                stream.emit('drain');
-              }
-              pumpWrite(stream);
-              finishWritable(stream);
+              stream.destroy(failure);
             });
           }
         } else if (isTestMode) {
@@ -1364,6 +1391,10 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
           const callback = item.callback;
           if (callback)
             callback(failure || undefined);
+          if (state.destroyPending && state.destroyPending.length > 0) {
+            const destroyErr = life(stream).error || failure || error('ERR_STREAM_DESTROYED', 'Cannot call write after a stream was destroyed');
+            for (const dcb of state.destroyPending.splice(0)) dcb(destroyErr);
+          }
           if (failure) {
             stream.destroy(failure);
             return;

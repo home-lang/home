@@ -21472,10 +21472,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         let done = false;
         let timer = null;
         let sock = null;
+        let tcpSock = null;
         const cleanup = () => {
           this._pending.delete(onCancel);
           if (timer !== null) { clearTimeout(timer); timer = null; }
           if (sock) { try { sock.close(); } catch {} sock = null; }
+          if (tcpSock) { try { tcpSock.destroy(); } catch {} tcpSock = null; }
         };
         const onCancel = () => {
           if (done) return;
@@ -21498,10 +21500,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             sock = builtins.dgram.createSocket(isV6 ? 'udp6' : 'udp4');
             const queryDomain = syscall === 'getHostByAddr' ? ipToArpaDomain(hostname) : hostname;
             const { id, packet } = encodeDnsQuery(queryDomain, rrtype);
-            sock.on('message', (msg) => {
-              if (done) return;
-              const decoded = decodeDnsResponse(msg, id, rrtype, includeTtl);
-              if (!decoded) return;
+            const finishDecoded = (decoded) => {
+              if (done || !decoded) return;
               done = true;
               cleanup();
               if (decoded.badResp) {
@@ -21513,6 +21513,47 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               } else {
                 cb(null, decoded.value);
               }
+            };
+            sock.on('message', (msg) => {
+              if (done) return;
+              const bufMsg = Buffer.isBuffer(msg) ? msg : Buffer.from(msg);
+              const isTruncated = bufMsg.length >= 12 && ((bufMsg[2] & 0x02) !== 0) && bufMsg.readUInt16BE(0) === id;
+              if (isTruncated && builtins.net && typeof builtins.net.createConnection === 'function') {
+                if (sock) { try { sock.close(); } catch {} sock = null; }
+                let tcpBuf = Buffer.alloc(0);
+                tcpSock = builtins.net.createConnection({ host, port });
+                tcpSock.on('connect', () => {
+                  if (done || !tcpSock) return;
+                  const framed = Buffer.alloc(2 + packet.length);
+                  framed.writeUInt16BE(packet.length, 0);
+                  packet.copy(framed, 2);
+                  tcpSock.write(framed);
+                });
+                tcpSock.on('data', (chunk) => {
+                  if (done) return;
+                  const c = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+                  tcpBuf = tcpBuf.length === 0 ? c : Buffer.concat([tcpBuf, c]);
+                  if (tcpBuf.length >= 2) {
+                    const expectedLen = tcpBuf.readUInt16BE(0);
+                    if (tcpBuf.length >= 2 + expectedLen) {
+                      const respPayload = tcpBuf.subarray(2, 2 + expectedLen);
+                      finishDecoded(decodeDnsResponse(respPayload, id, rrtype, includeTtl));
+                    }
+                  }
+                });
+                tcpSock.on('error', () => {
+                  if (done) return;
+                  done = true;
+                  cleanup();
+                  const e = new Error(`${syscall} ECONNREFUSED ${hostname}`);
+                  e.code = 'ECONNREFUSED';
+                  e.syscall = syscall;
+                  e.hostname = hostname;
+                  cb(e);
+                });
+                return;
+              }
+              finishDecoded(decodeDnsResponse(bufMsg, id, rrtype, includeTtl));
             });
             sock.send(packet, port, host, () => {});
             const ms = this._timeout >= 0 ? Math.max(this._timeout, 15) : 5000;
