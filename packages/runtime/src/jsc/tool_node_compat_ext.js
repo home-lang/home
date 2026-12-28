@@ -13059,10 +13059,67 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (!(this instanceof WrappedReadableStream)) {
         throw new TypeError("Class constructor ReadableStream cannot be invoked without 'new'");
       }
+      const ALS = builtins.async_hooks && builtins.async_hooks.AsyncLocalStorage;
+      const bindAls = (fn, selfObj) => {
+        if (typeof fn !== 'function') return fn;
+        if (ALS && typeof ALS.bind === 'function') {
+          const bound = ALS.bind(fn);
+          return function(...a) { return bound.apply(selfObj, a); };
+        }
+        return fn.bind(selfObj);
+      };
+      if (underlyingSource && typeof underlyingSource === 'object' && underlyingSource.type === 'direct') {
+        const directStart = bindAls(underlyingSource.start, underlyingSource);
+        const directPull = bindAls(underlyingSource.pull, underlyingSource);
+        const directCancel = bindAls(underlyingSource.cancel, underlyingSource);
+        let directCtrl = null;
+        let closed = false;
+        const makeDirectCtrl = (c) => ({
+          write(chunk) {
+            if (closed) return 0;
+            const u8 = typeof chunk === 'string'
+              ? Buffer.from(chunk, 'utf8')
+              : (ArrayBuffer.isView(chunk) ? new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength) : Buffer.from(String(chunk), 'utf8'));
+            c.enqueue(u8);
+            return u8.byteLength;
+          },
+          flush() { return 0; },
+          end(chunk) {
+            if (chunk !== undefined) this.write(chunk);
+            if (!closed) { closed = true; try { c.close(); } catch {} }
+            return 0;
+          },
+          close() {
+            if (!closed) { closed = true; try { c.close(); } catch {} }
+          },
+          error(err) {
+            closed = true;
+            try { c.error(err); } catch {}
+          },
+        });
+        const directSource = {
+          start(c) {
+            directCtrl = makeDirectCtrl(c);
+            if (typeof directStart === 'function') return directStart(directCtrl);
+          },
+          pull(c) {
+            if (!directCtrl) directCtrl = makeDirectCtrl(c);
+            if (typeof directPull === 'function') return directPull(directCtrl);
+          },
+          cancel(reason) {
+            closed = true;
+            if (typeof directCancel === 'function') return directCancel(reason);
+          },
+        };
+        return arguments.length <= 1 ? new NativeRS(directSource) : new NativeRS(directSource, strategy);
+      }
       if (underlyingSource && typeof underlyingSource === 'object' && underlyingSource.type === 'bytes') {
         if (strategy && typeof strategy === 'object' && strategy.size !== undefined) {
           throw new RangeError('A byte stream queuing strategy cannot have a size() function');
         }
+        const byteStart = bindAls(underlyingSource.start, underlyingSource);
+        const bytePull = bindAls(underlyingSource.pull, underlyingSource);
+        const byteCancel = bindAls(underlyingSource.cancel, underlyingSource);
         const byobState = {
           currentRequest: null,
           closed: false,
@@ -13081,8 +13138,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const rs = new NativeRS({
           start(c) {
             byteCtrl = new ReadableByteStreamController(c, byobState);
-            if (typeof underlyingSource.start === 'function') {
-              const res = underlyingSource.start(byteCtrl);
+            if (typeof byteStart === 'function') {
+              const res = byteStart(byteCtrl);
               byobState.startPromise = Promise.resolve(res);
               return res;
             }
@@ -13112,8 +13169,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                     },
                   );
                 }
-                if (typeof underlyingSource.pull === 'function') {
-                  await underlyingSource.pull(byteCtrl);
+                if (typeof bytePull === 'function') {
+                  await bytePull(byteCtrl);
                 }
               };
               const next = byobState.pullChain.then(exec, exec);
@@ -13128,12 +13185,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           },
           cancel(reason) {
             byobState.closed = true;
-            if (typeof underlyingSource.cancel === 'function') return underlyingSource.cancel(reason);
+            if (typeof byteCancel === 'function') return byteCancel(reason);
           },
         }, innerStrategy);
         rs[kIsByteStream] = true;
         rs[kByobStateSym] = byobState;
         return rs;
+      }
+      if (underlyingSource && typeof underlyingSource === 'object' && ALS && typeof ALS.bind === 'function' &&
+          (typeof underlyingSource.start === 'function' || typeof underlyingSource.pull === 'function' || typeof underlyingSource.cancel === 'function')) {
+        const wrappedSource = Object.assign({}, underlyingSource);
+        if (typeof underlyingSource.start === 'function') wrappedSource.start = bindAls(underlyingSource.start, underlyingSource);
+        if (typeof underlyingSource.pull === 'function') wrappedSource.pull = bindAls(underlyingSource.pull, underlyingSource);
+        if (typeof underlyingSource.cancel === 'function') wrappedSource.cancel = bindAls(underlyingSource.cancel, underlyingSource);
+        return arguments.length === 1 ? new NativeRS(wrappedSource) : new NativeRS(wrappedSource, strategy);
       }
       return arguments.length === 0 ? new NativeRS() : (arguments.length === 1 ? new NativeRS(underlyingSource) : new NativeRS(underlyingSource, strategy));
     }
