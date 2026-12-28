@@ -7,11 +7,11 @@ const api = @import("extern_fns.zig");
 const types = @import("opaques.zig");
 extern "c" fn futimens(fd: c_int, times: *const [2]std.c.timespec) c_int;
 const io = std.Io.Threaded.global_single_threaded.io();
-const tool_file_max = 8 * 1024 * 1024;
+const tool_file_max = 128 * 1024 * 1024;
 
 fn readToolFile(dir: std.Io.Dir, path: []const u8, allocator: std.mem.Allocator) ![]u8 {
     // Dir.readFileAlloc uses an exclusive limit, unlike Reader.allocRemaining.
-    // Reserve the EOF probe so an exactly 8 MiB file remains valid.
+    // Reserve the EOF probe so an exactly `tool_file_max` file remains valid.
     return dir.readFileAlloc(io, path, allocator, .limited(tool_file_max + 1));
 }
 
@@ -286,14 +286,23 @@ const OwnedWatches = struct {
     entries: std.AutoHashMapUnmanaged(u32, WatchHandle) = .empty,
     next_id: u32 = 1,
 
+    fn closeHandle(h: WatchHandle) void {
+        if (comptime builtin.os.tag == .linux) {
+            if (h.kq >= 0 and h.fd >= 0) {
+                _ = std.os.linux.inotify_rm_watch(h.kq, h.fd);
+            }
+            if (h.kq >= 0) _ = std.c.close(h.kq);
+        } else {
+            if (h.fd >= 0) _ = std.c.close(h.fd);
+            if (h.kq >= 0) _ = std.c.close(h.kq);
+        }
+    }
+
     fn adopt(self: *OwnedWatches, h: WatchHandle) !u32 {
         const id = self.next_id;
         self.next_id +%= 1;
         if (self.next_id == 0) self.next_id = 1;
-        errdefer {
-            if (h.fd >= 0) _ = std.c.close(h.fd);
-            if (h.kq >= 0) _ = std.c.close(h.kq);
-        }
+        errdefer closeHandle(h);
         try self.entries.put(self.allocator, id, h);
         return id;
     }
@@ -304,8 +313,7 @@ const OwnedWatches = struct {
 
     fn close(self: *OwnedWatches, id: u32) bool {
         if (self.entries.fetchRemove(id)) |kv| {
-            if (kv.value.fd >= 0) _ = std.c.close(kv.value.fd);
-            if (kv.value.kq >= 0) _ = std.c.close(kv.value.kq);
+            closeHandle(kv.value);
             return true;
         }
         return false;
@@ -314,8 +322,7 @@ const OwnedWatches = struct {
     fn deinit(self: *OwnedWatches) void {
         var it = self.entries.valueIterator();
         while (it.next()) |h| {
-            if (h.fd >= 0) _ = std.c.close(h.fd);
-            if (h.kq >= 0) _ = std.c.close(h.kq);
+            closeHandle(h.*);
         }
         self.entries.deinit(self.allocator);
     }
@@ -1267,7 +1274,7 @@ fn watchOpen(
     const object = api.JSObjectMake(c, null, null) orelse return api.JSValueMakeNull(c);
     api.JSValueProtect(c, @ptrCast(object));
     defer api.JSValueUnprotect(c, @ptrCast(object));
-    if (comptime builtin.os.tag != .macos) return failure(c, object, error.Unsupported);
+    if (comptime builtin.os.tag != .macos and builtin.os.tag != .linux) return failure(c, object, error.Unsupported);
     const host = active orelse return failure(c, object, error.Unsupported);
     if (host.ctx != c or count < 1 or args[0] == null) return failure(c, object, error.Unsupported);
     const allocator = std.heap.smp_allocator;
@@ -1276,6 +1283,26 @@ fn watchOpen(
     if (std.mem.indexOfScalar(u8, path, 0) != null) return failure(c, object, error.Unsupported);
     const path_z = allocator.dupeSentinel(u8, path, 0) catch return failure(c, object, error.OutOfMemory);
     defer allocator.free(path_z);
+
+    if (comptime builtin.os.tag == .linux) {
+        const IN = std.os.linux.IN;
+        const ifd_rc = std.os.linux.inotify_init1(IN.NONBLOCK | IN.CLOEXEC);
+        const ifd_err = std.os.linux.errno(ifd_rc);
+        if (ifd_err != .SUCCESS) return nativeFailure(c, object, ifd_err, "inotify_init1");
+        const ifd: c_int = @intCast(ifd_rc);
+        const watch_mask: u32 = IN.MODIFY | IN.ATTRIB | IN.MOVED_FROM | IN.MOVED_TO | IN.CREATE | IN.DELETE | IN.DELETE_SELF | IN.MOVE_SELF;
+        const wd_rc = std.os.linux.inotify_add_watch(ifd, path_z.ptr, watch_mask);
+        const wd_err = std.os.linux.errno(wd_rc);
+        if (wd_err != .SUCCESS) {
+            _ = std.c.close(ifd);
+            return nativeFailure(c, object, wd_err, "watch");
+        }
+        const wd: c_int = @intCast(wd_rc);
+        const handle = host.owned_watches.adopt(.{ .kq = ifd, .fd = wd }) catch return failure(c, object, error.OutOfMemory);
+        set(c, object, "handle", api.JSValueMakeNumber(c, @floatFromInt(handle)));
+        return @ptrCast(object);
+    }
+
     const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .EVTONLY = true }, @as(c_uint, 0));
     if (fd < 0) return nativeFailure(c, object, std.posix.errno(fd), "watch");
     const kq = std.c.kqueue();
@@ -1314,12 +1341,32 @@ fn watchPoll(
     exception: api.ExceptionRef,
 ) callconv(.c) ?*types.JSValue {
     const c = ctx orelse return null;
-    if (comptime builtin.os.tag != .macos) return api.JSValueMakeNumber(c, 0);
+    if (comptime builtin.os.tag != .macos and builtin.os.tag != .linux) return api.JSValueMakeNumber(c, 0);
     const host = active orelse return api.JSValueMakeNumber(c, 0);
     if (host.ctx != c or count < 1 or !api.JSValueIsNumber(c, args[0])) return api.JSValueMakeNumber(c, 0);
     const num = api.JSValueToNumber(c, args[0], exception);
     if (!std.math.isFinite(num) or num < 1 or num > std.math.maxInt(u32)) return api.JSValueMakeNumber(c, 0);
     const wh = host.owned_watches.get(@intFromFloat(num)) orelse return api.JSValueMakeNumber(c, -1);
+
+    if (comptime builtin.os.tag == .linux) {
+        const IN = std.os.linux.IN;
+        var buf: [4096]u8 align(@alignOf(std.os.linux.inotify_event)) = undefined;
+        const n = std.c.read(wh.kq, &buf, buf.len);
+        if (n <= 0) return api.JSValueMakeNumber(c, 0);
+        const total: usize = @intCast(n);
+        var off: usize = 0;
+        var out: u32 = 0;
+        while (off + @sizeOf(std.os.linux.inotify_event) <= total) {
+            const ev: *const std.os.linux.inotify_event = @ptrCast(@alignCast(&buf[off]));
+            const step = @sizeOf(std.os.linux.inotify_event) + ev.len;
+            if (step == 0 or off + step > total) break;
+            if ((ev.mask & (IN.DELETE | IN.DELETE_SELF | IN.MOVED_FROM | IN.MOVED_TO | IN.MOVE_SELF)) != 0) out |= 1;
+            if ((ev.mask & (IN.MODIFY | IN.ATTRIB | IN.CREATE)) != 0) out |= 2;
+            off += step;
+        }
+        return api.JSValueMakeNumber(c, @floatFromInt(out));
+    }
+
     var evs: [4]std.c.Kevent = undefined;
     var zero_ts: std.c.timespec = .{ .sec = 0, .nsec = 0 };
     const n = std.c.kevent(wh.kq, &.{}, 0, &evs, evs.len, &zero_ts);

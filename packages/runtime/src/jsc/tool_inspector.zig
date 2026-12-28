@@ -29,9 +29,11 @@ const SessionBox = struct {
     messages: std.ArrayListUnmanaged([]u8) = .empty,
 
     fn deinit(self: *SessionBox) void {
-        if (self.session != null) {
-            ZJSInspectorSessionRelease(self.session);
-            self.session = null;
+        if (comptime options.use_zig_js) {
+            if (self.session != null) {
+                ZJSInspectorSessionRelease(self.session);
+                self.session = null;
+            }
         }
         for (self.messages.items) |msg| self.allocator.free(msg);
         self.messages.deinit(self.allocator);
@@ -140,7 +142,7 @@ fn inspectorDispatch(
     const host = active orelse return api.JSValueMakeNull(c);
     if (count < 2 or !api.JSValueIsNumber(c, args[0]) or !api.JSValueIsString(c, args[1])) return api.JSValueMakeNull(c);
     const id_num = api.JSValueToNumber(c, args[0], null);
-    if (!std.math.isFinite(id_num) or id_num <= 0) return api.JSValueMakeNull(c);
+    if (!std.math.isFinite(id_num) or id_num <= 0 or id_num > @as(f64, @floatFromInt(std.math.maxInt(u32)))) return api.JSValueMakeNull(c);
     const id: u32 = @intFromFloat(id_num);
     const box = host.sessions.get(id) orelse return api.JSValueMakeNull(c);
 
@@ -168,7 +170,7 @@ fn inspectorPoll(
     const host = active orelse return api.JSValueMakeNull(c);
     if (count < 1 or !api.JSValueIsNumber(c, args[0])) return api.JSValueMakeNull(c);
     const id_num = api.JSValueToNumber(c, args[0], null);
-    if (!std.math.isFinite(id_num) or id_num <= 0) return api.JSValueMakeNull(c);
+    if (!std.math.isFinite(id_num) or id_num <= 0 or id_num > @as(f64, @floatFromInt(std.math.maxInt(u32)))) return api.JSValueMakeNull(c);
     const id: u32 = @intFromFloat(id_num);
     const box = host.sessions.get(id) orelse return api.JSValueMakeNull(c);
     return drainMessagesToJsArray(c, box);
@@ -186,7 +188,7 @@ fn inspectorDisconnect(
     const host = active orelse return api.JSValueMakeBoolean(c, false);
     if (count < 1 or !api.JSValueIsNumber(c, args[0])) return api.JSValueMakeBoolean(c, false);
     const id_num = api.JSValueToNumber(c, args[0], null);
-    if (!std.math.isFinite(id_num) or id_num <= 0) return api.JSValueMakeBoolean(c, false);
+    if (!std.math.isFinite(id_num) or id_num <= 0 or id_num > @as(f64, @floatFromInt(std.math.maxInt(u32)))) return api.JSValueMakeBoolean(c, false);
     const id: u32 = @intFromFloat(id_num);
     if (host.sessions.fetchRemove(id)) |kv| {
         kv.value.deinit();
