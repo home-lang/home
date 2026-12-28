@@ -28162,7 +28162,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             const det = pk.asymmetricKeyDetails || {};
             if (det.modulusLength) info.bits = det.modulusLength;
             info.exponent = (pk._rsa && pk._rsa.e) ? ('0x' + Buffer.from(pk._rsa.e).toString('hex').replace(/^0+(?=.)/, '')) : '0x10001';
-            if (pk._rsa && pk._rsa.n) info.modulus = Buffer.from(pk._rsa.n).toString('hex').toUpperCase();
+            if (pk._rsa && pk._rsa.n) {
+              info.modulus = (typeof pk._rsa.n === 'string' ? pk._rsa.n : Buffer.from(pk._rsa.n).toString('hex')).toUpperCase();
+            }
           } else if (pk && pk.asymmetricKeyType === 'ec') {
             const det = pk.asymmetricKeyDetails || {};
             if (det.namedCurve) info.asn1Curve = det.namedCurve;
@@ -28835,7 +28837,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               matchedWaiter.wake(srvKeyHex, rawSock);
               finishPreHandshake();
               this.emit('secureConnection', rawSock);
-              queueMicrotask(() => { if (!rawSock.destroyed) rawSock.emit('secure'); });
               return;
             }
             let settled = false;
@@ -28898,7 +28899,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               }
               finishPreHandshake();
               this.emit('secureConnection', rawSock);
-              queueMicrotask(() => { if (!rawSock.destroyed) rawSock.emit('secure'); });
             };
             const onFirstData = (chunk) => {
               const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
@@ -28919,7 +28919,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           } else {
             finishPreHandshake();
             this.emit('secureConnection', rawSock);
-            queueMicrotask(() => { if (!rawSock.destroyed) rawSock.emit('secure'); });
           }
         });
       }
