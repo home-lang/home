@@ -185904,8 +185904,22 @@ pub const Checker = struct {
         const m = @min(pp.len, ap.len);
         var source_subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
         defer source_subs.deinit(self.gpa);
+        const source_binders = if (self.generic_signature_params.get(param_t) == null)
+            self.generic_signature_params.get(arg_t)
+        else
+            null;
         for (0..m) |i| {
             const actual_param = ap[i];
+            // A generic callback is read in the context of the expected
+            // signature: `<T>(x: T[]) => T` passed for `(x: number[]) => U`
+            // binds `T` from the parameter before `U` is taken from the result.
+            if (source_binders != null and self.compoundParameterMentions(actual_param, source_binders.?)) {
+                const context_param = self.substituteType(pp[i], subs) catch pp[i];
+                if (!self.containsFreeTypeParameter(context_param)) {
+                    try self.inferFromPair(actual_param, context_param, &source_subs);
+                    continue;
+                }
+            }
             // Once every parameter in the target is fixed there is nothing
             // left to infer, and instantiating it anyway copies its whole
             // member graph. Only a source binder still needs the result.
@@ -185942,6 +185956,13 @@ pub const Checker = struct {
             }
         }
         return;
+    }
+
+    /// Whether `t` is built from one of `binders` without being one itself.
+    fn compoundParameterMentions(self: *Checker, t: TypeId, binders: []const TypeId) bool {
+        if (self.interner.isDirectTypeParameter(t)) return false;
+        for (binders) |binder| if (self.typeContainsInferenceTarget(t, binder, 0)) return true;
+        return false;
     }
 
     fn inferFromCovariantPair(
@@ -329061,4 +329082,17 @@ test "checker: literal arguments combine for a string constrained parameter" {
     try s.checker.checkSourceFile(s.root);
     try T.expectEqual(TsCodes.property_does_not_exist, s.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(s, 2);
+}
+
+test "checker: a generic callback infers through a structured parameter" {
+    const s = try newSetup(
+        \\declare const gs: number[][]; declare const vs: { v: string }[]; const first = <T>(x: T[]): T => x[0]; const get = <T>(x: { v: T }): T => x.v;
+        \\const a: number[] = gs.map(first); const b: string[] = vs.map(get);
+        \\const bad: string[] = gs.map(first);
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 3);
 }
