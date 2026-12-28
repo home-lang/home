@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-28 14:40 UTC",
-  "git_sha": "acc5a5884",
+  "generated_at": "2026-12-28 15:12 UTC",
+  "git_sha": "b0d70d450",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1270,7 +1270,7 @@
       "failed": 93,
       "pass_rate_pct": 62.65,
       "coverage_pct": 58.87,
-      "elapsed_sec": 110.6,
+      "elapsed_sec": 110.4,
       "categories": {
         "(root)": {
           "passed": 14,
@@ -1595,11 +1595,11 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 61571072 >= 62514790",
+          "error": "Error: Expected 61692313 >= 62688460",
           "count": 1
         },
         {
-          "error": "Error: Expected { address: '2a00:<line>:c15::66', family: 6 } to equal { address: '2a00:<line>:c15::8a', family: 6 }",
+          "error": "Error: Expected { address: '2a00:<line>:c1f::8b', family: 6 } to equal { address: '2a00:<line>:c1f::8a', family: 6 }",
           "count": 1
         },
         {
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2658,
+      "passed": 2660,
       "skipped": 96,
-      "failed": 64,
-      "pass_rate_pct": 97.65,
-      "coverage_pct": 94.32,
-      "elapsed_sec": 386.0,
+      "failed": 62,
+      "pass_rate_pct": 97.72,
+      "coverage_pct": 94.39,
+      "elapsed_sec": 383.5,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -2009,12 +2009,12 @@
           "coverage_pct": 100.0
         },
         "fs": {
-          "passed": 315,
+          "passed": 316,
           "skipped": 11,
-          "failed": 2,
+          "failed": 1,
           "total": 328,
-          "pass_rate_pct": 99.4,
-          "coverage_pct": 96.0
+          "pass_rate_pct": 99.7,
+          "coverage_pct": 96.3
         },
         "global": {
           "passed": 4,
@@ -2425,12 +2425,12 @@
           "coverage_pct": 100.0
         },
         "stream": {
-          "passed": 255,
+          "passed": 256,
           "skipped": 0,
-          "failed": 5,
+          "failed": 4,
           "total": 260,
-          "pass_rate_pct": 98.1,
-          "coverage_pct": 98.1
+          "pass_rate_pct": 98.5,
+          "coverage_pct": 98.5
         },
         "streams": {
           "passed": 1,
@@ -2620,11 +2620,11 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 21
+          "count": 20
         },
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
-          "count": 17
+          "count": 16
         },
         {
           "error": "AssertionError: Expected values to be strictly deep-equal:",
@@ -2659,11 +2659,11 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect ECONNRESET 127.0.0.1:41395",
+          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:40499",
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect ECONNRESET 127.0.0.1:40669",
+          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:35075",
           "count": 1
         },
         {
@@ -2695,7 +2695,7 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: RangeError: evaluation step budget exceeded",
+          "error": "-   code: 'ERR_SCRIPT_EXECUTION_INTERRUPTED',",
           "count": 1
         }
       ],
@@ -2710,7 +2710,7 @@
       "failed": 3,
       "pass_rate_pct": 92.11,
       "coverage_pct": 70.0,
-      "elapsed_sec": 41.9,
+      "elapsed_sec": 44.2,
       "categories": {
         "buffer": {
           "passed": 0,
@@ -2855,7 +2855,7 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:39711",
+          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:42901",
           "count": 1
         },
         {
