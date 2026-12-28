@@ -3081,6 +3081,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           msg = buildDeepDiff(options.actual, options.expected, 'strictly deep-equal');
         } else if (options.operator === 'deepEqual') {
           msg = buildDeepDiff(options.actual, options.expected, 'loosely deep-equal');
+        } else if (options.operator === 'notStrictEqual') {
+          const valStr = safeStr(options.actual);
+          msg = valStr.length > 40 || valStr.includes('\n')
+            ? `Expected "actual" to be strictly unequal to:\n\n${valStr}`
+            : `Expected "actual" to be strictly unequal to: ${valStr}`;
         } else if (options.operator === '==' || options.operator === '!=' || options.operator === '===' || options.operator === '!==') {
           msg = `${safeStr(options.actual)} ${options.operator} ${safeStr(options.expected)}`;
         } else {
@@ -3116,6 +3121,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return Boolean(inst && typeof inst === 'object' && (inst.name === 'AssertionError' || inst.code === 'ERR_ASSERTION'));
       },
     });
+    try { Object.defineProperty(NodeAssertionError, 'name', { value: 'AssertionError', configurable: true }); } catch {}
     assertMod.AssertionError = NodeAssertionError;
     if (assertMod.strict) assertMod.strict.AssertionError = NodeAssertionError;
 
@@ -7864,7 +7870,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         ep.syscall = 'open';
         return ep;
       };
-      fs._homeFifoCoord = {
+      const fifoCoordObj = {
         get: getFifoCoord,
         wakeData: wakeFifoData,
         notifyReaderReady(st) {
@@ -7880,6 +7886,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           for (let i = 0; i < pw.length; i++) pw[i](ep);
         },
       };
+      Object.defineProperty(fs, '_homeFifoCoord', {
+        value: fifoCoordObj,
+        writable: true,
+        configurable: true,
+        enumerable: false,
+      });
+      if (builtins['node:fs'] && builtins['node:fs'] !== fs) {
+        Object.defineProperty(builtins['node:fs'], '_homeFifoCoord', {
+          value: fifoCoordObj,
+          writable: true,
+          configurable: true,
+          enumerable: false,
+        });
+      }
       if (typeof fs.writeSync === 'function') {
         const origFifoWriteSync = fs.writeSync;
         fs.writeSync = function writeSync(fd) {
@@ -40283,6 +40303,121 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     };
     Object.defineProperty(wrappedDateParse, '__home_v8_date_wrapped', { value: true });
     Date.parse = wrappedDateParse;
+  }
+
+  // V8-compatible lazy Error.captureStackTrace respecting Error.prepareStackTrace & Error.stackTraceLimit
+  if (!Error.captureStackTrace || !Error.captureStackTrace.__home_v8_cst) {
+    const captureStackTrace = function captureStackTrace(targetObject, constructorOpt) {
+      if (targetObject === null || (typeof targetObject !== 'object' && typeof targetObject !== 'function')) {
+        throw new TypeError('targetObject must be an object');
+      }
+      let capturedSites = null;
+      const savedPrepare = Error.prepareStackTrace;
+      let fallbackRaw = '';
+      try {
+        Error.prepareStackTrace = (_err, sites) => {
+          capturedSites = Array.isArray(sites) ? sites.slice() : null;
+          return '';
+        };
+        const holder = new Error();
+        fallbackRaw = typeof holder.stack === 'string' ? holder.stack : '';
+      } finally {
+        Error.prepareStackTrace = savedPrepare;
+      }
+      if (capturedSites) {
+        let startIdx = 0;
+        for (let i = 0; i < capturedSites.length; i++) {
+          if (capturedSites[i] && typeof capturedSites[i].getFunctionName === 'function' && capturedSites[i].getFunctionName() === 'captureStackTrace') {
+            startIdx = i + 1;
+            break;
+          }
+        }
+        let frames = capturedSites.slice(startIdx);
+        if (typeof constructorOpt === 'function') {
+          const optName = constructorOpt.name || '';
+          if (optName) {
+            let found = -1;
+            for (let i = 0; i < frames.length; i++) {
+              const fn = frames[i] && typeof frames[i].getFunctionName === 'function' ? frames[i].getFunctionName() : null;
+              if (fn === optName || (typeof fn === 'string' && fn.endsWith('.' + optName))) {
+                found = i;
+                break;
+              }
+            }
+            frames = found >= 0 ? frames.slice(found + 1) : [];
+          } else {
+            frames = [];
+          }
+        }
+        const rawLimit = Error.stackTraceLimit;
+        if (typeof rawLimit === 'number') {
+          if (Number.isNaN(rawLimit) || rawLimit <= 0) frames = [];
+          else if (Number.isFinite(rawLimit)) frames = frames.slice(0, Math.floor(rawLimit));
+        } else {
+          frames = frames.slice(0, 10);
+        }
+        let formatted = false;
+        let cachedStack;
+        Object.defineProperty(targetObject, 'stack', {
+          configurable: true,
+          enumerable: false,
+          get() {
+            if (formatted) return cachedStack;
+            formatted = true;
+            if (typeof Error.prepareStackTrace === 'function') {
+              cachedStack = Error.prepareStackTrace(this, frames);
+              return cachedStack;
+            }
+            const name = this && this.name !== undefined ? String(this.name) : 'Error';
+            const msg = this && this.message !== undefined && this.message !== '' ? String(this.message) : '';
+            const header = msg ? `${name}: ${msg}` : name;
+            cachedStack = frames.length > 0 ? `${header}\n${frames.map((cs) => `    at ${cs}`).join('\n')}` : header;
+            return cachedStack;
+          },
+          set(val) {
+            formatted = true;
+            cachedStack = val;
+          },
+        });
+        return;
+      }
+      Object.defineProperty(targetObject, 'stack', {
+        value: fallbackRaw,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+      });
+    };
+    try { Object.defineProperty(captureStackTrace, '__home_v8_cst', { value: true }); } catch {}
+    Error.captureStackTrace = captureStackTrace;
+  }
+
+  // Normalize compatibility ligatures (e.g. \ufb03 <-> ffi) in Intl.Collator sensitivity: 'base'
+  if (typeof Intl === 'object' && Intl && typeof Intl.Collator === 'function') {
+    const cDesc = Object.getOwnPropertyDescriptor(Intl.Collator.prototype, 'compare');
+    if (cDesc && typeof cDesc.get === 'function' && !cDesc.get.__home_ligature_wrapped) {
+      const origCompareGet = cDesc.get;
+      const wrappedCompareGet = function compare() {
+        const fn = origCompareGet.call(this);
+        let isBase = false;
+        try { isBase = this.resolvedOptions().sensitivity === 'base'; } catch {}
+        if (!isBase) return fn;
+        return function boundCompare(a, b) {
+          const sa = String(a);
+          const sb = String(b);
+          if (/[\uFB00-\uFB06]/.test(sa) || /[\uFB00-\uFB06]/.test(sb)) {
+            return fn(sa.normalize('NFKD'), sb.normalize('NFKD'));
+          }
+          return fn(sa, sb);
+        };
+      };
+      try { Object.defineProperty(wrappedCompareGet, '__home_ligature_wrapped', { value: true }); } catch {}
+      Object.defineProperty(Intl.Collator.prototype, 'compare', {
+        configurable: true,
+        enumerable: false,
+        get: wrappedCompareGet,
+      });
+    }
   }
 
   // Emit stderr warning if NODE_V8_COVERAGE is set while inspector is disabled

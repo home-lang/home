@@ -178,7 +178,7 @@ fn packageMain(allocator: std.mem.Allocator, directory: []const u8) ?[]u8 {
     defer allocator.free(package_path);
     const source = std.Io.Dir.cwd().readFileAlloc(g_io, package_path, allocator, .limited(1024 * 1024)) catch return null;
     defer allocator.free(source);
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, source, .{}) catch return null;
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, source, .{ .duplicate_field_behavior = .use_last }) catch return null;
     defer parsed.deinit();
     if (parsed.value != .object) return null;
     const main_value = parsed.value.object.get("main") orelse parsed.value.object.get("module") orelse return null;
@@ -228,7 +228,7 @@ fn resolvePackageImport(allocator: std.mem.Allocator, specifier: []const u8, par
         if (isFile(package_path)) {
             const source = std.Io.Dir.cwd().readFileAlloc(g_io, package_path, allocator, .limited(1024 * 1024)) catch return error.InvalidPackageConfig;
             defer allocator.free(source);
-            const parsed = std.json.parseFromSlice(std.json.Value, allocator, source, .{}) catch return error.InvalidPackageConfig;
+            const parsed = std.json.parseFromSlice(std.json.Value, allocator, source, .{ .duplicate_field_behavior = .use_last }) catch return error.InvalidPackageConfig;
             defer parsed.deinit();
             if (parsed.value != .object) return error.InvalidPackageConfig;
             const imports = parsed.value.object.get("imports") orelse return null;
@@ -270,7 +270,7 @@ fn packageExport(allocator: std.mem.Allocator, directory: []const u8, subpath: [
         return error.InvalidPackageConfig;
     };
     defer allocator.free(source);
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, source, .{}) catch return error.InvalidPackageConfig;
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, source, .{ .duplicate_field_behavior = .use_last }) catch return error.InvalidPackageConfig;
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidPackageConfig;
     if (self_name) |expected| {

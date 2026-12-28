@@ -17,8 +17,26 @@
   function isCompatMode() {
     return Boolean(builtins && Object.prototype.hasOwnProperty.call(builtins, 'node:http'));
   }
+  function hasNoAddonsFlag() {
+    if (globalThis.process && Array.isArray(globalThis.process.execArgv) && globalThis.process.execArgv.includes('--no-addons')) return true;
+    const nodeOpts = globalThis.process && globalThis.process.env && typeof globalThis.process.env.NODE_OPTIONS === 'string'
+      ? globalThis.process.env.NODE_OPTIONS
+      : '';
+    return /(?:^|\s)--no-addons(?:\s|$)/.test(nodeOpts);
+  }
+  function effectiveConditions() {
+    if (!isCompatMode() || hasNoAddonsFlag()) return conditions;
+    try {
+      const arr = typeof conditions === 'string' && conditions ? JSON.parse(conditions) : [];
+      if (Array.isArray(arr) && !arr.includes('node-addons')) {
+        arr.push('node-addons');
+        return JSON.stringify(arr);
+      }
+    } catch {}
+    return conditions;
+  }
   function resolveNative(specifier, parent, lookupOnly, importMode) {
-    const result = rawResolve(specifier, parent, lookupOnly, !!importMode, conditions, isCompatMode(), tsconfigOverride);
+    const result = rawResolve(specifier, parent, lookupOnly, !!importMode, effectiveConditions(), isCompatMode(), tsconfigOverride);
     if (result && result.error) throw moduleError(result.code, `Cannot resolve ${specifier} from ${parent}: ${result.error}`);
     return result;
   }
@@ -612,8 +630,30 @@
       }
       if (Object.prototype.hasOwnProperty.call(records, cacheKey)) return records[cacheKey];
     }
-    const payload = resolveNative(resolved.path, '');
-    if (payload === null) throw new Error(`cannot emit module ${resolved.path}`);
+    let payload = resolveNative(resolved.path, '');
+    if (payload === null) {
+      if (isCompatMode() && /\.(?:js|cjs)$/i.test(resolved.path) && builtins['node:fs'] && typeof builtins['node:fs'].readFileSync === 'function') {
+        const rawSrc = builtins['node:fs'].readFileSync(resolved.path, 'utf8');
+        const cleaned = rawSrc.charCodeAt(0) === 0xFEFF ? rawSrc.slice(1) : rawSrc;
+        payload = {
+          path: resolved.path,
+          format: 'cjs',
+          esModule: false,
+          topLevelAwait: false,
+          source: cleaned.replace(/^#![^\n]*/, ''),
+          originalSource: cleaned,
+          sourceMap: '',
+          staticImports: '[]',
+          metaBinding: '__home_meta',
+          moduleBinding: 'module',
+          importBinding: '__home_unused_import',
+          dynamicImportBinding: '__home_unused_dynamic_import',
+          evalDepsBinding: '__home_unused_eval_deps',
+        };
+      } else {
+        throw new Error(`cannot emit module ${resolved.path}`);
+      }
+    }
     const record = { payload: payload, logicalPath: logicalPath, cacheKey: cacheKey, urlSuffix: suffix, dependencies: [], asynchronous: !!(payload.esModule && payload.topLevelAwait), state: 'linked' };
     records[cacheKey] = record;
     try {

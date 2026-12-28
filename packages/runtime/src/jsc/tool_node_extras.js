@@ -552,7 +552,10 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     try { fn(); } catch (e) { caught = true; thrown = e; }
     if (!caught) {
       const nameTag = (typeof error === 'function' && error.name) ? ` (${error.name})` : '';
-      failAssert(undefined, error, 'throws', message || `Missing expected exception${nameTag}.`, throws);
+      const customMsg = typeof message === 'string'
+        ? `Missing expected exception${nameTag}: ${message}`
+        : (message instanceof Error ? message : undefined);
+      failAssert(undefined, error, 'throws', customMsg, throws, `Missing expected exception${nameTag}.`);
     }
     if (error !== undefined) {
       if (typeof error === 'function' && !(error.prototype !== undefined && thrown instanceof error) && error !== Error && !Error.isPrototypeOf(error)) {
@@ -562,13 +565,22 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           const fnName = error.name ? `"${error.name}" ` : '';
           const inspected = typeof utilApi.inspect === 'function' ? utilApi.inspect(res) : String(res);
           const caughtStr = thrown && typeof thrown === 'object' ? `${thrown.name || 'Error'}: ${thrown.message || ''}` : String(thrown);
-          failAssert(thrown, error, 'throws', message || `The ${fnName}validation function is expected to return "true". Received ${inspected}\n\nCaught error:\n\n${caughtStr}`, throws);
+          failAssert(thrown, error, 'throws', message, throws, `The ${fnName}validation function is expected to return "true". Received ${inspected}\n\nCaught error:\n\n${caughtStr}`);
         }
         return;
       }
       if (!matchesErrorSpec(thrown, error)) {
         if (message instanceof Error) throw message;
-        failAssert(thrown, error, 'throws', message || 'Thrown error did not match expected specification', throws);
+        let defaultMsg = 'Thrown error did not match expected specification';
+        if (typeof error === 'function') {
+          const expName = error.name || 'Error';
+          const actName = (thrown && typeof thrown === 'object' && thrown.constructor && thrown.constructor.name) || typeof thrown;
+          const errMsg = thrown && typeof thrown === 'object' && thrown.message !== undefined ? String(thrown.message) : '';
+          defaultMsg = errMsg
+            ? `The error is expected to be an instance of "${expName}". Received "${actName}"\n\nError message:\n\n${errMsg}`
+            : `The error is expected to be an instance of "${expName}". Received "${actName}"`;
+        }
+        failAssert(thrown, error, 'throws', message, throws, defaultMsg);
       }
     }
   };

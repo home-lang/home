@@ -909,7 +909,7 @@ fn runSourceImpl(
     is_app: bool,
 ) !u8 {
     if (comptime is_windows) return runSourceWindows(allocator, source, source_url, argv, print_result, module_completion, conditions, is_app);
-    var engine = try tool_runtime.Engine.initGarbageCollected(allocator, !is_app);
+    var engine = try tool_runtime.Engine.init(allocator);
     defer engine.deinit();
 
     const ctx = engine.currentContext();
@@ -2415,7 +2415,22 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
         defer allocator.free(cwd);
         const is_explicit_file = tool_scripts.isExplicitPathLike(command) or
             (tool_scripts.hasJsTsExtension(command) and tool_scripts.regularFileExists(allocator, cwd, command));
-        if (!is_explicit_file and
+        var implicit_entry: ?[]u8 = null;
+        defer if (implicit_entry) |p| allocator.free(p);
+        if (!is_explicit_file and !tool_scripts.hasPackageScriptOrBin(allocator, cwd, command) and
+            !tool_scripts.regularFileExists(allocator, cwd, command))
+        {
+            const implicit_suffixes = [_][]const u8{ ".js", ".mjs", ".cjs", ".ts", "/index.js", "/index.mjs", "/index.cjs", "/index.ts" };
+            for (implicit_suffixes) |sfx| {
+                const cand = try std.mem.concat(allocator, u8, &.{ command, sfx });
+                defer allocator.free(cand);
+                if (tool_scripts.regularFileExists(allocator, cwd, cand)) {
+                    implicit_entry = try std.fs.path.resolve(allocator, &.{ cwd, cand });
+                    break;
+                }
+            }
+        }
+        if (!is_explicit_file and implicit_entry == null and
             (tool_scripts.hasPackageScriptOrBin(allocator, cwd, command) or !tool_scripts.regularFileExists(allocator, cwd, command)))
         {
             if (env_files.items.len > 0) {
@@ -2438,7 +2453,7 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             if (code != 0) std.process.exit(code);
             return;
         }
-        const entry_path = try std.fs.path.resolve(allocator, &.{ cwd, command });
+        const entry_path = if (implicit_entry) |p| try allocator.dupe(u8, p) else try std.fs.path.resolve(allocator, &.{ cwd, command });
         defer allocator.free(entry_path);
         try tool_dotenv.loadAndApply(allocator, cwd, .{
             .env_files = env_files.items,
