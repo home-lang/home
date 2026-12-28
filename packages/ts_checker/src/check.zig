@@ -192254,6 +192254,14 @@ pub const Checker = struct {
                 if (normalized != m) changed = true;
                 dst.* = normalized;
             }
+            // `NonNullable<T>` is `T & {}` and settles once `T` is known.
+            if (changed and self.strict_flags.strict_null_checks) {
+                if (self.nonNullableIntersectionBase(t)) |base_t| {
+                    const known_t = try self.substituteType(base_t, subs);
+                    if (known_t != types.Primitive.unknown and !try self.nonNullableNeedsIntersection(known_t))
+                        return self.subtractNullUndefined(known_t);
+                }
+            }
             if (changed) if (try self.intersectionWithStringReduction(new_items)) |reduced| return reduced;
             const result = if (!changed) t else (self.interner.internIntersection(new_items) catch return error.OutOfMemory);
             return try self.finishSubstitutedTypeMetadata(t, result, subs);
@@ -330192,5 +330200,33 @@ test "checker: a recursive mapped type leaves functions without keys" {
     try s.checker.checkSourceFile(s.root);
     try T.expect(s.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: NonNullable settles once its type is known" {
+    const s = try newSetup(
+        \\declare function m<T>(t: T): NonNullable<T>; declare const xs: string[] | undefined; m(xs).map(s => s.trim()); type N<T> = { [K in keyof T]-?: NonNullable<T[K]> }; declare function n<T>(t: T): N<T>; declare const o: { l?: string[]; c?: number | null };
+        \\const a = n(o); a.l.map(s => s.trim()); a.c.toFixed(); const c: { l: string[]; c: number } = a;
+        \\a.c.nope;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expect(s.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: a mapped type that removes undefined maps array elements" {
+    const s = try newSetup(
+        \\type R<T> = { [K in keyof T]-?: T[K] extends object | undefined ? R<NonNullable<T[K]>> : NonNullable<T[K]> }; interface O { a?: { b?: { c?: number } }; l?: string[] } declare const o: O; declare function req<T>(t: T): R<T>;
+        \\const r = req(o); r.a.b.c.toFixed(); r.l.map(s => s.trim());
+        \\r.a.b.d;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expect(s.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, s.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(s, 3);
 }
