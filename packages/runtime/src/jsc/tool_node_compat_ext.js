@@ -34347,6 +34347,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
     const origBrotliCompressSync = typeof zlib.brotliCompressSync === 'function' ? zlib.brotliCompressSync.bind(zlib) : null;
     const origBrotliDecompressSync = typeof zlib.brotliDecompressSync === 'function' ? zlib.brotliDecompressSync.bind(zlib) : null;
+    const nativeBrotli = builtins.__nativeBrotli || null;
+    const packBrotliParams = (params) => {
+      if (!params || typeof params !== 'object') return null;
+      const pairs = [];
+      for (const k of Object.keys(params)) {
+        const v = params[k];
+        if (v === undefined) continue;
+        pairs.push(Number(k) | 0, Number(v) | 0);
+      }
+      return pairs.length > 0 ? new Int32Array(pairs) : null;
+    };
 
     function snapshotBytes(input) {
       if (typeof input === 'string') return Buffer.from(input, 'utf8');
@@ -34367,7 +34378,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (outBuf && outBuf.byteLength > effMaxOut) throw makeBrotliErr('EXCESS_OUTPUT', effMaxOut);
         return res;
       }
-      const out = brotliEncodeUncompressed(raw);
+      let out = null;
+      if (nativeBrotli && typeof nativeBrotli.oneShot === 'function') {
+        const nres = nativeBrotli.oneShot(0, new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength), effMaxOut, packBrotliParams(o.params));
+        if (typeof nres === 'string') {
+          if (nres === 'ERR_BUFFER_TOO_LARGE') throw makeBrotliErr('EXCESS_OUTPUT', effMaxOut);
+          if (nres === 'ERR_ZLIB_INITIALIZATION_FAILED') throw nodeErr('ERR_ZLIB_INITIALIZATION_FAILED', 'Initialization failed', Error);
+          throw makeBrotliErr('INVALID_METABLOCK');
+        }
+        if (nres && ArrayBuffer.isView(nres)) {
+          out = Buffer.from(nres.buffer, nres.byteOffset, nres.byteLength);
+        }
+      }
+      if (out === null) out = brotliEncodeUncompressed(raw);
       if (out.byteLength > effMaxOut) {
         throw makeBrotliErr('EXCESS_OUTPUT', effMaxOut);
       }
@@ -34391,7 +34414,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (outBuf && outBuf.byteLength > effMaxOut) throw makeBrotliErr('EXCESS_OUTPUT', effMaxOut);
         return res;
       }
-      const out = brotliDecodeUncompressed(raw, Object.assign({}, o, { maxOutputLength: effMaxOut }));
+      let out = null;
+      if (nativeBrotli && typeof nativeBrotli.oneShot === 'function') {
+        const nres = nativeBrotli.oneShot(1, new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength), effMaxOut, packBrotliParams(o.params));
+        if (typeof nres === 'string') {
+          if (nres === 'ERR_BUFFER_TOO_LARGE') throw makeBrotliErr('EXCESS_OUTPUT', effMaxOut);
+          if (nres === 'ERR_ZLIB_INITIALIZATION_FAILED') throw nodeErr('ERR_ZLIB_INITIALIZATION_FAILED', 'Initialization failed', Error);
+          if (nres === 'Z_BUF_ERROR') throw makeBrotliErr('UNEXPECTED_EOF');
+          throw makeBrotliErr('INVALID_METABLOCK');
+        }
+        if (nres && ArrayBuffer.isView(nres)) {
+          out = Buffer.from(nres.buffer, nres.byteOffset, nres.byteLength);
+        }
+      }
+      if (out === null) out = brotliDecodeUncompressed(raw, Object.assign({}, o, { maxOutputLength: effMaxOut }));
       if (out && out.byteLength > effMaxOut) {
         throw makeBrotliErr('EXCESS_OUTPUT', effMaxOut);
       }
@@ -34566,6 +34602,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._brOpts = o;
         this._brHeaderChecked = false;
         this._brDone = false;
+        this._brPaused = null;
+        this._brChunkSize = (typeof o.chunkSize === 'number' && o.chunkSize >= 64) ? o.chunkSize : 16384;
+        this._brMaxOut = typeof o.maxOutputLength === 'number' ? o.maxOutputLength : Infinity;
+        this._brDecHandle = (!origBrotliDecompressSync && nativeBrotli && typeof nativeBrotli.decOpen === 'function')
+          ? nativeBrotli.decOpen(packBrotliParams(o.params))
+          : 0;
+        if (this._brDecHandle === -1) {
+          this._brDecHandle = 0;
+          throw nodeErr('ERR_ZLIB_INITIALIZATION_FAILED', 'Initialization failed', Error);
+        }
         this.bytesWritten = 0;
         this.bytesRead = 0;
         this._writeState = new Uint32Array(2);
@@ -34573,10 +34619,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         let brPendingClose = false;
         let brClosed = false;
         const selfBr = this;
+        const closeNativeDec = () => {
+          if (selfBr._brDecHandle > 0 && nativeBrotli && typeof nativeBrotli.decClose === 'function') {
+            nativeBrotli.decClose(selfBr._brDecHandle);
+            selfBr._brDecHandle = 0;
+          }
+        };
+        this._closeNativeDec = closeNativeDec;
         this._handle = {
           __home_estimated_size: 1024,
           onerror: null,
           close() {
+            closeNativeDec();
             if (brWriteInProgress) {
               brPendingClose = true;
               return;
@@ -34617,10 +34671,72 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       Object.setPrototypeOf(BrotliDecompress.prototype, BaseCtor.prototype);
       Object.setPrototypeOf(BrotliDecompress, BaseCtor);
+      BrotliDecompress.prototype._brStepLoop = function _brStepLoop(u8, off, cb) {
+        while (!this.destroyed && !this._brDone && this._brDecHandle > 0) {
+          const res = nativeBrotli.decStep(this._brDecHandle, u8, off, this._brChunkSize);
+          if (!res || res.byteLength < 5) {
+            this._closeNativeDec();
+            cb(makeBrotliErr('INVALID_METABLOCK'));
+            return;
+          }
+          const status = res[0];
+          const consumed = (res[1] | (res[2] << 8) | (res[3] << 16) | (res[4] << 24)) >>> 0;
+          off += consumed;
+          this.bytesWritten += consumed;
+          const produced = res.byteLength - 5;
+          if (produced > 0) {
+            this.bytesRead += produced;
+            if (this.bytesRead > this._brMaxOut) {
+              this._closeNativeDec();
+              cb(makeBrotliErr('EXCESS_OUTPUT', this._brMaxOut));
+              return;
+            }
+          }
+          if (status === 0) {
+            this._closeNativeDec();
+            cb(makeBrotliErr('INVALID_METABLOCK'));
+            return;
+          }
+          let keepGoing = true;
+          if (produced > 0) {
+            keepGoing = this.push(Buffer.from(res.subarray(5)));
+          }
+          if (status === 1) {
+            this._closeNativeDec();
+            this._brDone = true;
+            this.push(null);
+            cb();
+            return;
+          }
+          if (!keepGoing) {
+            this._brPaused = { u8, off, cb };
+            return;
+          }
+          if (status === 2 && off >= u8.byteLength) {
+            cb();
+            return;
+          }
+        }
+        cb();
+      };
+      BrotliDecompress.prototype._read = function _read(n) {
+        if (this._brPaused) {
+          const p = this._brPaused;
+          this._brPaused = null;
+          this._brStepLoop(p.u8, p.off, p.cb);
+          return;
+        }
+        if (Transform.prototype._read) Transform.prototype._read.call(this, n);
+      };
       BrotliDecompress.prototype._transform = function _transform(chunk, _enc, cb) {
         if (this.destroyed || this._brDone) { cb(); return; }
         try {
           const b = snapshotBytes(chunk);
+          if (this._brDecHandle > 0 && nativeBrotli && typeof nativeBrotli.decStep === 'function') {
+            const u8 = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+            this._brStepLoop(u8, 0, cb);
+            return;
+          }
           this.bytesWritten += b.length;
           this._brChunks.push(b);
           if (!origBrotliDecompressSync) {
@@ -34648,7 +34764,52 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         } catch (err) { cb(err); }
       };
       BrotliDecompress.prototype._flush = function _flush(cb) {
-        if (this.destroyed || this._brDone) { cb(); return; }
+        if (this.destroyed || this._brDone) {
+          if (this._closeNativeDec) this._closeNativeDec();
+          cb();
+          return;
+        }
+        if (this._brDecHandle > 0 && nativeBrotli && typeof nativeBrotli.decStep === 'function') {
+          const empty = new Uint8Array(0);
+          while (!this.destroyed && !this._brDone && this._brDecHandle > 0) {
+            const res = nativeBrotli.decStep(this._brDecHandle, empty, 0, this._brChunkSize);
+            if (!res || res.byteLength < 5) {
+              this._closeNativeDec();
+              cb(makeBrotliErr('INVALID_METABLOCK'));
+              return;
+            }
+            const status = res[0];
+            const produced = res.byteLength - 5;
+            if (produced > 0) {
+              this.bytesRead += produced;
+              if (this.bytesRead > this._brMaxOut) {
+                this._closeNativeDec();
+                cb(makeBrotliErr('EXCESS_OUTPUT', this._brMaxOut));
+                return;
+              }
+              this.push(Buffer.from(res.subarray(5)));
+            }
+            if (status === 1) {
+              this._closeNativeDec();
+              this._brDone = true;
+              cb();
+              return;
+            }
+            if (status === 0) {
+              this._closeNativeDec();
+              cb(makeBrotliErr('INVALID_METABLOCK'));
+              return;
+            }
+            if (status === 2) {
+              this._closeNativeDec();
+              cb(makeBrotliErr('UNEXPECTED_EOF'));
+              return;
+            }
+          }
+          if (this._closeNativeDec) this._closeNativeDec();
+          cb();
+          return;
+        }
         try {
           const out = zlib.brotliDecompressSync(Buffer.concat(this._brChunks), Object.assign({}, this._brOpts, { info: false }));
           this._brChunks = [];
@@ -34658,17 +34819,29 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         } catch (err) { cb(err); }
       };
       BrotliDecompress.prototype.reset = function reset() {
+        if (this._closeNativeDec) this._closeNativeDec();
         this._brChunks = [];
         this._brHeaderChecked = false;
         this._brDone = false;
+        this._brPaused = null;
         this.bytesWritten = 0;
         this.bytesRead = 0;
+        if (!origBrotliDecompressSync && nativeBrotli && typeof nativeBrotli.decOpen === 'function') {
+          const h = nativeBrotli.decOpen(packBrotliParams(this._brOpts && this._brOpts.params));
+          this._brDecHandle = h > 0 ? h : 0;
+        }
       };
       BrotliDecompress.prototype.flush = function flush(_kind, cb) {
         if (typeof _kind === 'function') cb = _kind;
         if (typeof cb === 'function') queueMicrotask(cb);
       };
+      BrotliDecompress.prototype._destroy = function _destroy(err, cb) {
+        if (this._closeNativeDec) this._closeNativeDec();
+        this._brPaused = null;
+        if (typeof cb === 'function') cb(err);
+      };
       BrotliDecompress.prototype.close = function close(cb) {
+        if (this._closeNativeDec) this._closeNativeDec();
         this.destroy();
         if (typeof cb === 'function') queueMicrotask(cb);
       };

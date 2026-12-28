@@ -7,6 +7,334 @@ const callback = @import("callback.zig");
 
 pub const max_bytes = 2 * 1024 * 1024;
 const zstd_max_bytes = 32 * 1024 * 1024;
+const brotli_max_bytes = 64 * 1024 * 1024;
+
+const BrotliEncFns = struct {
+    createInstance: *const fn (?*anyopaque, ?*anyopaque, ?*anyopaque) callconv(.c) ?*anyopaque,
+    setParameter: *const fn (*anyopaque, c_int, u32) callconv(.c) c_int,
+    compressStream: *const fn (*anyopaque, c_int, *usize, *?[*]const u8, *usize, *?[*]u8, ?*usize) callconv(.c) c_int,
+    isFinished: *const fn (*anyopaque) callconv(.c) c_int,
+    destroyInstance: *const fn (*anyopaque) callconv(.c) void,
+};
+
+const BrotliDecFns = struct {
+    createInstance: *const fn (?*anyopaque, ?*anyopaque, ?*anyopaque) callconv(.c) ?*anyopaque,
+    setParameter: *const fn (*anyopaque, c_int, u32) callconv(.c) c_int,
+    decompressStream: *const fn (*anyopaque, *usize, *?[*]const u8, *usize, *?[*]u8, ?*usize) callconv(.c) c_int,
+    destroyInstance: *const fn (*anyopaque) callconv(.c) void,
+};
+
+var g_brotli_enc_loaded: bool = false;
+var g_brotli_enc_fns: ?BrotliEncFns = null;
+var g_brotli_dec_loaded: bool = false;
+var g_brotli_dec_fns: ?BrotliDecFns = null;
+var g_brotli_decs: [64]?*anyopaque = [_]?*anyopaque{null} ** 64;
+
+fn loadLibBrotliEnc() ?BrotliEncFns {
+    if (comptime builtin.os.tag == .windows) return null;
+    if (g_brotli_enc_loaded) return g_brotli_enc_fns;
+    g_brotli_enc_loaded = true;
+    const candidates: []const []const u8 = switch (builtin.os.tag) {
+        .macos => &.{
+            "/opt/homebrew/lib/libbrotlienc.dylib",
+            "/usr/local/lib/libbrotlienc.dylib",
+            "libbrotlienc.1.dylib",
+            "libbrotlienc.dylib",
+        },
+        .linux => &.{
+            "libbrotlienc.so.1",
+            "libbrotlienc.so",
+            "/lib/x86_64-linux-gnu/libbrotlienc.so.1",
+            "/usr/lib/x86_64-linux-gnu/libbrotlienc.so.1",
+            "/usr/lib/aarch64-linux-gnu/libbrotlienc.so.1",
+        },
+        else => &.{},
+    };
+    for (candidates) |path| {
+        var lib = std.DynLib.open(path) catch continue;
+        const create_fn = lib.lookup(@TypeOf(@as(BrotliEncFns, undefined).createInstance), "BrotliEncoderCreateInstance") orelse continue;
+        const set_fn = lib.lookup(@TypeOf(@as(BrotliEncFns, undefined).setParameter), "BrotliEncoderSetParameter") orelse continue;
+        const comp_fn = lib.lookup(@TypeOf(@as(BrotliEncFns, undefined).compressStream), "BrotliEncoderCompressStream") orelse continue;
+        const fin_fn = lib.lookup(@TypeOf(@as(BrotliEncFns, undefined).isFinished), "BrotliEncoderIsFinished") orelse continue;
+        const dest_fn = lib.lookup(@TypeOf(@as(BrotliEncFns, undefined).destroyInstance), "BrotliEncoderDestroyInstance") orelse continue;
+        g_brotli_enc_fns = .{
+            .createInstance = create_fn,
+            .setParameter = set_fn,
+            .compressStream = comp_fn,
+            .isFinished = fin_fn,
+            .destroyInstance = dest_fn,
+        };
+        return g_brotli_enc_fns;
+    }
+    return null;
+}
+
+fn loadLibBrotliDec() ?BrotliDecFns {
+    if (comptime builtin.os.tag == .windows) return null;
+    if (g_brotli_dec_loaded) return g_brotli_dec_fns;
+    g_brotli_dec_loaded = true;
+    const candidates: []const []const u8 = switch (builtin.os.tag) {
+        .macos => &.{
+            "/opt/homebrew/lib/libbrotlidec.dylib",
+            "/usr/local/lib/libbrotlidec.dylib",
+            "libbrotlidec.1.dylib",
+            "libbrotlidec.dylib",
+        },
+        .linux => &.{
+            "libbrotlidec.so.1",
+            "libbrotlidec.so",
+            "/lib/x86_64-linux-gnu/libbrotlidec.so.1",
+            "/usr/lib/x86_64-linux-gnu/libbrotlidec.so.1",
+            "/usr/lib/aarch64-linux-gnu/libbrotlidec.so.1",
+        },
+        else => &.{},
+    };
+    for (candidates) |path| {
+        var lib = std.DynLib.open(path) catch continue;
+        const create_fn = lib.lookup(@TypeOf(@as(BrotliDecFns, undefined).createInstance), "BrotliDecoderCreateInstance") orelse continue;
+        const set_fn = lib.lookup(@TypeOf(@as(BrotliDecFns, undefined).setParameter), "BrotliDecoderSetParameter") orelse continue;
+        const dec_fn = lib.lookup(@TypeOf(@as(BrotliDecFns, undefined).decompressStream), "BrotliDecoderDecompressStream") orelse continue;
+        const dest_fn = lib.lookup(@TypeOf(@as(BrotliDecFns, undefined).destroyInstance), "BrotliDecoderDestroyInstance") orelse continue;
+        g_brotli_dec_fns = .{
+            .createInstance = create_fn,
+            .setParameter = set_fn,
+            .decompressStream = dec_fn,
+            .destroyInstance = dest_fn,
+        };
+        return g_brotli_dec_fns;
+    }
+    return null;
+}
+
+fn brotliErrorString(ctx: *types.JSContextRef, code: [:0]const u8) ?*types.JSValue {
+    const text = api.JSStringCreateWithUTF8CString(code.ptr) orelse return null;
+    defer api.JSStringRelease(text);
+    return api.JSValueMakeString(ctx, text);
+}
+
+fn extractParamPairs(c: *types.JSContextRef, val: ?*types.JSValue, allocator: std.mem.Allocator, exception: api.ExceptionRef) ?[]u8 {
+    const v = val orelse return null;
+    if (api.JSValueGetTypedArrayType(c, v, exception) != .kJSTypedArrayTypeInt32Array) return null;
+    const obj = api.JSValueToObject(c, v, exception) orelse return null;
+    const len = api.JSObjectGetTypedArrayByteLength(c, obj, exception);
+    if (len < 8) return null;
+    const ptr = api.JSObjectGetTypedArrayBytesPtr(c, obj, exception) orelse return null;
+    return allocator.dupe(u8, @as([*]const u8, @ptrCast(ptr))[0..len]) catch null;
+}
+
+fn brotliOneShot(
+    ctx: ?*types.JSContextRef,
+    function: ?*types.JSObject,
+    this: ?*types.JSObject,
+    count: usize,
+    args: [*c]const ?*types.JSValue,
+    exception: api.ExceptionRef,
+) callconv(.c) ?*types.JSValue {
+    _ = function;
+    _ = this;
+    const c = ctx orelse return null;
+    if (count < 2 or args[0] == null or args[1] == null or api.JSValueGetTypedArrayType(c, args[1], exception) != .kJSTypedArrayTypeUint8Array)
+        return failure(c, error.BadInput);
+    const mode = api.JSValueToNumber(c, args[0], exception);
+    if (mode != 0 and mode != 1) return failure(c, error.BadInput);
+    var limit: usize = brotli_max_bytes;
+    if (count >= 3 and args[2] != null and api.JSValueIsNumber(c, args[2])) {
+        const lim_f = api.JSValueToNumber(c, args[2], exception);
+        if (std.math.isFinite(lim_f) and lim_f >= 0) {
+            limit = @min(brotli_max_bytes, @as(usize, @intFromFloat(@floor(lim_f))));
+        }
+    }
+    const allocator = std.heap.smp_allocator;
+    const obj = api.JSValueToObject(c, args[1], exception) orelse return null;
+    const length = api.JSObjectGetTypedArrayByteLength(c, obj, exception);
+    const raw = if (length != 0) api.JSObjectGetTypedArrayBytesPtr(c, obj, exception) orelse return null else null;
+    const borrowed: []const u8 = if (raw) |p| @as([*]const u8, @ptrCast(p))[0..length] else &.{};
+    const input = allocator.dupe(u8, borrowed) catch return failure(c, error.OutOfMemory);
+    defer allocator.free(input);
+    const params_raw = if (count >= 4) extractParamPairs(c, args[3], allocator, exception) else null;
+    defer if (params_raw) |pr| allocator.free(pr);
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    var tmp: [65536]u8 = undefined;
+
+    if (mode == 0) {
+        const fns = loadLibBrotliEnc() orelse return api.JSValueMakeUndefined(c);
+        const state = fns.createInstance(null, null, null) orelse return failure(c, error.OutOfMemory);
+        defer fns.destroyInstance(state);
+        if (params_raw) |pr| {
+            var off: usize = 0;
+            while (off + 8 <= pr.len) : (off += 8) {
+                const k = std.mem.readInt(i32, pr[off..][0..4], .little);
+                const v = std.mem.readInt(i32, pr[off + 4 ..][0..4], .little);
+                if (fns.setParameter(state, @intCast(k), @bitCast(v)) == 0) {
+                    return brotliErrorString(c, "ERR_ZLIB_INITIALIZATION_FAILED");
+                }
+            }
+        }
+        var avail_in: usize = input.len;
+        var next_in: ?[*]const u8 = if (input.len > 0) input.ptr else null;
+        while (fns.isFinished(state) == 0) {
+            var avail_out: usize = tmp.len;
+            var next_out: ?[*]u8 = &tmp;
+            const ok = fns.compressStream(state, 2, &avail_in, &next_in, &avail_out, &next_out, null);
+            if (ok == 0) return failure(c, error.BadHeader);
+            const produced = tmp.len - avail_out;
+            if (produced > 0) {
+                if (out.items.len + produced > limit) return failure(c, error.LimitExceeded);
+                out.appendSlice(allocator, tmp[0..produced]) catch return failure(c, error.OutOfMemory);
+            }
+        }
+    } else {
+        const fns = loadLibBrotliDec() orelse return api.JSValueMakeUndefined(c);
+        const state = fns.createInstance(null, null, null) orelse return failure(c, error.OutOfMemory);
+        defer fns.destroyInstance(state);
+        if (params_raw) |pr| {
+            var off: usize = 0;
+            while (off + 8 <= pr.len) : (off += 8) {
+                const k = std.mem.readInt(i32, pr[off..][0..4], .little);
+                const v = std.mem.readInt(i32, pr[off + 4 ..][0..4], .little);
+                if (fns.setParameter(state, @intCast(k), @bitCast(v)) == 0) {
+                    return brotliErrorString(c, "ERR_ZLIB_INITIALIZATION_FAILED");
+                }
+            }
+        }
+        var avail_in: usize = input.len;
+        var next_in: ?[*]const u8 = if (input.len > 0) input.ptr else null;
+        while (true) {
+            var avail_out: usize = tmp.len;
+            var next_out: ?[*]u8 = &tmp;
+            const res = fns.decompressStream(state, &avail_in, &next_in, &avail_out, &next_out, null);
+            const produced = tmp.len - avail_out;
+            if (produced > 0) {
+                if (out.items.len + produced > limit) return failure(c, error.LimitExceeded);
+                out.appendSlice(allocator, tmp[0..produced]) catch return failure(c, error.OutOfMemory);
+            }
+            if (res == 1) break;
+            if (res == 0) return failure(c, error.BadHeader);
+            if (res == 2) return failure(c, error.TruncatedInput);
+        }
+    }
+
+    const result = api.JSObjectMakeTypedArray(c, .kJSTypedArrayTypeUint8Array, out.items.len, exception) orelse return null;
+    if (out.items.len != 0) {
+        const target = api.JSObjectGetTypedArrayBytesPtr(c, result, exception) orelse return null;
+        @memcpy(@as([*]u8, @ptrCast(target))[0..out.items.len], out.items);
+    }
+    return @ptrCast(result);
+}
+
+fn brotliDecOpen(
+    ctx: ?*types.JSContextRef,
+    function: ?*types.JSObject,
+    this: ?*types.JSObject,
+    count: usize,
+    args: [*c]const ?*types.JSValue,
+    exception: api.ExceptionRef,
+) callconv(.c) ?*types.JSValue {
+    _ = function;
+    _ = this;
+    const c = ctx orelse return null;
+    const fns = loadLibBrotliDec() orelse return api.JSValueMakeNumber(c, 0);
+    var slot: usize = 0;
+    for (g_brotli_decs, 0..) |entry, idx| {
+        if (entry == null) {
+            slot = idx + 1;
+            break;
+        }
+    }
+    if (slot == 0) return api.JSValueMakeNumber(c, 0);
+    const state = fns.createInstance(null, null, null) orelse return api.JSValueMakeNumber(c, 0);
+    const allocator = std.heap.smp_allocator;
+    const params_raw = if (count >= 1) extractParamPairs(c, args[0], allocator, exception) else null;
+    defer if (params_raw) |pr| allocator.free(pr);
+    if (params_raw) |pr| {
+        var off: usize = 0;
+        while (off + 8 <= pr.len) : (off += 8) {
+            const k = std.mem.readInt(i32, pr[off..][0..4], .little);
+            const v = std.mem.readInt(i32, pr[off + 4 ..][0..4], .little);
+            if (fns.setParameter(state, @intCast(k), @bitCast(v)) == 0) {
+                fns.destroyInstance(state);
+                return api.JSValueMakeNumber(c, -1);
+            }
+        }
+    }
+    g_brotli_decs[slot - 1] = state;
+    return api.JSValueMakeNumber(c, @floatFromInt(slot));
+}
+
+fn brotliDecStep(
+    ctx: ?*types.JSContextRef,
+    function: ?*types.JSObject,
+    this: ?*types.JSObject,
+    count: usize,
+    args: [*c]const ?*types.JSValue,
+    exception: api.ExceptionRef,
+) callconv(.c) ?*types.JSValue {
+    _ = function;
+    _ = this;
+    const c = ctx orelse return null;
+    const fns = loadLibBrotliDec() orelse return api.JSValueMakeUndefined(c);
+    if (count < 4 or args[0] == null or args[1] == null or api.JSValueGetTypedArrayType(c, args[1], exception) != .kJSTypedArrayTypeUint8Array)
+        return api.JSValueMakeUndefined(c);
+    const handle_f = api.JSValueToNumber(c, args[0], exception);
+    if (!std.math.isFinite(handle_f) or handle_f < 1 or handle_f > g_brotli_decs.len) return api.JSValueMakeUndefined(c);
+    const slot: usize = @intFromFloat(handle_f);
+    const state = g_brotli_decs[slot - 1] orelse return api.JSValueMakeUndefined(c);
+    const off_f = api.JSValueToNumber(c, args[2], exception);
+    const chunk_f = api.JSValueToNumber(c, args[3], exception);
+    const offset: usize = if (std.math.isFinite(off_f) and off_f > 0) @intFromFloat(@floor(off_f)) else 0;
+    const chunk_size: usize = if (std.math.isFinite(chunk_f) and chunk_f >= 1) @min(1024 * 1024, @as(usize, @intFromFloat(@floor(chunk_f)))) else 16384;
+
+    const allocator = std.heap.smp_allocator;
+    const obj = api.JSValueToObject(c, args[1], exception) orelse return null;
+    const total_len = api.JSObjectGetTypedArrayByteLength(c, obj, exception);
+    const start = @min(offset, total_len);
+    const slice_len = total_len - start;
+    const raw = if (total_len != 0) api.JSObjectGetTypedArrayBytesPtr(c, obj, exception) orelse return null else null;
+    const borrowed: []const u8 = if (raw != null and slice_len > 0) @as([*]const u8, @ptrCast(raw.?))[start .. start + slice_len] else &.{};
+    const input = allocator.dupe(u8, borrowed) catch return api.JSValueMakeUndefined(c);
+    defer allocator.free(input);
+
+    const out_buf = allocator.alloc(u8, 5 + chunk_size) catch return api.JSValueMakeUndefined(c);
+    defer allocator.free(out_buf);
+    var avail_in: usize = input.len;
+    var next_in: ?[*]const u8 = if (input.len > 0) input.ptr else null;
+    var avail_out: usize = chunk_size;
+    var next_out: ?[*]u8 = out_buf.ptr + 5;
+    const res = fns.decompressStream(state, &avail_in, &next_in, &avail_out, &next_out, null);
+    const consumed: u32 = @intCast(input.len - avail_in);
+    const produced: usize = chunk_size - avail_out;
+    out_buf[0] = if (res >= 0 and res <= 3) @intCast(res) else 0;
+    std.mem.writeInt(u32, out_buf[1..5], consumed, .little);
+
+    const result = api.JSObjectMakeTypedArray(c, .kJSTypedArrayTypeUint8Array, 5 + produced, exception) orelse return null;
+    const target = api.JSObjectGetTypedArrayBytesPtr(c, result, exception) orelse return null;
+    @memcpy(@as([*]u8, @ptrCast(target))[0 .. 5 + produced], out_buf[0 .. 5 + produced]);
+    return @ptrCast(result);
+}
+
+fn brotliDecClose(
+    ctx: ?*types.JSContextRef,
+    function: ?*types.JSObject,
+    this: ?*types.JSObject,
+    count: usize,
+    args: [*c]const ?*types.JSValue,
+    exception: api.ExceptionRef,
+) callconv(.c) ?*types.JSValue {
+    _ = function;
+    _ = this;
+    const c = ctx orelse return null;
+    if (count < 1 or args[0] == null) return api.JSValueMakeUndefined(c);
+    const handle_f = api.JSValueToNumber(c, args[0], exception);
+    if (!std.math.isFinite(handle_f) or handle_f < 1 or handle_f > g_brotli_decs.len) return api.JSValueMakeUndefined(c);
+    const slot: usize = @intFromFloat(handle_f);
+    if (g_brotli_decs[slot - 1]) |state| {
+        if (loadLibBrotliDec()) |fns| fns.destroyInstance(state);
+        g_brotli_decs[slot - 1] = null;
+    }
+    return api.JSValueMakeUndefined(c);
+}
 
 const ZstdFns = struct {
     compress: *const fn ([*]u8, usize, [*]const u8, usize, c_int) callconv(.c) usize,
@@ -389,6 +717,10 @@ fn operation(
 
 pub fn install(ctx: *types.JSContextRef, global: *types.JSGlobalObject) void {
     callback.registerCallback(ctx, global, "__home_tool_gzip", operation);
+    callback.registerCallback(ctx, global, "__home_tool_brotli", brotliOneShot);
+    callback.registerCallback(ctx, global, "__home_tool_brotli_dec_open", brotliDecOpen);
+    callback.registerCallback(ctx, global, "__home_tool_brotli_dec_step", brotliDecStep);
+    callback.registerCallback(ctx, global, "__home_tool_brotli_dec_close", brotliDecClose);
 }
 
 test "gzip members validate actual bytes, checksum, size and truncation" {

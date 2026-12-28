@@ -1739,6 +1739,16 @@
   delete globalThis.__home_tool_zlib_factory;
   const nativeGzip = globalThis.__home_tool_gzip;
   delete globalThis.__home_tool_gzip;
+  const nativeBrotliApi = {
+    oneShot: globalThis.__home_tool_brotli,
+    decOpen: globalThis.__home_tool_brotli_dec_open,
+    decStep: globalThis.__home_tool_brotli_dec_step,
+    decClose: globalThis.__home_tool_brotli_dec_close,
+  };
+  delete globalThis.__home_tool_brotli;
+  delete globalThis.__home_tool_brotli_dec_open;
+  delete globalThis.__home_tool_brotli_dec_step;
+  delete globalThis.__home_tool_brotli_dec_close;
   const nativeIsatty = globalThis.__home_tool_isatty;
   delete globalThis.__home_tool_isatty;
   const ttyApi = {
@@ -3952,7 +3962,9 @@
       if (typeof globalThis.__home_tool_install_compat_ext === 'function') {
         const installCompatExt = globalThis.__home_tool_install_compat_ext;
         delete globalThis.__home_tool_install_compat_ext;
+        builtins.__nativeBrotli = nativeBrotliApi;
         installCompatExt(builtins);
+        delete builtins.__nativeBrotli;
       }
     };
     if (runTestsFn) globalThis.__home_tool_run_bun_tests = runTestsFn;
