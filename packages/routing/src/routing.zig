@@ -143,6 +143,7 @@ pub const Router = struct {
     groups: std.ArrayListUnmanaged(Group),
     not_found_handler: ?HandlerFn = null,
     global_middlewares: std.ArrayListUnmanaged(MiddlewareFn),
+    active_dispatches: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
 
     const Self = @This();
 
@@ -187,6 +188,7 @@ pub const Router = struct {
 
     /// Add global middleware
     pub fn use(self: *Self, middleware: MiddlewareFn) !void {
+        if (self.active_dispatches.load(.acquire) > 0) return error.RouterBusy;
         try self.global_middlewares.append(self.allocator, middleware);
     }
 
@@ -198,6 +200,7 @@ pub const Router = struct {
         handler: HandlerFn,
         middlewares: []const MiddlewareFn,
     ) !void {
+        if (self.active_dispatches.load(.acquire) > 0) return error.RouterBusy;
         const pattern_copy = try self.allocator.dupe(u8, pattern);
         errdefer self.allocator.free(pattern_copy);
         const segments = try self.compilePattern(pattern_copy);
@@ -225,6 +228,7 @@ pub const Router = struct {
 
     /// Register a named route
     pub fn addNamed(self: *Self, method: Method, pattern: []const u8, handler: HandlerFn, name: []const u8) !void {
+        if (self.active_dispatches.load(.acquire) > 0) return error.RouterBusy;
         const pattern_copy = try self.allocator.dupe(u8, pattern);
         errdefer self.allocator.free(pattern_copy);
         const segments = try self.compilePattern(pattern_copy);
@@ -320,6 +324,10 @@ pub const Router = struct {
 
     /// Dispatch a request
     pub fn dispatch(self: *Self, ctx: *Context) !void {
+        // Prevent router middleware/route slice reallocation while dispatch is active (no UAF)
+        _ = self.active_dispatches.fetchAdd(1, .acquire);
+        defer _ = self.active_dispatches.fetchSub(1, .release);
+
         // Populate ctx.query if the path includes a query string
         if (ctx.query == null) {
             if (std.mem.indexOfScalar(u8, ctx.path, '?')) |q_idx| {
@@ -458,58 +466,113 @@ pub const Router = struct {
         params: std.ArrayListUnmanaged(MatchParam),
     };
 
-    fn matchPattern(self: *Self, segments: []const Segment, raw_path: []const u8) ?std.ArrayListUnmanaged(MatchParam) {
-        var params: std.ArrayListUnmanaged(MatchParam) = .empty;
+    fn hexDigitVal(c: u8) ?u8 {
+        if (c >= '0' and c <= '9') return c - '0';
+        if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+        return null;
+    }
 
+    /// Reject path-traversal segments: `.`, `..`, NUL (`\0` / `%00`), encoded slashes
+    /// (`%2f` / `%5c`), raw backslashes, and percent-encoded dot-segments (`%2e`, `%2e%2e`).
+    fn isUnsafePathSegment(part: []const u8) bool {
+        if (std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return true;
+
+        var dot_count: usize = 0;
+        var decoded_len: usize = 0;
+        var i: usize = 0;
+        while (i < part.len) {
+            const c = part[i];
+            if (c == 0 or c == '\\') return true;
+            if (c == '%') {
+                if (i + 2 >= part.len) return true;
+                const hi = hexDigitVal(part[i + 1]) orelse return true;
+                const lo = hexDigitVal(part[i + 2]) orelse return true;
+                const decoded: u8 = (hi << 4) | lo;
+                if (decoded == 0 or decoded == '/' or decoded == '\\') return true;
+                if (decoded == '.') dot_count += 1;
+                decoded_len += 1;
+                i += 3;
+                continue;
+            }
+            if (c == '.') dot_count += 1;
+            decoded_len += 1;
+            i += 1;
+        }
+        // Reject if decoded segment is "." or ".."
+        if (decoded_len == dot_count and (dot_count == 1 or dot_count == 2)) return true;
+        return false;
+    }
+
+    fn matchSegments(
+        self: *Self,
+        segments: []const Segment,
+        seg_idx: usize,
+        parts: []const []const u8,
+        part_idx: usize,
+        params: *std.ArrayListUnmanaged(MatchParam),
+    ) bool {
+        if (seg_idx == segments.len) {
+            return part_idx == parts.len;
+        }
+
+        switch (segments[seg_idx]) {
+            .static => |s| {
+                if (part_idx >= parts.len or !std.mem.eql(u8, s, parts[part_idx])) return false;
+                return self.matchSegments(segments, seg_idx + 1, parts, part_idx + 1, params);
+            },
+            .param => |name| {
+                if (part_idx >= parts.len) return false;
+                const saved_len = params.items.len;
+                params.append(self.allocator, .{ .name = name, .value = parts[part_idx] }) catch return false;
+                if (self.matchSegments(segments, seg_idx + 1, parts, part_idx + 1, params)) {
+                    return true;
+                }
+                params.items.len = saved_len;
+                return false;
+            },
+            .wildcard => {
+                // Terminal wildcard matches 0 or more remaining safe path segments
+                if (seg_idx + 1 == segments.len) return true;
+                // Non-terminal wildcard: try matching 0..remaining segments while matching trailing segments
+                var consume: usize = part_idx;
+                while (consume <= parts.len) : (consume += 1) {
+                    const saved_len = params.items.len;
+                    if (self.matchSegments(segments, seg_idx + 1, parts, consume, params)) {
+                        return true;
+                    }
+                    params.items.len = saved_len;
+                }
+                return false;
+            },
+        }
+    }
+
+    fn matchPattern(self: *Self, segments: []const Segment, raw_path: []const u8) ?std.ArrayListUnmanaged(MatchParam) {
         // Strip query string and fragment before matching path segments
         var path = raw_path;
         if (std.mem.indexOfAny(u8, path, "?#")) |cut| {
             path = path[0..cut];
         }
 
-        var path_iter = std.mem.splitScalar(u8, path, '/');
-        var seg_idx: usize = 0;
+        // Validate every path segment upfront (no NUL, backslash, dot-segments, or encoded traversal)
+        var parts: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer parts.deinit(self.allocator);
 
+        var path_iter = std.mem.splitScalar(u8, path, '/');
         while (path_iter.next()) |part| {
             if (part.len == 0) continue;
-
-            if (seg_idx >= segments.len) {
-                params.deinit(self.allocator);
-                return null;
-            }
-
-            const segment = segments[seg_idx];
-            switch (segment) {
-                .static => |s| {
-                    if (!std.mem.eql(u8, s, part)) {
-                        params.deinit(self.allocator);
-                        return null;
-                    }
-                },
-                .param => |name| {
-                    params.append(self.allocator, .{ .name = name, .value = part }) catch {
-                        params.deinit(self.allocator);
-                        return null;
-                    };
-                },
-                .wildcard => {
-                    // Wildcard matches rest of path
-                    return params;
-                },
-            }
-            seg_idx += 1;
+            if (isUnsafePathSegment(part)) return null;
+            parts.append(self.allocator, part) catch return null;
         }
 
-        // Check if all segments were matched (allow trailing wildcard to match empty tail)
-        if (seg_idx < segments.len and segments[seg_idx] == .wildcard and seg_idx + 1 == segments.len) {
+        var params: std.ArrayListUnmanaged(MatchParam) = .empty;
+        if (self.matchSegments(segments, 0, parts.items, 0, &params)) {
             return params;
         }
-        if (seg_idx != segments.len) {
-            params.deinit(self.allocator);
-            return null;
-        }
 
-        return params;
+        params.deinit(self.allocator);
+        return null;
     }
 };
 
