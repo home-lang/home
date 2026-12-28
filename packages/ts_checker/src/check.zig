@@ -206781,10 +206781,12 @@ pub const Checker = struct {
         if (subs.count() > 0) {
             target_t = self.substituteType(param_t, &subs) catch param_t;
         }
+        // `signaturesRelatedTo`: the target signature needs one source
+        // overload that relates to it, not all of them.
         for (overload_sigs.items) |sig| {
-            if (!(self.engine.isAssignableTo(sig, target_t) catch false)) return false;
+            if (self.engine.isAssignableTo(sig, target_t) catch false) return true;
         }
-        return true;
+        return false;
     }
 
     fn collectSiblingFunctionSignatures(
@@ -328599,5 +328601,18 @@ test "checker: spreading an intersection keeps the members of every part" {
     s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
     try s.checker.checkSourceFile(s.root);
     try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: an overloaded callback needs one matching signature" {
+    const s = try newSetup(
+        \\declare function over(x: number): string; declare function over(x: string): number;
+        \\declare function run<U>(f: (x: number) => U): U; declare function use(f: (x: number) => string): void; use(over);
+        \\declare function flag(f: (x: boolean) => string): void; flag(over);
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(TsCodes.argument_type_mismatch, s.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(s, 3);
 }
