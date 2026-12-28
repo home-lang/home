@@ -3091,7 +3091,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         const onClose = () => {
           if (this._responseEmitted && this._res && !this._res.complete) {
             const res = this._res;
-            if (!res.destroyed) {
+            if (!res.errored) {
               if (!res.aborted) {
                 res.aborted = true;
                 res.emit('aborted');

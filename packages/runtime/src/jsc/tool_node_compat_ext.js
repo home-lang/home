@@ -19146,7 +19146,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (typeof nativeCreateRealm !== 'function') return null;
       const created = nativeCreateRealm(name || 'VM Context', origin || '');
       if (!created || !created.id || !created.global) return null;
-      for (const leaked of ['process', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'URL']) {
+      for (const leaked of [
+        'process', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'URL',
+        'drainMicrotasks', 'numberOfDFGCompiles', '$drainRunLoop', '$262', 'queueMicrotask',
+        'Headers', 'File', '$vm', 'AbortSignal', 'ReadableStreamDefaultReader', 'TextEncoder',
+        'Event', 'ReadableStream', 'btoa', '$drainFinalizationCleanup', 'DOMException',
+        'URLSearchParams', 'EventTarget', 'quit', 'noInline', 'atob', 'CustomEvent', 'FormData',
+        'AsyncIterator', 'print', 'OutOfMemoryError', 'Request', 'AbortController', 'crypto',
+        'structuredClone', 'Response', 'TextDecoder', 'Blob', 'ReadableStreamDefaultController',
+      ]) {
         try { delete created.global[leaked]; } catch {}
       }
       for (const lazyKey of ['Object', 'Array', 'Function', 'String', 'Number', 'Boolean', 'Symbol', 'Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'URIError', 'EvalError', 'Promise', 'Proxy', 'Reflect', 'Map', 'Set', 'WeakMap', 'WeakSet', 'Date', 'RegExp', 'JSON', 'Math', 'ArrayBuffer', 'Uint8Array', 'DataView', 'Intl', 'BigInt']) {
@@ -24219,15 +24227,32 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
     const hasInvalidXnHost = (raw) => {
       if (typeof raw !== 'string') return false;
-      const m = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/([^/?#]*)/.exec(raw);
-      const auth = m ? m[1] : raw;
+      const m = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/([^/?#]*)/.exec(raw);
+      const scheme = m ? m[1].toLowerCase() : '';
+      const isSpecialScheme = scheme === 'http' || scheme === 'https' || scheme === 'ws' || scheme === 'wss' || scheme === 'ftp' || scheme === 'file';
+      const auth = m ? m[2] : raw;
       const atIdx = auth.lastIndexOf('@');
       const hostPort = atIdx !== -1 ? auth.slice(atIdx + 1) : auth;
+      if (m && !isSpecialScheme && (atIdx !== -1 || hostPort.includes(':'))) {
+        if (hostPort === '' || hostPort.startsWith(':')) return true;
+      }
       if (!hostPort || hostPort.startsWith('[')) return false;
       const colonIdx = hostPort.indexOf(':');
       const hostOnly = colonIdx !== -1 ? hostPort.slice(0, colonIdx) : hostPort;
+      if (m && !isSpecialScheme && /[\x00 <>\[\]\\^|]/.test(hostOnly)) return true;
+      if (m && isSpecialScheme && /[\u00AD]|%c2%ad/i.test(hostOnly)) return true;
       if (/^0[xX][0-9a-fA-F]+$/.test(hostOnly)) {
         try { if (BigInt(hostOnly) > 0xffffffffn) return true; } catch { return true; }
+      }
+      if (m && isSpecialScheme && hostOnly.includes('.')) {
+        const parts = hostOnly.split('.');
+        const last = parts[parts.length - 1] === '' ? parts[parts.length - 2] : parts[parts.length - 1];
+        if (last && /^0[xX][0-9a-fA-F]+$/.test(last)) {
+          try { if (BigInt(last) > 0xffffffffn) return true; } catch { return true; }
+          for (let pi = 0; pi < parts.length - 1; pi++) {
+            if (parts[pi] !== '' && !/^(?:0[xX][0-9a-fA-F]+|[0-9]+)$/.test(parts[pi])) return true;
+          }
+        }
       }
       if (/[\u180E\u206B\u04C0\u2183]/.test(hostOnly)) return true;
       const labels = hostOnly.replace(/[\u3002\uFF0E\uFF61]/g, '.').split('.');
@@ -34328,10 +34353,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (opts.params === null || typeof opts.params !== 'object') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.params" property must be of type object.', TypeError);
         }
+        const maxParam = 8;
         for (const k of Object.keys(opts.params)) {
           const v = opts.params[k];
+          if (v === undefined) continue;
+          const idx = Number(k);
+          if (!Number.isInteger(idx) || idx < 0 || idx > maxParam || String(idx) !== k) {
+            throw nodeErr('ERR_BROTLI_INVALID_PARAM', `${k} is not a valid Brotli parameter`, RangeError);
+          }
           if (typeof v !== 'number' && typeof v !== 'boolean') {
             throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.params[${k}]" property must be of type number or boolean.`, TypeError);
+          }
+          if ((idx === 4 || idx === 6) && typeof v === 'number' && v !== 0 && v !== 1) {
+            throw nodeErr('ERR_ZLIB_INITIALIZATION_FAILED', 'Initialization failed', Error);
           }
         }
       }
@@ -37993,7 +38027,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (failed) throw failError;
           closed = true;
           wakeReader();
-          while (pendingWrites.length > 0 || (slots.length > 0 && !consumerClosed)) {
+          while (pendingWrites.length > 0 || (sawEndSyncPending && slots.length > 0 && !consumerClosed)) {
             await new Promise((r) => setImmediate(r));
             if (failed) throw failError;
           }
