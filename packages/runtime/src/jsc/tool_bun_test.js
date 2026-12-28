@@ -200,6 +200,44 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
         seen.set(actual, mapped);
       }
       mapped.add(expected);
+      const tagA = Object.prototype.toString.call(actual);
+      const tagE = Object.prototype.toString.call(expected);
+      if (tagA === '[object Set]' && tagE === '[object Set]') {
+        if (actual.size !== expected.size) return false;
+        const aVals = Array.from(actual);
+        const eVals = Array.from(expected);
+        const used = new Uint8Array(aVals.length);
+        for (let i = 0; i < eVals.length; i++) {
+          let found = false;
+          for (let j = 0; j < aVals.length; j++) {
+            if (!used[j] && matchEqual(aVals[j], eVals[i], strict, seen)) {
+              used[j] = 1;
+              found = true;
+              break;
+            }
+          }
+          if (!found) return false;
+        }
+        return true;
+      }
+      if (tagA === '[object Map]' && tagE === '[object Map]') {
+        if (actual.size !== expected.size) return false;
+        const aEnts = Array.from(actual.entries());
+        const eEnts = Array.from(expected.entries());
+        const used = new Uint8Array(aEnts.length);
+        for (let i = 0; i < eEnts.length; i++) {
+          let found = false;
+          for (let j = 0; j < aEnts.length; j++) {
+            if (!used[j] && matchEqual(aEnts[j][0], eEnts[i][0], strict, seen) && matchEqual(aEnts[j][1], eEnts[i][1], strict, seen)) {
+              used[j] = 1;
+              found = true;
+              break;
+            }
+          }
+          if (!found) return false;
+        }
+        return true;
+      }
       if (Array.isArray(actual) && Array.isArray(expected)) {
         if (actual.length !== expected.length) return false;
         for (let i = 0; i < expected.length; i++) {
