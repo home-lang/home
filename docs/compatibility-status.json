@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-28 17:58 UTC",
-  "git_sha": "ad218b568",
+  "generated_at": "2026-12-28 18:41 UTC",
+  "git_sha": "a8ed9fc00",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1265,12 +1265,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 157,
+      "passed": 158,
       "skipped": 16,
-      "failed": 92,
-      "pass_rate_pct": 63.05,
-      "coverage_pct": 59.25,
-      "elapsed_sec": 109.4,
+      "failed": 91,
+      "pass_rate_pct": 63.45,
+      "coverage_pct": 59.62,
+      "elapsed_sec": 109.7,
       "categories": {
         "(root)": {
           "passed": 14,
@@ -1489,12 +1489,12 @@
           "coverage_pct": 100.0
         },
         "tls": {
-          "passed": 11,
+          "passed": 12,
           "skipped": 3,
-          "failed": 8,
+          "failed": 7,
           "total": 22,
-          "pass_rate_pct": 57.9,
-          "coverage_pct": 50.0
+          "pass_rate_pct": 63.2,
+          "coverage_pct": 54.5
         },
         "url": {
           "passed": 9,
@@ -1556,7 +1556,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 33
+          "count": 34
         },
         {
           "error": "Error: Failed to spawn process: null",
@@ -1595,11 +1595,11 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 61770956 >= 63029248",
+          "error": "Error: Expected 62010163 >= 63216025",
           "count": 1
         },
         {
-          "error": "Error: Expected { address: '2a00:<line>:c25::8b', family: 6 } to equal { address: '2a00:<line>:c25::71', family: 6 }",
+          "error": "Error: Expected { address: '2a00:<line>:c21::8a', family: 6 } to equal { address: '2a00:<line>:c21::8b', family: 6 }",
           "count": 1
         },
         {
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2667,
+      "passed": 2668,
       "skipped": 96,
-      "failed": 55,
-      "pass_rate_pct": 97.98,
-      "coverage_pct": 94.64,
-      "elapsed_sec": 391.0,
+      "failed": 54,
+      "pass_rate_pct": 98.02,
+      "coverage_pct": 94.68,
+      "elapsed_sec": 390.6,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -2489,12 +2489,12 @@
           "coverage_pct": 96.4
         },
         "tls": {
-          "passed": 134,
+          "passed": 135,
           "skipped": 13,
-          "failed": 4,
+          "failed": 3,
           "total": 151,
-          "pass_rate_pct": 97.1,
-          "coverage_pct": 88.7
+          "pass_rate_pct": 97.8,
+          "coverage_pct": 89.4
         },
         "tty": {
           "passed": 3,
@@ -2620,7 +2620,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 19
+          "count": 18
         },
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
@@ -2655,19 +2655,19 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:41831",
+          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:38881",
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:35057",
+          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:40271",
+          "count": 1
+        },
+        {
+          "error": "Uncaught unhandledRejection: TypeError: undefined is not an object (evaluating 'err.code')",
           "count": 1
         },
         {
           "error": "PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-stream2-writable.js (0 pass, 0 skip, 0 todo",
-          "count": 1
-        },
-        {
-          "error": "Uncaught uncaughtException: Error: Client network socket disconnected before secure TLS connection was established",
           "count": 1
         },
         {
@@ -2710,7 +2710,7 @@
       "failed": 3,
       "pass_rate_pct": 92.11,
       "coverage_pct": 70.0,
-      "elapsed_sec": 43.4,
+      "elapsed_sec": 42.9,
       "categories": {
         "buffer": {
           "passed": 0,
@@ -2855,7 +2855,7 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:40517",
+          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:38715",
           "count": 1
         },
         {
