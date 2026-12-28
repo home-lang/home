@@ -481,9 +481,9 @@ const install_glue =
     \\  function hasScheme(s) { return /^[a-zA-Z][a-zA-Z0-9+.\-]*:/.test(s); }
     \\
     \\  function resolve(input, base) {
-    \\    if (hasScheme(input)) return input;
-    \\    var b = parseFn(base);
+    \\    var b = parseFn(normalizeSpecialHost(base));
     \\    if (!b || !b.protocol) throw new TypeError("Invalid base URL: " + base);
+    \\    if (hasScheme(input)) return input;
     \\    var proto = b.protocol.charAt(b.protocol.length - 1) === ":" ? b.protocol : b.protocol + ":";
     \\    var origin = proto + "//" + (b.host || b.hostname);
     \\    if (input.slice(0, 2) === "//") return proto + input;
@@ -497,7 +497,7 @@ const install_glue =
     \\  class URL {
     \\    constructor(input, base) {
     \\      var str = String(input);
-    \\      if (base !== undefined && base !== null) str = resolve(str, String(base));
+    \\      if (base !== undefined) str = resolve(str, String(base));
     \\      str = normalizeSpecialHost(str);
     \\      var f = parseFn(str);
     \\      if (!f || !f.protocol) throw new TypeError("Invalid URL: " + String(input));

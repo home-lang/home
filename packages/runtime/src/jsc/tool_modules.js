@@ -290,6 +290,14 @@
       )
     );
   }
+  function isPreserveSymlinksMain() {
+    return Boolean(
+      globalThis.process && (
+        (Array.isArray(globalThis.process.execArgv) && globalThis.process.execArgv.includes('--preserve-symlinks-main'))
+        || (globalThis.process.env && globalThis.process.env.NODE_PRESERVE_SYMLINKS_MAIN === '1')
+      )
+    );
+  }
   Module._pathCache = Object.create(null);
   // Keep Node's hook signature; this host has no main-only symlink policy.
   // eslint-disable-next-line pickier/no-unused-vars
@@ -547,7 +555,7 @@
     return error;
   }
   const mockedRecords = Object.create(null);
-  function link(specifier, parentPath, importMode, urlSuffix) {
+  function link(specifier, parentPath, importMode, urlSuffix, isMainEntry) {
     if (Object.prototype.hasOwnProperty.call(mockedRecords, specifier)) {
       return mockedRecords[specifier];
     }
@@ -627,7 +635,8 @@
       throw moduleError(importMode ? 'ERR_MODULE_NOT_FOUND' : 'MODULE_NOT_FOUND', `cannot resolve module ${specifier} from ${parentPath}`);
     }
     const suffix = urlSuffix || '';
-    const logicalPath = (isCompatMode() && isPreserveSymlinks() && typeof specifier === 'string' && pathApi.isAbsolute(specifier) && statIsFile(specifier))
+    const preserveThis = isMainEntry ? isPreserveSymlinksMain() : isPreserveSymlinks();
+    const logicalPath = (isCompatMode() && preserveThis && typeof specifier === 'string' && pathApi.isAbsolute(specifier) && statIsFile(specifier))
       ? specifier
       : resolved.path;
     const cacheKey = suffix ? `${logicalPath}${suffix}` : logicalPath;
@@ -680,8 +689,8 @@
     }
     return record;
   }
-  function graph(specifier, parentPath, importMode, urlSuffix) {
-    const root = link(specifier, parentPath, importMode, urlSuffix);
+  function graph(specifier, parentPath, importMode, urlSuffix, isMainEntry) {
+    const root = link(specifier, parentPath, importMode, urlSuffix, isMainEntry);
     let changed = true;
     // Async evaluation propagates through static ESM edges, including cycles.
     // This fixed point never executes module bodies.
@@ -1485,14 +1494,14 @@
         return mod.exports;
       }
     }
-    const record = evaluateSync(graph(filename, parentPath(parent)), asMain, parent);
+    const record = evaluateSync(graph(filename, parentPath(parent), false, '', asMain), asMain, parent);
     return record.builtin ? record.exports : unwrapCjsModuleExports(record, record.module.exports);
   }
   Home.startModule = function(specifier) {
     let state = 'pending';
     let failure;
     let settledPromise = null;
-    const root = graph(String(specifier), '', true);
+    const root = graph(String(specifier), '', true, '', true);
     if (!root.asynchronous) {
       try {
         evaluateSync(root, true);

@@ -815,7 +815,12 @@ const install_glue =
     \\      },
     \\      write: function(chunk) {
     \\        if (typeof transformer.transform === "function") {
-    \\          return Promise.resolve(transformer.transform(chunk, transformController));
+    \\          return new Promise(function(resolve) {
+    \\            resolve(transformer.transform(chunk, transformController));
+    \\          }).catch(function(e) {
+    \\            if (readableController) readableController.error(e);
+    \\            throw e;
+    \\          });
     \\        }
     \\        transformController.enqueue(chunk);
     \\        return undefined;
@@ -823,10 +828,15 @@ const install_glue =
     \\      close: function() {
     \\        var flushP = Promise.resolve();
     \\        if (typeof transformer.flush === "function") {
-    \\          flushP = Promise.resolve(transformer.flush(transformController));
+    \\          flushP = new Promise(function(resolve) {
+    \\            resolve(transformer.flush(transformController));
+    \\          });
     \\        }
     \\        return flushP.then(function() {
     \\          if (readableController) readableController.close();
+    \\        }, function(e) {
+    \\          if (readableController) readableController.error(e);
+    \\          throw e;
     \\        });
     \\      },
     \\      abort: function(reason) {

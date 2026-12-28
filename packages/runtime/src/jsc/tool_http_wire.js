@@ -540,8 +540,11 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (!this.complete) this.aborted = true;
       this._abortSignal();
       const isActiveServerReq = Boolean(this._serverRes && !this._serverRes.writableEnded);
+      const schedule = (globalThis.process && typeof globalThis.process.nextTick === 'function')
+        ? globalThis.process.nextTick
+        : queueMicrotask;
       if (err) {
-        queueMicrotask(() => {
+        schedule(() => {
           if (!isActiveServerReq || this.listenerCount('error') > 0) {
             this.emit('error', err);
           }
@@ -550,7 +553,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (!this._serverRes && this.socket && !this.socket.destroyed && !this.complete) {
         this.socket.destroy();
       }
-      queueMicrotask(() => {
+      schedule(() => {
         if (!this._closeEmitted) {
           this._closeEmitted = true;
           this.closed = true;

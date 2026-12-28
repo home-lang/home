@@ -24180,7 +24180,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (args.length === 0) {
             throw nodeErr('ERR_MISSING_ARGS', 'The "input" argument must be specified', TypeError);
           }
-          if (typeof args[0] !== 'symbol' && hasInvalidXnHost(String(args[0]))) {
+          if ((typeof args[0] !== 'symbol' && hasInvalidXnHost(String(args[0]))) ||
+              (args.length >= 2 && args[1] !== undefined && typeof args[1] !== 'symbol' && hasInvalidXnHost(String(args[1])))) {
             const e = new TypeError('Invalid URL');
             e.code = 'ERR_INVALID_URL';
             e.input = String(args[0]);
