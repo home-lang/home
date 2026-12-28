@@ -24,7 +24,7 @@ import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from lib.proc import run_process_group
+from lib.proc import run_captured
 
 _SERIAL_ID_LOCK = threading.Lock()
 _SERIAL_ID_COUNTER = itertools.count(1)
@@ -43,12 +43,12 @@ def run_test_file(home_tool: Path, path: Path, mode: str = "test", timeout: int 
         env["NODE_TEST_DIR"] = tmpdir
         env["NODE_TEST_TMPDIR"] = tmpdir
         env["TEST_SERIAL_ID"] = _next_serial_id()
-        rc, stdout, stderr = run_process_group(cmd, timeout=timeout, env=env)
+        rc, stdout, stderr = run_captured(cmd, timeout=timeout, env=env)
         if rc == -9:
             # External host OOM guard SIGKILL during transient memory pressure;
             # retry once after a short pause without masking real test failures.
             time.sleep(1.0)
-            rc, stdout, stderr = run_process_group(cmd, timeout=timeout, env=env)
+            rc, stdout, stderr = run_captured(cmd, timeout=timeout, env=env)
         dt = time.monotonic() - t0
         out = (stdout + "\n" + stderr).strip().splitlines()
         summary = out[-1] if out else ""
@@ -93,13 +93,13 @@ def main() -> None:
     # Cross-check first-party suites under real Bun when installed
     if not args.skip_bun_cross_check:
         try:
-            bun_rc, _, _ = run_process_group(["bun", "--version"], timeout=10)
+            bun_rc, _, _ = run_captured(["bun", "--version"], timeout=10)
         except FileNotFoundError:
             bun_rc = 127
         if bun_rc == 0:
             print("=== Cross-checking first-party compat suites under Bun ===", flush=True)
             total_files += 1
-            bun_rc, bun_stdout, bun_stderr = run_process_group(
+            bun_rc, bun_stdout, bun_stderr = run_captured(
                 ["bun", "test", "--cwd", str(repo_root / "tests/compat")],
                 timeout=60,
             )
@@ -124,7 +124,7 @@ def main() -> None:
     for label, cmd in profile_checks:
         t0 = time.monotonic()
         total_files += 1
-        rc, stdout, stderr = run_process_group(cmd, timeout=60)
+        rc, stdout, stderr = run_captured(cmd, timeout=60)
         dt = time.monotonic() - t0
         if rc == 0:
             print(f"PASS  {label:55s} ({dt:4.2f}s)", flush=True)

@@ -72,6 +72,19 @@ def run_bounded(
     )
 
 
+def run_captured(
+    cmd: Sequence[str],
+    *,
+    timeout: float,
+    env: Mapping[str, str] | None = None,
+) -> tuple[int, str, str]:
+    """Return `(code, stdout, stderr)`; a timeout is code 124 with only a message in stderr."""
+    result = run_bounded(cmd, env=env, timeout=timeout)
+    if result.timed_out:
+        return 124, "", f"TIMEOUT after {timeout}s"
+    return result.returncode, str(result.stdout), str(result.stderr)
+
+
 def run_process_group(
     cmd: Sequence[str],
     *,

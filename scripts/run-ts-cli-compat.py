@@ -19,7 +19,7 @@ import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from lib.proc import run_bounded, run_process_group
+from lib.proc import run_bounded, run_captured
 
 FAST_SUITES = [
     "test-ts-project-inventory.py",
@@ -56,7 +56,7 @@ def run_suite(
 ) -> tuple[str, int, str, float]:
     name = script.name
     out_dir = out_root / name.removesuffix(".py")
-    _, help_out, help_err = run_process_group(
+    _, help_out, help_err = run_captured(
         [sys.executable, str(script), "--help"],
         timeout=15,
     )
@@ -73,7 +73,7 @@ def run_suite(
     if "--output" in help_txt:
         cmd += ["--output", str(out_dir)]
     t0 = time.monotonic()
-    rc, stdout, stderr = run_process_group(cmd, timeout=timeout)
+    rc, stdout, stderr = run_captured(cmd, timeout=timeout)
     dt = time.monotonic() - t0
     lines = (stderr or stdout).strip().splitlines()
     msg = lines[-1] if lines else ""
