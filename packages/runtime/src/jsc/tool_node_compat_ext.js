@@ -18274,49 +18274,26 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     };
 
     function normalizeString(pathStr, allowAboveRoot, separator, isPathSep) {
-      let res = '';
-      let lastSegmentLength = 0;
+      const segs = [];
       let lastSlash = -1;
       let dots = 0;
       let code = 0;
-      for (let i = 0; i <= pathStr.length; ++i) {
-        if (i < pathStr.length) code = pathStr.charCodeAt(i);
+      const len = pathStr.length;
+      for (let i = 0; i <= len; ++i) {
+        if (i < len) code = pathStr.charCodeAt(i);
         else if (isPathSep(code)) break;
         else code = 47;
         if (isPathSep(code)) {
           if (lastSlash === i - 1 || dots === 1) {
             // NOOP
           } else if (dots === 2) {
-            if (res.length < 2 || lastSegmentLength !== 2 ||
-                res.charCodeAt(res.length - 1) !== 46 || res.charCodeAt(res.length - 2) !== 46) {
-              if (res.length > 2) {
-                const lastSlashIndex = res.lastIndexOf(separator);
-                if (lastSlashIndex === -1) {
-                  res = '';
-                  lastSegmentLength = 0;
-                } else {
-                  res = res.slice(0, lastSlashIndex);
-                  lastSegmentLength = res.length - 1 - res.lastIndexOf(separator);
-                }
-                lastSlash = i;
-                dots = 0;
-                continue;
-              } else if (res.length !== 0) {
-                res = '';
-                lastSegmentLength = 0;
-                lastSlash = i;
-                dots = 0;
-                continue;
-              }
-            }
-            if (allowAboveRoot) {
-              res += res.length > 0 ? `${separator}..` : '..';
-              lastSegmentLength = 2;
+            if (segs.length > 0 && segs[segs.length - 1] !== '..') {
+              segs.pop();
+            } else if (allowAboveRoot) {
+              segs.push('..');
             }
           } else {
-            if (res.length > 0) res += `${separator}${pathStr.slice(lastSlash + 1, i)}`;
-            else res = pathStr.slice(lastSlash + 1, i);
-            lastSegmentLength = i - lastSlash - 1;
+            segs.push(pathStr.slice(lastSlash + 1, i));
           }
           lastSlash = i;
           dots = 0;
@@ -18326,7 +18303,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           dots = -1;
         }
       }
-      return res;
+      return segs.join(separator);
     }
 
     function formatExtNode(ext) {
@@ -18479,17 +18456,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       },
       join(...args) {
         if (args.length === 0) return '.';
-        let joined;
-        let firstPart;
+        const parts = [];
         for (let i = 0; i < args.length; ++i) {
           const arg = args[i];
           validatePathString(arg, 'path');
-          if (arg.length > 0) {
-            if (joined === undefined) joined = firstPart = arg;
-            else joined += `\\${arg}`;
-          }
+          if (arg.length > 0) parts.push(arg);
         }
-        if (joined === undefined) return '.';
+        if (parts.length === 0) return '.';
+        const firstPart = parts[0];
+        let joined = parts.length === 1 ? firstPart : parts.join('\\');
         let needsReplace = true;
         let slashCount = 0;
         if (isWinSep(firstPart.charCodeAt(0))) {
@@ -18801,17 +18776,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       },
       join(...args) {
         if (args.length === 0) return '.';
-        let joined;
+        const parts = [];
         for (let i = 0; i < args.length; ++i) {
           const arg = args[i];
           validatePathString(arg, 'path');
-          if (arg.length > 0) {
-            if (joined === undefined) joined = arg;
-            else joined += `/${arg}`;
-          }
+          if (arg.length > 0) parts.push(arg);
         }
-        if (joined === undefined) return '.';
-        return posixImpl.normalize(joined);
+        if (parts.length === 0) return '.';
+        return posixImpl.normalize(parts.length === 1 ? parts[0] : parts.join('/'));
       },
       relative(from, to) {
         validatePathString(from, 'from');
