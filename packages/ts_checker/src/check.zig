@@ -89158,7 +89158,7 @@ pub const Checker = struct {
                 {
                     var infer_subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
                     defer infer_subs.deinit(self.gpa);
-                    const infer_check = (try self.resolveExactIndexedAccessForInfer(check, 0)) orelse check;
+                    const infer_check = try self.conditionalInferenceCheckType(check);
                     const matched = self.matchInfer(infer_check, ext, &infer_subs) catch false;
                     if (matched and infer_subs.count() > 0) {
                         if (self.typeNodeContainsTupleSpread(c.true_branch)) {
@@ -92941,7 +92941,7 @@ pub const Checker = struct {
         if (allow_infer_match and self.infer_type_parameters.count() > 0) {
             var infer_subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
             defer infer_subs.deinit(self.gpa);
-            const infer_check = (try self.resolveExactIndexedAccessForInfer(check, 0)) orelse check;
+            const infer_check = try self.conditionalInferenceCheckType(check);
             const matched = self.matchInfer(infer_check, ext, &infer_subs) catch false;
             if (matched and infer_subs.count() > 0) {
                 return self.substituteType(tt, &infer_subs);
@@ -93065,7 +93065,7 @@ pub const Checker = struct {
         if (allow_infer_match) {
             var infer_subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
             defer infer_subs.deinit(self.gpa);
-            const infer_check = (try self.resolveExactIndexedAccessForInfer(check, 0)) orelse check;
+            const infer_check = try self.conditionalInferenceCheckType(check);
             const matched = self.matchInfer(infer_check, ext, &infer_subs) catch false;
             if (matched and infer_subs.count() > 0) {
                 return self.substituteType(tt, &infer_subs);
@@ -108495,6 +108495,16 @@ pub const Checker = struct {
 
     fn reduceConditionalSourceOverConstraint(self: *Checker, source_t: TypeId, c: types.ConditionalPayload) CheckError!?TypeId {
         if (c.check_type >= self.interner.pool.typeCount()) return null;
+        if (self.interner.pool.flagsOf(c.check_type).is_indexed_access and
+            (try self.conditionalInferenceCheckType(c.check_type)) == c.check_type)
+        {
+            // Every subclass's `this["prop"]` is at least the declared member.
+            const declared = (try self.resolveExactIndexedAccessForInfer(c.check_type, 0)) orelse return null;
+            const true_t = if (c.true_branch == c.check_type) declared else c.true_branch;
+            const false_t = if (c.false_branch == c.check_type) declared else c.false_branch;
+            const reduced = try self.evalConditional(declared, c.extends_type, true_t, false_t, true);
+            return if (reduced == source_t) null else reduced;
+        }
         if (!self.interner.pool.flagsOf(c.check_type).is_type_parameter) return null;
         const constraint = self.typeParameterConstraint(c.check_type) orelse return null;
         if (constraint == c.check_type or constraint == types.Primitive.unknown or constraint == types.Primitive.any) return null;
@@ -188168,7 +188178,9 @@ pub const Checker = struct {
         while (it.next()) |entry| {
             const type_param = entry.key_ptr.*;
             if (subs.contains(type_param) or type_param >= self.interner.pool.typeCount()) continue;
-            if (self.interner.pool.flagsOf(type_param).is_infer) continue;
+            // The conditional's own `infer` placeholders are bound when it is
+            // evaluated, not by the call.
+            if (self.interner.pool.flagsOf(type_param).is_infer or self.infer_type_parameters.contains(type_param)) continue;
             try subs.put(self.gpa, type_param, entry.value_ptr.*);
         }
         return inferred;
@@ -203017,6 +203029,20 @@ pub const Checker = struct {
         if (!self.nodeBelongsToCurrentHir(declaration) or self.hir.kindOf(declaration) != .type_parameter) return null;
         const constraint_node = hir_mod.typeParameterOf(self.hir, declaration).constraint;
         return try self.typeNodeConstraintMember(constraint_node, member_name);
+    }
+
+    /// The type a conditional matches against its `infer` pattern. A member of
+    /// polymorphic `this` differs per subclass, so `this["prop"]` keeps the
+    /// conditional deferred instead of reading the declaring class.
+    fn conditionalInferenceCheckType(self: *Checker, check: TypeId) CheckError!TypeId {
+        var root = check;
+        for (0..8) |_| {
+            const flags = if (root < self.interner.pool.typeCount()) self.interner.pool.flagsOf(root) else break;
+            if (!flags.is_indexed_access or flags.is_union or flags.is_intersection) break;
+            root = self.interner.pool.indexed_access_payloads.items[self.interner.pool.payloadOf(root)].object;
+        }
+        if (self.isThisTypeParameter(root)) return check;
+        return (try self.resolveExactIndexedAccessForInfer(check, 0)) orelse check;
     }
 
     /// Resolve an exact indexed member for conditional `infer` matching.
@@ -327658,6 +327684,18 @@ test "checker: template strings are readonly string arrays" {
         \\function tag(strings: TemplateStringsArray, ...v: unknown[]) { strings.raw[0].length; return strings.map(x => x.length).length + strings.reduce((a, x) => a + x, "").length; }
         \\tag`a${1}b`; declare const t: TemplateStringsArray; for (const x of t) x.length;
         \\t.push("a");
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: a member of polymorphic this keeps a conditional deferred" {
+    const s = try newSetup(
+        \\type W<T> = { secret: T }; type U<T> = T extends W<infer X> ? X : T;
+        \\class B { p!: W<string>; m() { const v: string = null! as U<this["p"]>; } }
+        \\class C { p!: W<string>; m() { const v: U<this["p"]> = "a"; } }
     );
     defer destroySetup(s);
     s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
