@@ -110,6 +110,10 @@ const configured_library_utilities = configured_library_globals ++
     \\type Record<K extends keyof any, T> = { [P in K]: T };
 ;
 
+test {
+    _ = checked_schema;
+}
+
 test "Program: configured library absence preserves authored global constructors" {
     for ([_][]const u8{
         "{\"compilerOptions\":{\"noLib\":true,\"noEmit\":true,\"target\":\"ESNext\",\"module\":\"ESNext\"}}",

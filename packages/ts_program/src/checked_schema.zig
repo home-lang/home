@@ -567,6 +567,10 @@ const Builder = struct {
     /// called in the schema.
     scope_types: []const TypeId = &.{},
     scope_parameters: []const *const schema.Parameter = &.{},
+    depth: u32 = 0,
+
+    /// Deeper types are left out of the schema instead of using up the stack.
+    const max_depth: u32 = 256;
 
     fn expression(self: *Builder, value: schema.Expression) error{OutOfMemory}!*const schema.Expression {
         const result = try self.arena.create(schema.Expression);
@@ -625,6 +629,9 @@ const Builder = struct {
     }
 
     fn lower(self: *Builder, typ: TypeId) error{OutOfMemory}!*const schema.Expression {
+        if (self.depth >= max_depth) return self.unsupported();
+        self.depth += 1;
+        defer self.depth -= 1;
         if (typ == Primitive.true_lit) return self.expression(.{ .boolean = true });
         if (typ == Primitive.false_lit) return self.expression(.{ .boolean = false });
         if (typ > Primitive.none and typ < Primitive.first_dynamic) return self.expression(.{ .primitive = typ });
@@ -1096,6 +1103,27 @@ test "checked schema: named CommonJS function constructor retains its construct 
         saw_construct = true;
     }
     try T.expect(saw_construct);
+}
+
+test "checked schema: a type nested without end is unsupported instead of a crash" {
+    const compilation = try driver.compileSource(T.allocator, "export {};", .{ .no_emit = true, .importer_path = "/owner.ts" });
+    defer {
+        compilation.deinit();
+        T.allocator.destroy(compilation);
+    }
+    var arena: std.heap.ArenaAllocator = .init(T.allocator);
+    defer arena.deinit();
+    var deep = Primitive.string_t;
+    for (0..64) |_| deep = try compilation.type_interner.internSignature(&.{}, deep, false);
+    const shallow = try lowerTypeInArena(arena.allocator(), "/owner.ts", compilation, deep, null);
+    var end = shallow;
+    while (end.* == .function) end = end.function.result;
+    try T.expect(end.* == .primitive);
+
+    for (0..100_000) |_| deep = try compilation.type_interner.internSignature(&.{}, deep, false);
+    end = try lowerTypeInArena(arena.allocator(), "/owner.ts", compilation, deep, null);
+    while (end.* == .function) end = end.function.result;
+    try T.expect(end.* == .unsupported);
 }
 
 test "checked schema: unchecked JavaScript CommonJS literal export stays fresh" {
