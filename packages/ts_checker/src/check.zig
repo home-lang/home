@@ -187957,7 +187957,12 @@ pub const Checker = struct {
         if (!self.typeIsPropertyKeyLiteral(candidate) or !self.typeIsKeyofLikeLiteralConstraint(existing)) return null;
         const raw_constraint = self.typeParameterConstraint(param_t) orelse return null;
         const constraint = self.substituteType(raw_constraint, subs) catch raw_constraint;
-        if (!self.typeIsKeyofLikeLiteralConstraint(constraint)) return null;
+        if (!self.typeIsKeyofLikeLiteralConstraint(constraint)) {
+            // `K extends string` keeps literals too: `keys("p", "q")`.
+            if (!self.typeIsPropertyKeyDomain(constraint, 0)) return null;
+            if (!try self.checkerAssignableTo(candidate, constraint)) return null;
+            return self.interner.internUnion(&.{ existing, candidate }) catch return error.OutOfMemory;
+        }
         // A key outside the constraint makes inference fall back to it, so
         // only that argument is reported.
         if (!try self.literalTypeAssignableToLiteralConstraint(candidate, constraint)) {
@@ -329043,5 +329048,17 @@ test "checker: collection iterators have names" {
     s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
     try s.checker.checkSourceFile(s.root);
     try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 2);
+}
+
+test "checker: literal arguments combine for a string constrained parameter" {
+    const s = try newSetup(
+        \\declare function keys<K extends string>(a: K, b: K): Record<K, 1>; const r = keys("p", "q"); r.p; r.q;
+        \\r.z;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(TsCodes.property_does_not_exist, s.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(s, 2);
 }
