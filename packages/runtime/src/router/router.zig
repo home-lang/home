@@ -234,22 +234,18 @@ const RouteLoader = struct {
 
         // static route
         if (route.param_count == 0) {
-            const entry = this.static_list.getOrPut(route.match_name.slice()) catch unreachable;
-
-            if (entry.found_existing) {
+            const match_key = route.match_name.slice();
+            if (this.static_list.get(match_key)) |existing| {
                 const source = Logger.Source.initEmptyFile(route.abs_path.slice());
                 this.log.addErrorFmt(
                     &source,
                     Logger.Loc.Empty,
                     this.allocator,
                     "Route \"{s}\" is already defined by {s}",
-                    .{ route.name, entry.value_ptr.*.abs_path.slice() },
+                    .{ route.name, existing.abs_path.slice() },
                 ) catch unreachable;
                 return;
             }
-
-            const new_route = this.allocator.create(Route) catch unreachable;
-            new_route.* = route;
 
             // Handle static routes with uppercase characters by ensuring exact case still matches
             // Longer-term:
@@ -259,24 +255,29 @@ const RouteLoader = struct {
             // This hack is below the engineering quality bar I'm happy with.
             // It will cause unexpected behavior.
             if (route.has_uppercase) {
-                const static_entry = this.static_list.getOrPut(route.name[1..]) catch unreachable;
-                if (static_entry.found_existing) {
+                if (this.static_list.get(route.name[1..])) |existing| {
                     const source = Logger.Source.initEmptyFile(route.abs_path.slice());
                     this.log.addErrorFmt(
                         &source,
                         Logger.Loc.Empty,
                         this.allocator,
                         "Route \"{s}\" is already defined by {s}",
-                        .{ route.name, static_entry.value_ptr.*.abs_path.slice() },
+                        .{ route.name, existing.abs_path.slice() },
                     ) catch unreachable;
-
                     return;
                 }
-
-                static_entry.value_ptr.* = new_route;
             }
 
-            entry.value_ptr.* = new_route;
+            this.static_list.ensureUnusedCapacity(2) catch unreachable;
+
+            const new_route = this.allocator.create(Route) catch unreachable;
+            new_route.* = route;
+
+            this.static_list.putAssumeCapacity(match_key, new_route);
+            if (route.has_uppercase) {
+                this.static_list.putAssumeCapacity(route.name[1..], new_route);
+            }
+
             this.all_routes.append(this.allocator, new_route) catch unreachable;
 
             return;
@@ -317,7 +318,8 @@ const RouteLoader = struct {
 
         const relative_dir = FileSystem.instance.relative(base_dir, config.dir);
         if (!strings.hasPrefixComptime(relative_dir, "..")) {
-            route_dirname_len = @as(u16, @truncate(relative_dir.len + @as(usize, @intFromBool(config.dir[config.dir.len - 1] != std.fs.path.sep))));
+            const needs_sep = config.dir.len > 0 and config.dir[config.dir.len - 1] != std.fs.path.sep;
+            route_dirname_len = @as(u16, @truncate(relative_dir.len + @as(usize, @intFromBool(needs_sep))));
         }
 
         var this = RouteLoader{

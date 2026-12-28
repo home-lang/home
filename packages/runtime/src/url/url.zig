@@ -240,9 +240,9 @@ pub const URL = struct {
                 offset += url.parseHost(base[offset..]) orelse 0;
             },
             '/', 'a'...'z', 'A'...'Z', '0'...'9', '-', '_', ':' => {
-                const is_protocol_relative = base.len > 1 and base[1] == '/';
+                const is_protocol_relative = base.len > 1 and base[0] == '/' and base[1] == '/';
                 if (is_protocol_relative) {
-                    offset += 1;
+                    offset += 2;
                 } else {
                     offset += url.parseProtocol(base[offset..]) orelse 0;
                 }

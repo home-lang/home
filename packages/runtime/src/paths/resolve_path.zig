@@ -5,7 +5,7 @@ threadlocal var parser_join_input_buffer: [MAX_PATH_BYTES * 2]u8 = undefined;
 threadlocal var parser_buffer: PathBuffer = undefined;
 
 pub fn z(input: []const u8, output: *PathBuffer) [:0]const u8 {
-    if (input.len > MAX_PATH_BYTES) @panic("path too long");
+    if (input.len >= MAX_PATH_BYTES) @panic("path too long");
     @memcpy(output[0..input.len], input);
     output[input.len] = 0;
     return output[0..input.len :0];
@@ -26,14 +26,26 @@ pub fn isParentOrEqual(parent_: []const u8, child: []const u8) ParentEqual {
     var parent = parent_;
     while (parent.len > 0 and isSepAny(parent[parent.len - 1])) parent = parent[0 .. parent.len - 1];
 
-    const contains = if (Environment.isLinux)
-        std.mem.indexOf(u8, child, parent) != null
+    // Special-case root (parent_ consisting solely of separators, e.g. "/").
+    if (parent.len == 0) {
+        if (parent_.len == 0) return if (child.len == 0) .equal else .unrelated;
+        if (child.len == 0 or !isSepAny(child[0])) return .unrelated;
+        var child_trimmed = child;
+        while (child_trimmed.len > 0 and isSepAny(child_trimmed[child_trimmed.len - 1])) {
+            child_trimmed = child_trimmed[0 .. child_trimmed.len - 1];
+        }
+        return if (child_trimmed.len == 0) .equal else .parent;
+    }
+
+    if (child.len < parent.len) return .unrelated;
+    const prefix_matches = if (Environment.isLinux)
+        std.mem.eql(u8, child[0..parent.len], parent)
     else
-        containsCaseInsensitiveASCII(child, parent);
-    if (!contains) return .unrelated;
+        eqlCaseInsensitiveASCII(child[0..parent.len], parent);
+    if (!prefix_matches) return .unrelated;
 
     if (child.len == parent.len) return .equal;
-    if (child.len > parent.len and isSepAny(child[parent.len])) return .parent;
+    if (isSepAny(child[parent.len])) return .parent;
     return .unrelated;
 }
 
@@ -141,6 +153,8 @@ pub fn relativeNormalizedBuf(buf: []u8, from: []const u8, to: []const u8, compti
     var out: usize = 0;
     var i = common;
     while (i < from_parts.count) : (i += 1) {
+        const needed: usize = if (out != 0) 3 else 2;
+        if (needed > buf.len - out) return buf[0..out];
         if (out != 0) {
             buf[out] = sep;
             out += 1;
@@ -152,6 +166,8 @@ pub fn relativeNormalizedBuf(buf: []u8, from: []const u8, to: []const u8, compti
     i = common;
     while (i < to_parts.count) : (i += 1) {
         const part = to_parts.part(i);
+        const need_sep: usize = if (out != 0) 1 else 0;
+        if (need_sep + part.len > buf.len - out) return buf[0..out];
         if (out != 0) {
             buf[out] = sep;
             out += 1;
@@ -196,7 +212,8 @@ pub fn relativeZ(from: []const u8, to: []const u8) [:0]const u8 {
 }
 
 pub fn relativeBufZ(buf: []u8, from: []const u8, to: []const u8) [:0]const u8 {
-    const rel = relativePlatformBuf(buf, from, to, .auto, true);
+    if (buf.len == 0) @panic("path buffer empty");
+    const rel = relativePlatformBuf(buf[0 .. buf.len - 1], from, to, .auto, true);
     buf[rel.len] = 0;
     return buf[0..rel.len :0];
 }
@@ -309,9 +326,16 @@ pub fn normalizeStringGeneric(str: []const u8, comptime allow_above_root: bool, 
     return normalizeString(str, allow_above_root, platform);
 }
 
+fn threadLocalPathBuf(comptime T: type) *[MAX_PATH_BYTES]T {
+    const Storage = struct {
+        threadlocal var buf: [MAX_PATH_BYTES]T = undefined;
+    };
+    return &Storage.buf;
+}
+
 pub fn normalizeStringGenericT(comptime T: type, str: []const T, comptime allow_above_root: bool, comptime platform: Platform) []T {
-    var buf: [MAX_PATH_BYTES]T = undefined;
-    return normalizeStringBufT(T, str, &buf, allow_above_root, platform, false);
+    const buf = threadLocalPathBuf(T);
+    return normalizeStringBufT(T, str, buf, allow_above_root, platform, false);
 }
 
 pub fn NormalizeOptions(comptime T: type) type {
@@ -333,9 +357,11 @@ pub fn NormalizeOptions(comptime T: type) type {
 }
 
 pub fn normalizeStringGenericTZ(comptime T: type, str: []const T, comptime allow_above_root: bool, comptime platform: Platform) [:0]T {
-    var out = normalizeStringGenericT(T, str, allow_above_root, platform);
-    out[out.len] = 0;
-    return out[0..out.len :0];
+    const buf = threadLocalPathBuf(T);
+    const out = normalizeStringBufT(T, str, buf, allow_above_root, platform, false);
+    if (out.len >= buf.len) @panic("path too long");
+    buf[out.len] = 0;
+    return buf[0..out.len :0];
 }
 
 pub const Platform = enum {
@@ -441,8 +467,9 @@ pub fn normalizeString(str: []const u8, comptime allow_above_root: bool, comptim
 
 pub fn normalizeStringZ(str: []const u8, comptime allow_above_root: bool, comptime platform: Platform) [:0]u8 {
     const out = normalizeString(str, allow_above_root, platform);
-    out[out.len] = 0;
-    return out[0..out.len :0];
+    if (out.len >= parser_buffer.len) @panic("path too long");
+    parser_buffer[out.len] = 0;
+    return parser_buffer[0..out.len :0];
 }
 
 pub fn normalizeBuf(str: []const u8, buf: []u8, comptime platform: Platform) []u8 {
@@ -1081,6 +1108,7 @@ const PathParts = struct {
             const start = i;
             while (i < path.len and !platform.isSeparator(path[i])) i += 1;
             if (i == start) break;
+            if (self.count >= self.starts.len) break;
             self.starts[self.count] = start;
             self.lens[self.count] = i - start;
             self.count += 1;
