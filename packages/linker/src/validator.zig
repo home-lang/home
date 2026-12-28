@@ -206,9 +206,11 @@ pub const Validator = struct {
             for (sections[i + 1 ..]) |sect2| {
                 if (sect2.vma == null) continue;
 
-                // Assume minimum 4KB section size for overlap check
-                const sect1_end = sect1.vma.? + 4096;
-                const sect2_end = sect2.vma.? + 4096;
+                // Use explicit section sizes when available; fall back to 4KB alignment granule.
+                const sect1_size = sect1.size orelse 4096;
+                const sect2_size = sect2.size orelse 4096;
+                const sect1_end = sect1.vma.? +| sect1_size;
+                const sect2_end = sect2.vma.? +| sect2_size;
 
                 if (sect1.vma.? < sect2_end and sect2.vma.? < sect1_end) {
                     try self.addWarning(.High, "Sections '{s}' and '{s}' may overlap", .{ sect1.name, sect2.name });

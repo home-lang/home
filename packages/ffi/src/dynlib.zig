@@ -26,6 +26,7 @@ pub const DynLib = struct {
     /// Open a dynamic library
     pub fn open(allocator: Allocator, path: []const u8) !DynLib {
         const handle = try openPlatform(path);
+        errdefer closePlatform(handle);
         const owned_path = try allocator.dupe(u8, path);
 
         return DynLib{
@@ -98,6 +99,7 @@ extern "c" fn dlclose(handle: *anyopaque) c_int;
 extern "c" fn dlerror() ?[*:0]const u8;
 
 fn openUnix(path: []const u8) !DlHandle {
+    if (std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidNullByte;
     // Convert to null-terminated string
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     if (path.len >= path_buf.len) return error.NameTooLong;
@@ -117,6 +119,7 @@ fn closeUnix(handle: DlHandle) void {
 }
 
 fn lookupUnix(handle: DlHandle, symbol: []const u8) !*anyopaque {
+    if (std.mem.indexOfScalar(u8, symbol, 0) != null) return error.InvalidNullByte;
     // Convert to null-terminated string
     var symbol_buf: [1024]u8 = undefined;
     if (symbol.len >= symbol_buf.len) return error.SymbolNameTooLong;
@@ -139,6 +142,7 @@ fn lookupUnix(handle: DlHandle, symbol: []const u8) !*anyopaque {
 // ============================================================================
 
 fn openWindows(path: []const u8) !DlHandle {
+    if (std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidNullByte;
     const windows = std.os.windows;
 
     // Convert to wide string (reserve +1 slot for NUL terminator)
@@ -159,6 +163,7 @@ fn closeWindows(handle: DlHandle) void {
 }
 
 fn lookupWindows(handle: DlHandle, symbol: []const u8) !*anyopaque {
+    if (std.mem.indexOfScalar(u8, symbol, 0) != null) return error.InvalidNullByte;
     const windows = std.os.windows;
 
     // Convert to null-terminated string
@@ -242,8 +247,20 @@ pub fn getStandardLibraryPaths(_: Allocator) ![]const []const u8 {
     };
 }
 
+fn isSafeLibraryName(name: []const u8) bool {
+    if (name.len == 0) return false;
+    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
+    if (std.mem.indexOf(u8, name, "..") != null) return false;
+    for (name) |c| {
+        if (c == '/' or c == '\\' or c == 0) return false;
+    }
+    return true;
+}
+
 /// Try to find and open a library by name (without path)
 pub fn findAndOpen(allocator: Allocator, name: []const u8) !DynLib {
+    if (!isSafeLibraryName(name)) return error.InvalidLibraryName;
+
     // Try direct name first
     if (DynLib.open(allocator, name)) |lib| {
         return lib;

@@ -12,6 +12,7 @@ pub const Section = struct {
     alignment: linker.Alignment,
     vma: ?u64, // Virtual memory address
     lma: ?u64, // Load memory address
+    size: ?u64 = null, // Explicit section size in bytes (when known)
     region: ?[]const u8, // Memory region name
 
     pub fn init(
@@ -26,8 +27,15 @@ pub const Section = struct {
             .alignment = .Page,
             .vma = null,
             .lma = null,
+            .size = null,
             .region = null,
         };
+    }
+
+    pub fn withSize(self: Section, size: u64) Section {
+        var result = self;
+        result.size = size;
+        return result;
     }
 
     pub fn withAlignment(self: Section, alignment: linker.Alignment) Section {

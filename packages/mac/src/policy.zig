@@ -104,9 +104,7 @@ pub const Policy = struct {
         self.allocator.destroy(self);
     }
 
-    /// Add a policy rule
-    pub fn addRule(self: *Policy, rule: Rule) !void {
-        // Clone the contexts to own the memory
+    fn appendRuleUnsorted(self: *Policy, rule: Rule) !void {
         var subject = try rule.subject.clone(self.allocator);
         errdefer subject.deinit(self.allocator);
         var object = try rule.object.clone(self.allocator);
@@ -119,6 +117,11 @@ pub const Policy = struct {
             .priority = rule.priority,
         };
         try self.rules.append(self.allocator, owned_rule);
+    }
+
+    /// Add a policy rule
+    pub fn addRule(self: *Policy, rule: Rule) !void {
+        try self.appendRuleUnsorted(rule);
 
         // Sort rules by priority (highest first)
         std.mem.sort(Rule, self.rules.items, {}, rulePriorityDesc);
@@ -167,8 +170,8 @@ pub const Policy = struct {
         try self.parsePolicy(content);
     }
 
-    /// Parse policy text (simple format)
-    /// Format: allow|deny subject_ctx object_ctx operation [priority]
+    /// Parse policy text (fail-closed: returns error.InvalidPolicyRule on any malformed rule
+    /// rather than silently dropping a typo'd `deny` rule, and sorts once after loading).
     fn parsePolicy(self: *Policy, content: []const u8) !void {
         var lines = std.mem.splitScalar(u8, content, '\n');
 
@@ -181,7 +184,7 @@ pub const Policy = struct {
             var parts = std.mem.tokenizeAny(u8, trimmed, " \t");
 
             // Parse decision
-            const decision_str = parts.next() orelse continue;
+            const decision_str = parts.next() orelse return error.InvalidPolicyRule;
             const decision = if (std.mem.eql(u8, decision_str, "allow"))
                 Decision.allow
             else if (std.mem.eql(u8, decision_str, "deny"))
@@ -191,21 +194,24 @@ pub const Policy = struct {
             else if (std.mem.eql(u8, decision_str, "audit_deny"))
                 Decision.audit_deny
             else
-                continue;
+                return error.InvalidPolicyRule;
 
             // Parse subject, object, operation
-            const subject_str = parts.next() orelse continue;
-            const object_str = parts.next() orelse continue;
-            const operation_str = parts.next() orelse continue;
+            const subject_str = parts.next() orelse return error.InvalidPolicyRule;
+            const object_str = parts.next() orelse return error.InvalidPolicyRule;
+            const operation_str = parts.next() orelse return error.InvalidPolicyRule;
 
             // Parse priority (optional)
             const priority: u8 = if (parts.next()) |p|
-                std.fmt.parseInt(u8, p, 10) catch 50
+                std.fmt.parseInt(u8, p, 10) catch return error.InvalidPolicyRule
             else
                 50;
 
+            // Reject unexpected trailing tokens
+            if (parts.next() != null) return error.InvalidPolicyRule;
+
             // Parse operation
-            const operation = std.meta.stringToEnum(Operation, operation_str) orelse continue;
+            const operation = std.meta.stringToEnum(Operation, operation_str) orelse return error.InvalidPolicyRule;
 
             // Parse contexts
             var subject = try SecurityContext.parse(self.allocator, subject_str);
@@ -214,8 +220,8 @@ pub const Policy = struct {
             var object = try SecurityContext.parse(self.allocator, object_str);
             defer object.deinit(self.allocator);
 
-            // Add rule
-            try self.addRule(.{
+            // Append without re-sorting on every rule (O(N log N) once at end)
+            try self.appendRuleUnsorted(.{
                 .subject = subject,
                 .object = object,
                 .operation = operation,
@@ -223,6 +229,8 @@ pub const Policy = struct {
                 .priority = priority,
             });
         }
+
+        std.mem.sort(Rule, self.rules.items, {}, rulePriorityDesc);
     }
 
     /// Save policy to file

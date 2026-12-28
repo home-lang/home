@@ -19,6 +19,7 @@ pub const CStrMut = [*:0]u8;
 
 /// Convert Home string slice to C string (allocates)
 pub fn fromHome(allocator: std.mem.Allocator, home_str: []const u8) ![:0]const u8 {
+    if (std.mem.indexOfScalar(u8, home_str, 0) != null) return error.InvalidNullByte;
     const c_str = try allocator.allocSentinel(u8, home_str.len, 0);
     @memcpy(c_str[0..home_str.len], home_str);
     return c_str;
