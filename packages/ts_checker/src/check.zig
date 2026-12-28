@@ -211210,17 +211210,12 @@ pub const Checker = struct {
                 }
                 return expr_t;
             },
-            .object_literal => {
-                if (self.objectTargetHasLiteralMember(target_t)) {
-                    return try self.literalizeObjectLiteralForSatisfies(expr, expr_t, target_t);
-                }
-                return expr_t;
-            },
+            .object_literal => return try self.literalizeObjectLiteralForSatisfies(expr, expr_t, target_t),
             .array_literal => {
                 if (self.isTupleShapedTarget(target_t)) {
                     return try self.tupleResultTypeForSatisfies(expr, expr_t, target_t);
                 }
-                return expr_t;
+                return try self.arrayResultTypeForSatisfies(expr, expr_t, target_t);
             },
             .arrow_fn, .fn_expr => {
                 if (target_t < self.interner.pool.typeCount() and self.interner.pool.flagsOf(target_t).is_signature) {
@@ -211304,36 +211299,66 @@ pub const Checker = struct {
         return false;
     }
 
+    /// The literal's own type with each written property read against its
+    /// target, so `{ kind: "a", pair: ["b", 1] }` keeps `"a"` and the pair.
     fn literalizeObjectLiteralForSatisfies(self: *Checker, expr: NodeId, fallback: TypeId, target_t: TypeId) CheckError!TypeId {
-        if (self.hir.kindOf(expr) != .object_literal) return fallback;
-        var members: std.ArrayListUnmanaged(types.ObjectMember) = .empty;
-        defer members.deinit(self.gpa);
+        if (self.hir.kindOf(expr) != .object_literal or fallback >= self.interner.pool.typeCount() or
+            !self.interner.pool.flagsOf(fallback).is_object_type) return fallback;
+        const members = try self.gpa.dupe(types.ObjectMember, self.interner.objectMembers(fallback));
+        defer self.gpa.free(members);
+        var changed = false;
         for (hir_mod.objectLiteralProps(self.hir, expr)) |p| {
             if (self.hir.kindOf(p) != .object_property) continue;
             const op = hir_mod.objectPropertyOf(self.hir, p);
             if (op.value == hir_mod.none_node_id) continue;
-            const name = self.propertyNameFromKeyNode(op.key) orelse continue;
-            const raw_t = if (self.hir.typeOf(op.value) != types.Primitive.none)
-                self.hir.typeOf(op.value)
+            const name = (if (op.is_computed)
+                try self.classMemberNameFromPropertyKey(op.key, true)
             else
-                try self.checkExpression(op.value);
-            const target_member_t = (try self.satisfiesTargetPropertyType(target_t, name)) orelse types.Primitive.none;
-            const value_t = if (target_member_t != types.Primitive.none and
-                self.satisfiesTargetPreservesScalarLiteral(target_member_t))
-                (self.literalizeForAsConst(op.value, raw_t) catch raw_t)
-            else if (target_member_t != types.Primitive.none and self.objectTargetHasLiteralMember(target_member_t))
-                try self.literalizeObjectLiteralForSatisfies(op.value, raw_t, target_member_t)
-            else
-                raw_t;
-            try members.append(self.gpa, .{
-                .name = name,
-                .type = value_t,
-                .is_optional = false,
-                .is_readonly = false,
-                .is_method = false,
-            });
+                self.propertyNameFromKeyNode(op.key)) orelse continue;
+            const target_member_t = (try self.satisfiesTargetPropertyType(target_t, name)) orelse continue;
+            for (members) |*member| {
+                if (member.name != name) continue;
+                // A later spread or property of the same name decides the type.
+                if (member.type != self.hir.typeOf(op.value)) break;
+                const value_t = try self.satisfiesResultType(op.value, member.type, target_member_t);
+                if (value_t != member.type) changed = true;
+                member.type = value_t;
+                break;
+            }
         }
-        return self.interner.internObjectType(members.items) catch return error.OutOfMemory;
+        if (!changed) return fallback;
+        return self.interner.internObjectTypeWithIndex(
+            members,
+            self.interner.objectStringIndex(fallback),
+            self.interner.objectNumberIndex(fallback),
+        ) catch return error.OutOfMemory;
+    }
+
+    /// `["a"] satisfies ("a" | "b")[]` is `"a"[]`.
+    fn arrayResultTypeForSatisfies(self: *Checker, expr: NodeId, fallback: TypeId, target_t: TypeId) CheckError!TypeId {
+        if (target_t >= self.interner.pool.typeCount()) return fallback;
+        const target_elem_t = self.interner.objectNumberIndex(target_t);
+        const elements = hir_mod.arrayLiteralElements(self.hir, expr);
+        if (target_elem_t == types.Primitive.none or elements.len == 0) return fallback;
+        var elem_types: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer elem_types.deinit(self.gpa);
+        var changed = false;
+        for (elements) |el| {
+            if (el == hir_mod.none_node_id or self.hir.kindOf(el) == .spread) return fallback;
+            const raw_t = self.hir.typeOf(el);
+            if (raw_t == types.Primitive.none) return fallback;
+            const kind = self.hir.kindOf(el);
+            const is_literal = kind == .literal_string or kind == .literal_number or kind == .literal_bool or kind == .literal_bigint;
+            const el_t = if (is_literal and !self.objectTargetHasLiteralMember(target_elem_t))
+                raw_t
+            else
+                try self.satisfiesResultType(el, raw_t, target_elem_t);
+            if (el_t != raw_t) changed = true;
+            try elem_types.append(self.gpa, el_t);
+        }
+        if (!changed) return fallback;
+        const elem_t = self.interner.internUnion(elem_types.items) catch return error.OutOfMemory;
+        return self.internMutableArrayType(elem_t);
     }
 
     fn tupleResultTypeForSatisfies(self: *Checker, expr: NodeId, fallback: TypeId, target_t: TypeId) CheckError!TypeId {
@@ -211348,7 +211373,7 @@ pub const Checker = struct {
             if (target_elem_t != types.Primitive.none and self.satisfiesTargetPreservesScalarLiteral(target_elem_t)) {
                 try elem_types.append(self.gpa, self.literalizeForAsConst(el, raw_t) catch raw_t);
             } else {
-                try elem_types.append(self.gpa, raw_t);
+                try elem_types.append(self.gpa, try self.satisfiesResultType(el, raw_t, target_elem_t));
             }
         }
         return try self.internTupleFromTypes(elem_types.items, false);
@@ -211430,6 +211455,12 @@ pub const Checker = struct {
                     try self.checkSatisfiesObjectLiteral(op.value, value_t, indexed_target);
                     if (self.diagnostics.items.len != nested_start) continue;
                 }
+                if (self.hir.kindOf(op.value) == .array_literal) {
+                    if (try self.satisfiesExpressionAssignableToTarget(op.value, value_t, indexed_target)) continue;
+                    const nested_start = self.diagnostics.items.len;
+                    try self.checkSatisfiesArrayLiteral(op.value, indexed_target);
+                    if (self.diagnostics.items.len != nested_start) continue;
+                }
                 if (try self.literalExpressionAssignableToTarget(op.value, indexed_target)) continue;
                 if ((self.hir.kindOf(op.value) == .arrow_fn or self.hir.kindOf(op.value) == .fn_expr) and
                     (self.functionExpressionAssignableToCallableObject(op.value, indexed_target) catch false))
@@ -211469,10 +211500,12 @@ pub const Checker = struct {
         if (elem_t == types.Primitive.none) return;
         for (hir_mod.arrayLiteralElements(self.hir, expr)) |el| {
             if (el == hir_mod.none_node_id or self.hir.kindOf(el) == .spread) continue;
-            if (try self.literalExpressionAssignableToTarget(el, elem_t)) continue;
             const el_t = if (self.hir.typeOf(el) != types.Primitive.none) self.hir.typeOf(el) else try self.checkExpression(el);
-            if (self.engine.isAssignableTo(el_t, elem_t) catch false) continue;
-            try self.reportTypeNotAssignable(el, el_t, elem_t, "Type is not assignable to array element type.");
+            if (try self.satisfiesExpressionAssignableToTarget(el, el_t, elem_t)) continue;
+            const nested_start = self.diagnostics.items.len;
+            try self.checkSatisfiesExpressionAgainstTarget(el, el_t, elem_t);
+            if (self.diagnostics.items.len != nested_start) continue;
+            try self.reportTypeNotAssignable(el, self.literalizeForAsConst(el, el_t) catch el_t, elem_t, "Type is not assignable to array element type.");
         }
     }
 
@@ -329991,6 +330024,20 @@ test "checker: a generic class takes its type from the declared type" {
         \\interface Repo<T extends { id: string }> { get(id: string): T | undefined; put(t: T): T } class Mem<T extends { id: string }> implements Repo<T> { m = new Map<string, T>(); get(id: string) { return this.m.get(id); } put(t: T) { return t; } }
         \\const r: Repo<{ id: string; n: number }> = new Mem(); r.put({ id: "a", n: 1 }).n.toFixed();
         \\const b: Repo<{ id: string; n: number }> = new Mem<{ id: string }>();
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expect(s.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: satisfies reads array elements against their target" {
+    const s = try newSetup(
+        \\type A = { t: "a"; x: string } | { t: "b"; id: number }; [{ t: "a", x: "1" }, { t: "b", id: 1 }] satisfies A[]; const c = { list: [{ t: "b", id: 2 }] } satisfies { list: A[] };
+        \\const d = ["a"] satisfies ("a" | "b")[]; const e: "a" = d[0]; const f = { k: ["a", 1] } satisfies Record<string, [string, number]>; f.k[1].toFixed();
+        \\const g = ["c"] satisfies ("a" | "b")[];
     );
     defer destroySetup(s);
     s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
