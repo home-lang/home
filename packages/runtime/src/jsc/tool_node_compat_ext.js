@@ -9236,7 +9236,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           out.extractable = Boolean(v.extractable);
           out.algorithm = cloneNode(v.algorithm);
           out.usages = Array.isArray(v.usages) ? v.usages.slice() : [];
-          for (const k of ['_raw', '_ec', '_ecdh', '_rsa', '_ed25519Raw', '_ed25519Pub', '_x25519Raw', '_x25519Pub', '_x448Raw', '_x448Pub']) {
+          for (const k of ['_raw', '_ec', '_ecdh', '_rsa', '_ed25519Raw', '_ed25519Pub', '_x25519Raw', '_x25519Pub', '_ed448Raw', '_ed448Pub', '_x448Raw', '_x448Pub', '_dsa']) {
             if (Object.prototype.hasOwnProperty.call(v, k)) {
               Object.defineProperty(out, k, { value: cloneNode(v[k]), enumerable: false, configurable: true, writable: false });
             }

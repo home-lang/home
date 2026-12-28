@@ -303,7 +303,13 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         }
       }
       const sOpts = Object.assign({}, opts || {}, { depth: 0, colors: false });
-      return utilApi.inspect(v, sOpts);
+      let out = utilApi.inspect(v, sOpts);
+      if (Array.isArray(v) && proto !== null && proto !== Array.prototype && out.startsWith('[')) {
+        let ctorName = '';
+        try { ctorName = v.constructor && typeof v.constructor.name === 'string' ? v.constructor.name : ''; } catch {}
+        if (ctorName && ctorName !== 'Array') out = `${ctorName}(${v.length}) ${out}`;
+      }
+      return out;
     }
     return null;
   }
