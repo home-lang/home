@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-28 08:43 UTC",
-  "git_sha": "749ca2ca7",
+  "generated_at": "2026-12-28 08:54 UTC",
+  "git_sha": "22cd2c653",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1265,12 +1265,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 146,
+      "passed": 147,
       "skipped": 16,
-      "failed": 103,
-      "pass_rate_pct": 58.63,
-      "coverage_pct": 55.09,
-      "elapsed_sec": 80.2,
+      "failed": 102,
+      "pass_rate_pct": 59.04,
+      "coverage_pct": 55.47,
+      "elapsed_sec": 79.0,
       "categories": {
         "(root)": {
           "passed": 14,
@@ -1537,12 +1537,12 @@
           "coverage_pct": 40.0
         },
         "worker_threads": {
-          "passed": 2,
+          "passed": 3,
           "skipped": 0,
-          "failed": 3,
+          "failed": 2,
           "total": 5,
-          "pass_rate_pct": 40.0,
-          "coverage_pct": 40.0
+          "pass_rate_pct": 60.0,
+          "coverage_pct": 60.0
         },
         "zlib": {
           "passed": 7,
@@ -1556,7 +1556,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 40
+          "count": 39
         },
         {
           "error": "Uncaught uncaughtException: Error: Test runner did not settle before exit",
@@ -1587,7 +1587,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 57.25 < 40",
+          "error": "Error: Expected 57.125 < 40",
           "count": 1
         },
         {
@@ -1595,7 +1595,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 59562393 >= 60506112",
+          "error": "Error: Expected 59549286 >= 60545433",
           "count": 1
         },
         {
@@ -1631,7 +1631,7 @@
           "count": 1
         },
         {
-          "error": "Error: Cannot find package 'node-fetch' from '/root/home-compat/packages/runtime/test/test/js/node/http/node-fetch-primo",
+          "error": "Uncaught uncaughtException: Error: Cannot find package '@vercel/fetch' from '/root/home-compat/packages/runtime/test/tes",
           "count": 1
         }
       ],
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2615,
+      "passed": 2616,
       "skipped": 96,
-      "failed": 107,
-      "pass_rate_pct": 96.07,
-      "coverage_pct": 92.8,
-      "elapsed_sec": 286.6,
+      "failed": 106,
+      "pass_rate_pct": 96.11,
+      "coverage_pct": 92.83,
+      "elapsed_sec": 288.7,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -1817,12 +1817,12 @@
           "coverage_pct": 0.0
         },
         "crypto": {
-          "passed": 98,
+          "passed": 96,
           "skipped": 1,
-          "failed": 8,
+          "failed": 10,
           "total": 107,
-          "pass_rate_pct": 92.5,
-          "coverage_pct": 91.6
+          "pass_rate_pct": 90.6,
+          "coverage_pct": 89.7
         },
         "datetime": {
           "passed": 1,
@@ -2033,20 +2033,20 @@
           "coverage_pct": 100.0
         },
         "http": {
-          "passed": 348,
+          "passed": 349,
           "skipped": 1,
-          "failed": 8,
+          "failed": 7,
           "total": 357,
-          "pass_rate_pct": 97.8,
-          "coverage_pct": 97.5
+          "pass_rate_pct": 98.0,
+          "coverage_pct": 97.8
         },
         "http2": {
-          "passed": 263,
+          "passed": 264,
           "skipped": 2,
-          "failed": 7,
+          "failed": 6,
           "total": 272,
-          "pass_rate_pct": 97.4,
-          "coverage_pct": 96.7
+          "pass_rate_pct": 97.8,
+          "coverage_pct": 97.1
         },
         "https": {
           "passed": 59,
@@ -2489,12 +2489,12 @@
           "coverage_pct": 96.4
         },
         "tls": {
-          "passed": 130,
+          "passed": 131,
           "skipped": 13,
-          "failed": 8,
+          "failed": 7,
           "total": 151,
-          "pass_rate_pct": 94.2,
-          "coverage_pct": 86.1
+          "pass_rate_pct": 94.9,
+          "coverage_pct": 86.8
         },
         "tty": {
           "passed": 3,
@@ -2620,15 +2620,15 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 58
+          "count": 59
         },
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
-          "count": 14
+          "count": 15
         },
         {
           "error": "AssertionError: Thrown error did not match expected specification",
-          "count": 6
+          "count": 4
         },
         {
           "error": "at AssertionError (<anonymous>:<line>)",
@@ -2636,10 +2636,6 @@
         },
         {
           "error": "Uncaught uncaughtException: Error: error:1E08010C:DECODER routines::unsupported",
-          "count": 2
-        },
-        {
-          "error": "Uncaught uncaughtException: Error: write ECONNRESET",
           "count": 2
         },
         {
@@ -2679,6 +2675,14 @@
           "count": 1
         },
         {
+          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:35279",
+          "count": 1
+        },
+        {
+          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:43803",
+          "count": 1
+        },
+        {
           "error": "Uncaught uncaughtException: Error: Test runner did not settle before exit",
           "count": 1
         },
@@ -2693,10 +2697,6 @@
         {
           "error": "PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-stream2-writable.js (0 pass, 0 skip, 0 todo",
           "count": 1
-        },
-        {
-          "error": "Uncaught uncaughtException: Error: read ECONNRESET",
-          "count": 1
         }
       ],
       "title": "Official Node.js (test/parallel)",
@@ -2710,7 +2710,7 @@
       "failed": 3,
       "pass_rate_pct": 92.11,
       "coverage_pct": 70.0,
-      "elapsed_sec": 41.6,
+      "elapsed_sec": 43.0,
       "categories": {
         "buffer": {
           "passed": 0,
@@ -2855,7 +2855,7 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:36625",
+          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:42249",
           "count": 1
         },
         {
