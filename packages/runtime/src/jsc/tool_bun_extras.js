@@ -1765,17 +1765,34 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
   }
 
   function rewriteHtmlString(html, elementHandlers, docHandlers) {
+    const rewriter = createHtmlRewriter(elementHandlers, docHandlers);
+    return rewriter.write(html, true);
+  }
+
+  // Rewrites HTML that arrives in pieces. `write` returns the output that is
+  // ready and keeps an unfinished tag, comment or doctype for the next piece;
+  // the open elements carry over, so selectors and end tags see all of it.
+  function createHtmlRewriter(elementHandlers, docHandlers) {
+    let html = '';
+    let final = false;
     let out = '';
     const stack = [];
     let pos = 0;
-    const len = html.length;
+    let len = 0;
+    // The raw text element (`<script>`, `<style>`, …) being read, if any.
+    let rawTag = null;
+    // A piece of the current text node went out before its end was known.
+    let textOpen = false;
     const fmt = (content, opts) => (opts && opts.html ? String(content) : escapeHtmlText(content));
 
-    function emitText(text) {
-      if (!text || stack.some((f) => f.dropInner)) return;
+    function emitText(text, last = true) {
+      const continues = textOpen;
+      if (!text && !(continues && last)) return;
+      textOpen = !last;
+      if (stack.some((f) => f.dropInner)) return;
       const chunk = {
         text,
-        lastInTextNode: true,
+        lastInTextNode: last,
         removed: false,
         _before: '',
         _after: '',
@@ -1809,218 +1826,265 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
       return false;
     }
 
-    while (pos < len) {
-      let lt = html.indexOf('<', pos);
-      while (lt !== -1 && !isMarkupStart(lt)) {
-        lt = html.indexOf('<', lt + 1);
-      }
-      if (lt === -1) {
-        emitText(html.slice(pos));
-        pos = len;
-        break;
-      }
-      if (lt > pos) {
-        emitText(html.slice(pos, lt));
-        pos = lt;
-      }
-      // Comment
-      if (html.startsWith('<!--', pos)) {
-        const end = html.indexOf('-->', pos + 4);
-        const closePos = end === -1 ? len : end + 3;
-        const body = end === -1 ? html.slice(pos + 4) : html.slice(pos + 4, end);
-        pos = closePos;
-        if (!stack.some((f) => f.dropInner)) {
-          const comment = {
-            text: body,
-            removed: false,
-            _before: '',
-            _after: '',
-            _replaced: null,
-            before(c, o) { this._before += fmt(c, o); return this; },
-            after(c, o) { this._after += fmt(c, o); return this; },
-            replace(c, o) { this._replaced = fmt(c, o); this.removed = true; return this; },
-            remove() { this._replaced = ''; this.removed = true; return this; },
-          };
-          const seenComments = new Set();
-          for (const f of stack) {
-            for (const h of f.handlers) {
-              if (typeof h.comments === 'function' && !seenComments.has(h)) {
-                seenComments.add(h);
-                h.comments(comment);
-              }
-            }
-          }
-          for (const dh of docHandlers) if (typeof dh.comments === 'function') dh.comments(comment);
-          out += comment._before + (comment._replaced !== null ? comment._replaced : `<!--${comment.text}-->`) + comment._after;
-        }
-        continue;
-      }
-      // Doctype
-      if (/^<!doctype\b/i.test(html.slice(pos, pos + 12))) {
-        const gt = html.indexOf('>', pos);
-        const raw = gt === -1 ? html.slice(pos) : html.slice(pos, gt + 1);
-        pos = gt === -1 ? len : gt + 1;
-        const dt = { name: 'html', publicId: null, systemId: null };
-        for (const dh of docHandlers) if (typeof dh.doctype === 'function') dh.doctype(dt);
-        out += raw;
-        continue;
-      }
+    // Whether the text ends inside something that may still become markup.
+    function mayBecomeMarkup(idx) {
+      const rest = html.slice(idx, idx + 10).toLowerCase();
+      return rest.length === len - idx && (rest === '</' || '<!--'.startsWith(rest) || '<!doctype'.startsWith(rest));
+    }
 
-      // Closing tag
-      if (html.charCodeAt(pos + 1) === 47) {
-        const gt = html.indexOf('>', pos + 2);
-        if (gt === -1) {
-          emitText(html.slice(pos));
+    // Where `</tag` starts in the text read so far, or where it may start.
+    function rawTextEnd() {
+      const found = findRawTextClose(html, pos, rawTag);
+      if (found !== -1 || final) return found;
+      const close = `</${rawTag}`;
+      for (let i = Math.max(pos, len - close.length); i < len; i++) {
+        if (html.charCodeAt(i) === 60 && close.startsWith(html.slice(i).toLowerCase())) return i;
+      }
+      return -1;
+    }
+
+    function readRawText() {
+      const closeIdx = rawTextEnd();
+      const end = closeIdx === -1 ? len : closeIdx;
+      // The name may go on in the next piece: `</script` + `s>`.
+      const closed = closeIdx !== -1 && (final || end + 2 + rawTag.length < len);
+      emitText(html.slice(pos, end), final || closed);
+      pos = end;
+      if (closed) rawTag = null;
+      return closed;
+    }
+
+    function scan() {
+      while (pos < len) {
+        if (rawTag !== null && !readRawText()) return;
+        let lt = html.indexOf('<', pos);
+        while (lt !== -1 && !isMarkupStart(lt)) {
+          if (!final && mayBecomeMarkup(lt)) {
+            emitText(html.slice(pos, lt), false);
+            pos = lt;
+            return;
+          }
+          lt = html.indexOf('<', lt + 1);
+        }
+        if (lt === -1) {
+          emitText(html.slice(pos), final);
+          pos = len;
           break;
         }
-        const closeName = html.slice(pos + 2, gt).trim().toLowerCase();
-        pos = gt + 1;
-        let matchIdx = -1;
-        for (let i = stack.length - 1; i >= 0; i--) {
-          if (stack[i].origTag === closeName) { matchIdx = i; break; }
+        if (lt > pos || textOpen) {
+          emitText(html.slice(pos, lt));
+          pos = lt;
         }
-        if (matchIdx !== -1) {
-          while (stack.length - 1 >= matchIdx) {
-            const frame = stack.pop();
-            const suppressed = stack.some((f) => f.dropInner);
-            if (!suppressed) {
-              if (frame.endTagHandlers.length > 0 && !frame.removeAll && !frame.keepContentOnly) {
-                const endTag = {
-                  name: frame.tag,
-                  _before: '',
-                  _after: '',
-                  _removed: false,
-                  before(c, o) { this._before += fmt(c, o); return this; },
-                  after(c, o) { this._after += fmt(c, o); return this; },
-                  remove() { this._removed = true; return this; },
-                };
-                for (const fn of frame.endTagHandlers) fn(endTag);
-                out += frame.append + endTag._before + (endTag._removed ? '' : `</${endTag.name}>`) + endTag._after + frame.after;
-              } else if (frame.removeAll) {
-                out += frame.after;
-              } else if (frame.keepContentOnly) {
-                out += frame.append + frame.after;
-              } else {
-                out += frame.append + `</${frame.tag}>` + frame.after;
+        // Comment
+        if (html.startsWith('<!--', pos)) {
+          const end = html.indexOf('-->', pos + 4);
+          if (end === -1 && !final) return;
+          const closePos = end === -1 ? len : end + 3;
+          const body = end === -1 ? html.slice(pos + 4) : html.slice(pos + 4, end);
+          pos = closePos;
+          if (!stack.some((f) => f.dropInner)) {
+            const comment = {
+              text: body,
+              removed: false,
+              _before: '',
+              _after: '',
+              _replaced: null,
+              before(c, o) { this._before += fmt(c, o); return this; },
+              after(c, o) { this._after += fmt(c, o); return this; },
+              replace(c, o) { this._replaced = fmt(c, o); this.removed = true; return this; },
+              remove() { this._replaced = ''; this.removed = true; return this; },
+            };
+            const seenComments = new Set();
+            for (const f of stack) {
+              for (const h of f.handlers) {
+                if (typeof h.comments === 'function' && !seenComments.has(h)) {
+                  seenComments.add(h);
+                  h.comments(comment);
+                }
               }
             }
+            for (const dh of docHandlers) if (typeof dh.comments === 'function') dh.comments(comment);
+            out += comment._before + (comment._replaced !== null ? comment._replaced : `<!--${comment.text}-->`) + comment._after;
           }
-        } else if (!stack.some((f) => f.dropInner)) {
-          out += `</${closeName}>`;
+          continue;
         }
-        continue;
-      }
-
-      // Opening tag
-      const parsed = parseOpeningTag(html, pos);
-      if (!parsed) {
-        emitText(html.slice(pos));
-        break;
-      }
-      const { origTag, attrs, selfClosing, end } = parsed;
-      pos = end;
-      const inForeign = isInForeignContent(stack);
-      const isVoid = VOID_TAGS.has(origTag) || (selfClosing && inForeign);
-      const namespaceURI = (inForeign || origTag === 'svg')
-        ? 'http://www.w3.org/2000/svg'
-        : (origTag === 'math' ? 'http://www.w3.org/1998/Math/MathML' : 'http://www.w3.org/1999/xhtml');
-
-      const matched = [];
-      for (let i = 0; i < elementHandlers.length; i++) {
-        if (matchSelectorList(elementHandlers[i].selector, stack, origTag, attrs)) {
-          matched.push(elementHandlers[i].handlers);
+        // Doctype
+        if (/^<!doctype\b/i.test(html.slice(pos, pos + 12))) {
+          const gt = html.indexOf('>', pos);
+          if (gt === -1 && !final) return;
+          const raw = gt === -1 ? html.slice(pos) : html.slice(pos, gt + 1);
+          pos = gt === -1 ? len : gt + 1;
+          const dt = { name: 'html', publicId: null, systemId: null };
+          for (const dh of docHandlers) if (typeof dh.doctype === 'function') dh.doctype(dt);
+          out += raw;
+          continue;
         }
-      }
 
-      const modifiedAttrs = new Set();
-      const frame = {
-        origTag,
-        tag: origTag,
-        attrs,
-        handlers: matched,
-        before: '',
-        after: '',
-        prepend: '',
-        append: '',
-        innerReplacement: null,
-        removeAll: false,
-        keepContentOnly: false,
-        dropInner: false,
-        endTagHandlers: [],
-      };
-
-      const suppressed = stack.some((f) => f.dropInner);
-      if (!suppressed && matched.length > 0) {
-        const el = {
-          get tagName() { return frame.tag; },
-          set tagName(v) { frame.tag = String(v); },
-          get removed() { return frame.removeAll || frame.keepContentOnly; },
-          selfClosing,
-          canHaveContent: !isVoid,
-          namespaceURI,
-          get attributes() { return frame.attrs.entries(); },
-          getAttribute(name) { const k = String(name).toLowerCase(); return frame.attrs.has(k) ? frame.attrs.get(k) : null; },
-          hasAttribute(name) { return frame.attrs.has(String(name).toLowerCase()); },
-          setAttribute(name, val) {
-            const k = String(name).toLowerCase();
-            frame.attrs.set(k, String(val));
-            modifiedAttrs.add(k);
-            return this;
-          },
-          removeAttribute(name) { frame.attrs.delete(String(name).toLowerCase()); return this; },
-          before(c, o) { frame.before += fmt(c, o); return this; },
-          after(c, o) { frame.after += fmt(c, o); return this; },
-          prepend(c, o) { frame.prepend += fmt(c, o); return this; },
-          append(c, o) { frame.append += fmt(c, o); return this; },
-          setInnerContent(c, o) { frame.innerReplacement = fmt(c, o); frame.dropInner = true; return this; },
-          replace(c, o) { frame.before += fmt(c, o); frame.removeAll = true; frame.dropInner = true; return this; },
-          remove() { frame.removeAll = true; frame.dropInner = true; return this; },
-          removeAndKeepContent() { frame.keepContentOnly = true; return this; },
-          onEndTag(cb) { if (typeof cb === 'function') frame.endTagHandlers.push(cb); },
-        };
-        for (const h of matched) if (typeof h.element === 'function') h.element(el);
-      }
-
-      if (!suppressed) {
-        let openHtml = '';
-        if (!frame.removeAll && !frame.keepContentOnly) {
-          openHtml = `<${frame.tag}`;
-          for (const [k, v] of frame.attrs.entries()) {
-            const serialized = modifiedAttrs.has(k) ? escapeHtmlAttr(v) : String(v).replace(/"/g, '&quot;');
-            openHtml += ` ${k}="${serialized}"`;
-          }
-          openHtml += selfClosing ? '/>' : '>';
-        }
-        out += frame.before + openHtml + frame.prepend;
-        if (frame.innerReplacement !== null && !frame.removeAll) {
-          out += frame.innerReplacement;
-        }
-        if (isVoid) {
-          out += frame.append + frame.after;
-        }
-      }
-      if (!isVoid) {
-        stack.push(frame);
-        if (!inForeign && RAWTEXT_TAGS.has(origTag)) {
-          const closeIdx = findRawTextClose(html, pos, origTag);
-          if (closeIdx === -1) {
+        // Closing tag
+        if (html.charCodeAt(pos + 1) === 47) {
+          const gt = html.indexOf('>', pos + 2);
+          if (gt === -1) {
+            if (!final) return;
             emitText(html.slice(pos));
             pos = len;
-          } else {
-            if (closeIdx > pos) emitText(html.slice(pos, closeIdx));
-            pos = closeIdx;
+            break;
           }
+          const closeName = html.slice(pos + 2, gt).trim().toLowerCase();
+          pos = gt + 1;
+          let matchIdx = -1;
+          for (let i = stack.length - 1; i >= 0; i--) {
+            if (stack[i].origTag === closeName) { matchIdx = i; break; }
+          }
+          if (matchIdx !== -1) {
+            while (stack.length - 1 >= matchIdx) {
+              const frame = stack.pop();
+              const suppressed = stack.some((f) => f.dropInner);
+              if (!suppressed) {
+                if (frame.endTagHandlers.length > 0 && !frame.removeAll && !frame.keepContentOnly) {
+                  const endTag = {
+                    name: frame.tag,
+                    _before: '',
+                    _after: '',
+                    _removed: false,
+                    before(c, o) { this._before += fmt(c, o); return this; },
+                    after(c, o) { this._after += fmt(c, o); return this; },
+                    remove() { this._removed = true; return this; },
+                  };
+                  for (const fn of frame.endTagHandlers) fn(endTag);
+                  out += frame.append + endTag._before + (endTag._removed ? '' : `</${endTag.name}>`) + endTag._after + frame.after;
+                } else if (frame.removeAll) {
+                  out += frame.after;
+                } else if (frame.keepContentOnly) {
+                  out += frame.append + frame.after;
+                } else {
+                  out += frame.append + `</${frame.tag}>` + frame.after;
+                }
+              }
+            }
+          } else if (!stack.some((f) => f.dropInner)) {
+            out += `</${closeName}>`;
+          }
+          continue;
+        }
+
+        // Opening tag
+        const parsed = parseOpeningTag(html, pos);
+        if (!parsed) {
+          if (!final) return;
+          emitText(html.slice(pos));
+          pos = len;
+          break;
+        }
+        const { origTag, attrs, selfClosing, end } = parsed;
+        pos = end;
+        const inForeign = isInForeignContent(stack);
+        const isVoid = VOID_TAGS.has(origTag) || (selfClosing && inForeign);
+        const namespaceURI = (inForeign || origTag === 'svg')
+          ? 'http://www.w3.org/2000/svg'
+          : (origTag === 'math' ? 'http://www.w3.org/1998/Math/MathML' : 'http://www.w3.org/1999/xhtml');
+
+        const matched = [];
+        for (let i = 0; i < elementHandlers.length; i++) {
+          if (matchSelectorList(elementHandlers[i].selector, stack, origTag, attrs)) {
+            matched.push(elementHandlers[i].handlers);
+          }
+        }
+
+        const modifiedAttrs = new Set();
+        const frame = {
+          origTag,
+          tag: origTag,
+          attrs,
+          handlers: matched,
+          before: '',
+          after: '',
+          prepend: '',
+          append: '',
+          innerReplacement: null,
+          removeAll: false,
+          keepContentOnly: false,
+          dropInner: false,
+          endTagHandlers: [],
+        };
+
+        const suppressed = stack.some((f) => f.dropInner);
+        if (!suppressed && matched.length > 0) {
+          const el = {
+            get tagName() { return frame.tag; },
+            set tagName(v) { frame.tag = String(v); },
+            get removed() { return frame.removeAll || frame.keepContentOnly; },
+            selfClosing,
+            canHaveContent: !isVoid,
+            namespaceURI,
+            get attributes() { return frame.attrs.entries(); },
+            getAttribute(name) { const k = String(name).toLowerCase(); return frame.attrs.has(k) ? frame.attrs.get(k) : null; },
+            hasAttribute(name) { return frame.attrs.has(String(name).toLowerCase()); },
+            setAttribute(name, val) {
+              const k = String(name).toLowerCase();
+              frame.attrs.set(k, String(val));
+              modifiedAttrs.add(k);
+              return this;
+            },
+            removeAttribute(name) { frame.attrs.delete(String(name).toLowerCase()); return this; },
+            before(c, o) { frame.before += fmt(c, o); return this; },
+            after(c, o) { frame.after += fmt(c, o); return this; },
+            prepend(c, o) { frame.prepend += fmt(c, o); return this; },
+            append(c, o) { frame.append += fmt(c, o); return this; },
+            setInnerContent(c, o) { frame.innerReplacement = fmt(c, o); frame.dropInner = true; return this; },
+            replace(c, o) { frame.before += fmt(c, o); frame.removeAll = true; frame.dropInner = true; return this; },
+            remove() { frame.removeAll = true; frame.dropInner = true; return this; },
+            removeAndKeepContent() { frame.keepContentOnly = true; return this; },
+            onEndTag(cb) { if (typeof cb === 'function') frame.endTagHandlers.push(cb); },
+          };
+          for (const h of matched) if (typeof h.element === 'function') h.element(el);
+        }
+
+        if (!suppressed) {
+          let openHtml = '';
+          if (!frame.removeAll && !frame.keepContentOnly) {
+            openHtml = `<${frame.tag}`;
+            for (const [k, v] of frame.attrs.entries()) {
+              const serialized = modifiedAttrs.has(k) ? escapeHtmlAttr(v) : String(v).replace(/"/g, '&quot;');
+              openHtml += ` ${k}="${serialized}"`;
+            }
+            openHtml += selfClosing ? '/>' : '>';
+          }
+          out += frame.before + openHtml + frame.prepend;
+          if (frame.innerReplacement !== null && !frame.removeAll) {
+            out += frame.innerReplacement;
+          }
+          if (isVoid) {
+            out += frame.append + frame.after;
+          }
+        }
+        if (!isVoid) {
+          stack.push(frame);
+          if (!inForeign && RAWTEXT_TAGS.has(origTag)) rawTag = origTag;
         }
       }
     }
 
-    const docEnd = {
-      _append: '',
-      append(c, o) { this._append += fmt(c, o); return this; },
+    return {
+      write(text, last) {
+        html = html.slice(pos) + text;
+        pos = 0;
+        len = html.length;
+        final = last;
+        scan();
+        if (final) {
+          emitText('');
+          const docEnd = {
+            _append: '',
+            append(c, o) { this._append += fmt(c, o); return this; },
+          };
+          for (const dh of docHandlers) if (typeof dh.end === 'function') dh.end(docEnd);
+          out += docEnd._append;
+        }
+        const ready = out;
+        out = '';
+        return ready;
+      },
     };
-    for (const dh of docHandlers) if (typeof dh.end === 'function') dh.end(docEnd);
-    out += docEnd._append;
-    return out;
   }
 
   class HTMLRewriter {
@@ -2056,16 +2120,33 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
         const statusText = typeof input.statusText === 'string' ? input.statusText : '';
         const headers = new globalThis.Headers(input.headers);
         headers.delete('content-length');
+        const body = input.body;
+        const reader = body && typeof body.getReader === 'function' ? body.getReader() : null;
+        const rewriter = createHtmlRewriter(elemHandlers, docHandlers);
+        const decoder = new TextDecoder();
+        const encoder = new TextEncoder();
         const stream = new globalThis.ReadableStream({
-          async start(controller) {
+          async pull(controller) {
             try {
-              const rawText = await input.text();
-              const transformed = rewriteHtmlString(rawText, elemHandlers, docHandlers);
-              controller.enqueue(new TextEncoder().encode(transformed));
-              controller.close();
+              // Read on until there is output, so a piece that ends inside a
+              // tag does not leave the consumer without an answer.
+              for (;;) {
+                const piece = reader ? await reader.read() : { done: true };
+                const text = piece.done
+                  ? decoder.decode()
+                  : typeof piece.value === 'string' ? piece.value : decoder.decode(piece.value, { stream: true });
+                const ready = rewriter.write(text, piece.done);
+                if (ready.length > 0) controller.enqueue(encoder.encode(ready));
+                if (piece.done) return controller.close();
+                if (ready.length > 0) return;
+              }
             } catch (err) {
+              if (reader) Promise.resolve(reader.cancel(err)).catch(() => {});
               controller.error(err);
             }
+          },
+          cancel(reason) {
+            return reader ? reader.cancel(reason) : undefined;
           },
         });
         return new RespCtor(stream, { status, statusText, headers });

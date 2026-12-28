@@ -225,6 +225,30 @@ describe('Bun compatibility: Bun.* utilities', () => {
     db.close();
   });
 
+  test('HTMLRewriter streams a Response and keeps its place between chunks', async () => {
+    const chunks = ['<div><p cla', 'ss="a">one <b>t', 'wo</b></p><script>if (a<b) x("</scr', 'ipts>")</script><!-- no', 'te --></div>'];
+    let source: ReadableStreamDefaultController<Uint8Array> | undefined;
+    const input = new Response(new ReadableStream<Uint8Array>({ start(controller) { source = controller; } }));
+    const send = (text: string) => source!.enqueue(new TextEncoder().encode(text));
+    let bold = '';
+    const reader = new HTMLRewriter()
+      .on('div', { element(el) { el.append('[end]'); } })
+      .on('div > p.a', { element(el) { el.setAttribute('x', '1'); } })
+      .on('p b', { text(t) { bold += t.text; if (t.lastInTextNode) bold += '|'; } })
+      .on('script', { text(t) { if (t.lastInTextNode) t.after('/**/', { html: true }); } })
+      .transform(input)
+      .body!.getReader();
+    const decoder = new TextDecoder();
+    send(chunks[0]);
+    let html = decoder.decode((await reader.read()).value, { stream: true });
+    expect(html).toStartWith('<div>');
+    for (const chunk of chunks.slice(1)) send(chunk);
+    source!.close();
+    for (let next = await reader.read(); !next.done; next = await reader.read()) html += decoder.decode(next.value, { stream: true });
+    expect(html).toBe('<div><p class="a" x="1">one <b>two</b></p><script>if (a<b) x("</scripts>")/**/</script><!-- note -->[end]</div>');
+    expect(bold).toBe('two|');
+  });
+
   test('Bun.$ tagged shell template supports .cwd(), .env(), .quiet(), .nothrow(), and .text() (#1039)', async () => {
     const bunMod = await import('bun');
     expect(typeof bunMod.$).toBe('function');
