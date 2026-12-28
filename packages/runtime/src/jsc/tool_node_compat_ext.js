@@ -29295,15 +29295,47 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return cert;
     }
 
+    const caTrustStoreCache = new WeakMap();
+    function getParsedCaStore(clientCas) {
+      if (Array.isArray(clientCas)) {
+        const cached = caTrustStoreCache.get(clientCas);
+        if (cached && cached.len === clientCas.length) return cached;
+      }
+      const caBlocks = splitPemCerts(clientCas);
+      if (caBlocks.length === 0) return null;
+      const caSet = new Set();
+      const casBySubject = new Map();
+      const cas = [];
+      const hasX509 = Boolean(builtins.crypto && typeof builtins.crypto.X509Certificate === 'function');
+      for (let i = 0; i < caBlocks.length; i++) {
+        const s = caBlocks[i].toString('utf8').trim();
+        caSet.add(s);
+        if (hasX509) {
+          const c = getCachedX509(s, caBlocks[i]);
+          if (c) {
+            cas.push(c);
+            const subj = c.subject;
+            if (subj) {
+              let bucket = casBySubject.get(subj);
+              if (!bucket) { bucket = []; casBySubject.set(subj, bucket); }
+              bucket.push(c);
+            }
+          }
+        }
+      }
+      const store = { len: Array.isArray(clientCas) ? clientCas.length : -1, caSet, casBySubject, cas };
+      if (Array.isArray(clientCas)) caTrustStoreCache.set(clientCas, store);
+      return store;
+    }
+
     function certTrustedByCas(serverCerts, clientCas) {
       const srvBlocks = splitPemCerts(serverCerts);
-      const caBlocks = splitPemCerts(clientCas);
-      if (srvBlocks.length === 0 || caBlocks.length === 0) return false;
+      if (srvBlocks.length === 0) return false;
+      const store = getParsedCaStore(clientCas);
+      if (!store) return false;
       const srvStrs = srvBlocks.map((b) => b.toString('utf8').trim());
-      const caStrs = caBlocks.map((b) => b.toString('utf8').trim());
-      const caSet = new Set(caStrs);
       for (let i = 0; i < srvStrs.length; i++) {
-        if (caSet.has(srvStrs[i])) return true;
+        if (store.caSet.has(srvStrs[i])) return true;
       }
       if (builtins.crypto && typeof builtins.crypto.X509Certificate === 'function') {
         try {
@@ -29312,24 +29344,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             const c = getCachedX509(srvStrs[i], srvBlocks[i]);
             if (c) chain.push(c);
           }
-          const casBySubject = new Map();
-          const cas = [];
-          for (let i = 0; i < caBlocks.length; i++) {
-            const c = getCachedX509(caStrs[i], caBlocks[i]);
-            if (c) {
-              cas.push(c);
-              const subj = c.subject;
-              if (subj) {
-                let bucket = casBySubject.get(subj);
-                if (!bucket) { bucket = []; casBySubject.set(subj, bucket); }
-                bucket.push(c);
-              }
-            }
-          }
           // Walk chain from leaf upward; check matching-subject CAs first to avoid O(N) crypto verifies
           for (let i = 0; i < chain.length; i++) {
             const issuer = chain[i].issuer;
-            const candidates = (issuer && casBySubject.size > 0) ? (casBySubject.get(issuer) || []) : cas;
+            const candidates = (issuer && store.casBySubject.size > 0) ? (store.casBySubject.get(issuer) || []) : store.cas;
             for (let j = 0; j < candidates.length; j++) {
               try {
                 if (chain[i].verify(candidates[j].publicKey)) return true;
@@ -30238,10 +30256,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           ? Boolean(opts.rejectUnauthorized)
           : (globalThis.process && globalThis.process.env && globalThis.process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0' ? false : true);
         ensureExtraCACertsLoaded();
-        const effectiveClientCas = opts.ca !== undefined
-          ? sc.ca
-          : (sc.ca && sc.ca.length > 0 ? sc.ca : (defaultCACerts !== null ? defaultCACerts : defaultWithExtraFrozen));
-        const trusted = certTrustedByCas(selectedPeerCerts, effectiveClientCas);
+        let trusted = false;
+        if (opts.ca !== undefined) {
+          trusted = certTrustedByCas(selectedPeerCerts, sc.ca);
+        } else {
+          if (sc.ca && sc.ca.length > 0 && certTrustedByCas(selectedPeerCerts, sc.ca)) {
+            trusted = true;
+          } else {
+            const fallbackCas = defaultCACerts !== null ? defaultCACerts : defaultWithExtraFrozen;
+            trusted = certTrustedByCas(selectedPeerCerts, fallbackCas);
+          }
+        }
         if (!trusted) {
           authOk = false;
           const srvChainBlocks = splitPemCerts(selectedPeerCerts);
@@ -30786,7 +30811,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const emitSecure = () => {
         if (sock.destroyed || sock._secureEstablished) return;
         if (clientMetaObj && clientMetaObj._rejectedByServer) {
-          sock.destroy(clientMetaObj._rejectedByServer);
+          sock.destroy();
           return;
         }
         if (sniGate && !sniGate.settled) {

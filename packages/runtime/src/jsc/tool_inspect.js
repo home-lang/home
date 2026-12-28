@@ -1055,7 +1055,7 @@ globalThis.__home_tool_inspect_factory = function(deps) {
 
     const single = `[ ${items.join(', ')} ]`;
     const singleWidth = stripAnsi(single).length;
-    if (!hasNestedMultiline && !hasNestedCollection && singleWidth <= 60) {
+    if (!hasNestedMultiline && !hasNestedCollection && (singleWidth <= 60 || (items.length <= 2 && singleWidth <= 160))) {
       return single;
     }
     if (!hasNestedMultiline && singleWidth <= 76) {
@@ -1360,7 +1360,7 @@ globalThis.__home_tool_inspect_factory = function(deps) {
         if (!hasMulti && compact !== false && fnPairs.length <= compactLimit && stripAnsi(single).length <= breakLength) {
           return single;
         }
-        const lines = fnPairs.map(p => nextIndent + p.replace(/\n/g, '\n' + nextIndent));
+        const lines = fnPairs.map(p => nextIndent + p);
         return `${fnRefPrefix}${fnTag} {\n${lines.join(',\n')}\n${indentStr}}`;
       } finally {
         seen.delete(val);
@@ -1532,7 +1532,7 @@ globalThis.__home_tool_inspect_factory = function(deps) {
         }
         const single = `${refPrefix}Map(${val.size}) { ${items.join(', ')} }`;
         if (!single.includes('\n') && stripAnsi(single).length <= breakLength) return single;
-        return `${refPrefix}Map(${val.size}) {\n${items.map(it => nextIndent + it.replace(/\n/g, '\n' + nextIndent)).join(',\n')}\n${indentStr}}`;
+        return `${refPrefix}Map(${val.size}) {\n${items.map(it => nextIndent + it).join(',\n')}\n${indentStr}}`;
       }
       if (isSetValue(val)) {
         if (val.size === 0) return `${refPrefix}Set(0) {}`;
@@ -1548,7 +1548,7 @@ globalThis.__home_tool_inspect_factory = function(deps) {
         }
         const single = `${refPrefix}Set(${val.size}) { ${items.join(', ')} }`;
         if (!single.includes('\n') && stripAnsi(single).length <= breakLength) return single;
-        return `${refPrefix}Set(${val.size}) {\n${items.map(it => nextIndent + it.replace(/\n/g, '\n' + nextIndent)).join(',\n')}\n${indentStr}}`;
+        return `${refPrefix}Set(${val.size}) {\n${items.map(it => nextIndent + it).join(',\n')}\n${indentStr}}`;
       }
 
       // Plain or class object
@@ -1614,7 +1614,7 @@ globalThis.__home_tool_inspect_factory = function(deps) {
       if (!hasMulti && compact !== false && pairs.length <= compactLimit && stripAnsi(single).length <= breakLength) {
         return single;
       }
-      const lines = pairs.map(p => nextIndent + p.replace(/\n/g, '\n' + nextIndent));
+      const lines = pairs.map(p => nextIndent + p);
       return `${refPrefix}${prefix}{\n${lines.join(',\n')}\n${indentStr}}`;
     } finally {
       seen.delete(val);
@@ -1712,7 +1712,7 @@ globalThis.__home_tool_inspect_factory = function(deps) {
       }
     }
 
-    const lines = items.map(it => nextIndent + it.replace(/\n/g, '\n' + nextIndent));
+    const lines = items.map(it => nextIndent + it);
     return `[\n${lines.join(',\n')}\n${indentStr}]`;
   }
 

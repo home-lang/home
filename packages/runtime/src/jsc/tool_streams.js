@@ -764,20 +764,19 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
           state.length += rem.length;
         }
       }
-      const shouldEmitSyncReadable = isTestMode && !state.inRead && state.length > 0 && (
-        ((state.needReadable || (!state.sync && state.notified && !state.flowing)) && this.listenerCount('readable') > 0)
-        || ((this instanceof Transform) && !state.flowing)
-      );
+      const isTransformSyncEof = isTestMode && (this instanceof Transform) && !state.inRead && state.length > 0 && !state.flowing && this.listenerCount('readable') === 0;
+      const shouldEmitSyncReadable = isTransformSyncEof || (isTestMode && !state.inRead && state.length > 0 && (state.needReadable || (!state.sync && state.notified && !state.flowing)) && this.listenerCount('readable') > 0);
       state.eof = true;
       state.needReadable = false;
       if (shouldEmitSyncReadable) {
-        state.notified = false;
+        if (isTransformSyncEof && state.notified) state.suppressNextReadableTick = true;
         if (!state.flowing) state.emittedReadable = true;
         this.emit('readable');
       } else {
         notifyReadable(this);
       }
-      if (!(isTestMode && state.highWaterMark === 0 && state.flowing !== true && this.listenerCount('readable') > 0)) {
+      if (!(isTestMode && state.highWaterMark === 0 && state.flowing !== true && this.listenerCount('readable') > 0)
+        && !(isTransformSyncEof && rqLen(state) > 0)) {
         scheduleRead(this);
       }
       return false;
@@ -1088,8 +1087,11 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       return;
     state.notified = true;
     tick(function() {
-      if (!state.notified) return;
       state.notified = false;
+      if (state.suppressNextReadableTick) {
+        state.suppressNextReadableTick = false;
+        return;
+      }
       if (!life(stream).destroyed && (!isTestMode || (!state.flowing && (rqLen(state) > 0 || state.eof)))) {
         if (isTestMode && stream.listenerCount('readable') > 0) state.emittedReadable = true;
         stream.emit('readable');

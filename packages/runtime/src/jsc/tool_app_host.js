@@ -2720,9 +2720,10 @@
         activePipes.splice(i, 1);
         continue;
       }
-      if (!p._paused) {
+      const canReadPipe = !p._paused || (p.listenerCount('readable') > 0 && p._queue.length < 16);
+      if (canReadPipe) {
         let rounds = 0;
-        while (rounds < 16 && !p._paused && !p._ended && p._fd >= 0) {
+        while (rounds < 16 && (!p._paused || (p.listenerCount('readable') > 0 && p._queue.length < 16)) && !p._ended && p._fd >= 0) {
           rounds++;
           const n = fdReadInto(p._fd, scratchPipeBuf, 0, scratchPipeBuf.byteLength);
           if (n > 0) {
@@ -5090,9 +5091,13 @@
         && rawStdin !== 'ignore' && rawStdin !== 'pipe' && rawStdin !== 'inherit' && rawStdin !== 'null'
         && (rawStdin instanceof Uint8Array || rawStdin instanceof ArrayBuffer || ArrayBuffer.isView(rawStdin)
           || typeof rawStdin.arrayBuffer === 'function' || typeof rawStdin.bytes === 'function');
+      const isStdinBunFile = Boolean(rawStdin && typeof rawStdin === 'object' && typeof rawStdin.__homeFilePath === 'string');
+      const spawnEnv = isStdinBunFile
+        ? Object.assign({}, opts.env || (globalThis.process ? globalThis.process.env : {}), { HOME_STDIN_IS_FILE: '1' })
+        : opts.env;
       const info = spawnAsyncCore(argv, {
         cwd: opts.cwd,
-        env: opts.env,
+        env: spawnEnv,
         detached: opts.detached,
         stdin: isStdinData ? 'pipe' : (rawStdin !== undefined && rawStdin !== null ? rawStdin : 'ignore'),
         stdout: rawStdout !== undefined && rawStdout !== null ? rawStdout : 'pipe',
@@ -5493,16 +5498,26 @@
       stdinStream.readable = true;
       stdinStream._isRealHomeStdin = true;
       stdinStream._started = false;
+      const hadHomeStdinIsFile = Boolean(globalThis.process && globalThis.process.env && globalThis.process.env.HOME_STDIN_IS_FILE === '1');
+      if (hadHomeStdinIsFile) {
+        try { delete globalThis.process.env.HOME_STDIN_IS_FILE; } catch {}
+      }
+      let stdinIsFile = hadHomeStdinIsFile;
+      if (!stdinIsFile && fs && typeof fs.fstatSync === 'function') {
+        try { stdinIsFile = Boolean(fs.fstatSync(0).isFile()); } catch {}
+      }
       const ttyMod = builtins['node:tty'] || builtins.tty;
-      const stdinIsTty = Boolean((globalThis.process.stdin && globalThis.process.stdin.isTTY) || (ttyMod && typeof ttyMod.isatty === 'function' && ttyMod.isatty(0)));
+      const stdinIsTty = !stdinIsFile && Boolean((globalThis.process.stdin && globalThis.process.stdin.isTTY) || (ttyMod && typeof ttyMod.isatty === 'function' && ttyMod.isatty(0)));
       stdinStream.isTTY = stdinIsTty ? true : undefined;
       if (stdinIsTty) stdinStream.isRaw = false;
       stdinStream.setRawMode = function (flag) {
         stdinStream.isRaw = Boolean(flag);
         return stdinStream;
       };
-      stdinStream.ref = function () { stdinStream._referenced = true; return stdinStream; };
-      stdinStream.unref = function () { stdinStream._referenced = false; return stdinStream; };
+      if (!stdinIsFile) {
+        stdinStream.ref = function () { stdinStream._referenced = true; return stdinStream; };
+        stdinStream.unref = function () { stdinStream._referenced = false; return stdinStream; };
+      }
       const activateStdin = () => {
         if (stdinStream._started || stdinStream._ended) return;
         stdinStream._started = true;
@@ -5604,13 +5619,15 @@
         const shouldEmitPause = stdinStream.readableFlowing !== false;
         stdinStream.readableFlowing = false;
         const res = origPause();
-        if (stdinStream._fd === 0 && typeof unregisterPipeFdNative === 'function') {
-          unregisterPipeFdNative(0);
+        if (stdinStream.listenerCount('readable') === 0) {
+          if (stdinStream._fd === 0 && typeof unregisterPipeFdNative === 'function') {
+            unregisterPipeFdNative(0);
+          }
+          const idx = activePipes.indexOf(stdinStream);
+          if (idx >= 0) activePipes.splice(idx, 1);
+          stdinStream._started = false;
+          stdinStream._fd = -1;
         }
-        const idx = activePipes.indexOf(stdinStream);
-        if (idx >= 0) activePipes.splice(idx, 1);
-        stdinStream._started = false;
-        stdinStream._fd = -1;
         if (shouldEmitPause) stdinStream.emit('pause');
         return res;
       };
