@@ -335,8 +335,10 @@ pub const FunctionIr = struct {
         if (self.symbol_index.get(sym)) |existing| return existing;
         const dup = try self.allocator.dupe(u8, sym);
         errdefer self.allocator.free(dup);
-        try self.owned_symbols.append(self.allocator, dup);
-        try self.symbol_index.put(self.allocator, dup, dup);
+        try self.owned_symbols.ensureUnusedCapacity(self.allocator, 1);
+        try self.symbol_index.ensureUnusedCapacity(self.allocator, 1);
+        self.owned_symbols.appendAssumeCapacity(dup);
+        self.symbol_index.putAssumeCapacity(dup, dup);
         return dup;
     }
 

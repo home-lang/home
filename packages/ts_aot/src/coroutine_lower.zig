@@ -46,7 +46,7 @@ fn isBlockTerminated(f: *const ir.FunctionIr, bb: ir.BlockId) bool {
     const insts = f.blocks.items[bb].insts.items;
     if (insts.len == 0) return false;
     const last = f.insts.items[insts[insts.len - 1]];
-    return last.op == .br or last.op == .br_if or last.op == .ret;
+    return last.op.isTerminator();
 }
 
 /// Transform an async/generator `FunctionIr` into a verified stackless resume state machine
@@ -105,9 +105,15 @@ pub fn lowerCoroutine(allocator: std.mem.Allocator, src: *const ir.FunctionIr) !
 
     // 2. Identify every SSA value live across a `coro_suspend` boundary (including cross-block
     //    or loop-carried values whenever a function suspends!) and assign state slots.
+    //    Also promote every `alloc_local` directly to a dedicated state-frame slot so stack-slot
+    //    addresses never escape across suspend points or break `load_local`/`store_local` invariants.
     const slot_of = try allocator.alloc(?u16, n_insts);
     defer allocator.free(slot_of);
     @memset(slot_of, null);
+
+    const local_slot_of = try allocator.alloc(?u16, n_insts);
+    defer allocator.free(local_slot_of);
+    @memset(local_slot_of, null);
 
     const def_block = try allocator.alloc(ir.BlockId, n_insts);
     defer allocator.free(def_block);
@@ -117,7 +123,8 @@ pub fn lowerCoroutine(allocator: std.mem.Allocator, src: *const ir.FunctionIr) !
         for (blk.insts.items) |iid| def_block[iid] = @intCast(bi);
     }
 
-    // Map `.param` instructions directly to their parameter slots (3 + param_idx).
+    // Map `.param` instructions directly to their parameter slots (3 + param_idx),
+    // and promote every `.alloc_local` to a dedicated state-frame slot.
     for (src.insts.items) |ins| {
         if (ins.dead) continue;
         if (ins.op == .param and ins.imm_i64 >= 0) {
@@ -125,6 +132,9 @@ pub fn lowerCoroutine(allocator: std.mem.Allocator, src: *const ir.FunctionIr) !
             if (p_idx < src.param_types.items.len) {
                 slot_of[ins.id] = @intCast(3 + p_idx);
             }
+        } else if (ins.op == .alloc_local) {
+            local_slot_of[ins.id] = @intCast(layout.live_slot_types.items.len);
+            try layout.live_slot_types.append(allocator, ins.ty);
         }
     }
 
@@ -143,7 +153,7 @@ pub fn lowerCoroutine(allocator: std.mem.Allocator, src: *const ir.FunctionIr) !
             if (operand == ir.NONE_VAL or operand >= src_fn.insts.items.len) return;
             if (slots[operand] != null) return;
             const def_ins = src_fn.insts.items[operand];
-            if (def_ins.dead or def_ins.op == .param) return;
+            if (def_ins.dead or def_ins.op == .param or def_ins.op == .alloc_local) return;
             // Spill whenever an SSA value crosses either a suspend segment OR a CFG block boundary
             // so per-block reloads always satisfy SSA dominance (including loops & branches)!
             if (i_seg[operand] != use_seg or d_blk[operand] != use_blk) {
@@ -380,7 +390,50 @@ pub fn lowerCoroutine(allocator: std.mem.Allocator, src: *const ir.FunctionIr) !
         for (blk.insts.items) |iid| {
             const ins = src.insts.items[iid];
             if (ins.dead) continue;
-            if (ins.op == .param) continue;
+            if (ins.op == .param or ins.op == .alloc_local) continue;
+
+            if (ins.op == .load_local) {
+                if (ins.a < n_insts) {
+                    if (local_slot_of[ins.a]) |lslot| {
+                        const new_id = try rf.emit(cur_bb, .{
+                            .id = 0,
+                            .op = .load_field,
+                            .ty = ins.ty,
+                            .a = state_p,
+                            .slot_index = lslot,
+                        });
+                        val_map[iid] = new_id;
+                        if (slot_of[iid]) |sl| {
+                            _ = try rf.emit(cur_bb, .{
+                                .id = 0,
+                                .op = .store_field,
+                                .ty = .void_t,
+                                .a = state_p,
+                                .b = new_id,
+                                .slot_index = sl,
+                            });
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            if (ins.op == .store_local) {
+                if (ins.a < n_insts) {
+                    if (local_slot_of[ins.a]) |lslot| {
+                        const val_v = try Helper.resolveOp(&rf, src, cur_bb, state_p, slot_of, val_map, ins.b);
+                        _ = try rf.emit(cur_bb, .{
+                            .id = 0,
+                            .op = .store_field,
+                            .ty = .void_t,
+                            .a = state_p,
+                            .b = val_v,
+                            .slot_index = lslot,
+                        });
+                        continue;
+                    }
+                }
+            }
 
             if (ins.op == .coro_suspend) {
                 const awaited = if (ins.a != ir.NONE_VAL)
@@ -517,8 +570,11 @@ pub fn lowerCoroutine(allocator: std.mem.Allocator, src: *const ir.FunctionIr) !
         }
     }
 
-    // Ensure every state block (and any cloned block) has a valid terminator.
-    for (state_blocks) |sb| {
+    // Ensure every live block (state blocks and cloned intra-segment blocks) has a valid terminator.
+    for (rf.blocks.items, 0..) |blk, bi| {
+        if (blk.is_dead) continue;
+        const sb: ir.BlockId = @intCast(bi);
+        if (sb == done_bb) continue;
         if (!isBlockTerminated(&rf, sb)) {
             const term_id = try rf.emit(sb, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = -1 });
             _ = try rf.emit(sb, .{ .id = 0, .op = .store_field, .ty = .void_t, .a = state_p, .b = term_id, .slot_index = 0 });
@@ -642,14 +698,17 @@ pub fn lowerModuleCoroutines(allocator: std.mem.Allocator, mod: *ir.ModuleIr) !u
             }
         }
         if (!has_suspend) continue;
+        var committed = false;
         var res = try lowerCoroutine(allocator, f);
         defer res.state_layout.deinit(allocator);
-        errdefer res.resume_fn.deinit();
+        errdefer if (!committed) res.resume_fn.deinit();
         var trampoline = try buildCoroutineEntryTrampoline(allocator, f, &res.state_layout, res.resume_fn.name);
-        errdefer trampoline.deinit();
+        errdefer if (!committed) trampoline.deinit();
+        try mod.functions.ensureUnusedCapacity(allocator, 1);
         f.deinit();
         mod.functions.items[fi] = trampoline;
-        try mod.functions.append(allocator, res.resume_fn);
+        mod.functions.appendAssumeCapacity(res.resume_fn);
+        committed = true;
         lowered += 1;
     }
     return lowered;
