@@ -22550,6 +22550,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (!hostname) {
         return Promise.resolve(opts.all ? [] : { address: null, family: opts.family === 6 ? 6 : 4 });
       }
+      if (typeof hostname === 'string' && hostname.includes('\0')) {
+        const err = new Error(`getaddrinfo ENOTFOUND ${hostname}`);
+        err.errno = -3008;
+        err.code = 'ENOTFOUND';
+        err.syscall = 'getaddrinfo';
+        err.hostname = hostname;
+        return Promise.reject(err);
+      }
       const ipFam = isIpFast(hostname);
       if (ipFam && (!opts.family || opts.family === ipFam)) {
         const rec = { address: hostname, family: ipFam };
@@ -22577,6 +22585,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const emptyRes = opts.all ? [] : null;
         const fam = opts.all ? undefined : (opts.family === 6 ? 6 : 4);
         process.nextTick(() => cb(null, emptyRes, fam));
+        return;
+      }
+      if (typeof hostname === 'string' && hostname.includes('\0')) {
+        const err = new Error(`getaddrinfo ENOTFOUND ${hostname}`);
+        err.errno = -3008;
+        err.code = 'ENOTFOUND';
+        err.syscall = 'getaddrinfo';
+        err.hostname = hostname;
+        process.nextTick(() => cb(err));
         return;
       }
       const ipFam = isIpFast(hostname);
@@ -23158,10 +23175,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     dnsPromises.Resolver = PromisesResolver;
     defaultResolver = new Resolver();
     defaultPromResolver = new PromisesResolver();
+    const kDnsPromisifyCustom = Symbol.for('nodejs.util.promisify.custom');
     for (const m of ['resolve', 'resolve4', 'resolve6', 'resolveAny', 'resolveCaa', 'resolveCname', 'resolveMx', 'resolveNaptr', 'resolveNs', 'resolvePtr', 'resolveSoa', 'resolveSrv', 'resolveTxt', 'reverse']) {
       dnsMod[m] = defaultResolver[m].bind(defaultResolver);
       dnsPromises[m] = defaultPromResolver[m].bind(defaultPromResolver);
+      Object.defineProperty(dnsMod[m], kDnsPromisifyCustom, { value: dnsPromises[m], configurable: true });
     }
+    Object.defineProperty(dnsMod.lookup, kDnsPromisifyCustom, { value: dnsPromises.lookup, configurable: true });
+    Object.defineProperty(dnsMod.lookupService, kDnsPromisifyCustom, { value: dnsPromises.lookupService, configurable: true });
     builtins['dns/promises'] = builtins['node:dns/promises'] = dnsPromises;
     void origDnsLookup;
   }
@@ -43121,15 +43142,27 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   // V8/Node Date.parse compatibility fallback for non-ISO trailing 'Z' and space-separated offset forms
   if (typeof Date.parse === 'function' && !Date.parse.__home_v8_parse_wrapped) {
     const origDateParse = Date.parse;
+    const MONTHS_3 = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 };
     const wrappedDateParse = function parse(str) {
       const res = origDateParse.call(this, str);
       if (!Number.isNaN(res)) return res;
       if (typeof str === 'string') {
         const s = str.trim();
-        const m1 = /^([A-Za-z]{3,9}\s+\d{1,2},?\s+\d{4}\s+\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?)Z$/i.exec(s);
-        if (m1) return origDateParse.call(this, m1[1] + ' UTC');
-        const m2 = /^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)\s+([+-]\d{2}:?\d{2}|Z)$/i.exec(s);
-        if (m2) return origDateParse.call(this, `${m2[1]}T${m2[2]}${m2[3]}`);
+        const m1 = /^([A-Za-z]{3})[A-Za-z]*\s+(\d{1,2}),?\s+(\d{4})\s+(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?Z$/i.exec(s);
+        if (m1) {
+          const mon = MONTHS_3[m1[1].toLowerCase()];
+          if (mon !== undefined) {
+            const ms = m1[7] ? Number(m1[7].slice(0, 3).padEnd(3, '0')) : 0;
+            return Date.UTC(Number(m1[3]), mon, Number(m1[2]), Number(m1[4]), Number(m1[5]), Number(m1[6] || 0), ms);
+          }
+        }
+        const m2 = /^(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?\s+([+-])(\d{2}):?(\d{2})$/.exec(s);
+        if (m2) {
+          const ms = m2[7] ? Number(m2[7].slice(0, 3).padEnd(3, '0')) : 0;
+          const sign = m2[8] === '+' ? -1 : 1;
+          const offMs = sign * (Number(m2[9]) * 60 + Number(m2[10])) * 60000;
+          return Date.UTC(Number(m2[1]), Number(m2[2]) - 1, Number(m2[3]), Number(m2[4]), Number(m2[5]), Number(m2[6] || 0), ms) + offMs;
+        }
       }
       return res;
     };
