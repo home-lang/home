@@ -908,13 +908,21 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
         const msg = err && err.message !== undefined ? String(err.message) : String(err);
         return buildMatchers(msg, negated).toMatchSnapshot(hint);
       },
-      toMatchInlineSnapshot(expected) {
+      toMatchInlineSnapshot(propOrExpected, maybeExpected) {
+        let propMatchers = null;
+        let expected = propOrExpected;
+        if (maybeExpected !== undefined && propOrExpected && typeof propOrExpected === 'object') {
+          propMatchers = propOrExpected;
+          expected = maybeExpected;
+        }
         if (expected === undefined) return;
         const normExp = normalizeInlineSnapshot(expected);
-        const serialized = typeof actual === 'string' ? JSON.stringify(actual) : fmt(actual);
-        const rawQuoted = typeof actual === 'string' ? `"${actual}"` : serialized;
-        const ok = serialized === normExp || rawQuoted === normExp || (typeof actual === 'string' && actual === normExp);
-        check(ok, `Inline snapshot mismatch:\n  Expected: ${normExp}\n  Received: ${rawQuoted}`);
+        const effectiveVal = propMatchers ? applyPropertyMatchers(actual, propMatchers) : actual;
+        const snapInner = formatSnapInner(effectiveVal, 0, new Set()).trim();
+        const serialized = typeof effectiveVal === 'string' ? JSON.stringify(effectiveVal) : fmt(effectiveVal);
+        const rawQuoted = typeof effectiveVal === 'string' ? `"${effectiveVal}"` : serialized;
+        const ok = snapInner === normExp || serialized === normExp || rawQuoted === normExp || (typeof effectiveVal === 'string' && effectiveVal === normExp);
+        check(ok, `Inline snapshot mismatch:\n  Expected: ${normExp}\n  Received: ${snapInner}`);
       },
     };
     for (const [k, fn] of Object.entries(customMatchers)) {
