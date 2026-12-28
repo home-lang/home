@@ -1410,13 +1410,19 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             // Single UTF-8 encode + single send() syscall for ASCII-header string responses.
             this.socket.write(head + chunk);
           } else if (this._hasBody() && !this.chunkedEncoding && (isUtf8StringChunk || (buf && buf.byteLength > 0))) {
-            // Coalesce latin1 response headers + body into one socket write.
+            // Coalesce latin1 response headers + small body into one socket write;
+            // avoid copying large bodies (>= 4 KB) on every pipelined response.
             const headBytes = toBuf(head, 'latin1');
             const bodyBytes = isUtf8StringChunk ? toBuf(chunk, 'utf8') : buf;
-            const combined = new Uint8Array(headBytes.byteLength + bodyBytes.byteLength);
-            combined.set(headBytes, 0);
-            combined.set(bodyBytes, headBytes.byteLength);
-            this.socket.write(combined);
+            if (bodyBytes.byteLength < 4096) {
+              const combined = new Uint8Array(headBytes.byteLength + bodyBytes.byteLength);
+              combined.set(headBytes, 0);
+              combined.set(bodyBytes, headBytes.byteLength);
+              this.socket.write(combined);
+            } else {
+              this.socket.write(headBytes);
+              this.socket.write(bodyBytes);
+            }
           } else {
             this.socket.write(headIsAscii ? head : toBuf(head, 'latin1'));
             if (this._hasBody()) {
@@ -1778,6 +1784,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       let activeReq = null;
       let activeRes = null;
       let responsePending = false;
+      let waitingDrain = false;
       let detached = false;
       let keepAliveAfter = true;
       let socketReqCount = 0;
@@ -1909,8 +1916,8 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       };
 
       const processBuffer = () => {
-        if (detached || socket.destroyed) return;
-        while (!detached && !socket.destroyed) {
+        if (detached || socket.destroyed || waitingDrain) return;
+        while (!detached && !socket.destroyed && !waitingDrain) {
           if (activeDecoder) {
             if (rawBuf.byteLength === 0) break;
             const res = activeDecoder.feed(rawBuf);
@@ -2224,7 +2231,20 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
               this._idleSockets.add(socket);
               if (this._unrefed && typeof socket.unref === 'function') socket.unref();
               armKeepAliveTimer();
-              if (rawBuf.byteLength > 0) queueMicrotask(processBuffer);
+              if (rawBuf.byteLength > 0) {
+                if (socket._writeQueue && socket._writeQueue.length > 0 && !socket.destroyed) {
+                  if (!waitingDrain) {
+                    waitingDrain = true;
+                    socket._needDrain = true;
+                    socket.once('drain', () => {
+                      waitingDrain = false;
+                      processBuffer();
+                    });
+                  }
+                } else {
+                  queueMicrotask(processBuffer);
+                }
+              }
             }
           };
 
