@@ -97545,6 +97545,20 @@ pub const Checker = struct {
         return self.collectKeyofBroadIndexKeysInner(t, out, &active);
     }
 
+    /// The value side of a numeric enum: a number index that reads names,
+    /// next to members that are all of the enum's own type.
+    fn isEnumObjectType(self: *Checker, t: TypeId) bool {
+        if (self.interner.objectNumberIndex(t) != types.Primitive.string_t) return false;
+        const display = self.alias_display_names.get(t) orelse return false;
+        if (!std.mem.startsWith(u8, display, "typeof ")) return false;
+        for (self.interner.objectMembers(t)) |member| {
+            if (member.type >= self.interner.pool.typeCount()) continue;
+            if (self.interner.pool.flagsOf(member.type).is_enum_literal) return true;
+            if (self.enumNameFromNominal(member.type) != null) return true;
+        }
+        return false;
+    }
+
     fn collectKeyofBroadIndexKeysInner(
         self: *Checker,
         t: TypeId,
@@ -97585,7 +97599,8 @@ pub const Checker = struct {
         if (self.interner.objectStringIndex(t) != types.Primitive.none) {
             try self.appendUniqueTypeId(out, types.Primitive.string_t);
             try self.appendUniqueTypeId(out, types.Primitive.number_t);
-        } else if (self.interner.objectNumberIndex(t) != types.Primitive.none) {
+        } else if (self.interner.objectNumberIndex(t) != types.Primitive.none and !self.isEnumObjectType(t)) {
+            // An enum's reverse mapping (`Level[0]`) is not one of its keys.
             try self.appendUniqueTypeId(out, types.Primitive.number_t);
         }
         if (self.interner.objectSymbolIndex(t) != types.Primitive.none) {
@@ -328445,4 +328460,16 @@ test "checker: a mapped type keyed by a generic conditional resolves on use" {
     s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
     try s.checker.checkSourceFile(s.root);
     try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: a numeric enum has only its member names as keys" {
+    const s = try newSetup(
+        \\enum Lv { A, B } type K = keyof typeof Lv; const k: K = "A"; const names: Record<K, number> = { A: 1, B: 2 };
+        \\const bad: K = 0;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 2);
 }
