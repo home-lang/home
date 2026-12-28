@@ -66,6 +66,8 @@ pub const Inode = struct {
     blocks: u64,
     ops: *const InodeOps,
     fs_data: ?*anyopaque,
+    sb: ?*Superblock,
+    allocator: ?Basics.Allocator,
     lock: sync.RwLock,
     refcount: atomic.AtomicU32,
 
@@ -84,6 +86,8 @@ pub const Inode = struct {
             .blocks = 0,
             .ops = ops,
             .fs_data = null,
+            .sb = null,
+            .allocator = null,
             .lock = sync.RwLock.init(),
             .refcount = atomic.AtomicU32.init(1),
         };
@@ -94,12 +98,27 @@ pub const Inode = struct {
     }
 
     pub fn release(self: *Inode, allocator: Basics.Allocator) void {
-        const old = self.refcount.fetchSub(1, .Release);
+        const old = self.refcount.fetchSub(1, .AcqRel);
         if (old == 1) {
             if (self.ops.destroy) |destroy| {
                 destroy(self);
             }
             allocator.destroy(self);
+        }
+    }
+
+    pub fn releaseOwned(self: *Inode) void {
+        if (self.allocator) |alloc| {
+            self.release(alloc);
+        } else if (self.sb) |sb| {
+            sb.ops.destroy_inode(sb, self);
+        } else {
+            const old = self.refcount.fetchSub(1, .AcqRel);
+            if (old == 1) {
+                if (self.ops.destroy) |destroy| {
+                    destroy(self);
+                }
+            }
         }
     }
 
@@ -109,6 +128,10 @@ pub const Inode = struct {
 
     pub fn isRegularFile(self: *const Inode) bool {
         return self.file_type == .Regular;
+    }
+
+    pub fn isSymlink(self: *const Inode) bool {
+        return self.file_type == .Symlink;
     }
 };
 
@@ -173,30 +196,44 @@ pub const O_NOFOLLOW: i32 = 0x0100; // Don't follow symlinks
 pub const O_DIRECTORY: i32 = 0x0200; // Must be directory
 pub const O_TRUNC: i32 = 0x0400;
 
-/// Check if symlink can be safely followed
+/// Validate and sanitize a VFS path before traversal.
+pub fn sanitizePath(path: []const u8) ![]const u8 {
+    if (path.len == 0 or path.len > 4096) return error.InvalidPath;
+    for (path) |c| {
+        if (c == 0) return error.InvalidPath;
+    }
+    return path;
+}
+
+/// Check if symlink can be safely followed (Linux fs.protected_symlinks semantics).
+/// Even root (euid == 0) MUST NOT follow untrusted symlinks in sticky world-writable directories.
 pub fn checkSymlinkSafety(symlink_inode: *Inode, parent_dir: *Inode) !void {
     const process_mod = @import("../kernel/src/process.zig");
     const current = process_mod.getCurrentProcess() orelse return error.NoProcess;
 
-    // Symlinks owned by root are always safe
-    if (symlink_inode.uid == 0) return;
-
-    // Symlink must be owned by the current user or parent directory owner
-    if (symlink_inode.uid != current.uid and symlink_inode.uid != parent_dir.uid) {
-        // Also check if current user is root
-        if (current.euid != 0) {
-            return error.SymlinkNotTrusted;
-        }
-    }
-
-    // Check that parent directory is not world-writable (sticky bit check)
     const parent_mode = parent_dir.mode.toOctal();
     const world_write = (parent_mode & 0x2) != 0;
     const sticky = parent_dir.mode.sticky;
 
-    // If parent is world-writable and doesn't have sticky bit, it's dangerous
+    // World-writable directory without sticky bit is always unsafe for symlink following
     if (world_write and !sticky) {
         return error.UnsafeSymlinkLocation;
+    }
+
+    // In sticky world-writable directories (e.g. /tmp), enforce protected_symlinks
+    // strictly for ALL callers including root (euid == 0 cannot bypass):
+    // follower euid must match symlink owner OR symlink owner must match parent dir owner.
+    if (world_write and sticky) {
+        if (symlink_inode.uid != current.euid and symlink_inode.uid != parent_dir.uid) {
+            return error.SymlinkNotTrusted;
+        }
+        return;
+    }
+
+    // Outside world-writable directories, root-owned symlinks or matching euid/parent owner are trusted
+    if (symlink_inode.uid == 0) return;
+    if (symlink_inode.uid != current.euid and symlink_inode.uid != parent_dir.uid and current.euid != 0) {
+        return error.SymlinkNotTrusted;
     }
 }
 
@@ -215,23 +252,25 @@ pub const PathResolutionFlags = struct {
 /// Resolve a path to an inode, respecting symlink security
 pub fn resolvePath(start: *Inode, path: []const u8, flags: PathResolutionFlags) !*Inode {
     var depth: u32 = 0;
-    return resolvePathInternal(start, path, flags, &depth);
+    const root = if (start.sb) |sb| sb.root_inode else start;
+    return resolvePathInternal(start, root, path, flags, &depth);
 }
 
-fn resolvePathInternal(start: *Inode, path: []const u8, flags: PathResolutionFlags, symlink_depth: *u32) !*Inode {
+fn resolvePathInternal(start: *Inode, root: *Inode, path: []const u8, flags: PathResolutionFlags, symlink_depth: *u32) !*Inode {
     // Validate and sanitize path
     const sanitized = try sanitizePath(path);
 
-    var current = start;
+    var current = if (sanitized[0] == '/') root else start;
     current.acquire();
+    errdefer current.releaseOwned();
 
     // Split path into components
     var path_iter = Basics.mem.splitScalar(u8, sanitized, '/');
     var is_final = false;
 
     while (path_iter.next()) |component| {
-        // Skip empty components (from leading/trailing slashes)
-        if (component.len == 0) continue;
+        // Skip empty components (from leading/trailing slashes) and "."
+        if (component.len == 0 or Basics.mem.eql(u8, component, ".")) continue;
 
         // Check if this is the final component
         const remaining = path_iter.rest();
@@ -239,87 +278,73 @@ fn resolvePathInternal(start: *Inode, path: []const u8, flags: PathResolutionFla
 
         // Check if current is a directory
         if (!current.isDirectory()) {
-            current.release(current.allocator);
             return error.NotADirectory;
         }
 
-        // Check read permission on directory
-        try checkPermission(current, PERM_READ);
+        // Directory traversal requires execute (search) permission
+        try checkPermission(current, PERM_EXECUTE);
 
         // Look up the component
         if (current.ops.lookup) |lookup_fn| {
-            const next = lookup_fn(current, component) catch |err| {
-                current.release(current.allocator);
-                return err;
-            };
+            const next = try lookup_fn(current, component);
 
             // Check if it's a symlink
             if (next.isSymlink()) {
+                errdefer next.releaseOwned();
+
                 // Check if we should follow symlinks
                 if (flags.no_follow or (is_final and flags.no_follow_final)) {
-                    next.release(next.allocator);
-                    current.release(current.allocator);
                     return error.SymlinkNotAllowed;
                 }
 
                 // Check shared symlink depth limit across all recursive calls
                 if (symlink_depth.* >= flags.max_symlink_depth) {
-                    next.release(next.allocator);
-                    current.release(current.allocator);
                     return error.TooManySymlinks;
                 }
 
                 // Security: Check symlink safety
-                checkSymlinkSafety(next, current) catch |err| {
-                    next.release(next.allocator);
-                    current.release(current.allocator);
-                    return err;
-                };
+                try checkSymlinkSafety(next, current);
 
                 // Read symlink target
                 var target_buf: [4096]u8 = undefined;
                 const target_len = if (next.ops.readlink) |readlink_fn|
                     readlink_fn(next, &target_buf) catch {
-                        next.release(next.allocator);
-                        current.release(current.allocator);
                         return error.InvalidSymlink;
                     }
                 else {
-                    next.release(next.allocator);
-                    current.release(current.allocator);
                     return error.InvalidSymlink;
                 };
 
                 const target = target_buf[0..target_len];
 
-                // Release the symlink inode
-                next.release(next.allocator);
+                // Release the symlink inode before recursing
+                next.releaseOwned();
 
                 // Increment shared symlink depth before recursing
                 symlink_depth.* += 1;
 
-                // Recursively resolve the symlink target sharing symlink_depth
-                const resolved = resolvePathInternal(current, target, flags, symlink_depth) catch |err| {
-                    current.release(current.allocator);
-                    return err;
-                };
+                // Resolve absolute symlink targets from VFS root, relative from parent dir
+                const target_start = if (target.len > 0 and target[0] == '/')
+                    (if (current.sb) |sb| sb.root_inode else root)
+                else
+                    current;
 
-                current.release(current.allocator);
+                const resolved = try resolvePathInternal(target_start, root, target, flags, symlink_depth);
+
+                current.releaseOwned();
                 current = resolved;
             } else {
                 // Not a symlink, move to next component
-                current.release(current.allocator);
+                current.releaseOwned();
                 current = next;
             }
         } else {
-            current.release(current.allocator);
             return error.NotSupported;
         }
     }
 
     // Final checks
     if (flags.must_be_dir and !current.isDirectory()) {
-        current.release(current.allocator);
         return error.NotADirectory;
     }
 
@@ -455,7 +480,7 @@ pub const Dentry = struct {
     }
 
     pub fn release(self: *Dentry) void {
-        const old = self.refcount.fetchSub(1, .Release);
+        const old = self.refcount.fetchSub(1, .AcqRel);
         if (old == 1) {
             self.deinit();
         }
@@ -543,13 +568,33 @@ pub const File = struct {
     }
 
     pub fn write(self: *File, data: []const u8) !usize {
-        var pos = self.position.load(.Acquire);
         if (self.flags.append) {
-            pos = self.inode.size;
+            self.inode.lock.acquireWrite();
+            defer self.inode.lock.releaseWrite();
+
+            const pos = self.inode.size;
+            const n = try self.ops.write(self, data, pos);
+            self.position.store(pos + n, .Release);
+            return n;
         }
+
+        const pos = self.position.load(.Acquire);
         const n = try self.ops.write(self, data, pos);
         _ = self.position.fetchAdd(n, .Release);
         return n;
+    }
+
+    fn checkedAddSigned(base: u64, offset: i64) !u64 {
+        if (offset >= 0) {
+            const delta: u64 = @intCast(offset);
+            const res = @addWithOverflow(base, delta);
+            if (res[1] != 0) return error.InvalidSeek;
+            return res[0];
+        } else {
+            const delta: u64 = @abs(offset);
+            if (delta > base) return error.InvalidSeek;
+            return base - delta;
+        }
     }
 
     pub fn seek(self: *File, offset: i64, whence: SeekWhence) !u64 {
@@ -559,18 +604,20 @@ pub const File = struct {
             return new_pos;
         }
 
-        // Default implementation
+        // Default implementation with checked signed/unsigned arithmetic
         const current_pos = self.position.load(.Acquire);
         const new_pos: u64 = switch (whence) {
-            .Set => @intCast(offset),
-            .Current => if (offset >= 0)
-                current_pos + @as(u64, @intCast(offset))
-            else
-                current_pos - @as(u64, @intCast(-offset)),
-            .End => if (offset >= 0)
-                self.inode.size + @as(u64, @intCast(offset))
-            else
-                self.inode.size - @as(u64, @intCast(-offset)),
+            .Set => blk: {
+                if (offset < 0) return error.InvalidSeek;
+                break :blk @intCast(offset);
+            },
+            .Current => try checkedAddSigned(current_pos, offset),
+            .End => blk: {
+                self.inode.lock.acquireRead();
+                const file_size = self.inode.size;
+                self.inode.lock.releaseRead();
+                break :blk try checkedAddSigned(file_size, offset);
+            },
         };
 
         self.position.store(new_pos, .Release);
@@ -582,7 +629,7 @@ pub const File = struct {
     }
 
     pub fn release(self: *File) void {
-        const old = self.refcount.fetchSub(1, .Release);
+        const old = self.refcount.fetchSub(1, .AcqRel);
         if (old == 1) {
             self.deinit();
         }

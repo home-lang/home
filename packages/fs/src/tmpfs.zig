@@ -88,9 +88,13 @@ pub const TmpfsInodeData = struct {
         self.lock.acquireWrite();
         defer self.lock.releaseWrite();
 
-        // Guard against u64 overflow when computing end position.
+        // Guard against u64/usize overflow when computing end position and aligned capacity.
         if (offset > Basics.math.maxInt(u64) - data.len) return error.SizeOverflow;
-        const end_pos = offset + data.len;
+        const end_pos_u64 = offset + data.len;
+        const max_alignable: u64 = @as(u64, Basics.math.maxInt(usize)) - 4095;
+        if (end_pos_u64 > max_alignable) return error.SizeOverflow;
+        const end_pos: usize = @intCast(end_pos_u64);
+        const off_usize: usize = @intCast(offset);
 
         // Resize if needed — call the unlocked variant since we already hold
         // the write lock (resize() would re-acquire and deadlock).
@@ -100,7 +104,7 @@ pub const TmpfsInodeData = struct {
         }
 
         const buffer = self.data.?;
-        @memcpy(buffer[offset..][0..data.len], data);
+        @memcpy(buffer[off_usize..][0..data.len], data);
 
         return data.len;
     }
@@ -167,11 +171,13 @@ pub const TmpfsDirEntry = struct {
 
 pub const TmpfsDir = struct {
     entries: Basics.ArrayList(TmpfsDirEntry),
+    allocator: Basics.Allocator,
     lock: sync.RwLock,
 
     pub fn init(allocator: Basics.Allocator) TmpfsDir {
         return .{
             .entries = Basics.ArrayList(TmpfsDirEntry).init(allocator),
+            .allocator = allocator,
             .lock = sync.RwLock.init(),
         };
     }
@@ -181,8 +187,15 @@ pub const TmpfsDir = struct {
     }
 
     pub fn addEntry(self: *TmpfsDir, name: []const u8, ino: u64) !void {
+        if (name.len == 0 or name.len > 255) return error.InvalidName;
         self.lock.acquireWrite();
         defer self.lock.releaseWrite();
+
+        for (self.entries.items) |*existing| {
+            if (Basics.mem.eql(u8, existing.getName(), name)) {
+                return error.AlreadyExists;
+            }
+        }
 
         const entry = TmpfsDirEntry.init(name, ino);
         try self.entries.append(entry);
@@ -211,6 +224,13 @@ pub const TmpfsDir = struct {
             }
         }
         return null;
+    }
+
+    pub fn isEmpty(self: *TmpfsDir) bool {
+        self.lock.acquireRead();
+        defer self.lock.releaseRead();
+
+        return self.entries.items.len == 0;
     }
 };
 
@@ -261,6 +281,16 @@ pub const TmpfsSuperblock = struct {
 
         return self.inodes.get(ino);
     }
+
+    pub fn unregisterInode(self: *TmpfsSuperblock, ino: u64) ?*vfs.Inode {
+        self.lock.acquire();
+        defer self.lock.release();
+
+        if (self.inodes.fetchRemove(ino)) |entry| {
+            return entry.value;
+        }
+        return null;
+    }
 };
 
 // ============================================================================
@@ -297,60 +327,121 @@ fn tmpfsLookup(inode: *vfs.Inode, name: []const u8) !*vfs.Inode {
 }
 
 fn tmpfsCreate(parent: *vfs.Inode, name: []const u8, mode: vfs.FileMode) !*vfs.Inode {
-    _ = mode;
+    if (!parent.isDirectory()) return error.NotADirectory;
+    if (name.len == 0 or name.len > 255) return error.InvalidName;
 
     const dir: *TmpfsDir = @ptrCast(@alignCast(parent.fs_data.?));
+    if (dir.lookup(name) != null) return error.AlreadyExists;
+
     const vfs_sb = parent.sb orelse return error.FileNotFound;
     const sb: *TmpfsSuperblock = @ptrCast(@alignCast(vfs_sb.fs_data.?));
 
     const ino = sb.allocateIno();
     const inode = try sb.allocator.create(vfs.Inode);
+    errdefer sb.allocator.destroy(inode);
     inode.* = vfs.Inode.init(ino, .Regular, &tmpfs_inode_ops);
+    inode.mode = mode;
+    inode.sb = vfs_sb;
+    inode.allocator = sb.allocator;
 
     const inode_data = try sb.allocator.create(TmpfsInodeData);
     inode_data.* = TmpfsInodeData.init(sb.allocator);
+    errdefer {
+        inode_data.deinit();
+        sb.allocator.destroy(inode_data);
+    }
     inode.fs_data = inode_data;
 
     try sb.registerInode(inode);
+    errdefer _ = sb.unregisterInode(ino);
     try dir.addEntry(name, ino);
 
     return inode;
 }
 
 fn tmpfsMkdir(parent: *vfs.Inode, name: []const u8, mode: vfs.FileMode) !*vfs.Inode {
-    _ = mode;
+    if (!parent.isDirectory()) return error.NotADirectory;
+    if (name.len == 0 or name.len > 255) return error.InvalidName;
 
     const dir: *TmpfsDir = @ptrCast(@alignCast(parent.fs_data.?));
+    if (dir.lookup(name) != null) return error.AlreadyExists;
+
     const vfs_sb = parent.sb orelse return error.FileNotFound;
     const sb: *TmpfsSuperblock = @ptrCast(@alignCast(vfs_sb.fs_data.?));
 
     const ino = sb.allocateIno();
     const inode = try sb.allocator.create(vfs.Inode);
+    errdefer sb.allocator.destroy(inode);
     inode.* = vfs.Inode.init(ino, .Directory, &tmpfs_inode_ops);
+    inode.mode = mode;
+    inode.sb = vfs_sb;
+    inode.allocator = sb.allocator;
 
     const new_dir = try sb.allocator.create(TmpfsDir);
     new_dir.* = TmpfsDir.init(sb.allocator);
+    errdefer {
+        new_dir.deinit();
+        sb.allocator.destroy(new_dir);
+    }
     inode.fs_data = new_dir;
 
     try sb.registerInode(inode);
+    errdefer _ = sb.unregisterInode(ino);
     try dir.addEntry(name, ino);
 
     return inode;
 }
 
 fn tmpfsRmdir(parent: *vfs.Inode, name: []const u8) !void {
+    if (!parent.isDirectory()) return error.NotADirectory;
+
     const dir: *TmpfsDir = @ptrCast(@alignCast(parent.fs_data.?));
+    const vfs_sb = parent.sb orelse return error.FileNotFound;
+    const sb: *TmpfsSuperblock = @ptrCast(@alignCast(vfs_sb.fs_data.?));
+
+    const ino = dir.lookup(name) orelse return error.FileNotFound;
+    const child_inode = sb.getInode(ino) orelse return error.FileNotFound;
+    if (!child_inode.isDirectory()) return error.NotADirectory;
+
+    const child_dir: *TmpfsDir = @ptrCast(@alignCast(child_inode.fs_data orelse return error.NotADirectory));
+    if (!child_dir.isEmpty()) return error.DirectoryNotEmpty;
+
     try dir.removeEntry(name);
+    const prev_links = child_inode.nlinks.fetchSub(1, .AcqRel);
+    if (prev_links <= 1) {
+        if (sb.unregisterInode(ino)) |removed| {
+            removed.release(sb.allocator);
+        }
+    }
 }
 
 fn tmpfsUnlink(parent: *vfs.Inode, name: []const u8) !void {
+    if (!parent.isDirectory()) return error.NotADirectory;
+
     const dir: *TmpfsDir = @ptrCast(@alignCast(parent.fs_data.?));
+    const vfs_sb = parent.sb orelse return error.FileNotFound;
+    const sb: *TmpfsSuperblock = @ptrCast(@alignCast(vfs_sb.fs_data.?));
+
+    const ino = dir.lookup(name) orelse return error.FileNotFound;
+    const child_inode = sb.getInode(ino) orelse return error.FileNotFound;
+    if (child_inode.isDirectory()) return error.IsADirectory;
+
     try dir.removeEntry(name);
+    const prev_links = child_inode.nlinks.fetchSub(1, .AcqRel);
+    if (prev_links <= 1) {
+        if (sb.unregisterInode(ino)) |removed| {
+            removed.release(sb.allocator);
+        }
+    }
 }
 
 fn tmpfsTruncate(inode: *vfs.Inode, new_size: u64) !void {
+    const new_size_usize = Basics.math.cast(usize, new_size) orelse return error.SizeOverflow;
+    inode.lock.acquireWrite();
+    defer inode.lock.releaseWrite();
+
     const data: *TmpfsInodeData = @ptrCast(@alignCast(inode.fs_data.?));
-    try data.resize(new_size);
+    try data.resize(new_size_usize);
     inode.size = new_size;
 }
 
@@ -389,10 +480,16 @@ fn tmpfsFileRead(file: *vfs.File, buffer: []u8, offset: u64) !usize {
 }
 
 fn tmpfsFileWrite(file: *vfs.File, data_to_write: []const u8, offset: u64) !usize {
+    // VFS locking contract: File.write holds inode.lock (write) across O_APPEND writes.
+    // For non-append writes, acquire inode.lock here so inode.size updates are serialized.
+    const already_locked = file.flags.append;
+    if (!already_locked) file.inode.lock.acquireWrite();
+    defer if (!already_locked) file.inode.lock.releaseWrite();
+
     const data: *TmpfsInodeData = @ptrCast(@alignCast(file.inode.fs_data.?));
     const written = try data.write(offset, data_to_write);
 
-    // Update file size
+    // Update file size under inode.lock
     const new_size = offset + written;
     if (new_size > file.inode.size) {
         file.inode.size = new_size;
@@ -407,13 +504,20 @@ fn tmpfsFileWrite(file: *vfs.File, data_to_write: []const u8, offset: u64) !usiz
 
 pub fn mount(allocator: Basics.Allocator) !*vfs.Superblock {
     const tmpfs_sb = try TmpfsSuperblock.init(allocator);
+    errdefer tmpfs_sb.deinit();
 
     // Create root inode
     const root_inode = try allocator.create(vfs.Inode);
+    errdefer allocator.destroy(root_inode);
     root_inode.* = vfs.Inode.init(1, .Directory, &tmpfs_inode_ops);
+    root_inode.allocator = allocator;
 
     const root_dir = try allocator.create(TmpfsDir);
     root_dir.* = TmpfsDir.init(allocator);
+    errdefer {
+        root_dir.deinit();
+        allocator.destroy(root_dir);
+    }
     root_inode.fs_data = root_dir;
 
     try tmpfs_sb.registerInode(root_inode);
@@ -421,6 +525,7 @@ pub fn mount(allocator: Basics.Allocator) !*vfs.Superblock {
     const sb = try allocator.create(vfs.Superblock);
     sb.* = vfs.Superblock.init("tmpfs", 4096, root_inode, &tmpfs_sb_ops);
     sb.fs_data = tmpfs_sb;
+    root_inode.sb = sb;
 
     return sb;
 }
@@ -439,6 +544,8 @@ fn tmpfsAllocInode(sb: *vfs.Superblock) !*vfs.Inode {
 
     const inode = try tmpfs_sb.allocator.create(vfs.Inode);
     inode.* = vfs.Inode.init(ino, .Regular, &tmpfs_inode_ops);
+    inode.sb = sb;
+    inode.allocator = tmpfs_sb.allocator;
 
     return inode;
 }
