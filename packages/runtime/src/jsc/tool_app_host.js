@@ -4038,7 +4038,7 @@
         };
         const cmdStr = opts._origCmd !== undefined ? opts._origCmd : `${file}${(args && args.length) ? ' ' + args.join(' ') : ''}`;
         const child = nodeSpawn(file, args || [], Object.assign({}, opts, { stdio: ['ignore', 'pipe', 'pipe'], timeout: 0, signal: undefined }));
-        const hasExplicitEnc = Object.prototype.hasOwnProperty.call(opts, 'encoding') && opts.encoding !== undefined && opts.encoding !== null;
+        const hasExplicitEnc = Object.prototype.hasOwnProperty.call(opts, 'encoding');
         const rawEnc = hasExplicitEnc ? opts.encoding : 'utf8';
         const streamEnc = (typeof rawEnc === 'string' && rawEnc !== 'buffer' && rawEnc.length > 0 && typeof BufferCtor.isEncoding === 'function' && BufferCtor.isEncoding(rawEnc)) ? rawEnc : null;
         if (streamEnc) {
@@ -4145,14 +4145,16 @@
           if (typeof callback !== 'function') return;
           const outBuf = BufferCtor.from(concatUint8(outChunks));
           const errBuf = BufferCtor.from(concatUint8(errChunks));
-          const stdout = streamEnc ? outBuf.toString(streamEnc) : outBuf;
-          const stderr = streamEnc ? errBuf.toString(streamEnc) : errBuf;
+          const effOutEnc = streamEnc || (child.stdout && child.stdout._encoding) || null;
+          const effErrEnc = streamEnc || (child.stderr && child.stderr._encoding) || null;
+          const stdout = effOutEnc ? outBuf.toString(effOutEnc) : outBuf;
+          const stderr = effErrEnc ? errBuf.toString(effErrEnc) : errBuf;
           if (maxBufStream || outBuf.byteLength > maxBuffer || errBuf.byteLength > maxBuffer) {
             const which = maxBufStream || (outBuf.byteLength > maxBuffer ? 'stdout' : 'stderr');
-            const truncStdout = streamEnc
+            const truncStdout = effOutEnc
               ? (stdout.length > maxBuffer ? stdout.slice(0, maxBuffer) : stdout)
               : (outBuf.byteLength > maxBuffer ? outBuf.subarray(0, maxBuffer) : outBuf);
-            const truncStderr = streamEnc
+            const truncStderr = effErrEnc
               ? (stderr.length > maxBuffer ? stderr.slice(0, maxBuffer) : stderr)
               : (errBuf.byteLength > maxBuffer ? errBuf.subarray(0, maxBuffer) : errBuf);
             const err = new RangeError(`${which} maxBuffer length exceeded`);
@@ -4910,6 +4912,10 @@
         };
       }
 
+      const alsCtor = builtins && builtins['node:async_hooks'] && builtins['node:async_hooks'].AsyncLocalStorage;
+      const boundOnExit = (typeof opts.onExit === 'function' && alsCtor && typeof alsCtor.bind === 'function')
+        ? alsCtor.bind(opts.onExit)
+        : opts.onExit;
       let record = null;
       if (info.detached) {
         exitCode = 0;
@@ -4929,7 +4935,7 @@
             signalCode = sig;
             if (stdinStream && typeof stdinStream.destroy === 'function') stdinStream.destroy();
             resolveExited(code !== null ? code : 128 + (sigNum || 0));
-            if (typeof opts.onExit === 'function') opts.onExit(proc, code, sig, undefined);
+            if (typeof boundOnExit === 'function') boundOnExit(proc, code, sig, undefined);
           },
           _onClose() {},
         };

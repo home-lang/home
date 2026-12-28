@@ -19,6 +19,7 @@
 // path rather than hand-building the object with JSObjectMake/SetProperty).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const build_options = @import("build_options");
 const evaluate = @import("evaluate.zig");
 const callback = @import("callback.zig");
@@ -39,8 +40,21 @@ fn writeAll(fd: c_int, bytes: []const u8) void {
     var offset: usize = 0;
     while (offset < bytes.len) {
         const rc = std.c.write(fd, bytes.ptr + offset, bytes.len - offset);
-        if (rc <= 0) return;
-        offset += @intCast(rc);
+        if (rc > 0) {
+            offset += @intCast(rc);
+            continue;
+        }
+        if (rc == 0) return;
+        const err = std.posix.errno(rc);
+        if (err == .INTR) continue;
+        if (err == .AGAIN) {
+            if (comptime builtin.os.tag != .windows) {
+                var pfd = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
+                _ = std.posix.poll(&pfd, 1000) catch {};
+                continue;
+            }
+        }
+        return;
     }
 }
 

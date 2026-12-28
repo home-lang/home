@@ -3087,6 +3087,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             for (let i = 0; i < aLines.length; i++) out.push('+ ' + aLines[i]);
             for (let i = 0; i < eLines.length; i++) out.push('- ' + eLines[i]);
           }
+          if (out.length > 50) {
+            out.length = 50;
+            out.push('...');
+          }
           return `Expected values to be ${strictLabel}:\n+ actual - expected\n\n${out.join('\n')}\n`;
         };
         const safeStr = (v) => {
@@ -12155,6 +12159,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       st.u16LeadSurr = -1;
       st.bomSeen = false;
     };
+    const fastNativeUtf8 = new OrigTextDecoder('utf-8', { fatal: true, ignoreBOM: true });
     const tdDecodeUtf8 = (st, bytes, stream) => {
       const fatal = st.fatal;
       const ignoreBOM = st.ignoreBOM;
@@ -12165,6 +12170,37 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       let upper = st.u8Upper;
       let bomSeen = st.bomSeen;
       let out = '';
+      let startIdx = 0;
+      if (needed === 0 && bytes.length >= 256) {
+        let fastStart = 0;
+        if (!bomSeen && !ignoreBOM && bytes[0] === 0xEF && bytes[1] === 0xBB && bytes[2] === 0xBF) {
+          fastStart = 3;
+        }
+        let safeEnd = bytes.length;
+        if (stream && safeEnd > fastStart) {
+          // Hold back any trailing incomplete UTF-8 sequence (at most 3 bytes)
+          const minBack = Math.max(fastStart, safeEnd - 3);
+          for (let j = safeEnd - 1; j >= minBack; j--) {
+            const bj = bytes[j];
+            if (bj < 0x80) break;
+            if ((bj & 0xC0) === 0x80) continue;
+            const needLen = (bj >= 0xC2 && bj <= 0xDF) ? 2 : (bj >= 0xE0 && bj <= 0xEF) ? 3 : (bj >= 0xF0 && bj <= 0xF4) ? 4 : 1;
+            if (needLen > safeEnd - j) safeEnd = j;
+            break;
+          }
+        }
+        if (safeEnd > fastStart) {
+          try {
+            const sub = (fastStart === 0 && safeEnd === bytes.length) ? bytes : bytes.subarray(fastStart, safeEnd);
+            const fastStr = fastNativeUtf8.decode(sub);
+            if (typeof fastStr === 'string' && fastStr.indexOf('\uFFFD') === -1) {
+              out = fastStr;
+              bomSeen = true;
+              startIdx = safeEnd;
+            }
+          } catch {}
+        }
+      }
       const fail = () => {
         tdResetState(st);
         throw nodeErr('ERR_ENCODING_INVALID_ENCODED_DATA', 'The encoded data was not valid for encoding utf-8', TypeError);
@@ -12181,7 +12217,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           out += String.fromCharCode(0xD800 + (v >> 10), 0xDC00 + (v & 0x3FF));
         }
       };
-      for (let i = 0; i < bytes.length; i++) {
+      for (let i = startIdx; i < bytes.length; i++) {
         const b = bytes[i];
         if (needed === 0) {
           if (b <= 0x7F) {
