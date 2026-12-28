@@ -22451,9 +22451,27 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         throw err;
       },
       async lookupService(address, port) {
+        const svcMap = {
+          20: 'ftp-data', 21: 'ftp', 22: 'ssh', 23: 'telnet', 25: 'smtp',
+          53: 'domain', 67: 'bootps', 68: 'bootpc', 69: 'tftp', 80: 'http',
+          110: 'pop3', 119: 'nntp', 123: 'ntp', 143: 'imap', 161: 'snmp',
+          194: 'irc', 443: 'https', 465: 'submissions', 514: 'shell',
+          587: 'submission', 631: 'ipp', 993: 'imaps', 995: 'pop3s',
+          1433: 'ms-sql-s', 3306: 'mysql', 5432: 'postgresql', 6379: 'redis',
+          8080: 'http-alt',
+        };
+        const service = svcMap[port] || String(port);
         if (address === '127.0.0.1' || address === '::1') {
-          const svcMap = { 22: 'ssh', 80: 'http', 443: 'https', 53: 'domain', 25: 'smtp' };
-          return { hostname: 'localhost', service: svcMap[port] || String(port) };
+          return { hostname: 'localhost', service };
+        }
+        if (address === '255.255.255.255') {
+          if (globalThis.process && globalThis.process.platform === 'darwin') {
+            return { hostname: 'broadcasthost', service };
+          }
+          const err = new Error(`getnameinfo ENOTFOUND ${address}`);
+          err.code = 'ENOTFOUND';
+          err.syscall = 'getnameinfo';
+          throw err;
         }
         if (isRfc5737TestIp(address)) {
           const err = new Error(`getnameinfo ENOTFOUND ${address}`);
@@ -22461,7 +22479,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           err.syscall = 'getnameinfo';
           throw err;
         }
-        return { hostname: address, service: String(port) };
+        if (defaultPromResolver && typeof defaultPromResolver.reverse === 'function') {
+          try {
+            const hosts = await defaultPromResolver.reverse(address);
+            if (Array.isArray(hosts) && hosts.length > 0 && typeof hosts[0] === 'string' && hosts[0].length > 0) {
+              return { hostname: hosts[0], service };
+            }
+          } catch {}
+        }
+        const err = new Error(`getnameinfo ENOTFOUND ${address}`);
+        err.code = 'ENOTFOUND';
+        err.syscall = 'getnameinfo';
+        throw err;
       },
       prefetch() {},
       getCacheStats() {
