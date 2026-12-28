@@ -84270,6 +84270,8 @@ pub const Checker = struct {
             std.mem.eql(u8, raw, "WeakMap") or
             std.mem.eql(u8, raw, "WeakSet") or
             std.mem.eql(u8, raw, "WeakRef") or
+            std.mem.eql(u8, raw, "PromiseFulfilledResult") or
+            std.mem.eql(u8, raw, "PromiseSettledResult") or
             std.mem.eql(u8, raw, "FinalizationRegistry") or
             std.mem.eql(u8, raw, "AsyncGenerator"))
         {
@@ -88047,6 +88049,16 @@ pub const Checker = struct {
                                 return try self.buildStructuralPromiseLike(inner);
                             }
                             return try self.buildStructuralPromise(inner);
+                        }
+                        if ((std.mem.eql(u8, name_str, "PromiseFulfilledResult") or
+                            std.mem.eql(u8, name_str, "PromiseSettledResult")) and
+                            self.findVisibleNamedTypeDecl(type_node, r.name) == null)
+                        {
+                            const inner = try self.lowererLowerWithTypeParams(hir_mod.typeRefArgs(self.hir, type_node)[0]);
+                            return if (std.mem.eql(u8, name_str, "PromiseFulfilledResult"))
+                                try self.promiseFulfilledResultType(inner)
+                            else
+                                try self.promiseSettledResultType(inner);
                         }
                         // `Awaited<T>` (TS 4.5) ÃÂ¢ÃÂÃÂ recursively unwrap
                         // any structural `Promise<U>` chain. Non-
@@ -95153,6 +95165,49 @@ pub const Checker = struct {
         return t;
     }
 
+    fn promiseResultType(self: *Checker, status: []const u8, value_name: []const u8, value_t: TypeId) CheckError!TypeId {
+        const status_id = self.string_interner.intern(status) catch return error.OutOfMemory;
+        return self.interner.internObjectType(&.{
+            .{
+                .name = self.string_interner.intern("status") catch return error.OutOfMemory,
+                .type = self.interner.internStringLiteral(status_id) catch return error.OutOfMemory,
+                .is_optional = false,
+                .is_readonly = false,
+                .is_method = false,
+            },
+            .{
+                .name = self.string_interner.intern(value_name) catch return error.OutOfMemory,
+                .type = value_t,
+                .is_optional = false,
+                .is_readonly = false,
+                .is_method = false,
+            },
+        }) catch return error.OutOfMemory;
+    }
+
+    fn promiseFulfilledResultType(self: *Checker, value_t: TypeId) CheckError!TypeId {
+        const t = try self.promiseResultType("fulfilled", "value", value_t);
+        try self.registerAliasDisplayName(t, self.string_interner.intern("PromiseFulfilledResult") catch return error.OutOfMemory, &.{value_t});
+        return t;
+    }
+
+    fn promiseRejectedResultType(self: *Checker) CheckError!TypeId {
+        if (self.lib_cache.promise_rejected_result != types.Primitive.none) return self.lib_cache.promise_rejected_result;
+        const t = try self.promiseResultType("rejected", "reason", types.Primitive.any);
+        try self.builtin_object_names.put(self.gpa, t, "PromiseRejectedResult");
+        self.lib_cache.promise_rejected_result = t;
+        return t;
+    }
+
+    fn promiseSettledResultType(self: *Checker, value_t: TypeId) CheckError!TypeId {
+        const t = self.interner.internUnion(&.{
+            try self.promiseFulfilledResultType(value_t),
+            try self.promiseRejectedResultType(),
+        }) catch return error.OutOfMemory;
+        try self.registerAliasDisplayName(t, self.string_interner.intern("PromiseSettledResult") catch return error.OutOfMemory, &.{value_t});
+        return t;
+    }
+
     /// `interface TemplateStringsArray extends ReadonlyArray<string>`.
     fn templateStringsArrayType(self: *Checker) CheckError!TypeId {
         if (self.lib_cache.template_strings_array != types.Primitive.none) return self.lib_cache.template_strings_array;
@@ -95228,6 +95283,14 @@ pub const Checker = struct {
         if (std.mem.eql(u8, name, "Promise")) {
             if (args.len != 1) return null;
             return try self.buildStructuralPromise(args[0]);
+        }
+        if (std.mem.eql(u8, name, "PromiseFulfilledResult")) {
+            if (args.len != 1) return null;
+            return try self.promiseFulfilledResultType(args[0]);
+        }
+        if (std.mem.eql(u8, name, "PromiseSettledResult")) {
+            if (args.len != 1) return null;
+            return try self.promiseSettledResultType(args[0]);
         }
         if (std.mem.eql(u8, name, "PromiseLike")) {
             if (args.len != 1) return null;
@@ -95918,6 +95981,9 @@ pub const Checker = struct {
         }
         if (std.mem.eql(u8, name, "TemplateStringsArray")) {
             return self.templateStringsArrayType() catch types.Primitive.unknown;
+        }
+        if (std.mem.eql(u8, name, "PromiseRejectedResult")) {
+            return self.promiseRejectedResultType() catch types.Primitive.unknown;
         }
         const builtins = [_][]const u8{
             "Object",
@@ -161645,6 +161711,8 @@ pub const Checker = struct {
             "BigUint64Array",               "BigInt64Array",              "SharedArrayBuffer",
             "Atomics",                      "Intl",                       "Temporal",
             "WeakRef",                      "FinalizationRegistry",
+            "PromiseFulfilledResult",       "PromiseRejectedResult",
+            "PromiseSettledResult",
             "indexedDB",                    "IDBKeyRange",                "IDBFactory",
             "IDBDatabase",                  "IDBObjectStore",             "IDBIndex",
             "IDBCursor",                    "IDBCursorWithValue",         "IDBTransaction",
@@ -167889,7 +167957,8 @@ pub const Checker = struct {
 
         const name = self.string_interner.get(member.name);
         const is_resolve = std.mem.eql(u8, name, "resolve");
-        const is_all = std.mem.eql(u8, name, "all");
+        const is_all_settled = std.mem.eql(u8, name, "allSettled");
+        const is_all = is_all_settled or std.mem.eql(u8, name, "all");
         const is_race = std.mem.eql(u8, name, "race") or std.mem.eql(u8, name, "any");
         if (!is_resolve and !is_all and !is_race) return null;
         if (args.len == 0) {
@@ -167910,7 +167979,10 @@ pub const Checker = struct {
         }
         if (arg_t == types.Primitive.any) {
             const payload_t = if (is_all)
-                self.interner.internArrayType(self.string_interner, types.Primitive.any) catch return error.OutOfMemory
+                self.interner.internArrayType(self.string_interner, if (is_all_settled)
+                    try self.promiseSettledResultType(types.Primitive.any)
+                else
+                    types.Primitive.any) catch return error.OutOfMemory
             else
                 types.Primitive.any;
             return try self.buildStructuralPromise(payload_t);
@@ -167980,8 +168052,12 @@ pub const Checker = struct {
 
         for (elements.items) |*element_t| {
             element_t.* = self.evalAwaited(self.widenLiteralType(element_t.*));
+            if (is_all_settled) element_t.* = try self.promiseSettledResultType(element_t.*);
         }
-        if (rest_element) |*rest| rest.* = self.evalAwaited(self.widenLiteralType(rest.*));
+        if (rest_element) |*rest| {
+            rest.* = self.evalAwaited(self.widenLiteralType(rest.*));
+            if (is_all_settled) rest.* = try self.promiseSettledResultType(rest.*);
+        }
         if (is_race) {
             if (rest_element) |rest| try elements.append(self.gpa, rest);
             if (elements.items.len == 0) return try self.buildStructuralPromise(types.Primitive.never);
@@ -327612,6 +327688,20 @@ test "checker: any is assignable to a deferred conditional" {
     s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
     try s.checker.checkSourceFile(s.root);
     try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: settled promises have typed results" {
+    const s = try newSetup(
+        \\async function f(p: Promise<number>[], q: Promise<string>) {
+        \\  const r = await Promise.allSettled(p); const [a, b] = await Promise.allSettled([q, 1]); if (b.status === "fulfilled") b.value.toFixed(); if (a.status === "rejected") a.reason;
+        \\  r.filter((x): x is PromiseFulfilledResult<number> => x.status === "fulfilled").map(x => x.value.toFixed()); r.map(x => x.status);
+        \\  const e: PromiseRejectedResult = { status: "rejected", reason: 1 }; const ok: PromiseSettledResult<number>[] = r;
+        \\  const bad: PromiseSettledResult<string>[] = r; }
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try expectOnlyDiagnosticOnLine(s, 5);
 }
 
 test "checker: a union mismatch is reported on the wrong property" {
