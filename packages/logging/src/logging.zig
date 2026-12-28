@@ -285,7 +285,7 @@ pub const JsonHandler = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
-        const active_file = self.file orelse return error.FileClosed;
+        const active_file = self.file;
         var buffer: [4096]u8 = undefined;
         var file_writer = active_file.writerStreaming(self.io, &buffer);
         const writer = &file_writer.interface;
@@ -412,29 +412,24 @@ pub const FileHandler = struct {
         defer self.mutex.unlock(self.io);
 
         const active_file = self.file orelse return error.FileClosed;
-        var buffer: [4096]u8 = undefined;
-        var file_writer = active_file.writerStreaming(self.io, &buffer);
-        const writer = &file_writer.interface;
 
-        // Format log line
+        // Format entire log line (including all structured fields) into a dynamic buffer
+        // so `self.current_size` accurately tracks every byte written for size-based rotation.
+        var line_buf: std.Io.Writer.Allocating = .init(self.allocator);
+        defer line_buf.deinit();
+        const writer = &line_buf.writer;
+
         const dt = timestampToDateTime(record.timestamp);
-
-        var line_len: u64 = 0;
-
-        // Write and count bytes
         const level_str = record.level.toString();
         try writer.print("[{s}] {d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2} ", .{
             level_str, dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second,
         });
-        line_len += 30 + level_str.len;
 
         if (record.logger_name) |name| {
             try writer.print("[{s}] ", .{name});
-            line_len += name.len + 3;
         }
 
         try writer.print("{s}", .{record.message});
-        line_len += record.message.len;
 
         if (record.fields.len > 0) {
             try writer.writeAll(" {");
@@ -447,10 +442,10 @@ pub const FileHandler = struct {
         }
 
         try writer.writeAll("\n");
-        try writer.flush();
-        line_len += 1;
+        const formatted = line_buf.written();
+        try active_file.writeStreamingAll(self.io, formatted);
 
-        self.current_size += line_len;
+        self.current_size += formatted.len;
 
         // Check rotation
         if (self.max_size) |max| {
@@ -466,20 +461,18 @@ pub const FileHandler = struct {
             self.file = null;
         }
 
-        // Rotate files: log.4 -> log.5, log.3 -> log.4, etc.
+        // Rotate files dynamically using allocPrint so long paths (>= 253 bytes) are never silently skipped.
         var i: u8 = self.rotate_count;
         while (i > 0) : (i -= 1) {
-            var old_buf: [256]u8 = undefined;
-            var new_buf: [256]u8 = undefined;
+            const old_allocated: ?[]u8 = if (i == 1)
+                null
+            else
+                try std.fmt.allocPrint(self.allocator, "{s}.{d}", .{ self.path, i - 1 });
+            defer if (old_allocated) |p| self.allocator.free(p);
+            const old_name: []const u8 = old_allocated orelse self.path;
 
-            const old_name = if (i == 1)
-                self.path
-            else blk: {
-                const old_suffix = std.fmt.bufPrint(&old_buf, "{s}.{d}", .{ self.path, i - 1 }) catch continue;
-                break :blk old_suffix;
-            };
-
-            const new_name = std.fmt.bufPrint(&new_buf, "{s}.{d}", .{ self.path, i }) catch continue;
+            const new_name = try std.fmt.allocPrint(self.allocator, "{s}.{d}", .{ self.path, i });
+            defer self.allocator.free(new_name);
 
             std.Io.Dir.cwd().rename(old_name, std.Io.Dir.cwd(), new_name, self.io) catch {};
         }
@@ -517,6 +510,7 @@ pub const MemoryHandler = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     records: std.ArrayListUnmanaged(StoredRecord),
+    snapshots: std.ArrayListUnmanaged([]StoredRecord),
     mutex: std.Io.Mutex,
 
     const Self = @This();
@@ -534,9 +528,18 @@ pub const MemoryHandler = struct {
             .allocator = allocator,
             .io = io,
             .records = .empty,
+            .snapshots = .empty,
             .mutex = .init,
         };
         return self;
+    }
+
+    fn freeRecordSlice(allocator: std.mem.Allocator, slice: []const StoredRecord) void {
+        for (slice) |rec| {
+            allocator.free(rec.message);
+            if (rec.logger_name) |n| allocator.free(n);
+        }
+        allocator.free(slice);
     }
 
     pub fn deinit(self: *Self) void {
@@ -545,6 +548,10 @@ pub const MemoryHandler = struct {
             if (rec.logger_name) |n| self.allocator.free(n);
         }
         self.records.deinit(self.allocator);
+        for (self.snapshots.items) |snap| {
+            freeRecordSlice(self.allocator, snap);
+        }
+        self.snapshots.deinit(self.allocator);
         self.allocator.destroy(self);
     }
 
@@ -555,10 +562,55 @@ pub const MemoryHandler = struct {
         };
     }
 
+    /// Clone a caller-owned snapshot of all stored records under mutex protection.
+    /// Free with `MemoryHandler.freeRecords(allocator, snapshot)`.
+    pub fn cloneRecords(self: *Self, allocator: std.mem.Allocator) ![]StoredRecord {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.cloneRecordsLocked(allocator);
+    }
+
+    pub fn freeRecords(allocator: std.mem.Allocator, records: []const StoredRecord) void {
+        freeRecordSlice(allocator, records);
+    }
+
+    fn cloneRecordsLocked(self: *Self, allocator: std.mem.Allocator) ![]StoredRecord {
+        const snap = try allocator.alloc(StoredRecord, self.records.items.len);
+        var built: usize = 0;
+        errdefer {
+            for (snap[0..built]) |rec| {
+                allocator.free(rec.message);
+                if (rec.logger_name) |n| allocator.free(n);
+            }
+            allocator.free(snap);
+        }
+        for (self.records.items, 0..) |rec, idx| {
+            const msg = try allocator.dupe(u8, rec.message);
+            errdefer allocator.free(msg);
+            const name = if (rec.logger_name) |n| try allocator.dupe(u8, n) else null;
+            snap[idx] = .{
+                .level = rec.level,
+                .message = msg,
+                .timestamp = rec.timestamp,
+                .logger_name = name,
+            };
+            built = idx + 1;
+        }
+        return snap;
+    }
+
+    /// Return a stable cloned snapshot of all stored records (owned by `MemoryHandler`
+    /// and freed on `deinit()`), avoiding UAF/data races when concurrent writers append or clear.
     pub fn getRecords(self: *Self) []const StoredRecord {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        return self.records.items;
+
+        const snap = self.cloneRecordsLocked(self.allocator) catch return &[_]StoredRecord{};
+        self.snapshots.append(self.allocator, snap) catch {
+            freeRecordSlice(self.allocator, snap);
+            return &[_]StoredRecord{};
+        };
+        return snap;
     }
 
     pub fn clear(self: *Self) void {
@@ -577,11 +629,16 @@ pub const MemoryHandler = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
+        const msg_copy = try self.allocator.dupe(u8, record.message);
+        errdefer self.allocator.free(msg_copy);
+        const name_copy = if (record.logger_name) |n| try self.allocator.dupe(u8, n) else null;
+        errdefer if (name_copy) |n| self.allocator.free(n);
+
         try self.records.append(self.allocator, .{
             .level = record.level,
-            .message = try self.allocator.dupe(u8, record.message),
+            .message = msg_copy,
             .timestamp = record.timestamp,
-            .logger_name = if (record.logger_name) |n| try self.allocator.dupe(u8, n) else null,
+            .logger_name = name_copy,
         });
     }
 

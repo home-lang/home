@@ -256,8 +256,8 @@ pub const Translator = struct {
 
     /// Translate with parameter substitution
     pub fn translateWithParams(self: *Self, key: []const u8, params: []const []const u8) []const u8 {
-        // Try current locale
-        var locale_buf: [16]u8 = undefined;
+        // Try current locale (64 bytes accommodates BCP 47 tags like zh-Hans-CN-u-co-pinyin)
+        var locale_buf: [64]u8 = undefined;
         const locale_str = self.current_locale.toString(&locale_buf) catch return key;
 
         if (self.catalogs.get(locale_str)) |catalog| {
@@ -287,7 +287,7 @@ pub const Translator = struct {
 
     /// Translate with pluralization
     pub fn translatePlural(self: *Self, key: []const u8, count: i64) []const u8 {
-        var locale_buf: [16]u8 = undefined;
+        var locale_buf: [64]u8 = undefined;
         const locale_str = self.current_locale.toString(&locale_buf) catch return key;
         const rule = PluralRules.getRule(self.current_locale.language, count);
 
@@ -345,12 +345,24 @@ pub const Translator = struct {
         }
         if (!substituted) return template;
 
+        // Deduplicate against existing owned results so repeated translations
+        // of the same interpolated message don't grow owned_results unboundedly.
+        for (self.owned_results.items) |existing| {
+            if (std.mem.eql(u8, existing, buf.items)) return existing;
+        }
+
         const result = buf.toOwnedSlice(self.allocator) catch return template;
         self.owned_results.append(self.allocator, result) catch {
             self.allocator.free(result);
             return template;
         };
         return result;
+    }
+
+    /// Free all cached parameter-substituted strings when previously returned slices are no longer needed.
+    pub fn clearOwnedResults(self: *Self) void {
+        for (self.owned_results.items) |s| self.allocator.free(s);
+        self.owned_results.clearRetainingCapacity();
     }
 
     /// Shorthand for translate
