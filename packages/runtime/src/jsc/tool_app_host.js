@@ -3303,7 +3303,7 @@
     // Only double-fork orphan when detached AND no pipes are requested; when
     // pipes are requested with detached:true (Node process-group pattern),
     // fork+setsid keeps pipes and waitpid intact so kill(-pid) cancels subtrees.
-    const hasIpcStdio = Boolean(o.env && o.env.HOME_IPC_SOCK) || (Array.isArray(o.stdio) && o.stdio.indexOf('ipc') !== -1);
+    const hasIpcStdio = Boolean(o.env && (o.env.HOME_IPC_SOCKET || o.env.HOME_IPC_SOCK)) || (Array.isArray(o.stdio) && o.stdio.indexOf('ipc') !== -1);
     const wantsPipes = stdinMode === 'pipe' || stdoutMode === 'pipe' || stderrMode === 'pipe' || hasIpcStdio;
     if (o.detached && !wantsPipes) {
       const dpid = spawnDetachedNative(JSON.stringify(argv), JSON.stringify(nativeOpts));
@@ -4470,7 +4470,17 @@
     if (typeof process.kill !== 'function' || fullAppMode) {
       process.kill = function kill(pid, signal) {
         const sig = signal === 0 ? 0 : toSignalNumber(signal);
-        const rc = killNative(Number(pid), sig);
+        const numPid = Number(pid);
+        if (sig !== 0 && numPid === process.pid && typeof process.listenerCount === 'function') {
+          const sigName = typeof signal === 'string' ? signal.toUpperCase() : (SIGNAL_NAMES[sig] || '');
+          if ((sigName === 'SIGUSR1' || sigName === 'SIGUSR2') && process.listenerCount(sigName) > 0) {
+            setImmediate(() => {
+              if (process.listenerCount(sigName) > 0) process.emit(sigName, sigName);
+            });
+            return true;
+          }
+        }
+        const rc = killNative(numPid, sig);
         if (rc === 0) return true;
         const errno = -rc;
         const code = errno === 3 ? 'ESRCH' : errno === 1 ? 'EPERM' : 'EINVAL';

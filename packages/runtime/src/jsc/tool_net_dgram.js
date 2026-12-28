@@ -3276,6 +3276,44 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       return new Promise((resolve, reject) => {
         if (!opts || typeof opts !== 'object') { reject(new TypeError('Bun.connect requires an options object')); return; }
         const handlers = opts.socket || {};
+        if (opts.tls && builtins.tls && typeof builtins.tls.connect === 'function') {
+          const tlsOpts = (typeof opts.tls === 'object' && opts.tls !== null) ? Object.assign({}, opts.tls) : {};
+          const hasHandshake = typeof handlers.handshake === 'function';
+          const wantsVerify = tlsOpts.rejectUnauthorized !== false;
+          const connectOpts = Object.assign({}, tlsOpts, {
+            host: opts.hostname || 'localhost',
+            port: opts.port,
+            rejectUnauthorized: hasHandshake ? (tlsOpts.rejectUnauthorized === true) : wantsVerify,
+          });
+          if (opts.unix) connectOpts.path = opts.unix;
+          const sock = builtins.tls.connect(connectOpts);
+          const w = wrapBunTcpSocket(sock, handlers, opts.data);
+          let settled = false;
+          sock.once('secureConnect', () => {
+            settled = true;
+            if (typeof handlers.open === 'function') handlers.open(w);
+            if (hasHandshake) {
+              const authOk = Boolean(sock.authorized);
+              const verifyErr = authOk ? null : (sock.authorizationError
+                ? Object.assign(new Error(String(sock.authorizationError)), { code: String(sock.authorizationError) })
+                : Object.assign(new Error('self-signed certificate'), { code: 'DEPTH_ZERO_SELF_SIGNED_CERT' }));
+              queueMicrotask(() => handlers.handshake(w, authOk, verifyErr));
+            }
+            resolve(w);
+          });
+          sock.once('error', (err) => {
+            if (!settled) {
+              settled = true;
+              const bunErr = new Error('Failed to connect');
+              if (err && err.code) bunErr.code = err.code;
+              if (err && err.errno !== undefined) bunErr.errno = err.errno;
+              if (err && err.syscall) bunErr.syscall = err.syscall;
+              if (typeof handlers.connectError === 'function') handlers.connectError(w, bunErr);
+              reject(bunErr);
+            }
+          });
+          return;
+        }
         const sock = new NetSocket();
         const w = wrapBunTcpSocket(sock, handlers, opts.data);
         let settled = false;
