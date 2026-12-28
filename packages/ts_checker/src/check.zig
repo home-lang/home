@@ -37555,6 +37555,39 @@ pub const Checker = struct {
         return false;
     }
 
+    fn setterParameterHasAnnotation(self: *Checker, setter: NodeId) bool {
+        for (hir_mod.fnParams(self.hir, setter)) |param| {
+            if (self.hir.kindOf(param) != .parameter or self.isThisParameter(param)) continue;
+            return hir_mod.parameterOf(self.hir, param).type_annotation != hir_mod.none_node_id;
+        }
+        return false;
+    }
+
+    /// The getter declared beside a class setter of the same name.
+    fn pairedGetterForSetter(self: *Checker, setter: NodeId) ?NodeId {
+        const f = hir_mod.fnDeclOf(self.hir, setter);
+        const class_node = self.enclosingClassNode(setter);
+        if (class_node == hir_mod.none_node_id) return null;
+        const name = (self.classMemberNameFromFunctionName(f.name) catch null) orelse return null;
+        for (hir_mod.classMembers(self.hir, class_node)) |member| {
+            if (member == setter) continue;
+            const kind = self.hir.kindOf(member);
+            if (kind != .fn_decl and kind != .fn_expr and kind != .arrow_fn) continue;
+            const getter = hir_mod.fnDeclOf(self.hir, member);
+            if (!getter.flags.is_getter or getter.flags.is_static != f.flags.is_static) continue;
+            const getter_name = (self.classMemberNameFromFunctionName(getter.name) catch null) orelse continue;
+            if (getter_name == name) return member;
+        }
+        return null;
+    }
+
+    fn setterParameterTypeFromGetter(self: *Checker, setter: NodeId) CheckError!?TypeId {
+        const getter = self.pairedGetterForSetter(setter) orelse return null;
+        const annotation = hir_mod.fnDeclOf(self.hir, getter).return_type;
+        if (annotation == hir_mod.none_node_id) return null;
+        return try self.lowererLowerWithTypeParams(annotation);
+    }
+
     fn pairedSetterContextualReturnType(self: *Checker, fn_node: NodeId) ?TypeId {
         if (fn_node == hir_mod.none_node_id) return null;
         const kind = self.hir.kindOf(fn_node);
@@ -43152,6 +43185,8 @@ pub const Checker = struct {
                 context_t
             else if (json_callback_context_t) |context_t|
                 context_t
+            else if (f.flags.is_setter and !is_this_param)
+                (try self.setterParameterTypeFromGetter(node)) orelse types.Primitive.any
             else
                 types.Primitive.any;
             const declared_param_t = t;
@@ -48205,7 +48240,11 @@ pub const Checker = struct {
             const sig = try self.checkFnSignatureOnly(m);
             if (hir_mod.fnTypeParams(self.hir, m).len > 0) self.popNarrowScope();
             const params = self.interner.signatureParams(sig);
-            if (params.len > 0) {
+            // An untyped parameter takes the getter's type, which the member
+            // itself has once the getter is checked.
+            const write_type_is_getter_type = params.len > 0 and params[0] == types.Primitive.any and
+                self.pairedGetterForSetter(m) != null and !self.setterParameterHasAnnotation(m);
+            if (params.len > 0 and !write_type_is_getter_type) {
                 if (c.name != hir_mod.none_node_id and self.hir.kindOf(c.name) == .identifier) {
                     const cid = hir_mod.identifierOf(self.hir, c.name);
                     try self.class_accessor_setter_types.put(self.gpa, .{
@@ -327337,6 +327376,18 @@ test "checker: a class can iterate itself" {
     s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
     try s.checker.checkSourceFile(s.root);
     try T.expectEqual(@as(usize, 0), s.checker.diagnostics.items.len);
+}
+
+test "checker: an untyped setter parameter takes the getter type" {
+    const s = try newSetup(
+        \\class S { #a = 1; get a(): number { return this.#a; } set a(v) { this.#a = v; v.toFixed(); } }
+        \\new S().a = 2;
+        \\new S().a = "x";
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try expectOnlyDiagnosticOnLine(s, 3);
 }
 
 test "checker: any is assignable to a deferred conditional" {
