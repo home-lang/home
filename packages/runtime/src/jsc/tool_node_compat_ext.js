@@ -30423,6 +30423,82 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       return Buffer.from(JSON.stringify(orderedHdrs), 'utf8');
     }
+    const HPACK_STATIC_TABLE = [
+      null,
+      [':authority', ''], [':method', 'GET'], [':method', 'POST'], [':path', '/'],
+      [':path', '/index.html'], [':scheme', 'http'], [':scheme', 'https'], [':status', '200'],
+      [':status', '204'], [':status', '206'], [':status', '304'], [':status', '400'],
+      [':status', '404'], [':status', '500'], ['accept-charset', ''], ['accept-encoding', 'gzip, deflate'],
+      ['accept-language', ''], ['accept-ranges', ''], ['accept', ''], ['access-control-allow-origin', ''],
+      ['age', ''], ['allow', ''], ['authorization', ''], ['cache-control', ''],
+      ['content-disposition', ''], ['content-encoding', ''], ['content-language', ''], ['content-length', ''],
+      ['content-location', ''], ['content-range', ''], ['content-type', ''], ['cookie', ''],
+      ['date', ''], ['etag', ''], ['expect', ''], ['expires', ''], ['from', ''], ['host', ''],
+      ['if-match', ''], ['if-modified-since', ''], ['if-none-match', ''], ['if-range', ''],
+      ['if-unmodified-since', ''], ['last-modified', ''], ['link', ''], ['location', ''],
+      ['max-forwards', ''], ['proxy-authenticate', ''], ['proxy-authorization', ''], ['range', ''],
+      ['referer', ''], ['refresh', ''], ['retry-after', ''], ['server', ''], ['set-cookie', ''],
+      ['strict-transport-security', ''], ['transfer-encoding', ''], ['user-agent', ''],
+      ['vary', ''], ['via', ''], ['www-authenticate', ''],
+    ];
+    function decodeHpackHeaderBlock(buf) {
+      const out = Object.create(null);
+      const raw = [];
+      let pos = 0;
+      const readInt = (prefixBits) => {
+        const mask = (1 << prefixBits) - 1;
+        let v = buf[pos++] & mask;
+        if (v < mask) return v;
+        let m = 0;
+        while (pos < buf.length) {
+          const b = buf[pos++];
+          v += (b & 0x7f) * Math.pow(2, m);
+          m += 7;
+          if ((b & 0x80) === 0) break;
+        }
+        return v;
+      };
+      const readStr = () => {
+        if (pos >= buf.length) throw new Error('Invalid HPACK');
+        const huff = (buf[pos] & 0x80) !== 0;
+        const len = readInt(7);
+        if (pos + len > buf.length) throw new Error('Truncated HPACK string');
+        const slice = buf.subarray(pos, pos + len);
+        pos += len;
+        return huff ? slice.toString('hex') : slice.toString('latin1');
+      };
+      const addPair = (k, v) => {
+        if (!k) return;
+        raw.push(k, v);
+        if (out[k] === undefined) out[k] = v;
+        else if (Array.isArray(out[k])) out[k].push(v);
+        else out[k] = [out[k], v];
+      };
+      while (pos < buf.length) {
+        const b = buf[pos];
+        if ((b & 0x80) !== 0) {
+          const idx = readInt(7);
+          if (idx === 0) throw new Error('Invalid HPACK index 0');
+          const entry = HPACK_STATIC_TABLE[idx];
+          if (entry) addPair(entry[0], entry[1]);
+        } else if ((b & 0xc0) === 0x40) {
+          const idx = readInt(6);
+          const name = idx > 0 ? (HPACK_STATIC_TABLE[idx] ? HPACK_STATIC_TABLE[idx][0] : `x-h${idx}`) : readStr();
+          const val = readStr();
+          addPair(name, val);
+        } else if ((b & 0xe0) === 0x20) {
+          readInt(5); // dynamic table size update
+        } else {
+          const idx = readInt(4);
+          const name = idx > 0 ? (HPACK_STATIC_TABLE[idx] ? HPACK_STATIC_TABLE[idx][0] : `x-h${idx}`) : readStr();
+          const val = readStr();
+          addPair(name, val);
+        }
+      }
+      out[sensitiveHeaders] = [];
+      Object.defineProperty(out, kRawH2Headers, { value: raw, enumerable: false, configurable: true });
+      return out;
+    }
     function decodeHeaderBlock(buf) {
       if (buf && buf.length === 1 && buf[0] === 0x88) {
         const out = Object.create(null);
@@ -30430,6 +30506,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         out[sensitiveHeaders] = [];
         Object.defineProperty(out, kRawH2Headers, { value: [':status', '200'], enumerable: false, configurable: true });
         return out;
+      }
+      if (buf && buf.length > 0 && buf[0] !== 0x7b) {
+        return decodeHpackHeaderBlock(buf);
       }
       const parsed = JSON.parse(buf.toString('utf8'));
       const sens = Array.isArray(parsed.__h2_sensitive) ? parsed.__h2_sensitive : [];
@@ -31338,16 +31417,48 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           this._bytesRead += payload.length;
           this.localWindowSize -= payload.length;
           this.session.localWindowSize -= payload.length;
+          if (this.localWindowSize < 0) {
+            const fcErr = new NghttpError('Protocol error', 'ERR_HTTP2_ERROR');
+            this.session.goaway(HTTP2_CONSTANTS.NGHTTP2_FLOW_CONTROL_ERROR);
+            const openStreams = Array.from(this.session._streams.values());
+            this.session._streams.clear();
+            for (const s of openStreams) {
+              if (!s.closed && !s.destroyed) {
+                s.closed = true;
+                s.destroyed = true;
+                if (s.listenerCount('error') > 0) s.emit('error', fcErr);
+                s.emit('close');
+              }
+            }
+            if (!this.session.destroyed) this.session.destroy(fcErr);
+            return;
+          }
           // Coalesce WINDOW_UPDATE frames like nghttp2 (only replenish once >= half window consumed)
           this._unackedRecvBytes = (this._unackedRecvBytes || 0) + payload.length;
           this.session._unackedRecvBytes = (this.session._unackedRecvBytes || 0) + payload.length;
           const streamInitWin = (this.session.localSettings && this.session.localSettings.initialWindowSize) || 65535;
           const streamThresh = Math.min(16384, Math.max(1, streamInitWin >> 1));
-          if (!endStream && this._unackedRecvBytes >= streamThresh) {
-            const inc = this._unackedRecvBytes;
-            this._unackedRecvBytes = 0;
-            this.session._sendWindowUpdate(this.id, inc);
-            this.localWindowSize += inc;
+          const canReplenishStream = flowing || !this._readableState || this._readableState.highWaterMark > 0;
+          if (!endStream && canReplenishStream && this._unackedRecvBytes >= streamThresh) {
+            if (streamInitWin < 16384) {
+              if (!this._pendingWinUpdate) {
+                this._pendingWinUpdate = true;
+                setImmediate(() => {
+                  this._pendingWinUpdate = false;
+                  if (this.closed || this.destroyed || this.session.destroyed) return;
+                  const inc = this._unackedRecvBytes || 0;
+                  if (inc <= 0) return;
+                  this._unackedRecvBytes = 0;
+                  this.session._sendWindowUpdate(this.id, inc);
+                  this.localWindowSize += inc;
+                });
+              }
+            } else {
+              const inc = this._unackedRecvBytes;
+              this._unackedRecvBytes = 0;
+              this.session._sendWindowUpdate(this.id, inc);
+              this.localWindowSize += inc;
+            }
           }
           const sessInitWin = this.session._effectiveLocalWindowSize || streamInitWin;
           const sessThresh = Math.min(16384, Math.max(1, sessInitWin >> 1));
@@ -31945,8 +32056,23 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return;
         }
         if (type === FRAME_HEADERS) {
+          let hdrPayload = payload;
+          let padLen = 0;
+          if (flags & 0x08) {
+            if (hdrPayload.length < 1) { this.goaway(HTTP2_CONSTANTS.NGHTTP2_PROTOCOL_ERROR); return; }
+            padLen = hdrPayload[0];
+            hdrPayload = hdrPayload.subarray(1);
+          }
+          if (flags & 0x20) {
+            if (hdrPayload.length < 5) { this.goaway(HTTP2_CONSTANTS.NGHTTP2_PROTOCOL_ERROR); return; }
+            hdrPayload = hdrPayload.subarray(5);
+          }
+          if (padLen > 0) {
+            if (padLen > hdrPayload.length) { this.goaway(HTTP2_CONSTANTS.NGHTTP2_PROTOCOL_ERROR); return; }
+            hdrPayload = hdrPayload.subarray(0, hdrPayload.length - padLen);
+          }
           let headers;
-          try { headers = decodeHeaderBlock(payload); } catch {
+          try { headers = decodeHeaderBlock(hdrPayload); } catch {
             this.goaway(HTTP2_CONSTANTS.NGHTTP2_COMPRESSION_ERROR);
             return;
           }
@@ -31969,11 +32095,43 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (this.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_SERVER) {
             const existing = this._streams.get(streamId);
             if (existing) {
+              if (existing._remoteEnded || existing.closed || existing.destroyed) {
+                const closedErr = new NghttpError('Stream was already closed or invalid', 'ERR_HTTP2_ERROR');
+                this.goaway(HTTP2_CONSTANTS.NGHTTP2_STREAM_CLOSED);
+                const openStreams = Array.from(this._streams.values());
+                this._streams.clear();
+                for (const s of openStreams) {
+                  if (!s.closed && !s.destroyed) {
+                    s.closed = true;
+                    s.destroyed = true;
+                    if (s.listenerCount('error') > 0) s.emit('error', closedErr);
+                    s.emit('close');
+                  }
+                }
+                if (!this.destroyed) this.destroy(closedErr);
+                return;
+              }
               existing.emit('trailers', headers, flags, rawHeaders);
               if (endStream) {
                 existing._remoteEnded = true;
                 queueMicrotask(() => { existing.emit('end'); existing._maybeClose(); });
               }
+              return;
+            }
+            if (streamId > 0 && streamId <= (this._lastProcStreamId || 0)) {
+              const closedErr = new NghttpError('Stream was already closed or invalid', 'ERR_HTTP2_ERROR');
+              this.goaway(HTTP2_CONSTANTS.NGHTTP2_STREAM_CLOSED);
+              const openStreams = Array.from(this._streams.values());
+              this._streams.clear();
+              for (const s of openStreams) {
+                if (!s.closed && !s.destroyed) {
+                  s.closed = true;
+                  s.destroyed = true;
+                  if (s.listenerCount('error') > 0) s.emit('error', closedErr);
+                  s.emit('close');
+                }
+              }
+              if (!this.destroyed) this.destroy(closedErr);
               return;
             }
             if (headers[':status'] !== undefined) {
