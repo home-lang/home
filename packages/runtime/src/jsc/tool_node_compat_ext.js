@@ -27293,7 +27293,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
 
     const tlsSessionMeta = new Map();
-    function makeRandomSession(port, gen) {
+    function makeRandomSession(port, gen, ticketKeysHex) {
       let buf;
       if (builtins.crypto && typeof builtins.crypto.randomBytes === 'function') {
         buf = builtins.crypto.randomBytes(32);
@@ -27301,7 +27301,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         buf = Buffer.allocUnsafe(32);
         for (let i = 0; i < 32; i++) buf[i] = Math.floor(Math.random() * 256);
       }
-      tlsSessionMeta.set(buf.toString('hex'), { port, gen });
+      tlsSessionMeta.set(buf.toString('hex'), { port, gen, ticketKeysHex: ticketKeysHex || '' });
       if (tlsSessionMeta.size > 1024) {
         const firstKey = tlsSessionMeta.keys().next().value;
         tlsSessionMeta.delete(firstKey);
@@ -27963,7 +27963,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           rawSock.getFinished = () => (rawSock._secureEstablished ? srvFin : undefined);
           rawSock.getPeerFinished = () => (rawSock._secureEstablished ? cliFin : undefined);
           rawSock.getSession = () => null;
-          rawSock.isSessionReused = () => false;
+          rawSock._sessionReused = Boolean(clientMeta && clientMeta.sessionReused);
+          rawSock.isSessionReused = () => Boolean(rawSock._sessionReused);
           rawSock.getEphemeralKeyInfo = () => null;
           rawSock.exportKeyingMaterial = exportKeyingMaterialImpl;
           rawSock.setServername = TLSSocket.prototype.setServername;
@@ -28016,6 +28017,23 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               this.emit('secureConnection', rawSock);
             });
           } else if (!clientMeta) {
+            let matchedWaiter = null;
+            if (pendingTlsNoPeerWaiters.size > 0) {
+              const srvLocalPort = typeof rawSock.localPort === 'number' && rawSock.localPort > 0 ? rawSock.localPort : 0;
+              for (const w of Array.from(pendingTlsNoPeerWaiters)) {
+                if (w.port === 0 || (srvLocalPort > 0 && w.port === srvLocalPort)) {
+                  matchedWaiter = w;
+                  pendingTlsNoPeerWaiters.delete(w);
+                  break;
+                }
+              }
+            }
+            if (matchedWaiter) {
+              const srvKeyHex = this._ticketKeys ? this._ticketKeys.toString('hex') : '';
+              matchedWaiter.wake(srvKeyHex, rawSock);
+              this.emit('secureConnection', rawSock);
+              return;
+            }
             let settled = false;
             const isKnownPlainNetClient = () => {
               if (!rawSock.remotePort) return false;
@@ -28643,24 +28661,29 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
 
       const curGen = peerMeta ? (peerMeta.ticketGeneration || 1) : 1;
+      const peerTicketKeyHex = (peerMeta && peerMeta.server && peerMeta.server._ticketKeys)
+        ? peerMeta.server._ticketKeys.toString('hex')
+        : '';
       const agentKey = opts._agentKey || null;
       const cachedSession = opts.session || (agent && agentKey && agent.maxCachedSessions > 0 ? agent._getSession(agentKey) : null);
       let sessionBuf = null;
       let sessionReused = false;
       if (cachedSession && Buffer.isBuffer(cachedSession)) {
         const meta = tlsSessionMeta.get(cachedSession.toString('hex'));
-        if (meta && meta.port === port && meta.gen === curGen) {
+        if (meta && ((peerTicketKeyHex && meta.ticketKeysHex && meta.ticketKeysHex === peerTicketKeyHex) ||
+                     (!peerTicketKeyHex && meta.port === port && meta.gen === curGen))) {
           sessionBuf = cachedSession;
           sessionReused = true;
         }
       }
       if (!sessionBuf) {
-        sessionBuf = makeRandomSession(port, curGen);
+        sessionBuf = makeRandomSession(port, curGen, peerTicketKeyHex);
         sessionReused = false;
         if (agent && agentKey && agent.maxCachedSessions > 0) {
           agent._cacheSession(agentKey, sessionBuf);
         }
       }
+      if (clientMetaObj) clientMetaObj.sessionReused = sessionReused;
 
       sock._isTlsWrapped = true;
       sock.encrypted = true;
@@ -28816,9 +28839,42 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           e.localAddress = opts.localAddress;
           sock.destroy(e);
         };
+        const targetPort0 = Number(opts.port || (sock && sock.remotePort) || 0);
+        waiterEntry = {
+          port: targetPort0,
+          wake: (srvKeyHex, serverSock) => {
+            if (earlyDone || sock.destroyed || sock._secureEstablished) return;
+            earlyDone = true;
+            cleanupEarly();
+            if (typeof srvKeyHex === 'string' && srvKeyHex.length > 0) {
+              const reqSess = opts.session || cachedSession;
+              const reqMeta = (reqSess && Buffer.isBuffer(reqSess)) ? tlsSessionMeta.get(reqSess.toString('hex')) : null;
+              if (reqMeta && reqMeta.ticketKeysHex === srvKeyHex) {
+                sock._session = reqSess;
+                sock._sessionReused = true;
+                if (serverSock) serverSock._sessionReused = true;
+              } else {
+                sock._session = makeRandomSession(targetPort0, curGen, srvKeyHex);
+                sock._sessionReused = false;
+                if (serverSock) serverSock._sessionReused = false;
+              }
+            }
+            if (sock.connecting) {
+              sock.once('connect', () => {
+                if (!sock.destroyed && !sock._secureEstablished) emitSecure();
+              });
+            } else {
+              queueMicrotask(() => {
+                if (!sock.destroyed && !sock._secureEstablished) emitSecure();
+              });
+            }
+          },
+        };
+        pendingTlsNoPeerWaiters.add(waiterEntry);
         const scheduleEmitSecure = () => {
           if (earlyDone || sock.destroyed) return;
           const targetPort = Number(opts.port || (sock && sock.remotePort) || 0);
+          if (waiterEntry && targetPort > 0 && waiterEntry.port === 0) waiterEntry.port = targetPort;
           if (targetPort > 0 && tlsWrappedServerPorts.has(targetPort)) {
             queueMicrotask(() => {
               if (earlyDone || sock.destroyed || sock._secureEstablished) return;
@@ -28828,16 +28884,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             });
             return;
           }
-          waiterEntry = {
-            port: targetPort,
-            wake: () => {
-              if (earlyDone || sock.destroyed || sock._secureEstablished) return;
-              earlyDone = true;
-              cleanupEarly();
-              emitSecure();
-            },
-          };
-          pendingTlsNoPeerWaiters.add(waiterEntry);
           hsTimer = setTimeout(() => {
             hsTimer = null;
             if (earlyDone || sock.destroyed) return;
