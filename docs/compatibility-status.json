@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-28 05:40 UTC",
-  "git_sha": "38a1fb106",
+  "generated_at": "2026-12-28 05:55 UTC",
+  "git_sha": "c2d1fa243",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1265,12 +1265,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 142,
+      "passed": 143,
       "skipped": 16,
-      "failed": 107,
-      "pass_rate_pct": 57.03,
-      "coverage_pct": 53.58,
-      "elapsed_sec": 85.9,
+      "failed": 106,
+      "pass_rate_pct": 57.43,
+      "coverage_pct": 53.96,
+      "elapsed_sec": 84.1,
       "categories": {
         "(root)": {
           "passed": 14,
@@ -1489,12 +1489,12 @@
           "coverage_pct": 100.0
         },
         "tls": {
-          "passed": 10,
+          "passed": 11,
           "skipped": 3,
-          "failed": 9,
+          "failed": 8,
           "total": 22,
-          "pass_rate_pct": 52.6,
-          "coverage_pct": 45.5
+          "pass_rate_pct": 57.9,
+          "coverage_pct": 50.0
         },
         "url": {
           "passed": 9,
@@ -1556,7 +1556,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 45
+          "count": 46
         },
         {
           "error": "Uncaught uncaughtException: Error: Test runner did not settle before exit",
@@ -1575,15 +1575,11 @@
           "count": 2
         },
         {
-          "error": "Error: Inline snapshot mismatch:",
-          "count": 2
-        },
-        {
           "error": "Uncaught unhandledRejection: RangeError: Readable byte streams are not implemented",
           "count": 1
         },
         {
-          "error": "Error: Expected 40.875 < 40",
+          "error": "Error: Expected 40.75 < 40",
           "count": 1
         },
         {
@@ -1595,7 +1591,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 58884096 >= 59722956",
+          "error": "Error: Expected 58905395 >= 59691827",
           "count": 1
         },
         {
@@ -1603,7 +1599,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected thrown error (a830d7beb04eb7549ce990fb7dc962e499a272) to match Error: Digest already called",
+          "error": "Error: Expected function to throw",
           "count": 1
         },
         {
@@ -1633,6 +1629,10 @@
         {
           "error": "Uncaught uncaughtException: Error: Cannot find package 'node-fetch' from '/root/home-compat/packages/runtime/test/test/j",
           "count": 1
+        },
+        {
+          "error": "Uncaught uncaughtException: Error: Cannot find package '@vercel/fetch' from '/root/home-compat/packages/runtime/test/tes",
+          "count": 1
         }
       ],
       "title": "Bun Node.js Compat (js/node)",
@@ -1641,20 +1641,20 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2546,
+      "passed": 2554,
       "skipped": 95,
-      "failed": 177,
-      "pass_rate_pct": 93.5,
-      "coverage_pct": 90.35,
-      "elapsed_sec": 315.8,
+      "failed": 169,
+      "pass_rate_pct": 93.79,
+      "coverage_pct": 90.63,
+      "elapsed_sec": 321.9,
       "categories": {
         "abortsignal": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 1,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "arm": {
           "passed": 1,
@@ -1801,12 +1801,12 @@
           "coverage_pct": 0.0
         },
         "console": {
-          "passed": 14,
+          "passed": 13,
           "skipped": 0,
-          "failed": 0,
+          "failed": 1,
           "total": 14,
-          "pass_rate_pct": 100.0,
-          "coverage_pct": 100.0
+          "pass_rate_pct": 92.9,
+          "coverage_pct": 92.9
         },
         "coverage": {
           "passed": 0,
@@ -1817,20 +1817,20 @@
           "coverage_pct": 0.0
         },
         "crypto": {
-          "passed": 95,
+          "passed": 97,
           "skipped": 0,
-          "failed": 12,
+          "failed": 10,
           "total": 107,
-          "pass_rate_pct": 88.8,
-          "coverage_pct": 88.8
+          "pass_rate_pct": 90.7,
+          "coverage_pct": 90.7
         },
         "datetime": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 1,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "debug": {
           "passed": 0,
@@ -2041,12 +2041,12 @@
           "coverage_pct": 97.2
         },
         "http2": {
-          "passed": 260,
+          "passed": 261,
           "skipped": 2,
-          "failed": 10,
+          "failed": 9,
           "total": 272,
-          "pass_rate_pct": 96.3,
-          "coverage_pct": 95.6
+          "pass_rate_pct": 96.7,
+          "coverage_pct": 96.0
         },
         "https": {
           "passed": 60,
@@ -2313,12 +2313,12 @@
           "coverage_pct": 75.0
         },
         "queue": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 1,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "quic": {
           "passed": 0,
@@ -2377,12 +2377,12 @@
           "coverage_pct": 0.0
         },
         "shadow": {
-          "passed": 3,
+          "passed": 5,
           "skipped": 0,
-          "failed": 2,
+          "failed": 0,
           "total": 5,
-          "pass_rate_pct": 60.0,
-          "coverage_pct": 60.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "sigint": {
           "passed": 0,
@@ -2425,12 +2425,12 @@
           "coverage_pct": 100.0
         },
         "stream": {
-          "passed": 237,
+          "passed": 236,
           "skipped": 0,
-          "failed": 23,
+          "failed": 24,
           "total": 260,
-          "pass_rate_pct": 91.2,
-          "coverage_pct": 91.2
+          "pass_rate_pct": 90.8,
+          "coverage_pct": 90.8
         },
         "streams": {
           "passed": 1,
@@ -2577,12 +2577,12 @@
           "coverage_pct": 100.0
         },
         "webstream": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 1,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "whatwg": {
           "passed": 8,
@@ -2609,22 +2609,22 @@
           "coverage_pct": 92.7
         },
         "zlib": {
-          "passed": 48,
+          "passed": 49,
           "skipped": 0,
-          "failed": 9,
+          "failed": 8,
           "total": 57,
-          "pass_rate_pct": 84.2,
-          "coverage_pct": 84.2
+          "pass_rate_pct": 86.0,
+          "coverage_pct": 86.0
         }
       },
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 72
+          "count": 69
         },
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
-          "count": 29
+          "count": 28
         },
         {
           "error": "at AssertionError (<anonymous>:<line>)",
@@ -2635,19 +2635,15 @@
           "count": 4
         },
         {
+          "error": "NOTE: The test started as a child_process using these flags: [ '--experimental-stream-iter' ] Use NODE_SKIP_FLAG_CHECK t",
+          "count": 3
+        },
+        {
           "error": "Uncaught uncaughtException: Error: Decompression failed: invalid Brotli metablock",
           "count": 3
         },
         {
           "error": "Uncaught uncaughtException: Error: error:1E08010C:DECODER routines::unsupported",
-          "count": 2
-        },
-        {
-          "error": "Uncaught unhandledRejection: TypeError: WrappedFunction: the wrapped target threw",
-          "count": 2
-        },
-        {
-          "error": "NOTE: The test started as a child_process using these flags: [ '--experimental-stream-iter' ] Use NODE_SKIP_FLAG_CHECK t",
           "count": 2
         },
         {
@@ -2663,11 +2659,11 @@
           "count": 1
         },
         {
-          "error": "TypeError: The \"val\" argument must be of type boolean. Received type number (1)",
+          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Missing expected exception (TypeError).",
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: The input did not match /Eastern (?:Standard|Daylight) Time/",
+          "error": "TypeError: The \"val\" argument must be of type boolean. Received type number (1)",
           "count": 1
         },
         {
@@ -2683,6 +2679,10 @@
           "count": 1
         },
         {
+          "error": "PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-http-client-incomingmessage-destroy.js (0 p",
+          "count": 1
+        },
+        {
           "error": "Uncaught uncaughtException: Error: Cannot find module '../common/websocket-server'",
           "count": 1
         },
@@ -2691,11 +2691,11 @@
           "count": 1
         },
         {
-          "error": "PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-http2-server-errors.js (0 pass, 0 skip, 0 t",
+          "error": "Uncaught uncaughtException: Error: connect ECONNRESET 127.0.0.1:40573",
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:45161",
+          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:36215",
           "count": 1
         }
       ],
@@ -2710,7 +2710,7 @@
       "failed": 9,
       "pass_rate_pct": 76.32,
       "coverage_pct": 58.0,
-      "elapsed_sec": 56.3,
+      "elapsed_sec": 57.4,
       "categories": {
         "buffer": {
           "passed": 0,
@@ -2871,7 +2871,7 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:38673",
+          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:38881",
           "count": 1
         },
         {
