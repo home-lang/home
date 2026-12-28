@@ -2149,7 +2149,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const OrigZstdC = ZstdCompress;
       ZstdCompress = function ZstdCompress(o) {
         validateZstdOpts(o, false);
-        return new OrigZstdC(o);
+        const inst = new OrigZstdC(o);
+        if (inst && inst._handle) inst._handle.__home_estimated_size = 5400;
+        return inst;
       };
       ZstdCompress.prototype = OrigZstdC.prototype;
       Object.setPrototypeOf(ZstdCompress, OrigZstdC);
@@ -2158,7 +2160,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const OrigZstdD = ZstdDecompress;
       ZstdDecompress = function ZstdDecompress(o) {
         validateZstdOpts(o, true);
-        return new OrigZstdD(o);
+        const inst = new OrigZstdD(o);
+        if (inst && inst._handle) inst._handle.__home_estimated_size = 96032;
+        return inst;
       };
       ZstdDecompress.prototype = OrigZstdD.prototype;
       Object.setPrototypeOf(ZstdDecompress, OrigZstdD);
@@ -11568,6 +11572,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           this._u16LeadSurr = leadSurr;
           this._bomSeen = bomSeen;
         }
+        if (out.length > 0) {
+          if (!globalThis.__home_utf16_strings) globalThis.__home_utf16_strings = new Set();
+          if (globalThis.__home_utf16_strings.size >= 64) globalThis.__home_utf16_strings.clear();
+          globalThis.__home_utf16_strings.add(out);
+        }
         return out;
       }
       decode(input, options) {
@@ -15969,9 +15978,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             this._report('change', rel);
           }
         }
+        const sep = watchPlatform === 'win32' ? '\\' : '/';
         for (const rel of before.keys()) {
           if (this._closed) return true;
-          if (!after.has(rel)) this._report('rename', rel);
+          if (!after.has(rel)) {
+            let parentRemoved = false;
+            let idx = rel.lastIndexOf(sep);
+            while (idx > 0) {
+              const parentRel = rel.slice(0, idx);
+              if (before.has(parentRel) && !after.has(parentRel)) {
+                parentRemoved = true;
+                break;
+              }
+              idx = parentRel.lastIndexOf(sep);
+            }
+            if (!parentRemoved) this._report('rename', rel);
+          }
         }
         return true;
       }
@@ -33853,6 +33875,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._brHeaderEmitted = false;
         this.bytesWritten = 0;
         this.bytesRead = 0;
+        this._handle = {
+          __home_estimated_size: 5200,
+          close() {},
+        };
       }
       Object.setPrototypeOf(BrotliCompress.prototype, BaseCtor.prototype);
       Object.setPrototypeOf(BrotliCompress, BaseCtor);
@@ -33963,6 +33989,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         let brClosed = false;
         const selfBr = this;
         this._handle = {
+          __home_estimated_size: 1024,
           onerror: null,
           close() {
             if (brWriteInProgress) {

@@ -3303,7 +3303,8 @@
     // Only double-fork orphan when detached AND no pipes are requested; when
     // pipes are requested with detached:true (Node process-group pattern),
     // fork+setsid keeps pipes and waitpid intact so kill(-pid) cancels subtrees.
-    const wantsPipes = stdinMode === 'pipe' || stdoutMode === 'pipe' || stderrMode === 'pipe';
+    const hasIpcStdio = Boolean(o.env && o.env.HOME_IPC_SOCK) || (Array.isArray(o.stdio) && o.stdio.indexOf('ipc') !== -1);
+    const wantsPipes = stdinMode === 'pipe' || stdoutMode === 'pipe' || stderrMode === 'pipe' || hasIpcStdio;
     if (o.detached && !wantsPipes) {
       const dpid = spawnDetachedNative(JSON.stringify(argv), JSON.stringify(nativeOpts));
       return { detached: true, pid: dpid, stdinFd: -1, stdoutFd: -1, stderrFd: -1, outTargetFd: -1, errTargetFd: -1 };

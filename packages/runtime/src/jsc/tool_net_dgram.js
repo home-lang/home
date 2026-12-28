@@ -1855,11 +1855,12 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         opts = { port: 0 };
       } else if (typeof args[0] === 'object' && args[0] !== null) {
         opts = args[0];
+        const fmtListenOpts = () => { try { return JSON.stringify(opts); } catch { return String(opts); } };
         if (!('port' in opts) && !('path' in opts) && !('fd' in opts) && !('handle' in opts)) {
-          throw makeNodeError('ERR_INVALID_ARG_VALUE', `The argument 'options' must have the property "port" or "path". Received ${opts}`, TypeError);
+          throw makeNodeError('ERR_INVALID_ARG_VALUE', `The argument 'options' must have the property "port" or "path". Received ${fmtListenOpts()}`, TypeError);
         }
         if ('fd' in opts && !('port' in opts) && !('path' in opts) && (typeof opts.fd !== 'number' || !Number.isInteger(opts.fd) || opts.fd < 0)) {
-          throw makeNodeError('ERR_INVALID_ARG_VALUE', `The argument 'options' must have the property "port" or "path". Received ${opts}`, TypeError);
+          throw makeNodeError('ERR_INVALID_ARG_VALUE', `The argument 'options' must have the property "port" or "path". Received ${fmtListenOpts()}`, TypeError);
         }
         if ('path' in opts && opts.path !== undefined && typeof opts.path !== 'string') {
           throw makeNodeError('ERR_INVALID_ARG_VALUE', `The argument 'options' is invalid. Received ${opts}`, TypeError);

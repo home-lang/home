@@ -3217,6 +3217,9 @@
       gcTick() { if (typeof nativeGcRun === 'function') nativeGcRun(false); },
       drainMicrotasks() {},
       estimateShallowMemoryUsageOf(val) {
+        if (val && typeof val === 'object' && typeof val.__home_estimated_size === 'number') {
+          return val.__home_estimated_size;
+        }
         if (val === null || val === undefined) return 8;
         if (typeof val === 'string') return 24 + val.length * 2;
         if (ArrayBuffer.isView(val)) return 64 + val.byteLength;
