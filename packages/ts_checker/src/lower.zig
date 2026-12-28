@@ -210,6 +210,8 @@ pub const Lowerer = struct {
         const ft = hir_mod.fnTypeOf(self.hir, node);
         var param_types: std.ArrayListUnmanaged(TypeId) = .empty;
         defer param_types.deinit(self.gpa);
+        var this_type: TypeId = types.Primitive.none;
+        var has_this_type = false;
         var i: u32 = 0;
         while (i < ft.params_len) : (i += 1) {
             const p = self.hir.child_pool.items[ft.params_start + i];
@@ -224,7 +226,13 @@ pub const Lowerer = struct {
                 types.Primitive.any;
             if (pp.name != hir_mod.none_node_id and self.hir.kindOf(pp.name) == .identifier) {
                 const id = hir_mod.identifierOf(self.hir, pp.name);
-                if (std.mem.eql(u8, self.string_interner.get(id.name), "this")) continue;
+                if (std.mem.eql(u8, self.string_interner.get(id.name), "this")) {
+                    if (!has_this_type) {
+                        this_type = t;
+                        has_this_type = true;
+                    }
+                    continue;
+                }
             }
             try param_types.append(self.gpa, t);
         }
@@ -232,6 +240,15 @@ pub const Lowerer = struct {
             try self.lower(ft.return_type)
         else
             types.Primitive.void_t;
+        if (has_this_type) {
+            return self.interner.internSignatureWithThisType(
+                param_types.items,
+                ret,
+                ft.is_constructor,
+                ft.is_abstract_constructor,
+                this_type,
+            ) catch error.OutOfMemory;
+        }
         return self.interner.internSignatureWithAbstract(
             param_types.items,
             ret,
@@ -542,14 +559,19 @@ pub const Lowerer = struct {
 
         var i: usize = 0;
         while (i < fixed_prefix_len) : (i += 1) {
-            const t = fixed_types.items[i];
+            const raw_t = fixed_types.items[i];
+            const is_opt = fixed_optional.items[i];
+            const t: TypeId = if (is_opt)
+                self.interner.internUnion(&.{ raw_t, types.Primitive.undefined_t }) catch raw_t
+            else
+                raw_t;
             var nbuf: [12]u8 = undefined;
             const name_str = std.fmt.bufPrint(&nbuf, "{d}", .{i}) catch continue;
             const name = self.string_interner.intern(name_str) catch continue;
             try members.append(self.gpa, .{
                 .name = name,
                 .type = t,
-                .is_optional = fixed_optional.items[i],
+                .is_optional = is_opt,
                 .is_readonly = false,
                 .is_method = false,
             });
@@ -558,8 +580,25 @@ pub const Lowerer = struct {
         const length_id = self.string_interner.intern("length") catch return error.OutOfMemory;
         const length_t: TypeId = if (saw_unknown_rest)
             types.Primitive.number_t
-        else
-            self.interner.internNumberLiteral(@floatFromInt(fixed_types.items.len)) catch types.Primitive.number_t;
+        else blk_len: {
+            var min_len: usize = 0;
+            for (fixed_optional.items, 0..) |is_opt, idx| {
+                if (!is_opt) min_len = idx + 1;
+            }
+            if (min_len < fixed_types.items.len) {
+                var len_lits: std.ArrayListUnmanaged(TypeId) = .empty;
+                defer len_lits.deinit(self.gpa);
+                var len_val = min_len;
+                while (len_val <= fixed_types.items.len) : (len_val += 1) {
+                    const lit = self.interner.internNumberLiteral(@floatFromInt(len_val)) catch {
+                        break :blk_len types.Primitive.number_t;
+                    };
+                    try len_lits.append(self.gpa, lit);
+                }
+                break :blk_len self.interner.internUnion(len_lits.items) catch types.Primitive.number_t;
+            }
+            break :blk_len self.interner.internNumberLiteral(@floatFromInt(fixed_types.items.len)) catch types.Primitive.number_t;
+        };
         try members.append(self.gpa, .{
             .name = length_id,
             .type = length_t,
@@ -570,7 +609,13 @@ pub const Lowerer = struct {
 
         var idx_union: std.ArrayListUnmanaged(TypeId) = .empty;
         defer idx_union.deinit(self.gpa);
-        for (fixed_types.items) |t| try idx_union.append(self.gpa, t);
+        for (fixed_types.items, 0..) |raw_t, idx| {
+            const elem_t: TypeId = if (fixed_optional.items[idx])
+                self.interner.internUnion(&.{ raw_t, types.Primitive.undefined_t }) catch raw_t
+            else
+                raw_t;
+            try idx_union.append(self.gpa, elem_t);
+        }
         for (rest_elem_types.items) |t| try idx_union.append(self.gpa, t);
         const elem_union: TypeId = if (idx_union.items.len == 0)
             types.Primitive.never

@@ -241,12 +241,21 @@ fn renderTypeIntoCtx(
             const is_call_sig = std.mem.eql(u8, member_name, "__call");
             const is_construct_sig = std.mem.eql(u8, member_name, "__construct");
             if ((is_call_sig or is_construct_sig) and ti.isSignature(m.type)) {
-                if (is_construct_sig) try buf.appendSlice(gpa, "new ");
+                const sig_payload = ti.pool.signature_payloads.items[ti.pool.payloadOf(m.type)];
+                if (sig_payload.is_abstract_construct) try buf.appendSlice(gpa, "abstract ");
+                if (is_construct_sig or sig_payload.is_construct) try buf.appendSlice(gpa, "new ");
                 try buf.append(gpa, '(');
+                var param_emitted = false;
+                if (sig_payload.has_this_type and sig_payload.this_type != types.Primitive.none) {
+                    try buf.appendSlice(gpa, "this: ");
+                    try renderTypeIntoCtx(buf, gpa, ti, sint, sig_payload.this_type, depth + 1, ctx);
+                    param_emitted = true;
+                }
                 const sig_params = ti.signatureParams(m.type);
-                for (sig_params, 0..) |p, pi| {
-                    if (pi > 0) try buf.appendSlice(gpa, ", ");
+                for (sig_params) |p| {
+                    if (param_emitted) try buf.appendSlice(gpa, ", ");
                     try renderTypeIntoCtx(buf, gpa, ti, sint, p, depth + 1, ctx);
+                    param_emitted = true;
                 }
                 try buf.appendSlice(gpa, "): ");
                 if (ti.signatureReturn(m.type)) |ret| {
@@ -256,8 +265,12 @@ fn renderTypeIntoCtx(
                 }
                 continue;
             }
-            if (m.is_readonly) try buf.appendSlice(gpa, "readonly ");
-            if (isSimpleIdent(member_name)) {
+            if (m.is_readonly and !m.is_namespace_export) try buf.appendSlice(gpa, "readonly ");
+            if (m.key_type != types.Primitive.none) {
+                try buf.append(gpa, '[');
+                try buf.appendSlice(gpa, member_name);
+                try buf.append(gpa, ']');
+            } else if (isSimpleIdent(member_name)) {
                 try buf.appendSlice(gpa, member_name);
             } else {
                 try buf.append(gpa, '"');
@@ -270,11 +283,19 @@ fn renderTypeIntoCtx(
             // stays in that shape instead of widening to property
             // form `{ f: () => void }`.
             if (m.is_method and ti.isSignature(m.type)) {
+                const sig_payload = ti.pool.signature_payloads.items[ti.pool.payloadOf(m.type)];
                 try buf.append(gpa, '(');
+                var param_emitted = false;
+                if (sig_payload.has_this_type and sig_payload.this_type != types.Primitive.none) {
+                    try buf.appendSlice(gpa, "this: ");
+                    try renderTypeIntoCtx(buf, gpa, ti, sint, sig_payload.this_type, depth + 1, ctx);
+                    param_emitted = true;
+                }
                 const sig_params = ti.signatureParams(m.type);
-                for (sig_params, 0..) |p, pi| {
-                    if (pi > 0) try buf.appendSlice(gpa, ", ");
+                for (sig_params) |p| {
+                    if (param_emitted) try buf.appendSlice(gpa, ", ");
                     try renderTypeIntoCtx(buf, gpa, ti, sint, p, depth + 1, ctx);
+                    param_emitted = true;
                 }
                 try buf.appendSlice(gpa, "): ");
                 if (ti.signatureReturn(m.type)) |ret| {

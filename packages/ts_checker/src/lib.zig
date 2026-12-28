@@ -97,7 +97,7 @@ pub const LibCache = struct {
     /// `ReadonlyArray<T>` has a distinct method surface. It shares many
     /// non-mutating signatures with `Array<T>`, but never inherits mutation
     /// members merely because both types have a numeric index signature.
-    readonly_array_proto_by_elem: std.AutoHashMapUnmanaged(struct { elem: TypeId, flat_elem: TypeId }, TypeId) = .empty,
+    readonly_array_proto_by_elem: std.AutoHashMapUnmanaged(struct { elem: TypeId, flat_elem: TypeId, concat_item: TypeId }, TypeId) = .empty,
     /// Every synthetic `flat` signature handed to a receiver, mutable or
     /// readonly. The signature's return type carries the default depth of 1,
     /// so a call that passes an explicit depth has to recompute it; the
@@ -1083,7 +1083,7 @@ pub fn readonlyArrayProto(
     concat_item: TypeId,
     rest_set: *std.AutoHashMapUnmanaged(TypeId, void),
 ) !TypeId {
-    if (cache.readonly_array_proto_by_elem.get(.{ .elem = elem, .flat_elem = flat_elem })) |cached| return cached;
+    if (cache.readonly_array_proto_by_elem.get(.{ .elem = elem, .flat_elem = flat_elem, .concat_item = concat_item })) |cached| return cached;
     const mutable = try arrayProto(cache, ti, sint, gpa, elem, flat_elem, concat_item, rest_set);
     // Keep the declaration order of ReadonlyArray across lib.es5 and the
     // later array libraries. Missing-property diagnostics use this order;
@@ -1128,7 +1128,7 @@ pub fn readonlyArrayProto(
         .is_method = false,
     });
     const proto = try ti.internObjectType(members.items);
-    try cache.readonly_array_proto_by_elem.put(gpa, .{ .elem = elem, .flat_elem = flat_elem }, proto);
+    try cache.readonly_array_proto_by_elem.put(gpa, .{ .elem = elem, .flat_elem = flat_elem, .concat_item = concat_item }, proto);
     return proto;
 }
 
