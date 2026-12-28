@@ -31002,13 +31002,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         sock.once('close', onEarlyDisconnect);
         sock.once('error', onEarlyErr);
         if (opts.socket && !sock.connecting) {
-          if (isCustomStream0 && typeof sock.once === 'function' && typeof sock.resume === 'function') {
-            sock.once('finish', () => {
-              if (!sock.destroyed && sock.listenerCount('data') === 0 && sock.listenerCount('readable') === 0) {
-                try { sock.resume(); } catch {}
-              }
-            });
-          }
           scheduleEmitSecure();
         } else {
           sock.once('connect', scheduleEmitSecure);

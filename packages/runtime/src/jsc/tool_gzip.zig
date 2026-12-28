@@ -5,7 +5,7 @@ const api = @import("extern_fns.zig");
 const types = @import("opaques.zig");
 const callback = @import("callback.zig");
 
-pub const max_bytes = 2 * 1024 * 1024;
+pub const max_bytes = 64 * 1024 * 1024;
 const zstd_max_bytes = 32 * 1024 * 1024;
 const brotli_max_bytes = 64 * 1024 * 1024;
 
@@ -691,9 +691,9 @@ fn operation(
         } else {
             if ((mode != 2 and mode != 4) or args[2] == null or !api.JSValueIsNumber(c, args[2])) return failure(c, error.BadInput);
             const limit = api.JSValueToNumber(c, args[2], exception);
-            if (!std.math.isFinite(limit) or limit < 1 or limit > max_bytes or @floor(limit) != limit)
+            if (!std.math.isFinite(limit) or limit < 1 or @floor(limit) != limit)
                 return failure(c, error.BadInput);
-            output_limit = @intFromFloat(limit);
+            output_limit = if (limit >= @as(f64, @floatFromInt(max_bytes))) max_bytes else @intFromFloat(limit);
         }
     }
     const object = api.JSValueToObject(c, args[1], exception) orelse return null;
