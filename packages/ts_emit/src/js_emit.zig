@@ -28,6 +28,7 @@ const std = @import("std");
 const hir_mod = @import("hir");
 const string_interner = @import("string_interner");
 const string_literal = @import("ts_checker").string_literal;
+const number_literal = @import("ts_checker").number_literal;
 const js_identifiers = @import("js_identifiers");
 
 pub const Hir = hir_mod.Hir;
@@ -586,11 +587,7 @@ fn jsToUint32(v: f64) u32 {
 }
 
 pub fn formatConstEnumNumber(buf: []u8, v: f64) []const u8 {
-    if (v == 0.0) return "0";
-    if (std.math.isFinite(v) and v == @trunc(v) and @abs(v) < 1e15) {
-        return std.fmt.bufPrint(buf, "{d}", .{@as(i64, @intFromFloat(v))}) catch "0";
-    }
-    return std.fmt.bufPrint(buf, "{d}", .{v}) catch "0";
+    return number_literal.format(buf, v) catch "0";
 }
 
 fn enumMemberKeyName(hir: *const Hir, interner: *const string_interner.Interner, key: NodeId) ?[]const u8 {
@@ -1895,27 +1892,31 @@ pub const Printer = struct {
         if (!self.options.remove_comments) {
             try self.write(" /* ");
             const span = self.hir.spanOf(node);
-            if (self.source) |src| {
-                if (span.start < span.end and span.end <= src.len) {
-                    const raw = std.mem.trim(u8, src[span.start..span.end], " \t\r\n");
-                    if (raw.len > 0 and std.mem.indexOf(u8, raw, "*/") == null) {
-                        try self.write(raw);
-                        try self.write(" */");
-                        return;
-                    }
-                }
-            }
-            try self.write(resolved.enum_name);
-            if (resolved.is_element) {
-                try self.write("[");
-                try self.printQuotedString(resolved.member_name, false);
-                try self.write("]");
+            const raw = if (self.source) |src|
+                if (span.start < span.end and span.end <= src.len) std.mem.trim(u8, src[span.start..span.end], " \t\r\n") else ""
+            else
+                "";
+            if (raw.len > 0) {
+                try self.writeCommentText(raw);
             } else {
-                try self.write(".");
-                try self.write(resolved.member_name);
+                try self.writeCommentText(resolved.enum_name);
+                try self.write(if (resolved.is_element) "[\"" else ".");
+                try self.writeCommentText(resolved.member_name);
+                if (resolved.is_element) try self.write("\"]");
             }
             try self.write(" */");
         }
+    }
+
+    /// Text inside `/* */`, with any `*/` of its own written `*_/` like tsc.
+    fn writeCommentText(self: *Printer, text: []const u8) !void {
+        var rest = text;
+        while (std.mem.indexOf(u8, rest, "*/")) |end| {
+            try self.write(rest[0..end]);
+            try self.write("*_/");
+            rest = rest[end + 2 ..];
+        }
+        try self.write(rest);
     }
 
     // ── Expression-context temp-hoist (§4.A.31) ───────────────────────────
@@ -13234,7 +13235,13 @@ pub const Printer = struct {
                 const b = hir_mod.literalBigIntOf(self.hir, node);
                 const digits = self.interner.get(b.digits);
                 if (self.options.es_target.supportsNativeBigInt()) {
-                    try self.write(digits);
+                    if (self.options.es_target.supportsNumericSeparators()) {
+                        try self.write(digits);
+                    } else {
+                        for (digits) |ch| {
+                            if (ch != '_') try self.write(&[_]u8{ch});
+                        }
+                    }
                     try self.write("n");
                 } else {
                     // Below ES2020 there is no BigInt literal syntax.
@@ -13439,15 +13446,52 @@ pub const Printer = struct {
     }
 
     fn writeEscapedJsDoubleQuoted(self: *Printer, text: []const u8) !void {
-        for (text) |c| {
+        var i: usize = 0;
+        while (i < text.len) {
+            const c = text[i];
+            if (c >= 0x80) {
+                const seq_len = std.unicode.utf8ByteSequenceLength(c) catch {
+                    try self.write(text[i .. i + 1]);
+                    i += 1;
+                    continue;
+                };
+                if (i + seq_len <= text.len) {
+                    if (std.unicode.wtf8Decode(text[i .. i + seq_len])) |cp| {
+                        if (cp == 0x2028 or cp == 0x2029 or (cp >= 0xD800 and cp <= 0xDFFF)) {
+                            var ubuf: [6]u8 = undefined;
+                            const esc = std.fmt.bufPrint(&ubuf, "\\u{X:0>4}", .{cp}) catch unreachable;
+                            try self.write(esc);
+                        } else {
+                            try self.write(text[i .. i + seq_len]);
+                        }
+                        i += seq_len;
+                        continue;
+                    } else |_| {}
+                }
+                try self.write(text[i .. i + 1]);
+                i += 1;
+                continue;
+            }
             switch (c) {
                 '\\' => try self.write("\\\\"),
                 '"' => try self.write("\\\""),
                 '\n' => try self.write("\\n"),
                 '\r' => try self.write("\\r"),
                 '\t' => try self.write("\\t"),
-                else => try self.write(&[_]u8{c}),
+                0x08 => try self.write("\\b"),
+                0x0B => try self.write("\\v"),
+                0x0C => try self.write("\\f"),
+                else => {
+                    if (c < 0x20) {
+                        var ubuf: [6]u8 = undefined;
+                        const esc = std.fmt.bufPrint(&ubuf, "\\u{X:0>4}", .{@as(u16, c)}) catch unreachable;
+                        try self.write(esc);
+                    } else {
+                        try self.write(&[_]u8{c});
+                    }
+                },
             }
+            i += 1;
         }
     }
 
@@ -13938,8 +13982,8 @@ pub const Printer = struct {
             }
         }
         const v = hir_mod.literalNumberOf(self.hir, node);
-        var buf: [32]u8 = undefined;
-        const fmt = std.fmt.bufPrint(&buf, "{d}", .{v}) catch "NaN";
+        var buf: [64]u8 = undefined;
+        const fmt = number_literal.format(&buf, v) catch "NaN";
         try self.write(fmt);
     }
 
@@ -14008,6 +14052,7 @@ pub const Printer = struct {
         // the sides flip. Comma is non-associative — both sides at e-1.
         var left_level = e_level.sub(1);
         var right_level = e_level.sub(1);
+        var wrap_neg_const_enum_lhs = false;
         if (p.op == .pow) {
             left_level = e_level;
             // `**` cannot directly contain a unary expression on its left:
@@ -14015,12 +14060,20 @@ pub const Printer = struct {
             // the left operand to `.call` for unary/await/signed-number
             // left operands; Home models a signed number as a unary.)
             const lhs_unwrapped = self.unwrapErasedExpr(p.lhs);
-            if (self.hir.kindOf(lhs_unwrapped) == .unary_op or self.hir.kindOf(lhs_unwrapped) == .await_expr) left_level = .call;
+            if (self.hir.kindOf(lhs_unwrapped) == .unary_op or self.hir.kindOf(lhs_unwrapped) == .await_expr) {
+                left_level = .call;
+            } else if (self.resolveConstEnumAccess(lhs_unwrapped)) |resolved| {
+                if (resolved.value == .number and resolved.value.number < 0) {
+                    wrap_neg_const_enum_lhs = true;
+                }
+            }
         } else if (p.op != .comma) {
             right_level = e_level;
         }
 
+        if (wrap_neg_const_enum_lhs) try self.write("(");
         try self.printExpr(p.lhs, left_level);
+        if (wrap_neg_const_enum_lhs) try self.write(")");
         if (p.op == .comma) {
             try self.write(", ");
         } else {
@@ -14133,6 +14186,19 @@ pub const Printer = struct {
     /// emission followed by `.` would be parsed as a decimal point (`1.toString()`).
     fn isDecimalIntegerLiteral(self: *const Printer, node: NodeId) bool {
         const cur = self.unwrapErasedExpr(node);
+        if (self.resolveConstEnumAccess(cur)) |resolved| {
+            if (resolved.value == .number) {
+                const n = resolved.value.number;
+                if (n < 0) return true; // `(-1).toString()` avoids unary `-` precedence inversion
+                if (self.options.remove_comments) {
+                    var nbuf: [64]u8 = undefined;
+                    const formatted = formatConstEnumNumber(&nbuf, n);
+                    return formatted.len > 0 and formatted[0] >= '0' and formatted[0] <= '9' and
+                        std.mem.indexOfAny(u8, formatted, ".eE") == null;
+                }
+            }
+            return false;
+        }
         if (self.hir.kindOf(cur) != .literal_number) return false;
         if (self.source) |src| {
             const sp = self.hir.spanOf(cur);
@@ -20162,6 +20228,22 @@ test "emit: long expressions print and runaway nesting is an error" {
     try T.expectEqual(@as(usize, 2999), std.mem.count(u8, out, " + "));
     for (0..200_000) |_| try source.appendSlice(T.allocator, " + 1");
     try T.expectError(error.NestingTooDeep, emit(source.items));
+}
+
+test "emit: number, enum and string text follows tsc" {
+    for ([_][2][]const u8{
+        .{ "const enum E { A = -1 } x = E.A ** 2;", "(-1 /* E.A */) ** 2" },
+        .{ "const enum E { A = -1 } x = E.A.toString();", "(-1 /* E.A */).toString()" },
+        .{ "const enum E { A = 1e21 } x = E.A;", "1e+21 /* E.A */" },
+        .{ "const enum E { \"a*/b\" = 3 } x = E[\"a*/b\"];", "3 /* E[\"a*_/b\"] */" },
+    }) |case| {
+        const out = try emit(case[0]);
+        defer T.allocator.free(out);
+        try T.expect(std.mem.indexOf(u8, out, case[1]) != null);
+    }
+    const old = try emitWithOpts("x = 1_000n;", .{ .es_target = .es2020 });
+    defer T.allocator.free(old);
+    try T.expect(std.mem.indexOf(u8, old, "x = 1000n;") != null);
 }
 
 test "emit: source map columns count UTF-16 units" {
