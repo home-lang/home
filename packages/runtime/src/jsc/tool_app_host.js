@@ -3579,24 +3579,31 @@
             const item = pendingIpcOut.shift();
             try { sock.write(item.payload, item.cb); } catch (err) { if (item.cb) item.cb(err); }
           }
-          let ipcRecvRaw = BufferCtor.alloc(0);
+          const ipcChunks = [];
           sock.on('data', (chunk) => {
             const b = BufferCtor.isBuffer(chunk) ? chunk : BufferCtor.from(chunk);
-            ipcRecvRaw = ipcRecvRaw.length === 0 ? b : BufferCtor.concat([ipcRecvRaw, b]);
+            let pos = 0;
             let nl;
-            while ((nl = ipcRecvRaw.indexOf(0x0a)) !== -1) {
-              const line = ipcRecvRaw.subarray(0, nl).toString('utf8');
-              ipcRecvRaw = ipcRecvRaw.subarray(nl + 1);
-              if (!line) continue;
+            while ((nl = b.indexOf(0x0a, pos)) !== -1) {
+              let lineBuf;
+              if (ipcChunks.length === 0) {
+                lineBuf = b.subarray(pos, nl);
+              } else {
+                if (nl > pos) ipcChunks.push(b.subarray(pos, nl));
+                lineBuf = BufferCtor.concat(ipcChunks);
+                ipcChunks.length = 0;
+              }
+              pos = nl + 1;
+              if (lineBuf.length === 0) continue;
               let parsed;
               try {
                 if (useAdvIpc) {
                   const v8Mod = builtins['node:v8'] || builtins.v8;
                   parsed = v8Mod && typeof v8Mod.deserialize === 'function'
-                    ? v8Mod.deserialize(BufferCtor.from(line, 'base64'))
-                    : JSON.parse(line);
+                    ? v8Mod.deserialize(BufferCtor.from(lineBuf.toString('latin1'), 'base64'))
+                    : JSON.parse(lineBuf.toString('utf8'));
                 } else {
-                  parsed = JSON.parse(line);
+                  parsed = JSON.parse(lineBuf.toString('utf8'));
                 }
               } catch { continue; }
               const msgToEmit = parsed;
@@ -3605,6 +3612,7 @@
                 : queueMicrotask;
               schedIpc(() => { ee.emit('message', msgToEmit); });
             }
+            if (pos < b.length) ipcChunks.push(pos === 0 ? b : b.subarray(pos));
           });
           sock.on('close', () => {
             if (ipcConnected) {
@@ -4473,24 +4481,31 @@
           enumerable: true,
           configurable: true,
         });
-        let recvRaw = BufferCtor.alloc(0);
+        const recvChunks = [];
         sock.on('data', (chunk) => {
           const b = BufferCtor.isBuffer(chunk) ? chunk : BufferCtor.from(chunk);
-          recvRaw = recvRaw.length === 0 ? b : BufferCtor.concat([recvRaw, b]);
+          let pos = 0;
           let nl;
-          while ((nl = recvRaw.indexOf(0x0a)) !== -1) {
-            const line = recvRaw.subarray(0, nl).toString('utf8');
-            recvRaw = recvRaw.subarray(nl + 1);
-            if (!line) continue;
+          while ((nl = b.indexOf(0x0a, pos)) !== -1) {
+            let lineBuf;
+            if (recvChunks.length === 0) {
+              lineBuf = b.subarray(pos, nl);
+            } else {
+              if (nl > pos) recvChunks.push(b.subarray(pos, nl));
+              lineBuf = BufferCtor.concat(recvChunks);
+              recvChunks.length = 0;
+            }
+            pos = nl + 1;
+            if (lineBuf.length === 0) continue;
             let parsed;
             try {
               if (childAdvIpc) {
                 const v8Mod = builtins['node:v8'] || builtins.v8;
                 parsed = v8Mod && typeof v8Mod.deserialize === 'function'
-                  ? v8Mod.deserialize(BufferCtor.from(line, 'base64'))
-                  : JSON.parse(line);
+                  ? v8Mod.deserialize(BufferCtor.from(lineBuf.toString('latin1'), 'base64'))
+                  : JSON.parse(lineBuf.toString('utf8'));
               } else {
-                parsed = JSON.parse(line);
+                parsed = JSON.parse(lineBuf.toString('utf8'));
               }
             } catch { continue; }
             if (parsed && typeof parsed === 'object' && parsed.cmd === 'HOME_CLUSTER' && typeof process._onHomeClusterMsg === 'function') {
@@ -4501,6 +4516,7 @@
               schedIpc(() => { process.emit('message', msgToEmit); });
             }
           }
+          if (pos < b.length) recvChunks.push(pos === 0 ? b : b.subarray(pos));
         });
         sock.on('close', () => {
           if (process.connected) {
@@ -4543,9 +4559,13 @@
           let payload;
           if (childAdvIpc) {
             const v8Mod = builtins['node:v8'] || builtins.v8;
-            payload = (v8Mod && typeof v8Mod.serialize === 'function'
-              ? BufferCtor.from(v8Mod.serialize(message)).toString('base64')
-              : JSON.stringify(message)) + '\n';
+            if (v8Mod && typeof v8Mod.serialize === 'function') {
+              const rawSer = v8Mod.serialize(message);
+              const serBuf = BufferCtor.isBuffer(rawSer) ? rawSer : BufferCtor.from(rawSer.buffer, rawSer.byteOffset, rawSer.byteLength);
+              payload = serBuf.toString('base64') + '\n';
+            } else {
+              payload = JSON.stringify(message) + '\n';
+            }
           } else {
             payload = JSON.stringify(message) + '\n';
           }

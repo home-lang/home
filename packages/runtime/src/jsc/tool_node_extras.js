@@ -9497,24 +9497,31 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
               const item = pendingOut.shift();
               try { sock.write(item.payload, item.cb); } catch (err) { if (item.cb) item.cb(err); }
             }
-            let recvRaw = Buffer.alloc(0);
+            const recvChunks = [];
             sock.on('data', (chunk) => {
               const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-              recvRaw = recvRaw.length === 0 ? b : Buffer.concat([recvRaw, b]);
+              let pos = 0;
               let nl;
-              while ((nl = recvRaw.indexOf(0x0a)) !== -1) {
-                const line = recvRaw.subarray(0, nl).toString('utf8');
-                recvRaw = recvRaw.subarray(nl + 1);
-                if (!line) continue;
+              while ((nl = b.indexOf(0x0a, pos)) !== -1) {
+                let lineBuf;
+                if (recvChunks.length === 0) {
+                  lineBuf = b.subarray(pos, nl);
+                } else {
+                  if (nl > pos) recvChunks.push(b.subarray(pos, nl));
+                  lineBuf = Buffer.concat(recvChunks);
+                  recvChunks.length = 0;
+                }
+                pos = nl + 1;
+                if (lineBuf.length === 0) continue;
                 let parsed;
                 try {
                   if (useAdvForkIpc) {
                     const v8Mod = builtins['node:v8'] || builtins.v8;
                     parsed = v8Mod && typeof v8Mod.deserialize === 'function'
-                      ? v8Mod.deserialize(Buffer.from(line, 'base64'))
-                      : JSON.parse(line);
+                      ? v8Mod.deserialize(Buffer.from(lineBuf.toString('latin1'), 'base64'))
+                      : JSON.parse(lineBuf.toString('utf8'));
                   } else {
-                    parsed = JSON.parse(line);
+                    parsed = JSON.parse(lineBuf.toString('utf8'));
                   }
                 } catch { continue; }
                 const msgToEmit = parsed;
@@ -9523,6 +9530,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
                   : queueMicrotask;
                 schedForkIpc(() => { if (child) child.emit('message', msgToEmit); });
               }
+              if (pos < b.length) recvChunks.push(pos === 0 ? b : b.subarray(pos));
             });
             sock.on('close', () => {
               if (ipcConnected) {
