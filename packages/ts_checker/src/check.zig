@@ -6151,6 +6151,7 @@ pub const Checker = struct {
     /// first member-access against the corresponding receiver.
     lib_cache: lib.LibCache = .{},
     empty_apparent_object_type: TypeId = types.Primitive.none,
+    cached_html_element_type: TypeId = types.Primitive.none,
     diagnostics: std.ArrayListUnmanaged(Diagnostic),
     diag_arena: std.heap.ArenaAllocator,
     /// Source bytes used for directive scanning (`// @ts-ignore` /
@@ -160920,6 +160921,9 @@ pub const Checker = struct {
         if (std.mem.eql(u8, name_str, "top")) {
             return self.topGlobalType() catch types.Primitive.any;
         }
+        if (std.mem.eql(u8, name_str, "document")) {
+            return self.documentGlobalType() catch types.Primitive.any;
+        }
         if (std.mem.eql(u8, name_str, "NaN") or std.mem.eql(u8, name_str, "Infinity")) {
             return types.Primitive.number_t;
         }
@@ -165066,11 +165070,13 @@ pub const Checker = struct {
         try self.webglAppendMethod(members, "hasAttributeNS", sig_bool);
         try self.webglAppendMethod(members, "hasAttributes", sig_bool);
         try self.webglAppendMethod(members, "toggleAttribute", sig_bool);
-        // Methods — query / selection.
+        // Methods - query / selection.
         try self.webglAppendMethod(members, "matches", sig_bool);
         try self.webglAppendMethod(members, "closest", sig_any);
         try self.webglAppendMethod(members, "querySelector", sig_any);
-        try self.webglAppendMethod(members, "querySelectorAll", sig_any);
+        const qsa_list_t = try self.nodeListOfType(try self.htmlElementType());
+        const sig_qsa = self.interner.internSignature(&[_]TypeId{string_t}, qsa_list_t, false) catch return error.OutOfMemory;
+        try self.webglAppendMethod(members, "querySelectorAll", sig_qsa);
         try self.webglAppendMethod(members, "getElementsByTagName", sig_any);
         try self.webglAppendMethod(members, "getElementsByTagNameNS", sig_any);
         try self.webglAppendMethod(members, "getElementsByClassName", sig_any);
@@ -165124,11 +165130,54 @@ pub const Checker = struct {
         }
     }
 
+    fn nodeListOfType(self: *Checker, elem_t: TypeId) CheckError!TypeId {
+        const number_t = types.Primitive.number_t;
+        const void_t = types.Primitive.void_t;
+        const any_t = types.Primitive.any;
+        const list_t = self.interner.internObjectType(&.{}) catch return error.OutOfMemory;
+        const opt_elem = self.interner.internUnion(&[_]TypeId{ elem_t, types.Primitive.null_t }) catch return error.OutOfMemory;
+        const sig_item = self.interner.internSignature(&[_]TypeId{number_t}, opt_elem, false) catch return error.OutOfMemory;
+        const cb_for_each = self.interner.internSignature(&[_]TypeId{ elem_t, number_t, list_t }, void_t, false) catch return error.OutOfMemory;
+        const sig_for_each = self.interner.internSignature(&[_]TypeId{ cb_for_each, any_t }, void_t, false) catch return error.OutOfMemory;
+        try self.recordSignatureMinArgs(sig_for_each, &.{ false, true });
+        const sig_iter = self.interner.internSignature(&[_]TypeId{}, any_t, false) catch return error.OutOfMemory;
+        const members = [_]types.ObjectMember{
+            .{ .name = self.string_interner.intern("length") catch return error.OutOfMemory, .type = number_t, .is_optional = false, .is_readonly = true, .is_method = false },
+            .{ .name = self.string_interner.intern("item") catch return error.OutOfMemory, .type = sig_item, .is_optional = false, .is_readonly = false, .is_method = true },
+            .{ .name = self.string_interner.intern("forEach") catch return error.OutOfMemory, .type = sig_for_each, .is_optional = false, .is_readonly = false, .is_method = true },
+            .{ .name = self.string_interner.intern("entries") catch return error.OutOfMemory, .type = sig_iter, .is_optional = false, .is_readonly = false, .is_method = true },
+            .{ .name = self.string_interner.intern("keys") catch return error.OutOfMemory, .type = sig_iter, .is_optional = false, .is_readonly = false, .is_method = true },
+            .{ .name = self.string_interner.intern("values") catch return error.OutOfMemory, .type = sig_iter, .is_optional = false, .is_readonly = false, .is_method = true },
+            .{ .name = self.string_interner.intern("Symbol.iterator") catch return error.OutOfMemory, .type = sig_iter, .is_optional = false, .is_readonly = false, .is_method = true },
+        };
+        self.interner.completeFreshObjectTypeWithIndex(list_t, &members, types.Primitive.none, elem_t, types.Primitive.none) catch return error.OutOfMemory;
+        return list_t;
+    }
+
+    fn documentGlobalType(self: *Checker) CheckError!TypeId {
+        const any_t = types.Primitive.any;
+        const elem_t = try self.htmlElementType();
+        const node_list_t = try self.nodeListOfType(elem_t);
+        const sig_qsa = self.interner.internSignature(&[_]TypeId{types.Primitive.string_t}, node_list_t, false) catch return error.OutOfMemory;
+        const members = [_]types.ObjectMember{
+            .{ .name = self.string_interner.intern("body") catch return error.OutOfMemory, .type = any_t, .is_optional = false, .is_readonly = false, .is_method = false },
+            .{ .name = self.string_interner.intern("querySelectorAll") catch return error.OutOfMemory, .type = sig_qsa, .is_optional = false, .is_readonly = false, .is_method = true },
+        };
+        return self.interner.internObjectTypeWithIndex(&members, any_t, types.Primitive.none) catch return error.OutOfMemory;
+    }
+
     fn htmlElementType(self: *Checker) CheckError!TypeId {
+        if (self.cached_html_element_type != types.Primitive.none) {
+            return self.cached_html_element_type;
+        }
+        const elem_t = self.interner.internObjectType(&.{}) catch return error.OutOfMemory;
+        self.cached_html_element_type = elem_t;
+        errdefer self.cached_html_element_type = types.Primitive.none;
         var members: std.ArrayListUnmanaged(types.ObjectMember) = .empty;
         defer members.deinit(self.gpa);
         try self.htmlElementBaseMembers(&members);
-        return self.interner.internObjectType(members.items) catch return error.OutOfMemory;
+        self.interner.completeFreshObjectType(elem_t, members.items) catch return error.OutOfMemory;
+        return elem_t;
     }
 
     fn animationType(self: *Checker) CheckError!TypeId {
@@ -166650,7 +166699,7 @@ pub const Checker = struct {
         const screen_t = self.interner.internObjectType(&screen_members) catch return error.OutOfMemory;
         const window_members = [_]types.ObjectMember{
             .{ .name = self.string_interner.intern("name") catch return error.OutOfMemory, .type = string_t, .is_optional = false, .is_readonly = false, .is_method = false },
-            .{ .name = self.string_interner.intern("document") catch return error.OutOfMemory, .type = any_t, .is_optional = false, .is_readonly = false, .is_method = false },
+            .{ .name = self.string_interner.intern("document") catch return error.OutOfMemory, .type = self.documentGlobalType() catch any_t, .is_optional = false, .is_readonly = false, .is_method = false },
             .{ .name = self.string_interner.intern("location") catch return error.OutOfMemory, .type = any_t, .is_optional = false, .is_readonly = false, .is_method = false },
             .{ .name = self.string_interner.intern("navigator") catch return error.OutOfMemory, .type = any_t, .is_optional = false, .is_readonly = false, .is_method = false },
             .{ .name = self.string_interner.intern("screen") catch return error.OutOfMemory, .type = screen_t, .is_optional = false, .is_readonly = false, .is_method = false },
@@ -167021,7 +167070,10 @@ pub const Checker = struct {
         const sig_get_all = self.interner.internSignature(&[_]TypeId{string_t}, string_or_blob_arr, false) catch return error.OutOfMemory;
         const sig_has = self.interner.internSignature(&[_]TypeId{string_t}, boolean_t, false) catch return error.OutOfMemory;
         const sig_delete = self.interner.internSignature(&[_]TypeId{string_t}, void_t, false) catch return error.OutOfMemory;
-        const sig_for_each = self.interner.internSignature(&[_]TypeId{any_t}, void_t, false) catch return error.OutOfMemory;
+        const instance_t = self.interner.internObjectType(&.{}) catch return error.OutOfMemory;
+        const cb_for_each = self.interner.internSignature(&[_]TypeId{ string_or_blob, string_t, instance_t }, void_t, false) catch return error.OutOfMemory;
+        const sig_for_each = self.interner.internSignature(&[_]TypeId{ cb_for_each, any_t }, void_t, false) catch return error.OutOfMemory;
+        try self.recordSignatureMinArgs(sig_for_each, &.{ false, true });
         var instance_members: std.ArrayListUnmanaged(types.ObjectMember) = .empty;
         defer instance_members.deinit(self.gpa);
         try instance_members.append(self.gpa, .{ .name = self.string_interner.intern("append") catch return error.OutOfMemory, .type = sig_append, .is_optional = false, .is_readonly = false, .is_method = true });
@@ -167064,7 +167116,7 @@ pub const Checker = struct {
             try instance_members.append(self.gpa, .{ .name = self.string_interner.intern("keys") catch return error.OutOfMemory, .type = sig_keys, .is_optional = false, .is_readonly = false, .is_method = true });
             try instance_members.append(self.gpa, .{ .name = self.string_interner.intern("values") catch return error.OutOfMemory, .type = sig_values, .is_optional = false, .is_readonly = false, .is_method = true });
         }
-        const instance_t = self.interner.internObjectType(instance_members.items) catch return error.OutOfMemory;
+        self.interner.completeFreshObjectType(instance_t, instance_members.items) catch return error.OutOfMemory;
         const construct_sig = self.interner.internSignature(&[_]TypeId{any_t}, instance_t, true) catch return error.OutOfMemory;
         try self.recordSignatureMinArgs(construct_sig, &.{true});
         const members = [_]types.ObjectMember{
@@ -167768,11 +167820,12 @@ pub const Checker = struct {
         return self.interner.internObjectType(&members) catch return error.OutOfMemory;
     }
 
-    /// Build the `Headers` constructor — `new Headers(init?)`.
+    /// Build the `Headers` constructor: `new Headers(init?)`.
     fn headersGlobalType(self: *Checker) CheckError!TypeId {
         const any_t = types.Primitive.any;
         const instance_t = self.headersInstanceType() catch any_t;
         const construct_sig = self.interner.internSignature(&[_]TypeId{any_t}, instance_t, true) catch return error.OutOfMemory;
+        try self.recordSignatureMinArgs(construct_sig, &.{true});
         const members = [_]types.ObjectMember{
             .{ .name = self.string_interner.intern("prototype") catch return error.OutOfMemory, .type = instance_t, .is_optional = false, .is_readonly = true, .is_method = false },
             .{ .name = self.string_interner.intern("__construct") catch return error.OutOfMemory, .type = construct_sig, .is_optional = false, .is_readonly = true, .is_method = true },
@@ -167786,12 +167839,15 @@ pub const Checker = struct {
         const boolean_t = types.Primitive.boolean_t;
         const void_t = types.Primitive.void_t;
         const undef_t = types.Primitive.undefined_t;
+        const headers_t = self.interner.internObjectType(&.{}) catch return error.OutOfMemory;
         const opt_string = self.interner.internUnion(&[_]TypeId{ string_t, undef_t }) catch return error.OutOfMemory;
         const sig_kv_void = self.interner.internSignature(&[_]TypeId{ string_t, string_t }, void_t, false) catch return error.OutOfMemory;
         const sig_k_void = self.interner.internSignature(&[_]TypeId{string_t}, void_t, false) catch return error.OutOfMemory;
         const sig_k_string = self.interner.internSignature(&[_]TypeId{string_t}, opt_string, false) catch return error.OutOfMemory;
         const sig_k_bool = self.interner.internSignature(&[_]TypeId{string_t}, boolean_t, false) catch return error.OutOfMemory;
-        const sig_for_each = self.interner.internSignature(&[_]TypeId{types.Primitive.any}, void_t, false) catch return error.OutOfMemory;
+        const cb_for_each = self.interner.internSignature(&[_]TypeId{ string_t, string_t, headers_t }, void_t, false) catch return error.OutOfMemory;
+        const sig_for_each = self.interner.internSignature(&[_]TypeId{ cb_for_each, types.Primitive.any }, void_t, false) catch return error.OutOfMemory;
+        try self.recordSignatureMinArgs(sig_for_each, &.{ false, true });
         const members = [_]types.ObjectMember{
             .{ .name = self.string_interner.intern("append") catch return error.OutOfMemory, .type = sig_kv_void, .is_optional = false, .is_readonly = false, .is_method = true },
             .{ .name = self.string_interner.intern("set") catch return error.OutOfMemory, .type = sig_kv_void, .is_optional = false, .is_readonly = false, .is_method = true },
@@ -167802,7 +167858,8 @@ pub const Checker = struct {
             // `getSetCookie(): string[]` (ES2023 Fetch).
             .{ .name = self.string_interner.intern("getSetCookie") catch return error.OutOfMemory, .type = self.interner.internSignature(&[_]TypeId{}, self.interner.internArrayType(self.string_interner, string_t) catch string_t, false) catch return error.OutOfMemory, .is_optional = false, .is_readonly = false, .is_method = true },
         };
-        return self.interner.internObjectType(&members) catch return error.OutOfMemory;
+        self.interner.completeFreshObjectType(headers_t, &members) catch return error.OutOfMemory;
+        return headers_t;
     }
 
     /// Build the `Request` instance shape (Fetch API).
@@ -167964,6 +168021,7 @@ pub const Checker = struct {
         const boolean_t = types.Primitive.boolean_t;
         const void_t = types.Primitive.void_t;
         const undef_t = types.Primitive.undefined_t;
+        const params_t = self.interner.internObjectType(&.{}) catch return error.OutOfMemory;
         const opt_string = self.interner.internUnion(&[_]TypeId{ string_t, undef_t }) catch return error.OutOfMemory;
         const sig_has = self.interner.internSignature(&[_]TypeId{string_t}, boolean_t, false) catch return error.OutOfMemory;
         const sig_get = self.interner.internSignature(&[_]TypeId{string_t}, opt_string, false) catch return error.OutOfMemory;
@@ -167971,7 +168029,9 @@ pub const Checker = struct {
         const sig_set = self.interner.internSignature(&[_]TypeId{ string_t, string_t }, void_t, false) catch return error.OutOfMemory;
         const sig_delete = self.interner.internSignature(&[_]TypeId{string_t}, void_t, false) catch return error.OutOfMemory;
         const sig_to_string = self.interner.internSignature(&[_]TypeId{}, string_t, false) catch return error.OutOfMemory;
-        const sig_for_each = self.interner.internSignature(&[_]TypeId{types.Primitive.any}, void_t, false) catch return error.OutOfMemory;
+        const cb_for_each = self.interner.internSignature(&[_]TypeId{ string_t, string_t, params_t }, void_t, false) catch return error.OutOfMemory;
+        const sig_for_each = self.interner.internSignature(&[_]TypeId{ cb_for_each, types.Primitive.any }, void_t, false) catch return error.OutOfMemory;
+        try self.recordSignatureMinArgs(sig_for_each, &.{ false, true });
         const members = [_]types.ObjectMember{
             .{ .name = self.string_interner.intern("has") catch return error.OutOfMemory, .type = sig_has, .is_optional = false, .is_readonly = false, .is_method = true },
             .{ .name = self.string_interner.intern("get") catch return error.OutOfMemory, .type = sig_get, .is_optional = false, .is_readonly = false, .is_method = true },
@@ -167983,7 +168043,8 @@ pub const Checker = struct {
             .{ .name = self.string_interner.intern("toString") catch return error.OutOfMemory, .type = sig_to_string, .is_optional = false, .is_readonly = false, .is_method = true },
             .{ .name = self.string_interner.intern("size") catch return error.OutOfMemory, .type = types.Primitive.number_t, .is_optional = false, .is_readonly = true, .is_method = false },
         };
-        return self.interner.internObjectType(&members) catch return error.OutOfMemory;
+        self.interner.completeFreshObjectType(params_t, &members) catch return error.OutOfMemory;
+        return params_t;
     }
 
     /// Build the `AbortSignal` constructor — exposes the statics
@@ -311447,6 +311508,68 @@ test "checker: typed arrays expose indexed elements and byte lengths" {
     try s.checker.checkSourceFile(s.root);
     try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.type_not_assignable));
     try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.property_does_not_exist));
+}
+
+test "checker: typed arrays expose map, sort, and iteration methods with typed callbacks" {
+    const s = try newSetup(
+        \\const bytes = new Uint8Array(4);
+        \\const doubled: Uint8Array = bytes.map((v, i, arr) => v * 2 + i + arr.length);
+        \\const sorted: Uint8Array = bytes.sort((a, b) => a - b);
+        \\const defaultSorted: Uint8Array = bytes.sort();
+        \\bytes.forEach((v, i, arr) => { const n: number = v + i + arr.byteLength; void n; });
+        \\const filtered: Uint8Array = bytes.filter(v => v > 0);
+        \\const sum: number = bytes.reduce((acc, v) => acc + v, 0);
+        \\const sliced: Uint8Array = bytes.slice(0, 2);
+        \\const sub: Uint8Array = bytes.subarray(1);
+        \\bytes.set([1, 2], 0);
+        \\const joined: string = bytes.join(",");
+        \\declare const big: BigInt64Array;
+        \\const bigSorted: BigInt64Array = big.sort((a, b) => (a < b ? -1 : 1));
+        \\const bigMapped: BigInt64Array = big.map(v => v + 1n);
+        \\bytes.map(v => v.missing);
+        \\void doubled; void sorted; void defaultSorted; void filtered; void sum;
+        \\void sliced; void sub; void joined; void bigSorted; void bigMapped;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .no_implicit_any = true, .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.parameter_implicitly_any));
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.property_does_not_exist));
+    try T.expectEqual(@as(usize, 1), s.checker.diagnostics.items.len);
+}
+
+test "checker: DOM querySelectorAll, Headers, URLSearchParams, and FormData forEach type callbacks" {
+    const s = try newSetup(
+        \\document.querySelectorAll("div").forEach((el, idx, list) => {
+        \\  const tag: string = el.tagName;
+        \\  const n: number = idx + list.length;
+        \\  void tag; void n;
+        \\});
+        \\declare const elem: HTMLElement;
+        \\elem.querySelectorAll("span").forEach(e => { const id: string = e.id; void id; });
+        \\new Headers().forEach((value, key, parent) => {
+        \\  const s: string = value.toUpperCase() + key.toLowerCase();
+        \\  const ok: boolean = parent.has(key);
+        \\  void s; void ok;
+        \\});
+        \\new URLSearchParams().forEach((value, key, parent) => {
+        \\  const s: string = value + key + parent.toString();
+        \\  void s;
+        \\});
+        \\new FormData().forEach((value, key, parent) => {
+        \\  const ok: boolean = parent.has(key);
+        \\  void value; void ok;
+        \\});
+        \\document.querySelectorAll("div").forEach(e => { e.missingProp; });
+        \\new Headers().forEach(v => { v.missingProp; });
+        \\new URLSearchParams().forEach(v => { v.missingProp; });
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .no_implicit_any = true, .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.parameter_implicitly_any));
+    try T.expectEqual(@as(usize, 3), checkerCountCode(s, TsCodes.property_does_not_exist));
+    try T.expectEqual(@as(usize, 3), s.checker.diagnostics.items.len);
 }
 
 test "checker: WeakSet preserves generic member types" {
