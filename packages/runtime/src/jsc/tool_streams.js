@@ -402,7 +402,9 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
   function autoDestroy(stream) {
     if (life(stream).autoDestroy === false) return;
     const reader = readers.get(stream), writer = writers.get(stream);
-    if ((!reader || reader.endEmitted) && (!writer || writer.finished))
+    const rDone = !reader || reader.endEmitted || (isTestMode && reader.readableEnabled === false);
+    const wDone = !writer || writer.finished || (isTestMode && writer.writableEnabled === false);
+    if (rDone && wDone)
       stream.destroy();
   }
   function bytes(chunk, encoding) {
@@ -520,6 +522,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     }
     if (isTestMode && state.flowing && !rqLen(state) && !state.eof)
       requestRead(stream);
+    let emitted = 0;
     while (state.flowing && rqLen(state) && !life(stream).destroyed) {
       const chunk = rqShift(state);
       state.length -= state.objectMode ? 1 : (chunk && typeof chunk.byteLength === 'number' ? chunk.byteLength : String(chunk).length);
@@ -528,6 +531,10 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       const out = (isTestMode && state.encoding && Buffer.isBuffer(chunk)) ? chunk.toString(state.encoding) : chunk;
       state.didRead = true;
       stream.emit('data', out);
+      if (isTestMode && ++emitted >= 256 && state.flowing && rqLen(state) && !life(stream).destroyed) {
+        scheduleRead(stream);
+        return;
+      }
     }
     if (state.eof) {
       if (isTestMode && state.flowing === false && !state.didRead && stream.listenerCount('readable') === 0) return;

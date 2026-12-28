@@ -12025,9 +12025,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       : undefined;
     const isWorkerMode = rawWorkerIdEnv !== undefined;
     if (isWorkerMode && globalThis.process && globalThis.process.env) {
+      if (typeof globalThis.process.env.HOME_CLUSTER_TLS_TICKET_KEYS === 'string' && globalThis.process.env.HOME_CLUSTER_TLS_TICKET_KEYS.length === 96) {
+        builtins._homeClusterTlsTicketKeysHex = globalThis.process.env.HOME_CLUSTER_TLS_TICKET_KEYS;
+      }
       delete globalThis.process.env.HOME_CLUSTER_WORKER_ID;
+      delete globalThis.process.env.HOME_CLUSTER_TLS_TICKET_KEYS;
       delete globalThis.process.env.NODE_UNIQUE_ID;
     }
+    if (!builtins._clusterTlsClientSessions) builtins._clusterTlsClientSessions = new Map();
     let nextWorkerId = 0;
 
     class ClusterWorker extends EventEmitter {
@@ -12251,6 +12256,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               pendingSharedQueries.delete(msg.reqId);
               cb(msg.address || null);
             }
+          } else if (msg.act === 'tlsClientSession' && typeof msg.localPort === 'number') {
+            if (builtins._clusterTlsClientSessions) {
+              if (builtins._clusterTlsClientSessions.size > 1024) builtins._clusterTlsClientSessions.clear();
+              builtins._clusterTlsClientSessions.set(msg.localPort, String(msg.ticketKeyHex || ''));
+            }
           }
         };
         globalThis.process._onHomeClusterMsg = handleClusterCtrl;
@@ -12315,10 +12325,30 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       clusterMod.setupMaster = clusterMod.setupPrimary;
       clusterMod.fork = function fork(env) {
         if (!initialized) clusterMod.setupPrimary();
+        if (!builtins._homeClusterTlsTicketKeysHex) {
+          const tkBuf = (builtins.crypto && typeof builtins.crypto.randomBytes === 'function')
+            ? builtins.crypto.randomBytes(48)
+            : Buffer.alloc(48, 1);
+          builtins._homeClusterTlsTicketKeysHex = tkBuf.toString('hex');
+        }
+        if (!builtins._broadcastClusterTlsSession) {
+          builtins._broadcastClusterTlsSession = function broadcastClusterTlsSession(localPort, ticketKeyHex) {
+            if (!localPort || !clusterMod.workers) return;
+            for (const wid of Object.keys(clusterMod.workers)) {
+              const wk = clusterMod.workers[wid];
+              if (wk && wk.process && wk.process.connected && typeof wk.process.send === 'function') {
+                try {
+                  wk.process.send({ cmd: 'HOME_CLUSTER', act: 'tlsClientSession', localPort, ticketKeyHex: String(ticketKeyHex || '') });
+                } catch {}
+              }
+            }
+          };
+        }
         const id = ++nextWorkerId;
         const workerEnv = Object.assign({}, globalThis.process ? globalThis.process.env : {}, env || {}, {
           NODE_UNIQUE_ID: String(id),
           HOME_CLUSTER_WORKER_ID: String(id),
+          HOME_CLUSTER_TLS_TICKET_KEYS: builtins._homeClusterTlsTicketKeysHex,
         });
         const s = clusterMod.settings;
         const forkOpts = {
@@ -16058,7 +16088,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return;
         }
       }
-      const isOwned = s instanceof stream.Stream && s._h2Closed === undefined && !s._isHttpWireStream && (typeof s._read === 'function' || typeof s._write === 'function' || 'readableEnded' in s || 'writableFinished' in s);
+      const NetSocketCtor = builtins.net && builtins.net.Socket;
+      const isNetSock = Boolean(NetSocketCtor && s instanceof NetSocketCtor);
+      const isOwned = s instanceof stream.Stream && !isNetSock && s._h2Closed === undefined && !s._isHttpWireStream && (typeof s._read === 'function' || typeof s._write === 'function' || 'readableEnded' in s || 'writableFinished' in s);
       const neitherSide = opts.readable === false && opts.writable === false;
       if (isOwned && !signal && opts.error === undefined && !neitherSide) {
         try {
@@ -16227,8 +16259,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           throw pipeErr;
         }
       }
+      const NetSocketCtor = builtins.net && builtins.net.Socket;
       const allOwned = !signal && opts.end === undefined && stages.every((s, idx) => {
-        if (!s || s._h2Closed !== undefined || s._isHttpWireStream) return false;
+        if (!s || s._h2Closed !== undefined || s._isHttpWireStream || (NetSocketCtor && s instanceof NetSocketCtor)) return false;
         if (globalThis.process && (s === globalThis.process.stdout || s === globalThis.process.stderr || s === globalThis.process.stdin)) return false;
         if (idx === 0) return (s instanceof Readable || s instanceof Duplex);
         if (idx === stages.length - 1) return (s instanceof Writable || s instanceof Duplex);
@@ -16272,22 +16305,26 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           } else {
             converted.push(Duplex.from(st));
           }
-        } else if (st && (typeof st[Symbol.asyncIterator] === 'function' || typeof st[Symbol.iterator] === 'function')) {
-          converted.push(Readable.from(st));
+        } else if (st !== null && st !== undefined && (typeof st[Symbol.asyncIterator] === 'function' || typeof st[Symbol.iterator] === 'function')) {
+          const iterSource = (typeof st === 'string' || Buffer.isBuffer(st)) ? st[Symbol.iterator]() : st;
+          converted.push(Readable.from(iterSource));
         } else {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'Invalid pipeline stage.', TypeError);
         }
       }
 
-      if (signal) {
-        for (const s of converted) stream.addAbortSignal(signal, s);
-      }
-
       const noopErr = () => {};
+      const destroyedStages = new Set();
       const destroyAll = (err) => {
         for (const s of converted) {
+          if (destroyedStages.has(s)) continue;
+          destroyedStages.add(s);
           if (err && typeof s.on === 'function') s.on('error', noopErr);
-          if (typeof s.destroy === 'function' && !s.destroyed) s.destroy(err);
+          if (typeof s.destroy === 'function') {
+            if (!s.destroyed) s.destroy(err);
+          } else if (typeof s.close === 'function') {
+            try { s.close(); } catch {}
+          }
         }
       };
 
@@ -16300,14 +16337,31 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
       if (lastIsFn) {
         const lastInput = converted[converted.length - 1];
+        let stageInput = lastInput;
+        let wrappedInput = null;
+        if (stageInput && typeof stageInput[Symbol.asyncIterator] !== 'function' && typeof stageInput.on === 'function') {
+          wrappedInput = new Readable({ objectMode: true });
+          wrappedInput.on('error', noopErr);
+          wrappedInput.wrap(stageInput);
+          stageInput = wrappedInput;
+        }
         let upstreamErr = null;
         const onUpErr = (err) => {
           if (!upstreamErr) upstreamErr = err;
           destroyAll(err);
         };
+        const onSigAbort = () => {
+          const abortErr = makeStreamAbortError(signal);
+          if (!upstreamErr) upstreamErr = abortErr;
+          destroyAll(abortErr);
+        };
         for (const s of converted) s.on('error', onUpErr);
+        if (signal) {
+          signal.addEventListener('abort', onSigAbort, { once: true });
+          for (const s of converted) stream.addAbortSignal(signal, s);
+        }
         try {
-          finalResult = await lastStage(lastInput, { signal });
+          finalResult = await lastStage(stageInput, { signal });
           if (finalResult && typeof finalResult === 'object') {
             if (typeof finalResult[Symbol.asyncIterator] === 'function') {
               for await (const _ of finalResult) {}
@@ -16317,6 +16371,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               finalResult = undefined;
             }
           }
+          if (!upstreamErr && signal && signal.aborted) {
+            upstreamErr = makeStreamAbortError(signal);
+          }
+          if (!upstreamErr) {
+            for (const s of converted) {
+              if (s && s.errored) { upstreamErr = s.errored; break; }
+            }
+          }
           if (upstreamErr) throw upstreamErr;
           destroyAll();
           return finalResult;
@@ -16324,8 +16386,21 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           destroyAll(err);
           throw err;
         } finally {
-          for (const s of converted) s.removeListener('error', onUpErr);
+          if (signal && typeof signal.removeEventListener === 'function') {
+            try { signal.removeEventListener('abort', onSigAbort); } catch {}
+          }
+          for (const s of converted) {
+            s.removeListener('error', onUpErr);
+            if (typeof s.on === 'function') s.on('error', noopErr);
+          }
+          if (wrappedInput && !wrappedInput.destroyed) {
+            try { wrappedInput.destroy(); } catch {}
+          }
         }
+      }
+
+      if (signal) {
+        for (const s of converted) stream.addAbortSignal(signal, s);
       }
 
       const waiters = converted.map((s, idx) => {
@@ -29492,7 +29567,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.secureContext = opts.secureContext instanceof SecureContext ? opts.secureContext : createSecureContext(opts);
         this._ticketKeys = opts.ticketKeys
           ? Buffer.from(opts.ticketKeys.buffer, opts.ticketKeys.byteOffset, opts.ticketKeys.byteLength)
-          : (builtins.crypto && typeof builtins.crypto.randomBytes === 'function' ? builtins.crypto.randomBytes(48) : Buffer.alloc(48, 1));
+          : (typeof builtins._homeClusterTlsTicketKeysHex === 'string' && builtins._homeClusterTlsTicketKeysHex.length === 96
+            ? Buffer.from(builtins._homeClusterTlsTicketKeysHex, 'hex')
+            : (builtins.crypto && typeof builtins.crypto.randomBytes === 'function' ? builtins.crypto.randomBytes(48) : Buffer.alloc(48, 1)));
         this._ticketGeneration = 1;
         this._alpnProtocols = parseAlpnProtocols(opts.ALPNProtocols);
         this._alpnCallback = typeof opts.ALPNCallback === 'function' ? opts.ALPNCallback : null;
@@ -29643,6 +29720,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                 }
               }
               if (clientMeta._clientSock && clientMeta._clientSock.destroyed && !clientMeta._clientSock._secureEstablished) return;
+              if (!rawSock._sessionReused && rawSock.remotePort && builtins._clusterTlsClientSessions && builtins._clusterTlsClientSessions.has(rawSock.remotePort)) {
+                const cliKeyHex = builtins._clusterTlsClientSessions.get(rawSock.remotePort);
+                builtins._clusterTlsClientSessions.delete(rawSock.remotePort);
+                const srvKeyHex = this._ticketKeys ? this._ticketKeys.toString('hex') : '';
+                if (cliKeyHex && srvKeyHex && cliKeyHex === srvKeyHex) {
+                  rawSock._sessionReused = true;
+                }
+              }
               finishPreHandshake();
               this.emit('secureConnection', rawSock);
             });
@@ -29650,6 +29735,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             setImmediate(() => {
               if (rawSock.destroyed || rawSock._closed) return;
               if (clientMeta._clientSock && clientMeta._clientSock.destroyed && !clientMeta._clientSock._secureEstablished) return;
+              if (!rawSock._sessionReused && rawSock.remotePort && builtins._clusterTlsClientSessions && builtins._clusterTlsClientSessions.has(rawSock.remotePort)) {
+                const cliKeyHex = builtins._clusterTlsClientSessions.get(rawSock.remotePort);
+                builtins._clusterTlsClientSessions.delete(rawSock.remotePort);
+                const srvKeyHex = this._ticketKeys ? this._ticketKeys.toString('hex') : '';
+                if (cliKeyHex && srvKeyHex && cliKeyHex === srvKeyHex) {
+                  rawSock._sessionReused = true;
+                }
+              }
               finishPreHandshake();
               this.emit('secureConnection', rawSock);
             });
@@ -29675,6 +29768,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             if (matchedWaiter) {
               const srvKeyHex = this._ticketKeys ? this._ticketKeys.toString('hex') : '';
               matchedWaiter.wake(srvKeyHex, rawSock);
+              if (!rawSock._sessionReused && rawSock.remotePort && builtins._clusterTlsClientSessions && builtins._clusterTlsClientSessions.has(rawSock.remotePort)) {
+                const cliKeyHex = builtins._clusterTlsClientSessions.get(rawSock.remotePort);
+                builtins._clusterTlsClientSessions.delete(rawSock.remotePort);
+                const srvKeyHex = this._ticketKeys ? this._ticketKeys.toString('hex') : '';
+                if (cliKeyHex && srvKeyHex && cliKeyHex === srvKeyHex) {
+                  rawSock._sessionReused = true;
+                }
+              }
               finishPreHandshake();
               this.emit('secureConnection', rawSock);
               return;
@@ -29736,6 +29837,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                 resetErr.code = 'ECONNRESET';
                 this.emit('tlsClientError', resetErr, rawSock);
                 return;
+              }
+              if (!rawSock._sessionReused && rawSock.remotePort && builtins._clusterTlsClientSessions && builtins._clusterTlsClientSessions.has(rawSock.remotePort)) {
+                const cliKeyHex = builtins._clusterTlsClientSessions.get(rawSock.remotePort);
+                builtins._clusterTlsClientSessions.delete(rawSock.remotePort);
+                const srvKeyHex = this._ticketKeys ? this._ticketKeys.toString('hex') : '';
+                if (cliKeyHex && srvKeyHex && cliKeyHex === srvKeyHex) {
+                  rawSock._sessionReused = true;
+                }
               }
               finishPreHandshake();
               this.emit('secureConnection', rawSock);
@@ -30350,7 +30459,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const curGen = peerMeta ? (peerMeta.ticketGeneration || 1) : 1;
       const peerTicketKeyHex = (peerMeta && peerMeta.server && peerMeta.server._ticketKeys)
         ? peerMeta.server._ticketKeys.toString('hex')
-        : '';
+        : (builtins._homeClusterTlsTicketKeysHex || '');
       const agentKey = opts._agentKey || null;
       const cachedSession = opts.session || (agent && agentKey && agent.maxCachedSessions > 0 ? agent._getSession(agentKey) : null);
       let sessionBuf = null;
@@ -30540,8 +30649,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           sock.removeListener('end', onEarlyDisconnect);
           sock.removeListener('close', onEarlyDisconnect);
           sock.removeListener('error', onEarlyErr);
+          sock.removeListener('data', onEarlyData);
         };
         const onEarlyErr = () => { earlyDone = true; cleanupEarly(); };
+        const onEarlyData = () => {
+          if (earlyDone || sock._secureEstablished || sock.destroyed) return;
+          earlyDone = true;
+          cleanupEarly();
+          emitSecure();
+        };
         const onEarlyDisconnect = () => {
           if (earlyDone || sock._secureEstablished || sock.destroyed) return;
           earlyDone = true;
@@ -30598,6 +30714,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         pendingTlsNoPeerWaiters.add(waiterEntry);
         const scheduleEmitSecure = () => {
           if (earlyDone || sock.destroyed) return;
+          if (sessionReused && sock.localPort > 0 && typeof builtins._broadcastClusterTlsSession === 'function') {
+            builtins._broadcastClusterTlsSession(sock.localPort, peerTicketKeyHex);
+          }
           const targetPort = Number(opts.port || (sock && sock.remotePort) || 0);
           if (waiterEntry && targetPort > 0 && waiterEntry.port === 0) waiterEntry.port = targetPort;
           if (targetPort > 0 && tlsWrappedServerPorts.has(targetPort)) {
@@ -30618,6 +30737,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }, 15);
           if (hsTimer && typeof hsTimer.unref === 'function') hsTimer.unref();
         };
+        if (typeof sock.prependOnceListener === 'function') sock.prependOnceListener('data', onEarlyData);
+        else sock.once('data', onEarlyData);
         sock.once('end', onEarlyDisconnect);
         sock.once('close', onEarlyDisconnect);
         sock.once('error', onEarlyErr);
@@ -31017,7 +31138,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         srv._sniContexts = [];
         srv._ticketKeys = safeOpts.ticketKeys
           ? Buffer.from(safeOpts.ticketKeys.buffer, safeOpts.ticketKeys.byteOffset, safeOpts.ticketKeys.byteLength)
-          : (builtins.crypto && typeof builtins.crypto.randomBytes === 'function' ? builtins.crypto.randomBytes(48) : Buffer.alloc(48, 1));
+          : (typeof builtins._homeClusterTlsTicketKeysHex === 'string' && builtins._homeClusterTlsTicketKeysHex.length === 96
+            ? Buffer.from(builtins._homeClusterTlsTicketKeysHex, 'hex')
+            : (builtins.crypto && typeof builtins.crypto.randomBytes === 'function' ? builtins.crypto.randomBytes(48) : Buffer.alloc(48, 1)));
         srv._ticketGeneration = 1;
         const registerHttpsPort = () => {
           const addr = typeof srv.address === 'function' ? srv.address() : null;
