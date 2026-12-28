@@ -238,8 +238,8 @@ pub const H264Decoder = struct {
             if (sps.chroma_format_idc == 3) {
                 _ = try reader.readBit(); // separate_colour_plane_flag
             }
-            sps.bit_depth_luma = try reader.readUE() + 8;
-            sps.bit_depth_chroma = try reader.readUE() + 8;
+            sps.bit_depth_luma = (try reader.readUE()) +| 8;
+            sps.bit_depth_chroma = (try reader.readUE()) +| 8;
             _ = try reader.readBit(); // qpprime_y_zero_transform_bypass_flag
             const seq_scaling_matrix_present = try reader.readBit();
             if (seq_scaling_matrix_present == 1) {
@@ -309,13 +309,13 @@ pub const H264Decoder = struct {
         pps.entropy_coding_mode_flag = try reader.readBit() == 1;
         pps.pic_order_present_flag = try reader.readBit() == 1;
 
-        pps.num_slice_groups = try reader.readUE() + 1;
+        pps.num_slice_groups = std.math.cast(u8, @as(u32, try reader.readUE()) + 1) orelse return error.FMONotSupported;
         if (pps.num_slice_groups > 1) {
             return error.FMONotSupported; // Flexible Macroblock Ordering not supported
         }
 
-        pps.num_ref_idx_l0_active = try reader.readUE() + 1;
-        pps.num_ref_idx_l1_active = try reader.readUE() + 1;
+        pps.num_ref_idx_l0_active = std.math.cast(u8, @as(u32, try reader.readUE()) + 1) orelse return error.InvalidBitstream;
+        pps.num_ref_idx_l1_active = std.math.cast(u8, @as(u32, try reader.readUE()) + 1) orelse return error.InvalidBitstream;
         pps.weighted_pred_flag = try reader.readBit() == 1;
         pps.weighted_bipred_idc = try reader.readBits(u8, 2);
         const init_qp_se = try reader.readSE();

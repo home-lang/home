@@ -390,6 +390,10 @@ pub const RtmpConnection = struct {
 
         stream.last_header = header;
 
+        // Cap incoming RTMP message size (16 MiB) to prevent unbounded chunk-buffer OOM
+        const max_rtmp_message_bytes: u32 = 16 * 1024 * 1024;
+        if (header.message_length > max_rtmp_message_bytes) return error.MessageTooLarge;
+
         // Read chunk data
         const remaining_msg = header.message_length - stream.bytes_read;
         const chunk_size = @min(self.peer_chunk_size, remaining_msg);
@@ -440,6 +444,7 @@ pub const Amf0Value = union(enum) {
     undefined: void,
 
     pub fn encodeNumber(value: f64, out: []u8) usize {
+        if (out.len < 9) return 0;
         out[0] = @intFromEnum(Amf0Type.number);
         const bits: u64 = @bitCast(value);
         std.mem.writeInt(u64, out[1..9], bits, .big);
@@ -447,6 +452,7 @@ pub const Amf0Value = union(enum) {
     }
 
     pub fn encodeString(value: []const u8, out: []u8) usize {
+        if (value.len > std.math.maxInt(u16) or out.len < 3 + value.len) return 0;
         out[0] = @intFromEnum(Amf0Type.string);
         std.mem.writeInt(u16, out[1..3], @intCast(value.len), .big);
         @memcpy(out[3 .. 3 + value.len], value);
@@ -454,6 +460,7 @@ pub const Amf0Value = union(enum) {
     }
 
     pub fn encodeBoolean(value: bool, out: []u8) usize {
+        if (out.len < 2) return 0;
         out[0] = @intFromEnum(Amf0Type.boolean);
         out[1] = if (value) 1 else 0;
         return 2;
