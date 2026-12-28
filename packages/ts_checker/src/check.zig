@@ -84011,6 +84011,8 @@ pub const Checker = struct {
             std.mem.eql(u8, raw, "ReadonlySet") or
             std.mem.eql(u8, raw, "WeakMap") or
             std.mem.eql(u8, raw, "WeakSet") or
+            std.mem.eql(u8, raw, "WeakRef") or
+            std.mem.eql(u8, raw, "FinalizationRegistry") or
             std.mem.eql(u8, raw, "AsyncGenerator"))
         {
             return true;
@@ -87597,6 +87599,17 @@ pub const Checker = struct {
                         if (std.mem.eql(u8, name_str, "WeakSet") and r.args_len == 1) {
                             const args = hir_mod.typeRefArgs(self.hir, type_node);
                             return try self.builtinWeakSetInstanceType(try self.lowererLowerWithTypeParams(args[0]));
+                        }
+                        if ((std.mem.eql(u8, name_str, "WeakRef") or std.mem.eql(u8, name_str, "FinalizationRegistry")) and
+                            r.args_len == 1 and
+                            !self.visibleTypeDeclarationExistsAt(type_node, r.name) and
+                            !self.programHasGlobalTypeName(r.name))
+                        {
+                            const arg_t = try self.lowererLowerWithTypeParams(hir_mod.typeRefArgs(self.hir, type_node)[0]);
+                            return if (std.mem.eql(u8, name_str, "WeakRef"))
+                                try self.builtinWeakRefInstanceType(arg_t)
+                            else
+                                try self.builtinFinalizationRegistryInstanceType(arg_t);
                         }
                         // Authored and loaded library declarations own their
                         // generic parameters and structural members. Synthetic
@@ -94914,6 +94927,14 @@ pub const Checker = struct {
         if (std.mem.eql(u8, name, "WeakSet")) {
             if (args.len != 1) return null;
             return try self.builtinWeakSetInstanceType(args[0]);
+        }
+        if (std.mem.eql(u8, name, "WeakRef")) {
+            if (args.len != 1) return null;
+            return try self.builtinWeakRefInstanceType(args[0]);
+        }
+        if (std.mem.eql(u8, name, "FinalizationRegistry")) {
+            if (args.len != 1) return null;
+            return try self.builtinFinalizationRegistryInstanceType(args[0]);
         }
         if (std.mem.eql(u8, name, "Promise")) {
             if (args.len != 1) return null;
@@ -148544,6 +148565,8 @@ pub const Checker = struct {
             std.mem.eql(u8, name, "Set") or
             std.mem.eql(u8, name, "WeakMap") or
             std.mem.eql(u8, name, "WeakSet") or
+            std.mem.eql(u8, name, "WeakRef") or
+            std.mem.eql(u8, name, "FinalizationRegistry") or
             std.mem.eql(u8, name, "Promise"))
         {
             return true;
@@ -159179,8 +159202,8 @@ pub const Checker = struct {
                     const lib_excluded = if (has_lib_directive)
                         self.sourceLibDirectiveExcludes(required)
                     else
-                        self.sourceTargetExcludesLib(required);
-                    if (lib_excluded) {
+                        self.effectiveLibraryExcludes(required);
+                    if (lib_excluded and !self.programDeclaresGlobalValue(id.name)) {
                         if (!self.rootHasVarDeclarationNamed(node, id.name) and
                             !self.sourceHasVarDeclarationText(id.name) and
                             !self.moduleHasRuntimeNamespacePrefix(module, id.name) and
@@ -160486,6 +160509,8 @@ pub const Checker = struct {
         const gated = [_]Entry{
             .{ .name = "SharedArrayBuffer", .required = "es2017" },
             .{ .name = "Atomics", .required = "es2017" },
+            .{ .name = "WeakRef", .required = "es2021" },
+            .{ .name = "FinalizationRegistry", .required = "es2021" },
         };
         for (gated) |g| {
             if (std.mem.eql(u8, name_str, g.name)) return g.required;
@@ -160923,6 +160948,7 @@ pub const Checker = struct {
             "Float16Array",                 "Float32Array",               "Float64Array",
             "BigUint64Array",               "BigInt64Array",              "SharedArrayBuffer",
             "Atomics",                      "Intl",                       "Temporal",
+            "WeakRef",                      "FinalizationRegistry",
             "indexedDB",                    "IDBKeyRange",                "IDBFactory",
             "IDBDatabase",                  "IDBObjectStore",             "IDBIndex",
             "IDBCursor",                    "IDBCursorWithValue",         "IDBTransaction",
@@ -166219,46 +166245,84 @@ pub const Checker = struct {
         return self.interner.internObjectType(&m) catch return error.OutOfMemory;
     }
 
-    /// Build the `WeakRef<T>` constructor (ES2021) — `new WeakRef(target)`
-    /// with `deref(): T | undefined`.
-    fn weakRefGlobalType(self: *Checker) CheckError!TypeId {
-        const any_t = types.Primitive.any;
-        const undef_t = types.Primitive.undefined_t;
-        const opt_any = self.interner.internUnion(&[_]TypeId{ any_t, undef_t }) catch return error.OutOfMemory;
-        const sig_deref = self.interner.internSignature(&[_]TypeId{}, opt_any, false) catch return error.OutOfMemory;
-        const instance_members = [_]types.ObjectMember{
-            .{ .name = self.string_interner.intern("deref") catch return error.OutOfMemory, .type = sig_deref, .is_optional = false, .is_readonly = false, .is_method = true },
-        };
-        const instance_t = self.interner.internObjectType(&instance_members) catch return error.OutOfMemory;
-        const construct_sig = self.interner.internSignature(&[_]TypeId{any_t}, instance_t, true) catch return error.OutOfMemory;
-        const members = [_]types.ObjectMember{
-            .{ .name = self.string_interner.intern("prototype") catch return error.OutOfMemory, .type = instance_t, .is_optional = false, .is_readonly = true, .is_method = false },
-            .{ .name = self.string_interner.intern("__construct") catch return error.OutOfMemory, .type = construct_sig, .is_optional = false, .is_readonly = true, .is_method = true },
-        };
-        return self.interner.internObjectType(&members) catch return error.OutOfMemory;
+    /// The library type parameter `T` of a generic built-in signature.
+    fn builtinSignatureTypeParameter(self: *Checker, constraint: TypeId) CheckError!TypeId {
+        return self.interner.internTypeParameter(
+            self.string_interner.intern("T") catch return error.OutOfMemory,
+            constraint,
+            types.Primitive.none,
+        ) catch return error.OutOfMemory;
     }
 
-    /// Build the `FinalizationRegistry<T>` constructor (ES2021) —
-    /// `new FinalizationRegistry(cb)` with `register`/`unregister`.
-    fn finalizationRegistryGlobalType(self: *Checker) CheckError!TypeId {
-        const any_t = types.Primitive.any;
-        const void_t = types.Primitive.void_t;
-        const boolean_t = types.Primitive.boolean_t;
-        const undef_t = types.Primitive.undefined_t;
-        const opt_any = self.interner.internUnion(&[_]TypeId{ any_t, undef_t }) catch return error.OutOfMemory;
-        const sig_register = self.interner.internSignature(&[_]TypeId{ any_t, any_t, opt_any }, void_t, false) catch return error.OutOfMemory;
-        const sig_unregister = self.interner.internSignature(&[_]TypeId{any_t}, boolean_t, false) catch return error.OutOfMemory;
-        const instance_members = [_]types.ObjectMember{
-            .{ .name = self.string_interner.intern("register") catch return error.OutOfMemory, .type = sig_register, .is_optional = false, .is_readonly = false, .is_method = true },
-            .{ .name = self.string_interner.intern("unregister") catch return error.OutOfMemory, .type = sig_unregister, .is_optional = false, .is_readonly = false, .is_method = true },
+    fn weakTagMember(self: *Checker, tag: []const u8) CheckError!types.ObjectMember {
+        return .{
+            .name = self.string_interner.intern("Symbol.toStringTag") catch return error.OutOfMemory,
+            .type = self.interner.internStringLiteral(self.string_interner.intern(tag) catch return error.OutOfMemory) catch return error.OutOfMemory,
+            .is_optional = false,
+            .is_readonly = true,
+            .is_method = false,
         };
-        const instance_t = self.interner.internObjectType(&instance_members) catch return error.OutOfMemory;
-        const construct_sig = self.interner.internSignature(&[_]TypeId{any_t}, instance_t, true) catch return error.OutOfMemory;
-        const members = [_]types.ObjectMember{
-            .{ .name = self.string_interner.intern("prototype") catch return error.OutOfMemory, .type = instance_t, .is_optional = false, .is_readonly = true, .is_method = false },
+    }
+
+    fn weakConstructorType(self: *Checker, param_t: TypeId, target_t: TypeId, instance_t: TypeId, prototype_t: TypeId) CheckError!TypeId {
+        const construct_sig = self.interner.internSignature(&.{target_t}, instance_t, true) catch return error.OutOfMemory;
+        try self.recordGenericSignatureParams(construct_sig, &.{param_t});
+        return self.interner.internObjectType(&.{
+            .{ .name = self.string_interner.intern("prototype") catch return error.OutOfMemory, .type = prototype_t, .is_optional = false, .is_readonly = true, .is_method = false },
             .{ .name = self.string_interner.intern("__construct") catch return error.OutOfMemory, .type = construct_sig, .is_optional = false, .is_readonly = true, .is_method = true },
-        };
-        return self.interner.internObjectType(&members) catch return error.OutOfMemory;
+        }) catch return error.OutOfMemory;
+    }
+
+    /// `WeakRef<T>` (ES2021): `deref(): T | undefined`.
+    fn builtinWeakRefInstanceType(self: *Checker, target_t: TypeId) CheckError!TypeId {
+        const deref_sig = self.interner.internSignature(&.{}, try self.unionWithUndefined(target_t), false) catch return error.OutOfMemory;
+        const instance_t = self.interner.internObjectType(&.{
+            try self.weakTagMember("WeakRef"),
+            .{ .name = self.string_interner.intern("deref") catch return error.OutOfMemory, .type = deref_sig, .is_optional = false, .is_readonly = false, .is_method = true },
+        }) catch return error.OutOfMemory;
+        self.registerAliasDisplayName(instance_t, self.string_interner.intern("WeakRef") catch return error.OutOfMemory, &.{target_t}) catch {};
+        return instance_t;
+    }
+
+    /// `new <T extends WeakKey>(target: T): WeakRef<T>`.
+    fn weakRefGlobalType(self: *Checker) CheckError!TypeId {
+        const param_t = try self.builtinSignatureTypeParameter(types.Primitive.object_t);
+        return self.weakConstructorType(
+            param_t,
+            param_t,
+            try self.builtinWeakRefInstanceType(param_t),
+            try self.builtinWeakRefInstanceType(types.Primitive.any),
+        );
+    }
+
+    /// `FinalizationRegistry<T>` (ES2021): `register` and `unregister`.
+    fn builtinFinalizationRegistryInstanceType(self: *Checker, held_t: TypeId) CheckError!TypeId {
+        const object_t = types.Primitive.object_t;
+        const register_sig = self.interner.internSignature(
+            &.{ object_t, held_t, try self.unionWithUndefined(object_t) },
+            types.Primitive.void_t,
+            false,
+        ) catch return error.OutOfMemory;
+        try self.recordSignatureMinArgs(register_sig, &.{ false, false, true });
+        const unregister_sig = self.interner.internSignature(&.{object_t}, types.Primitive.boolean_t, false) catch return error.OutOfMemory;
+        const instance_t = self.interner.internObjectType(&.{
+            try self.weakTagMember("FinalizationRegistry"),
+            .{ .name = self.string_interner.intern("register") catch return error.OutOfMemory, .type = register_sig, .is_optional = false, .is_readonly = false, .is_method = true },
+            .{ .name = self.string_interner.intern("unregister") catch return error.OutOfMemory, .type = unregister_sig, .is_optional = false, .is_readonly = false, .is_method = true },
+        }) catch return error.OutOfMemory;
+        self.registerAliasDisplayName(instance_t, self.string_interner.intern("FinalizationRegistry") catch return error.OutOfMemory, &.{held_t}) catch {};
+        return instance_t;
+    }
+
+    /// `new <T>(cleanupCallback: (heldValue: T) => void): FinalizationRegistry<T>`.
+    fn finalizationRegistryGlobalType(self: *Checker) CheckError!TypeId {
+        const param_t = try self.builtinSignatureTypeParameter(types.Primitive.none);
+        return self.weakConstructorType(
+            param_t,
+            self.interner.internSignature(&.{param_t}, types.Primitive.void_t, false) catch return error.OutOfMemory,
+            try self.builtinFinalizationRegistryInstanceType(param_t),
+            try self.builtinFinalizationRegistryInstanceType(types.Primitive.any),
+        );
     }
 
     /// Build the `Atomics` namespace global (ES2017) — the static
@@ -325540,6 +325604,20 @@ fn expectOnlyDiagnosticOnLine(s: *TestSetup, line: usize) !void {
     const start = s.checker.hir.spanOf(s.checker.diagnostics.items[0].node).start;
     const before = (s.checker.source orelse return error.TestUnexpectedResult)[0..start];
     try T.expectEqual(line, 1 + std.mem.count(u8, before, "\n"));
+}
+
+test "checker: weak references and finalizers keep their type argument" {
+    const s = try newSetup(
+        \\const w: WeakRef<{ a: number }> = new WeakRef({ a: 1 });
+        \\const n: number | undefined = w.deref()?.a;
+        \\const f = new FinalizationRegistry<string>((held) => { held.length; });
+        \\f.register({}, "x");
+        \\f.register({}, 1);
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try expectOnlyDiagnosticOnLine(s, 5);
 }
 
 test "checker: Intl formatters are typed as values and as types" {
