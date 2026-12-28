@@ -3447,10 +3447,21 @@
     if (outTargetFd >= 0) stdoutMode = 'pipe';
     const errTargetFd = resolveStdioFd(stderrMode);
     if (errTargetFd >= 0) stderrMode = 'pipe';
+    const extraPipePairs = [];
     if (Array.isArray(stdio)) {
+      const ipcSocks = globalThis.__home_tool_ipc_sockets;
       for (let i = 3; i < stdio.length; i++) {
-        const srcFd = resolveStdioFd(stdio[i]);
-        if (srcFd >= 0) extraFds.push({ target: i, src: srcFd });
+        const entry = stdio[i];
+        if (entry === 'pipe' && ipcSocks && typeof ipcSocks.unixSocketPair === 'function') {
+          const pair = ipcSocks.unixSocketPair();
+          if (pair && typeof pair.fd0 === 'number' && pair.fd0 >= 0 && typeof pair.fd1 === 'number' && pair.fd1 >= 0) {
+            extraFds.push({ target: i, src: pair.fd1 });
+            extraPipePairs.push({ index: i, parentFd: pair.fd0, childFd: pair.fd1 });
+          }
+        } else {
+          const srcFd = resolveStdioFd(entry);
+          if (srcFd >= 0) extraFds.push({ target: i, src: srcFd });
+        }
       }
     }
 
@@ -3475,6 +3486,17 @@
     }
 
     const started = spawnAsyncNative(JSON.stringify(argv), JSON.stringify(nativeOpts));
+    if (extraPipePairs.length > 0) {
+      const ipcSocks = globalThis.__home_tool_ipc_sockets;
+      for (let i = 0; i < extraPipePairs.length; i++) {
+        if (ipcSocks && typeof ipcSocks.close === 'function') {
+          try { ipcSocks.close(extraPipePairs[i].childFd); } catch {}
+        }
+        if ((!started || started.error) && ipcSocks && typeof ipcSocks.close === 'function') {
+          try { ipcSocks.close(extraPipePairs[i].parentFd); } catch {}
+        }
+      }
+    }
     if (!started) {
       const fsMod = builtins && builtins.fs;
       if (fsMod && typeof fsMod.openSync === 'function') {
@@ -3496,7 +3518,7 @@
     if (started.error) {
       return { error: started.error, errno: started.errno, detached: false, pid: undefined, stdinFd: -1, stdoutFd: -1, stderrFd: -1, outTargetFd: -1, errTargetFd: -1 };
     }
-    return { detached: false, pid: started.pid, stdinFd: started.stdinFd, stdoutFd: started.stdoutFd, stderrFd: started.stderrFd, outTargetFd, errTargetFd };
+    return { detached: false, pid: started.pid, stdinFd: started.stdinFd, stdoutFd: started.stdoutFd, stderrFd: started.stderrFd, outTargetFd, errTargetFd, extraPipePairs };
   }
 
   function makeSpawnError(code, errno, command, args) {
@@ -3962,6 +3984,35 @@
       ee.stderr = rawStderrPipe;
     }
     ee.stdio = [ee.stdin, ee.stdout, ee.stderr];
+    const extraParentSockets = [];
+    if (Array.isArray(opts.stdio) && opts.stdio.length > 3) {
+      while (ee.stdio.length < opts.stdio.length) ee.stdio.push(null);
+    }
+    if (Array.isArray(info.extraPipePairs) && info.extraPipePairs.length > 0) {
+      const netMod = builtins && (builtins.net || builtins['node:net']);
+      for (let i = 0; i < info.extraPipePairs.length; i++) {
+        const pair = info.extraPipePairs[i];
+        while (ee.stdio.length <= pair.index) ee.stdio.push(null);
+        if (netMod && typeof netMod.Socket === 'function') {
+          try {
+            const s = new netMod.Socket({ fd: pair.parentFd });
+            if (typeof s.unref === 'function') s.unref();
+            ee.stdio[pair.index] = s;
+            extraParentSockets.push(s);
+          } catch {
+            const ipcSocks = globalThis.__home_tool_ipc_sockets;
+            if (ipcSocks && typeof ipcSocks.close === 'function') {
+              try { ipcSocks.close(pair.parentFd); } catch {}
+            }
+          }
+        } else {
+          const ipcSocks = globalThis.__home_tool_ipc_sockets;
+          if (ipcSocks && typeof ipcSocks.close === 'function') {
+            try { ipcSocks.close(pair.parentFd); } catch {}
+          }
+        }
+      }
+    }
 
     if (info.detached) {
       ee.kill = function (sig) {
@@ -3983,6 +4034,10 @@
       if (opts.signal && onAbort && typeof opts.signal.removeEventListener === 'function') {
         try { opts.signal.removeEventListener('abort', onAbort); } catch {}
       }
+      for (let i = 0; i < extraParentSockets.length; i++) {
+        try { if (!extraParentSockets[i].destroyed) extraParentSockets[i].destroy(); } catch {}
+      }
+      extraParentSockets.length = 0;
     };
     const record = {
       pid: info.pid,

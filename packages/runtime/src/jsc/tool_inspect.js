@@ -449,8 +449,17 @@ globalThis.__home_tool_inspect_factory = function(deps) {
     return false;
   }
 
+  function hasCustomToStringTag(val) {
+    try { return val[Symbol.toStringTag] !== undefined; } catch { return true; }
+  }
+
   function isDateValue(val) {
     if (!val || typeof val !== 'object') return false;
+    if (val instanceof Date) {
+      try { DatePrototypeGetTime.call(val); return true; } catch { return false; }
+    }
+    const tag = safeToStringTag(val);
+    if (tag !== '[object Date]' && !hasCustomToStringTag(val)) return false;
     try {
       DatePrototypeGetTime.call(val);
       return true;
@@ -466,6 +475,11 @@ globalThis.__home_tool_inspect_factory = function(deps) {
 
   function isMapValue(val) {
     if (!val || typeof val !== 'object') return false;
+    if (val instanceof Map) {
+      try { MapPrototypeEntries.call(val); return true; } catch { return false; }
+    }
+    const tag = safeToStringTag(val);
+    if (tag !== '[object Map]' && !hasCustomToStringTag(val)) return false;
     try {
       MapPrototypeEntries.call(val);
       return true;
@@ -476,6 +490,11 @@ globalThis.__home_tool_inspect_factory = function(deps) {
 
   function isSetValue(val) {
     if (!val || typeof val !== 'object') return false;
+    if (val instanceof Set) {
+      try { SetPrototypeValues.call(val); return true; } catch { return false; }
+    }
+    const tag = safeToStringTag(val);
+    if (tag !== '[object Set]' && !hasCustomToStringTag(val)) return false;
     try {
       SetPrototypeValues.call(val);
       return true;
@@ -525,28 +544,35 @@ globalThis.__home_tool_inspect_factory = function(deps) {
 
   function getBoxedPrimitive(val) {
     if (!val || typeof val !== 'object') return null;
-    try {
-      const n = NumberPrototypeValueOf.call(val);
-      return { kind: 'Number', value: n };
-    } catch {}
-    try {
-      const b = BooleanPrototypeValueOf.call(val);
-      return { kind: 'Boolean', value: b };
-    } catch {}
-    try {
-      const s = StringPrototypeValueOf.call(val);
-      return { kind: 'String', value: s };
-    } catch {}
-    if (BigIntPrototypeValueOf) {
-      try {
-        const bi = BigIntPrototypeValueOf.call(val);
-        return { kind: 'BigInt', value: bi };
-      } catch {}
+    if (val instanceof Number) {
+      try { return { kind: 'Number', value: NumberPrototypeValueOf.call(val) }; } catch {}
     }
-    try {
-      const sym = SymbolPrototypeValueOf.call(val);
-      return { kind: 'Symbol', value: sym };
-    } catch {}
+    if (val instanceof Boolean) {
+      try { return { kind: 'Boolean', value: BooleanPrototypeValueOf.call(val) }; } catch {}
+    }
+    if (val instanceof String) {
+      try { return { kind: 'String', value: StringPrototypeValueOf.call(val) }; } catch {}
+    }
+    const tag = safeToStringTag(val);
+    const customTag = tag !== '[object Number]' && tag !== '[object Boolean]' && tag !== '[object String]' && tag !== '[object BigInt]' && tag !== '[object Symbol]'
+      ? hasCustomToStringTag(val)
+      : true;
+    if (!customTag) return null;
+    if (tag === '[object Number]' || hasCustomToStringTag(val)) {
+      try { return { kind: 'Number', value: NumberPrototypeValueOf.call(val) }; } catch {}
+    }
+    if (tag === '[object Boolean]' || hasCustomToStringTag(val)) {
+      try { return { kind: 'Boolean', value: BooleanPrototypeValueOf.call(val) }; } catch {}
+    }
+    if (tag === '[object String]' || hasCustomToStringTag(val)) {
+      try { return { kind: 'String', value: StringPrototypeValueOf.call(val) }; } catch {}
+    }
+    if (BigIntPrototypeValueOf && (tag === '[object BigInt]' || hasCustomToStringTag(val))) {
+      try { return { kind: 'BigInt', value: BigIntPrototypeValueOf.call(val) }; } catch {}
+    }
+    if (tag === '[object Symbol]' || hasCustomToStringTag(val)) {
+      try { return { kind: 'Symbol', value: SymbolPrototypeValueOf.call(val) }; } catch {}
+    }
     return null;
   }
 
