@@ -137062,6 +137062,7 @@ pub const Checker = struct {
                             }
                         }
                     }
+                    if (self.enumMemberWidensInObjectLiteral(node, op.value, vt)) vt = self.widenLiteralType(vt);
                     if (dist_eligible) {
                         try dist_segments.append(self.gpa, .{ .is_spread = false, .name = k.name, .member_t = vt, .is_method = op_is_method });
                     }
@@ -168186,7 +168187,10 @@ pub const Checker = struct {
         }
         if (!accepts_empty) return types.Primitive.any;
         if (args.len > 4) return types.Primitive.any;
-        return try self.objectAssignIntersection(arg_types);
+        const parts = try self.gpa.dupe(TypeId, arg_types);
+        defer self.gpa.free(parts);
+        for (parts, args) |*part, arg| part.* = try self.widenedEnumMembersOfLiteral(arg, part.*);
+        return try self.objectAssignIntersection(parts);
     }
 
     /// Evaluate the generic instance methods of a structural Promise at the
@@ -187493,6 +187497,15 @@ pub const Checker = struct {
                     if (self.strictNullishInferenceExcludedByConstraint(arg_t, constraint_t) or
                         (!literal_ok and !(self.engine.isAssignableTo(arg_t, constraint_t) catch false)))
                     {
+                        return;
+                    }
+                }
+                if (self.hir.kindOf(arg_node) == .object_literal and
+                    self.typeParameterConstraint(param_t) == null)
+                {
+                    const widened = try self.widenedEnumMembersOfLiteral(arg_node, arg_t);
+                    if (widened != arg_t) {
+                        try subs.put(self.gpa, param_t, widened);
                         return;
                     }
                 }
@@ -212526,6 +212539,72 @@ pub const Checker = struct {
             try self.normalized_object_literal_unions.put(self.gpa, normalized, {});
         }
         return normalized;
+    }
+
+    /// `{ level: Level.Low }` is `{ level: Level }` when nothing gives the
+    /// literal a contextual type, as for `const o = { level: Level.Low }`.
+    fn enumMemberWidensInObjectLiteral(self: *Checker, object_node: NodeId, value_node: NodeId, t: TypeId) bool {
+        if (!self.isFreshEnumMemberRead(value_node, t)) return false;
+        var child = object_node;
+        while (true) {
+            const parent = self.hir.parentOf(child);
+            if (parent == hir_mod.none_node_id) return false;
+            switch (self.hir.kindOf(parent)) {
+                .object_literal, .array_literal => {},
+                .object_property => {
+                    const property = hir_mod.objectPropertyOf(self.hir, parent);
+                    if (property.value != child) return false;
+                    const owner = self.hir.parentOf(parent);
+                    if (owner != hir_mod.none_node_id) switch (self.hir.kindOf(owner)) {
+                        .class_decl, .class_expr => return property.type_annotation == hir_mod.none_node_id,
+                        else => {},
+                    };
+                },
+                .let_decl, .const_decl, .var_decl => {
+                    const declaration = hir_mod.varDeclOf(self.hir, parent);
+                    return declaration.init == child and
+                        declaration.type_annotation == hir_mod.none_node_id and
+                        self.sourceMarkerPosition("/**") == null;
+                },
+                else => return false,
+            }
+            child = parent;
+        }
+    }
+
+    fn isFreshEnumMemberRead(self: *Checker, node: NodeId, t: TypeId) bool {
+        if (t < types.Primitive.first_dynamic or t >= self.interner.pool.typeCount()) return false;
+        const flags = self.interner.pool.flagsOf(t);
+        if (!flags.is_enum_literal or flags.is_union or flags.is_intersection) return false;
+        const kind = self.hir.kindOf(node);
+        return kind == .member_access or kind == .element_access;
+    }
+
+    /// The type an object literal contributes to an unconstrained `T`:
+    /// members written as `Level.Low` widen to `Level`.
+    fn widenedEnumMembersOfLiteral(self: *Checker, node: NodeId, t: TypeId) CheckError!TypeId {
+        if (self.hir.kindOf(node) != .object_literal) return t;
+        if (t >= self.interner.pool.typeCount() or !self.interner.pool.flagsOf(t).is_object_type) return t;
+        const members = try self.gpa.dupe(types.ObjectMember, self.interner.objectMembers(t));
+        defer self.gpa.free(members);
+        var changed = false;
+        for (members) |*member| {
+            const value = self.findObjectLiteralPropValue(node, member.name) orelse continue;
+            const widened = if (self.isFreshEnumMemberRead(value, member.type))
+                self.widenLiteralType(member.type)
+            else
+                try self.widenedEnumMembersOfLiteral(value, member.type);
+            if (widened == member.type) continue;
+            member.type = widened;
+            changed = true;
+        }
+        if (!changed) return t;
+        return self.interner.internObjectTypeWithIndexAndSymbol(
+            members,
+            self.interner.objectStringIndex(t),
+            self.interner.objectNumberIndex(t),
+            self.interner.objectSymbolIndex(t),
+        ) catch return error.OutOfMemory;
     }
 
     fn widenLiteralType(self: *Checker, t: TypeId) TypeId {
@@ -328472,4 +328551,18 @@ test "checker: a numeric enum has only its member names as keys" {
     try s.checker.checkSourceFile(s.root);
     try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(s, 2);
+}
+
+test "checker: enum members widen in mutable object literals" {
+    const s = try newSetup(
+        \\enum St { Idle = "idle", Busy = "busy" } declare function use<T>(t: T): { v: T };
+        \\const o = { st: St.Idle }; o.st = St.Busy; const u = use({ st: St.Idle }); u.v.st = St.Busy;
+        \\class C { o = { st: St.Idle }; f() { this.o.st = St.Busy; } }
+        \\const c: { st: St.Idle } = { st: St.Idle }; c.st = St.Busy;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 4);
 }
