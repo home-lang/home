@@ -8894,10 +8894,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         const cb = typeof sendHandle === 'function' ? sendHandle
           : (typeof options === 'function' ? options : (typeof callback === 'function' ? callback : null));
         const err = cpErr('ERR_IPC_CHANNEL_CLOSED', 'Channel closed', Error);
-        if (cb) { queueMicrotask(() => cb(err)); return false; }
-        if (this.listenerCount && this.listenerCount('error') > 0) {
-          queueMicrotask(() => this.emit('error', err));
-        }
+        const sched = (globalThis.process && typeof globalThis.process.nextTick === 'function') ? globalThis.process.nextTick : queueMicrotask;
+        if (cb) { sched(() => cb(err)); return false; }
+        sched(() => this.emit('error', err));
         return false;
       }
     }
@@ -9294,9 +9293,11 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     if (typeof childProcess.fork !== 'function') {
       let forkSeq = 0;
       childProcess.fork = function fork(modulePath, args, opts) {
-        const modStr = (typeof modulePath === 'object' && modulePath instanceof URL) ? urlApi.fileURLToPath(modulePath) : modulePath;
+        const modStr = (typeof modulePath === 'object' && modulePath instanceof URL)
+          ? urlApi.fileURLToPath(modulePath)
+          : (Buffer.isBuffer(modulePath) ? modulePath.toString('utf8') : modulePath);
         if (typeof modStr !== 'string') {
-          throw cpErr('ERR_INVALID_ARG_TYPE', `The "modulePath" argument must be of type string or an instance of URL.${cpReceived(modulePath)}`, TypeError);
+          throw cpErr('ERR_INVALID_ARG_TYPE', `The "modulePath" argument must be of type string, Buffer, or URL.${cpReceived(modulePath)}`, TypeError);
         }
         validateNoNullBytes(modStr, 'modulePath');
         let rawArgs = args;

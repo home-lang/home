@@ -26695,10 +26695,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             const clientHasCert = clientMeta && clientMeta.cert && clientMeta.cert.length > 0;
             if (!clientHasCert) {
               isAuthorized = false;
-            } else if (activeCtx && activeCtx.ca && activeCtx.ca.length > 0) {
-              isAuthorized = certTrustedByCas(clientMeta.cert, activeCtx.ca);
             } else {
-              isAuthorized = false;
+              const effServerCas = (activeCtx && activeCtx.ca && activeCtx.ca.length > 0)
+                ? activeCtx.ca
+                : (this._tlsOptions.ca === undefined && defaultCACerts !== null ? defaultCACerts : null);
+              isAuthorized = (effServerCas && effServerCas.length > 0)
+                ? certTrustedByCas(clientMeta.cert, effServerCas)
+                : false;
             }
           }
           rawSock.encrypted = true;
@@ -27003,7 +27006,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const rejectUnauth = opts.rejectUnauthorized !== undefined
           ? Boolean(opts.rejectUnauthorized)
           : (globalThis.process && globalThis.process.env && globalThis.process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0' ? false : true);
-        const trusted = certTrustedByCas(selectedPeerCerts, sc.ca);
+        const effectiveClientCas = opts.ca !== undefined
+          ? sc.ca
+          : (sc.ca && sc.ca.length > 0 ? sc.ca : (defaultCACerts !== null ? defaultCACerts : sc.ca));
+        const trusted = certTrustedByCas(selectedPeerCerts, effectiveClientCas);
         if (!trusted) {
           authOk = false;
           authErr = 'UNABLE_TO_VERIFY_LEAF_SIGNATURE';

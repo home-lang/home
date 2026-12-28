@@ -3620,9 +3620,10 @@
           if (!ipcConnected) {
             const err = new Error('Channel closed');
             err.code = 'ERR_IPC_CHANNEL_CLOSED';
-            if (cb) { queueMicrotask(() => cb(err)); return false; }
-            if (ee.listenerCount('error') > 0) { queueMicrotask(() => ee.emit('error', err)); return false; }
-            throw err;
+            const sched = (globalThis.process && typeof globalThis.process.nextTick === 'function') ? globalThis.process.nextTick : queueMicrotask;
+            if (cb) { sched(() => cb(err)); return false; }
+            sched(() => ee.emit('error', err));
+            return false;
           }
           let payload;
           if (useAdvIpc) {
