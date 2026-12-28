@@ -6290,11 +6290,19 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     if (!algorithm) return 'sha256';
     const raw = String(algorithm).trim().toLowerCase();
     const compact = raw.replace(/[^a-z0-9]/g, '');
+    if (compact === 'rsasha224' || compact === 'sha224' || compact === 'sha224withrsaencryption' || compact === 'ecdsawithsha224') return 'sha224';
     if (compact === 'rsasha256' || compact === 'sha256' || compact === 'sha256withrsaencryption' || compact === 'ecdsawithsha256') return 'sha256';
     if (compact === 'rsasha384' || compact === 'sha384' || compact === 'sha384withrsaencryption' || compact === 'ecdsawithsha384') return 'sha384';
     if (compact === 'rsasha512' || compact === 'sha512' || compact === 'sha512withrsaencryption' || compact === 'ecdsawithsha512') return 'sha512';
-    if (compact === 'rsasha1' || compact === 'sha1' || compact === 'sha1withrsaencryption' || compact === 'ecdsawithsha1') return 'sha1';
-    if (compact === 'rsamd5' || compact === 'md5') return 'md5';
+    if (compact === 'rsasha512224' || compact === 'sha512224' || compact === 'sha512224withrsaencryption') return 'sha512224';
+    if (compact === 'rsasha512256' || compact === 'sha512256' || compact === 'sha512256withrsaencryption') return 'sha512256';
+    if (compact === 'rsasha3224' || compact === 'sha3224' || compact === 'idrsassapkcs1v15withsha3224') return 'sha3-224';
+    if (compact === 'rsasha3256' || compact === 'sha3256' || compact === 'idrsassapkcs1v15withsha3256') return 'sha3-256';
+    if (compact === 'rsasha3384' || compact === 'sha3384' || compact === 'idrsassapkcs1v15withsha3384') return 'sha3-384';
+    if (compact === 'rsasha3512' || compact === 'sha3512' || compact === 'idrsassapkcs1v15withsha3512') return 'sha3-512';
+    if (compact === 'rsasha1' || compact === 'sha1' || compact === 'sha1withrsaencryption' || compact === 'ecdsawithsha1' || compact === 'rsasha12') return 'sha1';
+    if (compact === 'rsaripemd160' || compact === 'ripemd160' || compact === 'ripemd' || compact === 'rmd160' || compact === 'ripemd160withrsa') return 'ripemd160';
+    if (compact === 'rsamd5' || compact === 'md5' || compact === 'md5withrsaencryption') return 'md5';
     return raw;
   }
 

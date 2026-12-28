@@ -22571,6 +22571,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       },
     };
     const defaultBunLookup = bunDns.lookup;
+    const defaultBunResolve = bunDns.resolve;
     if (globalThis.Bun && !globalThis.Bun.dns) {
       globalThis.Bun.dns = bunDns;
     }
@@ -22664,7 +22665,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         );
         return;
       }
-      return origDnsLookup.call(this, hostname, opts, cb);
+      try {
+        return origDnsLookup.call(this, hostname, opts, cb);
+      } catch (err) {
+        process.nextTick(() => cb(err));
+      }
     };
 
     function validatePort(port) {
@@ -22680,8 +22685,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         throw nodeErr('ERR_MISSING_ARGS', 'The "address" and "port" arguments must be specified', TypeError);
       }
       if (typeof address !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "address" argument must be of type string.', TypeError);
+      if (address === '') {
+        throw nodeErr('ERR_INVALID_ARG_VALUE', "Expected address to be a non-empty string for 'lookupService'.", TypeError);
+      }
       if (builtins.net && typeof builtins.net.isIP === 'function' && !builtins.net.isIP(address)) {
-        throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'address' is invalid. Received '${address}'`, TypeError);
+        throw nodeErr('ERR_INVALID_ARG_VALUE', `The "address" argument is invalid. Received type string ('${address}')`, TypeError);
       }
       const p = validatePort(port);
       const target = (globalThis.Bun && globalThis.Bun.dns && typeof globalThis.Bun.dns.lookupService === 'function')
@@ -22700,8 +22708,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
       if (typeof address !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "address" argument must be of type string.', TypeError);
+      if (address === '') {
+        throw nodeErr('ERR_INVALID_ARG_VALUE', "Expected address to be a non-empty string for 'lookupService'.", TypeError);
+      }
       if (builtins.net && typeof builtins.net.isIP === 'function' && !builtins.net.isIP(address)) {
-        throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'address' is invalid. Received '${address}'`, TypeError);
+        throw nodeErr('ERR_INVALID_ARG_VALUE', `The "address" argument is invalid. Received type string ('${address}')`, TypeError);
       }
       const p = validatePort(port);
       const target = (globalThis.Bun && globalThis.Bun.dns && typeof globalThis.Bun.dns.lookupService === 'function')
@@ -23043,7 +23054,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           || /^\[([^\]]+)\]:(\d+)$/.exec(srv)
           || (/^(\d+\.\d+\.\d+\.\d+)$/.test(srv) ? [srv, srv, '53'] : null)
           || (srv.includes(':') && !srv.startsWith('[') ? [srv, srv, '53'] : null);
-        if (hostPortMatch && builtins.dgram && typeof builtins.dgram.createSocket === 'function' && (!globalThis.Bun || !globalThis.Bun.dns || globalThis.Bun.dns.resolve === bunDns.resolve)) {
+        if (hostPortMatch && builtins.dgram && typeof builtins.dgram.createSocket === 'function' && (!globalThis.Bun || !globalThis.Bun.dns || globalThis.Bun.dns.resolve === defaultBunResolve)) {
           const host = hostPortMatch[1];
           const port = Number(hostPortMatch[2]);
           const isV6 = host.includes(':');
@@ -23143,7 +23154,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (done) return;
           done = true;
           try {
-            if (syscall === 'getHostByAddr' && (hostname === '127.0.0.1' || hostname === '::1') && (!globalThis.Bun || !globalThis.Bun.dns || globalThis.Bun.dns.resolve === bunDns.resolve)) {
+            if (syscall === 'getHostByAddr' && (hostname === '127.0.0.1' || hostname === '::1') && (!globalThis.Bun || !globalThis.Bun.dns || globalThis.Bun.dns.resolve === defaultBunResolve)) {
               cb(null, ['localhost']);
               return;
             }
