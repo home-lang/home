@@ -409,6 +409,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       this._aborted = false;
       this._signal = null;
       this._onSignalAbort = null;
+      this._onread = (opts.onread && typeof opts.onread === 'object') ? opts.onread : null;
       if (opts.signal !== undefined) {
         this._attachAbortSignal(opts.signal);
       }
@@ -700,19 +701,35 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
             // wrap it as a Buffer in-place instead of going through Buffer.from().
             Object.setPrototypeOf(res, Buffer.prototype);
             const buf = res;
-            const hasDataListener = this.listenerCount('data') > 0;
-            const hasReadableListener = this.listenerCount('readable') > 0;
-            if (hasDataListener) {
-              const payload = this._encoding ? (this._decoder ? this._decoder.write(buf) : buf.toString(this._encoding)) : buf;
-              if (payload !== '') this.emit('data', payload);
-            } else if (hasReadableListener) {
-              this._readChunks.push(buf);
-              this._readByteLen += rlen;
-              this.emit('readable');
+            if (this._onread && typeof this._onread.callback === 'function') {
+              let off = 0;
+              while (off < rlen) {
+                const target = typeof this._onread.buffer === 'function' ? this._onread.buffer() : this._onread.buffer;
+                if (!target || typeof target.byteLength !== 'number' || target.byteLength <= 0) break;
+                const take = Math.min(rlen - off, target.byteLength);
+                target.set(buf.subarray(off, off + take), 0);
+                off += take;
+                const keepGoing = this._onread.callback(take, target);
+                if (keepGoing === false) {
+                  this._paused = true;
+                  break;
+                }
+              }
             } else {
-              // Buffer until a 'data' or 'readable' listener is attached
-              this._readChunks.push(buf);
-              this._readByteLen += rlen;
+              const hasDataListener = this.listenerCount('data') > 0;
+              const hasReadableListener = this.listenerCount('readable') > 0;
+              if (hasDataListener) {
+                const payload = this._encoding ? (this._decoder ? this._decoder.write(buf) : buf.toString(this._encoding)) : buf;
+                if (payload !== '') this.emit('data', payload);
+              } else if (hasReadableListener) {
+                this._readChunks.push(buf);
+                this._readByteLen += rlen;
+                this.emit('readable');
+              } else {
+                // Buffer until a 'data' or 'readable' listener is attached
+                this._readChunks.push(buf);
+                this._readByteLen += rlen;
+              }
             }
             // Short read (< 64 KB): socket buffer is drained; avoid a guaranteed EAGAIN recv().
             if (rlen < 65536) break;
@@ -1898,8 +1915,8 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       const hasPort = 'port' in opts && (opts.port !== undefined || !opts.path);
       if ('fd' in opts && !('port' in opts) && !('path' in opts)) {
         const fd = opts.fd;
-        const addrInfo = parseJson(native.sockAddr(fd));
-        if (!addrInfo || (!addrInfo.localFamily && !addrInfo.localAddress && !addrInfo.localPort)) {
+        const addrInfo = fd <= 2 ? null : parseJson(native.sockAddr(fd));
+        if (fd <= 2 || !addrInfo || (!addrInfo.localFamily && !addrInfo.localAddress && !addrInfo.localPort) || addrInfo.remotePort > 0 || addrInfo.remoteAddress) {
           const err = makeSysError('EINVAL', 'listen');
           queueMicrotask(() => this.emit('error', err));
           return this;
