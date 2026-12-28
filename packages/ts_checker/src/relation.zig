@@ -798,7 +798,8 @@ pub const Engine = struct {
         if (flags.is_mapped) {
             if (self.interner.mappedPayloadOrNull(t)) |m| {
                 return self.typeContainsTypeParameterWalk(m.constraint, visited, visited_len, depth + 1) or
-                    self.typeContainsTypeParameterWalk(m.template, visited, visited_len, depth + 1);
+                    self.typeContainsTypeParameterWalk(m.template, visited, visited_len, depth + 1) or
+                    (m.name_type != Primitive.none and self.typeContainsTypeParameterWalk(m.name_type, visited, visited_len, depth + 1));
             }
             return false;
         }
@@ -1138,7 +1139,13 @@ pub const Engine = struct {
                 try self.substituteTpDeep(mb.template, &.{.{ .from = key_b, .to = key_a }})
             else
                 mb.template;
-            return self.isIdenticalTo(ma.template, mapped_b_template);
+            if (!try self.isIdenticalTo(ma.template, mapped_b_template)) return false;
+            if (ma.name_type == Primitive.none or mb.name_type == Primitive.none) return ma.name_type == mb.name_type;
+            const mapped_b_name = if (key_a != Primitive.none and key_b != Primitive.none and key_a != key_b)
+                try self.substituteTpDeep(mb.name_type, &.{.{ .from = key_b, .to = key_a }})
+            else
+                mb.name_type;
+            return self.isIdenticalTo(ma.name_type, mapped_b_name);
         }
         if (fa.is_indexed_access) {
             const ia = self.interner.indexedAccessPayloadOrNull(a) orelse return false;
@@ -1524,6 +1531,7 @@ pub const Engine = struct {
             } else if (flags.is_mapped) {
                 const mapped = self.interner.mappedPayload(current);
                 try pending.appendSlice(self.gpa, &.{ mapped.constraint, mapped.template });
+                if (mapped.name_type != Primitive.none) try pending.append(self.gpa, mapped.name_type);
             } else if (flags.is_template_literal) {
                 try pending.appendSlice(self.gpa, self.interner.templateLiteralTypes(current));
             } else if (flags.is_string_mapping) {
@@ -1558,6 +1566,19 @@ pub const Engine = struct {
             }
         }
         return if (saw_empty_object and base != Primitive.none) base else null;
+    }
+
+    /// Mapped types with an `as` clause relate when both give a key the same
+    /// name and every target key is a source key.
+    fn renamedMappedTypesAssignable(self: *Engine, source: TypeId, target: TypeId) anyerror!bool {
+        const from = self.interner.mappedPayload(source);
+        const to = self.interner.mappedPayload(target);
+        if (from.name_type == Primitive.none or to.name_type == Primitive.none) return false;
+        if (self.combinedMappedOptionality(source, 0) > self.combinedMappedOptionality(target, 0)) return false;
+        if (!try self.isRelated(to.constraint, from.constraint)) return false;
+        const rename = [_]TpPair{.{ .from = from.key_parameter, .to = to.key_parameter }};
+        if (!try self.isIdenticalTo(try self.substituteTpDeep(from.name_type, &rename), to.name_type)) return false;
+        return self.isRelated(try self.substituteTpDeep(from.template, &rename), to.template);
     }
 
     fn mappedTypesAssignable(self: *Engine, source: TypeId, target: TypeId) anyerror!bool {
@@ -1900,6 +1921,13 @@ pub const Engine = struct {
         // `{ ...t, ...u, id: "id" }`, whose instantiated return type is
         // `T & U & { id: string }`.
         if (sf.is_intersection and tf.is_object_type) {
+            // `T & { [P in K]: V }` has the index signature that its mapped
+            // part has; there are no members to accumulate from it.
+            const count = self.interner.intersectionMembers(source).len;
+            for (0..count) |index| {
+                const member = self.interner.intersectionMembers(source)[index];
+                if (self.interner.mappedPayloadOrNull(member) != null and try self.isRelated(member, target)) return true;
+            }
             return self.computeIntersectionObjectAssignable(source, target);
         }
         // Non-object intersection fallback: source assigns to target if
@@ -1965,7 +1993,17 @@ pub const Engine = struct {
         if (self.typeParameterAssignableToPlainHomomorphicMappedTarget(source, target)) return true;
 
         if (sf.is_mapped and tf.is_mapped) {
+            if (self.interner.mappedPayload(source).name_type != Primitive.none or
+                self.interner.mappedPayload(target).name_type != Primitive.none) return self.renamedMappedTypesAssignable(source, target);
             return try self.mappedTypesAssignable(source, target);
+        }
+        if (sf.is_mapped and !sf.is_union and tf.is_object_type and !tf.is_union and !tf.is_intersection) {
+            // Every value of `{ [P in K]: V }` is a `V`, whatever `K` is.
+            const target_index = self.interner.objectStringIndex(target);
+            if (target_index != Primitive.none and self.interner.objectMembers(target).len == 0 and
+                self.interner.objectSymbolIndex(target) == Primitive.none and
+                self.interner.isDirectTypeParameter(self.interner.mappedPayload(source).constraint))
+                return self.isRelated(self.interner.mappedPayload(source).template, target_index);
         }
         if (tf.is_mapped and self.isEmptyObjectType(source)) {
             return self.interner.mappedPayload(target).optional == .add;
@@ -2889,8 +2927,19 @@ pub const Engine = struct {
             const constraint = self.validOrUnknown(try walk.rewrite(mapped.constraint, map, depth + 1, memo));
             const template = self.validOrUnknown(try walk.rewrite(mapped.template, map, depth + 1, memo));
             const key = try walk.rewrite(mapped.key_parameter, map, depth + 1, memo);
-            if (constraint == mapped.constraint and template == mapped.template and key == mapped.key_parameter) return t;
-            return self.interner.internMappedWithParameter(constraint, template, key, mapped.readonly, mapped.optional);
+            const name = if (mapped.name_type == Primitive.none)
+                Primitive.none
+            else
+                self.validOrUnknown(try walk.rewrite(mapped.name_type, map, depth + 1, memo));
+            if (constraint == mapped.constraint and template == mapped.template and key == mapped.key_parameter and name == mapped.name_type) return t;
+            return self.interner.internMappedPayload(.{
+                .constraint = constraint,
+                .template = template,
+                .key_parameter = key,
+                .name_type = name,
+                .readonly = mapped.readonly,
+                .optional = mapped.optional,
+            });
         }
         if (flags.is_object_type) {
             if (payload_idx >= self.interner.pool.object_type_payloads.items.len) return t;

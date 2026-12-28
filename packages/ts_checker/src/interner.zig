@@ -1048,13 +1048,16 @@ pub const Interner = struct {
         readonly: types.ModifierState,
         optional: types.ModifierState,
     ) !TypeId {
-        const payload: types.MappedPayload = .{
+        return self.internMappedPayload(.{
             .constraint = constraint,
             .template = template,
             .key_parameter = key_parameter,
             .readonly = readonly,
             .optional = optional,
-        };
+        });
+    }
+
+    pub fn internMappedPayload(self: *Interner, payload: types.MappedPayload) !TypeId {
         const key: TypeKey = .{ .mapped = payload };
         return try self.internKey(key, .{ .is_mapped = true });
     }

@@ -94876,6 +94876,7 @@ pub const Checker = struct {
                 const mapped = self.interner.mappedPayload(current);
                 if (scope) |s| try s.bound.put(allocator, mapped.key_parameter, {});
                 pending.appendSlice(allocator, &.{ mapped.constraint, mapped.template }) catch return error.OutOfMemory;
+                if (mapped.name_type != types.Primitive.none) pending.append(allocator, mapped.name_type) catch return error.OutOfMemory;
             } else if (flags.is_template_literal) {
                 pending.appendSlice(allocator, self.interner.templateLiteralTypes(current)) catch return error.OutOfMemory;
             } else if (flags.is_string_mapping) {
@@ -95296,6 +95297,7 @@ pub const Checker = struct {
             const m = self.interner.mappedPayload(t);
             try self.extendSubstitutionsByMatchingTypeParamNamesInner(m.constraint, type_params, subs, seen);
             try self.extendSubstitutionsByMatchingTypeParamNamesInner(m.template, type_params, subs, seen);
+            if (m.name_type != types.Primitive.none) try self.extendSubstitutionsByMatchingTypeParamNamesInner(m.name_type, type_params, subs, seen);
             return;
         }
         if (flags.is_template_literal) {
@@ -95379,7 +95381,8 @@ pub const Checker = struct {
         if (flags.is_mapped) {
             if (self.interner.mappedPayloadOrNull(t)) |m| {
                 return self.containsTemplateLiteralTypeWalk(m.constraint, visited, visited_len, depth + 1) or
-                    self.containsTemplateLiteralTypeWalk(m.template, visited, visited_len, depth + 1);
+                    self.containsTemplateLiteralTypeWalk(m.template, visited, visited_len, depth + 1) or
+                    (m.name_type != types.Primitive.none and self.containsTemplateLiteralTypeWalk(m.name_type, visited, visited_len, depth + 1));
             }
             return false;
         }
@@ -97016,6 +97019,17 @@ pub const Checker = struct {
             }
         }
         var can_materialize = try self.collectMappedLiteralKeys(constraint_t, &literal_keys, &literal_key_types);
+        if (!can_materialize and m.remap != hir_mod.none_node_id and homomorphic_source == null and
+            !self.containsFreeTypeParameter(constraint_t) and !self.typeHasBroadPropertyKey(constraint_t))
+        {
+            // The `as` clause names the properties, so the constraint can hold
+            // any types: `{ [E in Events as E["type"]]: (e: E) => void }`.
+            literal_keys.clearRetainingCapacity();
+            literal_key_types.clearRetainingCapacity();
+            try self.collectUnionConstituents(constraint_t, &literal_key_types);
+            for (literal_key_types.items) |key_t| try literal_keys.append(self.gpa, try self.mappedKeyStandInName(key_t));
+            can_materialize = literal_keys.items.len > 0;
+        }
         if (homomorphic_source) |source_t| {
             if (self.isActualTupleType(source_t)) {
                 literal_keys.clearRetainingCapacity();
@@ -97027,7 +97041,7 @@ pub const Checker = struct {
                     try literal_key_types.append(self.gpa, self.interner.internStringLiteral(member.name) catch return error.OutOfMemory);
                 }
                 can_materialize = literal_keys.items.len > 0;
-            } else if (m.remap == hir_mod.none_node_id and !self.containsFreeTypeParameter(source_t)) {
+            } else if (!self.containsFreeTypeParameter(source_t)) {
                 // `keyof` can collapse named keys into a broad string or
                 // number domain. Retain the source's actual properties too.
                 const prev_len = literal_keys.items.len;
@@ -97038,6 +97052,36 @@ pub const Checker = struct {
             }
         }
         if (!can_materialize or literal_keys.items.len == 0) {
+            // `{ [P in K]: V }` and a renamed `{ [K in keyof T as …]: … }` wait
+            // for their keys: neither has an index signature or a known name.
+            if (self.interner.isDirectTypeParameter(constraint_t) or
+                (constraint_t < self.interner.pool.typeCount() and self.interner.pool.flagsOf(constraint_t).is_union and
+                    self.containsFreeTypeParameter(constraint_t)) or
+                (m.remap != hir_mod.none_node_id and self.containsFreeTypeParameter(constraint_t)))
+            {
+                if (m.remap == hir_mod.none_node_id) try self.reportMappedTypeKeyConstraintIfNeeded(m.constraint, constraint_t);
+                const key_t = try self.constrainedMappedKey(m.type_param, tp.name, constraint_t);
+                try self.recordNarrow(tp.name, key_t);
+                return self.interner.internMappedPayload(.{
+                    .constraint = constraint_t,
+                    .template = try self.lowererLowerWithTypeParams(m.value),
+                    .key_parameter = key_t,
+                    .name_type = if (m.remap == hir_mod.none_node_id)
+                        types.Primitive.none
+                    else
+                        try self.lowererLowerWithTypeParams(m.remap),
+                    .readonly = switch (m.readonly) {
+                        1 => .add,
+                        2 => .remove,
+                        else => .none,
+                    },
+                    .optional = switch (m.optional) {
+                        1 => .add,
+                        2 => .remove,
+                        else => .none,
+                    },
+                }) catch return error.OutOfMemory;
+            }
             if (try self.materializeBroadMappedIndexType(node, m, tp.name, constraint_t, homomorphic_source)) |broad_t| return broad_t;
             if (m.remap == hir_mod.none_node_id) {
                 try self.reportMappedTypeKeyConstraintIfNeeded(m.constraint, constraint_t);
@@ -97186,29 +97230,17 @@ pub const Checker = struct {
             // shapes evaluate eagerly. If the remap reduces to
             // `never` the key is dropped; otherwise the result
             // must be a string-like literal and replaces `key_name`.
-            var effective_name: hir_mod.StringId = key_name;
-            if (m.remap != hir_mod.none_node_id) {
+            var effective_names: std.ArrayListUnmanaged(hir_mod.StringId) = .empty;
+            defer effective_names.deinit(self.gpa);
+            if (m.remap == hir_mod.none_node_id) {
+                try effective_names.append(self.gpa, key_name);
+            } else {
                 try self.pushNarrowScope();
                 try self.recordNarrow(tp.name, key_lit);
                 const remap_t = self.lowererLowerWithTypeParams(m.remap) catch types.Primitive.never;
                 self.popNarrowScope();
-                if (remap_t == types.Primitive.never) continue;
-                const rf = self.interner.pool.flagsOf(remap_t);
-                // Unwrap an intersection containing a string literal
-                // (e.g. `K & string` after substitution).
-                const named: TypeId = blk2: {
-                    if (rf.is_intersection) {
-                        const ms = self.interner.intersectionMembers(remap_t);
-                        for (ms) |mt| {
-                            const mf = self.interner.pool.flagsOf(mt);
-                            if (mf.is_literal and mf.is_string) break :blk2 mt;
-                        }
-                    }
-                    break :blk2 remap_t;
-                };
-                const nf = self.interner.pool.flagsOf(named);
-                if (!(nf.is_literal and (nf.is_string or nf.is_number))) continue;
-                effective_name = (try self.propertyNameFromLiteralType(named)) orelse continue;
+                try self.appendRemappedNames(remap_t, &effective_names);
+                if (effective_names.items.len == 0) continue;
             }
             // Inherit source flags when homomorphic + modifier
             // unspecified; apply +/- modifiers otherwise.
@@ -97239,16 +97271,18 @@ pub const Checker = struct {
                 if (source_member) |member| value_t = member.type;
             }
             value_t = try self.mappedPropertyValueWithOptionality(value_t, is_optional, src_optional);
-            try built.append(self.gpa, .{
-                .name = effective_name,
-                .type = value_t,
-                .is_optional = is_optional,
-                .is_readonly = is_readonly,
-                .is_method = false,
-                .visibility = if (source_member) |member| member.visibility else .public,
-                .decl_node = if (source_member) |member| member.decl_node else hir_mod.none_node_id,
-                .declaration_origin = if (source_member) |member| member.declaration_origin else 0,
-            });
+            for (effective_names.items) |effective_name| {
+                try self.appendMappedMember(&built, .{
+                    .name = effective_name,
+                    .type = value_t,
+                    .is_optional = is_optional,
+                    .is_readonly = is_readonly,
+                    .is_method = false,
+                    .visibility = if (source_member) |member| member.visibility else .public,
+                    .decl_node = if (source_member) |member| member.decl_node else hir_mod.none_node_id,
+                    .declaration_origin = if (source_member) |member| member.declaration_origin else 0,
+                });
+            }
         }
         const broad = try self.materializeBroadMappedIndexType(node, m, tp.name, constraint_t, homomorphic_source);
         const string_index = if (broad) |index_type| self.interner.objectStringIndex(index_type) else types.Primitive.none;
@@ -97369,10 +97403,16 @@ pub const Checker = struct {
         constraint_t: TypeId,
         source_t: ?TypeId,
     ) CheckError!?TypeId {
-        if (m.remap != hir_mod.none_node_id) return null;
-        const has_string = self.typeContainsBroadKey(constraint_t, types.Primitive.string_t);
-        const has_number = self.typeContainsBroadKey(constraint_t, types.Primitive.number_t);
-        const has_symbol = self.typeContainsBroadKey(constraint_t, types.Primitive.symbol_t);
+        const has_string = self.typeContainsBroadKey(constraint_t, types.Primitive.string_t) and
+            try self.mappedRemapKeepsKey(m, type_param_name, types.Primitive.string_t);
+        // `keyof { [k: string]: V }` also has `number`, but there is no such
+        // signature to rename.
+        const has_number = self.typeContainsBroadKey(constraint_t, types.Primitive.number_t) and
+            (m.remap == hir_mod.none_node_id or source_t == null or
+                self.interner.objectNumberIndex(source_t.?) != types.Primitive.none) and
+            try self.mappedRemapKeepsKey(m, type_param_name, types.Primitive.number_t);
+        const has_symbol = self.typeContainsBroadKey(constraint_t, types.Primitive.symbol_t) and
+            try self.mappedRemapKeepsKey(m, type_param_name, types.Primitive.symbol_t);
         if (!has_string and !has_number and !has_symbol) return null;
 
         const string_idx = if (has_string)
@@ -97401,6 +97441,53 @@ pub const Checker = struct {
             self.interner.setTypeSymbol(obj_t, @intCast(node));
         }
         return obj_t;
+    }
+
+    /// The mapped key `P` with its `in` clause as constraint, so that
+    /// `Capitalize<P>` and the like accept it.
+    fn constrainedMappedKey(self: *Checker, parameter: NodeId, name: hir_mod.StringId, constraint_t: TypeId) CheckError!TypeId {
+        if (self.mapped_type_params.get(parameter)) |known| {
+            if (self.typeParameterConstraint(known) == constraint_t) return known;
+        }
+        const fresh = self.interner.internFreshTypeParameterWithFlags(
+            name,
+            constraint_t,
+            types.Primitive.none,
+            .bivariant,
+            false,
+        ) catch return error.OutOfMemory;
+        try self.mapped_type_params.put(self.gpa, parameter, fresh);
+        return fresh;
+    }
+
+    fn typeHasBroadPropertyKey(self: *Checker, t: TypeId) bool {
+        return self.typeContainsBroadKey(t, types.Primitive.string_t) or
+            self.typeContainsBroadKey(t, types.Primitive.number_t) or
+            self.typeContainsBroadKey(t, types.Primitive.symbol_t);
+    }
+
+    fn collectUnionConstituents(self: *Checker, t: TypeId, out: *std.ArrayListUnmanaged(TypeId)) CheckError!void {
+        if (t == types.Primitive.never) return;
+        if (t < self.interner.pool.typeCount() and self.interner.pool.flagsOf(t).is_union) {
+            try out.appendSlice(self.gpa, self.interner.unionMembers(t));
+        } else try out.append(self.gpa, t);
+    }
+
+    /// Identifies a mapped key that is not a property name.
+    fn mappedKeyStandInName(self: *Checker, key_t: TypeId) CheckError!hir_mod.StringId {
+        var buffer: [32]u8 = undefined;
+        const text = std.fmt.bufPrint(&buffer, "__mapped_key_{d}", .{key_t}) catch unreachable;
+        return self.string_interner.intern(text) catch return error.OutOfMemory;
+    }
+
+    /// Whether an `as` clause keeps the index signature for `key_t`: it does
+    /// when `string` stays `string`.
+    fn mappedRemapKeepsKey(self: *Checker, m: hir_mod.MappedTypePayload, key_name: hir_mod.StringId, key_t: TypeId) CheckError!bool {
+        if (m.remap == hir_mod.none_node_id) return true;
+        try self.pushNarrowScope();
+        defer self.popNarrowScope();
+        try self.recordNarrow(key_name, key_t);
+        return self.typeContainsBroadKey(try self.lowererLowerWithTypeParams(m.remap), key_t);
     }
 
     fn lowerMappedIndexValue(
@@ -97842,6 +97929,55 @@ pub const Checker = struct {
         return !flags.is_object_type and !flags.is_signature;
     }
 
+    /// `keyof` a mapped type: its constraint, or the names its `as` clause
+    /// gives to those keys.
+    fn mappedKeyDomain(self: *Checker, mapped: types.MappedPayload) CheckError!TypeId {
+        if (mapped.name_type == types.Primitive.none) return mapped.constraint;
+        var key_subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+        defer key_subs.deinit(self.gpa);
+        try key_subs.put(self.gpa, mapped.key_parameter, mapped.constraint);
+        return try self.substituteTypeWithFreshMemo(mapped.name_type, &key_subs);
+    }
+
+    fn resolveRemappedName(self: *Checker, name_t: TypeId, subs: *const std.AutoHashMapUnmanaged(TypeId, TypeId)) CheckError!TypeId {
+        const substituted = try self.substituteTypeWithFreshMemo(name_t, subs);
+        return (try self.resolveExactIndexedAccessForArgument(substituted, 0)) orelse substituted;
+    }
+
+    /// The property names an `as` clause produced for one key. `never` drops
+    /// the key and a union gives it several names.
+    fn appendRemappedNames(self: *Checker, name_t: TypeId, names: *std.ArrayListUnmanaged(hir_mod.StringId)) CheckError!void {
+        if (name_t == types.Primitive.never or name_t >= self.interner.pool.typeCount()) return;
+        const flags = self.interner.pool.flagsOf(name_t);
+        if (flags.is_union) {
+            for (self.interner.unionMembers(name_t)) |member| try self.appendRemappedNames(member, names);
+            return;
+        }
+        if (flags.is_intersection) {
+            // `K & string` once `K` is a string literal.
+            for (self.interner.intersectionMembers(name_t)) |member| {
+                const member_flags = self.interner.pool.flagsOf(member);
+                if (member_flags.is_literal and member_flags.is_string) return self.appendRemappedNames(member, names);
+            }
+            return;
+        }
+        if (!(flags.is_literal and (flags.is_string or flags.is_number))) return;
+        const name = (try self.propertyNameFromLiteralType(name_t)) orelse return;
+        if (std.mem.indexOfScalar(hir_mod.StringId, names.items, name) == null) try names.append(self.gpa, name);
+    }
+
+    /// Two keys may become the same property, which then holds either value.
+    fn appendMappedMember(self: *Checker, members: *std.ArrayListUnmanaged(types.ObjectMember), member: types.ObjectMember) CheckError!void {
+        for (members.items) |*existing| {
+            if (existing.name != member.name) continue;
+            existing.type = self.interner.internUnion(&.{ existing.type, member.type }) catch return error.OutOfMemory;
+            existing.is_optional = existing.is_optional and member.is_optional;
+            existing.is_readonly = existing.is_readonly or member.is_readonly;
+            return;
+        }
+        try members.append(self.gpa, member);
+    }
+
     fn keyofTypeFromOperand(self: *Checker, operand: TypeId) CheckError!TypeId {
         if (operand == types.Primitive.any or operand == types.Primitive.never) {
             return try self.propertyKeyUnionType();
@@ -97856,9 +97992,9 @@ pub const Checker = struct {
         if (operand >= self.interner.pool.typeCount()) return types.Primitive.never;
         const reduced = try self.reduceNeverIntersectionsForAssignability(operand);
         if (reduced != operand) return self.keyofTypeFromOperand(reduced);
-        // A non-remapped mapped type keeps its declared key domain through
-        // optional and readonly operators, including while still generic.
-        if (self.interner.mappedPayloadOrNull(operand)) |mapped| return mapped.constraint;
+        // A mapped type keeps its declared key domain through optional and
+        // readonly operators, including while still generic.
+        if (self.interner.mappedPayloadOrNull(operand)) |mapped| return try self.mappedKeyDomain(mapped);
 
         if (self.interner.pool.flagsOf(operand).is_intersection and try self.compositeKeysAreOpen(operand, 0)) {
             return self.interner.internKeyof(operand) catch return error.OutOfMemory;
@@ -107526,6 +107662,7 @@ pub const Checker = struct {
         if (target_element == types.Primitive.none) return false;
 
         const mapped = self.interner.mappedPayload(source_t);
+        if (mapped.name_type != types.Primitive.none) return false;
         const operand = self.directKeyofOperand(mapped.constraint) orelse return false;
         const array_like = if (operand < self.interner.pool.typeCount() and
             self.interner.pool.flagsOf(operand).is_type_parameter)
@@ -108642,6 +108779,7 @@ pub const Checker = struct {
         }
         const source = self.interner.mappedPayload(source_t);
         const target = self.interner.mappedPayload(target_t);
+        if (source.name_type != types.Primitive.none or target.name_type != types.Primitive.none) return null;
         if (!self.mappedConstraintCovers(source.constraint, target.constraint)) return false;
         if (source.optional == .add and target.optional != .add) return false;
 
@@ -119674,7 +119812,7 @@ pub const Checker = struct {
         if (try self.overloadedObjectMemberValueType(obj_t, name)) |t| {
             return try self.refreshDeferredCallableReturns(t);
         }
-        if (self.typeIsMappedPayloadType(obj_t)) {
+        if (self.typeIsMappedPayloadType(obj_t) and self.interner.mappedPayload(obj_t).name_type == types.Primitive.none) {
             const mapped = self.interner.mappedPayload(obj_t);
             if (self.builtinMappedSourceType(obj_t)) |source_t| {
                 const is_homomorphic_keyof = mapped.constraint < self.interner.pool.typeCount() and
@@ -124133,6 +124271,7 @@ pub const Checker = struct {
     fn mappedArrayPrototypeMember(self: *Checker, mapped_t: TypeId, name: hir_mod.StringId) CheckError!?TypeId {
         if (!self.typeIsMappedPayloadType(mapped_t)) return null;
         const mapped = self.interner.mappedPayload(mapped_t);
+        if (mapped.name_type != types.Primitive.none) return null;
         const operand = self.directKeyofOperand(mapped.constraint) orelse return null;
         const array_like = if (operand < self.interner.pool.typeCount() and
             self.interner.pool.flagsOf(operand).is_type_parameter)
@@ -187566,6 +187705,7 @@ pub const Checker = struct {
 
     fn homomorphicMappedSourceTypeParameter(self: *Checker, mapped_t: TypeId) ?TypeId {
         const m = self.interner.mappedPayloadOrNull(mapped_t) orelse return null;
+        if (m.name_type != types.Primitive.none) return null;
         const operand = self.directKeyofOperand(m.constraint) orelse return null;
         if (!self.interner.isDirectTypeParameter(operand)) return null;
         const ia = self.indexedAccessPayloadOrNull(m.template) orelse return null;
@@ -187609,6 +187749,7 @@ pub const Checker = struct {
         const flags = self.interner.pool.flagsOf(mapped_t);
         if (!flags.is_mapped) return null;
         const m = self.interner.mappedPayload(mapped_t);
+        if (m.name_type != types.Primitive.none) return null;
         const source_tp = self.mappedTemplateObjectTypeParameter(m.template) orelse return null;
         if (!self.typeContainsKeyofOperand(m.constraint, source_tp)) return null;
         return source_tp;
@@ -191379,17 +191520,17 @@ pub const Checker = struct {
             if (source_t != source_tp) {
                 if (try self.mappedOverConstituents(mapped_t, source_tp, source_t, subs)) |result| return result;
             }
-            if (source_t == types.Primitive.any and self.typeParameterHasArrayOrTupleConstraint(source_tp)) {
+            if (m.name_type == types.Primitive.none and source_t == types.Primitive.any and self.typeParameterHasArrayOrTupleConstraint(source_tp)) {
                 const array_t = try self.instantiateMappedArrayType(m, raw_key_tp, subs);
                 return try self.finishSubstitutedTypeMetadata(mapped_t, array_t, subs);
             }
-            if (self.array_origin_types.contains(source_t) and !self.isActualTupleType(source_t)) {
+            if (m.name_type == types.Primitive.none and self.array_origin_types.contains(source_t) and !self.isActualTupleType(source_t)) {
                 const array_t = try self.instantiateMappedArrayType(m, raw_key_tp, subs);
                 if (m.readonly == .none and self.readonly_index_types.contains(source_t))
                     return try self.internReadonlyArrayType(self.interner.objectNumberIndex(array_t));
                 return array_t;
             }
-            if (m.readonly == .add and m.optional == .none and self.isActualTupleType(source_t)) {
+            if (m.name_type == types.Primitive.none and m.readonly == .add and m.optional == .none and self.isActualTupleType(source_t)) {
                 if (self.indexedAccessPayloadOrNull(m.template)) |indexed| {
                     if (indexed.object == source_tp and indexed.index == raw_key_tp) {
                         return try self.internReadonlyTupleType(source_t);
@@ -191465,6 +191606,33 @@ pub const Checker = struct {
         // inference can later bind that key parameter.
         const constraint_has_free_tp = self.containsFreeTypeParameter(constraint);
         if (constraint_has_free_tp) can_materialize = false;
+        if (!can_materialize and !constraint_has_free_tp and m.name_type != types.Primitive.none and
+            source_obj == types.Primitive.none and !self.typeHasBroadPropertyKey(constraint))
+        {
+            var key_types: std.ArrayListUnmanaged(TypeId) = .empty;
+            defer key_types.deinit(self.gpa);
+            try self.collectUnionConstituents(constraint, &key_types);
+            var key_subs = try subs.clone(self.gpa);
+            defer key_subs.deinit(self.gpa);
+            var renamed: std.ArrayListUnmanaged(types.ObjectMember) = .empty;
+            defer renamed.deinit(self.gpa);
+            for (key_types.items) |key_t| {
+                try key_subs.put(self.gpa, raw_key_tp, key_t);
+                var names: std.ArrayListUnmanaged(hir_mod.StringId) = .empty;
+                defer names.deinit(self.gpa);
+                try self.appendRemappedNames(try self.resolveRemappedName(m.name_type, &key_subs), &names);
+                const value_t = try self.substituteTypeWithFreshMemo(m.template, &key_subs);
+                for (names.items) |name| try self.appendMappedMember(&renamed, .{
+                    .name = name,
+                    .type = value_t,
+                    .is_optional = m.optional == .add,
+                    .is_readonly = m.readonly == .add,
+                    .is_method = false,
+                });
+            }
+            const result = self.interner.internObjectType(renamed.items) catch return error.OutOfMemory;
+            return try self.finishSubstitutedTypeMetadata(mapped_t, result, subs);
+        }
         if (can_materialize and source_obj < self.interner.pool.typeCount()) {
             const source_flags = self.interner.pool.flagsOf(source_obj);
             // `keyof (Fixed & T)` is not closed over Fixed's known keys.
@@ -191566,8 +191734,18 @@ pub const Checker = struct {
                     is_optional,
                     if (source_member) |member| member.is_optional else false,
                 );
-                try members.append(self.gpa, .{
-                    .name = key,
+                var names: std.ArrayListUnmanaged(hir_mod.StringId) = .empty;
+                defer names.deinit(self.gpa);
+                if (m.name_type == types.Primitive.none) {
+                    try names.append(self.gpa, key);
+                } else {
+                    var name_subs = try subs.clone(self.gpa);
+                    defer name_subs.deinit(self.gpa);
+                    try name_subs.put(self.gpa, key_tp, self.interner.internStringLiteral(key) catch return error.OutOfMemory);
+                    try self.appendRemappedNames(try self.resolveRemappedName(m.name_type, &name_subs), &names);
+                }
+                for (names.items) |name| try self.appendMappedMember(&members, .{
+                    .name = name,
                     .type = value_t,
                     .is_optional = is_optional,
                     .is_readonly = is_readonly,
@@ -191607,7 +191785,7 @@ pub const Checker = struct {
             // index domains together. Materializing the names must retain
             // the corresponding mapped index signatures as well.
             const indexes = if (constraint_has_broad_key)
-                try self.substitutedMappedIndexSignatures(constraint, template, deferred_key_tp, m.optional == .add)
+                try self.substitutedMappedIndexSignatures(constraint, template, deferred_key_tp, m, raw_key_tp, source_obj, subs)
             else
                 [_]TypeId{ types.Primitive.none, types.Primitive.none, types.Primitive.none };
             const result = self.interner.internObjectTypeWithIndexAndSymbol(
@@ -191620,7 +191798,7 @@ pub const Checker = struct {
         }
         if (constraint_has_broad_key)
         {
-            const indexes = try self.substitutedMappedIndexSignatures(constraint, template, deferred_key_tp, m.optional == .add);
+            const indexes = try self.substitutedMappedIndexSignatures(constraint, template, deferred_key_tp, m, raw_key_tp, source_obj, subs);
             const result = self.interner.internObjectTypeWithIndexAndSymbol(
                 &.{},
                 indexes[0],
@@ -191629,13 +191807,20 @@ pub const Checker = struct {
             ) catch return error.OutOfMemory;
             return try self.finishSubstitutedTypeMetadata(mapped_t, result, subs);
         }
-        const result = self.interner.internMappedWithParameter(
-            constraint,
-            template,
-            deferred_key_tp,
-            m.readonly,
-            m.optional,
-        ) catch return error.OutOfMemory;
+        const name_t = if (m.name_type == types.Primitive.none) types.Primitive.none else renamed: {
+            var name_subs = try subs.clone(self.gpa);
+            defer name_subs.deinit(self.gpa);
+            try name_subs.put(self.gpa, raw_key_tp, deferred_key_tp);
+            break :renamed try self.substituteTypeWithFreshMemo(m.name_type, &name_subs);
+        };
+        const result = self.interner.internMappedPayload(.{
+            .constraint = constraint,
+            .template = template,
+            .key_parameter = deferred_key_tp,
+            .name_type = name_t,
+            .readonly = m.readonly,
+            .optional = m.optional,
+        }) catch return error.OutOfMemory;
         if (modifier_source != types.Primitive.none) try self.mapped_modifier_sources.put(self.gpa, result, modifier_source);
         return try self.finishSubstitutedTypeMetadata(mapped_t, result, subs);
     }
@@ -191645,12 +191830,24 @@ pub const Checker = struct {
         constraint: TypeId,
         template: TypeId,
         key_parameter: TypeId,
-        include_undefined: bool,
+        mapped: types.MappedPayload,
+        raw_key_parameter: TypeId,
+        source_obj: TypeId,
+        subs: *const std.AutoHashMapUnmanaged(TypeId, TypeId),
     ) CheckError![3]TypeId {
+        const include_undefined = mapped.optional == .add;
         var indexes = [_]TypeId{ types.Primitive.none, types.Primitive.none, types.Primitive.none };
         if (self.containsFreeTypeParameter(constraint)) return indexes;
         for ([_]TypeId{ types.Primitive.string_t, types.Primitive.number_t, types.Primitive.symbol_t }, &indexes) |key_type, *index| {
             if (!self.typeContainsBroadKey(constraint, key_type)) continue;
+            if (mapped.name_type != types.Primitive.none) {
+                if (key_type == types.Primitive.number_t and source_obj != types.Primitive.none and
+                    self.interner.objectNumberIndex(source_obj) == types.Primitive.none) continue;
+                var name_subs = try subs.clone(self.gpa);
+                defer name_subs.deinit(self.gpa);
+                try name_subs.put(self.gpa, raw_key_parameter, key_type);
+                if (!self.typeContainsBroadKey(try self.resolveRemappedName(mapped.name_type, &name_subs), key_type)) continue;
+            }
             index.* = if (key_parameter == types.Primitive.none)
                 template
             else
@@ -192232,6 +192429,7 @@ pub const Checker = struct {
             } else if (flags.is_mapped) {
                 const mapped = self.interner.mappedPayload(current);
                 try pending.appendSlice(self.gpa, &.{ mapped.constraint, mapped.template, mapped.key_parameter });
+                if (mapped.name_type != types.Primitive.none) try pending.append(self.gpa, mapped.name_type);
             } else if (flags.is_template_literal) {
                 try pending.appendSlice(self.gpa, self.interner.templateLiteralTypes(current));
             } else if (flags.is_string_mapping) {
@@ -193048,7 +193246,7 @@ pub const Checker = struct {
                 return types.Primitive.never;
             }
             if (new_operand < self.interner.pool.typeCount()) {
-                if (self.interner.mappedPayloadOrNull(new_operand)) |mapped| return mapped.constraint;
+                if (self.interner.mappedPayloadOrNull(new_operand)) |mapped| return try self.mappedKeyDomain(mapped);
                 const operand_flags = self.interner.pool.flagsOf(new_operand);
                 // `keyof (Fixed & T)` and its union counterpart are open until
                 // T is substituted; collecting only today's concrete members
@@ -193430,6 +193628,7 @@ pub const Checker = struct {
             const mapped = self.interner.mappedPayload(t);
             try self.collectThisTypeParameterSubs(mapped.constraint, receiver_t, subs, visited);
             try self.collectThisTypeParameterSubs(mapped.template, receiver_t, subs, visited);
+            if (mapped.name_type != types.Primitive.none) try self.collectThisTypeParameterSubs(mapped.name_type, receiver_t, subs, visited);
             return;
         }
         if (flags.is_keyof) {
@@ -202479,7 +202678,9 @@ pub const Checker = struct {
                 return mapped_value;
             }
             const constraint_flags = self.interner.pool.flagsOf(object_constraint);
-            if (constraint_flags.is_mapped and !constraint_flags.is_union and !constraint_flags.is_intersection) {
+            if (constraint_flags.is_mapped and !constraint_flags.is_union and !constraint_flags.is_intersection and
+                self.interner.mappedPayload(object_constraint).name_type == types.Primitive.none)
+            {
                 const mapped = self.interner.mappedPayload(object_constraint);
                 return try self.projectMappedTemplateForIndex(mapped, indexed.index, depth + 1);
             }
@@ -202595,6 +202796,7 @@ pub const Checker = struct {
         }
         if (!flags.is_mapped or flags.is_union) return null;
         const mapped = self.interner.mappedPayload(constraint_t);
+        if (mapped.name_type != types.Primitive.none) return null;
         const keys_t = try self.mappedKeySource(mapped.constraint);
         if (index_t != keys_t and
             !self.symbolicKeyTypeAssignableTo(index_t, keys_t, 0) and
@@ -202615,6 +202817,7 @@ pub const Checker = struct {
         if (!object_flags.is_mapped and !object_flags.is_instantiation) return null;
         const mapped_t = try self.resolveGenericType(obj_t);
         const mapped = self.interner.mappedPayloadOrNull(mapped_t) orelse return null;
+        if (mapped.name_type != types.Primitive.none) return null;
         // `K extends keyof T` is a key of the mapped type when its constraint is.
         var key_t = idx_t;
         for (0..24) |_| {
@@ -223126,6 +223329,34 @@ pub const Checker = struct {
         return text.items;
     }
 
+    /// `{ readonly [P in K as N]?: V; }`
+    fn allocMappedTypeName(self: *Checker, mapped: types.MappedPayload) CheckError!?[]const u8 {
+        const key = self.interner.typeParameterName(mapped.key_parameter) orelse return null;
+        const keys = (try self.allocSimpleTypeName(mapped.constraint)) orelse return null;
+        const value = (try self.allocSimpleTypeName(mapped.template)) orelse return null;
+        const arena = self.diag_arena.allocator();
+        const renamed = if (mapped.name_type == types.Primitive.none)
+            ""
+        else
+            try std.fmt.allocPrint(arena, " as {s}", .{(try self.allocSimpleTypeName(mapped.name_type)) orelse return null});
+        return try std.fmt.allocPrint(arena, "{{ {s}[{s} in {s}{s}]{s}: {s}; }}", .{
+            switch (mapped.readonly) {
+                .add => "readonly ",
+                .remove => "-readonly ",
+                .none => "",
+            },
+            self.string_interner.get(key),
+            keys,
+            renamed,
+            switch (mapped.optional) {
+                .add => "?",
+                .remove => "-?",
+                .none => "",
+            },
+            value,
+        });
+    }
+
     fn allocSimpleTypeName(self: *Checker, t: TypeId) CheckError!?[]const u8 {
         // Defensive recursion cap. The evaluation guards above keep
         // types finite, but a self-referential structural shape that
@@ -223323,6 +223554,11 @@ pub const Checker = struct {
                     }
                 }
                 const flags = self.interner.pool.flagsOf(t);
+                if (self.interner.mappedPayloadOrNull(t)) |mapped| {
+                    if (self.directKeyofOperand(mapped.constraint) == null or mapped.name_type != types.Primitive.none) {
+                        if (try self.allocMappedTypeName(mapped)) |name| break :blk name;
+                    }
+                }
                 if (self.directKeyofOperand(t)) |operand| {
                     const operand_name = (try self.allocSimpleTypeName(operand)) orelse break :blk null;
                     const operand_flags = if (operand < self.interner.pool.typeCount())
@@ -229136,10 +229372,13 @@ pub const Checker = struct {
     }
 
     fn mappedTypeAcceptsPropertyName(self: *Checker, mapped_t: TypeId, key_name: hir_mod.StringId) CheckError!bool {
+        const mapped = self.interner.mappedPayload(mapped_t);
+        if (mapped.name_type != types.Primitive.none) {
+            return self.mappedConstraintAcceptsPropertyName(try self.mappedKeyDomain(mapped), key_name);
+        }
         if (self.builtinMappedSourceType(mapped_t)) |source_t| {
             if ((try self.lookupObjectMember(source_t, key_name)) != null) return true;
         }
-        const mapped = self.interner.mappedPayload(mapped_t);
         return self.mappedConstraintAcceptsPropertyName(mapped.constraint, key_name);
     }
 
@@ -330502,6 +330741,60 @@ test "checker: a generic class can return itself with other arguments" {
     const s = try newSetup(
         \\class L<T> implements Iterable<T> { v!: T; *[Symbol.iterator](): Iterator<T> { yield this.v; } map<U>(f: (v: T) => U): L<U> { return null!; } } const b = new L<number>().map(x => String(x)); b.map(s => s.trim()).v.trim(); b.v.trim();
         \\b.map(s => s.length).v.nope;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expect(s.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 2);
+}
+
+test "checker: a mapped type over a generic key keeps the key" {
+    const s = try newSetup(
+        \\declare function one<K extends string, V>(k: K, v: V): { [P in K]: V }; one("a", 1).a.toFixed(); function pick<T, K extends keyof T>(o: T, ...ks: K[]): { [P in K]: T[P] } { const r = {} as { [P in K]: T[P] }; for (const k of ks) r[k] = o[k]; return r; } pick({ a: 1, b: "x" }, "b").b.trim();
+        \\function add<T extends object, K extends string, V>(t: T, k: K, v: V): T & { [P in K]: V } { return { ...t, [k]: v } as T & { [P in K]: V }; } add({ a: 1 }, "b", "x").b.trim(); function c<K extends string, V>(m: { [P in K]: V }): { [x: string]: V } { return m; }
+        \\one("a", 1).z;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expect(s.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: renamed mapped keys survive a generic call" {
+    const s = try newSetup(
+        \\type G<T> = { [K in keyof T as `get${Capitalize<string & K>}`]: () => T[K] }; declare function g<T>(t: T): G<T>; const a = g({ name: "x", age: 1 }); a.getName().trim(); a.getAge().toFixed(); class C<T> { g!: G<T>; } declare const c: C<{ id: number }>; c.g.getId().toFixed();
+        \\type By<T, V> = { [K in keyof T as T[K] extends V ? K : never]: T[K] }; declare function by<T>(t: T): By<T, string>; by({ a: 1, b: "x" }).b.trim(); type Two<T> = { [K in keyof T as K | `on${Capitalize<K & string>}`]: T[K] }; declare const t: Two<{ x: 1 }>; t.x.toFixed(); t.onX.toFixed();
+        \\by({ a: 1, b: "x" }).a;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expect(s.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: a mapped type can name its properties after any type" {
+    const s = try newSetup(
+        \\type On<T extends { type: string }> = { [E in T as E["type"]]: (e: E) => void }; type Evs = { type: "a"; n: number } | { type: "b"; s: string }; const h: On<Evs> = { a: e => e.n.toFixed(), b: e => e.s.trim() }; declare function on<T extends { type: string }>(t: T[]): On<T>; declare const l: Evs[]; on(l).b({ type: "b", s: "x" });
+        \\h.c;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expect(s.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 2);
+}
+
+test "checker: an as clause can drop an index signature" {
+    const s = try newSetup(
+        \\type Known<T> = { [K in keyof T as string extends K ? never : K]: T[K] }; declare const k: Known<{ [k: string]: number; a: 1 }>; k.a.toFixed(); declare function kn<T>(t: T): Known<T>; declare const s: { [k: string]: number; a: 1 }; kn(s).a.toFixed();
+        \\k.b;
     );
     defer destroySetup(s);
     s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });

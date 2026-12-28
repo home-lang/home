@@ -141,6 +141,7 @@ const SourceGraph = struct {
                 const p = try self.payload(.mapped_payloads, id);
                 try output.appendSlice(allocator, &.{ p.constraint, p.template });
                 if (p.key_parameter != types.Primitive.none) try output.append(allocator, p.key_parameter);
+                if (p.name_type != types.Primitive.none) try output.append(allocator, p.name_type);
             },
             .indexed_access_payloads => {
                 const p = try self.payload(.indexed_access_payloads, id);
@@ -379,16 +380,20 @@ const Builder = struct {
             },
             .mapped_payloads => blk: {
                 const p = try self.payload(.mapped_payloads, id);
-                break :blk try target.internMappedWithParameter(
-                    try self.typeId(p.constraint),
-                    try self.typeId(p.template),
-                    if (p.key_parameter == types.Primitive.none)
+                break :blk try target.internMappedPayload(.{
+                    .constraint = try self.typeId(p.constraint),
+                    .template = try self.typeId(p.template),
+                    .key_parameter = if (p.key_parameter == types.Primitive.none)
                         types.Primitive.none
                     else
                         try self.typeId(p.key_parameter),
-                    p.readonly,
-                    p.optional,
-                );
+                    .name_type = if (p.name_type == types.Primitive.none)
+                        types.Primitive.none
+                    else
+                        try self.typeId(p.name_type),
+                    .readonly = p.readonly,
+                    .optional = p.optional,
+                });
             },
             .indexed_access_payloads => blk: {
                 const p = try self.payload(.indexed_access_payloads, id);

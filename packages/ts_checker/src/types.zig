@@ -224,6 +224,9 @@ pub const MappedPayload = struct {
     /// lets property projection specialize arbitrary nested templates, not
     /// only templates shaped as a direct indexed access.
     key_parameter: TypeId = Primitive.none,
+    /// The `as` clause, in terms of `key_parameter`: the property names each
+    /// key becomes.
+    name_type: TypeId = Primitive.none,
     /// `+/- readonly` modifiers.
     readonly: ModifierState,
     /// `+/- ?` modifiers.
