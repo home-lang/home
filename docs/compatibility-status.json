@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-28 10:15 UTC",
-  "git_sha": "d0c1a71d7",
+  "generated_at": "2026-12-28 10:26 UTC",
+  "git_sha": "390920eea",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1265,12 +1265,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 150,
+      "passed": 151,
       "skipped": 16,
-      "failed": 99,
-      "pass_rate_pct": 60.24,
-      "coverage_pct": 56.6,
-      "elapsed_sec": 77.7,
+      "failed": 98,
+      "pass_rate_pct": 60.64,
+      "coverage_pct": 56.98,
+      "elapsed_sec": 78.5,
       "categories": {
         "(root)": {
           "passed": 14,
@@ -1361,12 +1361,12 @@
           "coverage_pct": 52.4
         },
         "http": {
-          "passed": 8,
+          "passed": 9,
           "skipped": 1,
-          "failed": 13,
+          "failed": 12,
           "total": 22,
-          "pass_rate_pct": 38.1,
-          "coverage_pct": 36.4
+          "pass_rate_pct": 42.9,
+          "coverage_pct": 40.9
         },
         "http2": {
           "passed": 1,
@@ -1556,7 +1556,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 36
+          "count": 37
         },
         {
           "error": "Uncaught uncaughtException: Error: Test runner did not settle before exit",
@@ -1579,15 +1579,11 @@
           "count": 2
         },
         {
-          "error": "Uncaught unhandledRejection: RangeError: Readable byte streams are not implemented",
-          "count": 1
-        },
-        {
           "error": "Error: Expected 57.25 < 40",
           "count": 1
         },
         {
-          "error": "Error: Expected function to throw",
+          "error": "TypeError: Object not disposable",
           "count": 1
         },
         {
@@ -1595,7 +1591,11 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 59832729 >= 60828876",
+          "error": "Error: Expected function to throw",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected 59970355 >= 60914073",
           "count": 1
         },
         {
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2639,
+      "passed": 2645,
       "skipped": 96,
-      "failed": 83,
-      "pass_rate_pct": 96.95,
-      "coverage_pct": 93.65,
-      "elapsed_sec": 263.7,
+      "failed": 77,
+      "pass_rate_pct": 97.17,
+      "coverage_pct": 93.86,
+      "elapsed_sec": 263.2,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -1673,12 +1673,12 @@
           "coverage_pct": 93.3
         },
         "async_hooks": {
-          "passed": 17,
+          "passed": 18,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 18,
-          "pass_rate_pct": 94.4,
-          "coverage_pct": 94.4
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "atomics": {
           "passed": 1,
@@ -1817,12 +1817,12 @@
           "coverage_pct": 0.0
         },
         "crypto": {
-          "passed": 99,
+          "passed": 100,
           "skipped": 1,
-          "failed": 7,
+          "failed": 6,
           "total": 107,
-          "pass_rate_pct": 93.4,
-          "coverage_pct": 92.5
+          "pass_rate_pct": 94.3,
+          "coverage_pct": 93.5
         },
         "datetime": {
           "passed": 1,
@@ -1865,12 +1865,12 @@
           "coverage_pct": 100.0
         },
         "dgram": {
-          "passed": 63,
+          "passed": 64,
           "skipped": 1,
-          "failed": 2,
+          "failed": 1,
           "total": 66,
-          "pass_rate_pct": 96.9,
-          "coverage_pct": 95.5
+          "pass_rate_pct": 98.5,
+          "coverage_pct": 97.0
         },
         "diagnostics_channel": {
           "passed": 35,
@@ -2049,12 +2049,12 @@
           "coverage_pct": 98.2
         },
         "https": {
-          "passed": 58,
+          "passed": 59,
           "skipped": 2,
-          "failed": 2,
+          "failed": 1,
           "total": 62,
-          "pass_rate_pct": 96.7,
-          "coverage_pct": 93.5
+          "pass_rate_pct": 98.3,
+          "coverage_pct": 95.2
         },
         "icu": {
           "passed": 2,
@@ -2489,12 +2489,12 @@
           "coverage_pct": 96.4
         },
         "tls": {
-          "passed": 133,
+          "passed": 134,
           "skipped": 13,
-          "failed": 5,
+          "failed": 4,
           "total": 151,
-          "pass_rate_pct": 96.4,
-          "coverage_pct": 88.1
+          "pass_rate_pct": 97.1,
+          "coverage_pct": 88.7
         },
         "tty": {
           "passed": 3,
@@ -2601,12 +2601,12 @@
           "coverage_pct": 0.0
         },
         "worker_threads": {
-          "passed": 52,
+          "passed": 53,
           "skipped": 0,
-          "failed": 3,
+          "failed": 2,
           "total": 55,
-          "pass_rate_pct": 94.5,
-          "coverage_pct": 94.5
+          "pass_rate_pct": 96.4,
+          "coverage_pct": 96.4
         },
         "zlib": {
           "passed": 56,
@@ -2620,15 +2620,15 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 34
+          "count": 32
         },
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
-          "count": 15
+          "count": 16
         },
         {
           "error": "AssertionError: Thrown error did not match expected specification",
-          "count": 5
+          "count": 4
         },
         {
           "error": "at AssertionError (<anonymous>:<line>)",
@@ -2637,14 +2637,6 @@
         {
           "error": "Uncaught uncaughtException: Error: error:1E08010C:DECODER routines::unsupported",
           "count": 2
-        },
-        {
-          "error": "Uncaught uncaughtException: Error: Client network socket disconnected before secure TLS connection was established",
-          "count": 2
-        },
-        {
-          "error": "Error: This error originated either by throwing inside of an async function without a catch block, or by rejecting a pro",
-          "count": 1
         },
         {
           "error": "'RangeError: Invalid string length'",
@@ -2656,10 +2648,6 @@
         },
         {
           "error": "TypeError: The \"val\" argument must be of type boolean. Received type number (1)",
-          "count": 1
-        },
-        {
-          "error": "Uncaught uncaughtException: RangeError: evaluation step budget exceeded",
           "count": 1
         },
         {
@@ -2675,19 +2663,15 @@
           "count": 1
         },
         {
-          "error": "home-tool (zig-js): Error: Expected values to be strictly equal:",
-          "count": 1
-        },
-        {
           "error": "PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-https-server-connections-checking-leak.js (",
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect ECONNRESET 127.0.0.1:36701",
+          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:43551",
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect ECONNRESET 127.0.0.1:43887",
+          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:42357",
           "count": 1
         },
         {
@@ -2696,6 +2680,22 @@
         },
         {
           "error": "PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-stream-readable-emit-readable-short-stream.",
+          "count": 1
+        },
+        {
+          "error": "PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-stream-readable-reading-readingMore.js (0 p",
+          "count": 1
+        },
+        {
+          "error": "PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-stream2-writable.js (0 pass, 0 skip, 0 todo",
+          "count": 1
+        },
+        {
+          "error": "Uncaught uncaughtException: Error: Client network socket disconnected before secure TLS connection was established",
+          "count": 1
+        },
+        {
+          "error": "TypeError: The \"key\" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, DataView, KeyObj",
           "count": 1
         }
       ],
@@ -2710,7 +2710,7 @@
       "failed": 3,
       "pass_rate_pct": 92.11,
       "coverage_pct": 70.0,
-      "elapsed_sec": 41.6,
+      "elapsed_sec": 41.7,
       "categories": {
         "buffer": {
           "passed": 0,
@@ -2855,7 +2855,7 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:37521",
+          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:38151",
           "count": 1
         },
         {
