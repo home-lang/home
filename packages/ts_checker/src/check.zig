@@ -12030,12 +12030,19 @@ pub const Checker = struct {
             try param_ids.append(self.gpa, tp_id);
         }
         const owned_params = param_ids.toOwnedSlice(self.gpa) catch return error.OutOfMemory;
-        try self.generic_aliases.put(self.gpa, id.name, .{
+        var owns_params = true;
+        errdefer if (owns_params) self.gpa.free(owned_params);
+        if (try self.generic_aliases.fetchPut(self.gpa, id.name, .{
             .params = owned_params,
             .body = types.Primitive.unknown,
             .is_type_alias = true,
             .body_node = ta.aliased,
-        });
+        })) |old| {
+            owns_params = false;
+            self.gpa.free(old.value.params);
+        } else {
+            owns_params = false;
+        }
         try self.putTypeName(id.name, types.Primitive.unknown);
     }
 
@@ -61083,7 +61090,13 @@ pub const Checker = struct {
         const source_root_brand = self.jsxNestedElementBrand(source, 0);
         const target_root_brand = self.jsxNestedElementBrand(target, 0);
         if (source_root_brand == null or target_root_brand == null or source_root_brand.? != target_root_brand.?) return false;
-        for (self.interner.objectMembers(target)) |target_member| {
+        const raw_target_members = self.interner.objectMembers(target);
+        var tm_local: [16]types.ObjectMember = undefined;
+        const tm_alloc = if (raw_target_members.len > tm_local.len) try self.gpa.alloc(types.ObjectMember, raw_target_members.len) else null;
+        defer if (tm_alloc) |owned| self.gpa.free(owned);
+        const target_members = tm_alloc orelse tm_local[0..raw_target_members.len];
+        @memcpy(target_members, raw_target_members);
+        for (target_members) |target_member| {
             const source_member = self.interner.objectMemberInfo(source, target_member.name) orelse {
                 if (target_member.is_optional) continue;
                 return false;
@@ -74917,14 +74930,18 @@ pub const Checker = struct {
                     });
                 } else {
                     const owned_params = try self.gpa.dupe(TypeId, param_ids.items);
-                    if (self.generic_aliases.get(id.name)) |old| {
-                        self.gpa.free(old.params);
-                    }
-                    try self.generic_aliases.put(self.gpa, id.name, .{
+                    var owns_params = true;
+                    errdefer if (owns_params) self.gpa.free(owned_params);
+                    if (try self.generic_aliases.fetchPut(self.gpa, id.name, .{
                         .params = owned_params,
                         .body = final_t,
                         .body_node = hir_mod.none_node_id,
-                    });
+                    })) |old| {
+                        owns_params = false;
+                        self.gpa.free(old.value.params);
+                    } else {
+                        owns_params = false;
+                    }
                 }
                 const merged_info = self.generic_aliases.get(id.name).?;
                 try self.recordGenericInterfaceDecl(node, merged_info.params, final_t);
@@ -78986,8 +79003,9 @@ pub const Checker = struct {
             }
         }
         if (!changed and std.meta.eql(readonly_domains, original_domains)) {
-            try self.generic_interface_refresh_cache.put(self.gpa, refresh_key, instantiated_t);
-            owns_refresh_key = false;
+            const gop = try self.generic_interface_refresh_cache.getOrPut(self.gpa, refresh_key);
+            if (!gop.found_existing) owns_refresh_key = false;
+            gop.value_ptr.* = instantiated_t;
             return null;
         }
         const refreshed = self.interner.internObjectTypeWithIndexAndSymbol(
@@ -78998,8 +79016,9 @@ pub const Checker = struct {
         ) catch return error.OutOfMemory;
         if (readonly_domains.any()) try self.readonly_index_types.put(self.gpa, refreshed, readonly_domains);
         try self.copyMemberPredicatesFromReceiver(refreshed, instantiated_t);
-        try self.generic_interface_refresh_cache.put(self.gpa, refresh_key, refreshed);
-        owns_refresh_key = false;
+        const gop = try self.generic_interface_refresh_cache.getOrPut(self.gpa, refresh_key);
+        if (!gop.found_existing) owns_refresh_key = false;
+        gop.value_ptr.* = refreshed;
         return refreshed;
     }
 
@@ -81906,20 +81925,24 @@ pub const Checker = struct {
             }
         }
         self.alias_variance_revision +%= 1;
-        const owned_params = param_ids.toOwnedSlice(self.gpa) catch return error.OutOfMemory;
         if (ta.name != hir_mod.none_node_id and self.hir.kindOf(ta.name) == .identifier) {
             const id = hir_mod.identifierOf(self.hir, ta.name);
+            const owned_params = param_ids.toOwnedSlice(self.gpa) catch return error.OutOfMemory;
+            var owns_params = true;
+            errdefer if (owns_params) self.gpa.free(owned_params);
             // Free any params slice from a placeholder entry put down by
-            // `preRegisterTypeAlias` before overwriting with the real body.
-            if (self.generic_aliases.get(id.name)) |old| {
-                self.gpa.free(old.params);
-            }
-            try self.generic_aliases.put(self.gpa, id.name, .{
+            // `preRegisterTypeAlias` only after the replacement succeeds.
+            if (try self.generic_aliases.fetchPut(self.gpa, id.name, .{
                 .params = owned_params,
                 .body = body_t,
                 .is_type_alias = true,
                 .body_node = ta.aliased,
-            });
+            })) |old| {
+                owns_params = false;
+                self.gpa.free(old.value.params);
+            } else {
+                owns_params = false;
+            }
             // Also expose the un-instantiated body via `type_names`
             // so a bare `Alias` (no type-args) resolves ÃÂ¢ÃÂÃÂ TS treats
             // it as `Alias<unknown, ÃÂ¢ÃÂÃÂ¦>`.
@@ -92881,7 +92904,15 @@ pub const Checker = struct {
             try self.tuple_trailing_variadic_types.put(self.gpa, tuple_t, trailing_variadic_t);
         }
         if (has_symbolic_variadic) {
-            try self.symbolic_tuple_layouts.put(self.gpa, tuple_t, try symbolic_layout.toOwnedSlice(self.gpa));
+            const owned_layout = try symbolic_layout.toOwnedSlice(self.gpa);
+            var owns_layout = true;
+            errdefer if (owns_layout) self.gpa.free(owned_layout);
+            if (try self.symbolic_tuple_layouts.fetchPut(self.gpa, tuple_t, owned_layout)) |old| {
+                owns_layout = false;
+                self.gpa.free(old.value);
+            } else {
+                owns_layout = false;
+            }
         }
         if (readonly and elem_union != types.Primitive.none) try self.readonly_index_types.put(self.gpa, tuple_t, .{});
         return tuple_t;
@@ -101310,7 +101341,13 @@ pub const Checker = struct {
         if (flags.is_union) {
             var vals: std.ArrayListUnmanaged(TypeId) = .empty;
             defer vals.deinit(self.gpa);
-            for (self.interner.unionMembers(source_t)) |member| {
+            const raw_members = self.interner.unionMembers(source_t);
+            var members_local: [16]TypeId = undefined;
+            const members_alloc = if (raw_members.len > members_local.len) self.gpa.alloc(TypeId, raw_members.len) catch return null else null;
+            defer if (members_alloc) |owned| self.gpa.free(owned);
+            const members = members_alloc orelse members_local[0..raw_members.len];
+            @memcpy(members, raw_members);
+            for (members) |member| {
                 if (self.objectPropertyTypeByNameWalk(member, key_name, visited, visited_len, depth + 1)) |t| {
                     vals.append(self.gpa, t) catch return null;
                 }
@@ -101326,7 +101363,13 @@ pub const Checker = struct {
             var vals: std.ArrayListUnmanaged(TypeId) = .empty;
             defer vals.deinit(self.gpa);
             var saw_unknown = false;
-            for (self.interner.intersectionMembers(source_t)) |member| {
+            const raw_members = self.interner.intersectionMembers(source_t);
+            var members_local: [16]TypeId = undefined;
+            const members_alloc = if (raw_members.len > members_local.len) self.gpa.alloc(TypeId, raw_members.len) catch return null else null;
+            defer if (members_alloc) |owned| self.gpa.free(owned);
+            const members = members_alloc orelse members_local[0..raw_members.len];
+            @memcpy(members, raw_members);
+            for (members) |member| {
                 if (self.objectPropertyTypeByNameWalk(member, key_name, visited, visited_len, depth + 1)) |t| {
                     if (t == types.Primitive.unknown) {
                         saw_unknown = true;
@@ -107078,14 +107121,26 @@ pub const Checker = struct {
         if (source_t >= self.interner.pool.typeCount() or target_t >= self.interner.pool.typeCount()) return null;
         const source_flags = self.interner.pool.flagsOf(source_t);
         if (source_flags.is_union) {
-            for (self.interner.unionMembers(source_t)) |member| {
+            const raw_members = self.interner.unionMembers(source_t);
+            var members_local: [16]TypeId = undefined;
+            const members_alloc = if (raw_members.len > members_local.len) try self.gpa.alloc(TypeId, raw_members.len) else null;
+            defer if (members_alloc) |owned| self.gpa.free(owned);
+            const members = members_alloc orelse members_local[0..raw_members.len];
+            @memcpy(members, raw_members);
+            for (members) |member| {
                 const member_result = try self.objectSourceAssignableToUpperObjectTarget(member, target_t);
                 if (!(member_result orelse (self.engine.isAssignableTo(member, target_t) catch false))) return false;
             }
             return true;
         }
         if (!source_flags.is_object_type or source_flags.is_intersection) return null;
-        for (self.interner.objectMembers(target_t)) |target_member| {
+        const raw_target_members = self.interner.objectMembers(target_t);
+        var tm_local: [16]types.ObjectMember = undefined;
+        const tm_alloc = if (raw_target_members.len > tm_local.len) try self.gpa.alloc(types.ObjectMember, raw_target_members.len) else null;
+        defer if (tm_alloc) |owned| self.gpa.free(owned);
+        const target_members = tm_alloc orelse tm_local[0..raw_target_members.len];
+        @memcpy(target_members, raw_target_members);
+        for (target_members) |target_member| {
             const source_member = self.interner.objectMemberInfo(source_t, target_member.name) orelse continue;
             if (!(self.engine.isAssignableTo(source_member.type, target_member.type) catch false)) return false;
         }
@@ -150912,7 +150967,13 @@ pub const Checker = struct {
         defer explicit_this_types.deinit(self.gpa);
 
         if (callee_t < self.interner.pool.typeCount() and self.interner.pool.flagsOf(callee_t).is_union) {
-            for (self.interner.unionMembers(callee_t)) |member| {
+            const raw_members = self.interner.unionMembers(callee_t);
+            var members_local: [16]TypeId = undefined;
+            const members_alloc = if (raw_members.len > members_local.len) try self.gpa.alloc(TypeId, raw_members.len) else null;
+            defer if (members_alloc) |owned| self.gpa.free(owned);
+            const members = members_alloc orelse members_local[0..raw_members.len];
+            @memcpy(members, raw_members);
+            for (members) |member| {
                 var branch_this_types: std.ArrayListUnmanaged(TypeId) = .empty;
                 defer branch_this_types.deinit(self.gpa);
                 try self.collectBranchBareCallThisRequirements(call_node, member, args, arg_types, &branch_this_types);
@@ -182622,6 +182683,7 @@ pub const Checker = struct {
             for (self.interner.unionMembers(t)) |member| {
                 if (self.typeMaybeStringLike(member)) return true;
             }
+            return false;
         }
         if (f.is_intersection) {
             for (self.interner.intersectionMembers(t)) |member| {
@@ -187391,7 +187453,9 @@ pub const Checker = struct {
         }
         if (!self.symbolic_tuple_layouts.contains(tuple)) {
             if (self.symbolic_tuple_layouts.get(source)) |layout| {
-                try self.symbolic_tuple_layouts.put(self.gpa, tuple, try self.gpa.dupe(SymbolicTupleSegment, layout));
+                const duped_layout = try self.gpa.dupe(SymbolicTupleSegment, layout);
+                errdefer self.gpa.free(duped_layout);
+                try self.symbolic_tuple_layouts.put(self.gpa, tuple, duped_layout);
             }
         }
         return tuple;
@@ -221810,8 +221874,6 @@ pub const Checker = struct {
         const flags = self.interner.pool.flagsOf(t);
         if (!flags.is_template_literal or flags.is_union or flags.is_intersection) return null;
         if (self.interner.pool.payloadOf(t) >= self.interner.pool.template_literal_payloads.items.len) return null;
-        const texts = self.interner.templateLiteralTexts(t);
-        const part_types = self.interner.templateLiteralTypes(t);
         if (!self.containsFreeTypeParameter(t)) {
             var finite: std.ArrayListUnmanaged(hir_mod.StringId) = .empty;
             defer finite.deinit(self.gpa);
@@ -221835,6 +221897,20 @@ pub const Checker = struct {
         if (!self.containsFreeTypeParameter(t)) {
             if (try self.allocTemplateLiteralPatternAlternativesName(t)) |display| return display;
         }
+        const raw_texts = self.interner.templateLiteralTexts(t);
+        var texts_local: [16]hir_mod.StringId = undefined;
+        const texts_alloc = if (raw_texts.len > texts_local.len) try self.gpa.alloc(hir_mod.StringId, raw_texts.len) else null;
+        defer if (texts_alloc) |owned| self.gpa.free(owned);
+        const texts = texts_alloc orelse texts_local[0..raw_texts.len];
+        @memcpy(texts, raw_texts);
+
+        const raw_part_types = self.interner.templateLiteralTypes(t);
+        var parts_local: [16]TypeId = undefined;
+        const parts_alloc = if (raw_part_types.len > parts_local.len) try self.gpa.alloc(TypeId, raw_part_types.len) else null;
+        defer if (parts_alloc) |owned| self.gpa.free(owned);
+        const part_types = parts_alloc orelse parts_local[0..raw_part_types.len];
+        @memcpy(part_types, raw_part_types);
+
         var tl_buf: std.ArrayListUnmanaged(u8) = .empty;
         const arena_tl = self.diag_arena.allocator();
         try tl_buf.append(arena_tl, '`');
@@ -228034,7 +228110,7 @@ pub const Checker = struct {
     fn stringLiteralPropertySourceText(self: *Checker, key_node: NodeId) ?[]const u8 {
         const src = self.source orelse return null;
         const span = self.hir.spanOf(key_node);
-        if (span.start == 0 or span.end >= src.len) return null;
+        if (span.start == 0 or span.end <= span.start or span.end >= src.len) return null;
         const first = src[span.start];
         if ((first == '\'' or first == '"') and src[span.end - 1] == first) {
             return src[span.start..span.end];
@@ -264152,7 +264228,7 @@ test "checker: named objects satisfy compatible generic string index constraints
     );
     defer destroySetup(s);
     try s.checker.checkSourceFile(s.root);
-    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.argument_type_mismatch));
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.type_not_assignable));
 }
 
 test "checker: finite objects satisfy compatible generic string index constraints" {
@@ -306240,7 +306316,8 @@ test "checker: unrelated generic U does not change readonly flatMap inference" {
     try T.expect(s.checker.lookupNarrow(u_name) == null);
     const alias = hir_mod.typeAliasOf(&s.hir, hir_mod.blockStmts(&s.hir, s.root)[0]);
     const alias_param = s.hir.typeOf(s.hir.childSlice(alias.type_params_start, alias.type_params_len)[0]);
-    const proto = s.checker.lib_cache.readonly_array_proto_by_elem.get(.{ .elem = types.Primitive.number_t, .flat_elem = types.Primitive.number_t }) orelse return error.MissingArrayPrototype;
+    const concat_item = s.checker.lib_cache.concat_item_by_elem.get(types.Primitive.number_t) orelse return error.MissingArrayPrototype;
+    const proto = s.checker.lib_cache.readonly_array_proto_by_elem.get(.{ .elem = types.Primitive.number_t, .flat_elem = types.Primitive.number_t, .concat_item = concat_item }) orelse return error.MissingArrayPrototype;
     const flat_map_sig = s.ti.objectMember(proto, try s.sint.intern("flatMap")) orelse return error.MissingFlatMap;
     const callback_sig = s.ti.signatureParams(flat_map_sig)[0];
     const callback_return = s.ti.signatureReturn(callback_sig) orelse return error.MissingCallbackReturn;
