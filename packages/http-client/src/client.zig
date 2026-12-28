@@ -418,26 +418,9 @@ pub const Client = struct {
             try raw_request.appendSlice(request.allocator, body);
         }
 
-        // For now, return a mock response
-        // Real implementation would:
-        // 1. Resolve DNS
-        // 2. Create TCP connection
-        // 3. Optionally wrap in TLS for HTTPS
-        // 4. Send request
-        // 5. Read and parse response
-
-        // Allocate fields in order so we can clean up partial success.
-        const status_text = try request.allocator.dupe(u8, "OK");
-        errdefer request.allocator.free(status_text);
-        const body = try request.allocator.dupe(u8, "");
-        errdefer request.allocator.free(body);
-        return Response{
-            .allocator = request.allocator,
-            .status_code = 200,
-            .status_text = status_text,
-            .headers = Headers.init(request.allocator),
-            .body = body,
-        };
+        // Real TCP/TLS transport is not yet wired up here; fail explicitly
+        // rather than fabricating a synthetic HTTP 200 OK response.
+        return error.NotImplemented;
     }
 
     // Convenience methods
@@ -714,8 +697,5 @@ test "client convenience methods" {
     var client = Client.init(allocator);
     defer client.deinit();
 
-    var resp = try client.get("http://example.com/api/test");
-    defer resp.deinit();
-
-    try std.testing.expect(resp.isSuccess());
+    try std.testing.expectError(error.NotImplemented, client.get("http://example.com/api/test"));
 }

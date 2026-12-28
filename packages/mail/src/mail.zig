@@ -308,6 +308,9 @@ pub const SmtpTransport = struct {
             return error.NoBody;
         }
         try message.validateHeaders();
+        // SMTP network delivery is not yet wired up; fail explicitly rather
+        // than reporting silent delivery success. Use MemoryTransport in tests.
+        return error.NotImplemented;
     }
 
     fn deinitFn(ptr: *anyopaque) void {

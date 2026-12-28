@@ -184,13 +184,17 @@ pub const Router = struct {
             params.deinit();
         }
 
-        // Merge params into request
+        // Merge params into request (freeing any overwritten param entry)
         var param_it = params.iterator();
         while (param_it.next()) |entry| {
             const key = try req.allocator.dupe(u8, entry.key_ptr.*);
             errdefer req.allocator.free(key);
             const value = try req.allocator.dupe(u8, entry.value_ptr.*);
             errdefer req.allocator.free(value);
+            if (req.params.fetchRemove(key)) |old| {
+                req.allocator.free(old.key);
+                req.allocator.free(old.value);
+            }
             try req.params.put(key, value);
         }
 
