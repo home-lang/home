@@ -195933,6 +195933,15 @@ pub const Checker = struct {
         );
     }
 
+    /// The keys themselves where TypeScript does not say `keyof X`: that text
+    /// stands for a union of keys, and only while `X` has a name.
+    fn unnamedKeysDiagnosticName(self: *Checker, object_t: TypeId) CheckError!?[]const u8 {
+        const keys_t = try self.keyofTypeFromOperand(object_t);
+        const is_union = keys_t < self.interner.pool.typeCount() and self.interner.pool.flagsOf(keys_t).is_union;
+        if (is_union and self.knownTypeDisplayName(object_t) != null) return null;
+        return (try self.literalDiagnosticName(keys_t)) orelse try self.literalUnionDiagnosticName(keys_t);
+    }
+
     fn formatGenericKeyofConstraintArgumentNotAssignable(
         self: *Checker,
         raw_constraint: TypeId,
@@ -195966,6 +195975,8 @@ pub const Checker = struct {
             (try self.allocAssignmentDiagnosticTypeName(object_t)) orelse
             (try self.allocSimpleTypeName(object_t)) orelse
             return null;
+        const target_text = (if (object_annotation_name == null) try self.unnamedKeysDiagnosticName(object_t) else null) orelse
+            try std.fmt.allocPrint(self.diag_arena.allocator(), "keyof {s}", .{object_name});
         const literal_arg_t = self.literalizeForAsConst(arg_node, arg_t) catch arg_t;
         const arg_name = (try self.expressionLiteralUnionDiagnosticNameInSourceOrder(arg_node)) orelse
             (try self.literalDiagnosticName(literal_arg_t)) orelse
@@ -195974,8 +195985,8 @@ pub const Checker = struct {
             return null;
         return try std.fmt.allocPrint(
             self.diag_arena.allocator(),
-            "Argument of type '{s}' is not assignable to parameter of type 'keyof {s}'.",
-            .{ arg_name, object_name },
+            "Argument of type '{s}' is not assignable to parameter of type '{s}'.",
+            .{ arg_name, target_text },
         );
     }
 
@@ -197042,9 +197053,12 @@ pub const Checker = struct {
             break;
         }
         if (object_t == types.Primitive.none) return null;
+        const keys_text = try self.unnamedKeysDiagnosticName(object_t);
         const object_name = (try self.allocAssignmentDiagnosticTypeName(object_t)) orelse
             (try self.allocSimpleTypeName(object_t)) orelse
             return null;
+        const target_text = keys_text orelse
+            try std.fmt.allocPrint(self.diag_arena.allocator(), "keyof {s}", .{object_name});
         const literal_arg_t = self.literalizeForAsConst(args[arg_index], arg_types[arg_index]) catch arg_types[arg_index];
         const arg_name = (try self.literalDiagnosticName(literal_arg_t)) orelse
             (try self.literalUnionDiagnosticName(literal_arg_t)) orelse
@@ -197052,8 +197066,8 @@ pub const Checker = struct {
             return null;
         return try std.fmt.allocPrint(
             self.diag_arena.allocator(),
-            "Argument of type '{s}' is not assignable to parameter of type 'keyof {s}'.",
-            .{ arg_name, object_name },
+            "Argument of type '{s}' is not assignable to parameter of type '{s}'.",
+            .{ arg_name, target_text },
         );
     }
 
@@ -329750,4 +329764,18 @@ test "checker: values read with a generic key can be compared" {
     try T.expect(s.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.operator_cannot_be_applied, s.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: unnamed keys are listed instead of keyof" {
+    const s = try newSetup(
+        \\declare function pick<T, K extends keyof T>(t: T, k: K): T[K]; pick({ n: 1 }, "n").toFixed();
+        \\pick({ n: 1 }, "z");
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expect(s.checker.diagnostics.items.len > 0);
+    try T.expectEqualStrings("Argument of type '\"z\"' is not assignable to parameter of type '\"n\"'.", s.checker.diagnostics.items[0].message);
+    try T.expectEqual(TsCodes.argument_type_mismatch, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 2);
 }
