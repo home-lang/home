@@ -20028,6 +20028,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           let f = options.family;
           if (f === 'IPv4') f = 4;
           else if (f === 'IPv6') f = 6;
+          if (typeof f !== 'number') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.family" property must be of type number or string ('IPv4' | 'IPv6').`, TypeError);
+          }
           if (f !== 0 && f !== 4 && f !== 6) {
             throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'options.family' must be one of: 0, 4, 6. Received ${String(options.family)}`, TypeError);
           }
@@ -20192,12 +20195,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
     function validatePort(port) {
       if (typeof port === 'string' && /^\d+$/.test(port)) port = Number(port);
-      if (typeof port !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "port" argument must be of type number.', TypeError);
-      if (!Number.isInteger(port) || port < 0 || port > 65535) throw nodeErr('ERR_SOCKET_BAD_PORT', `Port should be >= 0 and < 65536. Received ${port}.`, RangeError);
+      if (typeof port !== 'number' || !Number.isInteger(port) || port < 0 || port > 65535) {
+        throw nodeErr('ERR_SOCKET_BAD_PORT', `Port should be >= 0 and < 65536. Received ${typeof port === 'symbol' ? String(port) : port}.`, RangeError);
+      }
       return port;
     }
 
-    dnsPromises.lookupService = async function lookupService(address, port) {
+    dnsPromises.lookupService = function lookupService(address, port) {
+      if (arguments.length < 2) {
+        throw nodeErr('ERR_MISSING_ARGS', 'The "address" and "port" arguments must be specified', TypeError);
+      }
       if (typeof address !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "address" argument must be of type string.', TypeError);
       if (builtins.net && typeof builtins.net.isIP === 'function' && !builtins.net.isIP(address)) {
         throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'address' is invalid. Received '${address}'`, TypeError);
@@ -20206,10 +20213,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const target = (globalThis.Bun && globalThis.Bun.dns && typeof globalThis.Bun.dns.lookupService === 'function')
         ? globalThis.Bun.dns.lookupService
         : bunDns.lookupService;
-      return await target(address, p);
+      return Promise.resolve(target(address, p));
     };
 
     dnsMod.lookupService = function lookupService(address, port, cb) {
+      if (arguments.length < 3) {
+        throw nodeErr('ERR_MISSING_ARGS', 'The "address", "port", and "callback" arguments must be specified', TypeError);
+      }
       if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
       if (typeof address !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "address" argument must be of type string.', TypeError);
       if (builtins.net && typeof builtins.net.isIP === 'function' && !builtins.net.isIP(address)) {

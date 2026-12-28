@@ -4832,7 +4832,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     const alg = algorithm.toLowerCase();
     const spec = CIPHER_SPECS[alg];
     if (!spec) {
-      const e = new Error(`Unknown cipher: ${algorithm}`);
+      const e = new Error('Unknown cipher');
       e.code = 'ERR_CRYPTO_UNKNOWN_CIPHER';
       throw e;
     }
@@ -4841,6 +4841,11 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     if (keyBuf.byteLength !== spec.keyLen) {
       const e = new RangeError(`Invalid key length: expected ${spec.keyLen}, got ${keyBuf.byteLength}`);
       e.code = 'ERR_CRYPTO_INVALID_KEYLEN';
+      throw e;
+    }
+    if (iv === null && spec.ivLen !== 0) {
+      const e = new RangeError('Invalid initialization vector');
+      e.code = 'ERR_CRYPTO_INVALID_IV';
       throw e;
     }
     const ivBuf = (spec.ivLen === 0 && (iv === null || iv === ''))
@@ -4886,6 +4891,102 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     const authTagLength = explicitAuthTagLength !== null ? explicitAuthTagLength : 16;
     const keyU8 = new Uint8Array(keyBuf.buffer, keyBuf.byteOffset, keyBuf.byteLength);
     const ivU8 = new Uint8Array(ivBuf.buffer, ivBuf.byteOffset, ivBuf.byteLength);
+    // Standard FIPS 46-3 DES / 3DES-EDE-CBC block cipher for des-ede3-cbc
+    const des3EncryptBlock = (spec.kind === 'des3') ? (() => {
+      const IP = [58,50,42,34,26,18,10,2,60,52,44,36,28,20,12,4,62,54,46,38,30,22,14,6,64,56,48,40,32,24,16,8,57,49,41,33,25,17,9,1,59,51,43,35,27,19,11,3,61,53,45,37,29,21,13,5,63,55,47,39,31,23,15,7];
+      const FP = [40,8,48,16,56,24,64,32,39,7,47,15,55,23,63,31,38,6,46,14,54,22,62,30,37,5,45,13,53,21,61,29,36,4,44,12,52,20,60,28,35,3,43,11,51,19,59,27,34,2,42,10,50,18,58,26,33,1,41,9,49,17,57,25];
+      const E = [32,1,2,3,4,5,4,5,6,7,8,9,8,9,10,11,12,13,12,13,14,15,16,17,16,17,18,19,20,21,20,21,22,23,24,25,24,25,26,27,28,29,28,29,30,31,32,1];
+      const P = [16,7,20,21,29,12,28,17,1,15,23,26,5,18,31,10,2,8,24,14,32,27,3,9,19,13,30,6,22,11,4,25];
+      const PC1 = [57,49,41,33,25,17,9,1,58,50,42,34,26,18,10,2,59,51,43,35,27,19,11,3,60,52,44,36,63,55,47,39,31,23,15,7,62,54,46,38,30,22,14,6,61,53,45,37,29,21,13,5,28,20,12,4];
+      const PC2 = [14,17,11,24,1,5,3,28,15,6,21,10,23,19,12,4,26,8,16,7,27,20,13,2,41,52,31,37,47,55,30,40,51,45,33,48,44,49,39,56,34,53,46,42,50,36,29,32];
+      const SHIFTS = [1,1,2,2,2,2,2,2,1,2,2,2,2,2,2,1];
+      const SBOX = [
+        [14,4,13,1,2,15,11,8,3,10,6,12,5,9,0,7,0,15,7,4,14,2,13,1,10,6,12,11,9,5,3,8,4,1,14,8,13,6,2,11,15,12,9,7,3,10,5,0,15,12,8,2,4,9,1,7,5,11,3,14,10,0,6,13],
+        [15,1,8,14,6,11,3,4,9,7,2,13,12,0,5,10,3,13,4,7,15,2,8,14,12,0,1,10,6,9,11,5,0,14,7,11,10,4,13,1,5,8,12,6,9,3,2,15,13,8,10,1,3,15,4,2,11,6,7,12,0,5,14,9],
+        [10,0,9,14,6,3,15,5,1,13,12,7,11,4,2,8,13,7,0,9,3,4,6,10,2,8,5,14,12,11,15,1,13,6,4,9,8,15,3,0,11,1,2,12,5,10,14,7,1,10,13,0,6,9,8,7,4,15,14,3,11,5,2,12],
+        [7,13,14,3,0,6,9,10,1,2,8,5,11,12,4,15,13,8,11,5,6,15,0,3,4,7,2,12,1,10,14,9,10,6,9,0,12,11,7,13,15,1,3,14,5,2,8,4,3,15,0,6,10,1,13,8,9,4,5,11,12,7,2,14],
+        [2,12,4,1,7,10,11,6,8,5,3,15,13,0,14,9,14,11,2,12,4,7,13,1,5,0,15,10,3,9,8,6,4,2,1,11,10,13,7,8,15,9,12,5,6,3,0,14,11,8,12,7,1,14,2,13,6,15,0,9,10,4,5,3],
+        [12,1,10,15,9,2,6,8,0,13,3,4,14,7,5,11,10,15,4,2,7,12,9,5,6,1,13,14,0,11,3,8,9,14,15,5,2,8,12,3,7,0,4,10,1,13,11,6,4,3,2,12,9,5,15,10,11,14,1,7,6,0,8,13],
+        [4,11,2,14,15,0,8,13,3,12,9,7,5,10,6,1,13,0,11,7,4,9,1,10,14,3,5,12,2,15,8,6,1,4,11,13,12,3,7,14,10,15,6,8,0,5,9,2,6,11,13,8,1,4,10,7,9,5,0,15,14,2,3,12],
+        [13,2,8,4,6,15,11,1,10,9,3,14,5,0,12,7,1,15,13,8,10,3,7,4,12,5,6,11,0,14,9,2,7,11,4,1,9,12,14,2,0,6,10,13,15,3,5,8,2,1,14,7,4,10,8,13,15,12,9,0,3,5,6,11],
+      ];
+      const permute = (val, table, inBits) => {
+        let out = 0n;
+        for (let i = 0; i < table.length; i++) {
+          out = (out << 1n) | ((val >> BigInt(inBits - table[i])) & 1n);
+        }
+        return out;
+      };
+      const subkeys = (kBytes) => {
+        let k64 = 0n;
+        for (let i = 0; i < 8; i++) k64 = (k64 << 8n) | BigInt(kBytes[i]);
+        const k56 = permute(k64, PC1, 64);
+        let c = (k56 >> 28n) & 0xfffffffn;
+        let d = k56 & 0xfffffffn;
+        const ks = [];
+        for (let r = 0; r < 16; r++) {
+          const s = BigInt(SHIFTS[r]);
+          c = ((c << s) | (c >> (28n - s))) & 0xfffffffn;
+          d = ((d << s) | (d >> (28n - s))) & 0xfffffffn;
+          ks.push(permute((c << 28n) | d, PC2, 56));
+        }
+        return ks;
+      };
+      const desBlock = (b64, ks, rev) => {
+        const ip = permute(b64, IP, 64);
+        let L = Number((ip >> 32n) & 0xffffffffn) >>> 0;
+        let R = Number(ip & 0xffffffffn) >>> 0;
+        for (let r = 0; r < 16; r++) {
+          const k48 = ks[rev ? (15 - r) : r];
+          const er = permute(BigInt(R), E, 32) ^ k48;
+          let sOut = 0;
+          for (let i = 0; i < 8; i++) {
+            const chunk = Number((er >> BigInt((7 - i) * 6)) & 0x3fn);
+            const row = ((chunk & 0x20) >> 4) | (chunk & 1);
+            const col = (chunk >> 1) & 0xf;
+            sOut = ((sOut << 4) | SBOX[i][row * 16 + col]) >>> 0;
+          }
+          const f = Number(permute(BigInt(sOut >>> 0), P, 32)) >>> 0;
+          const nextR = (L ^ f) >>> 0;
+          L = R;
+          R = nextR;
+        }
+        const pre = (BigInt(R >>> 0) << 32n) | BigInt(L >>> 0);
+        return permute(pre, FP, 64);
+      };
+      const ks1 = subkeys(keyU8.subarray(0, 8));
+      const ks2 = subkeys(keyU8.subarray(8, 16));
+      const ks3 = subkeys(keyU8.subarray(16, 24));
+      return (blk8, enc) => {
+        let v = 0n;
+        for (let i = 0; i < 8; i++) v = (v << 8n) | BigInt(blk8[i]);
+        v = enc
+          ? desBlock(desBlock(desBlock(v, ks1, false), ks2, true), ks3, false)
+          : desBlock(desBlock(desBlock(v, ks3, true), ks2, false), ks1, true);
+        const out = new Uint8Array(8);
+        for (let i = 7; i >= 0; i--) { out[i] = Number(v & 0xffn); v >>= 8n; }
+        return out;
+      };
+    })() : null;
+    let des3Iv = spec.kind === 'des3' ? new Uint8Array(ivU8) : null;
+    const runDes3Cbc = (enc, dataU8) => {
+      const out = new Uint8Array(dataU8.byteLength);
+      for (let off = 0; off < dataU8.byteLength; off += 8) {
+        const blk = dataU8.subarray(off, off + 8);
+        if (enc) {
+          const x = new Uint8Array(8);
+          for (let j = 0; j < 8; j++) x[j] = blk[j] ^ des3Iv[j];
+          const c = des3EncryptBlock(x, true);
+          out.set(c, off);
+          des3Iv = c;
+        } else {
+          const p = des3EncryptBlock(blk, false);
+          for (let j = 0; j < 8; j++) out[off + j] = p[j] ^ des3Iv[j];
+          des3Iv = new Uint8Array(blk);
+        }
+      }
+      return out;
+    };
     const chunks = [];
     let pending = Buffer.alloc(0);
     let cbcIv = spec.kind === 'cbc' ? new Uint8Array(ivU8) : null;
@@ -4985,6 +5086,25 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         const buf = typeof data === 'string'
           ? Buffer.from(data, inputEncoding || 'utf8')
           : (data instanceof ArrayBuffer ? Buffer.from(data) : Buffer.from(toBytes(data)));
+        if (spec.kind === 'gcm' && buf.byteLength >= 0x7fffffff) {
+          throw new RangeError('data is too large');
+        }
+        if (spec.kind === 'des3') {
+          if (buf.byteLength > 0) {
+            pending = pending.byteLength === 0 ? buf : Buffer.concat([pending, buf]);
+          }
+          const emitLen = !isDecipher
+            ? (pending.byteLength - (pending.byteLength % 8))
+            : (!autoPadding
+                ? (pending.byteLength - (pending.byteLength % 8))
+                : (pending.byteLength > 8 ? Math.floor((pending.byteLength - 1) / 8) * 8 : 0));
+          if (emitLen === 0) return outEnc ? '' : Buffer.alloc(0);
+          const blockSlice = pending.subarray(0, emitLen);
+          pending = pending.subarray(emitLen);
+          const res = runDes3Cbc(!isDecipher, new Uint8Array(blockSlice.buffer, blockSlice.byteOffset, blockSlice.byteLength));
+          const outBuf = Buffer.from(res);
+          return outEnc ? outBuf.toString(outEnc) : outBuf;
+        }
         if (spec.kind === 'cbc' || spec.kind === 'ecb') {
           if (typeof nativeCipher !== 'function') throw new Error(`Native AES-${spec.kind.toUpperCase()} unavailable`);
           if (buf.byteLength > 0) {
@@ -5102,6 +5222,39 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
               if (autoPadding) {
                 const pad = res[res.byteLength - 1];
                 if (pad < 1 || pad > 16 || pad > res.byteLength) throw makeBadDecryptErr();
+                for (let i = res.byteLength - pad; i < res.byteLength; i++) {
+                  if (res[i] !== pad) throw makeBadDecryptErr();
+                }
+                outBuf = Buffer.from(res.subarray(0, res.byteLength - pad));
+              } else {
+                outBuf = Buffer.from(res);
+              }
+            }
+          }
+          pending = Buffer.alloc(0);
+        } else if (spec.kind === 'des3') {
+          if (!isDecipher) {
+            if (autoPadding) {
+              const pad = 8 - (pending.byteLength % 8);
+              const dataU8 = new Uint8Array(pending.byteLength + pad);
+              dataU8.set(pending, 0);
+              dataU8.fill(pad, pending.byteLength);
+              outBuf = Buffer.from(runDes3Cbc(true, dataU8));
+            } else {
+              if ((pending.byteLength % 8) !== 0) throw makeWrongFinalBlockLenErr();
+              outBuf = pending.byteLength === 0 ? Buffer.alloc(0) : Buffer.from(runDes3Cbc(true, new Uint8Array(pending.buffer, pending.byteOffset, pending.byteLength)));
+            }
+          } else {
+            if ((pending.byteLength % 8) !== 0 || (autoPadding && pending.byteLength === 0)) {
+              throw makeWrongFinalBlockLenErr();
+            }
+            if (pending.byteLength === 0) {
+              outBuf = Buffer.alloc(0);
+            } else {
+              const res = runDes3Cbc(false, new Uint8Array(pending.buffer, pending.byteOffset, pending.byteLength));
+              if (autoPadding) {
+                const pad = res[res.byteLength - 1];
+                if (pad < 1 || pad > 8 || pad > res.byteLength) throw makeBadDecryptErr();
                 for (let i = res.byteLength - pad; i < res.byteLength; i++) {
                   if (res[i] !== pad) throw makeBadDecryptErr();
                 }
