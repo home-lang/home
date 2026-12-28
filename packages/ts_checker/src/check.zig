@@ -41354,6 +41354,14 @@ pub const Checker = struct {
         return null;
     }
 
+    /// What iterating `lists[k]` with a generic key reads: the constraint of
+    /// the lookup.
+    fn iterableLookupConstraint(self: *Checker, t: TypeId) ?TypeId {
+        if (self.indexedAccessPayloadOrNull(t) == null) return null;
+        const constraint = (self.indexedAccessBaseConstraint(t, 0) catch null) orelse return null;
+        return if (constraint == t) null else constraint;
+    }
+
     fn isIterableLikeType(self: *Checker, t: TypeId) bool {
         if (self.typeIsAnyLike(t)) return true;
         if (t == types.Primitive.string_t) return true;
@@ -41364,6 +41372,7 @@ pub const Checker = struct {
             if (constraint == t) return false;
             return self.isIterableLikeType(constraint);
         }
+        if (self.iterableLookupConstraint(t)) |constraint| return self.isIterableLikeType(constraint);
         if (flags.is_union) {
             for (self.interner.unionMembers(t)) |member| {
                 if (!self.isIterableLikeType(member)) return false;
@@ -41463,6 +41472,7 @@ pub const Checker = struct {
         }
         if (t >= self.interner.pool.typeCount()) return false;
         const flags = self.interner.pool.flagsOf(t);
+        if (self.iterableLookupConstraint(t)) |constraint| return self.isDestructuringIterableSourceType(constraint);
         if (flags.is_union) {
             for (self.interner.unionMembers(t)) |member| {
                 if (!self.isDestructuringIterableSourceType(member)) return false;
@@ -41523,6 +41533,7 @@ pub const Checker = struct {
             if (constraint == t) return types.Primitive.any;
             return try self.iterableElementType(constraint);
         }
+        if (try self.concreteLookupReceiver(t)) |receiver| return self.iterableElementType(receiver);
         if (flags.is_union) {
             var elems: std.ArrayListUnmanaged(TypeId) = .empty;
             defer elems.deinit(self.gpa);
@@ -96933,7 +96944,7 @@ pub const Checker = struct {
 
     fn typeNodeIsFunctionOrReference(self: *Checker, node: NodeId) bool {
         return switch (self.hir.kindOf(node)) {
-            .fn_type, .type_ref => true,
+            .fn_type, .type_ref, .array_type, .object_type => true,
             else => false,
         };
     }
@@ -107733,6 +107744,23 @@ pub const Checker = struct {
             base_t = member;
         }
         return if (saw_empty and base_t != types.Primitive.none) base_t else null;
+    }
+
+    /// The type whose members `lists[k].length` reads, for a known `lists`
+    /// and a generic `k`: the constraint of the lookup, when that is one
+    /// plain object type.
+    fn concreteLookupReceiver(self: *Checker, t: TypeId) CheckError!?TypeId {
+        const indexed = self.indexedAccessPayloadOrNull(t) orelse return null;
+        if (self.containsFreeTypeParameter(indexed.object)) return null;
+        const constraint = if (self.mapped_type_origins.get(indexed.object)) |origin_t|
+            // `{ [P in K]: Cfg[P][] }[X]` is `Cfg[X][]`.
+            try self.projectMappedTemplateForIndex(self.interner.mappedPayload(origin_t), indexed.index, 1)
+        else
+            (try self.indexedAccessBaseConstraint(t, 0)) orelse return null;
+        if (constraint == t or constraint >= self.interner.pool.typeCount()) return null;
+        const flags = self.interner.pool.flagsOf(constraint);
+        if (!flags.is_object_type or flags.is_union or flags.is_intersection or flags.is_mapped or flags.is_signature) return null;
+        return constraint;
     }
 
     /// The array behind `NonNullable<Lists[K]>`, whose methods live on the
@@ -134058,6 +134086,7 @@ pub const Checker = struct {
                     }
                 }
                 obj_t = self.resolvedRecursiveInterfaceType(obj_t);
+                if (try self.concreteLookupReceiver(obj_t)) |constraint| obj_t = constraint;
                 if (self.program_contextual_member_projections.count() > 0) {
                     _ = self.program_contextual_member_projections.remove(node);
                 }
@@ -201159,7 +201188,10 @@ pub const Checker = struct {
         // `{ [P in K]: E }[X]` with known keys and a generic `X` is `E` with
         // `P` replaced by `X`, which keeps `handlers[k](events[k])` correlated.
         if (self.mapped_type_origins.get(indexed.object)) |origin_t| {
-            if (self.containsFreeTypeParameter(indexed.index)) {
+            // Lists stay symbolic here; `concreteLookupReceiver` reads them.
+            if (self.containsFreeTypeParameter(indexed.index) and
+                !self.typeIsArrayLikeObject(self.interner.mappedPayload(origin_t).template))
+            {
                 return try self.projectMappedTemplateForIndex(self.interner.mappedPayload(origin_t), indexed.index, depth + 1);
             }
         }
@@ -328356,5 +328388,18 @@ test "checker: a non-null generic lookup has its array methods" {
     s.checker.setStrictFlags(.{ .strict_null_checks = true });
     try s.checker.checkSourceFile(s.root);
     try T.expectEqual(TsCodes.property_does_not_exist, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: a list read through a generic key iterates and has members" {
+    const s = try newSetup(
+        \\interface Cfg { a: string; b: number } type L = { [K in keyof Cfg]: Cfg[K][] };
+        \\function a<K extends keyof Cfg>(l: L, k: K) { for (const x of l[k]) { const y: string | number = x; } const c = [...l[k]]; const n: number = l[k].length; return c; }
+        \\function b<K extends keyof Cfg>(l: L, k: K) { const n: string = l[k].length; }
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(s, 3);
 }
