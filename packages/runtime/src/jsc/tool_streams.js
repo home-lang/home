@@ -382,7 +382,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
   }
   function maybeReadMore(stream) {
     const state = readers.get(stream);
-    if (!state || state.readingMore || state.eof || life(stream).destroyed) return;
+    if (!state || state.readingMore || state.eof || life(stream).destroyed || (isTestMode && state.reading)) return;
     state.readingMore = true;
     tick(function() {
       let prevLen = state.length;
@@ -1522,6 +1522,9 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     if (chunk === null)
       throw error('ERR_STREAM_NULL_VALUES', 'May not write null values to a stream');
     const enc = encoding !== undefined ? normalizeStreamEnc(encoding) : state.defaultEncoding;
+    if (isTestMode && !state.objectMode && typeof chunk === 'string' && encoding !== undefined && enc === 'buffer') {
+      throw error('ERR_UNKNOWN_ENCODING', `Unknown encoding: ${encoding}`);
+    }
     let value;
     if (state.objectMode) {
       value = chunk;

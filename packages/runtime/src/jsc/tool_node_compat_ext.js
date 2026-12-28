@@ -14569,9 +14569,21 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       return options;
     }
-    function validateHelperFn(fn) {
+    function formatHelperReceived(val) {
+      if (val === null) return 'null';
+      if (val === undefined) return 'undefined';
+      const t = typeof val;
+      if (t === 'string') return `type string (${JSON.stringify(val)})`;
+      if (t === 'number' || t === 'boolean' || t === 'bigint' || t === 'symbol') return `type ${t} (${String(val)})`;
+      if (t === 'object') {
+        const ctor = val.constructor && val.constructor.name;
+        return ctor ? `an instance of ${ctor}` : 'an instance of Object';
+      }
+      return `type ${t}`;
+    }
+    function validateHelperFn(fn, name = 'fn') {
       if (typeof fn !== 'function') {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "fn" argument must be of type function.', TypeError);
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "${name}" argument must be of type function. Received ${formatHelperReceived(fn)}`, TypeError);
       }
     }
     function coerceHelperLimit(limit) {
@@ -15164,7 +15176,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     };
 
     Readable.prototype.reduce = async function reduce(fn, initial, options) {
-      validateHelperFn(fn);
+      validateHelperFn(fn, 'reducer');
       const hasInitial = arguments.length >= 2;
       const opts = validateHelperOpts(options);
       const ac = new AbortController();
@@ -15791,10 +15803,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       });
       for (let i = 0; i < stages.length; i++) {
         if (i < stages.length - 1 && stages[i].readable === false) {
-          throw nodeErr('ERR_INVALID_ARG_VALUE', 'The argument \'streams\' is not readable', TypeError);
+          throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'streams[${i}]' is not readable`, TypeError);
         }
         if (i > 0 && stages[i].writable === false) {
-          throw nodeErr('ERR_INVALID_ARG_VALUE', 'The argument \'streams\' is not writable', TypeError);
+          throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'streams[${i}]' is not writable`, TypeError);
         }
       }
       for (let i = 0; i < stages.length - 1; i++) {
@@ -15891,6 +15903,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     };
 
     Readable.prototype.compose = function composeMethod(target, options) {
+      if (options !== undefined && (options === null || typeof options !== 'object')) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+      }
       const s = stream.compose(this, target);
       if (options && options.signal) stream.addAbortSignal(options.signal, s);
       return s;
@@ -16273,12 +16288,35 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const wantR = idx < converted.length - 1;
         const wantW = idx > 0 && !(idx === converted.length - 1 && (opts.end === false || isStdioDest(s)));
         if (!wantR && !wantW) return Promise.resolve();
+        const passSignal = signal && !(s instanceof stream.Stream) ? signal : undefined;
         return enhancedFinishedPromise(s, {
           readable: wantR,
           writable: wantW,
-          signal,
+          signal: passSignal,
         });
       });
+      if (signal) {
+        let firstErr = null;
+        let realErr = null;
+        const isAbortLike = (e) => e && (e.code === 'ABORT_ERR' || e.name === 'AbortError' || e.code === 'ERR_STREAM_PREMATURE_CLOSE');
+        const settled = await Promise.allSettled(waiters.map((p) => p.catch((err) => {
+          if (!firstErr) firstErr = err;
+          if (!realErr && !isAbortLike(err)) realErr = err;
+          destroyAll(err);
+          throw err;
+        })));
+        if (realErr) throw realErr;
+        if (firstErr) {
+          if (signal.aborted && firstErr.code === 'ERR_STREAM_PREMATURE_CLOSE') {
+            throw makeStreamAbortError(signal);
+          }
+          throw firstErr;
+        }
+        for (const r of settled) {
+          if (r.status === 'rejected') throw r.reason;
+        }
+        return undefined;
+      }
       try {
         await Promise.all(waiters);
       } catch (err) {
@@ -22665,7 +22703,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return opts.all ? recs : recs[0];
         });
       }
-      return origDnsPromisesLookup.call(this, hostname, opts);
+      return Promise.resolve(origDnsPromisesLookup.call(this, hostname, opts)).catch((err) => {
+        if (err && typeof err === 'object') {
+          if (!err.syscall) err.syscall = 'getaddrinfo';
+          if (!err.code) err.code = 'ENOTFOUND';
+        }
+        throw err;
+      });
     };
     dnsMod.lookup = function lookup(hostname, options, cb) {
       if (typeof options === 'function') { cb = options; options = undefined; }
@@ -22718,7 +22762,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return;
       }
       try {
-        return origDnsLookup.call(this, hostname, opts, cb);
+        return origDnsLookup.call(this, hostname, opts, (err, address, family) => {
+          if (err) {
+            if (typeof err === 'object') {
+              if (!err.syscall) err.syscall = 'getaddrinfo';
+              if (!err.code) err.code = 'ENOTFOUND';
+            }
+            cb(err, undefined, undefined);
+            return;
+          }
+          cb(null, address, family);
+        });
       } catch (err) {
         process.nextTick(() => cb(err));
       }
