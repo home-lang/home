@@ -767,7 +767,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof content !== 'string') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "content" argument must be of type string.', TypeError);
         }
-        const out = Object.create(null);
+        const out = {};
         const text = content.replace(/\r\n?/g, '\n');
         let i = 0;
         const len = text.length;
@@ -28170,12 +28170,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (opts.ecdhCurve !== undefined && opts.ecdhCurve !== null && typeof opts.ecdhCurve !== 'string') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.ecdhCurve" property must be of type string.${tlsRecv(opts.ecdhCurve)}`, TypeError);
         }
-        if (opts.privateKeyEngine !== undefined && opts.privateKeyEngine !== null && typeof opts.privateKeyEngine !== 'string') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.privateKeyEngine" property must be of type string, null, or undefined.${tlsRecv(opts.privateKeyEngine)}`, TypeError);
-        }
         if (opts.privateKeyIdentifier !== undefined && opts.privateKeyIdentifier !== null) {
           if (opts.privateKeyEngine === undefined || opts.privateKeyEngine === null) {
             throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'options.privateKeyEngine' is invalid. Received ${opts.privateKeyEngine}`, TypeError);
+          }
+          if (typeof opts.privateKeyEngine !== 'string') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.privateKeyEngine" property must be of type string, null, or undefined.${tlsRecv(opts.privateKeyEngine)}`, TypeError);
           }
           if (typeof opts.privateKeyIdentifier !== 'string') {
             throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.privateKeyIdentifier" property must be of type string, null, or undefined.${tlsRecv(opts.privateKeyIdentifier)}`, TypeError);
@@ -39913,17 +39913,25 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const limit = validateSiLimit(options ? options.limit : undefined);
       const chunks = [];
       let total = 0;
+      let singleUnpooledBuf = null;
       for (const batch of source) {
         const list = Array.isArray(batch) ? batch : [batch];
         for (let i = 0; i < list.length; i++) {
-          const u8 = encodeSiChunk(list[i]);
+          const rawItem = list[i];
+          const u8 = encodeSiChunk(rawItem);
           total += u8.byteLength;
           if (total > limit) {
             throw nodeErr('ERR_OUT_OF_RANGE', `Stream exceeded byte limit of ${limit}`, RangeError);
           }
+          if (chunks.length === 0 && Buffer.isBuffer(rawItem) && rawItem.byteOffset === 0 && rawItem.byteLength === rawItem.buffer.byteLength) {
+            singleUnpooledBuf = rawItem;
+          } else {
+            singleUnpooledBuf = null;
+          }
           chunks.push(u8);
         }
       }
+      if (chunks.length === 1 && singleUnpooledBuf) return singleUnpooledBuf;
       const out = new Uint8Array(total);
       let off = 0;
       for (let i = 0; i < chunks.length; i++) {
@@ -39942,19 +39950,27 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (signal && signal.aborted) throw siAbortErr(signal);
       const chunks = [];
       let total = 0;
+      let singleUnpooledBuf = null;
       for await (const batch of source) {
         if (signal && signal.aborted) throw siAbortErr(signal);
         const list = Array.isArray(batch) ? batch : [batch];
         for (let i = 0; i < list.length; i++) {
-          const u8 = encodeSiChunk(list[i]);
+          const rawItem = list[i];
+          const u8 = encodeSiChunk(rawItem);
           total += u8.byteLength;
           if (total > limit) {
             throw nodeErr('ERR_OUT_OF_RANGE', `Stream exceeded byte limit of ${limit}`, RangeError);
+          }
+          if (chunks.length === 0 && Buffer.isBuffer(rawItem) && rawItem.byteOffset === 0 && rawItem.byteLength === rawItem.buffer.byteLength) {
+            singleUnpooledBuf = rawItem;
+          } else {
+            singleUnpooledBuf = null;
           }
           chunks.push(u8);
         }
       }
       if (signal && signal.aborted) throw siAbortErr(signal);
+      if (chunks.length === 1 && singleUnpooledBuf) return singleUnpooledBuf;
       const out = new Uint8Array(total);
       let off = 0;
       for (let i = 0; i < chunks.length; i++) {
@@ -41938,7 +41954,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                 if (sig && sig.aborted) throw siAbortErr(sig);
                 const inputBuf = Buffer.concat(chunks);
                 const out = invokeZlibIter(syncFnName, inputBuf, options);
-                if (out && out.byteLength > 0) yield [new Uint8Array(out.buffer, out.byteOffset, out.byteLength)];
+                if (out && out.byteLength > 0) {
+                  const resBuf = (Buffer.isBuffer(out) && out.byteOffset === 0 && out.byteLength === out.buffer.byteLength)
+                    ? out
+                    : Buffer.from(out.buffer, out.byteOffset, out.byteLength);
+                  yield [resBuf];
+                }
               })();
             }
             return (function*() {
@@ -41954,7 +41975,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               }
               const inputBuf = Buffer.concat(chunks);
               const out = invokeZlibIter(syncFnName, inputBuf, options);
-              if (out && out.byteLength > 0) yield [new Uint8Array(out.buffer, out.byteOffset, out.byteLength)];
+              if (out && out.byteLength > 0) {
+                const resBuf = (Buffer.isBuffer(out) && out.byteOffset === 0 && out.byteLength === out.buffer.byteLength)
+                  ? out
+                  : Buffer.from(out.buffer, out.byteOffset, out.byteLength);
+                yield [resBuf];
+              }
             })();
           },
         };

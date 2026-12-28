@@ -7113,7 +7113,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (kObj.asymmetricKeyType === 'rsa' && kObj.type === 'private') {
         const pad = key && typeof key === 'object' ? key.padding : undefined;
         if (pad !== undefined && pad !== 1 /* RSA_PKCS1_PADDING */ && pad !== 6 /* RSA_PKCS1_PSS_PADDING */) {
-          throw new Error('error:1C8000A5:Provider routines::illegal or unsupported padding mode');
+          const err = new Error('error:1C8000A5:Provider routines::illegal or unsupported padding mode');
+          err.code = 'ERR_OSSL_ILLEGAL_OR_UNSUPPORTED_PADDING_MODE';
+          throw err;
         }
         const normAlg = normalizeSignAlgorithm(algorithm || 'sha256');
         if (pad === 6 /* RSA_PKCS1_PSS_PADDING */) {
@@ -7159,6 +7161,11 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       }
       if (kObj.asymmetricKeyType === 'rsa') {
         const pad = key && typeof key === 'object' ? key.padding : undefined;
+        if (pad !== undefined && pad !== 1 /* RSA_PKCS1_PADDING */ && pad !== 6 /* RSA_PKCS1_PSS_PADDING */) {
+          const err = new Error('error:1C8000A5:Provider routines::illegal or unsupported padding mode');
+          err.code = 'ERR_OSSL_ILLEGAL_OR_UNSUPPORTED_PADDING_MODE';
+          throw err;
+        }
         const normAlg = normalizeSignAlgorithm(algorithm || 'sha256');
         if (pad === 6 /* RSA_PKCS1_PSS_PADDING */) {
           return rsaPssVerify(kObj._rsa, msg, sig, normAlg, key.saltLength);
