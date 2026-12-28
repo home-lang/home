@@ -222533,6 +222533,84 @@ pub const Checker = struct {
     /// its narrowest literal form. For literals this is the literal
     /// type itself; for `{ k: v }` we walk the properties and
     /// recursively literalize. Other shapes fall through unchanged.
+    /// An object literal under `as const`: every property is readonly, and
+    /// each one written in the literal has its literal type. `object_t` is the
+    /// literal's ordinary type, which already has the members of any spread.
+    fn literalizeObjectForAsConst(self: *Checker, expr: NodeId, object_t: TypeId) CheckError!TypeId {
+        const props = hir_mod.objectLiteralProps(self.hir, expr);
+        var literals: std.AutoArrayHashMapUnmanaged(hir_mod.StringId, TypeId) = .empty;
+        defer literals.deinit(self.gpa);
+        var has_spread = false;
+        for (props) |p| {
+            if (self.hir.kindOf(p) != .object_property) {
+                // A later spread can replace the properties before it.
+                has_spread = true;
+                literals.clearRetainingCapacity();
+                continue;
+            }
+            const op = hir_mod.objectPropertyOf(self.hir, p);
+            if (op.value == hir_mod.none_node_id) continue;
+            const name = if (op.is_computed)
+                (try self.classMemberNameFromPropertyKey(op.key, true)) orelse continue
+            else if (self.hir.kindOf(op.key) == .identifier)
+                hir_mod.identifierOf(self.hir, op.key).name
+            else
+                continue;
+            const inner = try self.checkExpression(op.value);
+            const literal_t = try self.literalizeForAsConst(op.value, inner);
+            try literals.put(self.gpa, name, literal_t);
+        }
+        if (object_t < self.interner.pool.typeCount()) {
+            const flags = self.interner.pool.flagsOf(object_t);
+            if (flags.is_union and has_spread) {
+                const arms = try self.gpa.dupe(TypeId, self.interner.unionMembers(object_t));
+                defer self.gpa.free(arms);
+                for (arms) |*arm| arm.* = try self.readonlyObjectWithLiterals(arm.*, &literals);
+                return self.interner.internUnion(arms) catch return error.OutOfMemory;
+            }
+            if (flags.is_object_type and !flags.is_union) return try self.readonlyObjectWithLiterals(object_t, &literals);
+        }
+        if (has_spread) return object_t;
+        var members: std.ArrayListUnmanaged(types.ObjectMember) = .empty;
+        defer members.deinit(self.gpa);
+        for (literals.keys(), literals.values()) |name, literal_t| {
+            try members.append(self.gpa, .{
+                .name = name,
+                .type = literal_t,
+                .is_optional = false,
+                .is_readonly = true,
+                .is_method = false,
+            });
+        }
+        return self.interner.internObjectType(members.items) catch return error.OutOfMemory;
+    }
+
+    fn readonlyObjectWithLiterals(
+        self: *Checker,
+        object_t: TypeId,
+        literals: *const std.AutoArrayHashMapUnmanaged(hir_mod.StringId, TypeId),
+    ) CheckError!TypeId {
+        if (object_t >= self.interner.pool.typeCount()) return object_t;
+        const flags = self.interner.pool.flagsOf(object_t);
+        if (!flags.is_object_type or flags.is_union or flags.is_intersection) return object_t;
+        const members = try self.gpa.dupe(types.ObjectMember, self.interner.objectMembers(object_t));
+        defer self.gpa.free(members);
+        for (members) |*member| {
+            member.is_readonly = true;
+            // A method or accessor already has its type.
+            if (member.is_method) continue;
+            const literal_t = literals.get(member.name) orelse continue;
+            if (self.interner.isSignature(literal_t)) continue;
+            member.type = literal_t;
+        }
+        return self.interner.internObjectTypeWithIndexAndSymbol(
+            members,
+            self.interner.objectStringIndex(object_t),
+            self.interner.objectNumberIndex(object_t),
+            self.interner.objectSymbolIndex(object_t),
+        ) catch return error.OutOfMemory;
+    }
+
     fn literalizeForAsConst(self: *Checker, expr: NodeId, fallback: TypeId) !TypeId {
         switch (self.hir.kindOf(expr)) {
             .literal_string => {
@@ -222568,26 +222646,7 @@ pub const Checker = struct {
                 return self.interner.internUnion(&.{ then_t, else_t }) catch return error.OutOfMemory;
             },
             .object_literal => {
-                const props = hir_mod.objectLiteralProps(self.hir, expr);
-                var members: std.ArrayListUnmanaged(types.ObjectMember) = .empty;
-                defer members.deinit(self.gpa);
-                for (props) |p| {
-                    if (self.hir.kindOf(p) != .object_property) continue;
-                    const op = hir_mod.objectPropertyOf(self.hir, p);
-                    if (self.hir.kindOf(op.key) != .identifier) continue;
-                    if (op.value == hir_mod.none_node_id) continue;
-                    const k = hir_mod.identifierOf(self.hir, op.key);
-                    const inner = try self.checkExpression(op.value);
-                    const lit_t = try self.literalizeForAsConst(op.value, inner);
-                    try members.append(self.gpa, .{
-                        .name = k.name,
-                        .type = lit_t,
-                        .is_optional = false,
-                        .is_readonly = true,
-                        .is_method = false,
-                    });
-                }
-                return self.interner.internObjectType(members.items) catch return error.OutOfMemory;
+                return try self.literalizeObjectForAsConst(expr, fallback);
             },
             .array_literal => {
                 // `[a, b, c] as const` -> readonly tuple
@@ -326132,6 +326191,23 @@ test "checker: a member created on first use stays narrowed after the if" {
     try s.checker.checkSourceFile(s.root);
     try expectOnlyDiagnosticOnLine(s, 7);
     try T.expectEqual(TsCodes.object_possibly_undefined, s.checker.diagnostics.items[0].code);
+}
+
+test "checker: as const keeps spread members and computed keys" {
+    const s = try newSetup(
+        \\enum Lv { Lo = 1 }
+        \\const base = { a: 1, b: "x" };
+        \\const o = { ...base, c: "y", [Lv.Lo]: "lo" } as const;
+        \\const a: number = o.a; const b: string = o.b; const c: "y" = o.c; const lo: "lo" = o[Lv.Lo];
+        \\const later = { a: "s", ...base } as const; const n: number = later.a;
+        \\o.a = 2;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.readonly_property));
+    try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.type_not_assignable));
+    try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.property_does_not_exist));
 }
 
 test "checker: an inline guard selects the predicate overload" {
