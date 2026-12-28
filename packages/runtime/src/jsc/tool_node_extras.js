@@ -1079,9 +1079,23 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   }
 
   function computeJsHash(algId, data, outputLength) {
-    if (algId === 101) return keccakSponge(data, 144, 0x06, 28);
-    if (algId === 102) return keccakSponge(data, 168, 0x1f, outputLength !== undefined ? outputLength : 16);
-    if (algId === 103) return keccakSponge(data, 136, 0x1f, outputLength !== undefined ? outputLength : 32);
+    if (algId === 101) {
+      const r = nativeHash(14, data);
+      if (r instanceof Uint8Array) return r;
+      return keccakSponge(data, 144, 0x06, 28);
+    }
+    if (algId === 102) {
+      const len = outputLength !== undefined ? outputLength : 16;
+      const r = nativeHash(15, data, len);
+      if (r instanceof Uint8Array) return r;
+      return keccakSponge(data, 168, 0x1f, len);
+    }
+    if (algId === 103) {
+      const len = outputLength !== undefined ? outputLength : 32;
+      const r = nativeHash(16, data, len);
+      if (r instanceof Uint8Array) return r;
+      return keccakSponge(data, 136, 0x1f, len);
+    }
     if (algId === 104) return sha512_224(data);
     if (algId === 105) return ripemd160(data);
     if (algId === 106) return blake2b(data, 32);

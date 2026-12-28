@@ -7088,6 +7088,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           this._writerLocked = true;
           const self = this;
           const autoClose = Boolean(opts && opts.autoClose);
+          const syncChunkLimit = (opts && typeof opts.chunkSize === 'number') ? opts.chunkSize : 131072;
           const maxLimit = (opts && typeof opts.limit === 'number') ? opts.limit : Infinity;
           let pos = (opts && typeof opts.position === 'number') ? opts.position : (opts && typeof opts.start === 'number' ? opts.start : null);
           let totalBytes = 0;
@@ -7191,7 +7192,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               if (self._closed || self.fd < 0) throw nodeErr('ERR_INVALID_STATE', 'FileHandle is closed');
               const buf = toBuf(chunk);
               if (buf.byteLength === 0) return true;
-              if (buf.byteLength > 131072) return false;
+              if (buf.byteLength > syncChunkLimit) return false;
               if (totalBytes + buf.byteLength > maxLimit) return false;
               const bytesWritten = fs.writeSync(self._ioFd(), buf, 0, buf.byteLength, pos);
               if (pos !== null) pos += bytesWritten;
@@ -7206,7 +7207,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               if (bufs.length === 0) return true;
               let sum = 0;
               for (let i = 0; i < bufs.length; i++) sum += bufs[i].byteLength;
-              if (sum > 131072) return false;
+              if (sum > syncChunkLimit) return false;
               if (totalBytes + sum > maxLimit) return false;
               const bytesWritten = fs.writevSync(self._ioFd(), bufs, pos);
               if (pos !== null) pos += bytesWritten;
@@ -30347,6 +30348,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return len > 0 ? Buffer.concat([header, body]) : header;
     }
 
+    function hasH2DcSubs(channelName) {
+      const dcMod = builtins.diagnostics_channel || builtins['node:diagnostics_channel'];
+      if (!dcMod || typeof dcMod.channel !== 'function') return false;
+      const ch = dcMod.channel(channelName);
+      return Boolean(ch && ch.hasSubscribers);
+    }
+
     function publishH2Dc(channelName, message) {
       const dcMod = builtins.diagnostics_channel || builtins['node:diagnostics_channel'];
       if (!dcMod || typeof dcMod.channel !== 'function') return;
@@ -31268,7 +31276,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const isBuf = Buffer.isBuffer(chunk) || ArrayBuffer.isView(chunk);
         const effEnc = isBuf ? 'buffer' : (encoding || 'utf8');
         const buf = Buffer.isBuffer(chunk) ? chunk : (ArrayBuffer.isView(chunk) ? Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength) : Buffer.from(String(chunk), encoding || 'utf8'));
-        if (isClient) {
+        if (isClient && hasH2DcSubs('http2.client.stream.bodyChunkSent')) {
           if (!this._dcWriteBatch) this._dcWriteBatch = [];
           this._dcWriteBatch.push({ raw: chunk, buf, isBuf, encoding: effEnc });
           if (!this._dcFlushScheduled) {
@@ -31355,20 +31363,27 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const parts = [];
           const doneCbs = [];
           let takeTotal = 0;
-          while (this._pendingWrites.length > 0 && takeTotal < limit) {
-            const item = this._pendingWrites[0];
+          let wi = 0;
+          const pw = this._pendingWrites;
+          const pwLen = pw.length;
+          while (wi < pwLen && takeTotal < limit) {
+            const item = pw[wi];
             if (parts.length > 0 && takeTotal + item.buf.length > streamHwm) break;
             const rem = limit - takeTotal;
             if (item.buf.length <= rem) {
               parts.push(item.buf);
               takeTotal += item.buf.length;
-              this._pendingWrites.shift();
+              wi++;
               if (typeof item.cb === 'function') doneCbs.push(item.cb);
             } else {
               parts.push(item.buf.subarray(0, rem));
               item.buf = item.buf.subarray(rem);
               takeTotal += rem;
             }
+          }
+          if (wi > 0) {
+            if (wi >= pwLen) this._pendingWrites = [];
+            else this._pendingWrites = pw.slice(wi);
           }
           const slice = parts.length === 1 ? parts[0] : Buffer.concat(parts, takeTotal);
           this._bufferedBytes = Math.max(0, this._bufferedBytes - takeTotal);
@@ -33681,6 +33696,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.scheme = headers[':scheme'] || 'http';
         this.complete = false;
         this.aborted = false;
+        this.destroyed = false;
         this.trailers = Object.create(null);
         this.rawTrailers = [];
         this._dataBuf = [];
@@ -33718,6 +33734,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }
         });
         stream.on('close', () => {
+          this.destroyed = true;
           if (!this.complete && !this.aborted) {
             this.aborted = true;
             this.complete = true;
@@ -33734,6 +33751,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       get socket() { return this._socketProxy; }
       get connection() { return this.socket; }
+      get readable() { return !this.complete && !this.aborted && !this.destroyed; }
+      get readableEnded() { return this.complete; }
       get method() { return this._method; }
       set method(val) {
         if (typeof val !== 'string') {
@@ -33765,12 +33784,23 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return this;
       }
       destroy(err) {
+        if (this.destroyed) return this;
+        this.destroyed = true;
         this.stream.destroy(err);
         return this;
       }
       pipe(dest, opts) {
         const endOnFinish = !opts || opts.end !== false;
-        this.on('data', (c) => { if (typeof dest.write === 'function') dest.write(c); });
+        const onDrain = () => this.resume();
+        this.on('data', (c) => {
+          if (typeof dest.write === 'function') {
+            const ok = dest.write(c);
+            if (ok === false && typeof dest.once === 'function') {
+              this.pause();
+              dest.once('drain', onDrain);
+            }
+          }
+        });
         if (endOnFinish) this.once('end', () => { if (typeof dest.end === 'function') dest.end(); });
         return dest;
       }
@@ -39310,6 +39340,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                 }
                 if (self._failed) throw self._failError;
                 if (self._closed || consumer.detached) break;
+                if (self._lazySource && !self._lazyDone) {
+                  await self._pullLazyNext();
+                  continue;
+                }
                 await new Promise((r) => self._waiters.add(r));
               }
             } finally {
@@ -39333,7 +39367,51 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           this._consumers.delete(c);
         }
         while (this._drainWaiters.length > 0) this._drainWaiters.shift()(false);
+        if (this._lazyIter && typeof this._lazyIter.return === 'function') {
+          const it = this._lazyIter;
+          this._lazyIter = null;
+          this._lazyDone = true;
+          try { Promise.resolve(it.return()).catch(() => {}); } catch {}
+        }
         this._wakeAll();
+      }
+      async _pullLazyNext() {
+        if (this._closed || this._failed || this._lazyDone) return;
+        if (this._lazyPulling) return this._lazyPulling;
+        this._lazyPulling = (async () => {
+          try {
+            if (!this._lazyIter) {
+              let src = this._lazySource;
+              if (typeof src[toAsyncStreamable] === 'function' && typeof src[Symbol.asyncIterator] !== 'function') {
+                src = src[toAsyncStreamable]();
+              } else if (typeof src[toStreamable] === 'function' && typeof src[Symbol.iterator] !== 'function' && typeof src[Symbol.asyncIterator] !== 'function') {
+                src = src[toStreamable]();
+              }
+              this._lazyIter = typeof src[Symbol.asyncIterator] === 'function'
+                ? src[Symbol.asyncIterator]()
+                : src[Symbol.iterator]();
+            }
+            const res = await this._lazyIter.next();
+            if (this._closed || this._failed) return;
+            if (res.done) {
+              this._lazyDone = true;
+              this._closed = true;
+              this._wakeAll();
+            } else {
+              const norm = normalizeTransformOutputSync(res.value);
+              if (norm.length > 0) {
+                for (let i = 0; i < norm.length; i++) this._totalBytes += norm[i].byteLength;
+                this._enqueueBatch(norm);
+              }
+            }
+          } catch (err) {
+            this._lazyDone = true;
+            this.cancel(err);
+          } finally {
+            this._lazyPulling = null;
+          }
+        })();
+        return this._lazyPulling;
       }
       [Symbol.dispose]() { this.cancel(); }
       [Symbol.asyncDispose]() { this.cancel(); return Promise.resolve(); }
@@ -39354,7 +39432,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "source" argument must be an iterable.', TypeError);
         }
         const pair = broadcast(options);
-        Promise.resolve().then(() => pipeTo(source, pair.writer)).catch((err) => pair.broadcast.cancel(err));
+        pair.broadcast._lazySource = source;
+        pair.broadcast._lazyIter = null;
+        pair.broadcast._lazyDone = false;
+        pair.broadcast._lazyPulling = null;
         return pair;
       }
     }

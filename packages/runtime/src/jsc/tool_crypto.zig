@@ -59,9 +59,10 @@ fn sha256(
         return api.JSValueMakeBoolean(c, false);
     const state = api.JSValueToObject(c, args[1], exception) orelse return null;
     if (api.JSObjectGetTypedArrayByteLength(c, state, exception) != state_length) return api.JSValueMakeBoolean(c, false);
+    const state_offset = api.JSObjectGetTypedArrayByteOffset(c, state, exception);
     const raw = api.JSObjectGetTypedArrayBytesPtr(c, state, exception) orelse return null;
     // Decode before another JS call can invalidate the borrowed managed view.
-    const state_bytes: *const [state_length]u8 = @ptrCast(raw);
+    const state_bytes: *const [state_length]u8 = @ptrCast(@as([*]const u8, @ptrCast(raw)) + state_offset);
     var hasher = decodeState(state_bytes) orelse return api.JSValueMakeBoolean(c, false);
     if (mode == 2) {
         var digest: [Sha256.digest_length]u8 = undefined;
@@ -79,8 +80,9 @@ fn sha256(
         hasher.update(@as([*]const u8, @ptrCast(input_raw))[offset..][0..length]);
     }
     const next = encodeState(&hasher);
+    const target_offset = api.JSObjectGetTypedArrayByteOffset(c, state, exception);
     const target = api.JSObjectGetTypedArrayBytesPtr(c, state, exception) orelse return null;
-    @memcpy(@as([*]u8, @ptrCast(target))[0..state_length], &next);
+    @memcpy(@as([*]u8, @ptrCast(target))[target_offset..][0..state_length], &next);
     return api.JSValueMakeBoolean(c, true);
 }
 
@@ -100,12 +102,13 @@ fn randomBytes(
     const object = api.JSValueToObject(c, args[0], exception) orelse return api.JSValueMakeBoolean(c, false);
     const length = api.JSObjectGetTypedArrayByteLength(c, object, exception);
     if (length == 0) return api.JSValueMakeBoolean(c, true);
+    const offset = api.JSObjectGetTypedArrayByteOffset(c, object, exception);
     const raw = api.JSObjectGetTypedArrayBytesPtr(c, object, exception) orelse return api.JSValueMakeBoolean(c, false);
     const bytes: [*]u8 = @ptrCast(raw);
     // Unlike Io.random, randomSecure never substitutes a weak seed when the
     // OS entropy source fails. No JS calls occur while the borrowed view is held.
     const io = std.Io.Threaded.global_single_threaded.io();
-    io.randomSecure(bytes[0..length]) catch return api.JSValueMakeBoolean(c, false);
+    io.randomSecure(bytes[offset..][0..length]) catch return api.JSValueMakeBoolean(c, false);
     return api.JSValueMakeBoolean(c, true);
 }
 
@@ -206,7 +209,7 @@ fn cryptoHash(
     _ = function;
     _ = this;
     const c = ctx orelse return null;
-    if (count != 2 or args[0] == null) return api.JSValueMakeBoolean(c, false);
+    if ((count != 2 and count != 3) or args[0] == null) return api.JSValueMakeBoolean(c, false);
     const alg_num = api.JSValueToNumber(c, args[0], exception);
     const data = sliceFromUint8Array(c, args[1], exception) orelse return api.JSValueMakeBoolean(c, false);
     if (alg_num == 1) {
@@ -260,6 +263,34 @@ fn cryptoHash(
     } else if (alg_num == 13) {
         var out = md4Hash(data);
         return managedBytes(c, &out, exception);
+    } else if (alg_num == 14) {
+        var out: [std.crypto.hash.sha3.Sha3_224.digest_length]u8 = undefined;
+        std.crypto.hash.sha3.Sha3_224.hash(data, &out, .{});
+        return managedBytes(c, &out, exception);
+    } else if (alg_num == 15 or alg_num == 16) {
+        const default_len: usize = if (alg_num == 15) 16 else 32;
+        var out_len: usize = default_len;
+        if (count >= 3 and args[2] != null and !api.JSValueIsUndefined(c, args[2])) {
+            const len_f = api.JSValueToNumber(c, args[2], exception);
+            if (!std.math.isFinite(len_f) or len_f < 0 or len_f > 64 * 1024 * 1024)
+                return api.JSValueMakeBoolean(c, false);
+            out_len = @intFromFloat(len_f);
+        }
+        const out_obj = api.JSObjectMakeTypedArray(c, .kJSTypedArrayTypeUint8Array, out_len, exception) orelse return null;
+        if (out_len > 0) {
+            const raw = api.JSObjectGetTypedArrayBytesPtr(c, out_obj, exception) orelse return null;
+            const out_slice = @as([*]u8, @ptrCast(raw))[0..out_len];
+            if (alg_num == 15) {
+                var h = std.crypto.hash.sha3.Shake128.init(.{});
+                h.update(data);
+                h.squeeze(out_slice);
+            } else {
+                var h = std.crypto.hash.sha3.Shake256.init(.{});
+                h.update(data);
+                h.squeeze(out_slice);
+            }
+        }
+        return @ptrCast(out_obj);
     }
     return api.JSValueMakeBoolean(c, false);
 }
@@ -1250,7 +1281,11 @@ fn cryptoRsa(
 ) callconv(.c) ?*types.JSValue {
     const c = ctx orelse return null;
     if (count < 1 or args[0] == null) return api.JSValueMakeNull(c);
-    const op: i32 = @intFromFloat(api.JSValueToNumber(c, args[0], exception));
+    const op_f = api.JSValueToNumber(c, args[0], exception);
+    if (!std.math.isFinite(op_f) or op_f < @as(f64, @floatFromInt(std.math.minInt(i32))) or op_f > @as(f64, @floatFromInt(std.math.maxInt(i32)))) {
+        return api.JSValueMakeNull(c);
+    }
+    const op: i32 = @intFromFloat(op_f);
     const allocator = std.heap.smp_allocator;
 
     // op 0: generate(modulusBits, publicExponent) -> { n, e, d, p, q, dp, dq, qi }
@@ -1259,7 +1294,7 @@ fn cryptoRsa(
         const pub_exp_f = if (count >= 3) api.JSValueToNumber(c, args[2], null) else 65537.0;
         if (!std.math.isFinite(mod_bits_f) or mod_bits_f < 512 or mod_bits_f > 4096) return api.JSValueMakeNull(c);
         const mod_bits: usize = @intFromFloat(mod_bits_f);
-        const pub_exp: u64 = if (std.math.isFinite(pub_exp_f) and pub_exp_f >= 3) @intFromFloat(pub_exp_f) else 65537;
+        const pub_exp: u64 = if (std.math.isFinite(pub_exp_f) and pub_exp_f >= 3 and pub_exp_f <= 9007199254740991.0) @intFromFloat(pub_exp_f) else 65537;
 
         const half_bits = mod_bits / 2;
         var e = BigInt.initSet(allocator, pub_exp) catch return api.JSValueMakeNull(c);
