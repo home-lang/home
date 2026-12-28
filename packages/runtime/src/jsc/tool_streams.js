@@ -394,6 +394,9 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         prevPushed = state.pushedCount;
       }
       state.readingMore = false;
+      if (isTestMode && state.eof && !state.endEmitted && rqLen(state) === 0 && !life(stream).destroyed) {
+        scheduleRead(stream);
+      }
     });
   }
   function autoDestroy(stream) {
@@ -471,6 +474,8 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
   function endReadable(stream) {
     const state = readers.get(stream);
     if (!state.eof || rqLen(state) || !state.demand || state.endEmitted || life(stream).destroyed)
+      return;
+    if (isTestMode && state.readingMore && !state.flowing && stream.listenerCount('readable') > 0)
       return;
     if (isTestMode && state.notified && stream.listenerCount('readable') > 0) {
       state.notified = false;

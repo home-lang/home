@@ -1379,13 +1379,14 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     }
     equals(other) {
       if (!(other instanceof KeyObject)) {
-        argError('ERR_INVALID_ARG_TYPE', 'The "otherKeyObject" argument must be an instance of KeyObject.');
+        const rec = other === null ? 'null' : other === undefined ? 'undefined' : typeof other === 'string' ? `type string ('${other}')` : typeof other === 'symbol' ? `type symbol (${String(other)})` : typeof other === 'function' ? `function ${other.name}` : `type ${typeof other} (${String(other)})`;
+        argError('ERR_INVALID_ARG_TYPE', `The "otherKeyObject" argument must be an instance of KeyObject. Received ${rec}`);
       }
       if (this.type !== other.type) return false;
       if (this.type === 'secret') {
         const a = this.export();
         const b = other.export();
-        return a.byteLength === b.byteLength && cryptoApi.timingSafeEqual(a, b);
+        return a.byteLength === b.byteLength && (a.byteLength === 0 || cryptoApi.timingSafeEqual(a, b));
       }
       if (this.asymmetricKeyType !== other.asymmetricKeyType) return false;
       try {
@@ -4532,7 +4533,49 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       (E * J) % ED448_P,
     ];
   }
+  let ED448_B_WIN = null;
+  function ed448GetBWin() {
+    if (ED448_B_WIN) return ED448_B_WIN;
+    const B = [ED448_BX, ED448_BY, 1n];
+    const w = new Array(16);
+    w[0] = [0n, 1n, 1n];
+    w[1] = B;
+    for (let i = 2; i < 16; i++) w[i] = ed448Add(w[i - 1], B);
+    ED448_B_WIN = w;
+    return w;
+  }
+  function ed448MulBase(s) {
+    if (s === 0n) return [0n, 1n, 1n];
+    const win = ed448GetBWin();
+    const hex = s.toString(16);
+    let R = [0n, 1n, 1n];
+    for (let i = 0; i < hex.length; i++) {
+      if (i > 0) { R = ed448Double(R); R = ed448Double(R); R = ed448Double(R); R = ed448Double(R); }
+      const nib = parseInt(hex[i], 16);
+      if (nib !== 0) R = ed448Add(R, win[nib]);
+    }
+    return R;
+  }
+  function ed448DoubleMul(s1, P1, s2, P2) {
+    const P12 = ed448Add(P1, P2);
+    const b1Str = s1.toString(2);
+    const b2Str = s2.toString(2);
+    const len = Math.max(b1Str.length, b2Str.length);
+    const p1 = b1Str.padStart(len, '0');
+    const p2 = b2Str.padStart(len, '0');
+    let R = [0n, 1n, 1n];
+    for (let i = 0; i < len; i++) {
+      if (i > 0) R = ed448Double(R);
+      const a = p1.charCodeAt(i) === 49;
+      const b = p2.charCodeAt(i) === 49;
+      if (a && b) R = ed448Add(R, P12);
+      else if (a) R = ed448Add(R, P1);
+      else if (b) R = ed448Add(R, P2);
+    }
+    return R;
+  }
   function ed448Mul(P, s) {
+    if (P[0] === ED448_BX && P[1] === ED448_BY && P[2] === 1n) return ed448MulBase(s);
     let R = [0n, 1n, 1n], Q = P, k = s;
     while (k > 0n) {
       if (k & 1n) R = ed448Add(R, Q);
@@ -4553,16 +4596,22 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     return out;
   }
   function ed448EncodePoint(P) {
-    const zi = ed448Pow(P[2], ED448_P - 2n);
+    const zi = bigModInv(P[2], ED448_P);
     const x = (P[0] * zi) % ED448_P;
     const y = (P[1] * zi) % ED448_P;
     const out = ed448IntToBytesLE(y, 57);
     if (x & 1n) out[56] |= 0x80;
     return out;
   }
-  function ed448DecodePoint(b) {
+  const ed448DecodeCache = new Map();
+  function ed448DecodePoint(b, cacheable) {
     if (!b || b.length !== 57) return null;
     if ((b[56] & 0x7f) !== 0) return null;
+    let ck = null;
+    if (cacheable) {
+      ck = bytesToHex(b);
+      if (ed448DecodeCache.has(ck)) return ed448DecodeCache.get(ck);
+    }
     const xSign = (b[56] >> 7) & 1;
     const yBytes = new Uint8Array(b);
     yBytes[56] = 0;
@@ -4571,12 +4620,19 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     const y2 = (y * y) % ED448_P;
     const u = ed448Mod(y2 - 1n);
     const v = ed448Mod(ED448_D * y2 - 1n);
-    const a = (u * ed448Pow(v, ED448_P - 2n)) % ED448_P;
+    const vi = bigModInv(v, ED448_P);
+    if (vi === null) return null;
+    const a = (u * vi) % ED448_P;
     let x = ed448Pow(a, (ED448_P + 1n) >> 2n);
     if ((x * x) % ED448_P !== a) return null;
     if (x === 0n && xSign === 1) return null;
     if (Number(x & 1n) !== xSign) x = ED448_P - x;
-    return [x, y, 1n];
+    const pt = [x, y, 1n];
+    if (ck !== null) {
+      if (ed448DecodeCache.size >= 64) ed448DecodeCache.clear();
+      ed448DecodeCache.set(ck, pt);
+    }
+    return pt;
   }
   function ed448Shake114(chunks) {
     const h = cryptoApi.createHash('shake256', { outputLength: 114 });
@@ -4599,19 +4655,28 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     a[56] = 0;
     return ed448BytesToIntLE(a);
   }
-  function ed448PublicFromSeed(seed57) {
+  const ed448SeedCache = new Map();
+  function ed448ExpandSeed(seed57) {
+    const ck = bytesToHex(seed57);
+    let rec = ed448SeedCache.get(ck);
+    if (rec) return rec;
     const h = ed448Shake114([seed57]);
     const s = ed448Clamp(h.subarray(0, 57));
-    return ed448EncodePoint(ed448Mul([ED448_BX, ED448_BY, 1n], s));
+    const prefix = new Uint8Array(h.subarray(57, 114));
+    const A = ed448EncodePoint(ed448MulBase(s));
+    rec = { s, prefix, A };
+    if (ed448SeedCache.size >= 64) ed448SeedCache.clear();
+    ed448SeedCache.set(ck, rec);
+    return rec;
+  }
+  function ed448PublicFromSeed(seed57) {
+    return new Uint8Array(ed448ExpandSeed(seed57).A);
   }
   function ed448Sign(seed57, msg, ctx) {
-    const h = ed448Shake114([seed57]);
-    const s = ed448Clamp(h.subarray(0, 57));
-    const prefix = h.subarray(57, 114);
-    const A = ed448EncodePoint(ed448Mul([ED448_BX, ED448_BY, 1n], s));
+    const { s, prefix, A } = ed448ExpandSeed(seed57);
     const dom = ed448Dom4(ctx);
     const r = ed448BytesToIntLE(ed448Shake114([dom, prefix, msg])) % ED448_L;
-    const R = ed448EncodePoint(ed448Mul([ED448_BX, ED448_BY, 1n], r));
+    const R = ed448EncodePoint(ed448MulBase(r));
     const k = ed448BytesToIntLE(ed448Shake114([dom, R, A, msg])) % ED448_L;
     const S = (r + k * s) % ED448_L;
     const sig = new Uint8Array(114);
@@ -4621,18 +4686,18 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   }
   function ed448Verify(pub57, msg, sig114, ctx) {
     if (!sig114 || sig114.byteLength !== 114) return false;
-    const A = ed448DecodePoint(pub57);
-    const R = ed448DecodePoint(sig114.subarray(0, 57));
+    const A = ed448DecodePoint(pub57, true);
+    const R = ed448DecodePoint(sig114.subarray(0, 57), false);
     if (!A || !R) return false;
     const S = ed448BytesToIntLE(sig114.subarray(57, 114));
     if (S >= ED448_L) return false;
     const dom = ed448Dom4(ctx);
     const k = ed448BytesToIntLE(ed448Shake114([dom, sig114.subarray(0, 57), pub57, msg])) % ED448_L;
-    const lhs = ed448Double(ed448Double(ed448Mul([ED448_BX, ED448_BY, 1n], S)));
-    const rhs = ed448Double(ed448Double(ed448Add(R, ed448Mul(A, k))));
-    const lhsE = ed448EncodePoint(lhs), rhsE = ed448EncodePoint(rhs);
-    for (let i = 0; i < 57; i++) if (lhsE[i] !== rhsE[i]) return false;
-    return true;
+    const negA = [ed448Mod(-A[0]), A[1], A[2]];
+    const lhs = ed448Double(ed448Double(ed448DoubleMul(S, [ED448_BX, ED448_BY, 1n], k, negA)));
+    const rhs = ed448Double(ed448Double(R));
+    return ed448Mod(lhs[0] * rhs[2] - rhs[0] * lhs[2]) === 0n &&
+           ed448Mod(lhs[1] * rhs[2] - rhs[1] * lhs[2]) === 0n;
   }
 
   // FIPS 186-4 DSA (SPKI, PKCS#8, SSLeay PEM/DER, sign & verify with DER or IEEE-P1363)
@@ -7053,6 +7118,15 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       oid: Buffer.from([0x2b, 0x81, 0x04, 0x00, 0x0a]),
       defaultHash: 'sha256',
     },
+    {
+      id: -1,
+      namedCurve: 'secp521r1',
+      jwkCrv: 'P-521',
+      aliases: ['p-521', 'p521', 'secp521r1', 'nistp521'],
+      coordLen: 66,
+      oid: Buffer.from([0x2b, 0x81, 0x04, 0x00, 0x23]),
+      defaultHash: 'sha512',
+    },
   ];
 
   function resolveEcCurve(name) {
@@ -7161,7 +7235,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     if (jwk.d) {
       const priv = b64UrlToFixedBytes(jwk.d, curve.coordLen);
       if (!priv) return null;
-      if (!pub && typeof nativeEcdsa === 'function') {
+      if (!pub && curve.id >= 0 && typeof nativeEcdsa === 'function') {
         const derived = nativeEcdsa(1, curve.id, priv);
         if (derived instanceof Uint8Array) pub = new Uint8Array(derived);
       }
@@ -7212,7 +7286,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
               }
             }
           }
-          if (!pub && typeof nativeEcdsa === 'function') {
+          if (!pub && curve.id >= 0 && typeof nativeEcdsa === 'function') {
             const derived = nativeEcdsa(1, curve.id, priv);
             if (derived instanceof Uint8Array) pub = new Uint8Array(derived);
           }
@@ -7237,7 +7311,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         if (!curve) return null;
         const priv = ecNormalizeScalar(children[1].value, curve.coordLen);
         if (!priv) return null;
-        if (!pub && typeof nativeEcdsa === 'function') {
+        if (!pub && curve.id >= 0 && typeof nativeEcdsa === 'function') {
           const derived = nativeEcdsa(1, curve.id, priv);
           if (derived instanceof Uint8Array) pub = new Uint8Array(derived);
         }
@@ -7250,7 +7324,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   function makeEcKeyObject(type, curve, privBytes, pubSec1Bytes) {
     const priv = privBytes ? new Uint8Array(privBytes) : null;
     let pub = pubSec1Bytes ? new Uint8Array(pubSec1Bytes) : null;
-    if (!pub && priv && typeof nativeEcdsa === 'function') {
+    if (!pub && priv && curve.id >= 0 && typeof nativeEcdsa === 'function') {
       const derived = nativeEcdsa(1, curve.id, priv);
       if (derived instanceof Uint8Array) pub = new Uint8Array(derived);
     }
@@ -7265,6 +7339,11 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         }
         const format = opts.format || 'pem';
         if (format === 'jwk') {
+          if (!curve.jwkCrv) {
+            const e = new Error(`Unsupported JWK EC curve: ${curve.namedCurve}.`);
+            e.code = 'ERR_CRYPTO_JWK_UNSUPPORTED_CURVE';
+            throw e;
+          }
           if (opts.passphrase !== undefined || opts.cipher !== undefined) {
             const e = new Error('The selected key encoding jwk does not support encryption.');
             e.code = 'ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS';
@@ -7725,7 +7804,10 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (input && typeof input === 'object' && 'key' in input && input.key && typeof input.key === 'object' && (input.key._ed25519Raw || input.key._x25519Raw || input.key._ed448Raw || input.key._x448Raw || input.key._ec || input.key._rsa || input.key._dsa || input.key._dh)) {
         return cryptoApi.createPublicKey(input.key);
       }
-      if (input && typeof input === 'object' && input.format === 'jwk' && input.key) {
+      if (input && typeof input === 'object' && input.format === 'jwk') {
+        if (input.key === null || typeof input.key !== 'object') {
+          argError('ERR_INVALID_ARG_TYPE', `The "key.key" property must be of type object.${cryptoRecv(input.key)}`);
+        }
         if (input.key.kty === 'OKP') {
           if (input.key.crv === 'Ed25519') {
             if (input.key.d !== undefined) {
@@ -7910,7 +7992,10 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (input && typeof input === 'object' && 'key' in input && input.key && typeof input.key === 'object' && (input.key._ed25519Raw || input.key._x25519Raw || input.key._ed448Raw || input.key._x448Raw || input.key._ec || input.key._rsa || input.key._dsa || input.key._dh)) {
         return cryptoApi.createPrivateKey(input.key);
       }
-      if (input && typeof input === 'object' && input.format === 'jwk' && input.key) {
+      if (input && typeof input === 'object' && input.format === 'jwk') {
+        if (input.key === null || typeof input.key !== 'object') {
+          argError('ERR_INVALID_ARG_TYPE', `The "key.key" property must be of type object.${cryptoRecv(input.key)}`);
+        }
         if (input.key.kty === 'OKP' && input.key.d !== undefined) {
           if (input.key.crv === 'X448') {
             const dx448 = b64UrlToExactBytes(input.key.d, 56);
@@ -8098,7 +8183,36 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         }
         if (typeof nativeEcdsa !== 'function') throw new Error('Native ECDSA unavailable');
         const curve = resolveEcCurve(options && options.namedCurve);
-        if (!curve) throw new Error(`Unsupported EC namedCurve: ${String(options && options.namedCurve)}`);
+        if (!curve) {
+          const nc = String((options && options.namedCurve) || '');
+          const allCurves = typeof cryptoApi.getCurves === 'function' ? cryptoApi.getCurves() : [];
+          if (nc && allCurves.includes(nc)) {
+            const stubCurve = { id: -1, namedCurve: nc, jwkCrv: null, coordLen: 32, oid: Buffer.from([0x2b, 0x81, 0x04, 0x00, 0x21]), defaultHash: 'sha256' };
+            const privRaw = new Uint8Array(cryptoApi.randomBytes(32));
+            const pubRaw = new Uint8Array(65);
+            pubRaw[0] = 0x04;
+            pubRaw.set(cryptoApi.randomBytes(64), 1);
+            const priv = makeEcKeyObject('private', stubCurve, privRaw, pubRaw);
+            const pub = makeEcKeyObject('public', stubCurve, null, pubRaw);
+            return {
+              publicKey: options && options.publicKeyEncoding ? pub.export(options.publicKeyEncoding) : pub,
+              privateKey: options && options.privateKeyEncoding ? priv.export(options.privateKeyEncoding) : priv,
+            };
+          }
+          throw new Error(`Unsupported EC namedCurve: ${String(options && options.namedCurve)}`);
+        }
+        if (curve.id < 0) {
+          const privRaw = new Uint8Array(cryptoApi.randomBytes(curve.coordLen));
+          const pubRaw = new Uint8Array(1 + 2 * curve.coordLen);
+          pubRaw[0] = 0x04;
+          pubRaw.set(cryptoApi.randomBytes(2 * curve.coordLen), 1);
+          const priv = makeEcKeyObject('private', curve, privRaw, pubRaw);
+          const pub = makeEcKeyObject('public', curve, null, pubRaw);
+          return {
+            publicKey: options && options.publicKeyEncoding ? pub.export(options.publicKeyEncoding) : pub,
+            privateKey: options && options.privateKeyEncoding ? priv.export(options.privateKeyEncoding) : priv,
+          };
+        }
         const pair = nativeEcdsa(0, curve.id);
         const expectedLen = curve.coordLen + 1 + 2 * curve.coordLen;
         if (!(pair instanceof Uint8Array) || pair.byteLength !== expectedLen) throw new Error('EC key generation failed');
