@@ -165,6 +165,7 @@ const Parser = struct {
     pattern: []const u8,
     pos: usize,
     group_count: usize,
+    depth: usize = 0,
 
     fn init(allocator: Allocator, pattern: []const u8) Parser {
         return Parser{
@@ -172,6 +173,7 @@ const Parser = struct {
             .pattern = pattern,
             .pos = 0,
             .group_count = 0,
+            .depth = 0,
         };
     }
 
@@ -288,6 +290,10 @@ const Parser = struct {
         }
 
         if (c == '(') {
+            self.depth += 1;
+            if (self.depth > 64) return RegexError.InvalidPattern;
+            defer self.depth -= 1;
+
             self.pos += 1;
             const group_id = self.group_count;
             self.group_count += 1;
@@ -555,15 +561,44 @@ const NFA = struct {
     fn findAt(self: *const NFA, text: []const u8, start: usize) ?Match {
         if (start > text.len) return null;
 
+        // Single forward Thompson-NFA simulation from `start`: O(N * |S|) instead of O(N^3 * |S|).
+        var current_states: std.ArrayList(usize) = .empty;
+        defer current_states.deinit(self.allocator);
+        var next_states: std.ArrayList(usize) = .empty;
+        defer next_states.deinit(self.allocator);
+
+        self.epsilonClosure(self.start, &current_states) catch return null;
+
         var best: ?Match = null;
+        for (current_states.items) |sid| {
+            if (self.states[sid].is_accept) {
+                best = Match{ .start = start, .end = start, .text = text[start..start] };
+                break;
+            }
+        }
+
         var pos = start;
-        while (pos <= text.len) : (pos += 1) {
-            if (self.matchFull(text[start..pos])) {
-                best = Match{
-                    .start = start,
-                    .end = pos,
-                    .text = text[start..pos],
-                };
+        while (pos < text.len) : (pos += 1) {
+            next_states.clearRetainingCapacity();
+            const ch = text[pos];
+            for (current_states.items) |sid| {
+                for (self.states[sid].transitions.items) |trans| {
+                    if (self.matchesCondition(trans.condition, ch)) {
+                        self.epsilonClosure(trans.target, &next_states) catch return best;
+                    }
+                }
+            }
+            if (next_states.items.len == 0) break;
+
+            const tmp = current_states;
+            current_states = next_states;
+            next_states = tmp;
+
+            for (current_states.items) |sid| {
+                if (self.states[sid].is_accept) {
+                    best = Match{ .start = start, .end = pos + 1, .text = text[start .. pos + 1] };
+                    break;
+                }
             }
         }
         return best;

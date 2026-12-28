@@ -112,6 +112,7 @@ pub const File = struct {
         var iter = std.mem.splitScalar(u8, content, '\n');
         while (iter.next()) |line| {
             const owned_line = try self.allocator.dupe(u8, line);
+            errdefer self.allocator.free(owned_line);
             try lines.append(self.allocator, owned_line);
         }
 
@@ -125,9 +126,10 @@ pub const File = struct {
         return count;
     }
 
-    /// Write bytes to file (uses atomic streaming write under O_APPEND when opened for append)
+    /// Write bytes to file (uses atomic streaming write under O_APPEND on POSIX,
+    /// and positional write at `self.position` on Windows where O_APPEND is not set).
     pub fn write(self: *File, bytes: []const u8) !void {
-        if (self.append_mode) {
+        if (self.append_mode and comptime builtin.os.tag != .windows) {
             try self.handle.writeStreamingAll(self.io, bytes);
             self.position += bytes.len;
             return;
@@ -249,6 +251,7 @@ pub const Dir = struct {
         var iter = self.handle.iterate();
         while (try iter.next(self.io)) |entry| {
             const owned_name = try self.allocator.dupe(u8, entry.name);
+            errdefer self.allocator.free(owned_name);
             try entries.append(self.allocator, owned_name);
         }
 
