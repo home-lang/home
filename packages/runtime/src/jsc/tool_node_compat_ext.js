@@ -3032,31 +3032,37 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${recv}`, TypeError);
         }
         const hasMsg = options.message !== undefined;
-        const formatForDiff = (v, indent = '') => {
+        const formatForDiff = (v, indent = '', seen = null) => {
           if (v instanceof Error) {
             const name = v.name || 'Error';
             const header = v.message ? `[${name}: ${v.message}]` : `[${name}]`;
             const hasCause = Object.prototype.hasOwnProperty.call(v, 'cause');
             const ownKeys = Object.keys(v).filter((k) => k !== 'name' && k !== 'message' && k !== 'stack');
             if (!hasCause && ownKeys.length === 0) return header;
+            if (!seen) seen = new WeakSet();
+            if (seen.has(v)) return '[Circular]';
+            seen.add(v);
             const innerIndent = indent + '  ';
             const propLines = [];
             if (hasCause) {
-              const causeStr = formatForDiff(v.cause, innerIndent);
+              const causeStr = formatForDiff(v.cause, innerIndent, seen);
               propLines.push(`${innerIndent}[cause]: ${causeStr}`);
             }
             for (let i = 0; i < ownKeys.length; i++) {
               const k = ownKeys[i];
-              propLines.push(`${innerIndent}${k}: ${formatForDiff(v[k], innerIndent)}`);
+              propLines.push(`${innerIndent}${k}: ${formatForDiff(v[k], innerIndent, seen)}`);
             }
             return `${header} {\n${propLines.join(',\n')}\n${indent}}`;
           }
-          if (Array.isArray(v) && Object.keys(v).length === v.length) {
+          if (Array.isArray(v) && v.length <= 120 && Object.keys(v).length === v.length) {
             if (v.length === 0) return '[]';
+            if (!seen) seen = new WeakSet();
+            if (seen.has(v)) return '[Circular]';
+            seen.add(v);
             const innerIndent = indent + '  ';
             const items = [];
             for (let i = 0; i < v.length; i++) {
-              items.push(`${innerIndent}${formatForDiff(v[i], innerIndent)}${i < v.length - 1 ? ',' : ''}`);
+              items.push(`${innerIndent}${formatForDiff(v[i], innerIndent, seen)}${i < v.length - 1 ? ',' : ''}`);
             }
             return `[\n${items.join('\n')}\n${indent}]`;
           }
@@ -10260,36 +10266,45 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
     };
     a.strictEqual = function strictEqual(actual, expected, message) {
+      if (actual === expected && (actual !== 0 || 1 / actual === 1 / expected) && expected !== undefined) return;
       if (arguments.length < 2) throw nodeErr('ERR_MISSING_ARGS', 'The "actual" and "expected" arguments must be specified.', TypeError);
       if (!Object.is(actual, expected)) failWith(actual, expected, 'strictEqual', message);
     };
     a.notStrictEqual = function notStrictEqual(actual, expected, message) {
+      if (actual !== expected && actual === actual && expected !== undefined) return;
       if (arguments.length < 2) throw nodeErr('ERR_MISSING_ARGS', 'The "actual" and "expected" arguments must be specified.', TypeError);
       if (Object.is(actual, expected)) failWith(actual, expected, 'notStrictEqual', message);
     };
+    const copyOwn = (src, dst) => {
+      const descs = Object.getOwnPropertyDescriptors(src);
+      for (const key of Reflect.ownKeys(descs)) {
+        if (key === 'length' || key === 'name' || key === 'prototype') continue;
+        try { Object.defineProperty(dst, key, descs[key]); } catch {}
+      }
+    };
+    const assertFn = function assert(value, message) {
+      return a.ok.apply(this, arguments);
+    };
+    copyOwn(a, assertFn);
+    assertFn.ok = a.ok;
+    assertFn.strictEqual = a.strictEqual;
+    assertFn.notStrictEqual = a.notStrictEqual;
+    builtins.assert = assertFn;
+    builtins['node:assert'] = assertFn;
     if (a.strict) {
-      a.strict.ok = a.ok;
-      a.strict.strictEqual = a.strictEqual;
-      a.strict.notStrictEqual = a.notStrictEqual;
-      a.strict.equal = a.strictEqual;
-      a.strict.notEqual = a.notStrictEqual;
-    }
-    const assertProxy = new Proxy(a, {
-      apply(_target, thisArg, argList) {
-        return a.ok.apply(thisArg, argList);
-      },
-    });
-    builtins.assert = assertProxy;
-    builtins['node:assert'] = assertProxy;
-    if (a.strict) {
-      const strictProxy = new Proxy(a.strict, {
-        apply(_target, thisArg, argList) {
-          return a.ok.apply(thisArg, argList);
-        },
-      });
-      a.strict = strictProxy;
-      builtins['assert/strict'] = strictProxy;
-      builtins['node:assert/strict'] = strictProxy;
+      const strictFn = function strict(value, message) {
+        return a.ok.apply(this, arguments);
+      };
+      copyOwn(a.strict, strictFn);
+      strictFn.ok = a.ok;
+      strictFn.strictEqual = a.strictEqual;
+      strictFn.notStrictEqual = a.notStrictEqual;
+      strictFn.equal = a.strictEqual;
+      strictFn.notEqual = a.notStrictEqual;
+      strictFn.strict = strictFn;
+      assertFn.strict = strictFn;
+      builtins['assert/strict'] = strictFn;
+      builtins['node:assert/strict'] = strictFn;
     }
   }
 
@@ -10846,12 +10861,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             const ret = this.completer(this.line);
             if (ret && typeof ret.then === 'function') {
               ret.then((res) => finish(null, res), (err) => finish(err));
+            } else if (this._asyncCompleter) {
+              Promise.resolve(ret).then((res) => finish(null, res), (err) => finish(err));
             } else {
               finish(null, ret);
             }
           }
         } catch (err) {
-          finish(err);
+          if (this._asyncCompleter) {
+            Promise.reject(err).then(null, (e) => finish(e));
+          } else {
+            finish(err);
+          }
         }
       }
       _onString(str, fromInput) {
@@ -11202,6 +11223,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
 
     class PromisesInterface extends Interface {
+      constructor(input, output, completer, terminal) {
+        super(input, output, completer, terminal);
+        this._asyncCompleter = true;
+      }
       question(query, options) {
         if (options !== undefined && options !== null && typeof options !== 'object') {
           return Promise.reject(nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError));
@@ -40917,9 +40942,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                   if (chunk !== null) {
                     const u8 = encodeReadableChunk(chunk);
                     if (u8.byteLength > 0) batch.push(u8);
-                    while (self.readableHighWaterMark !== 0 && self.readableLength > 0 && (chunk = self.read()) !== null) {
+                    // Only drain chunks already buffered; do not spin infinitely on sync producers
+                    let drainBudget = self.readableLength;
+                    let drainCount = 0;
+                    while (self.readableHighWaterMark !== 0 && drainBudget > 0 && drainCount < 256 && self.readableLength > 0 && (chunk = self.read()) !== null) {
                       const u8b = encodeReadableChunk(chunk);
                       if (u8b.byteLength > 0) batch.push(u8b);
+                      drainBudget -= (self.readableObjectMode ? 1 : Math.max(1, u8b.byteLength));
+                      drainCount++;
                     }
                   }
                   if (batch.length > 0) {

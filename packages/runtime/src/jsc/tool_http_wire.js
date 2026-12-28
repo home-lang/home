@@ -1412,12 +1412,13 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         }
       }
       if (typeof cb === 'function') this.once('finish', cb);
+      const sockAlreadyClosed = Boolean(this.socket && (this.socket.destroyed || this.socket.writableEnded));
       this.writableEnded = true;
       if (chunkByteLen > 0 && this._hasBody()) this._bytesWritten += chunkByteLen;
       if (!this._headSentToSocket) {
         const head = this._buildHead(chunkByteLen);
         const headIsAscii = /^[\x00-\x7f]*$/.test(head);
-        if (this.socket && !this.socket.destroyed) {
+        if (this.socket && !this.socket.destroyed && !sockAlreadyClosed) {
           if (this._hasBody() && !this.chunkedEncoding && isUtf8StringChunk && headIsAscii) {
             // Single UTF-8 encode + single send() syscall for ASCII-header string responses.
             this.socket.write(head + chunk);
@@ -1460,7 +1461,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             this.socket.write(Buffer.alloc(0));
           }
         }
-      } else if (this._hasBody() && this.socket && !this.socket.destroyed) {
+      } else if (this._hasBody() && this.socket && !this.socket.destroyed && !sockAlreadyClosed) {
         const bodyBuf = isUtf8StringChunk ? toBuf(chunk, 'utf8') : buf;
         if (bodyBuf && bodyBuf.byteLength > 0) {
           if (this.chunkedEncoding) {
@@ -1480,14 +1481,16 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       }
 
       while (this._corked > 0) this.uncork();
-      this.writableFinished = true;
-      this.finished = true;
+      if (!sockAlreadyClosed) {
+        this.writableFinished = true;
+        this.finished = true;
+      }
       this._pendingWriteBytes = 0;
       const done = this._onFinished;
       this._onFinished = null;
       if (typeof done === 'function') done();
       queueMicrotask(() => {
-        if (!this._closeEmitted && !this.destroyed) {
+        if (!sockAlreadyClosed && !this._closeEmitted && !this.destroyed) {
           this.emit('finish');
         }
         if (!this._closeEmitted) {
