@@ -3091,15 +3091,18 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         const onClose = () => {
           if (this._responseEmitted && this._res && !this._res.complete) {
             const res = this._res;
-            if (!res.aborted) {
-              res.aborted = true;
-              res.emit('aborted');
-            }
-            const err = makeErr('ECONNRESET', 'aborted');
-            if (res.listenerCount('error') > 0) res.emit('error', err);
-            if (!res._closeEmitted) {
-              res._closeEmitted = true;
-              res.emit('close');
+            if (!res.destroyed) {
+              if (!res.aborted) {
+                res.aborted = true;
+                res.emit('aborted');
+              }
+              const err = makeErr('ECONNRESET', 'aborted');
+              if (res.listenerCount('error') > 0) res.emit('error', err);
+              if (!res._closeEmitted) {
+                res._closeEmitted = true;
+                res.closed = true;
+                res.emit('close');
+              }
             }
           } else if (!this._responseEmitted && !this._errorEmitted && !this.destroyed) {
             this._errorEmitted = true;

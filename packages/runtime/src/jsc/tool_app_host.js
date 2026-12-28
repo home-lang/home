@@ -3317,7 +3317,24 @@
     }
 
     const started = spawnAsyncNative(JSON.stringify(argv), JSON.stringify(nativeOpts));
-    if (!started) throw new Error(`Failed to spawn process: ${argv[0]}`);
+    if (!started) {
+      const fsMod = builtins && builtins.fs;
+      if (fsMod && typeof fsMod.openSync === 'function') {
+        let probeFd = -1;
+        try {
+          probeFd = fsMod.openSync('/dev/null', 'r');
+        } catch (probeErr) {
+          if (probeErr && (probeErr.code === 'EMFILE' || probeErr.code === 'ENFILE')) {
+            return { error: probeErr.code, errno: probeErr.errno || -24, detached: false, pid: undefined, stdinFd: -1, stdoutFd: -1, stderrFd: -1, outTargetFd: -1, errTargetFd: -1 };
+          }
+        } finally {
+          if (probeFd >= 0 && typeof fsMod.closeSync === 'function') {
+            try { fsMod.closeSync(probeFd); } catch {}
+          }
+        }
+      }
+      throw new Error(`Failed to spawn process: ${argv[0]}`);
+    }
     if (started.error) {
       return { error: started.error, errno: started.errno, detached: false, pid: undefined, stdinFd: -1, stdoutFd: -1, stderrFd: -1, outTargetFd: -1, errTargetFd: -1 };
     }

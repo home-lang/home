@@ -8322,6 +8322,12 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         const readable = new globalThis.ReadableStream({
           start(controller) { ctrl = controller; },
         });
+        const deferCtrlError = (e) => {
+          const sched = typeof globalThis.setImmediate === 'function'
+            ? globalThis.setImmediate
+            : (fn) => Promise.resolve().then(() => Promise.resolve()).then(fn);
+          sched(() => { try { ctrl.error(e); } catch {} });
+        };
         const writable = new globalThis.WritableStream({
           write(chunk) {
             try {
@@ -8330,13 +8336,13 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
                 : (ctrl.enqueue(chunk), undefined);
               if (res && typeof res.then === 'function') {
                 return res.catch((e) => {
-                  Promise.resolve().then(() => Promise.resolve()).then(() => { try { ctrl.error(e); } catch {} });
+                  deferCtrlError(e);
                   throw e;
                 });
               }
               return Promise.resolve();
             } catch (e) {
-              Promise.resolve().then(() => Promise.resolve()).then(() => { try { ctrl.error(e); } catch {} });
+              deferCtrlError(e);
               return Promise.reject(e);
             }
           },
@@ -8345,7 +8351,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
               if (typeof transformer.flush === 'function') await transformer.flush(ctrl);
               ctrl.close();
             } catch (e) {
-              Promise.resolve().then(() => Promise.resolve()).then(() => { try { ctrl.error(e); } catch {} });
+              deferCtrlError(e);
               throw e;
             }
           },

@@ -18742,6 +18742,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       bridgedWeakMap.prototype = HostWeakMap.prototype;
     }
 
+    const realmBaseProtoMap = new WeakMap();
     function syncInToRealm(sandbox, realmGlobal) {
       if (!sandbox || typeof sandbox !== 'object') return null;
       const protoSnapshots = new Map();
@@ -18752,20 +18753,27 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         chain.push(p);
         p = Object.getPrototypeOf(p);
       }
-      for (let c = chain.length - 1; c >= 0; c--) {
-        const pKeys = Reflect.ownKeys(chain[c]);
-        for (let i = 0; i < pKeys.length; i++) {
-          const k = pKeys[i];
-          if (k === 'constructor' || k === '__home_vm_codegen' || Object.prototype.hasOwnProperty.call(sandbox, k)) continue;
-          try {
-            const desc = Object.getOwnPropertyDescriptor(chain[c], k);
-            if (!desc) continue;
-            const existing = Object.getOwnPropertyDescriptor(realmGlobal, k);
-            if (existing && !existing.configurable && !existing.writable) continue;
-            Object.defineProperty(realmGlobal, k, desc);
-            protoSnapshots.set(k, Object.prototype.hasOwnProperty.call(desc, 'value') ? desc.value : desc.get);
-          } catch {}
+      if (chain.length > 0) {
+        let baseProto = realmBaseProtoMap.get(realmGlobal);
+        if (baseProto === undefined) {
+          baseProto = Object.getPrototypeOf(realmGlobal);
+          realmBaseProtoMap.set(realmGlobal, baseProto);
         }
+        const protoBridge = Object.create(baseProto);
+        for (let c = chain.length - 1; c >= 0; c--) {
+          const pKeys = Reflect.ownKeys(chain[c]);
+          for (let i = 0; i < pKeys.length; i++) {
+            const k = pKeys[i];
+            if (k === 'constructor' || k === '__home_vm_codegen') continue;
+            try {
+              const desc = Object.getOwnPropertyDescriptor(chain[c], k);
+              if (!desc) continue;
+              Object.defineProperty(protoBridge, k, desc);
+              protoSnapshots.set(k, Object.prototype.hasOwnProperty.call(desc, 'value') ? desc.value : desc.get);
+            } catch {}
+          }
+        }
+        try { Object.setPrototypeOf(realmGlobal, protoBridge); } catch {}
       }
       const keys = Reflect.ownKeys(sandbox);
       for (let i = 0; i < keys.length; i++) {
@@ -18807,7 +18815,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
       }
       for (const k of realmKeys) {
-        if (k === '__home_vm_dyn_import') continue;
+        if (k === '__home_vm_dyn_import' || k === '__home_vm_base_proto') continue;
         if (baselineKeys.has(k) && !Object.prototype.hasOwnProperty.call(sandbox, k)) {
           // Only sync baseline intrinsic if the script explicitly overwrote or assigned it.
           const wasExplicit = explicitAssigned && explicitAssigned.has(k);
@@ -24123,6 +24131,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (!hostPort || hostPort.startsWith('[')) return false;
       const colonIdx = hostPort.indexOf(':');
       const hostOnly = colonIdx !== -1 ? hostPort.slice(0, colonIdx) : hostPort;
+      if (/^0[xX][0-9a-fA-F]+$/.test(hostOnly)) {
+        try { if (BigInt(hostOnly) > 0xffffffffn) return true; } catch { return true; }
+      }
       if (/[\u180E\u206B\u04C0\u2183]/.test(hostOnly)) return true;
       const labels = hostOnly.replace(/[\u3002\uFF0E\uFF61]/g, '.').split('.');
       const puny = builtins.punycode;
@@ -24186,6 +24197,28 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             e.code = 'ERR_INVALID_URL';
             e.input = String(args[0]);
             throw e;
+          }
+          if (args.length >= 2 && args[1] !== undefined) {
+            const baseStr = String(args[1]);
+            try {
+              Reflect.construct(target, [baseStr], target);
+            } catch (baseErr) {
+              const e = new TypeError('Invalid URL');
+              e.code = 'ERR_INVALID_URL';
+              try { e.input = String(args[0]); } catch {}
+              throw e;
+            }
+            const inputStr = String(args[0]).replace(/^[\x00-\x20]+|[\x00-\x20]+$/g, '');
+            const baseTrim = baseStr.replace(/^[\x00-\x20]+|[\x00-\x20]+$/g, '');
+            const baseSchemeM = /^([a-zA-Z][a-zA-Z0-9+.-]*):(.*)$/.exec(baseTrim);
+            if (baseSchemeM && !/^(?:http|https|ws|wss|ftp|file)$/i.test(baseSchemeM[1]) && !baseSchemeM[2].startsWith('//')) {
+              if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(inputStr) && !inputStr.startsWith('#')) {
+                const e = new TypeError('Invalid URL');
+                e.code = 'ERR_INVALID_URL';
+                e.input = inputStr;
+                throw e;
+              }
+            }
           }
           let inst;
           try {
@@ -37702,6 +37735,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       let readerWait = null;
       let closed = false;
       let consumerClosed = false;
+      let hasConsumerError = false;
+      let consumerError = null;
       let failed = false;
       let failError = null;
       let totalBytes = 0;
@@ -37779,6 +37814,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           : undefined;
         if (wSig && wSig.aborted) return Promise.reject(siAbortErr(wSig));
         if (failed) return Promise.reject(failError);
+        if (hasConsumerError) return Promise.reject(consumerError);
         if (closed || consumerClosed) return Promise.reject(nodeErr('ERR_INVALID_STATE', 'Writer is closed'));
         let bBytes = 0;
         for (let i = 0; i < batch.length; i++) bBytes += batch[i].byteLength;
@@ -37849,20 +37885,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             if (pw.cleanup) pw.cleanup();
             pw.reject(nodeErr('ERR_INVALID_STATE', 'Writer is closed'));
           }
+          closed = true;
+          while (drainWaiters.length > 0) drainWaiters.shift().resolve(false);
+          wakeReader();
           if (slots.length > 0) {
             sawEndSyncPending = true;
             return -1;
           }
-          closed = true;
-          while (drainWaiters.length > 0) drainWaiters.shift().resolve(false);
-          wakeReader();
           return totalBytes;
         },
         async end() {
           if (failed) throw failError;
           closed = true;
           wakeReader();
-          while (pendingWrites.length > 0 || (sawEndSyncPending && slots.length > 0 && !consumerClosed)) {
+          while (pendingWrites.length > 0 || (slots.length > 0 && !consumerClosed)) {
             await new Promise((r) => setImmediate(r));
             if (failed) throw failError;
           }
@@ -37885,17 +37921,25 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const rawReadable = {
         [Symbol.asyncIterator]() {
           let iterDone = false;
-          const closeConsumer = (throwErr) => {
+          let pendingThrowSet = false;
+          let pendingThrowErr = undefined;
+          const closeConsumer = (throwErr, isThrow) => {
             if (iterDone) return;
             iterDone = true;
             consumerClosed = true;
-            const err = throwErr !== undefined ? throwErr : nodeErr('ERR_INVALID_STATE', 'Consumer closed');
+            if (isThrow) {
+              hasConsumerError = true;
+              consumerError = throwErr;
+              pendingThrowSet = true;
+              pendingThrowErr = throwErr;
+            }
+            const err = isThrow ? throwErr : nodeErr('ERR_INVALID_STATE', 'Consumer closed');
             while (pendingWrites.length > 0) {
               const pw = pendingWrites.shift();
               if (pw.cleanup) pw.cleanup();
               pw.reject(err);
             }
-            if (throwErr !== undefined) {
+            if (isThrow) {
               while (drainWaiters.length > 0) drainWaiters.shift().reject(throwErr);
             } else {
               while (drainWaiters.length > 0) drainWaiters.shift().resolve(false);
@@ -37905,9 +37949,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return {
             async next() {
               while (true) {
-                if (iterDone) return { value: undefined, done: true };
+                if (iterDone) {
+                  if (pendingThrowSet) {
+                    const e = pendingThrowErr;
+                    pendingThrowSet = false;
+                    throw e;
+                  }
+                  return { value: undefined, done: true };
+                }
                 if (failed) {
-                  closeConsumer();
+                  closeConsumer(undefined, false);
                   throw failError;
                 }
                 if (slots.length > 0) {
@@ -37923,22 +37974,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                   continue;
                 }
                 if (failed) {
-                  closeConsumer();
+                  closeConsumer(undefined, false);
                   throw failError;
                 }
                 if (closed) {
-                  closeConsumer();
+                  closeConsumer(undefined, false);
                   return { value: undefined, done: true };
                 }
                 await new Promise((r) => { readerWait = r; });
               }
             },
             async return() {
-              closeConsumer();
+              closeConsumer(undefined, false);
               return { value: undefined, done: true };
             },
             async throw(err) {
-              closeConsumer(err);
+              closeConsumer(err, true);
               return { value: undefined, done: true };
             },
           };
