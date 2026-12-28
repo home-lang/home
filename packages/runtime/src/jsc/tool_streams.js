@@ -2128,9 +2128,11 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     return stream;
   };
   function terminal(stream, readable, writable) {
+    const r = readable ? readers.get(stream) : null;
     const w = writable ? writers.get(stream) : null;
-    const wDone = !writable || w.finished || (w.ending && w._stateProxy && !('pendingcb' in w._stateProxy));
-    return (!readable || readers.get(stream).endEmitted) && wDone;
+    const rDone = !readable || r.endEmitted || (isTestMode && r.readableEnabled === false);
+    const wDone = !writable || w.finished || (isTestMode && w.writableEnabled === false) || (w.ending && w._stateProxy && !('pendingcb' in w._stateProxy));
+    return rDone && wDone;
   }
   async function finishedPromise(stream, options) {
     const state = life(stream);

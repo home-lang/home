@@ -6583,19 +6583,19 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     } else if (input instanceof ArrayBuffer) {
       const b = Buffer.from(input);
       const s = b.toString('utf8');
-      if (s.includes('-----BEGIN CERTIFICATE-----')) rawStr = s;
+      if (s.includes('-----BEGIN CERTIFICATE-----') || s.includes('-----BEGIN X509 CERTIFICATE-----')) rawStr = s;
       else return b;
     } else if (ArrayBuffer.isView(input)) {
       const b = Buffer.from(input.buffer, input.byteOffset, input.byteLength);
       const s = b.toString('utf8');
-      if (s.includes('-----BEGIN CERTIFICATE-----')) rawStr = s;
+      if (s.includes('-----BEGIN CERTIFICATE-----') || s.includes('-----BEGIN X509 CERTIFICATE-----')) rawStr = s;
       else return b;
     } else {
       const err = new TypeError('The "buffer" argument must be of type string or an instance of Buffer, TypedArray, DataView, or ArrayBuffer');
       err.code = 'ERR_INVALID_ARG_TYPE';
       throw err;
     }
-    const match = /-----BEGIN CERTIFICATE-----([\s\S]*?)-----END CERTIFICATE-----/.exec(rawStr);
+    const match = /-----BEGIN (?:X509 )?CERTIFICATE-----([\s\S]*?)-----END (?:X509 )?CERTIFICATE-----/.exec(rawStr);
     if (!match) {
       const err = new Error('Invalid X.509 certificate');
       err.code = 'ERR_CRYPTO_INVALID_CERT';

@@ -16320,6 +16320,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (destroyedStages.has(s)) continue;
           destroyedStages.add(s);
           if (err && typeof s.on === 'function') s.on('error', noopErr);
+          if (typeof s.close === 'function' && !(s instanceof Readable) && !(s instanceof Writable) && !(s instanceof Duplex)) {
+            try { s.close(); } catch {}
+          }
           if (typeof s.destroy === 'function') {
             if (!s.destroyed) s.destroy(err);
           } else if (typeof s.close === 'function') {
@@ -17801,7 +17804,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         } else if (absTarget.startsWith(base + sep)) {
           const rel = absTarget.slice(base.length + 1);
           if (w._recursive || !rel.includes(sep)) {
-            queueMicrotask(() => { if (!w._closed) w._report(eventType, rel); });
+            let effType = eventType;
+            if (effType === 'change' && w._entries instanceof Map && !w._entries.has(rel)) {
+              effType = 'rename';
+              w._entries.set(rel, { mtimeMs: Date.now(), ctimeMs: Date.now(), size: 0, ino: 0, isDir: false });
+            }
+            queueMicrotask(() => { if (!w._closed) w._report(effType, rel); });
           }
         }
       }
@@ -28980,7 +28988,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     function extractCnFromPemFallback(pemBuf) {
       try {
         const str = Buffer.isBuffer(pemBuf) ? pemBuf.toString('utf8') : String(pemBuf);
-        const m = str.match(/-----BEGIN CERTIFICATE-----([\s\S]+?)-----END CERTIFICATE-----/);
+        const m = str.match(/-----BEGIN (?:X509 )?CERTIFICATE-----([\s\S]+?)-----END (?:X509 )?CERTIFICATE-----/);
         if (!m) return null;
         const der = Buffer.from(m[1].replace(/\s+/g, ''), 'base64');
         // OID 2.5.4.3 (CN): 06 03 55 04 03 followed by string tag and length
@@ -29039,8 +29047,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       return certList;
     }
+    const extractCertInfoCache = new Map();
+    function cloneCertInfo(info) {
+      const copy = Object.assign({}, info);
+      if (info.subject && typeof info.subject === 'object') copy.subject = Object.assign({}, info.subject);
+      if (info.issuer && typeof info.issuer === 'object') copy.issuer = Object.assign({}, info.issuer);
+      return copy;
+    }
     function extractCertInfo(certBuf) {
       if (!certBuf) return { subject: { CN: 'localhost' }, valid_from: 'Jan 1 00:00:00 2020 GMT', valid_to: 'Dec 31 23:59:59 2035 GMT' };
+      const cacheKey = typeof certBuf === 'string'
+        ? certBuf
+        : (Buffer.isBuffer(certBuf) ? certBuf.toString('latin1') : null);
+      if (cacheKey !== null) {
+        const hit = extractCertInfoCache.get(cacheKey);
+        if (hit !== undefined) return cloneCertInfo(hit);
+      }
       if (builtins.crypto && typeof builtins.crypto.X509Certificate === 'function') {
         try {
           const x = new builtins.crypto.X509Certificate(certBuf);
@@ -29079,7 +29101,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             else if (det.namedCurve === 'secp384r1') { info.nistCurve = 'P-384'; info.bits = 384; }
             else if (det.namedCurve === 'secp521r1') { info.nistCurve = 'P-521'; info.bits = 521; }
           }
-          return info;
+          if (cacheKey !== null) {
+            if (extractCertInfoCache.size > 256) extractCertInfoCache.clear();
+            extractCertInfoCache.set(cacheKey, info);
+          }
+          return cloneCertInfo(info);
         } catch {}
       }
       const cn = extractCnFromPemFallback(certBuf);
@@ -29095,7 +29121,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (!bufList) return out;
       for (let i = 0; i < bufList.length; i++) {
         const s = Buffer.isBuffer(bufList[i]) ? bufList[i].toString('utf8') : String(bufList[i]);
-        const matches = s.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g);
+        const matches = s.match(/-----BEGIN (?:X509 )?CERTIFICATE-----[\s\S]+?-----END (?:X509 )?CERTIFICATE-----/g);
         if (matches && matches.length > 0) {
           for (let j = 0; j < matches.length; j++) out.push(Buffer.from(matches[j].trim(), 'utf8'));
         } else if (s.trim().length > 0) {
@@ -29637,8 +29663,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             }
           }
           let isAuthorized = false;
+          let clientHasCert = false;
           if (this._tlsOptions.requestCert) {
-            const clientHasCert = clientMeta && clientMeta.cert && clientMeta.cert.length > 0;
+            clientHasCert = Boolean(clientMeta && clientMeta.cert && clientMeta.cert.length > 0);
             if (!clientHasCert) {
               isAuthorized = false;
             } else {
@@ -29648,6 +29675,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               isAuthorized = (effServerCas && effServerCas.length > 0)
                 ? certTrustedByCas(clientMeta.cert, effServerCas)
                 : false;
+            }
+            if (!isAuthorized && this._tlsOptions.rejectUnauthorized !== false && !(clientMeta && clientMeta._sniGate && !clientMeta._sniGate.settled)) {
+              const rejectErr = clientHasCert
+                ? Object.assign(new Error('unable to verify the first certificate'), { code: 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' })
+                : Object.assign(new Error('peer did not return a certificate'), { code: 'ERR_SSL_PEER_DID_NOT_RETURN_A_CERTIFICATE' });
+              if (clientMeta) clientMeta._rejectedByServer = rejectErr;
+              finishPreHandshake();
+              this.emit('tlsClientError', rejectErr, rawSock);
+              if (!rawSock.destroyed) rawSock.destroy();
+              if (clientMeta && clientMeta._clientSock && !clientMeta._clientSock.destroyed) {
+                const cliSock = clientMeta._clientSock;
+                queueMicrotask(() => { if (!cliSock.destroyed) cliSock.destroy(rejectErr); });
+              }
+              return;
             }
           }
           rawSock.encrypted = true;
@@ -30049,10 +30090,28 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           authOk = false;
           const srvChainBlocks = splitPemCerts(selectedPeerCerts);
           if (srvChainBlocks.length > 1) {
-            authErr = 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY';
-            if (rejectUnauth) {
-              verifyErr = new Error('unable to get local issuer certificate');
-              verifyErr.code = 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY';
+            let hasSelfSignedInChain = false;
+            if (builtins.crypto && typeof builtins.crypto.X509Certificate === 'function') {
+              try {
+                const lastBlock = srvChainBlocks[srvChainBlocks.length - 1];
+                const lastX = getCachedX509(lastBlock.toString('utf8').trim(), lastBlock);
+                if (lastX && lastX.subject === lastX.issuer && lastX.verify(lastX.publicKey)) {
+                  hasSelfSignedInChain = true;
+                }
+              } catch {}
+            }
+            if (hasSelfSignedInChain) {
+              authErr = 'SELF_SIGNED_CERT_IN_CHAIN';
+              if (rejectUnauth) {
+                verifyErr = new Error('self-signed certificate in certificate chain');
+                verifyErr.code = 'SELF_SIGNED_CERT_IN_CHAIN';
+              }
+            } else {
+              authErr = 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY';
+              if (rejectUnauth) {
+                verifyErr = new Error('unable to get local issuer certificate');
+                verifyErr.code = 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY';
+              }
             }
           } else {
             authErr = 'UNABLE_TO_VERIFY_LEAF_SIGNATURE';
@@ -30570,6 +30629,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (typeof cb === 'function') sock.once('secureConnect', cb);
       const emitSecure = () => {
         if (sock.destroyed || sock._secureEstablished) return;
+        if (clientMetaObj && clientMetaObj._rejectedByServer) {
+          sock.destroy(clientMetaObj._rejectedByServer);
+          return;
+        }
         if (sniGate && !sniGate.settled) {
           sniGate.waiters.push(() => {
             if (!sniGate.err) emitSecure();
@@ -30911,12 +30974,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (!fsM || typeof fsM.readFileSync !== 'function') return;
       try {
         const raw = String(fsM.readFileSync(extraPath, 'utf8'));
-        const re = /-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g;
+        const re = /-----BEGIN (?:X509 )?CERTIFICATE-----[\s\S]*?-----END (?:X509 )?CERTIFICATE-----/g;
         const extraList = [];
         let m;
         while ((m = re.exec(raw)) !== null) {
           const norm = m[0].replace(/\r\n/g, '\n').trim() + '\n';
+          if (builtins.crypto && typeof builtins.crypto.X509Certificate === 'function') {
+            new builtins.crypto.X509Certificate(norm);
+          }
           extraList.push(norm);
+        }
+        if (extraList.length === 0 && raw.trim().length > 0) {
+          throw new Error('no valid certificates found');
         }
         extraCACertsFrozen = Object.freeze(extraList);
         if (extraList.length > 0) {
