@@ -9188,7 +9188,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         };
         const onKeypress = (s, key) => {
           if (this.closed) return;
-          if (key && (key.ctrl || key.meta || key.name === 'home' || key.name === 'end' || key.name === 'left' || key.name === 'right' || key.name === 'backspace' || key.name === 'delete')) {
+          if (key && key.name === 'escape') return;
+          if (key && (key.ctrl || key.meta || key.name === 'home' || key.name === 'end' || key.name === 'left' || key.name === 'right' || key.name === 'backspace' || key.name === 'delete' || key.name === 'return' || key.name === 'enter')) {
             this.write(s, key);
             return;
           }
@@ -9378,18 +9379,23 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               this._tabComplete(wasTab);
             } else {
               this._lastTabKey = false;
+              this._onString(ch, false);
               if (fromInput && this.output && typeof this.output.write === 'function' && ch !== '\r' && ch !== '\n') {
                 this.output.write(ch);
               }
-              this._onString(ch, false);
             }
           }
           return;
         }
         if (s.length > 0) this._lastTabKey = false;
-        if (fromInput && this.terminal && this.output && typeof this.output.write === 'function') {
-          const printable = s.replace(/\r?\n/g, '\r\n');
-          if (printable) this.output.write(printable);
+        if (this.cursor < this.line.length && !s.includes('\r') && !s.includes('\n')) {
+          this.line = this.line.slice(0, this.cursor) + s + this.line.slice(this.cursor);
+          this.cursor += s.length;
+          this._pendingBuf = this.line;
+          if (fromInput && this.terminal && this.output && typeof this.output.write === 'function' && s) {
+            this.output.write(s);
+          }
+          return;
         }
         let buf = this._pendingBuf + s;
         this._pendingBuf = '';
@@ -9431,6 +9437,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._pendingBuf = buf;
         this.line = buf;
         this.cursor = buf.length;
+        if (fromInput && this.terminal && this.output && typeof this.output.write === 'function') {
+          const printable = s.replace(/\r?\n/g, '\r\n');
+          if (printable) this.output.write(printable);
+        }
       }
       _emitLine(line) {
         this.line = '';
@@ -9473,9 +9483,46 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       write(data, key) {
         if (this.paused) this.resume();
         if (key && typeof key === 'object') {
+          if (key.name === 'escape') return;
           if (key.ctrl && key.name === 'c') {
             if (this.listenerCount('SIGINT') > 0) this.emit('SIGINT');
             else this.close();
+            return;
+          }
+          if (key.ctrl && key.name === 'd') {
+            if (this.cursor === 0 && this.line.length === 0) {
+              this.close();
+            } else if (this.cursor < this.line.length) {
+              this.line = this.line.slice(0, this.cursor) + this.line.slice(this.cursor + 1);
+              this._pendingBuf = this.line;
+            }
+            return;
+          }
+          if (key.ctrl && key.name === 'h') {
+            if (this.cursor > 0) {
+              this.line = this.line.slice(0, this.cursor - 1) + this.line.slice(this.cursor);
+              this._pendingBuf = this.line;
+              this.cursor--;
+            }
+            return;
+          }
+          if (key.ctrl && key.name === 'b') {
+            if (this.cursor > 0) this.cursor--;
+            return;
+          }
+          if (key.ctrl && key.name === 'f') {
+            if (this.cursor < this.line.length) this.cursor++;
+            return;
+          }
+          if (key.ctrl && key.name === 'w') {
+            if (this.cursor > 0) {
+              const head = this.line.slice(0, this.cursor);
+              const m = /(?:[^\w\s]+|\w+)?\s*$/.exec(head);
+              const cut = m ? head.length - m[0].length : 0;
+              this.line = this.line.slice(0, cut) + this.line.slice(this.cursor);
+              this._pendingBuf = this.line;
+              this.cursor = cut;
+            }
             return;
           }
           if (key.ctrl && key.name === 'u') {
@@ -9550,18 +9597,33 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             }
             return;
           }
-          if (key.name === 'return' || key.name === 'enter') {
+          if (key.name === 'return') {
+            this._sawReturnAt = Date.now();
+            this._pendingBuf = '';
+            const line = this.line;
+            this._emitLine(line);
             if (this.terminal && this.output && typeof this.output.write === 'function') this.output.write('\r\n');
-            this._onString('\n', false);
+            return;
+          }
+          if (key.name === 'enter') {
+            const elapsed = this._sawReturnAt ? Date.now() - this._sawReturnAt : Infinity;
+            const skip = this._sawReturnAt !== 0 && (this.crlfDelay === Infinity || elapsed <= this.crlfDelay);
+            this._sawReturnAt = 0;
+            if (!skip) {
+              this._pendingBuf = '';
+              const line = this.line;
+              this._emitLine(line);
+              if (this.terminal && this.output && typeof this.output.write === 'function') this.output.write('\r\n');
+            }
             return;
           }
         }
         if (data !== null && data !== undefined) {
           const s = String(data);
+          this._onString(s, false);
           if (this.terminal && this.output && typeof this.output.write === 'function') {
             this.output.write(s.replace(/\r?\n/g, '\r\n'));
           }
-          this._onString(s, false);
         }
       }
       pause() {

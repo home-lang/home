@@ -19,7 +19,12 @@
   }
   function resolveNative(specifier, parent, lookupOnly, importMode) {
     const result = rawResolve(specifier, parent, lookupOnly, !!importMode, conditions, isCompatMode(), tsconfigOverride);
-    if (result && result.error) throw moduleError(result.code, `Cannot resolve ${specifier} from ${parent}: ${result.error}`);
+    if (result && result.error) {
+      if (result.code === 'ERR_MODULE_NOT_FOUND' || result.code === 'MODULE_NOT_FOUND') {
+        throw moduleError(result.code, `Cannot find module '${specifier}' from '${parent}': ${result.error}`);
+      }
+      throw moduleError(result.code, `Cannot resolve ${specifier} from ${parent}: ${result.error}`);
+    }
     return result;
   }
   const AsyncLocalStorageCtor = builtins['node:async_hooks'] && builtins['node:async_hooks'].AsyncLocalStorage;
@@ -336,7 +341,7 @@
         }
         throw moduleError('MODULE_NOT_FOUND', `Cannot find module '${request}'`);
       }
-      throw moduleError('MODULE_NOT_FOUND', `cannot resolve module ${request} from ${parentPath(parent)}`);
+      throw moduleError('MODULE_NOT_FOUND', `Cannot find module '${request}' from '${parentPath(parent)}'`);
     }
     return resolved.path;
   };
@@ -499,7 +504,7 @@
       return builtinRecords[key];
     }
     const resolved = resolveNative(specifier, parentPath || '', true, importMode);
-    if (resolved === null) throw moduleError(importMode ? 'ERR_MODULE_NOT_FOUND' : 'MODULE_NOT_FOUND', `cannot resolve module ${specifier} from ${parentPath}`);
+    if (resolved === null) throw moduleError(importMode ? 'ERR_MODULE_NOT_FOUND' : 'MODULE_NOT_FOUND', `Cannot find module '${specifier}' from '${parentPath}'`);
     const suffix = urlSuffix || '';
     const logicalPath = (isCompatMode() && isPreserveSymlinks() && typeof specifier === 'string' && pathApi.isAbsolute(specifier) && statIsFile(specifier))
       ? specifier
@@ -616,7 +621,7 @@
       }
       const resolved = resolveNative(request, basePath, true, true);
       if (resolved === null) {
-        throw moduleError('ERR_MODULE_NOT_FOUND', `cannot resolve module ${specifier} from ${basePath}`);
+        throw moduleError('ERR_MODULE_NOT_FOUND', `Cannot find module '${specifier}' from '${basePath}'`);
       }
       return fileURL(resolved.path) + urlSuffix;
     };
@@ -1368,7 +1373,7 @@
     specifier = String(specifier);
     if (isBuiltin(specifier)) return specifier;
     const resolved = resolveNative(String(specifier), String(parentPath || ''), true);
-    if (resolved === null) throw new Error(`cannot resolve module ${specifier}`);
+    if (resolved === null) throw moduleError('ERR_MODULE_NOT_FOUND', `Cannot find module '${specifier}'`);
     return resolved.path;
   };
   Home.resolveSync = function(specifier, root) {
@@ -1397,7 +1402,7 @@
       resolved = resolveNative(specifier, parent, true, false);
     }
     if (resolved === null) {
-      throw moduleError('ERR_MODULE_NOT_FOUND', `Cannot resolve "${specifier}" from "${root || ''}"`);
+      throw moduleError('ERR_MODULE_NOT_FOUND', `Cannot find module '${specifier}' from '${root || ''}'`);
     }
     return resolved.path;
   };
