@@ -12351,5 +12351,113 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     };
   }
 
+  // ---- crypto.fips getter/setter (#1154 Wave 4) ----
+  if (cryptoApi && !Object.getOwnPropertyDescriptor(cryptoApi, 'fips') && typeof cryptoApi.getFips === 'function') {
+    try {
+      Object.defineProperty(cryptoApi, 'fips', {
+        get: cryptoApi.getFips,
+        set: typeof cryptoApi.setFips === 'function' ? cryptoApi.setFips : undefined,
+        enumerable: false,
+        configurable: false,
+      });
+    } catch {}
+  }
+
+  // ---- util.log (#1154 Wave 4) ----
+  if (typeof utilApi.log !== 'function') {
+    const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    utilApi.log = function log(...args) {
+      const d = new Date();
+      const pad = (n) => (n < 10 ? '0' + n : String(n));
+      const ts = `${d.getDate()} ${MONTHS[d.getMonth()]} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+      const line = `${ts} - ${format(...args)}\n`;
+      if (typeof process !== 'undefined' && process.stdout && typeof process.stdout.write === 'function') {
+        process.stdout.write(line);
+      } else {
+        console.log(`${ts} - ${format(...args)}`);
+      }
+    };
+  }
+
+  // ---- events.kMaxEventTargetListeners / kMaxEventTargetListenersWarned (#1154 Wave 4) ----
+  const eventsMod = builtins.events || builtins['node:events'];
+  if (eventsMod) {
+    if (!eventsMod.kMaxEventTargetListeners) {
+      const symMax = Symbol('events.maxEventTargetListeners');
+      const symWarned = Symbol('events.maxEventTargetListenersWarned');
+      eventsMod.kMaxEventTargetListeners = symMax;
+      eventsMod.kMaxEventTargetListenersWarned = symWarned;
+      if (eventsMod.EventEmitter && eventsMod.EventEmitter !== eventsMod) {
+        eventsMod.EventEmitter.kMaxEventTargetListeners = symMax;
+        eventsMod.EventEmitter.kMaxEventTargetListenersWarned = symWarned;
+      }
+    }
+  }
+
+  // ---- zlib legacy top-level constants (#1154 Wave 4) ----
+  const zlibMod = builtins.zlib || builtins['node:zlib'];
+  if (zlibMod) {
+    const ZLIB_TOP_CONSTANTS = {
+      DEFLATE: 1, INFLATE: 2, GZIP: 3, GUNZIP: 4, DEFLATERAW: 5, INFLATERAW: 6, UNZIP: 7,
+      Z_NO_FLUSH: 0, Z_PARTIAL_FLUSH: 1, Z_SYNC_FLUSH: 2, Z_FULL_FLUSH: 3, Z_FINISH: 4, Z_BLOCK: 5,
+      Z_OK: 0, Z_STREAM_END: 1, Z_NEED_DICT: 2, Z_ERRNO: -1, Z_STREAM_ERROR: -2, Z_DATA_ERROR: -3,
+      Z_MEM_ERROR: -4, Z_BUF_ERROR: -5, Z_VERSION_ERROR: -6,
+      Z_NO_COMPRESSION: 0, Z_BEST_SPEED: 1, Z_BEST_COMPRESSION: 9, Z_DEFAULT_COMPRESSION: -1,
+      Z_FILTERED: 1, Z_HUFFMAN_ONLY: 2, Z_RLE: 3, Z_FIXED: 4, Z_DEFAULT_STRATEGY: 0,
+      ZLIB_VERNUM: 4880,
+      Z_MIN_WINDOWBITS: 8, Z_MAX_WINDOWBITS: 15, Z_DEFAULT_WINDOWBITS: 15,
+      Z_MIN_CHUNK: 64, Z_MAX_CHUNK: Infinity, Z_DEFAULT_CHUNK: 16384,
+      Z_MIN_LEVEL: -1, Z_MAX_LEVEL: 9, Z_DEFAULT_LEVEL: -1,
+      Z_MIN_MEMLEVEL: 1, Z_MAX_MEMLEVEL: 9, Z_DEFAULT_MEMLEVEL: 8,
+    };
+    const csrc = zlibMod.constants || {};
+    for (const [k, fallback] of Object.entries(ZLIB_TOP_CONSTANTS)) {
+      if (!(k in zlibMod)) {
+        zlibMod[k] = (k in csrc) ? csrc[k] : fallback;
+      }
+    }
+    if (builtins['node:zlib'] && builtins['node:zlib'] !== zlibMod) {
+      for (const k of Object.keys(ZLIB_TOP_CONSTANTS)) {
+        if (!(k in builtins['node:zlib'])) builtins['node:zlib'][k] = zlibMod[k];
+      }
+    }
+  }
+
+  // ---- fs/promises fd helpers: fchmod, fchown, read, readv, write, writev (#1154 Wave 4) ----
+  const fsMod = builtins.fs || builtins['node:fs'];
+  const fspMod = builtins['fs/promises'] || builtins['node:fs/promises'] || (fsMod && fsMod.promises);
+  if (fsMod && fspMod) {
+    const unwrapFd = (fdOrHandle) => (fdOrHandle && typeof fdOrHandle === 'object' && typeof fdOrHandle.fd === 'number' ? fdOrHandle.fd : fdOrHandle);
+    const fspHelpers = {
+      async fchmod(fd, mode) {
+        fsMod.fchmodSync(unwrapFd(fd), mode);
+      },
+      async fchown(fd, uid, gid) {
+        fsMod.fchownSync(unwrapFd(fd), uid, gid);
+      },
+      async read(fd, buffer, offset, length, position) {
+        return fsMod.readSync(unwrapFd(fd), buffer, offset, length, position);
+      },
+      async readv(fd, buffers, position) {
+        const bytesRead = fsMod.readvSync(unwrapFd(fd), buffers, position);
+        return { bytesRead, buffers };
+      },
+      async write(fd, buffer, offset, length, position) {
+        return fsMod.writeSync(unwrapFd(fd), buffer, offset, length, position);
+      },
+      async writev(fd, buffers, position) {
+        const bytesWritten = fsMod.writevSync(unwrapFd(fd), buffers, position);
+        return { bytesWritten, buffers };
+      },
+    };
+    const fspTargets = [fspMod, builtins['fs/promises'], builtins['node:fs/promises'], fsMod.promises];
+    for (const target of fspTargets) {
+      if (!target) continue;
+      for (const [k, fn] of Object.entries(fspHelpers)) {
+        if (typeof target[k] !== 'function') target[k] = fn;
+      }
+    }
+  }
+
   return { isDeepStrictEqual, isDeepEqual, inspectValue, format, formatWithOptions };
 };

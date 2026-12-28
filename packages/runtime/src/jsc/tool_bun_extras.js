@@ -3319,8 +3319,13 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     const forceColor = typeof process !== 'undefined' && process.env && ('FORCE_COLOR' in process.env && process.env.FORCE_COLOR !== '0');
     bunApi.enableANSIColors = forceColor ? true : !noColor;
   }
-  if (typeof bunApi.fetch !== 'function' && typeof globalThis.fetch === 'function') {
-    bunApi.fetch = function bunFetch(input, init) { return globalThis.fetch(input, init); };
+  if (typeof bunApi.fetch !== 'function') {
+    bunApi.fetch = function bunFetch(input, init) {
+      if (typeof globalThis.fetch !== 'function') {
+        throw new TypeError('globalThis.fetch is not available');
+      }
+      return globalThis.fetch(input, init);
+    };
   }
   if (typeof bunApi.sha !== 'function') {
     bunApi.sha = function sha(data, encoding) {
@@ -3986,5 +3991,207 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
       }
     }
     bunApi.FileSystemRouter = FileSystemRouter;
+  }
+
+  // Bun.XML ({ parse, stringify })
+  if (!bunApi.XML || typeof bunApi.XML.parse !== 'function') {
+    const XML_ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+    function unescapeXml(str) {
+      return str.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|[a-zA-Z]+);/g, (m, code) => {
+        if (code[0] === '#') {
+          const cp = code[1] === 'x' || code[1] === 'X'
+            ? parseInt(code.slice(2), 16)
+            : parseInt(code.slice(1), 10);
+          return Number.isFinite(cp) ? String.fromCodePoint(cp) : m;
+        }
+        return XML_ENTITIES[code] !== undefined ? XML_ENTITIES[code] : m;
+      });
+    }
+    function escapeXmlText(str) {
+      return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    }
+    function escapeXmlAttr(str) {
+      return escapeXmlText(str).replace(/"/g, '&quot;');
+    }
+    function xmlParse(input, options) {
+      if (typeof input !== 'string') {
+        if (ArrayBuffer.isView(input)) {
+          input = new TextDecoder().decode(new Uint8Array(input.buffer, input.byteOffset, input.byteLength));
+        } else if (input instanceof ArrayBuffer) {
+          input = new TextDecoder().decode(new Uint8Array(input));
+        } else {
+          throw new TypeError('Bun.XML.parse expects a string or ArrayBufferView');
+        }
+      }
+      const attrPrefix = (options && typeof options.attributePrefix === 'string') ? options.attributePrefix : '@';
+      const textNodeName = (options && typeof options.textNodeName === 'string') ? options.textNodeName : '#text';
+      const ignoreAttrs = Boolean(options && options.ignoreAttributes);
+      const len = input.length;
+      let pos = 0;
+
+      function skipWs() {
+        while (pos < len && (input[pos] === ' ' || input[pos] === '\t' || input[pos] === '\n' || input[pos] === '\r')) pos++;
+      }
+      function readName() {
+        const start = pos;
+        while (pos < len && !/[\s/>=?"']/.test(input[pos])) pos++;
+        return input.slice(start, pos);
+      }
+      function parseAttrs() {
+        const attrs = {};
+        let count = 0;
+        while (pos < len) {
+          skipWs();
+          if (pos >= len || input[pos] === '>' || input[pos] === '/') break;
+          const name = readName();
+          if (!name) break;
+          skipWs();
+          let val = true;
+          if (input[pos] === '=') {
+            pos++;
+            skipWs();
+            const q = input[pos];
+            if (q === '"' || q === "'") {
+              pos++;
+              const vStart = pos;
+              while (pos < len && input[pos] !== q) pos++;
+              val = unescapeXml(input.slice(vStart, pos));
+              if (input[pos] === q) pos++;
+            } else {
+              const vStart = pos;
+              while (pos < len && !/[\s/>]/.test(input[pos])) pos++;
+              val = unescapeXml(input.slice(vStart, pos));
+            }
+          }
+          if (!ignoreAttrs) {
+            attrs[attrPrefix + name] = val;
+            count++;
+          }
+        }
+        return { attrs, count };
+      }
+      function addChild(obj, key, val) {
+        if (Object.prototype.hasOwnProperty.call(obj, key)) {
+          if (Array.isArray(obj[key])) obj[key].push(val);
+          else obj[key] = [obj[key], val];
+        } else {
+          obj[key] = val;
+        }
+      }
+      function parseChildren(parentTag) {
+        const obj = {};
+        let childCount = 0;
+        let textParts = '';
+        while (pos < len) {
+          const lt = input.indexOf('<', pos);
+          if (lt === -1) {
+            textParts += unescapeXml(input.slice(pos));
+            pos = len;
+            break;
+          }
+          if (lt > pos) {
+            textParts += unescapeXml(input.slice(pos, lt));
+            pos = lt;
+          }
+          if (input.startsWith('<!--', pos)) {
+            const end = input.indexOf('-->', pos + 4);
+            pos = end === -1 ? len : end + 3;
+            continue;
+          }
+          if (input.startsWith('<![CDATA[', pos)) {
+            const end = input.indexOf(']]>', pos + 9);
+            if (end === -1) {
+              textParts += input.slice(pos + 9);
+              pos = len;
+            } else {
+              textParts += input.slice(pos + 9, end);
+              pos = end + 3;
+            }
+            continue;
+          }
+          if (input.startsWith('<?', pos)) {
+            const end = input.indexOf('?>', pos + 2);
+            pos = end === -1 ? len : end + 2;
+            continue;
+          }
+          if (input.startsWith('<!', pos)) {
+            const end = input.indexOf('>', pos + 2);
+            pos = end === -1 ? len : end + 1;
+            continue;
+          }
+          if (input.startsWith('</', pos)) {
+            pos += 2;
+            const closeName = readName();
+            skipWs();
+            if (input[pos] === '>') pos++;
+            if (parentTag !== null && closeName !== parentTag) {
+              throw new SyntaxError(`Mismatched closing tag </${closeName}> for <${parentTag}>`);
+            }
+            return { obj, childCount, text: textParts };
+          }
+          pos++; // consume '<'
+          const tag = readName();
+          if (!tag) throw new SyntaxError('Invalid XML tag name');
+          const { attrs, count: attrCount } = parseAttrs();
+          let selfClosing = false;
+          if (input[pos] === '/') {
+            selfClosing = true;
+            pos++;
+          }
+          if (input[pos] === '>') pos++;
+          else throw new SyntaxError(`Expected '>' after <${tag}>`);
+          let value;
+          if (selfClosing) {
+            value = attrCount > 0 ? attrs : '';
+          } else {
+            const inner = parseChildren(tag);
+            const trimmed = inner.text.trim();
+            if (inner.childCount === 0 && attrCount === 0) {
+              value = inner.text;
+            } else {
+              value = Object.assign({}, attrs, inner.obj);
+              if (trimmed.length > 0) value[textNodeName] = inner.text;
+            }
+          }
+          addChild(obj, tag, value);
+          childCount++;
+        }
+        if (parentTag !== null) {
+          throw new SyntaxError(`Unclosed XML tag <${parentTag}>`);
+        }
+        return { obj, childCount, text: textParts };
+      }
+      return parseChildren(null).obj;
+    }
+    function xmlStringify(value, options) {
+      const attrPrefix = (options && typeof options.attributePrefix === 'string') ? options.attributePrefix : '@';
+      const textNodeName = (options && typeof options.textNodeName === 'string') ? options.textNodeName : '#text';
+      function renderNode(tag, val) {
+        if (val === null || val === undefined) return `<${tag}/>`;
+        if (Array.isArray(val)) return val.map((item) => renderNode(tag, item)).join('');
+        if (typeof val !== 'object') return `<${tag}>${escapeXmlText(val)}</${tag}>`;
+        let attrsStr = '';
+        let inner = '';
+        for (const k of Object.keys(val)) {
+          const v = val[k];
+          if (attrPrefix && k.startsWith(attrPrefix)) {
+            attrsStr += ` ${k.slice(attrPrefix.length)}="${escapeXmlAttr(v)}"`;
+          } else if (k === textNodeName) {
+            inner += escapeXmlText(v);
+          } else {
+            inner += renderNode(k, v);
+          }
+        }
+        if (inner.length === 0) return `<${tag}${attrsStr}/>`;
+        return `<${tag}${attrsStr}>${inner}</${tag}>`;
+      }
+      if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        throw new TypeError('Bun.XML.stringify expects a plain object');
+      }
+      let out = '';
+      for (const k of Object.keys(value)) out += renderNode(k, value[k]);
+      return out;
+    }
+    bunApi.XML = { parse: xmlParse, stringify: xmlStringify };
   }
 };

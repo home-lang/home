@@ -42243,5 +42243,39 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     } catch {}
   }
 
+  // ---- tls.parseCertString and cluster._maxListeners (#1154 Wave 4) ----
+  const tlsModW4 = builtins.tls || builtins['node:tls'];
+  if (tlsModW4 && typeof tlsModW4.parseCertString !== 'function') {
+    const parseCertString = function parseCertString(s) {
+      const out = Object.create(null);
+      if (typeof s !== 'string' || s.length === 0) return out;
+      const parts = s.split('\n');
+      for (let i = 0; i < parts.length; i++) {
+        const sep = parts[i].indexOf('=');
+        if (sep <= 0) continue;
+        const key = parts[i].slice(0, sep);
+        const value = parts[i].slice(sep + 1);
+        if (key in out) {
+          if (!Array.isArray(out[key])) out[key] = [out[key], value];
+          else out[key].push(value);
+        } else {
+          out[key] = value;
+        }
+      }
+      return out;
+    };
+    tlsModW4.parseCertString = parseCertString;
+    if (builtins['node:tls'] && builtins['node:tls'] !== tlsModW4) {
+      builtins['node:tls'].parseCertString = parseCertString;
+    }
+  }
+  const clusterModW4 = builtins.cluster || builtins['node:cluster'];
+  if (clusterModW4 && !Object.prototype.hasOwnProperty.call(clusterModW4, '_maxListeners')) {
+    clusterModW4._maxListeners = undefined;
+    if (builtins['node:cluster'] && builtins['node:cluster'] !== clusterModW4) {
+      builtins['node:cluster']._maxListeners = undefined;
+    }
+  }
+
   // Done.
 };
