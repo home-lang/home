@@ -15,6 +15,12 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys as _proc_sys
+from pathlib import Path as _ProcPath
+_proc_lib = str(_ProcPath(__file__).resolve().parents[1] / "lib")
+if _proc_lib not in _proc_sys.path:
+    _proc_sys.path.insert(0, _proc_lib)
+from proc import run_process_group as _run_process_group
 
 WRONG = 'export const x: number = "wrong";\n'
 CORRECT = 'export const x: number = 1;\n'
@@ -102,7 +108,7 @@ def main() -> None:
     compilers = {name: getattr(args, name).resolve() for name in ("home", "classic", "native")}
     identities = {}
     for name, command in compilers.items():
-        result = subprocess.run([str(command), "--version"], capture_output=True, text=True, timeout=15)
+        result = _run_process_group([str(command), "--version"], capture_output=True, text=True, timeout=15)
         identities[name] = {"path": str(command), "sha256": digest(command), "version": result.stdout}
         assert result.returncode == 0 and not result.stderr, result
         if name != "home":
@@ -186,7 +192,7 @@ def main() -> None:
                     invocation = [str(exe), "-p" if mode == "project" else "--build", str(config.relative_to(directory)), "--pretty", "false"]
                     if spec.get("cli_output"):
                         invocation += ["--outDir", "override", "--declarationDir", "types-override"]
-                    run = subprocess.run(invocation, cwd=directory, capture_output=True, text=True, timeout=45)
+                    run = _run_process_group(invocation, cwd=directory, capture_output=True, text=True, timeout=45)
                     after = file_state(directory)
                     capture = root / "captures" / case / mode / engine / phase
                     capture.mkdir(parents=True)

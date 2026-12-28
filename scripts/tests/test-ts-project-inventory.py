@@ -4,6 +4,12 @@ import importlib.util
 import json
 from pathlib import Path
 import subprocess
+import sys as _proc_sys
+from pathlib import Path as _ProcPath
+_proc_lib = str(_ProcPath(__file__).resolve().parents[1] / "lib")
+if _proc_lib not in _proc_sys.path:
+    _proc_sys.path.insert(0, _proc_lib)
+from proc import run_process_group as _run_process_group
 import sys
 import tempfile
 import unittest
@@ -189,11 +195,11 @@ class InventoryTests(unittest.TestCase):
         scope_path = self.root / "scope.json"
         command = [sys.executable, str(SCRIPT), "--root", str(self.root),
                    "--output", str(inventory), "--scope-output", str(scope_path)]
-        clean = subprocess.run(command, capture_output=True, text=True, timeout=10)
+        clean = _run_process_group(command, capture_output=True, text=True, timeout=10)
         self.assertEqual(clean.returncode, 0, clean.stderr)
         self.assertEqual(json.loads(scope_path.read_text())["summary"]["additional_config_only_git_groups"], 1)
         self.write("package.json", "<<<<<<< unresolved merge\n")
-        invalid = subprocess.run(command, capture_output=True, text=True, timeout=10)
+        invalid = _run_process_group(command, capture_output=True, text=True, timeout=10)
         self.assertEqual(invalid.returncode, 1, invalid.stderr)
         self.assertEqual(json.loads(inventory.read_text())["counts"]["errors"], 1)
         scope = json.loads(scope_path.read_text())

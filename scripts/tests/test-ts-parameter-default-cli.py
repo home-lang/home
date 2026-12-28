@@ -7,6 +7,12 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys as _proc_sys
+from pathlib import Path as _ProcPath
+_proc_lib = str(_ProcPath(__file__).resolve().parents[1] / "lib")
+if _proc_lib not in _proc_sys.path:
+    _proc_sys.path.insert(0, _proc_lib)
+from proc import run_process_group as _run_process_group
 
 CASES = {
     'trailing': 'export function f(p:number=1):void {}',
@@ -54,7 +60,7 @@ def main() -> None:
                         'module': 'ESNext', 'types': [], 'skipLibCheck': True,
                     }, 'files': ['main.ts']}, indent=2) + '\n')
                     inputs = {n: digest(case/n) for n in ['main.ts','tsconfig.json']}
-                    result = subprocess.run([str(exe),'--project','tsconfig.json','--pretty','false'],
+                    result = _run_process_group([str(exe),'--project','tsconfig.json','--pretty','false'],
                                             cwd=case,capture_output=True,text=True,timeout=45)
                     output = result.stdout + result.stderr
                     diagnostics = re.findall(r'([^\r\n]+?)\((\d+),(\d+)\): error TS(\d+):',output)

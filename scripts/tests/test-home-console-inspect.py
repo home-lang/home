@@ -6,6 +6,12 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys as _proc_sys
+from pathlib import Path as _ProcPath
+_proc_lib = str(_ProcPath(__file__).resolve().parents[1] / "lib")
+if _proc_lib not in _proc_sys.path:
+    _proc_sys.path.insert(0, _proc_lib)
+from proc import run_process_group as _run_process_group
 import sys
 import tempfile
 from pathlib import Path
@@ -15,7 +21,7 @@ HOME_BIN = Path(os.environ.get("HOME_BIN", str(ROOT / "zig-out" / "bin" / "home"
 
 
 def run_home(args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
-    proc = subprocess.run(
+    proc = _run_process_group(
         [str(HOME_BIN), *args],
         cwd=str(cwd),
         text=True,
@@ -353,7 +359,7 @@ def test_console_log_and_methods() -> None:
 def test_console_assert_node_oracle() -> None:
     fixture = ROOT / "packages" / "runtime" / "test" / "tool_console_assert_fixture.py"
     script = ROOT / "packages" / "runtime" / "test" / "tool_modules" / "console_assert.cjs"
-    proc = subprocess.run(
+    proc = _run_process_group(
         ["python3", str(fixture), str(HOME_BIN), str(script)],
         cwd=str(ROOT),
         text=True,

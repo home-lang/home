@@ -14,6 +14,12 @@ from pathlib import Path
 import selectors
 import shutil
 import subprocess
+import sys as _proc_sys
+from pathlib import Path as _ProcPath
+_proc_lib = str(_ProcPath(__file__).resolve().parents[1] / "lib")
+if _proc_lib not in _proc_sys.path:
+    _proc_sys.path.insert(0, _proc_lib)
+from proc import run_process_group as _run_process_group
 
 
 def module(name, filename):
@@ -87,7 +93,7 @@ def main():
                   'Build-info schema, library lists and hashes are version-specific; root identities, diagnostic codes/spans and pending emission are checked separately.']}
     engines = {name: getattr(args, name).resolve() for name in ('home', 'classic', 'native')}
     for name, exe in engines.items():
-        version = subprocess.run([str(exe), '--version'], capture_output=True, text=True, timeout=15)
+        version = _run_process_group([str(exe), '--version'], capture_output=True, text=True, timeout=15)
         assert version.returncode == 0 and not version.stderr
         if name != 'home': assert version.stdout.strip() == ('Version 5.7.3' if name == 'classic' else 'Version 7.0.2')
         report['compilers'][name] = {'path': str(exe), 'sha256': c.digest(exe), 'version': version.stdout}
@@ -103,7 +109,7 @@ def main():
             directory = root / 'invalid-options' / flag / engine
             directory.mkdir(parents=True)
             command = [str(exe), '--build', '--watch', '--' + flag, '--pretty', 'false']
-            result = subprocess.run(command, cwd=directory, capture_output=True, text=True, timeout=15)
+            result = _run_process_group(command, cwd=directory, capture_output=True, text=True, timeout=15)
             row = {'case': 'invalid-options', 'engine': engine, 'phase': flag, 'command': command,
                    'stdout': result.stdout, 'stderr': result.stderr, 'exit': result.returncode}
             c.save(directory / 'run.json', row)

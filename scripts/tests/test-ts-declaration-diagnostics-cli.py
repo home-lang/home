@@ -12,6 +12,12 @@ from pathlib import Path
 import re
 import runpy
 import subprocess
+import sys as _proc_sys
+from pathlib import Path as _ProcPath
+_proc_lib = str(_ProcPath(__file__).resolve().parents[1] / "lib")
+if _proc_lib not in _proc_sys.path:
+    _proc_sys.path.insert(0, _proc_lib)
+from proc import run_process_group as _run_process_group
 
 
 CASES = {
@@ -96,7 +102,7 @@ def main() -> None:
                 }, indent=2) + "\n")
                 inputs = {p.name: digest(p) for p in directory.iterdir()}
                 argv = [str(exe), "--project", "tsconfig.json", "--pretty", "false"]
-                result = subprocess.run(argv, cwd=directory, capture_output=True, text=True, timeout=45)
+                result = _run_process_group(argv, cwd=directory, capture_output=True, text=True, timeout=45)
                 output = result.stdout + result.stderr
                 diagnostics = sorted((Path(file).name, int(line), int(col), int(code))
                     for file, line, col, code in re.findall(

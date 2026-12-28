@@ -7,6 +7,12 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys as _proc_sys
+from pathlib import Path as _ProcPath
+_proc_lib = str(_ProcPath(__file__).resolve().parents[1] / "lib")
+if _proc_lib not in _proc_sys.path:
+    _proc_sys.path.insert(0, _proc_lib)
+from proc import run_process_group as _run_process_group
 
 CASES = {'computed-expression/False': {'config': {'compilerOptions': {'lib': ['ES2023'],
                                                               'module': 'ESNext',
@@ -480,7 +486,7 @@ def main() -> None:
             (directory / "tsconfig.json").write_text(json.dumps(case["config"], indent=2) + "\n")
             inputs = {str(p.relative_to(directory)): digest(p) for p in directory.rglob("*") if p.is_file()}
             argv = [str(exe), "--project", "tsconfig.json", "--pretty", "false"]
-            result = subprocess.run(argv, cwd=directory, capture_output=True, text=True, timeout=45)
+            result = _run_process_group(argv, cwd=directory, capture_output=True, text=True, timeout=45)
             output = result.stdout + result.stderr
             diagnostics = sorted((Path(f).name, int(l), int(c), int(n)) for f,l,c,n in
                 re.findall(r"([^\r\n]+?)\((\d+),(\d+)\): error TS(\d+):", output))

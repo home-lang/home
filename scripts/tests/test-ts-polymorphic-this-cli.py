@@ -7,6 +7,12 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys as _proc_sys
+from pathlib import Path as _ProcPath
+_proc_lib = str(_ProcPath(__file__).resolve().parents[1] / "lib")
+if _proc_lib not in _proc_sys.path:
+    _proc_sys.path.insert(0, _proc_lib)
+from proc import run_process_group as _run_process_group
 
 prefix='interface Inner{inner:number;self():this}interface Outer{outer:number;nested:Inner}declare const outer:Outer;'
 CASES={
@@ -152,13 +158,13 @@ def main() -> None:
             inputs={p.name:digest(p) for p in d.iterdir() if p.is_file()}
             library_hashes={}
             if name.startswith('bun-namespace'):
-                graph=subprocess.run([str(reference),'--project','tsconfig.json','--listFilesOnly','--pretty','false'],cwd=d,capture_output=True,text=True,timeout=120)
+                graph=_run_process_group([str(reference),'--project','tsconfig.json','--listFilesOnly','--pretty','false'],cwd=d,capture_output=True,text=True,timeout=120)
                 if graph.returncode:raise SystemExit(graph.stdout+graph.stderr)
                 library_hashes={str((d/line).resolve()):digest((d/line).resolve()) for line in graph.stdout.splitlines() if (d/line).is_file()}
             cmd = [str(exe),'--project','tsconfig.json','--pretty','false']
             if engine == 'home' and ref_major is not None and ref_major >= 7:
                 cmd.append('--home-overload-diagnostics=native')
-            x=subprocess.run(cmd,cwd=d,capture_output=True,text=True,timeout=120 if name.startswith('bun-namespace') else 45)
+            x=_run_process_group(cmd,cwd=d,capture_output=True,text=True,timeout=120 if name.startswith('bun-namespace') else 45)
             output=x.stdout+x.stderr
             diagnostics=sorted((Path(p).name,int(l),int(c),int(code)) for p,l,c,code in re.findall(r'([^\r\n]+?)\((\d+),(\d+)\): error TS(\d+):',output))
             row={'case':name,'engine':engine,'exit':x.returncode,'diagnostics':diagnostics,'stdout':x.stdout,'stderr':x.stderr,'input_hashes':inputs,'library_hashes':library_hashes,'unchanged':inputs=={p.name:digest(p) for p in d.iterdir() if p.is_file()} and all(digest(Path(p))==h for p,h in library_hashes.items())}

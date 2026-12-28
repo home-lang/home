@@ -22,6 +22,12 @@ import os
 import selectors
 import shutil
 import subprocess
+import sys as _proc_sys
+from pathlib import Path as _ProcPath
+_proc_lib = str(_ProcPath(__file__).resolve().parents[1] / "lib")
+if _proc_lib not in _proc_sys.path:
+    _proc_sys.path.insert(0, _proc_lib)
+from proc import run_process_group as _run_process_group
 import urllib.parse
 
 spec = importlib.util.spec_from_file_location('inline_maps', Path(__file__).with_name('test-ts-inline-source-map.py'))
@@ -87,7 +93,7 @@ def main() -> None:
             report['failures'].append(label)
 
     for engine, exe in engines.items():
-        r = subprocess.run([str(exe), '--version'], capture_output=True, text=True, timeout=15)
+        r = _run_process_group([str(exe), '--version'], capture_output=True, text=True, timeout=15)
         assert r.returncode == 0 and not r.stderr
         if engine != 'home':
             assert r.stdout.strip() == 'Version ' + {'classic': '5.7.3', 'native': '7.0.2'}[engine]
@@ -755,7 +761,7 @@ def main() -> None:
                                 w.publish(p, val if isinstance(val, str) else json.dumps(val, indent=2) + '\n')
                     authored = im.snapshot(d)
                     cmd = [str(exe), *cli_args]
-                    run = subprocess.run(
+                    run = _run_process_group(
                         cmd,
                         cwd=d,
                         capture_output=True,

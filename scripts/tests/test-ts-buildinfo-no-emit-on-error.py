@@ -9,6 +9,12 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys as _proc_sys
+from pathlib import Path as _ProcPath
+_proc_lib = str(_ProcPath(__file__).resolve().parents[1] / "lib")
+if _proc_lib not in _proc_sys.path:
+    _proc_sys.path.insert(0, _proc_lib)
+from proc import run_process_group as _run_process_group
 
 
 WRONG = 'export const x: number = "wrong";\n'
@@ -58,7 +64,7 @@ def main() -> None:
                  "native": args.native.resolve()}
     identities = {}
     for name, command in compilers.items():
-        result = subprocess.run([str(command), "--version"], capture_output=True,
+        result = _run_process_group([str(command), "--version"], capture_output=True,
                                 text=True, timeout=15)
         identities[name] = {"path": str(command), "sha256": digest(command),
                             "exit": result.returncode, "stdout": result.stdout,
@@ -105,7 +111,7 @@ def main() -> None:
                     previous_info = json.loads((directory / "tsconfig.tsbuildinfo").read_text()) if "tsconfig.tsbuildinfo" in before else None
                     mode_args = ["--build", "tsconfig.json"] if args.mode == "build" else ["-p", "tsconfig.json"]
                     invocation = [str(command), *mode_args, "--pretty", "false"]
-                    result = subprocess.run(invocation, cwd=directory, capture_output=True,
+                    result = _run_process_group(invocation, cwd=directory, capture_output=True,
                                             text=True, timeout=45)
                     streams[engine] = (result.returncode, result.stdout, result.stderr)
                     after = file_state(directory)

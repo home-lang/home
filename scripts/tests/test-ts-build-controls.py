@@ -16,6 +16,12 @@ import os
 import re
 import shutil
 import subprocess
+import sys as _proc_sys
+from pathlib import Path as _ProcPath
+_proc_lib = str(_ProcPath(__file__).resolve().parents[1] / "lib")
+if _proc_lib not in _proc_sys.path:
+    _proc_sys.path.insert(0, _proc_lib)
+from proc import run_process_group as _run_process_group
 
 sp=importlib.util.spec_from_file_location('solution_build',Path(__file__).with_name('test-ts-solution-build.py'))
 s=importlib.util.module_from_spec(sp);sp.loader.exec_module(s)
@@ -63,7 +69,7 @@ report={'passed':False,'observations':rows,'failures':[],'compilers':{},'version
 def check(ok,label):
  if not ok:report['failures'].append(label)
 for name,exe in engines.items():
- p=subprocess.run([str(exe),'--version'],capture_output=True,text=True,timeout=15)
+ p=_run_process_group([str(exe),'--version'],capture_output=True,text=True,timeout=15)
  assert p.returncode==0 and not p.stderr
  if name!='home':assert p.stdout.strip()==('Version 5.7.3' if name=='classic' else 'Version 7.0.2')
  report['compilers'][name]={'path':str(exe),'sha256':c.digest(exe),'version':p.stdout}
@@ -120,7 +126,7 @@ for case in args.case or CASES:
    if phase=='retired-dry':put('lib/helper.ts','export const helper: number = "wrong";\n')
    command=[str(exe),'--build',*(['app','spare'] if case=='multi-roots' else ['tsconfig.json']),'--pretty','false',*flags]
    if case in ('stop','chain-stop'):command.append('--stopBuildOnErrors')
-   before=c.snapshot(d);p=subprocess.run(command,cwd=d,text=True,capture_output=True,timeout=30);after=c.snapshot(d)
+   before=c.snapshot(d);p=_run_process_group(command,cwd=d,text=True,capture_output=True,timeout=30);after=c.snapshot(d)
    cap=r/'captures'/case/e/phase;cap.mkdir(parents=True)
    for f in after:
     dest=cap/f;dest.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(d/f,dest)

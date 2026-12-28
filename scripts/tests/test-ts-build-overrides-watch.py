@@ -12,6 +12,12 @@ import json
 import selectors
 import shutil
 import subprocess
+import sys as _proc_sys
+from pathlib import Path as _ProcPath
+_proc_lib = str(_ProcPath(__file__).resolve().parents[1] / "lib")
+if _proc_lib not in _proc_sys.path:
+    _proc_sys.path.insert(0, _proc_lib)
+from proc import run_process_group as _run_process_group
 
 
 def module(name, file):
@@ -46,7 +52,7 @@ def main():
     def check(ok,label):
         if not ok: report['failures'].append(label)
     for name,exe in engines.items():
-        p=subprocess.run([str(exe),'--version'],capture_output=True,text=True,timeout=15)
+        p=_run_process_group([str(exe),'--version'],capture_output=True,text=True,timeout=15)
         assert p.returncode==0 and not p.stderr
         if name!='home':assert p.stdout.strip()==('Version 5.7.3' if name=='classic' else 'Version 7.0.2')
         report['compilers'][name]={'path':str(exe),'sha256':c.digest(exe),'version':p.stdout}

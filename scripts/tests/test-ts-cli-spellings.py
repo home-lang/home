@@ -21,6 +21,12 @@ import re
 import selectors
 import shutil
 import subprocess
+import sys as _proc_sys
+from pathlib import Path as _ProcPath
+_proc_lib = str(_ProcPath(__file__).resolve().parents[1] / "lib")
+if _proc_lib not in _proc_sys.path:
+    _proc_sys.path.insert(0, _proc_lib)
+from proc import run_process_group as _run_process_group
 import time
 from pathlib import Path
 
@@ -36,7 +42,7 @@ def sha256_file(path: Path) -> str:
 def compiler_meta(home: str | None, classic: str, native: str) -> dict:
     def info(path_str: str, is_classic: bool = False) -> dict:
         p = Path(path_str)
-        ver = subprocess.run([path_str, "--version"], capture_output=True, text=True).stdout
+        ver = _run_process_group([path_str, "--version"], capture_output=True, text=True).stdout
         entry = {
             "path": path_str,
             "sha256": sha256_file(p),
@@ -341,7 +347,7 @@ def run_matrix(args: argparse.Namespace) -> dict:
             write_fixture(work, case["files"])
             step_rows: list[dict] = []
             for step_idx, step_args in enumerate(case["steps"]):
-                proc = subprocess.run(
+                proc = _run_process_group(
                     [bin_path, *step_args],
                     cwd=work,
                     env=clean_env(),

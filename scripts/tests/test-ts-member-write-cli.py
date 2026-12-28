@@ -7,6 +7,12 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys as _proc_sys
+from pathlib import Path as _ProcPath
+_proc_lib = str(_ProcPath(__file__).resolve().parents[1] / "lib")
+if _proc_lib not in _proc_sys.path:
+    _proc_sys.path.insert(0, _proc_lib)
+from proc import run_process_group as _run_process_group
 
 CASES = {
  'this-nullish': ('class C { state:string|null=null; make():string{return "ok";} run(state?:string):void {this.state=state??this.make();const good:string=this.state;} }', 0),
@@ -48,7 +54,7 @@ def main() -> None:
             (d/'main.ts').write_text(source+'\n')
             (d/'tsconfig.json').write_text(json.dumps({'compilerOptions':{'strict':True,'noEmit':True,'skipLibCheck':True,'target':'ESNext','module':'ESNext','moduleResolution':'Bundler','types':[]},'files':['main.ts']},indent=2)+'\n')
             inputs={p.name:digest(p) for p in d.iterdir() if p.is_file()}
-            x=subprocess.run([str(exe),'--project','tsconfig.json','--pretty','false'],cwd=d,capture_output=True,text=True,timeout=45)
+            x=_run_process_group([str(exe),'--project','tsconfig.json','--pretty','false'],cwd=d,capture_output=True,text=True,timeout=45)
             output=x.stdout+x.stderr
             diagnostics=[(Path(p).name,int(l),int(c),int(code)) for p,l,c,code in re.findall(r'([^\r\n]+?)\((\d+),(\d+)\): error TS(\d+):',output)]
             row={'case':name,'engine':engine,'exit':x.returncode,'diagnostics':diagnostics,'stdout':x.stdout,'stderr':x.stderr,'input_hashes':inputs,'unchanged':inputs=={p.name:digest(p) for p in d.iterdir() if p.is_file()}}

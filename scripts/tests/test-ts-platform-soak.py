@@ -20,6 +20,12 @@ import re
 import select
 import shutil
 import subprocess
+import sys as _proc_sys
+from pathlib import Path as _ProcPath
+_proc_lib = str(_ProcPath(__file__).resolve().parents[1] / "lib")
+if _proc_lib not in _proc_sys.path:
+    _proc_sys.path.insert(0, _proc_lib)
+from proc import run_process_group as _run_process_group
 import sys
 import tempfile
 import time
@@ -39,7 +45,7 @@ def sha256_file(path: Path | str) -> str:
 
 def compiler_info(path: str) -> dict:
     p = Path(path).resolve()
-    proc = subprocess.run([str(p), "--version"], capture_output=True, text=True, timeout=30)
+    proc = _run_process_group([str(p), "--version"], capture_output=True, text=True, timeout=30)
     info = {
         "path": str(p),
         "sha256": sha256_file(p),
@@ -550,7 +556,7 @@ def run_matrix(args: argparse.Namespace) -> dict:
             for s_idx, step in enumerate(case["steps"]):
                 if step.get("edits"):
                     apply_edits(wd, step["edits"], atomic=step.get("atomic", False))
-                proc = subprocess.run(
+                proc = _run_process_group(
                     [exe, *step["args"]],
                     cwd=wd,
                     capture_output=True,
@@ -890,7 +896,7 @@ def run_soak(args: argparse.Namespace) -> dict:
             dst = wd_ref / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             dst.write_bytes(p.read_bytes())
-        p_ref = subprocess.run([exe, "-b", "tsconfig.json", "--pretty", "false"], cwd=wd_ref, capture_output=True, text=True, timeout=90)
+        p_ref = _run_process_group([exe, "-b", "tsconfig.json", "--pretty", "false"], cwd=wd_ref, capture_output=True, text=True, timeout=90)
         f_ref, m_ref = collect_emitted(wd_ref)
         ref_results[eng] = {"exit": p_ref.returncode, "files": f_ref, "decoded_maps": m_ref}
 

@@ -15,13 +15,19 @@ from functools import lru_cache
 from pathlib import Path
 import re
 import subprocess
+import sys as _proc_sys
+from pathlib import Path as _ProcPath
+_proc_lib = str(_ProcPath(__file__).resolve().parents[1] / "lib")
+if _proc_lib not in _proc_sys.path:
+    _proc_sys.path.insert(0, _proc_lib)
+from proc import run_process_group as _run_process_group
 
 
 @lru_cache(maxsize=16)
 def compiler_major(executable: str | Path) -> int | None:
     """Detect the major version reported by `<tsc> --version`."""
     try:
-        proc = subprocess.run(
+        proc = _run_process_group(
             [str(executable), "--version"],
             capture_output=True,
             text=True,

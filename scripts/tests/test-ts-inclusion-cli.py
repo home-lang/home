@@ -10,6 +10,12 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys as _proc_sys
+from pathlib import Path as _ProcPath
+_proc_lib = str(_ProcPath(__file__).resolve().parents[1] / "lib")
+if _proc_lib not in _proc_sys.path:
+    _proc_sys.path.insert(0, _proc_lib)
+from proc import run_process_group as _run_process_group
 
 
 def main() -> None:
@@ -138,7 +144,7 @@ def main() -> None:
                 }) + "\n")
                 original = {str(path.relative_to(directory)): sha(path) for path in directory.rglob("*") if path.is_file()}
                 command = [str(executable), "-p", "tsconfig.json", "--pretty", "false", "--explainFiles"]
-                result = subprocess.run(command, cwd=directory, capture_output=True, text=True, timeout=30)
+                result = _run_process_group(command, cwd=directory, capture_output=True, text=True, timeout=30)
                 reasons = []
                 in_shared = False
                 for line in result.stdout.splitlines():

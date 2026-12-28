@@ -18,30 +18,8 @@ import sys
 import tempfile
 import time
 
-
-def run_process_group(cmd: list[str], *, timeout: int) -> tuple[int, str, str]:
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
-    try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-        return proc.returncode, stdout, stderr
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        proc.communicate()
-        return 124, "", f"TIMEOUT after {timeout}s"
-    finally:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from lib.proc import run_bounded, run_process_group
 
 FAST_SUITES = [
     "test-ts-project-inventory.py",
@@ -78,13 +56,11 @@ def run_suite(
 ) -> tuple[str, int, str, float]:
     name = script.name
     out_dir = out_root / name.removesuffix(".py")
-    help_proc = subprocess.run(
+    _, help_out, help_err = run_process_group(
         [sys.executable, str(script), "--help"],
-        capture_output=True,
-        text=True,
         timeout=15,
     )
-    help_txt = help_proc.stdout + help_proc.stderr
+    help_txt = help_out + help_err
     cmd = [sys.executable, str(script)]
     if "--home" in help_txt:
         cmd += ["--home", str(home)]
@@ -118,8 +94,8 @@ def ensure_native_reference(native_path: Path) -> Path:
     pantry = shutil.which("pantry")
     cmd = [pantry, "install"] if pantry else ["bun", "install", "--ignore-scripts"]
     print(f"Bootstrapping TypeScript 7.0.2 reference compiler in {cache_root} via {cmd[0]}...", flush=True)
-    proc = subprocess.run(cmd, cwd=cache_root, capture_output=True, text=True, timeout=180)
-    if proc.returncode != 0 or not cached_tsc.is_file():
+    proc = run_bounded(cmd, cwd=str(cache_root), timeout=180)
+    if proc.timed_out or proc.returncode != 0 or not cached_tsc.is_file():
         raise SystemExit(
             f"Failed to install TypeScript 7.0.2 reference compiler via {' '.join(cmd)}:\n{proc.stdout}\n{proc.stderr}"
         )
@@ -170,6 +146,12 @@ def main() -> None:
     temp_dir = None
     if args.output is not None:
         out_root = args.output.resolve()
+        protected = {repo_root.resolve(), Path.cwd().resolve(), Path.home().resolve(), Path("/")}
+        if out_root in protected or any(p.is_relative_to(out_root) for p in (repo_root.resolve(), Path.cwd().resolve())):
+            raise SystemExit(
+                f"Refusing to delete protected directory for --output: {out_root}. "
+                "Pass a dedicated subdirectory."
+            )
         if out_root.exists():
             shutil.rmtree(out_root)
         out_root.mkdir(parents=True, exist_ok=True)

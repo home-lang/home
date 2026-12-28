@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import itertools
 import json
 import os
 from pathlib import Path
@@ -19,38 +20,19 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from lib.proc import run_process_group
 
-def run_process_group(
-    cmd: list[str],
-    *,
-    timeout: int,
-    env: dict[str, str] | None = None,
-) -> tuple[int, str, str]:
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env=env,
-        start_new_session=True,
-    )
-    try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-        return proc.returncode, stdout, stderr
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        proc.communicate()
-        return 124, "", f"TIMEOUT after {timeout}s"
-    finally:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+_SERIAL_ID_LOCK = threading.Lock()
+_SERIAL_ID_COUNTER = itertools.count(1)
+
+
+def _next_serial_id() -> str:
+    with _SERIAL_ID_LOCK:
+        return f"{os.getpid()}_{next(_SERIAL_ID_COUNTER)}"
 
 
 def run_test_file(home_tool: Path, path: Path, mode: str = "test", timeout: int = 30) -> tuple[str, int, str, float]:
@@ -60,7 +42,7 @@ def run_test_file(home_tool: Path, path: Path, mode: str = "test", timeout: int 
         env = os.environ.copy()
         env["NODE_TEST_DIR"] = tmpdir
         env["NODE_TEST_TMPDIR"] = tmpdir
-        env["TEST_SERIAL_ID"] = str(os.getpid())
+        env["TEST_SERIAL_ID"] = _next_serial_id()
         rc, stdout, stderr = run_process_group(cmd, timeout=timeout, env=env)
         if rc == -9:
             # External host OOM guard SIGKILL during transient memory pressure;
@@ -110,20 +92,22 @@ def main() -> None:
 
     # Cross-check first-party suites under real Bun when installed
     if not args.skip_bun_cross_check:
-        bun_check = subprocess.run(["bun", "--version"], capture_output=True, text=True)
-        if bun_check.returncode == 0:
+        try:
+            bun_rc, _, _ = run_process_group(["bun", "--version"], timeout=10)
+        except FileNotFoundError:
+            bun_rc = 127
+        if bun_rc == 0:
             print("=== Cross-checking first-party compat suites under Bun ===", flush=True)
-            bun_run = subprocess.run(
+            total_files += 1
+            bun_rc, bun_stdout, bun_stderr = run_process_group(
                 ["bun", "test", "--cwd", str(repo_root / "tests/compat")],
-                capture_output=True,
-                text=True,
                 timeout=60,
             )
-            if bun_run.returncode == 0:
+            if bun_rc == 0:
                 print("PASS  bun test --cwd tests/compat", flush=True)
             else:
-                failures.append(f"bun test --cwd tests/compat failed:\n{bun_run.stdout}\n{bun_run.stderr}")
-                print(f"FAIL  bun test --cwd tests/compat\n{bun_run.stderr}", flush=True)
+                failures.append(f"bun test --cwd tests/compat failed:\n{bun_stdout}\n{bun_stderr}")
+                print(f"FAIL  bun test --cwd tests/compat\n{bun_stderr}", flush=True)
 
     # 2. Core home-tool profile contract checks
     profile_checks = [
@@ -139,12 +123,13 @@ def main() -> None:
     print("=== Runtime profile contracts ===", flush=True)
     for label, cmd in profile_checks:
         t0 = time.monotonic()
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        total_files += 1
+        rc, stdout, stderr = run_process_group(cmd, timeout=60)
         dt = time.monotonic() - t0
-        if proc.returncode == 0:
+        if rc == 0:
             print(f"PASS  {label:55s} ({dt:4.2f}s)", flush=True)
         else:
-            err = (proc.stderr or proc.stdout).strip().splitlines()[-1:] or [f"rc={proc.returncode}"]
+            err = (stderr or stdout).strip().splitlines()[-1:] or [f"rc={rc}"]
             failures.append(f"{label}: {err[0]}")
             print(f"FAIL  {label:55s} ({dt:4.2f}s) {err[0]}", flush=True)
 
@@ -164,6 +149,7 @@ def main() -> None:
                     rel_path, mode = entry["path"], entry.get("mode", "test")
                 full = repo_root / rel_path
                 if not full.is_file():
+                    total_files += 1
                     failures.append(f"missing upstream test: {rel_path}")
                     continue
                 futs.append((rel_path, pool.submit(run_test_file, home_tool, full, mode, 20)))

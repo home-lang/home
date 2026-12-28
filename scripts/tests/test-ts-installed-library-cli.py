@@ -7,6 +7,12 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys as _proc_sys
+from pathlib import Path as _ProcPath
+_proc_lib = str(_ProcPath(__file__).resolve().parents[1] / "lib")
+if _proc_lib not in _proc_sys.path:
+    _proc_sys.path.insert(0, _proc_lib)
+from proc import run_process_group as _run_process_group
 
 
 def digest(path: Path) -> str:
@@ -44,10 +50,10 @@ def main() -> None:
                 (directory / 'tsconfig.json').write_text(json.dumps(dict(compilerOptions=options, files=['main.ts'])))
                 paths = [directory / 'main.ts', directory / 'tsconfig.json']
                 hashes = {str(p.relative_to(directory)): digest(p) for p in paths}
-                run = subprocess.run([str(exe), '--project', 'tsconfig.json', '--pretty', 'false'], cwd=directory, capture_output=True, text=True, timeout=90)
+                run = _run_process_group([str(exe), '--project', 'tsconfig.json', '--pretty', 'false'], cwd=directory, capture_output=True, text=True, timeout=90)
                 output = run.stdout + run.stderr
                 codes = re.findall(r'error TS(\d+):', output)
-                graph = subprocess.run([str(exe), '--project', 'tsconfig.json', '--listFilesOnly', '--pretty', 'false'], cwd=directory, capture_output=True, text=True, timeout=90)
+                graph = _run_process_group([str(exe), '--project', 'tsconfig.json', '--listFilesOnly', '--pretty', 'false'], cwd=directory, capture_output=True, text=True, timeout=90)
                 graph_files = [str((directory / line).resolve()) for line in graph.stdout.splitlines() if (directory / line).is_file()]
                 dom = [p for p in graph_files if Path(p).name == 'lib.dom.d.ts']
                 library_hashes = {p: digest(Path(p)) for p in graph_files if p != str(directory / 'main.ts')}

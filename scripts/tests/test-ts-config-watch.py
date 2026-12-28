@@ -14,6 +14,12 @@ from pathlib import Path
 import selectors
 import shutil
 import subprocess
+import sys as _proc_sys
+from pathlib import Path as _ProcPath
+_proc_lib = str(_ProcPath(__file__).resolve().parents[1] / "lib")
+if _proc_lib not in _proc_sys.path:
+    _proc_sys.path.insert(0, _proc_lib)
+from proc import run_process_group as _run_process_group
 import time
 
 spec = importlib.util.spec_from_file_location('emit_controls', Path(__file__).with_name('test-ts-no-emit-on-error-integration.py'))
@@ -89,7 +95,7 @@ def main() -> None:
     report = {'compilers': {}, 'observations': [], 'failures': [], 'passed': False}
     engines = {name: getattr(args, name).resolve() for name in ('home', 'classic', 'native')}
     for name, exe in engines.items():
-        version = subprocess.run([str(exe), '--version'], capture_output=True, text=True, timeout=15)
+        version = _run_process_group([str(exe), '--version'], capture_output=True, text=True, timeout=15)
         assert version.returncode == 0 and not version.stderr
         if name != 'home':
             assert version.stdout.strip() == ('Version 5.7.3' if name == 'classic' else 'Version 7.0.2')

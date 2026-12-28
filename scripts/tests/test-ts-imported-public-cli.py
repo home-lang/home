@@ -7,6 +7,12 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys as _proc_sys
+from pathlib import Path as _ProcPath
+_proc_lib = str(_ProcPath(__file__).resolve().parents[1] / "lib")
+if _proc_lib not in _proc_sys.path:
+    _proc_sys.path.insert(0, _proc_lib)
+from proc import run_process_group as _run_process_group
 
 ROUTES = {
     'direct': ('import type {Config} from "./types";', 'Config'),
@@ -58,7 +64,7 @@ def main() -> None:
                         'skipLibCheck':True,'types':[],
                     },'files':['main.ts','types.ts','barrel.ts']},indent=2)+'\n')
                     inputs = {p.name:digest(p) for p in d.iterdir() if p.is_file()}
-                    x = subprocess.run([str(exe),'--project','tsconfig.json','--pretty','false'],cwd=d,capture_output=True,text=True,timeout=45)
+                    x = _run_process_group([str(exe),'--project','tsconfig.json','--pretty','false'],cwd=d,capture_output=True,text=True,timeout=45)
                     output = x.stdout+x.stderr
                     diagnostics = [(Path(p).name,int(l),int(c),int(code)) for p,l,c,code in
                         re.findall(r'([^\r\n]+?)\((\d+),(\d+)\): error TS(\d+):',output)]

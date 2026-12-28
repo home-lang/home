@@ -15,6 +15,12 @@ import json
 import re
 import shutil
 import subprocess
+import sys as _proc_sys
+from pathlib import Path as _ProcPath
+_proc_lib = str(_ProcPath(__file__).resolve().parents[1] / "lib")
+if _proc_lib not in _proc_sys.path:
+    _proc_sys.path.insert(0, _proc_lib)
+from proc import run_process_group as _run_process_group
 
 spec = importlib.util.spec_from_file_location('solution', Path(__file__).with_name('test-ts-solution-build.py'))
 s = importlib.util.module_from_spec(spec); spec.loader.exec_module(s)
@@ -55,7 +61,7 @@ def main():
     def check(ok, label):
         if not ok: report['failures'].append(label)
     for name, exe in engines.items():
-        p = subprocess.run([str(exe), '--version'], capture_output=True, text=True, timeout=15)
+        p = _run_process_group([str(exe), '--version'], capture_output=True, text=True, timeout=15)
         assert p.returncode == 0 and not p.stderr
         if name != 'home': assert p.stdout.strip() == ('Version 5.7.3' if name == 'classic' else 'Version 7.0.2')
         report['compilers'][name] = {'path': str(exe), 'sha256': c.digest(exe), 'version': p.stdout}
@@ -97,7 +103,7 @@ def main():
                 if phase == 'recover': put('lib/index.ts', 'export const value: number = 2;\n')
                 command = [str(exe), '--build', *(['leaf', 'spare'] if kind == 'multi-roots' else ['tsconfig.json']), '--pretty', 'false', *flags]
                 before = c.snapshot(d)
-                p = subprocess.run(command, cwd=d, capture_output=True, text=True, timeout=30)
+                p = _run_process_group(command, cwd=d, capture_output=True, text=True, timeout=30)
                 after = c.snapshot(d); capture = root/'captures'/case/engine/phase; capture.mkdir(parents=True)
                 for name in after:
                     dest = capture/name; dest.parent.mkdir(parents=True, exist_ok=True); shutil.copyfile(d/name, dest)

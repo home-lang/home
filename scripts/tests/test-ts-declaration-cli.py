@@ -16,6 +16,12 @@ from pathlib import Path
 import re
 import signal
 import subprocess
+import sys as _proc_sys
+from pathlib import Path as _ProcPath
+_proc_lib = str(_ProcPath(__file__).resolve().parents[1] / "lib")
+if _proc_lib not in _proc_sys.path:
+    _proc_sys.path.insert(0, _proc_lib)
+from proc import run_process_group as _run_process_group
 import tempfile
 import time
 
@@ -66,7 +72,7 @@ def main() -> None:
     }
 
     def invoke(compiler: list[str], directory: Path, flags: list[str], artifact_root: Path | None = None) -> dict:
-        result = subprocess.run(compiler + flags, cwd=directory, capture_output=True, text=True, timeout=45)
+        result = _run_process_group(compiler + flags, cwd=directory, capture_output=True, text=True, timeout=45)
         record = {"command": compiler + flags, "cwd": str(directory), "exit": result.returncode,
                   "stdout": result.stdout, "stderr": result.stderr, "artifacts": artifacts(artifact_root or directory)}
         records.append(record)

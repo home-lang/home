@@ -59,7 +59,19 @@ from typing import Dict, Optional, Tuple
 # Sections we recognise. Order matters only for the human-readable diff
 # output; the JSON itself is sorted alphabetically per section.
 SECTIONS = ("smoke", "category", "baseline-aware", "diagnostic-codes")
-EXPECTED_ZIG_VERSION = "0.17.0-dev.2163+89ff10d56"
+
+
+def load_expected_zig_version(cwd: str) -> str:
+    pantry_path = os.path.join(cwd, "pantry.json")
+    try:
+        with open(pantry_path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        ver = data.get("dependencies", {}).get("ziglang.org")
+        if isinstance(ver, str) and ver.strip():
+            return ver.strip()
+    except OSError:
+        pass
+    raise RuntimeError(f"Could not read pinned ziglang.org version from {pantry_path}")
 
 # Lines look like:
 #   [ts_conformance smoke] comparable: total=13 passed=13 failed=0 skipped=0 pass_rate=1.00
@@ -88,35 +100,32 @@ def run_conformance(cwd: str) -> str:
     fine here, we just want the structured lines. The caller decides
     whether a regression is present.
     """
+    scripts_dir = os.path.join(cwd, "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from lib.proc import run_bounded
+
+    expected_zig = load_expected_zig_version(cwd)
     zig_bin = os.path.join(cwd, "pantry", ".bin", "zig")
-    version_proc = subprocess.run(
-        [zig_bin, "version"],
-        cwd=cwd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        check=False,
-    )
-    if version_proc.returncode != 0:
-        message = (version_proc.stdout or "").strip()
+    try:
+        version_proc = run_bounded([zig_bin, "version"], cwd=cwd, timeout=30)
+    except FileNotFoundError as exc:
+        raise RuntimeError(f"Pantry Zig not found at {zig_bin}") from exc
+    if version_proc.timed_out or version_proc.returncode != 0:
+        message = (version_proc.stdout or version_proc.stderr or "").strip()
         raise RuntimeError(message or f"Pantry Zig not found at {zig_bin}")
     actual_version = (version_proc.stdout or "").strip()
-    if actual_version != EXPECTED_ZIG_VERSION:
+    if actual_version != expected_zig:
         raise RuntimeError(
             f"unsupported Zig version: {actual_version}\n"
-            f"expected Pantry Zig {EXPECTED_ZIG_VERSION} at {zig_bin}"
+            f"expected Pantry Zig {expected_zig} at {zig_bin}"
         )
 
-    cmd = [zig_bin, "build", "test", "-Dfilter=ts_conformance"]
-    proc = subprocess.run(
-        cmd,
-        cwd=cwd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        check=False,
-    )
-    return proc.stdout or ""
+    cmd = [zig_bin, "build", "test", "-j2", "-Dfilter=ts_conformance"]
+    proc = run_bounded(cmd, cwd=cwd, timeout=600)
+    if proc.timed_out:
+        raise RuntimeError("ts_conformance timed out after 600s")
+    return (proc.stdout or "") + (proc.stderr or "")
 
 
 def parse_log(text: str) -> Dict[str, Dict[str, Dict[str, int]]]:
@@ -421,10 +430,7 @@ def main(argv: Optional[list] = None) -> int:
     args = parser.parse_args(argv)
     try:
         return args.func(args)
-    except FileNotFoundError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
-    except ValueError as exc:
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 

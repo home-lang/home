@@ -11,6 +11,12 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys as _proc_sys
+from pathlib import Path as _ProcPath
+_proc_lib = str(_ProcPath(__file__).resolve().parents[1] / "lib")
+if _proc_lib not in _proc_sys.path:
+    _proc_sys.path.insert(0, _proc_lib)
+from proc import run_process_group as _run_process_group
 import importlib.util
 
 spec = importlib.util.spec_from_file_location('solution_watch', Path(__file__).with_name('test-ts-solution-watch.py'))
@@ -102,7 +108,7 @@ def main():
     def check(ok, label):
         if not ok: report['failures'].append(label)
     for engine, exe in engines.items():
-        version = subprocess.run([str(exe), '--version'], capture_output=True, text=True, timeout=15)
+        version = _run_process_group([str(exe), '--version'], capture_output=True, text=True, timeout=15)
         assert version.returncode == 0 and not version.stderr
         if engine != 'home': assert version.stdout.strip() == ('Version 5.7.3' if engine == 'classic' else 'Version 7.0.2')
         report['compilers'][engine] = {'path': str(exe), 'sha256': c.digest(exe), 'version': version.stdout}
@@ -173,7 +179,7 @@ def main():
                 if phase == 'same-source': (directory / 'lib/index.ts').write_text('export const value: number = 1;\n')
                 before = c.snapshot(directory)
                 run_command = command + (['--force'] if phase == 'force' else [])
-                run = subprocess.run(run_command, cwd=directory, capture_output=True, text=True, timeout=30)
+                run = _run_process_group(run_command, cwd=directory, capture_output=True, text=True, timeout=30)
                 after = c.snapshot(directory)
                 capture = root / 'captures' / case / engine / phase; capture.mkdir(parents=True)
                 for name in after:

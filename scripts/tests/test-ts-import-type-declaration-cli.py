@@ -11,6 +11,12 @@ import json
 import re
 import shutil
 import subprocess
+import sys as _proc_sys
+from pathlib import Path as _ProcPath
+_proc_lib = str(_ProcPath(__file__).resolve().parents[1] / "lib")
+if _proc_lib not in _proc_sys.path:
+    _proc_sys.path.insert(0, _proc_lib)
+from proc import run_process_group as _run_process_group
 
 GLOBALS = '\n'.join(
     f'interface {name} {{}}'
@@ -93,7 +99,7 @@ def prepare(directory, package, files, options):
 
 def run(executable, directory, engine, phase):
     before = project_files(directory)
-    result = subprocess.run(
+    result = _run_process_group(
         [str(executable), '--project', 'tsconfig.json', '--pretty', 'false'],
         cwd=directory, capture_output=True, text=True, timeout=90,
     )

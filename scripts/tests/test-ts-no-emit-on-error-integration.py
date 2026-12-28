@@ -17,6 +17,12 @@ import re
 import selectors
 import shutil
 import subprocess
+import sys as _proc_sys
+from pathlib import Path as _ProcPath
+_proc_lib = str(_ProcPath(__file__).resolve().parents[1] / "lib")
+if _proc_lib not in _proc_sys.path:
+    _proc_sys.path.insert(0, _proc_lib)
+from proc import run_process_group as _run_process_group
 import time
 
 
@@ -144,7 +150,7 @@ def main() -> None:
     compilers = {name: getattr(args, name).resolve() for name in ('home', 'classic', 'native')}
     report = {'compilers': {}, 'observations': [], 'failures': [], 'passed': False}
     for name, exe in compilers.items():
-        result = subprocess.run([str(exe), '--version'], capture_output=True, text=True, timeout=15)
+        result = _run_process_group([str(exe), '--version'], capture_output=True, text=True, timeout=15)
         report['compilers'][name] = {'path': str(exe), 'sha256': digest(exe),
                                      'version': result.stdout, 'stderr': result.stderr, 'exit': result.returncode}
         assert result.returncode == 0 and not result.stderr, result
@@ -226,7 +232,7 @@ def main() -> None:
                         (directory / name).write_text('retained ' + name + '\n')
                 before = snapshot(directory)
                 command = [str(exe), '-p' if mode == 'project' else '--build', 'tsconfig.json', '--pretty', 'false', *flags]
-                result = subprocess.run(command, cwd=directory, capture_output=True, timeout=45)
+                result = _run_process_group(command, cwd=directory, capture_output=True, timeout=45)
                 stdout, stderr = result.stdout.decode(), result.stderr.decode()
                 label = f'{mode}/{case}/{engine}'
                 after = record(directory, inputs, before, {'command': command, 'exit': result.returncode,

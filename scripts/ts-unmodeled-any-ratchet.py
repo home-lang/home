@@ -172,7 +172,10 @@ def run_compiler(compiler: Path, project: Path) -> tuple[int, str]:
     binary = compiler.resolve()
     if not binary.is_file():
         raise RatchetError(f"compiler does not exist: {binary}")
-    proc = subprocess.run(
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from lib.proc import run_bounded
+    proc = run_bounded(
         [
             str(binary),
             "--project",
@@ -181,13 +184,10 @@ def run_compiler(compiler: Path, project: Path) -> tuple[int, str]:
             "false",
             "--home-list-unmodeled-any",
         ],
-        cwd=project.parent,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        check=False,
+        cwd=str(project.parent),
+        timeout=300,
     )
-    output = proc.stdout or ""
+    output = (proc.stdout or "") + (proc.stderr or "")
     if "error TS5023:" in output:
         raise RatchetError(f"compiler rejected CLI option:\n{output.strip()}")
     if proc.returncode not in (0, 1, 2):

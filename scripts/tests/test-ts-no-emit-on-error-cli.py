@@ -7,6 +7,12 @@ import hashlib
 import json
 from pathlib import Path
 import subprocess
+import sys as _proc_sys
+from pathlib import Path as _ProcPath
+_proc_lib = str(_ProcPath(__file__).resolve().parents[1] / "lib")
+if _proc_lib not in _proc_sys.path:
+    _proc_sys.path.insert(0, _proc_lib)
+from proc import run_process_group as _run_process_group
 
 
 BAD = 'export const x: number = "wrong";\n'
@@ -70,7 +76,7 @@ def main() -> None:
             argv = (["node", str(executable)] if engine == "classic" else [str(executable)]) + [
                 "--project", "tsconfig.json", "--pretty", "false", *flags,
             ]
-            result = subprocess.run(argv, cwd=directory, capture_output=True, text=True, timeout=45)
+            result = _run_process_group(argv, cwd=directory, capture_output=True, text=True, timeout=45)
             outputs = sorted(path.name for path in directory.iterdir() if path.name not in inputs)
             unchanged = all(digest(directory / name) == hash_value for name, hash_value in inputs.items())
             status = expected_exit[engine] if isinstance(expected_exit, dict) else expected_exit

@@ -20,6 +20,12 @@ import re
 import select
 import shutil
 import subprocess
+import sys as _proc_sys
+from pathlib import Path as _ProcPath
+_proc_lib = str(_ProcPath(__file__).resolve().parents[1] / "lib")
+if _proc_lib not in _proc_sys.path:
+    _proc_sys.path.insert(0, _proc_lib)
+from proc import run_process_group as _run_process_group
 import time
 
 CONTROLS_FILE = Path(__file__).with_name("test-ts-declaration-inference-controls.json")
@@ -400,7 +406,7 @@ def main() -> None:
     }
 
     for name, exe in engines.items():
-        v = subprocess.run([str(exe), "--version"], capture_output=True, text=True, timeout=15)
+        v = _run_process_group([str(exe), "--version"], capture_output=True, text=True, timeout=15)
         assert v.returncode == 0 and not v.stderr, f"version check failed for {name}: {v}"
         if name == "classic":
             assert v.stdout.strip() == "Version 5.7.3", v.stdout
@@ -437,7 +443,7 @@ def main() -> None:
                 write_files(work, case["files"])
                 for step_idx, step_args in enumerate(case["steps"]):
                     cmd = [str(exe)] + step_args
-                    p = subprocess.run(cmd, cwd=work, capture_output=True, text=True, timeout=30)
+                    p = _run_process_group(cmd, cwd=work, capture_output=True, text=True, timeout=30)
                     dts = collect_dts(work)
                     norm_out = p.stdout.replace(str(work.resolve()), "<ROOT>").replace(str(work), "<ROOT>")
                     row = {
