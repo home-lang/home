@@ -118,8 +118,17 @@ const ValLoc = union(enum) {
 
 const JmpCond = enum { eq, ne, lt, le, gt, ge };
 
+const GcRootInterval = struct {
+    start: u32,
+    end: u32,
+    is_reg: bool,
+    bit_idx: u8,
+};
+
 const RegPlan = struct {
     locs: []ValLoc,
+    def_pos: []u32,
+    gc_intervals: []GcRootInterval,
     fused_cmp: []bool,
     fused_shift: []bool,
     fused_tst: []bool,
@@ -136,11 +145,19 @@ const RegPlan = struct {
     total_frame_bytes: u32,
     gc_reg_bitmap: u32,
     gc_slot_bitmap: u64,
+    gc_init_slot_bitmap: u64,
+    str_concat_a_off: i32,
+    str_concat_a_slot_idx: u6,
+    str_concat_b_gc_off: i32,
+    str_concat_b_gc_slot_idx: u6,
+    str_concat_b_raw_off: i32,
     stack_obj_offsets: []i32,
     emit_order: []ir.BlockId,
 
     fn deinit(self: *RegPlan, allocator: std.mem.Allocator) void {
         allocator.free(self.locs);
+        allocator.free(self.def_pos);
+        allocator.free(self.gc_intervals);
         allocator.free(self.fused_cmp);
         allocator.free(self.fused_shift);
         allocator.free(self.fused_tst);
@@ -165,6 +182,8 @@ pub const X64SsaBackend = struct {
     pending_leas: std.ArrayListUnmanaged(PendingRipLea) = .empty,
     stackmaps: std.ArrayListUnmanaged(aot_rt.stackmap.StackMapEntry) = .empty,
     active_plan: ?*const RegPlan = null,
+    cur_inst_pos: u32 = 0,
+    extra_gc_slot_bitmap: u64 = 0,
     has_sse41: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, abi: X64Abi, format: X64ObjFormat) X64SsaBackend {
@@ -574,7 +593,7 @@ pub const X64SsaBackend = struct {
         @memset(def_block, 0);
 
         const def_pos = try self.allocator.alloc(u32, n);
-        defer self.allocator.free(def_pos);
+        errdefer self.allocator.free(def_pos);
         @memset(def_pos, 0);
 
         const last_use_pos = try self.allocator.alloc(u32, n);
@@ -1263,27 +1282,92 @@ pub const X64SsaBackend = struct {
             }
         }
 
-        // Convert spill slot indices into negative rbp (or rsp in SysV red-zone!) offsets.
+        // Convert spill slot indices into negative rbp (or rsp in SysV red-zone!) offsets
+        // and record per-safepoint live GC root intervals (failing closed past 64 GC spill slots).
         var gc_reg_bitmap: u32 = 0;
         var gc_slot_bitmap: u64 = 0;
+        var gc_init_slot_bitmap: u64 = 0;
+        var gc_intervals_list: std.ArrayListUnmanaged(GcRootInterval) = .empty;
+        errdefer gc_intervals_list.deinit(self.allocator);
         for (f.insts.items) |inst| {
             if (inst.dead) continue;
+            const iv_start: u32 = if (inst.op == .alloc_local and first_local_access[inst.id] < std.math.maxInt(u32))
+                first_local_access[inst.id]
+            else
+                def_pos[inst.id];
+            const iv_end: u32 = @max(iv_start, last_use_pos[inst.id]);
             if (inst.ty.isGcTraced() and locs[inst.id] == .reg) {
                 for (CALLEE_REGS, 0..) |cr, ci| {
                     if (cr == locs[inst.id].reg) {
                         gc_reg_bitmap |= (@as(u32, 1) << @intCast(ci));
+                        try gc_intervals_list.append(self.allocator, .{
+                            .start = iv_start,
+                            .end = iv_end,
+                            .is_reg = true,
+                            .bit_idx = @intCast(ci),
+                        });
                         break;
                     }
                 }
             }
             if (locs[inst.id] == .spill) {
                 const idx_u: usize = @intCast(locs[inst.id].spill);
-                if (inst.ty.isGcTraced() and idx_u < 64) {
+                if (inst.ty.isGcTraced()) {
+                    if (idx_u >= 64) return error.TooManyGcSpillSlots;
                     gc_slot_bitmap |= (@as(u64, 1) << @intCast(idx_u));
+                    gc_init_slot_bitmap |= (@as(u64, 1) << @intCast(idx_u));
+                    try gc_intervals_list.append(self.allocator, .{
+                        .start = iv_start,
+                        .end = iv_end,
+                        .is_reg = false,
+                        .bit_idx = @intCast(idx_u),
+                    });
                 }
                 locs[inst.id] = .{ .spill = -@as(i32, @intCast((next_callee + idx_u + 1) * 8)) };
             }
         }
+
+        // Reserve fixed GC-rooted spill slots for mixed-type `.str_concat` so `rsp` never shifts mid-function.
+        var needs_str_concat_a = false;
+        var needs_str_concat_b_gc = false;
+        var needs_str_concat_b_raw = false;
+        for (f.insts.items) |inst| {
+            if (inst.dead or inst.op != .str_concat) continue;
+            const aty = f.insts.items[inst.a].ty;
+            const bty = f.insts.items[inst.b].ty;
+            if (aty == .js_string_t and bty == .js_string_t) continue;
+            needs_str_concat_a = true;
+            if (bty.isGcTraced()) needs_str_concat_b_gc = true else needs_str_concat_b_raw = true;
+        }
+        var str_concat_a_off: i32 = 0;
+        var str_concat_a_slot_idx: u6 = 0;
+        var str_concat_b_gc_off: i32 = 0;
+        var str_concat_b_gc_slot_idx: u6 = 0;
+        var str_concat_b_raw_off: i32 = 0;
+        if (needs_str_concat_a) {
+            const idx_a = spill_count;
+            spill_count += 1;
+            if (idx_a >= 64) return error.TooManyGcSpillSlots;
+            str_concat_a_slot_idx = @intCast(idx_a);
+            str_concat_a_off = -@as(i32, @intCast((next_callee + idx_a + 1) * 8));
+            gc_init_slot_bitmap |= (@as(u64, 1) << str_concat_a_slot_idx);
+        }
+        if (needs_str_concat_b_gc) {
+            const idx_bg = spill_count;
+            spill_count += 1;
+            if (idx_bg >= 64) return error.TooManyGcSpillSlots;
+            str_concat_b_gc_slot_idx = @intCast(idx_bg);
+            str_concat_b_gc_off = -@as(i32, @intCast((next_callee + idx_bg + 1) * 8));
+            gc_init_slot_bitmap |= (@as(u64, 1) << str_concat_b_gc_slot_idx);
+        }
+        if (needs_str_concat_b_raw) {
+            const idx_br = spill_count;
+            spill_count += 1;
+            str_concat_b_raw_off = -@as(i32, @intCast((next_callee + idx_br + 1) * 8));
+        }
+
+        const gc_intervals = try gc_intervals_list.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(gc_intervals);
 
         // Reserve frame space for non-eliminated `alloc_stack_obj` instances!
         var stack_obj_bytes: u32 = 0;
@@ -1319,6 +1403,8 @@ pub const X64SsaBackend = struct {
 
         return .{
             .locs = locs,
+            .def_pos = def_pos,
+            .gc_intervals = gc_intervals,
             .fused_cmp = fused_cmp,
             .fused_shift = fused_shift,
             .fused_tst = fused_tst,
@@ -1335,6 +1421,12 @@ pub const X64SsaBackend = struct {
             .total_frame_bytes = total_frame_bytes,
             .gc_reg_bitmap = gc_reg_bitmap,
             .gc_slot_bitmap = gc_slot_bitmap,
+            .gc_init_slot_bitmap = gc_init_slot_bitmap,
+            .str_concat_a_off = str_concat_a_off,
+            .str_concat_a_slot_idx = str_concat_a_slot_idx,
+            .str_concat_b_gc_off = str_concat_b_gc_off,
+            .str_concat_b_gc_slot_idx = str_concat_b_gc_slot_idx,
+            .str_concat_b_raw_off = str_concat_b_raw_off,
             .stack_obj_offsets = stack_obj_offsets,
             .emit_order = emit_order,
         };
@@ -1660,6 +1752,17 @@ pub const X64SsaBackend = struct {
                 try self.asm_buf.subRegImm32(.rsp, @intCast(plan.sub_rsp_bytes));
             }
         }
+        // Zero-initialize all GC-traced spill slots in the prologue so safepoints never observe stack garbage.
+        if (plan.gc_init_slot_bitmap != 0) {
+            try self.asm_buf.xorReg32Reg32(.rax, .rax);
+            var mask = plan.gc_init_slot_bitmap;
+            while (mask != 0) {
+                const bit: usize = @ctz(mask);
+                mask &= mask - 1;
+                const off: i32 = -@as(i32, @intCast((plan.used_callee_count + bit + 1) * 8));
+                try self.asm_buf.movMemReg(.rbp, off, .rax);
+            }
+        }
     }
 
     fn emitEpilogueNoRet(self: *X64SsaBackend, plan: *const RegPlan) !void {
@@ -1697,13 +1800,25 @@ pub const X64SsaBackend = struct {
             .symbol = sym_dup,
             .is_tail = false,
         });
-        // Record a precise `.home_stackmaps` safepoint at every static & allocating runtime call.
+        // Record a precise per-safepoint `.home_stackmaps` entry using live GC intervals at `cur_inst_pos`.
         if (self.active_plan) |plan| {
+            var live_regs: u32 = 0;
+            var live_slots: u64 = self.extra_gc_slot_bitmap;
+            const call_pos = self.cur_inst_pos;
+            for (plan.gc_intervals) |iv| {
+                if (iv.start < call_pos and iv.end >= call_pos) {
+                    if (iv.is_reg) {
+                        live_regs |= (@as(u32, 1) << @intCast(iv.bit_idx));
+                    } else {
+                        live_slots |= (@as(u64, 1) << @intCast(iv.bit_idx));
+                    }
+                }
+            }
             try self.stackmaps.append(self.allocator, .{
                 .return_pc = @intCast(next_ip),
                 .frame_size = plan.total_frame_bytes,
-                .reg_bitmap = plan.gc_reg_bitmap,
-                .stack_slot_bitmap = plan.gc_slot_bitmap,
+                .reg_bitmap = live_regs,
+                .stack_slot_bitmap = live_slots,
             });
         }
         return next_ip;
@@ -1770,7 +1885,13 @@ pub const X64SsaBackend = struct {
         var plan = try self.buildRegPlan(f);
         defer plan.deinit(self.allocator);
         self.active_plan = &plan;
-        defer self.active_plan = null;
+        self.cur_inst_pos = 0;
+        self.extra_gc_slot_bitmap = 0;
+        defer {
+            self.active_plan = null;
+            self.cur_inst_pos = 0;
+            self.extra_gc_slot_bitmap = 0;
+        }
 
         try self.emitPrologue(&plan);
 
@@ -1792,6 +1913,7 @@ pub const X64SsaBackend = struct {
             for (blk.insts.items) |iid| {
                 const inst = f.insts.items[iid];
                 if (inst.dead) continue;
+                self.cur_inst_pos = plan.def_pos[iid];
                 try self.emitInst(f, mod, &plan, inst, next_bid, block_offsets, block_emitted, &branches);
             }
         }
@@ -1838,7 +1960,7 @@ pub const X64SsaBackend = struct {
         const XmmMove = struct { dst: u4, src: u4, done: bool };
         const DeferredLoad = struct { av: ir.ValueId, is_fp: bool, dst_gpr: x64.Register, dst_xmm: u4 };
 
-        var gpr_moves: [6]GprMove = undefined;
+        var gpr_moves: [10]GprMove = undefined;
         var n_gpr_moves: usize = 0;
         var xmm_moves: [8]XmmMove = undefined;
         var n_xmm_moves: usize = 0;
@@ -2868,6 +2990,19 @@ pub const X64SsaBackend = struct {
                 if (plan.locs[inst.id] == .none) return;
                 const dst: x64.Register = if (plan.locs[inst.id] == .reg) plan.locs[inst.id].reg else .rax;
                 try self.asm_buf.leaRegMem(dst, spillBase(plan), plan.stack_obj_offsets[inst.id]);
+                // Initialize `AotObjectHeader.gc` (including `shape_id`) and zero-fill header + slots
+                // so `shape_guard` and unread fields never read uninitialized stack memory.
+                const slots: usize = if (inst.imm_i64 > 0) @intCast(inst.imm_i64) else 4;
+                const total_bytes: usize = aot_rt.AotObjectHeader.SLOTS_OFFSET + slots * 8;
+                const hdr_word: u64 = aot_rt.nanbox.GcHeader.init(.aot_object, @intCast(total_bytes), false).word |
+                    (@as(u64, inst.shape_id) << 32);
+                try self.emitLoadImm64(.r10, @bitCast(hdr_word), true);
+                try self.asm_buf.movMemReg(dst, 0, .r10);
+                try self.asm_buf.xorReg32Reg32(.r10, .r10);
+                var zoff: usize = 8;
+                while (zoff < total_bytes) : (zoff += 8) {
+                    try self.asm_buf.movMemReg(dst, @intCast(zoff), .r10);
+                }
                 try self.storeRegToVal(plan, inst.id, dst);
             },
             .alloc_aot_obj => {
@@ -3333,17 +3468,20 @@ pub const X64SsaBackend = struct {
                     try self.storeRegToVal(plan, inst.id, .rax);
                     return;
                 }
-                // Load raw a -> rax, raw b -> r10, save across conversion calls ABOVE Win64 32B shadow space!
-                const scratch_frame: i32 = if (self.abi == .win64) 48 else 16;
-                const off_b: i32 = if (self.abi == .win64) 32 else 0;
-                const off_a: i32 = off_b + 8;
+                // Use fixed GC-rooted spill slots in `RegPlan` (no dynamic `sub rsp` / `add rsp`)
+                // so stackmap `frame_size` stays exact and `str(a)` / GC-traced `b` stay rooted across calls.
+                const b_is_gc = bty.isGcTraced();
+                const off_b: i32 = if (b_is_gc) plan.str_concat_b_gc_off else plan.str_concat_b_raw_off;
+                const off_a: i32 = plan.str_concat_a_off;
                 const ra = try self.loadValToReg(plan, inst.a, .rax);
                 if (ra != .rax) try self.asm_buf.movRegReg(.rax, ra);
                 const rb = try self.loadValToReg(plan, inst.b, .r10);
                 if (rb != .r10) try self.asm_buf.movRegReg(.r10, rb);
-                try self.asm_buf.subRegImm32(.rsp, scratch_frame);
-                try self.asm_buf.movMemReg(.rsp, off_b, .r10);
+                try self.asm_buf.movMemReg(.rbp, off_b, .r10);
                 if (aty != .js_string_t) {
+                    const prev_extra = self.extra_gc_slot_bitmap;
+                    if (b_is_gc) self.extra_gc_slot_bitmap |= (@as(u64, 1) << plan.str_concat_b_gc_slot_idx);
+                    defer self.extra_gc_slot_bitmap = prev_extra;
                     if (aty == .f64_t) {
                         try self.emitMovqXmmFromRax(0);
                         _ = try self.emitCallSymbol("__home_rt_f64_to_str");
@@ -3353,10 +3491,17 @@ pub const X64SsaBackend = struct {
                         _ = try self.emitCallSymbol(if (aty == .bool_t) "__home_rt_bool_to_str" else "__home_rt_i64_to_str");
                     }
                 }
-                // Now rax = str(a); save str(a) at [rsp+off_a], load raw b from [rsp+off_b]
-                try self.asm_buf.movMemReg(.rsp, off_a, .rax);
-                try self.asm_buf.movRegMem(.rax, .rsp, off_b);
+                // Now rax = str(a); save str(a) at [rbp+off_a] (GC-rooted!), load raw b from [rbp+off_b]
+                try self.asm_buf.movMemReg(.rbp, off_a, .rax);
+                try self.asm_buf.movRegMem(.rax, .rbp, off_b);
+                if (b_is_gc) {
+                    try self.asm_buf.xorReg32Reg32(.r10, .r10);
+                    try self.asm_buf.movMemReg(.rbp, off_b, .r10);
+                }
                 if (bty != .js_string_t) {
+                    const prev_extra = self.extra_gc_slot_bitmap;
+                    self.extra_gc_slot_bitmap |= (@as(u64, 1) << plan.str_concat_a_slot_idx);
+                    defer self.extra_gc_slot_bitmap = prev_extra;
                     if (bty == .f64_t) {
                         try self.emitMovqXmmFromRax(0);
                         _ = try self.emitCallSymbol("__home_rt_f64_to_str");
@@ -3366,11 +3511,12 @@ pub const X64SsaBackend = struct {
                         _ = try self.emitCallSymbol(if (bty == .bool_t) "__home_rt_bool_to_str" else "__home_rt_i64_to_str");
                     }
                 }
-                // arg1 = str(b) (in rax), arg0 = str(a) (at [rsp+off_a]), restore rsp
+                // arg1 = str(b) (in rax), arg0 = str(a) (at [rbp+off_a]); clear [rbp+off_a] before call
                 const a1 = self.argReg(1);
                 if (a1 != .rax) try self.asm_buf.movRegReg(a1, .rax);
-                try self.asm_buf.movRegMem(self.argReg(0), .rsp, off_a);
-                try self.asm_buf.addRegImm32(.rsp, scratch_frame);
+                try self.asm_buf.movRegMem(self.argReg(0), .rbp, off_a);
+                try self.asm_buf.xorReg32Reg32(.r10, .r10);
+                try self.asm_buf.movMemReg(.rbp, off_a, .r10);
                 _ = try self.emitCallSymbol("__home_rt_str_concat_simple");
                 try self.storeRegToVal(plan, inst.id, .rax);
             },

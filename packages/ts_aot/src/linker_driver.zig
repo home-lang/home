@@ -321,6 +321,10 @@ pub fn linkExecutable(
             });
             defer allocator.free(sign.stdout);
             defer allocator.free(sign.stderr);
+            if (sign.term != .exited or sign.term.exited != 0) {
+                if (sign.stderr.len > 0) std.debug.print("[home-codesign] {s}\n", .{sign.stderr});
+                return error.CodesignFailed;
+            }
         }
     }
 
