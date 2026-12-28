@@ -1,11 +1,15 @@
+import { execFile } from 'child_process';
 import crypto from 'crypto';
 import { Router, Request, Response } from 'express';
 import multer from 'multer';
 import fs from 'fs/promises';
 import path from 'path';
-import { mongoDb, logger } from '../server';
+import { promisify } from 'util';
+import { mongoDb, logger, STORAGE_PATH } from '../server';
 import { AuthRequest, authMiddleware } from '../middleware/auth';
 import { validatePackage } from '../validators/package';
+
+const execFileAsync = promisify(execFile);
 
 export const packageRouter = Router();
 
@@ -124,17 +128,18 @@ packageRouter.post(
     authMiddleware,
     upload.single('package'),
     async (req: Request, res: Response) => {
+        let stagedFile: string | undefined = req.file?.path;
+        let storedFile: string | undefined;
         try {
             if (!req.file) {
                 return res.status(400).json({ error: 'No package file provided' });
             }
 
-            // Extract and validate package metadata
+            // Extract and validate real package metadata from the uploaded tarball
             const metadata = await extractPackageMetadata(req.file.path);
             const validation = validatePackage(metadata);
 
             if (!validation.valid) {
-                await fs.unlink(req.file.path);
                 return res.status(400).json({
                     error: 'Invalid package',
                     issues: validation.errors
@@ -143,7 +148,6 @@ packageRouter.post(
 
             const authUser = (req as AuthRequest).user?.username;
             if (!authUser) {
-                await fs.unlink(req.file.path);
                 return res.status(401).json({ error: 'Authentication required' });
             }
 
@@ -157,7 +161,6 @@ packageRouter.post(
                 const isOwner = existingPkg.publishedBy === authUser ||
                     (Array.isArray(existingPkg.maintainers) && existingPkg.maintainers.includes(authUser));
                 if (!isOwner) {
-                    await fs.unlink(req.file.path);
                     return res.status(403).json({
                         error: 'Forbidden: you do not own this package'
                     });
@@ -169,13 +172,21 @@ packageRouter.post(
                 );
 
                 if (versionExists) {
-                    await fs.unlink(req.file.path);
                     return res.status(409).json({
                         error: 'Version already exists'
                     });
                 }
+            }
 
-                // Add new version
+            // Move tarball into permanent STORAGE_PATH BEFORE mutating MongoDB
+            const tarballFilename = path.basename(req.file.path);
+            await fs.mkdir(STORAGE_PATH, { recursive: true });
+            const storagePath = path.join(STORAGE_PATH, tarballFilename);
+            await fs.rename(req.file.path, storagePath);
+            stagedFile = undefined;
+            storedFile = storagePath;
+
+            if (existingPkg) {
                 await mongoDb.collection('packages').updateOne(
                     { name: metadata.name },
                     {
@@ -183,7 +194,7 @@ packageRouter.post(
                             versions: {
                                 version: metadata.version,
                                 description: metadata.description,
-                                tarball: `/packages/${path.basename(req.file.path)}`,
+                                tarball: `/packages/${tarballFilename}`,
                                 publishedAt: new Date(),
                                 dependencies: metadata.dependencies || {}
                             }
@@ -195,7 +206,6 @@ packageRouter.post(
                     }
                 );
             } else {
-                // Create new package
                 await mongoDb.collection('packages').insertOne({
                     name: metadata.name,
                     description: metadata.description,
@@ -209,7 +219,7 @@ packageRouter.post(
                         {
                             version: metadata.version,
                             description: metadata.description,
-                            tarball: `/packages/${path.basename(req.file.path)}`,
+                            tarball: `/packages/${tarballFilename}`,
                             publishedAt: new Date(),
                             dependencies: metadata.dependencies || {}
                         }
@@ -221,17 +231,13 @@ packageRouter.post(
                 });
             }
 
-            // Move file to permanent storage
-            const storagePath = path.join(
-                process.env.STORAGE_PATH || './storage',
-                path.basename(req.file.path)
-            );
-            await fs.rename(req.file.path, storagePath);
+            // Commit succeeded; do not clean up storedFile in finally
+            storedFile = undefined;
 
             logger.info('Package published', {
                 name: metadata.name,
                 version: metadata.version,
-                user: (req as any).user?.username
+                user: authUser
             });
 
             res.status(201).json({
@@ -240,8 +246,15 @@ packageRouter.post(
                 version: metadata.version
             });
         } catch (error) {
+            if (storedFile) {
+                await fs.unlink(storedFile).catch(() => {});
+            }
             logger.error('Error publishing package', { error });
             res.status(500).json({ error: 'Failed to publish package' });
+        } finally {
+            if (stagedFile) {
+                await fs.unlink(stagedFile).catch(() => {});
+            }
         }
     }
 );
@@ -274,19 +287,41 @@ packageRouter.delete(
                 });
             }
 
-            // Remove version
+            const versions: any[] = Array.isArray(pkg.versions) ? pkg.versions : [];
+            const targetVersion = versions.find((v: any) => v.version === version);
+            if (!targetVersion) {
+                return res.status(404).json({ error: 'Version not found' });
+            }
+
+            const remainingVersions = versions.filter((v: any) => v.version !== version);
+            const nextLatest = remainingVersions.length > 0
+                ? remainingVersions[remainingVersions.length - 1].version
+                : null;
+
+            // Remove version and recompute latestVersion atomically
             await mongoDb.collection('packages').updateOne(
                 { name },
                 {
                     $pull: { versions: { version } },
-                    $set: { updatedAt: new Date() }
+                    $set: {
+                        latestVersion: nextLatest,
+                        updatedAt: new Date()
+                    }
                 }
             );
+
+            // Delete the unpublished tarball from STORAGE_PATH
+            if (typeof targetVersion.tarball === 'string') {
+                const tarballName = path.basename(targetVersion.tarball);
+                if (tarballName && !tarballName.includes('..')) {
+                    await fs.unlink(path.join(STORAGE_PATH, tarballName)).catch(() => {});
+                }
+            }
 
             logger.info('Package version unpublished', {
                 name,
                 version,
-                user: (req as any).user?.username
+                user: authUser
             });
 
             res.json({
@@ -318,20 +353,38 @@ packageRouter.post('/:name/download', async (req: Request, res: Response) => {
     }
 });
 
-// Helper function to extract package metadata
+// Extract real package manifest (home.json / package.json) from the uploaded .tgz archive
 async function extractPackageMetadata(filePath: string): Promise<any> {
-    // This is a simplified version - in practice, you'd extract from the tarball
-    const _buffer = await fs.readFile(filePath);
+    const { stdout: listOut } = await execFileAsync('tar', ['-tzf', filePath], {
+        timeout: 10_000,
+        maxBuffer: 2 * 1024 * 1024
+    });
+    const entries = listOut
+        .split('\n')
+        .map((line) => line.trim())
+        .filter(Boolean);
 
-    // For now, return mock metadata
-    // In real implementation, extract package.ion from tarball
-    return {
-        name: 'example-package',
-        version: '1.0.0',
-        description: 'Example package',
-        author: 'Home Team',
-        license: 'MIT',
-        keywords: ['example'],
-        dependencies: {}
-    };
+    // Reject path traversal entries inside the uploaded archive
+    for (const entry of entries) {
+        if (entry.startsWith('/') || entry.split('/').includes('..')) {
+            throw new Error(`Unsafe archive entry path: ${entry}`);
+        }
+    }
+
+    const manifestEntry = entries.find((entry) =>
+        /(?:^|\/)(?:home\.json|package\.json)$/.test(entry)
+    );
+    if (!manifestEntry) {
+        throw new Error('Archive does not contain a home.json or package.json manifest');
+    }
+
+    const { stdout: manifestText } = await execFileAsync('tar', ['-xOzf', filePath, manifestEntry], {
+        timeout: 10_000,
+        maxBuffer: 1024 * 1024
+    });
+    const parsed = JSON.parse(manifestText);
+    if (!parsed || typeof parsed !== 'object') {
+        throw new Error('Invalid JSON manifest in archive');
+    }
+    return parsed;
 }

@@ -37,8 +37,10 @@ export const logger = winston.createLogger({
 });
 
 // Database connections
+export let mongoClient: MongoClient | undefined;
 export let mongoDb: Db;
 export let redisClient: RedisClientType;
+let httpServer: import('http').Server | undefined;
 
 // Middleware
 app.use(helmet());
@@ -57,7 +59,7 @@ app.use((req: Request, _res: Response, next: NextFunction) => {
 });
 
 // Static file serving for package tarballs
-const STORAGE_PATH = process.env.STORAGE_PATH || path.join(__dirname, '../storage');
+export const STORAGE_PATH = process.env.STORAGE_PATH || path.join(__dirname, '../storage');
 if (!fs.existsSync(STORAGE_PATH)) {
     fs.mkdirSync(STORAGE_PATH, { recursive: true });
 }
@@ -120,9 +122,9 @@ async function startServer() {
     try {
         // Connect to MongoDB
         const mongoUrl = process.env.MONGODB_URL || 'mongodb://localhost:27017';
-        const client = new MongoClient(mongoUrl);
-        await client.connect();
-        mongoDb = client.db(process.env.DB_NAME || 'ion-registry');
+        mongoClient = new MongoClient(mongoUrl);
+        await mongoClient.connect();
+        mongoDb = mongoClient.db(process.env.DB_NAME || 'ion-registry');
         logger.info('Connected to MongoDB');
 
         // Create indexes
@@ -140,7 +142,7 @@ async function startServer() {
         logger.info('Connected to Redis');
 
         // Start server
-        app.listen(PORT, () => {
+        httpServer = app.listen(PORT, () => {
             logger.info(`Home Package Registry running on port ${PORT}`);
             logger.info(`Environment: ${process.env.NODE_ENV || 'development'}`);
         });
@@ -151,14 +153,25 @@ async function startServer() {
     }
 }
 
-// Graceful shutdown
-process.on('SIGTERM', async () => {
-    logger.info('SIGTERM received, shutting down gracefully');
-    if (redisClient) {
-        await redisClient.quit();
+async function shutdown(signal: string) {
+    logger.info(`${signal} received, shutting down gracefully`);
+    try {
+        if (httpServer) {
+            await new Promise<void>((resolve) => httpServer!.close(() => resolve()));
+        }
+        if (redisClient) {
+            await redisClient.quit();
+        }
+        if (mongoClient) {
+            await mongoClient.close();
+        }
+    } finally {
+        process.exit(0);
     }
-    process.exit(0);
-});
+}
+
+process.on('SIGTERM', () => { void shutdown('SIGTERM'); });
+process.on('SIGINT', () => { void shutdown('SIGINT'); });
 
 startServer();
 

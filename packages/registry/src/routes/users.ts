@@ -25,6 +25,14 @@ userRouter.post('/register', async (req: Request, res: Response) => {
             });
         }
 
+        // Reserve route-colliding usernames such as "me" (/api/users/me)
+        const normalizedUsername = username.trim();
+        if (normalizedUsername.toLowerCase() === 'me' || !/^[a-zA-Z0-9_-]{2,39}$/.test(normalizedUsername)) {
+            return res.status(400).json({
+                error: 'Invalid or reserved username'
+            });
+        }
+
         // Check if user already exists (explicit string primitives prevent NoSQL operator injection)
         const existingUser = await mongoDb.collection('users').findOne({
             $or: [{ email: String(email) }, { username: String(username) }]
