@@ -21169,7 +21169,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         else if (rrtype !== undefined && typeof rrtype !== 'string') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "rrtype" argument must be of type string.${fmtDnsRecv(rrtype)}`, TypeError);
         }
-        this._runQuery(hostname, rrtype || 'A', cb);
+        const rr = rrtype === undefined ? 'A' : rrtype;
+        const VALID_RRTYPES = { A: 1, AAAA: 1, ANY: 1, CAA: 1, CNAME: 1, MX: 1, NAPTR: 1, NS: 1, PTR: 1, SOA: 1, SRV: 1, TLSA: 1, TXT: 1 };
+        if (!Object.prototype.hasOwnProperty.call(VALID_RRTYPES, rr)) {
+          throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'rrtype' is invalid. Received '${rr}'`, TypeError);
+        }
+        this._runQuery(hostname, rr, cb);
       }
       resolve4(hostname, opts, cb) {
         let ttl = false;
@@ -21218,8 +21223,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof hostname !== 'string') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "hostname" argument must be of type string.${fmtDnsRecv(hostname)}`, TypeError);
         }
-        if (method === 'resolve' && args.length > 1 && args[1] !== undefined && typeof args[1] !== 'string') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "rrtype" argument must be of type string.${fmtDnsRecv(args[1])}`, TypeError);
+        if (method === 'resolve' && args.length > 1 && args[1] !== undefined) {
+          if (typeof args[1] !== 'string') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "rrtype" argument must be of type string.${fmtDnsRecv(args[1])}`, TypeError);
+          }
+          const VALID_RRTYPES = { A: 1, AAAA: 1, ANY: 1, CAA: 1, CNAME: 1, MX: 1, NAPTR: 1, NS: 1, PTR: 1, SOA: 1, SRV: 1, TLSA: 1, TXT: 1 };
+          if (!Object.prototype.hasOwnProperty.call(VALID_RRTYPES, args[1])) {
+            throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'rrtype' is invalid. Received '${args[1]}'`, TypeError);
+          }
         }
         return new Promise((resolve, reject) => {
           try {
@@ -29646,6 +29657,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return this;
       }
       _flushData() {
+        if (this.session && this.session.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_CLIENT && !this._headersSentToWire && !this._isPush) {
+          return false;
+        }
         const maxFrame = this.session.remoteSettings.maxFrameSize || 16384;
         const streamHwm = (this._writableState && typeof this._writableState.highWaterMark === 'number')
           ? this._writableState.highWaterMark
@@ -30867,6 +30881,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (inFlightOut >= maxConc) {
           if (!this._pendingOutRequests) this._pendingOutRequests = [];
           this._pendingOutRequests.push(sendHeadersNow);
+        } else if (this._rawSocket && this._rawSocket.connecting) {
+          stream._slotReserved = true;
+          this._scheduledOutStreams = (this._scheduledOutStreams || 0) + 1;
+          const evName = this._rawSocket.encrypted ? 'secureConnect' : 'connect';
+          this._rawSocket.once(evName, sendHeadersNow);
         } else if (this._processingFrames || this._abortSignal) {
           stream._slotReserved = true;
           this._scheduledOutStreams = (this._scheduledOutStreams || 0) + 1;
@@ -31185,7 +31204,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._closing = true;
         if (this.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_CLIENT) {
           for (const s of Array.from(this._streams.values())) {
-            if (s && !s._headersSentToWire && !s.closed && !s.destroyed) {
+            if (s && !s._isPush && !s._headersSentToWire && !s.closed && !s.destroyed) {
               this._streams.delete(s.id);
               s.closed = true;
               s.destroyed = true;
@@ -33356,7 +33375,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       );
       if (typeof origAdd === 'function' && typeof origRemove === 'function') {
         ETP.addEventListener = function addEventListener(type, listener, options) {
-          const typeStr = String(type);
+          if (arguments.length < 2) {
+            throw nodeErr('ERR_MISSING_ARGS', 'The "type" and "listener" arguments must be specified', TypeError);
+          }
+          const typeStr = `${type}`;
           let capture = false;
           let passive = false;
           let once = false;
@@ -33437,7 +33459,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return undefined;
         };
         ETP.removeEventListener = function removeEventListener(type, listener, options) {
-          const typeStr = String(type);
+          if (arguments.length < 2) {
+            throw nodeErr('ERR_MISSING_ARGS', 'The "type" and "listener" arguments must be specified', TypeError);
+          }
+          const typeStr = `${type}`;
           const capture = typeof options === 'boolean' ? options : Boolean(options && options.capture);
           if (listener === null || listener === undefined) return undefined;
           const store = etListenerMap.get(this);
@@ -33458,8 +33483,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         };
       }
       ETP.dispatchEvent = function dispatchEvent(ev) {
+        if (!this || typeof this !== 'object' || !(this instanceof globalThis.EventTarget)) {
+          throw nodeErr('ERR_INVALID_THIS', 'Value of "this" must be of type EventTarget', TypeError);
+        }
+        if (arguments.length < 1) {
+          throw nodeErr('ERR_MISSING_ARGS', 'The "event" argument must be specified', TypeError);
+        }
         if (!ev || typeof ev !== 'object' || (typeof globalThis.Event === 'function' && !(ev instanceof globalThis.Event))) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', "Argument 1 ('event') to EventTarget.dispatchEvent must be an instance of Event", TypeError);
+        }
+        if (ev._eventPhase === 2) {
+          throw nodeErr('ERR_EVENT_RECURSION', 'The event is already being dispatched');
         }
         if (ev && typeof ev === 'object') ev._eventPhase = 2;
         try { return origDispatch.call(this, ev); }
@@ -33668,6 +33702,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (mNibblesCode === 3) throw makeBrotliErr('INVALID_METABLOCK');
         const mNibbles = mNibblesCode + 4;
         const mLen = readBits(mNibbles * 4) + 1;
+        if (totalLen + mLen > maxOut) throw makeBrotliErr('EXCESS_OUTPUT', maxOut);
         if (isLast) throw makeBrotliErr('INVALID_METABLOCK');
         const isUncompressed = readBits(1);
         if (!isUncompressed) throw makeBrotliErr('INVALID_METABLOCK');

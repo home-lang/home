@@ -1010,7 +1010,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           this._pendingConnectKeepAlive = true;
           this._pendingConnectKeepAliveDelay = opts.keepAliveInitialDelay;
         }
-        if (host === 'localhost' && typeof opts.lookup !== 'function') {
+        if (host === 'localhost' && typeof opts.lookup !== 'function' && !this._localLookupAlreadyEmitted) {
           this._pendingLocalLookup = {
             address: (res.remoteAddress && res.remoteAddress !== 'localhost') ? res.remoteAddress : (family === 6 ? '::1' : '127.0.0.1'),
             family: res.remoteFamily === 'IPv6' ? 6 : (family === 6 ? 6 : 4),
@@ -1123,6 +1123,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
             const list = useAutoSelect ? interleaveAutoSelectAddresses(address) : address.slice();
             const first = list.shift();
             this.emit('lookup', null, first.address, first.family || family, String(host));
+            if (this._destroyed || this._aborted) return;
             doTcpConnect(first.address, first.family || family, list, []);
             return;
           }
@@ -1135,12 +1136,27 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
             return;
           }
           this.emit('lookup', null, addr, fam, String(host));
+          if (this._destroyed || this._aborted) return;
           doTcpConnect(addr, fam, null, null);
         });
         return this;
       }
 
-      const isHostIpOrLocal = host === 'localhost' || host === '127.0.0.1' || host === '::1' || checkIsIP(host) !== 0;
+      if (host === 'localhost') {
+        this.connecting = true;
+        const resolvedFam = family === 6 ? 6 : 4;
+        const resolvedAddr = resolvedFam === 6 ? '::1' : '127.0.0.1';
+        queueMicrotask(() => {
+          if (this._destroyed || this._aborted) return;
+          this._localLookupAlreadyEmitted = true;
+          this.emit('lookup', null, resolvedAddr, resolvedFam, 'localhost');
+          if (this._destroyed || this._aborted) return;
+          doTcpConnect('localhost', family, null, null);
+        });
+        return this;
+      }
+
+      const isHostIpOrLocal = host === '127.0.0.1' || host === '::1' || checkIsIP(host) !== 0;
       if (!isHostIpOrLocal && builtins.dns && typeof builtins.dns.lookup === 'function') {
         this.connecting = true;
         const lookupOpts = { family, hints: opts.hints || 0 };
@@ -1153,6 +1169,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
             return;
           }
           this.emit('lookup', null, address, resolvedFamily || family, String(host));
+          if (this._destroyed || this._aborted) return;
           doTcpConnect(address || host, resolvedFamily || family, null, null);
         });
         return this;
@@ -3092,7 +3109,13 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       }
       check(address, type = 'ipv4') {
         const isSA = Boolean(SocketAddressCtor && address instanceof SocketAddressCtor);
-        const parsed = resolveBlockListAddr(address, isSA ? undefined : type, 'address');
+        let parsed;
+        try {
+          parsed = resolveBlockListAddr(address, isSA ? undefined : type, 'address');
+        } catch (err) {
+          if (err && err.code === 'ERR_INVALID_ADDRESS') return false;
+          throw err;
+        }
         const pair = toComparablePair(parsed.value, parsed.family);
         const rules = this[kBlockListRules];
         for (let i = 0; i < rules.length; i++) {

@@ -7603,7 +7603,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     }
     if (typeof builtins.events.on !== 'function') {
       const makeOnAbortError = (sig) => {
-        const err = new Error('The operation was aborted');
+        const err = new Error('The operation was aborted.');
         err.name = 'AbortError';
         err.code = 'ABORT_ERR';
         if (sig && sig.reason !== undefined) err.cause = sig.reason;
