@@ -210697,6 +210697,32 @@ pub const Checker = struct {
         return self.interner.internObjectType(members.items) catch return error.OutOfMemory;
     }
 
+    /// The members of `target`, plus one per written property that only its
+    /// string index signature covers. The caller owns the slice.
+    fn objectLiteralTargetMembers(self: *Checker, literal: NodeId, target: TypeId) CheckError![]types.ObjectMember {
+        var members: std.ArrayListUnmanaged(types.ObjectMember) = .empty;
+        errdefer members.deinit(self.gpa);
+        try members.appendSlice(self.gpa, self.interner.objectMembers(target));
+        const index_t = self.interner.objectStringIndex(target);
+        if (index_t == types.Primitive.none) return members.toOwnedSlice(self.gpa);
+        for (hir_mod.objectLiteralProps(self.hir, literal)) |property_node| {
+            if (self.hir.kindOf(property_node) != .object_property) continue;
+            const property = hir_mod.objectPropertyOf(self.hir, property_node);
+            if (property.value == hir_mod.none_node_id or property.is_computed) continue;
+            const name = self.propertyNameFromKeyNode(property.key) orelse continue;
+            for (members.items) |member| {
+                if (member.name == name) break;
+            } else try members.append(self.gpa, .{
+                .name = name,
+                .type = index_t,
+                .is_optional = false,
+                .is_readonly = false,
+                .is_method = false,
+            });
+        }
+        return members.toOwnedSlice(self.gpa);
+    }
+
     fn tryReportObjectLiteralPropertyMismatchWithOptionalDisplay(
         self: *Checker,
         init_node: NodeId,
@@ -210761,7 +210787,7 @@ pub const Checker = struct {
         // Checking a property may intern contextual or diagnostic types and
         // relocate the object-member pool. Keep the target view stable across
         // those calls instead of retaining a borrowed pool slice.
-        const target_members = try self.gpa.dupe(types.ObjectMember, self.interner.objectMembers(resolved_target));
+        const target_members = try self.objectLiteralTargetMembers(init_node, resolved_target);
         defer self.gpa.free(target_members);
         var emitted = false;
         for (target_members) |tm| {
@@ -302788,7 +302814,8 @@ test "checker: 3-level property mismatch emits a single TS2200 dotted path" {
 
 test "checker: property incompatible with index signature carries TS2530 chain detail" {
     const b = try newBoundSetup(
-        \\const t: { [k: string]: number } = { a: "x" };
+        \\const v = { a: "x" };
+        \\const t: { [k: string]: number } = v;
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true });
@@ -328047,4 +328074,16 @@ test "checker: a union with a function member reports the wrong property" {
     try s.checker.checkSourceFile(s.root);
     try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(s, 5);
+}
+
+test "checker: an index signature mismatch is reported on the property" {
+    const s = try newSetup(
+        \\const a: Record<string, { n: number }> = { x: { n: 1 },
+        \\  y: { n: "x" } };
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqualStrings("Type 'string' is not assignable to type 'number'.", s.checker.diagnostics.items[0].message);
+    try expectOnlyDiagnosticOnLine(s, 2);
 }
