@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-28 04:13 UTC",
-  "git_sha": "020a23cc4",
+  "generated_at": "2026-12-28 04:25 UTC",
+  "git_sha": "c7804a949",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1265,12 +1265,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 126,
+      "passed": 131,
       "skipped": 16,
-      "failed": 123,
-      "pass_rate_pct": 50.6,
-      "coverage_pct": 47.55,
-      "elapsed_sec": 83.2,
+      "failed": 118,
+      "pass_rate_pct": 52.61,
+      "coverage_pct": 49.43,
+      "elapsed_sec": 82.2,
       "categories": {
         "(root)": {
           "passed": 12,
@@ -1545,12 +1545,12 @@
           "coverage_pct": 60.0
         },
         "zlib": {
-          "passed": 0,
+          "passed": 5,
           "skipped": 0,
-          "failed": 9,
+          "failed": 4,
           "total": 9,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 55.6,
+          "coverage_pct": 55.6
         }
       },
       "top_errors": [
@@ -1565,6 +1565,10 @@
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
           "count": 4
+        },
+        {
+          "error": "Error: Inline snapshot mismatch:",
+          "count": 3
         },
         {
           "error": "Error: Failed to spawn process: null",
@@ -1587,10 +1591,6 @@
           "count": 2
         },
         {
-          "error": "Error: Inline snapshot mismatch:",
-          "count": 2
-        },
-        {
           "error": "Uncaught unhandledRejection: RangeError: Readable byte streams are not implemented",
           "count": 1
         },
@@ -1599,7 +1599,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected thrown error (The \"modulePath\" argument must be of type string or an instance of URL. Received type symb",
+          "error": "Error: Expected 'hellO\\nnOde\\nwOrld' to strictly equal 'hellO\\nnOde\\nwOrld\\n'",
           "count": 1
         },
         {
@@ -1607,11 +1607,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 58025574 >= 59283865",
-          "count": 1
-        },
-        {
-          "error": "Uncaught unhandledRejection: ReferenceError: Can't find variable: syscallName",
+          "error": "Error: Expected 58174668 >= 59432960",
           "count": 1
         },
         {
@@ -1620,6 +1616,10 @@
         },
         {
           "error": "Error: Expected function to throw",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected NOT: Expected null to be null",
           "count": 1
         },
         {
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2508,
+      "passed": 2520,
       "skipped": 95,
-      "failed": 215,
-      "pass_rate_pct": 92.1,
-      "coverage_pct": 89.0,
-      "elapsed_sec": 316.4,
+      "failed": 203,
+      "pass_rate_pct": 92.54,
+      "coverage_pct": 89.43,
+      "elapsed_sec": 312.2,
       "categories": {
         "abortsignal": {
           "passed": 0,
@@ -1817,12 +1817,12 @@
           "coverage_pct": 0.0
         },
         "crypto": {
-          "passed": 95,
+          "passed": 96,
           "skipped": 0,
-          "failed": 12,
+          "failed": 11,
           "total": 107,
-          "pass_rate_pct": 88.8,
-          "coverage_pct": 88.8
+          "pass_rate_pct": 89.7,
+          "coverage_pct": 89.7
         },
         "datetime": {
           "passed": 0,
@@ -1881,12 +1881,12 @@
           "coverage_pct": 97.1
         },
         "dns": {
-          "passed": 20,
+          "passed": 23,
           "skipped": 0,
-          "failed": 3,
+          "failed": 0,
           "total": 23,
-          "pass_rate_pct": 87.0,
-          "coverage_pct": 87.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "domain": {
           "passed": 4,
@@ -2009,12 +2009,12 @@
           "coverage_pct": 100.0
         },
         "fs": {
-          "passed": 306,
+          "passed": 308,
           "skipped": 11,
-          "failed": 11,
+          "failed": 9,
           "total": 328,
-          "pass_rate_pct": 96.5,
-          "coverage_pct": 93.3
+          "pass_rate_pct": 97.2,
+          "coverage_pct": 93.9
         },
         "global": {
           "passed": 4,
@@ -2609,42 +2609,34 @@
           "coverage_pct": 92.7
         },
         "zlib": {
-          "passed": 39,
+          "passed": 45,
           "skipped": 0,
-          "failed": 18,
+          "failed": 12,
           "total": 57,
-          "pass_rate_pct": 68.4,
-          "coverage_pct": 68.4
+          "pass_rate_pct": 78.9,
+          "coverage_pct": 78.9
         }
       },
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 75
+          "count": 70
         },
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
-          "count": 36
+          "count": 35
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
-          "count": 11
+          "count": 12
         },
         {
           "error": "at AssertionError (<anonymous>:<line>)",
           "count": 5
         },
         {
-          "error": "home-tool (zig-js): Error: Expected values to be strictly deep-equal:",
-          "count": 5
-        },
-        {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Missing expected exception.",
           "count": 4
-        },
-        {
-          "error": "Uncaught unhandledRejection: ReferenceError: Can't find variable: syscallName",
-          "count": 3
         },
         {
           "error": "NOTE: The test started as a child_process using these flags: [ '--experimental-stream-iter' ] Use NODE_SKIP_FLAG_CHECK t",
@@ -2660,6 +2652,10 @@
         },
         {
           "error": "Uncaught uncaughtException: Error: Decompression failed: invalid Brotli metablock",
+          "count": 2
+        },
+        {
+          "error": "home-tool (zig-js): Error: Expected values to be strictly deep-equal:",
           "count": 2
         },
         {
@@ -2695,6 +2691,10 @@
           "count": 1
         },
         {
+          "error": "Uncaught uncaughtException: Error: cannot emit module /root/home-compat/packages/runtime/test/test/js/node/test/fixtures",
+          "count": 1
+        },
+        {
           "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:12345",
           "count": 1
         }
@@ -2710,7 +2710,7 @@
       "failed": 9,
       "pass_rate_pct": 76.32,
       "coverage_pct": 58.0,
-      "elapsed_sec": 56.3,
+      "elapsed_sec": 55.9,
       "categories": {
         "buffer": {
           "passed": 0,
@@ -2871,7 +2871,7 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:39975",
+          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:35511",
           "count": 1
         },
         {
