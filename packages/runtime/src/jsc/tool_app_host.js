@@ -2510,7 +2510,8 @@
                   f.reject(limErr);
                   return;
                 }
-                f.resolve(new HomeResponse(new Uint8Array(finalBody), { status, headers: hdrs, url: f.url }));
+                const stText = (builtins.http && builtins.http.STATUS_CODES && builtins.http.STATUS_CODES[status]) || (status === 200 ? 'OK' : '');
+                f.resolve(new HomeResponse(new Uint8Array(finalBody), { status, statusText: stText, headers: hdrs, url: f.url }));
               });
               sock.on('error', (err) => failRaw(new TypeError(`fetch failed: ${err && err.message ? err.message : String(err)}`)));
               continue;
@@ -2547,8 +2548,13 @@
             f.reject(limErr);
             continue;
           }
+          const respStatus = res.status || 200;
+          const respStatusText = res.statusText !== undefined && res.statusText !== ''
+            ? String(res.statusText)
+            : ((builtins.http && builtins.http.STATUS_CODES && builtins.http.STATUS_CODES[respStatus]) || (respStatus === 200 ? 'OK' : ''));
           const resp = new HomeResponse(finalBody, {
-            status: res.status || 200,
+            status: respStatus,
+            statusText: respStatusText,
             headers: hdrs,
             url: res.url || f.url || '',
           });
@@ -4321,20 +4327,70 @@
           err.code = 'ERR_WORKER_UNSUPPORTED_OPERATION';
           throw err;
         }
-        if (typeof file !== 'string' || file.length === 0) {
-          const err = new TypeError('The "file" argument must be a non-empty string');
+        if (typeof file !== 'string') {
+          const err = new TypeError('The "file" argument must be of type string.');
           err.code = 'ERR_INVALID_ARG_TYPE';
           throw err;
         }
-        const argvList = Array.isArray(args) ? args.map(String) : [file];
-        const envObj = (env && typeof env === 'object') ? env : (process.env || {});
+        if (file.length === 0 || file.indexOf('\0') !== -1) {
+          const err = new TypeError('The argument \'file\' must be a non-empty string without null bytes.');
+          err.code = 'ERR_INVALID_ARG_VALUE';
+          throw err;
+        }
+        let argvList;
+        if (args === undefined) {
+          argvList = [file];
+        } else if (!Array.isArray(args)) {
+          const err = new TypeError('The "args" argument must be an instance of Array.');
+          err.code = 'ERR_INVALID_ARG_TYPE';
+          throw err;
+        } else {
+          argvList = [];
+          for (let i = 0; i < args.length; i++) {
+            const a = args[i];
+            if (typeof a !== 'string' || a.indexOf('\0') !== -1) {
+              const err = new TypeError('The argument \'args\' must contain only strings without null bytes.');
+              err.code = 'ERR_INVALID_ARG_VALUE';
+              throw err;
+            }
+            argvList.push(a);
+          }
+          if (argvList.length === 0) argvList.push(file);
+        }
+        let envObj;
+        if (env === undefined) {
+          envObj = process.env || {};
+        } else if (env === null || typeof env !== 'object' || Array.isArray(env)) {
+          const err = new TypeError('The "env" argument must be of type object.');
+          err.code = 'ERR_INVALID_ARG_TYPE';
+          throw err;
+        } else {
+          envObj = env;
+        }
         const envList = [];
         for (const k of Object.keys(envObj)) {
           const v = envObj[k];
-          if (v !== undefined) envList.push(`${k}=${String(v)}`);
+          if (v === undefined) continue;
+          if (env !== undefined && typeof v !== 'string') {
+            const err = new TypeError(`The property 'env.${k}' must be of type string.`);
+            err.code = 'ERR_INVALID_ARG_VALUE';
+            throw err;
+          }
+          const sv = String(v);
+          if (k.indexOf('\0') !== -1 || k.indexOf('=') !== -1 || sv.indexOf('\0') !== -1) {
+            const err = new TypeError('The argument \'env\' must not contain null bytes.');
+            err.code = 'ERR_INVALID_ARG_VALUE';
+            throw err;
+          }
+          envList.push(`${k}=${sv}`);
         }
-        const errCode = processExecve(file, JSON.stringify(argvList), JSON.stringify(envList));
-        throw makeErrnoError(errCode || 'EIO', 'execve', file);
+        const errCode = processExecve(file, JSON.stringify(argvList), JSON.stringify(envList)) || 'EIO';
+        const msg = `process.execve failed with error code ${errCode}\n    at execve (node:internal/process/per_thread.js:1:1)\n`;
+        try {
+          if (process.stderr && typeof process.stderr.write === 'function') process.stderr.write(msg);
+        } catch {}
+        if (typeof process.exit === 'function') process.exit(134);
+        throw makeErrnoError(errCode, 'execve', file);
       };
     }
     const ipcSockPath = process.env && process.env.HOME_IPC_SOCKET;

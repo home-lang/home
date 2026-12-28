@@ -39883,5 +39883,23 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     };
   }
 
+  // Respect dynamic process.env.TZ mutations in Date.prototype.toLocale*String
+  if (!Date.prototype.__home_tz_locale_wrapped) {
+    for (const mName of ['toLocaleString', 'toLocaleDateString', 'toLocaleTimeString']) {
+      const origFn = Date.prototype[mName];
+      if (typeof origFn !== 'function') continue;
+      Date.prototype[mName] = function(locales, options) {
+        const tz = globalThis.process && globalThis.process.env && globalThis.process.env.TZ;
+        if (typeof tz === 'string' && tz.length > 0 && (!options || (typeof options === 'object' && options.timeZone === undefined))) {
+          try {
+            return origFn.call(this, locales, Object.assign({}, options || {}, { timeZone: tz }));
+          } catch {}
+        }
+        return origFn.apply(this, arguments);
+      };
+    }
+    Object.defineProperty(Date.prototype, '__home_tz_locale_wrapped', { value: true });
+  }
+
   // Done.
 };
