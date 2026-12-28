@@ -106316,6 +106316,9 @@ pub const Checker = struct {
         // so neither the exact-pair guard nor substitution's depth guard ends
         // the relation. No target expansion is needed to prove this relation.
         if (source_t == types.Primitive.never) return true;
+        // `any` is assignable to everything but `never`, including a deferred
+        // conditional whose branches cannot be compared yet.
+        if (source_t == types.Primitive.any or self.unionContainsAny(source_t)) return target_t != types.Primitive.never;
         // Identical types are reflexively assignable. In particular, walking
         // a recursive callback member before this check re-enters the same
         // object relation without ever reaching the engine's cycle guard.
@@ -202901,6 +202904,7 @@ pub const Checker = struct {
     }
 
     fn isArgumentAssignableToParam(self: *Checker, arg_node: NodeId, arg_t: TypeId, param_t: TypeId) !bool {
+        if (arg_t == types.Primitive.any) return param_t != types.Primitive.never;
         if (self.noInferInnerType(param_t)) |inner| return self.isArgumentAssignableToParam(arg_node, arg_t, inner);
         if (try self.resolveExactIndexedAccessForArgument(param_t, 0)) |resolved| {
             if (resolved != param_t) return self.isArgumentAssignableToParam(arg_node, arg_t, resolved);
@@ -327297,4 +327301,16 @@ test "checker: variance of a global generic comes from every declaration" {
     try T.expectEqual(first, merged.params[0]);
     try T.expectEqual(first, checker.interner.objectMember(merged.body, buffer.name).?);
     try T.expectEqual(types.Variance.covariant, checker.typeParameterVariance(first));
+}
+
+test "checker: any is assignable to a deferred conditional" {
+    const s = try newSetup(
+        \\type R<F> = F extends (...a: any) => infer A ? A : 1;
+        \\function f<F>(y: any, m: Map<string, any>, h: (r: R<F>) => void): R<F> { let r: R<F>; r = y; h(y); h(r); return m.get("a"); }
+        \\function g<F>(): R<F> { return "a"; }
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try expectOnlyDiagnosticOnLine(s, 3);
 }
