@@ -87243,6 +87243,7 @@ pub const Checker = struct {
                 defer ms.deinit(self.gpa);
                 for (members) |m| try ms.append(self.gpa, try self.lowererLowerWithTypeParams(m));
                 if (try self.intersectionStringLiteralTemplateReduction(ms.items)) |reduced| return reduced;
+                if (try self.intersectionWithStringReduction(ms.items)) |reduced| return reduced;
                 if (self.intersectionUnionCrossProductTooLarge(ms.items)) {
                     try self.reportOnce(type_node, TsCodes.expression_union_too_complex, "Expression produces a union type that is too complex to represent.");
                     return self.recordUnmodeledAny(type_node);
@@ -96330,9 +96331,13 @@ pub const Checker = struct {
         // `keyof` keeps its pre-#995 symbolic form here, so a homomorphic
         // mapping over a primitive still yields the primitive (see
         // `keyof_apparent_suppressed`).
-        self.keyof_apparent_suppressed += 1;
+        // `keyof T & string` is not homomorphic, so its keys are the real ones.
+        const homomorphic_constraint = self.hir.kindOf(m.constraint) != .intersection_type;
+        if (homomorphic_constraint) self.keyof_apparent_suppressed += 1;
         const constraint_t = lowered: {
-            defer self.keyof_apparent_suppressed -= 1;
+            defer if (homomorphic_constraint) {
+                self.keyof_apparent_suppressed -= 1;
+            };
             break :lowered try self.lowererLowerWithTypeParams(m.constraint);
         };
         try self.reportInvalidMappedValueIndexedAccess(m);
@@ -96752,10 +96757,23 @@ pub const Checker = struct {
             return false;
         }
         if (flags.is_intersection) {
+            // `keyof T & string` has only the named keys of `T`, while a tagged
+            // `string & { tag }` is still a string index.
+            var broad = false;
             for (self.interner.intersectionMembers(t)) |member| {
-                if (self.typeContainsBroadKey(member, broad_key)) return true;
+                if (self.typeContainsBroadKey(member, broad_key)) {
+                    broad = true;
+                    continue;
+                }
+                const member_flags = self.interner.pool.flagsOf(member);
+                if (member_flags.is_literal) return false;
+                if (self.directKeyofOperand(member)) |operand| {
+                    if (operand < self.interner.pool.typeCount() and
+                        self.interner.objectStringIndex(operand) == types.Primitive.none and
+                        !self.typeHasArrayPrototype(operand)) return false;
+                }
             }
-            return false;
+            return broad;
         }
         if (flags.is_type_parameter) {
             const constraint = self.typeParameterConstraint(t) orelse return false;
@@ -97335,11 +97353,15 @@ pub const Checker = struct {
         }
         if (flags.is_intersection) {
             const members = self.interner.intersectionMembers(t);
-            if (members.len == 0) return false;
+            // `string` keeps every string key, as in `keyof T & string`.
+            const first = for (members, 0..) |mt, index| {
+                if (mt != types.Primitive.string_t) break index;
+            } else return false;
             var common: std.ArrayListUnmanaged(hir_mod.StringId) = .empty;
             defer common.deinit(self.gpa);
-            if (!self.collectStringLiteralKeys(members[0], &common)) return false;
-            for (members[1..]) |mt| {
+            if (!self.collectStringLiteralKeys(members[first], &common)) return false;
+            for (members[first + 1 ..]) |mt| {
+                if (mt == types.Primitive.string_t) continue;
                 var next: std.ArrayListUnmanaged(hir_mod.StringId) = .empty;
                 defer next.deinit(self.gpa);
                 if (!self.collectStringLiteralKeys(mt, &next)) return false;
@@ -97424,6 +97446,31 @@ pub const Checker = struct {
     /// property by its JavaScript text and stays a number for `K`, as in
     /// TypeScript's `resolveMappedTypeMembers`: `{ [K in 1 | 2]: K }` is
     /// `{ 1: 1; 2: 2 }`. An intersection keeps its common string keys.
+    /// The keys of `keyof X & string` for a concrete `X`.
+    fn collectFilteredKeyofKeys(self: *Checker, t: TypeId, names: *std.ArrayListUnmanaged(hir_mod.StringId)) CheckError!bool {
+        const members = self.interner.intersectionMembers(t);
+        if (members.len != 2) return false;
+        const keyof_t = if (members[0] == types.Primitive.string_t)
+            members[1]
+        else if (members[1] == types.Primitive.string_t)
+            members[0]
+        else
+            return false;
+        const operand = try self.resolveGenericType(self.directKeyofOperand(keyof_t) orelse return false);
+        if (self.containsFreeTypeParameter(operand)) return false;
+        if (operand >= self.interner.pool.typeCount()) return false;
+        if (self.interner.objectStringIndex(operand) != types.Primitive.none) return false;
+        if (self.typeHasArrayPrototype(operand)) return false;
+        var keys: std.ArrayListUnmanaged(hir_mod.StringId) = .empty;
+        defer keys.deinit(self.gpa);
+        if (!try self.collectKeyofObjectKeys(operand, &keys)) return false;
+        for (keys.items) |key| {
+            if (self.isNumericStringId(key) or self.isSymbolNamedMember(key)) continue;
+            try names.append(self.gpa, key);
+        }
+        return true;
+    }
+
     fn collectMappedLiteralKeys(
         self: *Checker,
         t: TypeId,
@@ -97442,7 +97489,7 @@ pub const Checker = struct {
         }
         if (flags.is_intersection) {
             const start = names.items.len;
-            if (!self.collectStringLiteralKeys(t, names)) return false;
+            if (!try self.collectFilteredKeyofKeys(t, names) and !self.collectStringLiteralKeys(t, names)) return false;
             for (names.items[start..]) |name| {
                 try key_types.append(self.gpa, self.interner.internStringLiteral(name) catch return error.OutOfMemory);
             }
@@ -118823,6 +118870,14 @@ pub const Checker = struct {
                 if (try self.mappedConstraintDefinitelyIncludesProperty(member, name)) return true;
             }
             return false;
+        }
+        if (flags.is_intersection) {
+            const members = try self.gpa.dupe(TypeId, self.interner.intersectionMembers(constraint));
+            defer self.gpa.free(members);
+            for (members) |member| {
+                if (!try self.mappedConstraintDefinitelyIncludesProperty(member, name)) return false;
+            }
+            return true;
         }
         if (flags.is_conditional) {
             const conditional = self.interner.conditionalPayload(constraint);
@@ -183788,6 +183843,42 @@ pub const Checker = struct {
         return self.interner.internUnion(kept.items) catch return error.OutOfMemory;
     }
 
+    /// `string` in an intersection keeps the string literals of a finite union
+    /// and drops the other keys, so `keyof { a: 1 } & string` is `"a"`.
+    fn intersectionWithStringReduction(self: *Checker, members: []const TypeId) CheckError!?TypeId {
+        if (members.len != 2) return null;
+        const other = if (members[0] == types.Primitive.string_t)
+            members[1]
+        else if (members[1] == types.Primitive.string_t)
+            members[0]
+        else
+            return null;
+        if (other >= self.interner.pool.typeCount()) return null;
+        var kept: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer kept.deinit(self.gpa);
+        const flags = self.interner.pool.flagsOf(other);
+        if (flags.is_union) {
+            for (self.interner.unionMembers(other)) |member| {
+                if (self.stringLiteralValueFromType(member) != null) {
+                    try kept.append(self.gpa, member);
+                } else if (member != types.Primitive.number_t and member != types.Primitive.symbol_t and
+                    !(self.interner.pool.flagsOf(member).is_literal and self.interner.pool.flagsOf(member).is_number)) return null;
+            }
+        } else if (self.stringLiteralValueFromType(other) != null) {
+            return other;
+        } else {
+            var names: std.ArrayListUnmanaged(hir_mod.StringId) = .empty;
+            defer names.deinit(self.gpa);
+            const pair = self.interner.internIntersection(members) catch return error.OutOfMemory;
+            if (!try self.collectFilteredKeyofKeys(pair, &names)) return null;
+            for (names.items) |name| {
+                try kept.append(self.gpa, self.interner.internStringLiteral(name) catch return error.OutOfMemory);
+            }
+        }
+        if (kept.items.len == 0) return types.Primitive.never;
+        return self.interner.internUnion(kept.items) catch error.OutOfMemory;
+    }
+
     fn intersectionStringLiteralTemplateReduction(self: *Checker, members: []const TypeId) CheckError!?TypeId {
         var literal_t: TypeId = types.Primitive.none;
         var literal_sid: ?hir_mod.StringId = null;
@@ -190479,6 +190570,7 @@ pub const Checker = struct {
                 if (normalized != m) changed = true;
                 dst.* = normalized;
             }
+            if (changed) if (try self.intersectionWithStringReduction(new_items)) |reduced| return reduced;
             const result = if (!changed) t else (self.interner.internIntersection(new_items) catch return error.OutOfMemory);
             return try self.finishSubstitutedTypeMetadata(t, result, subs);
         }
@@ -326755,4 +326847,16 @@ test "checker: ErrorOptions is a known type" {
     s.checker.setStrictFlags(.{ .strict_null_checks = true });
     try s.checker.checkSourceFile(s.root);
     try expectOnlyDiagnosticOnLine(s, 2);
+}
+
+test "checker: keyof intersected with string keeps its keys" {
+    const s = try newSetup(
+        \\type G<T> = { [K in keyof T & string as `get${Capitalize<K>}`]: () => T[K] }; declare const g: G<{ name: string }>; g.getName().length;
+        \\type I<T> = { [K in keyof T & string]: T[K] }; declare const i: I<{ name: string }>; i.name.length;
+        \\i.nope;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try expectOnlyDiagnosticOnLine(s, 3);
 }
