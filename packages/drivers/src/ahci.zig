@@ -205,6 +205,9 @@ pub const AhciPort = struct {
     command_list: []align(1024) CommandHeader,
     command_tables: []align(128) CommandTable,
     fis_base: []align(256) u8,
+    command_list_dma: dma.DmaBuffer,
+    command_tables_dma: dma.DmaBuffer,
+    fis_dma: dma.DmaBuffer,
     dma_buffer: dma.DmaBuffer,
     lock: sync.Spinlock,
     allocator: std.mem.Allocator,
@@ -223,24 +226,28 @@ pub const AhciPort = struct {
     pub const COMMAND_TIMEOUT_MS: u64 = 30_000; // 30 seconds
     pub const MAX_RETRIES: u8 = 3;
     pub const ERROR_THRESHOLD: u32 = 10; // Reset port after 10 consecutive errors
+    pub const ENGINE_STATE_TIMEOUT: u32 = 1_000_000;
 
     pub fn init(allocator: std.mem.Allocator, port_num: u8, port_regs: *volatile HbaPort) !*AhciPort {
         const port = try allocator.create(AhciPort);
         errdefer allocator.destroy(port);
 
-        // Allocate command list (32 entries)
-        const cmd_list = try allocator.alignedAlloc(CommandHeader, 1024, 32);
-        errdefer allocator.free(cmd_list);
+        // Allocate DMA-backed command list (32 entries, 1024-byte aligned)
+        const cmd_list_dma = try dma.DmaBuffer.allocate(allocator, @sizeOf(CommandHeader) * 32);
+        errdefer cmd_list_dma.free();
+        const cmd_list = @as([*]align(1024) CommandHeader, @ptrFromInt(cmd_list_dma.virtual))[0..32];
 
-        // Allocate command tables
-        const cmd_tables = try allocator.alignedAlloc(CommandTable, 128, 32);
-        errdefer allocator.free(cmd_tables);
+        // Allocate DMA-backed command tables (32 entries, 128-byte aligned)
+        const cmd_tables_dma = try dma.DmaBuffer.allocate(allocator, @sizeOf(CommandTable) * 32);
+        errdefer cmd_tables_dma.free();
+        const cmd_tables = @as([*]align(128) CommandTable, @ptrFromInt(cmd_tables_dma.virtual))[0..32];
 
-        // Allocate FIS receive area (256 bytes)
-        const fis_base = try allocator.alignedAlloc(u8, 256, 256);
-        errdefer allocator.free(fis_base);
+        // Allocate DMA-backed FIS receive area (256 bytes, 256-byte aligned)
+        const fis_dma = try dma.DmaBuffer.allocate(allocator, 256);
+        errdefer fis_dma.free();
+        const fis_base = @as([*]align(256) u8, @ptrFromInt(fis_dma.virtual))[0..256];
 
-        // Allocate DMA buffer
+        // Allocate DMA data buffer
         const dma_buf = try dma.DmaBuffer.allocate(allocator, 8192);
         errdefer dma_buf.free();
 
@@ -251,6 +258,9 @@ pub const AhciPort = struct {
             .command_list = cmd_list,
             .command_tables = cmd_tables,
             .fis_base = fis_base,
+            .command_list_dma = cmd_list_dma,
+            .command_tables_dma = cmd_tables_dma,
+            .fis_dma = fis_dma,
             .dma_buffer = dma_buf,
             .lock = sync.Spinlock.init(),
             .allocator = allocator,
@@ -263,9 +273,9 @@ pub const AhciPort = struct {
     pub fn deinit(self: *AhciPort) void {
         self.stop();
         self.dma_buffer.free();
-        self.allocator.free(self.fis_base);
-        self.allocator.free(self.command_tables);
-        self.allocator.free(self.command_list);
+        self.fis_dma.free();
+        self.command_tables_dma.free();
+        self.command_list_dma.free();
         self.allocator.destroy(self);
     }
 
@@ -418,18 +428,26 @@ pub const AhciPort = struct {
     }
 
     pub fn start(self: *AhciPort) !void {
-        // Wait for CR and FR to clear before modifying CLB/FB
-        while ((self.port_regs.command_and_status & HbaPort.CMD_CR) != 0) {}
-        while ((self.port_regs.command_and_status & HbaPort.CMD_FR) != 0) {}
+        // Wait for CR and FR to clear before modifying CLB/FB (bounded timeout)
+        var timeout: u32 = ENGINE_STATE_TIMEOUT;
+        while ((self.port_regs.command_and_status & HbaPort.CMD_CR) != 0) : (timeout -= 1) {
+            if (timeout == 0) return error.PortStartTimeout;
+            asm volatile ("pause");
+        }
+        timeout = ENGINE_STATE_TIMEOUT;
+        while ((self.port_regs.command_and_status & HbaPort.CMD_FR) != 0) : (timeout -= 1) {
+            if (timeout == 0) return error.PortStartTimeout;
+            asm volatile ("pause");
+        }
 
-        // Program command list and FIS base addresses BEFORE enabling FRE/ST
-        const cmd_list_addr = @intFromPtr(self.command_list.ptr);
-        self.port_regs.command_list_base = @truncate(cmd_list_addr);
-        self.port_regs.command_list_base_upper = @truncate(cmd_list_addr >> 32);
+        // Program physical DMA command list and FIS base addresses BEFORE enabling FRE/ST
+        const cmd_list_phys = self.command_list_dma.physical;
+        self.port_regs.command_list_base = @truncate(cmd_list_phys);
+        self.port_regs.command_list_base_upper = @truncate(cmd_list_phys >> 32);
 
-        const fis_addr = @intFromPtr(self.fis_base.ptr);
-        self.port_regs.fis_base = @truncate(fis_addr);
-        self.port_regs.fis_base_upper = @truncate(fis_addr >> 32);
+        const fis_phys = self.fis_dma.physical;
+        self.port_regs.fis_base = @truncate(fis_phys);
+        self.port_regs.fis_base_upper = @truncate(fis_phys >> 32);
 
         // Enable FIS receive first, then start command engine (AHCI 1.3.1 §10.3.1)
         self.port_regs.command_and_status |= HbaPort.CMD_FRE;
@@ -440,14 +458,24 @@ pub const AhciPort = struct {
         // Clear ST
         self.port_regs.command_and_status &= ~HbaPort.CMD_ST;
 
-        // Wait for CR to clear
-        while ((self.port_regs.command_and_status & HbaPort.CMD_CR) != 0) {}
+        // Wait for CR to clear with bounded timeout
+        var timeout: u32 = ENGINE_STATE_TIMEOUT;
+        while ((self.port_regs.command_and_status & HbaPort.CMD_CR) != 0 and timeout > 0) : (timeout -= 1) {
+            asm volatile ("pause");
+        }
 
         // Clear FRE
         self.port_regs.command_and_status &= ~HbaPort.CMD_FRE;
 
-        // Wait for FR to clear
-        while ((self.port_regs.command_and_status & HbaPort.CMD_FR) != 0) {}
+        // Wait for FR to clear with bounded timeout
+        timeout = ENGINE_STATE_TIMEOUT;
+        while ((self.port_regs.command_and_status & HbaPort.CMD_FR) != 0 and timeout > 0) : (timeout -= 1) {
+            asm volatile ("pause");
+        }
+    }
+
+    fn commandTablePhysAddr(self: *const AhciPort, slot: u8) u64 {
+        return self.command_tables_dma.physical + (@as(u64, slot) * @sizeOf(CommandTable));
     }
 
     const MAX_DMA_SECTORS: u32 = 8192 / 512;
@@ -480,7 +508,7 @@ pub const AhciPort = struct {
                 1, // One PRDT entry
             );
 
-            const cmd_table_addr = @intFromPtr(cmd_table);
+            const cmd_table_addr = self.commandTablePhysAddr(slot);
             cmd_header.ctba = @truncate(cmd_table_addr);
             cmd_header.ctba_upper = @truncate(cmd_table_addr >> 32);
 
@@ -533,7 +561,7 @@ pub const AhciPort = struct {
                 1,
             );
 
-            const cmd_table_addr = @intFromPtr(cmd_table);
+            const cmd_table_addr = self.commandTablePhysAddr(slot);
             cmd_header.ctba = @truncate(cmd_table_addr);
             cmd_header.ctba_upper = @truncate(cmd_table_addr >> 32);
 
@@ -579,7 +607,7 @@ pub const AhciPort = struct {
             0, // No PRDT entries for flush
         );
 
-        const cmd_table_addr = @intFromPtr(cmd_table);
+        const cmd_table_addr = self.commandTablePhysAddr(slot);
         cmd_header.ctba = @truncate(cmd_table_addr);
         cmd_header.ctba_upper = @truncate(cmd_table_addr >> 32);
 
@@ -627,7 +655,7 @@ pub const AhciPort = struct {
             1, // One PRDT entry
         );
 
-        const cmd_table_addr = @intFromPtr(cmd_table);
+        const cmd_table_addr = self.commandTablePhysAddr(slot);
         cmd_header.ctba = @truncate(cmd_table_addr);
         cmd_header.ctba_upper = @truncate(cmd_table_addr >> 32);
 
@@ -695,6 +723,11 @@ pub const AhciController = struct {
             .port_count = 0,
             .allocator = allocator,
         };
+        errdefer {
+            for (controller.ports) |maybe_port| {
+                if (maybe_port) |p| p.deinit();
+            }
+        }
 
         // Enable bus mastering
         pci_device.enableBusMastering();

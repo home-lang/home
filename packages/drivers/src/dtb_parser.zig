@@ -186,7 +186,10 @@ pub const DTBParser = struct {
     strings: []const u8,
     allocator: std.mem.Allocator,
 
+    const max_depth: u32 = 64;
+
     pub fn init(dtb_addr: u64, allocator: std.mem.Allocator) !DTBParser {
+        if (dtb_addr == 0) return error.InvalidDTBAddress;
         const header: *const DTBHeader = @ptrFromInt(dtb_addr);
 
         // Verify magic
@@ -196,31 +199,47 @@ pub const DTBParser = struct {
         }
 
         const totalsize = bigEndianToHost(u32, @as(*const [4]u8, @ptrCast(&header.totalsize)));
-        const data: [*]const u8 = @ptrFromInt(dtb_addr);
+        if (totalsize < @sizeOf(DTBHeader)) return error.InvalidDTBHeader;
 
+        const off_dt_struct = bigEndianToHost(u32, @as(*const [4]u8, @ptrCast(&header.off_dt_struct)));
+        const size_dt_struct = bigEndianToHost(u32, @as(*const [4]u8, @ptrCast(&header.size_dt_struct)));
         const off_dt_strings = bigEndianToHost(u32, @as(*const [4]u8, @ptrCast(&header.off_dt_strings)));
         const size_dt_strings = bigEndianToHost(u32, @as(*const [4]u8, @ptrCast(&header.size_dt_strings)));
+        const off_mem_rsvmap = bigEndianToHost(u32, @as(*const [4]u8, @ptrCast(&header.off_mem_rsvmap)));
+
+        // Validate all header offsets and sizes with overflow-checked arithmetic
+        const struct_end = std.math.add(u32, off_dt_struct, size_dt_struct) catch return error.InvalidDTBHeader;
+        if (off_dt_struct > totalsize or struct_end > totalsize) return error.InvalidDTBHeader;
+        if ((off_dt_struct & 3) != 0) return error.InvalidDTBHeader;
+
+        const strings_end = std.math.add(u32, off_dt_strings, size_dt_strings) catch return error.InvalidDTBHeader;
+        if (off_dt_strings > totalsize or strings_end > totalsize) return error.InvalidDTBHeader;
+
+        if (off_mem_rsvmap > totalsize or (off_mem_rsvmap & 7) != 0) return error.InvalidDTBHeader;
+
+        const data: [*]const u8 = @ptrFromInt(dtb_addr);
 
         return .{
             .data = data[0..totalsize],
             .header = header,
-            .strings = data[off_dt_strings .. off_dt_strings + size_dt_strings],
+            .strings = data[off_dt_strings..strings_end],
             .allocator = allocator,
         };
     }
 
     pub fn getMemoryReservations(self: *const DTBParser) []const MemReserveEntry {
-        const off_mem_rsvmap = bigEndianToHost(u32, @as(*const [4]u8, @ptrCast(&self.header.off_mem_rsvmap)));
+        const off_mem_rsvmap: usize = bigEndianToHost(u32, @as(*const [4]u8, @ptrCast(&self.header.off_mem_rsvmap)));
+        if (off_mem_rsvmap + @sizeOf(MemReserveEntry) > self.data.len) return &[_]MemReserveEntry{};
+        const max_entries = (self.data.len - off_mem_rsvmap) / @sizeOf(MemReserveEntry);
         const entries: [*]const MemReserveEntry = @ptrCast(@alignCast(&self.data[off_mem_rsvmap]));
 
-        // Count entries until we find the null entry
+        // Count entries until we find the null entry (bounded by DTB totalsize)
         var count: usize = 0;
-        while (true) {
+        while (count < max_entries) : (count += 1) {
             const addr = bigEndianToHost(u64, @as(*const [8]u8, @ptrCast(&entries[count].address)));
             const size = bigEndianToHost(u64, @as(*const [8]u8, @ptrCast(&entries[count].size)));
 
             if (addr == 0 and size == 0) break;
-            count += 1;
         }
 
         return entries[0..count];
@@ -230,21 +249,24 @@ pub const DTBParser = struct {
         const off_dt_struct = bigEndianToHost(u32, @as(*const [4]u8, @ptrCast(&self.header.off_dt_struct)));
         var offset = off_dt_struct;
 
-        return try self.parseNode(&offset, null);
+        return try self.parseNode(&offset, null, 0);
     }
 
-    fn parseNode(self: *DTBParser, offset: *u32, parent: ?*DTBNode) !*DTBNode {
+    fn parseNode(self: *DTBParser, offset: *u32, parent: ?*DTBNode, depth: u32) !*DTBNode {
+        if (depth >= max_depth) return error.MaxDepthExceeded;
+
         // Expect BeginNode token
-        const token = self.readU32(offset);
+        const token = try self.readU32(offset);
         if (token != @intFromEnum(DTBToken.BeginNode)) {
             return error.ExpectedBeginNode;
         }
 
         // Read node name
-        const name = self.readString(offset);
+        const name = try self.readString(offset);
 
-        // Align to 4 bytes
-        offset.* = alignForward(offset.*, 4);
+        // Align to 4 bytes with bounds check
+        offset.* = try alignForwardChecked(offset.*, 4);
+        if (offset.* > self.data.len) return error.UnexpectedEOF;
 
         // Heap-allocate the node upfront so children receive a stable parent pointer
         const node = try self.allocator.create(DTBNode);
@@ -266,7 +288,7 @@ pub const DTBParser = struct {
 
         // Parse properties and child nodes without clobbering parent properties
         while (true) {
-            const next_token = self.readU32(offset);
+            const next_token = try self.readU32(offset);
 
             if (next_token == @intFromEnum(DTBToken.Prop)) {
                 const prop = try self.parseProperty(offset);
@@ -274,7 +296,7 @@ pub const DTBParser = struct {
             } else if (next_token == @intFromEnum(DTBToken.BeginNode)) {
                 // Rewind to re-read BeginNode in parseNode
                 offset.* -= 4;
-                const child = try self.parseNode(offset, node);
+                const child = try self.parseNode(offset, node, depth + 1);
                 errdefer child.deinit(self.allocator);
                 try children.append(self.allocator, child);
             } else if (next_token == @intFromEnum(DTBToken.EndNode)) {
@@ -293,15 +315,19 @@ pub const DTBParser = struct {
     }
 
     fn parseProperty(self: *DTBParser, offset: *u32) !DTBProperty {
-        const len = self.readU32(offset);
-        const nameoff = self.readU32(offset);
+        const len = try self.readU32(offset);
+        const nameoff = try self.readU32(offset);
 
-        const name = self.getString(nameoff);
-        const value = self.data[offset.* .. offset.* + len];
-        offset.* += len;
+        const name = try self.getString(nameoff);
+        const start: usize = offset.*;
+        const end = std.math.add(usize, start, len) catch return error.InvalidPropertyLength;
+        if (end > self.data.len) return error.UnexpectedEOF;
+        const value = self.data[start..end];
 
-        // Align to 4 bytes
-        offset.* = alignForward(offset.*, 4);
+        const end_u32 = std.math.cast(u32, end) orelse return error.UnexpectedEOF;
+        const aligned = try alignForwardChecked(end_u32, 4);
+        if (aligned > self.data.len) return error.UnexpectedEOF;
+        offset.* = aligned;
 
         return DTBProperty{
             .name = name,
@@ -309,29 +335,29 @@ pub const DTBParser = struct {
         };
     }
 
-    fn readU32(self: *const DTBParser, offset: *u32) u32 {
-        const value = bigEndianToHost(u32, self.data[offset.* .. offset.* + 4][0..4]);
-        offset.* += 4;
+    fn readU32(self: *const DTBParser, offset: *u32) !u32 {
+        const start: usize = offset.*;
+        const end = std.math.add(usize, start, 4) catch return error.UnexpectedEOF;
+        if (end > self.data.len) return error.UnexpectedEOF;
+        const value = bigEndianToHost(u32, self.data[start..][0..4]);
+        offset.* = @intCast(end);
         return value;
     }
 
-    fn readString(self: *const DTBParser, offset: *u32) []const u8 {
-        const start = offset.*;
-        while (self.data[offset.*] != 0) {
-            offset.* += 1;
-        }
-        const str = self.data[start..offset.*];
-        offset.* += 1; // Skip null terminator
-        return str;
+    fn readString(self: *const DTBParser, offset: *u32) ![]const u8 {
+        const start: usize = offset.*;
+        if (start >= self.data.len) return error.UnexpectedEOF;
+        const rel_nul = std.mem.indexOfScalar(u8, self.data[start..], 0) orelse return error.UnterminatedString;
+        const end = start + rel_nul;
+        offset.* = @intCast(end + 1); // Skip null terminator
+        return self.data[start..end];
     }
 
-    fn getString(self: *const DTBParser, nameoff: u32) []const u8 {
-        const start = nameoff;
-        var end = nameoff;
-        while (self.strings[end] != 0) {
-            end += 1;
-        }
-        return self.strings[start..end];
+    fn getString(self: *const DTBParser, nameoff: u32) ![]const u8 {
+        const start: usize = nameoff;
+        if (start >= self.strings.len) return error.InvalidStringOffset;
+        const rel_nul = std.mem.indexOfScalar(u8, self.strings[start..], 0) orelse return error.UnterminatedString;
+        return self.strings[start .. start + rel_nul];
     }
 
     /// Find node by path (e.g., "/soc/gpio@7e200000")
@@ -392,12 +418,23 @@ fn alignForward(value: u32, alignment: u32) u32 {
     return (value + alignment - 1) & ~(alignment - 1);
 }
 
+/// Overflow-checked align forward
+fn alignForwardChecked(value: u32, alignment: u32) !u32 {
+    const added = std.math.add(u32, value, alignment - 1) catch return error.Overflow;
+    return added & ~(alignment - 1);
+}
+
 /// Parse reg property (address/size cells)
-pub fn parseReg(prop: *const DTBProperty, address_cells: u32, size_cells: u32) ![]const RegEntry {
-    const entry_size = (address_cells + size_cells) * 4;
+pub fn parseReg(allocator: std.mem.Allocator, prop: *const DTBProperty, address_cells: u32, size_cells: u32) ![]RegEntry {
+    if (address_cells < 1 or address_cells > 2 or size_cells < 1 or size_cells > 2) {
+        return error.InvalidCellCount;
+    }
+    const total_cells = try std.math.add(usize, address_cells, size_cells);
+    const entry_size = try std.math.mul(usize, total_cells, 4);
+    if (entry_size == 0) return error.InvalidCellCount;
     const count = prop.value.len / entry_size;
 
-    var entries = try std.heap.page_allocator.alloc(RegEntry, count);
+    var entries = try allocator.alloc(RegEntry, count);
 
     var i: usize = 0;
     while (i < count) : (i += 1) {
@@ -407,7 +444,7 @@ pub fn parseReg(prop: *const DTBProperty, address_cells: u32, size_cells: u32) !
         var address: u64 = 0;
         var j: u32 = 0;
         while (j < address_cells) : (j += 1) {
-            const offset = base_offset + j * 4;
+            const offset = base_offset + @as(usize, j) * 4;
             const val = bigEndianToHost(u32, prop.value[offset .. offset + 4][0..4]);
             address = (address << 32) | val;
         }
@@ -416,7 +453,7 @@ pub fn parseReg(prop: *const DTBProperty, address_cells: u32, size_cells: u32) !
         var size: u64 = 0;
         j = 0;
         while (j < size_cells) : (j += 1) {
-            const offset = base_offset + (address_cells + j) * 4;
+            const offset = base_offset + @as(usize, address_cells + j) * 4;
             const val = bigEndianToHost(u32, prop.value[offset .. offset + 4][0..4]);
             size = (size << 32) | val;
         }
@@ -437,7 +474,7 @@ pub const RegEntry = struct {
 // ============================================================================
 
 /// Get memory nodes
-pub fn getMemoryInfo(_: *DTBParser, root: *const DTBNode) ![]RegEntry {
+pub fn getMemoryInfo(parser: *DTBParser, root: *const DTBNode) ![]RegEntry {
     const memory = root.findChild("memory") orelse return error.NoMemoryNode;
 
     const reg_prop = memory.findProperty("reg") orelse return error.NoRegProperty;
@@ -446,7 +483,7 @@ pub fn getMemoryInfo(_: *DTBParser, root: *const DTBNode) ![]RegEntry {
     const address_cells = root.getU32Property("#address-cells") orelse 2;
     const size_cells = root.getU32Property("#size-cells") orelse 1;
 
-    return parseReg(reg_prop, address_cells, size_cells);
+    return parseReg(parser.allocator, reg_prop, address_cells, size_cells);
 }
 
 /// Get chosen node (bootargs, stdout, etc.)
@@ -465,8 +502,9 @@ pub fn getCPUNodes(parser: *DTBParser, root: *const DTBNode) ![]const *const DTB
     const cpus = root.findChild("cpus") orelse return error.NoCPUsNode;
 
     var cpu_list = std.ArrayList(*const DTBNode).init(parser.allocator);
+    errdefer cpu_list.deinit();
 
-    for (cpus.children) |*child| {
+    for (cpus.children) |child| {
         if (std.mem.startsWith(u8, child.name, "cpu@")) {
             try cpu_list.append(child);
         }

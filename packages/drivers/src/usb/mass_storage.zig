@@ -28,14 +28,15 @@ pub const MassStorageProtocol = enum(u8) {
 // ============================================================================
 
 pub const CommandBlockWrapper = extern struct {
-    d_cbw_signature: u32,
-    d_cbw_tag: u32,
-    d_cbw_data_transfer_length: u32,
+    d_cbw_signature: u32 align(1),
+    d_cbw_tag: u32 align(1),
+    d_cbw_data_transfer_length: u32 align(1),
     bm_cbw_flags: u8,
     b_cbw_lun: u8,
     b_cbw_cb_length: u8,
     cbwcb: [16]u8,
 
+    pub const WIRE_SIZE = 31;
     pub const SIGNATURE = 0x43425355; // "USBC"
     pub const FLAG_DATA_IN = 0x80;
 
@@ -50,19 +51,41 @@ pub const CommandBlockWrapper = extern struct {
             .cbwcb = @splat(0),
         };
     }
+
+    pub fn toWireBytes(self: *const CommandBlockWrapper) [WIRE_SIZE]u8 {
+        var buf: [WIRE_SIZE]u8 = undefined;
+        Basics.mem.writeInt(u32, buf[0..4], self.d_cbw_signature, .little);
+        Basics.mem.writeInt(u32, buf[4..8], self.d_cbw_tag, .little);
+        Basics.mem.writeInt(u32, buf[8..12], self.d_cbw_data_transfer_length, .little);
+        buf[12] = self.bm_cbw_flags;
+        buf[13] = self.b_cbw_lun;
+        buf[14] = self.b_cbw_cb_length;
+        @memcpy(buf[15..31], &self.cbwcb);
+        return buf;
+    }
 };
 
 pub const CommandStatusWrapper = extern struct {
-    d_csw_signature: u32,
-    d_csw_tag: u32,
-    d_csw_data_residue: u32,
+    d_csw_signature: u32 align(1),
+    d_csw_tag: u32 align(1),
+    d_csw_data_residue: u32 align(1),
     b_csw_status: u8,
 
+    pub const WIRE_SIZE = 13;
     pub const SIGNATURE = 0x53425355; // "USBS"
 
     pub const STATUS_PASSED = 0x00;
     pub const STATUS_FAILED = 0x01;
     pub const STATUS_PHASE_ERROR = 0x02;
+
+    pub fn fromWireBytes(buf: *const [WIRE_SIZE]u8) CommandStatusWrapper {
+        return .{
+            .d_csw_signature = Basics.mem.readInt(u32, buf[0..4], .little),
+            .d_csw_tag = Basics.mem.readInt(u32, buf[4..8], .little),
+            .d_csw_data_residue = Basics.mem.readInt(u32, buf[8..12], .little),
+            .b_csw_status = buf[12],
+        };
+    }
 
     pub fn isValid(self: *const CommandStatusWrapper, expected_tag: u32) bool {
         return self.d_csw_signature == SIGNATURE and self.d_csw_tag == expected_tag;
@@ -72,6 +95,15 @@ pub const CommandStatusWrapper = extern struct {
         return self.b_csw_status == STATUS_PASSED;
     }
 };
+
+comptime {
+    if (@sizeOf(CommandBlockWrapper) != CommandBlockWrapper.WIRE_SIZE) {
+        @compileError("CommandBlockWrapper must be exactly 31 bytes per USB BBB specification");
+    }
+    if (@sizeOf(CommandStatusWrapper) != CommandStatusWrapper.WIRE_SIZE) {
+        @compileError("CommandStatusWrapper must be exactly 13 bytes per USB BBB specification");
+    }
+}
 
 // ============================================================================
 // SCSI Commands
@@ -183,20 +215,32 @@ pub const UsbMassStorage = struct {
         self.block_size = block_size;
     }
 
+    fn waitForUrb(urb: *usb.Urb) !void {
+        const max_spins: u64 = 100_000_000;
+        var spins: u64 = 0;
+        while (@atomicLoad(@TypeOf(urb.status), &urb.status, .acquire) == .Pending) {
+            spins += 1;
+            if (spins >= max_spins) return error.UrbTimeout;
+            asm volatile ("pause");
+        }
+    }
+
     fn sendCommand(self: *UsbMassStorage, cbw: *CommandBlockWrapper, data_buffer: ?[]u8, data_in: bool) !CommandStatusWrapper {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        // Send CBW
-        var cbw_urb = usb.Urb.init(self.device, self.bulk_out_endpoint, .Bulk, .Out, Basics.mem.asBytes(cbw));
+        // Allocate command tag under mutex protection to prevent concurrent tag races
+        const tag = self.tag_counter;
+        self.tag_counter +%= 1;
+        cbw.d_cbw_tag = tag;
+
+        // Send exact 31-byte CBW wire frame
+        var cbw_wire = cbw.toWireBytes();
+        var cbw_urb = usb.Urb.init(self.device, self.bulk_out_endpoint, .Bulk, .Out, &cbw_wire);
         try self.device.controller.submitUrb(&cbw_urb);
 
-        while (cbw_urb.status == .Pending) {
-            // Yield to scheduler while waiting for completion
-            asm volatile ("pause");
-        }
-
-        if (cbw_urb.status != .Completed) {
+        try waitForUrb(&cbw_urb);
+        if (@atomicLoad(@TypeOf(cbw_urb.status), &cbw_urb.status, .acquire) != .Completed) {
             return error.CommandFailed;
         }
 
@@ -208,31 +252,24 @@ pub const UsbMassStorage = struct {
             var data_urb = usb.Urb.init(self.device, endpoint, .Bulk, direction, buffer);
             try self.device.controller.submitUrb(&data_urb);
 
-            while (data_urb.status == .Pending) {
-                // Yield to scheduler while waiting for completion
-                asm volatile ("pause");
-            }
-
-            if (data_urb.status != .Completed) {
+            try waitForUrb(&data_urb);
+            if (@atomicLoad(@TypeOf(data_urb.status), &data_urb.status, .acquire) != .Completed) {
                 return error.DataPhaseFailed;
             }
         }
 
-        // Receive CSW
-        var csw: CommandStatusWrapper = undefined;
-        var csw_urb = usb.Urb.init(self.device, self.bulk_in_endpoint, .Bulk, .In, Basics.mem.asBytes(&csw));
+        // Receive exact 13-byte CSW wire frame
+        var csw_wire: [CommandStatusWrapper.WIRE_SIZE]u8 = @splat(0);
+        var csw_urb = usb.Urb.init(self.device, self.bulk_in_endpoint, .Bulk, .In, &csw_wire);
         try self.device.controller.submitUrb(&csw_urb);
 
-        while (csw_urb.status == .Pending) {
-            // Yield to scheduler while waiting for completion
-            asm volatile ("pause");
-        }
-
-        if (csw_urb.status != .Completed) {
+        try waitForUrb(&csw_urb);
+        if (@atomicLoad(@TypeOf(csw_urb.status), &csw_urb.status, .acquire) != .Completed) {
             return error.StatusPhaseFailed;
         }
 
-        if (!csw.isValid(cbw.d_cbw_tag)) {
+        const csw = CommandStatusWrapper.fromWireBytes(&csw_wire);
+        if (!csw.isValid(tag)) {
             return error.InvalidCSW;
         }
 
@@ -241,13 +278,12 @@ pub const UsbMassStorage = struct {
 
     pub fn inquiry(self: *UsbMassStorage, data: *ScsiInquiryData) !void {
         var cbw = CommandBlockWrapper.init(
-            self.tag_counter,
+            0, // Assigned under mutex in sendCommand
             @sizeOf(ScsiInquiryData),
             CommandBlockWrapper.FLAG_DATA_IN,
             self.lun,
             6,
         );
-        self.tag_counter +%= 1;
 
         cbw.cbwcb[0] = @intFromEnum(ScsiOpcode.Inquiry);
         cbw.cbwcb[4] = @sizeOf(ScsiInquiryData);
@@ -264,13 +300,12 @@ pub const UsbMassStorage = struct {
 
     pub fn testUnitReady(self: *UsbMassStorage) !bool {
         var cbw = CommandBlockWrapper.init(
-            self.tag_counter,
+            0, // Assigned under mutex in sendCommand
             0,
             0,
             self.lun,
             6,
         );
-        self.tag_counter +%= 1;
 
         cbw.cbwcb[0] = @intFromEnum(ScsiOpcode.TestUnitReady);
 
@@ -280,13 +315,12 @@ pub const UsbMassStorage = struct {
 
     pub fn readCapacity10(self: *UsbMassStorage, capacity: *ScsiCapacity10) !void {
         var cbw = CommandBlockWrapper.init(
-            self.tag_counter,
+            0, // Assigned under mutex in sendCommand
             @sizeOf(ScsiCapacity10),
             CommandBlockWrapper.FLAG_DATA_IN,
             self.lun,
             10,
         );
-        self.tag_counter +%= 1;
 
         cbw.cbwcb[0] = @intFromEnum(ScsiOpcode.ReadCapacity10);
 
@@ -309,13 +343,12 @@ pub const UsbMassStorage = struct {
         }
 
         var cbw = CommandBlockWrapper.init(
-            self.tag_counter,
+            0, // Assigned under mutex in sendCommand
             transfer_size,
             CommandBlockWrapper.FLAG_DATA_IN,
             self.lun,
             10,
         );
-        self.tag_counter +%= 1;
 
         cbw.cbwcb[0] = @intFromEnum(ScsiOpcode.Read10);
         cbw.cbwcb[2] = @truncate((lba >> 24) & 0xFF);
@@ -341,13 +374,12 @@ pub const UsbMassStorage = struct {
         }
 
         var cbw = CommandBlockWrapper.init(
-            self.tag_counter,
+            0, // Assigned under mutex in sendCommand
             transfer_size,
             0, // OUT
             self.lun,
             10,
         );
-        self.tag_counter +%= 1;
 
         cbw.cbwcb[0] = @intFromEnum(ScsiOpcode.Write10);
         cbw.cbwcb[2] = @truncate((lba >> 24) & 0xFF);

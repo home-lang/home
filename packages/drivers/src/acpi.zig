@@ -71,9 +71,9 @@ pub const RSDP = packed struct {
 
         if (sum != 0) return false;
 
-        // If ACPI 2.0+, validate extended checksum
+        // If ACPI 2.0+, validate extended checksum with bounded length
         if (self.revision >= 2) {
-            if (self.length < 36) return false;
+            if (self.length < 36 or self.length > 4096) return false;
             sum = 0;
             for (0..self.length) |i| {
                 sum +%= bytes[i];
@@ -100,8 +100,10 @@ pub const SDTHeader = extern struct {
     creator_id: u32,
     creator_revision: u32,
 
+    pub const MAX_SDT_LENGTH: u32 = 4 * 1024 * 1024;
+
     pub fn validate(self: *const SDTHeader) bool {
-        if (self.length < @sizeOf(SDTHeader)) return false;
+        if (self.length < @sizeOf(SDTHeader) or self.length > MAX_SDT_LENGTH) return false;
         const bytes: [*]const u8 = @ptrCast(self);
         var sum: u8 = 0;
         for (0..self.length) |i| {
@@ -143,8 +145,9 @@ pub const RSDT = struct {
 
     pub fn findTable(self: RSDT, signature: Signature) ?*const SDTHeader {
         for (self.entries) |entry| {
+            if (entry == 0) continue;
             const table: *const SDTHeader = @ptrFromInt(entry);
-            if (table.getSignature() == signature) {
+            if (table.getSignature() == signature and table.validate()) {
                 return table;
             }
         }
@@ -182,8 +185,9 @@ pub const XSDT = struct {
     pub fn findTable(self: XSDT, signature: Signature) ?*const SDTHeader {
         for (self.entries) |entry| {
             const addr = std.mem.littleToNative(u64, entry);
+            if (addr == 0) continue;
             const table: *const SDTHeader = @ptrFromInt(addr);
-            if (table.getSignature() == signature) {
+            if (table.getSignature() == signature and table.validate()) {
                 return table;
             }
         }
@@ -397,10 +401,11 @@ pub const ACPIManager = struct {
     }
 
     fn searchRSDP(self: *ACPIManager, start: usize, length: usize) !bool {
+        if (length < @sizeOf(RSDP)) return false;
         const search_area: [*]const u8 = @ptrFromInt(start);
         var offset: usize = 0;
 
-        while (offset < length) : (offset += 16) {
+        while (offset + @sizeOf(RSDP) <= length) : (offset += 16) {
             const potential_rsdp: *const RSDP = @ptrCast(@alignCast(&search_area[offset]));
 
             if (potential_rsdp.validate()) {
@@ -414,6 +419,7 @@ pub const ACPIManager = struct {
 
     pub fn parseRSDT(self: *ACPIManager) !void {
         if (self.rsdp == null) return drivers.DriverError.NotFound;
+        if (self.rsdp.?.rsdt_address == 0) return drivers.DriverError.InvalidConfiguration;
 
         const rsdt_header: *const SDTHeader = @ptrFromInt(self.rsdp.?.rsdt_address);
         self.rsdt = try RSDT.parse(rsdt_header);
@@ -422,6 +428,7 @@ pub const ACPIManager = struct {
     pub fn parseXSDT(self: *ACPIManager) !void {
         if (self.rsdp == null) return drivers.DriverError.NotFound;
         if (self.rsdp.?.revision < 2) return drivers.DriverError.NotSupported;
+        if (self.rsdp.?.xsdt_address == 0) return drivers.DriverError.InvalidConfiguration;
 
         const xsdt_header: *const SDTHeader = @ptrFromInt(self.rsdp.?.xsdt_address);
         self.xsdt = try XSDT.parse(xsdt_header);

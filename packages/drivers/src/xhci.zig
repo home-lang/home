@@ -164,6 +164,7 @@ pub const TrbType = enum(u6) {
     HostController = 37,
     DeviceNotification = 38,
     MFIndexWrap = 39,
+    _,
 };
 
 // ============================================================================
@@ -325,6 +326,55 @@ const MAX_SLOTS = 32;
 const MAX_PORTS = 16;
 const COMMAND_RING_SIZE = 256;
 const EVENT_RING_SIZE = 256;
+/// Mask preserving RWS/RO bits of PORTSC while zeroing RW1C status-change bits and PED (bit 1).
+const PORTSC_PRESERVE: u32 = 0x0E01C3E0;
+
+fn saveAndDisableIrqs() usize {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .freestanding) {
+        if (builtin.cpu.arch == .x86_64) {
+            var flags: usize = undefined;
+            asm volatile (
+                \\pushfq
+                \\popq %[flags]
+                \\cli
+                : [flags] "=r" (flags),
+                :
+                : .{ .memory = true }
+            );
+            return flags;
+        } else if (builtin.cpu.arch == .aarch64) {
+            var daif: usize = undefined;
+            asm volatile (
+                \\mrs %[daif], daif
+                \\msr daifset, #2
+                : [daif] "=r" (daif),
+                :
+                : .{ .memory = true }
+            );
+            return daif;
+        }
+    }
+    return 0;
+}
+
+fn restoreIrqs(flags: usize) void {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .freestanding) {
+        if (builtin.cpu.arch == .x86_64) {
+            if ((flags & (1 << 9)) != 0) {
+                asm volatile ("sti" ::: .{ .memory = true });
+            }
+        } else if (builtin.cpu.arch == .aarch64) {
+            asm volatile (
+                \\msr daif, %[daif]
+                :
+                : [daif] "r" (flags),
+                : .{ .memory = true }
+            );
+        }
+    }
+}
 
 pub const XhciController = struct {
     /// PCI device
@@ -347,8 +397,8 @@ pub const XhciController = struct {
     /// Event ring segment table
     erst: []EventRingSegmentTableEntry,
 
-    /// Device context base address array
-    dcbaa: []?*DeviceContext,
+    /// Device context base address array (physical DMA addresses per slot)
+    dcbaa: []u64,
     /// Device contexts (one per slot)
     device_contexts: [MAX_SLOTS]?*DeviceContext,
     /// Endpoint 0 transfer rings (owned per slot so they are freed on deinit)
@@ -404,9 +454,10 @@ pub const XhciController = struct {
         const doorbell_offset = ctrl.cap_regs.dboff & 0xFFFFFFFC;
         ctrl.doorbells = @ptrFromInt(mmio_base + doorbell_offset);
 
-        // Get number of ports and slots
+        // Get number of ports and clamp slots to our DCBAA capacity (MAX_SLOTS)
         const hcsparams1 = ctrl.cap_regs.hcsparams1;
-        ctrl.max_slots = @intCast((hcsparams1 >> 0) & 0xFF);
+        const hw_max_slots: u8 = @intCast((hcsparams1 >> 0) & 0xFF);
+        ctrl.max_slots = @min(hw_max_slots, MAX_SLOTS);
         ctrl.num_ports = @intCast((hcsparams1 >> 24) & 0xFF);
 
         // Initialize command completion tracking
@@ -437,10 +488,10 @@ pub const XhciController = struct {
             .reserved = 0,
         };
 
-        // Allocate device context base address array
-        ctrl.dcbaa = try allocator.alloc(?*DeviceContext, MAX_SLOTS + 1);
+        // Allocate device context base address array (physical addresses)
+        ctrl.dcbaa = try allocator.alloc(u64, MAX_SLOTS + 1);
         errdefer allocator.free(ctrl.dcbaa);
-        @memset(ctrl.dcbaa, null);
+        @memset(ctrl.dcbaa, 0);
 
         @memset(&ctrl.device_contexts, null);
         @memset(&ctrl.ep0_rings, null);
@@ -474,10 +525,21 @@ pub const XhciController = struct {
         self.allocator.destroy(self);
     }
 
+    fn lockIrqSave(self: *XhciController) usize {
+        const flags = saveAndDisableIrqs();
+        self.lock.lock();
+        return flags;
+    }
+
+    fn unlockIrqRestore(self: *XhciController, flags: usize) void {
+        self.lock.unlock();
+        restoreIrqs(flags);
+    }
+
     /// Reset the controller
     fn reset(self: *XhciController) !void {
-        self.lock.lock();
-        defer self.lock.unlock();
+        const irq_flags = self.lockIrqSave();
+        defer self.unlockIrqRestore(irq_flags);
 
         // Stop the controller
         self.op_regs.usbcmd &= ~@as(u32, 1); // Clear Run/Stop bit
@@ -527,17 +589,17 @@ pub const XhciController = struct {
 
     /// Initialize controller after reset
     fn initializeController(self: *XhciController) !void {
-        self.lock.lock();
-        defer self.lock.unlock();
+        const irq_flags = self.lockIrqSave();
+        defer self.unlockIrqRestore(irq_flags);
 
-        // Set max device slots enabled
+        // Set max device slots enabled (clamped to MAX_SLOTS in init)
         var config = self.op_regs.config;
         config &= ~@as(u32, 0xFF);
         config |= @as(u32, self.max_slots);
         self.op_regs.config = config;
 
-        // Set device context base address array pointer
-        const dcbaa_phys = @intFromPtr(self.dcbaa.ptr);
+        // Set device context base address array physical pointer
+        const dcbaa_phys = memory.virtToPhys(@intFromPtr(self.dcbaa.ptr));
         self.op_regs.dcbaap_lo = @intCast(dcbaa_phys & 0xFFFFFFFF);
         self.op_regs.dcbaap_hi = @intCast(dcbaa_phys >> 32);
 
@@ -552,8 +614,8 @@ pub const XhciController = struct {
         // Set event ring segment table size
         irs.erstsz = 1;
 
-        // Set event ring segment table base address
-        const erst_phys = @intFromPtr(self.erst.ptr);
+        // Set event ring segment table physical base address
+        const erst_phys = memory.virtToPhys(@intFromPtr(self.erst.ptr));
         irs.erstba_lo = @intCast(erst_phys & 0xFFFFFFFF);
         irs.erstba_hi = @intCast(erst_phys >> 32);
 
@@ -583,8 +645,8 @@ pub const XhciController = struct {
 
     /// Issue a command TRB
     fn issueCommand(self: *XhciController, trb: Trb) !void {
-        self.lock.lock();
-        defer self.lock.unlock();
+        const irq_flags = self.lockIrqSave();
+        defer self.unlockIrqRestore(irq_flags);
 
         try self.command_ring.enqueueTrb(trb);
 
@@ -683,8 +745,8 @@ pub const XhciController = struct {
                 if ((portsc & (1 << 1)) != 0) {
                     try self.enumeratePort(@intCast(port_num));
                 } else {
-                    // Reset port to enable it
-                    port.portsc = portsc | (1 << 4); // Port Reset
+                    // Reset port to enable it (preserve RWS/RO bits, avoid writing RW1C/PED bits)
+                    port.portsc = (portsc & PORTSC_PRESERVE) | (1 << 4); // Port Reset
 
                     // Wait for reset complete
                     var timeout: u32 = 1000;
@@ -698,8 +760,8 @@ pub const XhciController = struct {
                         }
                     }
 
-                    // Clear reset change bit
-                    port.portsc = port.portsc | (1 << 21);
+                    // Clear reset change bit (RW1C) while preserving RWS/RO bits
+                    port.portsc = (port.portsc & PORTSC_PRESERVE) | (1 << 21);
 
                     // Now enumerate
                     try self.enumeratePort(@intCast(port_num));
@@ -712,9 +774,10 @@ pub const XhciController = struct {
     fn enumeratePort(self: *XhciController, port_num: u8) !void {
         // Enable slot
         const slot_id = try self.enableSlot();
-        if (slot_id == 0 or slot_id >= MAX_SLOTS) {
+        if (slot_id == 0 or slot_id > self.max_slots or slot_id > MAX_SLOTS) {
             return error.InvalidSlotId;
         }
+        const slot_idx: usize = slot_id - 1;
 
         Basics.debug.print("xHCI: Assigned slot {} to port {}\n", .{ slot_id, port_num });
 
@@ -747,19 +810,19 @@ pub const XhciController = struct {
         input_ctx.endpoints[0].dw2 = @intCast((tr_ptr & 0xFFFFFFFF) | 1); // DCS = 1
         input_ctx.endpoints[0].dw3 = @intCast(tr_ptr >> 32);
 
-        if (self.device_contexts[slot_id]) |old_ctx| {
+        if (self.device_contexts[slot_idx]) |old_ctx| {
             self.allocator.destroy(old_ctx);
         }
-        self.device_contexts[slot_id] = dev_ctx;
-        self.dcbaa[slot_id] = dev_ctx;
+        self.device_contexts[slot_idx] = dev_ctx;
+        self.dcbaa[slot_id] = memory.virtToPhys(@intFromPtr(dev_ctx));
 
-        if (self.ep0_rings[slot_id]) |*old_ring| {
+        if (self.ep0_rings[slot_idx]) |*old_ring| {
             old_ring.deinit(self.allocator);
         }
-        self.ep0_rings[slot_id] = ep0_ring;
+        self.ep0_rings[slot_idx] = ep0_ring;
 
-        // Address device (waits for completion before defer destroys input_ctx)
-        const input_ctx_phys = @intFromPtr(input_ctx);
+        // Address device using physical DMA address (waits for completion before defer destroys input_ctx)
+        const input_ctx_phys = memory.virtToPhys(@intFromPtr(input_ctx));
         try self.addressDevice(slot_id, input_ctx_phys, false);
 
         Basics.debug.print("xHCI: Device on slot {} addressed\n", .{slot_id});
@@ -767,8 +830,8 @@ pub const XhciController = struct {
 
     /// Process event ring
     pub fn processEvents(self: *XhciController) !void {
-        self.lock.lock();
-        defer self.lock.unlock();
+        const irq_flags = self.lockIrqSave();
+        defer self.unlockIrqRestore(irq_flags);
 
         const event_ring = &self.event_ring;
         var processed: usize = 0;
@@ -779,7 +842,7 @@ pub const XhciController = struct {
             // Check if TRB is valid (cycle bit matches current consumer cycle state)
             if (((trb.control & 1) != 0) != event_ring.cycle_state) break;
 
-            const trb_type: u8 = @intCast((trb.control >> 10) & 0x3F);
+            const trb_type: u6 = @intCast((trb.control >> 10) & 0x3F);
             switch (@as(TrbType, @enumFromInt(trb_type))) {
                 .TransferEvent => {
                     // Handle transfer completion

@@ -104,6 +104,7 @@ pub const NvmeQueue = struct {
     submission: []NvmeCommand,
     completion: []volatile NvmeCompletion,
     doorbell_base: u64,
+    dstrd: u6 = 0,
     sq_tail: u16,
     cq_head: u16,
     queue_id: u16,
@@ -206,13 +207,15 @@ pub const NvmeQueue = struct {
     }
 
     fn ringSubmissionDoorbell(self: *NvmeQueue) void {
-        const doorbell_addr = self.doorbell_base + (@as(u64, self.queue_id) * 2 * 4);
+        const stride: u64 = @as(u64, 4) << self.dstrd;
+        const doorbell_addr = self.doorbell_base + (@as(u64, self.queue_id) * 2 * stride);
         const doorbell: *volatile u32 = @ptrFromInt(doorbell_addr);
         doorbell.* = self.sq_tail;
     }
 
     fn ringCompletionDoorbell(self: *NvmeQueue) void {
-        const doorbell_addr = self.doorbell_base + ((@as(u64, self.queue_id) * 2 + 1) * 4);
+        const stride: u64 = @as(u64, 4) << self.dstrd;
+        const doorbell_addr = self.doorbell_base + ((@as(u64, self.queue_id) * 2 + 1) * stride);
         const doorbell: *volatile u32 = @ptrFromInt(doorbell_addr);
         doorbell.* = self.cq_head;
     }
@@ -228,59 +231,135 @@ pub const NvmeNamespace = struct {
     block_count: u64,
     controller: *NvmeController,
 
+    const HOST_PAGE_SIZE: usize = 4096;
+
+    /// Populate cmd.prp1 and cmd.prp2 (allocating a PRP list if xfer > 2 pages).
+    /// Caller must free returned prp_list_buf if non-null.
+    fn setupPrps(
+        allocator: std.mem.Allocator,
+        cmd: *NvmeCommand,
+        dma_buf: dma.DmaBufferInfo,
+        xfer: usize,
+    ) !?dma.DmaBufferInfo {
+        cmd.prp1 = dma_buf.physical_addr;
+        if (xfer <= HOST_PAGE_SIZE) {
+            cmd.prp2 = 0;
+            return null;
+        }
+        if (xfer <= HOST_PAGE_SIZE * 2) {
+            cmd.prp2 = dma_buf.physical_addr + HOST_PAGE_SIZE;
+            return null;
+        }
+
+        // More than 2 pages: build a PRP list in a single 4 KiB page (up to 512 entries).
+        const num_pages = (xfer + HOST_PAGE_SIZE - 1) / HOST_PAGE_SIZE;
+        const extra_pages = num_pages - 1;
+        if (extra_pages > HOST_PAGE_SIZE / @sizeOf(u64)) {
+            return error.TransferTooLarge;
+        }
+        const prp_list_buf = try dma.allocateBuffer(allocator, HOST_PAGE_SIZE, HOST_PAGE_SIZE);
+        const prp_entries: [*]u64 = @ptrFromInt(prp_list_buf.virtual_addr);
+        var page_idx: usize = 0;
+        while (page_idx < extra_pages) : (page_idx += 1) {
+            prp_entries[page_idx] = dma_buf.physical_addr + (@as(u64, page_idx + 1) * HOST_PAGE_SIZE);
+        }
+        cmd.prp2 = prp_list_buf.physical_addr;
+        return prp_list_buf;
+    }
+
     pub fn read(self: *NvmeNamespace, lba: u64, count: u32, buffer: []u8) !void {
-        if (buffer.len < count * self.block_size) {
+        if (count == 0) return error.InvalidBlockCount;
+        if (self.block_size == 0) return error.InvalidBlockSize;
+
+        const total_xfer = std.math.mul(usize, @as(usize, count), @as(usize, self.block_size)) catch
+            return error.TransferTooLarge;
+        if (buffer.len < total_xfer) {
             return error.BufferTooSmall;
         }
 
-        const dma_buf = try dma.allocateBuffer(
-            self.controller.allocator,
-            count * self.block_size,
-            4096,
-        );
-        defer dma.freeBuffer(dma_buf);
+        // Chunk transfers to at most one 4 KiB page per command when block_size <= 4096,
+        // or 1 block per command with PRP2 / PRP list when block_size > 4096.
+        const max_blocks_per_cmd: u32 = @max(@as(u32, 1), @as(u32, @intCast(HOST_PAGE_SIZE)) / self.block_size);
+        var remaining: u32 = count;
+        var cur_lba: u64 = lba;
+        var buf_offset: usize = 0;
 
-        var cmd = NvmeCommand.init(IO_READ, self.id);
-        cmd.prp1 = dma_buf.physical_addr;
-        cmd.cdw10 = @intCast(lba & 0xFFFFFFFF);
-        cmd.cdw11 = @intCast(lba >> 32);
-        cmd.cdw12 = count - 1; // 0-based
+        while (remaining > 0) {
+            const chunk: u32 = @min(remaining, max_blocks_per_cmd);
+            const xfer: usize = @as(usize, chunk) * @as(usize, self.block_size);
 
-        // Execute with retry
-        _ = try self.controller.executeCommandWithRetry(self.controller.io_queue, cmd);
+            const dma_buf = try dma.allocateBuffer(
+                self.controller.allocator,
+                xfer,
+                HOST_PAGE_SIZE,
+            );
+            defer dma.freeBuffer(dma_buf);
 
-        // Copy data from DMA buffer. Compute the byte count in usize to
-        // avoid `count * block_size` overflowing u32 on very large reads.
-        const xfer: usize = @as(usize, count) * @as(usize, self.block_size);
-        const src: [*]const u8 = @ptrFromInt(dma_buf.virtual_addr);
-        @memcpy(buffer[0..xfer], src[0..xfer]);
+            var cmd = NvmeCommand.init(IO_READ, self.id);
+            const prp_list = try setupPrps(self.controller.allocator, &cmd, dma_buf, xfer);
+            defer if (prp_list) |p| dma.freeBuffer(p);
+
+            cmd.cdw10 = @intCast(cur_lba & 0xFFFFFFFF);
+            cmd.cdw11 = @intCast(cur_lba >> 32);
+            cmd.cdw12 = chunk - 1; // 0-based (chunk >= 1)
+
+            // Execute with retry
+            _ = try self.controller.executeCommandWithRetry(self.controller.io_queue, cmd);
+
+            const src: [*]const u8 = @ptrFromInt(dma_buf.virtual_addr);
+            @memcpy(buffer[buf_offset .. buf_offset + xfer], src[0..xfer]);
+
+            remaining -= chunk;
+            cur_lba += chunk;
+            buf_offset += xfer;
+        }
     }
 
     pub fn write(self: *NvmeNamespace, lba: u64, count: u32, buffer: []const u8) !void {
-        const xfer: usize = @as(usize, count) * @as(usize, self.block_size);
-        if (buffer.len < xfer) {
+        if (count == 0) return error.InvalidBlockCount;
+        if (self.block_size == 0) return error.InvalidBlockSize;
+
+        const total_xfer = std.math.mul(usize, @as(usize, count), @as(usize, self.block_size)) catch
+            return error.TransferTooLarge;
+        if (buffer.len < total_xfer) {
             return error.BufferTooSmall;
         }
 
-        const dma_buf = try dma.allocateBuffer(
-            self.controller.allocator,
-            xfer,
-            4096,
-        );
-        defer dma.freeBuffer(dma_buf);
+        const max_blocks_per_cmd: u32 = @max(@as(u32, 1), @as(u32, @intCast(HOST_PAGE_SIZE)) / self.block_size);
+        var remaining: u32 = count;
+        var cur_lba: u64 = lba;
+        var buf_offset: usize = 0;
 
-        // Copy data to DMA buffer
-        const dest: [*]u8 = @ptrFromInt(dma_buf.virtual_addr);
-        @memcpy(dest[0 .. count * self.block_size], buffer[0 .. count * self.block_size]);
+        while (remaining > 0) {
+            const chunk: u32 = @min(remaining, max_blocks_per_cmd);
+            const xfer: usize = @as(usize, chunk) * @as(usize, self.block_size);
 
-        var cmd = NvmeCommand.init(IO_WRITE, self.id);
-        cmd.prp1 = dma_buf.physical_addr;
-        cmd.cdw10 = @intCast(lba & 0xFFFFFFFF);
-        cmd.cdw11 = @intCast(lba >> 32);
-        cmd.cdw12 = count - 1; // 0-based
+            const dma_buf = try dma.allocateBuffer(
+                self.controller.allocator,
+                xfer,
+                HOST_PAGE_SIZE,
+            );
+            defer dma.freeBuffer(dma_buf);
 
-        // Execute with retry
-        _ = try self.controller.executeCommandWithRetry(self.controller.io_queue, cmd);
+            // Copy chunk data to DMA buffer
+            const dest: [*]u8 = @ptrFromInt(dma_buf.virtual_addr);
+            @memcpy(dest[0..xfer], buffer[buf_offset .. buf_offset + xfer]);
+
+            var cmd = NvmeCommand.init(IO_WRITE, self.id);
+            const prp_list = try setupPrps(self.controller.allocator, &cmd, dma_buf, xfer);
+            defer if (prp_list) |p| dma.freeBuffer(p);
+
+            cmd.cdw10 = @intCast(cur_lba & 0xFFFFFFFF);
+            cmd.cdw11 = @intCast(cur_lba >> 32);
+            cmd.cdw12 = chunk - 1; // 0-based (chunk >= 1)
+
+            // Execute with retry
+            _ = try self.controller.executeCommandWithRetry(self.controller.io_queue, cmd);
+
+            remaining -= chunk;
+            cur_lba += chunk;
+            buf_offset += xfer;
+        }
     }
 };
 
@@ -448,7 +527,7 @@ pub const NvmeController = struct {
 
     fn initializeQueues(self: *NvmeController) !void {
         const queue_depth: u16 = 64;
-        _ = @as(u64, (self.regs.cap >> 32) & 0xF);
+        const dstrd: u6 = @intCast((self.regs.cap >> 32) & 0xF);
         const doorbell_base = @intFromPtr(self.regs) + 0x1000;
 
         // Create admin queue
@@ -458,14 +537,15 @@ pub const NvmeController = struct {
             0,
             queue_depth,
         );
+        self.admin_queue.dstrd = dstrd;
 
-        // Set admin queue addresses
+        // Set admin queue physical DMA addresses
         self.regs.aqa = (queue_depth - 1) | ((@as(u32, queue_depth - 1)) << 16);
-        self.regs.asq = @intFromPtr(self.admin_queue.submission.ptr);
-        self.regs.acq = @intFromPtr(self.admin_queue.completion.ptr);
+        self.regs.asq = self.admin_queue.sq_buffer.physical_addr;
+        self.regs.acq = self.admin_queue.cq_buffer.physical_addr;
 
-        // Configure and enable controller
-        self.regs.cc = CC_ENABLE | CC_CSS_NVM | (6 << CC_MPS_SHIFT) | (6 << CC_IOSQES_SHIFT) | (4 << CC_IOCQES_SHIFT);
+        // Configure and enable controller (MPS = 0 -> 4 KiB host page size)
+        self.regs.cc = CC_ENABLE | CC_CSS_NVM | (0 << CC_MPS_SHIFT) | (6 << CC_IOSQES_SHIFT) | (4 << CC_IOCQES_SHIFT);
 
         // Wait for controller to be ready
         var timeout: u32 = 0;
@@ -481,6 +561,7 @@ pub const NvmeController = struct {
             queue_depth,
         );
         errdefer self.io_queue.deinit();
+        self.io_queue.dstrd = dstrd;
 
         // Create I/O completion queue
         try self.createIoCompletionQueue(1, queue_depth);
@@ -491,7 +572,7 @@ pub const NvmeController = struct {
 
     fn createIoCompletionQueue(self: *NvmeController, queue_id: u16, queue_size: u16) !void {
         var cmd = NvmeCommand.init(ADMIN_CREATE_IO_CQ, 0);
-        cmd.prp1 = @intFromPtr(self.io_queue.completion.ptr);
+        cmd.prp1 = self.io_queue.cq_buffer.physical_addr;
         cmd.cdw10 = (@as(u32, queue_size - 1) << 16) | queue_id;
         cmd.cdw11 = 0x01; // Physically contiguous
 
@@ -513,7 +594,7 @@ pub const NvmeController = struct {
 
     fn createIoSubmissionQueue(self: *NvmeController, queue_id: u16, cq_id: u16, queue_size: u16) !void {
         var cmd = NvmeCommand.init(ADMIN_CREATE_IO_SQ, 0);
-        cmd.prp1 = @intFromPtr(self.io_queue.submission.ptr);
+        cmd.prp1 = self.io_queue.sq_buffer.physical_addr;
         cmd.cdw10 = (@as(u32, queue_size - 1) << 16) | queue_id;
         cmd.cdw11 = (@as(u32, cq_id) << 16) | 0x01; // Physically contiguous
 
@@ -654,9 +735,10 @@ pub const NvmeController = struct {
                 // Check if namespace is valid (has size > 0)
                 if (ns_id_data.nsze == 0) continue;
 
-                // Get LBA format
+                // Get LBA format and validate lbads is within NVMe spec bounds (512B..64KiB)
                 const lba_format_idx = ns_id_data.flbas & 0x0F;
                 const lba_format = ns_id_data.lbaf[lba_format_idx];
+                if (lba_format.lbads < 9 or lba_format.lbads > 16) continue;
                 const block_size: u32 = @as(u32, 1) << @intCast(lba_format.lbads);
 
                 // Create namespace

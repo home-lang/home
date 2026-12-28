@@ -2,6 +2,39 @@
 // Virtual network device for QEMU/KVM and other virtualization platforms
 
 const std = @import("std");
+const builtin = @import("builtin");
+
+/// Optional platform hook to translate kernel virtual addresses to DMA physical addresses.
+pub var dma_virt_to_phys: ?*const fn (usize) u64 = null;
+
+fn virtToPhys(virt_addr: usize) u64 {
+    if (dma_virt_to_phys) |translator| {
+        return translator(virt_addr);
+    }
+    return @intCast(virt_addr);
+}
+
+/// Hardware write memory barrier ensuring descriptor/ring writes are visible to the NIC
+/// before updating the available ring index.
+fn dmaWriteBarrier() void {
+    switch (builtin.cpu.arch) {
+        .aarch64 => asm volatile ("dmb ishst" ::: .{ .memory = true }),
+        .riscv64, .riscv32 => asm volatile ("fence w, w" ::: .{ .memory = true }),
+        .x86_64, .x86 => asm volatile ("sfence" ::: .{ .memory = true }),
+        else => std.atomic.compilerFence(.seq_cst),
+    }
+}
+
+/// Hardware read memory barrier ensuring reads of used ring entries happen after
+/// observing the device's updated `used.idx`.
+fn dmaReadBarrier() void {
+    switch (builtin.cpu.arch) {
+        .aarch64 => asm volatile ("dmb ishld" ::: .{ .memory = true }),
+        .riscv64, .riscv32 => asm volatile ("fence r, r" ::: .{ .memory = true }),
+        .x86_64, .x86 => asm volatile ("lfence" ::: .{ .memory = true }),
+        else => std.atomic.compilerFence(.seq_cst),
+    }
+}
 
 /// VirtIO Net Feature Bits
 pub const Feature = struct {
@@ -262,8 +295,8 @@ pub const Queue = struct {
         const ring = @as([*]volatile u16, @ptrFromInt(@intFromPtr(self.available) + @sizeOf(Available)));
         ring[avail_idx % self.queue_size] = desc_idx;
 
-        // Memory barrier before exposing descriptor to device
-        std.atomic.compilerFence(.seq_cst);
+        // Hardware DMA write barrier before exposing descriptor to device
+        dmaWriteBarrier();
 
         self.available.idx = avail_idx +% 1;
     }
@@ -280,11 +313,14 @@ pub const Device = struct {
     config: *volatile Config,
     rx_queue: Queue,
     tx_queue: Queue,
+    rx_buffers: []?[]u8,
     tx_buffers: []?[]u8,
     ctrl_queue: ?Queue,
     features: u64,
     mac_address: [6]u8,
     allocator: std.mem.Allocator,
+
+    pub const RX_BUFFER_SIZE: usize = @sizeOf(Header) + 2048;
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -297,6 +333,15 @@ pub const Device = struct {
         errdefer rx_queue.deinit();
         var tx_queue = try Queue.init(allocator, 256);
         errdefer tx_queue.deinit();
+        const rx_buffers = try allocator.alloc(?[]u8, rx_queue.queue_size);
+        errdefer {
+            for (rx_buffers) |maybe_buf| {
+                if (maybe_buf) |buf| allocator.free(buf);
+            }
+            allocator.free(rx_buffers);
+        }
+        @memset(rx_buffers, null);
+
         const tx_buffers = try allocator.alloc(?[]u8, tx_queue.queue_size);
         errdefer allocator.free(tx_buffers);
         @memset(tx_buffers, null);
@@ -305,20 +350,45 @@ pub const Device = struct {
             try Queue.init(allocator, 64)
         else
             null;
+        errdefer if (ctrl_queue) |*q| {
+            var q_mut = q.*;
+            q_mut.deinit();
+        };
 
-        return Device{
+        // Pre-populate RX ring with writable DMA buffers so the NIC can receive packets immediately
+        var i: u16 = 0;
+        while (i < rx_queue.queue_size) : (i += 1) {
+            const rx_buf = try allocator.alloc(u8, RX_BUFFER_SIZE);
+            errdefer allocator.free(rx_buf);
+            const desc_idx = try rx_queue.addBuffer(
+                virtToPhys(@intFromPtr(rx_buf.ptr)),
+                @intCast(rx_buf.len),
+                true,
+            );
+            rx_buffers[desc_idx] = rx_buf;
+            rx_queue.submit(desc_idx);
+        }
+
+        var dev = Device{
             .config = config,
             .rx_queue = rx_queue,
             .tx_queue = tx_queue,
+            .rx_buffers = rx_buffers,
             .tx_buffers = tx_buffers,
             .ctrl_queue = ctrl_queue,
             .features = features,
             .mac_address = config.mac,
             .allocator = allocator,
         };
+        dev.notifyRx();
+        return dev;
     }
 
     pub fn deinit(self: *Device) void {
+        for (self.rx_buffers) |maybe_buf| {
+            if (maybe_buf) |buf| self.allocator.free(buf);
+        }
+        self.allocator.free(self.rx_buffers);
         for (self.tx_buffers) |maybe_buf| {
             if (maybe_buf) |buf| self.allocator.free(buf);
         }
@@ -333,7 +403,9 @@ pub const Device = struct {
     /// Reclaim completed TX descriptors and free their DMA buffers safely after NIC completion.
     pub fn reclaimTx(self: *Device) void {
         const ring = @as([*]const volatile UsedElement, @ptrFromInt(@intFromPtr(self.tx_queue.used) + @sizeOf(Used)));
-        while (self.tx_queue.last_used_idx != self.tx_queue.used.idx) {
+        const used_idx = self.tx_queue.used.idx;
+        dmaReadBarrier();
+        while (self.tx_queue.last_used_idx != used_idx) {
             const elem = ring[self.tx_queue.last_used_idx % self.tx_queue.queue_size];
             self.tx_queue.last_used_idx +%= 1;
 
@@ -363,10 +435,10 @@ pub const Device = struct {
         // Write data
         @memcpy(buffer[@sizeOf(Header)..], data);
 
-        // Add to TX queue
+        // Add to TX queue using physical DMA address
         const buffers = [_]Queue.Buffer{
             .{
-                .addr = @intFromPtr(buffer.ptr),
+                .addr = virtToPhys(@intFromPtr(buffer.ptr)),
                 .len = @intCast(buffer.len),
                 .writable = false,
             },
@@ -383,13 +455,15 @@ pub const Device = struct {
         self.notifyTx();
     }
 
-    /// Receive a packet
+    /// Receive a packet and re-post the RX descriptor so the RX ring never exhausts.
     pub fn receivePacket(self: *Device, buffer: []u8) !usize {
         // Check if there are any used buffers
         const used_idx = self.rx_queue.used.idx;
         if (self.rx_queue.last_used_idx == used_idx) {
             return error.NoPackets;
         }
+        // Hardware DMA read barrier after observing used.idx before reading ring element
+        dmaReadBarrier();
 
         const ring = @as([*]const volatile UsedElement, @ptrFromInt(@intFromPtr(self.rx_queue.used) + @sizeOf(Used)));
         const elem = ring[self.rx_queue.last_used_idx % self.rx_queue.queue_size];
@@ -400,7 +474,16 @@ pub const Device = struct {
             return error.InvalidDescriptor;
         }
 
-        const desc = &self.rx_queue.descriptors[elem.id];
+        const desc_id: u16 = @intCast(elem.id);
+        const desc = &self.rx_queue.descriptors[desc_id];
+
+        // Always re-post the RX descriptor back to the available ring and notify the NIC
+        // before returning (on both success and error paths) to prevent RX ring exhaustion.
+        defer {
+            desc.flags = Descriptor.FLAG_WRITE;
+            self.rx_queue.submit(desc_id);
+            self.notifyRx();
+        }
 
         // Validate length against header and descriptor capacity
         if (elem.len < @sizeOf(Header)) {
@@ -415,9 +498,14 @@ pub const Device = struct {
             return error.BufferTooSmall;
         }
 
-        // Copy packet data (skipping header)
-        const packet_data = @as([*]const u8, @ptrFromInt(desc.addr))[@sizeOf(Header)..elem.len];
-        @memcpy(buffer[0..packet_len], packet_data);
+        // Copy packet data (skipping header) from the virtual RX buffer
+        if (self.rx_buffers[desc_id]) |rx_buf| {
+            if (elem.len > rx_buf.len) return error.InvalidPacketLength;
+            @memcpy(buffer[0..packet_len], rx_buf[@sizeOf(Header)..elem.len]);
+        } else {
+            const packet_data = @as([*]const u8, @ptrFromInt(desc.addr))[@sizeOf(Header)..elem.len];
+            @memcpy(buffer[0..packet_len], packet_data);
+        }
 
         return packet_len;
     }

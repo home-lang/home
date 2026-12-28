@@ -118,6 +118,8 @@ pub const E1000Device = struct {
 
     rx_ring: []align(16) RxDescriptor,
     tx_ring: []align(16) TxDescriptor,
+    rx_ring_dma: dma.DmaBuffer,
+    tx_ring_dma: dma.DmaBuffer,
     rx_buffers: [RX_RING_SIZE]dma.DmaBuffer,
     tx_buffers: [TX_RING_SIZE]dma.DmaBuffer,
 
@@ -153,12 +155,14 @@ pub const E1000Device = struct {
         pci_device.enableBusMastering();
         pci_device.enableMemorySpace();
 
-        // Allocate descriptor rings
-        const rx_ring = try allocator.alignedAlloc(RxDescriptor, 16, RX_RING_SIZE);
-        errdefer allocator.free(rx_ring);
+        // Allocate DMA-backed descriptor rings so RDBAL/TDBAL use physical addresses
+        const rx_ring_dma = try dma.DmaBuffer.allocate(allocator, @sizeOf(RxDescriptor) * RX_RING_SIZE);
+        errdefer rx_ring_dma.free();
+        const rx_ring = @as([*]align(16) RxDescriptor, @ptrFromInt(rx_ring_dma.virtual))[0..RX_RING_SIZE];
 
-        const tx_ring = try allocator.alignedAlloc(TxDescriptor, 16, TX_RING_SIZE);
-        errdefer allocator.free(tx_ring);
+        const tx_ring_dma = try dma.DmaBuffer.allocate(allocator, @sizeOf(TxDescriptor) * TX_RING_SIZE);
+        errdefer tx_ring_dma.free();
+        const tx_ring = @as([*]align(16) TxDescriptor, @ptrFromInt(tx_ring_dma.virtual))[0..TX_RING_SIZE];
 
         device.* = .{
             .pci_device = pci_device,
@@ -166,6 +170,8 @@ pub const E1000Device = struct {
             .net_device = undefined,
             .rx_ring = rx_ring,
             .tx_ring = tx_ring,
+            .rx_ring_dma = rx_ring_dma,
+            .tx_ring_dma = tx_ring_dma,
             .rx_buffers = undefined,
             .tx_buffers = undefined,
             .rx_tail = atomic.AtomicU32.init(0),
@@ -228,8 +234,8 @@ pub const E1000Device = struct {
             self.tx_buffers[i].free();
         }
 
-        self.allocator.free(self.tx_ring);
-        self.allocator.free(self.rx_ring);
+        self.tx_ring_dma.free();
+        self.rx_ring_dma.free();
         self.allocator.destroy(self);
     }
 
@@ -338,15 +344,16 @@ pub const E1000Device = struct {
             };
         }
 
-        // Set RX ring base address
-        const rx_base = @intFromPtr(self.rx_ring.ptr);
+        // Set RX ring physical DMA base address
+        const rx_base = self.rx_ring_dma.physical;
         self.writeReg(E1000Regs.RDBAL, @truncate(rx_base));
         self.writeReg(E1000Regs.RDBAH, @truncate(rx_base >> 32));
 
         // Set RX ring length
         self.writeReg(E1000Regs.RDLEN, @intCast(self.rx_ring.len * @sizeOf(RxDescriptor)));
 
-        // Set RX head and tail
+        // Reset software RX tail and hardware head/tail so recovery stays synchronized
+        self.rx_tail.store(0, .release);
         self.writeReg(E1000Regs.RDH, 0);
         self.writeReg(E1000Regs.RDT, @intCast(self.rx_ring.len - 1));
 
@@ -368,15 +375,16 @@ pub const E1000Device = struct {
             };
         }
 
-        // Set TX ring base address
-        const tx_base = @intFromPtr(self.tx_ring.ptr);
+        // Set TX ring physical DMA base address
+        const tx_base = self.tx_ring_dma.physical;
         self.writeReg(E1000Regs.TDBAL, @truncate(tx_base));
         self.writeReg(E1000Regs.TDBAH, @truncate(tx_base >> 32));
 
         // Set TX ring length
         self.writeReg(E1000Regs.TDLEN, @intCast(self.tx_ring.len * @sizeOf(TxDescriptor)));
 
-        // Set TX head and tail
+        // Reset software TX tail and hardware head/tail so recovery stays synchronized
+        self.tx_tail.store(0, .release);
         self.writeReg(E1000Regs.TDH, 0);
         self.writeReg(E1000Regs.TDT, 0);
 
