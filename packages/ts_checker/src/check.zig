@@ -154037,6 +154037,10 @@ pub const Checker = struct {
                 false;
             if (param_flags.is_signature and (self.containsFreeTypeParameter(param_t) or predicate_has_type_param)) {
                 if (try self.inferFromPredicateSignatureArgument(param_t, null, args[i], arg_types[i], subs)) continue;
+                // `c: new (...args: any[]) => T` takes T from the class.
+                if (self.signatureIsConstruct(param_t) and !self.interner.isSignature(arg_types[i])) {
+                    if (try self.inferFromConstructSignatureArgument(param_t, arg_types[i], subs)) continue;
+                }
                 if (self.interner.signatureReturn(param_t)) |param_ret| {
                     if (param_ret != types.Primitive.boolean_t) {
                         if (self.interner.signatureReturn(arg_types[i])) |arg_ret| {
@@ -326357,4 +326361,18 @@ test "checker: a mapped type over an array maps its elements" {
     try s.checker.checkSourceFile(s.root);
     try expectOnlyDiagnosticOnLine(s, 5);
     try T.expectEqualStrings("Type '{ v: string; }[]' is not assignable to type '1'.", s.checker.diagnostics.items[0].message);
+}
+
+test "checker: a generic guard takes its type from a constructor argument" {
+    const s = try newSetup(
+        \\class C { x = 1 }
+        \\function is<T>(v: unknown, c: new (...a: any[]) => T): v is T { return v instanceof c; }
+        \\function check<T>(v: unknown, c: new (...a: any[]) => T): asserts v is T {}
+        \\declare const a: unknown; if (is(a, C)) a.x.toFixed(); declare const b: unknown; check(b, Date); b.getTime();
+        \\declare const d: unknown; check(d, C); const wrong: string = d.x;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try expectOnlyDiagnosticOnLine(s, 5);
 }
