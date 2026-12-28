@@ -124,10 +124,18 @@ pub const PatchFile = struct {
 
                     var nodefs = bun.api.node.fs.NodeFS{};
                     if (filedir.len > 0) {
+                        const abs_patch_dir = switch (state.patchDirAbsPath(patch_dir)) {
+                            .result => |p| p,
+                            .err => |e| return e.withoutPath(),
+                        };
+                        const dir_to_make = bun.path.joinZ(&[_][]const u8{
+                            abs_patch_dir,
+                            filedir,
+                        }, .auto);
                         if (nodefs.mkdirRecursive(.{
-                            .path = .{ .string = bun.PathString.init(filedir) },
+                            .path = .{ .string = bun.PathString.init(dir_to_make) },
                             .recursive = true,
-                            .mode = @intCast(@backingInt(mode)),
+                            .mode = 0o755,
                         }).asErr()) |e| return e.withoutPath();
                     }
 
@@ -145,6 +153,7 @@ pub const PatchFile = struct {
                     const hunk = part.file_creation.hunk orelse {
                         continue;
                     };
+                    if (hunk.parts.items.len == 0) continue;
 
                     const last_line = hunk.parts.items[0].lines.items.len -| 1;
 
@@ -275,22 +284,24 @@ pub const PatchFile = struct {
             file_line_count = count;
 
             // Adjust to account for the changes
+            var signed_count: i64 = @intCast(count);
             for (patch.hunks.items) |*hunk| {
-                count = @intCast(@as(i64, @intCast(count)) + @as(i64, @intCast(hunk.header.patched.len)) - @as(i64, @intCast(hunk.header.original.len)));
+                signed_count += @as(i64, @intCast(hunk.header.patched.len)) - @as(i64, @intCast(hunk.header.original.len));
                 for (hunk.parts.items) |*part_| {
                     const part: *PatchMutationPart = part_;
                     switch (part.type) {
                         .deletion => {
                             // deleting the no newline pragma so we are actually adding a line
-                            count += if (part.no_newline_at_end_of_file) 1 else 0;
+                            signed_count += if (part.no_newline_at_end_of_file) 1 else 0;
                         },
                         .insertion => {
-                            count -= if (part.no_newline_at_end_of_file) 1 else 0;
+                            signed_count -= if (part.no_newline_at_end_of_file) 1 else 0;
                         },
                         .context => {},
                     }
                 }
             }
+            count = if (signed_count > 0) @intCast(signed_count) else 0;
 
             break :brk count;
         };
@@ -308,7 +319,7 @@ pub const PatchFile = struct {
         }
 
         for (patch.hunks.items) |*hunk| {
-            var line_cursor = hunk.header.patched.start - 1;
+            var line_cursor = hunk.header.patched.start -| 1;
 
             // Validate hunk start position is within bounds
             if (line_cursor > lines.items.len) {

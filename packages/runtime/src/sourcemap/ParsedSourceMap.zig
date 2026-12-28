@@ -81,6 +81,7 @@ pub const SourceContentPtr = packed struct(u64) {
     }
 
     pub fn provider(sc: SourceContentPtr) ?AnySourceProvider {
+        if (sc.data == 0) return null;
         switch (sc.kind) {
             .zig => return .{ .zig = @ptrFromInt(sc.data) },
             .bake => return .{ .bake = @ptrFromInt(sc.data) },

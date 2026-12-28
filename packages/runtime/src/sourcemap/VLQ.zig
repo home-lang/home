@@ -117,17 +117,18 @@ pub fn decode(encoded: []const u8, start: usize) VLQResult {
     var shift: u8 = 0;
     var vlq: u32 = 0;
 
-    // hint to the compiler what the maximum value is
-    const encoded_ = encoded[start..][0..@min(encoded.len - start, comptime (vlq_max_in_bytes + 1))];
+    // Cap at vlq_max_in_bytes (7) so shift stays in 0..=30 and never wraps u5.
+    const encoded_ = encoded[start..][0..@min(encoded.len - start, vlq_max_in_bytes)];
 
-    // Bound the loop by the slice, not by the cap: a mapping that ends mid-VLQ
-    // leaves fewer than `vlq_max_in_bytes + 1` bytes, and a fixed trip count
-    // reads past the end of the input.
     for (0..encoded_.len) |i| {
-        const index = @as(u32, base64_lut[@as(u7, @truncate(encoded_[i]))]);
+        const byte = encoded_[i];
+        if (byte >= 128) return .{ .start = start, .value = 0 };
+        const index = @as(u32, base64_lut[byte]);
+        if (index == std.math.maxInt(u7)) return .{ .start = start, .value = 0 };
+        if (shift == 30 and (index & 0x3C) != 0) return .{ .start = start, .value = 0 };
 
         // decode a byte
-        vlq |= (index & 31) << @as(u5, @truncate(shift));
+        vlq |= (index & 31) << @as(u5, @intCast(shift));
         shift += 5;
 
         // Stop if there's no continuation bit
@@ -154,17 +155,21 @@ pub fn decodeAssumeValid(encoded: []const u8, start: usize) VLQResult {
     var shift: u8 = 0;
     var vlq: u32 = 0;
 
-    // hint to the compiler what the maximum value is
-    const encoded_ = encoded[start..][0..@min(encoded.len - start, comptime (vlq_max_in_bytes + 1))];
+    // Cap at vlq_max_in_bytes (7) so shift stays in 0..=30 and never wraps u5.
+    const encoded_ = encoded[start..][0..@min(encoded.len - start, vlq_max_in_bytes)];
 
     // Same slice-bounded loop as `decode` above.
     for (0..encoded_.len) |i| {
-        home_rt.assert(encoded_[i] < std.math.maxInt(u7)); // invalid base64 character
-        const index = @as(u32, base64_lut[@as(u7, @truncate(encoded_[i]))]);
+        const byte = encoded_[i];
+        home_rt.assert(byte < 128); // invalid base64 character
+        if (byte >= 128) return .{ .start = start, .value = 0 };
+        const index = @as(u32, base64_lut[byte]);
         home_rt.assert(index != std.math.maxInt(u7)); // invalid base64 character
+        if (index == std.math.maxInt(u7)) return .{ .start = start, .value = 0 };
+        if (shift == 30 and (index & 0x3C) != 0) return .{ .start = start, .value = 0 };
 
         // decode a byte
-        vlq |= (index & 31) << @as(u5, @truncate(shift));
+        vlq |= (index & 31) << @as(u5, @intCast(shift));
         shift += 5;
 
         // Stop if there's no continuation bit

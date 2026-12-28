@@ -305,22 +305,40 @@ const unicode_punctuation_ranges = &[_][2]u21{
 pub fn parseEntityCodepoint(entity_text: []const u8) ?u21 {
     if (entity_text.len < 4 or entity_text[0] != '&' or entity_text[1] != '#') return null;
     var cp: u32 = 0;
+    var has_digits = false;
+    var saw_semicolon = false;
     if (entity_text[2] == 'x' or entity_text[2] == 'X') {
         for (entity_text[3..]) |ec| {
-            if (ec == ';') break;
-            cp = cp *% 16 +% switch (ec) {
+            if (ec == ';') {
+                saw_semicolon = true;
+                break;
+            }
+            const digit: u32 = switch (ec) {
                 '0'...'9' => ec - '0',
                 'a'...'f' => ec - 'a' + 10,
                 'A'...'F' => ec - 'A' + 10,
-                else => 0,
+                else => return null,
             };
+            has_digits = true;
+            if (cp < 0x110000) {
+                cp = @min(cp * 16 + digit, 0x110000);
+            }
         }
     } else {
         for (entity_text[2..]) |ec| {
-            if (ec == ';') break;
-            cp = cp *% 10 +% (ec - '0');
+            if (ec == ';') {
+                saw_semicolon = true;
+                break;
+            }
+            if (ec < '0' or ec > '9') return null;
+            const digit: u32 = ec - '0';
+            has_digits = true;
+            if (cp < 0x110000) {
+                cp = @min(cp * 10 + digit, 0x110000);
+            }
         }
     }
+    if (!has_digits or !saw_semicolon) return null;
     if (cp == 0 or cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF)) cp = 0xFFFD;
     return @intCast(cp);
 }

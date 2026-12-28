@@ -49,12 +49,12 @@ pub const List = struct {
         list: *const List,
         buffer: []const u8,
         pub fn format(formatter: @This(), writer: *std.Io.Writer) !void {
-            const this = formatter.list;
-
-            if (this.next) |ptr| {
-                try writer.print("{f} || {f}", .{ this.head.fmt(formatter.buffer), ptr.fmt(formatter.buffer) });
-            } else {
-                try writer.print("{f}", .{this.head.fmt(formatter.buffer)});
+            var cur: ?*const List = formatter.list;
+            var first = true;
+            while (cur) |node| : (cur = node.next) {
+                if (!first) try writer.writeAll(" || ");
+                first = false;
+                try writer.print("{f}", .{node.head.fmt(formatter.buffer)});
             }
         }
     };
