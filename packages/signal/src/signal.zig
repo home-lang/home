@@ -124,36 +124,58 @@ pub fn raise(sig: Signal) !void {
     }
 }
 
-/// Set a signal handler (Unix-only)
+fn toPosixSig(sig: Signal) std.posix.SIG {
+    const Tag = @typeInfo(std.posix.SIG).@"enum".tag_type;
+    return @enumFromInt(@as(Tag, @intCast(sig.toInt())));
+}
+
+fn validateCatchableSignal(sig: Signal) !usize {
+    if (sig == .SIGKILL or sig == .SIGSTOP) {
+        return error.InvalidSignal;
+    }
+    const sig_num = sig.toInt();
+    if (sig_num <= 0 or sig_num >= handlers.len) {
+        return error.InvalidSignal;
+    }
+    return @intCast(sig_num);
+}
+
+fn posixSignalTrampoline(s: std.posix.SIG) callconv(.c) void {
+    const sig_num: i32 = @intCast(@intFromEnum(s));
+    if (sig_num <= 0 or sig_num >= handlers.len) return;
+    const sig_enum = Signal.fromInt(sig_num) orelse return;
+    if (handlers[@intCast(sig_num)].load(.acquire)) |h| {
+        h(sig_enum);
+    }
+}
+
+/// Set a signal handler (Unix-only, uses POSIX sigaction with SA_RESTART)
 pub fn setHandler(sig: Signal, handler: Handler) !void {
     if (builtin.os.tag == .windows) {
         return error.OperationNotSupported;
     }
 
-    const sig_num = sig.toInt();
-    if (sig_num <= 0 or sig_num >= handlers.len) {
+    const idx = try validateCatchableSignal(sig);
+
+    // Store the handler atomically BEFORE installing the OS signal handler;
+    // restore previous entry if sigaction fails.
+    const prev = handlers[idx].swap(handler, .acq_rel);
+
+    const act = std.posix.Sigaction{
+        .handler = .{ .handler = posixSignalTrampoline },
+        .mask = std.posix.sigemptyset(),
+        .flags = std.posix.SA.RESTART,
+    };
+    var old_act: std.posix.Sigaction = undefined;
+
+    const rc = std.posix.system.sigaction(toPosixSig(sig), &act, &old_act);
+    if (std.posix.errno(rc) != .SUCCESS) {
+        handlers[idx].store(prev, .release);
         return error.InvalidSignal;
     }
 
-    // Store the handler atomically BEFORE installing the OS signal handler
-    handlers[@intCast(sig_num)].store(handler, .release);
-
-    const c = struct {
-        extern "c" fn signal(c_int, ?*const anyopaque) ?*const anyopaque;
-    };
-
-    const wrapper = struct {
-        fn handleSignal(s: c_int) callconv(.c) void {
-            if (s <= 0 or s >= handlers.len) return;
-            const sig_enum = Signal.fromInt(s) orelse return;
-            if (handlers[@intCast(s)].load(.acquire)) |h| {
-                h(sig_enum);
-            }
-        }
-    }.handleSignal;
-
-    const old_handler = c.signal(@intCast(sig_num), @ptrCast(&wrapper));
-    original_handlers[@intCast(sig_num)].store(old_handler, .release);
+    const old_ptr: ?*const anyopaque = if (old_act.handler.handler) |h| @ptrCast(h) else null;
+    original_handlers[idx].store(old_ptr, .release);
 }
 
 /// Reset signal to default handler
@@ -162,19 +184,20 @@ pub fn resetHandler(sig: Signal) !void {
         return error.OperationNotSupported;
     }
 
-    const sig_num = sig.toInt();
-    if (sig_num <= 0 or sig_num >= handlers.len) {
+    const idx = try validateCatchableSignal(sig);
+
+    const act = std.posix.Sigaction{
+        .handler = .{ .handler = std.posix.SIG.DFL },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+
+    const rc = std.posix.system.sigaction(toPosixSig(sig), &act, null);
+    if (std.posix.errno(rc) != .SUCCESS) {
         return error.InvalidSignal;
     }
 
-    const c = struct {
-        extern "c" fn signal(c_int, ?*const anyopaque) ?*const anyopaque;
-        const SIG_DFL: ?*const anyopaque = null;
-    };
-
-    // Restore OS default first, then clear stored handler atomically
-    _ = c.signal(@intCast(sig_num), c.SIG_DFL);
-    handlers[@intCast(sig_num)].store(null, .release);
+    handlers[idx].store(null, .release);
 }
 
 /// Ignore a signal
@@ -183,63 +206,64 @@ pub fn ignore(sig: Signal) !void {
         return error.OperationNotSupported;
     }
 
-    const sig_num = sig.toInt();
-    if (sig_num <= 0 or sig_num >= handlers.len) {
+    const idx = try validateCatchableSignal(sig);
+
+    const act = std.posix.Sigaction{
+        .handler = .{ .handler = std.posix.SIG.IGN },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+
+    const rc = std.posix.system.sigaction(toPosixSig(sig), &act, null);
+    if (std.posix.errno(rc) != .SUCCESS) {
         return error.InvalidSignal;
     }
 
-    const c = struct {
-        extern "c" fn signal(c_int, ?*const anyopaque) ?*const anyopaque;
-        const SIG_IGN: *const anyopaque = @ptrFromInt(1);
-    };
-
-    _ = c.signal(@intCast(sig_num), c.SIG_IGN);
+    // Clear stale handler pointer so ignore() leaves no dangling callback
+    handlers[idx].store(null, .release);
 }
 
-/// Block a signal (add to signal mask)
+/// Block a signal (add to current thread's signal mask via pthread_sigmask)
 pub fn block(sig: Signal) !void {
     if (builtin.os.tag == .windows) {
         return error.OperationNotSupported;
     }
 
-    const c = struct {
-        extern "c" fn sigprocmask(c_int, ?*const anyopaque, ?*anyopaque) c_int;
-        extern "c" fn sigemptyset(*anyopaque) c_int;
-        extern "c" fn sigaddset(*anyopaque, c_int) c_int;
-        // Darwin/BSD: SIG_BLOCK = 1, SIG_UNBLOCK = 2; Linux: SIG_BLOCK = 0, SIG_UNBLOCK = 1
-        const SIG_BLOCK: c_int = if (is_darwin) 1 else 0;
-    };
+    _ = try validateCatchableSignal(sig);
 
-    var set: std.c.sigset_t = undefined;
-    _ = c.sigemptyset(&set);
-    _ = c.sigaddset(&set, @intCast(sig.toInt()));
+    var set = std.posix.sigemptyset();
+    std.posix.sigaddset(&set, toPosixSig(sig));
 
-    const result = c.sigprocmask(c.SIG_BLOCK, &set, null);
-    if (result != 0) {
-        return error.BlockFailed;
+    if (builtin.link_libc) {
+        var old_set: std.c.sigset_t = undefined;
+        const result = std.c.pthread_sigmask(@intCast(std.posix.SIG.BLOCK), &set, &old_set);
+        if (result != 0) {
+            return error.BlockFailed;
+        }
+    } else {
+        std.posix.sigprocmask(std.posix.SIG.BLOCK, &set, null);
     }
 }
 
-/// Unblock a signal (remove from signal mask)
+/// Unblock a signal (remove from current thread's signal mask via pthread_sigmask)
 pub fn unblock(sig: Signal) !void {
     if (builtin.os.tag == .windows) {
         return error.OperationNotSupported;
     }
 
-    const c = struct {
-        extern "c" fn sigprocmask(c_int, ?*const anyopaque, ?*anyopaque) c_int;
-        extern "c" fn sigemptyset(*anyopaque) c_int;
-        extern "c" fn sigaddset(*anyopaque, c_int) c_int;
-        const SIG_UNBLOCK: c_int = if (is_darwin) 2 else 1;
-    };
+    _ = try validateCatchableSignal(sig);
 
-    var set: std.c.sigset_t = undefined;
-    _ = c.sigemptyset(&set);
-    _ = c.sigaddset(&set, @intCast(sig.toInt()));
+    var set = std.posix.sigemptyset();
+    std.posix.sigaddset(&set, toPosixSig(sig));
 
-    const result = c.sigprocmask(c.SIG_UNBLOCK, &set, null);
-    if (result != 0) {
-        return error.UnblockFailed;
+    if (builtin.link_libc) {
+        var old_set: std.c.sigset_t = undefined;
+        const result = std.c.pthread_sigmask(@intCast(std.posix.SIG.UNBLOCK), &set, &old_set);
+        if (result != 0) {
+            return error.UnblockFailed;
+        }
+    } else {
+        std.posix.sigprocmask(std.posix.SIG.UNBLOCK, &set, null);
     }
 }
 

@@ -10,7 +10,8 @@ pub const RwLock = struct {
     waiting_writers: std.atomic.Value(u32),
 
     const writer_bit: u32 = 1 << 31;
-    const reader_mask: u32 = writer_bit - 1;
+    const writer_waiting_bit: u32 = 1 << 30;
+    const reader_mask: u32 = writer_waiting_bit - 1;
 
     pub fn init() ThreadError!RwLock {
         return RwLock{
@@ -29,7 +30,9 @@ pub const RwLock = struct {
     pub fn lockRead(self: *RwLock) ThreadError!void {
         var state = self.state.load(.acquire);
         while (true) {
-            if (state & writer_bit != 0 or self.waiting_writers.load(.acquire) != 0) {
+            // Check writer_bit and writer_waiting_bit inside `state` itself so
+            // Futex.waitForever never sleeps on `state == 0` (no ABA lost wakeup).
+            if (state & (writer_bit | writer_waiting_bit) != 0) {
                 Futex.waitForever(&self.state, state);
                 state = self.state.load(.acquire);
                 continue;
@@ -49,15 +52,31 @@ pub const RwLock = struct {
             waiting = self.waiting_writers.cmpxchgWeak(waiting, waiting + 1, .acq_rel, .monotonic) orelse break;
         }
 
+        // Advertise writer presence in `state` before blocking.
         var state = self.state.load(.acquire);
         while (true) {
-            if (state == 0) {
-                state = self.state.cmpxchgWeak(0, writer_bit, .acquire, .monotonic) orelse {
-                    _ = self.waiting_writers.fetchSub(1, .release);
+            if (state & (writer_bit | reader_mask) == 0) {
+                // Lock is free: claim writer_bit and keep writer_waiting_bit only
+                // if other writers remain queued after us.
+                const prev_waiting = self.waiting_writers.load(.acquire);
+                const next_state = writer_bit | (if (prev_waiting > 1) writer_waiting_bit else 0);
+                state = self.state.cmpxchgWeak(state, next_state, .acquire, .monotonic) orelse {
+                    const rem = self.waiting_writers.fetchSub(1, .acq_rel) - 1;
+                    if (rem == 0) {
+                        _ = self.state.fetchAnd(~writer_waiting_bit, .release);
+                    }
                     return;
                 };
                 continue;
             }
+
+            // Ensure writer_waiting_bit is set in `state` before sleeping so
+            // unlockRead/unlockWrite always wake us and readers observe it atomically.
+            if (state & writer_waiting_bit == 0) {
+                state = self.state.cmpxchgWeak(state, state | writer_waiting_bit, .acq_rel, .monotonic) orelse (state | writer_waiting_bit);
+                continue;
+            }
+
             Futex.waitForever(&self.state, state);
             state = self.state.load(.acquire);
         }
@@ -69,7 +88,7 @@ pub const RwLock = struct {
             if (state & writer_bit != 0 or state & reader_mask == 0) return ThreadError.RwLockUnlockFailed;
             const next = state - 1;
             state = self.state.cmpxchgWeak(state, next, .release, .monotonic) orelse {
-                if (next == 0 and self.waiting_writers.load(.acquire) != 0) {
+                if ((next & reader_mask) == 0 and (next & writer_waiting_bit) != 0) {
                     Futex.wake(&self.state, std.math.maxInt(u32));
                 }
                 return;
@@ -78,10 +97,15 @@ pub const RwLock = struct {
     }
 
     pub fn unlockWrite(self: *RwLock) ThreadError!void {
-        if (self.state.cmpxchgStrong(writer_bit, 0, .release, .monotonic) != null) {
-            return ThreadError.RwLockUnlockFailed;
+        var state = self.state.load(.monotonic);
+        while (true) {
+            if (state & writer_bit == 0) return ThreadError.RwLockUnlockFailed;
+            const keep_waiting: u32 = if (self.waiting_writers.load(.acquire) > 0) writer_waiting_bit else 0;
+            state = self.state.cmpxchgWeak(state, keep_waiting, .release, .monotonic) orelse {
+                Futex.wake(&self.state, std.math.maxInt(u32));
+                return;
+            };
         }
-        Futex.wake(&self.state, std.math.maxInt(u32));
     }
 };
 
