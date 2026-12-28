@@ -43298,8 +43298,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       let capturedSites = null;
       const savedPrepare = Error.prepareStackTrace;
+      const hadOwnLimit = Object.prototype.hasOwnProperty.call(Error, 'stackTraceLimit');
+      const savedLimit = Error.stackTraceLimit;
       let fallbackRaw = '';
       try {
+        Error.stackTraceLimit = Infinity;
         Error.prepareStackTrace = (_err, sites) => {
           capturedSites = Array.isArray(sites) ? sites.slice() : null;
           return '';
@@ -43308,6 +43311,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         fallbackRaw = typeof holder.stack === 'string' ? holder.stack : '';
       } finally {
         Error.prepareStackTrace = savedPrepare;
+        if (hadOwnLimit) Error.stackTraceLimit = savedLimit;
+        else delete Error.stackTraceLimit;
       }
       if (capturedSites) {
         let startIdx = 0;

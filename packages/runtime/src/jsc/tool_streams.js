@@ -444,6 +444,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     }
     finally {
       state.inRead = false;
+      state.sync = false;
     }
   }
   function rqLen(state) {
@@ -563,7 +564,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     }
     const SD = isTestMode ? globalThis.__home_string_decoder : null;
     readers.set(this, {
-      queue: [], qHead: 0, length: 0, objectMode, highWaterMark: watermark(options, 'readable', objectMode, this instanceof Duplex), flowing: null, pausedExplicit: false, eof: false, endEmitted: false, reading: false, inRead: false, readingMore: false, needReadable: false, emittedReadable: false, pushedCount: 0, awaitDrain: new Set(), scheduled: false, notified: false, demand: false, didRead: false, readableEnabled: options.readable !== false, allowHalfOpen: options.allowHalfOpen !== false, encoding: initEnc, defaultEncoding: defaultEnc, decoder: (initEnc && typeof SD === 'function') ? new SD(initEnc) : null
+      queue: [], qHead: 0, length: 0, objectMode, highWaterMark: watermark(options, 'readable', objectMode, this instanceof Duplex), flowing: null, pausedExplicit: false, eof: false, endEmitted: false, reading: false, inRead: false, sync: true, readingMore: false, needReadable: false, emittedReadable: false, pushedCount: 0, awaitDrain: new Set(), scheduled: false, notified: false, demand: false, didRead: false, readableEnabled: options.readable !== false, allowHalfOpen: options.allowHalfOpen !== false, encoding: initEnc, defaultEncoding: defaultEnc, decoder: (initEnc && typeof SD === 'function') ? new SD(initEnc) : null
     });
     if (typeof options.read === 'function')
       this._read = options.read;
@@ -730,7 +731,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
           state.length += rem.length;
         }
       }
-      const shouldEmitSyncReadable = isTestMode && !state.inRead && state.length > 0 && state.needReadable && this.listenerCount('readable') > 0;
+      const shouldEmitSyncReadable = isTestMode && !state.inRead && state.length > 0 && (state.needReadable || (!state.sync && state.notified && !state.flowing)) && this.listenerCount('readable') > 0;
       state.eof = true;
       state.needReadable = false;
       if (shouldEmitSyncReadable) {
@@ -1103,6 +1104,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         get endEmitted() { return r.endEmitted; },
         get reading() { return r.reading; },
         get readingMore() { return Boolean(r.readingMore); },
+        get sync() { return Boolean(r.sync); },
         get emittedReadable() { return r.emittedReadable; },
         get flowing() { return r.flowing; },
         get encoding() { return r.encoding; },
@@ -1757,6 +1759,8 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     const customFinal = options.final;
     const duplexOpts = isTestMode ? options : Object.assign({}, options, { final: undefined });
     Duplex.call(this, duplexOpts);
+    const trReader = readers.get(this);
+    if (trReader) trReader.sync = false;
     transforms.set(this, {
       pending: null,
       customFinal: isTestMode ? customFinal : null,
