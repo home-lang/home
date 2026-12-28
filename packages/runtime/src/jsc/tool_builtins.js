@@ -542,7 +542,8 @@
     return flag;
   }
   fs.openSync = function(path, flag, mode) {
-    return fsOperation('open', path, fileFlag(flag, 'r'), false, creationMode(mode, 0o666)).fd;
+    const resolvedFlag = (typeof flag === 'number' && Number.isFinite(flag) && flag >= 0) ? Math.trunc(flag) : fileFlag(flag, 'r');
+    return fsOperation('open', path, resolvedFlag, false, creationMode(mode, 0o666)).fd;
   };
   fs.closeSync = function(fd) {
     fdOperation('close', fd);

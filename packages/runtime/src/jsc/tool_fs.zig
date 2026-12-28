@@ -653,9 +653,20 @@ fn operation(
         const host = active orelse return failure(c, object, error.Unsupported);
         if (host.ctx != c or count < 3) return failure(c, object, error.Unsupported);
         const opening = std.mem.eql(u8, op, "open");
-        const flag = string(c, if (opening) args[2] else if (count > 3) args[3] else null, allocator) orelse return failure(c, object, error.OutOfMemory);
-        defer allocator.free(flag);
-        const flags = openFlags(flag) catch |err| return failure(c, object, err);
+        const flags: std.c.O = if (opening and api.JSValueIsNumber(c, args[2])) blk: {
+            const num = api.JSValueToNumber(c, args[2], exception);
+            if (!std.math.isFinite(num) or num < 0 or num > @as(f64, @floatFromInt(std.math.maxInt(u32)))) {
+                return failure(c, object, error.Unsupported);
+            }
+            const raw_u32: u32 = @intFromFloat(@trunc(num));
+            var parsed: std.c.O = @bitCast(raw_u32);
+            parsed.CLOEXEC = true;
+            break :blk parsed;
+        } else blk: {
+            const flag = string(c, if (opening) args[2] else if (count > 3) args[3] else null, allocator) orelse return failure(c, object, error.OutOfMemory);
+            defer allocator.free(flag);
+            break :blk openFlags(flag) catch |err| return failure(c, object, err);
+        };
         const terminated = bun.dupeZ(allocator, u8, path) catch return failure(c, object, error.OutOfMemory);
         defer allocator.free(terminated);
         // Copy data before opening/truncating: invalid views must not cause a

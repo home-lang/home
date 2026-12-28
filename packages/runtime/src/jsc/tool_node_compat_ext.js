@@ -4360,7 +4360,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (typeof fs.openSync === 'function') {
       const origOpenSync = fs.openSync;
       fs.openSync = preserveProps(function openSync(p, flags, mode) {
-        return origOpenSync.call(this, toPath(p), numericFlagToString(flags), mode);
+        const effFlags = (typeof flags === 'number' && Number.isFinite(flags) && flags >= 0)
+          ? Math.trunc(flags)
+          : numericFlagToString(flags);
+        return origOpenSync.call(this, toPath(p), effFlags, mode);
       }, origOpenSync);
     }
 
