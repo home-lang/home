@@ -3072,6 +3072,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           msg = buildDeepDiff(options.actual, options.expected, 'strictly deep-equal');
         } else if (options.operator === 'deepEqual') {
           msg = buildDeepDiff(options.actual, options.expected, 'loosely deep-equal');
+        } else if (options.operator === '==' || options.operator === '!=' || options.operator === '===' || options.operator === '!==') {
+          msg = `${safeStr(options.actual)} ${options.operator} ${safeStr(options.expected)}`;
         } else {
           msg = `Expected values to be ${options.operator || 'equal'}:\n${safeStr(options.actual)} ${options.operator || '!=='} ${safeStr(options.expected)}`;
         }

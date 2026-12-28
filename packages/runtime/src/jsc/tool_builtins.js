@@ -1981,7 +1981,11 @@
       const generated = !options.message;
       // Preserve failing values without inspecting user objects or running
       // their conversion hooks. Node source excerpts/diffs are not available.
-      const message = options.message !== undefined ? options.message : `Assertion failed (${options.operator || 'assert'})`;
+      const message = options.message !== undefined
+        ? options.message
+        : (assertCompatMode && (options.operator === '==' || options.operator === '!=' || options.operator === '===' || options.operator === '!==') && (options.actual === null || typeof options.actual !== 'object') && (options.expected === null || typeof options.expected !== 'object')
+          ? `${String(options.actual)} ${options.operator} ${String(options.expected)}`
+          : `Assertion failed (${options.operator || 'assert'})`);
       super(message);
       this.name = 'AssertionError';
       this.code = 'ERR_ASSERTION';
