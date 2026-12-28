@@ -3499,6 +3499,13 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           err.code = String(code);
           return err;
         },
+        setSession(session) {
+          if (typeof netSock.setSession === 'function') netSock.setSession(session);
+          else netSock._session = session;
+        },
+        getSession() {
+          return typeof netSock.getSession === 'function' ? netSock.getSession() : (netSock._session || null);
+        },
         write(chunk, offset, length) {
           let buf = toBytes(chunk);
           if (typeof offset === 'number') {

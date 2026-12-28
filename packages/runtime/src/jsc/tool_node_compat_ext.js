@@ -4108,7 +4108,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (signal && signal.aborted) throw makeFsAbortError(signal);
           return data;
         }
-        data = await origPReadFile.call(this, pathStr, rest);
+        try {
+          data = await origPReadFile.call(this, pathStr, rest);
+        } catch (err) {
+          if (err && typeof err === 'object' && err.code === 'ENOENT' && (err.syscall === 'stat' || (typeof err.message === 'string' && err.message.includes(', stat ')))) {
+            err.syscall = 'open';
+            if (typeof err.message === 'string') err.message = err.message.replace(', stat ', ', open ');
+          }
+          throw err;
+        }
         if (signal && signal.aborted) throw makeFsAbortError(signal);
         if (enc && !isUtf8Enc(enc) && enc !== 'buffer') return Buffer.from(data).toString(enc);
         return data;
@@ -29216,6 +29224,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
     const pendingTlsNoPeerWaiters = new Set();
     const tlsWrappedServerPorts = new Set();
+    class JSStreamSocket {
+      constructor(stream) {
+        this.stream = stream;
+      }
+    }
     class TLSSocket extends (netBase.Socket || EventEmitter) {
       constructor(socket, opts = {}) {
         const hasSocket = socket !== undefined && socket !== null;
@@ -29230,6 +29243,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.allowHalfOpen = allowHalfOpen;
         if (opts.SNICallback !== undefined && typeof opts.SNICallback !== 'function') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.SNICallback" property must be of type function.${tlsRecv(opts.SNICallback)}`, TypeError);
+        }
+        if (hasSocket && (!this._handle || !this._handle._parentWrap)) {
+          this._handle = { handshakes: 0, _parentWrap: new JSStreamSocket(socket) };
         }
         this.encrypted = true;
         this.authorized = opts.rejectUnauthorized === false ? false : Boolean(opts.authorized !== false);
