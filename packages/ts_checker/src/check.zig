@@ -7518,6 +7518,8 @@ pub const Checker = struct {
             s.deinit(self.gpa);
         }
         self.narrow_scopes.deinit(self.gpa);
+        var identifier_writes = self.identifier_writes.valueIterator();
+        while (identifier_writes.next()) |writes| writes.targets.deinit(self.gpa);
         self.identifier_writes.deinit(self.gpa);
         self.clearFunctionLocalNames();
         self.function_local_names.deinit(self.gpa);
@@ -12667,7 +12669,12 @@ pub const Checker = struct {
                 try self.reportStaticTruthiness(i.cond);
                 try self.pushNarrowScope();
                 try self.applyTypeGuard(i.cond, true);
+                var then_flow = try self.beginMemberBranchFlow();
+                defer then_flow.deinit(self.gpa);
                 try self.checkStatement(i.then_branch);
+                try self.endMemberBranchFlow(&then_flow, i.then_branch);
+                var else_flow: MemberBranchFlow = .{};
+                defer else_flow.deinit(self.gpa);
                 if (static_cond == .true and !self.statementDefinitelyExits(i.then_branch)) {
                     reachable_flow = try self.snapshotCurrentNarrowScope();
                 }
@@ -12675,13 +12682,16 @@ pub const Checker = struct {
                 if (i.else_branch != hir_mod.none_node_id) {
                     try self.pushNarrowScope();
                     try self.applyTypeGuard(i.cond, false);
+                    else_flow = try self.beginMemberBranchFlow();
                     try self.checkStatement(i.else_branch);
+                    try self.endMemberBranchFlow(&else_flow, i.else_branch);
                     if (static_cond == .false and !self.statementDefinitelyExits(i.else_branch)) {
                         reachable_flow = try self.snapshotCurrentNarrowScope();
                     }
                     self.popNarrowScope();
                     if (static_cond == .unknown) {
                         try self.applyConditionalIdentifierAssignmentFlow(node, &incoming_assignments);
+                        try self.joinMemberBranchFlows(&then_flow, &else_flow);
                     } else {
                         try self.applyFlowNarrowSnapshot(&reachable_flow);
                     }
@@ -12693,6 +12703,12 @@ pub const Checker = struct {
                     try self.applyNegatedInstanceofAssignmentFlow(i.cond, i.then_branch);
                     try self.applyInstanceofFallthroughJoin(i.cond);
                     try self.applyConditionalIdentifierAssignmentFlow(node, &incoming_assignments);
+                    if (then_flow.changed.count() != 0) {
+                        var skipped = try self.snapshotGuardBranch(i.cond, false, null);
+                        defer skipped.deinit(self.gpa);
+                        std.mem.swap(@TypeOf(skipped.members), &else_flow.end, &skipped.members);
+                        try self.joinMemberBranchFlows(&then_flow, &else_flow);
+                    }
                 }
             },
             .while_stmt, .do_while_stmt, .for_stmt, .for_in_stmt, .for_of_stmt => try self.checkLoopStatementWithJoin(node),
@@ -104042,6 +104058,8 @@ pub const Checker = struct {
         /// Some occurrence of the name reads it: anything but a plain `=`
         /// target, a declaration's name or a parameter's name (#1041).
         read: bool = false,
+        /// The identifiers written.
+        targets: std.ArrayListUnmanaged(NodeId) = .empty,
     };
 
     /// The block a plain `name = value;` statement sits in, or null. The
@@ -104088,15 +104106,73 @@ pub const Checker = struct {
         return false;
     }
 
-    fn noteIdentifierWrite(self: *Checker, name: hir_mod.StringId, modeled: bool) CheckError!void {
-        return self.noteIdentifierWriteKind(name, modeled, false);
-    }
-
-    fn noteIdentifierWriteKind(self: *Checker, name: hir_mod.StringId, modeled: bool, compound: bool) CheckError!void {
-        const gop = try self.identifier_writes.getOrPut(self.gpa, name);
+    fn noteIdentifierWrite(self: *Checker, target: NodeId, modeled: bool, compound: bool) CheckError!void {
+        const gop = try self.identifier_writes.getOrPut(self.gpa, hir_mod.identifierOf(self.hir, target).name);
         if (!gop.found_existing) gop.value_ptr.* = .{ .unmodeled = false };
         if (!modeled) gop.value_ptr.unmodeled = true;
         if (compound) gop.value_ptr.compound = true;
+        try gop.value_ptr.targets.append(self.gpa, target);
+    }
+
+    /// Whether the variable or parameter that `node` names is written after
+    /// its declaration. tsc narrows `m[i]` only while `i` is never assigned.
+    fn identifierBindingIsReassigned(self: *Checker, node: NodeId) CheckError!bool {
+        const writes = (try self.identifierWriteSummary()).get(hir_mod.identifierOf(self.hir, node).name) orelse return false;
+        const scope = self.identifierBindingScope(node) orelse return false;
+        const span = self.hir.spanOf(scope);
+        for (writes.targets.items) |target| {
+            const target_span = self.hir.spanOf(target);
+            if (target_span.start < span.start or target_span.end > span.end) continue;
+            if (self.identifierBindingScope(target) == scope) return true;
+        }
+        return false;
+    }
+
+    /// The nearest function, block or loop that declares the name of `node`
+    /// as a plain variable or parameter, or null.
+    fn identifierBindingScope(self: *Checker, node: NodeId) ?NodeId {
+        const name = hir_mod.identifierOf(self.hir, node).name;
+        var cur = self.hir.parentOf(node);
+        while (cur != hir_mod.none_node_id) : (cur = self.hir.parentOf(cur)) {
+            const declares = switch (self.hir.kindOf(cur)) {
+                .fn_decl, .fn_expr, .arrow_fn => for (hir_mod.fnParams(self.hir, cur)) |param| {
+                    if (self.hir.kindOf(param) != .parameter) continue;
+                    if (self.nodeIsIdentifierNamed(hir_mod.parameterOf(self.hir, param).name, name)) break true;
+                } else false,
+                .block_stmt => self.statementsDeclareVariable(hir_mod.blockStmts(self.hir, cur), name),
+                .namespace_decl => self.statementsDeclareVariable(hir_mod.namespaceBody(self.hir, cur), name),
+                .for_stmt => blk: {
+                    // Several loop variables are wrapped in a block.
+                    const head = hir_mod.forStmtOf(self.hir, cur).init;
+                    if (head != hir_mod.none_node_id and self.hir.kindOf(head) == .block_stmt)
+                        break :blk self.statementsDeclareVariable(hir_mod.blockStmts(self.hir, head), name);
+                    break :blk self.statementDeclaresVariable(head, name);
+                },
+                .for_in_stmt, .for_of_stmt => self.statementDeclaresVariable(hir_mod.forInOf(self.hir, cur).target, name),
+                else => false,
+            };
+            if (declares) return cur;
+        }
+        return null;
+    }
+
+    fn statementsDeclareVariable(self: *Checker, statements: []const NodeId, name: hir_mod.StringId) bool {
+        for (statements) |statement| if (self.statementDeclaresVariable(statement, name)) return true;
+        return false;
+    }
+
+    fn statementDeclaresVariable(self: *Checker, statement: NodeId, name: hir_mod.StringId) bool {
+        if (statement == hir_mod.none_node_id) return false;
+        const declaration = self.unwrapExportDecl(statement);
+        return switch (self.hir.kindOf(declaration)) {
+            .var_decl, .let_decl, .const_decl => self.nodeIsIdentifierNamed(hir_mod.varDeclOf(self.hir, declaration).name, name),
+            else => false,
+        };
+    }
+
+    fn nodeIsIdentifierNamed(self: *Checker, node: NodeId, name: hir_mod.StringId) bool {
+        return node != hir_mod.none_node_id and self.hir.kindOf(node) == .identifier and
+            hir_mod.identifierOf(self.hir, node).name == name;
     }
 
     /// Whether some write to `name` is a compound assignment or an update.
@@ -104135,7 +104211,7 @@ pub const Checker = struct {
                 .identifier => {
                     // Plain, compound and logical assignments, updates and
                     // loop targets are all joined (#1023, #1028).
-                    try self.noteIdentifierWriteKind(hir_mod.identifierOf(self.hir, target).name, true, compound);
+                    try self.noteIdentifierWrite(target, true, compound);
                 },
                 .array_literal, .object_literal, .array_pattern, .object_pattern => try pattern_spans.append(self.gpa, self.hir.spanOf(target)),
                 else => {},
@@ -104149,7 +104225,7 @@ pub const Checker = struct {
                 const span = self.hir.spanOf(node);
                 for (pattern_spans.items) |pattern| {
                     if (span.start >= pattern.start and span.end <= pattern.end) {
-                        try self.noteIdentifierWrite(hir_mod.identifierOf(self.hir, node).name, false);
+                        try self.noteIdentifierWrite(node, false, false);
                         break;
                     }
                 }
@@ -154699,6 +154775,70 @@ pub const Checker = struct {
         return std.mem.eql(u8, self.string_interner.get(id.name), "undefined");
     }
 
+    /// The member narrows of one branch of an `if`: those at its end, and
+    /// which of them the branch itself changed.
+    const MemberBranchFlow = struct {
+        start: std.AutoHashMapUnmanaged(MemberKey, TypeId) = .empty,
+        end: std.AutoHashMapUnmanaged(MemberKey, TypeId) = .empty,
+        changed: std.AutoHashMapUnmanaged(MemberKey, void) = .empty,
+        exits: bool = false,
+
+        fn deinit(flow: *MemberBranchFlow, gpa: std.mem.Allocator) void {
+            flow.start.deinit(gpa);
+            flow.end.deinit(gpa);
+            flow.changed.deinit(gpa);
+        }
+    };
+
+    fn beginMemberBranchFlow(self: *Checker) CheckError!MemberBranchFlow {
+        if (self.member_narrow_scopes.items.len == 0) return .{};
+        const top = &self.member_narrow_scopes.items[self.member_narrow_scopes.items.len - 1];
+        if (top.count() == 0) return .{};
+        return .{ .start = try top.clone(self.gpa) };
+    }
+
+    fn endMemberBranchFlow(self: *Checker, flow: *MemberBranchFlow, branch: NodeId) CheckError!void {
+        flow.exits = self.statementDefinitelyTransfersControl(branch) or self.statementDefinitelyExits(branch);
+        if (flow.exits or self.member_narrow_scopes.items.len == 0) return;
+        const top = &self.member_narrow_scopes.items[self.member_narrow_scopes.items.len - 1];
+        if (top.count() == 0) return;
+        flow.end = try top.clone(self.gpa);
+        var iterator = flow.end.iterator();
+        while (iterator.next()) |entry| {
+            if (flow.start.get(entry.key_ptr.*)) |before| {
+                if (before == entry.value_ptr.*) continue;
+            }
+            try flow.changed.put(self.gpa, entry.key_ptr.*, {});
+        }
+    }
+
+    /// Narrow each member that a branch changed to the types it has on the
+    /// paths that reach the end of the `if`. Without this, a member created
+    /// on first use (`if (!this.a) this.a = []`) reads as undeclared flow.
+    fn joinMemberBranchFlows(self: *Checker, first: *const MemberBranchFlow, second: *const MemberBranchFlow) CheckError!void {
+        if (first.exits and second.exits) return;
+        if (first.exits or second.exits) {
+            const reached = if (first.exits) second else first;
+            var iterator = reached.end.iterator();
+            while (iterator.next()) |entry| try self.recordMemberNarrow(entry.key_ptr.*, entry.value_ptr.*);
+            return;
+        }
+        for ([_]*const MemberBranchFlow{ first, second }) |flow| {
+            var iterator = flow.changed.keyIterator();
+            while (iterator.next()) |key| {
+                if (flow == second and first.changed.contains(key.*)) continue;
+                const incoming = self.lookupMemberNarrow(key.*);
+                const first_t = first.end.get(key.*) orelse incoming orelse types.Primitive.none;
+                const second_t = second.end.get(key.*) orelse incoming orelse types.Primitive.none;
+                if (first_t != types.Primitive.none and second_t != types.Primitive.none) {
+                    try self.recordMemberNarrow(key.*, try self.internConditionalUnion(&.{ first_t, second_t }));
+                } else if (incoming != null) {
+                    try self.recordMemberNarrow(key.*, types.Primitive.none);
+                }
+            }
+        }
+    }
+
     const FlowNarrowSnapshot = struct {
         names: std.AutoHashMapUnmanaged(hir_mod.StringId, TypeId) = .empty,
         members: std.AutoHashMapUnmanaged(MemberKey, TypeId) = .empty,
@@ -155605,7 +155745,11 @@ pub const Checker = struct {
                 }
             }
         }
-        if (self.hir.kindOf(b.lhs) == .element_access) {
+        if (self.hir.kindOf(b.lhs) == .element_access or
+            (self.hir.kindOf(b.lhs) == .member_access and
+                self.hir.kindOf(hir_mod.memberOf(self.hir, b.lhs).object) != .identifier and
+                !self.expressionIsOptionalChain(b.lhs)))
+        {
             const target = (try self.memberNarrowTargetFromAccess(b.lhs)) orelse return;
             const compared_t: ?TypeId = if (self.nodeIsNullLiteralish(b.rhs))
                 types.Primitive.null_t
@@ -155716,7 +155860,10 @@ pub const Checker = struct {
         switch (self.hir.kindOf(access)) {
             .member_access => {
                 const m = hir_mod.memberOf(self.hir, access);
-                if (self.hir.kindOf(m.object) != .identifier) return null;
+                if (self.hir.kindOf(m.object) != .identifier) {
+                    const key = self.identifierRootedMemberKey(access) orelse return null;
+                    return .{ .key = key, .current = self.hir.typeOf(access) };
+                }
                 const obj_id = hir_mod.identifierOf(self.hir, m.object);
                 const key: MemberKey = .{ .obj_name = obj_id.name, .prop_name = m.name };
                 const obj_t = self.lookupNarrow(obj_id.name) orelse self.typeOfIdentifier(m.object);
@@ -155726,6 +155873,9 @@ pub const Checker = struct {
             .element_access => {
                 const e = hir_mod.elementOf(self.hir, access);
                 const key = (try self.elementAccessNarrowKey(access)) orelse return null;
+                if (self.hir.kindOf(e.object) != .identifier) {
+                    return .{ .key = key, .current = self.hir.typeOf(access) };
+                }
                 const obj_id = hir_mod.identifierOf(self.hir, e.object);
                 const obj_t = self.lookupNarrow(obj_id.name) orelse self.typeOfIdentifier(e.object);
                 const current = if (try self.staticStringValue(e.index)) |prop_name| blk: {
@@ -155746,26 +155896,22 @@ pub const Checker = struct {
 
     fn elementAccessNarrowKey(self: *Checker, access: NodeId) CheckError!?MemberKey {
         if (self.hir.kindOf(access) != .element_access) return null;
-        const element = hir_mod.elementOf(self.hir, access);
-        if (self.hir.kindOf(element.object) != .identifier) return null;
-        const object_name = hir_mod.identifierOf(self.hir, element.object).name;
-        if (try self.staticStringValue(element.index)) |property_name| {
-            return .{ .obj_name = object_name, .prop_name = property_name };
-        }
-        if (self.hir.kindOf(element.index) == .literal_number) {
-            return .{
-                .obj_name = object_name,
-                .prop_name = try self.enumNumberToStringId(hir_mod.literalNumberOf(self.hir, element.index)),
-            };
-        }
-        if (self.hir.kindOf(element.index) != .identifier) return null;
+        return self.referencePathKey(access);
+    }
 
-        const index_name = hir_mod.identifierOf(self.hir, element.index).name;
-        const index_text = self.string_interner.get(index_name);
+    /// The path segment for an element access index: a literal key is the
+    /// member it names, and a name stands for its current value.
+    fn elementNarrowSegment(self: *Checker, index: NodeId) CheckError!?hir_mod.StringId {
+        if (try self.staticStringValue(index)) |property_name| return property_name;
+        if (self.hir.kindOf(index) == .literal_number) {
+            return try self.enumNumberToStringId(hir_mod.literalNumberOf(self.hir, index));
+        }
+        if (self.hir.kindOf(index) != .identifier) return null;
+        if (try self.identifierBindingIsReassigned(index)) return null;
+        const index_text = self.string_interner.get(hir_mod.identifierOf(self.hir, index).name);
         var buffer: [1024]u8 = undefined;
         const property_text = std.fmt.bufPrint(&buffer, "\x00computed:{s}", .{index_text}) catch return null;
-        const property_name = self.string_interner.intern(property_text) catch return error.OutOfMemory;
-        return .{ .obj_name = object_name, .prop_name = property_name };
+        return self.string_interner.intern(property_text) catch return error.OutOfMemory;
     }
 
     fn declaredElementWriteTypeAfterNarrow(self: *Checker, access: NodeId) CheckError!?TypeId {
@@ -156506,6 +156652,12 @@ pub const Checker = struct {
     /// nodes for the same stable path share a narrow across a branch.
     fn identifierRootedMemberKey(self: *Checker, node: NodeId) ?MemberKey {
         if (self.hir.kindOf(node) != .member_access) return null;
+        return self.referencePathKey(node);
+    }
+
+    /// The flow key of a reference made of member and element accesses. An
+    /// element access takes part when its index is a literal or a name.
+    fn referencePathKey(self: *Checker, node: NodeId) ?MemberKey {
         var segments: [32]hir_mod.StringId = undefined;
         var segment_count: usize = 0;
         var current = node;
@@ -156513,12 +156665,19 @@ pub const Checker = struct {
             while (self.hir.kindOf(current) == .non_null_expr) {
                 current = hir_mod.asExpressionOf(self.hir, current).expr;
             }
-            if (self.hir.kindOf(current) != .member_access) break;
+            const kind = self.hir.kindOf(current);
+            if (kind != .member_access and kind != .element_access) break;
             if (segment_count == segments.len) return null;
-            const member = hir_mod.memberOf(self.hir, current);
-            segments[segment_count] = member.name;
+            if (kind == .member_access) {
+                const member = hir_mod.memberOf(self.hir, current);
+                segments[segment_count] = member.name;
+                current = member.object;
+            } else {
+                const element = hir_mod.elementOf(self.hir, current);
+                segments[segment_count] = (self.elementNarrowSegment(element.index) catch null) orelse return null;
+                current = element.object;
+            }
             segment_count += 1;
-            current = member.object;
         }
         if (segment_count == 0) return null;
         const root_name = switch (self.hir.kindOf(current)) {
@@ -222307,8 +222466,18 @@ pub const Checker = struct {
     fn memberAssignmentFlowType(self: *Checker, assignment: NodeId, target: TypeId, value: TypeId) CheckError!TypeId {
         if (self.assignmentWasRejected(assignment)) return target;
         const widened = self.widenLiteralType(value);
-        if (widened != value and try self.checkerAssignableTo(widened, target)) return widened;
-        return value;
+        const flow_t = if (widened != value and try self.checkerAssignableTo(widened, target)) widened else value;
+        const target_node = hir_mod.assignmentOf(self.hir, assignment).target;
+        if (flow_t == types.Primitive.any or self.sourceHasCheckJsDirective() or
+            self.hir.kindOf(target_node) != .member_access) return flow_t;
+        // A member keeps the declared constituents the value may belong to:
+        // `this.t = {}` leaves `{ v?: number }`, not `{}`.
+        const declared_t = (try self.identifierRootedMemberStaticType(target_node)) orelse return flow_t;
+        if (declared_t == types.Primitive.none or declared_t == types.Primitive.any or
+            declared_t == types.Primitive.unknown or flow_t == types.Primitive.unknown) return flow_t;
+        // An optional member's declared type leaves its `undefined` out.
+        if (self.typeIncludesUndefined(flow_t) and !self.typeIncludesUndefined(declared_t)) return flow_t;
+        return self.assignmentReducedType(declared_t, flow_t);
     }
 
     fn assignmentFlowValueFitsTarget(self: *Checker, source: TypeId, target: TypeId) CheckError!bool {
@@ -325947,6 +326116,24 @@ test "checker: an object literal keyed by enum members has those properties" {
     try expectOnlyDiagnosticOnLine(s, 5);
 }
 
+test "checker: a member created on first use stays narrowed after the if" {
+    const s = try newSetup(
+        \\class A {
+        \\  t?: { v?: number }; n?: number; m: { [k: string]: number[] | undefined } = {};
+        \\  once() { if (!this.t) { this.t = {}; } if (!this.t.v) this.t.v = 1; this.t.v.toFixed(); }
+        \\  both(c: boolean) { if (c) { this.n = 1; } else { this.n = 2; } this.n.toFixed(); }
+        \\  leaves(c: boolean) { if (c) { this.n = 1; } else { return; } this.n.toFixed(); }
+        \\  keyed(k: string) { if (!this.m[k]) this.m[k] = []; this.m[k].push(1); if (this.m[k] !== undefined) this.m[k].push(2); }
+        \\  lost(c: boolean) { this.n = 1; if (c) this.n = undefined; this.n.toFixed(); }
+        \\}
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try expectOnlyDiagnosticOnLine(s, 7);
+    try T.expectEqual(TsCodes.object_possibly_undefined, s.checker.diagnostics.items[0].code);
+}
+
 test "checker: an inline guard selects the predicate overload" {
     const s = try newSetup(
         \\declare function pick<T, S extends T>(v: T[], f: (v: T) => v is S): S[]; declare function pick<T>(v: T[], f: (v: T) => unknown): T[];
@@ -325973,4 +326160,16 @@ test "checker: Intl formatters are typed as values and as types" {
     s.checker.setStrictFlags(.{ .strict_null_checks = true });
     try s.checker.checkSourceFile(s.root);
     try expectOnlyDiagnosticOnLine(s, 4);
+}
+
+test "checker: an index variable narrows an element only while never reassigned" {
+    const s = try newSetup(
+        \\type M = (number[] | undefined)[];
+        \\function a(o: { m: M }, m: M, i: number) { if (m[i]) m[i].push(1); if (o.m[i]) o.m[i].push(1); const j = 0; if (m[j]) m[j].push(1); }
+        \\function b(m: M, i: number) { if (m[i]) { i++; m[i].push(1); } }
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try expectOnlyDiagnosticOnLine(s, 3);
 }
