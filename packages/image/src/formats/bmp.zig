@@ -71,17 +71,19 @@ pub fn decode(allocator: std.mem.Allocator, data: []const u8) !Image {
     var img = try Image.init(allocator, width, height, output_format);
     errdefer img.deinit();
 
-    // Read color palette for indexed formats
+    // Read color palette for indexed formats (zero-initialize so truncated palettes never leak heap bytes)
     if (bit_depth <= 8) {
         const num_colors: usize = @as(usize, 1) << @intCast(bit_depth);
         const palette_offset: usize = 14 + header_size;
 
-        img.palette = try allocator.alloc(Color, num_colors);
+        const pal = try allocator.alloc(Color, num_colors);
+        @memset(pal, Color{ .r = 0, .g = 0, .b = 0, .a = 255 });
+        img.palette = pal;
 
         for (0..num_colors) |i| {
             const pal_idx = palette_offset + i * 4;
             if (pal_idx + 3 >= data.len) break;
-            img.palette.?[i] = Color{
+            pal[i] = Color{
                 .b = data[pal_idx],
                 .g = data[pal_idx + 1],
                 .r = data[pal_idx + 2],

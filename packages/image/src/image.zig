@@ -443,9 +443,26 @@ pub const Image = struct {
     // Construction & Destruction
     // ========================================================================
 
+    /// Default safety ceilings to prevent header-only OOM bombs on untrusted images.
+    pub const DEFAULT_MAX_PIXELS: usize = 64 * 1024 * 1024; // 64 megapixels
+    pub const DEFAULT_MAX_BYTES: usize = 256 * 1024 * 1024; // 256 MiB
+
     pub fn init(allocator: std.mem.Allocator, width: u32, height: u32, format: PixelFormat) !Self {
+        return initWithLimits(allocator, width, height, format, DEFAULT_MAX_PIXELS, DEFAULT_MAX_BYTES);
+    }
+
+    pub fn initWithLimits(
+        allocator: std.mem.Allocator,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        max_pixels: usize,
+        max_bytes: usize,
+    ) !Self {
         const pixel_count = std.math.mul(usize, width, height) catch return error.ImageTooLarge;
+        if (pixel_count > max_pixels) return error.ImageTooLarge;
         const size = std.math.mul(usize, pixel_count, format.bytesPerPixel()) catch return error.ImageTooLarge;
+        if (size > max_bytes) return error.ImageTooLarge;
         const pixels = try allocator.alloc(u8, size);
         @memset(pixels, 0);
 

@@ -127,12 +127,13 @@ pub fn decode(allocator: std.mem.Allocator, data: []const u8) !Image {
 }
 
 fn decodeRaw(img: *Image, data: []const u8, header: PSDHeader, allocator: std.mem.Allocator) !void {
-    const bytes_per_sample = header.depth / 8;
-    const scanline_bytes = @as(usize, img.width) * bytes_per_sample;
-    const channel_bytes = scanline_bytes * img.height;
+    if (header.channels == 0 or header.depth < 8) return error.InvalidHeader;
+    const bytes_per_sample: usize = header.depth / 8;
+    const scanline_bytes = std.math.mul(usize, img.width, bytes_per_sample) catch return error.InvalidDimensions;
+    const channel_bytes = std.math.mul(usize, scanline_bytes, img.height) catch return error.InvalidDimensions;
 
     // Allocate channel buffers
-    const num_channels = @min(header.channels, 4);
+    const num_channels: usize = @min(header.channels, 4);
     var channels = try allocator.alloc([]const u8, num_channels);
     defer allocator.free(channels);
 
@@ -192,8 +193,9 @@ fn decodeRaw(img: *Image, data: []const u8, header: PSDHeader, allocator: std.me
 }
 
 fn decodeRLE(img: *Image, data: []const u8, header: PSDHeader, allocator: std.mem.Allocator) !void {
-    const num_channels = @min(header.channels, 4);
-    const total_scanlines = @as(usize, img.height) * num_channels;
+    if (header.channels == 0 or header.depth < 8) return error.InvalidHeader;
+    const num_channels: usize = @min(header.channels, 4);
+    const total_scanlines = std.math.mul(usize, img.height, num_channels) catch return error.InvalidDimensions;
 
     // Read scanline byte counts
     var pos: usize = 0;
@@ -227,17 +229,17 @@ fn decodeRLE(img: *Image, data: []const u8, header: PSDHeader, allocator: std.me
         allocated_channels += 1;
     }
 
-    // Decode each channel
+    // Decode each channel (use usize arithmetic to avoid u32 stride overflow)
     for (0..num_channels) |c| {
-        var y: u32 = 0;
+        var y: usize = 0;
         while (y < img.height) : (y += 1) {
-            const scanline_idx = c * img.height + y;
+            const scanline_idx = c * @as(usize, img.height) + y;
             const scanline_size = scanline_sizes[scanline_idx];
 
             if (pos + scanline_size > data.len) break;
 
             const rle_data = data[pos..][0..scanline_size];
-            const dest = channels[c][y * scanline_pixels ..][0..scanline_pixels];
+            const dest = channels[c][y * @as(usize, scanline_pixels) ..][0..scanline_pixels];
 
             try decodePackBits(rle_data, dest);
             pos += scanline_size;

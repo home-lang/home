@@ -217,6 +217,7 @@ fn parseHeader(allocator: std.mem.Allocator, data: []const u8) !EXRHeader {
         .channels = &[_]Channel{},
         .allocator = allocator,
     };
+    errdefer header.deinit();
 
     var pos: usize = 0;
 
@@ -243,11 +244,15 @@ fn parseHeader(allocator: std.mem.Allocator, data: []const u8) !EXRHeader {
         if (attr_size > data.len - pos) break;
         const attr_data = data[pos..][0..attr_size];
 
-        // Parse known attributes (guard empty attribute payloads before indexing attr_data[0])
+        // Parse known attributes (guard empty payloads and validate enum tags via std.enums.fromInt)
         if (std.mem.eql(u8, attr_name, "compression")) {
-            if (attr_data.len >= 1) header.compression = @enumFromInt(attr_data[0]);
+            if (attr_data.len >= 1) {
+                header.compression = std.enums.fromInt(Compression, attr_data[0]) orelse return error.UnsupportedFormat;
+            }
         } else if (std.mem.eql(u8, attr_name, "lineOrder")) {
-            if (attr_data.len >= 1) header.line_order = @enumFromInt(attr_data[0]);
+            if (attr_data.len >= 1) {
+                header.line_order = std.enums.fromInt(LineOrder, attr_data[0]) orelse return error.InvalidFormat;
+            }
         } else if (std.mem.eql(u8, attr_name, "dataWindow") and std.mem.eql(u8, attr_type, "box2i")) {
             if (attr_size >= 16) {
                 header.data_window[0] = std.mem.readInt(i32, attr_data[0..4], .little);
