@@ -27413,9 +27413,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             let I = Buffer.concat([padRep(salt), padRep(Buffer.from(pBytes))]);
             const A = [];
             const c = Math.ceil(outLen / u);
+            const fastSha1 = typeof cMod.hash === 'function'
+              ? (b) => cMod.hash('sha1', b, 'buffer')
+              : (b) => cMod.createHash('sha1').update(b).digest();
             for (let i = 1; i <= c; i++) {
               let Ai = Buffer.concat([D, I]);
-              for (let r = 0; r < iter; r++) Ai = cMod.createHash('sha1').update(Ai).digest();
+              for (let r = 0; r < iter; r++) Ai = fastSha1(Ai);
               A.push(Ai);
               if (i < c) {
                 const B = padRep(Ai);

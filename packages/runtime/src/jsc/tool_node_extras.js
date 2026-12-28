@@ -3513,9 +3513,15 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (enc !== 'buffer' && !Buffer.isEncoding(enc)) {
         argError('ERR_INVALID_ARG_VALUE', `The argument 'outputEncoding' is invalid. Received '${enc}'`);
       }
-      const h = cryptoApi.createHash(algorithm);
-      h.update(data);
-      return h.digest(enc);
+      const algId = ALG_MAP[algorithm.toLowerCase()];
+      if (!algId) {
+        const err = new Error('Digest method not supported');
+        err.code = 'ERR_CRYPTO_HASH_UNKNOWN';
+        throw err;
+      }
+      const raw = computeAnyHash(algId, toBytes(data));
+      const buf = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
+      return enc === 'buffer' ? buf : buf.toString(enc);
     };
   }
   if (typeof cryptoApi.pbkdf2 !== 'function') {
@@ -8800,11 +8806,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         }
       }
       if (opts.timeout !== undefined) {
-        if (typeof opts.timeout !== 'number') {
-          throw cpErr('ERR_INVALID_ARG_TYPE', `The "options.timeout" property must be of type number.${cpReceived(opts.timeout)}`, TypeError);
-        }
-        if (Number.isNaN(opts.timeout) || opts.timeout < 0) {
-          throw cpErr('ERR_OUT_OF_RANGE', 'The value of "options.timeout" is out of range.', RangeError);
+        if (typeof opts.timeout !== 'number' || !Number.isInteger(opts.timeout) || opts.timeout < 0) {
+          throw cpErr('ERR_OUT_OF_RANGE', `The value of "options.timeout" is out of range. Received ${opts.timeout}`, RangeError);
         }
       }
       if (opts.maxBuffer !== undefined) {

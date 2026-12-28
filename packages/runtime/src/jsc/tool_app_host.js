@@ -2585,8 +2585,9 @@
 
     // 3. Active non-blocking pipes
     for (let i = activePipes.length - 1; i >= 0; i--) {
+      if (i >= activePipes.length) continue;
       const p = activePipes[i];
-      if (p._fd < 0 || p._ended) {
+      if (!p || p._fd < 0 || p._ended) {
         activePipes.splice(i, 1);
         continue;
       }
@@ -2603,7 +2604,8 @@
           } else if (n === 0 || n === -2) {
             didWork = true;
             p._finish();
-            activePipes.splice(i, 1);
+            const idx = activePipes.indexOf(p);
+            if (idx >= 0) activePipes.splice(idx, 1);
             break;
           } else {
             break; // EAGAIN
@@ -2611,6 +2613,7 @@
         }
       }
       if (!p._ended && p._fd >= 0 && p._referenced !== false) hasActive = true;
+      if (i > activePipes.length) i = activePipes.length;
     }
 
     // 3b. Active writable pipes (non-blocking EAGAIN drain)
