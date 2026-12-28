@@ -29190,7 +29190,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (pk && pk.asymmetricKeyType === 'rsa') {
             const det = pk.asymmetricKeyDetails || {};
             if (det.modulusLength) info.bits = det.modulusLength;
-            info.exponent = (pk._rsa && pk._rsa.e) ? ('0x' + Buffer.from(pk._rsa.e).toString('hex').replace(/^0+(?=.)/, '')) : '0x10001';
+            const expHex = (pk._rsa && pk._rsa.e)
+              ? (typeof pk._rsa.e === 'string' ? pk._rsa.e : Buffer.from(pk._rsa.e).toString('hex'))
+              : '10001';
+            info.exponent = '0x' + expHex.replace(/^0+(?=.)/, '');
             if (pk._rsa && pk._rsa.n) {
               info.modulus = (typeof pk._rsa.n === 'string' ? pk._rsa.n : Buffer.from(pk._rsa.n).toString('hex')).toUpperCase();
             }
@@ -30999,6 +31002,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         sock.once('close', onEarlyDisconnect);
         sock.once('error', onEarlyErr);
         if (opts.socket && !sock.connecting) {
+          if (isCustomStream0 && typeof sock.once === 'function' && typeof sock.resume === 'function') {
+            sock.once('finish', () => {
+              if (!sock.destroyed && sock.listenerCount('data') === 0 && sock.listenerCount('readable') === 0) {
+                try { sock.resume(); } catch {}
+              }
+            });
+          }
           scheduleEmitSecure();
         } else {
           sock.once('connect', scheduleEmitSecure);

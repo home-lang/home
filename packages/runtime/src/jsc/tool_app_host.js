@@ -1631,7 +1631,10 @@
       ee.locked = true;
       return {
         read() {
-          if (ee._queue.length > 0) return Promise.resolve({ done: false, value: ee._queue.shift() });
+          if (ee._queue.length > 0) {
+            const val = ee._queue.length === 1 ? ee._queue.pop() : concatUint8(ee._queue.splice(0));
+            return Promise.resolve({ done: false, value: val });
+          }
           if (ee._ended) return Promise.resolve({ done: true, value: undefined });
           return new Promise(resolve => ee._waiters.push({ resolve }));
         },

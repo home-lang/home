@@ -447,7 +447,7 @@ fn tcpConnect(
             _ = c.close(fd);
             return errnoJson(cx, @intFromEnum(c.E.INVAL));
         };
-        if (local_port == 0) {
+        {
             var one: c_int = 1;
             _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.REUSEADDR, &one, @sizeOf(c_int));
         }
