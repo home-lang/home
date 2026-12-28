@@ -222483,7 +222483,18 @@ pub const Checker = struct {
                 try kept.append(self.gpa, arm);
             }
         }
-        if (!known and !self.interner.pool.flagsOf(t).is_union) return t;
+        if (!known and keep_with_prop and arms.items.len != 0) {
+            // No constituent declares the property: tsgo narrows to
+            // `T & Record<"name", unknown>`.
+            const record_t = self.interner.internObjectType(&.{.{
+                .name = prop_name,
+                .type = types.Primitive.unknown,
+                .is_optional = false,
+                .is_readonly = false,
+                .is_method = false,
+            }}) catch return error.OutOfMemory;
+            return self.interner.internIntersection(&.{ t, record_t }) catch return error.OutOfMemory;
+        }
         if (kept.items.len == arms.items.len) return t;
         if (kept.items.len == 0) return types.Primitive.never;
         if (kept.items.len == 1) return kept.items[0];
@@ -325812,6 +325823,17 @@ test "checker: a tuple's optional elements may be left out before a rest element
     s.checker.setStrictFlags(.{ .strict_null_checks = true });
     try s.checker.checkSourceFile(s.root);
     try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: in narrows object to a type with the property" {
+    const s = try newSetup(
+        \\function f(e: object) { if ("code" in e) { const c: unknown = e.code; } }
+        \\function g(e: object) { if ("code" in e) { const c: string = e.code; } }
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try expectOnlyDiagnosticOnLine(s, 2);
 }
 
 test "checker: overloaded generic calls type their later callbacks" {
