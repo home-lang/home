@@ -7854,7 +7854,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
       const isWildcardSeg = (seg) => /[*?[\]]|[+*?@!]\(/.test(seg);
 
-      const scanExpandedPattern = (rawPat, cwd, followSymlinks, outSet, checkExcludedDir) => {
+      const scanExpandedPattern = (rawPat, cwd, followSymlinks, outSet, checkExcludedDir, fsCache) => {
         const isAbs = rawPat.startsWith('/');
         const dirsOnly = rawPat.length > 0 && rawPat.endsWith('/');
         const trimmed = rawPat.replace(/\/+$/, '');
@@ -7881,13 +7881,41 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         const matchers = segs.map((s) => (s === '**' || s === '.' || s === '..' || !isWildcardSeg(s) ? null : compileSegmentPattern(s)));
         const rootFs = isAbs ? '/' : cwd;
-        let rootReal = null;
-        try { rootReal = fs.realpathSync(rootFs); } catch { rootReal = rootFs; }
+        const lstatCache = fsCache ? fsCache.lstat : null;
+        const statCache = fsCache ? fsCache.stat : null;
+        const readdirCache = fsCache ? fsCache.readdir : null;
+        const realpathCache = fsCache ? fsCache.realpath : null;
+        const realpathSafe = (p) => {
+          if (realpathCache && realpathCache.has(p)) return realpathCache.get(p);
+          let v = null;
+          try { v = fs.realpathSync(p); } catch { v = null; }
+          if (realpathCache) realpathCache.set(p, v);
+          return v;
+        };
+        const rootReal = realpathSafe(rootFs) || rootFs;
         const initAncestors = new Set([rootReal]);
 
-        const lstatSafe = (p) => { try { return fs.lstatSync(p); } catch { return null; } };
-        const statSafe = (p) => { try { return fs.statSync(p); } catch { return null; } };
-        const readdirSafe = (p) => { try { return fs.readdirSync(p, { withFileTypes: true }); } catch { return null; } };
+        const lstatSafe = (p) => {
+          if (lstatCache && lstatCache.has(p)) return lstatCache.get(p);
+          let v = null;
+          try { v = fs.lstatSync(p); } catch { v = null; }
+          if (lstatCache) lstatCache.set(p, v);
+          return v;
+        };
+        const statSafe = (p) => {
+          if (statCache && statCache.has(p)) return statCache.get(p);
+          let v = null;
+          try { v = fs.statSync(p); } catch { v = null; }
+          if (statCache) statCache.set(p, v);
+          return v;
+        };
+        const readdirSafe = (p) => {
+          if (readdirCache && readdirCache.has(p)) return readdirCache.get(p);
+          let v = null;
+          try { v = fs.readdirSync(p, { withFileTypes: true }); } catch { v = null; }
+          if (readdirCache) readdirCache.set(p, v);
+          return v;
+        };
 
         const joinRel = (rel, name) => {
           if (isAbs) return rel === '/' ? `/${name}` : `${rel}/${name}`;
@@ -7979,8 +8007,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               if (isDir) {
                 let nextAnc = ancestors;
                 if (followSymlinks) {
-                  let r = null;
-                  try { r = fs.realpathSync(childFs); } catch {}
+                  const r = realpathSafe(childFs);
                   if (r) {
                     if (ancestors.has(r)) continue;
                     nextAnc = new Set(ancestors);
@@ -7992,8 +8019,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                 const targetSt = statSafe(childFs);
                 if (targetSt && targetSt.isDirectory()) {
                   if (followSymlinks) {
-                    let r = null;
-                    try { r = fs.realpathSync(childFs); } catch {}
+                    const r = realpathSafe(childFs);
                     if (r && !ancestors.has(r)) {
                       const nextAnc = new Set(ancestors);
                       nextAnc.add(r);
@@ -8001,8 +8027,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                     }
                   } else if (symlinkBudget > 0) {
                     step(childRel, segIdx, ancestors, symlinkBudget - 1);
-                  } else if (segIdx + 1 < segs.length) {
-                    // Explicit segment following ** (e.g. a/symlink/a/**/*) can still match inside symlink dir
+                  } else if (segIdx > 0 && segIdx + 1 < segs.length && matchers[segIdx + 1]) {
+                    // Explicit wildcard following non-leading ** (e.g. a/symlink/a/**/*) matches children of symlink dir
                     step(childRel, segIdx + 1, ancestors, 0);
                   }
                 }
@@ -8113,6 +8139,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           direntCache.set(rel, d);
           return d;
         };
+        const fsCache = {
+          lstat: new Map(),
+          stat: new Map(),
+          readdir: new Map(),
+          realpath: new Map(),
+        };
         let excludeFn = null;
         let excludedPathSet = null;
         if (o.exclude !== undefined) {
@@ -8123,9 +8155,27 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             excludedPathSet = new Set();
             for (let ei = 0; ei < o.exclude.length; ei++) {
               const exPat = String(o.exclude[ei]);
+              if (
+                exPat.length > 0 &&
+                !isWildcardSeg(exPat) &&
+                !exPat.includes('**') &&
+                !exPat.includes('{') &&
+                !exPat.includes('//') &&
+                !exPat.startsWith('./') &&
+                !exPat.includes('/./') &&
+                !exPat.includes('/../') &&
+                !exPat.endsWith('/.') &&
+                !exPat.endsWith('/..') &&
+                exPat !== '.' &&
+                exPat !== '..'
+              ) {
+                const cleanLit = exPat.length > 1 ? exPat.replace(/\/+$/, '') : exPat;
+                excludedPathSet.add(cleanLit);
+                continue;
+              }
               const expandedEx = expandBraces(exPat);
               for (let j = 0; j < expandedEx.length; j++) {
-                scanExpandedPattern(expandedEx[j], cwd, followSymlinks, excludedPathSet, null);
+                scanExpandedPattern(expandedEx[j], cwd, followSymlinks, excludedPathSet, null, fsCache);
               }
             }
           } else {
@@ -8160,7 +8210,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         for (let i = 0; i < patterns.length; i++) {
           const expanded = expandBraces(patterns[i]);
           for (let j = 0; j < expanded.length; j++) {
-            scanExpandedPattern(expanded[j], cwd, followSymlinks, rawMatches, null);
+            scanExpandedPattern(expanded[j], cwd, followSymlinks, rawMatches, null, fsCache);
           }
         }
         const out = [];
@@ -28160,6 +28210,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           this.emit('error', err);
         };
         this.on('connection', (rawSock) => {
+          let preHandshakeDone = false;
+          const onPreHandshakeErr = (err) => {
+            if (!preHandshakeDone && rawSock.listenerCount('error') <= 1) {
+              if (this.listenerCount('tlsClientError') > 0) this.emit('tlsClientError', err, rawSock);
+            }
+          };
+          rawSock.on('error', onPreHandshakeErr);
+          const finishPreHandshake = () => {
+            if (preHandshakeDone) return;
+            preHandshakeDone = true;
+            rawSock.removeListener('error', onPreHandshakeErr);
+          };
           const clientMeta = this._pendingClientMeta.shift() || null;
           const sniName = clientMeta && clientMeta.servername ? clientMeta.servername : null;
           let activeCtx = (clientMeta && clientMeta.sniContext) ? clientMeta.sniContext : this.secureContext;
@@ -28257,12 +28319,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                 }
               }
               if (clientMeta._clientSock && clientMeta._clientSock.destroyed && !clientMeta._clientSock._secureEstablished) return;
+              finishPreHandshake();
               this.emit('secureConnection', rawSock);
             });
           } else if (clientMeta && clientMeta._fromGivenSocket) {
             setImmediate(() => {
               if (rawSock.destroyed || rawSock._closed) return;
               if (clientMeta._clientSock && clientMeta._clientSock.destroyed && !clientMeta._clientSock._secureEstablished) return;
+              finishPreHandshake();
               this.emit('secureConnection', rawSock);
             });
           } else if (!clientMeta) {
@@ -28270,7 +28334,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             if (pendingTlsNoPeerWaiters.size > 0) {
               const srvLocalPort = typeof rawSock.localPort === 'number' && rawSock.localPort > 0 ? rawSock.localPort : 0;
               for (const w of Array.from(pendingTlsNoPeerWaiters)) {
-                if (w.port === 0 || (srvLocalPort > 0 && w.port === srvLocalPort)) {
+                if (w.clientSock && w.clientSock.destroyed) {
+                  pendingTlsNoPeerWaiters.delete(w);
+                  continue;
+                }
+                const portOk = w.isCustomStream
+                  ? w.port === 0
+                  : (srvLocalPort > 0 && w.port === srvLocalPort && (!w.clientSock || !w.clientSock.localPort || !rawSock.remotePort || w.clientSock.localPort === rawSock.remotePort));
+                if (portOk) {
                   matchedWaiter = w;
                   pendingTlsNoPeerWaiters.delete(w);
                   break;
@@ -28280,6 +28351,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             if (matchedWaiter) {
               const srvKeyHex = this._ticketKeys ? this._ticketKeys.toString('hex') : '';
               matchedWaiter.wake(srvKeyHex, rawSock);
+              finishPreHandshake();
               this.emit('secureConnection', rawSock);
               return;
             }
@@ -28341,6 +28413,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                 this.emit('tlsClientError', resetErr, rawSock);
                 return;
               }
+              finishPreHandshake();
               this.emit('secureConnection', rawSock);
             };
             const onFirstData = (chunk) => {
@@ -28360,6 +28433,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             const timer = setTimeout(finishSecure, explicitHandshakeTimeout > 0 ? explicitHandshakeTimeout : 20);
             if (timer && typeof timer.unref === 'function') timer.unref();
           } else {
+            finishPreHandshake();
             this.emit('secureConnection', rawSock);
           }
         });
@@ -29089,8 +29163,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           sock.destroy(e);
         };
         const targetPort0 = Number(opts.port || (sock && sock.remotePort) || 0);
+        const isCustomStream0 = Boolean(opts.socket && !(builtins.net && opts.socket instanceof builtins.net.Socket));
         waiterEntry = {
           port: targetPort0,
+          clientSock: sock,
+          isCustomStream: isCustomStream0,
           wake: (srvKeyHex, serverSock) => {
             if (earlyDone || sock.destroyed || sock._secureEstablished) return;
             earlyDone = true;

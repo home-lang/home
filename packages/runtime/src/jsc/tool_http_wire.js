@@ -722,7 +722,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       this.writableFinished = true;
       this.finished = true;
       queueMicrotask(() => {
-        this.emit('finish');
+        if (!this._closeEmitted && !this.destroyed) {
+          this.emit('finish');
+        }
         if (!this._closeEmitted) {
           this._closeEmitted = true;
           this.closed = true;
@@ -1465,7 +1467,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       this._onFinished = null;
       if (typeof done === 'function') done();
       queueMicrotask(() => {
-        this.emit('finish');
+        if (!this._closeEmitted && !this.destroyed) {
+          this.emit('finish');
+        }
         if (!this._closeEmitted) {
           this._closeEmitted = true;
           this.closed = true;
@@ -4025,7 +4029,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           if (q.length === 0) delete this._agent.requests[this._agentKey];
         }
       }
-      const abortSocketHangUp = Boolean(this.aborted && !this._responseEmitted && !this._completedCleanly && this.socket && !this.socket.connecting && this.listenerCount('error') > 0);
+      const abortSocketHangUp = Boolean(this.aborted && !this._responseEmitted && !this._completedCleanly && this.socket && !this.socket.connecting && (this.socket.remotePort > 0 || this.socket._fd >= 0) && this.listenerCount('error') > 0);
       const emitErr = err || (((this.socket || this.writableEnded) && !this._responseEmitted && !this.aborted && !this._completedCleanly) || abortSocketHangUp ? makeErr('ECONNRESET', 'socket hang up') : null);
       if (emitErr && !this.errored) this.errored = emitErr;
       if (this.socket) {
