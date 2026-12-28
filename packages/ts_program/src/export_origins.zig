@@ -572,16 +572,20 @@ pub const Query = struct {
         // Associate real root symbols with their exported declaration owners.
         // This handles destructured/comma declarations and merged symbols
         // without comparing each symbol against every export statement.
-        inline for (.{ "values", "types", "namespaces" }) |field| {
-            var symbols = @field(boundScope(c, scope).?, field).iterator();
-            while (symbols.next()) |entry| {
-                for (entry.value_ptr.*.decls.items) |decl| {
-                    var current = decl;
-                    while (current != 0 and current != (if (scope == 0) c.root else scope)) : (current = c.hir.parentOf(current)) {
-                        if (declarations.get(current)) |edge| try result.addExport(arena, c, entry.key_ptr.*, edge);
+        if (boundScope(c, scope)) |bound| {
+            inline for (.{ "values", "types", "namespaces" }) |field| {
+                var symbols = @field(bound, field).iterator();
+                while (symbols.next()) |entry| {
+                    for (entry.value_ptr.*.decls.items) |decl| {
+                        var current = decl;
+                        while (current != 0 and current != (if (scope == 0) c.root else scope)) : (current = c.hir.parentOf(current)) {
+                            if (declarations.get(current)) |edge| try result.addExport(arena, c, entry.key_ptr.*, edge);
+                        }
                     }
                 }
             }
+        } else {
+            result.unknown_exports = true;
         }
         // Local declaration edges came from the symbol maps; restore lexical
         // order so first-origin and type-only diagnostic provenance stay stable.
@@ -1160,9 +1164,12 @@ pub const Query = struct {
         if (first) |name| {
             declared = bindings.exports.contains(name);
             if (lexical and !declared) {
-                const bound = boundScope(c, scope).?;
-                declared = bindings.imports.contains(name) or bound.namespaces.contains(name) or
-                    (segments.len == 1 and (bound.values.contains(name) or bound.types.contains(name)));
+                if (boundScope(c, scope)) |bound| {
+                    declared = bindings.imports.contains(name) or bound.namespaces.contains(name) or
+                        (segments.len == 1 and (bound.values.contains(name) or bound.types.contains(name)));
+                } else {
+                    declared = bindings.imports.contains(name);
+                }
             }
         }
         if (segments.len == 1) {

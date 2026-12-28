@@ -1321,19 +1321,142 @@ pub const Program = struct {
         }
     }
 
-    fn closeRevisionImporters(self: *const Program, affected: []bool) void {
+    fn closeRevisionImportersFallback(self: *const Program, affected: []bool) void {
         var grew = true;
         while (grew) {
             grew = false;
             for (self.files.items) |file| {
-                if (affected[file.id]) continue;
+                if (file.id >= affected.len or affected[file.id]) continue;
+                var hit = false;
                 for (file.imports.items) |dependency| {
                     if (dependency >= affected.len) continue;
                     const canonical_dependency = self.canonicalFileId(dependency);
-                    if (!affected[dependency] and !affected[canonical_dependency]) continue;
+                    if (affected[dependency] or (canonical_dependency < affected.len and affected[canonical_dependency])) {
+                        hit = true;
+                        break;
+                    }
+                }
+                if (!hit) {
+                    for (file.include_edges.items) |edge| {
+                        const dependency = edge.target;
+                        if (dependency >= affected.len) continue;
+                        const canonical_dependency = self.canonicalFileId(dependency);
+                        if (affected[dependency] or (canonical_dependency < affected.len and affected[canonical_dependency])) {
+                            hit = true;
+                            break;
+                        }
+                    }
+                }
+                if (hit) {
                     affected[file.id] = true;
                     grew = true;
-                    break;
+                }
+            }
+        }
+    }
+
+    fn closeRevisionImporters(self: *const Program, affected: []bool) void {
+        const n = affected.len;
+        if (n == 0) return;
+
+        // Build an O(V + E) reverse dependency index over both `imports` and
+        // `include_edges` (`/// <reference ... />`) and propagate via a BFS worklist.
+        const offsets = self.gpa.alloc(u32, n + 1) catch {
+            self.closeRevisionImportersFallback(affected);
+            return;
+        };
+        defer self.gpa.free(offsets);
+        @memset(offsets, 0);
+
+        var total_edges: usize = 0;
+        for (self.files.items) |file| {
+            if (file.id >= n) continue;
+            for (file.imports.items) |dep| {
+                if (dep >= n) continue;
+                offsets[dep + 1] += 1;
+                total_edges += 1;
+                const canon = self.canonicalFileId(dep);
+                if (canon < n and canon != dep) {
+                    offsets[canon + 1] += 1;
+                    total_edges += 1;
+                }
+            }
+            for (file.include_edges.items) |edge| {
+                const dep = edge.target;
+                if (dep >= n) continue;
+                offsets[dep + 1] += 1;
+                total_edges += 1;
+                const canon = self.canonicalFileId(dep);
+                if (canon < n and canon != dep) {
+                    offsets[canon + 1] += 1;
+                    total_edges += 1;
+                }
+            }
+        }
+        for (1..n + 1) |i| offsets[i] += offsets[i - 1];
+
+        const rev_importers = self.gpa.alloc(FileId, total_edges) catch {
+            self.closeRevisionImportersFallback(affected);
+            return;
+        };
+        defer self.gpa.free(rev_importers);
+
+        const cursor = self.gpa.alloc(u32, n) catch {
+            self.closeRevisionImportersFallback(affected);
+            return;
+        };
+        defer self.gpa.free(cursor);
+        @memcpy(cursor, offsets[0..n]);
+
+        for (self.files.items) |file| {
+            if (file.id >= n) continue;
+            for (file.imports.items) |dep| {
+                if (dep >= n) continue;
+                rev_importers[cursor[dep]] = file.id;
+                cursor[dep] += 1;
+                const canon = self.canonicalFileId(dep);
+                if (canon < n and canon != dep) {
+                    rev_importers[cursor[canon]] = file.id;
+                    cursor[canon] += 1;
+                }
+            }
+            for (file.include_edges.items) |edge| {
+                const dep = edge.target;
+                if (dep >= n) continue;
+                rev_importers[cursor[dep]] = file.id;
+                cursor[dep] += 1;
+                const canon = self.canonicalFileId(dep);
+                if (canon < n and canon != dep) {
+                    rev_importers[cursor[canon]] = file.id;
+                    cursor[canon] += 1;
+                }
+            }
+        }
+
+        const queue = self.gpa.alloc(FileId, n) catch {
+            self.closeRevisionImportersFallback(affected);
+            return;
+        };
+        defer self.gpa.free(queue);
+
+        var q_head: usize = 0;
+        var q_tail: usize = 0;
+        for (affected, 0..) |is_aff, idx| {
+            if (is_aff) {
+                queue[q_tail] = @intCast(idx);
+                q_tail += 1;
+            }
+        }
+
+        while (q_head < q_tail) : (q_head += 1) {
+            const dep = queue[q_head];
+            const start = offsets[dep];
+            const end = offsets[dep + 1];
+            for (rev_importers[start..end]) |importer| {
+                if (!affected[importer]) {
+                    affected[importer] = true;
+                    queue[q_tail] = importer;
+                    q_tail += 1;
                 }
             }
         }
@@ -1645,13 +1768,21 @@ pub const Program = struct {
         return !options.bind_only and (c.check_state == .bound or c.check_state == .unavailable);
     }
 
+    fn readFileOwner(self: *Program, f: *const File) source_owners.OwnerId {
+        self.owners_mutex.lock();
+        defer self.owners_mutex.unlock();
+        return f.owner;
+    }
+
     fn dropCompilation(self: *Program, f: *File) void {
         f.source_markers = null;
-        if (f.owner != .none) {
+        {
             self.owners_mutex.lock();
             defer self.owners_mutex.unlock();
-            self.owners.unregister(f.owner) catch unreachable;
-            f.owner = .none;
+            if (f.owner != .none) {
+                self.owners.unregister(f.owner) catch unreachable;
+                f.owner = .none;
+            }
         }
         if (f.compilation) |compilation| {
             // Imports can populate provenance before the checked source has a
@@ -2376,7 +2507,7 @@ pub const Program = struct {
         defer external_global_keys.deinit(self.gpa);
         for (globals.entries.keys(), globals.entries.values()) |key, owners| {
             for (owners.items) |owner| {
-                if (owner.file != file and owner.file.owner != .none) {
+                if (owner.file != file and self.readFileOwner(owner.file) != .none) {
                     try external_global_keys.put(self.gpa, key, {});
                     break;
                 }
@@ -2431,7 +2562,7 @@ pub const Program = struct {
         for (required.keys()) |key| {
             const owners = globals.entries.get(key) orelse continue;
             for (owners.items) |owner| {
-                if (owner.file == file or owner.file.owner == .none) continue;
+                if (owner.file == file or self.readFileOwner(owner.file) == .none) continue;
                 const entry = try roots_by_owner.getOrPut(self.gpa, owner.file);
                 if (!entry.found_existing) entry.value_ptr.* = .{};
                 try entry.value_ptr.add(self.gpa, key, owner);
@@ -2439,16 +2570,17 @@ pub const Program = struct {
         }
 
         for (roots_by_owner.keys(), roots_by_owner.values()) |owner_file, roots| {
-            if (result.importedFor(owner_file.owner) != null) continue;
+            const owner_id = self.readFileOwner(owner_file);
+            if (owner_id == .none or result.importedFor(owner_id) != null) continue;
             self.owners_mutex.lock();
-            const owner_view = self.owners.source(owner_file.owner) catch |err| {
+            const owner_view = self.owners.source(owner_id) catch |err| {
                 self.owners_mutex.unlock();
                 return switch (err) {
                     error.OutOfMemory => error.OutOfMemory,
                     else => error.EmitError,
                 };
             };
-            const row_index = self.owners.rowIndex(owner_file.owner) catch |err| {
+            const row_index = self.owners.rowIndex(owner_id) catch |err| {
                 self.owners_mutex.unlock();
                 return switch (err) {
                     error.OutOfMemory => error.OutOfMemory,
@@ -2470,7 +2602,7 @@ pub const Program = struct {
             var imported = self.owners.importOwnerSelection(
                 &compilation.type_interner,
                 &compilation.interner,
-                owner_file.owner,
+                owner_id,
                 &preselected,
             ) catch |err| {
                 self.owners_mutex.unlock();
@@ -2480,7 +2612,7 @@ pub const Program = struct {
                 };
             };
             self.owners_mutex.unlock();
-            result.import_owners.append(self.gpa, owner_file.owner) catch |err| {
+            result.import_owners.append(self.gpa, owner_id) catch |err| {
                 imported.deinit();
                 return err;
             };
@@ -2507,7 +2639,8 @@ pub const Program = struct {
             const owners = globals.entries.get(key) orelse continue;
             for (owners.items) |owner| {
                 const provider = owner.file.compilation orelse continue;
-                if (result.importedFor(owner.file.owner) == null) continue;
+                const owner_id = self.readFileOwner(owner.file);
+                if (owner_id == .none or result.importedFor(owner_id) == null) continue;
                 for (owner.symbol.decls.items) |decl| {
                     if (provider.hir.kindOf(decl) == .namespace_decl)
                         try self.recordNamespaceValuePaths(compilation, provider, decl, key.name, &namespace_paths);
@@ -2522,8 +2655,9 @@ pub const Program = struct {
                 var binding: ?ts_driver.ProgramGlobalBinding = null;
                 var namespace_has_value = false;
                 for (owners.items) |owner| {
-                    if (owner.file == file or owner.file.owner == .none) continue;
-                    const imported = result.importedFor(owner.file.owner) orelse continue;
+                    const owner_id = self.readFileOwner(owner.file);
+                    if (owner.file == file or owner_id == .none) continue;
+                    const imported = result.importedFor(owner_id) orelse continue;
                     if (owner.symbol.flags.is_namespace_decl) {
                         for (owner.symbol.decls.items) |decl| {
                             const provider = owner.file.compilation.?;
@@ -2568,8 +2702,9 @@ pub const Program = struct {
             var generic_declarations: std.ArrayListUnmanaged(ts_driver.ProgramGlobalBinding.GenericDeclaration) = .empty;
             defer generic_declarations.deinit(self.gpa);
             for (owners.items) |owner| {
-                if (owner.file == file or owner.file.owner == .none) continue;
-                const imported = result.importedFor(owner.file.owner) orelse continue;
+                const owner_id = self.readFileOwner(owner.file);
+                if (owner.file == file or owner_id == .none) continue;
+                const imported = result.importedFor(owner_id) orelse continue;
                 const owner_type = importedBoundGlobalType(imported, owner) orelse continue;
                 const provider = owner.file.compilation.?;
                 var owns_receiver = false;
@@ -2810,12 +2945,12 @@ pub const Program = struct {
         errdefer self.dropCompilation(f);
         if (!options.bind_only) {
             try ts_driver.checkPreparedSource(c, per_file);
-            std.debug.assert(f.owner == .none);
             // Scanner recovery can produce a diagnostic-bearing result
             // without a typed HIR. Such a file has no checked owner.
             const source = c.sourceOwner(f.path) catch return;
             self.owners_mutex.lock();
             defer self.owners_mutex.unlock();
+            std.debug.assert(f.owner == .none);
             f.owner = self.owners.register(source) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return error.EmitError,
@@ -6057,11 +6192,44 @@ pub const Program = struct {
         const cpu_count = std.Thread.getCpuCount() catch 1;
         const n = @max(1, workers orelse @min(cpu_count, 8));
 
-        // Atomic cursor that workers pop from.
+        // Atomic cursor that workers pop from, plus atomic error capture so
+        // `error.OutOfMemory` and concrete worker failures are never collapsed
+        // into `error.ParseError`.
+        const WorkerErr = enum(u8) {
+            none = 0,
+            oom = 1,
+            not_found = 2,
+            ambiguous = 3,
+            invalid_specifier = 4,
+            lex_error = 5,
+            parse_error = 6,
+            bind_error = 7,
+            emit_error = 8,
+        };
         var cursor = std.atomic.Value(usize).init(0);
         var failures = std.atomic.Value(u32).init(0);
+        var first_error = std.atomic.Value(u8).init(@intFromEnum(WorkerErr.none));
 
         const Worker = struct {
+            fn recordError(err_slot: *std.atomic.Value(u8), fail: *std.atomic.Value(u32), err: ProgramError) void {
+                const tag: u8 = switch (err) {
+                    error.OutOfMemory => @intFromEnum(WorkerErr.oom),
+                    error.NotFound => @intFromEnum(WorkerErr.not_found),
+                    error.Ambiguous => @intFromEnum(WorkerErr.ambiguous),
+                    error.InvalidSpecifier => @intFromEnum(WorkerErr.invalid_specifier),
+                    error.LexError => @intFromEnum(WorkerErr.lex_error),
+                    error.ParseError => @intFromEnum(WorkerErr.parse_error),
+                    error.BindError => @intFromEnum(WorkerErr.bind_error),
+                    error.EmitError => @intFromEnum(WorkerErr.emit_error),
+                };
+                if (tag == @intFromEnum(WorkerErr.oom)) {
+                    err_slot.store(tag, .seq_cst);
+                } else {
+                    _ = err_slot.cmpxchgStrong(@intFromEnum(WorkerErr.none), tag, .seq_cst, .seq_cst);
+                }
+                _ = fail.fetchAdd(1, .seq_cst);
+            }
+
             fn run(
                 prog: *Program,
                 opts: ts_driver.CompileOptions,
@@ -6069,6 +6237,7 @@ pub const Program = struct {
                 global_index: ?*const BoundGlobals,
                 cur: *std.atomic.Value(usize),
                 fail: *std.atomic.Value(u32),
+                err_slot: *std.atomic.Value(u8),
             ) void {
                 while (true) {
                     const i = cur.fetchAdd(1, .seq_cst);
@@ -6076,13 +6245,13 @@ pub const Program = struct {
                     const idx = pending_slice[i];
                     const f = prog.files.items[idx];
                     if (global_index) |index|
-                        prog.compileFileWithTypedGlobals(f, opts, index) catch {
-                            _ = fail.fetchAdd(1, .seq_cst);
+                        prog.compileFileWithTypedGlobals(f, opts, index) catch |err| {
+                            recordError(err_slot, fail, err);
                             continue;
                         }
                     else
-                        prog.compileFile(f, opts) catch {
-                            _ = fail.fetchAdd(1, .seq_cst);
+                        prog.compileFile(f, opts) catch |err| {
+                            recordError(err_slot, fail, err);
                             continue;
                         };
                 }
@@ -6197,25 +6366,32 @@ pub const Program = struct {
             }
         }
         if (worker_count <= 1) {
-            Worker.run(self, effective_options, pending, globals, &cursor, &failures);
+            Worker.run(self, effective_options, pending, globals, &cursor, &failures, &first_error);
         } else {
             const helper_count = worker_count - 1;
             var threads = self.gpa.alloc(std.Thread, helper_count) catch return error.OutOfMemory;
             defer self.gpa.free(threads);
             var spawned: usize = 0;
             for (threads) |*t| {
-                t.* = std.Thread.spawn(.{ .stack_size = 32 * 1024 * 1024 }, Worker.run, .{ self, effective_options, pending, globals, &cursor, &failures }) catch break;
+                t.* = std.Thread.spawn(.{ .stack_size = 32 * 1024 * 1024 }, Worker.run, .{ self, effective_options, pending, globals, &cursor, &failures, &first_error }) catch break;
                 spawned += 1;
             }
             // Put the calling thread to work alongside helpers instead of idling in join().
-            Worker.run(self, effective_options, pending, globals, &cursor, &failures);
+            Worker.run(self, effective_options, pending, globals, &cursor, &failures, &first_error);
             for (threads[0..spawned]) |t| t.join();
         }
 
         if (failures.load(.seq_cst) > 0) {
-            // Phase 5 follow-up: aggregate per-file errors. For now
-            // report the most generic.
-            return error.ParseError;
+            return switch (@as(WorkerErr, @enumFromInt(first_error.load(.seq_cst)))) {
+                .oom => error.OutOfMemory,
+                .not_found => error.NotFound,
+                .ambiguous => error.Ambiguous,
+                .invalid_specifier => error.InvalidSpecifier,
+                .lex_error => error.LexError,
+                .parse_error, .none => error.ParseError,
+                .bind_error => error.BindError,
+                .emit_error => error.EmitError,
+            };
         }
     }
 
