@@ -289,7 +289,7 @@ fn setNonBlocking(fd: c_int) void {
         const nonblock_bit: c_int = @bitCast(c.O{ .NONBLOCK = true });
         _ = c.fcntl(fd, c.F.SETFL, flags | nonblock_bit);
     }
-    _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+    if (fd > 2) _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
     // Disable Nagle's algorithm on TCP sockets (ignored on pipes / non-TCP FDs).
     var one: c_int = 1;
     _ = c.setsockopt(fd, 6, 1, &one, @sizeOf(c_int));
@@ -2649,6 +2649,8 @@ fn spawnAsyncNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
                 _ = c.dup2(devnull, 0);
                 _ = c.close(devnull);
             }
+        } else {
+            _ = c.fcntl(0, c.F.SETFD, @as(c_int, 0));
         }
         if (pipe_stdout) {
             _ = c.dup2(stdout_pipe[1], 1);
@@ -2660,6 +2662,8 @@ fn spawnAsyncNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
                 _ = c.dup2(devnull, 1);
                 _ = c.close(devnull);
             }
+        } else {
+            _ = c.fcntl(1, c.F.SETFD, @as(c_int, 0));
         }
         if (pipe_stderr) {
             _ = c.dup2(stderr_pipe[1], 2);
@@ -2671,6 +2675,8 @@ fn spawnAsyncNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
                 _ = c.dup2(devnull, 2);
                 _ = c.close(devnull);
             }
+        } else {
+            _ = c.fcntl(2, c.F.SETFD, @as(c_int, 0));
         }
         for (spec.extra_fds) |ef| {
             if (ef.target >= 0 and ef.src >= 0) {
