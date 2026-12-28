@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-28 07:10 UTC",
-  "git_sha": "2bd0e00d3",
+  "generated_at": "2026-12-28 07:21 UTC",
+  "git_sha": "08baa1a92",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1265,12 +1265,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 145,
+      "passed": 147,
       "skipped": 16,
-      "failed": 104,
-      "pass_rate_pct": 58.23,
-      "coverage_pct": 54.72,
-      "elapsed_sec": 87.3,
+      "failed": 102,
+      "pass_rate_pct": 59.04,
+      "coverage_pct": 55.47,
+      "elapsed_sec": 79.4,
       "categories": {
         "(root)": {
           "passed": 14,
@@ -1297,12 +1297,12 @@
           "coverage_pct": 60.0
         },
         "child_process": {
-          "passed": 4,
+          "passed": 5,
           "skipped": 0,
-          "failed": 4,
+          "failed": 3,
           "total": 8,
-          "pass_rate_pct": 50.0,
-          "coverage_pct": 50.0
+          "pass_rate_pct": 62.5,
+          "coverage_pct": 62.5
         },
         "console": {
           "passed": 2,
@@ -1313,12 +1313,12 @@
           "coverage_pct": 100.0
         },
         "crypto": {
-          "passed": 12,
+          "passed": 13,
           "skipped": 0,
-          "failed": 5,
+          "failed": 4,
           "total": 17,
-          "pass_rate_pct": 70.6,
-          "coverage_pct": 70.6
+          "pass_rate_pct": 76.5,
+          "coverage_pct": 76.5
         },
         "dgram": {
           "passed": 1,
@@ -1385,12 +1385,12 @@
           "coverage_pct": 100.0
         },
         "module": {
-          "passed": 3,
+          "passed": 4,
           "skipped": 0,
-          "failed": 5,
+          "failed": 4,
           "total": 8,
-          "pass_rate_pct": 37.5,
-          "coverage_pct": 37.5
+          "pass_rate_pct": 50.0,
+          "coverage_pct": 50.0
         },
         "net": {
           "passed": 3,
@@ -1473,12 +1473,12 @@
           "coverage_pct": 0.0
         },
         "timers": {
-          "passed": 1,
+          "passed": 0,
           "skipped": 0,
-          "failed": 0,
+          "failed": 1,
           "total": 1,
-          "pass_rate_pct": 100.0,
-          "coverage_pct": 100.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "timers.promises": {
           "passed": 1,
@@ -1556,7 +1556,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 44
+          "count": 39
         },
         {
           "error": "Uncaught uncaughtException: Error: Test runner did not settle before exit",
@@ -1564,7 +1564,11 @@
         },
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
-          "count": 4
+          "count": 3
+        },
+        {
+          "error": "Error: Failed to spawn process: null",
+          "count": 2
         },
         {
           "error": "Uncaught uncaughtException: Error: spawn node ENOENT",
@@ -1572,6 +1576,10 @@
         },
         {
           "error": "Uncaught uncaughtException: Error: Failed to build native addon",
+          "count": 2
+        },
+        {
+          "error": "Error: Inline snapshot mismatch:",
           "count": 2
         },
         {
@@ -1587,7 +1595,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 58653081 >= 59649228",
+          "error": "Error: Expected 58753024 >= 59696742",
           "count": 1
         },
         {
@@ -1595,11 +1603,11 @@
           "count": 1
         },
         {
-          "error": "TypeError: (0, __home_cjs_import_2_0.createStatsForIno) is not a function. (In '(0, __home_cjs_import_2_0.createStatsFor",
+          "error": "Error: Expected function to throw",
           "count": 1
         },
         {
-          "error": "Error: Expected function to throw",
+          "error": "TypeError: (0, __home_cjs_import_2_0.createStatsForIno) is not a function. (In '(0, __home_cjs_import_2_0.createStatsFor",
           "count": 1
         },
         {
@@ -1611,15 +1619,11 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 'Uncaught uncaughtException: Error: expected readdirSync to throw (symlink loop not triggering error pat",
-          "count": 1
-        },
-        {
           "error": "TypeError: (0, __home_cjs_import_2_0.translateUVErrorToE) is not a function. (In '(0, __home_cjs_import_2_0.translateUVE",
           "count": 1
         },
         {
-          "error": "Error: Cannot find package 'node-fetch' from '/root/home-compat/packages/runtime/test/test/js/node/http/node-fetch-primo",
+          "error": "Error: Expected 'Uncaught uncaughtException: Error: expected readdirSync to throw (symlink loop not triggering error pat",
           "count": 1
         },
         {
@@ -1627,11 +1631,7 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: Cannot find package '@vercel/fetch' from '/root/home-compat/packages/runtime/test/tes",
-          "count": 1
-        },
-        {
-          "error": "Uncaught uncaughtException: RangeError: Array buffer allocation failed",
+          "error": "Error: Cannot find package 'node-fetch' from '/root/home-compat/packages/runtime/test/test/js/node/http/node-fetch-primo",
           "count": 1
         }
       ],
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2589,
+      "passed": 2590,
       "skipped": 96,
-      "failed": 133,
-      "pass_rate_pct": 95.11,
-      "coverage_pct": 91.87,
-      "elapsed_sec": 292.5,
+      "failed": 132,
+      "pass_rate_pct": 95.15,
+      "coverage_pct": 91.91,
+      "elapsed_sec": 287.3,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -1777,12 +1777,12 @@
           "coverage_pct": 100.0
         },
         "cluster": {
-          "passed": 51,
+          "passed": 52,
           "skipped": 0,
-          "failed": 3,
+          "failed": 2,
           "total": 54,
-          "pass_rate_pct": 94.4,
-          "coverage_pct": 94.4
+          "pass_rate_pct": 96.3,
+          "coverage_pct": 96.3
         },
         "common": {
           "passed": 2,
@@ -1817,12 +1817,12 @@
           "coverage_pct": 0.0
         },
         "crypto": {
-          "passed": 96,
+          "passed": 94,
           "skipped": 1,
-          "failed": 10,
+          "failed": 12,
           "total": 107,
-          "pass_rate_pct": 90.6,
-          "coverage_pct": 89.7
+          "pass_rate_pct": 88.7,
+          "coverage_pct": 87.9
         },
         "datetime": {
           "passed": 1,
@@ -2009,12 +2009,12 @@
           "coverage_pct": 100.0
         },
         "fs": {
-          "passed": 308,
+          "passed": 309,
           "skipped": 11,
-          "failed": 9,
+          "failed": 8,
           "total": 328,
-          "pass_rate_pct": 97.2,
-          "coverage_pct": 93.9
+          "pass_rate_pct": 97.5,
+          "coverage_pct": 94.2
         },
         "global": {
           "passed": 4,
@@ -2161,12 +2161,12 @@
           "coverage_pct": 100.0
         },
         "module": {
-          "passed": 42,
+          "passed": 43,
           "skipped": 2,
-          "failed": 1,
+          "failed": 0,
           "total": 45,
-          "pass_rate_pct": 97.7,
-          "coverage_pct": 93.3
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 95.6
         },
         "net": {
           "passed": 137,
@@ -2620,11 +2620,11 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 65
+          "count": 63
         },
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
-          "count": 22
+          "count": 21
         },
         {
           "error": "at AssertionError (<anonymous>:<line>)",
@@ -2675,6 +2675,10 @@
           "count": 1
         },
         {
+          "error": "code: 'ERR_METHOD_NOT_IMPLEMENTED'",
+          "count": 1
+        },
+        {
           "error": "PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-http-server-connections-checking-leak.js (0",
           "count": 1
         },
@@ -2691,11 +2695,7 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:46041",
-          "count": 1
-        },
-        {
-          "error": "Uncaught uncaughtException: Error: connect ECONNRESET 127.0.0.1:36591",
+          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:39845",
           "count": 1
         }
       ],
@@ -2705,12 +2705,12 @@
     "node_sequential": {
       "name": "node_sequential",
       "total": 50,
-      "passed": 31,
+      "passed": 32,
       "skipped": 12,
-      "failed": 7,
-      "pass_rate_pct": 81.58,
-      "coverage_pct": 62.0,
-      "elapsed_sec": 46.8,
+      "failed": 6,
+      "pass_rate_pct": 84.21,
+      "coverage_pct": 64.0,
+      "elapsed_sec": 46.2,
       "categories": {
         "buffer": {
           "passed": 0,
@@ -2721,12 +2721,12 @@
           "coverage_pct": 0.0
         },
         "child_process": {
-          "passed": 1,
+          "passed": 2,
           "skipped": 0,
-          "failed": 2,
+          "failed": 1,
           "total": 3,
-          "pass_rate_pct": 33.3,
-          "coverage_pct": 33.3
+          "pass_rate_pct": 66.7,
+          "coverage_pct": 66.7
         },
         "crypto": {
           "passed": 1,
@@ -2863,11 +2863,7 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: Command failed: /bin/sh -c \"$NODE\"",
-          "count": 1
-        },
-        {
-          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:42539",
+          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:46345",
           "count": 1
         }
       ],
