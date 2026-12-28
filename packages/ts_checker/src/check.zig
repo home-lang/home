@@ -187463,6 +187463,10 @@ pub const Checker = struct {
                     return;
                 }
                 if (self.engine.isAssignableTo(literal_arg, existing) catch false) return;
+                if (try self.literalKeyCandidateUnion(param_t, existing, literal_arg, subs)) |keys| {
+                    try subs.put(self.gpa, param_t, keys);
+                    return;
+                }
             } else {
                 var prefer_literal = self.typeParameterConstraintPrefersLiteralInference(param_t);
                 if (!prefer_literal) {
@@ -187643,6 +187647,7 @@ pub const Checker = struct {
                 return;
             }
         }
+        if (try self.inferLiteralKeysFromArrayLiteral(param_t, arg_node, subs)) return;
         if (self.hir.kindOf(arg_node) == .array_literal and
             self.isTupleShapedTarget(param_t) and
             (self.arrayLiteralHasContextSensitiveFunction(arg_node) or
@@ -187655,6 +187660,63 @@ pub const Checker = struct {
         try self.inferStableIndexedElementArgument(param_t, arg_t, arg_node, subs);
         if (nested_array_inference_fixed) return;
         try self.inferFromPair(param_t, arg_t, subs);
+    }
+
+    /// `get(o, "a", "b")` with `K extends keyof T` for both keys: literal
+    /// candidates of a key parameter combine to `"a" | "b"`.
+    fn literalKeyCandidateUnion(
+        self: *Checker,
+        param_t: TypeId,
+        existing: TypeId,
+        candidate: TypeId,
+        subs: *const std.AutoHashMapUnmanaged(TypeId, TypeId),
+    ) CheckError!?TypeId {
+        if (!self.typeIsPropertyKeyLiteral(candidate) or !self.typeIsKeyofLikeLiteralConstraint(existing)) return null;
+        const raw_constraint = self.typeParameterConstraint(param_t) orelse return null;
+        const constraint = self.substituteType(raw_constraint, subs) catch raw_constraint;
+        if (!self.typeIsKeyofLikeLiteralConstraint(constraint)) return null;
+        // A key outside the constraint makes inference fall back to it, so
+        // only that argument is reported.
+        if (!try self.literalTypeAssignableToLiteralConstraint(candidate, constraint)) {
+            return if (self.containsFreeTypeParameter(constraint)) null else constraint;
+        }
+        return self.interner.internUnion(&.{ existing, candidate }) catch return error.OutOfMemory;
+    }
+
+    /// `omit(o, ["a", "b"])` with `ks: readonly K[]` and `K extends keyof T`
+    /// infers `"a" | "b"`, because the constraint asks for literals.
+    fn inferLiteralKeysFromArrayLiteral(
+        self: *Checker,
+        param_t: TypeId,
+        arg_node: NodeId,
+        subs: *std.AutoHashMapUnmanaged(TypeId, TypeId),
+    ) CheckError!bool {
+        if (self.hir.kindOf(arg_node) != .array_literal) return false;
+        if (param_t >= self.interner.pool.typeCount()) return false;
+        const flags = self.interner.pool.flagsOf(param_t);
+        if (!flags.is_object_type or flags.is_union or flags.is_intersection or self.isTupleShapedTarget(param_t)) return false;
+        const element_t = self.interner.objectNumberIndex(param_t);
+        if (element_t == types.Primitive.none or !self.isBareTypeParameter(element_t)) return false;
+        if (self.interner.typeParameterIsConst(element_t) or subs.contains(element_t)) return false;
+        const raw_constraint = self.typeParameterConstraint(element_t) orelse return false;
+        const constraint = self.substituteType(raw_constraint, subs) catch raw_constraint;
+        if (!self.typeIsKeyofLikeLiteralConstraint(constraint)) return false;
+        const elements = hir_mod.arrayLiteralElements(self.hir, arg_node);
+        if (elements.len == 0) return false;
+        var keys: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer keys.deinit(self.gpa);
+        for (elements) |element| {
+            if (element == hir_mod.none_node_id or self.hir.kindOf(element) != .literal_string) return false;
+            const key = try self.literalizeForAsConst(element, types.Primitive.string_t);
+            if (!try self.literalTypeAssignableToLiteralConstraint(key, constraint)) return false;
+            try self.appendUniqueTypeId(&keys, key);
+        }
+        const inferred = if (keys.items.len == 1)
+            keys.items[0]
+        else
+            self.interner.internUnion(keys.items) catch return error.OutOfMemory;
+        try subs.put(self.gpa, element_t, inferred);
+        return true;
     }
 
     fn inferFromSecondaryMappedArgument(
@@ -328614,5 +328676,18 @@ test "checker: an overloaded callback needs one matching signature" {
     s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
     try s.checker.checkSourceFile(s.root);
     try T.expectEqual(TsCodes.argument_type_mismatch, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: literal keys combine across arguments and array elements" {
+    const s = try newSetup(
+        \\declare const o: { a: number; b: string; c: boolean }; declare function omit<T, K extends keyof T>(o: T, ks: readonly K[]): Omit<T, K>; declare function pick<T, K extends keyof T>(o: T, ...ks: K[]): Pick<T, K>;
+        \\const c: boolean = omit(o, ["a", "b"]).c; const p = pick(o, "a", "b"); const n: number = p.a; const s: string = p.b;
+        \\p.c;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(TsCodes.property_does_not_exist, s.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(s, 3);
 }
