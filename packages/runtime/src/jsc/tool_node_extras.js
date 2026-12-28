@@ -495,7 +495,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       }
       return;
     }
-    argError('ERR_INVALID_ARG_TYPE', 'The "error" argument must be of type function, object, or RegExp.');
+    argError('ERR_INVALID_ARG_TYPE', `The "error" argument must be of type Object, Error, Function, or RegExp. Received ${formatInvalidTypeVal(error)}`);
   }
 
   function matchesErrorSpec(actual, expected) {
@@ -575,7 +575,12 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   };
   assert.throws = function throws(fn, error, message) {
     if (typeof fn !== 'function') argError('ERR_INVALID_ARG_TYPE', 'The "fn" argument must be of type function');
-    if (typeof error === 'string') { message = error; error = undefined; }
+    let ambiguousStr;
+    if (typeof error === 'string' && arguments.length < 3) {
+      ambiguousStr = error;
+      message = error;
+      error = undefined;
+    }
     validateErrorSpecArg(error);
     let caught = false, thrown;
     try { fn(); } catch (e) { caught = true; thrown = e; }
@@ -585,6 +590,14 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         ? `Missing expected exception${nameTag}: ${message}`
         : (message instanceof Error ? message : undefined);
       failAssert(undefined, error, 'throws', customMsg, throws, `Missing expected exception${nameTag}.`);
+    }
+    if (ambiguousStr !== undefined) {
+      if (thrown === ambiguousStr) {
+        argError('ERR_AMBIGUOUS_ARGUMENT', `The "error/message" argument is ambiguous. The error "${thrown}" is identical to the message.`);
+      }
+      if (thrown && typeof thrown === 'object' && thrown.message === ambiguousStr) {
+        argError('ERR_AMBIGUOUS_ARGUMENT', `The "error/message" argument is ambiguous. The error message "${thrown.message}" is identical to the message.`);
+      }
     }
     if (error !== undefined) {
       if (typeof error === 'function' && !(error.prototype !== undefined && thrown instanceof error) && error !== Error && !Error.isPrototypeOf(error)) {
@@ -607,15 +620,38 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           defaultMsg = `The input did not match the regular expression ${error}. Input:\n\n${inspectedInput}\n`;
         } else if (typeof error === 'function') {
           const expName = error.name || 'Error';
-          const actName = (thrown && typeof thrown === 'object' && thrown.constructor && thrown.constructor.name) || typeof thrown;
           const errMsg = thrown && typeof thrown === 'object' && thrown.message !== undefined ? String(thrown.message) : '';
-          defaultMsg = errMsg
-            ? `The error is expected to be an instance of "${expName}". Received "${actName}"\n\nError message:\n\n${errMsg}`
-            : `The error is expected to be an instance of "${expName}". Received "${actName}"`;
-        } else if (typeof error === 'object' && error !== null && !(error instanceof Error)) {
-          const errKeys = Object.keys(error).sort();
+          if (thrown && typeof thrown === 'object' && thrown.name === expName) {
+            defaultMsg = errMsg
+              ? `The error is expected to be an instance of "${expName}". Received an error with identical name but a different prototype.\n\nError message:\n\n${errMsg}`
+              : `The error is expected to be an instance of "${expName}". Received an error with identical name but a different prototype.`;
+          } else {
+            let actName;
+            if (typeof thrown === 'symbol') actName = String(thrown);
+            else if (Array.isArray(thrown)) actName = '[Array]';
+            else actName = (thrown && typeof thrown === 'object' && thrown.constructor && thrown.constructor.name) || typeof thrown;
+            defaultMsg = errMsg
+              ? `The error is expected to be an instance of "${expName}". Received "${actName}"\n\nError message:\n\n${errMsg}`
+              : `The error is expected to be an instance of "${expName}". Received "${actName}"`;
+          }
+        } else if (typeof error === 'object' && error !== null) {
+          const fmt = (v) => (typeof utilApi.inspect === 'function' ? utilApi.inspect(v, { colors: false, compact: false }) : String(v));
+          if (thrown === null || (typeof thrown !== 'object' && typeof thrown !== 'function')) {
+            const actStr = fmt(thrown);
+            const expLines = fmt(error).split('\n').map(l => `- ${l}`).join('\n');
+            const diffBody = `+ actual - expected\n\n+ ${actStr}\n${expLines}\n`;
+            if (typeof message === 'string') {
+              failAssert(thrown, error, 'throws', `${message}\n${diffBody}`, throws);
+            } else {
+              failAssert(thrown, error, 'throws', undefined, throws, `Expected values to be strictly deep-equal:\n${diffBody}`);
+            }
+          }
+          const fmtInline = (v) => (typeof utilApi.inspect === 'function' ? utilApi.inspect(v, { colors: false }) : String(v));
+          const errKeys = (error instanceof Error
+            ? Array.from(new Set(['name', 'message', ...Object.keys(error)]))
+            : Object.keys(error)
+          ).sort();
           const lines = ['  Comparison {'];
-          const fmt = (v) => (typeof utilApi.inspect === 'function' ? utilApi.inspect(v, { colors: false }) : String(v));
           for (let i = 0; i < errKeys.length; i++) {
             const k = errKeys[i];
             const comma = i < errKeys.length - 1 ? ',' : '';
@@ -624,10 +660,10 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
             const eVal = error[k];
             const matched = hasOnThrown && (utilTypes.isRegExp(eVal) ? (typeof aVal === 'string' && eVal.test(aVal)) : isDeepStrictEqual(aVal, eVal));
             if (matched) {
-              lines.push(`    ${k}: ${fmt(aVal)}${comma}`);
+              lines.push(`    ${k}: ${fmtInline(aVal)}${comma}`);
             } else {
-              if (hasOnThrown) lines.push(`+   ${k}: ${fmt(aVal)}${comma}`);
-              lines.push(`-   ${k}: ${fmt(eVal)}${comma}`);
+              if (hasOnThrown) lines.push(`+   ${k}: ${fmtInline(aVal)}${comma}`);
+              lines.push(`-   ${k}: ${fmtInline(eVal)}${comma}`);
             }
           }
           lines.push('  }');
@@ -641,7 +677,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     if (typeof fn !== 'function') argError('ERR_INVALID_ARG_TYPE', 'The "fn" argument must be of type function');
     if (typeof error === 'string') { message = error; error = undefined; }
     if (error !== undefined && !utilTypes.isRegExp(error) && typeof error !== 'function') {
-      argError('ERR_INVALID_ARG_TYPE', 'The "error" argument must be of type function or an instance of RegExp.');
+      argError('ERR_INVALID_ARG_TYPE', `The "expected" argument must be of type Function or RegExp. Received ${formatInvalidTypeVal(error)}`);
     }
     try { fn(); } catch (e) {
       if (error === undefined || matchesErrorSpec(e, error)) {
@@ -742,14 +778,30 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     }
   };
   assert.match = function match(string, regexp, message) {
-    if (typeof string !== 'string') argError('ERR_INVALID_ARG_TYPE', `The "string" argument must be of type string. Received ${formatInvalidTypeVal(string)}`);
-    if (!utilTypes.isRegExp(regexp)) argError('ERR_INVALID_ARG_TYPE', `The "regexp" argument must be an instance of RegExp. Received ${formatInvalidTypeVal(regexp)}`);
-    if (!regexp.test(string)) failAssert(string, regexp, 'match', message || `The input did not match ${regexp}`, match);
+    if (!utilTypes.isRegExp(regexp)) argError('ERR_INVALID_ARG_TYPE', `The "regexp" argument must be of type RegExp. Received ${formatInvalidTypeVal(regexp)}`);
+    if (typeof string !== 'string') {
+      const recv = (typeof string === 'object' && string !== null && typeof utilApi.inspect === 'function')
+        ? `type object (${utilApi.inspect(string, { colors: false })})`
+        : formatInvalidTypeVal(string);
+      failAssert(string, regexp, 'match', message, match, `The "string" argument must be of type string. Received ${recv}`);
+    }
+    if (!regexp.test(string)) {
+      const inspectedStr = typeof utilApi.inspect === 'function' ? utilApi.inspect(string, { colors: false }) : JSON.stringify(string);
+      failAssert(string, regexp, 'match', message, match, `The input did not match the regular expression ${regexp}. Input:\n\n${inspectedStr}\n`);
+    }
   };
   assert.doesNotMatch = function doesNotMatch(string, regexp, message) {
-    if (typeof string !== 'string') argError('ERR_INVALID_ARG_TYPE', `The "string" argument must be of type string. Received ${formatInvalidTypeVal(string)}`);
-    if (!utilTypes.isRegExp(regexp)) argError('ERR_INVALID_ARG_TYPE', `The "regexp" argument must be an instance of RegExp. Received ${formatInvalidTypeVal(regexp)}`);
-    if (regexp.test(string)) failAssert(string, regexp, 'doesNotMatch', message || `The input was expected to not match ${regexp}`, doesNotMatch);
+    if (!utilTypes.isRegExp(regexp)) argError('ERR_INVALID_ARG_TYPE', `The "regexp" argument must be of type RegExp. Received ${formatInvalidTypeVal(regexp)}`);
+    if (typeof string !== 'string') {
+      const recv = (typeof string === 'object' && string !== null && typeof utilApi.inspect === 'function')
+        ? `type object (${utilApi.inspect(string, { colors: false })})`
+        : formatInvalidTypeVal(string);
+      failAssert(string, regexp, 'doesNotMatch', message, doesNotMatch, `The "string" argument must be of type string. Received ${recv}`);
+    }
+    if (regexp.test(string)) {
+      const inspectedStr = typeof utilApi.inspect === 'function' ? utilApi.inspect(string, { colors: false }) : JSON.stringify(string);
+      failAssert(string, regexp, 'doesNotMatch', message, doesNotMatch, `The input was expected to not match the regular expression ${regexp}. Input:\n\n${inspectedStr}\n`);
+    }
   };
   assert.ifError = function ifError(err) {
     if (err !== null && err !== undefined) {
