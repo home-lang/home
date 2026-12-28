@@ -184283,6 +184283,10 @@ pub const Checker = struct {
             const source_member = self.interner.objectMemberInfo(source_t, member.name) orelse return false;
             if (source_member.is_optional or source_member.visibility != .public) return false;
             const value = self.objectLiteralPropertyValue(literal, member.name) orelse return false;
+            // A callback without annotations takes its parameters from the
+            // other branch, so it never replaces that branch.
+            if (self.isContextualFunctionExpressionLike(value) and
+                self.functionExpressionHasContextSensitiveParameters(value)) return false;
             // The other branch supplies the literal's contextual type, so a
             // literal value keeps its own type next to a literal property.
             const literal_t = try self.expressionLiteralType(value, member.type);
