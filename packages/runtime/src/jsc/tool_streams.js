@@ -442,15 +442,36 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       state.inRead = false;
     }
   }
+  function rqLen(state) {
+    return state.queue.length - state.qHead;
+  }
+  function rqShift(state) {
+    const v = state.queue[state.qHead];
+    state.queue[state.qHead++] = undefined;
+    if (state.qHead >= state.queue.length) {
+      state.queue.length = 0;
+      state.qHead = 0;
+    } else if (state.qHead >= 256 && (state.qHead << 1) >= state.queue.length) {
+      state.queue = state.queue.slice(state.qHead);
+      state.qHead = 0;
+    }
+    return v;
+  }
+  function rqCompact(state) {
+    if (state.qHead > 0) {
+      state.queue = state.queue.slice(state.qHead);
+      state.qHead = 0;
+    }
+  }
   function endReadable(stream) {
     const state = readers.get(stream);
-    if (!state.eof || state.queue.length || !state.demand || state.endEmitted || life(stream).destroyed)
+    if (!state.eof || rqLen(state) || !state.demand || state.endEmitted || life(stream).destroyed)
       return;
     if (isTestMode && state.notified && stream.listenerCount('readable') > 0) {
       state.notified = false;
       if (!state.flowing) state.emittedReadable = true;
       stream.emit('readable');
-      if (life(stream).destroyed || state.queue.length || state.endEmitted) return;
+      if (life(stream).destroyed || rqLen(state) || state.endEmitted) return;
     }
     state.readingMore = false;
     state.endEmitted = true;
@@ -472,9 +493,9 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
   function pumpRead(stream) {
     const state = readers.get(stream);
     if (life(stream).destroyed) {
-      if (isTestMode && state.flowing && state.queue.length && !life(stream).closed) {
-        while (state.flowing && state.queue.length) {
-          const chunk = state.queue.shift();
+      if (isTestMode && state.flowing && rqLen(state) && !life(stream).closed) {
+        while (state.flowing && rqLen(state)) {
+          const chunk = rqShift(state);
           state.length -= state.objectMode ? 1 : (chunk && typeof chunk.byteLength === 'number' ? chunk.byteLength : String(chunk).length);
           const out = (state.encoding && Buffer.isBuffer(chunk)) ? chunk.toString(state.encoding) : chunk;
           state.didRead = true;
@@ -483,10 +504,10 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       }
       return;
     }
-    if (isTestMode && state.flowing && !state.queue.length && !state.eof)
+    if (isTestMode && state.flowing && !rqLen(state) && !state.eof)
       requestRead(stream);
-    while (state.flowing && state.queue.length && !life(stream).destroyed) {
-      const chunk = state.queue.shift();
+    while (state.flowing && rqLen(state) && !life(stream).destroyed) {
+      const chunk = rqShift(state);
       state.length -= state.objectMode ? 1 : (chunk && typeof chunk.byteLength === 'number' ? chunk.byteLength : String(chunk).length);
       if (isTestMode && !state.eof && !state.reading && state.length < state.highWaterMark)
         requestRead(stream);
@@ -505,7 +526,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         endReadable(stream);
       }
     }
-    else if (state.flowing && !state.queue.length)
+    else if (state.flowing && !rqLen(state))
       requestRead(stream);
   }
   function normalizeStreamEnc(enc) {
@@ -538,7 +559,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     }
     const SD = isTestMode ? globalThis.__home_string_decoder : null;
     readers.set(this, {
-      queue: [], length: 0, objectMode, highWaterMark: watermark(options, 'readable', objectMode, this instanceof Duplex), flowing: null, pausedExplicit: false, eof: false, endEmitted: false, reading: false, inRead: false, readingMore: false, needReadable: false, emittedReadable: false, pushedCount: 0, awaitDrain: new Set(), scheduled: false, notified: false, demand: false, didRead: false, readableEnabled: options.readable !== false, allowHalfOpen: options.allowHalfOpen !== false, encoding: initEnc, defaultEncoding: defaultEnc, decoder: (initEnc && typeof SD === 'function') ? new SD(initEnc) : null
+      queue: [], qHead: 0, length: 0, objectMode, highWaterMark: watermark(options, 'readable', objectMode, this instanceof Duplex), flowing: null, pausedExplicit: false, eof: false, endEmitted: false, reading: false, inRead: false, readingMore: false, needReadable: false, emittedReadable: false, pushedCount: 0, awaitDrain: new Set(), scheduled: false, notified: false, demand: false, didRead: false, readableEnabled: options.readable !== false, allowHalfOpen: options.allowHalfOpen !== false, encoding: initEnc, defaultEncoding: defaultEnc, decoder: (initEnc && typeof SD === 'function') ? new SD(initEnc) : null
     });
     if (typeof options.read === 'function')
       this._read = options.read;
@@ -559,7 +580,8 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         state.encoding = norm;
         const SD = globalThis.__home_string_decoder;
         state.decoder = typeof SD === 'function' ? new SD(norm) : null;
-        if (!state.objectMode && state.queue.length > 0) {
+        if (!state.objectMode && rqLen(state) > 0) {
+          rqCompact(state);
           let str = '';
           for (let i = 0; i < state.queue.length; i++) {
             const c = state.queue[i];
@@ -612,6 +634,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         if (value.byteLength === 0) return state.length < state.highWaterMark;
         if (state.encoding) value = value.toString(state.encoding);
       }
+      rqCompact(state);
       state.queue.unshift(value);
       state.length += state.objectMode ? 1 : (typeof value === 'string' ? value.length : value.byteLength);
       if (state.flowing) scheduleRead(this);
@@ -672,10 +695,10 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         state.reading = false;
         state.eof = true;
         state.needReadable = false;
-        if (state.demand && state.queue.length === 0 && !state.endEmitted) {
+        if (state.demand && rqLen(state) === 0 && !state.endEmitted) {
           const self = this;
           tick(() => {
-            if (!state.endEmitted && state.eof && state.queue.length === 0 && life(self).error === null) {
+            if (!state.endEmitted && state.eof && rqLen(state) === 0 && life(self).error === null) {
               state.endEmitted = true;
               self.emit('end');
             }
@@ -757,7 +780,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         return state.length < state.highWaterMark;
       }
     }
-    if (isTestMode && (this instanceof Transform) && state.flowing && state.queue.length === 0 && !wasReading && !life(this).destroyed && this.listenerCount('data') > 0 && this.listenerCount('readable') === 0) {
+    if (isTestMode && (this instanceof Transform) && state.flowing && rqLen(state) === 0 && !wasReading && !life(this).destroyed && this.listenerCount('data') > 0 && this.listenerCount('readable') === 0) {
       state.needReadable = false;
       state.didRead = true;
       this.emit('data', value);
@@ -801,7 +824,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     if (isTestMode && size !== 0) {
       state.emittedReadable = false;
     }
-    if (!state.queue.length || (isTestMode && size === 0 && state.length < state.highWaterMark))
+    if (!rqLen(state) || (isTestMode && size === 0 && state.length < state.highWaterMark))
       requestRead(this);
     if (!state.objectMode && size !== undefined && size > state.length && !state.eof) {
       requestRead(this);
@@ -812,10 +835,10 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         return null;
       }
     }
-    if (!state.queue.length || size === 0) {
-      if (state.eof && !state.queue.length)
+    if (!rqLen(state) || size === 0) {
+      if (state.eof && !rqLen(state))
         scheduleRead(this);
-      else if (!state.eof && (!state.queue.length || state.length < state.highWaterMark))
+      else if (!state.eof && (!rqLen(state) || state.length < state.highWaterMark))
         state.needReadable = true;
       return null;
     }
@@ -826,24 +849,25 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         requestRead(this);
       }
     }
-    if (!state.queue.length) {
+    if (!rqLen(state)) {
       if (state.eof)
         scheduleRead(this);
       return null;
     }
     let value;
     if (state.objectMode) {
-      value = state.queue.shift();
+      value = rqShift(state);
       state.length--;
     }
     else if (binarySingleChunk) {
-      value = state.queue.shift();
+      value = rqShift(state);
       state.length -= value.byteLength;
       if (!state.eof && !state.reading && state.length < state.highWaterMark) {
         requestRead(this);
       }
     }
     else if (isTestMode && state.encoding) {
+      rqCompact(state);
       const wanted = size === undefined ? state.length : Math.min(size, state.length);
       let out = '';
       let remaining = wanted;
@@ -866,6 +890,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       value = out;
     }
     else {
+      rqCompact(state);
       const wanted = size === undefined ? state.length : Math.min(size, state.length);
       const chunks = [];
       let remaining = wanted;
@@ -886,7 +911,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       state.length -= wanted;
       value = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, wanted);
     }
-    if (state.eof && !state.queue.length)
+    if (state.eof && !rqLen(state))
       scheduleRead(this);
     else if (isTestMode && !state.eof && state.length === 0)
       state.needReadable = true;
@@ -938,7 +963,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     }
     if (name === 'readable') {
       if (isTestMode) state.flowing = false;
-      if ((state.queue.length > 0 && !state.needReadable) || state.eof) notifyReadable(this);
+      if ((rqLen(state) > 0 && !state.needReadable) || state.eof) notifyReadable(this);
       else if (isTestMode) {
         state.needReadable = true;
         const self = this;
@@ -978,10 +1003,10 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     state.notified = true;
     tick(function() {
       state.notified = false;
-      if (!life(stream).destroyed && (!isTestMode || (!state.flowing && (state.queue.length > 0 || state.eof)))) {
+      if (!life(stream).destroyed && (!isTestMode || (!state.flowing && (rqLen(state) > 0 || state.eof)))) {
         if (isTestMode && stream.listenerCount('readable') > 0) state.emittedReadable = true;
         stream.emit('readable');
-        if (isTestMode && state.eof && state.queue.length === 0 && !state.endEmitted && !life(stream).destroyed && stream.listenerCount('readable') > 0 && state.highWaterMark > 0) {
+        if (isTestMode && state.eof && rqLen(state) === 0 && !state.endEmitted && !life(stream).destroyed && stream.listenerCount('readable') > 0 && state.highWaterMark > 0) {
           state.demand = true;
           endReadable(stream);
         }
@@ -1029,7 +1054,9 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       return Boolean(r && r.readableEnabled !== false && !r.endEmitted && (l.destroyed || l.error !== null));
     });
     property(Readable.prototype, 'readableBuffer', function() {
-      return readers.get(this).queue;
+      const r = readers.get(this);
+      rqCompact(r);
+      return r.queue;
     });
     property(Readable.prototype, '_readableState', function() {
       const self = this;
@@ -1040,7 +1067,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         get highWaterMark() { return r.highWaterMark; },
         set highWaterMark(v) { r.highWaterMark = v; },
         get length() { return r.length; },
-        get buffer() { return r.queue; },
+        get buffer() { rqCompact(r); return r.queue; },
         get ended() { return r.eof; },
         get endEmitted() { return r.endEmitted; },
         get reading() { return r.reading; },

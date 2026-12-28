@@ -1318,10 +1318,19 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       err.code = 'ERR_CRYPTO_HASH_UNKNOWN';
       throw err;
     }
+    const outputLength = options && options.outputLength !== undefined ? options.outputLength : undefined;
+    if (outputLength !== undefined && algId !== 102 && algId !== 103) {
+      const FIXED_DIGEST_LEN = { 1: 20, 2: 32, 3: 48, 4: 64, 5: 16, 6: 32, 7: 48, 8: 64, 9: 64, 10: 32, 11: 28, 12: 32, 13: 16, 101: 28, 104: 28, 105: 20, 106: 32 };
+      const fixedLen = FIXED_DIGEST_LEN[algId];
+      if (fixedLen !== undefined && outputLength !== fixedLen) {
+        const err = new Error('Output length is invalid for non-XOF digest');
+        err.code = 'ERR_OSSL_EVP_NOT_XOF_OR_INVALID_LENGTH';
+        throw err;
+      }
+    }
     let chunks = [];
     let finalized = false;
     let streamDigest = null;
-    const outputLength = options && options.outputLength !== undefined ? options.outputLength : undefined;
     const hashObj = typeof TransformCtor === 'function'
       ? new TransformCtor(Object.assign({}, options || {}, {
         transform: function _transform(chunk, enc, cb) {

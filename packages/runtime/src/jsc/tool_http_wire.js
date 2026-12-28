@@ -4137,19 +4137,25 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     get,
     maxHeaderSize: (() => {
       let sz = 16384;
-      const ea = globalThis.process && Array.isArray(globalThis.process.execArgv) ? globalThis.process.execArgv : null;
-      if (ea) {
-        for (let i = 0; i < ea.length; i++) {
-          const a = ea[i];
+      const parseFlagList = (arr) => {
+        if (!Array.isArray(arr)) return;
+        for (let i = 0; i < arr.length; i++) {
+          const a = arr[i];
           if (typeof a === 'string' && a.startsWith('--max-http-header-size=')) {
             const v = Number(a.slice('--max-http-header-size='.length));
             if (Number.isFinite(v) && v >= 0) sz = v;
-          } else if (a === '--max-http-header-size' && i + 1 < ea.length) {
-            const v = Number(ea[i + 1]);
+          } else if (a === '--max-http-header-size' && i + 1 < arr.length) {
+            const v = Number(arr[i + 1]);
             if (Number.isFinite(v) && v >= 0) sz = v;
           }
         }
-      }
+      };
+      const nodeOpts = globalThis.process && globalThis.process.env && typeof globalThis.process.env.NODE_OPTIONS === 'string'
+        ? globalThis.process.env.NODE_OPTIONS.trim()
+        : '';
+      if (nodeOpts) parseFlagList(nodeOpts.split(/\s+/));
+      const ea = globalThis.process && Array.isArray(globalThis.process.execArgv) ? globalThis.process.execArgv : null;
+      if (ea) parseFlagList(ea);
       return sz;
     })(),
     setMaxIdleHTTPParsers(max) {
