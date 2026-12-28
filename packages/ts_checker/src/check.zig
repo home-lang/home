@@ -88077,6 +88077,7 @@ pub const Checker = struct {
                     // here so annotations don't collapse to `any` (which
                     // spuriously fires TS2403 on sibling declarations).
                     if (try self.lowerBuiltinHomomorphicUtility(type_node)) |t| return t;
+                    if (try self.lowerBuiltinFunctionUtility(type_node)) |t| return t;
                     if (try self.importedTypeRefForLocal(r.name, type_node)) |t| return t;
                     try self.ensureProgramGenericType(r.name);
                     if (try self.preparedProgramGlobalTypeReference(type_node, r.name)) |resolved| return resolved;
@@ -93900,6 +93901,21 @@ pub const Checker = struct {
     /// TypeParameter in `ext` as an infer'd placeholder. On match,
     /// records `infer_param -> check_subterm` in `subs`. Returns
     /// false if the structural shapes don't align.
+    /// Binds the placeholder of `ReturnType` and its siblings to `any`. Their
+    /// constraints admit only functions, so a source without a readable
+    /// signature is an unknown function rather than a failed match.
+    fn bindUtilityPatternToAny(self: *Checker, pattern: TypeId, subs: *std.AutoHashMapUnmanaged(TypeId, TypeId)) CheckError!bool {
+        if (!self.interner.isSignature(pattern)) return false;
+        for (self.lib_cache.function_utility_patterns) |entry| {
+            if (entry.inferred == types.Primitive.none) continue;
+            if (self.interner.signatureReturn(pattern) != entry.inferred and
+                std.mem.indexOfScalar(TypeId, self.interner.signatureParams(pattern), entry.inferred) == null) continue;
+            try subs.put(self.gpa, entry.inferred, types.Primitive.any);
+            return true;
+        }
+        return false;
+    }
+
     fn matchInfer(
         self: *Checker,
         check: TypeId,
@@ -93925,6 +93941,7 @@ pub const Checker = struct {
         }
         const ef = self.interner.pool.flagsOf(ext);
         const cf = self.interner.pool.flagsOf(check);
+        if (self.typeIsAnyLike(check) and ef.is_signature and try self.bindUtilityPatternToAny(ext, subs)) return true;
         if (ef.is_union) {
             // A union inherits its members' flags, but its payload belongs to
             // the union pool. Match an infer-bearing alternative structurally
@@ -93964,6 +93981,16 @@ pub const Checker = struct {
             try self.copyInferSubs(&trial, subs);
             return true;
         }
+        if (ef.is_signature and cf.is_intersection) {
+            // Inference reads the last signature the constituents provide.
+            var remaining = self.interner.intersectionMembers(check).len;
+            while (remaining > 0) {
+                remaining -= 1;
+                const member = self.interner.intersectionMembers(check)[remaining];
+                if (self.matchingSignatureForTypeArg(member, self.signatureIsConstruct(ext)) == null) continue;
+                return self.matchInfer(member, ext, subs);
+            }
+        }
         if (ef.is_signature and cf.is_object_type) {
             const call_member_id = self.string_interner.intern("__call") catch return error.OutOfMemory;
             var signature_count: usize = 0;
@@ -93973,7 +94000,34 @@ pub const Checker = struct {
                 signature_count += 1;
                 last_signature = member.type;
             }
-            if (signature_count > 1) return self.matchInfer(last_signature, ext, subs);
+            if (signature_count > 1 or (signature_count == 1 and !self.signatureIsConstruct(ext)))
+                return self.matchInfer(last_signature, ext, subs);
+            if (signature_count == 0 and !self.signatureIsConstruct(ext) and
+                try self.bindUtilityPatternToAny(ext, subs)) return true;
+            if (self.signatureIsConstruct(ext)) {
+                // Inference reads the last constructor overload, with its own
+                // type parameters widened to `unknown`.
+                var constructs: std.ArrayListUnmanaged(TypeId) = .empty;
+                defer constructs.deinit(self.gpa);
+                try self.collectConstructSignatures(check, &constructs);
+                const construct_t = constructs.getLastOrNull() orelse {
+                    // A library value without a declared constructor leaves
+                    // the parts of the utility unknown.
+                    return self.bindUtilityPatternToAny(ext, subs);
+                };
+                var erased: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+                defer erased.deinit(self.gpa);
+                const class_params: []const TypeId = params: {
+                    if (self.generic_signature_params.get(construct_t)) |params| break :params params;
+                    const instance_t = self.interner.signatureReturn(construct_t) orelse break :params &.{};
+                    const class_name = self.class_name_by_instance.get(instance_t) orelse break :params &.{};
+                    break :params if (self.generic_aliases.get(class_name)) |alias| alias.params else &.{};
+                };
+                for (class_params) |parameter| {
+                    try erased.put(self.gpa, parameter, self.typeParameterBaseConstraint(parameter) orelse types.Primitive.unknown);
+                }
+                return self.matchInfer(try self.substituteType(construct_t, &erased), ext, subs);
+            }
         }
         if (ef.is_template_literal) {
             const sid = self.stringLiteralValueFromType(check) orelse return false;
@@ -93987,6 +94041,18 @@ pub const Checker = struct {
                     params_contain_infer = true;
                     break;
                 }
+            }
+            // A generic function contributes its parameters and return with its
+            // own type parameters widened to their constraints.
+            if (self.generic_signature_params.get(check)) |own_params| {
+                var erased: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+                defer erased.deinit(self.gpa);
+                for (own_params) |parameter| {
+                    try erased.put(self.gpa, parameter, self.typeParameterBaseConstraint(parameter) orelse types.Primitive.unknown);
+                }
+                const erased_t = try self.substituteType(check, &erased);
+                if (erased_t != check and self.generic_signature_params.get(erased_t) == null)
+                    return self.matchInfer(erased_t, ext, subs);
             }
             if (params_contain_infer) {
                 const check_params = self.interner.signatureParams(check);
@@ -94006,6 +94072,7 @@ pub const Checker = struct {
             // return. Parameter/tuple inference above handles Parameters and
             // callable-preserving mapped types such as ProtoOf<T>.
             const er = self.interner.signatureReturn(ext) orelse return true;
+            if (er == types.Primitive.any) return true;
             const cr = self.interner.signatureReturn(check) orelse return true;
             return self.matchInfer(cr, er, subs);
         }
@@ -112353,6 +112420,58 @@ pub const Checker = struct {
     /// Returns `null` (fall through) when the operand is not a concrete
     /// object type (e.g. a bare type parameter `Partial<T>` inside a
     /// generic fn), preserving the prior generic-passthrough behavior.
+    /// `Parameters`, `ReturnType`, `ConstructorParameters` and `InstanceType`
+    /// as the conditional types lib.es5.d.ts declares.
+    fn lowerBuiltinFunctionUtility(self: *Checker, type_node: NodeId) CheckError!?TypeId {
+        const r = hir_mod.typeRefOf(self.hir, type_node);
+        if (r.qualifier_len != 0 or r.args_len != 1) return null;
+        const Kind = enum { Parameters, ReturnType, ConstructorParameters, InstanceType };
+        const kind = std.meta.stringToEnum(Kind, self.string_interner.get(r.name)) orelse return null;
+        if (self.generic_aliases.contains(r.name) or self.findVisibleNamedTypeDecl(type_node, r.name) != null) return null;
+        const infers_parameters = kind == .Parameters or kind == .ConstructorParameters;
+        const is_construct = kind == .ConstructorParameters or kind == .InstanceType;
+        const source_t = try self.lowererLowerWithTypeParams(hir_mod.typeRefArgs(self.hir, type_node)[0]);
+        if (source_t == types.Primitive.none or source_t == types.Primitive.never) return source_t;
+        if (types.Primitive.isAnyLike(source_t)) return if (infers_parameters)
+            self.interner.internArrayType(self.string_interner, types.Primitive.unknown) catch return error.OutOfMemory
+        else
+            types.Primitive.any;
+
+        // Two references to `ReturnType<F>` are one type, so they share the
+        // pattern and its `infer` placeholder.
+        const cached = &self.lib_cache.function_utility_patterns[@intFromEnum(kind)];
+        if (cached.pattern == types.Primitive.none) {
+            const placeholder_t = self.interner.internFreshTypeParameterWithFlags(
+                self.string_interner.intern(if (infers_parameters) "P" else "R") catch return error.OutOfMemory,
+                types.Primitive.unknown,
+                types.Primitive.none,
+                .bivariant,
+                false,
+            ) catch return error.OutOfMemory;
+            const pattern_t = self.interner.internSignatureWithAbstract(
+                &.{if (infers_parameters) placeholder_t else types.Primitive.any},
+                if (infers_parameters) types.Primitive.any else placeholder_t,
+                is_construct,
+                is_construct,
+            ) catch return error.OutOfMemory;
+            cached.* = .{ .pattern = pattern_t, .inferred = placeholder_t };
+        }
+        const pattern = cached.pattern;
+        const inferred_t = cached.inferred;
+        try self.infer_type_parameters.put(self.gpa, inferred_t, {});
+        try self.rest_signatures.put(self.gpa, pattern, {});
+        const false_t: TypeId = if (infers_parameters) types.Primitive.never else types.Primitive.any;
+        const source_flags = self.interner.pool.flagsOf(source_t);
+        const is_known_shape = !source_flags.is_union and !source_flags.is_intersection and
+            (source_flags.is_signature or source_flags.is_object_type) and !source_flags.is_type_parameter;
+        if (is_known_shape or !self.containsFreeTypeParameter(source_t)) {
+            return try self.evalConditional(source_t, pattern, inferred_t, false_t, true);
+        }
+        const deferred = self.interner.internConditionalWithDistribution(source_t, pattern, inferred_t, false_t, true) catch return error.OutOfMemory;
+        try self.registerAliasDisplayName(deferred, r.name, &.{source_t});
+        return deferred;
+    }
+
     fn lowerBuiltinHomomorphicUtility(self: *Checker, type_node: NodeId) CheckError!?TypeId {
         const r = hir_mod.typeRefOf(self.hir, type_node);
         if (r.qualifier_len != 0) return null;
@@ -170790,6 +170909,12 @@ pub const Checker = struct {
             if (payload_idx >= self.interner.pool.signature_payloads.items.len) return null;
             const payload = self.interner.pool.signature_payloads.items[payload_idx];
             if (payload.is_construct == is_construct) return t;
+            return null;
+        }
+        if (self.interner.pool.flagsOf(t).is_intersection) {
+            for (self.interner.intersectionMembers(t)) |member| {
+                if (self.matchingSignatureForTypeArg(member, is_construct)) |sig| return sig;
+            }
             return null;
         }
         if (!self.interner.pool.flagsOf(t).is_object_type) return null;
@@ -327689,6 +327814,32 @@ test "checker: template strings are readonly string arrays" {
     s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
     try s.checker.checkSourceFile(s.root);
     try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: function utility types resolve through a generic call" {
+    const s = try newSetup(
+        \\function call<F extends (...a: any[]) => any>(f: F, ...a: Parameters<F>): ReturnType<F> { let r: ReturnType<F>; r = f(...a); return r; }
+        \\call((a: number, b: string) => a + b.length, 1, "x").toFixed(); call(Math.max, 1, 2); call(String, 1);
+        \\call((a: number) => a, "x");
+        \\const wrap = <F extends (...a: any[]) => any>(f: F) => (...a: Parameters<F>): ReturnType<F> => f(...a); wrap((n: number) => n)(1).toFixed();
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: function utility types read callable intersections" {
+    const s = try newSetup(
+        \\function mixin<C extends new (...a: any[]) => {}>(B: C) { return class extends B { z = 1; }; }
+        \\declare const i: InstanceType<ReturnType<typeof mixin>>; i.z.toFixed();
+        \\const k: ConstructorParameters<(new (n: number) => {}) & { s: 1 }> = [1]; const r: ReturnType<(() => 1) & { s: 1 }> = 1;
+        \\type Bad = InstanceType<{ a: 1 } & { s: 1 }>;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try expectOnlyDiagnosticOnLine(s, 4);
 }
 
 test "checker: a member of polymorphic this keeps a conditional deferred" {
