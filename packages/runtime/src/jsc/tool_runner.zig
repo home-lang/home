@@ -1076,7 +1076,7 @@ fn runSourceImpl(
             if (tool_runtime.extern_fns.JSValueIsObject(ctx, value)) {
                 const fn_name = tool_runtime.extern_fns.JSStringCreateWithUTF8CString("__home_print_inspect");
                 defer tool_runtime.extern_fns.JSStringRelease(fn_name);
-                const fn_val = tool_runtime.extern_fns.JSObjectGetProperty(ctx, global, fn_name, null);
+                const fn_val = tool_runtime.extern_fns.JSObjectGetProperty(ctx, @ptrCast(global), fn_name, null);
                 if (fn_val != null and tool_runtime.extern_fns.JSValueIsObject(ctx, fn_val)) {
                     if (tool_runtime.extern_fns.JSValueToObject(ctx, fn_val, null)) |fn_obj| {
                         if (tool_runtime.extern_fns.JSObjectIsFunction(ctx, fn_obj)) {
@@ -1191,7 +1191,7 @@ fn runSourceWindows(
             if (tool_runtime.extern_fns.JSValueIsObject(ctx, value)) {
                 const fn_name = tool_runtime.extern_fns.JSStringCreateWithUTF8CString("__home_print_inspect");
                 defer tool_runtime.extern_fns.JSStringRelease(fn_name);
-                const fn_val = tool_runtime.extern_fns.JSObjectGetProperty(ctx, global, fn_name, null);
+                const fn_val = tool_runtime.extern_fns.JSObjectGetProperty(ctx, @ptrCast(global), fn_name, null);
                 if (fn_val != null and tool_runtime.extern_fns.JSValueIsObject(ctx, fn_val)) {
                     if (tool_runtime.extern_fns.JSValueToObject(ctx, fn_val, null)) |fn_obj| {
                         if (tool_runtime.extern_fns.JSObjectIsFunction(ctx, fn_obj)) {

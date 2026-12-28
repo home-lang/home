@@ -4550,7 +4550,7 @@
         if (rc === 0) return true;
         const errno = -rc;
         const code = errno === 3 ? 'ESRCH' : errno === 1 ? 'EPERM' : 'EINVAL';
-        throw makeErrnoError(code, 'kill', undefined, `kill ${code} ${pid}`);
+        throw makeErrnoError(code, 'kill', undefined, `kill ${code}`);
       };
     }
   }
