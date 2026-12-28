@@ -3098,6 +3098,33 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           msg = buildDeepDiff(options.actual, options.expected, 'strictly deep-equal');
         } else if (options.operator === 'deepEqual') {
           msg = buildDeepDiff(options.actual, options.expected, 'loosely deep-equal');
+        } else if (options.operator === 'strictEqual') {
+          const actObj = options.actual !== null && (typeof options.actual === 'object' || typeof options.actual === 'function');
+          const expObj = options.expected !== null && (typeof options.expected === 'object' || typeof options.expected === 'function');
+          if (actObj && expObj) {
+            const aLines = formatForDiff(options.actual).split('\n');
+            const eLines = formatForDiff(options.expected).split('\n');
+            const out = [];
+            for (let i = 0; i < aLines.length; i++) out.push('+ ' + aLines[i]);
+            for (let i = 0; i < eLines.length; i++) out.push('- ' + eLines[i]);
+            msg = `Expected "actual" to be reference-equal to "expected":\n+ actual - expected\n\n${out.join('\n')}\n`;
+          } else {
+            const aFmt = formatForDiff(options.actual);
+            const eFmt = formatForDiff(options.expected);
+            const isShort = !aFmt.includes('\n') && !eFmt.includes('\n') &&
+              typeof options.actual !== 'function' && typeof options.expected !== 'function' &&
+              (aFmt.length + eFmt.length) < 60;
+            if (isShort) {
+              msg = `Expected values to be strictly equal:\n\n${aFmt} !== ${eFmt}\n`;
+            } else {
+              const aLines = aFmt.split('\n');
+              const eLines = eFmt.split('\n');
+              const out = [];
+              for (let i = 0; i < aLines.length; i++) out.push('+ ' + aLines[i]);
+              for (let i = 0; i < eLines.length; i++) out.push('- ' + eLines[i]);
+              msg = `Expected values to be strictly equal:\n+ actual - expected\n\n${out.join('\n')}\n`;
+            }
+          }
         } else if (options.operator === 'notStrictEqual') {
           const valStr = safeStr(options.actual);
           msg = valStr.length > 40 || valStr.includes('\n')
@@ -40457,6 +40484,33 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         get: wrappedCompareGet,
       });
     }
+  }
+
+  // Emit async_hooks TickObject init/before/after/destroy for process.nextTick when hooks are enabled
+  if (globalThis.process && typeof globalThis.process.nextTick === 'function' && !globalThis.process.nextTick.__home_tick_ah_wrapped) {
+    const origNextTick = globalThis.process.nextTick;
+    const wrappedNextTick = function nextTick(fn) {
+      const ah = globalThis.__home_async_hooks_internal;
+      if (ah && typeof ah.enabledHooksExist === 'function' && ah.enabledHooksExist() && typeof fn === 'function') {
+        const tickArgs = new Array(Math.max(0, arguments.length - 1));
+        for (let i = 1; i < arguments.length; i++) tickArgs[i - 1] = arguments[i];
+        const id = ah.allocId();
+        const triggerId = ah.executionAsyncId();
+        const frame = ah.captureFrame();
+        const resource = { callback: fn };
+        ah.emitInit(id, 'TickObject', triggerId, resource);
+        return origNextTick.call(this, function runTickHook() {
+          try {
+            ah.runWithScope(id, triggerId, resource, frame, fn, undefined, tickArgs);
+          } finally {
+            ah.emitDestroy(id);
+          }
+        });
+      }
+      return origNextTick.apply(this, arguments);
+    };
+    try { Object.defineProperty(wrappedNextTick, '__home_tick_ah_wrapped', { value: true }); } catch {}
+    globalThis.process.nextTick = wrappedNextTick;
   }
 
   // Emit stderr warning if NODE_V8_COVERAGE is set while inspector is disabled

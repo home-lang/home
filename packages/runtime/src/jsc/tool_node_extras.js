@@ -572,7 +572,11 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (!matchesErrorSpec(thrown, error)) {
         if (message instanceof Error) throw message;
         let defaultMsg = 'Thrown error did not match expected specification';
-        if (typeof error === 'function') {
+        if (utilTypes.isRegExp(error)) {
+          const inputStr = String(thrown);
+          const inspectedInput = typeof utilApi.inspect === 'function' ? utilApi.inspect(inputStr) : `'${inputStr}'`;
+          defaultMsg = `The input did not match the regular expression ${error}. Input:\n\n${inspectedInput}\n`;
+        } else if (typeof error === 'function') {
           const expName = error.name || 'Error';
           const actName = (thrown && typeof thrown === 'object' && thrown.constructor && thrown.constructor.name) || typeof thrown;
           const errMsg = thrown && typeof thrown === 'object' && thrown.message !== undefined ? String(thrown.message) : '';
