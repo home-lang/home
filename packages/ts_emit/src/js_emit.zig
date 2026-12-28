@@ -488,6 +488,9 @@ pub const Options = struct {
     /// Optional cross-file imported symbol classifications for `emitDecoratorMetadata`,
     /// keyed by local imported identifier name.
     external_metadata_types: ?*const std.StringHashMapUnmanaged(ExternalMetadataTypeKind) = null,
+    /// When true, lower Stage 3 `using` / `await using` declarations to
+    /// `try / catch / finally` resource-disposal blocks calling
+    /// `globalThis.__home_addDisposable` and `globalThis.__home_disposeResources`.
     lower_using: bool = false,
 };
 
@@ -1194,6 +1197,7 @@ pub const Printer = struct {
     /// FUNCTION body, so it opens its own temp-hoist scope (temps allocated
     /// inside splice at that function's top rather than module scope).
     next_block_is_fn_body: bool = false,
+    /// Monotonic counter and active env id for lowered `using` / `await using` blocks.
     using_env_counter: u32 = 0,
     current_using_env: ?u32 = null,
     /// Optional function name override used while emitting the unguarded
@@ -3660,8 +3664,8 @@ pub const Printer = struct {
             .throw_stmt => try self.printThrow(node),
             .try_stmt => try self.printTry(node),
             .switch_stmt => try self.printSwitch(node),
-            .fn_decl, .fn_expr, .arrow_fn => try self.printFnDecl(node),
-            .class_decl, .class_expr => try self.printClassDecl(node),
+            .fn_decl => try self.printFnDecl(node),
+            .class_decl => try self.printClassDecl(node),
             .interface_decl => {
                 // Interfaces erase at runtime — emit nothing.
                 return;
@@ -3722,11 +3726,22 @@ pub const Printer = struct {
         return switch (self.hir.kindOf(node)) {
             // (`fn_decl`/`class_decl` appear here too: the parser emits them
             // even in expression position.)
-            .object_literal => true,
+            .object_literal, .object_pattern => true,
             .fn_expr, .fn_decl, .class_expr, .class_decl => !object_only,
             .call_expr => self.exprHeadNeedsParens(hir_mod.callOf(self.hir, node).callee, object_only),
             .member_access => self.exprHeadNeedsParens(hir_mod.memberOf(self.hir, node).object, object_only),
-            .element_access => self.exprHeadNeedsParens(hir_mod.elementOf(self.hir, node).object, object_only),
+            .element_access => blk: {
+                const obj = hir_mod.elementOf(self.hir, node).object;
+                if (!object_only) {
+                    const unwrapped = self.unwrapErasedExpr(obj);
+                    if (self.hir.kindOf(unwrapped) == .identifier and
+                        std.mem.eql(u8, self.interner.get(hir_mod.identifierOf(self.hir, unwrapped).name), "let"))
+                    {
+                        break :blk true;
+                    }
+                }
+                break :blk self.exprHeadNeedsParens(obj, object_only);
+            },
             .assignment => self.exprHeadNeedsParens(hir_mod.assignmentOf(self.hir, node).target, object_only),
             .binary_op => self.exprHeadNeedsParens(hir_mod.binopOf(self.hir, node).lhs, object_only),
             .logical_op => self.exprHeadNeedsParens(hir_mod.logicalOf(self.hir, node).lhs, object_only),
@@ -14315,7 +14330,7 @@ pub const Printer = struct {
             try self.write(" = ");
             try self.write(t);
             try self.write(".");
-            try self.printExpression(op.key);
+            try self.printRawIdentifier(op.key);
         }
         try self.write(", ");
         try self.write(t);
@@ -20255,6 +20270,20 @@ test "emit: source map columns count UTF-16 units" {
     defer T.allocator.free(wide.js);
     defer T.allocator.free(wide.map_json);
     try T.expectEqualStrings(plain.map_json, wide.map_json);
+}
+
+test "emit: a statement never starts with a brace, function, class or let[" {
+    for ([_][2][]const u8{
+        .{ "({ a } = b);", "({" },
+        .{ "({}).toString();", "({" },
+        .{ "(let)[0] = 1;", "(let" },
+        .{ "(function () {}).name;", "(function" },
+        .{ "(class {}).name;", "(class" },
+    }) |case| {
+        const out = try emit(case[0]);
+        defer T.allocator.free(out);
+        try T.expect(std.mem.startsWith(u8, out, case[1]));
+    }
 }
 
 test "emit: optional element-access lowers under es2019" {
