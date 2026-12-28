@@ -9732,10 +9732,52 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       return false;
     }
 
+    function containsWasmModule(value, seen) {
+      if (!value || typeof value !== 'object' || typeof WebAssembly !== 'object' || typeof WebAssembly.Module !== 'function') return false;
+      if (value instanceof WebAssembly.Module) return true;
+      if (!seen) seen = new Set();
+      if (seen.has(value)) return false;
+      seen.add(value);
+      if (Array.isArray(value)) {
+        for (let i = 0; i < value.length; i++) if (containsWasmModule(value[i], seen)) return true;
+        return false;
+      }
+      const proto = Object.getPrototypeOf(value);
+      if (proto === Object.prototype || proto === null) {
+        for (const k of Object.keys(value)) if (containsWasmModule(value[k], seen)) return true;
+      }
+      return false;
+    }
+
+    function clonePreservingWasm(value, seen) {
+      if (!value || typeof value !== 'object') return value;
+      if (typeof WebAssembly === 'object' && typeof WebAssembly.Module === 'function' && value instanceof WebAssembly.Module) return value;
+      if (!seen) seen = new Map();
+      if (seen.has(value)) return seen.get(value);
+      if (Array.isArray(value)) {
+        const out = new Array(value.length);
+        seen.set(value, out);
+        for (let i = 0; i < value.length; i++) out[i] = clonePreservingWasm(value[i], seen);
+        return out;
+      }
+      const proto = Object.getPrototypeOf(value);
+      if (proto === Object.prototype || proto === null) {
+        const out = proto === null ? Object.create(null) : {};
+        seen.set(value, out);
+        for (const k of Object.keys(value)) out[k] = clonePreservingWasm(value[k], seen);
+        return out;
+      }
+      if (typeof globalThis.structuredClone === 'function') {
+        try { return globalThis.structuredClone(value); } catch {}
+      }
+      return value;
+    }
+
     function cloneMessage(value) {
       assertCloneable(value);
       if (value instanceof ArrayBuffer) return value.slice(0);
       if (typeof SharedArrayBuffer === 'function' && value instanceof SharedArrayBuffer) return value;
+      if (containsWasmModule(value)) return clonePreservingWasm(value);
       if (containsCryptoKey(value)) {
         return decodeWorkerVal(encodeWorkerVal(value));
       }
@@ -10034,6 +10076,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           if (!val || typeof val !== 'object') return false;
           if (typeof SharedArrayBuffer === 'function' && val instanceof SharedArrayBuffer) return true;
           if (ArrayBuffer.isView(val) && typeof SharedArrayBuffer === 'function' && val.buffer instanceof SharedArrayBuffer) return true;
+          if (typeof WebAssembly === 'object' && typeof WebAssembly.Module === 'function' && val instanceof WebAssembly.Module) return true;
           if (!seen) seen = new Set();
           if (seen.has(val)) return false;
           seen.add(val);
