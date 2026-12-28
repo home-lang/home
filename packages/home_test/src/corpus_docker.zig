@@ -51,21 +51,25 @@ pub const Coordinator = struct {
         defer env.deinit();
         const inherited_report = env.get("HOME_BUN_CORPUS_REPORT_DIR");
         const report = report_directory orelse if (inherited_report) |path| (if (path.len != 0) path else null) else null;
-        var journal = try journal_module.Journal.createForPurpose(allocator, io, report, root, .service);
-        errdefer journal.deinit();
-        std.debug.print("[home-bun-docker] results: {s}\n", .{journal.directory});
+        var result = Coordinator{
+            .allocator = allocator,
+            .io = io,
+            .journal = try journal_module.Journal.createForPurpose(allocator, io, report, root, .service),
+        };
+        errdefer result.journal.deinit();
+        std.debug.print("[home-bun-docker] results: {s}\n", .{result.journal.directory});
         const docker = launch.resolveExecutable(allocator, io, &env, "docker") catch |err| {
-            try journal.append(.{ .event = "docker_probe", .contract = "bun-4982b91e-docker-coordinator", .argv = &.{ "docker", "compose", "version" }, .available = false, .error_name = @errorName(err), .case_credit = 0 });
-            return .{ .allocator = allocator, .io = io, .journal = journal };
+            try result.journal.append(.{ .event = "docker_probe", .contract = "bun-4982b91e-docker-coordinator", .argv = &.{ "docker", "compose", "version" }, .available = false, .error_name = @errorName(err), .case_credit = 0 });
+            return result;
         };
         defer allocator.free(docker);
         var probe = capture.runToolCaptured(allocator, io, &.{ docker, "compose", "version" }, root, 180_000) catch |err| {
-            try journal.append(.{ .event = "docker_probe", .contract = "bun-4982b91e-docker-coordinator", .argv = &.{ docker, "compose", "version" }, .available = false, .error_name = @errorName(err), .case_credit = 0 });
-            return .{ .allocator = allocator, .io = io, .journal = journal };
+            try result.journal.append(.{ .event = "docker_probe", .contract = "bun-4982b91e-docker-coordinator", .argv = &.{ docker, "compose", "version" }, .available = false, .error_name = @errorName(err), .case_credit = 0 });
+            return result;
         };
         defer probe.deinit(allocator);
         const available = probe.term.success() and !probe.timed_out and probe.output_complete;
-        try journal.append(.{
+        try result.journal.append(.{
             .event = "docker_probe",
             .contract = "bun-4982b91e-docker-coordinator",
             .argv = &.{ docker, "compose", "version" },
@@ -77,7 +81,7 @@ pub const Coordinator = struct {
             .available = available,
             .case_credit = 0,
         });
-        var result = Coordinator{ .allocator = allocator, .io = io, .journal = journal, .docker_available = available };
+        result.docker_available = available;
         if (!available) return result;
 
         const source_path = try std.fs.path.join(allocator, &.{ root, "test", "docker", "coordinator.ts" });

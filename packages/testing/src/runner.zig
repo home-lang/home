@@ -204,8 +204,12 @@ pub const TestCache = struct {
     var cache_tmp_nonce = std.atomic.Value(u64).init(0);
 
     pub fn isCached(self: *TestCache, suite: TestSuite) !bool {
-        const entry = self.entries.get(suite.name) orelse return false;
-        const current_hash = try self.computeFileHash(suite.test_file);
+        const current_hash = try self.computeSuiteHash(self.allocator, suite, &.{});
+        return self.isCachedWithHash(suite.name, current_hash);
+    }
+
+    pub fn isCachedWithHash(self: *const TestCache, suite_name: []const u8, current_hash: [32]u8) bool {
+        const entry = self.entries.get(suite_name) orelse return false;
         return std.mem.eql(u8, &entry.file_hash, &current_hash);
     }
 
@@ -216,12 +220,16 @@ pub const TestCache = struct {
     /// Inserts or replaces one entry without removing the previous value until
     /// every fallible allocation has succeeded.
     pub fn put(self: *TestCache, suite: TestSuite, result: TestResult) !void {
-        const file_hash = try self.computeFileHash(suite.test_file);
-        const key = try self.allocator.dupe(u8, suite.name);
+        const file_hash = try self.computeSuiteHash(self.allocator, suite, &.{});
+        try self.putWithHash(suite.name, file_hash, result);
+    }
+
+    pub fn putWithHash(self: *TestCache, suite_name: []const u8, file_hash: [32]u8, result: TestResult) !void {
+        const key = try self.allocator.dupe(u8, suite_name);
         var owns_key = true;
         errdefer if (owns_key) self.allocator.free(key);
 
-        const slot = try self.entries.getOrPut(suite.name);
+        const slot = try self.entries.getOrPut(suite_name);
         const stored_key = if (slot.found_existing) slot.key_ptr.* else key;
         if (slot.found_existing) {
             self.allocator.free(key);
@@ -240,17 +248,73 @@ pub const TestCache = struct {
         self.modified = true;
     }
 
-    fn computeFileHash(self: *TestCache, file_path: []const u8) ![32]u8 {
+    /// Compute a SHA-256 digest covering `suite.test_file`, its sibling `src/` tree,
+    /// AND the test/source trees of all transitive `suite.dependencies`.
+    /// Pure read-only filesystem operation safe to call concurrently outside `state_mutex`.
+    pub fn computeSuiteHash(
+        self: *const TestCache,
+        allocator: std.mem.Allocator,
+        suite: TestSuite,
+        all_suites: []const TestSuite,
+    ) ![32]u8 {
         var hasher = std.crypto.hash.sha2.Sha256.init(.{});
 
+        // Collect transitive dependency suites deterministically (DFS with cycle guard)
+        var visited = std.StringHashMap(void).init(allocator);
+        defer visited.deinit();
+        var ordered: std.ArrayList(TestSuite) = .empty;
+        defer ordered.deinit(allocator);
+
+        var stack: std.ArrayList(TestSuite) = .empty;
+        defer stack.deinit(allocator);
+        try visited.put(suite.name, {});
+        try stack.append(allocator, suite);
+
+        while (stack.pop()) |cur| {
+            try ordered.append(allocator, cur);
+            for (cur.dependencies) |dep_name| {
+                if (visited.contains(dep_name)) continue;
+                for (all_suites) |candidate| {
+                    if (std.mem.eql(u8, candidate.name, dep_name)) {
+                        try visited.put(dep_name, {});
+                        try stack.append(allocator, candidate);
+                        break;
+                    }
+                }
+            }
+        }
+
+        std.mem.sort(TestSuite, ordered.items, {}, struct {
+            fn lt(_: void, a: TestSuite, b: TestSuite) bool {
+                return std.mem.lessThan(u8, a.name, b.name);
+            }
+        }.lt);
+
+        for (ordered.items) |target| {
+            hasher.update(target.name);
+            hasher.update(&.{0});
+            try self.hashSuiteFiles(allocator, &hasher, target.test_file);
+        }
+
+        var digest: [32]u8 = undefined;
+        hasher.final(&digest);
+        return digest;
+    }
+
+    fn hashSuiteFiles(
+        self: *const TestCache,
+        allocator: std.mem.Allocator,
+        hasher: *std.crypto.hash.sha2.Sha256,
+        file_path: []const u8,
+    ) !void {
         // Hash the test file itself
         const content = try Io.Dir.cwd().readFileAlloc(
             self.io,
             file_path,
-            self.allocator,
+            allocator,
             .limited(max_test_file_bytes),
         );
-        defer self.allocator.free(content);
+        defer allocator.free(content);
         hasher.update(file_path);
         hasher.update(&.{0});
         hasher.update(content);
@@ -259,28 +323,28 @@ pub const TestCache = struct {
         // implementation file invalidate the test cache.
         if (std.fs.path.dirname(file_path)) |test_dir| {
             if (std.fs.path.dirname(test_dir)) |pkg_dir| {
-                const src_dir_path = std.fs.path.join(self.allocator, &.{ pkg_dir, "src" }) catch null;
+                const src_dir_path = std.fs.path.join(allocator, &.{ pkg_dir, "src" }) catch null;
                 if (src_dir_path) |sdp| {
-                    defer self.allocator.free(sdp);
+                    defer allocator.free(sdp);
                     if (Io.Dir.cwd().openDir(self.io, sdp, .{ .iterate = true })) |dir_handle| {
                         var root_dir = dir_handle;
                         defer root_dir.close(self.io);
                         var rel_paths: std.ArrayList([]u8) = .empty;
                         defer {
-                            for (rel_paths.items) |p| self.allocator.free(p);
-                            rel_paths.deinit(self.allocator);
+                            for (rel_paths.items) |p| allocator.free(p);
+                            rel_paths.deinit(allocator);
                         }
                         var pending_dirs: std.ArrayList([]u8) = .empty;
                         defer {
-                            for (pending_dirs.items) |d| self.allocator.free(d);
-                            pending_dirs.deinit(self.allocator);
+                            for (pending_dirs.items) |d| allocator.free(d);
+                            pending_dirs.deinit(allocator);
                         }
-                        if (self.allocator.dupe(u8, "")) |empty_rel| {
-                            pending_dirs.append(self.allocator, empty_rel) catch self.allocator.free(empty_rel);
+                        if (allocator.dupe(u8, "")) |empty_rel| {
+                            pending_dirs.append(allocator, empty_rel) catch allocator.free(empty_rel);
                         } else |_| {}
 
                         while (pending_dirs.pop()) |rel_dir| {
-                            defer self.allocator.free(rel_dir);
+                            defer allocator.free(rel_dir);
                             var sub_dir = if (rel_dir.len == 0)
                                 root_dir
                             else
@@ -290,15 +354,15 @@ pub const TestCache = struct {
                             var it = sub_dir.iterate();
                             while (it.next(self.io) catch null) |entry| {
                                 const child_rel = if (rel_dir.len == 0)
-                                    (self.allocator.dupe(u8, entry.name) catch continue)
+                                    (allocator.dupe(u8, entry.name) catch continue)
                                 else
-                                    (std.fs.path.join(self.allocator, &.{ rel_dir, entry.name }) catch continue);
+                                    (std.fs.path.join(allocator, &.{ rel_dir, entry.name }) catch continue);
                                 if (entry.kind == .directory) {
-                                    pending_dirs.append(self.allocator, child_rel) catch self.allocator.free(child_rel);
+                                    pending_dirs.append(allocator, child_rel) catch allocator.free(child_rel);
                                 } else if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".zig")) {
-                                    rel_paths.append(self.allocator, child_rel) catch self.allocator.free(child_rel);
+                                    rel_paths.append(allocator, child_rel) catch allocator.free(child_rel);
                                 } else {
-                                    self.allocator.free(child_rel);
+                                    allocator.free(child_rel);
                                 }
                             }
                         }
@@ -308,8 +372,8 @@ pub const TestCache = struct {
                             }
                         }.lt);
                         for (rel_paths.items) |rel_path| {
-                            const src_data = root_dir.readFileAlloc(self.io, rel_path, self.allocator, .limited(max_test_file_bytes)) catch continue;
-                            defer self.allocator.free(src_data);
+                            const src_data = root_dir.readFileAlloc(self.io, rel_path, allocator, .limited(max_test_file_bytes)) catch continue;
+                            defer allocator.free(src_data);
                             hasher.update(rel_path);
                             hasher.update(&.{0});
                             hasher.update(src_data);
@@ -318,10 +382,6 @@ pub const TestCache = struct {
                 }
             }
         }
-
-        var digest: [32]u8 = undefined;
-        hasher.final(&digest);
-        return digest;
     }
 
     fn parseCacheEntry(self: *TestCache, object: std.json.ObjectMap, suite_name: []const u8) !CacheEntry {
@@ -606,11 +666,19 @@ pub const TestRunner = struct {
     }
 
     fn runSuite(self: *TestRunner, work_allocator: std.mem.Allocator, suite: TestSuite) !TestResult {
+        // Compute transitive suite + dependency hash OUTSIDE `state_mutex` so parallel
+        // workers do not serialize filesystem traversal and SHA-256 hashing.
+        const suite_hash: ?[32]u8 = if (self.cache) |*cache|
+            try cache.computeSuiteHash(work_allocator, suite, self.suites)
+        else
+            null;
+
         const cached_result: ?TestResult = cached: {
+            const hash = suite_hash orelse break :cached null;
             self.state_mutex.lockUncancelable(self.io);
             defer self.state_mutex.unlock(self.io);
             const cache = if (self.cache) |*cache| cache else break :cached null;
-            if (!try cache.isCached(suite)) break :cached null;
+            if (!cache.isCachedWithHash(suite.name, hash)) break :cached null;
             const entry = cache.getCached(suite.name) orelse break :cached null;
             break :cached .{
                 .suite_name = suite.name,
@@ -625,9 +693,11 @@ pub const TestRunner = struct {
         var result = try self.executor(self.executor_context, work_allocator, self.io, suite);
         errdefer result.deinit(work_allocator);
         result.suite_name = suite.name;
-        self.state_mutex.lockUncancelable(self.io);
-        defer self.state_mutex.unlock(self.io);
-        if (self.cache) |*cache| try cache.put(suite, result);
+        if (suite_hash) |hash| {
+            self.state_mutex.lockUncancelable(self.io);
+            defer self.state_mutex.unlock(self.io);
+            if (self.cache) |*cache| try cache.putWithHash(suite.name, hash, result);
+        }
         return result;
     }
 
