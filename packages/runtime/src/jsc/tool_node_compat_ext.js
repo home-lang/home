@@ -7003,10 +7003,29 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               transforms = args.slice(0, -1);
             }
           }
-          const chunkSize = (typeof opts.chunkSize === 'number' && opts.chunkSize > 0) ? Math.trunc(opts.chunkSize) : 16384;
+          if (opts.autoClose !== undefined && typeof opts.autoClose !== 'boolean') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.autoClose" property must be of type boolean.', TypeError);
+          }
+          for (const numKey of ['start', 'limit', 'chunkSize', 'position', 'length']) {
+            const v = opts[numKey];
+            if (v !== undefined) {
+              if (typeof v !== 'number') {
+                throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.${numKey}" property must be of type number.`, TypeError);
+              }
+              const minVal = numKey === 'chunkSize' ? 1 : 0;
+              if (!Number.isInteger(v) || v < minVal) {
+                throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.${numKey}" is out of range. Received ${v}`, RangeError);
+              }
+            }
+          }
+          if (this._pullLocked || this._writerLocked) {
+            throw nodeErr('ERR_INVALID_STATE', 'FileHandle is currently locked by an active stream');
+          }
+          this._pullLocked = true;
+          const chunkSize = typeof opts.chunkSize === 'number' ? opts.chunkSize : 16384;
           const autoClose = Boolean(opts.autoClose);
           let pos = typeof opts.position === 'number' ? opts.position : (typeof opts.start === 'number' ? opts.start : null);
-          let remaining = typeof opts.length === 'number' ? opts.length : Infinity;
+          let remaining = typeof opts.limit === 'number' ? opts.limit : (typeof opts.length === 'number' ? opts.length : Infinity);
           const source = (function* () {
             try {
               while (remaining > 0) {
@@ -7022,6 +7041,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                 yield [new Uint8Array(buf.buffer, buf.byteOffset, bytesRead)];
               }
             } finally {
+              self._pullLocked = false;
               if (autoClose && !self._closed) {
                 try { self._closed = true; const fd = self._nativeFd; self._nativeFd = -1; self.fd = -1; if (fd >= 0) fs.closeSync(fd); self.emit('close'); } catch {}
               }
@@ -7163,9 +7183,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               }
             },
             writeSync(chunk) {
-              if (inFlight > 0 || closed || failed || self._closed || self.fd < 0) return false;
+              if (inFlight > 0 || closed || failed) return false;
+              if (self._closed || self.fd < 0) throw nodeErr('ERR_INVALID_STATE', 'FileHandle is closed');
               const buf = toBuf(chunk);
               if (buf.byteLength === 0) return true;
+              if (buf.byteLength > 131072) return false;
               if (totalBytes + buf.byteLength > maxLimit) return false;
               const bytesWritten = fs.writeSync(self._ioFd(), buf, 0, buf.byteLength, pos);
               if (pos !== null) pos += bytesWritten;
@@ -7173,12 +7195,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               return true;
             },
             writevSync(chunks) {
-              if (inFlight > 0 || closed || failed || self._closed || self.fd < 0) return false;
+              if (inFlight > 0 || closed || failed) return false;
+              if (self._closed || self.fd < 0) throw nodeErr('ERR_INVALID_STATE', 'FileHandle is closed');
               if (!Array.isArray(chunks)) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "chunks" argument must be an instance of Array.', TypeError);
               const bufs = chunks.map(toBuf).filter((b) => b.byteLength > 0);
               if (bufs.length === 0) return true;
               let sum = 0;
               for (let i = 0; i < bufs.length; i++) sum += bufs[i].byteLength;
+              if (sum > 131072) return false;
               if (totalBytes + sum > maxLimit) return false;
               const bytesWritten = fs.writevSync(self._ioFd(), bufs, pos);
               if (pos !== null) pos += bytesWritten;
@@ -18868,21 +18892,23 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           baseProto = Object.getPrototypeOf(realmGlobal);
           realmBaseProtoMap.set(realmGlobal, baseProto);
         }
-        const protoBridge = Object.create(baseProto);
-        for (let c = chain.length - 1; c >= 0; c--) {
-          const pKeys = Reflect.ownKeys(chain[c]);
-          for (let i = 0; i < pKeys.length; i++) {
-            const k = pKeys[i];
-            if (k === 'constructor' || k === '__home_vm_codegen') continue;
-            try {
-              const desc = Object.getOwnPropertyDescriptor(chain[c], k);
-              if (!desc) continue;
-              Object.defineProperty(protoBridge, k, desc);
-              protoSnapshots.set(k, Object.prototype.hasOwnProperty.call(desc, 'value') ? desc.value : desc.get);
-            } catch {}
-          }
-        }
-        try { Object.setPrototypeOf(realmGlobal, protoBridge); } catch {}
+        const protoTarget = (baseProto && typeof baseProto === 'object') ? baseProto : Object.prototype;
+        const protoProxy = new Proxy(protoTarget, {
+          has(target, prop) {
+            return Reflect.has(target, prop);
+          },
+          get(target, prop, receiver) {
+            if (prop !== 'constructor' && prop !== '__home_vm_codegen') {
+              for (let c = 0; c < chain.length; c++) {
+                if (Object.prototype.hasOwnProperty.call(chain[c], prop)) {
+                  return Reflect.get(chain[c], prop, receiver);
+                }
+              }
+            }
+            return Reflect.get(target, prop, receiver);
+          },
+        });
+        try { Object.setPrototypeOf(realmGlobal, protoProxy); } catch {}
       }
       const keys = Reflect.ownKeys(sandbox);
       for (let i = 0; i < keys.length; i++) {

@@ -5533,6 +5533,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           this._tbsDer = cached._tbsDer;
           this._sigAlgOid = cached._sigAlgOid;
           this._sigBytes = cached._sigBytes;
+          this._invalidExt = cached._invalidExt;
+          this._hasKeyUsage = cached._hasKeyUsage;
+          this._canSignCerts = cached._canSignCerts;
           return;
         }
       }
@@ -5568,6 +5571,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       const validToParsed = x509ParseTime(der, validityFields[1]);
 
       let ca = false;
+      let invalidExt = false;
+      let hasKeyUsage = false;
+      let canSignCerts = true;
       const sanEntries = [];
       const sanDns = [];
       const sanIps = [];
@@ -5598,6 +5604,26 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
                 const bcFields = x509Children(der, bcSeq.valueStart, bcSeq.valueEnd);
                 if (bcFields.length > 0 && bcFields[0].tag === 0x01 && bcFields[0].valueEnd > bcFields[0].valueStart) {
                   ca = der[bcFields[0].valueStart] !== 0;
+                }
+                const pathLenField = bcFields.length > 1 ? bcFields[1] : (bcFields.length === 1 && bcFields[0].tag === 0x02 ? bcFields[0] : null);
+                if (pathLenField && pathLenField.tag === 0x02 && pathLenField.valueEnd > pathLenField.valueStart) {
+                  if ((der[pathLenField.valueStart] & 0x80) !== 0) {
+                    invalidExt = true;
+                    ca = false;
+                  }
+                }
+              } catch {
+                invalidExt = true;
+                ca = false;
+              }
+            } else if (oid === '2.5.29.15') {
+              // KeyUsage ::= BIT STRING
+              try {
+                const kuTlv = x509ReadTlv(der, valStart, valEnd);
+                if (kuTlv.tag === 0x03 && kuTlv.valueEnd > kuTlv.valueStart + 1) {
+                  hasKeyUsage = true;
+                  const firstBits = der[kuTlv.valueStart + 1];
+                  canSignCerts = (firstBits & 0x04) !== 0; // bit 5 = keyCertSign
                 }
               } catch {}
             } else if (oid === '2.5.29.17') {
@@ -5710,6 +5736,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       this._tbsDer = tbsDer;
       this._sigAlgOid = sigAlgOid;
       this._sigBytes = sigBytes;
+      this._invalidExt = invalidExt;
+      this._hasKeyUsage = hasKeyUsage;
+      this._canSignCerts = canSignCerts;
       if (cacheKey !== null) {
         if (x509PemCache.size >= 512) x509PemCache.clear();
         x509PemCache.set(cacheKey, {
@@ -5739,6 +5768,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           _tbsDer: tbsDer,
           _sigAlgOid: sigAlgOid,
           _sigBytes: sigBytes,
+          _invalidExt: invalidExt,
+          _hasKeyUsage: hasKeyUsage,
+          _canSignCerts: canSignCerts,
         });
       }
     }
@@ -5781,7 +5813,21 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         raw: this.raw,
       };
       if (this.subjectAltName !== undefined) obj.subjectaltname = this.subjectAltName;
-      if (this.infoAccess !== undefined) obj.infoAccess = this.infoAccess;
+      if (this.infoAccess !== undefined) {
+        const iaObj = Object.create(null);
+        const lines = String(this.infoAccess).split('\n');
+        for (let i = 0; i < lines.length; i++) {
+          const line = lines[i];
+          const sep = line.indexOf(':');
+          if (sep > 0) {
+            const k = line.slice(0, sep);
+            const v = line.slice(sep + 1);
+            if (!iaObj[k]) iaObj[k] = [];
+            iaObj[k].push(v);
+          }
+        }
+        obj.infoAccess = iaObj;
+      }
       if (this.keyUsage !== undefined) obj.ext_key_usage = this.keyUsage;
       try {
         const spki = x509ReadTlv(this._spkiDer, 0, this._spkiDer.length);
@@ -5895,6 +5941,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (!(otherCert instanceof X509Certificate)) {
         argError('ERR_INVALID_ARG_TYPE', 'The "otherCert" argument must be an instance of X509Certificate.');
       }
+      if (this._invalidExt || otherCert._invalidExt) return false;
+      if (otherCert._hasKeyUsage && !otherCert._canSignCerts) return false;
       if (this.issuer !== otherCert.subject) return false;
       if (this._akiKeyIdHex && otherCert._skiHex && this._akiKeyIdHex !== otherCert._skiHex) return false;
       return true;
