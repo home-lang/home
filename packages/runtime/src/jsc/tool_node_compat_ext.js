@@ -19412,7 +19412,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
     }
 
-    // util.aborted(signal, resource) with resource validation & persistent listener cleanup
+    // util.aborted(signal, resource) with resource validation & leak-free WeakRef/FinalizationRegistry cleanup
     const abortedFinalizer = typeof FinalizationRegistry === 'function'
       ? new FinalizationRegistry((entry) => {
         if (entry && entry.signal && typeof entry.signal.removeEventListener === 'function') {
@@ -19420,24 +19420,30 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
       })
       : null;
-    utilMod.aborted = async function aborted(signal, resource) {
-      if (!signal || typeof signal !== 'object' || typeof signal.aborted !== 'boolean' || typeof signal.addEventListener !== 'function') {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "signal" argument must be an instance of AbortSignal.', TypeError);
-      }
-      if (resource === null || (typeof resource !== 'object' && typeof resource !== 'function')) {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "resource" argument must be of type object.', TypeError);
-      }
-      if (signal.aborted) return;
-      return new Promise((resolve) => {
-        const onAbort = () => {
+    const createAbortedPromise = (signal) => {
+      let onAbort;
+      const p = new Promise((resolve) => {
+        onAbort = () => {
           signal.removeEventListener('abort', onAbort);
           resolve();
         };
         signal.addEventListener('abort', onAbort, { once: true });
-        if (abortedFinalizer) {
-          abortedFinalizer.register(resource, { signal, onAbort });
-        }
       });
+      return { p, onAbort };
+    };
+    utilMod.aborted = function aborted(signal, resource) {
+      if (!signal || typeof signal !== 'object' || typeof signal.aborted !== 'boolean' || typeof signal.addEventListener !== 'function') {
+        return Promise.reject(nodeErr('ERR_INVALID_ARG_TYPE', 'The "signal" argument must be an instance of AbortSignal.', TypeError));
+      }
+      if (resource === null || (typeof resource !== 'object' && typeof resource !== 'function')) {
+        return Promise.reject(nodeErr('ERR_INVALID_ARG_TYPE', 'The "resource" argument must be of type object.', TypeError));
+      }
+      if (signal.aborted) return Promise.resolve();
+      const { p, onAbort } = createAbortedPromise(signal);
+      if (abortedFinalizer) {
+        abortedFinalizer.register(resource, { signal, onAbort });
+      }
+      return p;
     };
 
     // WHATWG MIMEType & MIMEParams
