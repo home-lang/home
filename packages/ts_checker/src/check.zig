@@ -88931,8 +88931,13 @@ pub const Checker = struct {
                             try self.lowererLowerWithTypeParams(ia.object);
                         const index_t = self.lookupNarrow(index_name.?) orelse
                             try self.lowererLowerWithTypeParams(ia.index);
-                        if (try self.resolveObjectIndexedAccessType(object_t, index_t)) |resolved| {
-                            return resolved;
+                        // `(v: Cfg[K]) => void` with a generic `K` does not take
+                        // the union of every member: `Fn<"a">` still has to pick
+                        // `Cfg["a"]`.
+                        if (!self.typeIsGenericIndexType(index_t, 0) or !self.typeNodeIsInFunctionType(type_node)) {
+                            if (try self.resolveObjectIndexedAccessType(object_t, index_t)) |resolved| {
+                                return resolved;
+                            }
                         }
                         return self.interner.internIndexedAccess(object_t, index_t) catch return error.OutOfMemory;
                     }
@@ -96940,6 +96945,18 @@ pub const Checker = struct {
             );
         }
         return obj_t;
+    }
+
+    fn typeNodeIsInFunctionType(self: *Checker, node: NodeId) bool {
+        var parent = self.hir.parentOf(node);
+        while (parent != hir_mod.none_node_id) : (parent = self.hir.parentOf(parent)) {
+            switch (self.hir.kindOf(parent)) {
+                .fn_type => return true,
+                .type_alias_decl, .interface_decl, .class_decl, .class_expr, .fn_decl, .fn_expr, .arrow_fn => return false,
+                else => {},
+            }
+        }
+        return false;
     }
 
     fn typeNodeIsFunctionOrReference(self: *Checker, node: NodeId) bool {
@@ -328396,6 +328413,19 @@ test "checker: a list read through a generic key iterates and has members" {
         \\interface Cfg { a: string; b: number } type L = { [K in keyof Cfg]: Cfg[K][] };
         \\function a<K extends keyof Cfg>(l: L, k: K) { for (const x of l[k]) { const y: string | number = x; } const c = [...l[k]]; const n: number = l[k].length; return c; }
         \\function b<K extends keyof Cfg>(l: L, k: K) { const n: string = l[k].length; }
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: an alias over a generic lookup keeps the key" {
+    const s = try newSetup(
+        \\interface Cfg { a: string; b: number } type Fn<K extends keyof Cfg> = (v: Cfg[K]) => void; type Hs = { [K in keyof Cfg]: Fn<K> };
+        \\const hs: Hs = { a: v => { const s: string = v; }, b: v => { const n: number = v; } };
+        \\const bad: Fn<"a"> = v => { const n: number = v; };
     );
     defer destroySetup(s);
     s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
