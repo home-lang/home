@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-28 22:58 UTC",
-  "git_sha": "f7aa19822",
+  "generated_at": "2026-12-28 23:42 UTC",
+  "git_sha": "03744126e",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1265,12 +1265,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 174,
+      "passed": 175,
       "skipped": 16,
-      "failed": 75,
-      "pass_rate_pct": 69.88,
-      "coverage_pct": 65.66,
-      "elapsed_sec": 87.1,
+      "failed": 74,
+      "pass_rate_pct": 70.28,
+      "coverage_pct": 66.04,
+      "elapsed_sec": 88.6,
       "categories": {
         "(root)": {
           "passed": 15,
@@ -1337,12 +1337,12 @@
           "coverage_pct": 0.0
         },
         "dns": {
-          "passed": 2,
+          "passed": 3,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 3,
-          "pass_rate_pct": 66.7,
-          "coverage_pct": 66.7
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "events": {
           "passed": 1,
@@ -1563,11 +1563,11 @@
           "count": 2
         },
         {
-          "error": "Uncaught uncaughtException: Error: Test runner did not settle before exit",
+          "error": "Uncaught uncaughtException: Error: spawn node ENOENT",
           "count": 2
         },
         {
-          "error": "Uncaught uncaughtException: Error: spawn node ENOENT",
+          "error": "at NodeAssertionError (<anonymous>:<line>)",
           "count": 2
         },
         {
@@ -1575,7 +1575,7 @@
           "count": 2
         },
         {
-          "error": "Error: Expected 57.125 < 40",
+          "error": "Error: Expected 57.25 < 40",
           "count": 1
         },
         {
@@ -1583,11 +1583,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 61910220 >= 63063654",
-          "count": 1
-        },
-        {
-          "error": "Error: Expected { address: '2a00:<line>:c0f::66', family: 6 } to equal { address: '2a00:<line>:c0f::8a', family: 6 }",
+          "error": "Error: Expected 61913497 >= 63066931",
           "count": 1
         },
         {
@@ -1627,11 +1623,15 @@
           "count": 1
         },
         {
+          "error": "Uncaught uncaughtException: RangeError: Invalid string length",
+          "count": 1
+        },
+        {
           "error": "Error: Expected 'FAIL: could not find internal handle\\n' to be ''",
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: RangeError: Invalid string length",
+          "error": "Uncaught uncaughtException: Error: Cannot find package 'ws' from '/root/home-compat/packages/runtime/test/test/js/node/h",
           "count": 1
         }
       ],
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2677,
+      "passed": 2678,
       "skipped": 96,
-      "failed": 45,
-      "pass_rate_pct": 98.35,
-      "coverage_pct": 95.0,
-      "elapsed_sec": 327.3,
+      "failed": 44,
+      "pass_rate_pct": 98.38,
+      "coverage_pct": 95.03,
+      "elapsed_sec": 311.7,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -1753,12 +1753,12 @@
           "coverage_pct": 100.0
         },
         "child_process": {
-          "passed": 85,
+          "passed": 86,
           "skipped": 3,
-          "failed": 1,
+          "failed": 0,
           "total": 89,
-          "pass_rate_pct": 98.8,
-          "coverage_pct": 95.5
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 96.6
         },
         "cli": {
           "passed": 2,
@@ -1817,12 +1817,12 @@
           "coverage_pct": 0.0
         },
         "crypto": {
-          "passed": 104,
+          "passed": 103,
           "skipped": 1,
-          "failed": 2,
+          "failed": 3,
           "total": 107,
-          "pass_rate_pct": 98.1,
-          "coverage_pct": 97.2
+          "pass_rate_pct": 97.2,
+          "coverage_pct": 96.3
         },
         "datetime": {
           "passed": 1,
@@ -2009,12 +2009,12 @@
           "coverage_pct": 100.0
         },
         "fs": {
-          "passed": 315,
+          "passed": 316,
           "skipped": 11,
-          "failed": 2,
+          "failed": 1,
           "total": 328,
-          "pass_rate_pct": 99.4,
-          "coverage_pct": 96.0
+          "pass_rate_pct": 99.7,
+          "coverage_pct": 96.3
         },
         "global": {
           "passed": 4,
@@ -2620,7 +2620,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 16
+          "count": 14
         },
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
@@ -2640,6 +2640,10 @@
         },
         {
           "error": "TypeError: The \"val\" argument must be of type boolean. Received type number (1)",
+          "count": 1
+        },
+        {
+          "error": "Uncaught uncaughtException: Error: Unknown cipher: aes-128-ecb",
           "count": 1
         },
         {
@@ -2675,7 +2679,7 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: RangeError: evaluation step budget exceeded",
+          "error": "AssertionError: function should not have been called at /root/home-compat/packages/runtime/test/test/js/node/test/parall",
           "count": 1
         },
         {
@@ -2702,7 +2706,7 @@
       "failed": 2,
       "pass_rate_pct": 94.74,
       "coverage_pct": 72.0,
-      "elapsed_sec": 36.8,
+      "elapsed_sec": 36.0,
       "categories": {
         "buffer": {
           "passed": 0,
