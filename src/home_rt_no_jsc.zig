@@ -12,7 +12,7 @@ pub var argv: [][:0]const u8 = &[_][:0]const u8{};
 pub const default_allocator = std.heap.c_allocator;
 
 pub const Global = struct {
-    // Keep these synchronized with packages/runtime/src/environment.zig, which
+    // Keep these synchronized with packages/runtime/src/bun_core/Global.zig, which
     // identifies the pinned Bun compatibility target used by JSC builds.
     pub const package_json_version = "1.4.0";
     pub const package_json_version_with_revision = "1.4.0+4982b91e3";
