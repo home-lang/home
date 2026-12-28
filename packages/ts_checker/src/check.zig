@@ -103919,7 +103919,7 @@ pub const Checker = struct {
                     if (try self.functionExpressionAssignableToTarget(v.init, declared_type)) break :blk true;
                 }
                 const enum_relation_source = if (self.hir.kindOf(v.init) == .identifier)
-                    self.visibleAnnotatedIdentifierType(v.init) orelse self.typeOfIdentifierDeclared(v.init)
+                    self.enumIdentifierRelationSource(v.init, init_type)
                 else
                     init_type;
                 // An enum-member literal (`E.A`, value V) relates to the bare
@@ -106856,6 +106856,56 @@ pub const Checker = struct {
             return av == bv;
         }
         return false;
+    }
+
+    /// An enum variable is related through its declared enum, unless a guard
+    /// has narrowed it to some of the members.
+    fn enumIdentifierRelationSource(self: *Checker, node: NodeId, flow_t: TypeId) TypeId {
+        const narrowed = if (flow_t >= self.interner.pool.typeCount())
+            false
+        else if (self.interner.pool.flagsOf(flow_t).is_union) all: {
+            for (self.interner.unionMembers(flow_t)) |member| {
+                if (!self.interner.isEnumLiteral(member)) break :all false;
+            }
+            break :all true;
+        } else self.interner.isEnumLiteral(flow_t);
+        if (narrowed) return flow_t;
+        return self.visibleAnnotatedIdentifierType(node) orelse self.typeOfIdentifierDeclared(node);
+    }
+
+    /// `E` as the union of its members, so that comparing with `E.A` can keep
+    /// or remove one. An enum with a computed member has no such union.
+    fn enumAsMemberUnion(self: *Checker, t: TypeId) CheckError!?TypeId {
+        const name = self.enumNameFromNominal(t) orelse return null;
+        const decl = self.enum_nominal_decls.get(t) orelse self.enumDeclForName(name) orelse return null;
+        const siblings: []const NodeId = if (self.enumSiblingScope(decl)) |scope| scope.stmts else &.{decl};
+        for (siblings) |raw| {
+            const sibling = self.unwrapExportDecl(raw);
+            if (self.hir.kindOf(sibling) != .enum_decl) continue;
+            if (self.declarationName(sibling) != name) continue;
+            for (hir_mod.enumMembers(self.hir, sibling)) |member| {
+                const member_name = self.enumMemberNameFromProperty(member) orelse return null;
+                const key: MemberKey = .{ .obj_name = name, .prop_name = member_name };
+                if (!self.enum_member_values.contains(key) and !self.enum_member_string_values.contains(key)) return null;
+            }
+        }
+        return enumMemberUnionForEngine(self, t) catch null;
+    }
+
+    /// `current` with whole enums split into members when `target` is one.
+    fn splitEnumsForMember(self: *Checker, current: TypeId, target: TypeId) CheckError!TypeId {
+        if (!self.interner.isEnumLiteral(target) or current >= self.interner.pool.typeCount()) return current;
+        if (!self.interner.pool.flagsOf(current).is_union) return (try self.enumAsMemberUnion(current)) orelse current;
+        const members = try self.gpa.dupe(TypeId, self.interner.unionMembers(current));
+        defer self.gpa.free(members);
+        var changed = false;
+        for (members) |*member| {
+            const split = (try self.enumAsMemberUnion(member.*)) orelse continue;
+            member.* = split;
+            changed = true;
+        }
+        if (!changed) return current;
+        return self.interner.internUnion(members) catch return error.OutOfMemory;
     }
 
     /// TypeScript permits broad `number` values for numeric enums and reduces
@@ -123292,7 +123342,8 @@ pub const Checker = struct {
         return false;
     }
 
-    fn narrowTypeByPredicate(self: *Checker, current: TypeId, target: TypeId) CheckError!TypeId {
+    fn narrowTypeByPredicate(self: *Checker, whole: TypeId, target: TypeId) CheckError!TypeId {
+        const current = try self.splitEnumsForMember(whole, target);
         const relation_target = self.predicateRelationTarget(target);
         if (current == types.Primitive.never) return types.Primitive.never;
         if (current == target or current == relation_target) return current;
@@ -123395,7 +123446,8 @@ pub const Checker = struct {
         return self.interner.objectMembers(target).len > self.interner.objectMembers(member).len;
     }
 
-    fn subtractTypeByPredicate(self: *Checker, current: TypeId, target: TypeId) CheckError!TypeId {
+    fn subtractTypeByPredicate(self: *Checker, whole: TypeId, target: TypeId) CheckError!TypeId {
+        const current = try self.splitEnumsForMember(whole, target);
         const relation_target = self.predicateRelationTarget(target);
         if (current == types.Primitive.never or current == target or current == relation_target) return types.Primitive.never;
         const current_flags = self.interner.pool.flagsOf(current);
@@ -131967,7 +132019,7 @@ pub const Checker = struct {
                             true
                         else if (self.enumIdentityAssignmentResult(
                             if (self.hir.kindOf(a.value) == .identifier)
-                                self.visibleAnnotatedIdentifierType(a.value) orelse self.typeOfIdentifierDeclared(a.value)
+                                self.enumIdentifierRelationSource(a.value, assignment_check_value_t)
                             else
                                 assignment_check_value_t,
                             target_t,
@@ -330371,4 +330423,18 @@ test "checker: a member on the right of a comparison narrows" {
     try T.expect(s.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.property_does_not_exist, s.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(s, 2);
+}
+
+test "checker: an enum narrows to its members" {
+    const s = try newSetup(
+        \\enum S { A = "a", B = "b", C = "c" } enum D { X, Y } function f(s: S, d: D) { if (s === S.A) { const x: S.A = s; } else { const y: S.B | S.C = s; } if (d !== D.X) { const z: D.Y = d; } switch (s) { case S.A: { const t: S.A = s; return; } } if (s === S.B || s === S.C) { let u: S.B | S.C; u = s; } }
+        \\enum L { A = 1, B = "xy".length } function g(l: L) { if (l !== L.A) { const m: L = l; } let c: S = S.A; c = S.B; const n: string = c; }
+        \\function h(s: S) { if (s === S.A) { const x: S.B = s; } }
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expect(s.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 3);
 }
