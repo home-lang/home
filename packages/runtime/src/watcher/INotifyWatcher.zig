@@ -64,41 +64,48 @@ pub const Event = extern struct {
 
 pub fn watchPath(this: *INotifyWatcher, pathname: [:0]const u8) bun.sys.Maybe(EventListIndex) {
     bun.assert(this.loaded);
-    const old_count = this.watch_count.fetchAdd(1, .release);
-    defer if (old_count == 0) Futex.wake(&this.watch_count, 10);
     const watch_file_mask = IN.EXCL_UNLINK | IN.MOVE_SELF | IN.DELETE_SELF | IN.MOVED_TO | IN.MODIFY;
     const rc = system.inotify_add_watch(this.fd.cast(), pathname, watch_file_mask);
     log("inotify_add_watch({f}) = {}", .{ this.fd, rc });
-    return bun.sys.Maybe(EventListIndex).errnoSysP(rc, .watch, pathname) orelse
-        .{ .result = rc };
+    if (bun.sys.Maybe(EventListIndex).errnoSysP(rc, .watch, pathname)) |err| {
+        return err;
+    }
+    const old_count = this.watch_count.fetchAdd(1, .release);
+    if (old_count == 0) Futex.wake(&this.watch_count, 10);
+    return .{ .result = rc };
 }
 
 pub fn watchDir(this: *INotifyWatcher, pathname: [:0]const u8) bun.sys.Maybe(EventListIndex) {
     bun.assert(this.loaded);
-    const old_count = this.watch_count.fetchAdd(1, .release);
-    defer if (old_count == 0) Futex.wake(&this.watch_count, 10);
     const watch_dir_mask = IN.EXCL_UNLINK | IN.DELETE | IN.DELETE_SELF | IN.CREATE | IN.MOVE_SELF | IN.ONLYDIR | IN.MOVED_TO | IN.MODIFY;
     const rc = system.inotify_add_watch(this.fd.cast(), pathname, watch_dir_mask);
     log("inotify_add_watch({f}) = {}", .{ this.fd, rc });
-    return bun.sys.Maybe(EventListIndex).errnoSysP(rc, .watch, pathname) orelse
-        .{ .result = rc };
+    if (bun.sys.Maybe(EventListIndex).errnoSysP(rc, .watch, pathname)) |err| {
+        return err;
+    }
+    const old_count = this.watch_count.fetchAdd(1, .release);
+    if (old_count == 0) Futex.wake(&this.watch_count, 10);
+    return .{ .result = rc };
 }
 
 pub fn unwatch(this: *INotifyWatcher, wd: EventListIndex) void {
     bun.assert(this.loaded);
     _ = this.watch_count.fetchSub(1, .release);
-    _ = system.inotify_rm_watch(this.fd, wd);
+    _ = system.inotify_rm_watch(this.fd.cast(), wd);
 }
 
 pub fn init(this: *INotifyWatcher, _: []const u8) !void {
     bun.assert(!this.loaded);
-    this.loaded = true;
 
     this.coalesce_interval = std.math.cast(isize, bun.env_var.BUN_INOTIFY_COALESCE_INTERVAL.get()) orelse 100_000;
 
     // TODO: convert to bun.sys.Error
-    this.fd = .fromNative(try std.posix.inotify_init1(IN.CLOEXEC));
-    this.eventlist_bytes = &(try bun.default_allocator.alignedAlloc(EventListBytes, .of(Event), 1))[0];
+    const fd = bun.FD.fromNative(try std.posix.inotify_init1(IN.CLOEXEC));
+    errdefer fd.close();
+    const buf = try bun.default_allocator.alignedAlloc(EventListBytes, .of(Event), 1);
+    this.fd = fd;
+    this.eventlist_bytes = &buf[0];
+    this.loaded = true;
     log("{f} init", .{this.fd});
 }
 
@@ -116,10 +123,12 @@ pub fn read(this: *INotifyWatcher) bun.sys.Maybe([]const *align(1) Event) {
     var i: u32 = 0;
     const read_eventlist_bytes = if (this.read_ptr) |ptr| brk: {
         Futex.waitForever(&this.watch_count, 0);
+        if (!this.loaded or this.fd == bun.invalid_fd) return .{ .result = &.{} };
         i = ptr.i;
         break :brk this.eventlist_bytes[0..ptr.len];
     } else outer: while (true) {
         Futex.waitForever(&this.watch_count, 0);
+        if (!this.loaded or this.fd == bun.invalid_fd) return .{ .result = &.{} };
 
         const rc = std.posix.system.read(
             this.fd.cast(),
@@ -186,10 +195,14 @@ pub fn read(this: *INotifyWatcher) bun.sys.Maybe([]const *align(1) Event) {
 
     var count: u32 = 0;
     while (i < read_eventlist_bytes.len) {
+        const remaining_bytes = read_eventlist_bytes.len - i;
+        if (remaining_bytes < @sizeOf(Event)) break;
         // It is NOT aligned naturally. It is align 1!!!
         const event: *align(1) Event = @ptrCast(read_eventlist_bytes[i..][0..@sizeOf(Event)].ptr);
+        const event_size: usize = @as(usize, @sizeOf(Event)) + @as(usize, event.name_len);
+        if (event_size > remaining_bytes) break;
         this.eventlist_ptrs[count] = event;
-        i += event.size();
+        i += @intCast(event_size);
         count += 1;
         if (Environment.enable_logs)
             log("{f} read event {} {} {} {f}", .{
@@ -221,6 +234,12 @@ pub fn stop(this: *INotifyWatcher) void {
     if (this.fd != bun.invalid_fd) {
         this.fd.close();
         this.fd = bun.invalid_fd;
+    }
+    _ = this.watch_count.fetchAdd(1, .release);
+    Futex.wake(&this.watch_count, std.math.maxInt(u32));
+    if (this.loaded) {
+        this.loaded = false;
+        bun.default_allocator.free(@as([*]align(@alignOf(Event)) EventListBytes, @ptrCast(this.eventlist_bytes))[0..1]);
     }
 }
 
@@ -325,7 +344,7 @@ fn processINotifyEventBatch(this: *bun.Watcher, event_count: usize, temp_name_li
     var all_events = this.watch_events[0..event_count];
     std.sort.pdq(WatchEvent, all_events, {}, WatchEvent.sortByIndex);
 
-    var last_event_index: usize = 0;
+    var out_len: usize = 0;
     var last_event_id: EventListIndex = std.math.maxInt(EventListIndex);
 
     for (all_events, 0..) |_, i| {
@@ -338,21 +357,21 @@ fn processINotifyEventBatch(this: *bun.Watcher, event_count: usize, temp_name_li
             }
         }
 
-        if (all_events[i].index == last_event_id) {
-            all_events[last_event_index].merge(all_events[i]);
+        if (out_len > 0 and all_events[i].index == last_event_id) {
+            all_events[out_len - 1].merge(all_events[i]);
             continue;
         }
-        last_event_index = i;
+        all_events[out_len] = all_events[i];
         last_event_id = all_events[i].index;
+        out_len += 1;
     }
-    if (all_events.len == 0) return .success;
+    if (out_len == 0) return .success;
 
     this.mutex.lock();
     defer this.mutex.unlock();
     if (this.running) {
-        // all_events.len == 0 is checked above, so last_event_index + 1 is safe
-        this.writeTraceEvents(all_events[0 .. last_event_index + 1], this.changed_filepaths[0..name_off]);
-        this.onFileUpdate(this.ctx, all_events[0 .. last_event_index + 1], this.changed_filepaths[0..name_off], this.watchlist);
+        this.writeTraceEvents(all_events[0..out_len], this.changed_filepaths[0..name_off]);
+        this.onFileUpdate(this.ctx, all_events[0..out_len], this.changed_filepaths[0..name_off], this.watchlist);
     }
 
     return .success;

@@ -11,7 +11,7 @@ const changelist_count = 128;
 
 pub fn init(this: *KEventWatcher, _: []const u8) !void {
     const fd = std.c.kqueue();
-    if (fd <= 0) return error.KQueueError;
+    if (fd < 0) return error.KQueueError;
     this.fd = .init(.fromNative(fd));
 }
 
@@ -44,18 +44,29 @@ pub fn watchLoopCycle(this: *Watcher) bun.sys.Maybe(void) {
 
     defer Output.flush();
 
-    var count = std.posix.system.kevent(
-        fd.native(),
-        changelist,
-        0,
-        changelist,
-        changelist_count,
-        null, // timeout
-    );
+    var count: c_int = 0;
+    while (true) {
+        count = std.posix.system.kevent(
+            fd.native(),
+            changelist,
+            0,
+            changelist,
+            changelist_count,
+            null, // timeout
+        );
+        if (count < 0) {
+            if (bun.sys.Maybe(void).errnoSysFd(count, .kevent, fd)) |err| {
+                if (err.getErrno() == .INTR) continue;
+                return err;
+            }
+            return .{ .err = bun.sys.Error.fromCode(.INVAL, .kevent) };
+        }
+        break;
+    }
 
     // Give the events more time to coalesce
-    if (count < 128 / 2) {
-        const remain = 128 - count;
+    if (count < changelist_count / 2) {
+        const remain = changelist_count - count;
         const extra = std.posix.system.kevent(
             fd.native(),
             changelist[@intCast(count)..].ptr,
@@ -65,7 +76,9 @@ pub fn watchLoopCycle(this: *Watcher) bun.sys.Maybe(void) {
             &.{ .sec = 0, .nsec = 100_000 }, // 0.0001 seconds
         );
 
-        count += extra;
+        if (extra > 0) {
+            count = @min(count + extra, changelist_count);
+        }
     }
 
     var changes = changelist[0..@intCast(@max(0, count))];
