@@ -313,6 +313,7 @@ pub const BuildPipeline = struct {
             "{s}/linker.ld",
             .{self.intermediate_dir},
         );
+        errdefer self.allocator.free(script_path);
 
         const file = try std.Io.Dir.cwd().createFile(self.io, script_path, .{});
         defer file.close(self.io);

@@ -564,7 +564,7 @@ pub const ParallelBuilder = struct {
         const cwd = std.Io.Dir.cwd();
         const file = cwd.openFile(io, task.file_path, .{}) catch |err| {
             if (self.verbose) {
-                std.debug.print("    [31m✗ Failed to read file: {any}[0m\n", .{err});
+                std.debug.print("    \x1b[31m✗ Failed to read file: {any}\x1b[0m\n", .{err});
             }
             task.status = .Failed;
             task.end_time = getMilliTimestamp();
@@ -573,7 +573,7 @@ pub const ParallelBuilder = struct {
         defer file.close(io);
         const stat = file.stat(io) catch |err| {
             if (self.verbose) {
-                std.debug.print("    [31m✗ Failed to stat file: {any}[0m\n", .{err});
+                std.debug.print("    \x1b[31m✗ Failed to stat file: {any}\x1b[0m\n", .{err});
             }
             task.status = .Failed;
             task.end_time = getMilliTimestamp();
@@ -581,7 +581,7 @@ pub const ParallelBuilder = struct {
         };
         const source = self.allocator.alloc(u8, stat.size) catch |err| {
             if (self.verbose) {
-                std.debug.print("    [31m✗ Failed to allocate buffer: {any}[0m\n", .{err});
+                std.debug.print("    \x1b[31m✗ Failed to allocate buffer: {any}\x1b[0m\n", .{err});
             }
             task.status = .Failed;
             task.end_time = getMilliTimestamp();
@@ -590,7 +590,7 @@ pub const ParallelBuilder = struct {
         defer self.allocator.free(source);
         const source_len = file.readPositionalAll(io, source, 0) catch |err| {
             if (self.verbose) {
-                std.debug.print("    [31m✗ Failed to read file: {any}[0m\n", .{err});
+                std.debug.print("    \x1b[31m✗ Failed to read file: {any}\x1b[0m\n", .{err});
             }
             task.status = .Failed;
             task.end_time = getMilliTimestamp();
@@ -629,7 +629,7 @@ pub const ParallelBuilder = struct {
         self.state_mutex.unlock();
         if (cache_hit) {
             if (self.verbose) {
-                std.debug.print("    [36m⚡ Cache hit[0m\n", .{});
+                std.debug.print("    \x1b[36m⚡ Cache hit\x1b[0m\n", .{});
             }
 
             task.cache_hit = true;
@@ -642,60 +642,19 @@ pub const ParallelBuilder = struct {
             return;
         }
 
-        // Cache miss - compile from scratch
+        // Cache miss - real compilation pipeline is not wired into ParallelBuilder;
+        // fail explicitly rather than poisoning the IR/object cache with ASCII path strings.
         if (self.verbose) {
-            std.debug.print("    [33m🔨 Cache miss - compiling...[0m\n", .{});
+            std.debug.print("    \x1b[33m🔨 Cache miss - compiler backend not wired\x1b[0m\n", .{});
         }
-
-        // Real compilation pipeline:
-        // 1. Lex and parse source file
-        // 2. Type check
-        // 3. Generate IR
-        // 4. Optimize
-        // 5. Generate machine code
-
-        // For now, simulate work (sleep removed - not available in Zig 0.16)
-        // Work simulation is handled by the actual compilation steps
-
-        // Create IR and object file paths
-        var ir_path_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const ir_path = try std.fmt.bufPrint(&ir_path_buf, "{s}/{s}.ir", .{ self.cache_dir, task.module_name });
-
-        var obj_path_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const obj_path = try std.fmt.bufPrint(&obj_path_buf, "{s}/{s}.o", .{ self.cache_dir, task.module_name });
-
-        // Store in cache
-        const completed_at = getMilliTimestamp();
-        const compile_time = completed_at - task.start_time;
-        {
-            self.state_mutex.lock();
-            defer self.state_mutex.unlock();
-            try self.ir_cache.put(
-                cache_key,
-                task.module_name,
-                task.file_path,
-                0, // mtime disabled - using hash-only caching
-                dep_hashes.items,
-                ir_path,
-                obj_path,
-                compile_time,
-            );
-        }
-
-        task.status = .Completed;
-        task.end_time = completed_at;
-        self.state_mutex.lock();
-        self.stats.completed_tasks += 1;
-        self.state_mutex.unlock();
-
-        if (self.verbose) {
-            std.debug.print("    [32m✓ Compiled in {d}ms[0m\n", .{task.duration()});
-        }
+        task.status = .Failed;
+        task.end_time = getMilliTimestamp();
+        return error.NotImplemented;
     }
 
     /// Analyze dependencies across all tasks
     pub fn analyzeDependencies(self: *ParallelBuilder) !void {
-        std.debug.print("[1mDependency graph:[0m\n", .{});
+        std.debug.print("\x1b[1mDependency graph:\x1b[0m\n", .{});
         for (self.tasks.items) |task| {
             std.debug.print("  {s}", .{task.module_name});
             if (task.dependencies.len > 0) {

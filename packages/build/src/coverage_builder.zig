@@ -127,15 +127,17 @@ pub const CoverageBuilder = struct {
             .{test_name},
         );
 
-        // Build the test executable
+        // Build the test executable without executing it
+        const emit_flag = try std.fmt.allocPrint(self.allocator, "-femit-bin={s}", .{exe_name});
+        defer self.allocator.free(emit_flag);
+
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(self.allocator);
 
         try argv.append(self.allocator, "zig");
         try argv.append(self.allocator, "test");
         try argv.append(self.allocator, test_file);
-        try argv.append(self.allocator, "-femit-bin");
-        try argv.append(self.allocator, "-fno-emit-bin");
+        try argv.append(self.allocator, emit_flag);
         try argv.append(self.allocator, "--test-no-exec");
 
         var threaded = std.Io.Threaded.init(self.allocator, .{});
@@ -258,45 +260,52 @@ pub const CoverageGuidedTesting = struct {
         self: *CoverageGuidedTesting,
         current_coverage: coverage.CoverageResult,
     ) ![]const []const u8 {
-        var suggestions = std.ArrayList([]const u8).init(self.allocator);
+        var suggestions: std.ArrayList([]const u8) = .empty;
+        errdefer {
+            for (suggestions.items) |s| self.allocator.free(s);
+            suggestions.deinit(self.allocator);
+        }
 
         // Analyze uncovered lines
         const line_coverage_pct = current_coverage.linePercentage();
         if (line_coverage_pct < 80.0) {
-            const uncovered_lines = current_coverage.lines_total - current_coverage.lines_covered;
+            const uncovered_lines = current_coverage.total_lines -| current_coverage.covered_lines;
             const suggestion = try std.fmt.allocPrint(
                 self.allocator,
                 "Line coverage is {d:.1}%. Add tests to cover {d} uncovered lines.",
                 .{ line_coverage_pct, uncovered_lines },
             );
-            try suggestions.append(suggestion);
+            errdefer self.allocator.free(suggestion);
+            try suggestions.append(self.allocator, suggestion);
         }
 
         // Analyze untested functions
         const func_coverage_pct = current_coverage.functionPercentage();
         if (func_coverage_pct < 90.0) {
-            const uncovered_funcs = current_coverage.functions_total - current_coverage.functions_covered;
+            const uncovered_funcs = current_coverage.total_functions -| current_coverage.covered_functions;
             if (uncovered_funcs > 0) {
                 const suggestion = try std.fmt.allocPrint(
                     self.allocator,
                     "Function coverage is {d:.1}%. Add tests for {d} untested functions.",
                     .{ func_coverage_pct, uncovered_funcs },
                 );
-                try suggestions.append(suggestion);
+                errdefer self.allocator.free(suggestion);
+                try suggestions.append(self.allocator, suggestion);
             }
         }
 
         // Analyze untested branches
         const branch_coverage_pct = current_coverage.branchPercentage();
         if (branch_coverage_pct < 75.0) {
-            const uncovered_branches = current_coverage.branches_total - current_coverage.branches_covered;
+            const uncovered_branches = current_coverage.total_branches -| current_coverage.covered_branches;
             if (uncovered_branches > 0) {
                 const suggestion = try std.fmt.allocPrint(
                     self.allocator,
                     "Branch coverage is {d:.1}%. Add tests for edge cases to cover {d} untested branches.",
                     .{ branch_coverage_pct, uncovered_branches },
                 );
-                try suggestions.append(suggestion);
+                errdefer self.allocator.free(suggestion);
+                try suggestions.append(self.allocator, suggestion);
             }
         }
 
@@ -307,7 +316,8 @@ pub const CoverageGuidedTesting = struct {
                 "Priority: Focus on high-complexity functions with low coverage to maximize test effectiveness.",
                 .{},
             );
-            try suggestions.append(priority_suggestion);
+            errdefer self.allocator.free(priority_suggestion);
+            try suggestions.append(self.allocator, priority_suggestion);
         }
 
         // If coverage is good, acknowledge it
@@ -317,10 +327,11 @@ pub const CoverageGuidedTesting = struct {
                 "Coverage goals met! Line: {d:.1}%, Function: {d:.1}%, Branch: {d:.1}%",
                 .{ line_coverage_pct, func_coverage_pct, branch_coverage_pct },
             );
-            try suggestions.append(good_coverage);
+            errdefer self.allocator.free(good_coverage);
+            try suggestions.append(self.allocator, good_coverage);
         }
 
-        return try suggestions.toOwnedSlice();
+        return try suggestions.toOwnedSlice(self.allocator);
     }
 
     /// Compare current coverage with previous to show improvements
