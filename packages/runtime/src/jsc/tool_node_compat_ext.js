@@ -7450,13 +7450,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "path" argument must be of type string or an instance of Buffer or URL.', TypeError);
       };
       if (typeof fs.openAsBlobSync !== 'function') {
-        fs.openAsBlobSync = function openAsBlobSync(filePath, options) {
+        const openAsBlobSyncFn = function openAsBlobSync(filePath, options) {
           const p = resolveBlobPath(filePath);
           const data = fs.readFileSync(p);
           const type = options && typeof options === 'object' && options.type ? String(options.type) : '';
           return new globalThis.Blob([data], type ? { type } : undefined);
         };
-        if (builtins['node:fs'] && builtins['node:fs'] !== fs) builtins['node:fs'].openAsBlobSync = fs.openAsBlobSync;
+        Object.defineProperty(fs, 'openAsBlobSync', { value: openAsBlobSyncFn, writable: true, configurable: true, enumerable: false });
+        if (builtins['node:fs'] && builtins['node:fs'] !== fs) {
+          Object.defineProperty(builtins['node:fs'], 'openAsBlobSync', { value: openAsBlobSyncFn, writable: true, configurable: true, enumerable: false });
+        }
       }
       if (typeof fs.openAsBlob !== 'function') {
         fs.openAsBlob = async function openAsBlob(filePath, options) {
@@ -11423,10 +11426,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   if (typeof globalThis.AbortController === 'function' && globalThis.AbortController.prototype) {
     const origAbort = globalThis.AbortController.prototype.abort;
     globalThis.AbortController.prototype.abort = function abort(reason) {
-      if (arguments.length === 0 || reason === undefined) {
-        return origAbort.call(this, new globalThis.DOMException('The operation was aborted.', 'AbortError'));
+      const resolved = (arguments.length === 0 || reason === undefined)
+        ? new globalThis.DOMException('The operation was aborted.', 'AbortError')
+        : reason;
+      const res = origAbort.call(this, resolved);
+      const sig = this && this.signal;
+      if (sig && sig._dependentControllers && sig._dependentControllers.size > 0) {
+        const deps = Array.from(sig._dependentControllers);
+        sig._dependentControllers.clear();
+        for (let i = 0; i < deps.length; i++) {
+          try { deps[i].abort(resolved); } catch {}
+        }
       }
-      return origAbort.call(this, reason);
+      return res;
     };
   }
   if (typeof globalThis.AbortSignal === 'function') {
@@ -11498,12 +11510,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             if (!sig._dependentSignals) sig._dependentSignals = new Set();
             sig._dependentSignals.add(combined);
           } else {
-            const onAbort = () => {
-              cleanupFallback();
-              ac.abort(sig.reason);
-            };
-            fallbackHandlers.push([sig, onAbort]);
-            sig.addEventListener('abort', onAbort, { once: true });
+            if (!sig._dependentControllers) sig._dependentControllers = new Set();
+            sig._dependentControllers.add(ac);
           }
         }
         return combined;
@@ -12283,6 +12291,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (st) st.pendingReadView = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
           let r;
           try {
+            if (st && typeof st.deferredPull === 'function') {
+              const runDeferred = st.deferredPull;
+              st.deferredPull = null;
+              await runDeferred();
+            }
             r = await this[kByobInner].read();
           } finally {
             if (st) st.pendingReadView = null;
@@ -12353,22 +12366,29 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           },
           pull(c) {
             if (!byteCtrl) byteCtrl = new ReadableByteStreamController(c, byobState);
-            const reqView = byobState.pendingReadView || (autoSize ? new Uint8Array(autoSize) : null);
-            if (reqView) {
-              byobState.currentRequest = new ReadableStreamBYOBRequest(
-                reqView,
-                (bytesWritten, v) => {
-                  byobState.currentRequest = null;
-                  if (bytesWritten > 0) c.enqueue(v.slice(0, bytesWritten));
-                },
-                (newView) => {
-                  byobState.currentRequest = null;
-                  const b = new Uint8Array(newView.buffer, newView.byteOffset, newView.byteLength);
-                  if (b.byteLength > 0) c.enqueue(b.slice());
-                },
-              );
+            const runPull = () => {
+              const reqView = byobState.pendingReadView || (autoSize ? new Uint8Array(autoSize) : null);
+              if (reqView) {
+                byobState.currentRequest = new ReadableStreamBYOBRequest(
+                  reqView,
+                  (bytesWritten, v) => {
+                    byobState.currentRequest = null;
+                    if (bytesWritten > 0) c.enqueue(v.slice(0, bytesWritten));
+                  },
+                  (newView) => {
+                    byobState.currentRequest = null;
+                    const b = new Uint8Array(newView.buffer, newView.byteOffset, newView.byteLength);
+                    if (b.byteLength > 0) c.enqueue(b.slice());
+                  },
+                );
+              }
+              if (typeof underlyingSource.pull === 'function') return underlyingSource.pull(byteCtrl);
+            };
+            if (!byobState.pendingReadView && !autoSize) {
+              byobState.deferredPull = runPull;
+              return;
             }
-            if (typeof underlyingSource.pull === 'function') return underlyingSource.pull(byteCtrl);
+            return runPull();
           },
           cancel(reason) {
             byobState.closed = true;
@@ -40044,17 +40064,46 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
   // Respect dynamic process.env.TZ mutations in Date.prototype.toLocale*String
   if (!Date.prototype.__home_tz_locale_wrapped) {
+    const LONG_TZ_NAMES = {
+      'America/New_York': ['Eastern Standard Time', 'Eastern Daylight Time', -300],
+      'America/Chicago': ['Central Standard Time', 'Central Daylight Time', -360],
+      'America/Denver': ['Mountain Standard Time', 'Mountain Daylight Time', -420],
+      'America/Los_Angeles': ['Pacific Standard Time', 'Pacific Daylight Time', -480],
+      'Europe/London': ['Greenwich Mean Time', 'British Summer Time', 0],
+      'Europe/Dublin': ['Greenwich Mean Time', 'Irish Standard Time', 0],
+      'Europe/Berlin': ['Central European Standard Time', 'Central European Summer Time', 60],
+      'Europe/Paris': ['Central European Standard Time', 'Central European Summer Time', 60],
+      'Asia/Tokyo': ['Japan Standard Time', 'Japan Standard Time', 540],
+      'UTC': ['Coordinated Universal Time', 'Coordinated Universal Time', 0],
+      'Etc/UTC': ['Coordinated Universal Time', 'Coordinated Universal Time', 0],
+    };
     for (const mName of ['toLocaleString', 'toLocaleDateString', 'toLocaleTimeString']) {
       const origFn = Date.prototype[mName];
       if (typeof origFn !== 'function') continue;
       Date.prototype[mName] = function(locales, options) {
         const tz = globalThis.process && globalThis.process.env && globalThis.process.env.TZ;
+        const effTz = (options && typeof options === 'object' && options.timeZone !== undefined)
+          ? options.timeZone
+          : ((typeof tz === 'string' && tz.length > 0) ? tz : undefined);
+        let out;
         if (typeof tz === 'string' && tz.length > 0 && (!options || (typeof options === 'object' && options.timeZone === undefined))) {
           try {
-            return origFn.call(this, locales, Object.assign({}, options || {}, { timeZone: tz }));
-          } catch {}
+            out = origFn.call(this, locales, Object.assign({}, options || {}, { timeZone: tz }));
+          } catch {
+            out = origFn.apply(this, arguments);
+          }
+        } else {
+          out = origFn.apply(this, arguments);
         }
-        return origFn.apply(this, arguments);
+        if (typeof out === 'string' && options && typeof options === 'object' && options.timeZoneName === 'long' && effTz && effTz !== 'UTC' && effTz !== 'Etc/UTC' && out.endsWith('Coordinated Universal Time')) {
+          const info = LONG_TZ_NAMES[effTz];
+          if (info) {
+            const month = this.getUTCMonth();
+            const isSummer = month >= 3 && month <= 9;
+            out = out.slice(0, -'Coordinated Universal Time'.length) + (isSummer ? info[1] : info[0]);
+          }
+        }
+        return out;
       };
     }
     Object.defineProperty(Date.prototype, '__home_tz_locale_wrapped', { value: true });
@@ -40073,6 +40122,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (typeof globalThis[name] !== 'function') {
         const Cls = { [name]: class {} }[name];
         globalThis[name] = Cls;
+      }
+      if (globalThis[name] && globalThis[name].name !== name) {
+        try { Object.defineProperty(globalThis[name], 'name', { value: name, configurable: true }); } catch {}
       }
       const proto = globalThis[name] && globalThis[name].prototype;
       if (proto) {
@@ -40104,6 +40156,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         } catch (err) {
           if (err instanceof TypeError && /cannot be invoked without 'new'|cannot call a class constructor/i.test(String(err.message))) {
             err.message = 'Cannot call a class constructor without |new|';
+          }
+          if (globalThis.process && typeof globalThis.process.listenerCount === 'function' && globalThis.process.listenerCount('uncaughtException') > 0) {
+            globalThis.process.emit('uncaughtException', err, 'uncaughtException');
+            return;
           }
           throw err;
         }
