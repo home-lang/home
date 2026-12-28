@@ -1690,10 +1690,19 @@
     let closed = fd < 0;
     let ending = false;
     let needDrain = false;
+    let retryTimer = null;
     const queue = [];
     const flushWaiters = [];
 
+    function clearRetryTimer() {
+      if (retryTimer !== null) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+    }
+
     function failAll(err) {
+      clearRetryTimer();
       while (queue.length > 0) {
         const item = queue.shift();
         if (item.cb) item.cb(err);
@@ -1704,6 +1713,7 @@
     }
 
     function finishClose() {
+      clearRetryTimer();
       if (!closed && fd >= 0) {
         fdClose(fd);
         closed = true;
@@ -1734,6 +1744,10 @@
           }
         } else if (n === -1) {
           if (activeWritablePipes.indexOf(pipe) < 0) activeWritablePipes.push(pipe);
+          if (retryTimer === null) {
+            retryTimer = setTimeout(() => { retryTimer = null; drain(); }, 1);
+            if (retryTimer && typeof retryTimer.unref === 'function') retryTimer.unref();
+          }
           return progressed;
         } else {
           finishClose();
@@ -1742,6 +1756,7 @@
           return true;
         }
       }
+      clearRetryTimer();
       while (flushWaiters.length > 0) {
         flushWaiters.shift().resolve(0);
       }
@@ -1804,6 +1819,9 @@
       pipe.writable = false;
       pipe.emit('finish');
       if (cb) cb();
+      if (!closed && queue.length > 0) {
+        return new Promise((resolve, reject) => flushWaiters.push({ resolve, reject }));
+      }
     };
     pipe.destroy = function(err) {
       ending = true;
