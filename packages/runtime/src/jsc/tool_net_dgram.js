@@ -3496,6 +3496,9 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       });
       netSock.on('end', () => {
         if (handlers && typeof handlers.end === 'function') handlers.end(wrapper);
+        if (!netSock.destroyed && !netSock.writableEnded) {
+          try { netSock.end(); } catch {}
+        }
       });
       netSock.on('close', () => {
         if (handlers && typeof handlers.close === 'function') handlers.close(wrapper);
@@ -3546,7 +3549,8 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         if (opts.tls && builtins.tls && typeof builtins.tls.connect === 'function') {
           const tlsOpts = (typeof opts.tls === 'object' && opts.tls !== null) ? Object.assign({}, opts.tls) : {};
           const hasHandshake = typeof handlers.handshake === 'function';
-          const wantsVerify = tlsOpts.rejectUnauthorized !== false;
+          const envRejectUnauth = !(globalThis.process && globalThis.process.env && globalThis.process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0');
+          const wantsVerify = tlsOpts.rejectUnauthorized !== undefined ? Boolean(tlsOpts.rejectUnauthorized) : envRejectUnauth;
           const connectOpts = Object.assign({}, tlsOpts, {
             host: opts.hostname || 'localhost',
             port: opts.port,

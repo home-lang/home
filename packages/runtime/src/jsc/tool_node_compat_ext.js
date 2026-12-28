@@ -28092,10 +28092,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             fingerprint256: x.fingerprint256,
             fingerprint512: x.fingerprint512,
             serialNumber: x.serialNumber,
+            ca: Boolean(x.ca),
             raw: x.raw,
             _x509: x,
           };
           const pk = x.publicKey;
+          if (pk && typeof pk.export === 'function') {
+            try {
+              const spki = pk.export({ type: 'spki', format: 'der' });
+              info.pubkey = Buffer.isBuffer(spki) ? spki : Buffer.from(spki);
+            } catch {}
+          }
           if (pk && pk.asymmetricKeyType === 'rsa') {
             const det = pk.asymmetricKeyDetails || {};
             if (det.modulusLength) info.bits = det.modulusLength;
@@ -28773,6 +28780,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               matchedWaiter.wake(srvKeyHex, rawSock);
               finishPreHandshake();
               this.emit('secureConnection', rawSock);
+              queueMicrotask(() => { if (!rawSock.destroyed) rawSock.emit('secure'); });
               return;
             }
             let settled = false;
@@ -28835,6 +28843,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               }
               finishPreHandshake();
               this.emit('secureConnection', rawSock);
+              queueMicrotask(() => { if (!rawSock.destroyed) rawSock.emit('secure'); });
             };
             const onFirstData = (chunk) => {
               const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
@@ -28855,6 +28864,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           } else {
             finishPreHandshake();
             this.emit('secureConnection', rawSock);
+            queueMicrotask(() => { if (!rawSock.destroyed) rawSock.emit('secure'); });
           }
         });
       }
