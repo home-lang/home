@@ -22028,6 +22028,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._buf = Buffer.alloc(0);
         this._headersDone = false;
         this._bodyRemaining = -1;
+        this._chunked = false;
+        this._chunkState = 'size';
+        this._chunkRemaining = 0;
         this._complete = false;
         this._closed = false;
         this._executing = false;
@@ -22038,11 +22041,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._connList = null;
       }
       initialize(type, _resource, _maxHeaderSize, _flags, connList) {
+        if (!(this instanceof NativeHTTPParser)) throw new TypeError('Illegal invocation');
         if (this._closed) return undefined;
         this._type = type;
         this._buf = Buffer.alloc(0);
         this._headersDone = false;
         this._bodyRemaining = -1;
+        this._chunked = false;
+        this._chunkState = 'size';
+        this._chunkRemaining = 0;
         this._complete = false;
         this._paused = false;
         this._inMessage = false;
@@ -22054,6 +22061,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
       }
       execute(buf, start = 0, len) {
+        if (!(this instanceof NativeHTTPParser)) throw new TypeError('Illegal invocation');
         if (this._closed) return undefined;
         if (this._executing) {
           throw new Error('HTTPParser.execute is not reentrant');
@@ -22084,6 +22092,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (this._complete) {
             this._headersDone = false;
             this._bodyRemaining = -1;
+            this._chunked = false;
+            this._chunkState = 'size';
+            this._chunkRemaining = 0;
             this._complete = false;
             this._buf = Buffer.alloc(0);
           }
@@ -22098,49 +22109,57 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             const first = lines[0] || '';
             const headers = [];
             let contentLength = -1;
+            let isChunked = false;
             for (let i = 1; i < lines.length; i++) {
               const colon = lines[i].indexOf(':');
               if (colon > 0) {
                 const k = lines[i].slice(0, colon).trim();
                 const v = lines[i].slice(colon + 1).trim();
                 headers.push(k, v);
-                if (k.toLowerCase() === 'content-length') contentLength = Number(v);
+                const kl = k.toLowerCase();
+                if (kl === 'content-length') contentLength = Number(v);
+                else if (kl === 'transfer-encoding' && v.toLowerCase().includes('chunked')) isChunked = true;
               }
             }
-            let info;
+            let versionMajor = 1;
+            let versionMinor = 1;
+            let method = undefined;
+            let url = undefined;
+            let statusCode = undefined;
+            let statusMessage = undefined;
             if (this._type === NativeHTTPParser.RESPONSE) {
               const m = /^HTTP\/(\d+)\.(\d+)\s+(\d+)(?:\s+(.*))?$/.exec(first);
-              info = {
-                versionMajor: m ? Number(m[1]) : 1,
-                versionMinor: m ? Number(m[2]) : 1,
-                statusCode: m ? Number(m[3]) : 200,
-                statusMessage: m && m[4] ? m[4] : '',
-                headers,
-                upgrade: false,
-                shouldKeepAlive: true,
-              };
+              versionMajor = m ? Number(m[1]) : 1;
+              versionMinor = m ? Number(m[2]) : 1;
+              statusCode = m ? Number(m[3]) : 200;
+              statusMessage = m && m[4] ? m[4] : '';
             } else {
               const m = /^([A-Z-]+)\s+(\S+)\s+HTTP\/(\d+)\.(\d+)$/.exec(first);
               const methodStr = m ? m[1] : 'GET';
               const methodIdx = httpMethodsList.indexOf(methodStr);
-              info = {
-                versionMajor: m ? Number(m[3]) : 1,
-                versionMinor: m ? Number(m[4]) : 1,
-                url: m ? m[2] : '/',
-                method: methodIdx >= 0 ? methodIdx : 0,
-                headers,
-                upgrade: false,
-                shouldKeepAlive: true,
-              };
-            }
-            if (typeof this[NativeHTTPParser.kOnHeaders] === 'function') {
-              this[NativeHTTPParser.kOnHeaders](headers, info.url || '');
+              versionMajor = m ? Number(m[3]) : 1;
+              versionMinor = m ? Number(m[4]) : 1;
+              url = m ? m[2] : '/';
+              method = methodIdx >= 0 ? methodIdx : 0;
             }
             this._headersDone = true;
-            this._bodyRemaining = contentLength >= 0 ? contentLength : (this._type === NativeHTTPParser.REQUEST ? 0 : -1);
+            this._chunked = isChunked;
+            this._chunkState = 'size';
+            this._chunkRemaining = 0;
+            this._bodyRemaining = isChunked ? -1 : (contentLength >= 0 ? contentLength : (this._type === NativeHTTPParser.REQUEST ? 0 : -1));
             this._buf = this._buf.subarray(idx + 4);
             if (typeof this[NativeHTTPParser.kOnHeadersComplete] === 'function') {
-              const hcRes = this[NativeHTTPParser.kOnHeadersComplete](info);
+              const hcRes = this[NativeHTTPParser.kOnHeadersComplete](
+                versionMajor,
+                versionMinor,
+                headers,
+                method,
+                url,
+                statusCode,
+                statusMessage,
+                false,
+                true,
+              );
               if (hcRes === 21) {
                 this._paused = true;
                 const pe = new Error('Parse Error: PAUSED');
@@ -22151,7 +22170,70 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             }
           }
           if (this._headersDone && !this._complete) {
-            if (this._bodyRemaining === 0) {
+            if (this._chunked) {
+              while (!this._complete) {
+                if (this._chunkState === 'size') {
+                  const crlf = this._buf.indexOf('\r\n');
+                  if (crlf === -1) break;
+                  const sizeLine = this._buf.subarray(0, crlf).toString('latin1').split(';')[0].trim();
+                  const chunkSize = parseInt(sizeLine, 16);
+                  this._buf = this._buf.subarray(crlf + 2);
+                  if (!Number.isFinite(chunkSize) || chunkSize < 0) break;
+                  if (chunkSize === 0) {
+                    this._chunkState = 'trailers';
+                  } else {
+                    this._chunkRemaining = chunkSize;
+                    this._chunkState = 'data';
+                  }
+                } else if (this._chunkState === 'data') {
+                  if (this._buf.length === 0) break;
+                  const take = Math.min(this._buf.length, this._chunkRemaining);
+                  const bodyChunk = this._buf.subarray(0, take);
+                  this._buf = this._buf.subarray(take);
+                  this._chunkRemaining -= take;
+                  if (typeof this[NativeHTTPParser.kOnBody] === 'function') {
+                    this[NativeHTTPParser.kOnBody](bodyChunk, 0, bodyChunk.length);
+                  }
+                  if (this._chunkRemaining === 0) this._chunkState = 'crlf';
+                } else if (this._chunkState === 'crlf') {
+                  if (this._buf.length < 2) break;
+                  this._buf = this._buf.subarray(2);
+                  this._chunkState = 'size';
+                } else if (this._chunkState === 'trailers') {
+                  if (this._buf.length >= 2 && this._buf[0] === 0x0d && this._buf[1] === 0x0a) {
+                    this._buf = this._buf.subarray(2);
+                    this._complete = true;
+                    this._inMessage = false;
+                    if (typeof this[NativeHTTPParser.kOnMessageComplete] === 'function') {
+                      this[NativeHTTPParser.kOnMessageComplete]();
+                    }
+                    break;
+                  }
+                  const endIdx = this._buf.indexOf('\r\n\r\n');
+                  if (endIdx === -1) break;
+                  const tLines = this._buf.subarray(0, endIdx).toString('latin1').split('\r\n');
+                  const trailers = [];
+                  for (let ti = 0; ti < tLines.length; ti++) {
+                    const colon = tLines[ti].indexOf(':');
+                    if (colon > 0) {
+                      trailers.push(tLines[ti].slice(0, colon).trim(), tLines[ti].slice(colon + 1).trim());
+                    }
+                  }
+                  this._buf = this._buf.subarray(endIdx + 4);
+                  if (trailers.length > 0 && typeof this[NativeHTTPParser.kOnHeaders] === 'function') {
+                    this[NativeHTTPParser.kOnHeaders](trailers, '');
+                  }
+                  this._complete = true;
+                  this._inMessage = false;
+                  if (typeof this[NativeHTTPParser.kOnMessageComplete] === 'function') {
+                    this[NativeHTTPParser.kOnMessageComplete]();
+                  }
+                  break;
+                } else {
+                  break;
+                }
+              }
+            } else if (this._bodyRemaining === 0) {
               this._complete = true;
               this._inMessage = false;
               if (typeof this[NativeHTTPParser.kOnMessageComplete] === 'function') {
