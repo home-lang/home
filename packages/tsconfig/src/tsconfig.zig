@@ -1090,13 +1090,13 @@ pub const TsConfig = struct {
             try appendTs5069(gpa, &diags, "emitDeclarationOnly", "emitDeclarationOnly", "declaration", "composite");
         }
 
-        // TS5009-shaped: `outDir` and `rootDir` must not be the same
-        // path string. (Strict literal equality is a v0 approximation
-        // — `tsc` resolves both to absolute paths first; we'll do
-        // that once the path resolver lands.)
+        // TS5009: `outDir` and `rootDir` must not resolve to the same
+        // normalized path (e.g. "src", "./src", "src/").
         if (co.out_dir) |o| {
             if (co.root_dir) |r| {
-                if (std.mem.eql(u8, o, r)) {
+                const norm_o = normalizeConfigRelPath(o);
+                const norm_r = normalizeConfigRelPath(r);
+                if (std.mem.eql(u8, norm_o, norm_r)) {
                     try diags.append(gpa, .{
                         .code = 5009,
                         .message = "Option 'outDir' must be different from 'rootDir'.",
@@ -3363,8 +3363,15 @@ pub fn merge(arena: std.mem.Allocator, base: TsConfig, child: TsConfig) !TsConfi
         @memcpy(combined_opt_diags[base.option_parse_diagnostics.len..], child.option_parse_diagnostics);
         merged.option_parse_diagnostics = combined_opt_diags;
     }
-    if (child.unknown_type_acquisition_options.len > 0) {
+    if (child.unknown_type_acquisition_options.len > 0 and base.unknown_type_acquisition_options.len > 0) {
+        const combined_ta = try arena.alloc([]const u8, base.unknown_type_acquisition_options.len + child.unknown_type_acquisition_options.len);
+        @memcpy(combined_ta[0..base.unknown_type_acquisition_options.len], base.unknown_type_acquisition_options);
+        @memcpy(combined_ta[base.unknown_type_acquisition_options.len..], child.unknown_type_acquisition_options);
+        merged.unknown_type_acquisition_options = combined_ta;
+    } else if (child.unknown_type_acquisition_options.len > 0) {
         merged.unknown_type_acquisition_options = child.unknown_type_acquisition_options;
+    } else if (base.unknown_type_acquisition_options.len > 0) {
+        merged.unknown_type_acquisition_options = base.unknown_type_acquisition_options;
     }
     merged.has_extends = base.has_extends or child.has_extends;
     merged.has_excludes_root_key = base.has_excludes_root_key or child.has_excludes_root_key;
@@ -6189,6 +6196,18 @@ test "tsconfig: allowArbitraryExtensions, noUncheckedSideEffectImports, and pres
     try t.expectEqual(@as(?bool, true), merged.compiler_options.allow_arbitrary_extensions);
     try t.expectEqual(@as(?bool, false), merged.compiler_options.no_unchecked_side_effect_imports);
     try t.expectEqual(@as(?bool, false), merged.compiler_options.preserve_symlinks);
+}
+
+fn normalizeConfigRelPath(path: []const u8) []const u8 {
+    var s = path;
+    while (std.mem.startsWith(u8, s, "./") or std.mem.startsWith(u8, s, ".\\")) {
+        s = s[2..];
+    }
+    while (s.len > 1 and (s[s.len - 1] == '/' or s[s.len - 1] == '\\')) {
+        s = s[0 .. s.len - 1];
+    }
+    if (s.len == 0) return ".";
+    return s;
 }
 
 pub const config_dir_template = "${configDir}";
