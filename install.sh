@@ -148,8 +148,8 @@ main() {
   fi
 
   # Checksum verification. The release workflow emits a `.sha256` companion
-  # for each artifact; if it's missing (e.g. older release) we warn rather
-  # than fail. Set HOME_SKIP_CHECKSUM=1 to silence the warning entirely.
+  # for each artifact, and a missing or empty one is an error. Set
+  # HOME_SKIP_CHECKSUM=1 to install without verification.
   if [[ "${HOME_SKIP_CHECKSUM:-0}" = "1" ]]; then
     warn "skipping checksum verification (HOME_SKIP_CHECKSUM=1)"
   elif [[ ${#checksum_cmd[@]} -eq 0 ]]; then
@@ -163,16 +163,17 @@ main() {
       local expected actual
       expected="$(awk '{print $1}' "$checksum_path")"
       actual="$(cd "$tmp_dir" && "${checksum_cmd[@]}" "$artifact_name" | awk '{print $1}')"
-      if [[ "$expected" != "$actual" ]]; then
+      if [[ -z "$expected" || "$expected" != "$actual" ]]; then
         error "checksum mismatch for $artifact_name"
-        error "  expected: $expected"
+        error "  expected: ${expected:-<empty>}"
         error "  actual:   $actual"
         exit 4
       fi
       ok "checksum OK"
     else
-      warn "no checksum file at $checksum_url; skipping verification"
-      warn "(release-build CI does not yet emit .sha256 files — tracked separately)"
+      error "failed to download required checksum file at $checksum_url"
+      error "set HOME_SKIP_CHECKSUM=1 only if you explicitly accept installing without verification"
+      exit 4
     fi
   fi
 
@@ -205,10 +206,9 @@ main() {
 
   chmod +x "$binary_src"
 
-  # Copy (rather than symlink) into bin_dir so users who set HOME_BIN_DIR to
-  # something outside HOME_INSTALL_DIR get a self-contained binary.
+  # Move into bin_dir so we don't leave a duplicate binary behind at install_dir/home.
   if [[ "$binary_src" != "${bin_dir}/${binary_name}" ]]; then
-    cp "$binary_src" "${bin_dir}/${binary_name}"
+    mv -f "$binary_src" "${bin_dir}/${binary_name}"
     chmod +x "${bin_dir}/${binary_name}"
   fi
 
