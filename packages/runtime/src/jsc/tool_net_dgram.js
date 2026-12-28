@@ -316,7 +316,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
 
   // ---- node:net ----
   let defaultAutoSelectFamily = true;
-  let defaultAutoSelectFamilyAttemptTimeout = 500;
+  let defaultAutoSelectFamilyAttemptTimeout = (globalThis.process && globalThis.process.platform === 'linux') ? 250 : 500;
   if (globalThis.process && Array.isArray(globalThis.process.execArgv)) {
     for (const arg of globalThis.process.execArgv) {
       if (arg === '--no-network-family-autoselection') defaultAutoSelectFamily = false;
@@ -355,6 +355,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       this._readByteLen = 0;
       this._writeQueue = [];
       this._writeOffset = 0;
+      this._writeQueueBytes = 0;
       this._wantEnd = false;
       this._shutdownSent = false;
       this._hadError = false;
@@ -469,11 +470,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
 
     get writableLength() {
       if (!Array.isArray(this._writeQueue)) return 0;
-      let total = 0;
-      for (let i = 0; i < this._writeQueue.length; i++) {
-        total += this._writeQueue[i].buf.byteLength - (i === 0 ? this._writeOffset : 0);
-      }
-      return total;
+      return this._writeQueueBytes || 0;
     }
 
     get bytesWritten() {
@@ -552,12 +549,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         _socket: self,
         reading: true,
         get writeQueueSize() {
-          let total = 0;
-          for (let i = 0; i < self._writeQueue.length; i++) {
-            const item = self._writeQueue[i];
-            if (item && item.buf) total += item.buf.length;
-          }
-          return total;
+          return self._writeQueueBytes || 0;
         },
         close(cb) { self._closeNative(false); if (typeof cb === 'function') queueMicrotask(cb); },
         ref() { self.ref(); },
@@ -751,12 +743,14 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
 
     _flushWrites() {
       if (this.destroyed || this._fd < 0 || this.connecting || this._corked > 0) return;
+      const q = this._writeQueue;
+      let qIdx = 0;
       let flushedAny = false;
-      while (this._writeQueue.length > 0) {
-        const head = this._writeQueue[0];
+      while (qIdx < q.length) {
+        const head = q[qIdx];
         const rem = head.buf.byteLength - this._writeOffset;
         if (rem <= 0) {
-          this._writeQueue.shift();
+          qIdx++;
           this._writeOffset = 0;
           if (typeof head.cb === 'function') head.cb(null);
           continue;
@@ -765,8 +759,10 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         if (n === null) break; // EAGAIN, wait for POLLOUT
         if (n < 0) {
           const err = makeSysError(n, 'write');
-          const cbs = this._writeQueue.splice(0);
+          const cbs = q.splice(qIdx);
+          q.length = 0;
           this._writeOffset = 0;
+          this._writeQueueBytes = 0;
           for (const item of cbs) {
             if (typeof item.cb === 'function') item.cb(err);
           }
@@ -775,9 +771,10 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         }
         this._bytesWritten += n;
         this._writeOffset += n;
-        this._resetTimeout();
+        this._writeQueueBytes = Math.max(0, (this._writeQueueBytes || 0) - n);
+        if (this._timeoutMs > 0 || this._timeoutTimer !== null) this._resetTimeout();
         if (this._writeOffset >= head.buf.byteLength) {
-          this._writeQueue.shift();
+          qIdx++;
           this._writeOffset = 0;
           flushedAny = true;
           if (typeof head.cb === 'function') head.cb(null);
@@ -785,12 +782,18 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           break;
         }
       }
-      if (flushedAny && this._writeQueue.length === 0) {
+      if (qIdx === q.length) {
+        q.length = 0;
+        this._writeQueueBytes = 0;
+      } else if (qIdx > 0) {
+        q.splice(0, qIdx);
+      }
+      if (flushedAny && q.length === 0) {
         const shouldDrain = this._needDrain;
         this._needDrain = false;
         if (shouldDrain) this.emit('drain');
       }
-      if (this._wantEnd && this._writeQueue.length === 0 && !this._shutdownSent) {
+      if (this._wantEnd && q.length === 0 && !this._shutdownSent) {
         this._shutdownSent = true;
         native.shutdownWrite(this._fd);
         this._writableFinished = true;
@@ -813,6 +816,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       if (Array.isArray(this._writeQueue) && this._writeQueue.length > 0) {
         const pendingWrites = this._writeQueue.splice(0);
         this._writeOffset = 0;
+        this._writeQueueBytes = 0;
         const writeErr = this._error || (wasConnecting
           ? makeNodeError('ERR_SOCKET_CLOSED_BEFORE_CONNECTION', 'Socket closed before the connection was established')
           : makeNodeError('ERR_STREAM_DESTROYED', 'Cannot call write after a stream was destroyed'));
@@ -894,6 +898,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         this._readableEnded = false;
         this._writeQueue = [];
         this._writeOffset = 0;
+        this._writeQueueBytes = 0;
         this.bytesRead = 0;
         this._bytesWritten = 0;
         this.pending = true;
@@ -1294,6 +1299,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         off += bufs[i].byteLength;
       }
       this._writeQueue.push({ buf: combined, cb });
+      this._writeQueueBytes = (this._writeQueueBytes || 0) + combined.byteLength;
       if (!this.connecting && this._fd >= 0) {
         this._flushWrites();
         if (this._writeQueue.length > 0) scheduleBurst();
@@ -1303,6 +1309,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
     _flushCorkedQueue() {
       if (this._writeQueue.length === 0) return;
       const queued = this._writeQueue.splice(0);
+      this._writeQueueBytes = 0;
       const chunks = queued.map((item) => ({ chunk: item.buf, encoding: 'buffer' }));
       const done = (err) => {
         for (let i = 0; i < queued.length; i++) {
@@ -1452,6 +1459,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       if (this._corked > 0) {
         const buf = toBytes(chunk, encoding);
         this._writeQueue.push({ buf, cb });
+        this._writeQueueBytes = (this._writeQueueBytes || 0) + buf.byteLength;
         const ok = this.writableLength < this.writableHighWaterMark;
         if (!ok) this._needDrain = true;
         return ok;
@@ -1493,6 +1501,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           if (this._timeoutMs > 0 || this._timeoutTimer !== null) this._resetTimeout();
           this._writeQueue.push({ buf: res, cb });
           this._writeOffset = 0;
+          this._writeQueueBytes = (this._writeQueueBytes || 0) + res.byteLength;
           this._needDrain = true;
           scheduleBurst();
           return false;
@@ -1533,17 +1542,20 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           if (this._timeoutMs > 0 || this._timeoutTimer !== null) this._resetTimeout();
           this._writeQueue.push({ buf, cb });
           this._writeOffset = n;
+          this._writeQueueBytes = (this._writeQueueBytes || 0) + (len - n);
           this._needDrain = true;
           scheduleBurst();
           return false;
         }
         // EAGAIN (n === null) -> fall through to queue
         this._writeQueue.push({ buf, cb });
+        this._writeQueueBytes = (this._writeQueueBytes || 0) + len;
         this._needDrain = true;
         scheduleBurst();
         return false;
       }
       this._writeQueue.push({ buf, cb });
+      this._writeQueueBytes = (this._writeQueueBytes || 0) + buf.byteLength;
       if (!this.connecting && this._fd >= 0 && syncBytes < syncBurstCap) {
         this._flushWrites();
         if (this._writeQueue.length > 0) scheduleBurst();
