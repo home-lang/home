@@ -89,7 +89,7 @@ const RegexCompiler = struct {
     depth: u32 = 0,
     bc: std.ArrayListUnmanaged(u8) = .empty,
 
-    const MAX_DEPTH: u32 = 64;
+    const MAX_DEPTH: u32 = 128;
 
     fn deinit(self: *RegexCompiler) void {
         self.bc.deinit(self.allocator);
@@ -330,7 +330,8 @@ const RegexCompiler = struct {
                 self.depth += 1;
                 defer self.depth -= 1;
                 try self.parseAlt();
-                if (self.pos < self.src.len and self.src[self.pos] == ')') self.pos += 1;
+                if (self.pos >= self.src.len or self.src[self.pos] != ')') return error.InvalidRegexGroup;
+                self.pos += 1;
             },
             '[' => try self.parseCharClass(),
             '\\' => {
@@ -489,13 +490,15 @@ const RegexCompiler = struct {
             const lo = self.decodeCharClassAtom() orelse break;
             if (self.pos + 1 < self.src.len and self.src[self.pos] == '-' and self.src[self.pos + 1] != ']') {
                 self.pos += 1; // skip '-'
-                const hi = self.decodeCharClassAtom() orelse lo;
-                try ranges.append(self.allocator, .{ @min(lo, hi), @max(lo, hi) });
+                const hi = self.decodeCharClassAtom() orelse return error.InvalidRegexCharClass;
+                if (lo > hi) return error.InvalidRegexCharClass;
+                try ranges.append(self.allocator, .{ lo, hi });
             } else {
                 try ranges.append(self.allocator, .{ lo, lo });
             }
         }
-        if (self.pos < self.src.len and self.src[self.pos] == ']') self.pos += 1;
+        if (self.pos >= self.src.len or self.src[self.pos] != ']') return error.InvalidRegexCharClass;
+        self.pos += 1;
 
         if (ranges.items.len > 127) return error.RegexClassTooLarge;
         const cnt: u8 = @intCast(ranges.items.len);
@@ -559,6 +562,7 @@ pub const ConstPool = struct {
         var compiler = RegexCompiler{ .allocator = self.allocator, .src = pattern };
         errdefer compiler.deinit();
         try compiler.parseAlt();
+        if (compiler.pos != pattern.len) return error.InvalidRegexGroup;
         try compiler.bc.append(self.allocator, RxOp.MATCH);
         if (compiler.bc.items.len > 1024) return error.RegexTooLarge;
 
@@ -699,7 +703,7 @@ fn addNfaState(
     cur_gen: u32,
     start_pc: usize,
 ) bool {
-    var stack: [256]usize = undefined;
+    var stack: [1024]usize = undefined;
     var sp: usize = 0;
     stack[0] = start_pc;
     sp = 1;
