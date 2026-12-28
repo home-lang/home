@@ -1432,8 +1432,18 @@ fn foldAndSimplify(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptS
                 .mul_f64 => a * b,
                 .div_f64 => a / b,
                 .mod_f64 => if (b != 0.0) @rem(a, b) else std.math.nan(f64),
-                .math_min => if (std.math.isNan(a) or std.math.isNan(b)) std.math.nan(f64) else @min(a, b),
-                .math_max => if (std.math.isNan(a) or std.math.isNan(b)) std.math.nan(f64) else @max(a, b),
+                .math_min => if (std.math.isNan(a) or std.math.isNan(b))
+                    std.math.nan(f64)
+                else if (a == 0.0 and b == 0.0)
+                    (if (std.math.signbit(a) or std.math.signbit(b)) -0.0 else 0.0)
+                else
+                    @min(a, b),
+                .math_max => if (std.math.isNan(a) or std.math.isNan(b))
+                    std.math.nan(f64)
+                else if (a == 0.0 and b == 0.0)
+                    (if (!std.math.signbit(a) or !std.math.signbit(b)) 0.0 else -0.0)
+                else
+                    @max(a, b),
                 .math_pow => if (b == 0.0)
                     1.0
                 else if (std.math.isNan(b))
@@ -1482,8 +1492,9 @@ fn foldAndSimplify(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptS
         {
             const acc = inst.a;
             const rhs_id = inst.b;
-            const acc_dominates_rhs = (def_block[acc] == def_block[rhs_id] and def_pos[acc] < def_pos[rhs_id]) or
-                (def_block[acc] == 0 and def_block[rhs_id] != 0);
+            const acc_dominates_rhs = acc < n and rhs_id < n and
+                ((def_block[acc] == def_block[rhs_id] and def_pos[acc] < def_pos[rhs_id]) or
+                    (def_block[acc] == 0 and def_block[rhs_id] != 0));
             if (acc_dominates_rhs) {
                 var rhs_uses: u32 = 0;
                 for (f.insts.items) |u| {
@@ -5642,10 +5653,13 @@ fn eliminateCommonSubexprsAndGuards(allocator: std.mem.Allocator, f: *ir.Functio
                         continue;
                     },
                     .set_packed_elem => {
-                        // Invalidate array lengths and all cached element reads (aliasing safety), then forward (arr, idx)!
+                        // Invalidate array lengths and all cached element reads (aliasing safety), then forward (arr, idx)
+                        // only when the index is proven non-negative (or bounds-checked via `shape_id == 1`)!
                         mem.array_lens.clearRetainingCapacity();
                         mem.elems.clearRetainingCapacity();
-                        if (inst.a != ir.NONE_VAL and inst.b != ir.NONE_VAL and inst.c != ir.NONE_VAL) {
+                        if (inst.a != ir.NONE_VAL and inst.b != ir.NONE_VAL and inst.c != ir.NONE_VAL and
+                            (inst.shape_id == 1 or isKnownNonNeg(f, inst.b, 0)))
+                        {
                             const val_ty = f.insts.items[inst.c].ty;
                             try mem.elems.put(allocator, .{ .arr = inst.a, .idx = inst.b, .ty = val_ty }, .{ .val = inst.c, .from_store = true });
                         }
@@ -5947,8 +5961,15 @@ fn hoistLoopInvariants(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *
                     }
                 }
                 if (insert_at > 0) {
-                    const maybe_cmp = f.insts.items[pre_blk.insts.items[insert_at - 1]];
-                    if (!maybe_cmp.dead and switch (maybe_cmp.op) {
+                    const maybe_cmp_id = pre_blk.insts.items[insert_at - 1];
+                    const maybe_cmp = f.insts.items[maybe_cmp_id];
+                    // Hoisted code that reads the compare has to stay below it.
+                    const cmp_is_used = for (hoisted.items) |hiid| {
+                        const hi = f.insts.items[hiid];
+                        if (hi.a == maybe_cmp_id or hi.b == maybe_cmp_id or hi.c == maybe_cmp_id) break true;
+                        if (std.mem.indexOfScalar(ir.InstId, f.argSlice(hi), maybe_cmp_id) != null) break true;
+                    } else false;
+                    if (!cmp_is_used and !maybe_cmp.dead and switch (maybe_cmp.op) {
                         .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => true,
                         else => false,
                     }) {

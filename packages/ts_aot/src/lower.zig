@@ -10912,8 +10912,13 @@ fn subtreeHasFloat(hir: *const Hir, sint: *const StringInterner, id: NodeId) boo
     return switch (hir.kindOf(id)) {
         .literal_number => blk: {
             const fv = hir_mod.literalNumberOf(hir, id);
-            break :blk (@floor(fv) != fv) or std.math.signbit(fv);
+            break :blk !std.math.isFinite(fv) or @abs(fv) >= 9007199254740992.0 or (@floor(fv) != fv) or std.math.signbit(fv);
         },
+        .identifier => blk: {
+            const name = sint.get(hir_mod.identifierOf(hir, id).name);
+            break :blk std.mem.eql(u8, name, "NaN") or std.mem.eql(u8, name, "Infinity") or std.mem.eql(u8, name, "parseFloat");
+        },
+        .as_expr, .satisfies_expr, .type_assertion, .non_null_expr => subtreeHasFloat(hir, sint, hir_mod.asExpressionOf(hir, id).expr),
         .block_stmt => blk: {
             for (hir_mod.blockStmts(hir, id)) |s| {
                 if (subtreeHasFloat(hir, sint, s)) break :blk true;
@@ -10979,8 +10984,8 @@ fn subtreeHasFloat(hir: *const Hir, sint: *const StringInterner, id: NodeId) boo
         .member_access => blk: {
             const mp = hir_mod.memberOf(hir, id);
             if (identText(hir, sint, mp.object)) |oname| {
+                const m = sint.get(mp.name);
                 if (std.mem.eql(u8, oname, "Math")) {
-                    const m = sint.get(mp.name);
                     if (std.mem.eql(u8, m, "PI") or std.mem.eql(u8, m, "E") or std.mem.eql(u8, m, "SQRT2") or
                         std.mem.eql(u8, m, "SQRT1_2") or std.mem.eql(u8, m, "LN2") or std.mem.eql(u8, m, "LN10") or
                         std.mem.eql(u8, m, "LOG2E") or std.mem.eql(u8, m, "LOG10E") or
@@ -10988,7 +10993,20 @@ fn subtreeHasFloat(hir: *const Hir, sint: *const StringInterner, id: NodeId) boo
                         std.mem.eql(u8, m, "tan") or std.mem.eql(u8, m, "exp") or std.mem.eql(u8, m, "log") or
                         std.mem.eql(u8, m, "log2") or std.mem.eql(u8, m, "log10") or std.mem.eql(u8, m, "pow") or
                         std.mem.eql(u8, m, "hypot") or std.mem.eql(u8, m, "round") or std.mem.eql(u8, m, "floor") or
-                        std.mem.eql(u8, m, "ceil") or std.mem.eql(u8, m, "trunc"))
+                        std.mem.eql(u8, m, "ceil") or std.mem.eql(u8, m, "trunc") or std.mem.eql(u8, m, "random") or
+                        std.mem.eql(u8, m, "atan2") or std.mem.eql(u8, m, "asin") or std.mem.eql(u8, m, "acos") or
+                        std.mem.eql(u8, m, "atan") or std.mem.eql(u8, m, "sinh") or std.mem.eql(u8, m, "cosh") or
+                        std.mem.eql(u8, m, "tanh") or std.mem.eql(u8, m, "acosh") or std.mem.eql(u8, m, "asinh") or
+                        std.mem.eql(u8, m, "atanh") or std.mem.eql(u8, m, "expm1") or std.mem.eql(u8, m, "log1p") or
+                        std.mem.eql(u8, m, "fround") or std.mem.eql(u8, m, "cbrt"))
+                    {
+                        break :blk true;
+                    }
+                } else if (std.mem.eql(u8, oname, "Number")) {
+                    if (std.mem.eql(u8, m, "NaN") or std.mem.eql(u8, m, "POSITIVE_INFINITY") or
+                        std.mem.eql(u8, m, "NEGATIVE_INFINITY") or std.mem.eql(u8, m, "EPSILON") or
+                        std.mem.eql(u8, m, "MAX_VALUE") or std.mem.eql(u8, m, "MIN_VALUE") or
+                        std.mem.eql(u8, m, "parseFloat"))
                     {
                         break :blk true;
                     }
@@ -11025,12 +11043,14 @@ fn inferFnReturnType(hir: *const Hir, sint: *const StringInterner, fn_id: NodeId
 
 fn fieldKindToValType(kind: aot_rt.compiled_shape.FieldKind) ir.ValType {
     return switch (kind) {
+        .i32_val => .i32_t,
+        .i64_val => .i64_t,
         .f64_val => .f64_t,
         .bool_val => .bool_t,
         .js_string => .js_string_t,
         .js_array => .js_array_t,
         .aot_obj => .aot_obj_t,
-        else => .i64_t,
+        .nanbox => .nanbox_t,
     };
 }
 

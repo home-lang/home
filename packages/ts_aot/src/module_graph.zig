@@ -108,14 +108,19 @@ pub const ModuleGraph = struct {
         errdefer graph.deinit();
 
         const id: ModuleId = 0;
+        var committed = false;
         var mod = try parseModuleBuffer(allocator, id, virtual_path, source, true);
-        errdefer mod.deinit(allocator);
+        errdefer if (!committed) mod.deinit(allocator);
         try graph.scanModuleImportsAndExports(&mod, null, false);
         const key = try allocator.dupe(u8, virtual_path);
-        errdefer allocator.free(key);
-        try graph.path_to_id.put(key, id);
-        try graph.modules.append(allocator, mod);
-        try graph.init_order.append(allocator, id);
+        errdefer if (!committed) allocator.free(key);
+        try graph.path_to_id.ensureUnusedCapacity(1);
+        try graph.modules.ensureUnusedCapacity(allocator, 1);
+        try graph.init_order.ensureUnusedCapacity(allocator, 1);
+        graph.path_to_id.putAssumeCapacity(key, id);
+        graph.modules.appendAssumeCapacity(mod);
+        graph.init_order.appendAssumeCapacity(id);
+        committed = true;
         graph.treeShakeExports();
         return graph;
     }
@@ -127,13 +132,17 @@ pub const ModuleGraph = struct {
         defer self.allocator.free(source);
 
         const id: ModuleId = @intCast(self.modules.items.len);
+        var committed = false;
         var mod = try parseModuleBuffer(self.allocator, id, abs_or_rel_path, source, is_entry);
-        errdefer mod.deinit(self.allocator);
+        errdefer if (!committed) mod.deinit(self.allocator);
 
         const key = try self.allocator.dupe(u8, abs_or_rel_path);
-        errdefer self.allocator.free(key);
-        try self.path_to_id.put(key, id);
-        try self.modules.append(self.allocator, mod);
+        errdefer if (!committed) self.allocator.free(key);
+        try self.path_to_id.ensureUnusedCapacity(1);
+        try self.modules.ensureUnusedCapacity(self.allocator, 1);
+        self.path_to_id.putAssumeCapacity(key, id);
+        self.modules.appendAssumeCapacity(mod);
+        committed = true;
 
         // Scan imports/exports on the stored module so pointers stay stable after recursion.
         // Pair each pending specifier with its exact `mod.imports` index so dynamic `import(expr)` /

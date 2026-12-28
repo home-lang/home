@@ -238,8 +238,9 @@ pub const ProgramSema = struct {
                             try shape.methods.append(self.allocator, mdup);
                         } else {
                             var fkind = inferFieldKindFromHir(&mod.hir, &mod.sint, op.value);
-                            if (fkind == .nanbox and op.type_annotation != hir_mod.none_node_id) {
-                                fkind = inferFieldKindFromHir(&mod.hir, &mod.sint, op.type_annotation);
+                            if (op.type_annotation != hir_mod.none_node_id) {
+                                const ann_kind = inferFieldKindFromHir(&mod.hir, &mod.sint, op.type_annotation);
+                                fkind = if (op.value == hir_mod.none_node_id) ann_kind else widenFieldKind(fkind, ann_kind);
                             }
                             const fdup = try self.allocator.dupe(u8, mname);
                             errdefer self.allocator.free(fdup);
@@ -446,8 +447,13 @@ pub const ProgramSema = struct {
         }
         for (self.shapes.items[idx].fields.items) |own_f| {
             var shadowed = false;
-            for (merged.items) |mf| {
+            for (merged.items, 0..) |*mf, mi| {
                 if (std.mem.eql(u8, mf.name, own_f.name)) {
+                    const widened = widenFieldKind(mf.kind, own_f.kind);
+                    mf.kind = widened;
+                    if (mi < self.shapes.items[pidx].fields.items.len) {
+                        self.shapes.items[pidx].fields.items[mi].kind = widened;
+                    }
                     shadowed = true;
                     break;
                 }
@@ -561,6 +567,19 @@ pub const ProgramSema = struct {
             },
             .assignment => {
                 const ap = hir_mod.assignmentOf(hir, id);
+                if (ap.target != hir_mod.none_node_id and hir.kindOf(ap.target) == .member_access) {
+                    const mp = hir_mod.memberOf(hir, ap.target);
+                    const fname = sint.get(mp.name);
+                    if (inferWriteFieldKindFromHir(hir, sint, ap.op, ap.value)) |wkind| {
+                        for (self.shapes.items) |*sh| {
+                            if (sh.findFieldSlot(fname)) |slot| {
+                                if (slot < sh.fields.items.len) {
+                                    sh.fields.items[slot].kind = widenFieldKind(sh.fields.items[slot].kind, wkind);
+                                }
+                            }
+                        }
+                    }
+                }
                 try self.analyzeNode(mod, ap.target, fn_name, loop_depth);
                 try self.analyzeNode(mod, ap.value, fn_name, loop_depth);
             },
@@ -820,19 +839,57 @@ fn widenMethodThisFieldWrites(hir: *const Hir, sint: *const StringInterner, node
     }
 }
 
+fn inferWriteFieldKindFromHir(hir: *const Hir, sint: *const StringInterner, op: anytype, val_node: NodeId) ?FieldKind {
+    if (op) |compound| {
+        if (compound == .div) return .f64_val;
+        if (val_node == hir_mod.none_node_id) return null;
+        const rk = inferFieldKindFromHir(hir, sint, val_node);
+        if (compound == .add and rk == .js_string) return .js_string;
+        if (rk == .f64_val) return .f64_val;
+        return null;
+    }
+    if (val_node == hir_mod.none_node_id) return .nanbox;
+    return switch (hir.kindOf(val_node)) {
+        .literal_number, .unary_op, .literal_bool, .literal_string, .template_literal, .array_literal, .object_literal, .new_expr => inferFieldKindFromHir(hir, sint, val_node),
+        .literal_null, .literal_undefined => .nanbox,
+        .binary_op => blk: {
+            const bp = hir_mod.binopOf(hir, val_node);
+            if (bp.op == .div) break :blk .f64_val;
+            if (bp.op == .add) {
+                const lk = inferFieldKindFromHir(hir, sint, bp.lhs);
+                const rk = inferFieldKindFromHir(hir, sint, bp.rhs);
+                if (lk == .js_string or rk == .js_string) break :blk .js_string;
+                if (lk == .f64_val or rk == .f64_val) break :blk .f64_val;
+                break :blk null;
+            }
+            if (bp.op == .sub or bp.op == .mul or bp.op == .mod or bp.op == .pow) {
+                const lk = inferFieldKindFromHir(hir, sint, bp.lhs);
+                const rk = inferFieldKindFromHir(hir, sint, bp.rhs);
+                if (lk == .f64_val or rk == .f64_val) break :blk .f64_val;
+                break :blk null;
+            }
+            if (bp.op == .bit_and or bp.op == .bit_or or bp.op == .bit_xor or bp.op == .shl or bp.op == .shr or bp.op == .shr_unsigned) {
+                break :blk .i64_val;
+            }
+            break :blk null;
+        },
+        else => null,
+    };
+}
+
 fn inferFieldKindFromHir(hir: *const Hir, sint: *const StringInterner, init_node: NodeId) FieldKind {
     if (init_node == hir_mod.none_node_id) return .nanbox;
     return switch (hir.kindOf(init_node)) {
         .literal_number => blk: {
             const fv = hir_mod.literalNumberOf(hir, init_node);
-            if (@floor(fv) == fv and @abs(fv) < 9007199254740991.0) break :blk .i64_val;
+            if (std.math.isFinite(fv) and !std.math.signbit(fv) and @floor(fv) == fv and @abs(fv) < 9007199254740991.0) break :blk .i64_val;
             break :blk .f64_val;
         },
         .unary_op => blk: {
             const up = hir_mod.unaryOf(hir, init_node);
             if (up.op == .neg and hir.kindOf(up.operand) == .literal_number) {
                 const fv = hir_mod.literalNumberOf(hir, up.operand);
-                if (@floor(fv) == fv and @abs(fv) < 9007199254740991.0) break :blk .i64_val;
+                if (fv != 0.0 and std.math.isFinite(fv) and @floor(fv) == fv and @abs(fv) < 9007199254740991.0) break :blk .i64_val;
                 break :blk .f64_val;
             }
             break :blk .nanbox;
@@ -844,8 +901,8 @@ fn inferFieldKindFromHir(hir: *const Hir, sint: *const StringInterner, init_node
         .type_ref => blk: {
             const tn = sint.get(hir_mod.typeRefOf(hir, init_node).name);
             if (std.mem.eql(u8, tn, "i32") or std.mem.eql(u8, tn, "u32")) break :blk .i32_val;
-            if (std.mem.eql(u8, tn, "i64") or std.mem.eql(u8, tn, "u64") or std.mem.eql(u8, tn, "number")) break :blk .i64_val;
-            if (std.mem.eql(u8, tn, "f64") or std.mem.eql(u8, tn, "f32")) break :blk .f64_val;
+            if (std.mem.eql(u8, tn, "i64") or std.mem.eql(u8, tn, "u64")) break :blk .i64_val;
+            if (std.mem.eql(u8, tn, "f64") or std.mem.eql(u8, tn, "f32") or std.mem.eql(u8, tn, "number")) break :blk .f64_val;
             if (std.mem.eql(u8, tn, "boolean")) break :blk .bool_val;
             if (std.mem.eql(u8, tn, "string")) break :blk .js_string;
             if (std.mem.eql(u8, tn, "Array")) break :blk .js_array;
