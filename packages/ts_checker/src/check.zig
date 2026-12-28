@@ -212118,6 +212118,15 @@ pub const Checker = struct {
             } else return null;
         }
         if (candidates.items.len == 0) return null;
+        // `findBestTypeForObjectLiteral` picks the first constituent that is
+        // not array-like once one of them is. A nullish one declares nothing.
+        if (candidates.items.len < constituents.len) {
+            if (try self.declaredArrayDiagnosticType(literal)) |array_type| {
+                for (candidates.items) |candidate| {
+                    if (try self.checkerAssignableTo(candidate, array_type)) return null;
+                }
+            }
+        }
 
         const best = try self.bestUnionMembersForLiteral(literal, candidates.items);
         defer self.gpa.free(best);
