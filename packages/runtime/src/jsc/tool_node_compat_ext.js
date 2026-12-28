@@ -27884,30 +27884,58 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return infos[0];
     }
 
+    const x509CertCache = new Map();
+    function getCachedX509(pemStr, pemBuf) {
+      let cert = x509CertCache.get(pemStr);
+      if (cert !== undefined) return cert;
+      try {
+        cert = new builtins.crypto.X509Certificate(pemBuf);
+      } catch {
+        cert = null;
+      }
+      if (x509CertCache.size > 512) x509CertCache.clear();
+      x509CertCache.set(pemStr, cert);
+      return cert;
+    }
+
     function certTrustedByCas(serverCerts, clientCas) {
       const srvBlocks = splitPemCerts(serverCerts);
       const caBlocks = splitPemCerts(clientCas);
       if (srvBlocks.length === 0 || caBlocks.length === 0) return false;
       const srvStrs = srvBlocks.map((b) => b.toString('utf8').trim());
       const caStrs = caBlocks.map((b) => b.toString('utf8').trim());
+      const caSet = new Set(caStrs);
       for (let i = 0; i < srvStrs.length; i++) {
-        if (caStrs.includes(srvStrs[i])) return true;
+        if (caSet.has(srvStrs[i])) return true;
       }
       if (builtins.crypto && typeof builtins.crypto.X509Certificate === 'function') {
         try {
           const chain = [];
           for (let i = 0; i < srvBlocks.length; i++) {
-            try { chain.push(new builtins.crypto.X509Certificate(srvBlocks[i])); } catch {}
+            const c = getCachedX509(srvStrs[i], srvBlocks[i]);
+            if (c) chain.push(c);
           }
+          const casBySubject = new Map();
           const cas = [];
           for (let i = 0; i < caBlocks.length; i++) {
-            try { cas.push(new builtins.crypto.X509Certificate(caBlocks[i])); } catch {}
+            const c = getCachedX509(caStrs[i], caBlocks[i]);
+            if (c) {
+              cas.push(c);
+              const subj = c.subject;
+              if (subj) {
+                let bucket = casBySubject.get(subj);
+                if (!bucket) { bucket = []; casBySubject.set(subj, bucket); }
+                bucket.push(c);
+              }
+            }
           }
-          // Walk chain from leaf upward; if any cert in the chain is signed by (or equal to) a CA, trust succeeds
+          // Walk chain from leaf upward; check matching-subject CAs first to avoid O(N) crypto verifies
           for (let i = 0; i < chain.length; i++) {
-            for (let j = 0; j < cas.length; j++) {
+            const issuer = chain[i].issuer;
+            const candidates = (issuer && casBySubject.size > 0) ? (casBySubject.get(issuer) || []) : cas;
+            for (let j = 0; j < candidates.length; j++) {
               try {
-                if (chain[i].verify(cas[j].publicKey)) return true;
+                if (chain[i].verify(candidates[j].publicKey)) return true;
               } catch {}
             }
           }
@@ -28680,10 +28708,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const trusted = certTrustedByCas(selectedPeerCerts, effectiveClientCas);
         if (!trusted) {
           authOk = false;
-          authErr = 'UNABLE_TO_VERIFY_LEAF_SIGNATURE';
-          if (rejectUnauth) {
-            verifyErr = new Error('unable to verify the first certificate');
-            verifyErr.code = 'UNABLE_TO_VERIFY_LEAF_SIGNATURE';
+          const srvChainBlocks = splitPemCerts(selectedPeerCerts);
+          if (srvChainBlocks.length > 1) {
+            authErr = 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY';
+            if (rejectUnauth) {
+              verifyErr = new Error('unable to get local issuer certificate');
+              verifyErr.code = 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY';
+            }
+          } else {
+            authErr = 'UNABLE_TO_VERIFY_LEAF_SIGNATURE';
+            if (rejectUnauth) {
+              verifyErr = new Error('unable to verify the first certificate');
+              verifyErr.code = 'UNABLE_TO_VERIFY_LEAF_SIGNATURE';
+            }
           }
         } else {
           const checkFn = typeof opts.checkServerIdentity === 'function' ? opts.checkServerIdentity : checkServerIdentity;
@@ -29083,6 +29120,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const agentKey = opts._agentKey || null;
       const cachedSession = opts.session || (agent && agentKey && agent.maxCachedSessions > 0 ? agent._getSession(agentKey) : null);
       let sessionBuf = null;
+      let tls13Ticket1 = null;
       let sessionReused = false;
       if (cachedSession && Buffer.isBuffer(cachedSession)) {
         const meta = tlsSessionMeta.get(cachedSession.toString('hex'));
@@ -29093,10 +29131,21 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
       }
       if (!sessionBuf) {
-        sessionBuf = makeRandomSession(port, curGen, peerTicketKeyHex);
-        sessionReused = false;
-        if (agent && agentKey && agent.maxCachedSessions > 0) {
-          agent._cacheSession(agentKey, sessionBuf);
+        if (negProto === 'TLSv1.3') {
+          tls13Ticket1 = makeRandomSession(port, curGen, peerTicketKeyHex);
+          sessionBuf = builtins.crypto && typeof builtins.crypto.randomBytes === 'function'
+            ? builtins.crypto.randomBytes(32)
+            : Buffer.alloc(32, 0x55);
+          sessionReused = false;
+          if (agent && agentKey && agent.maxCachedSessions > 0) {
+            agent._cacheSession(agentKey, tls13Ticket1);
+          }
+        } else {
+          sessionBuf = makeRandomSession(port, curGen, peerTicketKeyHex);
+          sessionReused = false;
+          if (agent && agentKey && agent.maxCachedSessions > 0) {
+            agent._cacheSession(agentKey, sessionBuf);
+          }
         }
       }
       if (clientMetaObj) clientMetaObj.sessionReused = sessionReused;
@@ -29110,6 +29159,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       sock.secureContext = sc;
       sock.servername = opts.servername || opts.host || opts.hostname || null;
       sock._session = sessionBuf;
+      sock._tls13Ticket1 = tls13Ticket1;
       sock._sessionReused = sessionReused;
       sock._secureEstablished = false;
       sock._renegDisabled = false;
@@ -29226,9 +29276,25 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         sock.emit('secureConnect');
         if (!sock._sessionReused && sock._session) {
-          queueMicrotask(() => {
-            if (!sock.destroyed) sock.emit('session', sock._session);
-          });
+          if (negProto === 'TLSv1.3') {
+            const tkHex = sock._ticketKeyHex || peerTicketKeyHex;
+            const t1 = sock._tls13Ticket1 || makeRandomSession(port, curGen, tkHex);
+            const t2 = makeRandomSession(port, curGen, tkHex);
+            queueMicrotask(() => {
+              if (!sock.destroyed) {
+                sock._session = t1;
+                sock.emit('session', t1);
+              }
+              if (!sock.destroyed) {
+                sock._session = t2;
+                sock.emit('session', t2);
+              }
+            });
+          } else {
+            queueMicrotask(() => {
+              if (!sock.destroyed) sock.emit('session', sock._session);
+            });
+          }
         }
       };
       if (!peerMeta) {
@@ -29266,14 +29332,21 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             earlyDone = true;
             cleanupEarly();
             if (typeof srvKeyHex === 'string' && srvKeyHex.length > 0) {
+              sock._ticketKeyHex = srvKeyHex;
               const reqSess = opts.session || cachedSession;
               const reqMeta = (reqSess && Buffer.isBuffer(reqSess)) ? tlsSessionMeta.get(reqSess.toString('hex')) : null;
               if (reqMeta && reqMeta.ticketKeysHex === srvKeyHex) {
                 sock._session = reqSess;
+                sock._tls13Ticket1 = null;
                 sock._sessionReused = true;
                 if (serverSock) serverSock._sessionReused = true;
               } else {
-                sock._session = makeRandomSession(targetPort0, curGen, srvKeyHex);
+                const newSess = makeRandomSession(targetPort0, curGen, srvKeyHex);
+                if (negProto === 'TLSv1.3') {
+                  sock._tls13Ticket1 = newSess;
+                } else {
+                  sock._session = newSess;
+                }
                 sock._sessionReused = false;
                 if (serverSock) serverSock._sessionReused = false;
               }
