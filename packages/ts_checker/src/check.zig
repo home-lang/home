@@ -96769,7 +96769,8 @@ pub const Checker = struct {
                 else
                     std.mem.zeroes(types.TypeFlags);
                 if (m.remap == hir_mod.none_node_id and
-                    (constraint_flags.is_template_literal or constraint_flags.is_mapped or constraint_flags.is_indexed_access))
+                    (constraint_flags.is_template_literal or constraint_flags.is_mapped or constraint_flags.is_indexed_access or
+                        (constraint_flags.is_conditional and self.containsFreeTypeParameter(constraint_t))))
                 {
                     const readonly: types.ModifierState = switch (m.readonly) {
                         1 => .add,
@@ -328431,5 +328432,17 @@ test "checker: an alias over a generic lookup keeps the key" {
     s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
     try s.checker.checkSourceFile(s.root);
     try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: a mapped type keyed by a generic conditional resolves on use" {
+    const s = try newSetup(
+        \\type P<S extends string> = S extends `:${infer A}` ? A : never; type M<S extends string> = { [K in P<S>]: string };
+        \\declare function m<S extends string>(s: S): M<S>; const id: string = m(":id").id;
+        \\m(":id").nope;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
     try expectOnlyDiagnosticOnLine(s, 3);
 }
