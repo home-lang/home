@@ -2224,7 +2224,11 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
               } else {
                 socket.end();
                 if (!this.listening) {
-                  socket.once('finish', () => { if (!socket.destroyed) socket.destroy(); });
+                  if (socket._writableFinished) {
+                    if (!socket.destroyed) socket.destroy();
+                  } else {
+                    socket.once('finish', () => { if (!socket.destroyed) socket.destroy(); });
+                  }
                 }
               }
             } else {

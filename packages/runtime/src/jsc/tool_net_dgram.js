@@ -226,6 +226,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
     syncTimerRef();
   }
 
+  let burstStreak = 0;
   function scheduleBurst() {
     if (globalThis.__home_tool_net_host_integrated) {
       hostFdsDirty = true;
@@ -234,11 +235,19 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
     }
     if (burstScheduled || registry.size === 0) return;
     burstScheduled = true;
-    const t = setTimeout(() => {
+    const run = () => {
       burstScheduled = false;
       pumpOnce();
-    }, 0);
-    if (typeof t.unref === 'function') t.unref();
+    };
+    if (typeof setImmediate === 'function' && burstStreak < 32) {
+      burstStreak++;
+      const im = setImmediate(run);
+      if (im && typeof im.unref === 'function') im.unref();
+    } else {
+      burstStreak = 0;
+      const t = setTimeout(run, 0);
+      if (t && typeof t.unref === 'function') t.unref();
+    }
   }
 
   function pumpOnceInternal(maxIters) {
@@ -290,6 +299,8 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       if (anyWork || hostFdsDirty || registry.size !== lastSyncedCount) syncHostFds(false);
     } else if (anyWork && registry.size > 0) {
       scheduleBurst();
+    } else {
+      burstStreak = 0;
     }
     return (anyRefd ? 1 : 0) | (anyWork ? 2 : 0);
   }
@@ -1463,6 +1474,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           if (res >= 0) {
             this._bytesWritten += res;
             if (this._timeoutMs > 0 || this._timeoutTimer !== null) this._resetTimeout();
+            if (!globalThis.__home_tool_net_host_integrated) scheduleBurst();
             if (typeof cb === 'function') schedCb(cb, null);
             return true;
           }
@@ -1499,6 +1511,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         if (n === len) {
           this._bytesWritten += n;
           if (this._timeoutMs > 0 || this._timeoutTimer !== null) this._resetTimeout();
+          if (!globalThis.__home_tool_net_host_integrated) scheduleBurst();
           if (typeof cb === 'function') schedCb(cb, null);
           return true;
         }
