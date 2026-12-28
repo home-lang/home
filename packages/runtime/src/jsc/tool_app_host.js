@@ -4038,7 +4038,7 @@
         };
         const cmdStr = opts._origCmd !== undefined ? opts._origCmd : `${file}${(args && args.length) ? ' ' + args.join(' ') : ''}`;
         const child = nodeSpawn(file, args || [], Object.assign({}, opts, { stdio: ['ignore', 'pipe', 'pipe'], timeout: 0, signal: undefined }));
-        const hasExplicitEnc = Object.prototype.hasOwnProperty.call(opts, 'encoding');
+        const hasExplicitEnc = Object.prototype.hasOwnProperty.call(opts, 'encoding') && opts.encoding !== undefined && opts.encoding !== null;
         const rawEnc = hasExplicitEnc ? opts.encoding : 'utf8';
         const streamEnc = (typeof rawEnc === 'string' && rawEnc !== 'buffer' && rawEnc.length > 0 && typeof BufferCtor.isEncoding === 'function' && BufferCtor.isEncoding(rawEnc)) ? rawEnc : null;
         if (streamEnc) {
@@ -4149,10 +4149,12 @@
           const stderr = streamEnc ? errBuf.toString(streamEnc) : errBuf;
           if (maxBufStream || outBuf.byteLength > maxBuffer || errBuf.byteLength > maxBuffer) {
             const which = maxBufStream || (outBuf.byteLength > maxBuffer ? 'stdout' : 'stderr');
-            const truncOutBuf = outBuf.byteLength > maxBuffer ? outBuf.subarray(0, maxBuffer) : outBuf;
-            const truncErrBuf = errBuf.byteLength > maxBuffer ? errBuf.subarray(0, maxBuffer) : errBuf;
-            const truncStdout = streamEnc ? truncOutBuf.toString(streamEnc) : truncOutBuf;
-            const truncStderr = streamEnc ? truncErrBuf.toString(streamEnc) : truncErrBuf;
+            const truncStdout = streamEnc
+              ? (stdout.length > maxBuffer ? stdout.slice(0, maxBuffer) : stdout)
+              : (outBuf.byteLength > maxBuffer ? outBuf.subarray(0, maxBuffer) : outBuf);
+            const truncStderr = streamEnc
+              ? (stderr.length > maxBuffer ? stderr.slice(0, maxBuffer) : stderr)
+              : (errBuf.byteLength > maxBuffer ? errBuf.subarray(0, maxBuffer) : errBuf);
             const err = new RangeError(`${which} maxBuffer length exceeded`);
             err.code = 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
             err.stdout = truncStdout;
@@ -4188,8 +4190,15 @@
         if (typeof options === 'function') { callback = options; options = {}; }
         const opts = options || {};
         const shellBin = typeof opts.shell === 'string' && opts.shell.length > 0 ? opts.shell : '/bin/sh';
-        const effOpts = Object.assign({}, opts, { shell: false, _origCmd: String(command) });
-        return childProc.execFile(shellBin, ['-c', String(command)], effOpts, callback);
+        const cmdStr = String(command);
+        let shellCmd = cmdStr;
+        const trimmed = cmdStr.trim();
+        const unquoted = trimmed.replace(/"(?:\\.|[^"\\])*"|'(?:[^']*)'/g, '');
+        if (/^["'/$]/.test(trimmed) && !/[;&|\n<>`]/.test(unquoted)) {
+          shellCmd = `exec ${cmdStr}`;
+        }
+        const effOpts = Object.assign({}, opts, { shell: false, _origCmd: cmdStr });
+        return childProc.execFile(shellBin, ['-c', shellCmd], effOpts, callback);
       };
     }
   }

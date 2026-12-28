@@ -9475,6 +9475,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
 
         let child = null;
         const cleanupSock = () => {
+          if (ipcSocket) { try { ipcSocket.destroy(); } catch {} ipcSocket = null; }
           if (ipcServer) { try { ipcServer.close(); } catch {} ipcServer = null; }
           if (ipcSockPath) { try { if (fsMod) fsMod.unlinkSync(ipcSockPath); } catch {} ipcSockPath = null; }
         };

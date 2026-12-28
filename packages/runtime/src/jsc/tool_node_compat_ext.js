@@ -27232,6 +27232,223 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.ca = clonePemList(opts.ca, 'ca');
         this.cert = clonePemList(opts.cert, 'cert');
         this.key = clonePemList(opts.key, 'key');
+        const pfxExtraCertPems = [];
+        if (opts.pfx !== undefined && opts.pfx !== null && builtins.crypto) {
+          const cMod = builtins.crypto;
+          const pfxReadTlv = (buf, pos, end) => {
+            if (pos >= end) return null;
+            const start = pos;
+            const tag = buf[pos++];
+            if (pos >= end) return null;
+            let len = buf[pos++];
+            if (len === 0x80) {
+              const vStart = pos;
+              let p = pos;
+              while (p + 1 < end) {
+                if (buf[p] === 0 && buf[p + 1] === 0) return { start, tag, vStart, vEnd: p, end: p + 2, indef: true };
+                const child = pfxReadTlv(buf, p, end);
+                if (!child) return null;
+                p = child.end;
+              }
+              return null;
+            }
+            if (len & 0x80) {
+              const n = len & 0x7f;
+              if (pos + n > end) return null;
+              len = 0;
+              for (let i = 0; i < n; i++) len = (len << 8) | buf[pos++];
+            }
+            const vStart = pos;
+            const vEnd = pos + len;
+            if (vEnd > end) return null;
+            return { start, tag, vStart, vEnd, end: vEnd, indef: false };
+          };
+          const pfxChildren = (buf, start, end) => {
+            const out = [];
+            let p = start;
+            while (p < end) {
+              if (p + 1 < end && buf[p] === 0 && buf[p + 1] === 0) break;
+              const t = pfxReadTlv(buf, p, end);
+              if (!t) break;
+              out.push(t);
+              p = t.end;
+            }
+            return out;
+          };
+          const pfxDecodeOid = (buf, s, e) => {
+            if (s >= e) return '';
+            const out = [Math.floor(buf[s] / 40), buf[s] % 40];
+            let v = 0;
+            for (let i = s + 1; i < e; i++) {
+              v = (v << 7) | (buf[i] & 0x7f);
+              if ((buf[i] & 0x80) === 0) { out.push(v); v = 0; }
+            }
+            return out.join('.');
+          };
+          const pfxReadOctets = (buf, tlv) => {
+            if (!tlv.indef) return buf.subarray(tlv.vStart, tlv.vEnd);
+            const parts = [];
+            for (const ch of pfxChildren(buf, tlv.vStart, tlv.vEnd)) {
+              if (ch.tag === 0x04) parts.push(pfxReadOctets(buf, ch));
+            }
+            return Buffer.concat(parts);
+          };
+          const pkcs12Kdf = (pass, salt, iter, id, outLen) => {
+            const u = 20;
+            const v = 64;
+            const D = Buffer.alloc(v, id);
+            const pBytes = [];
+            if (pass !== null && pass !== undefined) {
+              const s = String(pass);
+              for (let i = 0; i < s.length; i++) {
+                const cc = s.charCodeAt(i);
+                pBytes.push((cc >> 8) & 0xff, cc & 0xff);
+              }
+              pBytes.push(0, 0);
+            }
+            const padRep = (src) => {
+              if (src.length === 0) return Buffer.alloc(0);
+              const k = v * Math.ceil(src.length / v);
+              const out = Buffer.alloc(k);
+              for (let i = 0; i < k; i++) out[i] = src[i % src.length];
+              return out;
+            };
+            let I = Buffer.concat([padRep(salt), padRep(Buffer.from(pBytes))]);
+            const A = [];
+            const c = Math.ceil(outLen / u);
+            for (let i = 1; i <= c; i++) {
+              let Ai = Buffer.concat([D, I]);
+              for (let r = 0; r < iter; r++) Ai = cMod.createHash('sha1').update(Ai).digest();
+              A.push(Ai);
+              if (i < c) {
+                const B = padRep(Ai);
+                const nextI = Buffer.from(I);
+                for (let j = 0; j < nextI.length; j += v) {
+                  let carry = 1;
+                  for (let k = v - 1; k >= 0; k--) {
+                    const sum = nextI[j + k] + B[k] + carry;
+                    nextI[j + k] = sum & 0xff;
+                    carry = sum >> 8;
+                  }
+                }
+                I = nextI;
+              }
+            }
+            return Buffer.concat(A).subarray(0, outLen);
+          };
+          const x509BagOid = Buffer.from([0x06, 0x0a, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x16, 0x01]);
+          const scanCertBags = (buf, outCerts) => {
+            let idx = 0;
+            while ((idx = buf.indexOf(x509BagOid, idx)) !== -1) {
+              idx += x509BagOid.length;
+              const ctx = pfxReadTlv(buf, idx, buf.length);
+              if (ctx && ctx.tag === 0xa0) {
+                const oct = pfxReadTlv(buf, ctx.vStart, ctx.vEnd);
+                if (oct && oct.tag === 0x04) outCerts.push(Buffer.from(pfxReadOctets(buf, oct)));
+              }
+            }
+          };
+          const pfxItems = Array.isArray(opts.pfx) ? opts.pfx : [opts.pfx];
+          for (let pi = 0; pi < pfxItems.length; pi++) {
+            try {
+              const rawItem = pfxItems[pi];
+              const val = (rawItem && typeof rawItem === 'object' && !ArrayBuffer.isView(rawItem) && rawItem.buf !== undefined) ? rawItem.buf : rawItem;
+              const pass = (rawItem && typeof rawItem === 'object' && !ArrayBuffer.isView(rawItem) && rawItem.passphrase !== undefined) ? rawItem.passphrase : (opts.passphrase || '');
+              const pfxBuf = typeof val === 'string' ? Buffer.from(val) : (ArrayBuffer.isView(val) ? Buffer.from(val.buffer, val.byteOffset, val.byteLength) : null);
+              if (!pfxBuf || pfxBuf.byteLength < 4 || pfxBuf[0] !== 0x30) continue;
+              const foundDers = [];
+              scanCertBags(pfxBuf, foundDers);
+              const root = pfxReadTlv(pfxBuf, 0, pfxBuf.length);
+              const rCh = root ? pfxChildren(pfxBuf, root.vStart, root.vEnd) : [];
+              if (rCh.length >= 2) {
+                const asCh = pfxChildren(pfxBuf, rCh[1].vStart, rCh[1].vEnd);
+                if (asCh.length >= 2 && asCh[1].tag === 0xa0) {
+                  const asOct = pfxReadTlv(pfxBuf, asCh[1].vStart, asCh[1].vEnd);
+                  const scBytes = asOct ? pfxReadOctets(pfxBuf, asOct) : null;
+                  const scSeq = scBytes ? pfxReadTlv(scBytes, 0, scBytes.length) : null;
+                  if (scSeq) {
+                    for (const ci of pfxChildren(scBytes, scSeq.vStart, scSeq.vEnd)) {
+                      const ciCh = pfxChildren(scBytes, ci.vStart, ci.vEnd);
+                      if (ciCh.length < 2 || ciCh[0].tag !== 0x06) continue;
+                      const oid = pfxDecodeOid(scBytes, ciCh[0].vStart, ciCh[0].vEnd);
+                      if (oid === '1.2.840.113549.1.7.1' && ciCh[1].tag === 0xa0) {
+                        const oct = pfxReadTlv(scBytes, ciCh[1].vStart, ciCh[1].vEnd);
+                        if (oct) scanCertBags(pfxReadOctets(scBytes, oct), foundDers);
+                      } else if (oid === '1.2.840.113549.1.7.6' && ciCh[1].tag === 0xa0) {
+                        const edSeq = pfxReadTlv(scBytes, ciCh[1].vStart, ciCh[1].vEnd);
+                        const edCh = edSeq ? pfxChildren(scBytes, edSeq.vStart, edSeq.vEnd) : [];
+                        if (edCh.length < 2) continue;
+                        const eciCh = pfxChildren(scBytes, edCh[1].vStart, edCh[1].vEnd);
+                        if (eciCh.length < 3) continue;
+                        const ct = pfxReadOctets(scBytes, eciCh[2]);
+                        const algCh = pfxChildren(scBytes, eciCh[1].vStart, eciCh[1].vEnd);
+                        if (algCh.length < 2) continue;
+                        const algOid = pfxDecodeOid(scBytes, algCh[0].vStart, algCh[0].vEnd);
+                        let plain = null;
+                        if (algOid === '1.2.840.113549.1.12.1.3' && typeof cMod.createDecipheriv === 'function') {
+                          const pCh = pfxChildren(scBytes, algCh[1].vStart, algCh[1].vEnd);
+                          const salt = scBytes.subarray(pCh[0].vStart, pCh[0].vEnd);
+                          let iter = 0;
+                          for (let i = pCh[1].vStart; i < pCh[1].vEnd; i++) iter = (iter << 8) | scBytes[i];
+                          const key = pkcs12Kdf(pass, salt, iter, 1, 24);
+                          const iv = pkcs12Kdf(pass, salt, iter, 2, 8);
+                          const dec = cMod.createDecipheriv('des-ede3-cbc', key, iv);
+                          plain = Buffer.concat([dec.update(ct), dec.final()]);
+                        } else if (algOid === '1.2.840.113549.1.5.13' && typeof cMod.pbkdf2Sync === 'function' && typeof cMod.createDecipheriv === 'function') {
+                          const pCh = pfxChildren(scBytes, algCh[1].vStart, algCh[1].vEnd);
+                          const kdfCh = pfxChildren(scBytes, pCh[0].vStart, pCh[0].vEnd);
+                          const kpCh = pfxChildren(scBytes, kdfCh[1].vStart, kdfCh[1].vEnd);
+                          const salt = scBytes.subarray(kpCh[0].vStart, kpCh[0].vEnd);
+                          let iter = 0;
+                          for (let i = kpCh[1].vStart; i < kpCh[1].vEnd; i++) iter = (iter << 8) | scBytes[i];
+                          let prf = 'sha1';
+                          for (let fi = 2; fi < kpCh.length; fi++) {
+                            if (kpCh[fi].tag === 0x30) {
+                              const fc = pfxChildren(scBytes, kpCh[fi].vStart, kpCh[fi].vEnd);
+                              const pOid = pfxDecodeOid(scBytes, fc[0].vStart, fc[0].vEnd);
+                              if (pOid === '1.2.840.113549.2.9') prf = 'sha256';
+                              else if (pOid === '1.2.840.113549.2.10') prf = 'sha384';
+                              else if (pOid === '1.2.840.113549.2.11') prf = 'sha512';
+                            }
+                          }
+                          const encCh = pfxChildren(scBytes, pCh[1].vStart, pCh[1].vEnd);
+                          const cOid = pfxDecodeOid(scBytes, encCh[0].vStart, encCh[0].vEnd);
+                          const iv = scBytes.subarray(encCh[1].vStart, encCh[1].vEnd);
+                          const cName = cOid === '2.16.840.1.101.3.4.1.42' ? 'aes-256-cbc' : (cOid === '2.16.840.1.101.3.4.1.2' ? 'aes-128-cbc' : 'des-ede3-cbc');
+                          const kLen = cName === 'aes-256-cbc' ? 32 : (cName === 'aes-128-cbc' ? 16 : 24);
+                          const key = cMod.pbkdf2Sync(Buffer.from(String(pass), 'utf8'), salt, iter, kLen, prf);
+                          const dec = cMod.createDecipheriv(cName, key, iv);
+                          plain = Buffer.concat([dec.update(ct), dec.final()]);
+                        }
+                        if (plain) scanCertBags(plain, foundDers);
+                      }
+                    }
+                  }
+                }
+              }
+              if (foundDers.length > 0) {
+                const leafPems = [];
+                const caPems = [];
+                const seenPem = new Set();
+                for (let di = 0; di < foundDers.length; di++) {
+                  const der = foundDers[di];
+                  const b64 = der.toString('base64');
+                  if (seenPem.has(b64)) continue;
+                  seenPem.add(b64);
+                  const pem = `-----BEGIN CERTIFICATE-----\n${b64.replace(/.{1,64}/g, '$&\n')}-----END CERTIFICATE-----\n`;
+                  let isCa = false;
+                  if (typeof cMod.X509Certificate === 'function') {
+                    try { isCa = Boolean(new cMod.X509Certificate(der).ca); } catch {}
+                  }
+                  if (isCa) caPems.push(pem);
+                  else leafPems.push(pem);
+                }
+                const combinedPem = leafPems.concat(caPems).join('');
+                if (combinedPem) pfxExtraCertPems.push(Buffer.from(combinedPem, 'utf8'));
+              }
+            } catch {}
+          }
+        }
         if (this.cert.length === 1 && this.key.length === 1 && builtins.crypto && typeof builtins.crypto.createPublicKey === 'function') {
           try {
             const keyPub = builtins.crypto.createPublicKey(this.key[0]);
@@ -27252,6 +27469,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           } catch (e) {
             if (e && e.code === 'ERR_OSSL_X509_KEY_VALUES_MISMATCH') throw e;
           }
+        }
+        if (pfxExtraCertPems.length > 0) {
+          for (let i = 0; i < pfxExtraCertPems.length; i++) this.cert.push(pfxExtraCertPems[i]);
         }
         this.ciphers = (opts.ciphers !== undefined && opts.ciphers !== null) ? opts.ciphers : 'TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256';
         this._explicitCiphers = opts.ciphers !== undefined && opts.ciphers !== null && opts.ciphers !== '';
