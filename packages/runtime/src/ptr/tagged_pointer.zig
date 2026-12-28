@@ -17,10 +17,12 @@ pub const TaggedPointer = packed struct(u64) {
         }
 
         const address = @intFromPtr(ptr);
-        std.debug.assert(address <= std.math.maxInt(AddressableSize));
+        if (address > std.math.maxInt(AddressableSize)) {
+            @panic("TaggedPointer: pointer address exceeds addressable range");
+        }
 
         return TaggedPointer{
-            ._ptr = @as(AddressableSize, @truncate(address)),
+            ._ptr = @intCast(address),
             .data = data,
         };
     }
@@ -136,13 +138,23 @@ pub fn TaggedPointerUnion(comptime Types: anytype) type {
             @setEvalBranchQuota(10000000);
 
             const name = @typeName(Type);
-            const base_name = bun.meta.typeBaseName(name);
             inline for (type_map) |entry| {
                 if (entry.ty == Type) return entry.value;
-                if (std.mem.eql(u8, entry.name, name)) return entry.value;
-                if (std.mem.eql(u8, bun.meta.typeBaseName(entry.name), base_name)) return entry.value;
             }
-            return null;
+            inline for (type_map) |entry| {
+                if (std.mem.eql(u8, entry.name, name)) return entry.value;
+            }
+            const base_name = bun.meta.typeBaseName(name);
+            var matched: ?TagInt = null;
+            inline for (type_map) |entry| {
+                if (std.mem.eql(u8, bun.meta.typeBaseName(entry.name), base_name)) {
+                    if (matched != null and matched.? != entry.value) {
+                        @compileError("TaggedPointerUnion: ambiguous base type name '" ++ base_name ++ "' for " ++ name);
+                    }
+                    matched = entry.value;
+                }
+            }
+            return matched;
         }
 
         pub fn assert_type(comptime Type: type) void {

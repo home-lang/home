@@ -74,7 +74,7 @@ pub fn CowSliceZ(T: type, comptime sentinel: ?T) type {
 
         /// Create a new Cow that copies `data` into a new allocation.
         pub fn initDupe(data: Slice, allocator: Allocator) !Self {
-            const bytes: Slice = if (comptime sentinel) |_|
+            const bytes: SliceMut = if (comptime sentinel) |_|
                 try bun.dupeZ(allocator, T, data)
             else
                 try allocator.dupe(T, data);
@@ -104,7 +104,7 @@ pub fn CowSliceZ(T: type, comptime sentinel: ?T) type {
 
         /// Borrow this Cow's slice.
         pub fn slice(str: Self) Slice {
-            return str.ptr[0..str.flags.len];
+            return if (comptime sentinel) |z| str.ptr[0..str.flags.len :z] else str.ptr[0..str.flags.len];
         }
 
         pub inline fn length(str: Self) usize {
@@ -117,16 +117,16 @@ pub fn CowSliceZ(T: type, comptime sentinel: ?T) type {
         /// an allocation.
         pub fn sliceMut(str: *Self, allocator: Allocator) Allocator.Error!SliceMut {
             if (!str.isOwned()) {
-                str.intoOwned(allocator);
+                try str.intoOwned(allocator);
             }
-            return str.ptr[0..str.flags.len];
+            return if (comptime sentinel) |z| str.ptr[0..str.flags.len :z] else str.ptr[0..str.flags.len];
         }
 
         /// Mutably borrow this `Cow`'s slice, assuming it already owns its data.
         /// Calling this on a borrowed `Cow` invokes safety-checked Illegal Behavior.
         pub fn sliceMutUnsafe(str: *Self) SliceMut {
             bun.assert(str.isOwned(), "CowSlice.sliceMutUnsafe cannot be called on Cows that borrow their data.", .{});
-            return str.ptr[0..str.flags.len];
+            return if (comptime sentinel) |z| str.ptr[0..str.flags.len :z] else str.ptr[0..str.flags.len];
         }
 
         /// Take ownership over this string's allocation. `str` is left in a
@@ -139,9 +139,21 @@ pub fn CowSliceZ(T: type, comptime sentinel: ?T) type {
             if (!str.isOwned()) {
                 try str.intoOwned(allocator);
             }
-            defer str.* = Self.empty;
-            defer if (cow_str_assertions and str.isOwned()) if (str.debug) |d| bun.destroy(d);
-            return str.ptr[0..str.flags.len];
+            const result: SliceMut = if (comptime sentinel) |z| str.ptr[0..str.flags.len :z] else str.ptr[0..str.flags.len];
+            if (comptime cow_str_assertions) {
+                if (str.debug) |d| {
+                    d.mutex.lock();
+                    bun.assertf(
+                        d.borrows == 0,
+                        "Cannot takeSlice() from a CowSlice with active borrows. Current borrow count: {d}",
+                        .{d.borrows},
+                    );
+                    d.mutex.unlock();
+                    bun.destroy(d);
+                }
+            }
+            str.* = Self.empty;
+            return result;
         }
 
         /// Returns a new string that borrows this string's data.
@@ -242,6 +254,7 @@ pub fn CowSliceZ(T: type, comptime sentinel: ?T) type {
                         "Cannot deinit() a CowSlice with active borrows. Current borrow count: {d}",
                         .{debug.borrows},
                     );
+                    debug.mutex.unlock();
                     bun.destroy(debug);
                 } else {
                     debug.borrows -= 1; // double deinit of a borrowed string

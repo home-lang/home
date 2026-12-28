@@ -111,6 +111,7 @@ pub fn HiveArray(comptime T: type, comptime capacity: u16) type {
                     }
                 }
 
+                new.* = true;
                 return bun.handleOom(self.allocator.create(T));
             }
 

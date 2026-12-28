@@ -267,7 +267,7 @@ pub fn LinearFifo(
         /// Returns the first section of writable buffer
         /// Note that this may be of length 0
         pub fn writableSlice(self: SliceSelfArg, offset: usize) []T {
-            if (offset > self.buf.len) return &[_]T{};
+            if (offset >= self.writableLength()) return &[_]T{};
 
             const tail = self.head + offset + self.count;
             if (tail < self.buf.len) {
@@ -411,7 +411,7 @@ pub fn LinearFifo(
 
             if (self.buf.len - self.head >= self.count) {
                 // If it doesnt overflow past the end, there is one copy to be done
-                const rest = self.buf[self.head + offset ..];
+                const rest = self.buf[self.head + offset .. self.head + self.count];
                 copy(T, rest[0 .. rest.len - 1], rest[1..]);
             } else {
                 var index = self.head + offset;
@@ -420,18 +420,20 @@ pub fn LinearFifo(
                 } else {
                     index %= self.buf.len;
                 }
+                const tail = self.head + self.count - self.buf.len;
                 if (index < self.head) {
-                    // If the item to remove is before the head, one slice is moved.
-                    const rest = self.buf[index .. self.count - self.head];
+                    // If the item to remove is before the head (in [0..tail)), one slice is moved.
+                    const rest = self.buf[index..tail];
                     copy(T, rest[0 .. rest.len - 1], rest[1..]);
                 } else {
-                    // The items before and after the head have to be shifted
-                    const wrap = self.buf[0];
+                    // The items at [index..buf.len) and wrapped [0..tail) have to be shifted.
                     const right = self.buf[index..];
                     copy(T, right[0 .. right.len - 1], right[1..]);
-                    self.buf[self.buf.len - 1] = wrap;
-                    const left = self.buf[0 .. self.head - self.count];
-                    copy(T, left[0 .. left.len - 1], left[1..]);
+                    if (tail > 0) {
+                        self.buf[self.buf.len - 1] = self.buf[0];
+                        const left = self.buf[0..tail];
+                        copy(T, left[0 .. left.len - 1], left[1..]);
+                    }
                 }
             }
             self.count -= 1;

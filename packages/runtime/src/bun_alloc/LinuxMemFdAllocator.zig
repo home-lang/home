@@ -77,28 +77,34 @@ const AllocatorInterface = struct {
 };
 
 pub fn alloc(self: *Self, len: usize, offset: usize, flags: std.posix.MAP) bun.sys.Maybe(bun.webcore.Blob.Store.Bytes) {
-    var size = len;
+    if (offset > self.size or len > self.size - offset or len > std.math.maxInt(u32)) {
+        return .{ .err = bun.sys.Error.fromCode(.INVAL, .mmap) };
+    }
 
-    // size rounded up to nearest page
-    size = std.mem.alignForward(usize, size, std.heap.pageSize());
+    const page_size = std.heap.pageSize();
+    if (len > std.math.maxInt(usize) - (page_size - 1)) {
+        return .{ .err = bun.sys.Error.fromCode(.INVAL, .mmap) };
+    }
 
-    var flags_mut = flags;
-    flags_mut.TYPE = .SHARED;
+    // size rounded up to nearest page, bounded by remaining file size
+    const aligned_size = std.mem.alignForward(usize, len, page_size);
+    const map_len = @min(aligned_size, self.size - offset);
 
     switch (bun.sys.mmap(
         null,
-        @min(size, self.size),
+        map_len,
         std.posix.PROT.READ | std.posix.PROT.WRITE,
-        flags_mut,
+        flags,
         self.fd,
         offset,
     )) {
         .result => |slice| {
+            self.ref();
             return .{
                 .result = bun.webcore.Blob.Store.Bytes{
-                    .cap = @truncate(slice.len),
+                    .cap = @intCast(@min(slice.len, std.math.maxInt(u32))),
                     .ptr = slice.ptr,
-                    .len = @truncate(len),
+                    .len = @intCast(len),
                     .allocator = self.allocator(),
                 },
             };
@@ -175,16 +181,9 @@ pub fn create(bytes: []const u8) bun.sys.Maybe(bun.webcore.Blob.Store.Bytes) {
         .ref_count = .init(),
         .size = bytes.len,
     });
+    defer linux_memfd_allocator.deref();
 
-    switch (linux_memfd_allocator.alloc(bytes.len, 0, .{ .TYPE = .SHARED })) {
-        .result => |res| {
-            return .{ .result = res };
-        },
-        .err => |err| {
-            linux_memfd_allocator.deref();
-            return .{ .err = err };
-        },
-    }
+    return linux_memfd_allocator.alloc(bytes.len, 0, .{ .TYPE = .PRIVATE });
 }
 
 pub fn isInstance(allocator_: std.mem.Allocator) bool {
