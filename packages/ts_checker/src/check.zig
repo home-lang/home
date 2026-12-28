@@ -236548,7 +236548,7 @@ test "checker: literal null member access uses TS18050" {
     try T.expect(!checkerHasCode(b, TsCodes.object_possibly_null_2531));
 }
 
-test "checker: TS2533 'Object is possibly null or undefined' for a non-identifier operand" {
+test "checker: TS18049 names a possibly null or undefined property operand" {
     const b = try newBoundSetup(
         \\declare const a: { b: { c: number } | null | undefined };
         \\const x = a.b.c;
@@ -236556,7 +236556,7 @@ test "checker: TS2533 'Object is possibly null or undefined' for a non-identifie
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true });
     try b.base.checker.checkSourceFile(b.base.root);
-    try T.expect(checkerHasCodeWithMessage(b, TsCodes.object_possibly_nullish_2533, "Object is possibly 'null' or 'undefined'."));
+    try T.expect(checkerHasCodeWithMessage(b, TsCodes.object_possibly_nullish, "'a.b' is possibly 'null' or 'undefined'."));
 }
 
 test "checker: identifier nullable operand still uses the named TS18047/18049" {
