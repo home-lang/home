@@ -91,7 +91,7 @@ pub const TcpStream = struct {
         return TcpReadFuture{
             .stream = self,
             .buffer = buffer,
-            .registered: false,
+            .registered = false,
         };
     }
 

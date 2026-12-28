@@ -157,7 +157,7 @@ fn parseUrl(url: []const u8) !ParsedUrl {
     const scheme = url[0..scheme_end];
 
     // Skip "://"
-    var host_start = scheme_end + 3;
+    const host_start = scheme_end + 3;
     if (url[scheme_end + 1] != '/' or url[scheme_end + 2] != '/') {
         return error.InvalidUrl;
     }
@@ -174,7 +174,7 @@ fn parseUrl(url: []const u8) !ParsedUrl {
 
     // Check for explicit port
     if (host_end < url.len and url[host_end] == ':') {
-        var port_start = host_end + 1;
+        const port_start = host_end + 1;
         var port_end = port_start;
         while (port_end < url.len and url[port_end] != '/') : (port_end += 1) {}
 
@@ -207,7 +207,7 @@ pub const Client = struct {
 
     /// Make a GET request
     pub fn get(self: *Client, url: []const u8) RequestFuture {
-        var req = Request.init(self.allocator, .GET, url);
+        const req = Request.init(self.allocator, .GET, url);
         return self.send(req);
     }
 
@@ -225,11 +225,33 @@ pub const Client = struct {
             .request = request,
             .state = .ParseUrl,
             .parsed_url = undefined,
-            .stream = undefined,
-            .response_buffer = std.ArrayList(u8).init(self.allocator),
+            .stream = null,
+            .connect_fut = null,
+            .write_fut = null,
+            .read_fut = null,
+            .request_buffer = .empty,
+            .read_buf = undefined,
+            .response_buffer = .empty,
         };
     }
 };
+
+fn resolveHost(allocator: std.mem.Allocator, host: []const u8, port: u16) !SocketAddr {
+    if (std.mem.eql(u8, host, "localhost")) {
+        return SocketAddr.init(IpAddr.localhost(), port);
+    }
+    if (std.net.Address.parseIp4(host, port)) |addr| {
+        return SocketAddr.fromNative(addr);
+    } else |_| {}
+    if (std.net.Address.parseIp6(host, port)) |addr| {
+        return SocketAddr.fromNative(addr);
+    } else |_| {}
+
+    const list = try std.net.getAddressList(allocator, host, port);
+    defer list.deinit();
+    if (list.addrs.len == 0) return error.UnknownHostName;
+    return SocketAddr.fromNative(list.addrs[0]);
+}
 
 /// Future for HTTP request
 pub const RequestFuture = struct {
@@ -243,158 +265,189 @@ pub const RequestFuture = struct {
         Done,
     },
     parsed_url: ParsedUrl,
-    stream: TcpStream,
+    stream: ?TcpStream,
+    connect_fut: ?net_mod.ConnectFuture,
+    write_fut: ?net_mod.TcpWriteAllFuture,
+    read_fut: ?net_mod.TcpReadFuture,
+    request_buffer: std.ArrayList(u8),
+    read_buf: [4096]u8,
     response_buffer: std.ArrayList(u8),
+
+    pub fn deinit(self: *@This()) void {
+        if (self.stream) |*s| {
+            s.close();
+            self.stream = null;
+        }
+        self.request_buffer.deinit(self.client.allocator);
+        self.response_buffer.deinit(self.client.allocator);
+    }
+
+    fn fail(self: *@This(), err: HttpError) PollResult(Result(Response, HttpError)) {
+        self.deinit();
+        self.state = .Done;
+        return .{ .Ready = Result(Response, HttpError).err_value(err) };
+    }
 
     pub fn poll(self: *@This(), ctx: *Context) PollResult(Result(Response, HttpError)) {
         while (true) {
             switch (self.state) {
                 .ParseUrl => {
-                    // Parse URL
                     self.parsed_url = parseUrl(self.request.url) catch {
-                        return .{ .Ready = Result(Response, HttpError).err_value(HttpError.InvalidUrl) };
+                        return self.fail(HttpError.InvalidUrl);
                     };
 
-                    // Validate scheme
                     if (!std.mem.eql(u8, self.parsed_url.scheme, "http")) {
-                        return .{ .Ready = Result(Response, HttpError).err_value(HttpError.UnsupportedScheme) };
+                        return self.fail(HttpError.UnsupportedScheme);
                     }
 
+                    const addr = resolveHost(self.client.allocator, self.parsed_url.host, self.parsed_url.port) catch {
+                        return self.fail(HttpError.ConnectionFailed);
+                    };
+                    self.connect_fut = net_mod.connect(addr, self.client.reactor, self.client.allocator);
                     self.state = .Connect;
                     continue;
                 },
                 .Connect => {
-                    // Resolve host to IP (simplified - just use localhost for now)
-                    const ip = IpAddr.localhost();
-                    const addr = SocketAddr.init(ip, self.parsed_url.port);
-
-                    // Connect
-                    var connect_fut = net_mod.connect(addr, self.client.reactor, self.client.allocator);
-                    switch (connect_fut.poll(ctx)) {
+                    switch (self.connect_fut.?.poll(ctx)) {
                         .Ready => |result| {
+                            self.connect_fut = null;
                             switch (result) {
                                 .ok => |stream| {
                                     self.stream = stream;
                                     self.state = .SendRequest;
                                     continue;
                                 },
-                                .err => {
-                                    return .{ .Ready = Result(Response, HttpError).err_value(HttpError.ConnectionFailed) };
-                                },
+                                .err => return self.fail(HttpError.ConnectionFailed),
                             }
                         },
                         .Pending => return .Pending,
                     }
                 },
                 .SendRequest => {
-                    // Build request string
-                    var request_buf = std.ArrayList(u8).init(self.client.allocator);
-                    defer request_buf.deinit();
+                    if (self.write_fut == null) {
+                        const alloc = self.client.allocator;
+                        var line_buf: [1024]u8 = undefined;
+                        const req_line = std.fmt.bufPrint(&line_buf, "{s} {s} {s}\r\n", .{
+                            self.request.method.toString(),
+                            self.parsed_url.path,
+                            self.request.version.toString(),
+                        }) catch return self.fail(HttpError.WriteError);
+                        self.request_buffer.appendSlice(alloc, req_line) catch return self.fail(HttpError.WriteError);
 
-                    // Request line
-                    request_buf.writer().print("{s} {s} {s}\r\n", .{
-                        self.request.method.toString(),
-                        self.parsed_url.path,
-                        self.request.version.toString(),
-                    }) catch {
-                        return .{ .Ready = Result(Response, HttpError).err_value(HttpError.WriteError) };
-                    };
+                        if (self.request.headers.get("Host") == null) {
+                            const host_line = std.fmt.bufPrint(&line_buf, "Host: {s}\r\n", .{self.parsed_url.host}) catch return self.fail(HttpError.WriteError);
+                            self.request_buffer.appendSlice(alloc, host_line) catch return self.fail(HttpError.WriteError);
+                        }
 
-                    // Add Host header if not present
-                    if (self.request.headers.get("Host") == null) {
-                        request_buf.writer().print("Host: {s}\r\n", .{self.parsed_url.host}) catch {
-                            return .{ .Ready = Result(Response, HttpError).err_value(HttpError.WriteError) };
-                        };
+                        var iter = self.request.headers.map.iterator();
+                        while (iter.next()) |entry| {
+                            self.request_buffer.appendSlice(alloc, entry.key_ptr.*) catch return self.fail(HttpError.WriteError);
+                            self.request_buffer.appendSlice(alloc, ": ") catch return self.fail(HttpError.WriteError);
+                            self.request_buffer.appendSlice(alloc, entry.value_ptr.*) catch return self.fail(HttpError.WriteError);
+                            self.request_buffer.appendSlice(alloc, "\r\n") catch return self.fail(HttpError.WriteError);
+                        }
+
+                        if (self.request.body) |body| {
+                            const cl_line = std.fmt.bufPrint(&line_buf, "Content-Length: {d}\r\n", .{body.len}) catch return self.fail(HttpError.WriteError);
+                            self.request_buffer.appendSlice(alloc, cl_line) catch return self.fail(HttpError.WriteError);
+                        }
+
+                        self.request_buffer.appendSlice(alloc, "Connection: close\r\n\r\n") catch return self.fail(HttpError.WriteError);
+
+                        if (self.request.body) |body| {
+                            self.request_buffer.appendSlice(alloc, body) catch return self.fail(HttpError.WriteError);
+                        }
+
+                        self.write_fut = self.stream.?.writeAll(self.request_buffer.items);
                     }
 
-                    // Headers
-                    var iter = self.request.headers.map.iterator();
-                    while (iter.next()) |entry| {
-                        request_buf.writer().print("{s}: {s}\r\n", .{ entry.key_ptr.*, entry.value_ptr.* }) catch {
-                            return .{ .Ready = Result(Response, HttpError).err_value(HttpError.WriteError) };
-                        };
-                    }
-
-                    // Body length
-                    if (self.request.body) |body| {
-                        request_buf.writer().print("Content-Length: {d}\r\n", .{body.len}) catch {
-                            return .{ .Ready = Result(Response, HttpError).err_value(HttpError.WriteError) };
-                        };
-                    }
-
-                    // End of headers
-                    request_buf.appendSlice("\r\n") catch {
-                        return .{ .Ready = Result(Response, HttpError).err_value(HttpError.WriteError) };
-                    };
-
-                    // Body
-                    if (self.request.body) |body| {
-                        request_buf.appendSlice(body) catch {
-                            return .{ .Ready = Result(Response, HttpError).err_value(HttpError.WriteError) };
-                        };
-                    }
-
-                    // Write request
-                    var write_fut = self.stream.writeAll(request_buf.items);
-                    switch (write_fut.poll(ctx)) {
+                    switch (self.write_fut.?.poll(ctx)) {
                         .Ready => |result| {
+                            self.write_fut = null;
+                            self.request_buffer.clearAndFree(self.client.allocator);
                             switch (result) {
                                 .ok => {
                                     self.state = .ReadResponse;
                                     continue;
                                 },
-                                .err => {
-                                    return .{ .Ready = Result(Response, HttpError).err_value(HttpError.WriteError) };
-                                },
+                                .err => return self.fail(HttpError.WriteError),
                             }
                         },
                         .Pending => return .Pending,
                     }
                 },
                 .ReadResponse => {
-                    // Read response (simplified - just read until connection closes)
-                    var temp_buf: [4096]u8 = undefined;
-                    var read_fut = self.stream.read(&temp_buf);
+                    if (self.read_fut == null) {
+                        self.read_fut = self.stream.?.read(&self.read_buf);
+                    }
 
-                    switch (read_fut.poll(ctx)) {
+                    switch (self.read_fut.?.poll(ctx)) {
                         .Ready => |result| {
+                            self.read_fut = null;
                             switch (result) {
                                 .ok => |n| {
                                     if (n == 0) {
-                                        // EOF - parse response
                                         self.state = .Done;
                                         continue;
                                     }
 
-                                    self.response_buffer.appendSlice(temp_buf[0..n]) catch {
-                                        return .{ .Ready = Result(Response, HttpError).err_value(HttpError.ReadError) };
+                                    self.response_buffer.appendSlice(self.client.allocator, self.read_buf[0..n]) catch {
+                                        return self.fail(HttpError.ReadError);
                                     };
-
-                                    // Continue reading
                                     continue;
                                 },
-                                .err => {
-                                    return .{ .Ready = Result(Response, HttpError).err_value(HttpError.ReadError) };
-                                },
+                                .err => return self.fail(HttpError.ReadError),
                             }
                         },
                         .Pending => return .Pending,
                     }
                 },
                 .Done => {
-                    // Parse response
-                    const response_data = self.response_buffer.toOwnedSlice() catch {
-                        return .{ .Ready = Result(Response, HttpError).err_value(HttpError.ReadError) };
-                    };
+                    if (self.stream) |*s| {
+                        s.close();
+                        self.stream = null;
+                    }
 
-                    // Simple parsing - just extract status code and body
-                    // In production, would parse headers properly
-                    var response = Response{
+                    const raw = self.response_buffer.items;
+                    const header_end = std.mem.indexOf(u8, raw, "\r\n\r\n") orelse {
+                        return self.fail(HttpError.InvalidResponse);
+                    };
+                    const header_block = raw[0..header_end];
+                    const body_slice = raw[header_end + 4 ..];
+
+                    var lines = std.mem.splitSequence(u8, header_block, "\r\n");
+                    const status_line = lines.next() orelse return self.fail(HttpError.InvalidResponse);
+                    var status_parts = std.mem.splitScalar(u8, status_line, ' ');
+                    _ = status_parts.next() orelse return self.fail(HttpError.InvalidResponse);
+                    const code_str = status_parts.next() orelse return self.fail(HttpError.InvalidResponse);
+                    const status_code = std.fmt.parseInt(u16, code_str, 10) catch {
+                        return self.fail(HttpError.InvalidResponse);
+                    };
+                    const status_text = status_parts.rest();
+
+                    var headers = Headers.init(self.client.allocator);
+                    errdefer headers.deinit();
+                    while (lines.next()) |line| {
+                        if (std.mem.indexOfScalar(u8, line, ':')) |colon| {
+                            const name = std.mem.trim(u8, line[0..colon], " \t");
+                            const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+                            headers.set(name, val) catch return self.fail(HttpError.ReadError);
+                        }
+                    }
+
+                    const body_owned = self.client.allocator.dupe(u8, body_slice) catch {
+                        headers.deinit();
+                        return self.fail(HttpError.ReadError);
+                    };
+                    const status_text_owned = if (status_text.len > 0) status_text else "OK";
+                    self.response_buffer.clearAndFree(self.client.allocator);
+
+                    const response = Response{
                         .version = .HTTP_1_1,
-                        .status_code = 200, // Simplified
-                        .status_text = "OK",
-                        .headers = Headers.init(self.client.allocator),
-                        .body = response_data,
+                        .status_code = status_code,
+                        .status_text = status_text_owned,
+                        .headers = headers,
+                        .body = body_owned,
                         .allocator = self.client.allocator,
                     };
 
