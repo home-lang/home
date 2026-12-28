@@ -5787,8 +5787,16 @@ fn eliminateCommonSubexprsAndGuards(allocator: std.mem.Allocator, f: *ir.Functio
 // Pass 8: Multi-Block Natural Loop Invariant Code Motion (LICM)
 // ============================================================================
 
+/// Splitting an edge adds a block that the dominator tree and the loops do not
+/// know, so each split starts over on fresh ones. Every round leaves one more
+/// loop with an unconditional entry, which cannot be split again.
 fn hoistLoopInvariants(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptStats) !void {
-    if (f.blocks.items.len < 2) return;
+    while (try hoistLoopInvariantsUntilSplit(allocator, f, stats)) {}
+}
+
+/// Hoists loop by loop and returns true right after splitting an edge.
+fn hoistLoopInvariantsUntilSplit(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptStats) !bool {
+    if (f.blocks.items.len < 2) return false;
 
     var dom = try DomTree.build(allocator, f);
     defer dom.deinit(allocator);
@@ -5797,7 +5805,7 @@ fn hoistLoopInvariants(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *
         for (loops.items) |*l| l.deinit(allocator);
         loops.deinit(allocator);
     }
-    if (loops.items.len == 0) return;
+    if (loops.items.len == 0) return false;
 
     const n_insts = f.insts.items.len;
     const def_block = try allocator.alloc(ir.BlockId, n_insts);
@@ -5944,11 +5952,9 @@ fn hoistLoopInvariants(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *
                 } else if (term.else_block == header) {
                     term.else_block = split_pre;
                 }
-                for (hoisted.items) |hiid| {
-                    def_block[hiid] = split_pre;
-                }
                 try f.blocks.items[split_pre].insts.appendSlice(f.allocator, hoisted.items);
                 _ = try f.emit(split_pre, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = header });
+                return true;
             } else {
                 const pre_blk = &f.blocks.items[pre_bid];
                 var insert_at = pre_blk.insts.items.len;
@@ -5980,6 +5986,7 @@ fn hoistLoopInvariants(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *
             }
         }
     }
+    return false;
 }
 
 // ============================================================================
@@ -8260,6 +8267,37 @@ test "SSA optimizer folds reassociated constants, lowers select min/max, hoists 
         try testing.expectEqual(@as(u32, 1), f.insts.items[elem].shape_id);
         try testing.expectEqual(@as(u32, 1), f.insts.items[st].shape_id);
     }
+}
+
+test "SSA optimizer hoists out of a second loop what depends on the first loop's guarded hoist" {
+    const testing = std.testing;
+    var f = try ir.FunctionIr.init(testing.allocator, "two_loops", .i64_t);
+    defer f.deinit();
+    try f.param_types.appendSlice(testing.allocator, &.{ .aot_obj_t, .i64_t, .bool_t });
+    const pre = try f.addBlock();
+    const first = try f.addBlock();
+    const second = try f.addBlock();
+    const exit = try f.addBlock();
+
+    const obj = try f.emit(pre, .{ .id = 0, .op = .param, .ty = .aot_obj_t, .imm_i64 = 0 });
+    const n = try f.emit(pre, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 1 });
+    const guard = try f.emit(pre, .{ .id = 0, .op = .param, .ty = .bool_t, .imm_i64 = 2 });
+    _ = try f.emit(pre, .{ .id = 0, .op = .br_if, .ty = .void_t, .a = guard, .target_block = first, .else_block = exit });
+    // The load may only run once the guard passed, so its edge is split.
+    const bias = try f.emit(first, .{ .id = 0, .op = .load_field, .ty = .i64_t, .a = obj, .slot_index = 0 });
+    const again = try f.emit(first, .{ .id = 0, .op = .cmp_lt, .ty = .bool_t, .a = bias, .b = n });
+    _ = try f.emit(first, .{ .id = 0, .op = .br_if, .ty = .void_t, .a = again, .target_block = first, .else_block = second });
+    const sum = try f.emit(second, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = bias, .b = n });
+    const more = try f.emit(second, .{ .id = 0, .op = .cmp_lt, .ty = .bool_t, .a = sum, .b = n });
+    _ = try f.emit(second, .{ .id = 0, .op = .br_if, .ty = .void_t, .a = more, .target_block = second, .else_block = exit });
+    _ = try f.emit(exit, .{ .id = 0, .op = .ret, .ty = .void_t, .a = n });
+
+    var stats = OptStats{};
+    try hoistLoopInvariants(testing.allocator, &f, &stats);
+    try ir.verifyFunction(&f);
+    try testing.expect(std.mem.indexOfScalar(ir.InstId, f.blocks.items[first].insts.items, bias) == null);
+    try testing.expect(std.mem.indexOfScalar(ir.InstId, f.blocks.items[pre].insts.items, bias) == null);
+    try testing.expect(std.mem.indexOfScalar(ir.InstId, f.blocks.items[second].insts.items, sum) == null);
 }
 
 test "SSA optimizer folds constant strings, Math.fround/cbrt, select constants, and negation arithmetic" {
