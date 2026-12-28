@@ -108,9 +108,10 @@ pub const builtin_object_type_names = [_][]const u8{
     "IteratorObject",    "Node",                "Number",
     "Object",            "PromiseLike",         "RangeError",
     "RegExp",            "RegExpExecArray",     "RegExpMatchArray",
-    "SharedArrayBuffer", "SyntaxError",         "TypeError",
-    "Uint16Array",       "Uint32Array",         "Uint8Array",
-    "Uint8ClampedArray", "Window",              "Worker",
+    "SharedArrayBuffer", "SyntaxError",         "TemplateStringsArray",
+    "TypeError",         "Uint16Array",         "Uint32Array",
+    "Uint8Array",        "Uint8ClampedArray",   "Window",
+    "Worker",
 };
 
 /// Standard-library generic identities whose concrete instantiations can be

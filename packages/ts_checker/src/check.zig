@@ -95153,6 +95153,24 @@ pub const Checker = struct {
         return t;
     }
 
+    /// `interface TemplateStringsArray extends ReadonlyArray<string>`.
+    fn templateStringsArrayType(self: *Checker) CheckError!TypeId {
+        if (self.lib_cache.template_strings_array != types.Primitive.none) return self.lib_cache.template_strings_array;
+        const strings = try self.internReadonlyArrayType(types.Primitive.string_t);
+        const members = [_]types.ObjectMember{ self.interner.objectMembers(strings)[0], .{
+            .name = self.string_interner.intern("raw") catch return error.OutOfMemory,
+            .type = strings,
+            .is_optional = false,
+            .is_readonly = true,
+            .is_method = false,
+        } };
+        const t = self.interner.internObjectTypeWithIndex(&members, types.Primitive.none, types.Primitive.string_t) catch return error.OutOfMemory;
+        try self.readonly_index_types.put(self.gpa, t, .{});
+        try self.builtin_object_names.put(self.gpa, t, "TemplateStringsArray");
+        self.lib_cache.template_strings_array = t;
+        return t;
+    }
+
     fn lowerBuiltinObjectType(self: *Checker, name: []const u8) ?TypeId {
         if (!builtin_object_type_name_set.has(name)) return null;
         var t = if (std.mem.eql(u8, name, "Object"))
@@ -95897,6 +95915,9 @@ pub const Checker = struct {
         }
         if (std.mem.eql(u8, name, "RegExpExecArray")) {
             return self.regExpArrayType(.exec) catch types.Primitive.unknown;
+        }
+        if (std.mem.eql(u8, name, "TemplateStringsArray")) {
+            return self.templateStringsArrayType() catch types.Primitive.unknown;
         }
         const builtins = [_][]const u8{
             "Object",
@@ -101955,7 +101976,8 @@ pub const Checker = struct {
         if (self.array_origin_types.contains(t) or self.interner.objectIsArrayType(t) or
             self.tuple_origin_types.contains(t) or self.isActualTupleType(t)) return true;
         if (t < types.Primitive.first_dynamic) return false;
-        if (t == self.lib_cache.regexp_match_array or t == self.lib_cache.regexp_exec_array) return true;
+        if (t == self.lib_cache.regexp_match_array or t == self.lib_cache.regexp_exec_array or
+            t == self.lib_cache.template_strings_array) return true;
         // `interface X extends Array<T> { ... }` inherits the array methods.
         var base = t;
         for (0..16) |_| {
@@ -148402,6 +148424,7 @@ pub const Checker = struct {
     }
 
     fn typeIsTemplateStringsArray(self: *Checker, t: TypeId) bool {
+        if (t != types.Primitive.none and t == self.lib_cache.template_strings_array) return true;
         const name = self.namedTypeForId(t) orelse return false;
         return std.mem.eql(u8, self.string_interner.get(name), "TemplateStringsArray");
     }
@@ -327547,6 +327570,18 @@ test "checker: an untyped setter parameter takes the getter type" {
         \\class S { #a = 1; get a(): number { return this.#a; } set a(v) { this.#a = v; v.toFixed(); } }
         \\new S().a = 2;
         \\new S().a = "x";
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: template strings are readonly string arrays" {
+    const s = try newSetup(
+        \\function tag(strings: TemplateStringsArray, ...v: unknown[]) { strings.raw[0].length; return strings.map(x => x.length).length + strings.reduce((a, x) => a + x, "").length; }
+        \\tag`a${1}b`; declare const t: TemplateStringsArray; for (const x of t) x.length;
+        \\t.push("a");
     );
     defer destroySetup(s);
     s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });

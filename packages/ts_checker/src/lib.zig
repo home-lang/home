@@ -61,6 +61,8 @@ pub const LibCache = struct {
     /// deduplicated, so every producer shares these ids.
     regexp_match_array: TypeId = types.Primitive.none,
     regexp_exec_array: TypeId = types.Primitive.none,
+    /// `TemplateStringsArray`, shared for the same reason.
+    template_strings_array: TypeId = types.Primitive.none,
     /// `Array` global — static helpers such as `isArray`.
     array_global: TypeId = types.Primitive.none,
     /// `Math` global — `PI`, `E`, `abs`, `floor`, etc. Built once on
