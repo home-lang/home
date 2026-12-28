@@ -3056,7 +3056,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }
           if (typeof globalThis.__home_util_inspect === 'function') {
             try {
-              const raw = globalThis.__home_util_inspect(v, { compact: false, depth: 1000, colors: false });
+              const raw = globalThis.__home_util_inspect(v, { compact: false, depth: 1000, colors: false, sorted: true });
               return indent ? raw.replace(/\n/g, '\n' + indent) : raw;
             } catch {}
           }

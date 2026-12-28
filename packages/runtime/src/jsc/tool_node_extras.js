@@ -506,7 +506,11 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         if (!(key in actual) && actual[key] === undefined) return false;
         const actVal = actual[key];
         if (expVal instanceof RegExp) {
-          if (typeof actVal !== 'string' || !expVal.test(actVal)) return false;
+          if (actVal instanceof RegExp) {
+            if (!isDeepStrictEqual(actVal, expVal)) return false;
+          } else if (typeof actVal !== 'string' || !expVal.test(actVal)) {
+            return false;
+          }
         } else if (key === 'cause' && expVal !== null && typeof expVal === 'object' && actVal !== null && typeof actVal === 'object' && (actVal instanceof Error || expVal instanceof Error)) {
           if (!matchesErrorSpec(actVal, expVal)) return false;
         } else if (!isDeepStrictEqual(actVal, expVal)) {
@@ -9410,12 +9414,14 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
               const item = pendingOut.shift();
               try { sock.write(item.payload, item.cb); } catch (err) { if (item.cb) item.cb(err); }
             }
+            let recvRaw = Buffer.alloc(0);
             sock.on('data', (chunk) => {
-              recvBuf += Buffer.from(chunk).toString('utf8');
+              const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+              recvRaw = recvRaw.length === 0 ? b : Buffer.concat([recvRaw, b]);
               let nl;
-              while ((nl = recvBuf.indexOf('\n')) !== -1) {
-                const line = recvBuf.slice(0, nl);
-                recvBuf = recvBuf.slice(nl + 1);
+              while ((nl = recvRaw.indexOf(0x0a)) !== -1) {
+                const line = recvRaw.subarray(0, nl).toString('utf8');
+                recvRaw = recvRaw.subarray(nl + 1);
                 if (!line) continue;
                 let parsed;
                 try {
@@ -9438,7 +9444,10 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
             sock.on('close', () => {
               if (ipcConnected) {
                 ipcConnected = false;
-                if (child) child.emit('disconnect');
+                const schedClose = (globalThis.process && typeof globalThis.process.nextTick === 'function')
+                  ? globalThis.process.nextTick
+                  : queueMicrotask;
+                schedClose(() => { if (child) child.emit('disconnect'); });
               }
               cleanupSock();
             });

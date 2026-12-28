@@ -3589,7 +3589,10 @@
           sock.on('close', () => {
             if (ipcConnected) {
               ipcConnected = false;
-              ee.emit('disconnect');
+              const schedClose = (globalThis.process && typeof globalThis.process.nextTick === 'function')
+                ? globalThis.process.nextTick
+                : queueMicrotask;
+              schedClose(() => { ee.emit('disconnect'); });
             }
             cleanupIpc();
           });
@@ -4464,7 +4467,8 @@
         sock.on('close', () => {
           if (process.connected) {
             process.connected = false;
-            process.emit('disconnect');
+            const schedClose = (typeof process.nextTick === 'function') ? process.nextTick : queueMicrotask;
+            schedClose(() => { process.emit('disconnect'); });
           }
         });
         process.send = function send(message, sendHandle, options, callback) {
