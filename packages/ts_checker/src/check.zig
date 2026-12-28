@@ -178172,7 +178172,8 @@ pub const Checker = struct {
         // The first check already reported whatever the arguments get wrong.
         const reported = self.diagnostics.items.len;
         defer self.diagnostics.shrinkRetainingCapacity(reported);
-        if (kind == .new_expr) return self.contextualCollectionResult(node, expected_t);
+        if (kind == .new_expr) return (try self.contextualCollectionResult(node, expected_t)) orelse
+            try self.contextualClassResult(node, expected_t);
 
         const args = hir_mod.callArgs(self.hir, node);
         for (args) |arg| {
@@ -178225,6 +178226,42 @@ pub const Checker = struct {
             error.OutOfMemory => error.OutOfMemory,
             else => false,
         };
+    }
+
+    /// `const r: Repo<User> = new MemoryRepo()` infers the class's `T` from
+    /// the declared type when its arguments fit that.
+    fn contextualClassResult(self: *Checker, node: NodeId, expected_t: TypeId) CheckError!?TypeId {
+        const callee = hir_mod.callOf(self.hir, node).callee;
+        if (self.hir.kindOf(callee) != .identifier) return null;
+        const name = hir_mod.identifierOf(self.hir, callee).name;
+        if (!self.class_instance_types.contains(name)) return null;
+        const info = self.generic_aliases.get(name) orelse return null;
+        if (info.params.len == 0) return null;
+        var subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+        defer subs.deinit(self.gpa);
+        try self.inferFromPair(info.body, expected_t, &subs);
+        for (info.params) |param| {
+            if (subs.contains(param)) break;
+        } else return null;
+        const result_t = try self.instantiateGenericClassWithSubstitutions(name, info, &subs);
+        if (!try self.checkerAssignableTo(result_t, expected_t)) return null;
+        for (info.params) |param| {
+            const constraint = self.typeParameterConstraint(param) orelse continue;
+            if (!try self.checkerAssignableTo(subs.get(param) orelse return null, try self.substituteType(constraint, &subs))) return null;
+        }
+        const args = hir_mod.callArgs(self.hir, node);
+        if (args.len == 0) return result_t;
+        const sig = self.class_constructor_sigs.get(name) orelse return null;
+        if (self.rest_signatures.contains(sig)) return null;
+        const params = try self.gpa.dupe(TypeId, self.interner.signatureParams(sig));
+        defer self.gpa.free(params);
+        if (args.len > params.len) return null;
+        for (args, params[0..args.len]) |arg, declared_param_t| {
+            if (arg == hir_mod.none_node_id or self.hir.kindOf(arg) == .spread) return null;
+            const param_t = try self.substituteType(declared_param_t, &subs);
+            if (!try self.argumentFitsParam(arg, try self.checkedTypeOf(arg), param_t)) return null;
+        }
+        return result_t;
     }
 
     /// `new Map(...)` and `new Set(...)` read their type arguments from a
@@ -329946,5 +329983,19 @@ test "checker: Object.fromEntries keeps the value type" {
     try s.checker.checkSourceFile(s.root);
     try T.expect(s.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.property_does_not_exist, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: a generic class takes its type from the declared type" {
+    const s = try newSetup(
+        \\interface Repo<T extends { id: string }> { get(id: string): T | undefined; put(t: T): T } class Mem<T extends { id: string }> implements Repo<T> { m = new Map<string, T>(); get(id: string) { return this.m.get(id); } put(t: T) { return t; } }
+        \\const r: Repo<{ id: string; n: number }> = new Mem(); r.put({ id: "a", n: 1 }).n.toFixed();
+        \\const b: Repo<{ id: string; n: number }> = new Mem<{ id: string }>();
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expect(s.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(s, 3);
 }
