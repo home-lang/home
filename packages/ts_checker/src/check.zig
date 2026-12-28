@@ -156234,6 +156234,23 @@ pub const Checker = struct {
         return self.interner.internUnion(selected) catch return error.OutOfMemory;
     }
 
+    fn comparesConstantWithMember(self: *Checker, constant: NodeId, member: NodeId) CheckError!bool {
+        switch (self.hir.kindOf(member)) {
+            .member_access, .element_access => {},
+            else => return false,
+        }
+        if (!self.nodeIsNullLiteralish(constant) and !self.nodeIsUndefinedLiteralish(constant) and
+            (try self.comparedLiteralType(constant)) == null) return false;
+        return (try self.comparedLiteralType(member)) == null;
+    }
+
+    fn isEqualityOperator(op: hir_mod.BinOp) bool {
+        return switch (op) {
+            .eq, .neq, .eq_strict, .neq_strict => true,
+            else => false,
+        };
+    }
+
     fn applyTypeGuard(self: *Checker, cond: NodeId, when_true: bool) !void {
         if (self.conditionHasInvalidJsDocPredicateCast(cond)) return;
         // An optional chain contributes `undefined` only when one of its
@@ -156486,7 +156503,11 @@ pub const Checker = struct {
             if (u.op == .not) return self.applyTypeGuard(u.operand, !when_true);
         }
         if (self.hir.kindOf(cond) != .binary_op) return;
-        const b = hir_mod.binopOf(self.hir, cond);
+        var b = hir_mod.binopOf(self.hir, cond);
+        // `Kind.A === x.kind` guards like `x.kind === Kind.A`.
+        if (isEqualityOperator(b.op) and try self.comparesConstantWithMember(b.lhs, b.rhs)) {
+            std.mem.swap(NodeId, &b.lhs, &b.rhs);
+        }
 
         if (b.op == .instanceof and self.nodeIsThisReference(b.lhs)) {
             const target = (try self.directInstanceofTargetType(b.rhs)) orelse return;
@@ -330336,5 +330357,18 @@ test "checker: a value on the right of a comparison narrows" {
     try s.checker.checkSourceFile(s.root);
     try T.expect(s.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 2);
+}
+
+test "checker: a member on the right of a comparison narrows" {
+    const s = try newSetup(
+        \\type A = { k: "a"; n: number } | { k: "b"; s: string }; enum E { P = "p", Q = "q" } type B = { k: E.P; n: number } | { k: E.Q; s: string }; function f(x: A, y: B, o: { p?: string }) { if ("a" === x.k) x.n.toFixed(); else x.s.trim(); if (E.P !== y.k) y.s.trim(); else y.n.toFixed(); if (undefined !== o.p) o.p.trim(); }
+        \\function g(x: A) { if ("a" === x.k) x.s; }
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expect(s.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, s.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(s, 2);
 }
