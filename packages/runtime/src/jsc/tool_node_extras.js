@@ -468,7 +468,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
 
   // ---- Expanded node:assert & node:assert/strict ----
   function failAssert(actual, expected, operator, message, stackStartFn, defaultMessage) {
-    if (message instanceof Error) throw message;
+    if (message instanceof Error || utilTypes.isNativeError(message)) throw message;
     const hasCustomMsg = typeof message === 'string';
     const Ctor = (assert && typeof assert.AssertionError === 'function') ? assert.AssertionError : AssertionError;
     const opts = Object.create(null);

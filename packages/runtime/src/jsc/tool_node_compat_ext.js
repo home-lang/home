@@ -3081,39 +3081,45 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }
           if (typeof globalThis.__home_util_inspect === 'function') {
             try {
-              const raw = globalThis.__home_util_inspect(v, { compact: false, depth: 1000, colors: false, sorted: true });
+              const raw = globalThis.__home_util_inspect(v, { compact: false, depth: 1000, colors: false, sorted: true, customInspect: false });
               return indent ? raw.replace(/\n/g, '\n' + indent) : raw;
             } catch {}
           }
           try { return String(v); } catch { return '[Object]'; }
         };
-        const buildDeepDiff = (act, exp, strictLabel) => {
+        const runLineLcs = (aLines, eLines) => {
+          const stripC = (s) => s.endsWith(',') ? s.slice(0, -1) : s;
+          const sameLine = (a, b) => a === b || stripC(a) === stripC(b);
+          const m = aLines.length, n = eLines.length;
+          const dp = Array.from({ length: m + 1 }, () => new Int32Array(n + 1));
+          for (let i = m - 1; i >= 0; i--) {
+            for (let j = n - 1; j >= 0; j--) {
+              dp[i][j] = sameLine(aLines[i], eLines[j]) ? 1 + dp[i + 1][j + 1] : Math.max(dp[i + 1][j], dp[i][j + 1]);
+            }
+          }
+          const rawOps = [];
+          let i = 0, j = 0;
+          while (i < m || j < n) {
+            if (i < m && j < n && sameLine(aLines[i], eLines[j])) {
+              rawOps.push({ t: ' ', l: aLines[i] });
+              i++; j++;
+            } else if (i < m && (j === n || dp[i + 1][j] >= dp[i][j + 1])) {
+              rawOps.push({ t: '+', l: aLines[i] });
+              i++;
+            } else {
+              rawOps.push({ t: '-', l: eLines[j] });
+              j++;
+            }
+          }
+          return rawOps;
+        };
+        const buildDeepDiff = (act, exp, strictLabel, customHead) => {
           const aLines = formatForDiff(act).split('\n');
           const eLines = formatForDiff(exp).split('\n');
           let out = [];
           let skipped = false;
           if (aLines.length > 1 && eLines.length > 1 && aLines[0] === eLines[0] && aLines.length <= 200 && eLines.length <= 200) {
-            const m = aLines.length, n = eLines.length;
-            const dp = Array.from({ length: m + 1 }, () => new Int32Array(n + 1));
-            for (let i = m - 1; i >= 0; i--) {
-              for (let j = n - 1; j >= 0; j--) {
-                dp[i][j] = aLines[i] === eLines[j] ? 1 + dp[i + 1][j + 1] : Math.max(dp[i + 1][j], dp[i][j + 1]);
-              }
-            }
-            const rawOps = [];
-            let i = 0, j = 0;
-            while (i < m || j < n) {
-              if (i < m && j < n && aLines[i] === eLines[j]) {
-                rawOps.push({ t: ' ', l: aLines[i] });
-                i++; j++;
-              } else if (i < m && (j === n || dp[i + 1][j] >= dp[i][j + 1])) {
-                rawOps.push({ t: '+', l: aLines[i] });
-                i++;
-              } else {
-                rawOps.push({ t: '-', l: eLines[j] });
-                j++;
-              }
-            }
+            const rawOps = runLineLcs(aLines, eLines);
             // Apply Node-style leading context elision when > 7 leading unchanged lines before first diff
             let firstDiff = rawOps.findIndex((o) => o.t !== ' ');
             if (firstDiff > 7) {
@@ -3141,7 +3147,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             skipped = true;
           }
           const skipHdr = skipped ? '\n... Skipped lines' : '';
-          return `Expected values to be ${strictLabel}:\n+ actual - expected${skipHdr}\n\n${out.join('\n')}\n`;
+          const head = customHead || `Expected values to be ${strictLabel}:`;
+          return `${head}\n+ actual - expected${skipHdr}\n\n${out.join('\n')}\n`;
         };
         const safeStr = (v) => {
           if (typeof globalThis.__home_util_inspect === 'function') {
@@ -3150,47 +3157,91 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           try { return String(v); } catch { return '[Object]'; }
         };
         let msg;
-        if (hasMsg && !(options.operator === 'strictEqual' && String(options.message).length > 0 && ('actual' in options || 'expected' in options))) {
+        const allowCustomDiff = (options.operator === 'strictEqual' || options.operator === 'deepStrictEqual' || options.operator === 'deepEqual') &&
+          String(options.message).length > 0 && ('actual' in options || 'expected' in options);
+        if (hasMsg && !allowCustomDiff) {
           msg = String(options.message);
         } else if (options.operator === 'deepStrictEqual') {
-          msg = buildDeepDiff(options.actual, options.expected, 'strictly deep-equal');
+          const customHead = (hasMsg && String(options.message).length > 0) ? String(options.message) : null;
+          msg = buildDeepDiff(options.actual, options.expected, 'strictly deep-equal', customHead);
         } else if (options.operator === 'deepEqual') {
-          msg = buildDeepDiff(options.actual, options.expected, 'loosely deep-equal');
+          const customHead = (hasMsg && String(options.message).length > 0) ? String(options.message) : null;
+          msg = buildDeepDiff(options.actual, options.expected, 'loosely deep-equal', customHead);
+        } else if (options.operator === 'notDeepStrictEqual' || options.operator === 'notDeepEqual') {
+          const valLines = formatForDiff(options.actual).split('\n');
+          if (valLines.length > 46) {
+            valLines.length = 46;
+            valLines.push('...');
+          }
+          const lbl = options.operator === 'notDeepStrictEqual' ? 'strictly deep-equal' : 'loosely deep-equal';
+          msg = `Expected "actual" not to be ${lbl} to:\n\n${valLines.join('\n')}\n`;
         } else if (options.operator === 'strictEqual') {
           const customHead = (hasMsg && String(options.message).length > 0) ? String(options.message) : null;
           const actObj = options.actual !== null && (typeof options.actual === 'object' || typeof options.actual === 'function');
           const expObj = options.expected !== null && (typeof options.expected === 'object' || typeof options.expected === 'function');
           if (actObj && expObj) {
-            const aLines = formatForDiff(options.actual).split('\n');
-            const eLines = formatForDiff(options.expected).split('\n');
-            const out = [];
-            for (let i = 0; i < aLines.length; i++) out.push('+ ' + aLines[i]);
-            for (let i = 0; i < eLines.length; i++) out.push('- ' + eLines[i]);
-            const head = customHead || 'Expected "actual" to be reference-equal to "expected":';
-            msg = `${head}\n+ actual - expected\n\n${out.join('\n')}\n`;
-          } else {
             const aFmt = formatForDiff(options.actual);
             const eFmt = formatForDiff(options.expected);
-            const isShort = !aFmt.includes('\n') && !eFmt.includes('\n') &&
-              typeof options.actual !== 'function' && typeof options.expected !== 'function' &&
-              (aFmt.length + eFmt.length) < 60;
-            const head = customHead || 'Expected values to be strictly equal:';
-            if (isShort) {
-              msg = `${head}\n\n${aFmt} !== ${eFmt}\n`;
+            if (!customHead && aFmt === eFmt) {
+              msg = `Values have same structure but are not reference-equal:\n\n${aFmt}\n`;
             } else {
               const aLines = aFmt.split('\n');
               const eLines = eFmt.split('\n');
-              const out = [];
-              for (let i = 0; i < aLines.length; i++) out.push('+ ' + aLines[i]);
-              for (let i = 0; i < eLines.length; i++) out.push('- ' + eLines[i]);
+              let out = [];
+              if (aLines.length > 1 && eLines.length > 1 && aLines[aLines.length - 1] === eLines[eLines.length - 1] && aLines.length <= 200 && eLines.length <= 200) {
+                const rawOps = runLineLcs(aLines, eLines);
+                for (let k = 0; k < rawOps.length; k++) {
+                  const op = rawOps[k];
+                  out.push((op.t === ' ' ? '  ' : op.t + ' ') + op.l);
+                }
+              } else {
+                for (let i = 0; i < aLines.length; i++) out.push('+ ' + aLines[i]);
+                for (let i = 0; i < eLines.length; i++) out.push('- ' + eLines[i]);
+              }
+              const head = customHead || 'Expected "actual" to be reference-equal to "expected":';
               msg = `${head}\n+ actual - expected\n\n${out.join('\n')}\n`;
+            }
+          } else {
+            const aFmt = formatForDiff(options.actual);
+            const eFmt = formatForDiff(options.expected);
+            const head = customHead || 'Expected values to be strictly equal:';
+            const bothStrings = typeof options.actual === 'string' && typeof options.expected === 'string' &&
+              !aFmt.includes('\n') && !eFmt.includes('\n');
+            let divergeIdx = 0;
+            if (bothStrings) {
+              const minL = Math.min(options.actual.length, options.expected.length);
+              while (divergeIdx < minL && options.actual[divergeIdx] === options.expected[divergeIdx]) divergeIdx++;
+            }
+            if (bothStrings && divergeIdx > 0 && options.actual.length >= 8 && options.expected.length >= 8) {
+              msg = `${head}\n+ actual - expected\n\n+ ${aFmt}\n- ${eFmt}\n${' '.repeat(3 + divergeIdx)}^\n`;
+            } else {
+              const isShort = !aFmt.includes('\n') && !eFmt.includes('\n') &&
+                typeof options.actual !== 'function' && typeof options.expected !== 'function' &&
+                (aFmt.length + eFmt.length) < 60;
+              if (isShort) {
+                msg = `${head}\n\n${aFmt} !== ${eFmt}\n`;
+              } else {
+                const aLines = aFmt.split('\n');
+                const eLines = eFmt.split('\n');
+                const out = [];
+                for (let i = 0; i < aLines.length; i++) out.push('+ ' + aLines[i]);
+                for (let i = 0; i < eLines.length; i++) out.push('- ' + eLines[i]);
+                msg = `${head}\n+ actual - expected\n\n${out.join('\n')}\n`;
+              }
             }
           }
         } else if (options.operator === 'notStrictEqual') {
-          const valStr = safeStr(options.actual);
-          msg = valStr.length > 40 || valStr.includes('\n')
-            ? `Expected "actual" to be strictly unequal to:\n\n${valStr}`
-            : `Expected "actual" to be strictly unequal to: ${valStr}`;
+          if (typeof options.actual === 'object' && options.actual !== null) {
+            const valStr = formatForDiff(options.actual);
+            msg = valStr.length > 40 || valStr.includes('\n')
+              ? `Expected "actual" not to be reference-equal to "expected":\n\n${valStr}\n`
+              : `Expected "actual" not to be reference-equal to "expected": ${valStr}`;
+          } else {
+            const valStr = safeStr(options.actual);
+            msg = valStr.length > 40 || valStr.includes('\n')
+              ? `Expected "actual" to be strictly unequal to:\n\n${valStr}`
+              : `Expected "actual" to be strictly unequal to: ${valStr}`;
+          }
         } else if (options.operator === '==' || options.operator === '!=' || options.operator === '===' || options.operator === '!==') {
           msg = `${safeStr(options.actual)} ${options.operator} ${safeStr(options.expected)}`;
         } else {
@@ -3203,8 +3254,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.expected = options.expected;
         this.operator = options.operator;
         this.generatedMessage = !hasMsg;
-        if (options.stackStartFn && typeof Error.captureStackTrace === 'function') {
-          Error.captureStackTrace(this, options.stackStartFn);
+        const startFn = options.stackStartFn || options.stackStartFunction;
+        if (startFn && typeof Error.captureStackTrace === 'function') {
+          Error.captureStackTrace(this, startFn);
         }
         const header = `${this.name} [${this.code}]: ${this.message}`;
         if (typeof this.stack !== 'string' || !this.stack.includes(this.message)) {
@@ -10252,7 +10304,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     const a = builtins.assert;
     const AE = a.AssertionError;
     const failWith = (actual, expected, operator, message) => {
-      if (message instanceof Error) throw message;
+      if (message instanceof Error || (builtins.util && builtins.util.types && builtins.util.types.isNativeError(message))) throw message;
       throw new AE({ actual, expected, operator, message });
     };
     a.ok = function ok(value, message) {
