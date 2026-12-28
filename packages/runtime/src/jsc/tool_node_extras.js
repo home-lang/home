@@ -1306,7 +1306,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (typeof options.outputLength !== 'number') {
         argError('ERR_INVALID_ARG_TYPE', `The "options.outputLength" property must be of type number.${cryptoRecv(options.outputLength)}`);
       }
-      if (!Number.isInteger(options.outputLength) || options.outputLength < 0) {
+      if (!Number.isInteger(options.outputLength) || options.outputLength < 0 || options.outputLength > 2147483647) {
         argError('ERR_OUT_OF_RANGE', `The value of "options.outputLength" is out of range. Received ${options.outputLength}`, true);
       }
     }

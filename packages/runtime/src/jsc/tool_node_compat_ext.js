@@ -29401,7 +29401,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                 sock.emit('session', t1);
               }
               if (!sock.destroyed) {
-                sock._session = t2;
                 sock.emit('session', t2);
               }
             });
