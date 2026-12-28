@@ -938,9 +938,9 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     throw new Error(msg !== undefined ? String(msg) : 'reached unreachable code');
   };
 
-  async function invokeHookOrTest(fn) {
+  function invokeHookOrTest(fn) {
     if (fn.length >= 1) {
-      await new Promise((resolve, reject) => {
+      return new Promise((resolve, reject) => {
         let settled = false;
         const done = err => {
           if (settled) return;
@@ -952,9 +952,8 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
           if (ret && typeof ret.then === 'function') ret.then(() => done(), done);
         } catch (e) { done(e); }
       });
-    } else {
-      await fn();
     }
+    return fn();
   }
 
   function escapeXml(str) {
@@ -1004,23 +1003,23 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
       return s.only || s.tests.some(t => t.only) || s.suites.some(suiteHasOnly);
     }
 
-    async function invokeWithTimeout(fn) {
-      if (timeoutMs <= 0) return invokeHookOrTest(fn);
+    function invokeWithTimeout(fn) {
+      const res = invokeHookOrTest(fn);
+      if (!(res && typeof res.then === 'function')) return res;
+      if (timeoutMs <= 0) return res;
       let timer;
-      try {
-        return await Promise.race([
-          invokeHookOrTest(fn),
-          new Promise((_, reject) => {
-            timer = setTimeout(() => {
-              const err = new Error(`Test timed out after ${timeoutMs}ms`);
-              err.code = 'ERR_TEST_TIMEOUT';
-              reject(err);
-            }, timeoutMs);
-          }),
-        ]);
-      } finally {
+      return Promise.race([
+        res,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            const err = new Error(`Test timed out after ${timeoutMs}ms`);
+            err.code = 'ERR_TEST_TIMEOUT';
+            reject(err);
+          }, timeoutMs);
+        }),
+      ]).finally(() => {
         if (timer !== undefined) clearTimeout(timer);
-      }
+      });
     }
 
     async function runSuite(suite, prefix, snapPrefix, inheritedBeforeEach, inheritedAfterEach, parentOnly, parentSkip) {
@@ -1704,7 +1703,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
       return undefined;
     }
     const parentFull = suiteNameStack.join(' > ');
-    const runner = async () => {
+    const runner = fn.length === 0 ? fn : async () => {
       const localDisposers = [];
       const built = buildNodeTestContext(String(name), parentFull, localDisposers);
       try {

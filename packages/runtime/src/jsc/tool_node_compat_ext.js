@@ -7785,7 +7785,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return res;
       };
 
+      const segMatcherCache = new Map();
       const compileSegmentPattern = (seg) => {
+        if (segMatcherCache.has(seg)) return segMatcherCache.get(seg);
         const parseSub = (s, start, stopAtParen) => {
           let re = '';
           let i = start;
@@ -7850,10 +7852,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const { re } = parseSub(seg, 0, false);
         const allowDot = seg.startsWith('.');
         const rx = new RegExp(`^${re}$`);
-        return (name) => {
+        const matcher = (name) => {
           if (!allowDot && name.startsWith('.')) return false;
           return rx.test(name);
         };
+        if (segMatcherCache.size >= 512) segMatcherCache.clear();
+        segMatcherCache.set(seg, matcher);
+        return matcher;
       };
 
       const isWildcardSeg = (seg) => /[*?[\]]|[+*?@!]\(/.test(seg);
@@ -7916,7 +7921,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const readdirSafe = (p) => {
           if (readdirCache && readdirCache.has(p)) return readdirCache.get(p);
           let v = null;
-          try { v = fs.readdirSync(p, { withFileTypes: true }); } catch { v = null; }
+          try { v = fs.readdirSync(p); } catch { v = null; }
           if (readdirCache) readdirCache.set(p, v);
           return v;
         };
@@ -8119,12 +8124,24 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }
         }
         const withFileTypes = Boolean(o.withFileTypes);
+        const fsCache = {
+          lstat: new Map(),
+          stat: new Map(),
+          readdir: new Map(),
+          realpath: new Map(),
+        };
         const direntCache = new Map();
         const makeDirent = (rel) => {
           if (direntCache.has(rel)) return direntCache.get(rel);
           const full = pathMod ? (pathMod.isAbsolute(rel) ? rel : pathMod.join(cwd, rel)) : `${cwd}/${rel}`;
-          let st = null;
-          try { st = fs.lstatSync(full); } catch {}
+          let st;
+          if (fsCache.lstat.has(full)) {
+            st = fsCache.lstat.get(full);
+          } else {
+            st = null;
+            try { st = fs.lstatSync(full); } catch {}
+            fsCache.lstat.set(full, st);
+          }
           const name = pathMod ? pathMod.basename(rel) : rel;
           const parentPath = pathMod ? pathMod.dirname(full) : cwd;
           const d = fs.Dirent && fs.Dirent.prototype ? Object.create(fs.Dirent.prototype) : {};
@@ -8142,12 +8159,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           });
           direntCache.set(rel, d);
           return d;
-        };
-        const fsCache = {
-          lstat: new Map(),
-          stat: new Map(),
-          readdir: new Map(),
-          realpath: new Map(),
         };
         let excludeFn = null;
         let excludedPathSet = null;
