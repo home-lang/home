@@ -107734,6 +107734,15 @@ pub const Checker = struct {
         return if (saw_empty and base_t != types.Primitive.none) base_t else null;
     }
 
+    /// The array behind `NonNullable<Lists[K]>`, whose methods live on the
+    /// constraint of the lookup and not on either part of the intersection.
+    fn nonNullableLookupConstraint(self: *Checker, t: TypeId) CheckError!?TypeId {
+        const base_t = self.nonNullableIntersectionBase(t) orelse return null;
+        if (self.indexedAccessPayloadOrNull(base_t) == null) return null;
+        const constraint = (try self.nonNullableBaseConstraint(base_t)) orelse return null;
+        return if (self.arrayCallbackReceiverIsArrayLike(constraint)) constraint else null;
+    }
+
     fn nonNullableIntersectionConstraint(self: *Checker, t: TypeId) CheckError!?TypeId {
         const base_t = self.nonNullableIntersectionBase(t) orelse return null;
         return try self.nonNullableBaseConstraint(base_t);
@@ -107946,7 +107955,11 @@ pub const Checker = struct {
             const resolved = (try self.resolveObjectIndexedAccessType(ia.object, ia.index)) orelse
                 (try self.indexedAccessBaseConstraint(base_t, 0)) orelse return null;
             const reduced = try self.subtractNullUndefined(resolved);
-            return if (reduced == base_t) null else reduced;
+            if (reduced == base_t) return null;
+            // `Partial<{ [K in keyof T]: T[K][] }>[K]` takes one step to reach
+            // the inner mapped lookup and another to reach its array.
+            if (self.indexedAccessPayloadOrNull(reduced) == null) return reduced;
+            return (try self.nonNullableBaseConstraint(reduced)) orelse reduced;
         }
         if (flags.is_union) {
             const reduced = try self.subtractNullUndefined(base_t);
@@ -134211,7 +134224,8 @@ pub const Checker = struct {
                 // narrowing/index lookups so the diagnostic fires
                 // even when the resolved type is identical inside
                 // and outside the class.
-                const apparent_obj_t = self.typeParameterBaseConstraint(obj_t) orelse obj_t;
+                const apparent_obj_t = self.typeParameterBaseConstraint(obj_t) orelse
+                    (try self.nonNullableLookupConstraint(obj_t)) orelse obj_t;
                 const access_obj_t = (try self.distributeDiscriminatedIntersection(apparent_obj_t)) orelse apparent_obj_t;
                 if (access_obj_t == types.Primitive.never) {
                     try self.reportPropertyDoesNotExistOnType(node, m.name, access_obj_t);
@@ -328206,5 +328220,18 @@ test "checker: a constrained type parameter narrows to itself" {
     s.checker.setStrictFlags(.{ .strict_null_checks = true });
     try s.checker.checkSourceFile(s.root);
     try T.expect(std.mem.startsWith(u8, s.checker.diagnostics.items[0].message, "Type 'T' is not assignable"));
+    try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: a non-null generic lookup has its array methods" {
+    const s = try newSetup(
+        \\type L<T> = { [K in keyof T]: T[K][] }; type P<T> = Partial<L<T>>;
+        \\function a<T, K extends keyof T>(v: T[K], n: NonNullable<L<T>[K]>, m: NonNullable<P<T>[K]>) { n.push(v); m.push(v); m.map(x => x);
+        \\  n.nope; }
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(TsCodes.property_does_not_exist, s.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(s, 3);
 }
