@@ -3497,27 +3497,50 @@ fn mappingFor(codepoint: u21) ?Mapping {
 }
 
 fn inRanges(codepoint: u21, ranges: []const Range) bool {
-    for (ranges) |range| {
-        if (codepoint < range.lo) return false;
-        if (codepoint <= range.hi and (codepoint - range.lo) % range.stride == 0) return true;
+    var lo: usize = 0;
+    var hi: usize = ranges.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (ranges[mid].hi < codepoint) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
     }
-    return false;
+    if (lo >= ranges.len) return false;
+    const range = ranges[lo];
+    return codepoint >= range.lo and codepoint <= range.hi and (codepoint - range.lo) % range.stride == 0;
 }
 
-fn hasCasedAfter(input: []const u8, start: usize) bool {
-    var offset = start;
-    while (offset < input.len) {
-        const decoded = decode(input[offset..]);
-        offset += decoded.width;
-        if (inRanges(decoded.codepoint, &case_ignorable_ranges)) continue;
-        return inRanges(decoded.codepoint, &cased_ranges);
+const ForwardCaseCursor = struct {
+    next_non_ignorable_start: usize = 0,
+    next_non_ignorable_cased: bool = false,
+    initialized: bool = false,
+
+    fn hasCasedAfter(self: *ForwardCaseCursor, input: []const u8, start: usize) bool {
+        if (!self.initialized or start > self.next_non_ignorable_start) {
+            var pos = start;
+            self.next_non_ignorable_cased = false;
+            while (pos < input.len) {
+                const decoded = decode(input[pos..]);
+                if (inRanges(decoded.codepoint, &case_ignorable_ranges)) {
+                    pos += decoded.width;
+                    continue;
+                }
+                self.next_non_ignorable_cased = inRanges(decoded.codepoint, &cased_ranges);
+                break;
+            }
+            self.next_non_ignorable_start = pos;
+            self.initialized = true;
+        }
+        return self.next_non_ignorable_cased;
     }
-    return false;
-}
+};
 
 fn appendMapped(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, input: []const u8, uppercase: bool) !void {
     var offset: usize = 0;
     var cased_before = false;
+    var forward_cursor: ForwardCaseCursor = .{};
     while (offset < input.len) {
         const start = offset;
         const decoded = decode(input[offset..]);
@@ -3525,7 +3548,7 @@ fn appendMapped(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, 
         if (mappingFor(decoded.codepoint)) |mapping| {
             const replacement = if (uppercase)
                 mapping.upper
-            else if (mapping.final_sigma and cased_before and !hasCasedAfter(input, offset))
+            else if (mapping.final_sigma and cased_before and !forward_cursor.hasCasedAfter(input, offset))
                 mapping.conditional_lower
             else
                 mapping.lower;
