@@ -3084,6 +3084,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               let raw = globalThis.__home_util_inspect(v, { compact: false, depth: 1000, colors: false, sorted: true, customInspect: false });
               if (Object.prototype.toString.call(v) === '[object Arguments]' && raw.startsWith('{')) {
                 raw = '[Arguments] ' + raw;
+              } else if (v !== null && typeof v === 'object' && !Array.isArray(v) && Object.getOwnPropertySymbols(v).length > 0 && raw.startsWith('{\n') && raw.endsWith('\n}')) {
+                const body = raw.slice(2, -2).split('\n');
+                if (body.length > 1 && body.every((ln) => ln.startsWith('  ') && !ln.startsWith('   '))) {
+                  const sorted = body.map((ln) => ln.endsWith(',') ? ln.slice(0, -1) : ln).sort();
+                  raw = `{\n${sorted.map((ln, idx) => idx < sorted.length - 1 ? ln + ',' : ln).join('\n')}\n}`;
+                }
               }
               return indent ? raw.replace(/\n/g, '\n' + indent) : raw;
             } catch {}
@@ -3298,7 +3304,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             }
           }
           if (typeof globalThis.__home_util_inspect === 'function') {
-            try { return globalThis.__home_util_inspect(val, { colors: false }); } catch {}
+            try { return globalThis.__home_util_inspect(val, { colors: false, depth: -1 }); } catch {}
           }
           return String(val);
         };
@@ -15974,8 +15980,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         let settled = false;
         let ended = Boolean(s.readableEnded || (s._readableState && s._readableState.endEmitted));
         let finished = Boolean(s.writableFinished || (s._writableState && s._writableState.finished));
-        const wantR = opts.readable !== false && ('readable' in s || 'readableEnded' in s || Boolean(s._readableState));
-        const wantW = opts.writable !== false && ('writable' in s || 'writableFinished' in s || Boolean(s._writableState));
+        const hasModernR = ('readable' in s || 'readableEnded' in s || Boolean(s._readableState));
+        const hasModernW = ('writable' in s || 'writableFinished' in s || Boolean(s._writableState));
+        const isLegacyStream = !hasModernR && !hasModernW;
+        const wantR = opts.readable !== false && (hasModernR || isLegacyStream);
+        const wantW = opts.writable !== false && hasModernW;
         const cleanup = () => {
           s.removeListener('end', onEnd);
           s.removeListener('finish', onFinish);
@@ -16106,13 +16115,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof d.resume === 'function' && d.readable !== false) d.resume();
         return await enhancedFinishedPromise(d, opts);
       }
-      const allOwned = !signal && opts.end === undefined && stages.every((s, idx) =>
-        (s instanceof stream.Stream) &&
-        s._h2Closed === undefined &&
-        !s._isHttpWireStream &&
-        (idx === stages.length - 1 || typeof s.pipe === 'function') &&
-        (idx === 0 || typeof s.write === 'function')
-      );
+      const allOwned = !signal && opts.end === undefined && stages.every((s, idx) => {
+        if (!s || s._h2Closed !== undefined || s._isHttpWireStream) return false;
+        if (idx === 0) return (s instanceof Readable || s instanceof Duplex);
+        if (idx === stages.length - 1) return (s instanceof Writable || s instanceof Duplex);
+        return (s instanceof Duplex);
+      });
       if (allOwned) return origPipelinePromise(...stages);
 
       // General pipeline supporting async iterables, generator functions, Web Streams, options, and signal
