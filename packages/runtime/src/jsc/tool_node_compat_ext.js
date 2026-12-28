@@ -8587,6 +8587,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (typeof globalThis.structuredClone === 'function') {
       const origStructuredClone = globalThis.structuredClone;
       globalThis.structuredClone = function structuredClone(value, options) {
+        if (value && typeof value === 'object' && builtins.crypto && typeof builtins.crypto.X509Certificate === 'function' && value instanceof builtins.crypto.X509Certificate) {
+          return new builtins.crypto.X509Certificate(value.raw);
+        }
         const transfer = options && typeof options === 'object' ? options.transfer : undefined;
         if (transfer !== undefined || isBrandedFileHandle(value)) {
           return cloneWithTransfers(value, transfer).cloned;
@@ -11107,6 +11110,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
       };
       clusterMod._closeServersAndDisconnect = closeServersAndDisconnect;
+      let nextSharedQueryId = 1;
+      const pendingSharedQueries = new Map();
+      clusterMod._requestSharedListen = (info, cb) => {
+        if (!globalThis.process || !globalThis.process.connected || typeof globalThis.process.send !== 'function') {
+          queueMicrotask(() => cb(null));
+          return;
+        }
+        const reqId = nextSharedQueryId++;
+        pendingSharedQueries.set(reqId, cb);
+        try {
+          globalThis.process.send({ cmd: 'HOME_CLUSTER', act: 'queryShared', reqId, port: info.port, host: info.host });
+        } catch {
+          pendingSharedQueries.delete(reqId);
+          queueMicrotask(() => cb(null));
+        }
+      };
       clusterMod._notifyListening = (srv) => {
         if (!srv) return;
         workerServers.add(srv);
@@ -11123,12 +11142,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             address: rawAddr.address || '',
             port: typeof rawAddr.port === 'number' ? rawAddr.port : 0,
             addressType: rawAddr.family === 'IPv6' ? 6 : 4,
+            family: rawAddr.family || 'IPv4',
           };
         } else {
-          addrObj = { address: '', port: 0, addressType: 4 };
+          addrObj = { address: '', port: 0, addressType: 4, family: 'IPv4' };
         }
         if (globalThis.process && globalThis.process.connected && typeof globalThis.process.send === 'function') {
-          try { globalThis.process.send({ cmd: 'HOME_CLUSTER', act: 'listening', address: addrObj }); } catch {}
+          try {
+            globalThis.process.send({
+              cmd: 'HOME_CLUSTER',
+              act: 'listening',
+              address: addrObj,
+              exclusive: Boolean(srv._clusterExclusive),
+            });
+          } catch {}
         }
       };
       if (globalThis.process && typeof globalThis.process.on === 'function') {
@@ -11136,6 +11163,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (msg.act === 'disconnect') {
             w.exitedAfterDisconnect = true;
             closeServersAndDisconnect();
+          } else if (msg.act === 'querySharedReply') {
+            const cb = pendingSharedQueries.get(msg.reqId);
+            if (cb) {
+              pendingSharedQueries.delete(msg.reqId);
+              cb(msg.address || null);
+            }
           }
         };
         globalThis.process._onHomeClusterMsg = handleClusterCtrl;
@@ -11167,6 +11200,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     } else {
       clusterMod.workers = {};
       clusterMod.settings = {};
+      const sharedListeners = new Map();
       let initialized = false;
       clusterMod.setupPrimary = function setupPrimary(settings) {
         const s = settings && typeof settings === 'object' ? Object.assign({}, settings) : {};
@@ -11241,9 +11275,28 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             if (msg.act === 'online') emitOnline();
             else if (msg.act === 'suicide') worker.exitedAfterDisconnect = true;
             else if (msg.act === 'listening') {
+              if (!msg.exclusive && msg.address && typeof msg.address.port === 'number' && msg.address.port > 0) {
+                const portKey = String(msg.address.port);
+                let rec = sharedListeners.get(portKey);
+                if (!rec) {
+                  rec = { address: msg.address, owners: new Set() };
+                  sharedListeners.set(portKey, rec);
+                }
+                rec.owners.add(id);
+              }
               worker._state = 'listening';
               worker.emit('listening', msg.address);
               clusterMod.emit('listening', worker, msg.address);
+            } else if (msg.act === 'queryShared') {
+              const rec = sharedListeners.get(String(msg.port));
+              try {
+                child.send({
+                  cmd: 'HOME_CLUSTER',
+                  act: 'querySharedReply',
+                  reqId: msg.reqId,
+                  address: rec ? rec.address : null,
+                });
+              } catch {}
             }
             return;
           }
@@ -11255,6 +11308,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const emitDisconnect = () => {
           if (disconnected) return;
           disconnected = true;
+          for (const [pk, rec] of sharedListeners.entries()) {
+            rec.owners.delete(id);
+            if (rec.owners.size === 0) sharedListeners.delete(pk);
+          }
           if (worker.exitedAfterDisconnect === undefined) worker.exitedAfterDisconnect = false;
           worker._state = 'disconnected';
           delete clusterMod.workers[id];

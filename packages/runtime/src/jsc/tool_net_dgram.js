@@ -1916,6 +1916,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           } catch {}
         }
       } else {
+        this._clusterExclusive = Boolean(opts.exclusive);
         const port = hasPort && opts.port !== undefined && opts.port !== null ? validatePort(opts.port, 'port', true) : 0;
         const host = opts.host !== undefined && opts.host !== null ? String(opts.host) : '';
         let res;
@@ -1929,7 +1930,43 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           res = parseJson(native.tcpListen(host, port, family, backlog, true));
         }
         if (!res || res.errno !== undefined) {
-          const err = makeSysError(res ? res.code : 'EADDRINUSE', 'listen', { address: host || '0.0.0.0', port });
+          const errCode = res ? res.code : 'EADDRINUSE';
+          const clusterMod = builtins.cluster || builtins['node:cluster'];
+          if (errCode === 'EADDRINUSE' && !this._clusterExclusive && port > 0 && clusterMod && clusterMod.isWorker && typeof clusterMod._requestSharedListen === 'function') {
+            const selfSrv = this;
+            clusterMod._requestSharedListen({ port, host: host || '0.0.0.0' }, (sharedAddr) => {
+              if (sharedAddr) {
+                selfSrv._fd = -1;
+                selfSrv._address = {
+                  address: sharedAddr.address || host || '0.0.0.0',
+                  family: sharedAddr.family || (sharedAddr.addressType === 6 ? 'IPv6' : 'IPv4'),
+                  port: typeof sharedAddr.port === 'number' ? sharedAddr.port : port,
+                };
+                selfSrv._connectionKey = `${selfSrv._address.family === 'IPv6' ? '6' : '4'}:${selfSrv._address.address}:${selfSrv._address.port}`;
+                selfSrv.listening = true;
+                selfSrv._closing = false;
+                selfSrv._handle = {
+                  fd: -1,
+                  close(cb2) { selfSrv.close(cb2); },
+                  getsockname(out) {
+                    if (out && typeof out === 'object') Object.assign(out, selfSrv._address);
+                    return 0;
+                  },
+                  ref() { selfSrv.ref(); },
+                  unref() { selfSrv.unref(); },
+                };
+                selfSrv.emit('listening');
+                if (typeof clusterMod._notifyListening === 'function') {
+                  clusterMod._notifyListening(selfSrv);
+                }
+              } else {
+                const err = makeSysError('EADDRINUSE', 'listen', { address: host || '0.0.0.0', port });
+                selfSrv.emit('error', err);
+              }
+            });
+            return this;
+          }
+          const err = makeSysError(errCode, 'listen', { address: host || '0.0.0.0', port });
           queueMicrotask(() => this.emit('error', err));
           return this;
         }
