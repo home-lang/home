@@ -75,7 +75,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     };
   }
 
-  function makeTestFn(defaults) {
+  function makeTestFn(defaults, isVariant) {
     function fn(name, body, _timeout) {
       if (typeof body === 'object' && body !== null && typeof _timeout === 'function') {
         const o = body;
@@ -106,8 +106,19 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     fn.only = onlyFn;
     fn.todo = todoFn;
     fn.failing = failingFn;
-    fn.concurrent = (defaults && defaults.concurrent === true) ? fn : makeTestFn({ ...(defaults || {}), concurrent: true });
-    fn.serial = (defaults && defaults.concurrent === false) ? fn : makeTestFn({ ...(defaults || {}), concurrent: false });
+    if (!isVariant) {
+      const concFn = makeTestFn({ ...(defaults || {}), concurrent: true }, true);
+      const serFn = makeTestFn({ ...(defaults || {}), concurrent: false }, true);
+      concFn.concurrent = concFn;
+      concFn.serial = serFn;
+      serFn.concurrent = concFn;
+      serFn.serial = serFn;
+      fn.concurrent = concFn;
+      fn.serial = serFn;
+    } else {
+      fn.concurrent = fn;
+      fn.serial = fn;
+    }
     fn.if = function(cond) { return cond ? fn : skipFn; };
     fn.skipIf = function(cond) { return cond ? skipFn : fn; };
     fn.todoIf = function(cond) { return cond ? todoFn : fn; };
@@ -128,7 +139,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     }
   }
 
-  function makeDescribe(defaults) {
+  function makeDescribe(defaults, isVariant) {
     function desc(name, body) {
       const suite = {
         name: String(name),
@@ -154,15 +165,26 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
         currentSuite = prev;
       }
     }
-    const skipDesc = function(name, body) { makeDescribe({ ...(defaults || {}), skip: true })(name, body); };
-    const onlyDesc = function(name, body) { makeDescribe({ ...(defaults || {}), only: true })(name, body); };
+    const skipDesc = function(name, body) { makeDescribe({ ...(defaults || {}), skip: true }, true)(name, body); };
+    const onlyDesc = function(name, body) { makeDescribe({ ...(defaults || {}), only: true }, true)(name, body); };
     skipDesc.each = makeEach(skipDesc);
     onlyDesc.each = makeEach(onlyDesc);
     desc.skip = skipDesc;
     desc.only = onlyDesc;
-    desc.todo = function(name) { makeDescribe({ ...(defaults || {}), skip: true })(name, () => {}); };
-    desc.concurrent = (defaults && defaults.concurrent === true) ? desc : makeDescribe({ ...(defaults || {}), concurrent: true });
-    desc.serial = (defaults && defaults.concurrent === false) ? desc : makeDescribe({ ...(defaults || {}), concurrent: false });
+    desc.todo = function(name) { makeDescribe({ ...(defaults || {}), skip: true }, true)(name, () => {}); };
+    if (!isVariant) {
+      const concDesc = makeDescribe({ ...(defaults || {}), concurrent: true }, true);
+      const serDesc = makeDescribe({ ...(defaults || {}), concurrent: false }, true);
+      concDesc.concurrent = concDesc;
+      concDesc.serial = serDesc;
+      serDesc.concurrent = concDesc;
+      serDesc.serial = serDesc;
+      desc.concurrent = concDesc;
+      desc.serial = serDesc;
+    } else {
+      desc.concurrent = desc;
+      desc.serial = desc;
+    }
     desc.if = function(cond) { return cond ? desc : skipDesc; };
     desc.skipIf = function(cond) { return cond ? skipDesc : desc; };
     desc.todoIf = function(cond) { return cond ? desc.todo : desc; };
