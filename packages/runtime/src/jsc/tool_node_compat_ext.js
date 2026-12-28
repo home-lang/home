@@ -18008,7 +18008,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       fsMod.promises.watch = async function* watchAsync(filename, options) {
         const opts = typeof options === 'string' ? { encoding: options } : (options || {});
         const makeWatchAbortErr = (sig) => {
-          const e = new Error('The operation was aborted');
+          const e = new Error('The operation was aborted.');
           e.name = 'AbortError';
           e.code = 'ABORT_ERR';
           if (sig && sig.reason !== undefined) e.cause = sig.reason;

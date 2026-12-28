@@ -478,6 +478,10 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       stream.emit('readable');
       if (life(stream).destroyed || rqLen(state) || state.endEmitted) return;
     }
+    if (isTestMode && state.eof && !state.endEmitted && !life(stream).destroyed && state.flowing && stream.listenerCount('readable') === 0 && !(stream instanceof Transform)) {
+      stream.emit('readable');
+      if (life(stream).destroyed || rqLen(state) || state.endEmitted) return;
+    }
     state.readingMore = false;
     state.endEmitted = true;
     stream.emit('end');

@@ -282,10 +282,38 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     return sign + intPart + (dot === -1 ? '' : '.' + fracPart) + suffix;
   }
 
-  function applyNumericSepToFormat(opts, args) {
+  function formatPercentSObject(v, opts) {
+    if (typeof v === 'function') return String(v);
+    if (typeof v === 'object' && v !== null) {
+      let proto = null;
+      try { proto = Object.getPrototypeOf(v); } catch {}
+      if (proto !== null) {
+        let ts;
+        try { ts = v.toString; } catch { ts = undefined; }
+        if (
+          typeof ts === 'function' &&
+          ts !== Object.prototype.toString &&
+          !(Array.isArray(v) && ts === Array.prototype.toString) &&
+          !(v instanceof Date && ts === Date.prototype.toString) &&
+          !(v instanceof RegExp && ts === RegExp.prototype.toString) &&
+          !(v instanceof Error && ts === Error.prototype.toString) &&
+          !ArrayBuffer.isView(v)
+        ) {
+          try { return String(v); } catch {}
+        }
+      }
+      const sOpts = Object.assign({}, opts || {}, { depth: 0, colors: false });
+      return utilApi.inspect(v, sOpts);
+    }
+    return null;
+  }
+
+  function applyFormatCompat(opts, args) {
     const defSep = utilApi.inspect && utilApi.inspect.defaultOptions ? Boolean(utilApi.inspect.defaultOptions.numericSeparator) : false;
     const useSep = opts && opts.numericSeparator !== undefined ? Boolean(opts.numericSeparator) : defSep;
-    if (!useSep || args.length === 0 || typeof args[0] !== 'string') return { opts, args };
+    if (args.length <= 1 || typeof args[0] !== 'string' || !args[0].includes('%')) {
+      return { opts: useSep ? Object.assign({}, opts, { numericSeparator: true }) : opts, args };
+    }
     const fmt = args[0];
     const nextArgs = args.slice();
     let newFmt = '';
@@ -307,27 +335,34 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         continue;
       }
       if (code === 'd' || code === 'i' || code === 'f') {
-        const v = nextArgs[argIdx];
-        let numStr;
-        if (typeof v === 'bigint') {
-          numStr = code === 'f' ? 'NaN' : addNumSep(v.toString() + 'n');
-        } else if (typeof v === 'symbol') {
-          numStr = 'NaN';
+        if (useSep) {
+          const v = nextArgs[argIdx];
+          let numStr;
+          if (typeof v === 'bigint') {
+            numStr = code === 'f' ? addNumSep(String(Number(v))) : addNumSep(v.toString() + 'n');
+          } else if (typeof v === 'symbol') {
+            numStr = 'NaN';
+          } else {
+            const n = code === 'i' ? parseInt(v, 10) : (code === 'f' ? parseFloat(v) : Number(v));
+            numStr = Object.is(n, -0) ? '-0' : addNumSep(String(n));
+          }
+          nextArgs[argIdx++] = numStr;
+          newFmt += '%s';
         } else {
-          const n = code === 'i' ? parseInt(v, 10) : (code === 'f' ? parseFloat(v) : Number(v));
-          numStr = Object.is(n, -0) ? '-0' : addNumSep(String(n));
+          argIdx++;
+          newFmt += '%' + code;
         }
-        nextArgs[argIdx++] = numStr;
-        newFmt += '%s';
         i++;
         continue;
       }
       if (code === 's') {
         const v = nextArgs[argIdx];
-        if (typeof v === 'number') {
+        if (useSep && typeof v === 'number') {
           nextArgs[argIdx++] = Object.is(v, -0) ? '-0' : addNumSep(String(v));
-        } else if (typeof v === 'bigint') {
+        } else if (useSep && typeof v === 'bigint') {
           nextArgs[argIdx++] = addNumSep(v.toString() + 'n');
+        } else if (typeof v === 'function' || (typeof v === 'object' && v !== null)) {
+          nextArgs[argIdx++] = formatPercentSObject(v, opts);
         } else {
           argIdx++;
         }
@@ -344,7 +379,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       newFmt += '%';
     }
     nextArgs[0] = newFmt;
-    return { opts: Object.assign({}, opts, { numericSeparator: true }), args: nextArgs };
+    return { opts: useSep ? Object.assign({}, opts, { numericSeparator: true }) : opts, args: nextArgs };
   }
 
   function formatWithOptions(inspectOptions, ...args) {
@@ -352,7 +387,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (typeof inspectOptions !== 'object' || inspectOptions === null) {
         return inspectMod.formatUtilWithOptions(inspectOptions, ...args);
       }
-      const adj = applyNumericSepToFormat(inspectOptions, args);
+      const adj = applyFormatCompat(inspectOptions, args);
       return inspectMod.formatUtilWithOptions(adj.opts, ...adj.args);
     }
     return args.map(String).join(' ');
@@ -361,8 +396,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   function format(...args) {
     if (inspectMod) {
       const defSep = utilApi.inspect && utilApi.inspect.defaultOptions ? Boolean(utilApi.inspect.defaultOptions.numericSeparator) : false;
-      if (defSep) {
-        const adj = applyNumericSepToFormat({ numericSeparator: true }, args);
+      if (defSep || (args.length > 1 && typeof args[0] === 'string' && args[0].includes('%'))) {
+        const adj = applyFormatCompat(defSep ? { numericSeparator: true } : {}, args);
         return inspectMod.formatUtilWithOptions(adj.opts, ...adj.args);
       }
       return inspectMod.formatUtil(...args);
@@ -2183,7 +2218,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     }
     get hasSubscribers() { return this[kDcSubscribers].length > 0 || this[kDcStores].size > 0; }
     subscribe(onMessage) {
-      if (typeof onMessage !== 'function') argError('ERR_INVALID_ARG_TYPE', 'subscriber must be a function');
+      if (typeof onMessage !== 'function') argError('ERR_INVALID_ARG_TYPE', 'The "subscription" argument must be of type function.');
       this[kDcSubscribers].push(onMessage);
       syncChannelActive(this);
     }
