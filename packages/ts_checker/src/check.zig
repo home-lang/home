@@ -122170,11 +122170,16 @@ pub const Checker = struct {
             defer call_params.deinit(self.gpa);
             try call_params.append(self.gpa, this_arg_t);
             try call_params.appendSlice(self.gpa, params);
-            return try self.interner.internSignature(
+            const call_sig = try self.interner.internSignature(
                 call_params.items,
                 if (is_construct) types.Primitive.void_t else ret,
                 false,
             );
+            // Arity lives beside a signature: carry over the optional and
+            // rest parameters behind the added `thisArg`.
+            if (params.len != 0 and self.rest_signatures.contains(sig)) try self.rest_signatures.put(self.gpa, call_sig, {});
+            try self.signature_min_args.put(self.gpa, call_sig, self.signatureMinRequiredArgs(sig, params) + 1);
+            return call_sig;
         }
 
         if (std.mem.eql(u8, name_str, "bind")) {
@@ -122189,20 +122194,42 @@ pub const Checker = struct {
             var i: usize = 0;
             while (i < params.len) : (i += 1) try omittable.append(self.gpa, true);
             try self.recordSignatureMinArgs(bind_sig, omittable.items);
+            if (params.len != 0 and self.rest_signatures.contains(sig)) try self.rest_signatures.put(self.gpa, bind_sig, {});
             return bind_sig;
         }
 
         var apply_params: [2]TypeId = undefined;
         apply_params[0] = this_arg_t;
-        apply_params[1] = if (self.rest_signatures.contains(sig) and params.len == 1)
-            params[0]
-        else
-            try self.internTupleFromTypes(params, false);
-        return try self.interner.internSignature(
+        apply_params[1] = try self.signatureParametersTuple(sig);
+        const apply_sig = try self.interner.internSignature(
             &apply_params,
             if (is_construct) types.Primitive.void_t else ret,
             false,
         );
+        // `apply(thisArg)` alone is allowed when no argument is required.
+        const omittable = self.signatureMinRequiredArgs(sig, params) == 0;
+        try self.signature_min_args.put(self.gpa, apply_sig, if (omittable) 1 else 2);
+        return apply_sig;
+    }
+
+    /// `Parameters<F>` of one signature, keeping its optional and rest
+    /// elements.
+    fn signatureParametersTuple(self: *Checker, sig: TypeId) CheckError!TypeId {
+        const params = try self.gpa.dupe(TypeId, self.interner.signatureParams(sig));
+        defer self.gpa.free(params);
+        const min_required = self.signatureMinRequiredArgs(sig, params);
+        if (self.rest_signatures.contains(sig) and params.len != 0) {
+            const rest_t = params[params.len - 1];
+            if (params.len == 1) return rest_t;
+            const rest_element = self.interner.objectNumberIndex(rest_t);
+            if (self.fixedTupleLength(rest_t) == null and rest_element != types.Primitive.none) {
+                return self.internTupleFromTypesWithTrailingRest(params[0 .. params.len - 1], min_required, rest_element);
+            }
+        }
+        var logical: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer logical.deinit(self.gpa);
+        const logical_min = try self.appendLogicalSignatureInferenceParams(sig, params, &logical);
+        return self.internTupleFromTypesWithMinRequired(logical.items, logical_min, false);
     }
 
     fn signaturePrototypeThisArgumentType(self: *Checker, sig: TypeId, raw_this_t: TypeId) TypeId {
@@ -122237,15 +122264,15 @@ pub const Checker = struct {
             try self.checkExpression(m.object);
         const sig = self.nonConstructCallSignatureOfType(receiver_t) orelse
             self.constructSignatureOfType(receiver_t) orelse return;
-        const params = self.interner.signatureParams(sig);
-        const expected_args_t = if (self.rest_signatures.contains(sig) and params.len == 1)
-            params[0]
-        else
-            try self.internTupleFromTypes(params, false);
+        const expected_args_t = try self.signatureParametersTuple(sig);
         if (self.hir.kindOf(args[1]) == .array_literal) {
             if (try self.arrayLiteralAssignableToTupleTarget(args[1], expected_args_t, false)) return;
             const source_len = try self.fixedArrayLiteralTupleLength(args[1]);
             const target_len = self.fixedTupleLength(expected_args_t);
+            const first_name = self.string_interner.intern("0") catch return error.OutOfMemory;
+            // A plain array (`...args: T[]`) is elaborated per element too.
+            if (self.interner.objectMember(expected_args_t, first_name) == null and
+                self.interner.objectNumberIndex(expected_args_t) != types.Primitive.none) return;
             if (source_len != null and target_len != null and source_len.? == target_len.?) {
                 // Same-width literals are elaborated by the ordinary argument
                 // checker, which anchors TS2322 on the mismatching element.
@@ -324980,4 +325007,23 @@ test "checker: a class from a later block of the same namespace is a type" {
     try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.cannot_find_name));
     try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.type_not_assignable));
     try T.expectEqual(@as(usize, 1), s.checker.diagnostics.items.len);
+}
+
+test "checker: call and apply keep optional and rest parameters" {
+    const source =
+        \\declare function rest(...a: string[]): number;
+        \\declare function mixed(a: number, b?: string, ...c: boolean[]): string;
+        \\rest.call(null, "a", "b").toFixed(); rest.call(null); rest.apply(null); rest.apply(null, ["a", "b"]);
+        \\mixed.call(null, 1).length; mixed.call(null, 1, "a", true, false); mixed.apply(null, [1]); mixed.apply(null, [1, "a", true]);
+        \\rest.call(null, 1);
+        \\mixed.call(null, 1, "a", 1);
+        \\rest.apply(null, [1]);
+    ;
+    const s = try newSetup(source);
+    defer destroySetup(s);
+    s.checker.strict_flags.strict_bind_call_apply = true;
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 2), checkerCountCode(s, TsCodes.argument_type_mismatch));
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.type_not_assignable));
+    try T.expectEqual(@as(usize, 3), s.checker.diagnostics.items.len);
 }
