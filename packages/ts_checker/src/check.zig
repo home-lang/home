@@ -6539,6 +6539,9 @@ pub const Checker = struct {
     /// mapping over a primitive is the primitive and Home's mapped evaluation
     /// relied on that form to produce it (#995).
     keyof_apparent_suppressed: u32 = 0,
+    /// Nested predicate inferences, bounded because a guard may call the
+    /// function whose predicate is being inferred.
+    inferred_predicate_depth: u8 = 0,
     generic_expansion_active: std.AutoHashMapUnmanaged(TypeId, void) = .empty,
     local_alias_definitions: std.AutoHashMapUnmanaged(NodeId, LocalAliasDefinition) = .empty,
     generic_container_aliases_active: std.AutoHashMapUnmanaged(NodeId, void) = .empty,
@@ -24952,19 +24955,8 @@ pub const Checker = struct {
 
     /// TS 5.5 ÃÂ¢ÃÂÃÂ inferred type predicates.
     ///
-    /// When a function returns a boolean derived from a known
-    /// type-narrowing operation on one of its parameters, infer an
-    /// `arg is T` predicate so call sites narrow as if the predicate
-    /// had been declared explicitly. v0 covers:
-    ///   - `typeof x === "string" | "number" | "boolean"`
-    ///   - `x !== null` / `x !== undefined`
-    ///   - `x !== null && x !== undefined`
-    ///   - `x instanceof Foo` (when Foo is a known class)
-    ///
-    /// The expression must reference a parameter of `fn_node` by
-    /// name; otherwise we bail out. Records the predicate in
-    /// `fn_predicates` keyed by the function's declared name so the
-    /// existing call-site narrowing path picks it up unchanged.
+    /// Records the predicate in `fn_predicates` keyed by the function's
+    /// declared name so the existing call-site narrowing path picks it up.
     fn tryInferTypePredicate(
         self: *Checker,
         fn_node: NodeId,
@@ -24975,7 +24967,7 @@ pub const Checker = struct {
         if (self.hir.kindOf(f.name) != .identifier) return;
         const params = hir_mod.fnParams(self.hir, fn_node);
         if (params.len == 0) return;
-        const inferred = self.recognizePredicateExpr(body_expr, params) orelse return;
+        const inferred = (try self.predicateFromReturnedExpression(fn_node, body_expr)) orelse return;
         const fn_name = hir_mod.identifierOf(self.hir, f.name).name;
         // Don't clobber an explicit predicate (handled in
         // `checkFnSignatureOnly`).
@@ -24983,105 +24975,130 @@ pub const Checker = struct {
         try self.fn_predicates.put(self.gpa, fn_name, inferred);
     }
 
-    /// Match `expr` against the small set of narrowing patterns in
-    /// `tryInferTypePredicate` and return the implied predicate.
-    /// Returns null when no pattern matches.
-    fn recognizePredicateExpr(
-        self: *Checker,
-        expr: NodeId,
-        params: []const NodeId,
-    ) ?FnPredicate {
-        const k = self.hir.kindOf(expr);
-        // `x !== null && x !== undefined` ÃÂ¢ÃÂÃÂ x is non-nullish.
-        if (k == .logical_op) {
-            const lp = hir_mod.logicalOf(self.hir, expr);
-            if (lp.op == .@"and") {
-                const left = self.recognizePredicateExpr(lp.lhs, params) orelse return null;
-                const right = self.recognizePredicateExpr(lp.rhs, params) orelse return null;
-                if (left.param_index != right.param_index) return null;
-                const param_t = self.hir.typeOf(params[left.param_index]);
-                const sub1 = self.subtractType(param_t, types.Primitive.null_t) catch param_t;
-                const sub2 = self.subtractType(sub1, types.Primitive.undefined_t) catch sub1;
-                return .{ .param_index = left.param_index, .target_type = sub2, .is_asserts = false };
-            }
+    /// The predicate an unannotated function implies through its only return
+    /// value, as in tsgo's `getTypePredicateFromBody`.
+    fn inferredPredicateForFnNode(self: *Checker, fn_node: NodeId) CheckError!?FnPredicate {
+        switch (self.hir.kindOf(fn_node)) {
+            .fn_decl, .fn_expr, .arrow_fn => {},
+            else => return null,
         }
-        if (k != .binary_op) return null;
-        const b = hir_mod.binopOf(self.hir, expr);
+        const f = hir_mod.fnDeclOf(self.hir, fn_node);
+        if (f.body == hir_mod.none_node_id or f.return_type != hir_mod.none_node_id) return null;
+        if (f.flags.is_async or f.flags.is_generator or f.flags.is_getter or f.flags.is_setter) return null;
+        if (self.hir.kindOf(f.body) != .block_stmt) return self.predicateFromReturnedExpression(fn_node, f.body);
+        const statements = hir_mod.blockStmts(self.hir, f.body);
+        if (statements.len != 1 or self.hir.kindOf(statements[0]) != .return_stmt) return null;
+        const returned = hir_mod.returnOf(self.hir, statements[0]).value;
+        if (returned == hir_mod.none_node_id) return null;
+        return self.predicateFromReturnedExpression(fn_node, returned);
+    }
 
-        // `x instanceof Foo` ÃÂ¢ÃÂÃÂ narrow `x` to the class instance type.
-        if (b.op == .instanceof and self.hir.kindOf(b.lhs) == .identifier) {
-            const idx = self.paramIndexOfIdentifier(b.lhs, params) orelse return null;
-            var narrowed: TypeId = types.Primitive.object_t;
-            if (self.hir.kindOf(b.rhs) == .identifier) {
-                const rhs_id = hir_mod.identifierOf(self.hir, b.rhs);
-                if (self.class_instance_types.get(rhs_id.name)) |inst| narrowed = inst;
-            }
-            return .{ .param_index = idx, .target_type = narrowed, .is_asserts = false };
-        }
-
-        if (b.op != .eq_strict and b.op != .neq_strict) return null;
-
-        // `typeof x === "string" | "number" | "boolean"`.
-        if (b.op == .eq_strict and
-            self.hir.kindOf(b.lhs) == .unary_op and
-            self.hir.kindOf(b.rhs) == .literal_string)
-        {
-            const u = hir_mod.unaryOf(self.hir, b.lhs);
-            if (u.op == .typeof and self.hir.kindOf(u.operand) == .identifier) {
-                const idx = self.paramIndexOfIdentifier(u.operand, params) orelse return null;
-                const lit = hir_mod.literalStringOf(self.hir, b.rhs);
-                const lit_str = self.string_interner.get(lit.value);
-                const narrowed = typeOfTypeofString(lit_str) orelse return null;
-                if (narrowed != types.Primitive.string_t and
-                    narrowed != types.Primitive.number_t and
-                    narrowed != types.Primitive.boolean_t) return null;
-                return .{ .param_index = idx, .target_type = narrowed, .is_asserts = false };
-            }
-        }
-
-        // `x !== null` / `x !== undefined`.
-        if (b.op == .neq_strict and self.hir.kindOf(b.lhs) == .identifier) {
-            const idx = self.paramIndexOfIdentifier(b.lhs, params) orelse return null;
-            const param_t = self.hir.typeOf(params[idx]);
-            if (self.hir.kindOf(b.rhs) == .literal_null) {
-                const sub = self.subtractType(param_t, types.Primitive.null_t) catch param_t;
-                return .{ .param_index = idx, .target_type = sub, .is_asserts = false };
-            }
-            if (self.hir.kindOf(b.rhs) == .literal_undefined) {
-                const sub = self.subtractType(param_t, types.Primitive.undefined_t) catch param_t;
-                return .{ .param_index = idx, .target_type = sub, .is_asserts = false };
-            }
-            if (self.hir.kindOf(b.rhs) == .identifier) {
-                const rhs_id = hir_mod.identifierOf(self.hir, b.rhs);
-                const rhs_name = self.string_interner.get(rhs_id.name);
-                if (std.mem.eql(u8, rhs_name, "undefined")) {
-                    const sub = self.subtractType(param_t, types.Primitive.undefined_t) catch param_t;
-                    return .{ .param_index = idx, .target_type = sub, .is_asserts = false };
-                }
-            }
+    /// `x is T` means that `x` is a `T` if and only if the function returns
+    /// true: `expr` must narrow the parameter to `T`, and a false result must
+    /// leave nothing of `T`.
+    fn predicateFromReturnedExpression(self: *Checker, fn_node: NodeId, expr: NodeId) CheckError!?FnPredicate {
+        if (self.hir.typeOf(expr) != types.Primitive.boolean_t) return null;
+        // A guard can call a function whose own predicate is inferred.
+        if (self.inferred_predicate_depth >= 4) return null;
+        self.inferred_predicate_depth += 1;
+        defer self.inferred_predicate_depth -= 1;
+        var assigned: std.AutoHashMapUnmanaged(hir_mod.StringId, void) = .empty;
+        defer assigned.deinit(self.gpa);
+        try self.collectConditionalAssignedIdentifiers(expr, expr, &assigned);
+        const params = hir_mod.fnParams(self.hir, fn_node);
+        for (params, 0..) |param, index| {
+            if (self.hir.kindOf(param) != .parameter or self.isThisParameter(param)) continue;
+            const parameter = hir_mod.parameterOf(self.hir, param);
+            if (parameter.flags.is_rest or parameter.name == hir_mod.none_node_id or
+                self.hir.kindOf(parameter.name) != .identifier) continue;
+            const name = hir_mod.identifierOf(self.hir, parameter.name).name;
+            const declared_t = self.hir.typeOf(param);
+            if (declared_t == types.Primitive.none or declared_t == types.Primitive.boolean_t or
+                assigned.contains(name) or !self.flowNodeMentionsIdentifier(expr, name)) continue;
+            const true_t = try self.guardedParameterType(expr, name, declared_t, true);
+            if (true_t == declared_t or true_t == types.Primitive.never) continue;
+            if (!try self.falseGuardExcludes(expr, name, declared_t, true_t)) continue;
+            return .{
+                .param_index = self.normalizedPredicateParamIndex(params, @intCast(index)),
+                .target_type = true_t,
+                .is_asserts = false,
+            };
         }
         return null;
     }
 
-    /// Return the index of the parameter in `params` whose name
-    /// matches the `identifier` node `id_node`. Returns null when
-    /// `id_node` isn't an identifier or doesn't match any parameter.
-    fn paramIndexOfIdentifier(
+    /// Whether nothing of `true_t` is left when `expr` is false.
+    fn falseGuardExcludes(
         self: *Checker,
-        id_node: NodeId,
-        params: []const NodeId,
-    ) ?u16 {
-        if (self.hir.kindOf(id_node) != .identifier) return null;
-        const id = hir_mod.identifierOf(self.hir, id_node);
-        for (params, 0..) |p, i| {
-            if (self.hir.kindOf(p) != .parameter) continue;
-            const pp = hir_mod.parameterOf(self.hir, p);
-            if (pp.name == hir_mod.none_node_id) continue;
-            if (self.hir.kindOf(pp.name) != .identifier) continue;
-            const pname = hir_mod.identifierOf(self.hir, pp.name);
-            if (pname.name == id.name) return @intCast(i);
+        expr: NodeId,
+        name: hir_mod.StringId,
+        declared_t: TypeId,
+        true_t: TypeId,
+    ) CheckError!bool {
+        const false_t = try self.guardedParameterType(expr, name, true_t, false);
+        if (false_t == types.Primitive.never) return true;
+        // A guard that cannot fail leaves a single constituent as it is, or
+        // reads it as the value it is compared with. Read its outcome from the
+        // declared union instead.
+        if (declared_t >= self.interner.pool.typeCount() or
+            !self.interner.pool.flagsOf(declared_t).is_union) return false;
+        const rest_t = try self.guardedParameterType(expr, name, declared_t, false);
+        if (rest_t == declared_t) return false;
+        const true_members = if (true_t < self.interner.pool.typeCount() and self.interner.pool.flagsOf(true_t).is_union)
+            self.interner.unionMembers(true_t)
+        else
+            &[_]TypeId{true_t};
+        const declared_members = self.interner.unionMembers(declared_t);
+        const rest_members = if (rest_t < self.interner.pool.typeCount() and self.interner.pool.flagsOf(rest_t).is_union)
+            self.interner.unionMembers(rest_t)
+        else
+            &[_]TypeId{rest_t};
+        for (true_members) |member| {
+            if (std.mem.indexOfScalar(TypeId, declared_members, member) == null) return false;
+            if (std.mem.indexOfScalar(TypeId, rest_members, member) != null) return false;
         }
-        return null;
+        return true;
+    }
+
+    /// The type of parameter `name`, starting from `t`, once `expr` has
+    /// evaluated to `when_true`.
+    fn guardedParameterType(
+        self: *Checker,
+        expr: NodeId,
+        name: hir_mod.StringId,
+        t: TypeId,
+        when_true: bool,
+    ) CheckError!TypeId {
+        if (t == types.Primitive.never or !self.flowNodeMentionsIdentifier(expr, name)) return t;
+        switch (self.hir.kindOf(expr)) {
+            // `!!v` can fail for the empty string or zero, so a string stays
+            // possible on the false side.
+            .identifier => if (!when_true) return self.flowFalsyType(t),
+            .unary_op => {
+                const unary = hir_mod.unaryOf(self.hir, expr);
+                if (unary.op == .not) return self.guardedParameterType(unary.operand, name, t, !when_true);
+            },
+            .logical_op => {
+                const logical = hir_mod.logicalOf(self.hir, expr);
+                if (logical.op == .@"and" or logical.op == .@"or") {
+                    // The operand value that lets the right side run.
+                    const continues = logical.op == .@"and";
+                    const reached_t = try self.guardedParameterType(logical.lhs, name, t, continues);
+                    const both_t = try self.guardedParameterType(logical.rhs, name, reached_t, when_true);
+                    if (when_true == continues) return both_t;
+                    const short_t = try self.guardedParameterType(logical.lhs, name, t, !continues);
+                    if (short_t == types.Primitive.never or short_t == both_t) return both_t;
+                    if (both_t == types.Primitive.never) return short_t;
+                    return self.interner.internUnion(&.{ short_t, both_t }) catch return error.OutOfMemory;
+                }
+            },
+            else => {},
+        }
+        try self.pushNarrowScope();
+        defer self.popNarrowScope();
+        try self.recordNarrow(name, t);
+        try self.applyTypeGuard(expr, when_true);
+        return self.lookupNarrow(name) orelse t;
     }
 
     /// `noUnusedLocals` (TS6133 / TS6196 / TS6198): walk a function body's
@@ -108211,6 +108228,7 @@ pub const Checker = struct {
                 // only an unannotated expression may inherit a contextual
                 // predicate from its checked signature.
                 if (try self.predicateForFnNode(node)) |predicate| return predicate;
+                if (try self.inferredPredicateForFnNode(node)) |predicate| return predicate;
                 // A contextually typed function expression inherits the
                 // target's predicate. `const assert: Assert = value => {}`
                 // is the canonical assertion-function form, and the
@@ -108239,6 +108257,7 @@ pub const Checker = struct {
                             const initializer = hir_mod.varDeclOf(self.hir, decl).init;
                             if (initializer != hir_mod.none_node_id) {
                                 if (try self.predicateForFnNode(initializer)) |predicate| return predicate;
+                                if (try self.inferredPredicateForFnNode(initializer)) |predicate| return predicate;
                             }
                         }
                     }
@@ -132313,6 +132332,7 @@ pub const Checker = struct {
                                 } else if (try self.signatureDefinitelyRejectsLiteralArguments(sig, args, arg_types.items)) {
                                     continue;
                                 }
+                                try self.contextualizeGuardArguments(sig, args, arg_types.items);
                                 const effective_sig = if (overload_type_arg_nodes.len > 0) blk_eff: {
                                     var used_explicit_type_args = false;
                                     const inst = try self.instantiateSignatureWithExplicitTypeArgsUnchecked(node, sig, overload_type_arg_nodes, &used_explicit_type_args);
@@ -147325,7 +147345,8 @@ pub const Checker = struct {
             // Applicability needs the same apparent members as the final
             // argument relation. Array prototype members are not stored in
             // the compact element/length surface passed to the raw engine.
-            const ok = self.checkerAssignableTo(arg_t, param_t) catch false;
+            const ok = (self.checkerAssignableTo(arg_t, param_t) catch false) or
+                try self.inferredGuardAssignableToParam(arg, arg_t, param_t);
             if (!ok) return false;
         }
         if (is_variadic) {
@@ -149322,6 +149343,47 @@ pub const Checker = struct {
             (try self.simpleDiagnosticTypeName(t));
     }
 
+    /// Whether a callback without a written predicate satisfies a guard
+    /// parameter through the predicate its body implies.
+    fn inferredGuardAssignableToParam(self: *Checker, arg: NodeId, arg_t: TypeId, param_t: TypeId) CheckError!bool {
+        if (!self.isContextualFunctionExpressionLike(arg) or !self.interner.isSignature(param_t) or
+            !self.signature_predicates.contains(param_t)) return false;
+        if ((try self.inferredPredicateForFnNode(arg)) == null) return false;
+        return self.functionExpressionAssignableToSignatureTarget(arg, arg_t, param_t);
+    }
+
+    /// `filter(v => v !== null)` against `(v: T) => v is S` infers S from the
+    /// arrow's body, which needs the type of `v` first.
+    fn contextualizeGuardArguments(
+        self: *Checker,
+        sig: TypeId,
+        args: []const NodeId,
+        arg_types: []const TypeId,
+    ) CheckError!void {
+        const count = @min(args.len, @min(arg_types.len, self.interner.signatureParams(sig).len));
+        for (args[0..count], 0..) |arg, i| {
+            if (!self.functionExpressionHasContextSensitiveParameters(arg)) continue;
+            const param_t = self.interner.signatureParams(sig)[i];
+            if (!self.interner.isSignature(param_t)) continue;
+            if (self.signature_param_predicates.get(.{ .signature = sig, .param_index = @intCast(i) }) == null and
+                !self.signature_predicates.contains(param_t)) continue;
+            if ((try self.predicateForFnNode(arg)) != null) continue;
+            var subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+            defer subs.deinit(self.gpa);
+            try self.inferCallSubstitutions(sig, args[0..i], arg_types[0..i], &subs);
+            const contextual_t = self.substituteType(param_t, &subs) catch param_t;
+            if (!self.interner.isSignature(contextual_t) or self.signatureParametersContainFreeType(contextual_t)) continue;
+            const params = try self.gpa.dupe(TypeId, self.interner.signatureParams(contextual_t));
+            defer self.gpa.free(params);
+            const target_t = self.interner.internSignature(params, types.Primitive.unknown, false) catch return error.OutOfMemory;
+            const diagnostic_start = self.diagnostics.items.len;
+            var evidence: TypeId = types.Primitive.none;
+            try self.checkFunctionWithContextualSignatureMode(arg, target_t, false, &evidence);
+            // The selected overload checks the callback again and reports then.
+            self.diagnostics.shrinkRetainingCapacity(diagnostic_start);
+        }
+    }
+
     fn resolveOverloadedObjectCall(
         self: *Checker,
         call_node: NodeId,
@@ -149442,6 +149504,7 @@ pub const Checker = struct {
         var selected_raw_sig: TypeId = types.Primitive.none;
         for (sigs.items) |sig| {
             if (try self.signatureDefinitelyRejectsLiteralArguments(sig, args, arg_types)) continue;
+            try self.contextualizeGuardArguments(sig, args, arg_types);
             const effective_sig = (try self.instantiateSignatureFromArgsIfConstraintsSatisfied(sig, args, arg_types)) orelse continue;
             if (!try self.signatureAccepts(call_node, effective_sig, args, arg_types)) continue;
             if (preserve_intersection_order or preserve_interface_order) {
@@ -153893,7 +153956,7 @@ pub const Checker = struct {
             }
         }
         if (arg_target == null and self.isContextualFunctionExpressionLike(arg_node)) {
-            if (try self.predicateForFnNode(arg_node)) |arg_pred| {
+            if ((try self.predicateForFnNode(arg_node)) orelse try self.inferredPredicateForFnNode(arg_node)) |arg_pred| {
                 arg_target = arg_pred.target_type;
             }
         }
@@ -203425,6 +203488,22 @@ pub const Checker = struct {
             }
             return true;
         }
+        // A callback's own predicate, written or inferred, is not part of its
+        // signature type, so compare it here.
+        if (self.signature_predicates.get(target_t)) |target_pred| {
+            if (!self.containsFreeTypeParameter(target_pred.target_type)) {
+                const source_pred = (try self.predicateForFnNode(arg_node)) orelse
+                    try self.inferredPredicateForFnNode(arg_node);
+                if (source_pred != null) {
+                    if (!try self.signaturePredicateAnnotationsAssignable(source_pred, target_pred)) return false;
+                    if (!self.rest_signatures.contains(target_t) and
+                        self.functionExpressionRequiredValueParamCount(arg_node) > self.interner.signatureParams(target_t).len) return false;
+                    // Unannotated parameters take their types from the target.
+                    return self.functionExpressionHasContextSensitiveParameters(arg_node) or
+                        try self.functionExpressionParametersAssignableToTarget(source_t, target_t);
+                }
+            }
+        }
         var relation_source_t = source_t;
         if (!self.containsFreeTypeParameter(target_t) and
             self.containsFreeTypeParameter(source_t) and
@@ -207916,7 +207995,7 @@ pub const Checker = struct {
             }
         }
         if (try self.functionExpressionContextualPredicate(fn_node)) |target_pred| {
-            const source_pred = try self.predicateForFnNode(fn_node);
+            const source_pred = (try self.predicateForFnNode(fn_node)) orelse try self.inferredPredicateForFnNode(fn_node);
             if (!try self.signaturePredicateAnnotationsAssignable(source_pred, target_pred)) {
                 return .{ .return_mismatch = target_t };
             }
@@ -325779,6 +325858,24 @@ test "checker: library calls accept null, Date and typed parts" {
     try expectOnlyDiagnosticOnLine(s, 8);
 }
 
+test "checker: a returned guard infers a type predicate" {
+    const s = try newSetup(
+        \\interface List<T> { filter<S extends T>(f: (v: T) => v is S): S[]; filter(f: (v: T) => unknown): T[]; }
+        \\type A = { kind: "a"; a: number }; type B = { kind: "b" };
+        \\declare const values: List<string | null>; declare const shapes: List<A | B>; declare const mixed: List<string | number>;
+        \\const present: string[] = values.filter(v => v !== null);
+        \\const as: A[] = shapes.filter(s => s.kind === "a");
+        \\const strings: string[] = mixed.filter(v => typeof v === "string");
+        \\const isA = (s: A | B) => s.kind === "a";
+        \\function read(s: A | B) { if (isA(s)) return s.a; return 0; }
+        \\const truthy: string[] = values.filter(v => !!v);
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try expectOnlyDiagnosticOnLine(s, 9);
+}
+
 test "checker: string enum members fit their enum and string, plain strings do not" {
     const s = try newSetup(
         \\enum St { X = "x", Y = "y" } enum Mix { A = 1, B = "b" } const enum Ce { Z = "z" } const inlined: Ce = Ce.Z;
@@ -325822,6 +325919,21 @@ test "checker: an object literal keyed by enum members has those properties" {
     s.checker.setStrictFlags(.{ .strict_null_checks = true });
     try s.checker.checkSourceFile(s.root);
     try expectOnlyDiagnosticOnLine(s, 5);
+}
+
+test "checker: an inline guard selects the predicate overload" {
+    const s = try newSetup(
+        \\declare function pick<T, S extends T>(v: T[], f: (v: T) => v is S): S[]; declare function pick<T>(v: T[], f: (v: T) => unknown): T[];
+        \\interface One<T> { only<S extends T>(f: (v: T) => v is S): S; }
+        \\declare const v: (string | null)[]; declare const one: One<string | null>;
+        \\const a: string[] = pick(v, x => x !== null); const b: string[] = pick(v, (x): x is string => x !== null);
+        \\const c: string = one.only(x => x !== null); const d: string = one.only((x): x is string => x !== null);
+        \\const e: string[] = pick(v, x => !!x);
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try expectOnlyDiagnosticOnLine(s, 6);
 }
 
 test "checker: Intl formatters are typed as values and as types" {
