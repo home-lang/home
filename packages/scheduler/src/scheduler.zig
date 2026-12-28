@@ -15,7 +15,7 @@ pub const CronExpr = struct {
         any: void,
         value: u8,
         range: struct { start: u8, end: u8 },
-        step: struct { base: u8, step: u8 },
+        step: struct { base: u8, end: ?u8 = null, step: u8 },
         list: []const u8,
     };
 
@@ -59,13 +59,14 @@ pub const CronExpr = struct {
             if (step_val == 0) return error.InvalidCronExpression;
 
             if (std.mem.eql(u8, base_part, "*")) {
-                return .{ .step = .{ .base = 0, .step = step_val } };
+                return .{ .step = .{ .base = 0, .end = null, .step = step_val } };
             } else if (std.mem.indexOfScalar(u8, base_part, '-')) |dash_pos| {
                 const start = try std.fmt.parseInt(u8, base_part[0..dash_pos], 10);
-                return .{ .step = .{ .base = start, .step = step_val } };
+                const end = try std.fmt.parseInt(u8, base_part[dash_pos + 1 ..], 10);
+                return .{ .step = .{ .base = start, .end = end, .step = step_val } };
             } else {
                 const base = try std.fmt.parseInt(u8, base_part, 10);
-                return .{ .step = .{ .base = base, .step = step_val } };
+                return .{ .step = .{ .base = base, .end = null, .step = step_val } };
             }
         }
 
@@ -95,7 +96,9 @@ pub const CronExpr = struct {
             .any => true,
             .value => |v| v == value,
             .range => |r| value >= r.start and value <= r.end,
-            .step => |s| (value >= s.base) and (@mod(value - s.base, s.step) == 0),
+            .step => |s| (value >= s.base) and
+                (s.end == null or value <= s.end.?) and
+                (@mod(value - s.base, s.step) == 0),
             .list => |l| std.mem.indexOfScalar(u8, l, value) != null,
         };
     }
@@ -148,57 +151,31 @@ pub const DateTime = struct {
     }
 
     pub fn fromTimestamp(timestamp: i64) DateTime {
-        // Convert Unix timestamp to DateTime components
-        var remaining = timestamp;
+        // Howard Hinnant's O(1) civil_from_days: exact for all Gregorian dates (including pre-1970).
+        const second: u8 = @intCast(@mod(timestamp, 60));
+        const total_minutes = @divFloor(timestamp, 60);
+        const minute: u8 = @intCast(@mod(total_minutes, 60));
+        const total_hours = @divFloor(total_minutes, 60);
+        const hour: u8 = @intCast(@mod(total_hours, 24));
+        const z: i64 = @divFloor(total_hours, 24) + 719468;
 
-        // Calculate seconds, minutes, hours
-        // Use @divFloor/@mod so negative timestamps (pre-epoch) wrap correctly.
-        const second: u8 = @intCast(@mod(remaining, 60));
-        remaining = @divFloor(remaining, 60);
-        const minute: u8 = @intCast(@mod(remaining, 60));
-        remaining = @divFloor(remaining, 60);
-        const hour: u8 = @intCast(@mod(remaining, 24));
-        remaining = @divFloor(remaining, 24);
+        const weekday: u8 = @intCast(@mod(@divFloor(total_hours, 24) + 4, 7));
 
-        // Days since epoch (Jan 1, 1970)
-        var days = remaining;
-
-        // Calculate weekday (Jan 1, 1970 was Thursday = 4)
-        const weekday: u8 = @intCast(@mod(days + 4, 7));
-
-        // Calculate year (handles both post-1970 and pre-1970 timestamps without underflow)
-        var year: u16 = 1970;
-        while (days < 0 and year > 0) {
-            year -= 1;
-            days += if (isLeapYear(year)) 366 else 365;
-        }
-        if (days < 0) days = 0;
-        while (true) {
-            const days_in_year: i64 = if (isLeapYear(year)) 366 else 365;
-            if (days < days_in_year) break;
-            days -= days_in_year;
-            year += 1;
-        }
-
-        // Calculate month and day
-        const days_in_months = if (isLeapYear(year))
-            [_]u8{ 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 }
-        else
-            [_]u8{ 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
-
-        var month: u8 = 1;
-        for (days_in_months) |dim| {
-            if (days < dim) break;
-            days -= dim;
-            if (month < 12) month += 1;
-        }
-
-        const day: u8 = @intCast(days + 1);
+        const era: i64 = @divFloor(z, 146097);
+        const doe: u64 = @intCast(z - era * 146097); // [0, 146096]
+        const yoe: u64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365; // [0, 399]
+        const y_raw: i64 = @as(i64, @intCast(yoe)) + era * 400;
+        const doy: u64 = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+        const mp: u64 = (5 * doy + 2) / 153; // [0, 11]
+        const d: u8 = @intCast(doy - (153 * mp + 2) / 5 + 1); // [1, 31]
+        const m: u8 = @intCast(if (mp < 10) mp + 3 else mp - 9); // [1, 12]
+        const year_i64: i64 = y_raw + @as(i64, if (m <= 2) 1 else 0);
+        const year: u16 = if (year_i64 < 0) 0 else @intCast(@min(year_i64, std.math.maxInt(u16)));
 
         return .{
             .year = year,
-            .month = month,
-            .day = day,
+            .month = m,
+            .day = d,
             .hour = hour,
             .minute = minute,
             .second = second,
@@ -207,29 +184,17 @@ pub const DateTime = struct {
     }
 
     pub fn toTimestamp(self: DateTime) i64 {
-        var days: i64 = 0;
+        // Howard Hinnant's O(1) days_from_civil: handles pre-1970 and guards out-of-range fields.
+        const m_clamped: i64 = std.math.clamp(@as(i64, self.month), 1, 12);
+        const d_clamped: i64 = std.math.clamp(@as(i64, self.day), 1, 31);
+        const y: i64 = @as(i64, self.year) - @as(i64, if (m_clamped <= 2) 1 else 0);
+        const era: i64 = @divFloor(y, 400);
+        const yoe: u64 = @intCast(y - era * 400); // [0, 399]
+        const mp: u64 = @intCast(if (m_clamped > 2) m_clamped - 3 else m_clamped + 9); // [0, 11]
+        const doy: u64 = (153 * mp + 2) / 5 + @as(u64, @intCast(d_clamped)) - 1; // [0, 365]
+        const doe: u64 = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+        const days: i64 = era * 146097 + @as(i64, @intCast(doe)) - 719468;
 
-        // Add days for years since 1970
-        var y: u16 = 1970;
-        while (y < self.year) : (y += 1) {
-            days += if (isLeapYear(y)) 366 else 365;
-        }
-
-        // Add days for months
-        const days_in_months = if (isLeapYear(self.year))
-            [_]u8{ 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 }
-        else
-            [_]u8{ 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
-
-        var m: u8 = 1;
-        while (m < self.month) : (m += 1) {
-            days += days_in_months[m - 1];
-        }
-
-        // Add days
-        days += self.day - 1;
-
-        // Convert to seconds and add time
         return days * 86400 + @as(i64, self.hour) * 3600 + @as(i64, self.minute) * 60 + self.second;
     }
 
@@ -400,7 +365,6 @@ pub const Scheduler = struct {
     /// Check and run due tasks (call this periodically)
     pub fn tick(self: *Self) void {
         const now = getTimestamp();
-        const dt = DateTime.fromTimestamp(now);
 
         const DueTask = struct {
             name: []u8,
@@ -422,16 +386,20 @@ pub const Scheduler = struct {
                 const task = entry.value_ptr;
                 if (!task.enabled) continue;
 
+                // Apply per-task timezone_offset (in minutes) before evaluating CronExpr
+                const task_now = now + @as(i64, task.timezone_offset) * 60;
+                const task_dt = DateTime.fromTimestamp(task_now);
+
                 // Check if task should run
-                if (task.schedule.matches(dt)) {
+                if (task.schedule.matches(task_dt)) {
                     // Avoid running multiple times in the exact same minute (including year & month)
                     if (task.last_run) |last| {
-                        const last_dt = DateTime.fromTimestamp(last);
-                        if (last_dt.year == dt.year and
-                            last_dt.month == dt.month and
-                            last_dt.day == dt.day and
-                            last_dt.hour == dt.hour and
-                            last_dt.minute == dt.minute)
+                        const last_dt = DateTime.fromTimestamp(last + @as(i64, task.timezone_offset) * 60);
+                        if (last_dt.year == task_dt.year and
+                            last_dt.month == task_dt.month and
+                            last_dt.day == task_dt.day and
+                            last_dt.hour == task_dt.hour and
+                            last_dt.minute == task_dt.minute)
                         {
                             continue;
                         }
@@ -591,38 +559,54 @@ pub const JobQueue = struct {
         return false;
     }
 
-    /// Process due jobs
+    /// Process due jobs without holding `self.mutex` during callbacks (prevents self-deadlock).
     pub fn tick(self: *Self) void {
         const now = getTimestamp();
 
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        const DueJob = struct {
+            id: u64,
+            run_at: i64,
+            data: ?*anyopaque,
+            callback: *const fn (*JobContext) void,
+        };
+        var due: std.ArrayListUnmanaged(DueJob) = .empty;
+        defer due.deinit(self.allocator);
 
-        var i: usize = 0;
-        while (i < self.jobs.items.len) {
-            var job = &self.jobs.items[i];
-            if (!job.completed and job.run_at <= now) {
-                var ctx = JobContext{
-                    .job_id = job.id,
-                    .scheduled_time = job.run_at,
-                    .actual_time = now,
-                    .data = job.data,
-                    .allocator = self.allocator,
-                };
-                job.callback(&ctx);
-                job.completed = true;
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+
+            var i: usize = 0;
+            while (i < self.jobs.items.len) {
+                const job = self.jobs.items[i];
+                if (!job.completed and job.run_at <= now) {
+                    due.append(self.allocator, .{
+                        .id = job.id,
+                        .run_at = job.run_at,
+                        .data = job.data,
+                        .callback = job.callback,
+                    }) catch {
+                        i += 1;
+                        continue;
+                    };
+                    _ = self.jobs.orderedRemove(i);
+                } else if (job.completed) {
+                    _ = self.jobs.orderedRemove(i);
+                } else {
+                    i += 1;
+                }
             }
-            i += 1;
         }
 
-        // Clean up completed jobs
-        var j: usize = 0;
-        while (j < self.jobs.items.len) {
-            if (self.jobs.items[j].completed) {
-                _ = self.jobs.orderedRemove(j);
-            } else {
-                j += 1;
-            }
+        for (due.items) |job| {
+            var ctx = JobContext{
+                .job_id = job.id,
+                .scheduled_time = job.run_at,
+                .actual_time = now,
+                .data = job.data,
+                .allocator = self.allocator,
+            };
+            job.callback(&ctx);
         }
     }
 
