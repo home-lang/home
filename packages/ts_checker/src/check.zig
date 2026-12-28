@@ -109141,15 +109141,16 @@ pub const Checker = struct {
                 const c = hir_mod.conditionalOf(self.hir, init_node);
                 const then_fallback = self.hir.typeOf(c.then_branch);
                 const else_fallback = self.hir.typeOf(c.else_branch);
-                const then_t = try self.constInitializerType(
+                const then_t = try self.fallbackBranchType(c.then_branch, try self.constInitializerType(
                     c.then_branch,
                     if (then_fallback != types.Primitive.none) then_fallback else fallback,
-                );
-                const else_t = try self.constInitializerType(
+                ));
+                const else_t = try self.fallbackBranchType(c.else_branch, try self.constInitializerType(
                     c.else_branch,
                     if (else_fallback != types.Primitive.none) else_fallback else fallback,
-                );
+                ));
                 if (then_t == else_t) break :blk then_t;
+                if (try self.reducedConditionalType(init_node, then_t, else_t)) |reduced| break :blk reduced;
                 // `any` absorbs the other branch, as in `internConditionalUnion`.
                 if (self.unionContainsAny(then_t) or self.unionContainsAny(else_t)) break :blk types.Primitive.any;
                 break :blk try self.internUnionReducingPrimitiveSubtypes(&.{ then_t, else_t });
@@ -135766,7 +135767,8 @@ pub const Checker = struct {
                 else if (normalize_object_literals)
                     (try self.freshObjectReturnUnion(elem_types.items)) orelse try self.inferArrayLiteralElementType(elem_types.items)
                 else
-                    try self.inferArrayLiteralElementType(elem_types.items);
+                    (try self.reduceArrayLiteralElements(elements, elem_types.items)) orelse
+                        try self.inferArrayLiteralElementType(elem_types.items);
                 // A contextually typed array literal adopts a compatible
                 // tuple target. This matters in nested positions such as an
                 // object member returned by an IIFE: retaining `T[]` there
@@ -183118,10 +183120,13 @@ pub const Checker = struct {
             // `"a" | "b"`, not `string | "a" | "b"`.  The surrounding
             // declaration/context can still widen the completed expression
             // when appropriate.
-            const rhs_result = try self.expressionLiteralType(l.rhs, rhs);
+            const rhs_result = try self.fallbackBranchType(l.rhs, try self.expressionLiteralType(l.rhs, rhs));
             if (lhs_non_null == rhs_result) return lhs_non_null;
             if (lhs_non_null == types.Primitive.never) return rhs_result;
-            return self.internExpressionUnion(&.{ lhs_non_null, rhs_result });
+            return self.internFallbackUnion(&.{
+                .{ .node = l.lhs, .type = lhs_non_null },
+                .{ .node = l.rhs, .type = rhs_result },
+            });
         }
         try self.reportVoidTruthiness(l.lhs, lhs);
         const report_syntactic_truthiness = !self.virtualSectionIsJsLike(l.lhs) or
@@ -183142,7 +183147,173 @@ pub const Checker = struct {
         if (l.op == .@"or" and !self.logicalTypeCanBeFalsy(literal_lhs)) return lhs_result;
         if (lhs_result == types.Primitive.never) return rhs_result;
         if (rhs_result == types.Primitive.never) return lhs_result;
+        if (l.op == .@"or") {
+            return self.internFallbackUnion(&.{
+                .{ .node = l.lhs, .type = lhs_result },
+                .{ .node = l.rhs, .type = try self.fallbackBranchType(l.rhs, rhs_result) },
+            });
+        }
         return self.internExpressionUnion(&.{ lhs_result, rhs_result });
+    }
+
+    const ExpressionBranch = struct { node: NodeId, type: TypeId };
+
+    /// `[]` as a branch of `??`, `||` or `?:` is `never[]`, which any other
+    /// array branch then absorbs.
+    fn fallbackBranchType(self: *Checker, node: NodeId, t: TypeId) CheckError!TypeId {
+        if (!self.strict_flags.strict_null_checks or !self.isEmptyArrayLiteral(node) or self.virtualSectionIsJsLike(node)) return t;
+        const array_t = self.interner.internArrayType(self.string_interner, types.Primitive.never) catch return error.OutOfMemory;
+        try self.array_origin_types.put(self.gpa, array_t, {});
+        return array_t;
+    }
+
+    fn reduceArrayLiteralElements(self: *Checker, elements: []const NodeId, element_types: []const TypeId) CheckError!?TypeId {
+        var saw_object = false;
+        for (elements) |element| {
+            if (element == hir_mod.none_node_id or self.hir.kindOf(element) == .spread or self.isEmptyArrayLiteral(element)) return null;
+            if (self.hir.kindOf(element) == .object_literal) saw_object = true;
+        }
+        if (!saw_object) return null;
+        var branches: std.ArrayListUnmanaged(ExpressionBranch) = .empty;
+        defer branches.deinit(self.gpa);
+        for (elements, element_types) |element, element_t| {
+            try branches.append(self.gpa, .{ .node = element, .type = element_t });
+        }
+        return try self.reduceLiteralBranches(branches.items);
+    }
+
+    fn internFallbackUnion(self: *Checker, branches: []const ExpressionBranch) CheckError!TypeId {
+        if (try self.reduceLiteralBranches(branches)) |reduced| return reduced;
+        var members: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer members.deinit(self.gpa);
+        for (branches) |branch| try members.append(self.gpa, branch.type);
+        return self.internExpressionUnion(members.items);
+    }
+
+    /// Subtype-reduces the union of several expression branches where an
+    /// object or empty array literal takes part. An object literal lacks an
+    /// optional property without failing the relation, so `m ?? { n: 0 }`
+    /// is `m`'s own type. Returns null when nothing can be dropped.
+    fn reduceLiteralBranches(self: *Checker, branches: []const ExpressionBranch) CheckError!?TypeId {
+        var kept: std.ArrayListUnmanaged(ExpressionBranch) = .empty;
+        defer kept.deinit(self.gpa);
+        var saw_literal = false;
+        for (branches) |branch| {
+            if (branch.type >= self.interner.pool.typeCount() or
+                branch.type == types.Primitive.unknown or
+                self.unionContainsAny(branch.type)) return null;
+            const is_literal = self.hir.kindOf(branch.node) == .object_literal or self.isEmptyArrayLiteral(branch.node);
+            if (is_literal) saw_literal = true;
+            if (!is_literal and self.interner.pool.flagsOf(branch.type).is_union) {
+                for (0..self.interner.unionMembers(branch.type).len) |index| {
+                    try kept.append(self.gpa, .{ .node = hir_mod.none_node_id, .type = self.interner.unionMembers(branch.type)[index] });
+                }
+                continue;
+            }
+            try kept.append(self.gpa, .{ .node = if (is_literal) branch.node else hir_mod.none_node_id, .type = branch.type });
+        }
+        if (!saw_literal) return null;
+        const before = kept.items.len;
+        // The literals are the newest types, so tsgo tries to drop them first.
+        for ([_]bool{ true, false }) |drop_literals| {
+            var i = kept.items.len;
+            while (i > 0) {
+                i -= 1;
+                if ((kept.items[i].node != hir_mod.none_node_id) != drop_literals) continue;
+                for (kept.items, 0..) |target, j| {
+                    if (i == j or !try self.expressionBranchIsSubtype(kept.items[i], target)) continue;
+                    _ = kept.orderedRemove(i);
+                    break;
+                }
+            }
+        }
+        if (kept.items.len == before) return null;
+        var members: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer members.deinit(self.gpa);
+        for (kept.items) |branch| try members.append(self.gpa, branch.type);
+        return self.interner.internUnion(members.items) catch error.OutOfMemory;
+    }
+
+    fn expressionBranchIsSubtype(self: *Checker, source: ExpressionBranch, target: ExpressionBranch) CheckError!bool {
+        if (source.type == target.type) return true;
+        if (source.node != hir_mod.none_node_id) {
+            if (self.hir.kindOf(source.node) == .object_literal) return try self.objectLiteralIsSubtype(source.node, source.type, target.type, 0);
+            const target_t = try self.resolveGenericType(target.type);
+            return self.array_origin_types.contains(target_t) or self.compactReadonlyArrayElement(target_t) != null;
+        }
+        if (target.node == hir_mod.none_node_id or self.hir.kindOf(target.node) != .object_literal) return false;
+        return try self.typeIsSubtypeOfObjectLiteral(source.type, target.node, target.type);
+    }
+
+    /// The value node of the last plain property called `name`.
+    fn objectLiteralPropertyValue(self: *Checker, literal: NodeId, name: hir_mod.StringId) ?NodeId {
+        var value: ?NodeId = null;
+        for (hir_mod.objectLiteralProps(self.hir, literal)) |prop| {
+            if (self.hir.kindOf(prop) != .object_property) continue;
+            const op = hir_mod.objectPropertyOf(self.hir, prop);
+            if (op.is_computed or op.value == hir_mod.none_node_id) continue;
+            if (self.propertyNameFromKeyNode(op.key) == name) value = op.value;
+        }
+        return value;
+    }
+
+    fn objectLiteralIsSubtype(self: *Checker, literal: NodeId, source_t: TypeId, raw_target_t: TypeId, depth: u8) CheckError!bool {
+        if (depth > 8) return false;
+        const target_t = try self.resolveGenericType(raw_target_t);
+        if (source_t >= self.interner.pool.typeCount() or target_t >= self.interner.pool.typeCount()) return false;
+        if (!self.interner.pool.flagsOf(source_t).is_object_type or !self.interner.pool.flagsOf(target_t).is_object_type) return false;
+        if (self.array_origin_types.contains(target_t)) return false;
+        const target_members = try self.gpa.dupe(types.ObjectMember, self.interner.objectMembers(target_t));
+        defer self.gpa.free(target_members);
+        for (target_members) |member| {
+            if (!member.is_optional and self.interner.objectMemberInfo(source_t, member.name) == null) return false;
+        }
+        const string_index = self.interner.objectStringIndex(target_t);
+        const source_members = try self.gpa.dupe(types.ObjectMember, self.interner.objectMembers(source_t));
+        defer self.gpa.free(source_members);
+        for (source_members) |member| {
+            const target_member_t = if (self.interner.objectMemberInfo(target_t, member.name)) |info| blk: {
+                if (member.is_optional and !info.is_optional) return false;
+                break :blk info.type;
+            } else if (string_index != types.Primitive.none) string_index else return false;
+            const value = self.objectLiteralPropertyValue(literal, member.name);
+            if (value) |node| {
+                if (self.hir.kindOf(node) == .object_literal) {
+                    if (try self.objectLiteralIsSubtype(node, member.type, target_member_t, depth + 1)) continue;
+                }
+                if (self.isEmptyArrayLiteral(node) and
+                    self.array_origin_types.contains(try self.resolveGenericType(target_member_t))) continue;
+                const literal_t = try self.expressionLiteralType(node, member.type);
+                if (literal_t != types.Primitive.any and
+                    self.engine.isSubtypeOf(literal_t, target_member_t) catch false) continue;
+            }
+            if (member.type == types.Primitive.any and target_member_t != types.Primitive.any and
+                target_member_t != types.Primitive.unknown) return false;
+            if (!(self.engine.isSubtypeOf(member.type, target_member_t) catch false)) return false;
+        }
+        return true;
+    }
+
+    fn typeIsSubtypeOfObjectLiteral(self: *Checker, raw_source_t: TypeId, literal: NodeId, target_t: TypeId) CheckError!bool {
+        const source_t = try self.resolveGenericType(raw_source_t);
+        if (source_t >= self.interner.pool.typeCount() or target_t >= self.interner.pool.typeCount()) return false;
+        if (!self.interner.pool.flagsOf(source_t).is_object_type or !self.interner.pool.flagsOf(target_t).is_object_type) return false;
+        const target_members = try self.gpa.dupe(types.ObjectMember, self.interner.objectMembers(target_t));
+        defer self.gpa.free(target_members);
+        // Every type fits `{}`, yet the strict subtype relation keeps both.
+        if (target_members.len == 0) return false;
+        for (target_members) |member| {
+            const source_member = self.interner.objectMemberInfo(source_t, member.name) orelse return false;
+            if (source_member.is_optional or source_member.visibility != .public) return false;
+            const value = self.objectLiteralPropertyValue(literal, member.name) orelse return false;
+            // The other branch supplies the literal's contextual type, so a
+            // literal value keeps its own type next to a literal property.
+            const literal_t = try self.expressionLiteralType(value, member.type);
+            const member_t = if (self.typeHasLiteralConstituent(source_member.type)) literal_t else member.type;
+            if (member_t == types.Primitive.any or source_member.type == types.Primitive.any) return false;
+            if (!(self.engine.isSubtypeOf(source_member.type, member_t) catch false)) return false;
+        }
+        return true;
     }
 
     /// The union a `??`, `||`, or `&&` expression produces. As in
@@ -183640,9 +183811,38 @@ pub const Checker = struct {
         // consuming context widens them. This is required even without an
         // assignment target: a conditional used directly as an element key
         // has type `"a" | "b"`, not `string`.
-        const literal_tt = try self.valueNodeLiteralType(c.then_branch, tt);
-        const literal_ff = try self.valueNodeLiteralType(c.else_branch, ff);
+        const literal_tt = try self.fallbackBranchType(c.then_branch, try self.valueNodeLiteralType(c.then_branch, tt));
+        const literal_ff = try self.fallbackBranchType(c.else_branch, try self.valueNodeLiteralType(c.else_branch, ff));
+        if (try self.reducedConditionalType(node, literal_tt, literal_ff)) |reduced| return reduced;
         return self.internConditionalUnion(&.{ literal_tt, literal_ff });
+    }
+
+    fn reducedConditionalType(self: *Checker, node: NodeId, then_t: TypeId, else_t: TypeId) CheckError!?TypeId {
+        const c = hir_mod.conditionalOf(self.hir, node);
+        if (self.hir.kindOf(c.then_branch) == .object_literal and self.hir.kindOf(c.else_branch) == .object_literal and
+            !self.objectLiteralContainsSpread(c.then_branch) and !self.objectLiteralContainsSpread(c.else_branch) and
+            self.conditionalInitializesInferredVariable(node))
+        {
+            // Widening an inferred variable gives each object literal the
+            // other's missing properties as optional `undefined`.
+            if (try self.freshObjectReturnUnion(&.{ then_t, else_t })) |normalized| return normalized;
+        }
+        return try self.reduceLiteralBranches(&.{
+            .{ .node = c.then_branch, .type = then_t },
+            .{ .node = c.else_branch, .type = else_t },
+        });
+    }
+
+    fn conditionalInitializesInferredVariable(self: *Checker, node: NodeId) bool {
+        const parent = self.hir.parentOf(node);
+        if (parent == hir_mod.none_node_id) return false;
+        return switch (self.hir.kindOf(parent)) {
+            .var_decl, .let_decl, .const_decl => blk: {
+                const v = hir_mod.varDeclOf(self.hir, parent);
+                break :blk v.init == node and v.type_annotation == hir_mod.none_node_id;
+            },
+            else => false,
+        };
     }
 
     fn reportKnownTruthyCallableCondition(
@@ -212050,15 +212250,16 @@ pub const Checker = struct {
             const c = hir_mod.conditionalOf(self.hir, value_node);
             const then_fallback = self.hir.typeOf(c.then_branch);
             const else_fallback = self.hir.typeOf(c.else_branch);
-            const then_t = try self.valueNodeLiteralType(
+            const then_t = try self.fallbackBranchType(c.then_branch, try self.valueNodeLiteralType(
                 c.then_branch,
                 if (then_fallback != types.Primitive.none) then_fallback else fallback,
-            );
-            const else_t = try self.valueNodeLiteralType(
+            ));
+            const else_t = try self.fallbackBranchType(c.else_branch, try self.valueNodeLiteralType(
                 c.else_branch,
                 if (else_fallback != types.Primitive.none) else_fallback else fallback,
-            );
+            ));
             if (then_t == else_t) return then_t;
+            if (try self.reducedConditionalType(value_node, then_t, else_t)) |reduced| return reduced;
             return self.interner.internUnion(&.{ then_t, else_t }) catch return error.OutOfMemory;
         }
         return try self.expressionLiteralType(value_node, fallback);
@@ -326483,4 +326684,18 @@ test "checker: a method returns the union of its returns" {
     s.checker.setStrictFlags(.{ .strict_null_checks = true });
     try s.checker.checkSourceFile(s.root);
     try expectOnlyDiagnosticOnLine(s, 4);
+}
+
+test "checker: a fallback literal drops out of a union that covers it" {
+    const s = try newSetup(
+        \\declare const m: { n: number; xs?: string[] } | undefined; declare const r: Record<string, number> | undefined; declare const c: boolean;
+        \\(m ?? { n: 0 }).xs; (m || { n: 0 }).xs; const a = c ? m! : { n: 0 }; a.xs; const b = [m!, { n: 1 }]; b[0].xs; (r ?? {}).x;
+        \\let d = c ? { n: 0 } : m!; d.xs; const e = c ? { n: 1 } : { n: 1, m: 2 }; e.m;
+        \\const wrong: 1 = r ?? {};
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try expectOnlyDiagnosticOnLine(s, 4);
+    try T.expectEqualStrings("Type 'Record<string, number>' is not assignable to type '1'.", s.checker.diagnostics.items[0].message);
 }
