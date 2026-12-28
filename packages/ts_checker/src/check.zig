@@ -89354,6 +89354,15 @@ pub const Checker = struct {
                     }
                 }
                 const has_infer_ext = self.typeNodeContainsInfer(c.extends);
+                // Only a bare name can stand for a type parameter. The union
+                // from another conditional or alias reference stays whole.
+                const distributes = is_naked_tp or
+                    (check < self.interner.pool.typeCount() and self.interner.pool.flagsOf(check).is_union and
+                        switch (self.hir.kindOf(c.check)) {
+                            .conditional_type => false,
+                            .type_ref => hir_mod.typeRefArgs(self.hir, c.check).len == 0,
+                            else => true,
+                        });
                 if (!has_infer_ext and
                     !self.containsFreeTypeParameter(check) and
                     !self.containsFreeTypeParameter(ext) and
@@ -89366,7 +89375,7 @@ pub const Checker = struct {
                 if (has_infer_ext and
                     !self.containsFreeTypeParameter(check) and
                     !self.containsOrdinaryTypeParameter(ext) and
-                    !(check < self.interner.pool.typeCount() and self.interner.pool.flagsOf(check).is_union))
+                    !(distributes and check < self.interner.pool.typeCount() and self.interner.pool.flagsOf(check).is_union))
                 {
                     var infer_subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
                     defer infer_subs.deinit(self.gpa);
@@ -89397,8 +89406,7 @@ pub const Checker = struct {
                     tt,
                     ff,
                     has_infer_ext,
-                    is_naked_tp or
-                        (check < self.interner.pool.typeCount() and self.interner.pool.flagsOf(check).is_union),
+                    distributes,
                 );
             },
             .mapped_type => {
@@ -94135,6 +94143,46 @@ pub const Checker = struct {
         return false;
     }
 
+    /// `(k: A) => void | (k: B) => void` against `(k: infer I) => void`: every
+    /// member matches, a return candidate is their union, and a parameter one
+    /// their intersection. This is how `UnionToIntersection` works.
+    fn matchInferFromFunctionUnion(
+        self: *Checker,
+        check: TypeId,
+        ext: TypeId,
+        subs: *std.AutoHashMapUnmanaged(TypeId, TypeId),
+    ) CheckError!bool {
+        const members = try self.gpa.dupe(TypeId, self.interner.unionMembers(check));
+        defer self.gpa.free(members);
+        for (members) |member| {
+            if (!self.interner.isSignature(member)) return false;
+        }
+        const return_t = self.interner.signatureReturn(ext) orelse types.Primitive.none;
+        var merged: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+        defer merged.deinit(self.gpa);
+        for (members) |member| {
+            var own: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+            defer own.deinit(self.gpa);
+            if (!try self.matchInfer(member, ext, &own)) return false;
+            var it = own.iterator();
+            while (it.next()) |entry| {
+                const slot = try merged.getOrPut(self.gpa, entry.key_ptr.*);
+                if (!slot.found_existing) {
+                    slot.value_ptr.* = entry.value_ptr.*;
+                    continue;
+                }
+                const pair = [_]TypeId{ slot.value_ptr.*, entry.value_ptr.* };
+                const from_return = return_t != types.Primitive.none and
+                    try self.containsTypeParameterMatching(return_t, false, &.{entry.key_ptr.*}, null);
+                const joined = (if (from_return) self.interner.internUnion(&pair) else self.interner.internIntersection(&pair)) catch
+                    return error.OutOfMemory;
+                merged.putAssumeCapacity(entry.key_ptr.*, joined);
+            }
+        }
+        try self.copyInferSubs(&merged, subs);
+        return true;
+    }
+
     fn matchInfer(
         self: *Checker,
         check: TypeId,
@@ -94200,6 +94248,7 @@ pub const Checker = struct {
             try self.copyInferSubs(&trial, subs);
             return true;
         }
+        if (ef.is_signature and cf.is_union) return self.matchInferFromFunctionUnion(check, ext, subs);
         if (ef.is_signature and cf.is_intersection) {
             // Inference reads the last signature the constituents provide.
             var remaining = self.interner.intersectionMembers(check).len;
@@ -192551,6 +192600,30 @@ pub const Checker = struct {
                 }
             }
             const new_check = try self.substituteType(c.check_type, subs);
+            // `T[number]` took the place of the alias's own parameter, so each
+            // member also replaces it in the branches.
+            if (c.is_distributive and new_check != c.check_type and
+                new_check < self.interner.pool.typeCount() and self.interner.pool.flagsOf(new_check).is_union and
+                self.interner.pool.flagsOf(c.check_type).is_indexed_access and !self.containsFreeTypeParameter(new_check))
+            {
+                const members = try self.gpa.dupe(TypeId, self.interner.unionMembers(new_check));
+                defer self.gpa.free(members);
+                var built: std.ArrayListUnmanaged(TypeId) = .empty;
+                defer built.deinit(self.gpa);
+                for (members) |member| {
+                    var member_subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+                    defer member_subs.deinit(self.gpa);
+                    try self.copyInferSubs(subs, &member_subs);
+                    try member_subs.put(self.gpa, c.check_type, member);
+                    const member_ext = try self.substituteTypeWithFreshMemo(c.extends_type, &member_subs);
+                    const member_tt = try self.substituteTypeWithFreshMemo(c.true_branch, &member_subs);
+                    const member_ff = try self.substituteTypeWithFreshMemo(c.false_branch, &member_subs);
+                    const member_t = try self.evalConditionalWithDistribution(member, member_ext, member_tt, member_ff, true, false);
+                    if (member_t != types.Primitive.never) try built.append(self.gpa, member_t);
+                }
+                if (built.items.len == 0) return types.Primitive.never;
+                return self.interner.internUnion(built.items) catch return error.OutOfMemory;
+            }
             const new_ext = try self.substituteType(c.extends_type, subs);
             const new_tt = try self.substituteType(c.true_branch, subs);
             const new_ff = try self.substituteType(c.false_branch, subs);
@@ -329778,4 +329851,18 @@ test "checker: unnamed keys are listed instead of keyof" {
     try T.expectEqualStrings("Argument of type '\"z\"' is not assignable to parameter of type '\"n\"'.", s.checker.diagnostics.items[0].message);
     try T.expectEqual(TsCodes.argument_type_mismatch, s.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(s, 2);
+}
+
+test "checker: inferring from a union of functions intersects parameters" {
+    const s = try newSetup(
+        \\type I<U> = (U extends any ? (k: U) => void : never) extends (k: infer R) => void ? R : never; declare const a: I<{ a: number } | { b: string }>; a.a.toFixed(); a.b.trim();
+        \\declare function m<T extends object[]>(...t: T): I<T[number]>; const r = m({ a: 1 }, { b: "x" }); r.a.toFixed(); r.b.trim();
+        \\r.c;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expect(s.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 3);
 }
