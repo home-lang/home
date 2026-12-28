@@ -12094,7 +12094,177 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       'unicodefffe': 'utf-16be',
       'utf-16be': 'utf-16be',
     };
-    class CompatTextDecoder extends OrigTextDecoder {
+    const tdState = new WeakMap();
+    const tdResetState = (st) => {
+      st.u8Cp = 0;
+      st.u8Seen = 0;
+      st.u8Needed = 0;
+      st.u8Lower = 0x80;
+      st.u8Upper = 0xBF;
+      st.u16LeadByte = -1;
+      st.u16LeadSurr = -1;
+      st.bomSeen = false;
+    };
+    const tdDecodeUtf8 = (st, bytes, stream) => {
+      const fatal = st.fatal;
+      const ignoreBOM = st.ignoreBOM;
+      let cp = st.u8Cp;
+      let seen = st.u8Seen;
+      let needed = st.u8Needed;
+      let lower = st.u8Lower;
+      let upper = st.u8Upper;
+      let bomSeen = st.bomSeen;
+      let out = '';
+      const fail = () => {
+        tdResetState(st);
+        throw nodeErr('ERR_ENCODING_INVALID_ENCODED_DATA', 'The encoded data was not valid for encoding utf-8', TypeError);
+      };
+      const emitCp = (codePoint) => {
+        if (!bomSeen) {
+          bomSeen = true;
+          if (!ignoreBOM && codePoint === 0xFEFF) return;
+        }
+        if (codePoint <= 0xFFFF) {
+          out += String.fromCharCode(codePoint);
+        } else {
+          const v = codePoint - 0x10000;
+          out += String.fromCharCode(0xD800 + (v >> 10), 0xDC00 + (v & 0x3FF));
+        }
+      };
+      for (let i = 0; i < bytes.length; i++) {
+        const b = bytes[i];
+        if (needed === 0) {
+          if (b <= 0x7F) {
+            emitCp(b);
+          } else if (b >= 0xC2 && b <= 0xDF) {
+            needed = 1;
+            cp = b & 0x1F;
+            lower = 0x80;
+            upper = 0xBF;
+          } else if (b >= 0xE0 && b <= 0xEF) {
+            needed = 2;
+            cp = b & 0x0F;
+            lower = b === 0xE0 ? 0xA0 : 0x80;
+            upper = b === 0xED ? 0x9F : 0xBF;
+          } else if (b >= 0xF0 && b <= 0xF4) {
+            needed = 3;
+            cp = b & 0x07;
+            lower = b === 0xF0 ? 0x90 : 0x80;
+            upper = b === 0xF4 ? 0x8F : 0xBF;
+          } else {
+            if (fatal) fail();
+            emitCp(0xFFFD);
+          }
+        } else {
+          if (b < lower || b > upper) {
+            cp = 0;
+            needed = 0;
+            seen = 0;
+            lower = 0x80;
+            upper = 0xBF;
+            i--;
+            if (fatal) fail();
+            emitCp(0xFFFD);
+          } else {
+            lower = 0x80;
+            upper = 0xBF;
+            cp = (cp << 6) | (b & 0x3F);
+            seen++;
+            if (seen === needed) {
+              const decoded = cp;
+              cp = 0;
+              needed = 0;
+              seen = 0;
+              emitCp(decoded);
+            }
+          }
+        }
+      }
+      if (!stream) {
+        const incomplete = needed !== 0;
+        tdResetState(st);
+        if (incomplete) {
+          if (fatal) fail();
+          if (!bomSeen) bomSeen = true;
+          out += '\uFFFD';
+        }
+      } else {
+        st.u8Cp = cp;
+        st.u8Seen = seen;
+        st.u8Needed = needed;
+        st.u8Lower = lower;
+        st.u8Upper = upper;
+        st.bomSeen = bomSeen;
+      }
+      return out;
+    };
+    const tdDecodeUtf16 = (st, bytes, stream, isBE) => {
+      const fatal = st.fatal;
+      const ignoreBOM = st.ignoreBOM;
+      const encName = isBE ? 'utf-16be' : 'utf-16le';
+      let leadByte = st.u16LeadByte;
+      let leadSurr = st.u16LeadSurr;
+      let bomSeen = st.bomSeen;
+      let out = '';
+      const fail = () => {
+        tdResetState(st);
+        throw nodeErr('ERR_ENCODING_INVALID_ENCODED_DATA', `The encoded data was not valid for encoding ${encName}`, TypeError);
+      };
+      const emitUnit = (unit) => {
+        if (!bomSeen) {
+          bomSeen = true;
+          if (!ignoreBOM && unit === 0xFEFF) return;
+        }
+        out += String.fromCharCode(unit);
+      };
+      for (let i = 0; i < bytes.length; i++) {
+        const b = bytes[i];
+        if (leadByte === -1) {
+          leadByte = b;
+          continue;
+        }
+        const unit = isBE ? ((leadByte << 8) | b) : (leadByte | (b << 8));
+        leadByte = -1;
+        if (leadSurr !== -1) {
+          const lead = leadSurr;
+          leadSurr = -1;
+          if (unit >= 0xDC00 && unit <= 0xDFFF) {
+            bomSeen = true;
+            out += String.fromCharCode(lead, unit);
+            continue;
+          }
+          if (fatal) fail();
+          emitUnit(0xFFFD);
+        }
+        if (unit >= 0xD800 && unit <= 0xDBFF) {
+          leadSurr = unit;
+        } else if (unit >= 0xDC00 && unit <= 0xDFFF) {
+          if (fatal) fail();
+          emitUnit(0xFFFD);
+        } else {
+          emitUnit(unit);
+        }
+      }
+      if (!stream) {
+        const pending = leadByte !== -1 || leadSurr !== -1;
+        tdResetState(st);
+        if (pending) {
+          if (fatal) fail();
+          out += '\uFFFD';
+        }
+      } else {
+        st.u16LeadByte = leadByte;
+        st.u16LeadSurr = leadSurr;
+        st.bomSeen = bomSeen;
+      }
+      if (out.length > 0) {
+        if (!globalThis.__home_utf16_strings) globalThis.__home_utf16_strings = new Set();
+        if (globalThis.__home_utf16_strings.size >= 64) globalThis.__home_utf16_strings.clear();
+        globalThis.__home_utf16_strings.add(out);
+      }
+      return out;
+    };
+    class TextDecoder extends OrigTextDecoder {
       constructor(label = 'utf-8', options) {
         if (options !== undefined && options !== null && typeof options !== 'object') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
@@ -12112,179 +12282,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (err && typeof err === 'object' && !err.code) err.code = 'ERR_ENCODING_NOT_SUPPORTED';
           throw err;
         }
-        this._homeUtfEnc = canonicalUtf;
-        this._homeFatal = Boolean(options && options.fatal);
-        this._homeIgnoreBOM = Boolean(options && options.ignoreBOM);
-        this._homeResetState();
-      }
-      _homeResetState() {
-        this._u8Cp = 0;
-        this._u8Seen = 0;
-        this._u8Needed = 0;
-        this._u8Lower = 0x80;
-        this._u8Upper = 0xBF;
-        this._u16LeadByte = -1;
-        this._u16LeadSurr = -1;
-        this._bomSeen = false;
-      }
-      _homeDecodeUtf8(bytes, stream) {
-        const fatal = this._homeFatal;
-        const ignoreBOM = this._homeIgnoreBOM;
-        let cp = this._u8Cp;
-        let seen = this._u8Seen;
-        let needed = this._u8Needed;
-        let lower = this._u8Lower;
-        let upper = this._u8Upper;
-        let bomSeen = this._bomSeen;
-        let out = '';
-        const fail = () => {
-          this._homeResetState();
-          throw nodeErr('ERR_ENCODING_INVALID_ENCODED_DATA', 'The encoded data was not valid for encoding utf-8', TypeError);
+        const st = {
+          utfEnc: canonicalUtf,
+          fatal: Boolean(options && options.fatal),
+          ignoreBOM: Boolean(options && options.ignoreBOM),
+          u8Cp: 0,
+          u8Seen: 0,
+          u8Needed: 0,
+          u8Lower: 0x80,
+          u8Upper: 0xBF,
+          u16LeadByte: -1,
+          u16LeadSurr: -1,
+          bomSeen: false,
         };
-        const emitCp = (codePoint) => {
-          if (!bomSeen) {
-            bomSeen = true;
-            if (!ignoreBOM && codePoint === 0xFEFF) return;
-          }
-          if (codePoint <= 0xFFFF) {
-            out += String.fromCharCode(codePoint);
-          } else {
-            const v = codePoint - 0x10000;
-            out += String.fromCharCode(0xD800 + (v >> 10), 0xDC00 + (v & 0x3FF));
-          }
-        };
-        for (let i = 0; i < bytes.length; i++) {
-          const b = bytes[i];
-          if (needed === 0) {
-            if (b <= 0x7F) {
-              emitCp(b);
-            } else if (b >= 0xC2 && b <= 0xDF) {
-              needed = 1;
-              cp = b & 0x1F;
-              lower = 0x80;
-              upper = 0xBF;
-            } else if (b >= 0xE0 && b <= 0xEF) {
-              needed = 2;
-              cp = b & 0x0F;
-              lower = b === 0xE0 ? 0xA0 : 0x80;
-              upper = b === 0xED ? 0x9F : 0xBF;
-            } else if (b >= 0xF0 && b <= 0xF4) {
-              needed = 3;
-              cp = b & 0x07;
-              lower = b === 0xF0 ? 0x90 : 0x80;
-              upper = b === 0xF4 ? 0x8F : 0xBF;
-            } else {
-              if (fatal) fail();
-              emitCp(0xFFFD);
-            }
-          } else {
-            if (b < lower || b > upper) {
-              cp = 0;
-              needed = 0;
-              seen = 0;
-              lower = 0x80;
-              upper = 0xBF;
-              i--;
-              if (fatal) fail();
-              emitCp(0xFFFD);
-            } else {
-              lower = 0x80;
-              upper = 0xBF;
-              cp = (cp << 6) | (b & 0x3F);
-              seen++;
-              if (seen === needed) {
-                const decoded = cp;
-                cp = 0;
-                needed = 0;
-                seen = 0;
-                emitCp(decoded);
-              }
-            }
-          }
-        }
-        if (!stream) {
-          const incomplete = needed !== 0;
-          this._homeResetState();
-          if (incomplete) {
-            if (fatal) fail();
-            if (!bomSeen) bomSeen = true;
-            out += '\uFFFD';
-          }
-        } else {
-          this._u8Cp = cp;
-          this._u8Seen = seen;
-          this._u8Needed = needed;
-          this._u8Lower = lower;
-          this._u8Upper = upper;
-          this._bomSeen = bomSeen;
-        }
-        return out;
-      }
-      _homeDecodeUtf16(bytes, stream, isBE) {
-        const fatal = this._homeFatal;
-        const ignoreBOM = this._homeIgnoreBOM;
-        const encName = isBE ? 'utf-16be' : 'utf-16le';
-        let leadByte = this._u16LeadByte;
-        let leadSurr = this._u16LeadSurr;
-        let bomSeen = this._bomSeen;
-        let out = '';
-        const fail = () => {
-          this._homeResetState();
-          throw nodeErr('ERR_ENCODING_INVALID_ENCODED_DATA', `The encoded data was not valid for encoding ${encName}`, TypeError);
-        };
-        const emitUnit = (unit) => {
-          if (!bomSeen) {
-            bomSeen = true;
-            if (!ignoreBOM && unit === 0xFEFF) return;
-          }
-          out += String.fromCharCode(unit);
-        };
-        for (let i = 0; i < bytes.length; i++) {
-          const b = bytes[i];
-          if (leadByte === -1) {
-            leadByte = b;
-            continue;
-          }
-          const unit = isBE ? ((leadByte << 8) | b) : (leadByte | (b << 8));
-          leadByte = -1;
-          if (leadSurr !== -1) {
-            const lead = leadSurr;
-            leadSurr = -1;
-            if (unit >= 0xDC00 && unit <= 0xDFFF) {
-              bomSeen = true;
-              out += String.fromCharCode(lead, unit);
-              continue;
-            }
-            if (fatal) fail();
-            emitUnit(0xFFFD);
-          }
-          if (unit >= 0xD800 && unit <= 0xDBFF) {
-            leadSurr = unit;
-          } else if (unit >= 0xDC00 && unit <= 0xDFFF) {
-            if (fatal) fail();
-            emitUnit(0xFFFD);
-          } else {
-            emitUnit(unit);
-          }
-        }
-        if (!stream) {
-          const pending = leadByte !== -1 || leadSurr !== -1;
-          this._homeResetState();
-          if (pending) {
-            if (fatal) fail();
-            out += '\uFFFD';
-          }
-        } else {
-          this._u16LeadByte = leadByte;
-          this._u16LeadSurr = leadSurr;
-          this._bomSeen = bomSeen;
-        }
-        if (out.length > 0) {
-          if (!globalThis.__home_utf16_strings) globalThis.__home_utf16_strings = new Set();
-          if (globalThis.__home_utf16_strings.size >= 64) globalThis.__home_utf16_strings.clear();
-          globalThis.__home_utf16_strings.add(out);
-        }
-        return out;
+        tdState.set(this, st);
       }
       decode(input, options) {
         if (input !== undefined) {
@@ -12298,7 +12309,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (options !== undefined && options !== null && typeof options !== 'object') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
         }
-        const utfEnc = this._homeUtfEnc;
+        const st = tdState.get(this);
+        const utfEnc = st ? st.utfEnc : null;
         if (utfEnc) {
           const stream = Boolean(options && options.stream);
           let bytes;
@@ -12309,8 +12321,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           } else {
             bytes = new Uint8Array(input);
           }
-          if (utfEnc === 'utf-8') return this._homeDecodeUtf8(bytes, stream);
-          return this._homeDecodeUtf16(bytes, stream, utfEnc === 'utf-16be');
+          if (utfEnc === 'utf-8') return tdDecodeUtf8(st, bytes, stream);
+          return tdDecodeUtf16(st, bytes, stream, utfEnc === 'utf-16be');
         }
         try {
           return super.decode(input, options === null ? undefined : options);
@@ -12320,9 +12332,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
       }
     }
-    globalThis.TextDecoder = CompatTextDecoder;
-    if (builtins.util) builtins.util.TextDecoder = CompatTextDecoder;
-    if (builtins['node:util']) builtins['node:util'].TextDecoder = CompatTextDecoder;
+    globalThis.TextDecoder = TextDecoder;
+    if (builtins.util) builtins.util.TextDecoder = TextDecoder;
+    if (builtins['node:util']) builtins['node:util'].TextDecoder = TextDecoder;
   }
 
   // WHATWG URL prototype toStringTag + Node-exact ERR_INVALID_THIS + Symbol setter TypeError
@@ -41022,7 +41034,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     };
     globalThis.crypto.getRandomValues = webGetRandomValues;
     if (builtins.crypto.webcrypto) builtins.crypto.webcrypto.getRandomValues = webGetRandomValues;
-    builtins.crypto.getRandomValues = webGetRandomValues;
+    const nodeGetRandomValues = function getRandomValues(typedArray) {
+      return webGetRandomValues.call(globalThis.crypto, typedArray);
+    };
+    builtins.crypto.getRandomValues = nodeGetRandomValues;
+    if (builtins['node:crypto']) builtins['node:crypto'].getRandomValues = nodeGetRandomValues;
   }
 
   // Track Proxy target/handler/revoked metadata so util.inspect({ showProxy }) works without invoking traps.
