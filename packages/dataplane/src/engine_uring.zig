@@ -152,6 +152,7 @@ fn handle(cqe: linux.io_uring_cqe, listen_fd: fd_t, upstream_sa: *const dp.Socka
 
     const d = decodeUD(cqe.user_data);
     dprint("cqe slot={d} gen={d} dir={d} op={d} res={d}", .{ d.slot, d.gen, d.dir, d.op, cqe.res });
+    if (d.slot >= conns.len) return; // bounds-check decoded slot before indexing
     const c = &conns[d.slot];
     if (!c.used or c.gen != d.gen) return; // stale completion for a freed slot
     c.in_flight -= 1;
@@ -171,10 +172,13 @@ fn handle(cqe: linux.io_uring_cqe, listen_fd: fd_t, upstream_sa: *const dp.Socka
         },
     };
 
-    // Wake any peer in-flight poll/splice when transitioning to closing so slot/FDs cannot stall.
+    // Cancel peer in-flight poll/splice SQEs and shut down sockets when closing
     if (c.closing and !was_closing and c.in_flight > 0) {
         _ = linux.shutdown(c.client, linux.SHUT.RDWR);
         _ = linux.shutdown(c.upstream, linux.SHUT.RDWR);
+        const peer_dir: u1 = 1 - d.dir;
+        _ = ring.poll_remove(0, encodeUD(d.slot, c.gen, peer_dir, OP_POLLIN)) catch {};
+        _ = ring.poll_remove(0, encodeUD(d.slot, c.gen, peer_dir, OP_POLLOUT)) catch {};
     }
 
     if ((c.closing or (c.halves[0].done and c.halves[1].done)) and c.in_flight == 0)

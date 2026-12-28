@@ -68,89 +68,85 @@ pub const ConnectionPool = struct {
         self.connections.deinit();
     }
 
-    /// Get a connection from the pool or create a new one
+    /// Get a connection from the pool or create a new one.
+    /// Releases the pool mutex during blocking DNS/TCP connect and transfers
+    /// socket ownership out of the idle pool while checked out (preventing FD double-close).
     pub fn get(self: *ConnectionPool, host: []const u8, port: u16) !TcpStream {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
 
-        // Clean up expired connections first
-        try self.cleanupExpired();
+            // Clean up expired connections first
+            try self.cleanupExpired();
 
-        // Try to reuse existing connection matching BOTH host and port
-        const now = compat.milliTimestamp(self.io);
-        if (self.connections.getPtr(host)) |pool| {
-            for (pool.items) |*conn| {
-                if (!conn.in_use and conn.port == port and !conn.isExpired(self.config.max_idle_time_ms, now)) {
-                    conn.in_use = true;
-                    conn.last_used = now;
-                    return conn.stream;
+            // Try to reuse an idle connection matching BOTH host and port,
+            // removing it from the idle list so only the caller owns the FD while checked out.
+            const now = compat.milliTimestamp(self.io);
+            if (self.connections.getPtr(host)) |pool| {
+                for (pool.items, 0..) |conn, idx| {
+                    if (!conn.in_use and conn.port == port and !conn.isExpired(self.config.max_idle_time_ms, now)) {
+                        const checked_out = pool.orderedRemove(idx);
+                        return checked_out.stream;
+                    }
                 }
             }
         }
 
-        // No available connection, create new one
-        return try self.createConnection(host, port);
+        // Perform blocking DNS + TCP connect outside the pool mutex so slow peers
+        // never stall unrelated hosts/threads.
+        return try self.resolver.lookupAndConnect(host, port);
     }
 
-    /// Return a connection to the pool
+    /// Return a checked-out connection to the pool (or close it if the host pool is full).
     pub fn release(self: *ConnectionPool, host: []const u8, stream: TcpStream) !void {
+        var mutable_stream = stream;
+        const address = mutable_stream.remoteAddress() catch {
+            mutable_stream.close();
+            return;
+        };
+        const port = address.getPort();
+        const now = compat.milliTimestamp(self.io);
+
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
-        if (self.connections.getPtr(host)) |pool| {
-            for (pool.items) |*conn| {
-                if (conn.stream.stream.socket.handle == stream.stream.socket.handle) {
-                    conn.in_use = false;
-                    conn.last_used = compat.milliTimestamp(self.io);
-                    return;
-                }
-            }
-        }
-
-        // Connection not found in pool, just close it
-        var mutable_stream = stream;
-        mutable_stream.close();
-    }
-
-    /// Create a new connection and add it to the pool
-    fn createConnection(self: *ConnectionPool, host: []const u8, port: u16) !TcpStream {
-        // Check if we've reached the limit for this host
-        if (self.connections.get(host)) |pool| {
-            if (pool.items.len >= self.config.max_connections_per_host) {
-                return error.PoolLimitReached;
-            }
-        }
-
-        // Resolve hostname and connect
-        var stream = try self.resolver.lookupAndConnect(host, port);
-        errdefer stream.close();
-
-        // Get the remote address
-        const address = try stream.remoteAddress();
-
-        // Add to pool
-        const now = compat.milliTimestamp(self.io);
         const pooled_connection = PooledConnection{
-            .stream = stream,
+            .stream = mutable_stream,
             .address = address,
             .port = port,
             .created_at = now,
             .last_used = now,
-            .in_use = true,
+            .in_use = false,
         };
 
         if (self.connections.getPtr(host)) |pool| {
-            try pool.append(self.allocator, pooled_connection);
+            if (pool.items.len >= self.config.max_connections_per_host) {
+                mutable_stream.close();
+                return;
+            }
+            pool.append(self.allocator, pooled_connection) catch {
+                mutable_stream.close();
+                return;
+            };
         } else {
-            const owned_host = try self.allocator.dupe(u8, host);
-            errdefer self.allocator.free(owned_host);
+            const owned_host = self.allocator.dupe(u8, host) catch {
+                mutable_stream.close();
+                return;
+            };
             var pool: std.ArrayList(PooledConnection) = .empty;
-            errdefer pool.deinit(self.allocator);
-            try pool.append(self.allocator, pooled_connection);
-            try self.connections.put(owned_host, pool);
+            pool.append(self.allocator, pooled_connection) catch {
+                self.allocator.free(owned_host);
+                pool.deinit(self.allocator);
+                mutable_stream.close();
+                return;
+            };
+            self.connections.put(owned_host, pool) catch {
+                self.allocator.free(owned_host);
+                pool.deinit(self.allocator);
+                mutable_stream.close();
+                return;
+            };
         }
-
-        return stream;
     }
 
     /// Clean up expired IDLE connections (never close active in_use sockets!)

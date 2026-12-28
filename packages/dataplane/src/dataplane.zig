@@ -323,8 +323,16 @@ fn pollEngine(listen_fd: fd_t) !void {
             const c = conns[ci] orelse continue;
             const is_client = slot_is_client[i - 1];
             var ok = true;
-            if (re & (POLLIN | POLLHUP) != 0)
-                ok = if (is_client) c.c2u.onReadable() else c.u2c.onReadable();
+            if (re & (POLLIN | POLLHUP) != 0) {
+                const dir = if (is_client) &c.c2u else &c.u2c;
+                // Gate on `!dir.src_eof` so POLLHUP on an already-EOF half-closed FD
+                // does not trigger a 100% CPU busy-spin loop.
+                if (!dir.src_eof) {
+                    ok = dir.onReadable();
+                } else if (re & POLLHUP != 0 and !dir.wantWrite()) {
+                    ok = false;
+                }
+            }
             if (ok and re & POLLOUT != 0)
                 ok = if (is_client) c.u2c.onWritable() else c.c2u.onWritable();
             if (!ok or re & POLLERR != 0) {
