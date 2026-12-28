@@ -28,6 +28,7 @@
   const fdClose = globalThis.__home_app_fd_close;
   const registerPipeFdNative = globalThis.__home_app_register_pipe_fd;
   const unregisterPipeFdNative = globalThis.__home_app_unregister_pipe_fd;
+  const ptySetRawModeNative = globalThis.__home_tool_pty_set_raw_mode;
   const takeSignals = globalThis.__home_app_take_signals;
   const tzLocalNameNative = globalThis.__home_app_tz_local_name;
   const tzPartsNative = globalThis.__home_app_tz_parts;
@@ -5535,7 +5536,14 @@
       stdinStream.isTTY = stdinIsTty ? true : undefined;
       if (stdinIsTty) stdinStream.isRaw = false;
       stdinStream.setRawMode = function (flag) {
-        stdinStream.isRaw = Boolean(flag);
+        const raw = Boolean(flag);
+        const setRawFn = typeof ptySetRawModeNative === 'function'
+          ? ptySetRawModeNative
+          : globalThis.__home_tool_pty_set_raw_mode;
+        if (stdinIsTty && typeof setRawFn === 'function') {
+          try { setRawFn(0, raw); } catch {}
+        }
+        stdinStream.isRaw = raw;
         return stdinStream;
       };
       if (!stdinIsFile) {

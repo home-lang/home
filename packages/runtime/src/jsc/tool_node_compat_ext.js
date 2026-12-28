@@ -38847,7 +38847,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           this.isRaw = false;
         }
         setRawMode(flag) {
-          this.isRaw = !!flag;
+          const raw = !!flag;
+          if (typeof this.fd === 'number' && this.fd >= 0 && typeof globalThis.__home_tool_pty_set_raw_mode === 'function') {
+            try { globalThis.__home_tool_pty_set_raw_mode(this.fd, raw); } catch {}
+          }
+          this.isRaw = raw;
           return this;
         }
       }
