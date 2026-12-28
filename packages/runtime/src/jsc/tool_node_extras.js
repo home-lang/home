@@ -4460,13 +4460,23 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     const iv = encParts.length >= 2 && encParts[1].tag === 0x04 ? encParts[1].value : Buffer.alloc(0);
     let cipherName = 'aes-256-cbc';
     let defaultKeyLen = 32;
-    if (encOid === '608648016503040102') { cipherName = 'aes-128-cbc'; defaultKeyLen = 16; }
+    let isEcb = false;
+    if (encOid === '608648016503040101') { cipherName = 'aes-128-ecb'; defaultKeyLen = 16; isEcb = true; }
+    else if (encOid === '608648016503040102') { cipherName = 'aes-128-cbc'; defaultKeyLen = 16; }
+    else if (encOid === '608648016503040103') { cipherName = 'aes-128-ofb'; defaultKeyLen = 16; }
+    else if (encOid === '608648016503040104') { cipherName = 'aes-128-cfb'; defaultKeyLen = 16; }
+    else if (encOid === '608648016503040115') { cipherName = 'aes-192-ecb'; defaultKeyLen = 24; isEcb = true; }
     else if (encOid === '608648016503040116') { cipherName = 'aes-192-cbc'; defaultKeyLen = 24; }
+    else if (encOid === '608648016503040117') { cipherName = 'aes-192-ofb'; defaultKeyLen = 24; }
+    else if (encOid === '608648016503040118') { cipherName = 'aes-192-cfb'; defaultKeyLen = 24; }
+    else if (encOid === '608648016503040129') { cipherName = 'aes-256-ecb'; defaultKeyLen = 32; isEcb = true; }
     else if (encOid === '60864801650304012a') { cipherName = 'aes-256-cbc'; defaultKeyLen = 32; }
+    else if (encOid === '60864801650304012b') { cipherName = 'aes-256-ofb'; defaultKeyLen = 32; }
+    else if (encOid === '60864801650304012c') { cipherName = 'aes-256-cfb'; defaultKeyLen = 32; }
     else if (encOid === '2a864886f70d0307') { cipherName = 'des-ede3-cbc'; defaultKeyLen = 24; }
     const dk = cryptoApi.pbkdf2Sync(passBuf, salt, iterations, keyLen || defaultKeyLen, prf);
     try {
-      const dec = cryptoApi.createDecipheriv(cipherName, dk, iv);
+      const dec = cryptoApi.createDecipheriv(cipherName, dk, isEcb ? Buffer.alloc(0) : iv);
       return Buffer.concat([dec.update(ciphertext), dec.final()]);
     } catch {
       const e = new Error('error:1C800064:Provider routines::bad decrypt');
@@ -4487,9 +4497,18 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     }
     const cn = String(cipherName).toLowerCase();
     const pbes2Ciphers = {
+      'aes-128-ecb': { oid: '608648016503040101', keyLen: 16, ivLen: 0 },
       'aes-128-cbc': { oid: '608648016503040102', keyLen: 16, ivLen: 16 },
+      'aes-128-ofb': { oid: '608648016503040103', keyLen: 16, ivLen: 16 },
+      'aes-128-cfb': { oid: '608648016503040104', keyLen: 16, ivLen: 16 },
+      'aes-192-ecb': { oid: '608648016503040115', keyLen: 24, ivLen: 0 },
       'aes-192-cbc': { oid: '608648016503040116', keyLen: 24, ivLen: 16 },
+      'aes-192-ofb': { oid: '608648016503040117', keyLen: 24, ivLen: 16 },
+      'aes-192-cfb': { oid: '608648016503040118', keyLen: 24, ivLen: 16 },
+      'aes-256-ecb': { oid: '608648016503040129', keyLen: 32, ivLen: 0 },
       'aes-256-cbc': { oid: '60864801650304012a', keyLen: 32, ivLen: 16 },
+      'aes-256-ofb': { oid: '60864801650304012b', keyLen: 32, ivLen: 16 },
+      'aes-256-cfb': { oid: '60864801650304012c', keyLen: 32, ivLen: 16 },
       'des-ede3-cbc': { oid: '2a864886f70d0307', keyLen: 24, ivLen: 8 },
     };
     const cinfo = pbes2Ciphers[cn];
@@ -4500,14 +4519,16 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     }
     const salt = cryptoApi.randomBytes(8);
     const iterations = 2048;
-    const iv = cryptoApi.randomBytes(cinfo.ivLen);
+    const iv = cinfo.ivLen > 0 ? cryptoApi.randomBytes(cinfo.ivLen) : Buffer.alloc(0);
     const dk = cryptoApi.pbkdf2Sync(passBuf, salt, iterations, cinfo.keyLen, 'sha256');
     const c = cryptoApi.createCipheriv(cn, dk, iv);
     const ciphertext = Buffer.concat([c.update(plainDer), c.final()]);
     const prfAlg = derSeq([derTag(0x06, hexToBytes('2a864886f70d0209')), derTag(0x05, new Uint8Array(0))]);
     const pbkdf2Params = derSeq([derTag(0x04, salt), derInt('0800'), prfAlg]);
     const kdfAlg = derSeq([derTag(0x06, hexToBytes('2a864886f70d01050c')), pbkdf2Params]);
-    const encAlg = derSeq([derTag(0x06, hexToBytes(cinfo.oid)), derTag(0x04, iv)]);
+    const encAlg = cinfo.ivLen > 0
+      ? derSeq([derTag(0x06, hexToBytes(cinfo.oid)), derTag(0x04, iv)])
+      : derSeq([derTag(0x06, hexToBytes(cinfo.oid)), derTag(0x05, new Uint8Array(0))]);
     const pbes2Alg = derSeq([derTag(0x06, hexToBytes('2a864886f70d01050d')), derSeq([kdfAlg, encAlg])]);
     return derSeq([pbes2Alg, derTag(0x04, ciphertext)]);
   }

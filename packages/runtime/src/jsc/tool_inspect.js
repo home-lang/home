@@ -126,7 +126,10 @@ globalThis.__home_tool_inspect_factory = function(deps) {
     if (entry.emittedUrl) sourceMapByEmittedUrl.set(entry.emittedUrl, entry);
     if (entry.originalPath) sourceByOriginalPath.set(entry.originalPath, entry);
     if (entry.originalUrl) sourceByOriginalPath.set(entry.originalUrl, entry);
+    mappedFrameLineCache.clear();
   }
+
+  const mappedFrameLineCache = new Map();
 
   globalThis.__home_register_source_map = registerSourceMap;
 
@@ -182,30 +185,62 @@ globalThis.__home_tool_inspect_factory = function(deps) {
   }
 
   function parseRawStackFrame(line) {
-    // V8/zig-js format: "    at fnName (file:line:col)" or "    at file:line:col"
-    let m = /^(\s*at\s+)(.+?)\s+\((.+):(\d+):(\d+)\)\s*$/.exec(line);
-    if (m) {
-      return {
-        prefix: m[1],
-        fnName: m[2],
-        file: m[3],
-        line: ParseInt(m[4], 10),
-        column: ParseInt(m[5], 10),
-        hasParens: true,
-      };
+    // Fast O(n) parser for V8/zig-js stack frames:
+    // "    at fnName (file:line:col)" or "    at file:line:col"
+    let i = 0;
+    const len = line.length;
+    while (i < len && (line.charCodeAt(i) === 32 || line.charCodeAt(i) === 9)) i++;
+    if (i + 3 > len || line.charCodeAt(i) !== 97 || line.charCodeAt(i + 1) !== 116) return null; // "at"
+    let j = i + 2;
+    if (j >= len || (line.charCodeAt(j) !== 32 && line.charCodeAt(j) !== 9)) return null;
+    while (j < len && (line.charCodeAt(j) === 32 || line.charCodeAt(j) === 9)) j++;
+    let end = len;
+    while (end > j && (line.charCodeAt(end - 1) === 32 || line.charCodeAt(end - 1) === 9 || line.charCodeAt(end - 1) === 13)) end--;
+    if (end <= j) return null;
+
+    const prefix = line.slice(0, j);
+    const hasParens = line.charCodeAt(end - 1) === 41; // ')'
+    let fnName = null;
+    let locStart = j;
+    let locEnd = end;
+    if (hasParens) {
+      const openIdx = line.lastIndexOf(' (', end - 1);
+      if (openIdx >= j) {
+        fnName = line.slice(j, openIdx).trimEnd();
+        locStart = openIdx + 2;
+        locEnd = end - 1;
+      } else {
+        return null;
+      }
     }
-    m = /^(\s*at\s+)(.+):(\d+):(\d+)\s*$/.exec(line);
-    if (m) {
-      return {
-        prefix: m[1],
-        fnName: null,
-        file: m[2],
-        line: ParseInt(m[3], 10),
-        column: ParseInt(m[4], 10),
-        hasParens: false,
-      };
+    const colColon = line.lastIndexOf(':', locEnd - 1);
+    if (colColon <= locStart) return null;
+    const lineColon = line.lastIndexOf(':', colColon - 1);
+    if (lineColon <= locStart) return null;
+    let colNum = 0;
+    for (let k = colColon + 1; k < locEnd; k++) {
+      const c = line.charCodeAt(k) - 48;
+      if (c < 0 || c > 9) return null;
+      colNum = colNum * 10 + c;
     }
-    return null;
+    if (colColon + 1 === locEnd) return null;
+    let lineNum = 0;
+    for (let k = lineColon + 1; k < colColon; k++) {
+      const c = line.charCodeAt(k) - 48;
+      if (c < 0 || c > 9) return null;
+      lineNum = lineNum * 10 + c;
+    }
+    if (lineColon + 1 === colColon) return null;
+    const file = line.slice(locStart, lineColon);
+    if (!file) return null;
+    return {
+      prefix,
+      fnName,
+      file,
+      line: lineNum,
+      column: colNum,
+      hasParens,
+    };
   }
 
   function mapParsedFrame(parsed) {
@@ -237,12 +272,19 @@ globalThis.__home_tool_inspect_factory = function(deps) {
     if (sourceMapByEmittedUrl.size === 0 && !str.includes('?home-emitted')) {
       return str;
     }
+    const cached = mappedFrameLineCache.get(str);
+    if (cached !== undefined) return cached;
     const parsed = parseRawStackFrame(str);
+    let out;
     if (!parsed) {
-      return str.replace(/\?home-emitted(?=:\d+:\d+|\)|\s|$)/g, '');
+      out = str.includes('?home-emitted') ? str.replace(/\?home-emitted(?=:\d+:\d+|\)|\s|$)/g, '') : str;
+    } else {
+      const mapped = mapParsedFrame(parsed);
+      out = mapped === parsed ? str : formatMappedFrame(mapped);
     }
-    const mapped = mapParsedFrame(parsed);
-    return formatMappedFrame(mapped);
+    if (mappedFrameLineCache.size >= 1024) mappedFrameLineCache.clear();
+    mappedFrameLineCache.set(str, out);
+    return out;
   }
 
   function getSourceExcerptLines(fileOrUrl, lineNum, colNum) {
