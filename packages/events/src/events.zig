@@ -151,13 +151,21 @@ pub fn EventEmitter(comptime Events: type) type {
         pub fn emit(self: *Self, comptime event: []const u8, data: Events.getEventType(event)) void {
             self.mutex.lock();
 
-            // Own both snapshots before unlocking; listener registration and
-            // removal are allowed to reallocate their backing arrays while
-            // callbacks are running.
+            // Own both snapshots AND remove `once` listeners atomically while
+            // holding the lock so concurrent `emit()` calls can never fire a
+            // `once` listener twice.
             var listeners_allocated = false;
-            const listeners = if (self.listeners.get(event)) |list| blk: {
+            const listeners = if (self.listeners.getPtr(event)) |list| blk: {
                 if (self.allocator.dupe(AnyListener, list.items)) |snapshot| {
                     listeners_allocated = true;
+                    var i: usize = 0;
+                    while (i < list.items.len) {
+                        if (list.items[i].once) {
+                            _ = list.orderedRemove(i);
+                        } else {
+                            i += 1;
+                        }
+                    }
                     break :blk snapshot;
                 } else |_| break :blk @as([]AnyListener, &[_]AnyListener{});
             } else @as([]AnyListener, &[_]AnyListener{});
@@ -167,9 +175,7 @@ pub fn EventEmitter(comptime Events: type) type {
                 break :blk snapshot;
             } else |_| @as([]WildcardHandler, &[_]WildcardHandler{});
 
-            var to_remove: std.ArrayList(u64) = .empty;
             defer {
-                to_remove.deinit(self.allocator);
                 if (listeners_allocated) self.allocator.free(listeners);
                 if (wildcards_allocated) self.allocator.free(wildcard_snapshot);
             }
@@ -180,32 +186,11 @@ pub fn EventEmitter(comptime Events: type) type {
             for (listeners) |listener| {
                 const handler: Handler(Events.getEventType(event)) = @ptrCast(@alignCast(listener.handler_ptr));
                 handler(data);
-                if (listener.once) {
-                    to_remove.append(self.allocator, listener.id) catch {};
-                }
             }
 
             // Call wildcard handlers
-            // Note: In a real implementation, we'd serialize data to JSON
             for (wildcard_snapshot) |wildcard| {
                 wildcard(event, ""); // Simplified - real impl would serialize data
-            }
-
-            // Remove once listeners (in reverse order to maintain indices)
-            if (to_remove.items.len > 0) {
-                self.mutex.lock();
-                defer self.mutex.unlock();
-
-                if (self.listeners.getPtr(event)) |listener_list| {
-                    for (to_remove.items) |id| {
-                        for (listener_list.items, 0..) |listener, i| {
-                            if (listener.id == id) {
-                                _ = listener_list.orderedRemove(i);
-                                break;
-                            }
-                        }
-                    }
-                }
             }
         }
 
@@ -230,7 +215,10 @@ pub fn EventEmitter(comptime Events: type) type {
             while (it.next()) |key| {
                 names.append(self.allocator, key.*) catch continue;
             }
-            return names.toOwnedSlice(self.allocator) catch &[_][]const u8{};
+            return names.toOwnedSlice(self.allocator) catch {
+                names.deinit(self.allocator);
+                return &[_][]const u8{};
+            };
         }
 
         /// Remove all listeners
@@ -393,6 +381,7 @@ pub const SimpleEmitter = struct {
 /// Global event bus (singleton pattern)
 pub const EventBus = struct {
     var instance: ?*SimpleEmitter = null;
+    var owner_allocator: ?std.mem.Allocator = null;
     var mutex: StaticMutex = .{};
 
     pub fn getInstance(allocator: std.mem.Allocator) !*SimpleEmitter {
@@ -403,6 +392,7 @@ pub const EventBus = struct {
             const emitter = try allocator.create(SimpleEmitter);
             emitter.* = SimpleEmitter.init(allocator);
             instance = emitter;
+            owner_allocator = allocator;
         }
         return instance.?;
     }
@@ -412,9 +402,11 @@ pub const EventBus = struct {
         defer mutex.unlock();
 
         if (instance) |inst| {
+            const alloc = owner_allocator orelse allocator;
             inst.deinit();
-            allocator.destroy(inst);
+            alloc.destroy(inst);
             instance = null;
+            owner_allocator = null;
         }
     }
 };

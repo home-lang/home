@@ -396,13 +396,15 @@ pub fn Slot(comptime K: type, comptime V: type) type {
 
         fn executeFresh(self: *Self, db: *Db, cell_ref: CellRef, stable_key: K) anyerror!V {
             try db.pushFrame(cell_ref);
-            errdefer {
+            var frame_popped = false;
+            errdefer if (!frame_popped) {
                 var f = db.popFrame();
                 f.deps.deinit(db.gpa);
-            }
+            };
 
             const value = try self.compute.?(db, stable_key);
             var frame = db.popFrame();
+            frame_popped = true;
             errdefer frame.deps.deinit(db.gpa);
 
             const stored_val = if (V == []const u8) try db.gpa.dupe(u8, value) else value;
@@ -419,16 +421,23 @@ pub fn Slot(comptime K: type, comptime V: type) type {
             return stored_val;
         }
 
-        fn executeAndUpdate(self: *Self, db: *Db, cell_ref: CellRef, stable_key: K, cell: *Cell) anyerror!V {
+        fn executeAndUpdate(self: *Self, db: *Db, cell_ref: CellRef, stable_key: K, initial_cell: *Cell) anyerror!V {
+            _ = initial_cell;
             try db.pushFrame(cell_ref);
-            errdefer {
+            var frame_popped = false;
+            errdefer if (!frame_popped) {
                 var f = db.popFrame();
                 f.deps.deinit(db.gpa);
-            }
+            };
 
             const new_value = try self.compute.?(db, stable_key);
             var frame = db.popFrame();
+            frame_popped = true;
             errdefer frame.deps.deinit(db.gpa);
+
+            // Re-lookup `cell` after recursive `self.compute` because nested
+            // queries into this slot may have rehashed `self.cells`.
+            const cell = self.cells.getPtr(stable_key).?;
 
             const same = if (V == []const u8)
                 std.mem.eql(u8, cell.value, new_value)

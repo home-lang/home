@@ -569,7 +569,15 @@ pub const MemoryDriver = struct {
         self.allocator.destroy(self);
     }
 
-    /// Get all broadcast messages (for testing)
+    /// Return a thread-safe deep-cloned copy of broadcast messages under the lock
+    /// so concurrent writers cannot invalidate the caller's slice.
+    pub fn getMessagesCloned(self: *Self, allocator: std.mem.Allocator) ![]BroadcastMessage {
+        self.mutex.lockUncancelable(self.config.io);
+        defer self.mutex.unlock(self.config.io);
+        return allocator.dupe(BroadcastMessage, self.messages.items);
+    }
+
+    /// Get all broadcast messages (for single-threaded testing)
     pub fn getMessages(self: *Self) []const BroadcastMessage {
         self.mutex.lockUncancelable(self.config.io);
         defer self.mutex.unlock(self.config.io);
