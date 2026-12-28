@@ -361,7 +361,7 @@ pub const ValkeyReader = struct {
             .Array => {
                 if (depth >= max_nesting_depth) return error.NestingDepthExceeded;
                 const len = try self.readInteger();
-                if (len < 0) return RESPValue{ .Array = &[_]RESPValue{} };
+                if (len < 0) return RESPValue{ .Null = {} };
                 try self.checkAggregateLen(@intCast(len));
                 const array = try allocator.alloc(RESPValue, @as(usize, @intCast(len)));
                 errdefer allocator.free(array);

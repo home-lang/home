@@ -225,6 +225,29 @@ describe('Bun compatibility: Bun.* utilities', () => {
     db.close();
   });
 
+  test('Bun.RedisClient reads a null array as null, nested ones too', async () => {
+    const server = Bun.listen({
+      hostname: '127.0.0.1',
+      port: 0,
+      socket: {
+        data(socket, data) {
+          const command = data.toString();
+          if (/HELLO/i.test(command)) socket.write('%1\r\n+proto\r\n:3\r\n');
+          else if (command.includes('NESTED')) socket.write('*2\r\n*-1\r\n:1\r\n');
+          else socket.write('*-1\r\n');
+        },
+      },
+    });
+    const client = new Bun.RedisClient(`redis://127.0.0.1:${server.port}`, { autoReconnect: false });
+    try {
+      expect(await client.send('MISSING', [])).toBeNull();
+      expect(await client.send('NESTED', [])).toEqual([null, 1]);
+    } finally {
+      client.close();
+      server.stop(true);
+    }
+  });
+
   test('HTMLRewriter streams a Response and keeps its place between chunks', async () => {
     const chunks = ['<div><p cla', 'ss="a">one <b>t', 'wo</b></p><script>if (a<b) x("</scr', 'ipts>")</script><!-- no', 'te --></div>'];
     let source: ReadableStreamDefaultController<Uint8Array> | undefined;
