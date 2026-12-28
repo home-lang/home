@@ -61,6 +61,7 @@ pub const Http = struct {
         BadGateway = 502,
         ServiceUnavailable = 503,
         GatewayTimeout = 504,
+        _,
 
         pub fn toString(self: Status) []const u8 {
             return switch (self) {
@@ -89,6 +90,7 @@ pub const Http = struct {
                 .BadGateway => "Bad Gateway",
                 .ServiceUnavailable => "Service Unavailable",
                 .GatewayTimeout => "Gateway Timeout",
+                _ => "Unknown",
             };
         }
     };
@@ -191,7 +193,11 @@ pub const Http = struct {
         }
 
         pub fn setBody(self: *Response, body: []const u8) !void {
-            self.body = try self.allocator.dupe(u8, body);
+            const owned = try self.allocator.dupe(u8, body);
+            if (self.body.len > 0) {
+                self.allocator.free(self.body);
+            }
+            self.body = owned;
         }
 
         pub fn json(self: *Response) !std.json.Parsed(std.json.Value) {
@@ -227,35 +233,44 @@ pub const Http = struct {
             const uri = try std.Uri.parse(req.url);
 
             // Create request
+            const std_method: std.http.Method = switch (req.method) {
+                .GET => .GET,
+                .POST => .POST,
+                .PUT => .PUT,
+                .DELETE => .DELETE,
+                .PATCH => .PATCH,
+                .HEAD => .HEAD,
+                .OPTIONS => .OPTIONS,
+            };
             var server_header_buffer: [4096]u8 = undefined;
-            var request = try self.client.open(.{
-                .method = @enumFromInt(@intFromEnum(req.method)),
+            var http_req = try self.client.open(.{
+                .method = std_method,
                 .uri = uri,
                 .server_header_buffer = &server_header_buffer,
             });
-            defer request.deinit();
+            defer http_req.deinit();
 
             // Set headers
             var it = req.headers.map.iterator();
             while (it.next()) |entry| {
-                try request.headers.append(entry.key_ptr.*, entry.value_ptr.*);
+                try http_req.headers.append(entry.key_ptr.*, entry.value_ptr.*);
             }
 
             // Send request
-            try request.send();
+            try http_req.send();
 
             // Write body if present
             if (req.body) |body| {
-                try request.writeAll(body);
+                try http_req.writeAll(body);
             }
 
-            try request.finish();
+            try http_req.finish();
 
             // Wait for response
-            try request.wait();
+            try http_req.wait();
 
             // Read response
-            resp.status = @enumFromInt(request.response.status.code());
+            resp.status = @enumFromInt(http_req.response.status.code());
 
             // Read body
             var body_buffer = std.ArrayList(u8).init(self.allocator);
@@ -263,7 +278,7 @@ pub const Http = struct {
 
             var buf: [4096]u8 = undefined;
             while (true) {
-                const n = try request.reader().read(&buf);
+                const n = try http_req.reader().read(&buf);
                 if (n == 0) break;
                 try body_buffer.appendSlice(buf[0..n]);
             }
@@ -342,10 +357,7 @@ pub const Http = struct {
         fn handleConnection(self: *Server, connection: std.net.Server.Connection) !void {
             _ = connection;
             _ = self;
-            // Full implementation would:
-            // 1. Parse HTTP request
-            // 2. Call handler
-            // 3. Send HTTP response
+            return error.NotImplemented;
         }
     };
 };

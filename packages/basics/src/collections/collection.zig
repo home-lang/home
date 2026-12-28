@@ -265,7 +265,9 @@ pub fn Collection(comptime T: type) type {
 
         /// Split collection into chunks of given size
         pub fn chunk(self: *const Self, size: usize) !Collection([]const T) {
+            if (size == 0) return error.InvalidChunkSize;
             var result = Collection([]const T).init(self.allocator);
+            errdefer result.deinit();
 
             var i: usize = 0;
             while (i < self.count()) {
@@ -281,6 +283,7 @@ pub fn Collection(comptime T: type) type {
         /// Concatenate with another collection
         pub fn concat(self: *const Self, other: *const Self) !Self {
             var result = try self.clone();
+            errdefer result.deinit();
             try result.items.appendSlice(other.items.items);
             return result;
         }
@@ -288,20 +291,14 @@ pub fn Collection(comptime T: type) type {
         /// Get unique items (requires items to be comparable)
         pub fn unique(self: *const Self) !Self {
             var result = Self.init(self.allocator);
-            var seen = ArrayList.init(self.allocator);
+            errdefer result.deinit();
+            var seen = std.AutoHashMap(T, void).init(self.allocator);
             defer seen.deinit();
 
             for (self.items.items) |item| {
-                var found = false;
-                for (seen.items) |seen_item| {
-                    if (std.meta.eql(item, seen_item)) {
-                        found = true;
-                        break;
-                    }
-                }
-                if (!found) {
+                const gop = try seen.getOrPut(item);
+                if (!gop.found_existing) {
                     try result.push(item);
-                    try seen.append(item);
                 }
             }
 

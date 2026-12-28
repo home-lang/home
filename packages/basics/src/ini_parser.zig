@@ -11,6 +11,13 @@ pub const IniValue = union(enum) {
     integer: i64,
     float: f64,
     boolean: bool,
+
+    pub fn deinit(self: IniValue, allocator: Allocator) void {
+        switch (self) {
+            .string => |s| allocator.free(s),
+            else => {},
+        }
+    }
 };
 
 pub const IniEntry = struct {
@@ -19,10 +26,7 @@ pub const IniEntry = struct {
 
     pub fn deinit(self: *IniEntry, allocator: Allocator) void {
         allocator.free(self.key);
-        switch (self.value) {
-            .string => |s| allocator.free(s),
-            else => {},
-        }
+        self.value.deinit(allocator);
     }
 };
 
@@ -42,10 +46,7 @@ pub const IniSection = struct {
         var it = self.entries.iterator();
         while (it.next()) |entry| {
             allocator.free(entry.key_ptr.*);
-            switch (entry.value_ptr.*) {
-                .string => |s| allocator.free(s),
-                else => {},
-            }
+            entry.value_ptr.deinit(allocator);
         }
         self.entries.deinit();
     }
@@ -170,8 +171,16 @@ pub const IniFile = struct {
                 const value = try parseValue(allocator, value_str);
 
                 if (current_section) |section| {
+                    if (section.entries.fetchRemove(key)) |old| {
+                        allocator.free(old.key);
+                        old.value.deinit(allocator);
+                    }
+                    errdefer value.deinit(allocator);
                     const key_copy = try allocator.dupe(u8, key);
+                    errdefer allocator.free(key_copy);
                     try section.entries.put(key_copy, value);
+                } else {
+                    value.deinit(allocator);
                 }
             }
         }
@@ -202,8 +211,10 @@ pub const IniFile = struct {
             return section;
         }
 
-        const section = try IniSection.init(self.allocator, name);
+        var section = try IniSection.init(self.allocator, name);
+        errdefer section.deinit(self.allocator);
         const name_copy = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(name_copy);
         try self.sections.put(name_copy, section);
         return self.sections.getPtr(name_copy).?;
     }
@@ -336,6 +347,13 @@ test "IniParser - C&C Generals format" {
     const delay = ini.getInt("Weapon AVCrusaderTankGun", "DelayBetweenShots");
     try std.testing.expect(delay != null);
     try std.testing.expectEqual(@as(i64, 2000), delay.?);
+}
+
+test "IniParser - repeated and sectionless keys release their old values" {
+    const allocator = std.testing.allocator;
+    var ini = try IniFile.parse(allocator, "stray = text\n[S]\nname = first\nname = second\n");
+    defer ini.deinit();
+    try std.testing.expectEqualStrings("second", ini.getSection("S").?.getString("name").?);
 }
 
 test "IniParser - parseFile uses explicit and default I/O" {

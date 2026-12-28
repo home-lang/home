@@ -150,51 +150,25 @@ pub const DateTime = struct {
         const minute: u8 = @intCast(@divTrunc(@mod(seconds_in_day, 3600), 60));
         const second: u8 = @intCast(@mod(seconds_in_day, 60));
 
-        // Simplified calendar calculation (doesn't handle all edge cases perfectly)
-        var year: u32 = 1970;
-        var remaining_days = days_since_epoch;
+        // Exact O(1) Gregorian calendar conversion via Howard Hinnant's civil_from_days
+        // (accurate across leap years, centuries, and pre-1970 timestamps).
+        const z: i64 = days_since_epoch + 719468;
+        const era: i64 = @divFloor(if (z >= 0) z else z - 146096, 146097);
+        const doe: i64 = z - era * 146097;
+        const yoe: i64 = @divFloor(doe - @divFloor(doe, 1460) + @divFloor(doe, 36524) - @divFloor(doe, 146096), 365);
+        const y_raw: i64 = yoe + era * 400;
+        const doy: i64 = doe - (365 * yoe + @divFloor(yoe, 4) - @divFloor(yoe, 100));
+        const mp: i64 = @divFloor(5 * doy + 2, 153);
+        const d: i64 = doy - @divFloor(153 * mp + 2, 5) + 1;
+        const m: i64 = if (mp < 10) mp + 3 else mp - 9;
+        const y_final: i64 = y_raw + @as(i64, if (m <= 2) 1 else 0);
 
-        // Rough year calculation. Use @divFloor so negative values move the
-        // year backwards correctly instead of panicking on @intCast below.
-        // Clamp to u32 range to prevent overflow on absurdly large timestamps.
-        const years_passed = @divFloor(remaining_days, 365);
-        const max_offset: i64 = std.math.maxInt(u32) - 1970;
-        if (years_passed >= 0) {
-            const clamped = if (years_passed > max_offset) max_offset else years_passed;
-            year += @intCast(clamped);
-        } else {
-            const neg = -years_passed;
-            const clamped = if (neg > 1970) @as(i64, 1970) else neg;
-            year -= @intCast(clamped);
-        }
-        remaining_days -= years_passed * 365;
-        remaining_days -= @divFloor(years_passed, 4); // Account for leap years (simplified)
-
-        // Ensure we don't go negative
-        while (remaining_days < 0) {
-            year -= 1;
-            remaining_days += if (isLeapYear(year)) 365 + 1 else 365;
-        }
-
-        // Month and day calculation
-        var month: u8 = 1;
-        while (month < 12) {
-            const days_in_month = getDaysInMonth(year, month);
-            if (remaining_days < days_in_month) {
-                break;
-            }
-            remaining_days -= days_in_month;
-            month += 1;
-        }
-
-        // Clamp the day into the month's valid range. Simplified leap-year
-        // handling above can otherwise yield > days_in_month.
-        const dim = getDaysInMonth(year, month);
-        const day_i = remaining_days + 1;
-        const day: u8 = if (day_i < 1) 1 else if (day_i > dim) @intCast(dim) else @intCast(day_i);
+        const clamped_year: u32 = if (y_final < 0) 0 else if (y_final > std.math.maxInt(u32)) std.math.maxInt(u32) else @intCast(y_final);
+        const month: u8 = @intCast(m);
+        const day: u8 = @intCast(d);
 
         return .{
-            .year = year,
+            .year = clamped_year,
             .month = month,
             .day = day,
             .hour = hour,
@@ -348,26 +322,17 @@ fn getDaysInMonth(year: u32, month: u8) u8 {
     };
 }
 
-/// Calculate days since Unix epoch (simplified)
+/// Calculate days since Unix epoch via Howard Hinnant's O(1) days_from_civil
+/// (accurate for pre-1970 dates as well as all future Gregorian dates).
 fn calculateDaysSinceEpoch(year: u32, month: u8, day: u8) i64 {
-    var days: i64 = 0;
-
-    // Days from years
-    var y: u32 = 1970;
-    while (y < year) : (y += 1) {
-        days += if (isLeapYear(y)) 366 else 365;
-    }
-
-    // Days from months
-    var m: u8 = 1;
-    while (m < month) : (m += 1) {
-        days += getDaysInMonth(year, m);
-    }
-
-    // Days in current month
-    days += day - 1;
-
-    return days;
+    const y: i64 = @as(i64, year) - @as(i64, if (month <= 2) 1 else 0);
+    const era: i64 = @divFloor(if (y >= 0) y else y - 399, 400);
+    const yoe: i64 = y - era * 400;
+    const m: i64 = month;
+    const d: i64 = day;
+    const doy: i64 = @divFloor(153 * (if (m > 2) m - 3 else m + 9) + 2, 5) + d - 1;
+    const doe: i64 = yoe * 365 + @divFloor(yoe, 4) - @divFloor(yoe, 100) + doy;
+    return era * 146097 + doe - 719468;
 }
 
 /// Sleep for a duration

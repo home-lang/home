@@ -58,6 +58,29 @@ pub const ValidationResult = struct {
         return self.errors.get(field);
     }
 
+    fn writeJsonEscaped(writer: anytype, text: []const u8) !void {
+        try writer.writeByte('"');
+        for (text) |c| {
+            switch (c) {
+                '"' => try writer.writeAll("\\\""),
+                '\\' => try writer.writeAll("\\\\"),
+                '\n' => try writer.writeAll("\\n"),
+                '\r' => try writer.writeAll("\\r"),
+                '\t' => try writer.writeAll("\\t"),
+                0x08 => try writer.writeAll("\\b"),
+                0x0C => try writer.writeAll("\\f"),
+                else => {
+                    if (c < 0x20) {
+                        try writer.print("\\u{x:0>4}", .{c});
+                    } else {
+                        try writer.writeByte(c);
+                    }
+                },
+            }
+        }
+        try writer.writeByte('"');
+    }
+
     pub fn toJSON(self: *ValidationResult) ![]const u8 {
         var json = std.ArrayList(u8).init(self.allocator);
         errdefer json.deinit();
@@ -73,10 +96,11 @@ pub const ValidationResult = struct {
             if (!first) try writer.writeAll(", ");
             first = false;
 
-            try writer.print("\"{s}\": [", .{entry.key_ptr.*});
+            try writeJsonEscaped(writer, entry.key_ptr.*);
+            try writer.writeAll(": [");
             for (entry.value_ptr.*, 0..) |err_msg, i| {
                 if (i > 0) try writer.writeAll(", ");
-                try writer.print("\"{s}\"", .{err_msg});
+                try writeJsonEscaped(writer, err_msg);
             }
             try writer.writeAll("]");
         }
@@ -163,6 +187,9 @@ pub const Validator = struct {
     }
 
     pub fn field(self: *Validator, field_name: []const u8) !*FieldValidator {
+        if (self.fields.getPtr(field_name)) |existing| {
+            return existing;
+        }
         const validator = FieldValidator.init(self.allocator, field_name);
         try self.fields.put(field_name, validator);
         return self.fields.getPtr(field_name).?;
@@ -489,11 +516,11 @@ pub const Regex = struct {
 
     fn validate(ptr: *anyopaque, value: ?[]const u8) bool {
         const self: *Regex = @ptrCast(@alignCast(ptr));
-        _ = self;
         const v = value orelse return true;
-        // Would integrate with regex module
-        _ = v;
-        return true;
+        const regex_mod = @import("regex.zig");
+        var re = regex_mod.Regex.compile(std.heap.page_allocator, self.pattern) catch return false;
+        defer re.deinit();
+        return re.find(v) != null;
     }
 
     fn message(_: *anyopaque, _: []const u8) []const u8 {

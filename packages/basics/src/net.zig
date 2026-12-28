@@ -139,18 +139,19 @@ pub const UdpSocket = struct {
     }
 
     pub fn recvFrom(self: *UdpSocket, buffer: []u8) !struct { usize, std.net.Address } {
-        var addr: std.posix.sockaddr = undefined;
-        var addr_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr);
+        // Use sockaddr.storage (128 bytes) so IPv6 (28 bytes) never overflows the stack buffer.
+        var storage: std.posix.sockaddr.storage align(4) = undefined;
+        var addr_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.storage);
 
         const len = try std.posix.recvfrom(
             self.socket,
             buffer,
             0,
-            &addr,
+            @ptrCast(&storage),
             &addr_len,
         );
 
-        const address = std.net.Address.initPosix(@alignCast(&addr));
+        const address = std.net.Address.initPosix(@ptrCast(&storage));
 
         return .{ len, address };
     }
@@ -195,7 +196,7 @@ pub const HttpClient = struct {
         // Parse URL
         const uri = try std.Uri.parse(url);
 
-        const host = uri.host.?.percent_encoded;
+        const host = (uri.host orelse return error.MissingHost).percent_encoded;
 
         var client = std.http.Client{ .allocator = self.allocator };
         defer client.deinit();
@@ -249,6 +250,7 @@ pub const HttpClient = struct {
 
         // Read response
         var response_body = std.ArrayList(u8).init(self.allocator);
+        errdefer response_body.deinit();
 
         const max_read = 10 * 1024 * 1024; // 10MB
         try req.reader().readAllArrayList(&response_body, max_read);

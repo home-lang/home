@@ -271,18 +271,21 @@ pub const Router = struct {
 
     /// Add route
     fn addRoute(self: *Router, method: Method, pattern: []const u8, handler: Handler) !void {
-        var param_names = std.ArrayList([]const u8).empty;
+        // Duplicate the pattern FIRST so `param_names` slices point into the
+        // router-owned string rather than the caller's temporary buffer.
+        const owned_pattern = try self.allocator.dupe(u8, pattern);
+        errdefer self.allocator.free(owned_pattern);
 
-        // Parse route pattern for parameters (:param)
-        var iter = std.mem.splitSequence(u8, pattern, "/");
+        var param_names = std.ArrayList([]const u8).empty;
+        errdefer param_names.deinit(self.allocator);
+
+        // Parse owned route pattern for parameters (:param)
+        var iter = std.mem.splitSequence(u8, owned_pattern, "/");
         while (iter.next()) |segment| {
             if (segment.len > 0 and segment[0] == ':') {
                 try param_names.append(self.allocator, segment[1..]);
             }
         }
-
-        // Duplicate the pattern so we own it
-        const owned_pattern = try self.allocator.dupe(u8, pattern);
 
         try self.routes.append(self.allocator, .{
             .allocator = self.allocator,

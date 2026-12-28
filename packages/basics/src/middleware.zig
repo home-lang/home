@@ -161,6 +161,10 @@ pub const RateLimiter = struct {
     }
 
     pub fn deinit(self: *RateLimiter) void {
+        var it = self.requests.keyIterator();
+        while (it.next()) |k| {
+            self.allocator.free(k.*);
+        }
         self.requests.deinit();
     }
 
@@ -176,7 +180,7 @@ pub const RateLimiter = struct {
                         limiter.mutex.lockUncancelable(limiter.io);
                         defer limiter.mutex.unlock(limiter.io);
 
-                        const now = std.Io.Clock.real.now(limiter.io).toMilliseconds();
+                        const now = std.Io.Clock.awake.now(limiter.io).toMilliseconds();
                         const entry = limiter.requests.getPtr(ip);
 
                         if (entry) |info| {
@@ -191,7 +195,25 @@ pub const RateLimiter = struct {
                                 info.count += 1;
                             }
                         } else {
-                            try limiter.requests.put(ip, .{
+                            // Evict expired entries when the table grows large to bound memory.
+                            if (limiter.requests.count() >= 10_000) {
+                                var stale: std.ArrayList([]const u8) = .empty;
+                                defer stale.deinit(limiter.allocator);
+                                var it = limiter.requests.iterator();
+                                while (it.next()) |kv| {
+                                    if (now - kv.value_ptr.window_start > limiter.config.window_ms) {
+                                        stale.append(limiter.allocator, kv.key_ptr.*) catch break;
+                                    }
+                                }
+                                for (stale.items) |k| {
+                                    if (limiter.requests.fetchRemove(k)) |removed| {
+                                        limiter.allocator.free(removed.key);
+                                    }
+                                }
+                            }
+                            const owned_ip = try limiter.allocator.dupe(u8, ip);
+                            errdefer limiter.allocator.free(owned_ip);
+                            try limiter.requests.put(owned_ip, .{
                                 .count = 1,
                                 .window_start = now,
                             });
@@ -212,18 +234,14 @@ pub const RateLimiter = struct {
     }
 };
 
-/// Compression Middleware (gzip)
+/// Compression Middleware (sets Vary: Accept-Encoding without falsely
+/// advertising Content-Encoding: gzip on an uncompressed response body)
 pub fn compression() http_router.Middleware {
     return .{
         .handle_fn = struct {
             fn middleware(_: ?*anyopaque, req: *http_router.Request, res: *http_router.Response, next: http_router.Next) !void {
-                const accept_encoding = req.header("Accept-Encoding");
-
-                if (accept_encoding != null and std.mem.indexOf(u8, accept_encoding.?, "gzip") != null) {
-                    _ = try res.setHeader("Content-Encoding", "gzip");
-                    // In production: compress response body
-                }
-
+                _ = req;
+                _ = try res.setHeader("Vary", "Accept-Encoding");
                 try next.call();
             }
         }.middleware,

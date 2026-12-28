@@ -52,6 +52,13 @@ pub const ArgParser = struct {
     }
 
     pub fn deinit(self: *ArgParser) void {
+        var it = self.parsed.valueIterator();
+        while (it.next()) |val| {
+            switch (val.*) {
+                .StringList => |slice| self.allocator.free(slice),
+                else => {},
+            }
+        }
         self.args.deinit();
         self.parsed.deinit();
         self.positional.deinit();
@@ -221,6 +228,9 @@ pub const ArgParser = struct {
                 }
                 const owned = try list.toOwnedSlice();
                 errdefer self.allocator.free(owned);
+                if (self.parsed.get(def.name)) |old| {
+                    if (old == .StringList) self.allocator.free(old.StringList);
+                }
                 try self.parsed.put(def.name, .{ .StringList = owned });
             },
         }

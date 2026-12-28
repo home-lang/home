@@ -134,6 +134,7 @@ pub fn HashMap(comptime K: type, comptime V: type) type {
         }
 
         pub fn get(self: *const Self, key: K) ?V {
+            if (self.capacity == 0) return null;
             const h = hash(key);
             const index = h % self.capacity;
 
@@ -153,6 +154,7 @@ pub fn HashMap(comptime K: type, comptime V: type) type {
         }
 
         pub fn remove(self: *Self, key: K) ?V {
+            if (self.capacity == 0) return null;
             const h = hash(key);
             const index = h % self.capacity;
 

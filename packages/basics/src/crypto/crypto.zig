@@ -24,20 +24,20 @@ pub const Crypto = struct {
         return hash;
     }
 
-    /// Secure random number generation
+    /// Cryptographically secure random number generation backed by 256-bit seeded ChaCha CSPRNG
     pub const Random = struct {
-        rng: std.Random.DefaultPrng,
+        rng: std.Random.ChaCha,
 
         pub fn init() !Random {
             return initWithIo(compat.io());
         }
 
         pub fn initWithIo(io: std.Io) std.Io.RandomSecureError!Random {
-            var seed: u64 = undefined;
-            try io.randomSecure(std.mem.asBytes(&seed));
+            var seed: [std.Random.ChaCha.secret_seed_length]u8 = undefined;
+            try io.randomSecure(&seed);
 
             return .{
-                .rng = std.Random.DefaultPrng.init(seed),
+                .rng = std.Random.ChaCha.init(seed),
             };
         }
 
