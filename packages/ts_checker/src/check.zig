@@ -12604,6 +12604,10 @@ pub const Checker = struct {
                     {
                         if (try self.tryReportSinglePropertyMissing(node, r.value, ret_t, declared)) {
                             emitted_nullish_return_mismatch = true;
+                        } else if (self.hir.kindOf(r.value) != .object_literal and
+                            try self.tryReportWeakTypeNoOverlap(node, ret_t, declared))
+                        {
+                            emitted_nullish_return_mismatch = true;
                         } else if (self.hir.kindOf(r.value) == .object_literal and
                             try self.tryReportObjectLiteralPropertyMismatch(r.value, declared))
                         {
@@ -106110,6 +106114,7 @@ pub const Checker = struct {
         const boolean_apparent_t = self.lowerBuiltinObjectType("Boolean") orelse return false;
         if (boolean_apparent_t >= self.interner.pool.typeCount()) return false;
         if (!self.interner.pool.flagsOf(boolean_apparent_t).is_object_type) return false;
+        if (self.engine.weakTypeNoCommonProperties(boolean_apparent_t, target_t)) return false;
         for (self.interner.objectMembers(target_t)) |tm| {
             if (tm.is_optional) continue;
             const sm = self.interner.objectMemberInfo(boolean_apparent_t, tm.name) orelse return false;
@@ -193127,6 +193132,10 @@ pub const Checker = struct {
                         continue;
                     }
                     if (try self.sameEnclosingTypeParameterDisplay(args[i], diagnostic_arg_t, display_param_t)) continue;
+                    if (try self.tryReportWeakTypeNoOverlap(args[i], diagnostic_arg_t, display_param_t)) {
+                        stop_after_arg_mismatch = true;
+                        continue;
+                    }
                     const exact_optional_msg = try self.formatExactOptionalArgumentNotAssignable(diagnostic_arg_t, display_param_t);
                     const generator_msg = try self.formatGeneratorFunctionArgumentNotAssignable(args[i], diagnostic_arg_t, display_param_t);
                     const predicate_msg = if (declared_param_predicate) |target_pred|
@@ -216871,10 +216880,11 @@ pub const Checker = struct {
         source: TypeId,
         target: TypeId,
     ) CheckError!bool {
-        if (source < types.Primitive.first_dynamic or
-            source >= self.interner.pool.typeCount()) return false;
+        if (source >= self.interner.pool.typeCount()) return false;
         if (target < types.Primitive.first_dynamic or
             target >= self.interner.pool.typeCount()) return false;
+        if (try self.tryReportPrimitiveWeakTypeNoOverlap(node, source, target)) return true;
+        if (source < types.Primitive.first_dynamic) return false;
         // Delegate weak-type eligibility (weak target, source carries
         // properties, no common property name) to the relation engine,
         // which already mirrors tsc's `isWeakType`/`hasCommonProperties`
@@ -216895,6 +216905,45 @@ pub const Checker = struct {
             try self.report(node, TsCodes.value_no_properties_in_common_did_you_mean_call, msg);
             return true;
         }
+        const msg = try std.fmt.allocPrint(
+            self.diag_arena.allocator(),
+            "Type '{s}' has no properties in common with type '{s}'.",
+            .{ source_name, target_name },
+        );
+        try self.report(node, TsCodes.no_properties_in_common, msg);
+        return true;
+    }
+
+    fn tryReportPrimitiveWeakTypeNoOverlap(self: *Checker, node: NodeId, source: TypeId, raw_target: TypeId) CheckError!bool {
+        const target = self.singleNonNullishUnionDiagnosticTarget(source, raw_target) orelse raw_target;
+        const base = self.widenLiteralType(source);
+        const is_primitive = base == types.Primitive.string_t or base == types.Primitive.number_t or
+            base == types.Primitive.boolean_t or base == types.Primitive.bigint_t or base == types.Primitive.symbol_t;
+        if (!is_primitive or !self.engine.primitiveSharesNoWeakProperty(source, target)) return false;
+        const value = switch (self.hir.kindOf(node)) {
+            .var_decl, .let_decl, .const_decl => hir_mod.varDeclOf(self.hir, node).init,
+            .assignment => hir_mod.assignmentOf(self.hir, node).value,
+            .return_stmt => hir_mod.returnOf(self.hir, node).value,
+            else => blk: {
+                const parent = self.hir.parentOf(node);
+                if (parent == hir_mod.none_node_id) break :blk node;
+                switch (self.hir.kindOf(parent)) {
+                    .var_decl, .let_decl, .const_decl => {
+                        const v = hir_mod.varDeclOf(self.hir, parent);
+                        if (v.name == node) break :blk v.init;
+                    },
+                    else => {},
+                }
+                break :blk node;
+            },
+        };
+        var display = source;
+        if (value != hir_mod.none_node_id) {
+            const literal_t = try self.expressionLiteralType(value, source);
+            if (self.widenLiteralType(literal_t) == base) display = literal_t;
+        }
+        const source_name = (try self.allocSimpleTypeName(display)) orelse return false;
+        const target_name = (try self.weakTypeDiagnosticName(target)) orelse return false;
         const msg = try std.fmt.allocPrint(
             self.diag_arena.allocator(),
             "Type '{s}' has no properties in common with type '{s}'.",
@@ -326891,4 +326940,21 @@ test "checker: every member of a union argument must fit the rest parameter" {
     s.checker.setStrictFlags(.{ .strict_null_checks = true });
     try s.checker.checkSourceFile(s.root);
     try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: a primitive shares no property with an all-optional type" {
+    const s = try newSetup(
+        \\interface W { a?: string }
+        \\const a: W = 1;
+        \\function f(): W { return "a"; }
+        \\declare function g(w: W): void; g(true);
+        \\declare const x: { b: number }; g(x); function h(): W { return x; }
+        \\interface L { length?: number } const ok: L = "a"; const ok2: W = {}; function k(): W { return {}; }
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 5), checkerCountCode(s, TsCodes.no_properties_in_common));
+    try T.expectEqual(@as(usize, 5), s.checker.diagnostics.items.len);
+    try T.expectEqualStrings("Type '1' has no properties in common with type 'W'.", s.checker.diagnostics.items[0].message);
 }

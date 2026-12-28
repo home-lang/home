@@ -2155,6 +2155,15 @@ pub const Engine = struct {
     /// independently of the structural relation — an all-optional
     /// target would otherwise accept the source vacuously. See relater.go's
     /// `isPerformingCommonPropertyChecks`/`hasCommonProperties`.
+    /// `weakTypeNoCommonProperties` for a primitive source, through the
+    /// members of its apparent wrapper type.
+    pub fn primitiveSharesNoWeakProperty(self: *Engine, source: TypeId, target: TypeId) bool {
+        const hook = self.primitive_apparent_type orelse return false;
+        const apparent = (hook.resolve(hook.context, source) catch return false) orelse return false;
+        if (apparent == source) return false;
+        return self.weakTypeNoCommonProperties(apparent, target);
+    }
+
     pub fn weakTypeNoCommonProperties(self: *Engine, source: TypeId, target: TypeId) bool {
         if (source < Primitive.first_dynamic or source >= self.pool().typeCount()) return false;
         if (target < Primitive.first_dynamic or target >= self.pool().typeCount()) return false;
