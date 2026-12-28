@@ -23,6 +23,9 @@ concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
   fuzz-nightly:
     name: Nightly fuzz (lex + parse)

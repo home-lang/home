@@ -34,9 +34,13 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   build-and-test-home:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -44,18 +48,23 @@ jobs:
           - os: ubuntu-latest
             arch: x86_64
             platform: linux
+            native: true
           - os: ubuntu-latest
             arch: aarch64
             platform: linux
+            native: false
           - os: macos-latest
             arch: x86_64
             platform: macos
+            native: false
           - os: macos-latest
             arch: aarch64
             platform: macos
+            native: true
           - os: windows-latest
             arch: x86_64
             platform: windows
+            native: true
 
     steps:
       - uses: actions/checkout@v6
@@ -69,23 +78,23 @@ jobs:
         run: zig version
 
       - name: Build Home Compiler (Native)
-        if: matrix.arch == 'x86_64' || (matrix.os == 'macos-latest' && matrix.arch == 'aarch64')
+        if: matrix.native
         run: zig build
 
       - name: Build Home Compiler (Cross-compile)
-        if: matrix.arch == 'aarch64' && matrix.os != 'macos-latest'
+        if: "!matrix.native"
         run: zig build -Dtarget=${{ matrix.arch }}-${{ matrix.platform }}
 
       - name: Run Zig Unit Tests (Native only)
-        if: matrix.arch == 'x86_64' || (matrix.os == 'macos-latest' && matrix.arch == 'aarch64')
+        if: matrix.native
         run: zig build test --summary all
 
       - name: Run Diagnostic Snapshot Tests (Native only)
-        if: matrix.arch == 'x86_64' || (matrix.os == 'macos-latest' && matrix.arch == 'aarch64')
+        if: matrix.native
         run: zig build test-diagnostics --summary all
 
       - name: Run Integration Tests (Unix)
-        if: (matrix.arch == 'x86_64' || (matrix.os == 'macos-latest' && matrix.arch == 'aarch64')) && matrix.platform != 'windows'
+        if: matrix.native && matrix.platform != 'windows'
         run: |
           chmod +x tests/integration/test_runner.sh
           ./tests/integration/test_runner.sh
@@ -170,6 +179,7 @@ jobs:
   test-count-gate:
     name: Test Pass-Count Gate
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
 
@@ -216,6 +226,7 @@ jobs:
     # fuzz-nightly.yml covers main with a larger budget.
     if: github.event_name != 'push'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     needs: build-and-test-home
     steps:
       - uses: actions/checkout@v6
@@ -246,6 +257,7 @@ jobs:
   test-filesystem:
     name: Filesystem Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
 
@@ -264,6 +276,7 @@ jobs:
   test-network:
     name: Network Stack Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
 
@@ -282,6 +295,7 @@ jobs:
   zig-018-compat:
     name: Zig 0.18 Stdlib Compatibility
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
 

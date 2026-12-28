@@ -16,6 +16,7 @@ jobs:
   auto-label:
     if: github.event.pull_request.user.login == 'buddy-bot' || contains(github.event.pull_request.body, '🤖 Generated with')
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
       pull-requests: write
