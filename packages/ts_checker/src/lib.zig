@@ -50,6 +50,7 @@ pub const LibCache = struct {
     object_global: TypeId = types.Primitive.none,
     object_entries_parameter: TypeId = types.Primitive.none,
     object_entries_signature: TypeId = types.Primitive.none,
+    object_values_signature: TypeId = types.Primitive.none,
     object_entries_tuple: TypeId = types.Primitive.none,
     object_entries_fallback_tuple: TypeId = types.Primitive.none,
     /// The `ThisType<any>` marker inside `Object.defineProperty`'s
@@ -1167,8 +1168,8 @@ pub fn objectGlobal(
 
     // `Object.keys(o: any): string[]`
     const sig_keys = try ti.internSignature(&[_]TypeId{any_t}, string_arr, false);
-    // `Object.values(o: any): any[]`
-    const sig_values = try ti.internSignature(&[_]TypeId{any_t}, any_arr, false);
+    // `Object.values(o: {}): any[]`, after the generic overload below.
+    const sig_values_fallback = try ti.internSignature(&[_]TypeId{any_t}, any_arr, false);
     // Keep the generic record/array-like overload before the {} fallback.
     // Both results retain fixed tuple positions for destructuring.
     const string_any_tuple = try internTuple(ti, sint, &[_]TypeId{ string_t, any_t });
@@ -1188,6 +1189,9 @@ pub fn objectGlobal(
     const entries_array = try ti.internArrayType(sint, entries_tuple);
     const sig_entries = try ti.internSignature(&.{entries_argument}, entries_array, false);
     cache.object_entries_signature = sig_entries;
+    // `Object.values<T>(o: { [s: string]: T } | ArrayLike<T>): T[]`
+    const sig_values = try ti.internSignature(&.{entries_argument}, try ti.internArrayType(sint, entries_parameter), false);
+    cache.object_values_signature = sig_values;
     // `Object.assign(...)` is variadic in lib.d.ts. Model the common
     // overload arities used by conformance while leaving the return
     // loose (`any`) until generic intersection returns are wired here.
@@ -1255,6 +1259,7 @@ pub fn objectGlobal(
         .{ .name = try sint.intern("prototype"), .type = prototype_t, .is_optional = false, .is_readonly = false, .is_method = false },
         .{ .name = try sint.intern("keys"), .type = sig_keys, .is_optional = false, .is_readonly = false, .is_method = true },
         .{ .name = try sint.intern("values"), .type = sig_values, .is_optional = false, .is_readonly = false, .is_method = true },
+        .{ .name = try sint.intern("values"), .type = sig_values_fallback, .is_optional = false, .is_readonly = false, .is_method = true },
         .{ .name = try sint.intern("entries"), .type = sig_entries, .is_optional = false, .is_readonly = false, .is_method = true },
         .{ .name = try sint.intern("entries"), .type = sig_entries_fallback, .is_optional = false, .is_readonly = false, .is_method = true },
         .{ .name = try sint.intern("assign"), .type = sig_assign, .is_optional = false, .is_readonly = false, .is_method = true },

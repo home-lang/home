@@ -118587,6 +118587,11 @@ pub const Checker = struct {
             try self.markTupleOrigin(self.lib_cache.object_entries_tuple);
             try self.markTupleOrigin(self.lib_cache.object_entries_fallback_tuple);
         }
+        if (obj_t != types.Primitive.none and obj_t == self.lib_cache.object_global and
+            std.mem.eql(u8, self.string_interner.get(name), "values"))
+        {
+            try self.recordGenericSignatureParams(self.lib_cache.object_values_signature, &.{self.lib_cache.object_entries_parameter});
+        }
         const expanded_object = try self.resolveGenericType(obj_t);
         if (expanded_object != obj_t) return self.lookupObjectMember(expanded_object, name);
         if (self.ownInterfaceMemberOwner(obj_t, name)) |own| return self.lookupObjectMember(own, name);
@@ -326859,4 +326864,16 @@ test "checker: keyof intersected with string keeps its keys" {
     s.checker.setStrictFlags(.{ .strict_null_checks = true });
     try s.checker.checkSourceFile(s.root);
     try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: Object.values keeps the element type" {
+    const s = try newSetup(
+        \\declare const d: Record<string, { id: string }>; const ok: { id: string }[] = Object.values(d); Object.values(d).map(u => u.id.length);
+        \\const wrong: 1 = Object.values(d);
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try expectOnlyDiagnosticOnLine(s, 2);
+    try T.expectEqualStrings("Type '{ id: string; }[]' is not assignable to type '1'.", s.checker.diagnostics.items[0].message);
 }
