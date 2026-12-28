@@ -250,33 +250,15 @@ pub const SymbolTable = struct {
 
     /// Populate symbols for Home modules by scanning the source file
     pub fn populateHomeModuleSymbols(self: *SymbolTable, module_path: []const u8, file_path: []const u8) !void {
-        // Read the file
+        // Read the file using Zig 0.16+ bounded Io.Dir.readFileAlloc API
         const io_val = self.io orelse return;
-        const cwd = Io.Dir.cwd();
-        const file = cwd.openFile(io_val, file_path, .{}) catch return;
-        defer file.close(io_val);
+        const source = Io.Dir.cwd().readFileAlloc(io_val, file_path, self.allocator, .limited(10 * 1024 * 1024)) catch return;
+        defer self.allocator.free(source);
+        if (source.len == 0) return;
 
-        // Get file size and cap to prevent OOM on huge files
-        const MAX_SCAN_FILE_SIZE: usize = 16 * 1024 * 1024;
-        const stat = file.stat() catch return;
-        if (stat.size == 0 or stat.size > MAX_SCAN_FILE_SIZE) return;
-        const file_size: usize = @intCast(stat.size);
-
-        // Allocate buffer and read
-        const raw_buf = self.allocator.alloc(u8, file_size) catch return;
-        defer self.allocator.free(raw_buf);
-
-        var total_read: usize = 0;
-        while (total_read < file_size) {
-            const bytes_read = file.read(raw_buf[total_read..]) catch return;
-            if (bytes_read == 0) break;
-            total_read += bytes_read;
-        }
-        // Only scan the bytes actually read (never uninitialized trailing bytes).
-        const source = raw_buf[0..total_read];
-
-        // Simple scanner: look for struct, enum, fn, const at word boundaries outside strings/comments
+        // Simple scanner: look for top-level struct, enum, fn, const at word boundaries outside strings/comments
         var i: usize = 0;
+        var brace_depth: usize = 0;
         while (i < source.len) {
             // Skip whitespace
             while (i < source.len and (source[i] == ' ' or source[i] == '\n' or source[i] == '\r' or source[i] == '\t')) {
@@ -304,6 +286,21 @@ pub const SymbolTable = struct {
                     if (source[i] == '\\' and i + 1 < source.len) i += 1;
                 }
                 if (i < source.len) i += 1;
+                continue;
+            }
+
+            if (source[i] == '{') {
+                brace_depth += 1;
+                i += 1;
+                continue;
+            }
+            if (source[i] == '}') {
+                if (brace_depth > 0) brace_depth -= 1;
+                i += 1;
+                continue;
+            }
+            if (brace_depth > 0) {
+                i += 1;
                 continue;
             }
 

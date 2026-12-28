@@ -5372,11 +5372,7 @@ pub const Parser = struct {
         // String literal pattern
         if (self.match(&.{.String})) {
             const token = self.previous();
-            // Remove quotes from string
-            const str_value = if (token.lexeme.len >= 2)
-                token.lexeme[1 .. token.lexeme.len - 1]
-            else
-                token.lexeme;
+            const str_value = stripStringQuotes(token.lexeme);
             pattern.* = ast.Pattern{ .StringLiteral = try self.allocator.dupe(u8, str_value) };
             return pattern;
         }
@@ -5384,26 +5380,7 @@ pub const Parser = struct {
         // Character literal pattern (treat as integer)
         if (self.match(&.{.Char})) {
             const token = self.previous();
-            // Convert char to integer value
-            var char_value: i64 = 0;
-            const lexeme = token.lexeme;
-            if (lexeme.len >= 3) {
-                if (lexeme[1] == '\\' and lexeme.len >= 4) {
-                    char_value = switch (lexeme[2]) {
-                        'n' => '\n',
-                        't' => '\t',
-                        'r' => '\r',
-                        'b' => 0x08,
-                        '\\' => '\\',
-                        '\'' => '\'',
-                        '"' => '"',
-                        '0' => 0,
-                        else => lexeme[2],
-                    };
-                } else {
-                    char_value = lexeme[1];
-                }
-            }
+            const char_value = decodeCharLiteral(token.lexeme);
             pattern.* = ast.Pattern{ .IntLiteral = char_value };
             return pattern;
         }
@@ -7367,6 +7344,61 @@ pub const Parser = struct {
         return expr;
     }
 
+    /// Strip matching outer quotes from a string token lexeme safely (never underflows on short/unterminated tokens).
+    fn stripStringQuotes(lexeme: []const u8) []const u8 {
+        if (lexeme.len >= 2 and ((lexeme[0] == '"' and lexeme[lexeme.len - 1] == '"') or
+            (lexeme[0] == '\'' and lexeme[lexeme.len - 1] == '\'')))
+        {
+            return lexeme[1 .. lexeme.len - 1];
+        }
+        return lexeme;
+    }
+
+    /// Decode a character literal lexeme (including single-char escapes, `\xNN`, `\u{...}`, and UTF-8).
+    fn decodeCharLiteral(lexeme: []const u8) i64 {
+        const inner = if (lexeme.len >= 2 and lexeme[0] == '\'' and lexeme[lexeme.len - 1] == '\'')
+            lexeme[1 .. lexeme.len - 1]
+        else
+            lexeme;
+        if (inner.len == 0) return 0;
+        if (inner[0] == '\\' and inner.len >= 2) {
+            return switch (inner[1]) {
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                'b' => 0x08,
+                '\\' => '\\',
+                '\'' => '\'',
+                '"' => '"',
+                '0' => 0,
+                'x' => if (inner.len >= 4)
+                    @as(i64, std.fmt.parseInt(u8, inner[2..4], 16) catch inner[1])
+                else
+                    inner[1],
+                'u' => blk: {
+                    if (inner.len >= 4 and inner[2] == '{') {
+                        if (std.mem.indexOfScalarPos(u8, inner, 3, '}')) |close_idx| {
+                            if (close_idx > 3) {
+                                const cp = std.fmt.parseInt(u21, inner[3..close_idx], 16) catch break :blk inner[1];
+                                break :blk @as(i64, cp);
+                            }
+                        }
+                    }
+                    break :blk inner[1];
+                },
+                else => inner[1],
+            };
+        }
+        if (std.unicode.utf8ByteSequenceLength(inner[0])) |seq_len| {
+            if (seq_len <= inner.len) {
+                if (std.unicode.utf8Decode(inner[0..seq_len])) |cp| {
+                    return @as(i64, cp);
+                } else |_| {}
+            }
+        } else |_| {}
+        return inner[0];
+    }
+
     /// Parse primary expression for match value (no struct literals)
     fn parseMatchValuePrimary(self: *Parser) !*ast.Expr {
         if (self.match(&.{.Identifier})) {
@@ -7390,16 +7422,17 @@ pub const Parser = struct {
 
         if (self.match(&.{.Integer})) {
             const token = self.previous();
-            const value = std.fmt.parseInt(i64, token.lexeme, 10) catch 0;
+            const literal = try self.parseIntegerToken(token);
             const expr = try self.allocator.create(ast.Expr);
-            expr.* = ast.Expr{ .IntegerLiteral = ast.IntegerLiteral.init(value, ast.SourceLocation.fromToken(token)) };
+            expr.* = ast.Expr{ .IntegerLiteral = literal };
             return expr;
         }
 
         if (self.match(&.{.String})) {
             const token = self.previous();
+            const value = stripStringQuotes(token.lexeme);
             const expr = try self.allocator.create(ast.Expr);
-            expr.* = ast.Expr{ .StringLiteral = ast.StringLiteral.init(token.lexeme, ast.SourceLocation.fromToken(token)) };
+            expr.* = ast.Expr{ .StringLiteral = ast.StringLiteral.init(value, ast.SourceLocation.fromToken(token)) };
             return expr;
         }
 
@@ -8918,8 +8951,7 @@ pub const Parser = struct {
         // String literals
         if (self.match(&.{.String})) {
             const token = self.previous();
-            // Remove quotes
-            const value = token.lexeme[1 .. token.lexeme.len - 1];
+            const value = stripStringQuotes(token.lexeme);
             const expr = try self.allocator.create(ast.Expr);
             expr.* = ast.Expr{
                 .StringLiteral = ast.StringLiteral.init(value, ast.SourceLocation.fromToken(token)),
