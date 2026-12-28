@@ -160,7 +160,10 @@ inline fn globMatchImpl(state: *State, glob: []const u8, glob_start: u32, path: 
                         }
 
                         state.wildcard.glob_index = state.glob_index;
-                        state.wildcard.path_index = state.path_index + if (state.path_index < path.len) bun.strings.wtf8ByteSequenceLength(path[state.path_index]) else 1;
+                        state.wildcard.path_index = state.path_index + if (state.path_index < path.len)
+                            @as(u32, @intCast(@min(@as(usize, bun.strings.wtf8ByteSequenceLength(path[state.path_index])), path.len - state.path_index)))
+                        else
+                            1;
                         state.wildcard.brace_depth = state.brace_depth;
 
                         var in_globstar = false;
@@ -199,7 +202,8 @@ inline fn globMatchImpl(state: *State, glob: []const u8, glob_start: u32, path: 
                     '?' => if (state.path_index < path.len) {
                         if (!isSeparator(path[state.path_index])) {
                             state.glob_index += 1;
-                            state.path_index += bun.strings.wtf8ByteSequenceLength(path[state.path_index]);
+                            const raw_len = bun.strings.wtf8ByteSequenceLength(path[state.path_index]);
+                            state.path_index += @as(u32, @intCast(@min(@as(usize, raw_len), path.len - state.path_index)));
                             continue;
                         }
                         break :fallthrough;

@@ -110,6 +110,21 @@ pub fn statatWindows(fd: bun.FD, path: [:0]const u8) Maybe(bun.Stat) {
     return Syscall.stat(statpath);
 }
 
+pub fn lstatatWindows(fd: bun.FD, path: [:0]const u8) Maybe(bun.Stat) {
+    if (comptime !bun.Environment.isWindows) @compileError("oi don't use this");
+    var buf: bun.PathBuffer = undefined;
+    const dir = switch (Syscall.getFdPath(fd, &buf)) {
+        .err => |e| return .{ .err = e },
+        .result => |s| s,
+    };
+    const parts: []const []const u8 = &.{
+        dir[0..dir.len],
+        path,
+    };
+    const statpath = ResolvePath.joinZBuf(&buf, parts, .auto);
+    return Syscall.lstat(statpath);
+}
+
 pub const SyscallAccessor = struct {
     const count_fds = true;
 
@@ -160,7 +175,7 @@ pub const SyscallAccessor = struct {
 
     /// Like statat but does not follow symlinks.
     pub fn lstatat(handle: Handle, path: [:0]const u8) Maybe(bun.Stat) {
-        if (comptime bun.Environment.isWindows) return statatWindows(handle.value, path);
+        if (comptime bun.Environment.isWindows) return lstatatWindows(handle.value, path);
         return Syscall.lstatat(handle.value, path);
     }
 
@@ -250,6 +265,9 @@ pub const DirEntryAccessor = struct {
         if (!bun.path.Platform.auto.isAbsolute(path)) {
             if (handle.value) |entry| {
                 const slice = bun.path.joinStringBuf(&buf, [_][]const u8{ entry.dir, path }, .auto);
+                if (slice.len >= buf.len) {
+                    return .{ .err = Syscall.Error.fromCode(bun.sys.E.NAMETOOLONG, Syscall.Tag.stat) };
+                }
                 buf[slice.len] = 0;
                 path = buf[0..slice.len :0];
             }
@@ -268,6 +286,9 @@ pub const DirEntryAccessor = struct {
         if (!bun.path.Platform.auto.isAbsolute(path)) {
             if (handle.value) |entry| {
                 const slice = bun.path.joinStringBuf(&buf, [_][]const u8{ entry.dir, path }, .auto);
+                if (slice.len >= buf.len) {
+                    return .{ .err = Syscall.Error.fromCode(bun.sys.E.NAMETOOLONG, Syscall.Tag.lstat) };
+                }
                 buf[slice.len] = 0;
                 path = buf[0..slice.len :0];
             }
@@ -309,7 +330,12 @@ pub const DirEntryAccessor = struct {
     }
 
     pub fn getcwd(path_buf: *bun.PathBuffer) Maybe([]const u8) {
-        @memcpy(path_buf, bun.fs.FileSystem.instance.fs.cwd);
+        const cwd = bun.fs.FileSystem.instance.fs.cwd;
+        if (cwd.len > path_buf.len) {
+            return .{ .err = Syscall.Error.fromCode(bun.sys.E.NAMETOOLONG, Syscall.Tag.getcwd) };
+        }
+        @memcpy(path_buf[0..cwd.len], cwd);
+        return .{ .result = path_buf[0..cwd.len] };
     }
 };
 
