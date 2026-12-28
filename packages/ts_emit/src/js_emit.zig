@@ -1961,17 +1961,41 @@ pub const Printer = struct {
     /// counters) positioned at or after the mark so they describe the
     /// post-splice buffer. This keeps `.map` output correct without a
     /// buffered-body printer: the splice is the only out-of-order write.
-    fn fixupAfterSplice(self: *Printer, mark_line: u32, mark_col: u32, inserted: []const u8) void {
-        var added_lines: u32 = 0;
-        var last_len: u32 = 0;
-        for (inserted) |ch| {
-            if (ch == '\n') {
-                added_lines += 1;
-                last_len = 0;
+    fn utf16CodeUnits(s: []const u8) u32 {
+        var col: u32 = 0;
+        var i: usize = 0;
+        while (i < s.len) {
+            const c = s[i];
+            if (c < 0x80) {
+                if (c != '\r') col += 1;
+                i += 1;
             } else {
-                last_len += 1;
+                const len = std.unicode.utf8ByteSequenceLength(c) catch 1;
+                const end = @min(i + len, s.len);
+                const scalar = std.unicode.utf8Decode(s[i..end]) catch 0;
+                col += if (scalar > 0xffff) @as(u32, 2) else 1;
+                i = end;
             }
         }
+        return col;
+    }
+
+    fn fixupAfterSplice(self: *Printer, mark_line: u32, mark_col: u32, inserted: []const u8) void {
+        var added_lines: u32 = 0;
+        var last_line_start: usize = 0;
+        var idx: usize = 0;
+        while (idx < inserted.len) {
+            if (inserted[idx] == '\n' or inserted[idx] == '\r') {
+                const cr = inserted[idx] == '\r';
+                idx += 1;
+                if (cr and idx < inserted.len and inserted[idx] == '\n') idx += 1;
+                added_lines += 1;
+                last_line_start = idx;
+            } else {
+                idx += 1;
+            }
+        }
+        const last_len: u32 = utf16CodeUnits(inserted[last_line_start..]);
         if (self.options.source_map) |sm| {
             sm.invalidateGeneratedCursor();
             for (sm.mappings.items) |*m| {
@@ -2085,19 +2109,25 @@ pub const Printer = struct {
     fn write(self: *Printer, s: []const u8) !void {
         try self.out.appendSlice(self.gpa, s);
         if (self.options.source_map != null) {
-            if (std.mem.indexOfScalar(u8, s, '\n')) |first_nl| {
-                var lines: u32 = 1;
-                var last_nl = first_nl;
-                var pos = first_nl + 1;
-                while (std.mem.indexOfScalarPos(u8, s, pos, '\n')) |nl| {
-                    lines += 1;
-                    last_nl = nl;
-                    pos = nl + 1;
+            if (std.mem.indexOfAny(u8, s, "\r\n") != null) {
+                var lines: u32 = 0;
+                var last_line_start: usize = 0;
+                var i: usize = 0;
+                while (i < s.len) {
+                    if (s[i] == '\n' or s[i] == '\r') {
+                        const cr = s[i] == '\r';
+                        i += 1;
+                        if (cr and i < s.len and s[i] == '\n') i += 1;
+                        lines += 1;
+                        last_line_start = i;
+                    } else {
+                        i += 1;
+                    }
                 }
                 self.gen_line += lines;
-                self.gen_col = @intCast(s.len - last_nl - 1);
+                self.gen_col = utf16CodeUnits(s[last_line_start..]);
             } else {
-                self.gen_col += @intCast(s.len);
+                self.gen_col += utf16CodeUnits(s);
             }
         }
     }
@@ -13480,16 +13510,21 @@ pub const Printer = struct {
             return;
         };
         const start = @min(@as(usize, self.hir.spanOf(node).start), src.len);
-        var line: u32 = 1;
-        var col: u32 = 1;
-        for (src[0..start]) |c| {
-            if (c == '\n') {
-                line += 1;
-                col = 1;
-            } else if (c != '\r') {
-                col += 1;
+        try self.ensureSrcLineStarts(src);
+        const starts = self.src_line_starts.items;
+        var lo: usize = 0;
+        var hi: usize = starts.len;
+        while (lo + 1 < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (starts[mid] <= start) {
+                lo = mid;
+            } else {
+                hi = mid;
             }
         }
+        const line: u32 = @as(u32, @intCast(lo)) + 1;
+        const line_start: usize = if (starts.len > 0) starts[lo] else 0;
+        const col: u32 = 1 + utf16CodeUnits(src[line_start..start]);
         var buf: [96]u8 = undefined;
         const formatted = std.fmt.bufPrint(&buf, "{{ fileName: _jsxFileName, lineNumber: {d}, columnNumber: {d} }}", .{ line, col }) catch unreachable;
         try self.write(formatted);
@@ -20127,6 +20162,17 @@ test "emit: long expressions print and runaway nesting is an error" {
     try T.expectEqual(@as(usize, 2999), std.mem.count(u8, out, " + "));
     for (0..200_000) |_| try source.appendSlice(T.allocator, " + 1");
     try T.expectError(error.NestingTooDeep, emit(source.items));
+}
+
+test "emit: source map columns count UTF-16 units" {
+    const plain = try emitWithSourceMapForTest(T.allocator, "const s = \"abc\", t = 1; t;", .{});
+    defer T.allocator.free(plain.js);
+    defer T.allocator.free(plain.map_json);
+    // Three units as well: a surrogate pair and one more letter.
+    const wide = try emitWithSourceMapForTest(T.allocator, "const s = \"\u{1F600}\u{e9}\", t = 1; t;", .{});
+    defer T.allocator.free(wide.js);
+    defer T.allocator.free(wide.map_json);
+    try T.expectEqualStrings(plain.map_json, wide.map_json);
 }
 
 test "emit: optional element-access lowers under es2019" {
