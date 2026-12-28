@@ -198631,10 +198631,13 @@ pub const Checker = struct {
         if (try self.templateLiteralSourceAssignableToTarget(arg_t, target_t)) return true;
         if (try self.checkerAssignableTo(arg_t, target_t)) return true;
         if (arg_t < self.interner.pool.typeCount() and self.interner.pool.flagsOf(arg_t).is_union) {
-            for (self.interner.unionMembers(arg_t)) |member| {
-                if (try self.templateLiteralSourceAssignableToTarget(member, target_t)) return true;
-                if (try self.checkerAssignableTo(member, target_t)) return true;
+            const members = try self.gpa.dupe(TypeId, self.interner.unionMembers(arg_t));
+            defer self.gpa.free(members);
+            for (members) |member| {
+                if (try self.templateLiteralSourceAssignableToTarget(member, target_t)) continue;
+                if (!try self.checkerAssignableTo(member, target_t)) return false;
             }
+            return true;
         }
         return false;
     }
@@ -326876,4 +326879,16 @@ test "checker: Object.values keeps the element type" {
     try s.checker.checkSourceFile(s.root);
     try expectOnlyDiagnosticOnLine(s, 2);
     try T.expectEqualStrings("Type '{ id: string; }[]' is not assignable to type '1'.", s.checker.diagnostics.items[0].message);
+}
+
+test "checker: every member of a union argument must fit the rest parameter" {
+    const s = try newSetup(
+        \\declare const s: string | string[]; ["a"].concat(s); ["a"].concat(s, "b");
+        \\declare function f(...xs: string[]): void; declare const n: string | number;
+        \\f(n);
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try expectOnlyDiagnosticOnLine(s, 3);
 }
