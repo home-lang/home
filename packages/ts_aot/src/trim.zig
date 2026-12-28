@@ -67,14 +67,25 @@ fn isIdentChar(c: u8) bool {
     return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_' or c == '$';
 }
 
-/// Comment-, string-, regex-, and template-expression-aware identifier scanner so
-/// `// fetch()`, `"Intl."`, or `prefetch()` never trigger false retention while
-/// `${fetch(url)}`, `globalThis.fetch`, `fetch (url)`, and `/regex/` ARE detected!
-fn sourceMentionsIdent(src: []const u8, ident: []const u8, require_suffix: ?u8) bool {
+fn isRegexPrecedingKeyword(tok: []const u8) bool {
+    const kws = [_][]const u8{
+        "return", "case", "throw", "yield", "await", "typeof", "void", "delete", "in", "of", "instanceof", "else", "do", "new",
+    };
+    for (kws) |kw| {
+        if (std.mem.eql(u8, tok, kw)) return true;
+    }
+    return false;
+}
+
+/// Unified comment-, string-, regex-, and template-expression-aware lexical scanner used for
+/// both identifier detection and regex-literal detection so keywords, regex literals, and
+/// nested template `${...}` expressions are tokenized identically and accurately.
+fn scanSource(src: []const u8, ident: ?[]const u8, require_suffix: ?u8, detect_regex: bool) bool {
     var i: usize = 0;
     var tpl_depth: usize = 0;
     var brace_stack: [32]usize = @splat(0);
     var prev_non_ws: u8 = 0;
+    var prev_ident_can_precede_regex = false;
     while (i < src.len) {
         const c = src[i];
         if (c == '/' and i + 1 < src.len and src[i + 1] == '/') {
@@ -88,8 +99,12 @@ fn sourceMentionsIdent(src: []const u8, ident: []const u8, require_suffix: ?u8) 
             i = @min(i + 2, src.len);
             continue;
         }
-        // Skip regex literals (`/pattern/flags`) after expression-start punctuation so quotes inside `/don't/` don't eat code!
-        if (c == '/' and (prev_non_ws == 0 or std.mem.indexOfScalar(u8, "=(,[!&|?:;{}~+-*%^<>", prev_non_ws) != null)) {
+        // Detect / skip regex literals (`/pattern/flags`) after expression-start punctuation or
+        // regex-preceding keywords (`return /don't/;`) so quotes inside regexes don't eat code.
+        if (c == '/' and i + 1 < src.len and src[i + 1] != '/' and src[i + 1] != '*' and
+            (prev_non_ws == 0 or prev_ident_can_precede_regex or std.mem.indexOfScalar(u8, "=(,[!&|?:;{}~+-*%^<>", prev_non_ws) != null))
+        {
+            if (detect_regex) return true;
             i += 1;
             var in_cc = false;
             while (i < src.len and src[i] != '\n') : (i += 1) {
@@ -104,6 +119,7 @@ fn sourceMentionsIdent(src: []const u8, ident: []const u8, require_suffix: ?u8) 
                 }
             }
             prev_non_ws = ')';
+            prev_ident_can_precede_regex = false;
             continue;
         }
         if (c == '"' or c == '\'') {
@@ -119,6 +135,7 @@ fn sourceMentionsIdent(src: []const u8, ident: []const u8, require_suffix: ?u8) 
                 }
             }
             prev_non_ws = '"';
+            prev_ident_can_precede_regex = false;
             continue;
         }
         if (c == '`') {
@@ -136,11 +153,13 @@ fn sourceMentionsIdent(src: []const u8, ident: []const u8, require_suffix: ?u8) 
                     }
                     i += 2;
                     prev_non_ws = '{';
+                    prev_ident_can_precede_regex = false;
                     break;
                 }
                 if (src[i] == '`') {
                     i += 1;
                     prev_non_ws = '`';
+                    prev_ident_can_precede_regex = false;
                     break;
                 }
                 i += 1;
@@ -151,6 +170,7 @@ fn sourceMentionsIdent(src: []const u8, ident: []const u8, require_suffix: ?u8) 
             if (c == '{') {
                 brace_stack[tpl_depth - 1] += 1;
                 prev_non_ws = '{';
+                prev_ident_can_precede_regex = false;
                 i += 1;
                 continue;
             }
@@ -172,11 +192,13 @@ fn sourceMentionsIdent(src: []const u8, ident: []const u8, require_suffix: ?u8) 
                             }
                             i += 2;
                             prev_non_ws = '{';
+                            prev_ident_can_precede_regex = false;
                             break;
                         }
                         if (src[i] == '`') {
                             i += 1;
                             prev_non_ws = '`';
+                            prev_ident_can_precede_regex = false;
                             break;
                         }
                         i += 1;
@@ -185,66 +207,47 @@ fn sourceMentionsIdent(src: []const u8, ident: []const u8, require_suffix: ?u8) 
                 }
             }
         }
-        if (i + ident.len <= src.len and std.mem.eql(u8, src[i .. i + ident.len], ident)) {
-            const left_is_global_dot = (i >= 11 and std.mem.eql(u8, src[i - 11 .. i], "globalThis.") and
-                (i == 11 or !isIdentChar(src[i - 12])));
-            const left_ok = (i == 0 or (!isIdentChar(src[i - 1]) and (src[i - 1] != '.' or left_is_global_dot)));
-            const after = i + ident.len;
-            var right_ok = (after == src.len or !isIdentChar(src[after]));
-            if (require_suffix) |suf| {
-                // Allow optional whitespace before `(` or `.` (e.g. `fetch (url)`) or identifier boundary for values.
-                var k = after;
-                while (k < src.len and (src[k] == ' ' or src[k] == '\t')) : (k += 1) {}
-                right_ok = (k < src.len and src[k] == suf);
+        if ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_' or c == '$') {
+            const start = i;
+            i += 1;
+            while (i < src.len and isIdentChar(src[i])) : (i += 1) {}
+            const tok = src[start..i];
+            if (ident) |wanted| {
+                if (std.mem.eql(u8, tok, wanted)) {
+                    const left_is_global_dot = (start >= 11 and std.mem.eql(u8, src[start - 11 .. start], "globalThis.") and
+                        (start == 11 or !isIdentChar(src[start - 12])));
+                    const left_ok = (start == 0 or (src[start - 1] != '.' or left_is_global_dot));
+                    var right_ok = true;
+                    if (require_suffix) |suf| {
+                        var k = i;
+                        while (k < src.len and (src[k] == ' ' or src[k] == '\t')) : (k += 1) {}
+                        right_ok = (k < src.len and src[k] == suf);
+                    }
+                    if (left_ok and right_ok) return true;
+                }
             }
-            if (left_ok and right_ok) return true;
+            prev_ident_can_precede_regex = isRegexPrecedingKeyword(tok);
+            prev_non_ws = src[i - 1];
+            continue;
         }
-        if (c != ' ' and c != '\t' and c != '\r' and c != '\n') prev_non_ws = c;
+        if (c != ' ' and c != '\t' and c != '\r' and c != '\n') {
+            prev_non_ws = c;
+            prev_ident_can_precede_regex = false;
+        }
         i += 1;
     }
     return false;
 }
 
+/// Comment-, string-, regex-, and template-expression-aware identifier scanner so
+/// `// fetch()`, `"Intl."`, or `prefetch()` never trigger false retention while
+/// `${fetch(url)}`, `globalThis.fetch`, `fetch (url)`, and `/regex/` ARE detected!
+fn sourceMentionsIdent(src: []const u8, ident: []const u8, require_suffix: ?u8) bool {
+    return scanSource(src, ident, require_suffix, false);
+}
+
 fn sourceHasRegexLiteral(src: []const u8) bool {
-    var i: usize = 0;
-    var prev_non_ws: u8 = 0;
-    while (i < src.len) {
-        const c = src[i];
-        if (c == '/' and i + 1 < src.len and src[i + 1] == '/') {
-            i += 2;
-            while (i < src.len and src[i] != '\n') : (i += 1) {}
-            continue;
-        }
-        if (c == '/' and i + 1 < src.len and src[i + 1] == '*') {
-            i += 2;
-            while (i + 1 < src.len and !(src[i] == '*' and src[i + 1] == '/')) : (i += 1) {}
-            i = @min(i + 2, src.len);
-            continue;
-        }
-        if (c == '"' or c == '\'' or c == '`') {
-            i += 1;
-            while (i < src.len) : (i += 1) {
-                if (src[i] == '\\') {
-                    i += 1;
-                    continue;
-                }
-                if (src[i] == c) {
-                    i += 1;
-                    break;
-                }
-            }
-            prev_non_ws = '"';
-            continue;
-        }
-        if (c == '/' and i + 1 < src.len and src[i + 1] != '/' and src[i + 1] != '*' and
-            (prev_non_ws == 0 or std.mem.indexOfScalar(u8, "=(,[!&|?:;{}~+-*%^<>", prev_non_ws) != null))
-        {
-            return true;
-        }
-        if (c != ' ' and c != '\t' and c != '\r' and c != '\n') prev_non_ws = c;
-        i += 1;
-    }
-    return false;
+    return scanSource(src, null, null, true);
 }
 
 /// Compute the whole-program `TrimPlan` from analyzed graph, sema, and CLI policy.
