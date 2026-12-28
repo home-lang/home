@@ -1663,7 +1663,10 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       return buf;
     };
     if (typeof callback === 'function') {
-      queueMicrotask(() => {
+      const schedule = typeof globalThis.setImmediate === 'function'
+        ? globalThis.setImmediate
+        : (fn) => setTimeout(fn, 0);
+      schedule(() => {
         let out;
         try { out = produce(); }
         catch (err) { callback(err); return; }

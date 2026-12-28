@@ -15400,6 +15400,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               }
             } catch {}
           });
+          if (typeof nodeReadable.pause === 'function') nodeReadable.pause();
           nodeReadable.once('end', () => {
             if (closed) return;
             closed = true;
