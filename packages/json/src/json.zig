@@ -353,8 +353,10 @@ pub const Parser = struct {
 
         while (true) {
             const value = try self.parseValue();
-            errdefer value.deinit(self.allocator);
+            var value_owned = true;
+            errdefer if (value_owned) value.deinit(self.allocator);
             try items.append(self.allocator, value);
+            value_owned = false;
 
             try self.skipWhitespace();
             if (self.pos >= self.source.len) return error.UnexpectedEndOfInput;
@@ -402,7 +404,8 @@ pub const Parser = struct {
 
             const key_value = try self.parseString();
             const key = key_value.string_value;
-            errdefer self.allocator.free(key);
+            var key_owned = true;
+            errdefer if (key_owned) self.allocator.free(key);
 
             try self.skipWhitespace();
             if (self.pos >= self.source.len or self.source[self.pos] != ':') {
@@ -412,8 +415,11 @@ pub const Parser = struct {
 
             // Parse value
             const value = try self.parseValue();
-            errdefer value.deinit(self.allocator);
+            var value_owned = true;
+            errdefer if (value_owned) value.deinit(self.allocator);
             try obj.putOwned(key, value);
+            key_owned = false;
+            value_owned = false;
 
             try self.skipWhitespace();
             if (self.pos >= self.source.len) return error.UnexpectedEndOfInput;

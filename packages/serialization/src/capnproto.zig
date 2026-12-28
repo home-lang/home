@@ -63,10 +63,12 @@ pub const CapnProto = struct {
         }
 
         pub fn addSegment(self: *Message, size: usize) !*[]u8 {
-            // Align size to 8 bytes
+            // Align size to 8 bytes with overflow guard
+            if (size > std.math.maxInt(usize) - (SEGMENT_ALIGNMENT - 1)) return Error.IntegerOverflow;
             const aligned_size = std.mem.alignForward(usize, size, SEGMENT_ALIGNMENT);
 
             const segment = try self.allocator.alloc(u8, aligned_size);
+            errdefer self.allocator.free(segment);
             @memset(segment, 0);
 
             // Expand segments array
@@ -250,15 +252,16 @@ pub const CapnProto = struct {
         element_count: u32,
 
         pub fn init(message: *Message, element_size: ListElementSize, element_count: u32) !ListBuilder {
-            const element_bytes = switch (element_size) {
+            const count_usize: usize = element_count;
+            const element_bytes: usize = switch (element_size) {
                 .empty => 0,
-                .bit => (element_count + 7) / 8,
-                .byte => element_count,
-                .two_bytes => element_count * 2,
-                .four_bytes => element_count * 4,
-                .eight_bytes => element_count * 8,
-                .pointer => element_count * 8,
-                .inline_composite => element_count * 8, // Simplified
+                .bit => (count_usize + 7) / 8,
+                .byte => count_usize,
+                .two_bytes => std.math.mul(usize, count_usize, 2) catch return Error.IntegerOverflow,
+                .four_bytes => std.math.mul(usize, count_usize, 4) catch return Error.IntegerOverflow,
+                .eight_bytes => std.math.mul(usize, count_usize, 8) catch return Error.IntegerOverflow,
+                .pointer => std.math.mul(usize, count_usize, 8) catch return Error.IntegerOverflow,
+                .inline_composite => std.math.mul(usize, count_usize, 8) catch return Error.IntegerOverflow,
             };
 
             _ = try message.addSegment(element_bytes);

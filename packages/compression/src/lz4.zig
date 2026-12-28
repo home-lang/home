@@ -274,8 +274,8 @@ pub const LZ4Compressor = struct {
 pub const LZ4Decompressor = struct {
     allocator: std.mem.Allocator,
     output: std.ArrayList(u8),
-    /// Decoding fails with `error.OutputTooLarge` past this many bytes.
-    max_output: usize = std.math.maxInt(usize),
+    /// Decoding fails with `error.OutputTooLarge` past this many bytes (default 64 MiB).
+    max_output: usize = 64 * 1024 * 1024,
 
     pub fn init(allocator: std.mem.Allocator) LZ4.Error!LZ4Decompressor {
         return LZ4Decompressor{

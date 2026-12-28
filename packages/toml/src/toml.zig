@@ -364,7 +364,7 @@ pub const Toml = struct {
         var output: Io.Writer.Allocating = .init(allocator);
         errdefer output.deinit();
 
-        serializeTable(&output, &self.root, &.{}) catch |err| switch (err) {
+        serializeTable(&output, &self.root, &.{}, 0) catch |err| switch (err) {
             // Allocating writers have no external sink; WriteFailed can only
             // mean their backing allocation failed.
             error.WriteFailed => return error.OutOfMemory,
@@ -398,17 +398,18 @@ pub const Toml = struct {
         }
     }
 
-    fn serializeTable(output: *Io.Writer.Allocating, table: *const Table, prefix: []const []const u8) !void {
+    fn serializeTable(output: *Io.Writer.Allocating, table: *const Table, prefix: []const []const u8, depth: usize) !void {
+        if (depth > Parser.max_depth) return ParseError.InvalidTable;
         const writer = &output.writer;
         // First, write simple key-value pairs (including mixed/non-table arrays)
         var it = table.entries.iterator();
         while (it.next()) |entry| {
             const val = entry.value_ptr;
             if (val.* != .table and val.* != .array) {
-                try serializeValue(writer, entry.key_ptr.*, val);
+                try serializeValue(writer, entry.key_ptr.*, val, depth);
             } else if (val.* == .array) {
                 if (!isAllTables(val.array)) {
-                    try serializeValue(writer, entry.key_ptr.*, val);
+                    try serializeValue(writer, entry.key_ptr.*, val, depth);
                 }
             }
         }
@@ -431,7 +432,7 @@ pub const Toml = struct {
                 }
                 try writer.writeAll("]\n");
 
-                try serializeTable(output, &val.table, full_path.items);
+                try serializeTable(output, &val.table, full_path.items, depth + 1);
             } else if (val.* == .array) {
                 const arr = val.array;
                 if (isAllTables(arr)) {
@@ -449,7 +450,7 @@ pub const Toml = struct {
                         }
                         try writer.writeAll("]]\n");
 
-                        try serializeTable(output, &item.table, full_path.items);
+                        try serializeTable(output, &item.table, full_path.items, depth + 1);
                     }
                 }
             }
@@ -479,7 +480,8 @@ pub const Toml = struct {
         try writer.writeByte('"');
     }
 
-    fn serializeInlineValue(writer: *Io.Writer, value: *const Value) !void {
+    fn serializeInlineValue(writer: *Io.Writer, value: *const Value, depth: usize) !void {
+        if (depth > Parser.max_depth) return ParseError.InvalidTable;
         switch (value.*) {
             .string => |s| try writeEscapedTomlString(writer, s),
             .integer => |i| try writer.print("{d}", .{i}),
@@ -499,18 +501,30 @@ pub const Toml = struct {
                 try writer.writeByte('[');
                 for (arr, 0..) |*item, idx| {
                     if (idx > 0) try writer.writeAll(", ");
-                    try serializeInlineValue(writer, item);
+                    try serializeInlineValue(writer, item, depth + 1);
                 }
                 try writer.writeByte(']');
             },
-            .table => try writer.writeAll("{ }"),
+            .table => |*t| {
+                try writer.writeAll("{ ");
+                var it = t.entries.iterator();
+                var first = true;
+                while (it.next()) |entry| {
+                    if (!first) try writer.writeAll(", ");
+                    first = false;
+                    try writeTomlKey(writer, entry.key_ptr.*);
+                    try writer.writeAll(" = ");
+                    try serializeInlineValue(writer, entry.value_ptr, depth + 1);
+                }
+                try writer.writeAll(" }");
+            },
         }
     }
 
-    fn serializeValue(writer: *Io.Writer, key: []const u8, value: *const Value) !void {
+    fn serializeValue(writer: *Io.Writer, key: []const u8, value: *const Value, depth: usize) !void {
         try writeTomlKey(writer, key);
         try writer.writeAll(" = ");
-        try serializeInlineValue(writer, value);
+        try serializeInlineValue(writer, value, depth);
         try writer.writeByte('\n');
     }
 };
@@ -523,6 +537,7 @@ const Parser = struct {
     line: usize,
     column: usize,
     depth: u16 = 0,
+    current_table_depth: u16 = 0,
     /// Tracks arrays created via `[[array_table]]` along with their allocated capacity
     /// so repeated `[[items]]` headers grow geometrically (O(N)) and never mutate static arrays.
     array_table_caps: std.AutoHashMapUnmanaged(usize, usize) = .empty,
@@ -537,6 +552,7 @@ const Parser = struct {
             .line = 1,
             .column = 1,
             .depth = 0,
+            .current_table_depth = 0,
             .array_table_caps = .empty,
         };
     }
@@ -605,6 +621,7 @@ const Parser = struct {
                     self.pos += 2;
 
                     current_table = try self.getOrCreateArrayTable(&toml.root, path);
+                    self.current_table_depth = @intCast(path.len);
                 } else {
                     // Regular table [name]
                     self.pos += 1;
@@ -618,6 +635,7 @@ const Parser = struct {
                     self.pos += 1;
 
                     current_table = try self.getOrCreateTable(&toml.root, path);
+                    self.current_table_depth = @intCast(path.len);
                 }
             } else if (c == '\n' or c == '\r') {
                 self.advance();
@@ -1058,7 +1076,7 @@ const Parser = struct {
     }
 
     fn parseArray(self: *Parser) ParseError![]Value {
-        if (self.depth >= max_depth) return ParseError.UnexpectedCharacter;
+        if (self.current_table_depth +| self.depth >= max_depth) return ParseError.InvalidTable;
         self.depth += 1;
         defer self.depth -= 1;
         self.pos += 1; // Skip [
@@ -1100,7 +1118,7 @@ const Parser = struct {
     }
 
     fn parseInlineTable(self: *Parser) ParseError!Table {
-        if (self.depth >= max_depth) return ParseError.UnexpectedCharacter;
+        if (self.current_table_depth +| self.depth >= max_depth) return ParseError.InvalidTable;
         self.depth += 1;
         defer self.depth -= 1;
         self.pos += 1; // Skip {
