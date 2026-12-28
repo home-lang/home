@@ -4521,8 +4521,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const origUnwatchFile = fs.unwatchFile;
       if (typeof fs.StatWatcher !== 'function') {
         class StatWatcher extends EventEmitter {}
-        fs.StatWatcher = StatWatcher;
-        if (builtins['node:fs']) builtins['node:fs'].StatWatcher = StatWatcher;
+        Object.defineProperty(fs, 'StatWatcher', { value: StatWatcher, writable: true, configurable: true, enumerable: false });
+        if (builtins['node:fs'] && builtins['node:fs'] !== fs) {
+          Object.defineProperty(builtins['node:fs'], 'StatWatcher', { value: StatWatcher, writable: true, configurable: true, enumerable: false });
+        }
       }
       fs.watchFile = preserveProps(function watchFile(filename, options, listener) {
         if (typeof options === 'function') { listener = options; options = undefined; }
@@ -11463,7 +11465,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         const ac = new globalThis.AbortController();
         const combined = ac.signal;
-        const seen = new Set();
+        const sourceSignals = new Set();
+        for (let i = 0; i < list.length; i++) {
+          const sig = list[i];
+          if (sig._sourceSignals && sig._sourceSignals.size > 0) {
+            for (const src of sig._sourceSignals) sourceSignals.add(src);
+          } else {
+            sourceSignals.add(sig);
+          }
+        }
+        combined._sourceSignals = sourceSignals;
         const fallbackHandlers = [];
         const cleanupFallback = () => {
           for (let i = 0; i < fallbackHandlers.length; i++) {
@@ -11471,10 +11482,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }
           fallbackHandlers.length = 0;
         };
-        for (let i = 0; i < list.length; i++) {
-          const sig = list[i];
-          if (seen.has(sig)) continue;
-          seen.add(sig);
+        for (const sig of sourceSignals) {
           if (typeof sig._abort === 'function') {
             if (!sig._dependentSignals) sig._dependentSignals = new Set();
             sig._dependentSignals.add(combined);
@@ -22319,7 +22327,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           Converter: ICUConverter,
         };
       }
-      return origBinding(name);
+      try {
+        return origBinding(name);
+      } catch {
+        throw new Error(`No such module: ${name}`);
+      }
     };
     if (globalThis.process.versions) {
       const defaultVersions = {
@@ -40021,6 +40033,28 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     };
     Object.defineProperty(wrappedQM, '__home_qm_wrapped', { value: true });
     globalThis.queueMicrotask = wrappedQM;
+  }
+
+  // Fallback Date.parse for V8-accepted non-ISO Z and space-separated offset formats
+  if (!Date.parse.__home_v8_date_wrapped) {
+    const origDateParse = Date.parse;
+    const wrappedDateParse = function parse(dateString) {
+      const res = origDateParse.call(Date, dateString);
+      if (!Number.isNaN(res) || typeof dateString !== 'string') return res;
+      const s = dateString.trim();
+      if (/\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?[zZ]$/.test(s)) {
+        const retry = origDateParse.call(Date, s.slice(0, -1) + ' UTC');
+        if (!Number.isNaN(retry)) return retry;
+      }
+      if (/^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?\s+[+-]\d{2}:?\d{2}$/.test(s)) {
+        const iso = s.replace(/\s+/, 'T').replace(/\s+/, '');
+        const retry = origDateParse.call(Date, iso);
+        if (!Number.isNaN(retry)) return retry;
+      }
+      return res;
+    };
+    Object.defineProperty(wrappedDateParse, '__home_v8_date_wrapped', { value: true });
+    Date.parse = wrappedDateParse;
   }
 
   // Emit stderr warning if NODE_V8_COVERAGE is set while inspector is disabled
