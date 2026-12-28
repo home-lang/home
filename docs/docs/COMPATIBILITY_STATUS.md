@@ -5,7 +5,7 @@ description: Live per-category pass counts across the complete upstream TypeScri
 
 # Compatibility & 100% Coverage Roadmap
 
-_Generated on 2026-12-28 15:12 UTC against commit `b0d70d450` (`zig-js@0.2.4`) directly from the real upstream **TypeScript**, **Node.js**, **Bun**, and **Web Platform** test suites vendored in this repository._
+_Generated on 2026-12-28 15:49 UTC against commit `c5f33e8bc` (`zig-js@0.2.4`) directly from the real upstream **TypeScript**, **Node.js**, **Bun**, and **Web Platform** test suites vendored in this repository._
 
 > **100% honest accounting:** Every upstream test suite required for true 100% compatibility is included in the denominator — including suites we have not wired yet (such as TypeScript `fourslash/`, Bun `napi/`, or Node.js `http2`/`tls`/`dgram`/`cluster`). Platform or environment skips (`1..0 # Skipped:`, Windows/Linux-only guards, or Bun `*.test.*` files with `0 pass`) are reported strictly under **Skipped** and are **never** counted as passing.
 
@@ -14,7 +14,7 @@ _Generated on 2026-12-28 15:12 UTC against commit `b0d70d450` (`zig-js@0.2.4`) d
 | Ecosystem | Genuine Passed | Skipped / Env | Remaining to 100% | Full 100% Denominator | Runnable Pass Rate | Overall 100% Progress |
 |---|---:|---:|---:|---:|---:|---|
 | **TypeScript** (`tsc` / `tsgo` + LSP) | 5,522 | 354 | 5,241 | 10,763 | **53.1%** (wired) | `█████░░░░░` **51.3%** |
-| **Node.js** (`nodejs/node` + Bun `js/node`) | 2,851 | 124 | 282 | 3,133 | **94.7%** | `█████████░` **91.0%** |
+| **Node.js** (`nodejs/node` + Bun `js/node`) | 2,853 | 124 | 280 | 3,133 | **94.8%** | `█████████░` **91.1%** |
 | **Bun** (all 17 Bun suites) | 177 | 65 | 1,207 | 1,384 | **13.4%** | `█░░░░░░░░░` **12.8%** |
 | **Web Platform** (`js/web`) | 33 | 6 | 118 | 151 | **22.8%** | `██░░░░░░░░` **21.9%** |
 
@@ -78,9 +78,9 @@ _Generated on 2026-12-28 15:12 UTC against commit `b0d70d450` (`zig-js@0.2.4`) d
 
 | Suite | Source | Genuine Passed | Skipped | Failed | Total | Runnable Pass Rate | Overall Progress |
 |---|---|---:|---:|---:|---:|---:|---|
-| **Official Node.js (test/parallel)** | `packages/runtime/test/test/js/node/test/parallel/test-*` | 2,660 | 96 | 62 | 2,818 | **97.7%** | `█████████░` 94.4% |
+| **Official Node.js (test/parallel)** | `packages/runtime/test/test/js/node/test/parallel/test-*` | 2,661 | 96 | 61 | 2,818 | **97.8%** | `█████████░` 94.4% |
 | **Official Node.js (test/sequential)** | `packages/runtime/test/test/js/node/test/sequential/test-*` | 35 | 12 | 3 | 50 | **92.1%** | `███████░░░` 70.0% |
-| **Bun Node.js Compat (js/node)** | `packages/runtime/test/test/js/node/**/*.test.*` | 156 | 16 | 93 | 265 | **62.6%** | `██████░░░░` 58.9% |
+| **Bun Node.js Compat (js/node)** | `packages/runtime/test/test/js/node/**/*.test.*` | 157 | 16 | 92 | 265 | **63.0%** | `██████░░░░` 59.2% |
 
 ### Complete 47-Module Node.js Core Roadmap
 
@@ -93,7 +93,7 @@ _Generated on 2026-12-28 15:12 UTC against commit `b0d70d450` (`zig-js@0.2.4`) d
 | `node:cluster` | 🟢 High | 52 / 0 / 54 | — | Multi-worker process clustering & shared socket dispatch |
 | `node:console` | 🟢 High | 14 / 0 / 14 | 2 / 2 | Custom Console formatting, colors, inspect options & TTY width |
 | `node:constants` | 🟢 High | — | — | POSIX errno/fs flags verified via native_constants.mjs; crypto/zlib constants partial |
-| `node:crypto` | 🟢 High | 99 / 1 / 107 | 14 / 17 | OpenSSL-compat ciphers, sign/verify RSA/EC/Ed25519, X509, DH |
+| `node:crypto` | 🟢 High | 100 / 1 / 107 | 14 / 17 | OpenSSL-compat ciphers, sign/verify RSA/EC/Ed25519, X509, DH |
 | `node:dgram` | 🟢 High | 64 / 1 / 66 | 1 / 1 | Native UDP sockets (createSocket, bind, send, multicast) |
 | `node:diagnostics_channel` | 🟢 High | 35 / 0 / 35 | 0 / 1 | TracingChannel async store binding & built-in hooks |
 | `node:dns` | 🟢 High | 23 / 0 / 23 | 2 / 3 | Full c-ares / native record resolvers (resolve4/6/MX/TXT/SRV/Resolver) |
@@ -128,14 +128,14 @@ _Generated on 2026-12-28 15:12 UTC against commit `b0d70d450` (`zig-js@0.2.4`) d
 | `node:trace_events` | 🔴 Planned | — | — | V8/runtime trace category recording |
 | `node:tty` | 🟢 High | 3 / 0 / 3 | — | ReadStream raw mode, WriteStream resize events |
 | `node:url` | 🟢 High | 37 / 0 / 38 | 9 / 17 | Full WHATWG URL / URLPattern / legacy url edge cases |
-| `node:util` | 🟡 Partial | 16 / 4 / 22 | 8 / 17 | util.inspect formatting parity, MIMEType, parseEnv, full util.types |
+| `node:util` | 🟡 Partial | 16 / 4 / 22 | 9 / 17 | util.inspect formatting parity, MIMEType, parseEnv, full util.types |
 | `node:v8` | 🟡 Partial | 4 / 0 / 5 | 0 / 2 | Serializer/Deserializer, heap snapshot/statistics, startup snapshot |
 | `node:vm` | 🟡 Partial | 91 / 0 / 97 | 2 / 7 | Isolated realms/contexts, SourceTextModule, timeout interrupts |
 | `node:wasi` | 🔴 Planned | — | — | WASI preview1 syscall host bindings |
 | `node:worker_threads` | 🟢 High | 53 / 0 / 55 | 3 / 5 | Real OS-thread JS isolates, MessageChannel transferables, SharedArrayBuffer |
 | `node:zlib` | 🟢 High | 56 / 0 / 57 | 7 / 9 | Streaming Deflate/Inflate/Gzip/Gunzip/Brotli/Zstd classes & options |
 
-### Official Node.js `test/parallel` by Subsystem (2660/2722 runnable passed, 96 skipped)
+### Official Node.js `test/parallel` by Subsystem (2661/2722 runnable passed, 96 skipped)
 
 | Category | Passed | Skipped | Failed | Total | Runnable Pass Rate | Progress |
 |---|---:|---:|---:|---:|---:|---|
@@ -145,7 +145,7 @@ _Generated on 2026-12-28 15:12 UTC against commit `b0d70d450` (`zig-js@0.2.4`) d
 | `stream` | 256 | 0 | 4 | 260 | **98.5%** | `██████████` |
 | `tls` | 134 | 13 | 4 | 151 | **97.1%** | `██████████` |
 | `net` | 140 | 0 | 3 | 143 | **97.9%** | `██████████` |
-| `crypto` | 99 | 1 | 7 | 107 | **93.4%** | `█████████░` |
+| `crypto` | 100 | 1 | 6 | 107 | **94.3%** | `█████████░` |
 | `vm` | 91 | 0 | 6 | 97 | **93.8%** | `█████████░` |
 | `child_process` | 83 | 3 | 3 | 89 | **96.5%** | `██████████` |
 | `process` | 82 | 1 | 1 | 84 | **98.8%** | `██████████` |
@@ -255,7 +255,7 @@ _Generated on 2026-12-28 15:12 UTC against commit `b0d70d450` (`zig-js@0.2.4`) d
 |---|---|---:|---:|---:|---:|---:|---|
 | **Bun Core Runtime (js/bun)** | `packages/runtime/test/test/js/bun/**` | 94 | 15 | 319 | 428 | **22.8%** | `██░░░░░░░░` 22.0% |
 | **Bun Regressions (regression/)** | `packages/runtime/test/test/regression/**` | 62 | 18 | 316 | 396 | **16.4%** | `██░░░░░░░░` 15.7% |
-| **Bun Node.js Compat (js/node)** | `packages/runtime/test/test/js/node/**/*.test.*` | 156 | 16 | 93 | 265 | **62.6%** | `██████░░░░` 58.9% |
+| **Bun Node.js Compat (js/node)** | `packages/runtime/test/test/js/node/**/*.test.*` | 157 | 16 | 92 | 265 | **63.0%** | `██████░░░░` 59.2% |
 | **Bun CLI (cli/)** | `packages/runtime/test/test/cli/**` | 7 | 3 | 142 | 152 | **4.7%** | `░░░░░░░░░░` 4.6% |
 | **Web Platform APIs (js/web)** | `packages/runtime/test/test/js/web/**` | 33 | 6 | 112 | 151 | **22.8%** | `██░░░░░░░░` 21.9% |
 | **Bun Third-Party Ecosystem (js/third_party/)** | `packages/runtime/test/test/js/third_party/**` | 0 | 2 | 118 | 120 | **0.0%** | `░░░░░░░░░░` 0.0% |
@@ -354,7 +354,7 @@ _Generated on 2026-12-28 15:12 UTC against commit `b0d70d450` (`zig-js@0.2.4`) d
 
 | Count | Top Error |
 |---:|---|
-| 20 | `TIMEOUT (6.0s)` |
+| 21 | `TIMEOUT (6.0s)` |
 | 16 | `at NodeAssertionError (<anonymous>:<line>)` |
 | 2 | `AssertionError: Expected values to be strictly deep-equal:` |
 | 2 | `Uncaught uncaughtException: Error: error:1E08010C:DECODER routines::unsupported` |
@@ -394,10 +394,10 @@ _Generated on 2026-12-28 15:12 UTC against commit `b0d70d450` (`zig-js@0.2.4`) d
 | Count | Top Error |
 |---:|---|
 | 32 | `TIMEOUT (6.0s)` |
-| 3 | `Uncaught uncaughtException: Error: Test runner did not settle before exit` |
-| 3 | `at NodeAssertionError (<anonymous>:<line>)` |
 | 2 | `Error: Failed to spawn process: null` |
+| 2 | `Uncaught uncaughtException: Error: Test runner did not settle before exit` |
 | 2 | `Uncaught uncaughtException: Error: spawn node ENOENT` |
+| 2 | `at NodeAssertionError (<anonymous>:<line>)` |
 | 2 | `Uncaught uncaughtException: Error: Failed to build native addon` |
 | 2 | `Error: Inline snapshot mismatch:` |
 | 1 | `Error: Expected 57.25 < 40` |

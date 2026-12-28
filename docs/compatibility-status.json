@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-28 15:12 UTC",
-  "git_sha": "b0d70d450",
+  "generated_at": "2026-12-28 15:49 UTC",
+  "git_sha": "c5f33e8bc",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1265,12 +1265,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 156,
+      "passed": 157,
       "skipped": 16,
-      "failed": 93,
-      "pass_rate_pct": 62.65,
-      "coverage_pct": 58.87,
-      "elapsed_sec": 110.4,
+      "failed": 92,
+      "pass_rate_pct": 63.05,
+      "coverage_pct": 59.25,
+      "elapsed_sec": 109.9,
       "categories": {
         "(root)": {
           "passed": 14,
@@ -1505,12 +1505,12 @@
           "coverage_pct": 52.9
         },
         "util": {
-          "passed": 8,
+          "passed": 9,
           "skipped": 0,
-          "failed": 9,
+          "failed": 8,
           "total": 17,
-          "pass_rate_pct": 47.1,
-          "coverage_pct": 47.1
+          "pass_rate_pct": 52.9,
+          "coverage_pct": 52.9
         },
         "v8": {
           "passed": 0,
@@ -1559,19 +1559,19 @@
           "count": 32
         },
         {
-          "error": "Uncaught uncaughtException: Error: Test runner did not settle before exit",
-          "count": 3
-        },
-        {
-          "error": "at NodeAssertionError (<anonymous>:<line>)",
-          "count": 3
-        },
-        {
           "error": "Error: Failed to spawn process: null",
           "count": 2
         },
         {
+          "error": "Uncaught uncaughtException: Error: Test runner did not settle before exit",
+          "count": 2
+        },
+        {
           "error": "Uncaught uncaughtException: Error: spawn node ENOENT",
+          "count": 2
+        },
+        {
+          "error": "at NodeAssertionError (<anonymous>:<line>)",
           "count": 2
         },
         {
@@ -1595,11 +1595,11 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 61692313 >= 62688460",
+          "error": "Error: Expected 61711974 >= 62917836",
           "count": 1
         },
         {
-          "error": "Error: Expected { address: '2a00:<line>:c1f::8b', family: 6 } to equal { address: '2a00:<line>:c1f::8a', family: 6 }",
+          "error": "Error: Expected { address: '2a00:<line>:c0f::8a', family: 6 } to equal { address: '2a00:<line>:c0f::64', family: 6 }",
           "count": 1
         },
         {
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2660,
+      "passed": 2661,
       "skipped": 96,
-      "failed": 62,
-      "pass_rate_pct": 97.72,
-      "coverage_pct": 94.39,
-      "elapsed_sec": 383.5,
+      "failed": 61,
+      "pass_rate_pct": 97.76,
+      "coverage_pct": 94.43,
+      "elapsed_sec": 388.7,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -1817,12 +1817,12 @@
           "coverage_pct": 0.0
         },
         "crypto": {
-          "passed": 99,
+          "passed": 100,
           "skipped": 1,
-          "failed": 7,
+          "failed": 6,
           "total": 107,
-          "pass_rate_pct": 93.4,
-          "coverage_pct": 92.5
+          "pass_rate_pct": 94.3,
+          "coverage_pct": 93.5
         },
         "datetime": {
           "passed": 1,
@@ -2620,7 +2620,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 20
+          "count": 21
         },
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
@@ -2659,11 +2659,11 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:40499",
+          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:36565",
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:35075",
+          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:35285",
           "count": 1
         },
         {
@@ -2710,7 +2710,7 @@
       "failed": 3,
       "pass_rate_pct": 92.11,
       "coverage_pct": 70.0,
-      "elapsed_sec": 44.2,
+      "elapsed_sec": 42.2,
       "categories": {
         "buffer": {
           "passed": 0,
@@ -2855,7 +2855,7 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:42901",
+          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:45797",
           "count": 1
         },
         {
