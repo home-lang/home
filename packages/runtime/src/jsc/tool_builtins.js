@@ -847,25 +847,37 @@
     if (typeof listener !== 'function') nodeArgumentError('ERR_INVALID_ARG_TYPE', 'watchFile listener must be a function');
     const opts = (options && typeof options === 'object') ? options : {};
     const persistent = opts.persistent !== false;
-    const interval = Math.max(5, Number(opts.interval) || 5007);
+    const rawInt = opts.interval !== undefined ? Number(opts.interval) : 5007;
+    const interval = Math.max(5, Number.isFinite(rawInt) && rawInt >= 0 ? rawInt : 5007);
     const asBigInt = Boolean(opts.bigint);
     const key = posixPath.resolve(filePath(filename));
     let entry = statWatchers.get(key);
     if (!entry) {
       const watcher = new eventsApi.EventEmitter();
       let prev = statForWatch(key, asBigInt);
+      let missingNotified = false;
+      let stopped = false;
       const timer = globalThis.setInterval(() => {
+        if (stopped) return;
         const curr = statForWatch(key, asBigInt);
+        const isZeroIno = curr.ino === 0 || curr.ino === 0n;
+        const prevZeroIno = prev.ino === 0 || prev.ino === 0n;
         if (statsChanged(curr, prev)) {
           const oldPrev = prev;
           prev = curr;
+          missingNotified = !isZeroIno;
           watcher.emit('change', curr, oldPrev);
+        } else if (isZeroIno && prevZeroIno && !missingNotified) {
+          missingNotified = true;
+          watcher.emit('change', curr, prev);
         }
       }, interval);
       if (!persistent && timer && typeof timer.unref === 'function') timer.unref();
       watcher.ref = function() { if (timer && typeof timer.ref === 'function') timer.ref(); return watcher; };
       watcher.unref = function() { if (timer && typeof timer.unref === 'function') timer.unref(); return watcher; };
       watcher.stop = function() {
+        if (stopped) return;
+        stopped = true;
         globalThis.clearInterval(timer);
         statWatchers.delete(key);
         if (globalThis.process && typeof globalThis.process.nextTick === 'function') {

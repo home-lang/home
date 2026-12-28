@@ -15783,10 +15783,61 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return compileOne(ignore, 'options.ignore');
     }
 
+    const activeFsWatchers = new Set();
+    const notifyFsWatchers = (targetPath, eventType) => {
+      if (activeFsWatchers.size === 0 || !targetPath) return;
+      const pMod = builtins.path;
+      const absTarget = pMod && typeof pMod.resolve === 'function' ? pMod.resolve(String(targetPath)) : String(targetPath);
+      const sep = watchPlatform === 'win32' ? '\\' : '/';
+      for (const w of activeFsWatchers) {
+        if (w._closed) continue;
+        const base = w._absPath;
+        if (absTarget === base) {
+          queueMicrotask(() => { if (!w._closed) w._report(eventType, w._baseName); });
+        } else if (absTarget.startsWith(base + sep)) {
+          const rel = absTarget.slice(base.length + 1);
+          if (w._recursive || !rel.includes(sep)) {
+            queueMicrotask(() => { if (!w._closed) w._report(eventType, rel); });
+          }
+        }
+      }
+    };
+    const hookFsWatchMutator = (fnName, eventType, pathArgIdx = 0) => {
+      if (typeof fsMod[fnName] !== 'function') return;
+      const orig = fsMod[fnName];
+      fsMod[fnName] = function() {
+        const res = orig.apply(this, arguments);
+        if (activeFsWatchers.size > 0 && arguments.length > pathArgIdx) {
+          try {
+            const pArg = arguments[pathArgIdx];
+            if (typeof pArg === 'string' || Buffer.isBuffer(pArg) || (pArg && typeof pArg === 'object' && pArg.protocol === 'file:')) {
+              const pStr = normalizeFsPath(pArg);
+              if (fnName === 'openSync') {
+                const fl = arguments[1];
+                const isWrite = typeof fl === 'string' ? (fl.includes('w') || fl.includes('a') || fl.includes('+')) : (typeof fl === 'number' && (fl & 3) !== 0);
+                if (isWrite) notifyFsWatchers(pStr, 'rename');
+              } else {
+                notifyFsWatchers(pStr, eventType);
+              }
+            }
+          } catch {}
+        }
+        return res;
+      };
+    };
+    hookFsWatchMutator('openSync', 'rename', 0);
+    hookFsWatchMutator('unlinkSync', 'rename', 0);
+    hookFsWatchMutator('writeFileSync', 'change', 0);
+    hookFsWatchMutator('writeFile', 'change', 0);
+    hookFsWatchMutator('renameSync', 'rename', 0);
+    hookFsWatchMutator('renameSync', 'rename', 1);
+    hookFsWatchMutator('mkdirSync', 'rename', 0);
+
     class FSWatcher extends EventEmitterBase {
       constructor(targetPath, opts) {
         super();
         this._path = targetPath;
+        this._absPath = (builtins.path && typeof builtins.path.resolve === 'function') ? builtins.path.resolve(String(targetPath)) : String(targetPath);
         this._encoding = (opts && opts.encoding) || 'utf8';
         this._persistent = !(opts && opts.persistent === false);
         this._recursive = Boolean(opts && opts.recursive);
@@ -15845,6 +15896,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }, interval);
         }
         if (!this._persistent && this._timer && typeof this._timer.unref === 'function') this._timer.unref();
+        activeFsWatchers.add(this);
         if (opts && opts.signal) {
           if (opts.signal.aborted) {
             queueMicrotask(() => this.close());
@@ -15936,6 +15988,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       close() {
         if (this._closed) return;
         this._closed = true;
+        activeFsWatchers.delete(this);
         if (this._timer !== null) {
           clearInterval(this._timer);
           this._timer = null;
@@ -21088,7 +21141,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             cb(null, res);
           } catch (err) {
             if (err && typeof err === 'object') {
-              const sc = syscallName || ('query' + rrtype);
+              const sc = syscall;
               if (!err.syscall) err.syscall = sc;
               if (!err.hostname) err.hostname = hostname;
               if (err.code && (!err.message || !err.message.startsWith(sc))) {
