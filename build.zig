@@ -260,7 +260,7 @@ fn shouldLinkBunObject(path: []const u8) bool {
 /// Links Bun's private JSC/WebCore object graph when its pinned native build is
 /// available. The return value records whether Bun-specific callback invariants
 /// (such as its thread-local AtomStringTable repair) are available to Zig code.
-fn linkBunNative(b: *std.Build, m: *std.Build.Module, target: std.Build.ResolvedTarget, have_lolhtml: bool) bool {
+fn linkBunNative(b: *std.Build, m: *std.Build.Module, target: std.Build.ResolvedTarget, have_lolhtml: bool, cli_runtime_root: ?[]const u8) bool {
     m.linkSystemLibrary("c++", .{});
     m.linkSystemLibrary("uv", .{});
     if (target.result.os.tag == .macos) {
@@ -270,9 +270,9 @@ fn linkBunNative(b: *std.Build, m: *std.Build.Module, target: std.Build.Resolved
         m.linkSystemLibrary("icui18n", .{});
     }
 
-    // Resolve hermetic runtime object dir + WebKit lib dir (prefers `.native/runtime/<os>-<arch>`
-    // or `HOME_NATIVE_RUNTIME_ROOT`, falling back to `HOME_BUN_OBJ_ROOT`/`HOME_BUN_WEBKIT_LIB`).
-    const rt_paths = resolveNativeRuntimePaths(b, target, null);
+    // Resolve hermetic runtime object dir + WebKit lib dir (prefers `-Dnative-runtime-root`,
+    // `.native/runtime/<os>-<arch>`, or `HOME_NATIVE_RUNTIME_ROOT`, falling back to legacy paths).
+    const rt_paths = resolveNativeRuntimePaths(b, target, cli_runtime_root);
     const bun_obj_root = rt_paths.obj_root;
     const bun_webkit_lib = rt_paths.webkit_lib;
     const bun_webkit_root = std.fs.path.dirname(bun_webkit_lib) orelse bun_webkit_lib;
@@ -291,7 +291,12 @@ fn linkBunNative(b: *std.Build, m: *std.Build.Module, target: std.Build.Resolved
     // link failure; linking them against the WRONG WebKit compiles and then
     // misreads every JSC cell tag. Neither is worth diagnosing from the
     // resulting wall of C++ errors, so name the expected build up front.
-    std.Io.Dir.accessAbsolute(io, b.fmt("{s}/include/JavaScriptCore/JSType.h", .{bun_webkit_root}), .{}) catch {
+    const jstype_header = b.fmt("{s}/include/JavaScriptCore/JSType.h", .{bun_webkit_root});
+    const header_check = if (std.fs.path.isAbsolute(jstype_header))
+        std.Io.Dir.accessAbsolute(io, jstype_header, .{})
+    else
+        std.Io.Dir.cwd().access(io, jstype_header, .{});
+    header_check catch {
         if (target.result.os.tag == .macos) m.linkFramework("JavaScriptCore", .{});
         std.debug.print(
             \\warn: pinned WebKit ({s}) not found at {s}; falling back to system JavaScriptCore (macOS only).
@@ -304,7 +309,10 @@ fn linkBunNative(b: *std.Build, m: *std.Build.Module, target: std.Build.Resolved
     };
 
     // If Bun's objects aren't present, fall back to the system framework.
-    var dir = std.Io.Dir.openDirAbsolute(io, bun_obj_root, .{ .iterate = true }) catch {
+    var dir = (if (std.fs.path.isAbsolute(bun_obj_root))
+        std.Io.Dir.openDirAbsolute(io, bun_obj_root, .{ .iterate = true })
+    else
+        std.Io.Dir.cwd().openDir(io, bun_obj_root, .{ .iterate = true })) catch {
         if (target.result.os.tag == .macos) m.linkFramework("JavaScriptCore", .{});
         std.debug.print("warn: Bun native objects not found at {s}; using system JavaScriptCore\n", .{bun_obj_root});
         return false;
@@ -851,6 +859,9 @@ pub fn build(b: *std.Build) void {
     // allocator + POSIX/OS APIs.
     exe.root_module.link_libc = true;
     exe.stack_size = 32 * 1024 * 1024;
+    if (enable_sanitize_thread) exe.root_module.sanitize_thread = true;
+    if (enable_sanitize_undefined) exe.root_module.sanitize_c = .full;
+    if (extra_safety) exe.root_module.error_tracing = true;
 
     // Embedded JS/TS runtime module (`tool_runner`), wired directly into the
     // single `home` binary (replacing the retired `home-tool` and `home-app`
@@ -2743,7 +2754,7 @@ pub fn build(b: *std.Build) void {
         };
         break :blk true;
     };
-    const use_bun_jsc = enable_jsc and linkBunNative(b, home_rt_pkg, target, have_lolhtml);
+    const use_bun_jsc = enable_jsc and linkBunNative(b, home_rt_pkg, target, have_lolhtml, native_runtime_root_opt);
     if (enable_jsc and !use_bun_jsc) {
         std.debug.print(
             \\error: -Denable_jsc=true requires Bun's native WebKit headers and compiled objects
@@ -2878,15 +2889,13 @@ pub fn build(b: *std.Build) void {
     const install_home_exe = b.addInstallArtifact(exe, .{});
     b.getInstallStep().dependOn(&install_home_exe.step);
 
-    // Create 'hm' symlink as shorthand for 'home'
+    // Create 'hm' and 'homecheck' aliases on the explicit `home` step so default
+    // `zig build` does not copy the full ~30 MB binary three times.
     const install_hm_symlink = b.addInstallBinFile(exe.getEmittedBin(), "hm");
     install_hm_symlink.step.dependOn(&exe.step);
-    b.getInstallStep().dependOn(&install_hm_symlink.step);
 
-    // Create 'homecheck' alias for testing (runs 'home test' automatically)
     const install_homecheck_symlink = b.addInstallBinFile(exe.getEmittedBin(), "homecheck");
     install_homecheck_symlink.step.dependOn(&exe.step);
-    b.getInstallStep().dependOn(&install_homecheck_symlink.step);
 
     const home_step = b.step("home", "Build and install the complete Home compiler and runtime");
     home_step.dependOn(&install_home_exe.step);
@@ -6112,12 +6121,13 @@ pub fn build(b: *std.Build) void {
         }),
     });
 
-    b.installArtifact(parallel_build_demo);
+    const install_parallel_build_demo = b.addInstallArtifact(parallel_build_demo, .{});
 
     const run_parallel_build = b.addRunArtifact(parallel_build_demo);
     run_parallel_build.addPassthruArgs();
 
     const parallel_build_step = b.step("parallel-build", "Run parallel build demo");
+    parallel_build_step.dependOn(&install_parallel_build_demo.step);
     parallel_build_step.dependOn(&run_parallel_build.step);
 
     // Lexer benchmark suite
@@ -6137,7 +6147,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("packages/lexer/src/token.zig"),
     });
 
-    b.installArtifact(lexer_bench);
+    const install_lexer_bench = b.addInstallArtifact(lexer_bench, .{});
 
     const run_lexer_bench = b.addRunArtifact(lexer_bench);
 
@@ -6154,11 +6164,13 @@ pub fn build(b: *std.Build) void {
     parser_bench.root_module.addImport("home", home_module);
     parser_bench.root_module.link_libc = true;
 
-    b.installArtifact(parser_bench);
+    const install_parser_bench = b.addInstallArtifact(parser_bench, .{});
 
     const run_parser_bench = b.addRunArtifact(parser_bench);
 
     const bench_step = b.step("bench", "Run all benchmarks");
+    bench_step.dependOn(&install_lexer_bench.step);
+    bench_step.dependOn(&install_parser_bench.step);
     bench_step.dependOn(&run_lexer_bench.step);
     bench_step.dependOn(&run_parser_bench.step);
 
@@ -6176,10 +6188,11 @@ pub fn build(b: *std.Build) void {
         }),
     });
     http_router_example.root_module.addImport("http_router", http_router_module);
-    b.installArtifact(http_router_example);
+    const install_http_router_example = b.addInstallArtifact(http_router_example, .{});
 
     const run_http_router_example = b.addRunArtifact(http_router_example);
     const http_router_example_step = b.step("example-router", "Run HTTP router example");
+    http_router_example_step.dependOn(&install_http_router_example.step);
     http_router_example_step.dependOn(&run_http_router_example.step);
 
     // Craft Example
@@ -6193,10 +6206,11 @@ pub fn build(b: *std.Build) void {
     });
     craft_example.root_module.addImport("craft", craft_module);
     craft_example.root_module.addImport("http_router", http_router_module);
-    b.installArtifact(craft_example);
+    const install_craft_example = b.addInstallArtifact(craft_example, .{});
 
     const run_craft_example = b.addRunArtifact(craft_example);
     const craft_example_step = b.step("example-craft", "Run Craft integration example");
+    craft_example_step.dependOn(&install_craft_example.step);
     craft_example_step.dependOn(&run_craft_example.step);
 
     // Full-Stack Example (HTTP + Craft)
@@ -6210,10 +6224,11 @@ pub fn build(b: *std.Build) void {
     });
     fullstack_example.root_module.addImport("http_router", http_router_module);
     fullstack_example.root_module.addImport("craft", craft_module);
-    b.installArtifact(fullstack_example);
+    const install_fullstack_example = b.addInstallArtifact(fullstack_example, .{});
 
     const run_fullstack_example = b.addRunArtifact(fullstack_example);
     const fullstack_example_step = b.step("example-fullstack", "Run full-stack example (HTTP + Craft)");
+    fullstack_example_step.dependOn(&install_fullstack_example.step);
     fullstack_example_step.dependOn(&run_fullstack_example.step);
 
     // Queue Example
@@ -6227,13 +6242,14 @@ pub fn build(b: *std.Build) void {
     });
     queue_example.root_module.addImport("queue", queue_pkg);
     queue_example.root_module.link_libc = true;
-    b.installArtifact(queue_example);
+    const install_queue_example = b.addInstallArtifact(queue_example, .{});
 
     const run_queue_example = b.addRunArtifact(queue_example);
     const queue_example_step = b.step("example-queue", "Run queue system example");
+    queue_example_step.dependOn(&install_queue_example.step);
     queue_example_step.dependOn(&run_queue_example.step);
 
-    // Database Example (requires sqlite3 system library - skip on Windows and cross-compilation)
+    // Database Example (uses vendored SQLite via `database_pkg`; skip on Windows and cross-compilation)
     const is_windows = target.result.os.tag == .windows;
     const is_native = target.query.isNative();
 
@@ -6247,12 +6263,12 @@ pub fn build(b: *std.Build) void {
             }),
         });
         database_example.root_module.addImport("database", database_pkg);
-        database_example.root_module.linkSystemLibrary("sqlite3", .{});
         database_example.root_module.link_libc = true;
-        b.installArtifact(database_example);
+        const install_database_example = b.addInstallArtifact(database_example, .{});
 
         const run_database_example = b.addRunArtifact(database_example);
         const database_example_step = b.step("example-database", "Run database example");
+        database_example_step.dependOn(&install_database_example.step);
         database_example_step.dependOn(&run_database_example.step);
     }
 
@@ -6332,8 +6348,12 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .strip = strip_executables,
             .optimize = opt_debug,
+            .link_libc = true,
         }),
     });
+    debug_exe.stack_size = 32 * 1024 * 1024;
+    if (enable_sanitize_thread) debug_exe.root_module.sanitize_thread = true;
+    if (enable_sanitize_undefined) debug_exe.root_module.sanitize_c = .full;
     debug_exe.root_module.addImport("lexer", lexer_pkg);
     debug_exe.root_module.addImport("ast", ast_pkg);
     debug_exe.root_module.addImport("parser", parser_pkg);
@@ -6420,8 +6440,10 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .strip = strip_executables,
             .optimize = opt_safe,
+            .link_libc = true,
         }),
     });
+    release_safe_exe.stack_size = 32 * 1024 * 1024;
     release_safe_exe.root_module.addImport("lexer", lexer_pkg);
     release_safe_exe.root_module.addImport("ast", ast_pkg);
     release_safe_exe.root_module.addImport("parser", parser_pkg);
@@ -6479,8 +6501,10 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .strip = strip_executables,
             .optimize = opt_small,
+            .link_libc = true,
         }),
     });
+    release_small_exe.stack_size = 32 * 1024 * 1024;
     release_small_exe.root_module.addImport("lexer", lexer_pkg);
     release_small_exe.root_module.addImport("ast", ast_pkg);
     release_small_exe.root_module.addImport("parser", parser_pkg);
@@ -6543,8 +6567,10 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .strip = strip_executables,
             .optimize = opt_fast,
+            .link_libc = true,
         }),
     });
+    release_fast_exe.stack_size = 32 * 1024 * 1024;
     release_fast_exe.root_module.addImport("lexer", lexer_pkg);
     release_fast_exe.root_module.addImport("ast", ast_pkg);
     release_fast_exe.root_module.addImport("parser", parser_pkg);
@@ -6613,4 +6639,33 @@ pub fn build(b: *std.Build) void {
 
     const docs_step = b.step("docs", "Generate documentation for Home");
     docs_step.dependOn(&docs_install.step);
+
+    // Lightweight compile-check gate for standalone packages so Zig version
+    // upgrades catch bitrot immediately (`zig build check-packages`).
+    const check_packages_step = b.step("check-packages", "Compile-check standalone packages without executing tests");
+    const standalone_roots = [_]struct { name: []const u8, path: []const u8 }{
+        .{ .name = "check-platform", .path = "packages/platform/src/platform.zig" },
+        .{ .name = "check-i18n", .path = "packages/i18n/src/i18n.zig" },
+        .{ .name = "check-events", .path = "packages/events/src/events.zig" },
+        .{ .name = "check-config", .path = "packages/config/src/config.zig" },
+        .{ .name = "check-http-client", .path = "packages/http-client/src/client.zig" },
+        .{ .name = "check-mail", .path = "packages/mail/src/mail.zig" },
+        .{ .name = "check-fuzz", .path = "packages/fuzz/src/fuzz.zig" },
+        .{ .name = "check-capnproto", .path = "packages/serialization/src/capnproto.zig" },
+    };
+    for (standalone_roots) |pkg| {
+        const mod = b.createModule(.{
+            .root_source_file = b.path(pkg.path),
+            .target = target,
+            .optimize = optimize,
+        });
+        if (std.mem.eql(u8, pkg.name, "check-events")) {
+            mod.addImport("threading", threading_pkg);
+        }
+        const chk = b.addTest(.{
+            .name = pkg.name,
+            .root_module = mod,
+        });
+        check_packages_step.dependOn(&chk.step);
+    }
 }
