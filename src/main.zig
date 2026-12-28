@@ -1656,7 +1656,6 @@ fn readLspMessage(allocator: std.mem.Allocator, reader: *std.Io.Reader) !?[]u8 {
                 allocator.free(body);
                 return null;
             },
-            else => return err,
         };
         return body;
     }
