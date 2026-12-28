@@ -22326,6 +22326,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
     }
     let defaultServers = ['127.0.0.1'];
+    try {
+      if (builtins.fs && typeof builtins.fs.readFileSync === 'function') {
+        const resolvText = builtins.fs.readFileSync('/etc/resolv.conf', 'utf8');
+        const found = [];
+        for (const line of resolvText.split(/\r?\n/)) {
+          const m = /^\s*nameserver\s+([^\s#;]+)/.exec(line);
+          if (m && m[1]) found.push(m[1]);
+        }
+        if (found.length > 0) defaultServers = found;
+      }
+    } catch {}
     let emittedDep0118 = false;
 
     function normalizeServers(servers) {
@@ -22742,8 +22753,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const id = (nextDnsTxId = (nextDnsTxId + 1) & 0xffff);
       const labels = String(hostname).replace(/\.$/, '').split('.').filter(Boolean);
       const parts = [Buffer.from([(id >> 8) & 0xff, id & 0xff, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])];
+      let wireLen = 1;
       for (const lbl of labels) {
         const b = Buffer.from(lbl, 'utf8');
+        if (b.length > 63 || wireLen + 1 + b.length > 255) {
+          return { badName: true };
+        }
+        wireLen += 1 + b.length;
         parts.push(Buffer.from([b.length]), b);
       }
       const qtype = DNS_QTYPES[String(rrtype).toUpperCase()] || 1;
@@ -22799,6 +22815,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (!Buffer.isBuffer(buf)) buf = Buffer.from(buf);
       if (buf.length < 12) return null;
       if (buf.readUInt16BE(0) !== expectedId) return null;
+      const flags = buf.readUInt16BE(2);
+      const rcode = flags & 0x0f;
+      if (rcode === 1) return { errCode: 'EFORMERR' };
+      if (rcode === 2) return { errCode: 'ESERVFAIL' };
+      if (rcode === 3) return { errCode: 'ENOTFOUND' };
+      if (rcode === 4) return { errCode: 'ENOTIMP' };
+      if (rcode === 5) return { errCode: 'EREFUSED' };
       const qdcount = buf.readUInt16BE(4);
       const ancount = buf.readUInt16BE(6);
       let off = 12;
@@ -22808,6 +22831,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         off = qn.nextOffset + 4;
       }
       const upperRr = String(rrtype).toUpperCase();
+      const expectedType = DNS_QTYPES[upperRr] || 0;
       const answers = [];
       for (let i = 0; i < ancount; i++) {
         if (off >= buf.length) return { badResp: true };
@@ -22820,6 +22844,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         off += 10;
         if (off + rdlen > buf.length) return { badResp: true };
         const rdEnd = off + rdlen;
+        if (upperRr !== 'ANY' && expectedType && type !== expectedType) {
+          off = rdEnd;
+          continue;
+        }
         if (type === 1 && rdlen === 4) {
           const address = `${buf[off]}.${buf[off + 1]}.${buf[off + 2]}.${buf[off + 3]}`;
           if (upperRr === 'ANY') answers.push({ type: 'A', address, ttl });
@@ -22871,6 +22899,26 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const target = readDnsName(buf, off + 6, 0);
           if (!target) return { badResp: true };
           answers.push(upperRr === 'ANY' ? { type: 'SRV', priority, weight, port, name: target.name } : { priority, weight, port, name: target.name });
+        } else if (type === 35 && rdlen >= 7) {
+          const order = buf.readUInt16BE(off);
+          const preference = buf.readUInt16BE(off + 2);
+          let p = off + 4;
+          const readCs = () => {
+            if (p >= rdEnd) return null;
+            const slen = buf[p++];
+            if (p + slen > rdEnd) return null;
+            const s = buf.toString('utf8', p, p + slen);
+            p += slen;
+            return s;
+          };
+          const flagsStr = readCs();
+          const svcStr = readCs();
+          const regexStr = readCs();
+          if (flagsStr === null || svcStr === null || regexStr === null) return { badResp: true };
+          const repl = readDnsName(buf, p, 0);
+          if (!repl) return { badResp: true };
+          const naptr = { flags: flagsStr, service: svcStr, regexp: regexStr, replacement: repl.name, order, preference };
+          answers.push(upperRr === 'ANY' ? Object.assign({ type: 'NAPTR' }, naptr) : naptr);
         } else if (type === 257 && rdlen >= 2) {
           const critical = buf[off];
           const tagLen = buf[off + 1];
@@ -22883,6 +22931,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         off = rdEnd;
       }
+      if (answers.length === 0 && upperRr !== 'ANY') return { errCode: 'ENODATA' };
       if (upperRr === 'SOA') return { value: answers[0] };
       return { value: answers };
     }
@@ -22990,15 +23039,29 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         };
         this._pending.add(onCancel);
         const srv = this._servers[0] || '';
-        const hostPortMatch = /^(\d+\.\d+\.\d+\.\d+):(\d+)$/.exec(srv) || /^\[([^\]]+)\]:(\d+)$/.exec(srv);
+        const hostPortMatch = /^(\d+\.\d+\.\d+\.\d+):(\d+)$/.exec(srv)
+          || /^\[([^\]]+)\]:(\d+)$/.exec(srv)
+          || (/^(\d+\.\d+\.\d+\.\d+)$/.test(srv) ? [srv, srv, '53'] : null)
+          || (srv.includes(':') && !srv.startsWith('[') ? [srv, srv, '53'] : null);
         if (hostPortMatch && builtins.dgram && typeof builtins.dgram.createSocket === 'function' && (!globalThis.Bun || !globalThis.Bun.dns || globalThis.Bun.dns.resolve === bunDns.resolve)) {
           const host = hostPortMatch[1];
           const port = Number(hostPortMatch[2]);
           const isV6 = host.includes(':');
           try {
-            sock = builtins.dgram.createSocket(isV6 ? 'udp6' : 'udp4');
             const queryDomain = syscall === 'getHostByAddr' ? ipToArpaDomain(hostname) : hostname;
-            const { id, packet } = encodeDnsQuery(queryDomain, rrtype);
+            const encoded = encodeDnsQuery(queryDomain, rrtype);
+            if (encoded.badName) {
+              done = true;
+              cleanup();
+              const e = new Error(`${syscall} EBADNAME ${hostname}`);
+              e.code = 'EBADNAME';
+              e.syscall = syscall;
+              e.hostname = hostname;
+              setImmediate(() => cb(e));
+              return;
+            }
+            const { id, packet } = encoded;
+            sock = builtins.dgram.createSocket(isV6 ? 'udp6' : 'udp4');
             const finishDecoded = (decoded) => {
               if (done || !decoded) return;
               done = true;
@@ -23006,6 +23069,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               if (decoded.badResp) {
                 const e = new Error(`${syscall} EBADRESP ${hostname}`);
                 e.code = 'EBADRESP';
+                e.syscall = syscall;
+                e.hostname = hostname;
+                cb(e);
+              } else if (decoded.errCode) {
+                const e = new Error(`${syscall} ${decoded.errCode} ${hostname}`);
+                e.code = decoded.errCode;
                 e.syscall = syscall;
                 e.hostname = hostname;
                 cb(e);
