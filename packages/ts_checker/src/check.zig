@@ -41,6 +41,9 @@ const string_interner = @import("string_interner");
 const binder_mod = @import("binder");
 
 pub const TypeId = types.TypeId;
+/// Shared so that the checker's many side tables stay under Zig's
+/// compile-time evaluation limit.
+const TypeIdMap = std.AutoHashMapUnmanaged(TypeId, TypeId);
 pub const NodeId = hir_mod.NodeId;
 pub const Hir = hir_mod.Hir;
 
@@ -4642,7 +4645,10 @@ pub const CheckedTypes = struct {
     var_decl_jsdoc_type_names: std.AutoHashMapUnmanaged(VarDeclKey, hir_mod.StringId) = .empty,
     var_decl_annotation_nodes: std.AutoHashMapUnmanaged(VarDeclKey, NodeId) = .empty,
     this_type_markers: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty,
-    no_infer_types: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty,
+    no_infer_types: TypeIdMap = .empty,
+    /// The symbolic mapped type behind a mapped type whose keys were all
+    /// known, so that a lookup with a generic key can still use its template.
+    mapped_type_origins: TypeIdMap = .empty,
     readonly_index_types: std.AutoHashMapUnmanaged(TypeId, ReadonlyIndexDomains) = .empty,
     polymorphic_this_boundaries: std.AutoHashMapUnmanaged(TypeId, void) = .empty,
     generic_polymorphic_this_types: std.AutoHashMapUnmanaged(TypeId, void) = .empty,
@@ -5947,7 +5953,8 @@ pub const Checker = struct {
     /// Synthetic wrapper TypeId from `NoInfer<T>` to T. A fresh brand in
     /// each wrapper keeps source-declared object shapes from colliding with
     /// the inference-control marker.
-    no_infer_types: std.AutoHashMapUnmanaged(TypeId, TypeId),
+    no_infer_types: TypeIdMap,
+    mapped_type_origins: TypeIdMap,
     /// Object TypeIds whose index signatures are readonly by key domain.
     /// The object payload stores value types but not write permissions.
     readonly_index_types: std.AutoHashMapUnmanaged(TypeId, ReadonlyIndexDomains),
@@ -6767,6 +6774,7 @@ pub const Checker = struct {
             .contextual_function_member_decls = .empty,
             .program_qualified_interface_decl = .empty,
             .no_infer_types = .empty,
+            .mapped_type_origins = .empty,
             .readonly_index_types = .empty,
             .polymorphic_this_boundaries = .empty,
             .generic_polymorphic_this_types = .empty,
@@ -7230,6 +7238,10 @@ pub const Checker = struct {
             var no_infer_types = source.no_infer_types.iterator();
             while (no_infer_types.next()) |entry| {
                 try self.no_infer_types.put(self.gpa, entry.key_ptr.*, entry.value_ptr.*);
+            }
+            var mapped_type_origins = source.mapped_type_origins.iterator();
+            while (mapped_type_origins.next()) |entry| {
+                try self.mapped_type_origins.put(self.gpa, entry.key_ptr.*, entry.value_ptr.*);
             }
             var placeholder_targets = source.type_parameter_placeholder_targets.iterator();
             while (placeholder_targets.next()) |entry| {
@@ -7904,6 +7916,7 @@ pub const Checker = struct {
         self.contextual_function_member_decls.deinit(self.gpa);
         self.program_qualified_interface_decl.deinit(self.gpa);
         self.no_infer_types.deinit(self.gpa);
+        self.mapped_type_origins.deinit(self.gpa);
         self.readonly_index_types.deinit(self.gpa);
         self.polymorphic_this_boundaries.deinit(self.gpa);
         self.generic_polymorphic_this_types.deinit(self.gpa);
@@ -96904,7 +96917,24 @@ pub const Checker = struct {
         if (self.hir.kindOf(m.constraint) != .keyof_type) {
             self.interner.setTypeSymbol(obj_t, @intCast(node));
         }
+        if (m.remap == hir_mod.none_node_id and m.optional != 1 and !has_identity_template and
+            self.mapped_property_eval_depth == 0 and self.typeNodeIsFunctionOrReference(m.value))
+        {
+            const template_t = try self.lowererLowerWithTypeParams(m.value);
+            if (template_t != types.Primitive.any) try self.mapped_type_origins.put(
+                self.gpa,
+                obj_t,
+                self.interner.internMappedWithParameter(constraint_t, template_t, tp_id, .none, .none) catch return error.OutOfMemory,
+            );
+        }
         return obj_t;
+    }
+
+    fn typeNodeIsFunctionOrReference(self: *Checker, node: NodeId) bool {
+        return switch (self.hir.kindOf(node)) {
+            .fn_type, .type_ref => true,
+            else => false,
+        };
     }
 
     fn mappedPropertyValueWithOptionality(
@@ -127314,6 +127344,7 @@ pub const Checker = struct {
         try self.removeProgramEntriesFrom(&self.merged_program_instances, watermark, true, true);
         self.merged_program_generics.clearRetainingCapacity();
         try self.removeProgramEntriesFrom(&self.generic_instance_origins, watermark, true, true);
+        try self.removeProgramEntriesFrom(&self.mapped_type_origins, watermark, true, true);
 
         var stale_aliases: std.ArrayListUnmanaged(NodeId) = .empty;
         defer stale_aliases.deinit(self.gpa);
@@ -127393,6 +127424,7 @@ pub const Checker = struct {
         self.merged_program_generics.clearRetainingCapacity();
         self.merged_program_instances.clearRetainingCapacity();
         self.generic_instance_origins.clearRetainingCapacity();
+        self.mapped_type_origins.clearRetainingCapacity();
         self.local_alias_definitions.clearRetainingCapacity();
         self.local_alias_origins.clearRetainingCapacity();
     }
@@ -201047,6 +201079,13 @@ pub const Checker = struct {
         const indexed = self.indexedAccessPayloadOrNull(t) orelse return null;
         if (try self.typeParameterMappedConstraintValueType(indexed.object, indexed.index)) |mapped_value| {
             return mapped_value;
+        }
+        // `{ [P in K]: E }[X]` with known keys and a generic `X` is `E` with
+        // `P` replaced by `X`, which keeps `handlers[k](events[k])` correlated.
+        if (self.mapped_type_origins.get(indexed.object)) |origin_t| {
+            if (self.containsFreeTypeParameter(indexed.index)) {
+                return try self.projectMappedTemplateForIndex(self.interner.mappedPayload(origin_t), indexed.index, depth + 1);
+            }
         }
         const object_constraint = (try self.indexedAccessBaseConstraint(indexed.object, depth + 1)) orelse indexed.object;
         if (self.indexTypeIsTiedToObjectTypeParameter(indexed.index, indexed.object, 0) and
@@ -328110,4 +328149,19 @@ test "checker: awaiting a tested promise counts as a use" {
     try s.checker.checkSourceFile(s.root);
     try T.expectEqual(TsCodes.condition_type_always_defined, s.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(s, 4);
+}
+
+test "checker: a mapped lookup with a generic key stays correlated" {
+    const s = try newSetup(
+        \\interface Ev { a: string; b: number } type Hs = { [K in keyof Ev]: (e: Ev[K]) => string }; type Gs = { [K in keyof Ev]: () => Ev[K] }; type Ks = { [K in keyof Ev]: (k: K) => void };
+        \\function run<K extends keyof Ev>(hs: Hs, k: K, e: Ev[K]) { return hs[k](e); } function get<K extends keyof Ev>(g: Gs, k: K): Ev[K] { return g[k](); } function key<K extends keyof Ev>(o: Ks, k: K) { o[k](k); }
+        \\type Shape = { kind: "c"; r: number } | { kind: "s"; w: number }; type M = { [K in Shape["kind"]]: (s: Extract<Shape, { kind: K }>) => number };
+        \\function area<K extends Shape["kind"]>(m: M, k: K, s: Extract<Shape, { kind: K }>) { return m[k](s); }
+        \\function bad<K extends keyof Ev>(hs: Hs, k: K) { hs[k]("x"); }
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(TsCodes.argument_type_mismatch, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 5);
 }

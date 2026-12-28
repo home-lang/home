@@ -199,6 +199,7 @@ fn tableShape(comptime field: std.meta.FieldEnum(check.CheckedTypes)) MapShape {
         .declaration_this_types,
         .ordered_overload_types,
         .no_infer_types,
+        .mapped_type_origins,
         .tuple_trailing_rest_types,
         .tuple_trailing_variadic_types,
         .module_augmented_interface_types,
