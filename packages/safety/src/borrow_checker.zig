@@ -66,7 +66,7 @@ pub const BorrowChecker = struct {
                 var merged = try self.tracker.snapshotStates();
                 defer merged.deinit();
                 for (sw.cases) |case_clause| {
-                    self.tracker.restoreStates(&pre);
+                    try self.tracker.restoreStates(&pre);
                     for (case_clause.patterns) |pat| {
                         try self.checkExpression(pat);
                     }
@@ -75,11 +75,11 @@ pub const BorrowChecker = struct {
                     for (case_clause.body) |s| {
                         try self.checkStatement(s);
                     }
-                    self.tracker.joinMovedFrom(&merged);
+                    try self.tracker.joinMovedFrom(&merged);
                     merged.deinit();
                     merged = try self.tracker.snapshotStates();
                 }
-                self.tracker.restoreStates(&merged);
+                try self.tracker.restoreStates(&merged);
             },
             .MatchStmt => |ms| {
                 try self.checkExpression(ms.value);
@@ -88,16 +88,16 @@ pub const BorrowChecker = struct {
                 var merged = try self.tracker.snapshotStates();
                 defer merged.deinit();
                 for (ms.arms) |arm| {
-                    self.tracker.restoreStates(&pre);
+                    try self.tracker.restoreStates(&pre);
                     try self.enterScope();
                     defer self.exitScope() catch {};
                     if (arm.guard) |g| try self.checkExpression(g);
                     try self.checkExpression(arm.body);
-                    self.tracker.joinMovedFrom(&merged);
+                    try self.tracker.joinMovedFrom(&merged);
                     merged.deinit();
                     merged = try self.tracker.snapshotStates();
                 }
-                self.tracker.restoreStates(&merged);
+                try self.tracker.restoreStates(&merged);
             },
             .TryStmt => |ts| {
                 try self.checkBlock(ts.try_block);
@@ -132,11 +132,11 @@ pub const BorrowChecker = struct {
         if (if_let.else_block) |eb| {
             var then_snap = try self.tracker.snapshotStates();
             defer then_snap.deinit();
-            self.tracker.restoreStates(&pre_snap);
+            try self.tracker.restoreStates(&pre_snap);
             try self.checkBlock(eb);
-            self.tracker.joinMovedFrom(&then_snap);
+            try self.tracker.joinMovedFrom(&then_snap);
         } else {
-            self.tracker.joinMovedFrom(&pre_snap);
+            try self.tracker.joinMovedFrom(&pre_snap);
         }
     }
 
@@ -297,11 +297,11 @@ pub const BorrowChecker = struct {
             var then_snap = try self.tracker.snapshotStates();
             defer then_snap.deinit();
 
-            self.tracker.restoreStates(&pre_snap);
+            try self.tracker.restoreStates(&pre_snap);
             try self.checkBlock(else_branch);
-            self.tracker.joinMovedFrom(&then_snap);
+            try self.tracker.joinMovedFrom(&then_snap);
         } else {
-            self.tracker.joinMovedFrom(&pre_snap);
+            try self.tracker.joinMovedFrom(&pre_snap);
         }
     }
 
@@ -492,9 +492,9 @@ pub const BorrowChecker = struct {
                 try self.checkExpression(ie.then_branch);
                 var then_snap = try self.tracker.snapshotStates();
                 defer then_snap.deinit();
-                self.tracker.restoreStates(&pre);
+                try self.tracker.restoreStates(&pre);
                 try self.checkExpression(ie.else_branch);
-                self.tracker.joinMovedFrom(&then_snap);
+                try self.tracker.joinMovedFrom(&then_snap);
             },
             .MatchExpr => |me| {
                 try self.checkExpression(me.value);
@@ -503,14 +503,14 @@ pub const BorrowChecker = struct {
                 var merged = try self.tracker.snapshotStates();
                 defer merged.deinit();
                 for (me.arms) |arm| {
-                    self.tracker.restoreStates(&pre);
+                    try self.tracker.restoreStates(&pre);
                     if (arm.guard) |g| try self.checkExpression(g);
                     try self.checkExpression(arm.body);
-                    self.tracker.joinMovedFrom(&merged);
+                    try self.tracker.joinMovedFrom(&merged);
                     merged.deinit();
                     merged = try self.tracker.snapshotStates();
                 }
-                self.tracker.restoreStates(&merged);
+                try self.tracker.restoreStates(&merged);
             },
             .TernaryExpr => |te| {
                 try self.checkExpression(te.condition);

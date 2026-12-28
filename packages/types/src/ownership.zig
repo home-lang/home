@@ -578,44 +578,6 @@ pub const OwnershipTracker = struct {
         }
     }
 
-    pub const StateSnapshot = struct {
-        states: std.StringHashMap(OwnershipState),
-
-        pub fn deinit(self: *StateSnapshot) void {
-            self.states.deinit();
-        }
-    };
-
-    pub fn snapshotStates(self: *const OwnershipTracker) !StateSnapshot {
-        var states = std.StringHashMap(OwnershipState).init(self.allocator);
-        errdefer states.deinit();
-        var it = self.variables.iterator();
-        while (it.next()) |entry| {
-            try states.put(entry.key_ptr.*, entry.value_ptr.state);
-        }
-        return .{ .states = states };
-    }
-
-    pub fn restoreStates(self: *OwnershipTracker, snapshot: *const StateSnapshot) void {
-        var it = snapshot.states.iterator();
-        while (it.next()) |entry| {
-            if (self.variables.getPtr(entry.key_ptr.*)) |info| {
-                info.state = entry.value_ptr.*;
-            }
-        }
-    }
-
-    pub fn joinMovedFrom(self: *OwnershipTracker, other: *const StateSnapshot) void {
-        var it = other.states.iterator();
-        while (it.next()) |entry| {
-            if (entry.value_ptr.* == .Moved) {
-                if (self.variables.getPtr(entry.key_ptr.*)) |info| {
-                    info.state = .Moved;
-                }
-            }
-        }
-    }
-
     pub fn hasErrors(self: *OwnershipTracker) bool {
         return self.errors.items.len > 0;
     }
