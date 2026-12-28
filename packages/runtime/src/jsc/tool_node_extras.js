@@ -2190,7 +2190,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   function storeChannel(name, ch) {
     if (useWeakChannels) {
       channels.set(name, new WeakRef(ch));
-      if (channelRegistry) channelRegistry.register(ch, name);
+      if (channelRegistry) channelRegistry.register(ch, name, ch);
     } else {
       channels.set(name, ch);
     }
@@ -2202,7 +2202,12 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       activeChannels.delete(ch);
       if (!ch._dcPinned) {
         const cur = lookupChannel(ch.name);
-        if (cur === ch) channels.delete(ch.name);
+        if (cur === ch) {
+          channels.delete(ch.name);
+          if (channelRegistry) {
+            try { channelRegistry.unregister(ch); } catch {}
+          }
+        }
       }
     }
   }

@@ -4332,25 +4332,35 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     get,
     maxHeaderSize: (() => {
       let sz = 16384;
-      const parseFlagList = (arr) => {
+      const parseFlagList = (arr, isExecArgv) => {
         if (!Array.isArray(arr)) return;
         for (let i = 0; i < arr.length; i++) {
           const a = arr[i];
           if (typeof a === 'string' && a.startsWith('--max-http-header-size=')) {
-            const v = Number(a.slice('--max-http-header-size='.length));
-            if (Number.isFinite(v) && v >= 0) sz = v;
+            const rawVal = a.slice('--max-http-header-size='.length);
+            const v = Number(rawVal);
+            if (Number.isFinite(v) && v >= 0 && rawVal.trim().length > 0) sz = v;
+            else if (isExecArgv && globalThis.process && typeof globalThis.process.exit === 'function') {
+              try { globalThis.process.stderr.write(`bad option: ${a}\n`); } catch {}
+              globalThis.process.exit(9);
+            }
           } else if (a === '--max-http-header-size' && i + 1 < arr.length) {
-            const v = Number(arr[i + 1]);
-            if (Number.isFinite(v) && v >= 0) sz = v;
+            const rawVal = String(arr[i + 1]);
+            const v = Number(rawVal);
+            if (Number.isFinite(v) && v >= 0 && rawVal.trim().length > 0) sz = v;
+            else if (isExecArgv && globalThis.process && typeof globalThis.process.exit === 'function') {
+              try { globalThis.process.stderr.write(`bad option: --max-http-header-size=${rawVal}\n`); } catch {}
+              globalThis.process.exit(9);
+            }
           }
         }
       };
       const nodeOpts = globalThis.process && globalThis.process.env && typeof globalThis.process.env.NODE_OPTIONS === 'string'
         ? globalThis.process.env.NODE_OPTIONS.trim()
         : '';
-      if (nodeOpts) parseFlagList(nodeOpts.split(/\s+/));
+      if (nodeOpts) parseFlagList(nodeOpts.split(/\s+/), false);
       const ea = globalThis.process && Array.isArray(globalThis.process.execArgv) ? globalThis.process.execArgv : null;
-      if (ea) parseFlagList(ea);
+      if (ea) parseFlagList(ea, true);
       return sz;
     })(),
     setMaxIdleHTTPParsers(max) {

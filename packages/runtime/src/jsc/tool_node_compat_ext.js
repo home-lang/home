@@ -15891,6 +15891,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const isWritableHead = head.writable !== false;
       const isReadableTail = tail.readable !== false && !tail._isAsyncSinkFn;
       const composed = new Duplex({
+        writable: isWritableHead,
         readableObjectMode: Boolean(tail.readableObjectMode),
         writableObjectMode: Boolean(head.writableObjectMode),
         read() { if (isReadableTail && typeof tail.resume === 'function') tail.resume(); },
@@ -29048,6 +29049,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return certList;
     }
     const extractCertInfoCache = new Map();
+    const extractCertInfoObjCache = new WeakMap();
     function cloneCertInfo(info) {
       const copy = Object.assign({}, info);
       if (info.subject && typeof info.subject === 'object') copy.subject = Object.assign({}, info.subject);
@@ -29056,12 +29058,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
     function extractCertInfo(certBuf) {
       if (!certBuf) return { subject: { CN: 'localhost' }, valid_from: 'Jan 1 00:00:00 2020 GMT', valid_to: 'Dec 31 23:59:59 2035 GMT' };
+      const isObjKey = typeof certBuf === 'object' && certBuf !== null;
+      if (isObjKey) {
+        const objHit = extractCertInfoObjCache.get(certBuf);
+        if (objHit !== undefined) return objHit;
+      }
       const cacheKey = typeof certBuf === 'string'
         ? certBuf
         : (Buffer.isBuffer(certBuf) ? certBuf.toString('latin1') : null);
       if (cacheKey !== null) {
         const hit = extractCertInfoCache.get(cacheKey);
-        if (hit !== undefined) return cloneCertInfo(hit);
+        if (hit !== undefined) {
+          if (isObjKey) extractCertInfoObjCache.set(certBuf, hit);
+          return hit;
+        }
       }
       if (builtins.crypto && typeof builtins.crypto.X509Certificate === 'function') {
         try {
@@ -29105,7 +29115,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             if (extractCertInfoCache.size > 256) extractCertInfoCache.clear();
             extractCertInfoCache.set(cacheKey, info);
           }
-          return cloneCertInfo(info);
+          if (isObjKey) extractCertInfoObjCache.set(certBuf, info);
+          return info;
         } catch {}
       }
       const cn = extractCnFromPemFallback(certBuf);
@@ -29152,10 +29163,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const blocks = splitPemCerts(certBufs);
       if (blocks.length === 0) return {};
       if (!detailed) return extractCertInfo(blocks[0]);
-      const infos = blocks.map((b) => extractCertInfo(b));
+      const infos = blocks.map((b) => cloneCertInfo(extractCertInfo(b)));
       if (caBufs && caBufs.length > 0) {
         const caBlocks = splitPemCerts(caBufs);
-        const caInfos = caBlocks.map((b) => extractCertInfo(b));
+        const caInfos = caBlocks.map((b) => cloneCertInfo(extractCertInfo(b)));
         const last = infos[infos.length - 1];
         if (last && last._x509) {
           for (let i = 0; i < caInfos.length; i++) {
@@ -29560,6 +29571,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     };
     builtins._unregisterBunTlsServer = function unregisterBunTlsServer(port) {
       if (port) tlsServerRegistry.delete(port);
+    };
+    builtins._hasBunTlsServer = function hasBunTlsServer(port) {
+      return Boolean(port && tlsServerRegistry.has(Number(port)));
     };
     const tlsClientLocalPorts = new Set(); // localPort of active JS TLSSocket clients wrapping raw net.Socket
 
@@ -31437,6 +31451,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     const FRAME_PING = 0x6;
     const FRAME_GOAWAY = 0x7;
     const FRAME_WINDOW_UPDATE = 0x8;
+    const FRAME_CONTINUATION = 0x9;
     const FLAG_END_STREAM = 0x1;
     const FLAG_ACK = 0x1;
     const FLAG_END_HEADERS = 0x4;
@@ -33740,6 +33755,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             const payload = this._rxBuf.subarray(9, 9 + len);
             this._rxBuf = this._rxBuf.subarray(9 + len);
             this._framesReceived++;
+            if (len > maxRxFrame) {
+              try { this.goaway(HTTP2_CONSTANTS.NGHTTP2_FRAME_SIZE_ERROR); } catch {}
+              this.destroy(new NghttpError('Frame size error', 'ERR_HTTP2_ERROR'));
+              return;
+            }
             this._dispatchFrame(type, flags, streamId, payload);
           }
         } finally {
@@ -33748,7 +33768,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       _dispatchFrame(type, flags, streamId, payload) {
         if (type === FRAME_SETTINGS) {
+          if (streamId !== 0) {
+            this.goaway(HTTP2_CONSTANTS.NGHTTP2_PROTOCOL_ERROR);
+            return;
+          }
           if (flags & FLAG_ACK) {
+            if (payload.length !== 0) {
+              this.goaway(HTTP2_CONSTANTS.NGHTTP2_FRAME_SIZE_ERROR);
+              return;
+            }
             if (this._pendingSettingsAckCount <= 0) return;
             this._pendingSettingsAckCount--;
             this.pendingSettingsAck = this._pendingSettingsAckCount > 0;
@@ -33769,9 +33797,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             const id = payload.readUInt16BE(i);
             const val = payload.readUInt32BE(i + 2);
             if (id === 1) this.remoteSettings.headerTableSize = val;
-            else if (id === 2) this.remoteSettings.enablePush = val !== 0;
+            else if (id === 2) {
+              if (val !== 0 && val !== 1) {
+                this.goaway(HTTP2_CONSTANTS.NGHTTP2_PROTOCOL_ERROR);
+                return;
+              }
+              this.remoteSettings.enablePush = val !== 0;
+            }
             else if (id === 3) this.remoteSettings.maxConcurrentStreams = val;
             else if (id === 4) {
+              if (val > 0x7fffffff) {
+                this.goaway(HTTP2_CONSTANTS.NGHTTP2_FLOW_CONTROL_ERROR);
+                return;
+              }
               const delta = val - prevInitWin;
               this.remoteSettings.initialWindowSize = val;
               for (const s of this._streams.values()) {
@@ -33779,7 +33817,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                 s._flushData();
               }
             }
-            else if (id === 5) this.remoteSettings.maxFrameSize = val;
+            else if (id === 5) {
+              if (val < 16384 || val > 16777215) {
+                this.goaway(HTTP2_CONSTANTS.NGHTTP2_PROTOCOL_ERROR);
+                return;
+              }
+              this.remoteSettings.maxFrameSize = val;
+            }
             else if (id === 6) { this.remoteSettings.maxHeaderListSize = val; this.remoteSettings.maxHeaderSize = val; }
             else if (id === 8) {
               if ((val !== 0 && val !== 1) || (this.remoteSettings.enableConnectProtocol === true && val === 0)) {
@@ -33810,6 +33854,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return;
         }
         if (type === FRAME_PING) {
+          if (streamId !== 0) {
+            this.goaway(HTTP2_CONSTANTS.NGHTTP2_PROTOCOL_ERROR);
+            return;
+          }
+          if (payload.length !== 8) {
+            this.goaway(HTTP2_CONSTANTS.NGHTTP2_FRAME_SIZE_ERROR);
+            return;
+          }
           if (flags & FLAG_ACK) {
             const pending = this._pingQueue.shift();
             if (!pending) {
@@ -33835,12 +33887,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         if (type === FRAME_WINDOW_UPDATE) {
           if (payload.length !== 4) {
+            this.goaway(HTTP2_CONSTANTS.NGHTTP2_FRAME_SIZE_ERROR);
             this.destroy(nodeErr('ERR_HTTP2_ERROR', 'Frame size error'), HTTP2_CONSTANTS.NGHTTP2_FRAME_SIZE_ERROR);
             return;
           }
           const inc = payload.readUInt32BE(0) & 0x7fffffff;
           if (inc === 0) {
-            this.destroy(nodeErr('ERR_HTTP2_ERROR', 'Protocol error'), HTTP2_CONSTANTS.NGHTTP2_PROTOCOL_ERROR);
+            if (streamId === 0) {
+              this.goaway(HTTP2_CONSTANTS.NGHTTP2_PROTOCOL_ERROR);
+              this.destroy(nodeErr('ERR_HTTP2_ERROR', 'Protocol error'), HTTP2_CONSTANTS.NGHTTP2_PROTOCOL_ERROR);
+            } else {
+              const rstPayload = Buffer.alloc(4);
+              rstPayload.writeUInt32BE(HTTP2_CONSTANTS.NGHTTP2_PROTOCOL_ERROR, 0);
+              this._sendFrame(FRAME_RST_STREAM, 0, streamId, rstPayload);
+            }
             return;
           }
           this._windowUpdatesReceived++;
@@ -33864,7 +33924,26 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }
           return;
         }
+        if (type === FRAME_PRIORITY) {
+          if (streamId === 0) {
+            this.goaway(HTTP2_CONSTANTS.NGHTTP2_PROTOCOL_ERROR);
+            return;
+          }
+          if (payload.length !== 5) {
+            this.goaway(HTTP2_CONSTANTS.NGHTTP2_FRAME_SIZE_ERROR);
+            return;
+          }
+          return;
+        }
+        if (type === FRAME_CONTINUATION) {
+          this.goaway(HTTP2_CONSTANTS.NGHTTP2_PROTOCOL_ERROR);
+          return;
+        }
         if (type === FRAME_HEADERS) {
+          if (streamId === 0) {
+            this.goaway(HTTP2_CONSTANTS.NGHTTP2_PROTOCOL_ERROR);
+            return;
+          }
           let hdrPayload = payload;
           let padLen = 0;
           if (flags & 0x08) {
@@ -34071,6 +34150,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return;
         }
         if (type === FRAME_DATA) {
+          if (streamId === 0) {
+            this.goaway(HTTP2_CONSTANTS.NGHTTP2_PROTOCOL_ERROR);
+            return;
+          }
           const isEnd = Boolean(flags & FLAG_END_STREAM);
           let dataPayload = payload;
           if (flags & 0x08) {
@@ -34106,6 +34189,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }
           const stream = this._streams.get(streamId);
           if (stream) {
+            if (stream._isPush && !stream._responseReceived) {
+              const rstPayload = Buffer.alloc(4);
+              rstPayload.writeUInt32BE(HTTP2_CONSTANTS.NGHTTP2_STREAM_CLOSED, 0);
+              this._sendFrame(FRAME_RST_STREAM, 0, streamId, rstPayload);
+              stream.rstCode = HTTP2_CONSTANTS.NGHTTP2_STREAM_CLOSED;
+              stream.closed = true;
+              stream.destroyed = true;
+              this._streams.delete(streamId);
+              stream.emit('close');
+              return;
+            }
             if (this._hasNativeDebug) {
               const role = this.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_SERVER ? 'server' : 'client';
               const pid = (globalThis.process && globalThis.process.pid) || 0;
@@ -34120,8 +34214,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return;
         }
         if (type === FRAME_RST_STREAM) {
-          const code = payload.length >= 4 ? payload.readUInt32BE(0) : 0;
+          if (streamId === 0) {
+            this.goaway(HTTP2_CONSTANTS.NGHTTP2_PROTOCOL_ERROR);
+            return;
+          }
+          if (payload.length !== 4) {
+            this.goaway(HTTP2_CONSTANTS.NGHTTP2_FRAME_SIZE_ERROR);
+            return;
+          }
+          const code = payload.readUInt32BE(0);
           const stream = this._streams.get(streamId);
+          if (!stream && this.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_SERVER && streamId > (this._lastProcStreamId || 0)) {
+            this.goaway(HTTP2_CONSTANTS.NGHTTP2_PROTOCOL_ERROR);
+            return;
+          }
           if (stream) {
             stream.rstCode = code;
             stream.closed = true;

@@ -2012,6 +2012,93 @@
         sock.on('error', (err) => doneErr(new TypeError(`fetch proxy failed: ${err && err.message ? err.message : String(err)}`)));
       };
 
+      const startTlsFetch = (tu, tPort) => {
+        const tlsMod = builtins['node:tls'] || builtins.tls;
+        if (!tlsMod || typeof tlsMod.connect !== 'function') {
+          reject(new TypeError('fetch tls requires node:tls'));
+          return;
+        }
+        const tlsOpts = Object.assign(
+          {},
+          (init && init.tls && typeof init.tls === 'object') ? init.tls : {},
+          { host: tu.hostname, port: tPort }
+        );
+        let sock;
+        try {
+          sock = tlsMod.connect(tlsOpts);
+        } catch (err) {
+          reject(err);
+          return;
+        }
+        let settled = false;
+        const doneErr = (e) => {
+          if (settled) return;
+          settled = true;
+          try { sock.destroy(); } catch {}
+          reject(e);
+        };
+        if (signal && typeof signal.addEventListener === 'function') {
+          signal.addEventListener('abort', () => doneErr(signal.reason || Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' })), { once: true });
+        }
+        let rawBuf = BufferCtor.alloc(0);
+        const finishFromBuf = () => {
+          if (settled) return;
+          const idx = rawBuf.indexOf('\r\n\r\n');
+          if (idx < 0) { doneErr(new TypeError('Malformed HTTPS response')); return; }
+          settled = true;
+          const headStr = rawBuf.subarray(0, idx).toString('latin1');
+          const lines = headStr.split('\r\n');
+          const status = Number(((lines[0] || '').split(' ')[1]) || 200);
+          const hdrs = [];
+          let isChunked = false;
+          for (let i = 1; i < lines.length; i++) {
+            const c = lines[i].indexOf(':');
+            if (c > 0) {
+              const k = lines[i].slice(0, c).trim();
+              const v = lines[i].slice(c + 1).trim();
+              hdrs.push([k, v]);
+              if (k.toLowerCase() === 'transfer-encoding' && v.toLowerCase().includes('chunked')) isChunked = true;
+            }
+          }
+          let body = rawBuf.subarray(idx + 4);
+          if (isChunked) {
+            const parts = [];
+            let off = 0;
+            while (off < body.length) {
+              const crlf = body.indexOf('\r\n', off);
+              if (crlf < 0) break;
+              const sz = parseInt(body.subarray(off, crlf).toString('ascii').split(';')[0].trim(), 16);
+              if (!Number.isFinite(sz) || sz <= 0) break;
+              off = crlf + 2;
+              parts.push(body.subarray(off, off + sz));
+              off += sz + 2;
+            }
+            body = parts.length > 0 ? BufferCtor.concat(parts) : BufferCtor.alloc(0);
+          }
+          resolve(new HomeResponse(new Uint8Array(body), { status, headers: hdrs, url }));
+        };
+        sock.once('secureConnect', () => {
+          if (settled) return;
+          const pairs = headersToPairs(reqHeaders);
+          const hasHost = pairs.some(([k]) => k.toLowerCase() === 'host');
+          const hasConn = pairs.some(([k]) => k.toLowerCase() === 'connection');
+          const bodyBuf = reqBody ? BufferCtor.from(reqBody) : BufferCtor.alloc(0);
+          let head = `${method} ${(tu.pathname || '/') + (tu.search || '')} HTTP/1.1\r\n`;
+          if (!hasHost) head += `Host: ${tu.host}\r\n`;
+          if (!hasConn) head += `Connection: close\r\n`;
+          for (const [k, v] of pairs) head += `${k}: ${v}\r\n`;
+          if (bodyBuf.length > 0) head += `Content-Length: ${bodyBuf.length}\r\n`;
+          head += '\r\n';
+          sock.write(head);
+          if (bodyBuf.length > 0) sock.write(bodyBuf);
+        });
+        sock.on('data', (chunk) => {
+          rawBuf = BufferCtor.concat([rawBuf, BufferCtor.isBuffer(chunk) ? chunk : BufferCtor.from(chunk)]);
+        });
+        sock.on('end', finishFromBuf);
+        sock.on('error', doneErr);
+      };
+
       const startNativeFetch = () => {
         if (signal && signal.aborted) {
           reject(signal.reason || Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' }));
@@ -2020,6 +2107,18 @@
         if (proxyUrl) {
           startProxyFetch();
           return;
+        }
+        if (url.startsWith('https://')) {
+          try {
+            const tu = new URL(url);
+            const tPort = Number(tu.port || 443);
+            const hasExplicitTls = Boolean(init && init.tls && typeof init.tls === 'object');
+            const isLocalBunTls = typeof builtins._hasBunTlsServer === 'function' && builtins._hasBunTlsServer(tPort);
+            if (isLocalBunTls || (hasExplicitTls && (tu.hostname === 'localhost' || tu.hostname === '127.0.0.1' || tu.hostname === '::1'))) {
+              startTlsFetch(tu, tPort);
+              return;
+            }
+          } catch {}
         }
         const headersJson = JSON.stringify(headersToPairs(reqHeaders));
         const followRedirects = redirect === 'follow';
@@ -2144,6 +2243,18 @@
     const onHttpRequest = function onHttpRequest(reqId, method, url, headersJson, bodyBytes, remoteAddress, remotePort) {
       let parsedHeaders = [];
       try { parsedHeaders = JSON.parse(headersJson || '[]'); } catch {}
+      const maxHdrSize = (builtins.http && typeof builtins.http.maxHeaderSize === 'number' && builtins.http.maxHeaderSize > 0)
+        ? builtins.http.maxHeaderSize
+        : 16384;
+      let rawHdrBytes = String(method || 'GET').length + String(url || '/').length + 12;
+      for (let i = 0; i < parsedHeaders.length; i++) {
+        const pair = parsedHeaders[i];
+        if (pair && pair.length >= 2) rawHdrBytes += String(pair[0]).length + String(pair[1]).length + 4;
+      }
+      if (rawHdrBytes > maxHdrSize) {
+        httpFinish(reqId, 431, '[["content-type","text/plain"]]', encodeUtf8('Request Header Fields Too Large'), null);
+        return;
+      }
       const reqAbort = new globalThis.AbortController();
       const pendingRec = { reqAbort, settled: false };
       pendingReqs.set(reqId, pendingRec);
