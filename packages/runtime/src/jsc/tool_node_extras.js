@@ -10508,6 +10508,10 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         this._refd = true;
         this._pendingMessages = [];
         this._started = false;
+        const alsCtor = builtins && builtins.async_hooks && builtins.async_hooks.AsyncLocalStorage;
+        const workerAlsRun = (alsCtor && typeof alsCtor.snapshot === 'function') ? alsCtor.snapshot() : null;
+        const emitInWorkerCtx = (...evArgs) => (workerAlsRun ? workerAlsRun(() => this.emit(...evArgs)) : this.emit(...evArgs));
+        this._emitInWorkerCtx = emitInWorkerCtx;
         installWorkerExitHook();
         if (globalThis.process && typeof globalThis.process.emit === 'function') {
           globalThis.process.emit('worker', this);
@@ -10638,7 +10642,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
               if (selfWorker._terminated) return;
               const clonedMsg = cloneMessage(val);
               queueMicrotask(() => {
-                if (!selfWorker._terminated) selfWorker.emit('message', clonedMsg);
+                if (!selfWorker._terminated) emitInWorkerCtx('message', clonedMsg);
               });
             };
             inProcPort.close = function() {};
@@ -10699,11 +10703,11 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
                 selfWorker._terminated = true;
                 selfWorker._exitCode = Number(code) | 0;
                 selfWorker.threadId = -1;
-                queueMicrotask(() => selfWorker.emit('exit', selfWorker._exitCode));
+                queueMicrotask(() => emitInWorkerCtx('exit', selfWorker._exitCode));
               }
               throw kWorkerExit;
             };
-            this.emit('online');
+            emitInWorkerCtx('online');
             try {
               const rawCode = isEval ? target : String(fsModSab.readFileSync(target, 'utf8')).replace(/^#![^\n]*\n/, '');
               const pathModSab = builtins['node:path'] || builtins.path;
@@ -10725,8 +10729,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
               this._terminated = true;
               this._exitCode = 1;
               this.threadId = -1;
-              this.emit('error', err);
-              this.emit('exit', 1);
+              emitInWorkerCtx('error', err);
+              emitInWorkerCtx('exit', 1);
             }
             return;
           }
@@ -10750,9 +10754,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
                   if (line.startsWith(IPC_PREFIX)) {
                     const rawPayload = line.slice(IPC_PREFIX.length);
                     try {
-                      this.emit('message', decodeWorkerMsg(rawPayload));
+                      emitInWorkerCtx('message', decodeWorkerMsg(rawPayload));
                     } catch (e) {
-                      this.emit('messageerror', e);
+                      emitInWorkerCtx('messageerror', e);
                     }
                   } else if (this.stdout) {
                     this.stdout.push(Buffer.from(line + '\n', 'utf8'));
@@ -10764,7 +10768,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
               child.stdout.on('end', () => {
                 if (stdoutBuf.startsWith(IPC_PREFIX)) {
                   const rawPayload = stdoutBuf.slice(IPC_PREFIX.length);
-                  try { this.emit('message', decodeWorkerMsg(rawPayload)); } catch {}
+                  try { emitInWorkerCtx('message', decodeWorkerMsg(rawPayload)); } catch {}
                 } else if (this.stdout) {
                   if (stdoutBuf.length > 0) this.stdout.push(Buffer.from(stdoutBuf, 'utf8'));
                   this.stdout.push(null);
@@ -10793,7 +10797,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
                 });
               }
             }
-            this.emit('online');
+            emitInWorkerCtx('online');
             child.on('close', (code) => {
               activeWorkers.delete(this);
               if (this._exitingParent) return;
@@ -10824,14 +10828,14 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
                     err.name = errName;
                   }
                 }
-                if (err) this.emit('error', err);
+                if (err) emitInWorkerCtx('error', err);
               }
-              this.emit('exit', this._exitCode);
+              emitInWorkerCtx('exit', this._exitCode);
             });
-            child.on('error', (err) => this.emit('error', err));
+            child.on('error', (err) => emitInWorkerCtx('error', err));
           } else {
-            this.emit('online');
-            this.emit('exit', 0);
+            emitInWorkerCtx('online');
+            emitInWorkerCtx('exit', 0);
           }
         });
       }
@@ -10872,7 +10876,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           this._inProcessPort = null;
           this._exitCode = 0;
           this.threadId = -1;
-          queueMicrotask(() => this.emit('exit', 0));
+          queueMicrotask(() => (this._emitInWorkerCtx ? this._emitInWorkerCtx('exit', 0) : this.emit('exit', 0)));
           return Promise.resolve(0);
         }
         if (this._child && typeof this._child.kill === 'function') {

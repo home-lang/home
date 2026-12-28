@@ -1055,6 +1055,15 @@ fn runSourceImpl(
                     std.debug.print("home-tool ({s}): {s}\n", .{ build_options.js_engine, message });
                     return 1;
                 }
+                const post_uncaught_diag = if (app_host) |*h|
+                    try h.runEventLoop(&timers, uncaught_handler)
+                else
+                    try timers.drain(uncaught_handler);
+                if (post_uncaught_diag) |diagnostic| {
+                    defer allocator.free(diagnostic);
+                    std.debug.print("home-tool ({s}): {s}\n", .{ build_options.js_engine, diagnostic });
+                    return 1;
+                }
             } else {
                 const message = try tool_runtime.evaluate.formatExceptionUtf8(allocator, ctx, thrown);
                 defer allocator.free(message);
