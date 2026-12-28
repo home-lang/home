@@ -1871,10 +1871,23 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     const compState = new WeakMap();
     const decompState = new WeakMap();
     const toStreamChunkBuf = (chunk) => {
-      if (Buffer.isBuffer(chunk)) return chunk;
-      if (ArrayBuffer.isView(chunk)) return Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+      if (chunk === null) {
+        throw nodeErr('ERR_STREAM_NULL_VALUES', 'May not write null values to stream', TypeError);
+      }
+      if (Buffer.isBuffer(chunk)) {
+        if (typeof SharedArrayBuffer === 'function' && chunk.buffer instanceof SharedArrayBuffer) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "chunk" argument must be an instance of ArrayBuffer or ArrayBufferView.', TypeError);
+        }
+        return chunk;
+      }
+      if (ArrayBuffer.isView(chunk)) {
+        if (typeof SharedArrayBuffer === 'function' && chunk.buffer instanceof SharedArrayBuffer) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "chunk" argument must be an instance of ArrayBuffer or ArrayBufferView.', TypeError);
+        }
+        return Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+      }
       if (chunk instanceof ArrayBuffer) return Buffer.from(chunk);
-      return Buffer.from(String(chunk), 'utf8');
+      throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "chunk" argument must be an instance of ArrayBuffer or ArrayBufferView.', TypeError);
     };
     globalThis.CompressionStream = class CompressionStream {
       constructor(format) {
@@ -7188,6 +7201,39 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
         const resolved = checkOpenPath(p);
         const m = validateOpenFlagsAndMode(flags, mode);
+        let isFifoWrite = false;
+        const oNonblock = (fs.constants && typeof fs.constants.O_NONBLOCK === 'number') ? fs.constants.O_NONBLOCK : 0;
+        const oWronly = (fs.constants && typeof fs.constants.O_WRONLY === 'number') ? fs.constants.O_WRONLY : 1;
+        if (oNonblock && (flags === 'w' || flags === 'a' || flags === oWronly)) {
+          try {
+            const st = fs.statSync(resolved);
+            if (st && typeof st.isFIFO === 'function' && st.isFIFO()) isFifoWrite = true;
+          } catch {}
+        }
+        if (isFifoWrite) {
+          let attempts = 0;
+          const tryOpenFifo = () => {
+            try {
+              const fd = m === undefined ? fs.openSync(resolved, oWronly | oNonblock) : fs.openSync(resolved, oWronly | oNonblock, m);
+              cb(null, fd);
+            } catch (e) {
+              if (e && e.code === 'ENXIO' && attempts < 150) {
+                attempts++;
+                setTimeout(tryOpenFifo, 5);
+                return;
+              }
+              if (e && e.code === 'ENXIO') {
+                const ep = new Error(`EPIPE: broken pipe, open '${resolved}'`);
+                ep.code = 'EPIPE';
+                cb(ep);
+                return;
+              }
+              cb(e);
+            }
+          };
+          setTimeout(tryOpenFifo, 2);
+          return;
+        }
         queueMicrotask(() => {
           let fd;
           try {
@@ -7199,6 +7245,36 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           cb(null, fd);
         });
       };
+      if (typeof fs.writeFile === 'function') {
+        const origAsyncWriteFile = fs.writeFile;
+        fs.writeFile = function writeFile(file, data, options, callback) {
+          if (typeof options === 'function') { callback = options; options = undefined; }
+          if (typeof file === 'string' && typeof callback === 'function') {
+            let isFifo = false;
+            try {
+              const st = fs.statSync(file);
+              if (st && typeof st.isFIFO === 'function' && st.isFIFO()) isFifo = true;
+            } catch {}
+            if (isFifo) {
+              const enc = typeof options === 'string' ? options : (options && options.encoding) || 'utf8';
+              const buf = Buffer.isBuffer(data) ? data : (ArrayBuffer.isView(data) ? Buffer.from(data.buffer, data.byteOffset, data.byteLength) : Buffer.from(String(data), enc));
+              fs.open(file, 'w', (openErr, fd) => {
+                if (openErr) { callback(openErr); return; }
+                try {
+                  fs.writeSync(fd, buf, 0, buf.length);
+                  fs.closeSync(fd);
+                  callback(null);
+                } catch (wErr) {
+                  try { fs.closeSync(fd); } catch {}
+                  callback(wErr);
+                }
+              });
+              return;
+            }
+          }
+          return origAsyncWriteFile.apply(this, arguments);
+        };
+      }
     }
     if (typeof fs.closeSync === 'function') {
       const origCloseSync = fs.closeSync;
@@ -12014,11 +12090,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           cleaned = true;
         }
         let nextTail = Promise.resolve();
+        let errConsumed = false;
         const nextPull = async () => {
           while (true) {
+            if (errConsumed) {
+              cleanup();
+              return { value: undefined, done: true };
+            }
             if (err !== null || readable.errored) {
               const e = err || readable.errored;
               err = null;
+              errConsumed = true;
               cleanup();
               throw e;
             }
@@ -12029,6 +12111,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             if (err !== null || readable.errored) {
               const e = err || readable.errored;
               err = null;
+              errConsumed = true;
               cleanup();
               throw e;
             }
@@ -12114,11 +12197,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
 
       let nextDataTail = Promise.resolve();
+      let dataErrConsumed = false;
       const nextData = async () => {
         while (true) {
+          if (dataErrConsumed) {
+            cleanup();
+            return { value: undefined, done: true };
+          }
           if (err !== null) {
             const e = err;
             err = null;
+            dataErrConsumed = true;
             cleanup();
             throw e;
           }
@@ -20778,13 +20867,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           get() { return httpParserBindingObj.HTTPParser; },
           set(v) { httpParserBindingObj.HTTPParser = v; },
         });
-        hc.parsers = {
-          alloc() {
+        if (hc.parsers && typeof hc.parsers === 'object') {
+          const origAlloc = typeof hc.parsers.alloc === 'function' ? hc.parsers.alloc.bind(hc.parsers) : null;
+          hc.parsers.alloc = function alloc() {
             const P = httpParserBindingObj.HTTPParser;
-            return new P();
-          },
-          free() {},
-        };
+            if (P !== NativeHTTPParser) return new P();
+            return origAlloc ? origAlloc() : new P();
+          };
+        } else {
+          hc.parsers = {
+            alloc() {
+              const P = httpParserBindingObj.HTTPParser;
+              return new P();
+            },
+            free() {},
+          };
+        }
       }
     }
     globalThis.process.binding = function binding(name) {
@@ -30456,6 +30554,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                 if (this.listenerCount('unknownProtocol') > 0) {
                   this.emit('unknownProtocol', sock);
                 } else {
+                  if (typeof sock.end === 'function' && !sock.destroyed) {
+                    try {
+                      sock.end('HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\r\nMissing ALPN Protocol, expected `h2` to be available.\n');
+                    } catch {}
+                  }
                   const unknownTimeout = typeof this._h2Opts.unknownProtocolTimeout === 'number'
                     ? this._h2Opts.unknownProtocolTimeout
                     : 10000;
@@ -38106,6 +38209,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           super();
           this.stream = stream;
           this._handleClosed = false;
+          Object.defineProperty(this, 'writableHighWaterMark', {
+            configurable: true,
+            enumerable: true,
+            get() {
+              return (stream && typeof stream.writableHighWaterMark === 'number') ? stream.writableHighWaterMark : 16384;
+            },
+          });
           const self = this;
           this._handle = {
             shutdown(req) {

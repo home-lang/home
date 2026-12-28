@@ -1614,7 +1614,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     const ctx = {
       name: String(name),
       fullName,
-      filePath: undefined,
+      filePath: currentTestFilePath || (globalThis.process && Array.isArray(globalThis.process.argv) && globalThis.process.argv[1]) || undefined,
       signal: ac ? ac.signal : undefined,
       assert: ctxAssert,
       plan(count) {
