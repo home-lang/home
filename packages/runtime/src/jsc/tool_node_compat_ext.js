@@ -24044,13 +24044,109 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       };
       modMod._defaultRunMain = modMod.runMain;
     }
+    if (typeof modMod._debug !== 'function') {
+      modMod._debug = (builtins.util && typeof builtins.util.debuglog === 'function')
+        ? builtins.util.debuglog('module')
+        : function _debug() {};
+    }
+    if (typeof modMod._findPath !== 'function') {
+      modMod._findPath = function _findPath(request, paths, isMain) {
+        if (typeof request !== 'string' || !request) return false;
+        if (typeof modMod.isBuiltin === 'function' && modMod.isBuiltin(request)) return false;
+        const searchPaths = Array.isArray(paths) ? paths : [];
+        if (searchPaths.length === 0 && !request.startsWith('/')) return false;
+        const dirs = request.startsWith('/') ? [''] : searchPaths;
+        const fsMod = builtins.fs;
+        const pathMod = builtins.path;
+        const exts = ['', '.js', '.json', '.node', '.mjs', '.cjs', '.ts', '.tsx'];
+        for (let i = 0; i < dirs.length; i++) {
+          const baseDir = dirs[i];
+          if (fsMod && pathMod) {
+            const candidateBase = baseDir ? pathMod.resolve(baseDir, request) : request;
+            for (let j = 0; j < exts.length; j++) {
+              const cand = candidateBase + exts[j];
+              try {
+                if (fsMod.statSync(cand).isFile()) return cand;
+              } catch {}
+            }
+            try {
+              if (fsMod.statSync(candidateBase).isDirectory()) {
+                for (let j = 1; j < exts.length; j++) {
+                  const idx = pathMod.join(candidateBase, 'index' + exts[j]);
+                  try {
+                    if (fsMod.statSync(idx).isFile()) return idx;
+                  } catch {}
+                }
+              }
+            } catch {}
+          }
+          try {
+            const syntheticFile = baseDir ? `${baseDir}/index.js` : '/index.js';
+            const resolved = modMod._resolveFilename(request, { id: syntheticFile, filename: syntheticFile, paths: searchPaths }, Boolean(isMain), { paths: searchPaths });
+            if (typeof resolved === 'string') return resolved;
+          } catch {}
+        }
+        return false;
+      };
+    }
+    if (typeof modMod._load !== 'function') {
+      modMod._load = function _load(request, parent, isMain) {
+        if (typeof request !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "request" argument must be of type string.', TypeError);
+        }
+        if (request in builtins) return builtins[request];
+        const bare = request.startsWith('node:') ? request.slice(5) : request;
+        if (bare in builtins) return builtins[bare];
+        const baseFile = (parent && typeof parent.filename === 'string' && parent.filename)
+          ? parent.filename
+          : ((globalThis.process && typeof globalThis.process.cwd === 'function') ? globalThis.process.cwd() + '/index.js' : '/index.js');
+        if (typeof modMod.createRequire === 'function') {
+          return modMod.createRequire(baseFile)(request);
+        }
+        throw nodeErr('MODULE_NOT_FOUND', `Cannot find module '${request}'`, Error);
+      };
+    }
+    if (typeof modMod._preloadModules !== 'function') {
+      modMod._preloadModules = function _preloadModules(requests) {
+        if (!Array.isArray(requests) || requests.length === 0) return;
+        for (let i = 0; i < requests.length; i++) {
+          modMod._load(requests[i], null, false);
+        }
+      };
+    }
+    if (typeof modMod.register !== 'function') {
+      modMod.register = function register(specifier, parentURL, options) {
+        const isUrl = specifier instanceof URL;
+        if (typeof specifier !== 'string' && !isUrl) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "specifier" argument must be of type string or an instance of URL.', TypeError);
+        }
+        const specStr = isUrl ? specifier.href : specifier;
+        let opts = options;
+        let parent = parentURL;
+        if (parentURL && typeof parentURL === 'object' && !(parentURL instanceof URL)) {
+          opts = parentURL;
+          parent = opts.parentURL;
+        }
+        let targetPath = specStr;
+        if (specStr.startsWith('file://') && builtins.url && typeof builtins.url.fileURLToPath === 'function') {
+          targetPath = builtins.url.fileURLToPath(specStr);
+        }
+        const base = parent ? String(parent) : undefined;
+        try {
+          const loaded = modMod._load(targetPath, base ? { filename: base.startsWith('file://') && builtins.url && builtins.url.fileURLToPath ? builtins.url.fileURLToPath(base) : base } : null, false);
+          if (loaded && (typeof loaded.resolve === 'function' || typeof loaded.load === 'function') && typeof modMod.registerHooks === 'function') {
+            modMod.registerHooks(loaded);
+          }
+        } catch {}
+      };
+    }
 
     const syncModProps = [
       'builtinModules', 'isBuiltin', '_nodeModulePaths', '_initPaths', 'globalPaths',
       'constants', 'enableCompileCache', 'getCompileCacheDir', 'flushCompileCache',
       'syncBuiltinESMExports', 'findPackageJSON', 'SourceMap', 'findSourceMap',
       'getSourceMapsSupport', 'setSourceMapsSupport', 'stripTypeScriptTypes',
-      'registerHooks', 'runMain',
+      'registerHooks', 'runMain', '_debug', '_findPath', '_load', '_preloadModules', 'register',
     ];
     if (modMod.Module) {
       for (const p of syncModProps) modMod.Module[p] = modMod[p];
