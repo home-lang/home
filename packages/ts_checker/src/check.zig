@@ -187377,6 +187377,11 @@ pub const Checker = struct {
             try self.inferFromPair(param_t, template_argument, subs);
             return;
         }
+        if (self.hir.kindOf(arg_node) == .object_literal) {
+            if (self.soleObjectInferenceTarget(param_t)) |object_t| {
+                return self.inferFromArgument(object_t, arg_t, arg_node, subs);
+            }
+        }
         const nested_array_inference_fixed = try self.seedRecursiveArrayInferenceFromNestedElements(param_t, arg_node, subs);
         _ = try self.inferFromArgumentToTrailingMappedVariadic(param_t, arg_t, arg_node, subs);
         if (param_t >= types.Primitive.first_dynamic and
@@ -187755,6 +187760,20 @@ pub const Checker = struct {
         }
         try self.inferFromPair(mapped.constraint, inferred_key_t, subs);
         return true;
+    }
+
+    /// The one object type of an optional parameter such as `o?: { fmt?: F }`.
+    fn soleObjectInferenceTarget(self: *Checker, param_t: TypeId) ?TypeId {
+        if (param_t >= self.interner.pool.typeCount() or !self.interner.pool.flagsOf(param_t).is_union) return null;
+        var target: ?TypeId = null;
+        for (self.interner.unionMembers(param_t)) |member| {
+            if (member == types.Primitive.undefined_t or member == types.Primitive.null_t) continue;
+            if (target != null or member >= self.interner.pool.typeCount()) return null;
+            const flags = self.interner.pool.flagsOf(member);
+            if (!flags.is_object_type or flags.is_union or flags.is_intersection) return null;
+            target = member;
+        }
+        return target;
     }
 
     fn seedRecursiveArrayInferenceFromNestedElements(
@@ -328689,5 +328708,18 @@ test "checker: literal keys combine across arguments and array elements" {
     s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
     try s.checker.checkSourceFile(s.root);
     try T.expectEqual(TsCodes.property_does_not_exist, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: an optional options object takes part in inference" {
+    const s = try newSetup(
+        \\declare function req<F extends "json" | "text" = "json">(u: string, o?: { fmt?: F }): F extends "text" ? string : number;
+        \\const s: string = req("x", { fmt: "text" }); const n: number = req("x");
+        \\const bad: number = req("x", { fmt: "text" });
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(s, 3);
 }
