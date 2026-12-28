@@ -134644,6 +134644,15 @@ pub const Checker = struct {
                     }
                 }
                 if (!self.checking_element_write_target) {
+                    // `m[k]` on `{ [P in keyof T]: F<P> }` reads `F<K>`.
+                    if (try self.genericMappedElementType(obj_t, idx_t)) |value_t| {
+                        if (try self.elementAccessNarrowKey(node)) |key| {
+                            if (self.lookupMemberNarrow(key)) |narrowed_t| {
+                                break :blk try self.optionalChainResult(narrowed_t, element_is_optional_chain);
+                            }
+                        }
+                        break :blk try self.optionalChainResult(value_t, element_is_optional_chain);
+                    }
                     if (try self.symbolicGenericIndexedAccessType(obj_t, idx_t)) |symbolic_t| {
                         break :blk try self.optionalChainResult(symbolic_t, element_is_optional_chain);
                     }
@@ -200166,6 +200175,27 @@ pub const Checker = struct {
             return null;
         }
         return try self.projectMappedTemplateForIndex(mapped, index_t, depth + 1);
+    }
+
+    /// The value type of a mapped type over type parameters, read with a key
+    /// that is itself a type parameter.
+    fn genericMappedElementType(self: *Checker, obj_t: TypeId, idx_t: TypeId) CheckError!?TypeId {
+        if (obj_t >= self.interner.pool.typeCount() or idx_t >= self.interner.pool.typeCount()) return null;
+        const index_flags = self.interner.pool.flagsOf(idx_t);
+        if (!index_flags.is_type_parameter and !index_flags.is_keyof) return null;
+        const object_flags = self.interner.pool.flagsOf(obj_t);
+        if (!object_flags.is_mapped and !object_flags.is_instantiation) return null;
+        const mapped_t = try self.resolveGenericType(obj_t);
+        const mapped = self.interner.mappedPayloadOrNull(mapped_t) orelse return null;
+        // `K extends keyof T` is a key of the mapped type when its constraint is.
+        var key_t = idx_t;
+        for (0..24) |_| {
+            if (key_t == mapped.constraint or self.symbolicKeyTypeAssignableTo(key_t, mapped.constraint, 0)) {
+                return try self.projectMappedTemplateForIndex(mapped, idx_t, 1);
+            }
+            key_t = self.typeParameterConstraint(key_t) orelse break;
+        }
+        return try self.mappedConstraintTemplateForIndex(mapped_t, idx_t, 0);
     }
 
     fn projectMappedTemplateForIndex(self: *Checker, mapped: types.MappedPayload, index_t: TypeId, depth: u8) CheckError!TypeId {
@@ -326208,6 +326238,18 @@ test "checker: as const keeps spread members and computed keys" {
     try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.readonly_property));
     try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.type_not_assignable));
     try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.property_does_not_exist));
+}
+
+test "checker: a generic key reads the mapped value type" {
+    const s = try newSetup(
+        \\function read<T, K extends keyof T>(m: { [P in keyof T]: { v: T[P] } }, k: K): T[K] { return m[k].v; }
+        \\function each<T, K extends keyof T>(m: { [P in keyof T]: T[P][] }, k: K) { m[k].forEach(v => { const x: T[K] = v; }); }
+        \\function bad<T, K extends keyof T>(m: { [P in keyof T]: { v: T[P] } }, k: K): number { return m[k].v; }
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try expectOnlyDiagnosticOnLine(s, 3);
 }
 
 test "checker: an inline guard selects the predicate overload" {
