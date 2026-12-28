@@ -196,6 +196,15 @@ pub const InlineTransformer = struct {
     allocator: std.mem.Allocator,
     engine: *InlineDecisionEngine,
     depth: u32,
+    call_stack: [64][]const u8 = undefined,
+
+    pub const ExpansionScope = struct {
+        transformer: *InlineTransformer,
+
+        pub fn deinit(self: ExpansionScope) void {
+            self.transformer.exitInline();
+        }
+    };
 
     pub fn init(allocator: std.mem.Allocator, engine: *InlineDecisionEngine) InlineTransformer {
         return .{
@@ -205,10 +214,48 @@ pub const InlineTransformer = struct {
         };
     }
 
-    /// Transform function call to inline expansion
+    /// Check whether `function_name` is already active on the current inline call stack
+    /// (prevents direct and mutual recursion during nested inline expansion).
+    pub fn isActiveOnStack(self: *const InlineTransformer, function_name: []const u8) bool {
+        const active_len = @min(@as(usize, self.depth), self.call_stack.len);
+        for (self.call_stack[0..active_len]) |active_name| {
+            if (std.mem.eql(u8, active_name, function_name)) return true;
+        }
+        return false;
+    }
+
+    /// Enter an active inline expansion frame for `function_name`, enforcing `max_inline_depth`
+    /// and mutual-recursion detection. Pair with `exitInline()` (or use `enterScope`).
+    pub fn enterInline(self: *InlineTransformer, function_name: []const u8) !void {
+        if (self.depth >= self.engine.max_inline_depth or self.depth >= self.call_stack.len) {
+            return error.MaxInlineDepthExceeded;
+        }
+        if (self.isActiveOnStack(function_name)) {
+            return error.RecursiveInlineCycle;
+        }
+        self.call_stack[self.depth] = function_name;
+        self.depth += 1;
+    }
+
+    pub fn exitInline(self: *InlineTransformer) void {
+        if (self.depth > 0) {
+            self.depth -= 1;
+        }
+    }
+
+    pub fn enterScope(self: *InlineTransformer, function_name: []const u8) !ExpansionScope {
+        try self.enterInline(function_name);
+        return .{ .transformer = self };
+    }
+
+    /// Transform function call to inline expansion, respecting active call-stack depth
+    /// and mutual-recursion guards.
     pub fn transformCall(self: *InlineTransformer, call: CallSite) !?InlinedCode {
-        // Check depth limit
-        if (self.depth >= self.engine.max_inline_depth) {
+        // Check depth limit and active recursion cycle
+        if (self.depth >= self.engine.max_inline_depth or self.depth >= self.call_stack.len) {
+            return null;
+        }
+        if (self.isActiveOnStack(call.function_name)) {
             return null;
         }
 
@@ -225,15 +272,31 @@ pub const InlineTransformer = struct {
             return null;
         }
 
-        // Create inlined code
-        self.depth += 1;
-        defer self.depth -= 1;
-
         return InlinedCode{
             .original_call = call,
             .inlined_size = func.size_bytes,
             .instruction_count = func.instruction_count,
         };
+    }
+
+    /// Expand a call site and recursively expand nested calls inside its body while
+    /// maintaining live `self.depth` and `self.call_stack` across the expansion tree.
+    pub fn transformCallWithNested(
+        self: *InlineTransformer,
+        call: CallSite,
+        nested_calls: []const CallSite,
+    ) !?InlinedCode {
+        var inlined = (try self.transformCall(call)) orelse return null;
+        var scope = self.enterScope(call.function_name) catch return null;
+        defer scope.deinit();
+
+        for (nested_calls) |nested| {
+            if (try self.transformCall(nested)) |nested_inlined| {
+                inlined.inlined_size +|= nested_inlined.inlined_size;
+                inlined.instruction_count +|= nested_inlined.instruction_count;
+            }
+        }
+        return inlined;
     }
 };
 
@@ -298,11 +361,13 @@ pub const CostModel = struct {
         return @as(u64, instruction_count) *| @as(u64, self.instruction_cost);
     }
 
-    /// Returns true if inlining would reduce cost
+    /// Returns true if inlining would reduce net cost (accounting for code-bloat on repeated call sites)
     pub fn benefitsFromInlining(self: CostModel, func: FunctionMetadata, param_count: u32) bool {
-        if (func.call_count == 0) return false;
-        const call_cost = self.calculateCallCost(param_count) *| @as(u64, func.call_count);
-        const inline_cost = self.calculateInlineCost(func.instruction_count) *| @as(u64, func.call_count);
+        if (func.is_recursive) return false;
+        const effective_calls: u64 = if (func.call_count == 0) 1 else @as(u64, func.call_count);
+        const call_cost = self.calculateCallCost(param_count) *| effective_calls;
+        const size_bloat_penalty: u64 = (effective_calls - 1) *| @as(u64, func.size_bytes / 16);
+        const inline_cost = (self.calculateInlineCost(func.instruction_count) *| effective_calls) +| size_bloat_penalty;
         return inline_cost < call_cost;
     }
 };

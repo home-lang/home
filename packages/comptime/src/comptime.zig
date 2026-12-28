@@ -689,7 +689,7 @@ pub const ComptimeExecutor = struct {
 
     /// Execute a full program at compile time
     pub fn execProgram(self: *ComptimeExecutor, program: *ast.Program) !void {
-        for (program.statements) |stmt| {
+        for (program.statements) |*stmt| {
             try self.execStatement(stmt);
         }
     }
@@ -697,7 +697,7 @@ pub const ComptimeExecutor = struct {
     fn execStatement(self: *ComptimeExecutor, stmt: *ast.Stmt) !void {
         switch (stmt.*) {
             .LetDecl => |decl| {
-                const value = if (decl.initializer) |initializer|
+                const value = if (decl.value) |initializer|
                     try self.eval(initializer)
                 else
                     ComptimeValue{ .@"undefined" = {} };
@@ -706,12 +706,11 @@ pub const ComptimeExecutor = struct {
             },
 
             .ConstDecl => {
-                // Similar to let
-                // Would need to extract from const decl
+                // Const declarations are represented as non-mutable LetDecl in the AST.
             },
 
-            .ExprStmt => |expr_stmt| {
-                _ = try self.eval(expr_stmt.expression);
+            .ExprStmt => |expr| {
+                _ = try self.eval(expr);
             },
 
             else => {
