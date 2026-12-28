@@ -2125,36 +2125,28 @@ pub fn detectOutputCollisions(
 ) ![]OutputCollision {
     var result: std.ArrayListUnmanaged(OutputCollision) = .empty;
     errdefer result.deinit(gpa);
-    var seen: std.ArrayListUnmanaged([]const u8) = .empty;
+    var input_set: std.StringHashMapUnmanaged(void) = .empty;
+    defer input_set.deinit(gpa);
+    try input_set.ensureTotalCapacity(gpa, @intCast(@min(inputs.len, std.math.maxInt(u32))));
+    for (inputs) |in| {
+        if (in.len > 0) try input_set.put(gpa, in, {});
+    }
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
     defer seen.deinit(gpa);
+    try seen.ensureTotalCapacity(gpa, @intCast(@min(outputs.len, std.math.maxInt(u32))));
 
     for (outputs) |out| {
         if (out.len == 0) continue;
-        var overwrites_input = false;
-        for (inputs) |in| {
-            if (std.mem.eql(u8, in, out)) {
-                overwrites_input = true;
-                break;
-            }
-        }
-        if (overwrites_input) {
+        if (input_set.contains(out)) {
             try result.append(gpa, .{
                 .code = 5055,
                 .output_path = out,
                 .add_tsconfig_hint = !has_config,
             });
         }
-        var already_seen = false;
-        for (seen.items) |s| {
-            if (std.mem.eql(u8, s, out)) {
-                already_seen = true;
-                break;
-            }
-        }
-        if (already_seen) {
+        const gop = try seen.getOrPut(gpa, out);
+        if (gop.found_existing) {
             try result.append(gpa, .{ .code = 5056, .output_path = out });
-        } else {
-            try seen.append(gpa, out);
         }
     }
     return result.toOwnedSlice(gpa);

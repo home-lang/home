@@ -157,27 +157,30 @@ fn fileExists(io: std.Io, path: []const u8) bool {
 pub fn discoverTomlRunConfig(gpa: std.mem.Allocator, io: std.Io, start_dir: []const u8) TomlRunConfig {
     var dir = gpa.dupe(u8, start_dir) catch return .{};
     defer gpa.free(dir);
+    var merged: TomlRunConfig = .{};
     while (true) {
-        var found_any = false;
-        var merged: TomlRunConfig = .{};
+        var dir_cfg: TomlRunConfig = .{};
         for ([_][]const u8{ "bunfig.toml", "home.toml" }) |name| {
             const candidate = std.fs.path.join(gpa, &.{ dir, name }) catch continue;
             defer gpa.free(candidate);
             const bytes = readFileLimited(gpa, io, candidate, 1024 * 1024) catch continue;
             defer gpa.free(bytes);
-            found_any = true;
             const parsed = parseTomlRunConfig(bytes);
-            if (parsed.check) |v| merged.check = v;
-            if (parsed.sound) |v| merged.sound = v;
+            if (parsed.check) |v| dir_cfg.check = v;
+            if (parsed.sound) |v| dir_cfg.sound = v;
         }
-        if (found_any) return merged;
+        // Nearest directory wins per key, but keep walking upward if a closer
+        // home.toml/bunfig.toml did not specify [run] keys.
+        if (merged.check == null) merged.check = dir_cfg.check;
+        if (merged.sound == null) merged.sound = dir_cfg.sound;
+        if (merged.check != null and merged.sound != null) return merged;
         const parent = std.fs.path.dirname(dir) orelse break;
         if (std.mem.eql(u8, parent, dir)) break;
         const next = gpa.dupe(u8, parent) catch break;
         gpa.free(dir);
         dir = next;
     }
-    return .{};
+    return merged;
 }
 
 /// Walk up from `start_dir` to locate the nearest `tsconfig.json`.
@@ -249,13 +252,16 @@ fn updateLenPrefixed(hasher: *std.crypto.hash.sha2.Sha256, bytes: []const u8) vo
     hasher.update(bytes);
 }
 
+const builtin = @import("builtin");
+
 pub fn computeCacheKey(
     entry_abs_path: []const u8,
     tsconfig_path: ?[]const u8,
     sound_override: ?bool,
 ) [64]u8 {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
-    h.update("Home run --check graph cache v1\x00");
+    h.update("Home run --check graph cache v2\x00");
+    updateLenPrefixed(&h, builtin.zig_version_string);
     updateLenPrefixed(&h, entry_abs_path);
     updateLenPrefixed(&h, tsconfig_path orelse "");
     const sound_tag: []const u8 = if (sound_override) |s| (if (s) "sound=1" else "sound=0") else "sound=auto";
@@ -263,6 +269,108 @@ pub fn computeCacheKey(
     var digest: [32]u8 = undefined;
     h.final(&digest);
     return std.fmt.bytesToHex(digest, .lower);
+}
+
+/// Hash a tsconfig and any local relative `extends` chain so edits to base
+/// configs invalidate cached check manifests.
+fn hashTsConfigWithExtends(gpa: std.mem.Allocator, io: std.Io, tsconfig_path: []const u8, initial_bytes: []const u8) [64]u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    var visited: std.StringHashMapUnmanaged(void) = .empty;
+    defer {
+        var it = visited.keyIterator();
+        while (it.next()) |k| gpa.free(k.*);
+        visited.deinit(gpa);
+    }
+    hashTsConfigRecursive(gpa, io, &h, &visited, tsconfig_path, initial_bytes, 0);
+    var digest: [32]u8 = undefined;
+    h.final(&digest);
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+fn hashTsConfigRecursive(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    h: *std.crypto.hash.sha2.Sha256,
+    visited: *std.StringHashMapUnmanaged(void),
+    path: []const u8,
+    bytes: []const u8,
+    depth: usize,
+) void {
+    if (depth > 16) return;
+    if (visited.contains(path)) return;
+    const owned = gpa.dupe(u8, path) catch return;
+    visited.put(gpa, owned, {}) catch {
+        gpa.free(owned);
+        return;
+    };
+    updateLenPrefixed(h, path);
+    updateLenPrefixed(h, bytes);
+
+    // Lightweight scan for `"extends"` string/array values referencing relative files.
+    const dir = std.fs.path.dirname(path) orelse ".";
+    var idx: usize = 0;
+    while (std.mem.indexOfPos(u8, bytes, idx, "\"extends\"")) |pos| {
+        idx = pos + "\"extends\"".len;
+        while (idx < bytes.len and (bytes[idx] == ' ' or bytes[idx] == '\t' or bytes[idx] == '\r' or bytes[idx] == '\n')) : (idx += 1) {}
+        if (idx >= bytes.len or bytes[idx] != ':') continue;
+        idx += 1;
+        while (idx < bytes.len and (bytes[idx] == ' ' or bytes[idx] == '\t' or bytes[idx] == '\r' or bytes[idx] == '\n')) : (idx += 1) {}
+        if (idx >= bytes.len) break;
+        if (bytes[idx] == '"') {
+            idx += 1;
+            const start = idx;
+            while (idx < bytes.len and bytes[idx] != '"') : (idx += 1) {}
+            if (idx < bytes.len) {
+                hashExtendsTarget(gpa, io, h, visited, dir, bytes[start..idx], depth + 1);
+            }
+        } else if (bytes[idx] == '[') {
+            idx += 1;
+            while (idx < bytes.len and bytes[idx] != ']') {
+                if (bytes[idx] == '"') {
+                    idx += 1;
+                    const start = idx;
+                    while (idx < bytes.len and bytes[idx] != '"') : (idx += 1) {}
+                    if (idx < bytes.len) {
+                        hashExtendsTarget(gpa, io, h, visited, dir, bytes[start..idx], depth + 1);
+                    }
+                }
+                idx += 1;
+            }
+        }
+    }
+}
+
+fn hashExtendsTarget(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    h: *std.crypto.hash.sha2.Sha256,
+    visited: *std.StringHashMapUnmanaged(void),
+    base_dir: []const u8,
+    spec: []const u8,
+    depth: usize,
+) void {
+    if (spec.len == 0) return;
+    if (!std.mem.startsWith(u8, spec, ".") and !std.fs.path.isAbsolute(spec)) return;
+    const candidate = if (std.fs.path.isAbsolute(spec))
+        gpa.dupe(u8, spec) catch return
+    else
+        std.fs.path.resolve(gpa, &.{ base_dir, spec }) catch return;
+    defer gpa.free(candidate);
+
+    if (readFileLimited(gpa, io, candidate, 4 * 1024 * 1024)) |child_bytes| {
+        defer gpa.free(child_bytes);
+        hashTsConfigRecursive(gpa, io, h, visited, candidate, child_bytes, depth);
+        return;
+    } else |_| {}
+
+    if (!std.mem.endsWith(u8, candidate, ".json")) {
+        const with_json = std.fmt.allocPrint(gpa, "{s}.json", .{candidate}) catch return;
+        defer gpa.free(with_json);
+        if (readFileLimited(gpa, io, with_json, 4 * 1024 * 1024)) |child_bytes| {
+            defer gpa.free(child_bytes);
+            hashTsConfigRecursive(gpa, io, h, visited, with_json, child_bytes, depth);
+        } else |_| {}
+    }
 }
 
 pub fn manifestPath(gpa: std.mem.Allocator, cache_dir: []const u8, key_hex: *const [64]u8) ![]u8 {
@@ -311,7 +419,7 @@ pub fn isCacheHit(
                 if (expected_hex.len != 64) return false;
                 const bytes = readFileLimited(gpa, io, cur, 4 * 1024 * 1024) catch return false;
                 defer gpa.free(bytes);
-                const actual_hex = sha256Hex(bytes);
+                const actual_hex = hashTsConfigWithExtends(gpa, io, cur, bytes);
                 if (!std.mem.eql(u8, &actual_hex, expected_hex)) return false;
             }
         } else if (std.mem.eql(u8, kind, "file")) {
@@ -347,7 +455,7 @@ pub fn writeManifest(
     defer buf.deinit(gpa);
     try buf.appendSlice(gpa, manifest_header ++ "\n");
     if (tsconfig_path) |tp| {
-        const ts_hex = sha256Hex(tsconfig_bytes orelse "");
+        const ts_hex = hashTsConfigWithExtends(gpa, io, tp, tsconfig_bytes orelse "");
         try buf.appendSlice(gpa, "tsconfig\t");
         try buf.appendSlice(gpa, tp);
         try buf.append(gpa, '\t');
@@ -366,9 +474,26 @@ pub fn writeManifest(
         try buf.append(gpa, '\n');
     }
 
-    var file = try std.Io.Dir.cwd().createFile(io, mpath, .{ .truncate = true });
-    defer file.close(io);
-    try file.writeStreamingAll(io, buf.items);
+    // Write to a unique sibling temp file and atomically rename into place
+    // so concurrent readers never observe a truncated manifest.
+    var rand_bytes: [8]u8 = undefined;
+    io.random(&rand_bytes);
+    const suffix = std.fmt.bytesToHex(rand_bytes, .lower);
+    const tmp_path = try std.fmt.allocPrint(gpa, "{s}.{s}.tmp", .{ mpath, suffix });
+    defer gpa.free(tmp_path);
+    {
+        var file = try std.Io.Dir.cwd().createFile(io, tmp_path, .{ .exclusive = true });
+        errdefer {
+            file.close(io);
+            std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+        }
+        try file.writeStreamingAll(io, buf.items);
+        file.close(io);
+    }
+    std.Io.Dir.cwd().rename(tmp_path, std.Io.Dir.cwd(), mpath, io) catch |err| {
+        std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+        return err;
+    };
 }
 
 pub fn invalidateManifest(
