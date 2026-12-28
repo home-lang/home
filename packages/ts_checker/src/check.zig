@@ -78828,12 +78828,12 @@ pub const Checker = struct {
                 }
                 const v = next_numeric.?;
                 try self.enum_member_values.put(self.gpa, key, v);
-                try member_literal_types.append(self.gpa, self.interner.internNumberLiteral(v) catch return error.OutOfMemory);
                 // Create the member's own type now, in declaration order. A
                 // union prints its enum members in that order, and for an
                 // enum the display cannot find again by name — one declared
                 // in a namespace or a function — creation order is all it has.
-                _ = self.interner.internEnumNumberLiteral(v, enum_name, member_name) catch return error.OutOfMemory;
+                const member_t = self.interner.internEnumNumberLiteral(v, enum_name, member_name) catch return error.OutOfMemory;
+                try member_literal_types.append(self.gpa, member_t);
                 next_numeric = v + 1;
                 previous_nonliteral_numeric_for_isolated = false;
                 continue;
@@ -78871,8 +78871,8 @@ pub const Checker = struct {
                 }
                 try self.enum_member_string_values.put(self.gpa, key, info.value);
                 try self.enum_member_string_syntax.put(self.gpa, key, info.is_syntactically_string);
-                try member_literal_types.append(self.gpa, self.interner.internStringLiteral(info.value) catch return error.OutOfMemory);
-                _ = self.interner.internEnumStringLiteral(info.value, enum_name, member_name) catch return error.OutOfMemory;
+                const member_t = self.interner.internEnumStringLiteral(info.value, enum_name, member_name) catch return error.OutOfMemory;
+                try member_literal_types.append(self.gpa, member_t);
                 next_numeric = null;
                 previous_nonliteral_numeric_for_isolated = false;
                 continue;
@@ -78886,8 +78886,8 @@ pub const Checker = struct {
                     }
                 }
                 try self.enum_member_values.put(self.gpa, key, v);
-                try member_literal_types.append(self.gpa, self.interner.internNumberLiteral(v) catch return error.OutOfMemory);
-                _ = self.interner.internEnumNumberLiteral(v, enum_name, member_name) catch return error.OutOfMemory;
+                const member_t = self.interner.internEnumNumberLiteral(v, enum_name, member_name) catch return error.OutOfMemory;
+                try member_literal_types.append(self.gpa, member_t);
                 next_numeric = v + 1;
                 previous_nonliteral_numeric_for_isolated = false;
             } else {
@@ -92719,7 +92719,8 @@ pub const Checker = struct {
         if (self.conditionalArrayLikeRelation(check, ext)) |ok| return ok;
         if (ext == types.Primitive.object_t and try self.conditionalCheckSatisfiesObject(check)) return true;
         if (try self.conditionalCheckSatisfiesFunction(check, ext)) return true;
-        if (self.stringLiteralValueFromType(check)) |sid| return try self.stringLiteralAssignableToType(sid, ext);
+        if (self.stringLiteralValueFromType(check)) |sid|
+            return try self.stringLiteralMatchesType(sid, ext, self.interner.enumLiteralInfo(check) != null);
         return self.engine.isAssignableTo(check, ext) catch false;
     }
 
@@ -102983,6 +102984,12 @@ pub const Checker = struct {
                 if (self.enumLiteralRelatesToBareLiteral(init_type, declared_type)) break :blk true;
                 if (self.enumLiteralAssignableToEnumUnion(enum_relation_source, declared_type)) break :blk true;
                 if (self.enumIdentityAssignmentResult(enum_relation_source, declared_type)) |enum_ok| break :blk enum_ok;
+                if (enum_relation_source < self.interner.pool.typeCount() and
+                    self.interner.pool.flagsOf(enum_relation_source).is_enum_literal and
+                    self.interner.pool.flagsOf(enum_relation_source).is_string)
+                {
+                    break :blk try self.checkerAssignableTo(enum_relation_source, declared_type);
+                }
                 if (self.enumIdentityInfo(enum_relation_source)) |enum_info| {
                     if (self.enumValueAssignableToTarget(enum_info.name, declared_type)) break :blk true;
                     break :blk false;
@@ -135944,7 +135951,8 @@ pub const Checker = struct {
                             // it. Make such members optional so they don't
                             // drive TS2741. Mirrors `symbolProperty52`.
                             const error_symbol_key = self.hir.kindOf(op.key) == .member_access and
-                                !(try self.computedPropertyKeyTypeIsSymbolLike(key_t));
+                                std.mem.startsWith(u8, self.string_interner.get(member_name), "Symbol.") and
+                                !key_is_symbol_like;
                             try upsert(self.gpa, &members, .{
                                 .name = member_name,
                                 .type = vt,
@@ -177427,8 +177435,9 @@ pub const Checker = struct {
             defer self.gpa.free(members);
             if (members.len == 0) return null;
             for (members) |member| {
+                if (self.interner.enumLiteralInfo(member) != null) return null;
                 const sid = self.stringLiteralValueFromType(member) orelse return null;
-                if (!try self.stringLiteralAssignableToType(sid, target_t)) return false;
+                if (!try self.stringLiteralValueAssignableToType(sid, target_t)) return false;
             }
             return true;
         }
@@ -177438,7 +177447,7 @@ pub const Checker = struct {
         if (!try self.expandFiniteTemplateLiteralStrings(source_t, &concrete, 512)) return null;
         if (concrete.items.len == 0) return null;
         for (concrete.items) |sid| {
-            if (!try self.stringLiteralAssignableToType(sid, target_t)) return false;
+            if (!try self.stringLiteralValueAssignableToType(sid, target_t)) return false;
         }
         return true;
     }
@@ -210978,13 +210987,25 @@ pub const Checker = struct {
         return try self.internArrayElementUnion(filtered.items);
     }
 
+    /// Whether the text `sid` fits `target_t` as a property name or in a
+    /// comparison, where it also matches an enum member with that value.
     fn stringLiteralAssignableToType(self: *Checker, sid: hir_mod.StringId, target_t: TypeId) CheckError!bool {
+        return self.stringLiteralMatchesType(sid, target_t, true);
+    }
+
+    /// Whether the string literal `sid` is assignable to `target_t`. Unlike a
+    /// number, a string is never assignable to an enum member.
+    fn stringLiteralValueAssignableToType(self: *Checker, sid: hir_mod.StringId, target_t: TypeId) CheckError!bool {
+        return self.stringLiteralMatchesType(sid, target_t, false);
+    }
+
+    fn stringLiteralMatchesType(self: *Checker, sid: hir_mod.StringId, target_t: TypeId, enum_members: bool) CheckError!bool {
         if (target_t == types.Primitive.string_t or target_t == types.Primitive.any or target_t == types.Primitive.unknown) return true;
         if (target_t < types.Primitive.first_dynamic or target_t >= self.interner.pool.typeCount()) return false;
         const flags = self.interner.pool.flagsOf(target_t);
         if (flags.is_instantiation) {
             const resolved = try self.resolveGenericType(target_t);
-            if (resolved != target_t) return self.stringLiteralAssignableToType(sid, resolved);
+            if (resolved != target_t) return self.stringLiteralMatchesType(sid, resolved, enum_members);
         }
         if (flags.is_union) {
             // Alias resolution may grow the interned member pool. Reacquire
@@ -210993,7 +211014,7 @@ pub const Checker = struct {
             const length = self.interner.unionMembers(target_t).len;
             for (0..length) |index| {
                 const member = self.interner.unionMembers(target_t)[index];
-                if (try self.stringLiteralAssignableToType(sid, member)) return true;
+                if (try self.stringLiteralMatchesType(sid, member, enum_members)) return true;
             }
             return false;
         }
@@ -211002,20 +211023,21 @@ pub const Checker = struct {
             for (0..length) |index| {
                 const member = self.interner.intersectionMembers(target_t)[index];
                 if (self.typeIsEmptyObjectType(member)) continue;
-                if (!try self.stringLiteralAssignableToType(sid, member)) return false;
+                if (!try self.stringLiteralMatchesType(sid, member, enum_members)) return false;
             }
             return true;
         }
         if (flags.is_conditional) {
             const c = self.interner.conditionalPayload(target_t);
-            return (try self.stringLiteralAssignableToType(sid, c.true_branch)) and
-                (try self.stringLiteralAssignableToType(sid, c.false_branch));
+            return (try self.stringLiteralMatchesType(sid, c.true_branch, enum_members)) and
+                (try self.stringLiteralMatchesType(sid, c.false_branch, enum_members));
         }
         if (self.interner.isDirectTypeParameter(target_t)) {
             const constraint = self.typeParameterConstraint(target_t) orelse return false;
             if (constraint == target_t) return false;
-            return try self.stringLiteralAssignableToType(sid, constraint);
+            return try self.stringLiteralMatchesType(sid, constraint, enum_members);
         }
+        if (flags.is_enum_literal and !enum_members) return false;
         if (flags.is_literal and flags.is_string) {
             const lit = self.interner.literalOf(target_t);
             return switch (lit) {
@@ -211373,7 +211395,7 @@ pub const Checker = struct {
         if (target_t == types.Primitive.false_lit) return self.hir.kindOf(value_node) == .literal_bool and !hir_mod.literalBoolOf(self.hir, value_node);
         if (self.hir.kindOf(value_node) == .literal_string) {
             const sid = try self.literalStringCookedId(value_node);
-            if (try self.stringLiteralAssignableToType(sid, target_t)) return true;
+            if (try self.stringLiteralValueAssignableToType(sid, target_t)) return true;
             if (target_t >= types.Primitive.first_dynamic and target_t < self.interner.pool.typeCount()) {
                 const flags = self.interner.pool.flagsOf(target_t);
                 if (flags.is_template_literal or flags.is_string_mapping) return false;
@@ -211381,7 +211403,7 @@ pub const Checker = struct {
         }
         if (self.hir.kindOf(value_node) == .template_literal) {
             if (try self.templateLiteralConcreteString(value_node)) |sid| {
-                if (try self.stringLiteralAssignableToType(sid, target_t)) return true;
+                if (try self.stringLiteralValueAssignableToType(sid, target_t)) return true;
             }
             // A template expression with a finite placeholder union is one
             // union-valued argument, not a candidate that may be checked one
@@ -211415,7 +211437,7 @@ pub const Checker = struct {
         if (!flags.is_literal) return false;
         const lit = self.interner.literalOf(target_t);
         return switch (lit) {
-            .string_lit => |sid| self.hir.kindOf(value_node) == .literal_string and
+            .string_lit => |sid| !flags.is_enum_literal and self.hir.kindOf(value_node) == .literal_string and
                 try self.cookedStringIdEquals(try self.literalStringCookedId(value_node), sid),
             .number_lit => |bits| blk: {
                 const expected = @as(f64, @bitCast(bits));
@@ -325652,6 +325674,34 @@ test "checker: library calls accept null, Date and typed parts" {
     s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
     try s.checker.checkSourceFile(s.root);
     try expectOnlyDiagnosticOnLine(s, 8);
+}
+
+test "checker: string enum members fit their enum and string, plain strings do not" {
+    const s = try newSetup(
+        \\enum St { X = "x", Y = "y" } enum Mix { A = 1, B = "b" } const enum Ce { Z = "z" } const inlined: Ce = Ce.Z;
+        \\const own: St = St.X; const text: string = St.X; const mixed: Mix = Mix.B; const value: Mix = 1;
+        \\const copy = St.X; const again: St = copy; const list: St[] = [St.X, St.Y];
+        \\function same(s: St) { return s === St.X; } same(St.Y);
+        \\const wrong: St = "x";
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try expectOnlyDiagnosticOnLine(s, 5);
+}
+
+test "checker: an object literal keyed by enum members has those properties" {
+    const s = try newSetup(
+        \\enum St { X = "x", Y = "y" } enum N { A, B }
+        \\const byText: { [K in St]: number } = { [St.X]: 1, [St.Y]: 2 };
+        \\const byNumber: { [K in N]: string } = { [N.A]: "a", [N.B]: "b" };
+        \\const one = { [St.X]: 1 }; const x: number = one[St.X];
+        \\const missing: { [K in St]: number } = { [St.X]: 1 };
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try expectOnlyDiagnosticOnLine(s, 5);
 }
 
 test "checker: Intl formatters are typed as values and as types" {

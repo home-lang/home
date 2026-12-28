@@ -1694,9 +1694,9 @@ pub const Engine = struct {
                 // re-interned cases that didn't unify to one id).
                 return self.enumLiteralsRelated(source, target);
             }
-            // Bare literal source into an enum-literal target: tsc accepts
-            // a literal whose value matches, but not broad `number`.
-            if (sf.is_literal and self.literalValuesEqual(source, target)) return true;
+            // Bare literal source into an enum-literal target: tsc accepts a
+            // number whose value matches, but no string and not broad `number`.
+            if (sf.is_literal and sf.is_number and self.literalValuesEqual(source, target)) return true;
             return false;
         }
         if (sf.is_enum_literal and tf.is_literal and !tf.is_enum_literal) {
