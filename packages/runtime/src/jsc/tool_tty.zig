@@ -17,11 +17,10 @@ const PtyC = if (builtin.os.tag == .macos or builtin.os.tag == .linux) struct {
     extern "c" fn setsid() std.c.pid_t;
     extern "c" fn execvp(file: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
     extern "c" fn _exit(status: c_int) noreturn;
-    extern "c" fn tcgetattr(fd: c_int, termios_p: *std.c.termios) c_int;
-    extern "c" fn tcsetattr(fd: c_int, optional_actions: c_int, termios_p: *const std.c.termios) c_int;
-    extern "c" fn cfmakeraw(termios_p: *std.c.termios) void;
     extern "c" fn ioctl(fd: c_int, request: c_ulong, ...) c_int;
 } else struct {};
+
+var saved_stdin_termios: ?std.posix.termios = null;
 
 fn ptyOpen(
     ctx: ?*types.JSContextRef,
@@ -114,17 +113,39 @@ fn ptySetRawMode(
     if (!std.math.isFinite(fd_n) or fd_n < 0) return api.JSValueMakeBoolean(c, false);
     const fd: c_int = @intFromFloat(@trunc(fd_n));
     const raw = api.JSValueToBoolean(c, args[1]);
-    var term: std.c.termios = undefined;
-    if (PtyC.tcgetattr(fd, &term) != 0) return api.JSValueMakeBoolean(c, false);
+    var term: std.posix.termios = undefined;
+    if (std.c.errno(std.posix.system.tcgetattr(@intCast(fd), &term)) != .SUCCESS) {
+        return api.JSValueMakeBoolean(c, false);
+    }
+    if (fd == 0 and saved_stdin_termios == null) {
+        saved_stdin_termios = term;
+    }
     if (raw) {
-        PtyC.cfmakeraw(&term);
+        term.iflag.BRKINT = false;
+        term.iflag.ICRNL = false;
+        term.iflag.INPCK = false;
+        term.iflag.ISTRIP = false;
+        term.iflag.IXON = false;
+        term.oflag.ONLCR = true;
+        term.cflag.CSIZE = .CS8;
+        term.lflag.ECHO = false;
+        term.lflag.ICANON = false;
+        term.lflag.IEXTEN = false;
+        term.lflag.ISIG = false;
+        term.cc[@intFromEnum(std.posix.V.MIN)] = 1;
+        term.cc[@intFromEnum(std.posix.V.TIME)] = 0;
+    } else if (fd == 0 and saved_stdin_termios != null) {
+        term = saved_stdin_termios.?;
     } else {
+        term.iflag.ICRNL = true;
+        term.iflag.IXON = true;
         term.lflag.ICANON = true;
         term.lflag.ECHO = true;
+        term.lflag.IEXTEN = true;
         term.lflag.ISIG = true;
         term.oflag.OPOST = true;
     }
-    const ok = PtyC.tcsetattr(fd, 0, &term) == 0;
+    const ok = std.c.errno(std.posix.system.tcsetattr(@intCast(fd), .NOW, &term)) == .SUCCESS;
     return api.JSValueMakeBoolean(c, ok);
 }
 
