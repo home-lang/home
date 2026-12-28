@@ -1072,11 +1072,37 @@ fn runSourceImpl(
     }
     if (print_result) {
         if (evaluation.value) |value| {
-            const rendered = try tool_runtime.evaluate.valueToUtf8(allocator, ctx, value);
-            defer allocator.free(rendered);
-            const stdout = std.Io.File.stdout();
-            try stdout.writeStreamingAll(g_io, rendered);
-            try stdout.writeStreamingAll(g_io, "\n");
+            var printed_via_inspect = false;
+            if (tool_runtime.extern_fns.JSValueIsObject(ctx, value)) {
+                const fn_name = tool_runtime.extern_fns.JSStringCreateWithUTF8CString("__home_print_inspect");
+                defer tool_runtime.extern_fns.JSStringRelease(fn_name);
+                const fn_val = tool_runtime.extern_fns.JSObjectGetProperty(ctx, global, fn_name, null);
+                if (fn_val != null and tool_runtime.extern_fns.JSValueIsObject(ctx, fn_val)) {
+                    if (tool_runtime.extern_fns.JSValueToObject(ctx, fn_val, null)) |fn_obj| {
+                        if (tool_runtime.extern_fns.JSObjectIsFunction(ctx, fn_obj)) {
+                            const call_args = [_]?*tool_runtime.opaques.JSValue{value};
+                            var call_exc: ?*tool_runtime.opaques.JSValue = null;
+                            if (tool_runtime.extern_fns.JSObjectCallAsFunction(ctx, fn_obj, null, 1, &call_args, &call_exc)) |inspected| {
+                                if (call_exc == null) {
+                                    const rendered = try tool_runtime.evaluate.valueToUtf8(allocator, ctx, inspected);
+                                    defer allocator.free(rendered);
+                                    const stdout = std.Io.File.stdout();
+                                    try stdout.writeStreamingAll(g_io, rendered);
+                                    try stdout.writeStreamingAll(g_io, "\n");
+                                    printed_via_inspect = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (!printed_via_inspect) {
+                const rendered = try tool_runtime.evaluate.valueToUtf8(allocator, ctx, value);
+                defer allocator.free(rendered);
+                const stdout = std.Io.File.stdout();
+                try stdout.writeStreamingAll(g_io, rendered);
+                try stdout.writeStreamingAll(g_io, "\n");
+            }
         }
     }
     var natural_exit = try tool_runtime.process.emitNaturalExit(allocator, ctx);
@@ -1161,11 +1187,37 @@ fn runSourceWindows(
     }
     if (print_result) {
         if (evaluation.value) |value| {
-            const rendered = try tool_runtime.evaluate.valueToUtf8(allocator, ctx, value);
-            defer allocator.free(rendered);
-            const stdout = std.Io.File.stdout();
-            try stdout.writeStreamingAll(g_io, rendered);
-            try stdout.writeStreamingAll(g_io, "\n");
+            var printed_via_inspect = false;
+            if (tool_runtime.extern_fns.JSValueIsObject(ctx, value)) {
+                const fn_name = tool_runtime.extern_fns.JSStringCreateWithUTF8CString("__home_print_inspect");
+                defer tool_runtime.extern_fns.JSStringRelease(fn_name);
+                const fn_val = tool_runtime.extern_fns.JSObjectGetProperty(ctx, global, fn_name, null);
+                if (fn_val != null and tool_runtime.extern_fns.JSValueIsObject(ctx, fn_val)) {
+                    if (tool_runtime.extern_fns.JSValueToObject(ctx, fn_val, null)) |fn_obj| {
+                        if (tool_runtime.extern_fns.JSObjectIsFunction(ctx, fn_obj)) {
+                            const call_args = [_]?*tool_runtime.opaques.JSValue{value};
+                            var call_exc: ?*tool_runtime.opaques.JSValue = null;
+                            if (tool_runtime.extern_fns.JSObjectCallAsFunction(ctx, fn_obj, null, 1, &call_args, &call_exc)) |inspected| {
+                                if (call_exc == null) {
+                                    const rendered = try tool_runtime.evaluate.valueToUtf8(allocator, ctx, inspected);
+                                    defer allocator.free(rendered);
+                                    const stdout = std.Io.File.stdout();
+                                    try stdout.writeStreamingAll(g_io, rendered);
+                                    try stdout.writeStreamingAll(g_io, "\n");
+                                    printed_via_inspect = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (!printed_via_inspect) {
+                const rendered = try tool_runtime.evaluate.valueToUtf8(allocator, ctx, value);
+                defer allocator.free(rendered);
+                const stdout = std.Io.File.stdout();
+                try stdout.writeStreamingAll(g_io, rendered);
+                try stdout.writeStreamingAll(g_io, "\n");
+            }
         }
     }
     return host.naturalExit();

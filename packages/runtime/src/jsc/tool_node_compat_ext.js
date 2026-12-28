@@ -1871,7 +1871,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             this.bytesRead += flushed.byteLength;
             this.push(flushed);
           }
-          cb();
+          if (globalThis.process && typeof globalThis.process.nextTick === 'function') {
+            globalThis.process.nextTick(cb);
+          } else {
+            queueMicrotask(cb);
+          }
         } catch (err) {
           failTransform(err);
         }
@@ -40523,6 +40527,25 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     };
     try { Object.defineProperty(wrappedNextTick, '__home_tick_ah_wrapped', { value: true }); } catch {}
     globalThis.process.nextTick = wrappedNextTick;
+  }
+
+  // Pretty-print objects for `home -p` / `home --print`
+  if (typeof globalThis.__home_print_inspect !== 'function') {
+    Object.defineProperty(globalThis, '__home_print_inspect', {
+      configurable: true,
+      writable: true,
+      enumerable: false,
+      value(val) {
+        if (val === null || typeof val !== 'object') return String(val);
+        if (globalThis.Bun && typeof globalThis.Bun.inspect === 'function') {
+          try { return globalThis.Bun.inspect(val); } catch {}
+        }
+        if (builtins.util && typeof builtins.util.inspect === 'function') {
+          try { return builtins.util.inspect(val); } catch {}
+        }
+        return String(val);
+      },
+    });
   }
 
   // Emit stderr warning if NODE_V8_COVERAGE is set while inspector is disabled
