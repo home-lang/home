@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-28 09:36 UTC",
-  "git_sha": "1e14508b6",
+  "generated_at": "2026-12-28 09:47 UTC",
+  "git_sha": "d323ba609",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1270,7 +1270,7 @@
       "failed": 99,
       "pass_rate_pct": 60.24,
       "coverage_pct": 56.6,
-      "elapsed_sec": 78.3,
+      "elapsed_sec": 77.0,
       "categories": {
         "(root)": {
           "passed": 14,
@@ -1297,12 +1297,12 @@
           "coverage_pct": 60.0
         },
         "child_process": {
-          "passed": 6,
+          "passed": 7,
           "skipped": 0,
-          "failed": 2,
+          "failed": 1,
           "total": 8,
-          "pass_rate_pct": 75.0,
-          "coverage_pct": 75.0
+          "pass_rate_pct": 87.5,
+          "coverage_pct": 87.5
         },
         "console": {
           "passed": 2,
@@ -1473,12 +1473,12 @@
           "coverage_pct": 0.0
         },
         "timers": {
-          "passed": 1,
+          "passed": 0,
           "skipped": 0,
-          "failed": 0,
+          "failed": 1,
           "total": 1,
-          "pass_rate_pct": 100.0,
-          "coverage_pct": 100.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "timers.promises": {
           "passed": 1,
@@ -1556,7 +1556,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 38
+          "count": 35
         },
         {
           "error": "Uncaught uncaughtException: Error: Test runner did not settle before exit",
@@ -1567,6 +1567,10 @@
           "count": 3
         },
         {
+          "error": "Error: Failed to spawn process: null",
+          "count": 2
+        },
+        {
           "error": "Uncaught uncaughtException: Error: spawn node ENOENT",
           "count": 2
         },
@@ -1575,11 +1579,19 @@
           "count": 2
         },
         {
+          "error": "Error: Inline snapshot mismatch:",
+          "count": 2
+        },
+        {
           "error": "Uncaught unhandledRejection: RangeError: Readable byte streams are not implemented",
           "count": 1
         },
         {
-          "error": "Error: Expected 57.25 < 40",
+          "error": "Error: Expected 57.125 < 40",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected function to throw",
           "count": 1
         },
         {
@@ -1587,15 +1599,11 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 59890073 >= 60886220",
+          "error": "Error: Expected 59908096 >= 60904243",
           "count": 1
         },
         {
           "error": "Error: Expected NOT: Expected null to be null",
-          "count": 1
-        },
-        {
-          "error": "Error: Expected function to throw",
           "count": 1
         },
         {
@@ -1611,11 +1619,11 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 'Uncaught uncaughtException: Error: expected readdirSync to throw (symlink loop not triggering error pat",
+          "error": "TypeError: (0, __home_cjs_import_2_0.translateUVErrorToE) is not a function. (In '(0, __home_cjs_import_2_0.translateUVE",
           "count": 1
         },
         {
-          "error": "TypeError: (0, __home_cjs_import_2_0.translateUVErrorToE) is not a function. (In '(0, __home_cjs_import_2_0.translateUVE",
+          "error": "Error: Expected 'Uncaught uncaughtException: Error: expected readdirSync to throw (symlink loop not triggering error pat",
           "count": 1
         },
         {
@@ -1625,14 +1633,6 @@
         {
           "error": "Error: Cannot find package 'node-fetch' from '/root/home-compat/packages/runtime/test/test/js/node/http/node-fetch-primo",
           "count": 1
-        },
-        {
-          "error": "Uncaught uncaughtException: Error: Cannot find package '@vercel/fetch' from '/root/home-compat/packages/runtime/test/tes",
-          "count": 1
-        },
-        {
-          "error": "Uncaught uncaughtException: RangeError: Array buffer allocation failed",
-          "count": 1
         }
       ],
       "title": "Bun Node.js Compat (js/node)",
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2633,
+      "passed": 2637,
       "skipped": 96,
-      "failed": 89,
-      "pass_rate_pct": 96.73,
-      "coverage_pct": 93.44,
-      "elapsed_sec": 271.5,
+      "failed": 85,
+      "pass_rate_pct": 96.88,
+      "coverage_pct": 93.58,
+      "elapsed_sec": 266.3,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -1817,12 +1817,12 @@
           "coverage_pct": 0.0
         },
         "crypto": {
-          "passed": 97,
+          "passed": 99,
           "skipped": 1,
-          "failed": 9,
+          "failed": 7,
           "total": 107,
-          "pass_rate_pct": 91.5,
-          "coverage_pct": 90.7
+          "pass_rate_pct": 93.4,
+          "coverage_pct": 92.5
         },
         "datetime": {
           "passed": 1,
@@ -2009,12 +2009,12 @@
           "coverage_pct": 100.0
         },
         "fs": {
-          "passed": 313,
+          "passed": 314,
           "skipped": 11,
-          "failed": 4,
+          "failed": 3,
           "total": 328,
-          "pass_rate_pct": 98.7,
-          "coverage_pct": 95.4
+          "pass_rate_pct": 99.1,
+          "coverage_pct": 95.7
         },
         "global": {
           "passed": 4,
@@ -2489,12 +2489,12 @@
           "coverage_pct": 96.4
         },
         "tls": {
-          "passed": 131,
+          "passed": 132,
           "skipped": 13,
-          "failed": 7,
+          "failed": 6,
           "total": 151,
-          "pass_rate_pct": 94.9,
-          "coverage_pct": 86.8
+          "pass_rate_pct": 95.7,
+          "coverage_pct": 87.4
         },
         "tty": {
           "passed": 3,
@@ -2620,11 +2620,11 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 41
+          "count": 39
         },
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
-          "count": 17
+          "count": 16
         },
         {
           "error": "AssertionError: Thrown error did not match expected specification",
@@ -2675,11 +2675,11 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:46347",
+          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:40901",
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect ECONNRESET 127.0.0.1:42317",
+          "error": "Uncaught uncaughtException: Error: connect ECONNRESET 127.0.0.1:40565",
           "count": 1
         },
         {
@@ -2710,7 +2710,7 @@
       "failed": 3,
       "pass_rate_pct": 92.11,
       "coverage_pct": 70.0,
-      "elapsed_sec": 41.3,
+      "elapsed_sec": 41.6,
       "categories": {
         "buffer": {
           "passed": 0,
@@ -2855,7 +2855,7 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:39755",
+          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:45389",
           "count": 1
         },
         {
