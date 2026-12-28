@@ -168567,6 +168567,14 @@ pub const Checker = struct {
         }
         if (is_race) {
             if (rest_element) |rest| try elements.append(self.gpa, rest);
+            // `new Promise<never>(…)` only ever rejects, so it adds no value.
+            var kept: usize = 0;
+            for (elements.items) |element_t| {
+                if (element_t == types.Primitive.never) continue;
+                elements.items[kept] = element_t;
+                kept += 1;
+            }
+            elements.shrinkRetainingCapacity(kept);
             if (elements.items.len == 0) return try self.buildStructuralPromise(types.Primitive.never);
             const payload_t = self.interner.internUnion(elements.items) catch return error.OutOfMemory;
             return try self.buildStructuralPromise(payload_t);
@@ -328987,4 +328995,17 @@ test "checker: declared literal types survive callback inference" {
     try s.checker.checkSourceFile(s.root);
     try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: a promise that never resolves adds nothing to a race" {
+    const s = try newSetup(
+        \\const r = Promise.race([Promise.resolve(1), new Promise<never>(() => {})]); r.then(n => n.toFixed());
+        \\r.then(n => n.nope);
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expect(s.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 2);
 }
