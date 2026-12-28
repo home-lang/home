@@ -28,7 +28,7 @@ var g_brotli_enc_loaded: bool = false;
 var g_brotli_enc_fns: ?BrotliEncFns = null;
 var g_brotli_dec_loaded: bool = false;
 var g_brotli_dec_fns: ?BrotliDecFns = null;
-var g_brotli_decs: [64]?*anyopaque = [_]?*anyopaque{null} ** 64;
+var g_brotli_decs: [64]?*anyopaque = @splat(null);
 
 fn loadLibBrotliEnc() ?BrotliEncFns {
     if (comptime builtin.os.tag == .windows) return null;
