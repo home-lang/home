@@ -431,8 +431,10 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       }
     }
 
+    _read() {}
+
     on(ev, fn) {
-      super.on(ev, fn);
+      EventEmitter.prototype.on.call(this, ev, fn);
       if (ev === 'data') {
         if (!this._paused && this.listenerCount('readable') === 0) {
           this._flowing = true;

@@ -16,6 +16,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     skip: false,
   };
   let currentSuite = rootSuite;
+  const suiteNameStack = [];
   let hasOnly = false;
 
   function addTest(name, fn, opts) {
@@ -120,9 +121,11 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
       currentSuite.suites.push(suite);
       const prev = currentSuite;
       currentSuite = suite;
+      suiteNameStack.push(suite.name);
       try {
         if (typeof body === 'function') body();
       } finally {
+        suiteNameStack.pop();
         currentSuite = prev;
       }
     }
@@ -1700,9 +1703,10 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
       test.skip(String(name), () => {});
       return undefined;
     }
+    const parentFull = suiteNameStack.join(' > ');
     const runner = async () => {
       const localDisposers = [];
-      const built = buildNodeTestContext(String(name), '', localDisposers);
+      const built = buildNodeTestContext(String(name), parentFull, localDisposers);
       try {
         if (fn.length >= 2) {
           await new Promise((resolve, reject) => {

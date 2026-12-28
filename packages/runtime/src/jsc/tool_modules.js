@@ -324,7 +324,8 @@
       throw moduleError('ERR_UNKNOWN_BUILTIN_MODULE', `No such built-in module: ${request}`);
     }
     if (isBuiltin(request)) return request;
-    const pCacheKey = (!hasCustomPaths && !isPreserveSymlinks()) ? `${request}\x00${parentPath(parent) || ''}` : null;
+    const extSig = (isCompatMode() && Module._extensions) ? Object.keys(Module._extensions).join('\x01') : '';
+    const pCacheKey = (!hasCustomPaths && !isPreserveSymlinks()) ? `${request}\x00${parentPath(parent) || ''}\x00${extSig}` : null;
     if (pCacheKey !== null && Object.prototype.hasOwnProperty.call(Module._pathCache, pCacheKey)) {
       const cachedPath = Module._pathCache[pCacheKey];
       if (Object.prototype.hasOwnProperty.call(Module._cache, cachedPath)) return cachedPath;

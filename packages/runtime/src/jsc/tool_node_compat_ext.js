@@ -12623,7 +12623,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'options.mode' is invalid. Received '${options.mode}'`, TypeError);
         }
       }
-      return origGetReader.apply(this, arguments);
+      const reader = origGetReader.apply(this, arguments);
+      if (reader && reader.closed && typeof reader.closed.catch === 'function') {
+        reader.closed.catch(() => {});
+      }
+      return reader;
     };
     Object.defineProperty(WrappedReadableStream, '__home_byte_stream_wrapped', { value: true });
 
@@ -24332,7 +24336,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const colonIdx = hostPort.indexOf(':');
       const hostOnly = colonIdx !== -1 ? hostPort.slice(0, colonIdx) : hostPort;
       if (m && !isSpecialScheme && /[\x00 <>\[\]\\^|]/.test(hostOnly)) return true;
-      if (m && isSpecialScheme && /[\u00AD]|%c2%ad/i.test(hostOnly)) return true;
+      if (m && isSpecialScheme && /^(?:[\u00AD]|%c2%ad)+$/i.test(hostOnly)) return true;
       if (/^0[xX][0-9a-fA-F]+$/.test(hostOnly)) {
         try { if (BigInt(hostOnly) > 0xffffffffn) return true; } catch { return true; }
       }

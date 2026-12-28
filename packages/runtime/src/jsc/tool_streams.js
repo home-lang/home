@@ -432,6 +432,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     }
     state.reading = true;
     state.inRead = true;
+    state.sync = true;
     try {
       stream._read(state.highWaterMark);
     }
@@ -440,6 +441,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     }
     finally {
       state.inRead = false;
+      state.sync = false;
     }
   }
   function endReadable(stream) {
@@ -538,7 +540,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     }
     const SD = isTestMode ? globalThis.__home_string_decoder : null;
     readers.set(this, {
-      queue: [], length: 0, objectMode, highWaterMark: watermark(options, 'readable', objectMode, this instanceof Duplex), flowing: null, pausedExplicit: false, eof: false, endEmitted: false, reading: false, inRead: false, readingMore: false, needReadable: false, emittedReadable: false, pushedCount: 0, awaitDrain: new Set(), scheduled: false, notified: false, demand: false, didRead: false, readableEnabled: options.readable !== false, allowHalfOpen: options.allowHalfOpen !== false, encoding: initEnc, defaultEncoding: defaultEnc, decoder: (initEnc && typeof SD === 'function') ? new SD(initEnc) : null
+      queue: [], length: 0, objectMode, highWaterMark: watermark(options, 'readable', objectMode, this instanceof Duplex), flowing: null, pausedExplicit: false, eof: false, endEmitted: false, reading: false, inRead: false, sync: true, readingMore: false, needReadable: false, emittedReadable: false, pushedCount: 0, awaitDrain: new Set(), scheduled: false, notified: false, demand: false, didRead: false, readableEnabled: options.readable !== false, allowHalfOpen: options.allowHalfOpen !== false, encoding: initEnc, defaultEncoding: defaultEnc, decoder: (initEnc && typeof SD === 'function') ? new SD(initEnc) : null
     });
     if (typeof options.read === 'function')
       this._read = options.read;
@@ -763,10 +765,16 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       this.emit('data', value);
       return state.length < state.highWaterMark;
     }
+    const wasNeedReadable = state.needReadable;
     state.queue.push(value);
     state.length += state.objectMode ? 1 : (typeof value === 'string' ? value.length : value.byteLength);
     state.needReadable = false;
-    notifyReadable(this);
+    if (isTestMode && wasNeedReadable && !state.sync && !state.flowing && this.listenerCount('readable') > 0 && !state.emittedReadable) {
+      state.emittedReadable = true;
+      this.emit('readable');
+    } else {
+      notifyReadable(this);
+    }
     if (state.flowing) {
       scheduleRead(this);
       if (isTestMode && state.length < state.highWaterMark) maybeReadMore(this);
@@ -1338,7 +1346,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
           syncDone = true;
           const callback = item.callback;
           if (!failure) {
-            const needPending = Boolean(callback || (state.needDrain && state.length === 0 && !state.ending));
+            const needPending = Boolean(callback || (stream instanceof Transform) || (state.needDrain && state.length === 0 && !state.ending));
             if (!state.afterWriteTickInfo) {
               const info = { callbacks: [], hasPending: needPending };
               if (callback) info.callbacks.push(callback);
