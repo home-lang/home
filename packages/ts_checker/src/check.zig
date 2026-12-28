@@ -88530,6 +88530,21 @@ pub const Checker = struct {
                                 if (info.body < self.interner.pool.typeCount() and self.interner.pool.flagsOf(info.body).is_mapped) {
                                     if (try self.substitutionReference(info.body, &subs, null)) |reference| return reference;
                                 }
+                                // The same holds for `keyof Params<Rest>` inside `Params`,
+                                // and for `Params<Rest>` in a type that takes a string apart.
+                                if (info.body_node != hir_mod.none_node_id and self.hir.kindOf(info.body_node) == .conditional_type and
+                                    (self.hir.kindOf(self.hir.parentOf(type_node)) == .keyof_type or
+                                        self.conditionalParsesString(info.body_node)))
+                                {
+                                    const declaration = self.hir.parentOf(info.body_node);
+                                    if (self.hir.kindOf(declaration) == .type_alias_decl) {
+                                        const arguments = try self.gpa.alloc(TypeId, info.params.len);
+                                        defer self.gpa.free(arguments);
+                                        for (info.params, arguments) |param_t, *argument| argument.* = subs.get(param_t) orelse param_t;
+                                        const definition = (try self.localAliasDefinition(declaration)).definition;
+                                        return self.interner.internInstantiation(definition, arguments) catch return error.OutOfMemory;
+                                    }
+                                }
                                 return info.body;
                             },
                             .infinite_cycle => {
@@ -191548,7 +191563,13 @@ pub const Checker = struct {
         self.keyof_apparent_suppressed += 1;
         const constraint = substituted: {
             defer self.keyof_apparent_suppressed -= 1;
-            break :substituted try self.substituteType(m.constraint, subs);
+            const keys_t = try self.substituteType(m.constraint, subs);
+            // `A | keyof Params<Rest>` closes once both sides are known.
+            break :substituted if (keys_t != m.constraint and keys_t < self.interner.pool.typeCount() and
+                self.interner.pool.flagsOf(keys_t).is_union and !self.containsFreeTypeParameter(keys_t))
+                try self.resolveGenericType(keys_t)
+            else
+                keys_t;
         };
         const deferred_key_tp = if (raw_key_tp == types.Primitive.none)
             types.Primitive.none
@@ -193335,7 +193356,7 @@ pub const Checker = struct {
             for (texts_snapshot, 0..) |text_sid, i| {
                 try buf.appendSlice(self.gpa, self.string_interner.get(text_sid));
                 if (i < part_types_snapshot.len) {
-                    const new_part = try self.substituteType(part_types_snapshot[i], subs);
+                    const new_part = try self.substituteClosedReference(part_types_snapshot[i], subs);
                     try new_parts.append(self.gpa, new_part);
                     if (new_part != part_types_snapshot[i]) changed = true;
                     if (all_concrete and !try self.appendTemplateTypeSubstitutionString(new_part, &buf)) {
@@ -193354,7 +193375,7 @@ pub const Checker = struct {
         }
         if (flags.is_string_mapping) {
             const sm = self.interner.stringMappingPayload(t);
-            const new_inner = try self.substituteType(sm.inner, subs);
+            const new_inner = try self.substituteClosedReference(sm.inner, subs);
             if (new_inner == sm.inner) return t;
             return self.applyStringMappingBuiltin(switch (sm.kind) {
                 .lowercase => "Lowercase",
@@ -193430,21 +193451,66 @@ pub const Checker = struct {
         return self.interner.internIntersection(&.{ substituted, substituted_constraint }) catch return error.OutOfMemory;
     }
 
+    /// `S extends `${infer A}/${infer R}` ? … : …`
+    fn conditionalParsesString(self: *Checker, node: NodeId) bool {
+        const conditional = hir_mod.conditionalTypeOf(self.hir, node);
+        return self.hir.kindOf(conditional.extends) == .template_literal_type;
+    }
+
+    /// The substituted type, expanded when it is a reference such as
+    /// `Split<Rest>` whose arguments are now all known.
+    fn substituteClosedReference(
+        self: *Checker,
+        t: TypeId,
+        subs: *const std.AutoHashMapUnmanaged(TypeId, TypeId),
+    ) CheckError!TypeId {
+        const substituted = try self.substituteType(t, subs);
+        if (substituted >= self.interner.pool.typeCount()) return substituted;
+        const flags = self.interner.pool.flagsOf(substituted);
+        if (!flags.is_instantiation or flags.is_union or flags.is_intersection or
+            self.containsFreeTypeParameter(substituted)) return substituted;
+        // Its arguments are all known, so it does not depend on the
+        // substitution under way and must not stop at that one's guard.
+        const enclosing = self.subst_active;
+        self.subst_active = .empty;
+        defer {
+            self.subst_active.deinit(self.gpa);
+            self.subst_active = enclosing;
+        }
+        return self.resolveGenericType(substituted);
+    }
+
     fn materializeSubstitutedVariadicTuple(
         self: *Checker,
         t: TypeId,
         subs: *const std.AutoHashMapUnmanaged(TypeId, TypeId),
     ) CheckError!?TypeId {
         const layout = self.symbolic_tuple_layouts.get(t) orelse return null;
-        if (layout.len == 0) return null;
+        var has_variadic = false;
+        var has_fixed = false;
+        var binds_rest = false;
         for (layout) |segment| {
-            if (!segment.is_variadic) return null;
+            if (!segment.is_variadic) {
+                has_fixed = true;
+                continue;
+            }
+            has_variadic = true;
+            if (self.infer_type_parameters.contains(segment.type)) binds_rest = true;
+        }
+        // `[infer A, ...infer Rest]` is a pattern to match, not a result.
+        if (!has_variadic or (has_fixed and binds_rest)) return null;
+        for (self.interner.objectMembers(t)) |member| {
+            if (member.is_optional) return null;
         }
 
         var elements: std.ArrayListUnmanaged(TypeId) = .empty;
         defer elements.deinit(self.gpa);
         for (layout) |segment| {
-            const substituted = try self.substituteType(segment.type, subs);
+            const substituted = try self.substituteClosedReference(segment.type, subs);
+            if (!segment.is_variadic) {
+                try elements.append(self.gpa, substituted);
+                continue;
+            }
             if (!self.isActualTupleType(substituted)) return null;
             const len: usize = @intCast(self.fixedTupleLength(substituted) orelse return null);
             if (self.tupleRestMinRequiredCount(substituted) != len) return null;
@@ -330802,4 +330868,32 @@ test "checker: an as clause can drop an index signature" {
     try T.expect(s.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.property_does_not_exist, s.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(s, 2);
+}
+
+test "checker: keys of a recursive type reach a generic call" {
+    const s = try newSetup(
+        \\type P<S extends string> = S extends `${string}:${infer A}/${infer R}` ? { [K in A | keyof P<R>]: string } : S extends `${string}:${infer A}` ? { [K in A]: string } : {}; declare function get<S extends string>(s: S, h: (p: P<S>) => void): void; get("/u/:id/p/:pid", p => { p.id.trim(); p.pid.trim(); });
+        \\get("/u/:id/p/:pid", p => { p.nope; });
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expect(s.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 2);
+}
+
+test "checker: a type that takes a string apart recurses fully" {
+    const s = try newSetup(
+        \\type Split<S extends string> = S extends `${infer A},${infer R}` ? [A, ...Split<R>] : [S]; declare function sp<S extends string>(s: S): Split<S>; const t: ["a", "b", "c"] = sp("a,b,c"); sp("a,b").map(x => x.trim());
+        \\type Camel<S extends string> = S extends `${infer A}_${infer B}` ? `${A}${Capitalize<Camel<B>>}` : S; declare function ca<S extends string>(s: S): Camel<S>; const c: "aBC" = ca("a_b_c");
+        \\type P<S extends string> = S extends `${string}:${infer A}/${infer R}` ? A | P<`/${R}`> : S extends `${string}:${infer A}` ? A : never; declare function on<S extends string>(s: S, h: (p: { [K in P<S>]: string }) => void): void; on("/a/:b/:c/:d", p => { p.b.trim(); p.c.trim(); p.d.trim(); });
+        \\const u: ["a", "x"] = sp("a,b");
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expect(s.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 4);
 }
