@@ -416,7 +416,10 @@ pub const Scanner = struct {
             self.source[self.pos] == '#' and self.source[self.pos + 1] == '!')
         {
             self.pos += 2;
-            while (!self.isAtEnd() and self.source[self.pos] != '\n' and self.source[self.pos] != '\r') {
+            while (!self.isAtEnd()) {
+                const ch = self.source[self.pos];
+                if (ch == '\n' or ch == '\r') break;
+                if (ch >= 0x80 and self.unicodeLineTerminatorLengthAt(self.pos) != 0) break;
                 self.pos += 1;
             }
         }
@@ -678,7 +681,9 @@ pub const Scanner = struct {
             while (p < self.source.len and self.source[p] != '}') : (p += 1) {
                 const ch = self.source[p];
                 if (!isHexDigit(ch)) return null;
-                value = value * 16 + hexValue(ch);
+                const next_val: u64 = @as(u64, value) * 16 + hexValue(ch);
+                if (next_val > 0x10FFFF) return null;
+                value = @intCast(next_val);
                 digits += 1;
             }
             if (p >= self.source.len or self.source[p] != '}' or digits == 0) return null;
