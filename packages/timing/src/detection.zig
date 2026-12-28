@@ -27,8 +27,9 @@ pub const TestResult = struct {
         result.leak_severity = severity;
 
         @memset(&result.details, 0);
-        @memcpy(result.details[0..details.len], details);
-        result.details_len = details.len;
+        const copy_len = @min(details.len, result.details.len);
+        @memcpy(result.details[0..copy_len], details[0..copy_len]);
+        result.details_len = copy_len;
 
         return result;
     }
@@ -137,6 +138,7 @@ pub const TimingOracle = struct {
 
     /// Cohen's d effect size
     pub fn cohensD(self: *const TimingOracle) f64 {
+        if (self.samples_a.items.len < 2 or self.samples_b.items.len < 2) return 0.0;
         const mean_a = self.getMeanA();
         const mean_b = self.getMeanB();
         const var_a = self.getVarianceA();
@@ -144,8 +146,12 @@ pub const TimingOracle = struct {
         const n_a = @as(f64, @floatFromInt(self.samples_a.items.len));
         const n_b = @as(f64, @floatFromInt(self.samples_b.items.len));
 
+        const df = n_a + n_b - 2.0;
+        if (df <= 0.0) return 0.0;
+
         // Pooled standard deviation
-        const pooled_var = ((n_a - 1.0) * var_a + (n_b - 1.0) * var_b) / (n_a + n_b - 2.0);
+        const pooled_var = ((n_a - 1.0) * var_a + (n_b - 1.0) * var_b) / df;
+        if (pooled_var <= 0.0) return 0.0;
         const pooled_sd = @sqrt(pooled_var);
 
         if (pooled_sd == 0.0) return 0.0;

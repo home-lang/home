@@ -37,10 +37,10 @@ pub const RandomDelay = struct {
     }
 };
 
-/// Busy-wait for specified number of cycles
+/// Busy-wait for specified number of cycles (wrapping subtraction handles counter wraparound)
 fn busyWait(cycles: u64) void {
     const start = timing.getCycles();
-    while (timing.getCycles() - start < cycles) {
+    while (timing.getCycles() -% start < cycles) {
         std.atomic.spinLoopHint();
     }
 }
@@ -90,28 +90,33 @@ pub const AdaptiveDelay = struct {
         return min + self.rng.random().uintLessThan(u64, range);
     }
 
+    fn clampFloatToU64(val: f64) u64 {
+        if (std.math.isNan(val) or val <= 0.0) return 0;
+        const max_safe: f64 = 18446744073709549568.0; // largest f64 strictly < 2^64
+        if (val >= max_safe) return std.math.maxInt(u64);
+        return @intFromFloat(val);
+    }
+
     fn exponentialDelay(self: *AdaptiveDelay) u64 {
         if (self.mean_cycles == 0) return 0;
-        // Simple exponential distribution approximation
-        const u = self.rng.random().float(f64);
+        const u = @min(self.rng.random().float(f64), 1.0 - 1e-15);
         const lambda = 1.0 / @as(f64, @floatFromInt(self.mean_cycles));
         const delay_val = -@log(1.0 - u) / lambda;
 
-        return @intFromFloat(@max(0.0, delay_val));
+        return clampFloatToU64(delay_val);
     }
 
     fn gaussianDelay(self: *AdaptiveDelay) u64 {
         // Box-Muller transform for Gaussian distribution
-        // `float` includes zero; subtracting from one gives (0, 1] and keeps
-        // log(0) from producing infinity.
-        const uniform1 = 1.0 - self.rng.random().float(f64);
+        // Clamp uniform1 away from 0 to avoid log(0) = -inf.
+        const uniform1 = @max(1.0 - self.rng.random().float(f64), 1e-15);
         const uniform2 = self.rng.random().float(f64);
 
         const z0 = @sqrt(-2.0 * @log(uniform1)) * @cos(2.0 * std.math.pi * uniform2);
         const delay_val = @as(f64, @floatFromInt(self.mean_cycles)) +
             z0 * @as(f64, @floatFromInt(self.stddev_cycles));
 
-        return @intFromFloat(@max(0.0, delay_val));
+        return clampFloatToU64(delay_val);
     }
 };
 

@@ -20,16 +20,32 @@ pub fn compareBytes(a: []const u8, b: []const u8) u8 {
     return @intFromBool(diff == 0);
 }
 
-/// Constant-time equality check for fixed-size arrays
+/// Constant-time equality check (field-wise for structs so uninitialized padding bytes are never read)
 pub fn equal(comptime T: type, a: T, b: T) bool {
-    const bytes_a = std.mem.asBytes(&a);
-    const bytes_b = std.mem.asBytes(&b);
-    return compareBytes(bytes_a, bytes_b) == 1;
+    return switch (@typeInfo(T)) {
+        .@"struct" => |s| blk: {
+            if (s.layout == .@"packed") {
+                break :blk compareBytes(std.mem.asBytes(&a), std.mem.asBytes(&b)) == 1;
+            }
+            var eq: u8 = 1;
+            inline for (s.fields) |field| {
+                eq &= @intFromBool(equal(field.type, @field(a, field.name), @field(b, field.name)));
+            }
+            break :blk eq == 1;
+        },
+        .array => |arr| blk: {
+            var eq: u8 = 1;
+            for (0..arr.len) |i| {
+                eq &= @intFromBool(equal(arr.child, a[i], b[i]));
+            }
+            break :blk eq == 1;
+        },
+        else => compareBytes(std.mem.asBytes(&a), std.mem.asBytes(&b)) == 1,
+    };
 }
 
-/// Constant-time conditional select
+/// Constant-time conditional select (branchless for all types via byte-masked blend)
 /// Returns a if condition is true (1), b if false (0)
-/// WARNING: condition must be 0 or 1 only
 pub fn select(comptime T: type, condition: u1, a: T, b: T) T {
     const Info = @typeInfo(T);
 
@@ -41,7 +57,17 @@ pub fn select(comptime T: type, condition: u1, a: T, b: T) T {
             const ub: U = @bitCast(b);
             break :blk @bitCast((ua & mask) | (ub & ~mask));
         },
-        else => if (condition == 1) a else b,
+        else => blk: {
+            const mask: u8 = 0 -% @as(u8, condition);
+            var out: T = undefined;
+            const out_bytes = std.mem.asBytes(&out);
+            const a_bytes = std.mem.asBytes(&a);
+            const b_bytes = std.mem.asBytes(&b);
+            for (out_bytes, a_bytes, b_bytes) |*o, ab, bb| {
+                o.* = (ab & mask) | (bb & ~mask);
+            }
+            break :blk out;
+        },
     };
 }
 
