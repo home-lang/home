@@ -146011,6 +146011,12 @@ pub const Checker = struct {
         return null;
     }
 
+    /// `x?: T` is declared as `T | undefined`.
+    fn declaredParameterType(self: *Checker, parameter: hir_mod.ParameterPayload, annotated_t: TypeId) TypeId {
+        if (!parameter.flags.is_optional or !self.strict_flags.strict_null_checks) return annotated_t;
+        return self.unionWithUndefined(annotated_t) catch annotated_t;
+    }
+
     fn visibleActiveAnnotatedIdentifierType(self: *Checker, node: NodeId) ?TypeId {
         return self.visibleActiveAnnotatedIdentifierTypeInner(node, null, false);
     }
@@ -146056,7 +146062,8 @@ pub const Checker = struct {
                     const name_kind = self.hir.kindOf(pp.name);
                     if (name_kind == .identifier) {
                         if (hir_mod.identifierOf(self.hir, pp.name).name != id.name) continue;
-                        return self.lowerActiveValueTypeAnnotation(id.name, pp.type_annotation) catch types.Primitive.any;
+                        const annotated_t = (self.lowerActiveValueTypeAnnotation(id.name, pp.type_annotation) catch types.Primitive.any) orelse return null;
+                        return self.declaredParameterType(pp, annotated_t);
                     }
                     if ((name_kind == .object_pattern or name_kind == .array_pattern) and
                         self.bindingPatternDeclaresName(pp.name, id.name))
@@ -146644,7 +146651,8 @@ pub const Checker = struct {
                     if (pp.name == hir_mod.none_node_id or self.hir.kindOf(pp.name) != .identifier) continue;
                     if (hir_mod.identifierOf(self.hir, pp.name).name != id.name) continue;
                     if (pp.type_annotation == hir_mod.none_node_id) return null;
-                    return self.lowerValueTypeAnnotation(id.name, pp.type_annotation) catch types.Primitive.any;
+                    const annotated_t = self.lowerValueTypeAnnotation(id.name, pp.type_annotation) catch return types.Primitive.any;
+                    return self.declaredParameterType(pp, annotated_t);
                 }
             }
             const stmts: ?[]const NodeId = switch (k) {
@@ -327301,6 +327309,19 @@ test "checker: variance of a global generic comes from every declaration" {
     try T.expectEqual(first, merged.params[0]);
     try T.expectEqual(first, checker.interner.objectMember(merged.body, buffer.name).?);
     try T.expectEqual(types.Variance.covariant, checker.typeParameterVariance(first));
+}
+
+test "checker: an optional parameter can be cleared" {
+    const s = try newSetup(
+        \\interface N { next?: N }
+        \\function a(n?: N) { n = undefined; }
+        \\function b(n?: N) { while (n) n = n.next; if (n) n = undefined; }
+        \\function c(n?: N) { n = 1; }
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try expectOnlyDiagnosticOnLine(s, 4);
 }
 
 test "checker: any is assignable to a deferred conditional" {
