@@ -35957,6 +35957,7 @@ pub const Checker = struct {
                     }
                 }
             },
+            .parameter => target_t = self.parameterInitializerContext(parent, fn_node) orelse return null,
             .assignment => {
                 const a = hir_mod.assignmentOf(self.hir, parent);
                 if (a.value != fn_node or a.target == hir_mod.none_node_id) return null;
@@ -36158,6 +36159,15 @@ pub const Checker = struct {
         return false;
     }
 
+    /// A parameter's declared type contextually types its initializer. The
+    /// parameter carries that type by the time the initializer is checked.
+    fn parameterInitializerContext(self: *Checker, param: NodeId, initializer: NodeId) ?TypeId {
+        const pp = hir_mod.parameterOf(self.hir, param);
+        if (pp.default_value != initializer or pp.type_annotation == hir_mod.none_node_id) return null;
+        const declared_t = self.hir.typeOf(param);
+        return if (declared_t == types.Primitive.none) null else declared_t;
+    }
+
     fn contextualTargetTypeForExpression(self: *Checker, expr_node: NodeId) CheckError!?TypeId {
         const parent = self.hir.parentOf(expr_node);
         if (parent == hir_mod.none_node_id) return null;
@@ -36167,6 +36177,7 @@ pub const Checker = struct {
                 if (v.init != expr_node) return null;
                 return self.hir.typeOf(parent);
             },
+            .parameter => return self.parameterInitializerContext(parent, expr_node),
             .assignment => {
                 const a = hir_mod.assignmentOf(self.hir, parent);
                 if (a.value != expr_node or a.target == hir_mod.none_node_id) return null;
@@ -37928,6 +37939,11 @@ pub const Checker = struct {
                 .return_stmt => return try self.returnedFunctionContextualParameterType(cur, fn_node, param_node) != null,
                 .arrow_fn => {
                     if (hir_mod.fnDeclOf(self.hir, cur).body != prev) return false;
+                    const target_t = (try self.contextualTargetTypeForFunction(fn_node)) orelse return false;
+                    return (try self.contextualParameterTypeForFunctionParam(fn_node, param_node, target_t)) != null;
+                },
+                .parameter => {
+                    if (hir_mod.parameterOf(self.hir, cur).default_value != prev) return false;
                     const target_t = (try self.contextualTargetTypeForFunction(fn_node)) orelse return false;
                     return (try self.contextualParameterTypeForFunctionParam(fn_node, param_node, target_t)) != null;
                 },
@@ -43180,7 +43196,7 @@ pub const Checker = struct {
                 var object_context_claimed = false;
                 switch (self.hir.kindOf(parent)) {
                     .assignment, .var_decl, .let_decl, .const_decl => {},
-                    .call_expr, .new_expr, .conditional, .binary_op, .arrow_fn => {},
+                    .call_expr, .new_expr, .conditional, .binary_op, .arrow_fn, .parameter => {},
                     .object_property => {
                         const property = hir_mod.objectPropertyOf(self.hir, parent);
                         if (property.value != node) break :blk null;
@@ -43361,6 +43377,7 @@ pub const Checker = struct {
                 }
             }
             if ((has_anno or jsdoc_context_param_t != null) and pp.default_value != hir_mod.none_node_id) {
+                self.hir.setType(p, declared_param_t);
                 const default_t = try self.checkExpression(pp.default_value);
                 const literal_ok = try self.literalExpressionAssignableToTarget(pp.default_value, declared_param_t);
                 const array_literal_ok = self.hir.kindOf(pp.default_value) == .array_literal and
@@ -43369,9 +43386,16 @@ pub const Checker = struct {
                     (self.objectLiteralAssignableToTarget(pp.default_value, default_t, declared_param_t) catch false);
                 const loose_nullish_ok = !self.strict_flags.strict_null_checks and
                     (default_t == types.Primitive.null_t or default_t == types.Primitive.undefined_t);
+                // A callback whose body already reported its return mismatch
+                // is not reported again on the parameter.
+                const function_ok = self.isContextualFunctionExpressionLike(pp.default_value) and
+                    (try self.functionExpressionAssignableToTarget(pp.default_value, declared_param_t) or
+                        (try self.functionExpressionReturnMismatchSignature(pp.default_value, declared_param_t) != null and
+                            self.functionReturnMismatchAlreadyReported(pp.default_value)));
                 if (!literal_ok and
                     !array_literal_ok and
                     !object_literal_ok and
+                    !function_ok and
                     !loose_nullish_ok and
                     ((try self.typeParameterAssignmentNeedsInstantiationCheck(default_t, declared_param_t)) or
                         !(self.engine.isAssignableTo(default_t, declared_param_t) catch true)))
@@ -329427,6 +329451,20 @@ test "checker: an async callback keeps the literal its promise names" {
         \\declare function p(f: () => Promise<"x" | "y">): void; p(async () => "x"); p(async () => { return "y"; });
         \\declare function q(f: () => Promise<{ k: "x" | "y" }>): void; q(async () => ({ k: "x" }));
         \\p(async () => "z");
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expect(s.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: a parameter types the callback it defaults to" {
+    const s = try newSetup(
+        \\const f = (key: (a: string) => string = a => a.trim(), pair: (a: string) => [string, number] = a => [a, 1]) => key; const g = (key: (...a: string[]) => string = (...a) => a.join()) => key;
+        \\function h<A extends unknown[]>(run: (...a: A) => void, key: (...a: A) => string = (...a) => JSON.stringify(a)) { return key; }
+        \\const bad = (key: (a: string) => string = a => a.length) => key;
     );
     defer destroySetup(s);
     s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
