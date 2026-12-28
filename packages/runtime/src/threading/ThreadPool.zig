@@ -77,7 +77,7 @@ pub const Config = struct {
 pub fn init(config: Config) ThreadPool {
     return .{
         .stack_size = @max(1, config.stack_size),
-        .max_threads = @max(1, config.max_threads),
+        .max_threads = std.math.clamp(config.max_threads, 1, std.math.maxInt(u14)),
     };
 }
 
@@ -210,7 +210,7 @@ fn eachImpl(
         .values = values,
     };
 
-    const tasks = allocator.alloc(RunnerTask, values.len) catch unreachable;
+    const tasks = try allocator.alloc(RunnerTask, values.len);
     defer allocator.free(tasks);
     var batch: Batch = .{};
     var offset = tasks.len;
@@ -240,20 +240,7 @@ fn scheduleImpl(self: *ThreadPool, batch: Batch, try_current: bool) void {
         .tail = &batch.tail.?.node,
     };
 
-    // .monotonic access is okay because:
-    //
-    // * If the thread pool hasn't started yet, no thread could concurrently set
-    //   `is_running` to true, because thread pool initialization should only
-    //   happen on one thread.
-    //
-    // * If the thread pool is running, the current thread could be one of the threads
-    //   in the thread pool, but `is_running` was necessarily set to true before the
-    //   thread was created.
-    if (self.is_running.load(.monotonic)) {
-        self.wait_group.add(batch.len);
-    } else {
-        self.wait_group.addUnsynchronized(batch.len);
-    }
+    self.wait_group.add(batch.len);
 
     const current = blk: {
         if (!try_current) break :blk null;
@@ -332,7 +319,7 @@ pub const default_thread_stack_size = brk: {
 /// https://www.youtube.com/watch?v=ys3qcbO5KWw
 pub fn warm(self: *ThreadPool, count: u14) void {
     self.is_running.store(true, .monotonic);
-    const target = @min(count, @as(u14, @truncate(self.max_threads)));
+    const target = @min(count, @as(u14, @intCast(@min(self.max_threads, std.math.maxInt(u14)))));
     var sync = self.sync.load(.monotonic);
     while (sync.spawned < target) {
         var new_sync = sync;

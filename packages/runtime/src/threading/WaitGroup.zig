@@ -46,17 +46,20 @@ pub fn addOne(self: *Self) void {
 
 pub fn finish(self: *Self) void {
     const old_count = self.raw_count.fetchSub(1, .acq_rel);
+    if (old_count == 0) {
+        @panic("WaitGroup.finish() called when count is already 0");
+    }
     if (old_count > 1) return;
 
-    // This is the last task, so we need to signal the condition. If we were to call `cond.signal`
-    // right now, a concurrent call to `wait` which has read a non-zero count (from before we
-    // decremented it above) but which has not yet called `cond.wait` will miss the signal and
-    // end up blocking forever. A thread in this state (in between reading the count and calling
-    // `cond.wait`) is necessarily holding the mutex, so by locking and unlocking the mutex here,
-    // we ensure that it reaches the call to `cond.wait` before we call `cond.signal`.
+    // This is the last task, so we need to broadcast to all waiters. If we were to call
+    // `cond.broadcast` right now, a concurrent call to `wait` which has read a non-zero count
+    // (from before we decremented it above) but which has not yet called `cond.wait` will miss
+    // the broadcast and end up blocking forever. A thread in this state (in between reading the
+    // count and calling `cond.wait`) is necessarily holding the mutex, so by locking and
+    // unlocking the mutex here, we ensure that it reaches `cond.wait` before `cond.broadcast`.
     self.mutex.lock();
     self.mutex.unlock();
-    self.cond.signal();
+    self.cond.broadcast();
 }
 
 pub fn wait(self: *Self) void {

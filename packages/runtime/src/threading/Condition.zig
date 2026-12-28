@@ -112,6 +112,18 @@ const FutexImpl = struct {
     const one_signal = 1 << 16;
     const signal_mask = 0xffff << 16;
 
+    fn monotonicNowNs() u64 {
+        if (comptime builtin.os.tag == .linux) {
+            var ts: os.linux.timespec = undefined;
+            _ = os.linux.clock_gettime(os.linux.CLOCK.MONOTONIC, &ts);
+            return @as(u64, @intCast(@max(ts.sec, 0))) * std.time.ns_per_s + @as(u64, @intCast(@max(ts.nsec, 0)));
+        } else {
+            var ts: std.c.timespec = undefined;
+            _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
+            return @as(u64, @intCast(@max(ts.sec, 0))) * std.time.ns_per_s + @as(u64, @intCast(@max(ts.nsec, 0)));
+        }
+    }
+
     fn wait(self: *Impl, mutex: *Mutex, timeout: ?u64) error{Timeout}!void {
         // Observe the epoch, then check the state again to see if we should wake up.
         // The epoch must be observed before we check the state or we could potentially miss a wake() and deadlock:
@@ -131,17 +143,13 @@ const FutexImpl = struct {
         mutex.unlock();
         defer mutex.lock();
 
+        const deadline_ns: ?u64 = if (timeout) |t| monotonicNowNs() +| t else null;
+
         while (true) {
-            // Zig-0.17 fork: `Futex.Deadline` requires `std.time.Timer` which
-            // was removed. For an infinite wait we still get the correct
-            // behavior via `waitForever`. For a `timedWait` we collapse the
-            // call to a `0`-timeout race so callers do not block forever;
-            // they get an `error.Timeout` on the first iteration unless the
-            // state already shows a pending signal.
-            if (timeout == null) {
-                Futex.waitForever(&self.epoch, epoch);
-            } else {
-                Futex.wait(&self.epoch, epoch, 0) catch |err| switch (err) {
+            if (deadline_ns) |deadline| {
+                const now = monotonicNowNs();
+                const remaining_ns = deadline -| now;
+                Futex.wait(&self.epoch, epoch, remaining_ns) catch |err| switch (err) {
                     // On timeout, we must decrement the waiter we added above.
                     error.Timeout => {
                         while (true) {
@@ -158,6 +166,8 @@ const FutexImpl = struct {
                         }
                     },
                 };
+            } else {
+                Futex.waitForever(&self.epoch, epoch);
             }
 
             epoch = self.epoch.load(.acquire);
