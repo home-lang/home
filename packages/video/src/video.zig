@@ -1228,6 +1228,7 @@ test "Video library imports" {
     _ = opus;
     _ = flac;
     _ = h264;
+    _ = @import("codecs/video/h264_decoder.zig");
     _ = hevc;
     _ = vp9;
     _ = av1;

@@ -8,7 +8,7 @@ const h264_encoder = @import("h264_encoder.zig");
 
 const VideoFrame = frame.VideoFrame;
 const Packet = packet.Packet;
-const NALUnitType = h264_encoder.NALUnitType;
+const NalUnitType = h264_encoder.NalUnitType;
 
 /// H.264 decoder configuration
 pub const H264DecoderConfig = struct {
@@ -66,7 +66,7 @@ const SliceHeader = struct {
     slice_type: SliceType,
     pps_id: u8,
     frame_num: u32,
-    idr_pic_id: u8,
+    idr_pic_id: u16,
     pic_order_cnt_lsb: u32,
     num_ref_idx_l0_active: u8,
     num_ref_idx_l1_active: u8,
@@ -111,7 +111,7 @@ pub const H264Decoder = struct {
         return .{
             .config = config,
             .allocator = allocator,
-            .dpb = std.ArrayList(DPBEntry).init(allocator),
+            .dpb = .empty,
         };
     }
 
@@ -121,14 +121,14 @@ pub const H264Decoder = struct {
             entry.frame.deinit();
             self.allocator.destroy(entry.frame);
         }
-        self.dpb.deinit();
+        self.dpb.deinit(self.allocator);
     }
 
     /// Decode H.264 packet to video frame
     pub fn decode(self: *Self, pkt: *const Packet) !?*VideoFrame {
         // Parse NAL units from packet
         var nal_units = try self.parseNALUnits(pkt.data);
-        defer nal_units.deinit();
+        defer nal_units.deinit(self.allocator);
 
         var output_frame: ?*VideoFrame = null;
         errdefer if (output_frame) |of| {
@@ -138,7 +138,7 @@ pub const H264Decoder = struct {
 
         // Process each NAL unit
         for (nal_units.items) |nal| {
-            const nal_type: NALUnitType = @enumFromInt(nal.type);
+            const nal_type: NalUnitType = @enumFromInt(nal.type);
 
             switch (nal_type) {
                 .sps => try self.decodeSPS(nal.data),
@@ -152,7 +152,7 @@ pub const H264Decoder = struct {
                     output_frame = next_frame;
                 },
                 .sei => try self.decodeSEI(nal.data),
-                .aud => {}, // Access unit delimiter - ignore
+                .access_unit_delimiter => {}, // Access unit delimiter - ignore
                 else => {}, // Unknown NAL type - skip
             }
         }
@@ -161,8 +161,8 @@ pub const H264Decoder = struct {
     }
 
     fn parseNALUnits(self: *Self, data: []const u8) !std.ArrayList(NALUnit) {
-        var nal_units = std.ArrayList(NALUnit).init(self.allocator);
-        errdefer nal_units.deinit();
+        var nal_units: std.ArrayList(NALUnit) = .empty;
+        errdefer nal_units.deinit(self.allocator);
 
         var pos: usize = 0;
 
@@ -188,7 +188,7 @@ pub const H264Decoder = struct {
 
             const nal_data = data[pos + 1 .. end_pos];
 
-            try nal_units.append(.{
+            try nal_units.append(self.allocator, .{
                 .type = nal_type,
                 .ref_idc = nal_ref_idc,
                 .data = nal_data,
@@ -271,10 +271,9 @@ pub const H264Decoder = struct {
         sps.max_num_ref_frames = try reader.readUE();
         _ = try reader.readBit(); // gaps_in_frame_num_value_allowed_flag
 
-        const w_m1 = try reader.readUE();
-        const h_m1 = try reader.readUE();
-        sps.pic_width_in_mbs = std.math.add(u16, w_m1, 1) catch return error.InvalidSPS;
-        sps.pic_height_in_map_units = std.math.add(u16, h_m1, 1) catch return error.InvalidSPS;
+        // More than 256 macroblocks across is a picture wider than 4096 pixels.
+        sps.pic_width_in_mbs = std.math.cast(u16, (try reader.readUE32()) +| 1) orelse return error.InvalidSPS;
+        sps.pic_height_in_map_units = std.math.cast(u16, (try reader.readUE32()) +| 1) orelse return error.InvalidSPS;
         sps.frame_mbs_only_flag = try reader.readBit() == 1;
 
         if (!sps.frame_mbs_only_flag) {
@@ -365,7 +364,7 @@ pub const H264Decoder = struct {
     fn parseSliceHeader(self: *Self, reader: *BitstreamReader, is_idr: bool) !SliceHeader {
         var header: SliceHeader = std.mem.zeroes(SliceHeader);
 
-        header.first_mb_in_slice = try reader.readUE();
+        header.first_mb_in_slice = try reader.readUE32();
         const slice_type_val = try reader.readUE();
         header.slice_type = @enumFromInt(slice_type_val % 5);
         header.pps_id = try reader.readUE();
@@ -382,7 +381,7 @@ pub const H264Decoder = struct {
         header.frame_num = try reader.readBits(u32, @intCast(sps.log2_max_frame_num));
 
         if (is_idr) {
-            header.idr_pic_id = try reader.readUE();
+            header.idr_pic_id = std.math.cast(u16, try reader.readUE32()) orelse return error.InvalidExpGolomb;
         }
 
         if (sps.pic_order_cnt_type == 0) {
@@ -446,7 +445,7 @@ pub const H264Decoder = struct {
             errdefer ref_copy.deinit();
 
             // Add to DPB
-            try self.dpb.append(.{
+            try self.dpb.append(self.allocator, .{
                 .frame = ref_copy,
                 .frame_num = frame_num,
                 .poc = 0, // Simplified POC
@@ -544,3 +543,62 @@ const BitstreamReader = struct {
         }
     }
 };
+
+test "H264 decoder reads sizes and slice positions above 255" {
+    const Bits = struct {
+        bytes: [64]u8 = @splat(0),
+        len: usize = 0,
+
+        fn put(self: *@This(), value: u32, count: u6) void {
+            var left = count;
+            while (left > 0) {
+                left -= 1;
+                const bit: u8 = @intCast((@as(u64, value) >> left) & 1);
+                self.bytes[self.len / 8] |= bit << @intCast(7 - self.len % 8);
+                self.len += 1;
+            }
+        }
+        fn ue(self: *@This(), value: u32) void {
+            const digits: u6 = @intCast(32 - @clz(value + 1));
+            self.put(0, digits - 1);
+            self.put(value + 1, digits);
+        }
+    };
+    var decoder = H264Decoder.init(std.testing.allocator, .{});
+    defer decoder.deinit();
+
+    // Baseline profile, 7680x4320.
+    var sps: Bits = .{};
+    sps.put(66, 8);
+    sps.put(0, 8);
+    sps.put(51, 8);
+    for ([_]u32{ 0, 0, 2, 1 }) |value| sps.ue(value);
+    sps.put(0, 1);
+    sps.ue(479);
+    sps.ue(269);
+    sps.put(0b11, 2);
+    try decoder.decodeSPS(&sps.bytes);
+    try std.testing.expectEqual(@as(u32, 7680), decoder.output_width);
+    try std.testing.expectEqual(@as(u32, 4320), decoder.output_height);
+
+    var pps: Bits = .{};
+    pps.ue(0);
+    pps.ue(0);
+    pps.put(0, 2);
+    for (0..3) |_| pps.ue(0);
+    pps.put(0, 3);
+    for (0..3) |_| pps.ue(0);
+    pps.put(0, 1);
+    try decoder.decodePPS(&pps.bytes);
+
+    var slice: Bits = .{};
+    for ([_]u32{ 64_800, 7, 0 }) |value| slice.ue(value);
+    slice.put(3, 4);
+    slice.ue(40_000);
+    slice.ue(0);
+    var reader = BitstreamReader.init(&slice.bytes);
+    const header = try decoder.parseSliceHeader(&reader, true);
+    try std.testing.expectEqual(@as(u32, 64_800), header.first_mb_in_slice);
+    try std.testing.expectEqual(@as(u32, 3), header.frame_num);
+    try std.testing.expectEqual(@as(u16, 40_000), header.idr_pic_id);
+}
