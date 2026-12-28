@@ -24348,7 +24348,7 @@ pub const Checker = struct {
             }
             if (f.return_type == hir_mod.none_node_id and !self.current_function_return_from_jsdoc) {
                 // An inferred return type widens a fresh literal (#1022).
-                const return_t = self.widenLogicalNotLiteral(f.body, expr_t);
+                const return_t = try self.withBaseTypeVariable(f.body, self.widenLogicalNotLiteral(f.body, expr_t));
                 const inferred_t = if (f.flags.is_async) blk: {
                     try self.checkAsyncInferredPromiseAvailability(node);
                     break :blk try self.buildStructuralPromise(self.evalAwaited(return_t));
@@ -39086,6 +39086,50 @@ pub const Checker = struct {
             types.Primitive.void_t;
     }
 
+    /// A class that extends a type parameter `B` has the type
+    /// `typeof C & B`, so a mixin's result keeps the members of the class it
+    /// was called with. Mirrors tsgo's `getBaseTypeVariableOfClass`.
+    fn withBaseTypeVariable(self: *Checker, value: NodeId, value_t: TypeId) CheckError!TypeId {
+        if (value_t >= self.interner.pool.typeCount() or !self.interner.pool.flagsOf(value_t).is_object_type) return value_t;
+        const class_node = switch (self.hir.kindOf(value)) {
+            .class_expr => value,
+            .identifier => blk: {
+                const name = hir_mod.identifierOf(self.hir, value).name;
+                const decl = self.findLocalValueDeclBeforeExpression(value, name) orelse return value_t;
+                switch (self.hir.kindOf(decl)) {
+                    .class_decl => break :blk decl,
+                    .const_decl => {
+                        const variable = hir_mod.varDeclOf(self.hir, decl);
+                        if (variable.type_annotation != hir_mod.none_node_id or
+                            variable.init == hir_mod.none_node_id or
+                            self.hir.kindOf(variable.init) != .class_expr) return value_t;
+                        break :blk variable.init;
+                    },
+                    else => return value_t,
+                }
+            },
+            else => return value_t,
+        };
+        const extends = hir_mod.classOf(self.hir, class_node).extends;
+        if (extends == hir_mod.none_node_id) return value_t;
+        const base_t = if (self.hir.kindOf(extends) == .identifier)
+            (try self.heritageValueType(extends, hir_mod.identifierOf(self.hir, extends).name)) orelse return value_t
+        else
+            self.hir.typeOf(extends);
+        const variable_t = self.typeVariableOfBaseConstructor(base_t) orelse return value_t;
+        return self.interner.internIntersection(&.{ value_t, variable_t }) catch return error.OutOfMemory;
+    }
+
+    fn typeVariableOfBaseConstructor(self: *Checker, base_t: TypeId) ?TypeId {
+        if (base_t < types.Primitive.first_dynamic or base_t >= self.interner.pool.typeCount()) return null;
+        if (self.interner.isDirectTypeParameter(base_t)) return base_t;
+        if (!self.interner.pool.flagsOf(base_t).is_intersection) return null;
+        for (self.interner.intersectionMembers(base_t)) |member| {
+            if (self.interner.isDirectTypeParameter(member)) return member;
+        }
+        return null;
+    }
+
     fn collectReturnTypes(
         self: *Checker,
         node: NodeId,
@@ -39106,7 +39150,7 @@ pub const Checker = struct {
                         try self.widenFreshLiteralType(expression_t)
                     else
                         self.widenLogicalNotLiteral(r.value, expression_t);
-                    try out.append(self.gpa, return_t);
+                    try out.append(self.gpa, try self.withBaseTypeVariable(r.value, return_t));
                 }
             },
             // Don't descend into nested functions ÃÂ¢ÃÂÃÂ their returns
@@ -61920,7 +61964,7 @@ pub const Checker = struct {
     }
 
     fn baseConstructorReturnHasKnownObjectMembers(self: *Checker, ret: TypeId) bool {
-        if (ret == types.Primitive.any) return true;
+        if (ret == types.Primitive.any or ret == types.Primitive.object_t) return true;
         if (ret >= self.interner.pool.typeCount()) return false;
         const flags = self.interner.pool.flagsOf(ret);
         if (flags.is_object_type) return true;
@@ -325688,6 +325732,23 @@ test "checker: string enum members fit their enum and string, plain strings do n
     s.checker.setStrictFlags(.{ .strict_null_checks = true });
     try s.checker.checkSourceFile(s.root);
     try expectOnlyDiagnosticOnLine(s, 5);
+}
+
+test "checker: a mixin's class keeps the members of its base" {
+    const s = try newSetup(
+        \\type Ctor<T = {}> = new (...args: any[]) => T;
+        \\function tagged<B extends Ctor>(base: B) { return class extends base { tag = "t"; }; }
+        \\function named<B extends Ctor>(base: B) { class Named extends base { label = "n"; } return Named; }
+        \\class Base { x = 1; }
+        \\const m = new (tagged(Base))(); const x: number = m.x; const tag: string = m.tag;
+        \\class Sub extends named(Base) { y = this.x; z = this.label; }
+        \\const y: number = new Sub().x;
+        \\m.missing;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try expectOnlyDiagnosticOnLine(s, 8);
 }
 
 test "checker: an object literal keyed by enum members has those properties" {
