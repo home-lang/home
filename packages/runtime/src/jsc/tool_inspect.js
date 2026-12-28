@@ -1199,23 +1199,29 @@ globalThis.__home_tool_inspect_factory = function(deps) {
     return `\x1b[32m/\x1b[39m\x1b[33m${body}\x1b[39m\x1b[32m/${flags}\x1b[39m`;
   }
 
-  function findCircularTargets(root, maxDepth) {
+  function findCircularTargets(root, maxDepth, showHidden) {
     const visiting = new Set();
     const circular = new Set();
     function walk(val, depth) {
-      if (!val || typeof val !== 'object') return;
+      if (!val || (typeof val !== 'object' && typeof val !== 'function')) return;
       if (visiting.has(val)) {
         circular.add(val);
         return;
       }
       if (depth > maxDepth) return;
       try { ObjectGetPrototypeOf(val); } catch { return; }
-      if (isDateValue(val) || isRegExpValue(val) || isWeakMapValue(val) || isWeakSetValue(val) || isPromiseValue(val) || isTypedArrayValue(val) || isArrayBufferValue(val) || (BufferCtor && BufferCtor.isBuffer && BufferCtor.isBuffer(val))) {
+      if (typeof val === 'object' && (isDateValue(val) || isRegExpValue(val) || isWeakMapValue(val) || isWeakSetValue(val) || isPromiseValue(val) || isTypedArrayValue(val) || isArrayBufferValue(val) || (BufferCtor && BufferCtor.isBuffer && BufferCtor.isBuffer(val)))) {
         return;
       }
       visiting.add(val);
       try {
-        if (ArrayIsArray(val)) {
+        if (typeof val === 'function') {
+          const keys = showHidden ? ObjectGetOwnPropertyNames(val) : ObjectKeys(val);
+          for (let i = 0; i < keys.length; i++) {
+            const d = ObjectGetOwnPropertyDescriptor(val, keys[i]);
+            if (d && !d.get && !d.set) walk(d.value, depth + 1);
+          }
+        } else if (ArrayIsArray(val)) {
           const limit = Math.min(val.length, 200);
           for (let i = 0; i < limit; i++) {
             if (i in val) walk(val[i], depth + 1);
@@ -1306,7 +1312,60 @@ globalThis.__home_tool_inspect_factory = function(deps) {
       }
       return utilInspectInternal(inner, opts, depth, seen, circSet, circIds);
     }
-    if (t === 'function') return utilStylize(formatFunctionTag(val, false), 'special', opts);
+    if (t === 'function') {
+      const fnOwnNames = showHidden ? ObjectGetOwnPropertyNames(val) : ObjectKeys(val);
+      const fnOwnSyms = ObjectGetOwnPropertySymbols(val).filter(sym => {
+        if (showHidden) return true;
+        const d = ObjectGetOwnPropertyDescriptor(val, sym);
+        return Boolean(d && d.enumerable);
+      });
+      if (fnOwnNames.length === 0 && fnOwnSyms.length === 0) {
+        return utilStylize(formatFunctionTag(val, false), 'special', opts);
+      }
+      if (seen.has(val)) {
+        const id = circIds.get(val);
+        return utilStylize(id !== undefined ? `[Circular *${id}]` : '[Circular]', 'special', opts);
+      }
+      if (depth > maxDepth) {
+        return utilStylize(formatFunctionTag(val, false), 'special', opts);
+      }
+      let fnRefPrefix = '';
+      if (circSet.has(val) && !circIds.has(val)) {
+        const id = circIds.size + 1;
+        circIds.set(val, id);
+        fnRefPrefix = utilStylize(`<ref *${id}>`, 'special', opts) + ' ';
+      }
+      const fnTag = utilStylize(formatFunctionTag(val, false), 'special', opts);
+      seen.add(val);
+      try {
+        const sortedNames = sortKeys(fnOwnNames, sorted);
+        const fnPairs = [];
+        for (let i = 0; i < sortedNames.length; i++) {
+          const k = sortedNames[i];
+          const desc = ObjectGetOwnPropertyDescriptor(val, k);
+          const keyBase = isValidIdentifierKey(k) ? k : formatUtilString(k, maxStringLength);
+          const keyStr = desc && !desc.enumerable ? `[${keyBase}]` : keyBase;
+          fnPairs.push(`${keyStr}: ${formatUtilDescriptorValue(val, desc, opts, depth + 1, seen, circSet, circIds)}`);
+        }
+        for (let i = 0; i < fnOwnSyms.length; i++) {
+          const sym = fnOwnSyms[i];
+          const desc = ObjectGetOwnPropertyDescriptor(val, sym);
+          const symStr = utilStylize(SymbolPrototypeToString.call(sym), 'symbol', opts);
+          const keyStr = desc && !desc.enumerable ? `[${symStr}]` : symStr;
+          fnPairs.push(`${keyStr}: ${formatUtilDescriptorValue(val, desc, opts, depth + 1, seen, circSet, circIds)}`);
+        }
+        const hasMulti = fnPairs.some(p => p.includes('\n'));
+        const single = `${fnRefPrefix}${fnTag} { ${fnPairs.join(', ')} }`;
+        const compactLimit = typeof compact === 'number' ? compact : (compact === true ? Infinity : 0);
+        if (!hasMulti && compact !== false && fnPairs.length <= compactLimit && stripAnsi(single).length <= breakLength) {
+          return single;
+        }
+        const lines = fnPairs.map(p => nextIndent + p.replace(/\n/g, '\n' + nextIndent));
+        return `${fnRefPrefix}${fnTag} {\n${lines.join(',\n')}\n${indentStr}}`;
+      } finally {
+        seen.delete(val);
+      }
+    }
     try { ObjectGetPrototypeOf(val); } catch (e) {
       if (e instanceof TypeError && /revoked/i.test(String(e.message || ''))) return '<Revoked Proxy>';
     }
@@ -1690,7 +1749,7 @@ globalThis.__home_tool_inspect_factory = function(deps) {
       });
     }
     const maxDepth = opts.depth === null ? Infinity : (typeof opts.depth === 'number' ? opts.depth : utilDefaultOptions.depth);
-    const circSet = findCircularTargets(value, maxDepth);
+    const circSet = findCircularTargets(value, maxDepth, Boolean(opts.showHidden));
     return utilInspectInternal(value, opts, 0, new Set(), circSet, new Map());
   }
   utilInspect.custom = CUSTOM_INSPECT;

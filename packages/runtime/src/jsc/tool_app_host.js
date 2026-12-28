@@ -171,7 +171,7 @@
     const ext = idx >= 0 ? p.slice(idx + 1).toLowerCase() : '';
     switch (ext) {
       case 'html': case 'htm': return 'text/html; charset=utf-8';
-      case 'js': case 'mjs': case 'cjs': return 'application/javascript; charset=utf-8';
+      case 'js': case 'mjs': case 'cjs': case 'jsx': case 'ts': case 'tsx': case 'mts': case 'cts': return 'text/javascript;charset=utf-8';
       case 'css': return 'text/css; charset=utf-8';
       case 'json': return 'application/json; charset=utf-8';
       case 'svg': return 'image/svg+xml';

@@ -6662,33 +6662,51 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             }
           }
           if (opts && typeof opts === 'object' && typeof opts.type === 'string') {
-            try { Object.defineProperty(f, 'type', { value: opts.type, configurable: true, enumerable: true, writable: true }); } catch {}
+            try { Object.defineProperty(f, 'type', { value: opts.type, configurable: true, enumerable: false, writable: true }); } catch {}
           } else if (typeof f.type === 'string' && f.type.includes('; charset=')) {
             const normalized = f.type.replace('; charset=', ';charset=');
-            try { Object.defineProperty(f, 'type', { value: normalized, configurable: true, enumerable: true, writable: true }); } catch {}
+            try { Object.defineProperty(f, 'type', { value: normalized, configurable: true, enumerable: false, writable: true }); } catch {}
           }
           if (typeof f.slice !== 'function') {
-            f.slice = function slice(start = 0, end = undefined, type = '') {
-              return makeSlicedBlob(f, start, end, type);
-            };
+            try {
+              Object.defineProperty(f, 'slice', {
+                value: function slice(start = 0, end = undefined, type = '') {
+                  return makeSlicedBlob(f, start, end, type);
+                },
+                configurable: true, enumerable: false, writable: true,
+              });
+            } catch {}
           }
           if (typeof f.stream !== 'function') {
-            f.stream = function streamFn() {
-              return new globalThis.ReadableStream({
-                async start(c) {
-                  const b = await f.bytes();
-                  if (b.byteLength > 0) c.enqueue(b);
-                  c.close();
+            try {
+              Object.defineProperty(f, 'stream', {
+                value: function streamFn() {
+                  return new globalThis.ReadableStream({
+                    async start(c) {
+                      const b = await f.bytes();
+                      if (b.byteLength > 0) c.enqueue(b);
+                      c.close();
+                    },
+                  });
                 },
+                configurable: true, enumerable: false, writable: true,
               });
-            };
+            } catch {}
           }
           if (typeof f.stat !== 'function' && builtins.fs) {
-            f.stat = async () => builtins.fs.statSync(normalizedPath);
+            try {
+              Object.defineProperty(f, 'stat', {
+                value: async () => builtins.fs.statSync(normalizedPath),
+                configurable: true, enumerable: false, writable: true,
+              });
+            } catch {}
           }
           if (typeof f.unlink !== 'function' && builtins.fs) {
-            f.unlink = async () => builtins.fs.unlinkSync(normalizedPath);
-            f.delete = f.unlink;
+            const unlinkFn = async () => builtins.fs.unlinkSync(normalizedPath);
+            try {
+              Object.defineProperty(f, 'unlink', { value: unlinkFn, configurable: true, enumerable: false, writable: true });
+              Object.defineProperty(f, 'delete', { value: unlinkFn, configurable: true, enumerable: false, writable: true });
+            } catch {}
           }
         }
         return f;
@@ -16188,11 +16206,36 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.signal" property must be an instance of AbortSignal.', TypeError);
       }
       const ah = globalThis.__home_async_hooks_internal;
+      const hooksActive = Boolean(ah && typeof ah.enabledHooksExist === 'function' && ah.enabledHooksExist());
+      let hookAsyncId = 0;
+      let hookTriggerId = 0;
       const regFrame = ah && typeof ah.captureFrame === 'function' ? ah.captureFrame() : null;
       const hasActiveAls = Boolean(regFrame && (regFrame instanceof Map ? regFrame.size > 0 : false));
+      if (hooksActive) {
+        hookAsyncId = ah.allocId();
+        hookTriggerId = ah.executionAsyncId();
+        ah.emitInit(hookAsyncId, 'STREAM_END_OF_STREAM', hookTriggerId, s);
+      }
       let cancelled = false;
+      let hookDestroyed = false;
       const invokeCb = (err) => {
-        if (cancelled) return;
+        if (cancelled) {
+          if (hooksActive && !hookDestroyed) {
+            hookDestroyed = true;
+            try { ah.emitDestroy(hookAsyncId); } catch {}
+          }
+          return;
+        }
+        if (hooksActive) {
+          hookDestroyed = true;
+          const cbArgs = err !== undefined ? [err] : [];
+          try {
+            ah.runWithScope(hookAsyncId, hookTriggerId, s, regFrame, cb, undefined, cbArgs);
+          } finally {
+            ah.emitDestroy(hookAsyncId);
+          }
+          return;
+        }
         if (hasActiveAls && ah && typeof ah.swapFrame === 'function') {
           const prev = ah.swapFrame(regFrame);
           try {
@@ -29668,6 +29711,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (addr.port) return addr.port;
           return null;
         };
+        const cleanupPortMetaFile = () => {
+          if (this._tlsPortMetaFile) {
+            const mf = this._tlsPortMetaFile;
+            this._tlsPortMetaFile = null;
+            try {
+              const fsM = builtins.fs || builtins['node:fs'];
+              if (fsM && typeof fsM.unlinkSync === 'function') fsM.unlinkSync(mf);
+            } catch {}
+          }
+          if (this._tlsPortExitCleanup && globalThis.process && typeof globalThis.process.removeListener === 'function') {
+            globalThis.process.removeListener('exit', this._tlsPortExitCleanup);
+            this._tlsPortExitCleanup = null;
+          }
+        };
         const registerPort = () => {
           const key = getRegKey();
           if (key !== null) {
@@ -29682,6 +29739,23 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               serverOpts: this._tlsOptions,
               server: this,
             });
+            if (typeof key === 'number' && key > 0 && this.secureContext && Array.isArray(this.secureContext.cert) && this.secureContext.cert.length > 0) {
+              try {
+                const fsM = builtins.fs || builtins['node:fs'];
+                const osM = builtins.os || builtins['node:os'];
+                const pathM = builtins.path || builtins['node:path'];
+                if (fsM && osM && pathM && typeof fsM.writeFileSync === 'function' && typeof osM.tmpdir === 'function') {
+                  const mf = pathM.join(osM.tmpdir(), `home-tls-port-${key}.json`);
+                  const certStrs = this.secureContext.cert.map((c) => (Buffer.isBuffer(c) ? c.toString('utf8') : String(c)));
+                  fsM.writeFileSync(mf, JSON.stringify({ pid: globalThis.process ? globalThis.process.pid : 0, cert: certStrs }), 'utf8');
+                  this._tlsPortMetaFile = mf;
+                  if (!this._tlsPortExitCleanup && globalThis.process && typeof globalThis.process.once === 'function') {
+                    this._tlsPortExitCleanup = cleanupPortMetaFile;
+                    globalThis.process.once('exit', cleanupPortMetaFile);
+                  }
+                }
+              } catch {}
+            }
           }
         };
         this._registerTlsPort = registerPort;
@@ -29689,6 +29763,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.on('close', () => {
           const key = this._tlsRegKey !== undefined ? this._tlsRegKey : getRegKey();
           if (key !== null) tlsServerRegistry.delete(key);
+          cleanupPortMetaFile();
         });
         this[Symbol.for('nodejs.rejection')] = (err, event, ...args) => {
           if (event === 'secureConnection' && args[0] && typeof args[0].destroy === 'function') {
@@ -29747,7 +29822,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               if (!rawSock.destroyed) rawSock.destroy();
               if (clientMeta && clientMeta._clientSock && !clientMeta._clientSock.destroyed) {
                 const cliSock = clientMeta._clientSock;
-                queueMicrotask(() => { if (!cliSock.destroyed) cliSock.destroy(rejectErr); });
+                queueMicrotask(() => { if (!cliSock.destroyed) cliSock.destroy(); });
               }
               return;
             }
@@ -30122,6 +30197,25 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       let peerCert = null;
 
       let effectiveServerCtx = peerMeta ? peerMeta.secureContext : null;
+      if (!effectiveServerCtx && isLocal && !isPlainLocalHttp && port > 0) {
+        try {
+          const fsM = builtins.fs || builtins['node:fs'];
+          const osM = builtins.os || builtins['node:os'];
+          const pathM = builtins.path || builtins['node:path'];
+          if (fsM && osM && pathM && typeof fsM.readFileSync === 'function' && typeof osM.tmpdir === 'function') {
+            const mf = pathM.join(osM.tmpdir(), `home-tls-port-${port}.json`);
+            const rawMeta = fsM.readFileSync(mf, 'utf8');
+            const parsedMeta = JSON.parse(rawMeta);
+            let alive = true;
+            if (parsedMeta && parsedMeta.pid && globalThis.process && typeof globalThis.process.kill === 'function') {
+              try { globalThis.process.kill(parsedMeta.pid, 0); } catch { alive = false; }
+            }
+            if (alive && parsedMeta && Array.isArray(parsedMeta.cert) && parsedMeta.cert.length > 0) {
+              effectiveServerCtx = { cert: parsedMeta.cert };
+            }
+          }
+        } catch {}
+      }
       if (peerMeta && peerMeta.server && Array.isArray(peerMeta.server._sniContexts) && opts.servername) {
         const sniList = peerMeta.server._sniContexts;
         for (let i = sniList.length - 1; i >= 0; i--) {
@@ -30143,9 +30237,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const rejectUnauth = opts.rejectUnauthorized !== undefined
           ? Boolean(opts.rejectUnauthorized)
           : (globalThis.process && globalThis.process.env && globalThis.process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0' ? false : true);
+        ensureExtraCACertsLoaded();
         const effectiveClientCas = opts.ca !== undefined
           ? sc.ca
-          : (sc.ca && sc.ca.length > 0 ? sc.ca : (defaultCACerts !== null ? defaultCACerts : sc.ca));
+          : (sc.ca && sc.ca.length > 0 ? sc.ca : (defaultCACerts !== null ? defaultCACerts : defaultWithExtraFrozen));
         const trusted = certTrustedByCas(selectedPeerCerts, effectiveClientCas);
         if (!trusted) {
           authOk = false;
@@ -31053,10 +31148,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           defaultWithExtraFrozen = Object.freeze(rootCertsFrozen.concat(extraList));
         }
       } catch (err) {
-        const reason = (err && err.code === 'ENOENT')
+        const isNotFound = Boolean(err && err.code === 'ENOENT');
+        const reason = isNotFound
           ? 'No such file or directory'
           : (err && err.message ? err.message : String(err));
-        const msg = `Warning: Ignoring extra certs from \`${extraPath}\`, load failed: ${reason}\n`;
+        const msg = isNotFound
+          ? `Warning: Ignoring extra certs from \`${extraPath}\`, load failed: ${reason}\n`
+          : `Warning: ignoring extra certs from \`${extraPath}\`, load failed: ${reason}\n`;
         if (globalThis.process && globalThis.process.stderr && typeof globalThis.process.stderr.write === 'function') {
           globalThis.process.stderr.write(msg);
         }
@@ -31122,7 +31220,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       },
       CLIENT_RENEG_LIMIT: 3,
       CLIENT_RENEG_WINDOW: 600,
-      DEFAULT_CIPHERS: 'TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-GCM-SHA384',
+      DEFAULT_CIPHERS: 'TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES128-SHA256:ECDHE-RSA-AES256-SHA384:HIGH:!aNULL:!eNULL:!EXPORT:!DES:!RC4:!MD5:!PSK:!SRP:!CAMELLIA',
       DEFAULT_ECDH_CURVE: 'auto',
       DEFAULT_MIN_VERSION: defaultTlsMinVersion,
       DEFAULT_MAX_VERSION: defaultTlsMaxVersion,
@@ -31365,7 +31463,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               }
               hsParts.push(hsMsg(0x0e, Buffer.alloc(0)));
               const recs = Buffer.concat(hsParts.map((m) => tlsRec(0x16, m)));
+              if (srv._idleSockets) srv._idleSockets.delete(sock);
               sock.on('data', () => {});
+              sock.on('end', () => { try { sock.end(); } catch {} });
               try { sock.write(recs); } catch {}
               return;
             }

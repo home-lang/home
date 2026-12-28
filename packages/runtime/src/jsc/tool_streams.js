@@ -764,10 +764,14 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
           state.length += rem.length;
         }
       }
-      const shouldEmitSyncReadable = isTestMode && !state.inRead && state.length > 0 && (state.needReadable || (!state.sync && state.notified && !state.flowing)) && this.listenerCount('readable') > 0;
+      const shouldEmitSyncReadable = isTestMode && !state.inRead && state.length > 0 && (
+        ((state.needReadable || (!state.sync && state.notified && !state.flowing)) && this.listenerCount('readable') > 0)
+        || ((this instanceof Transform) && !state.flowing)
+      );
       state.eof = true;
       state.needReadable = false;
       if (shouldEmitSyncReadable) {
+        state.notified = false;
         if (!state.flowing) state.emittedReadable = true;
         this.emit('readable');
       } else {
@@ -1084,6 +1088,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       return;
     state.notified = true;
     tick(function() {
+      if (!state.notified) return;
       state.notified = false;
       if (!life(stream).destroyed && (!isTestMode || (!state.flowing && (rqLen(state) > 0 || state.eof)))) {
         if (isTestMode && stream.listenerCount('readable') > 0) state.emittedReadable = true;
@@ -1285,7 +1290,6 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         stream.destroy(failure);
         return;
       }
-      if (isTestMode) emitPrefinish();
       if (isTestMode && stream instanceof Transform) {
         const tState = transforms.get(stream);
         if (tState && !tState.flushed) {
@@ -1307,10 +1311,12 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
                 if (output !== undefined && output !== null) stream.push(output);
                 if (!inFlushCall || !inFinalCall) {
                   stream.push(null);
+                  emitPrefinish();
                   completeFinish();
                 } else {
-                  tick(completeFinish);
                   stream.push(null);
+                  emitPrefinish();
+                  tick(completeFinish);
                 }
               });
             } catch (thrown) {
@@ -1321,14 +1327,17 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
           }
           if (!inFinalCall) {
             stream.push(null);
+            emitPrefinish();
             completeFinish();
           } else {
-            tick(completeFinish);
             stream.push(null);
+            emitPrefinish();
+            tick(completeFinish);
           }
           return;
         }
       }
+      if (isTestMode) emitPrefinish();
       if (isTestMode && !inFinalCall) {
         completeFinish();
       } else {
