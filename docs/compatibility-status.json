@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-28 21:42 UTC",
-  "git_sha": "0fe3e3c4e",
+  "generated_at": "2026-12-28 22:16 UTC",
+  "git_sha": "4ba1b3490",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1265,12 +1265,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 169,
+      "passed": 173,
       "skipped": 16,
-      "failed": 80,
-      "pass_rate_pct": 67.87,
-      "coverage_pct": 63.77,
-      "elapsed_sec": 102.3,
+      "failed": 76,
+      "pass_rate_pct": 69.48,
+      "coverage_pct": 65.28,
+      "elapsed_sec": 87.6,
       "categories": {
         "(root)": {
           "passed": 15,
@@ -1425,12 +1425,12 @@
           "coverage_pct": 100.0
         },
         "process": {
-          "passed": 8,
+          "passed": 11,
           "skipped": 1,
-          "failed": 8,
+          "failed": 5,
           "total": 17,
-          "pass_rate_pct": 50.0,
-          "coverage_pct": 47.1
+          "pass_rate_pct": 68.8,
+          "coverage_pct": 64.7
         },
         "promise": {
           "passed": 0,
@@ -1489,12 +1489,12 @@
           "coverage_pct": 100.0
         },
         "tls": {
-          "passed": 14,
+          "passed": 15,
           "skipped": 3,
-          "failed": 5,
+          "failed": 4,
           "total": 22,
-          "pass_rate_pct": 73.7,
-          "coverage_pct": 63.6
+          "pass_rate_pct": 78.9,
+          "coverage_pct": 68.2
         },
         "url": {
           "passed": 9,
@@ -1556,7 +1556,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 26
+          "count": 22
         },
         {
           "error": "Error: Failed to spawn process: null",
@@ -1575,7 +1575,7 @@
           "count": 2
         },
         {
-          "error": "Error: Expected 57.125 < 40",
+          "error": "Error: Expected 57.25 < 40",
           "count": 1
         },
         {
@@ -1583,11 +1583,11 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 62187110 >= 63392972",
+          "error": "Error: Expected 61903667 >= 63057100",
           "count": 1
         },
         {
-          "error": "Error: Expected { address: '2a00:<line>:c0f::65', family: 6 } to equal { address: '2a00:<line>:c0f::64', family: 6 }",
+          "error": "Error: Expected { address: '2a00:<line>:c0f::64', family: 6 } to equal { address: '2a00:<line>:c0f::71', family: 6 }",
           "count": 1
         },
         {
@@ -1627,11 +1627,11 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 'FAIL: could not find internal handle\\n' to be ''",
+          "error": "Uncaught uncaughtException: RangeError: Invalid string length",
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: RangeError: Invalid string length",
+          "error": "Error: Expected 'FAIL: could not find internal handle\\n' to be ''",
           "count": 1
         }
       ],
@@ -1646,7 +1646,7 @@
       "failed": 45,
       "pass_rate_pct": 98.35,
       "coverage_pct": 95.0,
-      "elapsed_sec": 386.8,
+      "elapsed_sec": 311.7,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -1777,12 +1777,12 @@
           "coverage_pct": 100.0
         },
         "cluster": {
-          "passed": 52,
+          "passed": 53,
           "skipped": 0,
-          "failed": 2,
+          "failed": 1,
           "total": 54,
-          "pass_rate_pct": 96.3,
-          "coverage_pct": 96.3
+          "pass_rate_pct": 98.1,
+          "coverage_pct": 98.1
         },
         "common": {
           "passed": 2,
@@ -2489,12 +2489,12 @@
           "coverage_pct": 96.4
         },
         "tls": {
-          "passed": 136,
+          "passed": 135,
           "skipped": 13,
-          "failed": 2,
+          "failed": 3,
           "total": 151,
-          "pass_rate_pct": 98.6,
-          "coverage_pct": 90.1
+          "pass_rate_pct": 97.8,
+          "coverage_pct": 89.4
         },
         "tty": {
           "passed": 3,
@@ -2620,11 +2620,11 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 16
+          "count": 15
         },
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
-          "count": 12
+          "count": 13
         },
         {
           "error": "AssertionError: Expected values to be strictly deep-equal:",
@@ -2675,7 +2675,7 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: RangeError: evaluation step budget exceeded",
+          "error": "AssertionError: function should not have been called at /root/home-compat/packages/runtime/test/test/js/node/test/parall",
           "count": 1
         },
         {
@@ -2702,7 +2702,7 @@
       "failed": 2,
       "pass_rate_pct": 94.74,
       "coverage_pct": 72.0,
-      "elapsed_sec": 42.4,
+      "elapsed_sec": 37.2,
       "categories": {
         "buffer": {
           "passed": 0,
