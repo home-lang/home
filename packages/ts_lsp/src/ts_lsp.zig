@@ -2023,6 +2023,29 @@ pub const Service = struct {
         if (c.hir.kindOf(c.root) != .block_stmt) return out.toOwnedSlice(gpa);
         const stmts = hir_mod.blockStmts(&c.hir, c.root);
 
+        var line_index = try LineIndex.init(gpa, f.source);
+        defer line_index.deinit(gpa);
+
+        const LensTarget = struct {
+            decl_span: hir_mod.Span,
+            name_str: []const u8,
+            target_sym_addr: usize,
+            is_file_local: bool,
+            total_refs: usize = 0,
+        };
+        var targets: std.ArrayListUnmanaged(LensTarget) = .empty;
+        defer targets.deinit(gpa);
+
+        const ScopePtr = *const @TypeOf(c.module.root.*);
+        var origin_scope_by_node: std.AutoHashMapUnmanaged(hir_mod.NodeId, ScopePtr) = .empty;
+        defer origin_scope_by_node.deinit(gpa);
+        for (c.module.scopes.items) |s| {
+            if (s == c.module.root or s.introducing_node == hir_mod.none_node_id) continue;
+            const entry = try origin_scope_by_node.getOrPut(gpa, s.introducing_node);
+            if (!entry.found_existing) entry.value_ptr.* = s;
+        }
+
+        var any_non_local = false;
         for (stmts) |s_in| {
             // Unwrap `export <decl>` so we can see the inner fn/class.
             var s = s_in;
@@ -2046,41 +2069,124 @@ pub const Service = struct {
             };
             if (c.hir.kindOf(name_node) != .identifier) continue;
 
-            // Use the declaration's own span for the lens (editor
-            // anchors at start_line). Use the name node's start as
-            // the cursor seed for findReferences.
-            const decl_span = c.hir.spanOf(s_in);
-            const name_span = c.hir.spanOf(name_node);
-            const byte_pos: u32 = name_span.start;
+            const name_id = hir_mod.identifierOf(&c.hir, name_node).name;
+            const name_str = c.interner.get(name_id);
+            const origin_scope = enclosingScopeOfIndexed(&origin_scope_by_node, c.module.root, &c.hir, name_node);
+            const origin_root_addr: usize = if (c.module.root.lookup(name_id)) |sym| @intFromPtr(sym) else 0;
+            const target_sym_addr: usize = blk: {
+                if (origin_scope.lookup(name_id)) |sym| break :blk @intFromPtr(sym);
+                if (origin_root_addr != 0) break :blk origin_root_addr;
+                break :blk 0;
+            };
+            const is_file_local = target_sym_addr != 0 and target_sym_addr != origin_root_addr;
+            if (!is_file_local) any_non_local = true;
 
-            const refs = try self.findReferences(gpa, file_path, byte_pos);
-            defer gpa.free(refs);
-
-            // Exclude the declaration's own name occurrence: it is
-            // always returned by findReferences (the cursor sits on
-            // the binding identifier), so subtract one when present.
-            // Guard against the (unexpected) zero case.
-            const total: usize = refs.len;
-            const count: usize = if (total > 0) total - 1 else 0;
-
-            const title = if (count == 1)
-                try std.fmt.allocPrint(gpa, "1 reference", .{})
-            else
-                try std.fmt.allocPrint(gpa, "{d} references", .{count});
-
-            const sp = ts_diagnostics.positionToLineCol(f.source, decl_span.start);
-            const ep = ts_diagnostics.positionToLineCol(f.source, decl_span.end);
-            try out.append(gpa, .{
-                .span = .{
-                    .file = f.path,
-                    .start_line = sp.line,
-                    .start_col = sp.col,
-                    .end_line = ep.line,
-                    .end_col = ep.col,
-                },
-                .title = title,
-                .command = "editor.action.showReferences",
+            try targets.append(gpa, .{
+                .decl_span = c.hir.spanOf(s_in),
+                .name_str = name_str,
+                .target_sym_addr = target_sym_addr,
+                .is_file_local = is_file_local,
             });
+        }
+
+        // Single pass across all program files to count references for all
+        // top-level targets simultaneously (O(M + F * (S + N)) instead of
+        // O(M * F * N * S)).
+        if (targets.items.len > 0) {
+            var name_to_first: std.StringHashMapUnmanaged(usize) = .empty;
+            defer name_to_first.deinit(gpa);
+            var next_same_name = try gpa.alloc(?usize, targets.items.len);
+            defer gpa.free(next_same_name);
+            @memset(next_same_name, null);
+            for (targets.items, 0..) |t, ti| {
+                const entry = try name_to_first.getOrPut(gpa, t.name_str);
+                if (entry.found_existing) {
+                    next_same_name[ti] = entry.value_ptr.*;
+                }
+                entry.value_ptr.* = ti;
+            }
+
+            var file_scope_by_node: std.AutoHashMapUnmanaged(hir_mod.NodeId, ScopePtr) = .empty;
+            defer file_scope_by_node.deinit(gpa);
+            var local_name_map: std.AutoHashMapUnmanaged(hir_mod.StringId, usize) = .empty;
+            defer local_name_map.deinit(gpa);
+
+            for (self.program.files.items) |pf| {
+                const is_origin = (pf.id == file_id);
+                if (!is_origin and !any_non_local) continue;
+                const pc = pf.compilation orelse continue;
+
+                local_name_map.clearRetainingCapacity();
+                var name_it = name_to_first.iterator();
+                while (name_it.next()) |entry| {
+                    if (pc.interner.lookup(entry.key_ptr.*)) |local_id| {
+                        try local_name_map.put(gpa, local_id, entry.value_ptr.*);
+                    }
+                }
+                if (local_name_map.count() == 0) continue;
+
+                const scope_map: *const std.AutoHashMapUnmanaged(hir_mod.NodeId, ScopePtr) = if (is_origin)
+                    &origin_scope_by_node
+                else blk: {
+                    file_scope_by_node.clearRetainingCapacity();
+                    for (pc.module.scopes.items) |s| {
+                        if (s == pc.module.root or s.introducing_node == hir_mod.none_node_id) continue;
+                        const se = try file_scope_by_node.getOrPut(gpa, s.introducing_node);
+                        if (!se.found_existing) se.value_ptr.* = s;
+                    }
+                    break :blk &file_scope_by_node;
+                };
+
+                var node_i: hir_mod.NodeId = 0;
+                const node_count = pc.hir.nodeCount();
+                while (node_i < node_count) : (node_i += 1) {
+                    if (pc.hir.kindOf(node_i) != .identifier) continue;
+                    const id = hir_mod.identifierOf(&pc.hir, node_i);
+                    const head_idx = local_name_map.get(id.name) orelse continue;
+
+                    const cand_scope = enclosingScopeOfIndexed(scope_map, pc.module.root, &pc.hir, node_i);
+                    const cand_addr: usize = if (cand_scope.lookup(id.name)) |s| @intFromPtr(s) else 0;
+                    const file_root_addr: usize = if (!is_origin)
+                        (if (pc.module.root.lookup(id.name)) |s| @intFromPtr(s) else 0)
+                    else
+                        0;
+
+                    var cur_t: ?usize = head_idx;
+                    while (cur_t) |ti| : (cur_t = next_same_name[ti]) {
+                        const target = &targets.items[ti];
+                        if (is_origin) {
+                            if (target.target_sym_addr != 0 and cand_addr != target.target_sym_addr) continue;
+                        } else {
+                            if (target.is_file_local) continue;
+                            if (cand_addr != 0 and cand_addr != file_root_addr) continue;
+                        }
+                        target.total_refs += 1;
+                    }
+                }
+            }
+
+            for (targets.items) |target| {
+                const count: usize = if (target.total_refs > 0) target.total_refs - 1 else 0;
+                const title = if (count == 1)
+                    try std.fmt.allocPrint(gpa, "1 reference", .{})
+                else
+                    try std.fmt.allocPrint(gpa, "{d} references", .{count});
+                errdefer gpa.free(title);
+
+                const sp = line_index.positionToLineCol(f.source, target.decl_span.start);
+                const ep = line_index.positionToLineCol(f.source, target.decl_span.end);
+                try out.append(gpa, .{
+                    .span = .{
+                        .file = f.path,
+                        .start_line = sp.line,
+                        .start_col = sp.col,
+                        .end_line = ep.line,
+                        .end_col = ep.col,
+                    },
+                    .title = title,
+                    .command = "editor.action.showReferences",
+                });
+            }
         }
 
         // Second pass: emit "Run test" lenses for top-level calls to
@@ -2103,9 +2209,10 @@ pub const Service = struct {
             if (!is_runner) continue;
 
             const call_span = c.hir.spanOf(s_in);
-            const sp = ts_diagnostics.positionToLineCol(f.source, call_span.start);
-            const ep = ts_diagnostics.positionToLineCol(f.source, call_span.end);
+            const sp = line_index.positionToLineCol(f.source, call_span.start);
+            const ep = line_index.positionToLineCol(f.source, call_span.end);
             const title = try gpa.dupe(u8, "Run test");
+            errdefer gpa.free(title);
             try out.append(gpa, .{
                 .span = .{
                     .file = f.path,
@@ -2278,7 +2385,14 @@ pub const Service = struct {
     ///     the file. One quick-fix per matching file.
     pub fn codeActions(self: *Service, gpa: std.mem.Allocator, file_path: []const u8) ![]CodeAction {
         var actions: std.ArrayListUnmanaged(CodeAction) = .empty;
-        errdefer actions.deinit(gpa);
+        errdefer {
+            for (actions.items) |a| {
+                if (a.kind == .quick_fix) gpa.free(a.title);
+                for (a.edits) |e| gpa.free(e.new_text);
+                gpa.free(a.edits);
+            }
+            actions.deinit(gpa);
+        }
         const file_id = self.program.lookupPath(file_path) orelse return actions.toOwnedSlice(gpa);
         const f = self.program.fileById(file_id);
         const c = f.compilation orelse return actions.toOwnedSlice(gpa);
@@ -2287,15 +2401,15 @@ pub const Service = struct {
         const stmts = hir_mod.blockStmts(&c.hir, c.root);
 
         // ---- Organize Imports ---------------------------------------------
+        // Partition top-level imports into contiguous runs with no intervening
+        // statements or comments so interleaved code and comments are never
+        // deleted when sorting imports.
         organize_imports: {
-            var imports: std.ArrayListUnmanaged(hir_mod.NodeId) = .empty;
-            defer imports.deinit(gpa);
-            for (stmts) |s| {
-                if (c.hir.kindOf(s) == .import_decl) try imports.append(gpa, s);
+            var group_edits: std.ArrayListUnmanaged(TextEdit) = .empty;
+            errdefer {
+                for (group_edits.items) |e| gpa.free(e.new_text);
+                group_edits.deinit(gpa);
             }
-            if (imports.items.len < 2) break :organize_imports;
-            const sorted = try gpa.dupe(hir_mod.NodeId, imports.items);
-            defer gpa.free(sorted);
             const Ctx = struct {
                 hir: *const hir_mod.Hir,
                 sint: *const string_interner.Interner,
@@ -2307,36 +2421,80 @@ pub const Service = struct {
                     return std.mem.lessThan(u8, sa, sb);
                 }
             };
-            std.mem.sort(hir_mod.NodeId, sorted, Ctx{ .hir = &c.hir, .sint = &c.interner }, Ctx.lessThan);
-            var differs = false;
-            for (imports.items, 0..) |orig, i| {
-                if (orig != sorted[i]) {
-                    differs = true;
-                    break;
+            var group: std.ArrayListUnmanaged(hir_mod.NodeId) = .empty;
+            defer group.deinit(gpa);
+
+            var si: usize = 0;
+            while (si <= stmts.len) : (si += 1) {
+                const is_imp = si < stmts.len and c.hir.kindOf(stmts[si]) == .import_decl;
+                var continues_group = false;
+                if (is_imp and group.items.len > 0) {
+                    const prev_span = c.hir.spanOf(group.items[group.items.len - 1]);
+                    const next_span = c.hir.spanOf(stmts[si]);
+                    if (prev_span.end <= next_span.start and next_span.start <= f.source.len) {
+                        var only_ws = true;
+                        for (f.source[prev_span.end..next_span.start]) |ch| {
+                            if (ch != ' ' and ch != '\t' and ch != '\r' and ch != '\n') {
+                                only_ws = false;
+                                break;
+                            }
+                        }
+                        continues_group = only_ws;
+                    }
                 }
+                if (is_imp and (group.items.len == 0 or continues_group)) {
+                    try group.append(gpa, stmts[si]);
+                    continue;
+                }
+                // Flush the completed contiguous group.
+                if (group.items.len >= 2) {
+                    const sorted = try gpa.dupe(hir_mod.NodeId, group.items);
+                    defer gpa.free(sorted);
+                    std.mem.sort(hir_mod.NodeId, sorted, Ctx{ .hir = &c.hir, .sint = &c.interner }, Ctx.lessThan);
+                    var differs = false;
+                    for (group.items, 0..) |orig, idx| {
+                        if (orig != sorted[idx]) {
+                            differs = true;
+                            break;
+                        }
+                    }
+                    if (differs) {
+                        var buf: std.ArrayListUnmanaged(u8) = .empty;
+                        defer buf.deinit(gpa);
+                        for (sorted, 0..) |id, idx| {
+                            if (idx > 0) try buf.append(gpa, '\n');
+                            const span = c.hir.spanOf(id);
+                            try buf.appendSlice(gpa, f.source[span.start..span.end]);
+                        }
+                        const new_text = try buf.toOwnedSlice(gpa);
+                        errdefer gpa.free(new_text);
+                        const first_span = c.hir.spanOf(group.items[0]);
+                        const last_span = c.hir.spanOf(group.items[group.items.len - 1]);
+                        const start_pos = ts_diagnostics.positionToLineCol(f.source, first_span.start);
+                        const end_pos = ts_diagnostics.positionToLineCol(f.source, last_span.end);
+                        try group_edits.append(gpa, .{
+                            .file = f.path,
+                            .start_line = if (start_pos.line > 0) start_pos.line - 1 else 0,
+                            .start_col = if (start_pos.col > 0) start_pos.col - 1 else 0,
+                            .end_line = if (end_pos.line > 0) end_pos.line - 1 else 0,
+                            .end_col = if (end_pos.col > 0) end_pos.col - 1 else 0,
+                            .new_text = new_text,
+                        });
+                    }
+                }
+                group.clearRetainingCapacity();
+                if (is_imp) try group.append(gpa, stmts[si]);
             }
-            if (!differs) break :organize_imports;
-            var buf: std.ArrayListUnmanaged(u8) = .empty;
-            defer buf.deinit(gpa);
-            for (sorted, 0..) |id, i| {
-                if (i > 0) try buf.append(gpa, '\n');
-                const span = c.hir.spanOf(id);
-                try buf.appendSlice(gpa, f.source[span.start..span.end]);
+
+            if (group_edits.items.len == 0) {
+                group_edits.deinit(gpa);
+                break :organize_imports;
             }
-            const new_text = try buf.toOwnedSlice(gpa);
-            const first_span = c.hir.spanOf(imports.items[0]);
-            const last_span = c.hir.spanOf(imports.items[imports.items.len - 1]);
-            const start_pos = ts_diagnostics.positionToLineCol(f.source, first_span.start);
-            const end_pos = ts_diagnostics.positionToLineCol(f.source, last_span.end);
-            var edits = try gpa.alloc(TextEdit, 1);
-            edits[0] = .{
-                .file = f.path,
-                .start_line = if (start_pos.line > 0) start_pos.line - 1 else 0,
-                .start_col = if (start_pos.col > 0) start_pos.col - 1 else 0,
-                .end_line = if (end_pos.line > 0) end_pos.line - 1 else 0,
-                .end_col = if (end_pos.col > 0) end_pos.col - 1 else 0,
-                .new_text = new_text,
-            };
+            const edits = try group_edits.toOwnedSlice(gpa);
+            errdefer {
+                for (edits) |e| gpa.free(e.new_text);
+                gpa.free(edits);
+            }
             try actions.append(gpa, .{
                 .title = "Organize Imports",
                 .kind = .organize_imports,
@@ -2366,7 +2524,9 @@ pub const Service = struct {
                     const title = try std.fmt.allocPrint(gpa, "Remove 'type' from import declaration from \"{s}\"", .{module_name});
                     errdefer gpa.free(title);
                     var edits = try gpa.alloc(TextEdit, 1);
+                    errdefer gpa.free(edits);
                     edits[0] = try textEditForByteRange(gpa, f.path, f.source, range.start, range.end, "");
+                    errdefer gpa.free(edits[0].new_text);
                     try actions.append(gpa, .{
                         .title = title,
                         .kind = .quick_fix,
@@ -2396,7 +2556,9 @@ pub const Service = struct {
                     const title = try std.fmt.allocPrint(gpa, "Remove 'type' from import of '{s}' from \"{s}\"", .{ local_name, module_name });
                     errdefer gpa.free(title);
                     var edits = try gpa.alloc(TextEdit, 1);
+                    errdefer gpa.free(edits);
                     edits[0] = try textEditForByteRange(gpa, f.path, f.source, range.start, range.end, "");
+                    errdefer gpa.free(edits[0].new_text);
                     try actions.append(gpa, .{
                         .title = title,
                         .kind = .quick_fix,
@@ -3826,6 +3988,7 @@ pub const Service = struct {
             const new_text = try gpa.dupe(u8, "_");
             errdefer gpa.free(new_text);
             var edits = try gpa.alloc(TextEdit, 1);
+            errdefer gpa.free(edits);
             edits[0] = .{
                 .file = f.path,
                 .start_line = ln,
@@ -3907,6 +4070,7 @@ pub const Service = struct {
             // Zero-width edit at column 0 of the offending line.
             const ln: u32 = if (target_line > 0) target_line - 1 else 0;
             var edits = try gpa.alloc(TextEdit, 1);
+            errdefer gpa.free(edits);
             edits[0] = .{
                 .file = f.path,
                 .start_line = ln,
@@ -4934,19 +5098,25 @@ pub const Service = struct {
     pub fn diagnosticsStructured(self: *Service, gpa: std.mem.Allocator, file_path: []const u8) ![]LspDiagnostic {
         var out: std.ArrayListUnmanaged(LspDiagnostic) = .empty;
         errdefer {
-            for (out.items) |d| gpa.free(d.message);
+            for (out.items) |d| {
+                gpa.free(d.message);
+                for (d.related) |r| gpa.free(r.message);
+                if (d.related.len > 0) gpa.free(d.related);
+            }
             out.deinit(gpa);
         }
         const file_id = self.program.lookupPath(file_path) orelse return out.toOwnedSlice(gpa);
         const f = self.program.fileById(file_id);
         const c = f.compilation orelse return out.toOwnedSlice(gpa);
+        var line_index = try LineIndex.init(gpa, f.source);
+        defer line_index.deinit(gpa);
         for (c.diagnostics.items) |d| {
-            const start_pos = ts_diagnostics.positionToLineCol(f.source, d.pos);
+            const start_pos = line_index.positionToLineCol(f.source, d.pos);
             const end_byte: u32 = if (d.span_len > 0)
                 @min(@as(u32, @intCast(f.source.len)), d.pos +| d.span_len)
             else
                 diagnosticEndByte(f.source, d.pos);
-            const end_pos = ts_diagnostics.positionToLineCol(f.source, end_byte);
+            const end_pos = line_index.positionToLineCol(f.source, end_byte);
             const code: u32 = if (d.code != 0) d.code else 2300 + @as(u32, @backingInt(d.phase));
             const message = try gpa.dupe(u8, d.message);
             errdefer gpa.free(message);
@@ -4963,6 +5133,10 @@ pub const Service = struct {
                 .HM => .HM,
             };
             var related_slice: []const LspDiagnostic.RelatedLocation = &.{};
+            errdefer if (related_slice.len > 0) {
+                for (related_slice) |r| gpa.free(r.message);
+                gpa.free(related_slice);
+            };
             if (d.related.len > 0) {
                 var rel_list: std.ArrayListUnmanaged(LspDiagnostic.RelatedLocation) = .empty;
                 errdefer {
@@ -4970,26 +5144,42 @@ pub const Service = struct {
                     rel_list.deinit(gpa);
                 }
                 for (d.related) |rel| {
-                    const rel_source = if (rel.file) |rf|
-                        (if (self.program.lookupPath(rf)) |rfid| self.program.fileById(rfid).source else f.source)
+                    const same_file = rel.file == null or std.mem.eql(u8, rel.file.?, f.path);
+                    const rel_source = if (!same_file)
+                        (if (self.program.lookupPath(rel.file.?)) |rfid| self.program.fileById(rfid).source else f.source)
                     else
                         f.source;
                     const rel_file = rel.file orelse f.path;
-                    const r_start = ts_diagnostics.positionToLineCol(rel_source, rel.pos);
+                    const LineColPair = struct { line: u32, col: u32 };
+                    const r_start_line_col: LineColPair = if (rel_source.ptr == f.source.ptr and rel_source.len == f.source.len) blk: {
+                        const p = line_index.positionToLineCol(f.source, rel.pos);
+                        break :blk .{ .line = p.line, .col = p.col };
+                    } else blk: {
+                        const p = ts_diagnostics.positionToLineCol(rel_source, rel.pos);
+                        break :blk .{ .line = p.line, .col = p.col };
+                    };
                     const r_end_byte: u32 = if (rel.span_len > 0)
                         @min(@as(u32, @intCast(rel_source.len)), rel.pos +| rel.span_len)
                     else
                         diagnosticEndByte(rel_source, rel.pos);
-                    const r_end = ts_diagnostics.positionToLineCol(rel_source, r_end_byte);
+                    const r_end_line_col: LineColPair = if (rel_source.ptr == f.source.ptr and rel_source.len == f.source.len) blk: {
+                        const p = line_index.positionToLineCol(f.source, r_end_byte);
+                        break :blk .{ .line = p.line, .col = p.col };
+                    } else blk: {
+                        const p = ts_diagnostics.positionToLineCol(rel_source, r_end_byte);
+                        break :blk .{ .line = p.line, .col = p.col };
+                    };
+                    const rel_msg = try gpa.dupe(u8, rel.message);
+                    errdefer gpa.free(rel_msg);
                     try rel_list.append(gpa, .{
                         .range = .{
                             .file = rel_file,
-                            .start_line = r_start.line,
-                            .start_col = r_start.col,
-                            .end_line = r_end.line,
-                            .end_col = r_end.col,
+                            .start_line = r_start_line_col.line,
+                            .start_col = r_start_line_col.col,
+                            .end_line = r_end_line_col.line,
+                            .end_col = r_end_line_col.col,
                         },
-                        .message = try gpa.dupe(u8, rel.message),
+                        .message = rel_msg,
                     });
                 }
                 related_slice = try rel_list.toOwnedSlice(gpa);
@@ -5795,7 +5985,73 @@ fn findMatchingOpener(gpa: std.mem.Allocator, src: []const u8, before: u32, tag_
     return null;
 }
 
-/// Convert a 1-based (line, col) pair (matching `Span` /
+/// Length in bytes of a JS/TS line terminator starting at `pos`
+/// (`\r\n`, `\r`, `\n`, U+2028 LS, U+2029 PS), matching `ts_diagnostics`.
+fn lspLineBreakLen(source: []const u8, pos: usize) usize {
+    if (pos >= source.len) return 0;
+    const b = source[pos];
+    if (b == '\n') return 1;
+    if (b == '\r') return if (pos + 1 < source.len and source[pos + 1] == '\n') 2 else 1;
+    if (b == 0xE2 and pos + 2 < source.len and source[pos + 1] == 0x80 and
+        (source[pos + 2] == 0xA8 or source[pos + 2] == 0xA9))
+    {
+        return 3;
+    }
+    return 0;
+}
+
+const LineIndex = struct {
+    line_starts: std.ArrayListUnmanaged(u32) = .empty,
+
+    fn init(gpa: std.mem.Allocator, source: []const u8) !LineIndex {
+        var line_starts: std.ArrayListUnmanaged(u32) = .empty;
+        errdefer line_starts.deinit(gpa);
+        try line_starts.append(gpa, 0);
+        var i: usize = 0;
+        while (i < source.len) {
+            const brk = lspLineBreakLen(source, i);
+            if (brk > 0) {
+                i += brk;
+                try line_starts.append(gpa, @intCast(i));
+            } else {
+                i += 1;
+            }
+        }
+        return .{ .line_starts = line_starts };
+    }
+
+    fn deinit(self: *LineIndex, gpa: std.mem.Allocator) void {
+        self.line_starts.deinit(gpa);
+    }
+
+    /// 1-based (line, UTF-16 col) matching `ts_diagnostics.positionToLineCol`.
+    fn positionToLineCol(self: *const LineIndex, source: []const u8, pos: u32) struct { line: u32, col: u32 } {
+        const clamped: u32 = @min(pos, @as(u32, @intCast(source.len)));
+        var lo: usize = 0;
+        var hi: usize = self.line_starts.items.len;
+        while (lo + 1 < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (self.line_starts.items[mid] <= clamped) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        const line_start = self.line_starts.items[lo];
+        var col: u32 = 1;
+        var i: usize = line_start;
+        const limit: usize = clamped;
+        while (i < limit) {
+            const seq_len = std.unicode.utf8ByteSequenceLength(source[i]) catch 1;
+            const step: usize = if (i + seq_len <= source.len) seq_len else 1;
+            col += if (step == 4) 2 else 1;
+            i += step;
+        }
+        return .{ .line = @intCast(lo + 1), .col = col };
+    }
+};
+
+/// Convert a 1-based (line, UTF-16 col) pair (matching `Span` /
 /// `positionToLineCol`) to a 0-based byte offset into `source`.
 /// Out-of-range positions clamp to `source.len`. Used by
 /// `inlineValues` to map the requested viewport range back into the
@@ -5806,13 +6062,24 @@ fn lineColOneBasedToByte(source: []const u8, line_1: u32, col_1: u32) u32 {
     const target_col = if (col_1 == 0) 1 else col_1;
     var line: u32 = 1;
     var i: usize = 0;
-    while (i < source.len and line < target_line) : (i += 1) {
-        if (source[i] == '\n') line += 1;
+    while (i < source.len and line < target_line) {
+        const brk = lspLineBreakLen(source, i);
+        if (brk > 0) {
+            line += 1;
+            i += brk;
+        } else {
+            i += 1;
+        }
     }
     if (line < target_line) return @intCast(source.len);
     var col: u32 = 1;
-    while (i < source.len and col < target_col and source[i] != '\n') : (i += 1) {
-        col += 1;
+    while (i < source.len and col < target_col and lspLineBreakLen(source, i) == 0) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(source[i]) catch 1;
+        const step: usize = if (i + seq_len <= source.len) seq_len else 1;
+        const units: u32 = if (step == 4) 2 else 1;
+        if (col + units > target_col) break;
+        col += units;
+        i += step;
     }
     return @intCast(i);
 }
@@ -7791,6 +8058,17 @@ fn enclosingScopeOf(module: anytype, hir: *const hir_mod.Hir, node: hir_mod.Node
     return module.root;
 }
 
+fn enclosingScopeOfIndexed(scope_by_node: anytype, root: anytype, hir: *const hir_mod.Hir, node: hir_mod.NodeId) *const @TypeOf(root.*) {
+    var cur: hir_mod.NodeId = node;
+    while (cur != hir_mod.none_node_id) {
+        if (scope_by_node.get(cur)) |s| return s;
+        const parent = hir.parentOf(cur);
+        if (parent == cur) break;
+        cur = parent;
+    }
+    return root;
+}
+
 /// Render a TypeId as a human-readable string. Caller owns the
 /// returned slice. Walks the actual structure of compound types
 /// (unions / intersections / object types / signatures) so the
@@ -8103,7 +8381,7 @@ fn renderDeclShape(
 ) ?[]u8 {
     const name = sint.get(sym.name);
     var buf: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer buf.deinit(gpa);
+    defer buf.deinit(gpa);
 
     if (sym.flags.is_function) {
         const flags = ti.pool.flagsOf(t);
@@ -8172,7 +8450,6 @@ fn renderDeclShape(
         return buf.toOwnedSlice(gpa) catch null;
     }
 
-    buf.deinit(gpa);
     return null;
 }
 
