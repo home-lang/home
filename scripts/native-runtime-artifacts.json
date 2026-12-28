@@ -3,7 +3,7 @@
   "webkitVersion": "cd821fecca0d39c8",
   "zigJs": {
     "repository": "zig-utils/zig-js",
-    "ref": "v0.2.5",
+    "ref": "721b3aa8bbec6643ce775fd1581d649425c0c6d1",
     "zigVersion": "0.18.0-dev.146+35accc06e"
   },
   "targets": {
