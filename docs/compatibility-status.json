@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-28 07:36 UTC",
-  "git_sha": "13207bd52",
+  "generated_at": "2026-12-28 07:49 UTC",
+  "git_sha": "aa3684f44",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1270,7 +1270,7 @@
       "failed": 102,
       "pass_rate_pct": 59.04,
       "coverage_pct": 55.47,
-      "elapsed_sec": 79.4,
+      "elapsed_sec": 79.2,
       "categories": {
         "(root)": {
           "passed": 14,
@@ -1556,7 +1556,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 39
+          "count": 41
         },
         {
           "error": "Uncaught uncaughtException: Error: Test runner did not settle before exit",
@@ -1571,6 +1571,10 @@
           "count": 2
         },
         {
+          "error": "Error: Expected function to throw",
+          "count": 2
+        },
+        {
           "error": "Uncaught uncaughtException: Error: spawn node ENOENT",
           "count": 2
         },
@@ -1579,15 +1583,11 @@
           "count": 2
         },
         {
-          "error": "Error: Inline snapshot mismatch:",
-          "count": 2
-        },
-        {
           "error": "Uncaught unhandledRejection: RangeError: Readable byte streams are not implemented",
           "count": 1
         },
         {
-          "error": "Error: Expected 57.25 < 40",
+          "error": "Error: Expected 57.125 < 40",
           "count": 1
         },
         {
@@ -1595,7 +1595,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 58900480 >= 59896627",
+          "error": "Error: Expected 58916864 >= 59913011",
           "count": 1
         },
         {
@@ -1603,15 +1603,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected function to throw",
-          "count": 1
-        },
-        {
           "error": "TypeError: (0, __home_cjs_import_2_0.createStatsForIno) is not a function. (In '(0, __home_cjs_import_2_0.createStatsFor",
-          "count": 1
-        },
-        {
-          "error": "Error: Expected \"Error: ENOENT: no such file or directory, stat '/nonexistent-path/does-not-exist.txt'\\n    at fsOperati",
           "count": 1
         },
         {
@@ -1633,6 +1625,14 @@
         {
           "error": "Error: Cannot find package 'node-fetch' from '/root/home-compat/packages/runtime/test/test/js/node/http/node-fetch-primo",
           "count": 1
+        },
+        {
+          "error": "Uncaught uncaughtException: Error: Cannot find package '@vercel/fetch' from '/root/home-compat/packages/runtime/test/tes",
+          "count": 1
+        },
+        {
+          "error": "Uncaught uncaughtException: RangeError: Array buffer allocation failed",
+          "count": 1
         }
       ],
       "title": "Bun Node.js Compat (js/node)",
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2595,
+      "passed": 2602,
       "skipped": 96,
-      "failed": 127,
-      "pass_rate_pct": 95.33,
-      "coverage_pct": 92.09,
-      "elapsed_sec": 289.7,
+      "failed": 120,
+      "pass_rate_pct": 95.59,
+      "coverage_pct": 92.33,
+      "elapsed_sec": 285.8,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -1777,12 +1777,12 @@
           "coverage_pct": 100.0
         },
         "cluster": {
-          "passed": 52,
+          "passed": 51,
           "skipped": 0,
-          "failed": 2,
+          "failed": 3,
           "total": 54,
-          "pass_rate_pct": 96.3,
-          "coverage_pct": 96.3
+          "pass_rate_pct": 94.4,
+          "coverage_pct": 94.4
         },
         "common": {
           "passed": 2,
@@ -1817,12 +1817,12 @@
           "coverage_pct": 0.0
         },
         "crypto": {
-          "passed": 95,
+          "passed": 96,
           "skipped": 1,
-          "failed": 11,
+          "failed": 10,
           "total": 107,
-          "pass_rate_pct": 89.6,
-          "coverage_pct": 88.8
+          "pass_rate_pct": 90.6,
+          "coverage_pct": 89.7
         },
         "datetime": {
           "passed": 1,
@@ -2009,12 +2009,12 @@
           "coverage_pct": 100.0
         },
         "fs": {
-          "passed": 310,
+          "passed": 309,
           "skipped": 11,
-          "failed": 7,
+          "failed": 8,
           "total": 328,
-          "pass_rate_pct": 97.8,
-          "coverage_pct": 94.5
+          "pass_rate_pct": 97.5,
+          "coverage_pct": 94.2
         },
         "global": {
           "passed": 4,
@@ -2033,12 +2033,12 @@
           "coverage_pct": 100.0
         },
         "http": {
-          "passed": 344,
+          "passed": 347,
           "skipped": 1,
-          "failed": 12,
+          "failed": 9,
           "total": 357,
-          "pass_rate_pct": 96.6,
-          "coverage_pct": 96.4
+          "pass_rate_pct": 97.5,
+          "coverage_pct": 97.2
         },
         "http2": {
           "passed": 261,
@@ -2425,12 +2425,12 @@
           "coverage_pct": 100.0
         },
         "stream": {
-          "passed": 241,
+          "passed": 243,
           "skipped": 0,
-          "failed": 19,
+          "failed": 17,
           "total": 260,
-          "pass_rate_pct": 92.7,
-          "coverage_pct": 92.7
+          "pass_rate_pct": 93.5,
+          "coverage_pct": 93.5
         },
         "streams": {
           "passed": 1,
@@ -2545,12 +2545,12 @@
           "coverage_pct": 80.0
         },
         "vm": {
-          "passed": 89,
+          "passed": 90,
           "skipped": 0,
-          "failed": 8,
+          "failed": 7,
           "total": 97,
-          "pass_rate_pct": 91.8,
-          "coverage_pct": 91.8
+          "pass_rate_pct": 92.8,
+          "coverage_pct": 92.8
         },
         "warn": {
           "passed": 1,
@@ -2609,26 +2609,26 @@
           "coverage_pct": 94.5
         },
         "zlib": {
-          "passed": 54,
+          "passed": 56,
           "skipped": 0,
-          "failed": 3,
+          "failed": 1,
           "total": 57,
-          "pass_rate_pct": 94.7,
-          "coverage_pct": 94.7
+          "pass_rate_pct": 98.2,
+          "coverage_pct": 98.2
         }
       },
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 64
+          "count": 62
         },
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
-          "count": 19
+          "count": 18
         },
         {
           "error": "AssertionError: Thrown error did not match expected specification",
-          "count": 5
+          "count": 4
         },
         {
           "error": "at AssertionError (<anonymous>:<line>)",
@@ -2639,7 +2639,7 @@
           "count": 2
         },
         {
-          "error": "AssertionError: Missing expected exception.",
+          "error": "Uncaught uncaughtException: Error: Client network socket disconnected before secure TLS connection was established",
           "count": 2
         },
         {
@@ -2648,6 +2648,10 @@
         },
         {
           "error": "'RangeError: Invalid string length'",
+          "count": 1
+        },
+        {
+          "error": "Uncaught uncaughtException: TypeError: undefined is not an object (evaluating 'p._fd')",
           "count": 1
         },
         {
@@ -2664,18 +2668,6 @@
         },
         {
           "error": "Uncaught uncaughtException: RangeError: evaluation step budget exceeded",
-          "count": 1
-        },
-        {
-          "error": "PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-http-abort-client.js (0 pass, 0 skip, 0 tod",
-          "count": 1
-        },
-        {
-          "error": "PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-http-client-aborted-event.js (0 pass, 0 ski",
-          "count": 1
-        },
-        {
-          "error": "PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-http-outgoing-message-capture-rejection.js ",
           "count": 1
         },
         {
@@ -2697,6 +2689,14 @@
         {
           "error": "PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-https-server-connections-checking-leak.js (",
           "count": 1
+        },
+        {
+          "error": "Uncaught uncaughtException: Error: connect ECONNRESET 127.0.0.1:46493",
+          "count": 1
+        },
+        {
+          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:46015",
+          "count": 1
         }
       ],
       "title": "Official Node.js (test/parallel)",
@@ -2705,12 +2705,12 @@
     "node_sequential": {
       "name": "node_sequential",
       "total": 50,
-      "passed": 33,
+      "passed": 34,
       "skipped": 12,
-      "failed": 5,
-      "pass_rate_pct": 86.84,
-      "coverage_pct": 66.0,
-      "elapsed_sec": 46.2,
+      "failed": 4,
+      "pass_rate_pct": 89.47,
+      "coverage_pct": 68.0,
+      "elapsed_sec": 46.8,
       "categories": {
         "buffer": {
           "passed": 0,
@@ -2793,12 +2793,12 @@
           "coverage_pct": 100.0
         },
         "net": {
-          "passed": 7,
+          "passed": 8,
           "skipped": 0,
-          "failed": 3,
+          "failed": 2,
           "total": 10,
-          "pass_rate_pct": 70.0,
-          "coverage_pct": 70.0
+          "pass_rate_pct": 80.0,
+          "coverage_pct": 80.0
         },
         "perf_hooks": {
           "passed": 0,
@@ -2859,11 +2859,7 @@
           "count": 1
         },
         {
-          "error": "at NodeAssertionError (<anonymous>:<line>)",
-          "count": 1
-        },
-        {
-          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:34495",
+          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:33381",
           "count": 1
         }
       ],
