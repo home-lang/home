@@ -4194,4 +4194,180 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     }
     bunApi.XML = { parse: xmlParse, stringify: xmlStringify };
   }
+
+  // Bun.mmap(path, options?)
+  if (typeof bunApi.mmap !== 'function') {
+    bunApi.mmap = function mmap(filePath, options) {
+      let target = filePath;
+      if (target instanceof Uint8Array) target = new TextDecoder().decode(target);
+      if (typeof target !== 'string' || !target) {
+        throw new TypeError('Bun.mmap requires a non-empty file path');
+      }
+      const raw = fs.readFileSync(target);
+      const u8 = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+      if (!options || typeof options !== 'object') return u8;
+      const offset = Number(options.offset) || 0;
+      if (offset < 0 || offset > u8.byteLength) {
+        throw new RangeError(`mmap offset ${offset} out of range [0, ${u8.byteLength}]`);
+      }
+      const size = options.size !== undefined ? Number(options.size) : (u8.byteLength - offset);
+      if (size < 0 || offset + size > u8.byteLength) {
+        throw new RangeError(`mmap size ${size} out of range`);
+      }
+      return u8.subarray(offset, offset + size);
+    };
+  }
+
+  // Bun.openInEditor(path, options?)
+  if (typeof bunApi.openInEditor !== 'function') {
+    bunApi.openInEditor = function openInEditor(filePath, options) {
+      const target = String(filePath || '');
+      if (!target) return;
+      const editor = (options && options.editor)
+        || (typeof process !== 'undefined' && process.env && (process.env.VISUAL || process.env.EDITOR))
+        || 'code';
+      const args = [];
+      if (options && options.line !== undefined) {
+        const loc = options.column !== undefined ? `${target}:${options.line}:${options.column}` : `${target}:${options.line}`;
+        if (editor === 'code' || editor.endsWith('/code')) args.push('--goto', loc);
+        else args.push(target);
+      } else {
+        args.push(target);
+      }
+      try {
+        if (childProcess && typeof childProcess.spawn === 'function') {
+          const child = childProcess.spawn(editor, args, { stdio: 'ignore', detached: true });
+          if (child && typeof child.unref === 'function') child.unref();
+        }
+      } catch {}
+    };
+  }
+
+  // Bun.plugin(plugin) + Bun.plugin.clearAll()
+  if (typeof bunApi.plugin !== 'function') {
+    const registeredPlugins = [];
+    const registeredOnLoad = [];
+    const registeredOnResolve = [];
+    globalThis.__home_bun_plugins = {
+      plugins: registeredPlugins,
+      onLoad: registeredOnLoad,
+      onResolve: registeredOnResolve,
+    };
+    const bunPlugin = function plugin(def) {
+      if (!def || typeof def !== 'object' || typeof def.setup !== 'function') {
+        throw new TypeError('Bun.plugin expects an object with a setup(builder) function');
+      }
+      const builder = {
+        config: {},
+        onLoad(constraints, callback) {
+          if (!constraints || !(constraints.filter instanceof RegExp) || typeof callback !== 'function') {
+            throw new TypeError('onLoad requires { filter: RegExp } and a callback function');
+          }
+          registeredOnLoad.push({ filter: constraints.filter, namespace: constraints.namespace || 'file', callback });
+        },
+        onResolve(constraints, callback) {
+          if (!constraints || !(constraints.filter instanceof RegExp) || typeof callback !== 'function') {
+            throw new TypeError('onResolve requires { filter: RegExp } and a callback function');
+          }
+          registeredOnResolve.push({ filter: constraints.filter, namespace: constraints.namespace || 'file', callback });
+        },
+        module(specifier, callback) {
+          if (typeof specifier !== 'string' || typeof callback !== 'function') {
+            throw new TypeError('builder.module requires a specifier string and callback');
+          }
+          registeredOnLoad.push({ filter: new RegExp('^' + specifier.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$'), namespace: 'virtual', callback });
+        },
+      };
+      registeredPlugins.push(def);
+      return def.setup(builder);
+    };
+    bunPlugin.clearAll = function clearAll() {
+      registeredPlugins.length = 0;
+      registeredOnLoad.length = 0;
+      registeredOnResolve.length = 0;
+    };
+    bunApi.plugin = bunPlugin;
+  }
+
+  // Global bundler diagnostic classes: BuildMessage, ResolveMessage, BuildError, ResolveError
+  if (typeof globalThis.BuildMessage !== 'function') {
+    class BuildMessage {
+      constructor(message = '', opts = {}) {
+        this.name = 'BuildMessage';
+        this.message = String(message);
+        this.level = opts.level || 'error';
+        this.position = opts.position || null;
+        this.notes = Array.isArray(opts.notes) ? opts.notes : [];
+      }
+      get line() { return this.position && typeof this.position.line === 'number' ? this.position.line : 0; }
+      get column() { return this.position && typeof this.position.column === 'number' ? this.position.column : 0; }
+      toJSON() {
+        return {
+          name: this.name,
+          message: this.message,
+          level: this.level,
+          position: this.position,
+          notes: this.notes,
+        };
+      }
+      toString() { return `${this.name}: ${this.message}`; }
+    }
+    globalThis.BuildMessage = BuildMessage;
+  }
+  if (typeof globalThis.ResolveMessage !== 'function') {
+    class ResolveMessage {
+      constructor(message = '', opts = {}) {
+        this.name = 'ResolveMessage';
+        this.message = String(message);
+        this.code = opts.code || 'RESOLVE_ERROR';
+        this.level = opts.level || 'error';
+        this.position = opts.position || null;
+        this.referrer = opts.referrer || '';
+        this.specifier = opts.specifier || '';
+        this.importKind = opts.importKind || 'import-statement';
+        this.requireStack = Array.isArray(opts.requireStack) ? opts.requireStack : [];
+        this.stack = opts.stack || `${this.name}: ${this.message}`;
+      }
+      get line() { return this.position && typeof this.position.line === 'number' ? this.position.line : 0; }
+      get column() { return this.position && typeof this.position.column === 'number' ? this.position.column : 0; }
+      toJSON() {
+        return {
+          name: this.name,
+          message: this.message,
+          code: this.code,
+          level: this.level,
+          position: this.position,
+          referrer: this.referrer,
+          specifier: this.specifier,
+          importKind: this.importKind,
+        };
+      }
+      toString() { return `${this.name}: ${this.message}`; }
+    }
+    globalThis.ResolveMessage = ResolveMessage;
+  }
+  if (typeof globalThis.BuildError !== 'function') {
+    class BuildError extends Error {
+      constructor(message = '', opts = {}) {
+        super(String(message));
+        this.name = 'BuildError';
+        this.position = opts.position || null;
+        this.level = opts.level || 'error';
+      }
+    }
+    globalThis.BuildError = BuildError;
+  }
+  if (typeof globalThis.ResolveError !== 'function') {
+    class ResolveError extends Error {
+      constructor(message = '', opts = {}) {
+        super(String(message));
+        this.name = 'ResolveError';
+        this.code = opts.code || 'RESOLVE_ERROR';
+        this.referrer = opts.referrer || '';
+        this.specifier = opts.specifier || '';
+        this.position = opts.position || null;
+      }
+    }
+    globalThis.ResolveError = ResolveError;
+  }
 };

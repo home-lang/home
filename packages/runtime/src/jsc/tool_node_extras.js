@@ -12351,6 +12351,35 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     };
   }
 
+  // ---- process Wave 5 properties & helpers (#1154) ----
+  if (typeof process !== 'undefined') {
+    if (!Object.prototype.hasOwnProperty.call(process, 'browser')) process.browser = false;
+    if (!Object.prototype.hasOwnProperty.call(process, '_exiting')) process._exiting = false;
+    if (!Object.prototype.hasOwnProperty.call(process, '_preload_modules')) process._preload_modules = [];
+    if (!Object.prototype.hasOwnProperty.call(process, 'channel')) process.channel = undefined;
+    if (typeof process._tickCallback !== 'function') {
+      process._tickCallback = function _tickCallback() {};
+    }
+    if (!Object.getOwnPropertyDescriptor(process, 'mainModule')) {
+      Object.defineProperty(process, 'mainModule', {
+        get() { return typeof globalThis.require === 'function' ? globalThis.require.main : undefined; },
+        enumerable: true,
+        configurable: true,
+      });
+    }
+    if (typeof process._linkedBinding !== 'function') {
+      process._linkedBinding = function _linkedBinding(name) {
+        if (typeof name !== 'string') argError('ERR_INVALID_ARG_TYPE', 'The "name" argument must be of type string.');
+        if (typeof process.binding === 'function') {
+          try { return process.binding(name); } catch {}
+        }
+        const err = new Error(`No such module was linked: ${name}`);
+        err.code = 'ERR_INVALID_MODULE';
+        throw err;
+      };
+    }
+  }
+
   // ---- crypto.fips getter/setter (#1154 Wave 4) ----
   if (cryptoApi && !Object.getOwnPropertyDescriptor(cryptoApi, 'fips') && typeof cryptoApi.getFips === 'function') {
     try {
