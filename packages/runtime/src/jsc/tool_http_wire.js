@@ -2994,6 +2994,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       const defaultPort = opts.defaultPort || (this._agent && this._agent.defaultPort) || (this.protocol === 'https:' ? 443 : 80);
       this._defaultPort = defaultPort;
       if (opts.port !== undefined && opts.port !== null && opts.port !== '') {
+        if (typeof opts.port !== 'number' && typeof opts.port !== 'string') {
+          throw makeErr('ERR_INVALID_ARG_TYPE', `The "options.port" property must be one of type number or string.${fmtHttpReceived(opts.port)}`, TypeError);
+        }
         const pNum = typeof opts.port === 'number' ? opts.port : Number(opts.port);
         if (!Number.isInteger(pNum) || pNum < 0 || pNum > 65535) {
           throw makeErr('ERR_SOCKET_BAD_PORT', `Port should be >= 0 and < 65536. Received ${opts.port}.`, RangeError);
@@ -4207,7 +4210,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (err) this.errored = err;
       if (this._res && !this._res.destroyed) {
         this._res._abortSignal();
-        if (!this.aborted && !this._res.complete && (err || this._res.listenerCount('error') > 0)) {
+        if (!this.aborted && !this._res.complete && this._res.listenerCount('error') > 0) {
           this._res.destroy(makeErr('ECONNRESET', 'aborted'));
         } else {
           this._res.destroy();
