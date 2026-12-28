@@ -336,10 +336,13 @@ pub const S3Credentials = struct {
         const request_path = signOptions.path;
         const content_hash = signOptions.content_hash;
         var content_md5 = signOptions.content_md5;
+        var owned_content_md5_buf: ?[]u8 = null;
+        defer if (owned_content_md5_buf) |buf| bun.default_allocator.free(buf);
 
         if (content_md5) |content_md5_val| {
             const len = bun.base64.encodeLen(content_md5_val);
             const content_md5_as_base64 = bun.handleOom(bun.default_allocator.alloc(u8, len));
+            owned_content_md5_buf = content_md5_as_base64;
             content_md5 = content_md5_as_base64[0..bun.base64.encode(content_md5_as_base64, content_md5_val)];
         }
 
@@ -395,10 +398,14 @@ pub const S3Credentials = struct {
                         if (backslash_index < end) {
                             bucket = full_path[0..backslash_index];
                             path = full_path[backslash_index + 1 ..];
+                        } else {
+                            bucket = full_path[0..end];
+                            path = full_path[end + 1 ..];
                         }
+                    } else {
+                        bucket = full_path[0..end];
+                        path = full_path[end + 1 ..];
                     }
-                    bucket = full_path[0..end];
-                    path = full_path[end + 1 ..];
                 } else if (strings.indexOf(full_path, "\\")) |backslash_index| {
                     bucket = full_path[0..backslash_index];
                     path = full_path[backslash_index + 1 ..];
@@ -509,8 +516,9 @@ pub const S3Credentials = struct {
                 if (cache.get(date_result.numeric_day, key)) |cached| {
                     break :brk_sign cached;
                 }
-                // not cached yet lets generate a new one
-                const sigDate = bun.hmac.generate(try std.fmt.bufPrint(&tmp_buffer, "AWS4{s}", .{this.secretAccessKey}), amz_day, .sha256, &hmac_sig_service) orelse return error.FailedToGenerateSignature;
+                // Use a separate stack buffer so `key` (sliced into `tmp_buffer`) is not clobbered before `cache.set`.
+                var secret_buf: [4096]u8 = undefined;
+                const sigDate = bun.hmac.generate(try std.fmt.bufPrint(&secret_buf, "AWS4{s}", .{this.secretAccessKey}), amz_day, .sha256, &hmac_sig_service) orelse return error.FailedToGenerateSignature;
                 const sigDateRegion = bun.hmac.generate(sigDate, region, .sha256, &hmac_sig_service2) orelse return error.FailedToGenerateSignature;
                 const sigDateRegionService = bun.hmac.generate(sigDateRegion, service_name, .sha256, &hmac_sig_service) orelse return error.FailedToGenerateSignature;
                 const result = bun.hmac.generate(sigDateRegionService, "aws4_request", .sha256, &hmac_sig_service2) orelse return error.FailedToGenerateSignature;
@@ -672,7 +680,7 @@ pub const S3Credentials = struct {
                     header_key,
                     method_name,
                     normalizedPath,
-                    if (search_params) |p| p[1..] else "",
+                    if (search_params) |p| (if (p.len > 0) p[1..] else "") else "",
                     content_disposition,
                     content_encoding,
                     content_md5,
