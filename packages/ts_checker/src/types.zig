@@ -524,6 +524,35 @@ pub const Pool = struct {
         return p;
     }
 
+    /// Pre-reserve `headers` and all 21 payload/element columns proportionally
+    /// for shared-mode concurrent readers so appends do not reallocate backing
+    /// buffers under active lock-free reads during normal checking.
+    pub fn reserveSharedCapacity(self: *Pool, gpa: std.mem.Allocator, header_capacity: u32) !void {
+        const cap: usize = header_capacity;
+        try self.headers.ensureTotalCapacity(gpa, cap);
+        try self.literal_payloads.ensureTotalCapacity(gpa, @max(@as(usize, 64), cap / 32));
+        try self.union_payloads.ensureTotalCapacity(gpa, @max(@as(usize, 64), cap / 32));
+        try self.intersection_payloads.ensureTotalCapacity(gpa, @max(@as(usize, 32), cap / 128));
+        try self.conditional_payloads.ensureTotalCapacity(gpa, @max(@as(usize, 16), cap / 256));
+        try self.mapped_payloads.ensureTotalCapacity(gpa, @max(@as(usize, 16), cap / 256));
+        try self.indexed_access_payloads.ensureTotalCapacity(gpa, @max(@as(usize, 16), cap / 256));
+        try self.keyof_payloads.ensureTotalCapacity(gpa, @max(@as(usize, 16), cap / 256));
+        try self.template_literal_payloads.ensureTotalCapacity(gpa, @max(@as(usize, 16), cap / 256));
+        try self.string_mapping_payloads.ensureTotalCapacity(gpa, @max(@as(usize, 16), cap / 256));
+        try self.tuple_payloads.ensureTotalCapacity(gpa, @max(@as(usize, 16), cap / 256));
+        try self.type_parameter_payloads.ensureTotalCapacity(gpa, @max(@as(usize, 32), cap / 128));
+        try self.signature_payloads.ensureTotalCapacity(gpa, @max(@as(usize, 64), cap / 64));
+        try self.object_type_payloads.ensureTotalCapacity(gpa, @max(@as(usize, 64), cap / 64));
+        try self.instantiation_payloads.ensureTotalCapacity(gpa, @max(@as(usize, 16), cap / 256));
+        try self.generic_definition_payloads.ensureTotalCapacity(gpa, @max(@as(usize, 16), cap / 256));
+        try self.member_pool.ensureTotalCapacity(gpa, @max(@as(usize, 128), cap / 16));
+        try self.string_id_pool.ensureTotalCapacity(gpa, @max(@as(usize, 32), cap / 128));
+        try self.tuple_element_pool.ensureTotalCapacity(gpa, @max(@as(usize, 32), cap / 128));
+        try self.type_arg_pool.ensureTotalCapacity(gpa, @max(@as(usize, 64), cap / 32));
+        try self.signature_param_pool.ensureTotalCapacity(gpa, @max(@as(usize, 32), cap / 128));
+        try self.object_member_pool.ensureTotalCapacity(gpa, @max(@as(usize, 128), cap / 32));
+    }
+
     pub fn deinit(self: *Pool) void {
         const g = self.gpa;
         self.headers.deinit(g);

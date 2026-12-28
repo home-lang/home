@@ -646,7 +646,11 @@ fn prepareRoots(target: *interner.Interner, source: *const interner.Interner, na
                     relocation.ids[id] = existing;
                     reused[id] = true;
                     if (owned_signatures) |s| {
-                        if (try payloadColumn(source.pool.flagsOf(id)) == .signature_payloads) s[source.pool.payloadOf(id)] = id;
+                        if (try payloadColumn(source.pool.flagsOf(id)) == .signature_payloads) {
+                            const p = source.pool.payloadOf(id);
+                            if (p == 0 or p >= s.len) return error.InvalidTypeGraph;
+                            s[p] = id;
+                        }
                     }
                 }
             }
@@ -659,7 +663,11 @@ fn prepareRoots(target: *interner.Interner, source: *const interner.Interner, na
                     relocation.ids[id] = existing;
                     reused[id] = true;
                     if (owned_signatures) |s| {
-                        if (try payloadColumn(source.pool.flagsOf(id)) == .signature_payloads) s[source.pool.payloadOf(id)] = id;
+                        if (try payloadColumn(source.pool.flagsOf(id)) == .signature_payloads) {
+                            const p = source.pool.payloadOf(id);
+                            if (p == 0 or p >= s.len) return error.InvalidTypeGraph;
+                            s[p] = id;
+                        }
                     }
                 }
             }

@@ -482,6 +482,9 @@ pub const Interner = struct {
     /// published the entry (the `is_enum_literal` header flag gates
     /// every lookup).
     enum_literal_info: std.AutoHashMapUnmanaged(TypeId, types.EnumLiteralInfo) = .empty,
+    /// Deduplication caches for `Array<T>` and `ReadonlyArray<T>` keyed by element `TypeId`.
+    array_cache: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty,
+    readonly_array_cache: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty,
     /// Named union origins are sparse. The TypeKey carries this identity for
     /// deduplication; this reverse map lets transfer preserve it by TypeId.
     /// Checker reads use `unionAliasInfo` because writers may rehash the map.
@@ -540,9 +543,14 @@ pub const Interner = struct {
             .exclusive = exclusive,
         };
         errdefer self.pool.deinit();
-        // Shared-reader callers reserve generous capacity; exclusively owned
-        // compilations start with primitives and grow as their graph is checked.
-        try self.pool.headers.ensureTotalCapacity(gpa, capacity);
+        // Shared-reader callers reserve generous capacity across headers and
+        // all payload/element columns; exclusively owned compilations start
+        // with primitives and grow on demand.
+        if (exclusive) {
+            try self.pool.headers.ensureTotalCapacity(gpa, capacity);
+        } else {
+            try self.pool.reserveSharedCapacity(gpa, capacity);
+        }
         const shard_count: u32 = if (exclusive) 1 else N_SHARDS;
         var i: u32 = 0;
         while (i < shard_count) : (i += 1) {
@@ -558,6 +566,8 @@ pub const Interner = struct {
             self.shards[i].deinit(self.gpa);
         }
         self.enum_literal_info.deinit(self.gpa);
+        self.array_cache.deinit(self.gpa);
+        self.readonly_array_cache.deinit(self.gpa);
         self.union_alias_info.deinit(self.gpa);
         for (self.outgrown.items) |buffer| self.gpa.rawFree(buffer.bytes, buffer.alignment, @returnAddress());
         self.outgrown.deinit(self.gpa);
@@ -612,13 +622,16 @@ pub const Interner = struct {
     /// on `(enumSymbol, value)`. Two accesses of the same member return
     /// the same `TypeId`.
     pub fn internEnumNumberLiteral(self: *Interner, value: f64, enum_name: StringId, member_name: StringId) !TypeId {
-        const bits: u64 = @bitCast(value);
-        const identity = if (std.math.isNan(value)) enum_name else member_name;
-        const key: TypeKey = .{ .enum_lit = .{
-            .enum_name = enum_name,
-            .member_name = identity,
-            .value = .{ .number_lit = bits },
-        } };
+        const canonical: f64 = if (value == 0) 0 else if (std.math.isNan(value)) std.math.nan(f64) else value;
+        const bits: u64 = @bitCast(canonical);
+        const key: TypeKey = .{
+            .enum_lit = .{
+                .enum_name = enum_name,
+                // A computed member has no known value, so all of an enum's share one type.
+                .member_name = if (std.math.isNan(value)) enum_name else member_name,
+                .value = .{ .number_lit = bits },
+            },
+        };
         return try self.internKey(key, .{ .is_number = true, .is_literal = true, .is_enum_literal = true });
     }
 
@@ -757,15 +770,45 @@ pub const Interner = struct {
         return self.union_alias_info.get(id);
     }
 
-    /// Intern an intersection. Single-member intersection collapses.
+    /// Whether an enclosing intersection absorbs this one's members. One that
+    /// contains a union distributes over it instead, and keeps its grouping.
+    fn isFlattenableIntersection(self: *const Interner, id: TypeId) bool {
+        const flags = self.pool.flagsOf(id);
+        if (!flags.is_intersection or flags.is_union) return false;
+        for (self.intersectionMembers(id)) |member| {
+            const mf = self.pool.flagsOf(member);
+            if (mf.is_union or mf.is_intersection) return false;
+        }
+        return true;
+    }
+
+    /// Intern an intersection. Nested intersections without a union are
+    /// flattened and single-member intersections collapse.
     pub fn internIntersection(self: *Interner, members: []const TypeId) !TypeId {
         if (members.len == 0) return Primitive.unknown;
         if (members.len == 1) return members[0];
+        var flattened_len: usize = 0;
+        for (members) |m| {
+            const count = if (self.isFlattenableIntersection(m)) self.intersectionMembers(m).len else 1;
+            flattened_len = std.math.add(usize, flattened_len, count) catch return error.OutOfMemory;
+        }
+        if (flattened_len == 0) return Primitive.unknown;
         var local: [32]TypeId = undefined;
-        const allocated = if (members.len > local.len) try self.gpa.alloc(TypeId, members.len) else null;
+        const allocated = if (flattened_len > local.len) try self.gpa.alloc(TypeId, flattened_len) else null;
         defer if (allocated) |owned| self.gpa.free(owned);
-        const scratch = allocated orelse local[0..members.len];
-        @memcpy(scratch, members);
+        const scratch = allocated orelse local[0..flattened_len];
+        var offset: usize = 0;
+        for (members) |m| {
+            if (self.isFlattenableIntersection(m)) {
+                const nested = self.intersectionMembers(m);
+                @memcpy(scratch[offset..][0..nested.len], nested);
+                offset += nested.len;
+            } else {
+                scratch[offset] = m;
+                offset += 1;
+            }
+        }
+        if (scratch.len == 1) return scratch[0];
         std.mem.sort(TypeId, scratch, {}, std.sort.asc(TypeId));
         var write: usize = 1;
         var i: usize = 1;
@@ -827,14 +870,6 @@ pub const Interner = struct {
     /// publishing parameters and body together after allocation
     /// succeeds. Parameters are identities, not names, and the pool owns them.
     pub fn completeGenericDefinition(self: *Interner, definition: TypeId, parameters: []const TypeId, body: TypeId) error{ OutOfMemory, InvalidTypeGraph }!void {
-        const current = self.genericDefinition(definition) orelse return error.InvalidTypeGraph;
-        if (current.body != Primitive.none or body == Primitive.none or body >= self.pool.typeCount()) return error.InvalidTypeGraph;
-        for (parameters, 0..) |parameter, i| {
-            if (parameter >= self.pool.typeCount()) return error.InvalidTypeGraph;
-            const flags = self.pool.flagsOf(parameter);
-            if (!flags.is_type_parameter or flags.is_union or flags.is_intersection) return error.InvalidTypeGraph;
-            if (std.mem.indexOfScalar(TypeId, parameters[0..i], parameter) != null) return error.InvalidTypeGraph;
-        }
         // The caller may borrow a slice from this pool. Snapshot it before a
         // reserve can relocate type_arg_pool; a failed allocation publishes no
         // parameter slice and leaves the definition safely retryable.
@@ -842,6 +877,14 @@ pub const Interner = struct {
         defer self.gpa.free(owned);
         self.lockPool();
         defer self.unlockPool();
+        const current = self.genericDefinition(definition) orelse return error.InvalidTypeGraph;
+        if (current.body != Primitive.none or body == Primitive.none or body >= self.pool.typeCount()) return error.InvalidTypeGraph;
+        for (owned, 0..) |parameter, i| {
+            if (parameter >= self.pool.typeCount()) return error.InvalidTypeGraph;
+            const flags = self.pool.flagsOf(parameter);
+            if (!flags.is_type_parameter or flags.is_union or flags.is_intersection) return error.InvalidTypeGraph;
+            if (std.mem.indexOfScalar(TypeId, owned[0..i], parameter) != null) return error.InvalidTypeGraph;
+        }
         try self.reserveLent(.type_arg_pool, owned.len);
         const start: u32 = @intCast(self.pool.type_arg_pool.items.len);
         self.pool.type_arg_pool.appendSliceAssumeCapacity(owned);
@@ -854,6 +897,8 @@ pub const Interner = struct {
     }
 
     pub fn setGenericDefinitionName(self: *Interner, definition: TypeId, name: types.StringId) void {
+        self.lockPool();
+        defer self.unlockPool();
         std.debug.assert(self.genericDefinition(definition) != null);
         self.pool.generic_definition_payloads.items[self.pool.payloadOf(definition)].name = name;
     }
@@ -1078,8 +1123,10 @@ pub const Interner = struct {
         self.lockPool();
         defer self.unlockPool();
 
+        try self.pool.type_parameter_payloads.ensureUnusedCapacity(self.gpa, 1);
+        try self.pool.headers.ensureUnusedCapacity(self.gpa, 1);
         const payload_idx: u32 = @intCast(self.pool.type_parameter_payloads.items.len);
-        try self.pool.type_parameter_payloads.append(self.gpa, .{
+        self.pool.type_parameter_payloads.appendAssumeCapacity(.{
             .name = name,
             .constraint = constraint,
             .default = default,
@@ -1087,7 +1134,7 @@ pub const Interner = struct {
             .is_const = is_const,
         });
         const id: TypeId = @intCast(self.pool.headers.items.len);
-        try self.pool.headers.append(self.gpa, .{
+        self.pool.headers.appendAssumeCapacity(.{
             .flags = .{ .is_type_parameter = true },
             .symbol = 0,
             .payload = payload_idx,
@@ -1277,16 +1324,26 @@ pub const Interner = struct {
         const source_members = self.pool.object_member_pool.items[payload.members_start..][0..payload.members_len];
         const members = try self.gpa.dupe(types.ObjectMember, source_members);
         defer self.gpa.free(members);
+        try self.pool.object_type_payloads.ensureUnusedCapacity(self.gpa, 1);
+        try self.pool.headers.ensureUnusedCapacity(self.gpa, 1);
         payload.members_start = @intCast(self.pool.object_member_pool.items.len);
         try self.reserveLent(.object_member_pool, members.len);
         self.pool.object_member_pool.appendSliceAssumeCapacity(members);
         const payload_idx: u32 = @intCast(self.pool.object_type_payloads.items.len);
-        try self.pool.object_type_payloads.append(self.gpa, payload);
+        self.pool.object_type_payloads.appendAssumeCapacity(payload);
         const clone: TypeId = @intCast(self.pool.headers.items.len);
         var cloned_header = header;
         cloned_header.payload = payload_idx;
-        try self.pool.headers.append(self.gpa, cloned_header);
+        self.pool.headers.appendAssumeCapacity(cloned_header);
         return clone;
+    }
+
+    fn objectMembersBorrowedFromPool(self: *const Interner, members: []const types.ObjectMember) bool {
+        if (members.len == 0 or self.pool.object_member_pool.items.len == 0) return false;
+        const pool_start = @intFromPtr(self.pool.object_member_pool.items.ptr);
+        const pool_end = pool_start + self.pool.object_member_pool.items.len * @sizeOf(types.ObjectMember);
+        const member_address = @intFromPtr(members.ptr);
+        return member_address >= pool_start and member_address < pool_end;
     }
 
     /// Complete a fresh, unpublished empty object. Reserving object identities
@@ -1318,11 +1375,14 @@ pub const Interner = struct {
         std.debug.assert(self.pool.flagsOf(id).is_object_type);
         const index = self.pool.payloadOf(id);
         std.debug.assert(self.pool.object_type_payloads.items[index].members_len == 0);
+        const borrowed = self.objectMembersBorrowedFromPool(members);
+        const stable_members = if (borrowed) try self.gpa.dupe(types.ObjectMember, members) else members;
+        defer if (borrowed) self.gpa.free(stable_members);
         const start: u32 = @intCast(self.pool.object_member_pool.items.len);
-        try self.reserveLent(.object_member_pool, members.len);
-        self.pool.object_member_pool.appendSliceAssumeCapacity(members);
+        try self.reserveLent(.object_member_pool, stable_members.len);
+        self.pool.object_member_pool.appendSliceAssumeCapacity(stable_members);
         self.pool.object_type_payloads.items[index].members_start = start;
-        self.pool.object_type_payloads.items[index].members_len = @intCast(members.len);
+        self.pool.object_type_payloads.items[index].members_len = @intCast(stable_members.len);
         self.pool.object_type_payloads.items[index].string_index_type = string_index_type;
         self.pool.object_type_payloads.items[index].number_index_type = number_index_type;
         self.pool.object_type_payloads.items[index].symbol_index_type = symbol_index_type;
@@ -1371,21 +1431,20 @@ pub const Interner = struct {
         self.lockPool();
         defer self.unlockPool();
 
-        const member_start: u32 = @intCast(self.pool.object_member_pool.items.len);
         // A caller can intern a copy of an existing object's members. Snapshot
-        // such a borrowed slice before append relocates the owning pool.
-        const pool_start = @intFromPtr(self.pool.object_member_pool.items.ptr);
-        const pool_end = pool_start + self.pool.object_member_pool.items.len * @sizeOf(types.ObjectMember);
-        const member_address = @intFromPtr(members.ptr);
-        const borrowed = members.len != 0 and member_address >= pool_start and member_address < pool_end;
+        // such a borrowed slice before reserve relocates the owning pool.
+        const borrowed = self.objectMembersBorrowedFromPool(members);
         const stable_members = if (borrowed) try self.gpa.dupe(types.ObjectMember, members) else members;
         defer if (borrowed) self.gpa.free(stable_members);
         try self.reserveLent(.object_member_pool, stable_members.len);
+        try self.pool.object_type_payloads.ensureUnusedCapacity(self.gpa, 1);
+        try self.pool.headers.ensureUnusedCapacity(self.gpa, 1);
+        const member_start: u32 = @intCast(self.pool.object_member_pool.items.len);
         self.pool.object_member_pool.appendSliceAssumeCapacity(stable_members);
         const payload_idx: u32 = @intCast(self.pool.object_type_payloads.items.len);
-        try self.pool.object_type_payloads.append(self.gpa, .{
+        self.pool.object_type_payloads.appendAssumeCapacity(.{
             .members_start = member_start,
-            .members_len = @intCast(members.len),
+            .members_len = @intCast(stable_members.len),
             .is_array_origin = is_array_origin,
             .call_sig = 0,
             .construct_sig = 0,
@@ -1394,7 +1453,7 @@ pub const Interner = struct {
             .symbol_index_type = symbol_index_type,
         });
         const id: TypeId = @intCast(self.pool.headers.items.len);
-        try self.pool.headers.append(self.gpa, .{
+        self.pool.headers.appendAssumeCapacity(.{
             .flags = .{ .is_object_type = true, .is_object = true },
             .symbol = 0,
             .payload = payload_idx,
@@ -1420,7 +1479,20 @@ pub const Interner = struct {
             .is_readonly = false,
             .is_method = false,
         }};
-        return self.internObjectTypeWithIndexAndSymbolOrigin(&members, types.Primitive.none, element, types.Primitive.none, true);
+        {
+            self.lockPool();
+            defer self.unlockPool();
+            if (self.array_cache.get(element)) |cached| return cached;
+        }
+        const created = try self.internObjectTypeWithIndexAndSymbolOrigin(&members, types.Primitive.none, element, types.Primitive.none, true);
+        {
+            self.lockPool();
+            defer self.unlockPool();
+            const gop = try self.array_cache.getOrPut(self.gpa, element);
+            if (gop.found_existing) return gop.value_ptr.*;
+            gop.value_ptr.* = created;
+        }
+        return created;
     }
 
     pub fn internReadonlyArrayType(
@@ -1428,6 +1500,11 @@ pub const Interner = struct {
         sint: anytype,
         element: TypeId,
     ) !TypeId {
+        {
+            self.lockPool();
+            defer self.unlockPool();
+            if (self.readonly_array_cache.get(element)) |cached| return cached;
+        }
         const length_id = try sint.intern("length");
         const members = [_]types.ObjectMember{.{
             .name = length_id,
@@ -1436,7 +1513,15 @@ pub const Interner = struct {
             .is_readonly = true,
             .is_method = false,
         }};
-        return self.internObjectTypeWithIndexAndSymbolOrigin(&members, types.Primitive.none, element, types.Primitive.none, true);
+        const created = try self.internObjectTypeWithIndexAndSymbolOrigin(&members, types.Primitive.none, element, types.Primitive.none, true);
+        {
+            self.lockPool();
+            defer self.unlockPool();
+            const gop = try self.readonly_array_cache.getOrPut(self.gpa, element);
+            if (gop.found_existing) return gop.value_ptr.*;
+            gop.value_ptr.* = created;
+        }
+        return created;
     }
 
     pub fn objectIsArrayType(self: *const Interner, id: TypeId) bool {
@@ -1643,30 +1728,36 @@ pub const Interner = struct {
             }
         }
 
+        try self.pool.headers.ensureUnusedCapacity(self.gpa, 1);
         const payload_idx: u32 = switch (key) {
             .string_lit => |sid| blk: {
+                try self.pool.literal_payloads.ensureUnusedCapacity(self.gpa, 1);
                 const idx: u32 = @intCast(self.pool.literal_payloads.items.len);
-                try self.pool.literal_payloads.append(self.gpa, .{ .string_lit = sid });
+                self.pool.literal_payloads.appendAssumeCapacity(.{ .string_lit = sid });
                 break :blk idx;
             },
             .number_lit => |bits| blk: {
+                try self.pool.literal_payloads.ensureUnusedCapacity(self.gpa, 1);
                 const idx: u32 = @intCast(self.pool.literal_payloads.items.len);
-                try self.pool.literal_payloads.append(self.gpa, .{ .number_lit = bits });
+                self.pool.literal_payloads.appendAssumeCapacity(.{ .number_lit = bits });
                 break :blk idx;
             },
             .bigint_lit => |sid| blk: {
+                try self.pool.literal_payloads.ensureUnusedCapacity(self.gpa, 1);
                 const idx: u32 = @intCast(self.pool.literal_payloads.items.len);
-                try self.pool.literal_payloads.append(self.gpa, .{ .bigint_lit = sid });
+                self.pool.literal_payloads.appendAssumeCapacity(.{ .bigint_lit = sid });
                 break :blk idx;
             },
             .boolean_lit => |b| blk: {
+                try self.pool.literal_payloads.ensureUnusedCapacity(self.gpa, 1);
                 const idx: u32 = @intCast(self.pool.literal_payloads.items.len);
-                try self.pool.literal_payloads.append(self.gpa, .{ .boolean_lit = b });
+                self.pool.literal_payloads.appendAssumeCapacity(.{ .boolean_lit = b });
                 break :blk idx;
             },
             .symbol_lit => |identity| blk: {
+                try self.pool.literal_payloads.ensureUnusedCapacity(self.gpa, 1);
                 const idx: u32 = @intCast(self.pool.literal_payloads.items.len);
-                try self.pool.literal_payloads.append(self.gpa, .{ .symbol_lit = identity });
+                self.pool.literal_payloads.appendAssumeCapacity(.{ .symbol_lit = identity });
                 break :blk idx;
             },
             .enum_lit => |e| blk: {
@@ -1674,53 +1765,61 @@ pub const Interner = struct {
                 // column, so `literalOf` resolves it transparently. The
                 // enum/member identity is recorded in the side-table once
                 // the header id is known (below).
+                try self.pool.literal_payloads.ensureUnusedCapacity(self.gpa, 1);
                 const idx: u32 = @intCast(self.pool.literal_payloads.items.len);
-                try self.pool.literal_payloads.append(self.gpa, e.value);
+                self.pool.literal_payloads.appendAssumeCapacity(e.value);
                 break :blk idx;
             },
             .union_t => |u| blk: {
+                try self.pool.union_payloads.ensureUnusedCapacity(self.gpa, 1);
                 const start: u32 = @intCast(self.pool.member_pool.items.len);
                 try self.reserveLent(.member_pool, u.members.len);
                 self.pool.member_pool.appendSliceAssumeCapacity(u.members);
                 const idx: u32 = @intCast(self.pool.union_payloads.items.len);
-                try self.pool.union_payloads.append(self.gpa, .{
+                self.pool.union_payloads.appendAssumeCapacity(.{
                     .members_start = start,
                     .members_len = @intCast(u.members.len),
                 });
                 break :blk idx;
             },
             .intersection => |members| blk: {
+                try self.pool.intersection_payloads.ensureUnusedCapacity(self.gpa, 1);
                 const start: u32 = @intCast(self.pool.member_pool.items.len);
                 try self.reserveLent(.member_pool, members.len);
                 self.pool.member_pool.appendSliceAssumeCapacity(members);
                 const idx: u32 = @intCast(self.pool.intersection_payloads.items.len);
-                try self.pool.intersection_payloads.append(self.gpa, .{
+                self.pool.intersection_payloads.appendAssumeCapacity(.{
                     .members_start = start,
                     .members_len = @intCast(members.len),
                 });
                 break :blk idx;
             },
             .conditional => |c| blk: {
+                try self.pool.conditional_payloads.ensureUnusedCapacity(self.gpa, 1);
                 const idx: u32 = @intCast(self.pool.conditional_payloads.items.len);
-                try self.pool.conditional_payloads.append(self.gpa, c);
+                self.pool.conditional_payloads.appendAssumeCapacity(c);
                 break :blk idx;
             },
             .mapped => |m| blk: {
+                try self.pool.mapped_payloads.ensureUnusedCapacity(self.gpa, 1);
                 const idx: u32 = @intCast(self.pool.mapped_payloads.items.len);
-                try self.pool.mapped_payloads.append(self.gpa, m);
+                self.pool.mapped_payloads.appendAssumeCapacity(m);
                 break :blk idx;
             },
             .indexed_access => |ia| blk: {
+                try self.pool.indexed_access_payloads.ensureUnusedCapacity(self.gpa, 1);
                 const idx: u32 = @intCast(self.pool.indexed_access_payloads.items.len);
-                try self.pool.indexed_access_payloads.append(self.gpa, ia);
+                self.pool.indexed_access_payloads.appendAssumeCapacity(ia);
                 break :blk idx;
             },
             .keyof => |op| blk: {
+                try self.pool.keyof_payloads.ensureUnusedCapacity(self.gpa, 1);
                 const idx: u32 = @intCast(self.pool.keyof_payloads.items.len);
-                try self.pool.keyof_payloads.append(self.gpa, .{ .operand = op });
+                self.pool.keyof_payloads.appendAssumeCapacity(.{ .operand = op });
                 break :blk idx;
             },
             .template_literal => |tl| blk: {
+                try self.pool.template_literal_payloads.ensureUnusedCapacity(self.gpa, 1);
                 const texts_start: u32 = @intCast(self.pool.string_id_pool.items.len);
                 try self.reserveLent(.string_id_pool, tl.texts.len);
                 self.pool.string_id_pool.appendSliceAssumeCapacity(tl.texts);
@@ -1728,7 +1827,7 @@ pub const Interner = struct {
                 try self.reserveLent(.type_arg_pool, tl.types.len);
                 self.pool.type_arg_pool.appendSliceAssumeCapacity(tl.types);
                 const idx: u32 = @intCast(self.pool.template_literal_payloads.items.len);
-                try self.pool.template_literal_payloads.append(self.gpa, .{
+                self.pool.template_literal_payloads.appendAssumeCapacity(.{
                     .texts_start = texts_start,
                     .texts_len = @intCast(tl.texts.len),
                     .types_start = types_start,
@@ -1737,32 +1836,36 @@ pub const Interner = struct {
                 break :blk idx;
             },
             .string_mapping => |sm| blk: {
+                try self.pool.string_mapping_payloads.ensureUnusedCapacity(self.gpa, 1);
                 const idx: u32 = @intCast(self.pool.string_mapping_payloads.items.len);
-                try self.pool.string_mapping_payloads.append(self.gpa, sm);
+                self.pool.string_mapping_payloads.appendAssumeCapacity(sm);
                 break :blk idx;
             },
             .tuple => |elems| blk: {
+                try self.pool.tuple_payloads.ensureUnusedCapacity(self.gpa, 1);
                 const start: u32 = @intCast(self.pool.tuple_element_pool.items.len);
                 try self.reserveLent(.tuple_element_pool, elems.len);
                 self.pool.tuple_element_pool.appendSliceAssumeCapacity(elems);
                 const idx: u32 = @intCast(self.pool.tuple_payloads.items.len);
-                try self.pool.tuple_payloads.append(self.gpa, .{
+                self.pool.tuple_payloads.appendAssumeCapacity(.{
                     .elements_start = start,
                     .elements_len = @intCast(elems.len),
                 });
                 break :blk idx;
             },
             .type_parameter => |tp| blk: {
+                try self.pool.type_parameter_payloads.ensureUnusedCapacity(self.gpa, 1);
                 const idx: u32 = @intCast(self.pool.type_parameter_payloads.items.len);
-                try self.pool.type_parameter_payloads.append(self.gpa, tp);
+                self.pool.type_parameter_payloads.appendAssumeCapacity(tp);
                 break :blk idx;
             },
             .instantiation => |inst| blk: {
+                try self.pool.instantiation_payloads.ensureUnusedCapacity(self.gpa, 1);
                 const start: u32 = @intCast(self.pool.type_arg_pool.items.len);
                 try self.reserveLent(.type_arg_pool, inst.args.len);
                 self.pool.type_arg_pool.appendSliceAssumeCapacity(inst.args);
                 const idx: u32 = @intCast(self.pool.instantiation_payloads.items.len);
-                try self.pool.instantiation_payloads.append(self.gpa, .{
+                self.pool.instantiation_payloads.appendAssumeCapacity(.{
                     .origin = inst.origin,
                     .args_start = start,
                     .args_len = @intCast(inst.args.len),
@@ -1771,7 +1874,7 @@ pub const Interner = struct {
             },
         };
         const id: TypeId = @intCast(self.pool.headers.items.len);
-        try self.pool.headers.append(self.gpa, .{
+        self.pool.headers.appendAssumeCapacity(.{
             .flags = flags,
             .symbol = 0,
             .payload = payload_idx,
@@ -1842,7 +1945,8 @@ pub const Interner = struct {
     }
 
     pub fn conditionalPayload(self: *const Interner, id: TypeId) types.ConditionalPayload {
-        std.debug.assert(self.pool.flagsOf(id).is_conditional);
+        const flags = self.pool.flagsOf(id);
+        std.debug.assert(flags.is_conditional and !flags.is_union and !flags.is_intersection);
         return self.pool.conditional_payloads.items[self.pool.payloadOf(id)];
     }
 
@@ -1857,7 +1961,8 @@ pub const Interner = struct {
     }
 
     pub fn mappedPayload(self: *const Interner, id: TypeId) types.MappedPayload {
-        std.debug.assert(self.pool.flagsOf(id).is_mapped);
+        const flags = self.pool.flagsOf(id);
+        std.debug.assert(flags.is_mapped and !flags.is_union and !flags.is_intersection);
         return self.pool.mapped_payloads.items[self.pool.payloadOf(id)];
     }
 
@@ -1873,19 +1978,49 @@ pub const Interner = struct {
         return self.pool.mapped_payloads.items[idx];
     }
 
+    pub fn indexedAccessPayloadOrNull(self: *const Interner, id: TypeId) ?types.IndexedAccessPayload {
+        if (id >= self.pool.typeCount()) return null;
+        const flags = self.pool.flagsOf(id);
+        if (!flags.is_indexed_access or flags.is_union or flags.is_intersection) return null;
+        const idx: usize = self.pool.payloadOf(id);
+        if (idx >= self.pool.indexed_access_payloads.items.len) return null;
+        return self.pool.indexed_access_payloads.items[idx];
+    }
+
+    pub fn keyofPayloadOrNull(self: *const Interner, id: TypeId) ?types.KeyofPayload {
+        if (id >= self.pool.typeCount()) return null;
+        const flags = self.pool.flagsOf(id);
+        if (!flags.is_keyof or flags.is_union or flags.is_intersection) return null;
+        const idx: usize = self.pool.payloadOf(id);
+        if (idx >= self.pool.keyof_payloads.items.len) return null;
+        return self.pool.keyof_payloads.items[idx];
+    }
+
     pub fn typeSymbol(self: *const Interner, id: TypeId) u32 {
         if (id >= self.pool.headers.items.len) return 0;
         return self.pool.headers.items[id].symbol;
     }
 
     pub fn setTypeSymbol(self: *Interner, id: TypeId, symbol: u32) void {
+        self.lockPool();
+        defer self.unlockPool();
         if (id >= self.pool.headers.items.len) return;
         self.pool.headers.items[id].symbol = symbol;
     }
 
     pub fn templateLiteralPayload(self: *const Interner, id: TypeId) types.TemplateLiteralPayload {
-        std.debug.assert(self.pool.flagsOf(id).is_template_literal);
+        const flags = self.pool.flagsOf(id);
+        std.debug.assert(flags.is_template_literal and !flags.is_union and !flags.is_intersection);
         return self.pool.template_literal_payloads.items[self.pool.payloadOf(id)];
+    }
+
+    pub fn templateLiteralPayloadOrNull(self: *const Interner, id: TypeId) ?types.TemplateLiteralPayload {
+        if (id >= self.pool.typeCount()) return null;
+        const flags = self.pool.flagsOf(id);
+        if (!flags.is_template_literal or flags.is_union or flags.is_intersection) return null;
+        const idx: usize = self.pool.payloadOf(id);
+        if (idx >= self.pool.template_literal_payloads.items.len) return null;
+        return self.pool.template_literal_payloads.items[idx];
     }
 
     pub fn templateLiteralTexts(self: *const Interner, id: TypeId) []const StringId {
@@ -1899,8 +2034,18 @@ pub const Interner = struct {
     }
 
     pub fn stringMappingPayload(self: *const Interner, id: TypeId) types.StringMappingPayload {
-        std.debug.assert(self.pool.flagsOf(id).is_string_mapping);
+        const flags = self.pool.flagsOf(id);
+        std.debug.assert(flags.is_string_mapping and !flags.is_union and !flags.is_intersection);
         return self.pool.string_mapping_payloads.items[self.pool.payloadOf(id)];
+    }
+
+    pub fn stringMappingPayloadOrNull(self: *const Interner, id: TypeId) ?types.StringMappingPayload {
+        if (id >= self.pool.typeCount()) return null;
+        const flags = self.pool.flagsOf(id);
+        if (!flags.is_string_mapping or flags.is_union or flags.is_intersection) return null;
+        const idx: usize = self.pool.payloadOf(id);
+        if (idx >= self.pool.string_mapping_payloads.items.len) return null;
+        return self.pool.string_mapping_payloads.items[idx];
     }
 };
 
