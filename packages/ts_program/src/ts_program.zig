@@ -32888,6 +32888,33 @@ test "Program: a subclass inherits the constructor of an imported generic class"
     );
 }
 
+test "Program: a class in a function hides an import only there" {
+    try expectDeclarationFileDiagnostics(
+        &.{
+            .{ .path = "/proj/lib.ts", .source =
+            \\export class Plain<T> { constructor(public v: T) {} }
+            },
+            .{ .path = "/proj/m.ts", .source =
+            \\import { Plain as P } from "./lib";
+            \\function f() {
+            \\  class P<T> { w!: T; constructor(a: T, b: T) {} }
+            \\  class H extends P<number> {}
+            \\  new H(1, 2).w.toFixed();
+            \\  new H(1);
+            \\}
+            \\const p: P<number> = new P(1);
+            \\p.v.toFixed();
+            \\class K extends P<number> {}
+            \\new K("x");
+            },
+        },
+        &.{
+            "m.ts(6,3): TS2554",
+            "m.ts(11,7): TS2345",
+        },
+    );
+}
+
 test "Program: a namespace interface can extend the global of the same name" {
     try expectDeclarationFileDiagnostics(
         &.{

@@ -6302,6 +6302,8 @@ pub const Checker = struct {
     /// Successful heritage resolution is immutable for a checked source node.
     /// Cache only successes so forward and recovery paths can still resolve
     /// after later declarations have been registered.
+    /// Blocks being checked, and the outer classes their classes shadow.
+    class_scopes: ClassScopes = .{},
     class_extends_instance_type_cache: std.AutoHashMapUnmanaged(NodeId, TypeId) = .empty,
     class_extends_static_type_cache: std.AutoHashMapUnmanaged(NodeId, TypeId) = .empty,
     class_extends_call_static_type_cache: std.AutoHashMapUnmanaged(NodeId, TypeId) = .empty,
@@ -7640,6 +7642,8 @@ pub const Checker = struct {
         }
         self.class_static_types.deinit(self.gpa);
         self.class_static_type_by_node.deinit(self.gpa);
+        self.class_scopes.blocks.deinit(self.gpa);
+        self.class_scopes.shadowed.deinit(self.gpa);
         self.class_name_by_instance.deinit(self.gpa);
         self.interface_extends_visibility_class.deinit(self.gpa);
         self.class_decl_by_instance.deinit(self.gpa);
@@ -12692,6 +12696,8 @@ pub const Checker = struct {
             .block_stmt => {
                 try self.checkAsyncWithStatementDiagnostics(node);
                 const stmts = hir_mod.blockStmts(self.hir, node);
+                try self.class_scopes.blocks.append(self.gpa, node);
+                defer self.leaveClassScope();
                 var outer_flow: FlowNarrowSnapshot = .{};
                 defer outer_flow.deinit(self.gpa);
                 try self.pushNarrowScope();
@@ -24267,6 +24273,8 @@ pub const Checker = struct {
         }
         if (self.hir.kindOf(f.body) == .block_stmt) {
             const stmts = hir_mod.blockStmts(self.hir, f.body);
+            try self.class_scopes.blocks.append(self.gpa, f.body);
+            defer self.leaveClassScope();
             try self.reportLargeControlFlowBodyIfNeeded(stmts);
             try self.checkDeclarationSpaceDiagnostics(stmts);
             try self.hoistVarBindings(f.body);
@@ -47590,8 +47598,139 @@ pub const Checker = struct {
         return result;
     }
 
+    /// The name-keyed records of one class. A class declared in a block takes
+    /// over the entries of an outer class with the same name, so they are set
+    /// aside here until the block ends.
+    const ClassRecords = struct {
+        fn Entry(comptime field: []const u8) type {
+            @setEvalBranchQuota(20_000);
+            return ?@FieldType(@FieldType(Checker, field).KV, "value");
+        }
+
+        generic_aliases: Entry("generic_aliases") = null,
+        class_instance_types: Entry("class_instance_types") = null,
+        class_static_types: Entry("class_static_types") = null,
+        class_constructor_sigs: Entry("class_constructor_sigs") = null,
+        class_constructor_overload_sigs: Entry("class_constructor_overload_sigs") = null,
+        class_parent: Entry("class_parent") = null,
+        abstract_classes: Entry("abstract_classes") = null,
+        class_abstractness_seen: Entry("class_abstractness_seen") = null,
+        private_constructor_classes: Entry("private_constructor_classes") = null,
+        protected_constructor_classes: Entry("protected_constructor_classes") = null,
+        class_private_members: Entry("class_private_members") = null,
+        class_protected_members: Entry("class_protected_members") = null,
+        class_static_private_members: Entry("class_static_private_members") = null,
+        class_static_protected_members: Entry("class_static_protected_members") = null,
+        class_instance_member_names: Entry("class_instance_member_names") = null,
+        class_static_member_names: Entry("class_static_member_names") = null,
+        class_abstract_members: Entry("class_abstract_members") = null,
+        class_abstract_members_order: Entry("class_abstract_members_order") = null,
+        class_abstract_property_origins: Entry("class_abstract_property_origins") = null,
+        class_property_members: Entry("class_property_members") = null,
+        class_accessor_members: Entry("class_accessor_members") = null,
+        class_getter_members: Entry("class_getter_members") = null,
+        class_static_getter_members: Entry("class_static_getter_members") = null,
+        class_method_members: Entry("class_method_members") = null,
+        class_private_method_members: Entry("class_private_method_members") = null,
+        class_static_private_method_members: Entry("class_static_private_method_members") = null,
+        class_private_set_only_accessors: Entry("class_private_set_only_accessors") = null,
+        class_static_private_set_only_accessors: Entry("class_static_private_set_only_accessors") = null,
+    };
+
+    const ShadowedClass = struct {
+        /// The block whose class took the name over.
+        block: NodeId,
+        name: hir_mod.StringId,
+        type_name: ?TypeId,
+        records: ClassRecords,
+    };
+
+    const ClassScopes = struct {
+        blocks: std.ArrayListUnmanaged(NodeId) = .empty,
+        shadowed: std.ArrayListUnmanaged(ShadowedClass) = .empty,
+    };
+
+    fn takeClassRecords(self: *Checker, name: hir_mod.StringId) ClassRecords {
+        var records: ClassRecords = .{};
+        inline for (comptime std.meta.fieldNames(ClassRecords)) |field| {
+            if (@field(self, field).fetchRemove(name)) |entry| @field(records, field) = entry.value;
+        }
+        return records;
+    }
+
+    fn freeClassRecords(self: *Checker, records: *ClassRecords) void {
+        inline for (comptime std.meta.fieldNames(ClassRecords)) |field| {
+            if (@field(records, field)) |*value| {
+                const Value = @TypeOf(value.*);
+                if (Value == GenericAliasInfo) {
+                    self.gpa.free(value.params);
+                } else if (@typeInfo(Value) == .@"struct") {
+                    value.deinit(self.gpa);
+                }
+            }
+        }
+        records.* = .{};
+    }
+
+    /// Set the outer class named like block-level class `node` aside.
+    fn shadowOuterClass(self: *Checker, node: NodeId) CheckError!void {
+        if (self.hir.kindOf(node) != .class_decl) return;
+        const block = self.hir.parentOf(node);
+        if (std.mem.indexOfScalar(NodeId, self.class_scopes.blocks.items, block) == null) return;
+        const name = self.declarationName(node) orelse return;
+        for (self.class_scopes.shadowed.items) |shadowed| {
+            if (shadowed.block == block and shadowed.name == name) return;
+        }
+        // Without an outer declaration the records stay: values of the class
+        // can leave the block, and access checks look them up by name.
+        const has_outer = self.class_static_types.contains(name) or self.type_names.contains(name) or
+            self.findVisibleNamedClassDecl(block, name) != null or
+            if (self.module) |module| module.root.lookup(name) != null or module.root.types.get(name) != null else false;
+        if (!has_outer) return;
+        try self.class_scopes.shadowed.ensureUnusedCapacity(self.gpa, 1);
+        self.class_scopes.shadowed.appendAssumeCapacity(.{
+            .block = block,
+            .name = name,
+            .type_name = self.type_names.get(name),
+            .records = self.takeClassRecords(name),
+        });
+    }
+
+    fn leaveClassScope(self: *Checker) void {
+        const block = self.class_scopes.blocks.pop() orelse return;
+        // A block can be entered again while it is being checked.
+        if (std.mem.indexOfScalar(NodeId, self.class_scopes.blocks.items, block) != null) return;
+        var index = self.class_scopes.shadowed.items.len;
+        while (index > 0) {
+            index -= 1;
+            if (self.class_scopes.shadowed.items[index].block != block) continue;
+            var shadowed = self.class_scopes.shadowed.orderedRemove(index);
+            var inner = self.takeClassRecords(shadowed.name);
+            self.freeClassRecords(&inner);
+            inline for (comptime std.meta.fieldNames(ClassRecords)) |field| {
+                if (@field(shadowed.records, field)) |value| {
+                    if (@field(self, field).put(self.gpa, shadowed.name, value)) |_| {
+                        @field(shadowed.records, field) = null;
+                    } else |_| {}
+                }
+            }
+            // Only entries that could not be put back are left to free.
+            self.freeClassRecords(&shadowed.records);
+            if (shadowed.type_name) |type_name| {
+                self.putTypeName(shadowed.name, type_name) catch {};
+            } else if (self.type_names.fetchRemove(shadowed.name)) |inner_name| {
+                // The outer class is not checked yet and registers itself.
+                self.type_names_generation += 1;
+                if (self.named_type_by_id.get(inner_name.value) == shadowed.name) {
+                    _ = self.named_type_by_id.remove(inner_name.value);
+                }
+            }
+        }
+    }
+
     fn checkClassDecl(self: *Checker, node: NodeId) CheckError!void {
         if (self.checked_class_decls.contains(node)) return;
+        try self.shadowOuterClass(node);
         try self.checked_class_decls.put(self.gpa, node, {});
         defer _ = self.checked_class_decls.remove(node);
 
@@ -62608,7 +62747,9 @@ pub const Checker = struct {
             .type_ref => blk: {
                 const r = hir_mod.typeRefOf(self.hir, extends_expr);
                 if (r.qualifier_len != 0) break :blk try self.qualifiedHeritageStaticType(extends_expr);
-                if (self.visibleValueOnlyDeclarationExistsAt(extends_expr, r.name)) {
+                if (!self.blockClassHidesImport(extends_expr, r.name) and
+                    self.visibleValueOnlyDeclarationExistsAt(extends_expr, r.name))
+                {
                     if (try self.heritageValueType(extends_expr, r.name)) |value_t| {
                         if (try self.constructReturnType(value_t)) |_| break :blk value_t;
                     }
@@ -128273,7 +128414,17 @@ pub const Checker = struct {
         return null;
     }
 
+    /// A class declared in a block around `anchor` hides an import of `name`.
+    fn blockClassHidesImport(self: *Checker, anchor: NodeId, name: hir_mod.StringId) bool {
+        const module = self.module orelse return false;
+        const symbol = module.root.types.get(name) orelse module.root.values.get(name) orelse return false;
+        if (!symbol.flags.is_import) return false;
+        const local_class = self.findVisibleNamedClassDecl(anchor, name) orelse return false;
+        return self.hir.parentOf(local_class) != self.rootBlockFor(anchor);
+    }
+
     fn programExportedClassTypeForImportBinding(self: *Checker, import_node: NodeId, local_name: hir_mod.StringId, anchor: NodeId) CheckError!?TypeId {
+        if (self.blockClassHidesImport(anchor, local_name)) return null;
         const class = (try self.programExportedClassForImportBinding(import_node, local_name)) orelse return null;
         const name = self.string_interner.intern(if (class.is_default) class.class_name else class.exportedName()) catch return error.OutOfMemory;
         return try self.syntheticProgramClassStaticType(class, name, local_name, anchor);
@@ -140835,6 +140986,8 @@ pub const Checker = struct {
         self.function_body_depth += 1;
         defer self.function_body_depth -= 1;
         if (self.hir.kindOf(f.body) == .block_stmt) {
+            try self.class_scopes.blocks.append(self.gpa, f.body);
+            defer self.leaveClassScope();
             for (hir_mod.blockStmts(self.hir, f.body)) |s| try self.checkStatement(s);
             if (inferred_signature_out) |out| {
                 var return_expressions: std.ArrayListUnmanaged(NodeId) = .empty;
@@ -325238,4 +325391,26 @@ test "checker: call and apply keep optional and rest parameters" {
     try T.expectEqual(@as(usize, 2), checkerCountCode(s, TsCodes.argument_type_mismatch));
     try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.type_not_assignable));
     try T.expectEqual(@as(usize, 3), s.checker.diagnostics.items.len);
+}
+
+test "checker: a class in a function leaves an outer class of the same name alone" {
+    const source =
+        \\class W { constructor(public w: string) {} }
+        \\class Z<T> { constructor(public z: T) {} }
+        \\function g() {
+        \\  class W { constructor(public n: number) {} }
+        \\  class Z<T> { q!: T; constructor(a: T, b: T) {} }
+        \\  class Y extends Z<string> {}
+        \\  new W(1).n.toFixed(); new Y("a", "b").q.length;
+        \\}
+        \\const w: W = new W("a"); w.w.length;
+        \\class X extends Z<number> {}
+        \\new X(1).z.toFixed();
+        \\new W(1);
+    ;
+    const s = try newSetup(source);
+    defer destroySetup(s);
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.argument_type_mismatch));
+    try T.expectEqual(@as(usize, 1), s.checker.diagnostics.items.len);
 }
