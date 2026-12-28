@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-28 09:05 UTC",
-  "git_sha": "dbededf93",
+  "generated_at": "2026-12-28 09:16 UTC",
+  "git_sha": "e78c9c646",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1270,7 +1270,7 @@
       "failed": 100,
       "pass_rate_pct": 59.84,
       "coverage_pct": 56.23,
-      "elapsed_sec": 79.8,
+      "elapsed_sec": 78.4,
       "categories": {
         "(root)": {
           "passed": 14,
@@ -1556,7 +1556,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 40
+          "count": 37
         },
         {
           "error": "Uncaught uncaughtException: Error: Test runner did not settle before exit",
@@ -1567,11 +1567,19 @@
           "count": 3
         },
         {
+          "error": "Error: Failed to spawn process: null",
+          "count": 2
+        },
+        {
           "error": "Uncaught uncaughtException: Error: spawn node ENOENT",
           "count": 2
         },
         {
           "error": "Uncaught uncaughtException: Error: Failed to build native addon",
+          "count": 2
+        },
+        {
+          "error": "Error: Inline snapshot mismatch:",
           "count": 2
         },
         {
@@ -1591,15 +1599,15 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 59621376 >= 60565094",
-          "count": 1
-        },
-        {
-          "error": "Error: Expected NOT: Expected null to be null",
+          "error": "Error: Expected 59529625 >= 60525772",
           "count": 1
         },
         {
           "error": "Error: Expected function to throw",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected NOT: Expected null to be null",
           "count": 1
         },
         {
@@ -1611,10 +1619,6 @@
           "count": 1
         },
         {
-          "error": "TypeError: (0, __home_cjs_import_2_0.translateUVErrorToE) is not a function. (In '(0, __home_cjs_import_2_0.translateUVE",
-          "count": 1
-        },
-        {
           "error": "Error: Expected 'undefined' to be 'function'",
           "count": 1
         },
@@ -1623,15 +1627,11 @@
           "count": 1
         },
         {
+          "error": "TypeError: (0, __home_cjs_import_2_0.translateUVErrorToE) is not a function. (In '(0, __home_cjs_import_2_0.translateUVE",
+          "count": 1
+        },
+        {
           "error": "Uncaught uncaughtException: Error: Cannot find package 'node-fetch' from '/root/home-compat/packages/runtime/test/test/j",
-          "count": 1
-        },
-        {
-          "error": "Error: Cannot find package 'node-fetch' from '/root/home-compat/packages/runtime/test/test/js/node/http/node-fetch-primo",
-          "count": 1
-        },
-        {
-          "error": "Uncaught uncaughtException: Error: Cannot find package '@vercel/fetch' from '/root/home-compat/packages/runtime/test/tes",
           "count": 1
         }
       ],
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2621,
+      "passed": 2627,
       "skipped": 96,
-      "failed": 101,
-      "pass_rate_pct": 96.29,
-      "coverage_pct": 93.01,
-      "elapsed_sec": 287.8,
+      "failed": 95,
+      "pass_rate_pct": 96.51,
+      "coverage_pct": 93.22,
+      "elapsed_sec": 278.5,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -1753,12 +1753,12 @@
           "coverage_pct": 100.0
         },
         "child_process": {
-          "passed": 80,
+          "passed": 82,
           "skipped": 3,
-          "failed": 6,
+          "failed": 4,
           "total": 89,
-          "pass_rate_pct": 93.0,
-          "coverage_pct": 89.9
+          "pass_rate_pct": 95.3,
+          "coverage_pct": 92.1
         },
         "cli": {
           "passed": 2,
@@ -1777,12 +1777,12 @@
           "coverage_pct": 100.0
         },
         "cluster": {
-          "passed": 51,
+          "passed": 52,
           "skipped": 0,
-          "failed": 3,
+          "failed": 2,
           "total": 54,
-          "pass_rate_pct": 94.4,
-          "coverage_pct": 94.4
+          "pass_rate_pct": 96.3,
+          "coverage_pct": 96.3
         },
         "common": {
           "passed": 2,
@@ -1817,12 +1817,12 @@
           "coverage_pct": 0.0
         },
         "crypto": {
-          "passed": 96,
+          "passed": 98,
           "skipped": 1,
-          "failed": 10,
+          "failed": 8,
           "total": 107,
-          "pass_rate_pct": 90.6,
-          "coverage_pct": 89.7
+          "pass_rate_pct": 92.5,
+          "coverage_pct": 91.6
         },
         "datetime": {
           "passed": 1,
@@ -2425,12 +2425,12 @@
           "coverage_pct": 100.0
         },
         "stream": {
-          "passed": 247,
+          "passed": 248,
           "skipped": 0,
-          "failed": 13,
+          "failed": 12,
           "total": 260,
-          "pass_rate_pct": 95.0,
-          "coverage_pct": 95.0
+          "pass_rate_pct": 95.4,
+          "coverage_pct": 95.4
         },
         "streams": {
           "passed": 1,
@@ -2620,11 +2620,11 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 52
+          "count": 47
         },
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
-          "count": 16
+          "count": 17
         },
         {
           "error": "AssertionError: Thrown error did not match expected specification",
@@ -2632,10 +2632,6 @@
         },
         {
           "error": "at AssertionError (<anonymous>:<line>)",
-          "count": 2
-        },
-        {
-          "error": "Uncaught uncaughtException: TypeError: undefined is not an object (evaluating 'p._fd')",
           "count": 2
         },
         {
@@ -2679,11 +2675,11 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:38879",
+          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:35897",
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:40637",
+          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:45987",
           "count": 1
         },
         {
@@ -2696,6 +2692,10 @@
         },
         {
           "error": "PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-stream-readable-reading-readingMore.js (0 p",
+          "count": 1
+        },
+        {
+          "error": "PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-stream2-writable.js (0 pass, 0 skip, 0 todo",
           "count": 1
         }
       ],
@@ -2710,7 +2710,7 @@
       "failed": 3,
       "pass_rate_pct": 92.11,
       "coverage_pct": 70.0,
-      "elapsed_sec": 42.1,
+      "elapsed_sec": 41.2,
       "categories": {
         "buffer": {
           "passed": 0,
@@ -2855,7 +2855,7 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:33727",
+          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:37705",
           "count": 1
         },
         {
