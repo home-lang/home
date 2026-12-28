@@ -3750,4 +3750,241 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     }
     return outLines.join('\n');
   };
+
+  // Bun.shrink()
+  if (typeof bunApi.shrink !== 'function') {
+    bunApi.shrink = function shrink() {
+      if (typeof bunApi.gc === 'function') bunApi.gc(true);
+    };
+  }
+
+  // Bun.generateHeapSnapshot(format?, type?)
+  if (typeof bunApi.generateHeapSnapshot !== 'function') {
+    bunApi.generateHeapSnapshot = function generateHeapSnapshot(format, type) {
+      const mem = (typeof process !== 'undefined' && typeof process.memoryUsage === 'function')
+        ? process.memoryUsage()
+        : { rss: 0, heapTotal: 0, heapUsed: 0, external: 0 };
+      if (format === 'v8') {
+        const v8Snap = {
+          snapshot: {
+            meta: {
+              node_fields: ['type', 'name', 'id', 'self_size', 'edge_count', 'trace_node_id', 'detachedness'],
+              node_types: [['hidden', 'array', 'string', 'object', 'code', 'closure', 'regexp', 'number', 'native', 'synthetic', 'concatenated string', 'sliced string', 'symbol', 'bigint'], 'string', 'number', 'number', 'number', 'number', 'number'],
+              edge_fields: ['type', 'name_or_index', 'to_node'],
+              edge_types: [['context', 'element', 'property', 'internal', 'hidden', 'shortcut', 'weak'], 'string_or_number', 'node'],
+            },
+            node_count: 2,
+            edge_count: 1,
+          },
+          nodes: [9, 1, 1, 0, 1, 0, 0, 3, 2, 2, Math.max(0, Number(mem.heapUsed) || 0), 0, 0, 0],
+          edges: [3, 2, 7],
+          strings: ['', '(GC roots)', 'globalThis'],
+        };
+        const json = JSON.stringify(v8Snap);
+        if (type === 'arraybuffer') {
+          const u8 = new TextEncoder().encode(json);
+          return u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+        }
+        return json;
+      }
+      return {
+        version: 2,
+        type: 'Inspector',
+        nodes: [1, Math.max(0, Number(mem.heapUsed) || 0), 0, 0],
+        nodeClassNames: ['globalThis'],
+        edges: [],
+        edgeTypes: ['Internal', 'Property', 'Index', 'Variable'],
+        edgeNames: [],
+      };
+    };
+  }
+
+  // Bun.FileSystemRouter (Next.js-style file-system router)
+  if (typeof bunApi.FileSystemRouter !== 'function') {
+    class MatchedRoute {
+      constructor(info) {
+        this.filePath = info.filePath;
+        this.kind = info.kind;
+        this.name = info.name;
+        this.params = info.params;
+        this.pathname = info.pathname;
+        this.query = info.query;
+        this.scriptSrc = info.scriptSrc;
+        this.src = info.src;
+      }
+    }
+    const DEFAULT_ROUTER_EXTS = ['.tsx', '.jsx', '.ts', '.mts', '.cts', '.js', '.mjs', '.cjs'];
+    function normalizeRouteUrl(origin, prefix, relPath) {
+      const cleanRel = relPath.replace(/^\/+/, '');
+      const cleanPrefix = prefix ? ('/' + String(prefix).replace(/^\/+|\/+$/g, '')) : '';
+      const cleanOrigin = origin ? String(origin).replace(/\/+$/, '') : '';
+      return `${cleanOrigin}${cleanPrefix}/${cleanRel}`;
+    }
+    function parseSegmentKind(seg) {
+      if (seg.startsWith('[[...') && seg.endsWith(']]') && seg.length > 7) {
+        return { kind: 'optional-catch-all', param: seg.slice(5, -2) };
+      }
+      if (seg.startsWith('[...') && seg.endsWith(']') && seg.length > 5) {
+        return { kind: 'catch-all', param: seg.slice(4, -1) };
+      }
+      if (seg.startsWith('[') && seg.endsWith(']') && seg.length > 2) {
+        return { kind: 'dynamic', param: seg.slice(1, -1) };
+      }
+      return { kind: 'exact', literal: seg };
+    }
+    class FileSystemRouter {
+      constructor(options) {
+        if (!options || typeof options !== 'object') {
+          throw new TypeError('FileSystemRouter requires an options object');
+        }
+        const style = options.style || 'nextjs';
+        if (style !== 'nextjs') {
+          throw new TypeError(`Unsupported FileSystemRouter style: ${style}`);
+        }
+        if (typeof options.dir !== 'string' || !options.dir) {
+          throw new TypeError('FileSystemRouter requires a non-empty dir string');
+        }
+        this.style = style;
+        const resolvedDir = posixPath.resolve(options.dir);
+        let realDir = resolvedDir;
+        try { if (typeof fs.realpathSync === 'function') realDir = fs.realpathSync(resolvedDir); } catch {}
+        this.dir = realDir;
+        this.origin = options.origin || '';
+        this.assetPrefix = options.assetPrefix || '';
+        this._extensions = Array.isArray(options.fileExtensions) && options.fileExtensions.length > 0
+          ? options.fileExtensions.map((e) => (e.startsWith('.') ? e : '.' + e))
+          : DEFAULT_ROUTER_EXTS;
+        this.routes = {};
+        this._compiled = [];
+        this.reload();
+      }
+      reload() {
+        const routes = {};
+        const compiled = [];
+        const walk = (curDir, relDir) => {
+          let entries;
+          try { entries = fs.readdirSync(curDir); } catch { return; }
+          entries.sort();
+          for (const entry of entries) {
+            if (entry.startsWith('.')) continue;
+            const full = posixPath.join(curDir, entry);
+            let st;
+            try { st = fs.statSync(full); } catch { continue; }
+            const rel = relDir ? `${relDir}/${entry}` : entry;
+            if (st.isDirectory()) {
+              walk(full, rel);
+              continue;
+            }
+            if (!st.isFile()) continue;
+            const ext = this._extensions.find((e) => entry.endsWith(e));
+            if (!ext) continue;
+            const baseNoExt = entry.slice(0, -ext.length);
+            const relParts = relDir ? relDir.split('/') : [];
+            const routeParts = baseNoExt === 'index' ? relParts.slice() : relParts.concat([baseNoExt]);
+            const routeName = '/' + routeParts.join('/');
+            const parsedSegments = routeParts.map(parseSegmentKind);
+            let kind = 'exact';
+            for (const ps of parsedSegments) {
+              if (ps.kind === 'optional-catch-all') { kind = 'optional-catch-all'; break; }
+              if (ps.kind === 'catch-all') { kind = 'catch-all'; break; }
+              if (ps.kind === 'dynamic') kind = 'dynamic';
+            }
+            routes[routeName] = full;
+            compiled.push({
+              name: routeName,
+              filePath: full,
+              relPath: rel,
+              kind,
+              segments: parsedSegments,
+            });
+          }
+        };
+        walk(this.dir, '');
+        const kindRank = { exact: 0, dynamic: 1, 'catch-all': 2, 'optional-catch-all': 3 };
+        compiled.sort((a, b) => {
+          const dr = kindRank[a.kind] - kindRank[b.kind];
+          if (dr !== 0) return dr;
+          return b.segments.length - a.segments.length || a.name.localeCompare(b.name);
+        });
+        this.routes = routes;
+        this._compiled = compiled;
+      }
+      match(input) {
+        let raw = typeof input === 'string' ? input : (input && typeof input.url === 'string' ? input.url : '');
+        if (!raw) return null;
+        let pathnameWithQuery = raw;
+        let pathOnly = raw;
+        let queryString = '';
+        try {
+          if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw)) {
+            const u = new URL(raw);
+            pathOnly = u.pathname;
+            queryString = u.search ? u.search.slice(1) : '';
+            pathnameWithQuery = u.pathname + u.search;
+          } else {
+            const qIdx = raw.indexOf('?');
+            if (qIdx >= 0) {
+              pathOnly = raw.slice(0, qIdx);
+              queryString = raw.slice(qIdx + 1);
+            }
+            if (!pathOnly.startsWith('/')) pathOnly = '/' + pathOnly;
+            pathnameWithQuery = queryString ? `${pathOnly}?${queryString}` : pathOnly;
+          }
+        } catch {
+          return null;
+        }
+        const trimmedPath = pathOnly.length > 1 && pathOnly.endsWith('/') ? pathOnly.slice(0, -1) : pathOnly;
+        const reqSegs = trimmedPath === '/' ? [] : trimmedPath.slice(1).split('/');
+        const baseQuery = {};
+        if (queryString) {
+          const sp = new URLSearchParams(queryString);
+          sp.forEach((v, k) => { baseQuery[k] = v; });
+        }
+        for (const entry of this._compiled) {
+          const params = {};
+          let matched = true;
+          let ri = 0;
+          for (let si = 0; si < entry.segments.length; si++) {
+            const seg = entry.segments[si];
+            if (seg.kind === 'optional-catch-all') {
+              params[seg.param] = reqSegs.slice(ri).join('/');
+              ri = reqSegs.length;
+              break;
+            }
+            if (seg.kind === 'catch-all') {
+              if (ri >= reqSegs.length) { matched = false; break; }
+              params[seg.param] = reqSegs.slice(ri).join('/');
+              ri = reqSegs.length;
+              break;
+            }
+            if (ri >= reqSegs.length) { matched = false; break; }
+            if (seg.kind === 'dynamic') {
+              params[seg.param] = decodeURIComponent(reqSegs[ri]);
+              ri++;
+            } else if (seg.literal === reqSegs[ri]) {
+              ri++;
+            } else {
+              matched = false;
+              break;
+            }
+          }
+          if (!matched || ri !== reqSegs.length) continue;
+          const query = Object.assign({}, baseQuery, params);
+          const urlStr = normalizeRouteUrl(this.origin, this.assetPrefix, entry.relPath);
+          return new MatchedRoute({
+            filePath: entry.filePath,
+            kind: entry.kind,
+            name: entry.name,
+            params,
+            pathname: pathnameWithQuery,
+            query,
+            scriptSrc: urlStr,
+            src: urlStr,
+          });
+        }
+        return null;
+      }
+    }
+    bunApi.FileSystemRouter = FileSystemRouter;
+  }
 };

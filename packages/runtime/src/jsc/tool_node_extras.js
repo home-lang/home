@@ -12107,6 +12107,119 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (typeof enable !== 'boolean') argError('ERR_INVALID_ARG_TYPE', 'The "enable" argument must be of type boolean.');
     };
   }
+  if (typeof utilApi._errnoException !== 'function') {
+    const ERRNO_MAP = {
+      1: 'EPERM', 2: 'ENOENT', 3: 'ESRCH', 4: 'EINTR', 5: 'EIO', 6: 'ENXIO',
+      7: 'E2BIG', 8: 'ENOEXEC', 9: 'EBADF', 10: 'ECHILD', 11: 'EAGAIN', 12: 'ENOMEM',
+      13: 'EACCES', 14: 'EFAULT', 16: 'EBUSY', 17: 'EEXIST', 18: 'EXDEV', 19: 'ENODEV',
+      20: 'ENOTDIR', 21: 'EISDIR', 22: 'EINVAL', 23: 'ENFILE', 24: 'EMFILE', 25: 'ENOTTY',
+      27: 'EFBIG', 28: 'ENOSPC', 29: 'ESPIPE', 30: 'EROFS', 31: 'EMLINK', 32: 'EPIPE',
+      35: 'EAGAIN', 36: 'ENAMETOOLONG', 48: 'EADDRINUSE', 49: 'EADDRNOTAVAIL',
+      54: 'ECONNRESET', 57: 'ENOTCONN', 60: 'ETIMEDOUT', 61: 'ECONNREFUSED', 66: 'ENOTEMPTY',
+    };
+    utilApi._errnoException = function _errnoException(err, syscall, original) {
+      let errno = typeof err === 'number' ? err : 0;
+      let code = typeof err === 'string' ? err : (ERRNO_MAP[Math.abs(errno)] || 'UNKNOWN');
+      const sys = syscall == null ? '' : String(syscall);
+      let msg = sys ? `${sys} ${code}` : code;
+      if (original) msg += ` ${original}`;
+      const e = new Error(msg);
+      e.errno = errno;
+      e.code = code;
+      e.syscall = sys;
+      return e;
+    };
+  }
+
+  // ---- stream.eos / _isArrayBufferView / _isUint8Array / _uint8ArrayToBuffer ----
+  const streamMod = builtins.stream || builtins['node:stream'];
+  if (streamMod) {
+    if (!Object.getOwnPropertyDescriptor(streamMod, 'eos') && typeof streamMod.finished === 'function') {
+      Object.defineProperty(streamMod, 'eos', {
+        get() { return streamMod.finished; },
+        set(v) { Object.defineProperty(streamMod, 'eos', { value: v, writable: true, enumerable: true, configurable: true }); },
+        enumerable: true,
+        configurable: true,
+      });
+    }
+    if (typeof streamMod._isArrayBufferView !== 'function') {
+      streamMod._isArrayBufferView = function _isArrayBufferView(v) { return ArrayBuffer.isView(v); };
+    }
+    if (typeof streamMod._isUint8Array !== 'function') {
+      streamMod._isUint8Array = function _isUint8Array(v) { return v instanceof Uint8Array; };
+    }
+    if (typeof streamMod._uint8ArrayToBuffer !== 'function') {
+      streamMod._uint8ArrayToBuffer = function _uint8ArrayToBuffer(chunk) {
+        if (Buffer.isBuffer(chunk)) return chunk;
+        if (chunk instanceof Uint8Array) return Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+        return Buffer.from(chunk);
+      };
+    }
+  }
+
+  // ---- perf_hooks.PerformanceNodeTiming ----
+  const perfHooksMod = builtins.perf_hooks || builtins['node:perf_hooks'];
+  if (perfHooksMod && typeof perfHooksMod.PerformanceNodeTiming !== 'function') {
+    const BaseEntry = perfHooksMod.PerformanceEntry || globalThis.PerformanceEntry || class PerformanceEntry {
+      constructor(name = '', entryType = 'node', startTime = 0, duration = 0) {
+        this.name = name;
+        this.entryType = entryType;
+        this.startTime = startTime;
+        this.duration = duration;
+      }
+    };
+    class PerformanceNodeTiming extends BaseEntry {
+      constructor() {
+        throw new TypeError('Illegal constructor');
+      }
+    }
+    perfHooksMod.PerformanceNodeTiming = PerformanceNodeTiming;
+    if (builtins['node:perf_hooks']) builtins['node:perf_hooks'].PerformanceNodeTiming = PerformanceNodeTiming;
+    if (perfHooksMod.performance) {
+      const existing = perfHooksMod.performance.nodeTiming;
+      if (existing && typeof existing === 'object' && !(existing instanceof PerformanceNodeTiming)) {
+        try { Object.setPrototypeOf(existing, PerformanceNodeTiming.prototype); } catch {}
+      } else if (!existing) {
+        const nt = Object.create(PerformanceNodeTiming.prototype);
+        for (const [k, v] of Object.entries({
+          name: 'node',
+          entryType: 'node',
+          startTime: 0,
+          duration: 0,
+          nodeStart: 0,
+          v8Start: 0,
+          environment: 0,
+          loopStart: 0,
+          loopExit: -1,
+          bootstrapComplete: 0,
+          idleTime: 0,
+        })) {
+          Object.defineProperty(nt, k, { value: v, enumerable: true, configurable: true, writable: false });
+        }
+        const perfProto = Object.getPrototypeOf(perfHooksMod.performance);
+        const target = (perfProto && perfProto !== Object.prototype) ? perfProto : perfHooksMod.performance;
+        try {
+          Object.defineProperty(target, 'nodeTiming', {
+            get() { return nt; },
+            enumerable: true,
+            configurable: true,
+          });
+        } catch {}
+      }
+    }
+  }
+
+  // ---- process._rawDebug ----
+  if (typeof process !== 'undefined' && typeof process._rawDebug !== 'function') {
+    process._rawDebug = function _rawDebug(...args) {
+      const line = format(...args) + '\n';
+      if (process.stderr && typeof process.stderr.write === 'function') {
+        process.stderr.write(line);
+      } else {
+        console.error(...args);
+      }
+    };
+  }
 
   return { isDeepStrictEqual, isDeepEqual, inspectValue, format, formatWithOptions };
 };
