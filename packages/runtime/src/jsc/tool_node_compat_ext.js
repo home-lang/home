@@ -1694,7 +1694,82 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       this._zlibAdlerS1 = 1;
       this._zlibAdlerS2 = 0;
       this._zlibChunks = [];
-      this._handle = {};
+      this._writeState = new Uint32Array(2);
+      const selfZ = this;
+      let handleWriteInProgress = false;
+      let handlePendingClose = false;
+      let handleClosed = false;
+      this._handle = {
+        onerror: null,
+        close() {
+          if (handleWriteInProgress) {
+            handlePendingClose = true;
+            return;
+          }
+          handleClosed = true;
+        },
+        writeSync(flush, inBuf, inOff, inLen, outBuf, outOff, outLen) {
+          if (inBuf !== null && inBuf !== undefined) {
+            const inByteLen = inBuf.byteLength >>> 0;
+            if (inOff < 0 || inLen < 0 || inOff + inLen > inByteLen) {
+              throw new RangeError('Input offset/length exceeds input buffer length');
+            }
+          }
+          if (!outBuf || outOff < 0 || outLen < 0 || outOff + outLen > (outBuf.byteLength >>> 0)) {
+            throw new RangeError('Output offset/length exceeds output buffer length');
+          }
+          let availOut = outLen;
+          const availIn = 0;
+          if (inBuf !== null && inBuf !== undefined && inLen > 0) {
+            const slice = Buffer.from(inBuf.buffer, (inBuf.byteOffset || 0) + inOff, inLen);
+            let out;
+            try {
+              out = selfZ._zlibSyncFn(slice, Object.assign({}, selfZ._zlibOpts, { info: false }));
+            } catch (e) {
+              if (typeof this.onerror === 'function') {
+                this.onerror(e && e.message ? e.message : String(e), (e && e.errno) || -3, e && e.code);
+                return;
+              }
+              throw e;
+            }
+            const copyLen = Math.min(out.byteLength, outLen);
+            out.copy(Buffer.from(outBuf.buffer, outBuf.byteOffset || 0, outBuf.byteLength), outOff, 0, copyLen);
+            availOut = outLen - copyLen;
+          }
+          const ws = selfZ._writeState;
+          if (ws && ws.buffer && !ws.buffer.detached && ws.length >= 2) {
+            try {
+              ws[0] = availOut;
+              ws[1] = availIn;
+            } catch {}
+          }
+        },
+        write(flush, inBuf, inOff, inLen, outBuf, outOff, outLen) {
+          if (handleClosed) return;
+          handleWriteInProgress = true;
+          const h = this;
+          setImmediate(() => {
+            if (handleClosed) {
+              handleWriteInProgress = false;
+              return;
+            }
+            let err = null;
+            try {
+              h.writeSync(flush, inBuf, inOff, inLen, outBuf, outOff, outLen);
+            } catch (e) {
+              err = e;
+            }
+            handleWriteInProgress = false;
+            if (err && typeof h.onerror === 'function') {
+              h.onerror(err.message || String(err), err.errno || -3, err.code);
+            }
+            if (handlePendingClose && !handleWriteInProgress) {
+              handlePendingClose = false;
+              handleClosed = true;
+            }
+          });
+        },
+      };
       this._closed = false;
       this._level = (o.level !== undefined && !Number.isNaN(o.level)) ? o.level : -1;
       this._strategy = (o.strategy !== undefined && !Number.isNaN(o.strategy)) ? o.strategy : 0;
@@ -1730,9 +1805,24 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             this._zlibHeaderChecked = true;
             if (all[0] !== 0x1f || all[1] !== 0x8b) { failTransform(makeZlibDataErr('incorrect header check', -3)); return; }
           } else if (m === 'Inflate' && all.byteLength >= 2) {
-            this._zlibHeaderChecked = true;
             if ((all[0] & 0x0f) !== 8 || (all[0] >> 4) > 7 || ((all[0] * 256 + all[1]) % 31) !== 0) {
+              this._zlibHeaderChecked = true;
               failTransform(makeZlibDataErr('incorrect header check', -3)); return;
+            }
+            if ((all[1] & 0x20) !== 0) {
+              if (all.byteLength >= 6) {
+                this._zlibHeaderChecked = true;
+                if (!this._zlibOpts || !this._zlibOpts.dictionary) {
+                  failTransform(makeZlibDataErr('Missing dictionary', 2)); return;
+                }
+                const dictBuf = toZlibInput(this._zlibOpts.dictionary);
+                const wantAdler = all.readUInt32BE(2);
+                if (adler32(dictBuf) !== wantAdler) {
+                  failTransform(makeZlibDataErr('Bad dictionary', -3)); return;
+                }
+              }
+            } else {
+              this._zlibHeaderChecked = true;
             }
           } else if (m === 'Unzip' && all.byteLength >= 2) {
             this._zlibHeaderChecked = true;
@@ -1749,6 +1839,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             if (btype === 3) {
               this._zlibHeaderChecked = true;
               failTransform(makeZlibDataErr('invalid block type', -3)); return;
+            }
+            if (btype === 0 && all.byteLength >= 5) {
+              const blen = all[1] | (all[2] << 8);
+              const nlen = all[3] | (all[4] << 8);
+              if (((blen ^ nlen) & 0xffff) !== 0xffff) {
+                this._zlibHeaderChecked = true;
+                failTransform(makeZlibDataErr('invalid stored block lengths', -3)); return;
+              }
             }
             if (all.byteLength >= 16) {
               this._zlibHeaderChecked = true;
@@ -1834,6 +1932,27 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             if (out.byteLength > 0) this.push(out);
             if (this.destroyed || this._closed) { cb(); return; }
           }
+          cb();
+          return;
+        }
+        if (this._zlibHeaderEmitted && this._zlibMode === 'ZstdCompress') {
+          const zParts = [];
+          if (all.byteLength > 0) {
+            let off = 0;
+            while (off < all.byteLength) {
+              const chunkLen = Math.min(131072, all.byteLength - off);
+              const isLast = (off + chunkLen) >= all.byteLength ? 1 : 0;
+              const hdr = (chunkLen << 3) | isLast;
+              zParts.push(Buffer.from([hdr & 0xff, (hdr >>> 8) & 0xff, (hdr >>> 16) & 0xff]));
+              zParts.push(all.subarray(off, off + chunkLen));
+              off += chunkLen;
+            }
+          } else {
+            zParts.push(Buffer.from([0x01, 0x00, 0x00]));
+          }
+          const zTail = Buffer.concat(zParts);
+          this.bytesRead += zTail.byteLength;
+          this.push(zTail);
           cb();
           return;
         }
@@ -1929,6 +2048,29 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             }
           }
           parts.push(Buffer.from([0x00, 0x00, 0x00, 0xff, 0xff]));
+          const flushed = Buffer.concat(parts);
+          this.bytesRead += flushed.byteLength;
+          this.push(flushed);
+        }
+      } else if (this._zlibMode === 'ZstdCompress') {
+        const parts = [];
+        if (!this._zlibHeaderEmitted) {
+          this._zlibHeaderEmitted = true;
+          parts.push(Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x58]));
+        }
+        const pending = this._zlibChunks.length === 0 ? Buffer.alloc(0) : Buffer.concat(this._zlibChunks);
+        this._zlibChunks = [];
+        if (pending.byteLength > 0) {
+          let off = 0;
+          while (off < pending.byteLength) {
+            const chunkLen = Math.min(131072, pending.byteLength - off);
+            const hdr = chunkLen << 3; // isLast=0, blockType=0 (Raw)
+            parts.push(Buffer.from([hdr & 0xff, (hdr >>> 8) & 0xff, (hdr >>> 16) & 0xff]));
+            parts.push(pending.subarray(off, off + chunkLen));
+            off += chunkLen;
+          }
+        }
+        if (parts.length > 0) {
           const flushed = Buffer.concat(parts);
           this.bytesRead += flushed.byteLength;
           this.push(flushed);
@@ -33569,6 +33711,51 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._brDone = false;
         this.bytesWritten = 0;
         this.bytesRead = 0;
+        this._writeState = new Uint32Array(2);
+        let brWriteInProgress = false;
+        let brPendingClose = false;
+        let brClosed = false;
+        const selfBr = this;
+        this._handle = {
+          onerror: null,
+          close() {
+            if (brWriteInProgress) {
+              brPendingClose = true;
+              return;
+            }
+            brClosed = true;
+          },
+          write(_flush, inBuf, inOff, inLen, outBuf, outOff, outLen) {
+            if (brClosed) return;
+            brWriteInProgress = true;
+            const h = this;
+            setImmediate(() => {
+              if (brClosed) {
+                brWriteInProgress = false;
+                return;
+              }
+              let err = null;
+              try {
+                const slice = inBuf ? Buffer.from(inBuf.buffer, (inBuf.byteOffset || 0) + (inOff || 0), inLen || 0) : Buffer.alloc(0);
+                const out = zlib.brotliDecompressSync(slice, Object.assign({}, selfBr._brOpts, { info: false }));
+                if (outBuf && out.length > 0) {
+                  const n = Math.min(out.length, outLen || outBuf.byteLength);
+                  out.copy(Buffer.from(outBuf.buffer, outBuf.byteOffset || 0, outBuf.byteLength), outOff || 0, 0, n);
+                }
+              } catch (e) {
+                err = e;
+              }
+              brWriteInProgress = false;
+              if (err && typeof h.onerror === 'function') {
+                h.onerror(err.message || String(err), err.errno || -1, err.code);
+              }
+              if (brPendingClose && !brWriteInProgress) {
+                brPendingClose = false;
+                brClosed = true;
+              }
+            });
+          },
+        };
       }
       Object.setPrototypeOf(BrotliDecompress.prototype, BaseCtor.prototype);
       Object.setPrototypeOf(BrotliDecompress, BaseCtor);
@@ -33611,6 +33798,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (out.length > 0) this.push(out);
           cb();
         } catch (err) { cb(err); }
+      };
+      BrotliDecompress.prototype.reset = function reset() {
+        this._brChunks = [];
+        this._brHeaderChecked = false;
+        this._brDone = false;
+        this.bytesWritten = 0;
+        this.bytesRead = 0;
       };
       BrotliDecompress.prototype.flush = function flush(_kind, cb) {
         if (typeof _kind === 'function') cb = _kind;
