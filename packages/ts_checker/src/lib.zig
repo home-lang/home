@@ -57,6 +57,10 @@ pub const LibCache = struct {
     /// descriptor parameter. Object types are not deduplicated, so the
     /// checker registers this exact id as a marker.
     object_descriptor_this_marker: TypeId = types.Primitive.none,
+    /// `RegExpMatchArray` and `RegExpExecArray`. Object types are not
+    /// deduplicated, so every producer shares these ids.
+    regexp_match_array: TypeId = types.Primitive.none,
+    regexp_exec_array: TypeId = types.Primitive.none,
     /// `Array` global — static helpers such as `isArray`.
     array_global: TypeId = types.Primitive.none,
     /// `Math` global — `PI`, `E`, `abs`, `floor`, etc. Built once on
@@ -238,9 +242,11 @@ pub fn internTuple(
 /// expected while also exposing `m.index` / `m.input` / `m[0]`. Used by
 /// `String.prototype.match`'s precise `RegExpMatchArray | null` return.
 pub fn internRegExpMatchArray(
+    cache: *LibCache,
     ti: *interner_mod.Interner,
     sint: *string_interner.Interner,
 ) !TypeId {
+    if (cache.regexp_match_array != types.Primitive.none) return cache.regexp_match_array;
     const string_t = types.Primitive.string_t;
     const number_t = types.Primitive.number_t;
     const groups_t = try ti.internObjectTypeWithIndex(&.{}, string_t, types.Primitive.none);
@@ -256,16 +262,19 @@ pub fn internRegExpMatchArray(
         .{ .name = try sint.intern("groups"), .type = groups_t, .is_optional = true, .is_readonly = false, .is_method = false },
     };
     // Number-key index → `string` mirrors `extends Array<string>`.
-    return ti.internObjectTypeWithIndex(&members, types.Primitive.none, string_t);
+    cache.regexp_match_array = try ti.internObjectTypeWithIndex(&members, types.Primitive.none, string_t);
+    return cache.regexp_match_array;
 }
 
 /// Build the `RegExpExecArray` shape. It shares the indexed string and
 /// named-capture members of `RegExpMatchArray`, but `index` and `input` are
 /// required on successful `RegExp.prototype.exec` results.
 pub fn internRegExpExecArray(
+    cache: *LibCache,
     ti: *interner_mod.Interner,
     sint: *string_interner.Interner,
 ) !TypeId {
+    if (cache.regexp_exec_array != types.Primitive.none) return cache.regexp_exec_array;
     const string_t = types.Primitive.string_t;
     const number_t = types.Primitive.number_t;
     const groups_t = try ti.internObjectTypeWithIndex(&.{}, string_t, types.Primitive.none);
@@ -276,7 +285,8 @@ pub fn internRegExpExecArray(
         .{ .name = try sint.intern("0"), .type = string_t, .is_optional = false, .is_readonly = false, .is_method = false },
         .{ .name = try sint.intern("groups"), .type = groups_t, .is_optional = true, .is_readonly = false, .is_method = false },
     };
-    return ti.internObjectTypeWithIndex(&members, types.Primitive.none, string_t);
+    cache.regexp_exec_array = try ti.internObjectTypeWithIndex(&members, types.Primitive.none, string_t);
+    return cache.regexp_exec_array;
 }
 
 /// Build the iterator-object shape introduced by the modern iterable libs.
@@ -422,14 +432,14 @@ pub fn stringProto(
     const replace_value = try ti.internUnion(&[_]TypeId{ string_t, replace_callback });
     const sig_replace = try ti.internSignature(&[_]TypeId{ any_t, replace_value }, string_t, false);
     // `match(regexp: string | RegExp): RegExpMatchArray | null`.
-    const regexp_match_array = try internRegExpMatchArray(ti, sint);
+    const regexp_match_array = try internRegExpMatchArray(cache, ti, sint);
     const regexp_match_result = try ti.internUnion(&[_]TypeId{ regexp_match_array, types.Primitive.null_t });
     const sig_match = try ti.internSignature(&[_]TypeId{any_t}, regexp_match_result, false);
     // `matchAll(regexp): RegExpStringIterator<RegExpExecArray>` — Home models
     // iterables as arrays on the iteration path, so `RegExpExecArray[]`
     // is the closest faithful approximation (each yielded match has the
     // precise shape). Better than `any` for `for (const m of s.matchAll(...))`.
-    const match_array_arr = try ti.internArrayType(sint, try internRegExpExecArray(ti, sint));
+    const match_array_arr = try ti.internArrayType(sint, try internRegExpExecArray(cache, ti, sint));
     const sig_match_all = try ti.internSignature(&[_]TypeId{any_t}, match_array_arr, false);
     // `search(pattern): number`.
     const sig_search = try ti.internSignature(&[_]TypeId{any_t}, number_t, false);

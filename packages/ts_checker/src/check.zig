@@ -95056,6 +95056,17 @@ pub const Checker = struct {
         break :blk std.StaticStringMap(void).initComptime(entries);
     };
 
+    /// The one `RegExpMatchArray` or `RegExpExecArray` this checker uses for
+    /// annotations, `String.match` and `RegExp.exec` alike.
+    fn regExpArrayType(self: *Checker, kind: enum { match, exec }) CheckError!TypeId {
+        const t = switch (kind) {
+            .match => lib.internRegExpMatchArray(&self.lib_cache, self.interner, self.string_interner),
+            .exec => lib.internRegExpExecArray(&self.lib_cache, self.interner, self.string_interner),
+        } catch return error.OutOfMemory;
+        try self.builtin_object_names.put(self.gpa, t, if (kind == .match) "RegExpMatchArray" else "RegExpExecArray");
+        return t;
+    }
+
     fn lowerBuiltinObjectType(self: *Checker, name: []const u8) ?TypeId {
         if (!builtin_object_type_name_set.has(name)) return null;
         var t = if (std.mem.eql(u8, name, "Object"))
@@ -95640,7 +95651,7 @@ pub const Checker = struct {
             const any_t = types.Primitive.any;
             const sig_string_boolean = self.interner.internSignature(&[_]TypeId{string_t}, boolean_t, false) catch
                 return types.Primitive.unknown;
-            const regexp_exec_array = lib.internRegExpExecArray(self.interner, self.string_interner) catch
+            const regexp_exec_array = self.regExpArrayType(.exec) catch
                 return types.Primitive.unknown;
             const regexp_exec_result = self.interner.internUnion(&[_]TypeId{ regexp_exec_array, types.Primitive.null_t }) catch
                 return types.Primitive.unknown;
@@ -95795,11 +95806,15 @@ pub const Checker = struct {
             return self.interner.internObjectType(&members) catch types.Primitive.unknown;
         }
         if (self.builtinTypedArrayInstanceType(name)) |typed_array_t| return typed_array_t;
+        if (std.mem.eql(u8, name, "RegExpMatchArray")) {
+            return self.regExpArrayType(.match) catch types.Primitive.unknown;
+        }
+        if (std.mem.eql(u8, name, "RegExpExecArray")) {
+            return self.regExpArrayType(.exec) catch types.Primitive.unknown;
+        }
         const builtins = [_][]const u8{
             "Object",
             "RegExp",
-            "RegExpMatchArray",
-            "RegExpExecArray",
             "Function",
             "PromiseLike",
             "Iterator",
@@ -101854,6 +101869,7 @@ pub const Checker = struct {
         if (self.array_origin_types.contains(t) or self.interner.objectIsArrayType(t) or
             self.tuple_origin_types.contains(t) or self.isActualTupleType(t)) return true;
         if (t < types.Primitive.first_dynamic) return false;
+        if (t == self.lib_cache.regexp_match_array or t == self.lib_cache.regexp_exec_array) return true;
         // `interface X extends Array<T> { ... }` inherits the array methods.
         var base = t;
         for (0..16) |_| {
@@ -118505,6 +118521,9 @@ pub const Checker = struct {
     }
 
     fn stringPrototype(self: *Checker) CheckError!TypeId {
+        // `match` and `matchAll` return these, so diagnostics need their names.
+        if (self.lib_cache.regexp_match_array == types.Primitive.none) _ = try self.regExpArrayType(.match);
+        if (self.lib_cache.regexp_exec_array == types.Primitive.none) _ = try self.regExpArrayType(.exec);
         const base = lib.stringProto(&self.lib_cache, self.interner, self.string_interner, self.gpa, &self.rest_signatures) catch return error.OutOfMemory;
         const capabilities = self.configuredLibrarySelection();
         if (!capabilities.contains("es2020.string")) return base;
@@ -326972,6 +326991,19 @@ test "checker: a primitive shares no property with an all-optional type" {
     try T.expectEqual(@as(usize, 5), checkerCountCode(s, TsCodes.no_properties_in_common));
     try T.expectEqual(@as(usize, 5), s.checker.diagnostics.items.len);
     try T.expectEqualStrings("Type '1' has no properties in common with type 'W'.", s.checker.diagnostics.items[0].message);
+}
+
+test "checker: a match array has its captures and the array methods" {
+    const s = try newSetup(
+        \\declare const m: RegExpMatchArray; m[0].length; m.groups?.year; m.slice(1).map(x => x.length); const [, a] = m; for (const x of m) x.length;
+        \\declare const e: RegExpExecArray; e.index.toFixed(); e.input.length; const n: RegExpMatchArray | null = /a/.exec("a"); const found = "a".match(/a/); found?.slice(1);
+        \\const wrong: 1 = "a".match(/a/)!;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try expectOnlyDiagnosticOnLine(s, 3);
+    try T.expectEqualStrings("Type 'RegExpMatchArray' is not assignable to type '1'.", s.checker.diagnostics.items[0].message);
 }
 
 test "checker: an interface over Array inherits the array methods" {
