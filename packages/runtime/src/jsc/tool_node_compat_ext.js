@@ -20121,11 +20121,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           let f = options.family;
           if (f === 'IPv4') f = 4;
           else if (f === 'IPv6') f = 6;
-          if (typeof f !== 'number') {
-            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.family" property must be of type number or string ('IPv4' | 'IPv6').`, TypeError);
-          }
           if (f !== 0 && f !== 4 && f !== 6) {
-            throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'options.family' must be one of: 0, 4, 6. Received ${String(options.family)}`, TypeError);
+            throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'options.family' must be one of: 0, 4, 6. Received ${typeof options.family === 'symbol' ? String(options.family) : String(options.family)}`, TypeError);
           }
           family = f;
         }
@@ -20306,7 +20303,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const target = (globalThis.Bun && globalThis.Bun.dns && typeof globalThis.Bun.dns.lookupService === 'function')
         ? globalThis.Bun.dns.lookupService
         : bunDns.lookupService;
-      return Promise.resolve(target(address, p));
+      try {
+        return Promise.resolve(target(address, p));
+      } catch (err) {
+        return Promise.reject(err);
+      }
     };
 
     dnsMod.lookupService = function lookupService(address, port, cb) {
@@ -20665,6 +20666,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             const res = await target(hostname, rrtype);
             cb(null, res);
           } catch (err) {
+            if (err && typeof err === 'object') {
+              const sc = syscallName || ('query' + rrtype);
+              if (!err.syscall) err.syscall = sc;
+              if (!err.hostname) err.hostname = hostname;
+              if (err.code && (!err.message || !err.message.startsWith(sc))) {
+                err.message = `${sc} ${err.code} ${hostname}`;
+              }
+            }
             cb(err);
           }
         }, 15);
@@ -27297,24 +27306,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       try {
         const raw = String(fsM.readFileSync(extraPath, 'utf8'));
         const re = /-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g;
-        const seen = new Set();
         const extraList = [];
         let m;
         while ((m = re.exec(raw)) !== null) {
           const norm = m[0].replace(/\r\n/g, '\n').trim() + '\n';
-          if (!seen.has(norm)) {
-            seen.add(norm);
-            extraList.push(norm);
-          }
+          extraList.push(norm);
         }
         extraCACertsFrozen = Object.freeze(extraList);
         if (extraList.length > 0) {
-          const merged = rootCertsFrozen.slice();
-          const rootSet = new Set(rootCertsFrozen);
-          for (const c of extraList) {
-            if (!rootSet.has(c)) merged.push(c);
-          }
-          defaultWithExtraFrozen = Object.freeze(merged);
+          defaultWithExtraFrozen = Object.freeze(rootCertsFrozen.concat(extraList));
         }
       } catch (err) {
         const reason = (err && err.code === 'ENOENT')
@@ -29181,7 +29181,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           this._unackedRecvBytes = (this._unackedRecvBytes || 0) + payload.length;
           this.session._unackedRecvBytes = (this.session._unackedRecvBytes || 0) + payload.length;
           const streamInitWin = (this.session.localSettings && this.session.localSettings.initialWindowSize) || 65535;
-          const streamThresh = Math.max(16384, streamInitWin >> 1);
+          const streamThresh = Math.min(16384, Math.max(1, streamInitWin >> 1));
           if (!endStream && this._unackedRecvBytes >= streamThresh) {
             const inc = this._unackedRecvBytes;
             this._unackedRecvBytes = 0;
@@ -29189,7 +29189,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             this.localWindowSize += inc;
           }
           const sessInitWin = this.session._effectiveLocalWindowSize || streamInitWin;
-          const sessThresh = Math.max(16384, sessInitWin >> 1);
+          const sessThresh = Math.min(16384, Math.max(1, sessInitWin >> 1));
           if (this.session._unackedRecvBytes >= sessThresh) {
             const inc = this.session._unackedRecvBytes;
             this.session._unackedRecvBytes = 0;
@@ -29479,17 +29479,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (type === HTTP2_CONSTANTS.NGHTTP2_SESSION_CLIENT) {
           this._rawWrite(HTTP2_PREFACE);
           this._sendFrame(FRAME_SETTINGS, 0, 0, initSettingsPayload);
-          const connEvt = socket.encrypted ? 'secureConnect' : 'connect';
-          const onClientSockConnect = () => {
-            if (!this._connectedEmitted && !this.destroyed) {
-              this._connectedEmitted = true;
-              this.emit('connect', this, this.socket);
+          if (!socket.encrypted) {
+            const onClientSockConnect = () => {
+              if (!this._connectedEmitted && !this.destroyed) {
+                this._connectedEmitted = true;
+                this.emit('connect', this, this.socket);
+              }
+            };
+            if (socket.readyState === 'open') {
+              queueMicrotask(onClientSockConnect);
+            } else {
+              socket.once('connect', onClientSockConnect);
             }
-          };
-          if ((!socket.encrypted && socket.readyState === 'open') || (socket.encrypted && socket._secureEstablished)) {
-            queueMicrotask(onClientSockConnect);
-          } else {
-            socket.once(connEvt, onClientSockConnect);
           }
         } else {
           this._sendFrame(FRAME_SETTINGS, 0, 0, initSettingsPayload);
@@ -30712,6 +30713,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.destroyed = true;
         if (this._timeoutTimer) { clearTimeout(this._timeoutTimer); this._timeoutTimer = null; }
         activeH2Sessions.delete(this);
+        if (this._pingQueue && this._pingQueue.length > 0) {
+          const canceledPings = this._pingQueue.splice(0);
+          queueMicrotask(() => {
+            for (const pending of canceledPings) {
+              const cancelErr = nodeErr('ERR_HTTP2_PING_CANCEL', 'Pending ping operation was canceled');
+              if (pending && typeof pending.cb === 'function') {
+                try { pending.cb(cancelErr, 0, Buffer.alloc(0)); } catch {}
+              }
+            }
+          });
+        }
         const pendingStreams = Array.isArray(preCollectedStreams) ? preCollectedStreams : Array.from(this._streams.values());
         if (!Array.isArray(preCollectedStreams)) {
           this._streams.clear();

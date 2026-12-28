@@ -9451,12 +9451,10 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
             }
             if (!ipcConnected) {
               const err = cpErr('ERR_IPC_CHANNEL_CLOSED', 'Channel closed', Error);
-              if (cb) { queueMicrotask(() => cb(err)); return false; }
-              if (child.listenerCount && child.listenerCount('error') > 0) {
-                queueMicrotask(() => child.emit('error', err));
-                return false;
-              }
-              throw err;
+              const sched = (globalThis.process && typeof globalThis.process.nextTick === 'function') ? globalThis.process.nextTick : queueMicrotask;
+              if (cb) { sched(() => cb(err)); return false; }
+              sched(() => child.emit('error', err));
+              return false;
             }
             let payload;
             if (useAdvForkIpc) {
