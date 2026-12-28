@@ -1954,7 +1954,7 @@ pub const Printer = struct {
     /// counters) positioned at or after the mark so they describe the
     /// post-splice buffer. This keeps `.map` output correct without a
     /// buffered-body printer: the splice is the only out-of-order write.
-    fn fixupAfterSplice(self: *Printer, mark_line: u32, mark_col: u32, inserted: []const u8) void {
+    fn fixupAfterSplice(self: *Printer, mark_byte: usize, mark_line: u32, mark_col: u32, inserted: []const u8) void {
         var added_lines: u32 = 0;
         var last_len: u32 = 0;
         for (inserted) |ch| {
@@ -1966,7 +1966,7 @@ pub const Printer = struct {
             }
         }
         if (self.options.source_map) |sm| {
-            sm.invalidateGeneratedCursor();
+            sm.shiftGeneratedCursor(mark_byte, mark_line, mark_col, inserted, added_lines, last_len);
             for (sm.mappings.items) |*m| {
                 if (m.gen_line > mark_line) {
                     m.gen_line += added_lines;
@@ -2023,7 +2023,7 @@ pub const Printer = struct {
         try decl.appendSlice(self.gpa, ";");
         try decl.appendSlice(self.gpa, sep);
         try self.out.insertSlice(self.gpa, scope.mark, decl.items);
-        self.fixupAfterSplice(scope.mark_line, scope.mark_col, decl.items);
+        self.fixupAfterSplice(scope.mark, scope.mark_line, scope.mark_col, decl.items);
     }
 
     /// Close the current temp scope inside a multi-line block body: the
@@ -2047,7 +2047,7 @@ pub const Printer = struct {
         }
         try decl.appendSlice(self.gpa, ";");
         try self.out.insertSlice(self.gpa, scope.mark, decl.items);
-        self.fixupAfterSplice(scope.mark_line, scope.mark_col, decl.items);
+        self.fixupAfterSplice(scope.mark, scope.mark_line, scope.mark_col, decl.items);
     }
 
     pub fn toOwnedSlice(self: *Printer) ![]u8 {

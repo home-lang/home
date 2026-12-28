@@ -55,10 +55,20 @@ pub const SourceMap = struct {
     gen_scan_offset: usize = 0,
     gen_scan_line: u32 = 0,
     gen_scan_col: u32 = 0,
-    /// Cached line-start byte offsets for the most recent `source` slice.
+    /// Cached line-start byte offsets and UTF-16 column checkpoints for `source`.
     src_cached_ptr: ?[*]const u8 = null,
     src_cached_len: usize = 0,
+    src_has_non_ascii: bool = false,
     src_line_starts: std.ArrayListUnmanaged(u32) = .empty,
+    src_checkpoints: std.ArrayListUnmanaged(SrcCheckpoint) = .empty,
+
+    const SrcCheckpoint = struct {
+        byte_offset: u32,
+        line: u32,
+        col: u32,
+    };
+
+    const SRC_CHECKPOINT_STRIDE: usize = 1024;
 
     pub fn init(gpa: std.mem.Allocator, file: []const u8) SourceMap {
         return .{
@@ -77,6 +87,7 @@ pub const SourceMap = struct {
         self.names.deinit(self.gpa);
         self.mappings.deinit(self.gpa);
         self.src_line_starts.deinit(self.gpa);
+        self.src_checkpoints.deinit(self.gpa);
     }
 
     /// Add a source file; returns its index.
@@ -114,6 +125,39 @@ pub const SourceMap = struct {
         self.gen_scan_col = 0;
     }
 
+    /// Shift the incremental generated-text cursor across an in-place splice
+    /// at `(mark_byte, mark_line, mark_col)` without rescanning from byte 0.
+    /// Falls back to `invalidateGeneratedCursor` if `inserted` contains `\r`
+    /// or non-ASCII UTF-8 bytes so CRLF/UTF-16 semantics stay exact.
+    pub fn shiftGeneratedCursor(
+        self: *SourceMap,
+        mark_byte: usize,
+        mark_line: u32,
+        mark_col: u32,
+        inserted: []const u8,
+        added_lines: u32,
+        last_len: u32,
+    ) void {
+        if (self.gen_scan_offset < mark_byte) return;
+        for (inserted) |ch| {
+            if (ch == '\r' or ch >= 0x80) {
+                self.invalidateGeneratedCursor();
+                return;
+            }
+        }
+        self.gen_scan_offset += inserted.len;
+        if (self.gen_scan_line > mark_line) {
+            self.gen_scan_line += added_lines;
+        } else if (self.gen_scan_line == mark_line and self.gen_scan_col >= mark_col) {
+            if (added_lines > 0) {
+                self.gen_scan_line += added_lines;
+                self.gen_scan_col = self.gen_scan_col - mark_col + last_len;
+            } else {
+                self.gen_scan_col += last_len;
+            }
+        }
+    }
+
     pub fn addSourcePosition(self: *SourceMap, generated: []const u8, source: []const u8, source_offset: usize, source_index: u32) !void {
         // Advance generated-text cursor incrementally (O(1) amortized) when generated grows monotonically.
         if (generated.len < self.gen_scan_offset) {
@@ -146,17 +190,53 @@ pub const SourceMap = struct {
         // Clear cached identity before rebuilding so OOM never marks a partial table valid.
         self.src_cached_ptr = null;
         self.src_cached_len = 0;
+        self.src_has_non_ascii = false;
         self.src_line_starts.clearRetainingCapacity();
+        self.src_checkpoints.clearRetainingCapacity();
         try self.src_line_starts.append(self.gpa, 0);
+        try self.src_checkpoints.append(self.gpa, .{ .byte_offset = 0, .line = 0, .col = 0 });
         var i: usize = 0;
+        var line: u32 = 0;
+        var col: u32 = 0;
+        var last_cp_byte: usize = 0;
         while (i < source.len) {
-            if (source[i] == '\n' or source[i] == '\r') {
-                const cr = source[i] == '\r';
+            const b = source[i];
+            if (b == '\n' or b == '\r') {
+                const cr = b == '\r';
                 i += 1;
                 if (cr and i < source.len and source[i] == '\n') i += 1;
+                line += 1;
+                col = 0;
+                last_cp_byte = i;
                 try self.src_line_starts.append(self.gpa, @intCast(i));
-            } else {
+                try self.src_checkpoints.append(self.gpa, .{ .byte_offset = @intCast(i), .line = line, .col = 0 });
+                continue;
+            } else if (b < 0x80) {
+                col += 1;
                 i += 1;
+            } else {
+                self.src_has_non_ascii = true;
+                const len = std.unicode.utf8ByteSequenceLength(b) catch {
+                    col += 1;
+                    i += 1;
+                    continue;
+                };
+                if (i + len > source.len) {
+                    col += 1;
+                    i += 1;
+                    continue;
+                }
+                const scalar = std.unicode.utf8Decode(source[i .. i + len]) catch {
+                    col += 1;
+                    i += 1;
+                    continue;
+                };
+                col += if (scalar > 0xffff) @as(u32, 2) else 1;
+                i += len;
+            }
+            if (i - last_cp_byte >= SRC_CHECKPOINT_STRIDE) {
+                last_cp_byte = i;
+                try self.src_checkpoints.append(self.gpa, .{ .byte_offset = @intCast(i), .line = line, .col = col });
             }
         }
         self.src_cached_ptr = source.ptr;
@@ -169,19 +249,36 @@ pub const SourceMap = struct {
         const limit = @min(offset, source.len);
         const starts = self.src_line_starts.items;
         if (starts.len == 0) return textPosition(source, limit);
-        // Binary search for largest line index whose start <= limit.
+        if (!self.src_has_non_ascii) {
+            // Pure-ASCII fast path: binary search line starts, O(1) column subtraction.
+            var lo: usize = 0;
+            var hi: usize = starts.len;
+            while (lo + 1 < hi) {
+                const mid = lo + (hi - lo) / 2;
+                if (starts[mid] <= limit) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            return .{ .line = @intCast(lo), .col = @intCast(limit - starts[lo]) };
+        }
+        // Non-ASCII path: binary search line-start + stride checkpoints so even
+        // multi-megabyte single-line minified UTF-8 files scan <= SRC_CHECKPOINT_STRIDE bytes.
+        const cps = self.src_checkpoints.items;
+        if (cps.len == 0) return textPosition(source, limit);
         var lo: usize = 0;
-        var hi: usize = starts.len;
+        var hi: usize = cps.len;
         while (lo + 1 < hi) {
             const mid = lo + (hi - lo) / 2;
-            if (starts[mid] <= limit) {
+            if (cps[mid].byte_offset <= limit) {
                 lo = mid;
             } else {
                 hi = mid;
             }
         }
-        const line_start = starts[lo];
-        return advanceTextPosition(source, line_start, limit, @intCast(lo), 0);
+        const cp = cps[lo];
+        return advanceTextPosition(source, cp.byte_offset, limit, cp.line, cp.col);
     }
 
     fn advanceTextPosition(text: []const u8, start: usize, limit: usize, init_line: u32, init_col: u32) LineCol {
@@ -681,4 +778,63 @@ test "SourceMap: VLQ handles minInt(i32), malformed shift overflow, and null sou
     var parsed = try std.json.parseFromSlice(std.json.Value, T.allocator, json, .{});
     defer parsed.deinit();
     try T.expect(parsed.value.object.get("sourcesContent").?.array.items[0] == .null);
+}
+
+test "SourceMap: checkpoint lookup matches full scan across long ASCII and UTF-8 lines" {
+    // 1. Long single-line pure-ASCII source
+    var ascii_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer ascii_buf.deinit(T.allocator);
+    for (0..400) |_| try ascii_buf.appendSlice(T.allocator, "const x=1;");
+    const ascii_src = ascii_buf.items;
+
+    var sm_ascii = SourceMap.init(T.allocator, "ascii.js");
+    defer sm_ascii.deinit();
+    const a_idx = try sm_ascii.addSource("ascii.js", ascii_src);
+    var gen_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer gen_buf.deinit(T.allocator);
+    for ([_]usize{ 0, 50, 1023, 1024, 1025, 2500, ascii_src.len - 1 }) |off| {
+        try gen_buf.appendSlice(T.allocator, "a;\n");
+        try sm_ascii.addSourcePosition(gen_buf.items, ascii_src, off, a_idx);
+        const m = sm_ascii.mappings.items[sm_ascii.mappings.items.len - 1];
+        const ref = SourceMap.textPosition(ascii_src, off);
+        try T.expectEqual(ref.line, m.src_line);
+        try T.expectEqual(ref.col, m.src_col);
+    }
+
+    // 2. Long multi-line UTF-8 source with BMP (2/3-byte) and surrogate-pair (4-byte emoji) chars
+    var utf8_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer utf8_buf.deinit(T.allocator);
+    for (0..350) |_| try utf8_buf.appendSlice(T.allocator, "const s='😀é中a';");
+    try utf8_buf.appendSlice(T.allocator, "\r\n");
+    for (0..150) |_| try utf8_buf.appendSlice(T.allocator, "let t='🚀z';");
+    const utf8_src = utf8_buf.items;
+
+    var sm_utf8 = SourceMap.init(T.allocator, "utf8.js");
+    defer sm_utf8.deinit();
+    const u_idx = try sm_utf8.addSource("utf8.js", utf8_src);
+    gen_buf.clearRetainingCapacity();
+    // Probe both forward and out-of-order offsets straddling 1024-byte checkpoint boundaries.
+    const probes = [_]usize{ 0, 13, 1020, 1024, 1030, 2048, 3500, 1025, utf8_src.len - 20, utf8_src.len - 1 };
+    for (probes) |off| {
+        try gen_buf.appendSlice(T.allocator, "b;\n");
+        try sm_utf8.addSourcePosition(gen_buf.items, utf8_src, off, u_idx);
+        const m = sm_utf8.mappings.items[sm_utf8.mappings.items.len - 1];
+        const ref = SourceMap.textPosition(utf8_src, off);
+        try T.expectEqual(ref.line, m.src_line);
+        try T.expectEqual(ref.col, m.src_col);
+    }
+
+    // 3. shiftGeneratedCursor preserves exact generated line/col across temp-scope splices.
+    var sm_shift = SourceMap.init(T.allocator, "shift.js");
+    defer sm_shift.deinit();
+    const s_idx = try sm_shift.addSource("shift.ts", "a\nb\nc\n");
+    try sm_shift.addSourcePosition("function f() {\n  return 1;\n", "a\nb\nc\n", 2, s_idx);
+    const inserted = "  var _a;\n";
+    sm_shift.shiftGeneratedCursor(15, 1, 0, inserted, 1, 0);
+    const after_splice = "function f() {\n  var _a;\n  return 1;\n}\n";
+    try sm_shift.addSourcePosition(after_splice, "a\nb\nc\n", 4, s_idx);
+    const last_m = sm_shift.mappings.items[sm_shift.mappings.items.len - 1];
+    const ref_gen = SourceMap.textPosition(after_splice, after_splice.len);
+    try T.expectEqual(ref_gen.line, last_m.gen_line);
+    try T.expectEqual(ref_gen.col, last_m.gen_col);
 }

@@ -94053,7 +94053,7 @@ pub const Checker = struct {
                 var constructs: std.ArrayListUnmanaged(TypeId) = .empty;
                 defer constructs.deinit(self.gpa);
                 try self.collectConstructSignatures(check, &constructs);
-                const construct_t = constructs.getLastOrNull() orelse {
+                const construct_t = if (constructs.items.len > 0) constructs.items[constructs.items.len - 1] else {
                     // A library value without a declared constructor leaves
                     // the parts of the utility unknown.
                     return self.bindUtilityPatternToAny(ext, subs);
