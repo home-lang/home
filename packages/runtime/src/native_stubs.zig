@@ -102,7 +102,6 @@ comptime {
     // of `void` so callers never observe uninitialized return registers or the
     // empty JSValue sentinel (0).
     for ([_][]const u8{
-        "JS2Zig___src_bun_zig__getUseSystemCA",
         "JS2Zig___src_crash_handler_crash_handler_zig__js_bindings_generate_workaround",
         "JS2Zig___src_install_dependency_zig__Version_Tag_inferFromJS",
         "JS2Zig___src_install_dependency_zig__fromJS",

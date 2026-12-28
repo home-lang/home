@@ -228,6 +228,10 @@ fn lazy(comptime f: fn (*JSGlobalObject) callconv(.auto) JSValue) fn (*JSGlobalO
     }.call;
 }
 
+fn getUseSystemCA(_: *JSGlobalObject, _: *jsc.CallFrame) bun.JSError!JSValue {
+    return JSValue.jsBoolean(@import("../runtime/cli/Arguments.zig").Bun__Node__UseSystemCA);
+}
+
 /// Wrap a `fn(*GlobalObject) JSError!JSValue` lazy binding, surfacing a thrown
 /// exception as `.zero` (faithful to toJSHostFnResult).
 fn lazyErr(comptime f: fn (*JSGlobalObject) callconv(.auto) bun.JSError!JSValue) fn (*JSGlobalObject) callconv(jsc.conv) JSValue {
@@ -274,6 +278,11 @@ comptime {
     // tests (blob-oom, fs-oom, FormData) set no limit and never hit the
     // synthetic OOM they assert on (`.json()/.text()/.bytes() should throw`).
     @export(&host_fn.toJSHostFn(vm_exports.Bun__setSyntheticAllocationLimitForTesting), .{ .name = "JS2Zig___src_jsc_virtual_machine_exports_zig__Bun__setSyntheticAllocationLimitForTesting" });
+
+    // ---- node:tls --use-system-ca ----------------------------------------
+    // `getCACertificates()` asks this whether the flag was given. The stub
+    // always answered no, so the flag had no effect there.
+    @export(&host_fn.toJSHostFn(getUseSystemCA), .{ .name = "JS2Zig___src_bun_zig__getUseSystemCA" });
 
     // ---- FileSink live-count + event-loop stats (bun:internal-for-testing) --
     // Both had real impls but were noop-stubbed: fileSinkInternals.liveCount()
