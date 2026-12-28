@@ -40010,7 +40010,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (total > limit) {
             throw nodeErr('ERR_OUT_OF_RANGE', `Stream exceeded byte limit of ${limit}`, RangeError);
           }
-          if (chunks.length === 0 && Buffer.isBuffer(rawItem) && rawItem.byteOffset === 0 && rawItem.byteLength === rawItem.buffer.byteLength) {
+          if (chunks.length === 0 && Buffer.isBuffer(rawItem) && rawItem.byteLength >= 4096 && rawItem.byteOffset === 0 && rawItem.byteLength === rawItem.buffer.byteLength) {
             singleUnpooledBuf = rawItem;
           } else {
             singleUnpooledBuf = null;
@@ -40037,27 +40037,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (signal && signal.aborted) throw siAbortErr(signal);
       const chunks = [];
       let total = 0;
-      let singleUnpooledBuf = null;
       for await (const batch of source) {
         if (signal && signal.aborted) throw siAbortErr(signal);
         const list = Array.isArray(batch) ? batch : [batch];
         for (let i = 0; i < list.length; i++) {
-          const rawItem = list[i];
-          const u8 = encodeSiChunk(rawItem);
+          const u8 = encodeSiChunk(list[i]);
           total += u8.byteLength;
           if (total > limit) {
             throw nodeErr('ERR_OUT_OF_RANGE', `Stream exceeded byte limit of ${limit}`, RangeError);
-          }
-          if (chunks.length === 0 && Buffer.isBuffer(rawItem) && rawItem.byteOffset === 0 && rawItem.byteLength === rawItem.buffer.byteLength) {
-            singleUnpooledBuf = rawItem;
-          } else {
-            singleUnpooledBuf = null;
           }
           chunks.push(u8);
         }
       }
       if (signal && signal.aborted) throw siAbortErr(signal);
-      if (chunks.length === 1 && singleUnpooledBuf) return singleUnpooledBuf;
       const out = new Uint8Array(total);
       let off = 0;
       for (let i = 0; i < chunks.length; i++) {

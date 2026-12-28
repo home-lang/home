@@ -7094,6 +7094,14 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         });
         return;
       }
+      if (algorithm !== null && algorithm !== undefined) {
+        if (typeof algorithm !== 'string') argError('ERR_INVALID_ARG_TYPE', `The "algorithm" argument must be of type string.${cryptoRecv(algorithm)}`);
+        const checkedAlg = normalizeSignAlgorithm(algorithm);
+        if (!DIGEST_INFO_PREFIX[checkedAlg]) throw new Error(`Invalid digest: ${algorithm}`);
+      }
+      if (!ArrayBuffer.isView(data) && !(data instanceof ArrayBuffer) && typeof data !== 'string') {
+        argError('ERR_INVALID_ARG_TYPE', `The "data" argument must be of type string or an instance of Buffer, TypedArray, or DataView.${cryptoRecv(data)}`);
+      }
       if (key && typeof key === 'object') {
         if ('padding' in key && key.padding !== undefined && (typeof key.padding !== 'number' || !Number.isInteger(key.padding))) {
           argError('ERR_INVALID_ARG_VALUE', `The property 'options.padding' is invalid.${cryptoRecv(key.padding)}`);
@@ -7149,6 +7157,14 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         });
         return;
       }
+      if (algorithm !== null && algorithm !== undefined) {
+        if (typeof algorithm !== 'string') argError('ERR_INVALID_ARG_TYPE', `The "algorithm" argument must be of type string.${cryptoRecv(algorithm)}`);
+        const checkedAlg = normalizeSignAlgorithm(algorithm);
+        if (!DIGEST_INFO_PREFIX[checkedAlg]) throw new Error(`Invalid digest: ${algorithm}`);
+      }
+      if (!ArrayBuffer.isView(data) && !(data instanceof ArrayBuffer) && typeof data !== 'string') {
+        argError('ERR_INVALID_ARG_TYPE', `The "data" argument must be of type string or an instance of Buffer, TypedArray, or DataView.${cryptoRecv(data)}`);
+      }
       if (!ArrayBuffer.isView(signature)) {
         argError('ERR_INVALID_ARG_TYPE', `The "signature" argument must be an instance of Buffer, TypedArray, or DataView.${cryptoRecv(signature)}`);
       }
@@ -7203,6 +7219,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         argError('ERR_INVALID_ARG_TYPE', `The "algorithm" argument must be of type string.${cryptoRecv(algorithm)}`);
       }
       const alg = normalizeSignAlgorithm(algorithm);
+      if (!DIGEST_INFO_PREFIX[alg]) {
+        throw new Error(`Invalid digest: ${algorithm}`);
+      }
       const chunks = [];
       const pushData = (data, inputEncoding) => {
         if (typeof data === 'string') {
@@ -7210,20 +7229,18 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
             argError('ERR_UNKNOWN_ENCODING', `Unknown encoding: ${inputEncoding}`);
           }
           chunks.push(Buffer.from(data, inputEncoding || 'utf8'));
-        } else if (data instanceof ArrayBuffer) {
-          chunks.push(Buffer.from(data));
+        } else if (ArrayBuffer.isView(data)) {
+          chunks.push(Buffer.from(data.buffer, data.byteOffset, data.byteLength));
         } else {
-          chunks.push(Buffer.from(toCryptoInputBytes(data, 'data')));
+          argError('ERR_INVALID_ARG_TYPE', `The "data" argument must be of type string or an instance of Buffer, TypedArray, or DataView.${cryptoRecv(data)}`);
         }
       };
       const WritableCtor = builtins.stream && builtins.stream.Writable;
       const signStream = typeof WritableCtor === 'function'
         ? new WritableCtor(Object.assign({}, options && typeof options === 'object' ? options : {}, {
           write: function _write(chunk, enc, cb) {
-            try {
-              pushData(chunk, enc === 'buffer' ? undefined : enc);
-              cb();
-            } catch (e) { cb(e); }
+            pushData(chunk, enc === 'buffer' ? undefined : enc);
+            cb();
           },
         }))
         : { end() { return this; } };
@@ -7267,6 +7284,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         argError('ERR_INVALID_ARG_TYPE', `The "algorithm" argument must be of type string.${cryptoRecv(algorithm)}`);
       }
       const alg = normalizeSignAlgorithm(algorithm);
+      if (!DIGEST_INFO_PREFIX[alg]) {
+        throw new Error(`Invalid digest: ${algorithm}`);
+      }
       const chunks = [];
       const pushData = (data, inputEncoding) => {
         if (typeof data === 'string') {
@@ -7274,20 +7294,18 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
             argError('ERR_UNKNOWN_ENCODING', `Unknown encoding: ${inputEncoding}`);
           }
           chunks.push(Buffer.from(data, inputEncoding || 'utf8'));
-        } else if (data instanceof ArrayBuffer) {
-          chunks.push(Buffer.from(data));
+        } else if (ArrayBuffer.isView(data)) {
+          chunks.push(Buffer.from(data.buffer, data.byteOffset, data.byteLength));
         } else {
-          chunks.push(Buffer.from(toCryptoInputBytes(data, 'data')));
+          argError('ERR_INVALID_ARG_TYPE', `The "data" argument must be of type string or an instance of Buffer, TypedArray, or DataView.${cryptoRecv(data)}`);
         }
       };
       const WritableCtor = builtins.stream && builtins.stream.Writable;
       const verifyStream = typeof WritableCtor === 'function'
         ? new WritableCtor(Object.assign({}, options && typeof options === 'object' ? options : {}, {
           write: function _write(chunk, enc, cb) {
-            try {
-              pushData(chunk, enc === 'buffer' ? undefined : enc);
-              cb();
-            } catch (e) { cb(e); }
+            pushData(chunk, enc === 'buffer' ? undefined : enc);
+            cb();
           },
         }))
         : { end() { return this; } };
@@ -7298,6 +7316,12 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       verifyStream.verify = function verify(publicKey, signature, signatureEncoding) {
         if (signatureEncoding !== undefined && signatureEncoding !== 'buffer' && (typeof signatureEncoding !== 'string' || !Buffer.isEncoding(signatureEncoding))) {
           argError('ERR_UNKNOWN_ENCODING', `Unknown encoding: ${signatureEncoding}`);
+        }
+        if (publicKey === null || publicKey === undefined || (typeof publicKey !== 'string' && !ArrayBuffer.isView(publicKey) && !(publicKey instanceof ArrayBuffer) && !(publicKey instanceof KeyObject) && !(typeof publicKey === 'object' && !Array.isArray(publicKey) && 'key' in publicKey))) {
+          argError('ERR_INVALID_ARG_TYPE', `The "key" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, DataView, KeyObject, or CryptoKey.${cryptoRecv(publicKey)}`);
+        }
+        if (typeof signature !== 'string' && !ArrayBuffer.isView(signature) && !(signature instanceof ArrayBuffer)) {
+          argError('ERR_INVALID_ARG_TYPE', `The "signature" argument must be of type string or an instance of Buffer, TypedArray, or DataView.${cryptoRecv(signature)}`);
         }
         if (publicKey && typeof publicKey === 'object' && publicKey.format === 'jwk' && (publicKey.key === null || typeof publicKey.key !== 'object')) {
           argError('ERR_INVALID_ARG_TYPE', `The "key.key" property must be of type object.${cryptoRecv(publicKey.key)}`);
