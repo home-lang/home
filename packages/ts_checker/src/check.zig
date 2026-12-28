@@ -38514,6 +38514,16 @@ pub const Checker = struct {
             (self.typeIsAnyLike(receiver_t) or (try self.lookupObjectMember(receiver_t, member.name)) == null);
     }
 
+    /// `o[k]` with a generic key is called through its constraint.
+    fn genericLookupCalleeType(self: *Checker, callee_t: TypeId) CheckError!TypeId {
+        if (self.indexedAccessPayloadOrNull(callee_t) == null) return callee_t;
+        const constraint_t = (try self.indexedAccessBaseConstraint(callee_t, 0)) orelse return callee_t;
+        const present_t = try self.subtractNullUndefined(constraint_t);
+        if (self.typeIsAnyLike(present_t) or self.interner.isSignature(present_t) or
+            self.typeUnionAllCallable(present_t) or self.objectHasCallOrConstructSignature(present_t)) return constraint_t;
+        return callee_t;
+    }
+
     fn arrayCallbackParameterType(
         self: *Checker,
         fn_node: NodeId,
@@ -38552,6 +38562,13 @@ pub const Checker = struct {
         }
         if (recv_t == types.Primitive.any and self.hir.kindOf(m.object) == .member_access) {
             recv_t = self.program_contextual_member_projections.get(m.object) orelse recv_t;
+        }
+        if (!self.arrayCallbackReceiverIsArrayLike(recv_t)) {
+            // `o[k]?.map(...)` with a generic key reads the method from the
+            // constraint of the lookup.
+            const constraint_t = (try self.indexedAccessBaseConstraint(recv_t, 0)) orelse recv_t;
+            const present_t = try self.subtractNullUndefined(constraint_t);
+            if (self.arrayCallbackReceiverIsArrayLike(present_t)) recv_t = present_t;
         }
         if (try self.isIteratorObjectType(recv_t)) {
             if (!self.iteratorHelpersAvailable()) return null;
@@ -132111,7 +132128,7 @@ pub const Checker = struct {
                 {
                     try self.report(node, TsCodes.deferred_import_module_kind, "Deferred imports are only supported when the '--module' flag is set to 'esnext' or 'preserve'.");
                 }
-                const raw_callee_t = try self.checkExpression(c.callee);
+                const raw_callee_t = try self.genericLookupCalleeType(try self.checkExpression(c.callee));
                 const callee_is_zero_arg_getter_access = self.callExprCalleeIsZeroArgGetterAccess(node, c.callee);
                 const call_is_optional_chain = self.expressionIsOptionalChain(c.callee) or
                     (c.optional and self.typeIsPossiblyNullishStrict(raw_callee_t));
@@ -200825,6 +200842,18 @@ pub const Checker = struct {
         }
     }
 
+    /// `keyof { [K in Keys]: ... }` is `Keys`, so `Partial<{ [K in keyof T]:
+    /// ... }>` has the keys of `T`.
+    fn mappedKeySource(self: *Checker, constraint_t: TypeId) CheckError!TypeId {
+        var keys_t = constraint_t;
+        for (0..8) |_| {
+            const operand = self.directKeyofOperand(keys_t) orelse break;
+            const mapped = self.interner.mappedPayloadOrNull(try self.resolveGenericType(operand)) orelse break;
+            keys_t = mapped.constraint;
+        }
+        return keys_t;
+    }
+
     fn mappedConstraintTemplateForIndex(
         self: *Checker,
         constraint_t: TypeId,
@@ -200845,9 +200874,10 @@ pub const Checker = struct {
         }
         if (!flags.is_mapped or flags.is_union) return null;
         const mapped = self.interner.mappedPayload(constraint_t);
-        if (index_t != mapped.constraint and
-            !self.symbolicKeyTypeAssignableTo(index_t, mapped.constraint, 0) and
-            !(self.symbolicIndexTypeAssignable(index_t, mapped.constraint) orelse false))
+        const keys_t = try self.mappedKeySource(mapped.constraint);
+        if (index_t != keys_t and
+            !self.symbolicKeyTypeAssignableTo(index_t, keys_t, 0) and
+            !(self.symbolicIndexTypeAssignable(index_t, keys_t) orelse false))
         {
             return null;
         }
@@ -327383,6 +327413,19 @@ test "checker: an untyped setter parameter takes the getter type" {
         \\class S { #a = 1; get a(): number { return this.#a; } set a(v) { this.#a = v; v.toFixed(); } }
         \\new S().a = 2;
         \\new S().a = "x";
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: a generic lookup is called through its constraint" {
+    const s = try newSetup(
+        \\interface M { a: (n: number) => string; b: (n: number) => string; }
+        \\function f<T extends Record<string, () => void>, K extends keyof M>(o: T, m: M, k: K) { for (const p in o) o[p](); m[k](1).length;
+        \\  m[k]("x"); }
+        \\function g<T, K extends keyof T>(o: { [P in keyof T]?: T[P][] }, k: K, v: T[K]) { o[k]?.push(v); o[k]?.forEach(x => x); }
     );
     defer destroySetup(s);
     s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
