@@ -1427,14 +1427,17 @@ globalThis.__home_tool_inspect_factory = function(deps) {
     }
 
     if (isArrayBufferValue(val)) {
-      const ctorName = safeToStringTag(val) === '[object SharedArrayBuffer]' ? 'SharedArrayBuffer' : 'ArrayBuffer';
+      const isShared = safeToStringTag(val) === '[object SharedArrayBuffer]';
+      const ctorName = isShared ? 'SharedArrayBuffer' : 'ArrayBuffer';
       const u8 = new Uint8Array(val);
       const limit = Math.min(u8.length, 50);
       const hex = [];
       for (let i = 0; i < limit; i++) hex.push(u8[i].toString(16).padStart(2, '0'));
       const more = u8.length > 50 ? ` ... ${u8.length - 50} more bytes` : '';
       const bytesStr = hex.length === 0 ? '' : `${hex.join(' ')}${more}`;
-      return `${ctorName} { [Uint8Contents]: <${bytesStr}>, [byteLength]: ${u8.byteLength} }`;
+      return isShared
+        ? `${ctorName} { [Uint8Contents]: <${bytesStr}>, byteLength: ${u8.byteLength} }`
+        : `${ctorName} { [Uint8Contents]: <${bytesStr}>, [byteLength]: ${u8.byteLength} }`;
     }
 
     if (isDataViewValue(val)) {
@@ -1723,7 +1726,7 @@ globalThis.__home_tool_inspect_factory = function(deps) {
   function formatUtilError(err, opts, depth, seen, circSet, circIds, indentStr, nextIndent) {
     const header = err.stack
       ? formatErrorFrames(err.stack, indentStr)
-      : `${err.name || 'Error'}${err.message ? ': ' + err.message : ''}`;
+      : `[${err.name || 'Error'}${err.message ? ': ' + err.message : ''}]`;
     const props = [];
     const ownKeys = ObjectKeys(err);
     for (let i = 0; i < ownKeys.length; i++) {

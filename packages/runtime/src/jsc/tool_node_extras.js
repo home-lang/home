@@ -6626,9 +6626,10 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           this.validTo = cached.validTo;
           this.validFromDate = new Date(cached.validFromDate.getTime());
           this.validToDate = new Date(cached.validToDate.getTime());
-          this.fingerprint = cached.fingerprint;
-          this.fingerprint256 = cached.fingerprint256;
-          this.fingerprint512 = cached.fingerprint512;
+          this._fp1 = cached._fp1;
+          this._fp256 = cached._fp256;
+          this._fp512 = cached._fp512;
+          this._cacheEntry = cached;
           this.subjectAltName = cached.subjectAltName;
           this.infoAccess = cached.infoAccess;
           this.ca = cached.ca;
@@ -6829,9 +6830,10 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       this.validTo = validToParsed.text;
       this.validFromDate = validFromParsed.date;
       this.validToDate = validToParsed.date;
-      this.fingerprint = x509FormatColonHex(cryptoApi.createHash('sha1').update(rawCopy).digest());
-      this.fingerprint256 = x509FormatColonHex(cryptoApi.createHash('sha256').update(rawCopy).digest());
-      this.fingerprint512 = x509FormatColonHex(cryptoApi.createHash('sha512').update(rawCopy).digest());
+      this._fp1 = null;
+      this._fp256 = null;
+      this._fp512 = null;
+      this._cacheEntry = null;
       this.subjectAltName = sanEntries.length > 0 ? sanEntries.join(', ') : undefined;
       this.infoAccess = infoAccessLines.length > 0 ? infoAccessLines.join('\n') : undefined;
       this.ca = ca;
@@ -6852,7 +6854,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       this._canSignCerts = canSignCerts;
       if (cacheKey !== null) {
         if (x509PemCache.size >= 512) x509PemCache.clear();
-        x509PemCache.set(cacheKey, {
+        const entry = {
           raw: rawCopy,
           subject: this.subject,
           issuer: this.issuer,
@@ -6861,9 +6863,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           validTo: this.validTo,
           validFromDate: this.validFromDate,
           validToDate: this.validToDate,
-          fingerprint: this.fingerprint,
-          fingerprint256: this.fingerprint256,
-          fingerprint512: this.fingerprint512,
+          _fp1: null,
+          _fp256: null,
+          _fp512: null,
           subjectAltName: this.subjectAltName,
           infoAccess: this.infoAccess,
           ca: this.ca,
@@ -6882,8 +6884,43 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           _invalidExt: invalidExt,
           _hasKeyUsage: hasKeyUsage,
           _canSignCerts: canSignCerts,
-        });
+        };
+        this._cacheEntry = entry;
+        x509PemCache.set(cacheKey, entry);
       }
+    }
+    get fingerprint() {
+      if (this._fp1 === null) {
+        if (this._cacheEntry && this._cacheEntry._fp1 !== null) {
+          this._fp1 = this._cacheEntry._fp1;
+        } else {
+          this._fp1 = x509FormatColonHex(cryptoApi.createHash('sha1').update(this.raw).digest());
+          if (this._cacheEntry) this._cacheEntry._fp1 = this._fp1;
+        }
+      }
+      return this._fp1;
+    }
+    get fingerprint256() {
+      if (this._fp256 === null) {
+        if (this._cacheEntry && this._cacheEntry._fp256 !== null) {
+          this._fp256 = this._cacheEntry._fp256;
+        } else {
+          this._fp256 = x509FormatColonHex(cryptoApi.createHash('sha256').update(this.raw).digest());
+          if (this._cacheEntry) this._cacheEntry._fp256 = this._fp256;
+        }
+      }
+      return this._fp256;
+    }
+    get fingerprint512() {
+      if (this._fp512 === null) {
+        if (this._cacheEntry && this._cacheEntry._fp512 !== null) {
+          this._fp512 = this._cacheEntry._fp512;
+        } else {
+          this._fp512 = x509FormatColonHex(cryptoApi.createHash('sha512').update(this.raw).digest());
+          if (this._cacheEntry) this._cacheEntry._fp512 = this._fp512;
+        }
+      }
+      return this._fp512;
     }
     get publicKey() {
       if (typeof cryptoApi.createPublicKey === 'function') {

@@ -30272,9 +30272,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         } else {
           if (sc.ca && sc.ca.length > 0 && certTrustedByCas(selectedPeerCerts, sc.ca)) {
             trusted = true;
+          } else if (defaultCACerts !== null) {
+            trusted = certTrustedByCas(selectedPeerCerts, defaultCACerts);
           } else {
-            const fallbackCas = defaultCACerts !== null ? defaultCACerts : defaultWithExtraFrozen;
-            trusted = certTrustedByCas(selectedPeerCerts, fallbackCas);
+            trusted = (extraCACertsFrozen.length > 0 && certTrustedByCas(selectedPeerCerts, extraCACertsFrozen))
+              || certTrustedByCas(selectedPeerCerts, rootCertsFrozen);
           }
         }
         if (!trusted) {
@@ -32653,12 +32655,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             this._idleNext = null;
             this._idlePrev = null;
           }
-          [Symbol.for('nodejs.util.inspect.custom')](recurseTimes, opts) {
-            const maxD = opts && typeof opts.depth === 'number' ? opts.depth : 2;
-            const nesting = typeof recurseTimes === 'number' ? Math.max(0, maxD - recurseTimes) : 0;
-            const wantPad = Math.max(0, (nesting + 1) * 2 - nesting * (nesting + 1));
-            const pad = ' '.repeat(wantPad);
-            return `TimersList {\n${pad}_idleNext: [Timeout],\n${pad}_idlePrev: [Timeout]\n}`;
+          [Symbol.for('nodejs.util.inspect.custom')]() {
+            return `TimersList {\n  _idleNext: [Timeout],\n  _idlePrev: [Timeout]\n}`;
           }
         }
         class Timeout {
@@ -34996,12 +34994,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             this._idleNext = null;
             this._idlePrev = null;
           }
-          [Symbol.for('nodejs.util.inspect.custom')](recurseTimes, opts) {
-            const maxD = opts && typeof opts.depth === 'number' ? opts.depth : 2;
-            const nesting = typeof recurseTimes === 'number' ? Math.max(0, maxD - recurseTimes) : 0;
-            const wantPad = Math.max(0, (nesting + 1) * 2 - nesting * (nesting + 1));
-            const pad = ' '.repeat(wantPad);
-            return `TimersList {\n${pad}_idleNext: [Timeout],\n${pad}_idlePrev: [Timeout]\n}`;
+          [Symbol.for('nodejs.util.inspect.custom')]() {
+            return `TimersList {\n  _idleNext: [Timeout],\n  _idlePrev: [Timeout]\n}`;
           }
         }
         class Timeout {
