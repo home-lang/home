@@ -210,11 +210,16 @@ pub const NetworkClient = struct {
 
     pub fn init(allocator: std.mem.Allocator) !*NetworkClient {
         const self = try allocator.create(NetworkClient);
+        errdefer allocator.destroy(self);
+        const receive_buffer = try allocator.alloc(u8, 65536);
+        errdefer allocator.free(receive_buffer);
+        const send_buffer = try allocator.alloc(u8, 65536);
+        errdefer allocator.free(send_buffer);
         self.* = NetworkClient{
             .allocator = allocator,
             .connection = Connection.init(allocator, 0),
-            .receive_buffer = try allocator.alloc(u8, 65536),
-            .send_buffer = try allocator.alloc(u8, 65536),
+            .receive_buffer = receive_buffer,
+            .send_buffer = send_buffer,
             .pending_reliable = .{},
             .on_connect = null,
             .on_disconnect = null,

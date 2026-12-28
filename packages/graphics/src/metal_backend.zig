@@ -247,7 +247,7 @@ pub const TextureUploader = struct {
     }
 
     /// Generate mipmap chain for texture
-    fn generateMipmaps(self: *TextureUploader, texture: *MTLTexture, levels: usize) !void {
+    fn generateMipmaps(self: *TextureUploader, texture: ?*MTLTexture, levels: usize) !void {
         _ = self;
         _ = texture;
         // In real Metal implementation:
@@ -260,18 +260,16 @@ pub const TextureUploader = struct {
 
     // Simulation functions (would be replaced with actual Metal calls)
 
-    fn simulateTextureCreation(self: *TextureUploader, descriptor: MTLTextureDescriptor) !*MTLTexture {
-        _ = self;
+    fn simulateTextureCreation(self: *TextureUploader, descriptor: MTLTextureDescriptor) !?*MTLTexture {
         _ = descriptor;
-        // In real implementation: return device.makeTexture(descriptor: descriptor)
-        // For now, we return a placeholder
-        const placeholder: *MTLTexture = @ptrFromInt(0x1000); // Simulated texture handle
-        return placeholder;
+        if (self.device != null) return error.NotImplemented;
+        // No Metal device attached: return null instead of a fabricated pointer.
+        return null;
     }
 
     fn simulateTextureUpload(
         self: *TextureUploader,
-        texture: *MTLTexture,
+        texture: ?*MTLTexture,
         region: MTLRegion,
         data: []const u8,
         bytes_per_row: usize,
@@ -287,7 +285,7 @@ pub const TextureUploader = struct {
 
 /// Result of texture upload operation
 pub const TextureUploadResult = struct {
-    texture: *MTLTexture,
+    texture: ?*MTLTexture,
     descriptor: MTLTextureDescriptor,
     bytes_uploaded: usize,
 };
@@ -298,14 +296,14 @@ pub const ShaderCompiler = struct {
     device: ?*MTLDevice,
     compile_options: MTLCompileOptions,
     /// Cache of compiled libraries
-    library_cache: std.StringHashMap(*MTLLibrary),
+    library_cache: std.StringHashMap(?*MTLLibrary),
 
     pub fn init(allocator: Allocator, device: ?*MTLDevice) ShaderCompiler {
         return .{
             .allocator = allocator,
             .device = device,
             .compile_options = MTLCompileOptions.init(),
-            .library_cache = std.StringHashMap(*MTLLibrary).init(allocator),
+            .library_cache = std.StringHashMap(?*MTLLibrary).init(allocator),
         };
     }
 
@@ -425,32 +423,26 @@ pub const ShaderCompiler = struct {
     }
 
     /// Get function from compiled library
-    fn getFunctionFromLibrary(self: *ShaderCompiler, library: *MTLLibrary, name: []const u8) !*MTLFunction {
-        _ = self;
+    fn getFunctionFromLibrary(self: *ShaderCompiler, library: ?*MTLLibrary, name: []const u8) !?*MTLFunction {
         _ = library;
         _ = name;
-        // In real Metal implementation:
-        // const function = library.makeFunction(name: name)
-        // if (function == null) return error.FunctionNotFound;
-        const placeholder: *MTLFunction = @ptrFromInt(0x2000); // Simulated function handle
-        return placeholder;
+        if (self.device != null) return error.NotImplemented;
+        return null;
     }
 
     // Simulation functions (would be replaced with actual Metal calls)
 
-    fn simulateShaderCompilation(self: *ShaderCompiler, source: []const u8) !*MTLLibrary {
-        _ = self;
+    fn simulateShaderCompilation(self: *ShaderCompiler, source: []const u8) !?*MTLLibrary {
         _ = source;
-        // Return simulated library handle
-        const placeholder: *MTLLibrary = @ptrFromInt(0x3000);
-        return placeholder;
+        if (self.device != null) return error.NotImplemented;
+        return null;
     }
 };
 
 /// Result of shader compilation
 pub const ShaderCompileResult = struct {
-    library: *MTLLibrary,
-    function: *MTLFunction,
+    library: ?*MTLLibrary,
+    function: ?*MTLFunction,
     cached: bool,
     compile_time_ms: u32,
 };

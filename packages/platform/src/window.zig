@@ -12,20 +12,16 @@ pub const WindowConfig = struct {
 };
 
 pub const Window = struct {
-    handle: *anyopaque,
+    handle: ?*anyopaque = null,
     width: u32,
     height: u32,
     is_open: bool,
 
     pub fn create(config: WindowConfig) !Window {
-        // Stub - would use platform-specific APIs
         _ = config;
-        return Window{
-            .handle = undefined,
-            .width = config.width,
-            .height = config.height,
-            .is_open = true,
-        };
+        // Native window creation is not yet wired up; fail explicitly instead
+        // of returning an uninitialized handle pointer.
+        return error.NotImplemented;
     }
 
     pub fn destroy(self: *Window) void {

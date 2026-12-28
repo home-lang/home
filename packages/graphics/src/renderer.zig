@@ -20,18 +20,15 @@ pub const RendererConfig = struct {
 
 pub const Renderer = struct {
     backend: RendererBackend,
-    device: *anyopaque,
+    device: ?*anyopaque = null,
     width: u32,
     height: u32,
 
     pub fn init(config: RendererConfig) !Renderer {
-        // Stub - would initialize graphics API
-        return Renderer{
-            .backend = config.backend,
-            .device = undefined,
-            .width = config.window_width,
-            .height = config.window_height,
-        };
+        _ = config;
+        // Platform graphics backend initialization is not yet wired up;
+        // fail explicitly rather than returning an uninitialized device pointer.
+        return error.NotImplemented;
     }
 
     pub fn deinit(self: *Renderer) void {

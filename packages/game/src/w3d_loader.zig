@@ -400,6 +400,15 @@ pub const W3DLoader = struct {
             return null;
         }
 
+        // Validate every triangle vertex index against vertices.items.len before
+        // returning the mesh so corrupted/malicious W3D files cannot cause
+        // out-of-bounds GPU vertex buffer reads in glDrawElements.
+        for (triangles.items) |tri| {
+            for (tri.indices) |idx| {
+                if (idx >= vertices.items.len) return error.InvalidVertexIndex;
+            }
+        }
+
         mesh.vertices = try vertices.toOwnedSlice(self.allocator);
         errdefer self.allocator.free(mesh.vertices);
         mesh.triangles = try triangles.toOwnedSlice(self.allocator);
@@ -431,6 +440,13 @@ pub fn uploadMeshToGPU(mesh: *const W3DMesh, gl: anytype) GPUMesh {
 
     if (mesh.vertices.len == 0 or mesh.triangles.len == 0) {
         return gpu_mesh;
+    }
+
+    // Reject out-of-bounds triangle indices before touching the GPU.
+    for (mesh.triangles) |t| {
+        for (t.indices) |idx| {
+            if (idx >= mesh.vertices.len) return gpu_mesh;
+        }
     }
 
     // Create vertex array
