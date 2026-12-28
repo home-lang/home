@@ -1399,14 +1399,18 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             }
             try exec_argv.append(allocator, command);
         } else break;
-        command = iterator.next() orelse blk: {
-            if (interactive_mode) break :blk "--interactive";
-            if (!is_windows and std.c.isatty(0) == 0) {
-                implicit_stdin = true;
-                break :blk "-";
-            }
+        if (iterator.next()) |next_cmd| {
+            command = next_cmd;
+        } else if (interactive_mode) {
+            command = "--interactive";
+            break;
+        } else if (!is_windows and std.c.isatty(0) == 0) {
+            implicit_stdin = true;
+            command = "-";
+            break;
+        } else {
             usage();
-        };
+        }
     }
     g_exec_argv = exec_argv.items;
 
@@ -1526,6 +1530,13 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
     }
 
     if (interactive_mode or std.mem.eql(u8, command, "-i") or std.mem.eql(u8, command, "--interactive")) {
+        if (comptime !is_windows) {
+            const flags = std.c.fcntl(0, std.c.F.GETFL, @as(c_int, 0));
+            if (flags >= 0) {
+                const nonblock_bit: c_int = @bitCast(std.c.O{ .NONBLOCK = true });
+                _ = std.c.fcntl(0, std.c.F.SETFL, flags | nonblock_bit);
+            }
+        }
         const repl_driver_js =
             \\const repl = require('node:repl');
             \\const r = repl.start({ input: process.stdin, output: process.stdout, terminal: false, useGlobal: true });

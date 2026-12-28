@@ -2140,6 +2140,10 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       }
       if (!this.listening) return this;
       this.listening = false;
+      const clusterMod = builtins.cluster || builtins['node:cluster'];
+      if (clusterMod && clusterMod.isWorker && globalThis.process && globalThis.process.connected && typeof globalThis.process.send === 'function') {
+        try { globalThis.process.send({ cmd: 'HOME_CLUSTER', act: 'close' }); } catch {}
+      }
       const fd = this._fd;
       this._fd = -1;
       this._handle = null;
