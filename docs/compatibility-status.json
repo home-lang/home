@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-28 20:41 UTC",
-  "git_sha": "49685af68",
+  "generated_at": "2026-12-28 21:42 UTC",
+  "git_sha": "0fe3e3c4e",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1270,7 +1270,7 @@
       "failed": 80,
       "pass_rate_pct": 67.87,
       "coverage_pct": 63.77,
-      "elapsed_sec": 102.5,
+      "elapsed_sec": 102.3,
       "categories": {
         "(root)": {
           "passed": 15,
@@ -1337,12 +1337,12 @@
           "coverage_pct": 0.0
         },
         "dns": {
-          "passed": 3,
+          "passed": 2,
           "skipped": 0,
-          "failed": 0,
+          "failed": 1,
           "total": 3,
-          "pass_rate_pct": 100.0,
-          "coverage_pct": 100.0
+          "pass_rate_pct": 66.7,
+          "coverage_pct": 66.7
         },
         "events": {
           "passed": 1,
@@ -1353,12 +1353,12 @@
           "coverage_pct": 100.0
         },
         "fs": {
-          "passed": 10,
+          "passed": 11,
           "skipped": 2,
-          "failed": 9,
+          "failed": 8,
           "total": 21,
-          "pass_rate_pct": 52.6,
-          "coverage_pct": 47.6
+          "pass_rate_pct": 57.9,
+          "coverage_pct": 52.4
         },
         "http": {
           "passed": 10,
@@ -1473,12 +1473,12 @@
           "coverage_pct": 0.0
         },
         "timers": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 1,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "timers.promises": {
           "passed": 1,
@@ -1489,12 +1489,12 @@
           "coverage_pct": 100.0
         },
         "tls": {
-          "passed": 15,
+          "passed": 14,
           "skipped": 3,
-          "failed": 4,
+          "failed": 5,
           "total": 22,
-          "pass_rate_pct": 78.9,
-          "coverage_pct": 68.2
+          "pass_rate_pct": 73.7,
+          "coverage_pct": 63.6
         },
         "url": {
           "passed": 9,
@@ -1556,7 +1556,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 28
+          "count": 26
         },
         {
           "error": "Error: Failed to spawn process: null",
@@ -1583,11 +1583,11 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 62273945 >= 63479808",
+          "error": "Error: Expected 62187110 >= 63392972",
           "count": 1
         },
         {
-          "error": "Error: Failed to open library \"/usr/lib/libc.so\": /usr/lib/libc.so: cannot open shared object file: No such file or dire",
+          "error": "Error: Expected { address: '2a00:<line>:c0f::65', family: 6 } to equal { address: '2a00:<line>:c0f::64', family: 6 }",
           "count": 1
         },
         {
@@ -1646,7 +1646,7 @@
       "failed": 45,
       "pass_rate_pct": 98.35,
       "coverage_pct": 95.0,
-      "elapsed_sec": 383.5,
+      "elapsed_sec": 386.8,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -2675,7 +2675,7 @@
           "count": 1
         },
         {
-          "error": "AssertionError: function should not have been called at /root/home-compat/packages/runtime/test/test/js/node/test/parall",
+          "error": "Uncaught uncaughtException: RangeError: evaluation step budget exceeded",
           "count": 1
         },
         {
@@ -2697,12 +2697,12 @@
     "node_sequential": {
       "name": "node_sequential",
       "total": 50,
-      "passed": 35,
+      "passed": 36,
       "skipped": 12,
-      "failed": 3,
-      "pass_rate_pct": 92.11,
-      "coverage_pct": 70.0,
-      "elapsed_sec": 43.0,
+      "failed": 2,
+      "pass_rate_pct": 94.74,
+      "coverage_pct": 72.0,
+      "elapsed_sec": 42.4,
       "categories": {
         "buffer": {
           "passed": 0,
@@ -2785,12 +2785,12 @@
           "coverage_pct": 100.0
         },
         "net": {
-          "passed": 9,
+          "passed": 10,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 10,
-          "pass_rate_pct": 90.0,
-          "coverage_pct": 90.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "perf_hooks": {
           "passed": 0,
@@ -2844,10 +2844,6 @@
       "top_errors": [
         {
           "error": "Uncaught uncaughtException: RangeError: Invalid ArrayBuffer length",
-          "count": 1
-        },
-        {
-          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:40589",
           "count": 1
         },
         {
