@@ -11061,8 +11061,17 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   // Modular exponentiation & primality helpers (shared by checkPrime/generatePrime/DiffieHellman)
   function modPowBig(base, exp, mod) {
     if (mod === 1n) return 0n;
-    let result = 1n;
+    if (exp === 0n) return 1n;
     let b = ((base % mod) + mod) % mod;
+    if (b === 0n) return 0n;
+    if (exp === 1n) return b;
+    if (typeof nativeRsa === 'function' && exp > 65535n) {
+      const resHex = nativeRsa(1, b.toString(16), exp.toString(16), mod.toString(16));
+      if (typeof resHex === 'string' && resHex.length > 0) {
+        return BigInt('0x' + resHex);
+      }
+    }
+    let result = 1n;
     let e = exp;
     while (e > 0n) {
       if ((e & 1n) === 1n) result = (result * b) % mod;
@@ -11073,9 +11082,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   }
 
   function bytesToBigInt(buf) {
-    let val = 0n;
-    for (let i = 0; i < buf.length; i++) val = (val << 8n) | BigInt(buf[i]);
-    return val;
+    if (!buf || buf.length === 0) return 0n;
+    const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf.buffer, buf.byteOffset, buf.byteLength);
+    return BigInt('0x' + b.toString('hex'));
   }
 
   function bigIntToBuffer(val, byteLen) {
