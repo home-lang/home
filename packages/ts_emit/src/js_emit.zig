@@ -37,7 +37,12 @@ pub const StringId = hir_mod.StringId;
 pub const EmitError = error{
     OutOfMemory,
     UnsupportedNode,
+    NestingTooDeep,
 };
+
+/// How much stack nested code may use before printing stops with an error.
+/// Zig's threads have 16 MiB; how deep that reaches depends on the build.
+const max_print_stack: usize = 12 * 1024 * 1024;
 
 /// Module emit format. `esm` is today's default (preserves `import`
 /// / `export`). `commonjs` lowers to `require()` + `module.exports`,
@@ -1227,6 +1232,8 @@ pub const Printer = struct {
     used_tslib_helpers: TslibHelperSet = .empty,
     use_cjs_tslib_helpers: bool = false,
     depth: u32,
+    /// Where the stack was when printing began.
+    stack_base: usize = 0,
     /// True when the previous token-output ended with a position where
     /// inserting a newline would alter ASI semantics.
     pending_break: bool,
@@ -3586,7 +3593,14 @@ pub const Printer = struct {
         if (did_wrap) try self.write(")");
     }
 
+    fn checkStack(self: *Printer) error{NestingTooDeep}!void {
+        const here = @frameAddress();
+        if (self.stack_base < here) self.stack_base = here;
+        if (self.stack_base - here > max_print_stack) return error.NestingTooDeep;
+    }
+
     fn printStatement(self: *Printer, node: NodeId) anyerror!void {
+        try self.checkStack();
         // `declare`d / ambient declarations have no runtime presence and
         // erase entirely (emitting `const a;` or `function f(x);` would be
         // invalid JS). Checked before indenting so no stray whitespace is
@@ -4275,6 +4289,7 @@ pub const Printer = struct {
     }
 
     fn printNonIndentStatement(self: *Printer, node: NodeId) anyerror!void {
+        try self.checkStack();
         const kind = self.hir.kindOf(node);
         switch (kind) {
             .if_stmt => try self.printIf(node),
@@ -13144,6 +13159,7 @@ pub const Printer = struct {
     /// conditional / assignment / unary) consult `level` to decide whether
     /// to wrap themselves in parentheses, mirroring Bun's `printExpr`.
     fn printExpr(self: *Printer, node: NodeId, level: Level) anyerror!void {
+        try self.checkStack();
         const kind = self.hir.kindOf(node);
         // `forbid_call` only propagates down the `new`-target call spine
         // (member/element object, call callee, and erased TS assertions). Any
@@ -20099,6 +20115,18 @@ test "emit: optional-chaining lowers under es2019" {
     defer T.allocator.free(out);
     try T.expect(std.mem.indexOf(u8, out, "?.") == null);
     try T.expect(std.mem.indexOf(u8, out, "=== null") != null);
+}
+
+test "emit: long expressions print and runaway nesting is an error" {
+    var source: std.ArrayListUnmanaged(u8) = .empty;
+    defer source.deinit(T.allocator);
+    try source.appendSlice(T.allocator, "x = 1");
+    for (0..2999) |_| try source.appendSlice(T.allocator, " + 1");
+    const out = try emit(source.items);
+    defer T.allocator.free(out);
+    try T.expectEqual(@as(usize, 2999), std.mem.count(u8, out, " + "));
+    for (0..200_000) |_| try source.appendSlice(T.allocator, " + 1");
+    try T.expectError(error.NestingTooDeep, emit(source.items));
 }
 
 test "emit: optional element-access lowers under es2019" {
