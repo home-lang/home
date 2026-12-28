@@ -167567,7 +167567,9 @@ pub const Checker = struct {
 
     fn sourceLibHasFormDataIterable(self: *Checker) bool {
         return self.sourceDirectiveValueMentions("lib", "dom.iterable") or
-            self.sourceDirectiveValueMentions("lib", "webworker.iterable");
+            self.sourceDirectiveValueMentions("lib", "webworker.iterable") or
+            // The default library includes both.
+            !self.sourceDirectiveValueMentions("lib", "dom");
     }
 
     /// Build the `ReadableStream` global — `new ReadableStream(src?, strategy?)`
@@ -168277,13 +168279,19 @@ pub const Checker = struct {
         const string_t = types.Primitive.string_t;
         const boolean_t = types.Primitive.boolean_t;
         const void_t = types.Primitive.void_t;
-        const undef_t = types.Primitive.undefined_t;
         const headers_t = self.interner.internObjectType(&.{}) catch return error.OutOfMemory;
-        const opt_string = self.interner.internUnion(&[_]TypeId{ string_t, undef_t }) catch return error.OutOfMemory;
+        const opt_string = self.interner.internUnion(&[_]TypeId{ string_t, types.Primitive.null_t }) catch return error.OutOfMemory;
         const sig_kv_void = self.interner.internSignature(&[_]TypeId{ string_t, string_t }, void_t, false) catch return error.OutOfMemory;
         const sig_k_void = self.interner.internSignature(&[_]TypeId{string_t}, void_t, false) catch return error.OutOfMemory;
         const sig_k_string = self.interner.internSignature(&[_]TypeId{string_t}, opt_string, false) catch return error.OutOfMemory;
         const sig_k_bool = self.interner.internSignature(&[_]TypeId{string_t}, boolean_t, false) catch return error.OutOfMemory;
+        const entry_t = try self.internTupleFromTypesWithMinRequired(&.{ string_t, string_t }, 2, false);
+        const string_iter_t = lib.iteratorObjectType(self.interner, self.string_interner, string_t, false) catch return error.OutOfMemory;
+        const entry_iter_t = lib.iteratorObjectType(self.interner, self.string_interner, entry_t, false) catch return error.OutOfMemory;
+        try self.nameIteratorObjectType(string_iter_t, "HeadersIterator", string_t);
+        try self.nameIteratorObjectType(entry_iter_t, "HeadersIterator", entry_t);
+        const sig_strings = self.interner.internSignature(&.{}, string_iter_t, false) catch return error.OutOfMemory;
+        const sig_entries = self.interner.internSignature(&.{}, entry_iter_t, false) catch return error.OutOfMemory;
         const cb_for_each = self.interner.internSignature(&[_]TypeId{ string_t, string_t, headers_t }, void_t, false) catch return error.OutOfMemory;
         const sig_for_each = self.interner.internSignature(&[_]TypeId{ cb_for_each, types.Primitive.any }, void_t, false) catch return error.OutOfMemory;
         try self.recordSignatureMinArgs(sig_for_each, &.{ false, true });
@@ -168294,6 +168302,10 @@ pub const Checker = struct {
             .{ .name = self.string_interner.intern("get") catch return error.OutOfMemory, .type = sig_k_string, .is_optional = false, .is_readonly = false, .is_method = true },
             .{ .name = self.string_interner.intern("has") catch return error.OutOfMemory, .type = sig_k_bool, .is_optional = false, .is_readonly = false, .is_method = true },
             .{ .name = self.string_interner.intern("forEach") catch return error.OutOfMemory, .type = sig_for_each, .is_optional = false, .is_readonly = false, .is_method = true },
+            .{ .name = self.string_interner.intern("Symbol.iterator") catch return error.OutOfMemory, .type = sig_entries, .is_optional = false, .is_readonly = false, .is_method = true },
+            .{ .name = self.string_interner.intern("entries") catch return error.OutOfMemory, .type = sig_entries, .is_optional = false, .is_readonly = false, .is_method = true },
+            .{ .name = self.string_interner.intern("keys") catch return error.OutOfMemory, .type = sig_strings, .is_optional = false, .is_readonly = false, .is_method = true },
+            .{ .name = self.string_interner.intern("values") catch return error.OutOfMemory, .type = sig_strings, .is_optional = false, .is_readonly = false, .is_method = true },
             // `getSetCookie(): string[]` (ES2023 Fetch).
             .{ .name = self.string_interner.intern("getSetCookie") catch return error.OutOfMemory, .type = self.interner.internSignature(&[_]TypeId{}, self.interner.internArrayType(self.string_interner, string_t) catch string_t, false) catch return error.OutOfMemory, .is_optional = false, .is_readonly = false, .is_method = true },
         };
@@ -168459,9 +168471,16 @@ pub const Checker = struct {
         const string_t = types.Primitive.string_t;
         const boolean_t = types.Primitive.boolean_t;
         const void_t = types.Primitive.void_t;
-        const undef_t = types.Primitive.undefined_t;
         const params_t = self.interner.internObjectType(&.{}) catch return error.OutOfMemory;
-        const opt_string = self.interner.internUnion(&[_]TypeId{ string_t, undef_t }) catch return error.OutOfMemory;
+        const opt_string = self.interner.internUnion(&[_]TypeId{ string_t, types.Primitive.null_t }) catch return error.OutOfMemory;
+        const entry_t = try self.internTupleFromTypesWithMinRequired(&.{ string_t, string_t }, 2, false);
+        const string_iter_t = lib.iteratorObjectType(self.interner, self.string_interner, string_t, false) catch return error.OutOfMemory;
+        const entry_iter_t = lib.iteratorObjectType(self.interner, self.string_interner, entry_t, false) catch return error.OutOfMemory;
+        try self.nameIteratorObjectType(string_iter_t, "URLSearchParamsIterator", string_t);
+        try self.nameIteratorObjectType(entry_iter_t, "URLSearchParamsIterator", entry_t);
+        const sig_strings = self.interner.internSignature(&.{}, string_iter_t, false) catch return error.OutOfMemory;
+        const sig_entries = self.interner.internSignature(&.{}, entry_iter_t, false) catch return error.OutOfMemory;
+        const sig_sort = self.interner.internSignature(&.{}, void_t, false) catch return error.OutOfMemory;
         const sig_has = self.interner.internSignature(&[_]TypeId{string_t}, boolean_t, false) catch return error.OutOfMemory;
         const sig_get = self.interner.internSignature(&[_]TypeId{string_t}, opt_string, false) catch return error.OutOfMemory;
         const sig_get_all = self.interner.internSignature(&[_]TypeId{string_t}, self.interner.internArrayType(self.string_interner, string_t) catch string_t, false) catch return error.OutOfMemory;
@@ -168481,6 +168500,11 @@ pub const Checker = struct {
             .{ .name = self.string_interner.intern("forEach") catch return error.OutOfMemory, .type = sig_for_each, .is_optional = false, .is_readonly = false, .is_method = true },
             .{ .name = self.string_interner.intern("toString") catch return error.OutOfMemory, .type = sig_to_string, .is_optional = false, .is_readonly = false, .is_method = true },
             .{ .name = self.string_interner.intern("size") catch return error.OutOfMemory, .type = types.Primitive.number_t, .is_optional = false, .is_readonly = true, .is_method = false },
+            .{ .name = self.string_interner.intern("Symbol.iterator") catch return error.OutOfMemory, .type = sig_entries, .is_optional = false, .is_readonly = false, .is_method = true },
+            .{ .name = self.string_interner.intern("entries") catch return error.OutOfMemory, .type = sig_entries, .is_optional = false, .is_readonly = false, .is_method = true },
+            .{ .name = self.string_interner.intern("keys") catch return error.OutOfMemory, .type = sig_strings, .is_optional = false, .is_readonly = false, .is_method = true },
+            .{ .name = self.string_interner.intern("values") catch return error.OutOfMemory, .type = sig_strings, .is_optional = false, .is_readonly = false, .is_method = true },
+            .{ .name = self.string_interner.intern("sort") catch return error.OutOfMemory, .type = sig_sort, .is_optional = false, .is_readonly = false, .is_method = true },
         };
         self.interner.completeFreshObjectType(params_t, &members) catch return error.OutOfMemory;
         return params_t;
@@ -329640,4 +329664,31 @@ test "checker: trying an overload keeps earlier reports" {
     try T.expect(s.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.argument_type_mismatch, s.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: URLSearchParams can be looped over" {
+    const s = try newSetup(
+        \\const p = new URLSearchParams({ a: "1" }); for (const [k, v] of p) k.trim() + v.trim(); [...p.keys()].map(k => k.length); new Map(p.entries()).get("a")?.trim(); p.sort();
+        \\const g: string | null = p.get("a"); for (const v of p.values()) v.trim();
+        \\for (const k of p.keys()) k.nope;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expect(s.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: Headers and FormData can be looped over" {
+    const s = try newSetup(
+        \\const h = new Headers({ a: "b" }); for (const [k, v] of h) k.trim() + v.trim(); [...h.keys()].map(k => k.length); h.get("a")?.trim(); const f = new FormData(); for (const [k] of f) k.trim();
+        \\for (const k of h.keys()) k.nope;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expect(s.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 2);
 }
