@@ -15383,7 +15383,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return;
         }
       }
-      const isOwned = s instanceof stream.Stream && (typeof s._read === 'function' || typeof s._write === 'function' || 'readableEnded' in s || 'writableFinished' in s);
+      const isOwned = s instanceof stream.Stream && s._h2Closed === undefined && (typeof s._read === 'function' || typeof s._write === 'function' || 'readableEnded' in s || 'writableFinished' in s);
       const neitherSide = opts.readable === false && opts.writable === false;
       if (isOwned && !signal && opts.error === undefined && !neitherSide) {
         try {
@@ -15537,6 +15537,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       const allOwned = !signal && opts.end === undefined && stages.every((s, idx) =>
         (s instanceof stream.Stream) &&
+        s._h2Closed === undefined &&
         (idx === stages.length - 1 || typeof s.pipe === 'function') &&
         (idx === 0 || typeof s.write === 'function')
       );
@@ -30535,17 +30536,26 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return len > 0 ? Buffer.concat([header, body]) : header;
     }
 
+    const h2DcChannelCache = Object.create(null);
     function hasH2DcSubs(channelName) {
-      const dcMod = builtins.diagnostics_channel || builtins['node:diagnostics_channel'];
-      if (!dcMod || typeof dcMod.channel !== 'function') return false;
-      const ch = dcMod.channel(channelName);
+      let ch = h2DcChannelCache[channelName];
+      if (ch === undefined) {
+        const dcMod = builtins.diagnostics_channel || builtins['node:diagnostics_channel'];
+        if (!dcMod || typeof dcMod.channel !== 'function') return false;
+        ch = dcMod.channel(channelName);
+        h2DcChannelCache[channelName] = ch;
+      }
       return Boolean(ch && ch.hasSubscribers);
     }
 
     function publishH2Dc(channelName, message) {
-      const dcMod = builtins.diagnostics_channel || builtins['node:diagnostics_channel'];
-      if (!dcMod || typeof dcMod.channel !== 'function') return;
-      const ch = dcMod.channel(channelName);
+      let ch = h2DcChannelCache[channelName];
+      if (ch === undefined) {
+        const dcMod = builtins.diagnostics_channel || builtins['node:diagnostics_channel'];
+        if (!dcMod || typeof dcMod.channel !== 'function') return;
+        ch = dcMod.channel(channelName);
+        h2DcChannelCache[channelName] = ch;
+      }
       if (ch && ch.hasSubscribers) ch.publish(message);
     }
 
@@ -31461,9 +31471,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }
         }
         const isBuf = Buffer.isBuffer(chunk) || ArrayBuffer.isView(chunk);
-        const effEnc = isBuf ? 'buffer' : (encoding || 'utf8');
         const buf = Buffer.isBuffer(chunk) ? chunk : (ArrayBuffer.isView(chunk) ? Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength) : Buffer.from(String(chunk), encoding || 'utf8'));
         if (isClient && hasH2DcSubs('http2.client.stream.bodyChunkSent')) {
+          const effEnc = isBuf ? 'buffer' : (encoding || 'utf8');
           if (!this._dcWriteBatch) this._dcWriteBatch = [];
           this._dcWriteBatch.push({ raw: chunk, buf, isBuf, encoding: effEnc });
           if (!this._dcFlushScheduled) {
@@ -31483,9 +31493,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             if (!this.destroyed && !this.closed) this._flushData();
           });
         }
-        const hwm = (this._writableState && typeof this._writableState.highWaterMark === 'number')
-          ? this._writableState.highWaterMark
-          : (this.writableHighWaterMark || 16384);
+        const hwm = this.writableHighWaterMark || 16384;
         const ok = this._bufferedBytes < hwm;
         if (!ok) this._needDrain = true;
         return ok;
@@ -31540,9 +31548,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return false;
         }
         const maxFrame = this.session.remoteSettings.maxFrameSize || 16384;
-        const streamHwm = (this._writableState && typeof this._writableState.highWaterMark === 'number')
-          ? this._writableState.highWaterMark
-          : (this.writableHighWaterMark || 16384);
+        const streamHwm = this.writableHighWaterMark || 16384;
         while (this._pendingWrites.length > 0) {
           const avail = Math.min(this.remoteWindowSize, this.session.remoteWindowSize);
           if (avail <= 0) return false; // Flow-controlled! Wait for WINDOW_UPDATE (#422)
