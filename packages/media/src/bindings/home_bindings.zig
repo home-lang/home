@@ -76,6 +76,10 @@ pub const Media = struct {
     pub fn deinit(self: *Self) void {
         if (self.source_path) |p| self.allocator.free(p);
         if (self.source_data) |d| self.allocator.free(d);
+        if (self.info) |*info| {
+            info.deinit(self.allocator);
+            self.info = null;
+        }
         if (self.pipeline) |*p| p.deinit();
     }
 

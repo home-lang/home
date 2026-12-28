@@ -207,43 +207,12 @@ pub const AacDecoder = struct {
 
     /// Decode one AAC frame
     pub fn decodeFrame(self: *Self, frame_data: []const u8, output: []f32) !usize {
+        _ = self;
         _ = frame_data;
-
-        // Parse bitstream (simplified)
-        // In real implementation:
-        // 1. Parse individual_channel_stream() for each channel
-        // 2. Decode scale factors
-        // 3. Decode spectral data (Huffman)
-        // 4. Apply TNS
-        // 5. IMDCT
-        // 6. Overlap-add
-
-        var sample_count: usize = 0;
-
-        for (0..self.channels) |ch| {
-            if (self.channel_elements[ch]) |*elem| {
-                // Decode spectral data
-                var spectrum: [FRAME_LEN_LONG]f32 = undefined;
-                try self.decodeSpectralData(elem, &spectrum);
-
-                // Dequantize and scale
-                self.dequantizeSpectrum(&spectrum, &elem.scale_factors, &elem.ics_info);
-
-                // Apply TNS
-                self.applyTNS(&spectrum, &elem.tns_data, &elem.ics_info);
-
-                // IMDCT
-                var time_data: [FRAME_LEN_LONG]f32 = undefined;
-                self.imdct(&spectrum, &time_data, &elem.ics_info);
-
-                // Windowing and overlap-add
-                self.overlapAdd(&time_data, &elem.overlap_buffer, &elem.ics_info, output[sample_count..]);
-
-                sample_count += FRAME_LEN_LONG;
-            }
-        }
-
-        return sample_count;
+        _ = output;
+        // Full ISO/IEC 14496-3 bitstream/Huffman parsing is not yet wired up;
+        // fail explicitly rather than returning silent zeroed PCM frames.
+        return error.NotImplemented;
     }
 
     fn decodeSpectralData(self: *Self, elem: *ChannelElement, spectrum: *[FRAME_LEN_LONG]f32) !void {

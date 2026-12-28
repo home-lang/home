@@ -234,6 +234,7 @@ pub const Id3Tag = struct {
             .size = 128,
             .allocator = allocator,
         };
+        errdefer tag.deinit();
 
         tag.title = try trimAndDupe(allocator, tag_data[3..33]);
         tag.artist = try trimAndDupe(allocator, tag_data[33..63]);
@@ -270,11 +271,12 @@ pub const Id3Tag = struct {
             else => return null,
         };
 
-        // Syncsafe integer (7 bits per byte)
-        const size: usize = (@as(usize, data[6]) << 21) |
-            (@as(usize, data[7]) << 14) |
-            (@as(usize, data[8]) << 7) |
-            @as(usize, data[9]);
+        // Syncsafe integer (7 bits per byte; reject bytes with MSB set per ID3v2 spec)
+        if (((data[6] | data[7] | data[8] | data[9]) & 0x80) != 0) return null;
+        const size: usize = (@as(usize, data[6] & 0x7F) << 21) |
+            (@as(usize, data[7] & 0x7F) << 14) |
+            (@as(usize, data[8] & 0x7F) << 7) |
+            @as(usize, data[9] & 0x7F);
 
         return .{ .version = version, .size = size + 10 };
     }
@@ -335,9 +337,10 @@ pub const Mp3Reader = struct {
         // Try to parse ID3v1 at end
         self.id3_tag = try Id3Tag.parseV1(self.allocator, self.data);
 
-        // Count frames (approximate)
+        // Count frames (approximate, saturating subtraction avoids usize underflow on short files)
         if (self.first_frame_header) |header| {
-            const audio_size = self.data.len - self.pos - (if (self.id3_tag != null) @as(usize, 128) else 0);
+            const id3v1_len: usize = if (self.id3_tag != null) 128 else 0;
+            const audio_size = (self.data.len -| self.pos) -| id3v1_len;
             const avg_frame_size = header.getFrameSize();
             if (avg_frame_size > 0) {
                 self.total_frames = audio_size / avg_frame_size;

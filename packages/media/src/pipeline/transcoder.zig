@@ -252,79 +252,18 @@ pub const Transcoder = struct {
     }
 
     fn transcodeVideo(self: *Self) !void {
-        self.state = .decoding;
-
-        // Use video package for transcoding
-        // This would connect to the video.Converter
-
-        // Simulate frame processing
-        const total_frames: u64 = 1000; // Would come from input info
-        var frame: u64 = 0;
-
-        while (frame < total_frames and !self.cancelled) {
-            // Decode frame
-            self.stats.frames_decoded += 1;
-
-            // Apply filters
-            self.state = .filtering;
-            // filter_graph.processVideoFrame(...)
-
-            // Encode frame
-            self.state = .encoding;
-            self.stats.frames_encoded += 1;
-
-            // Update progress
-            frame += 1;
-            self.reportProgress(@as(f32, @floatFromInt(frame)) / @as(f32, @floatFromInt(total_frames)));
-        }
-
-        self.state = .finalizing;
+        self.state = .failed;
+        return MediaError.NotImplemented;
     }
 
     fn transcodeAudio(self: *Self) !void {
-        self.state = .decoding;
-
-        // Use audio package for transcoding
-        // This would connect to audio.Audio
-
-        // Simulate sample processing
-        const total_samples: u64 = 44100 * 60; // 1 minute at 44.1kHz
-        const chunk_size: u64 = 4096;
-        var sample: u64 = 0;
-
-        while (sample < total_samples and !self.cancelled) {
-            // Decode samples
-            self.stats.samples_decoded += chunk_size;
-
-            // Apply filters
-            self.state = .filtering;
-
-            // Encode samples
-            self.state = .encoding;
-            self.stats.samples_encoded += chunk_size;
-
-            // Update progress
-            sample += chunk_size;
-            self.reportProgress(@as(f32, @floatFromInt(sample)) / @as(f32, @floatFromInt(total_samples)));
-        }
-
-        self.state = .finalizing;
+        self.state = .failed;
+        return MediaError.NotImplemented;
     }
 
     fn transcodeImage(self: *Self) !void {
-        self.state = .decoding;
-
-        // Use image package for processing
-        // This would connect to image.Image
-
-        // Apply filters
-        self.state = .filtering;
-
-        // Encode output
-        self.state = .encoding;
-
-        self.state = .finalizing;
-        self.reportProgress(1.0);
+        self.state = .failed;
+        return MediaError.NotImplemented;
     }
 
     fn reportProgress(self: *Self, progress: f32) void {
