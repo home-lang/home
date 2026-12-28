@@ -226962,6 +226962,20 @@ pub const Checker = struct {
         return self.interner.internUnion(falsy.items) catch return error.OutOfMemory;
     }
 
+    /// Whether an argument for `t` can be `null` or `undefined`: always when
+    /// it is unconstrained, never for `T extends object`.
+    fn typeParameterMayBeNullish(self: *Checker, t: TypeId) bool {
+        const base = self.typeParameterBaseConstraint(t) orelse return true;
+        if (base >= self.interner.pool.typeCount()) return true;
+        const flags = self.interner.pool.flagsOf(base);
+        if (flags.is_object_type and !flags.is_union and !flags.is_intersection) return false;
+        if (base < types.Primitive.first_dynamic) {
+            return self.typeIsAnyLike(base) or base == types.Primitive.unknown or base == types.Primitive.void_t or
+                flags.is_null or flags.is_undefined;
+        }
+        return true;
+    }
+
     fn logicalOrTruthyType(self: *Checker, t: TypeId) !TypeId {
         // The truthy facts of `unknown` are TypeScript's non-nullish top
         // type `{}`. In `unknown || rhs`, only the falsy part reaches `rhs`,
@@ -226975,8 +226989,9 @@ pub const Checker = struct {
         if (flags.is_intersection and !flags.is_union and self.typeIsPossiblyNullishStrict(t)) {
             return try self.subtractNullUndefined(t);
         }
-        if (flags.is_type_parameter) {
-            return try self.nonNullableIntersectionType(t);
+        if (self.isBareTypeParameter(t)) {
+            // `T extends object` has no nullish part to remove.
+            return if (self.typeParameterMayBeNullish(t)) try self.nonNullableIntersectionType(t) else t;
         }
         if (t == types.Primitive.boolean_t) return types.Primitive.true_lit;
         if (!flags.is_union) return if (self.logicalTypeCanBeTruthy(t)) t else types.Primitive.never;
@@ -328179,4 +328194,17 @@ test "checker: an intersection is accepted where its type parameter is" {
     s.checker.setStrictFlags(.{ .strict_null_checks = true });
     try s.checker.checkSourceFile(s.root);
     try expectOnlyDiagnosticOnLine(s, 4);
+}
+
+test "checker: a constrained type parameter narrows to itself" {
+    const s = try newSetup(
+        \\function a<T extends { id: string }>(c: T | undefined, l: T[], p: Partial<T>): T { if (!c) throw 1; l.push(c); const n = { ...c, ...p }; return n; }
+        \\function b<T extends object>(c: T | undefined): T { if (!c) throw 1;
+        \\  const z: 1 = c; return c; }
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expect(std.mem.startsWith(u8, s.checker.diagnostics.items[0].message, "Type 'T' is not assignable"));
+    try expectOnlyDiagnosticOnLine(s, 3);
 }
