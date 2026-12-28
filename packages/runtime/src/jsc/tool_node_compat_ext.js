@@ -43468,34 +43468,187 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     Object.defineProperty(Date.prototype, '__home_tz_locale_wrapped', { value: true });
   }
 
-  // V8/Node Date.parse compatibility fallback for non-ISO trailing 'Z' and space-separated offset forms
+  // V8/Node Date.parse compatibility fallback (ES5 short ISO, comments, legacy V8 formats)
   if (typeof Date.parse === 'function' && !Date.parse.__home_v8_parse_wrapped) {
     const origDateParse = Date.parse;
     const MONTHS_3 = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 };
+    const TZ_MAP = { ut: 0, utc: 0, gmt: 0, est: -300, edt: -240, cst: -360, cdt: -300, mst: -420, mdt: -360, pst: -480, pdt: -420 };
+    const parseV8DateFallback = function parseV8DateFallback(str) {
+      if (typeof str !== 'string') return NaN;
+      const s0 = str.trim();
+      if (!s0) return NaN;
+      const isoM = /^([+-]\d{6}|\d{4})(?:-(\d{2})(?:-(\d{2}))?)?T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(Z|[+-]\d{2}:?\d{2})?$/.exec(s0);
+      if (isoM) {
+        const y = Number(isoM[1]);
+        const mo = isoM[2] !== undefined ? Number(isoM[2]) : 1;
+        const d = isoM[3] !== undefined ? Number(isoM[3]) : 1;
+        const h = Number(isoM[4]);
+        const mi = Number(isoM[5]);
+        const sc = isoM[6] !== undefined ? Number(isoM[6]) : 0;
+        const ms = isoM[7] !== undefined ? Number(isoM[7].slice(0, 3).padEnd(3, '0')) : 0;
+        if (mo < 1 || mo > 12 || d < 1 || d > 31 || mi > 59 || sc > 59) return NaN;
+        if (h > 24 || (h === 24 && (mi !== 0 || sc !== 0 || ms !== 0))) return NaN;
+        if (isoM[8]) {
+          let offMin = 0;
+          if (isoM[8] !== 'Z') {
+            const sign = isoM[8][0] === '+' ? 1 : -1;
+            const clean = isoM[8].slice(1).replace(':', '');
+            const oh = Number(clean.slice(0, 2)), om = Number(clean.slice(2, 4));
+            if (oh > 23 || om > 59) return NaN;
+            offMin = sign * (oh * 60 + om);
+          }
+          const dt = new Date(0);
+          dt.setUTCFullYear(y, mo - 1, d);
+          dt.setUTCHours(h, mi, sc, ms);
+          return dt.getTime() - offMin * 60000;
+        }
+        const dt = new Date(0);
+        dt.setFullYear(y, mo - 1, d);
+        dt.setHours(h, mi, sc, ms);
+        return dt.getTime();
+      }
+      if (/^\d{4}-\d{2}-\d{2}T/i.test(s0)) return NaN;
+      const spIso = /^(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?\s+([+-])(\d{2}):?(\d{2})$/.exec(s0);
+      if (spIso) {
+        const ms = spIso[7] ? Number(spIso[7].slice(0, 3).padEnd(3, '0')) : 0;
+        const sign = spIso[8] === '+' ? -1 : 1;
+        const offMs = sign * (Number(spIso[9]) * 60 + Number(spIso[10])) * 60000;
+        return Date.UTC(Number(spIso[1]), Number(spIso[2]) - 1, Number(spIso[3]), Number(spIso[4]), Number(spIso[5]), Number(spIso[6] || 0), ms) + offMs;
+      }
+      let cleaned = '';
+      let depth = 0;
+      for (let i = 0; i < s0.length; i++) {
+        const ch = s0[i];
+        if (ch === '(') {
+          if (depth === 0) cleaned += ' ';
+          depth++;
+        } else if (ch === ')') {
+          if (depth === 0) return NaN;
+          depth--;
+          if (depth === 0) cleaned += ' ';
+        } else if (depth === 0) {
+          cleaned += ch;
+        }
+      }
+      if (/\d\([^)]*\)\s*(?:am|pm)\b/i.test(s0)) return NaN;
+      if (/[a-zA-Z]\([^)]*\)[a-zA-Z]/.test(s0)) {
+        const strippedRaw = s0.replace(/\([^)]*\)/g, '');
+        if (/\b(?:utc|ut|gmt|est|edt|cst|cdt|mst|mdt|pst|pdt)\b/i.test(strippedRaw) && !/\b(?:utc|ut|gmt|est|edt|cst|cdt|mst|mdt|pst|pdt)\b/i.test(cleaned)) {
+          return NaN;
+        }
+      }
+      const tokens = [];
+      let i = 0;
+      const n = cleaned.length;
+      while (i < n) {
+        const ch = cleaned[i];
+        if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === ',') { i++; continue; }
+        const tm = /^(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(?=[zZ](?:\s|$)|[\s,\-+]|$)/.exec(cleaned.slice(i));
+        if (tm) {
+          tokens.push({ kind: 'time', h: Number(tm[1]), mi: Number(tm[2]), sc: tm[3] ? Number(tm[3]) : 0, ms: tm[4] ? Number(tm[4].slice(0, 3).padEnd(3, '0')) : 0 });
+          i += tm[0].length;
+          if (cleaned[i] === 'Z' || cleaned[i] === 'z') { tokens.push({ kind: 'tz', min: 0 }); i++; }
+          continue;
+        }
+        if ((ch === '+' || ch === '-') && i + 1 < n && cleaned[i + 1] >= '0' && cleaned[i + 1] <= '9') {
+          const prev = tokens.length > 0 ? tokens[tokens.length - 1] : null;
+          const isAfterTzOrTime = prev && (prev.kind === 'tz' || prev.kind === 'time' || prev.kind === 'ampm' || prev.kind === 'num');
+          const prevChar = i > 0 ? cleaned[i - 1] : ' ';
+          const attachedToWord = prevChar !== ' ' && prevChar !== '\t' && prevChar !== ',' && !(prev && prev.kind === 'tz');
+          if (ch === '+' || (!attachedToWord && isAfterTzOrTime)) {
+            const om = /^([+-])(\d{2}):(\d{2})(?=$|[\s,])|^([+-])(\d{1,4})(?=$|[\s,])/.exec(cleaned.slice(i));
+            if (om) {
+              let sign, oh, omin;
+              if (om[1]) { sign = om[1] === '+' ? 1 : -1; oh = Number(om[2]); omin = Number(om[3]); }
+              else {
+                sign = om[4] === '+' ? 1 : -1;
+                const digits = om[5];
+                if (digits.length <= 2) { oh = Number(digits); omin = 0; }
+                else if (digits.length === 3) { oh = Number(digits.slice(0, 1)); omin = Number(digits.slice(1)); }
+                else { oh = Number(digits.slice(0, 2)); omin = Number(digits.slice(2)); }
+              }
+              if (oh > 23 || omin > 59) return NaN;
+              tokens.push({ kind: 'offset', min: sign * (oh * 60 + omin) });
+              i += om[0].length;
+              continue;
+            }
+          }
+        }
+        if (ch === '-' || ch === '/' || ch === '.') { i++; continue; }
+        if (ch >= '0' && ch <= '9') {
+          let j = i;
+          while (j < n && cleaned[j] >= '0' && cleaned[j] <= '9') j++;
+          tokens.push({ kind: 'num', val: Number(cleaned.slice(i, j)), len: j - i });
+          i = j;
+          continue;
+        }
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) {
+          let j = i;
+          while (j < n && ((cleaned[j] >= 'a' && cleaned[j] <= 'z') || (cleaned[j] >= 'A' && cleaned[j] <= 'Z'))) j++;
+          const word = cleaned.slice(i, j).toLowerCase();
+          if (word === 'am' || word === 'pm') tokens.push({ kind: 'ampm', val: word });
+          else if (TZ_MAP[word] !== undefined) tokens.push({ kind: 'tz', min: TZ_MAP[word] });
+          else if (word.length >= 3 && MONTHS_3[word.slice(0, 3)] !== undefined) tokens.push({ kind: 'month', val: MONTHS_3[word.slice(0, 3)] });
+          else tokens.push({ kind: 'word', val: word });
+          i = j;
+          continue;
+        }
+        let j = i + 1;
+        while (j < n && !/[0-9a-zA-Z\s,:\-+\/.]/.test(cleaned[j])) j++;
+        tokens.push({ kind: 'junk', val: cleaned.slice(i, j) });
+        i = j;
+      }
+      let month = null, time = null, ampm = null, tzMin = null, seenDatePart = false;
+      const nums = [];
+      for (let k = 0; k < tokens.length; k++) {
+        const t = tokens[k];
+        if (t.kind === 'month') { if (month !== null) return NaN; month = t.val; seenDatePart = true; }
+        else if (t.kind === 'num') { nums.push(t); seenDatePart = true; }
+        else if (t.kind === 'time') { if (time !== null) return NaN; time = t; seenDatePart = true; }
+        else if (t.kind === 'ampm') { if (ampm !== null) return NaN; ampm = t.val; seenDatePart = true; }
+        else if (t.kind === 'tz' || t.kind === 'offset') { tzMin = t.min; seenDatePart = true; }
+        else if (t.kind === 'word' || t.kind === 'junk') { if (seenDatePart) return NaN; }
+      }
+      let y, mo, d;
+      if (month !== null) {
+        if (nums.length !== 2) return NaN;
+        mo = month;
+        const a = nums[0], b = nums[1];
+        const aIsYear = a.val > 31 || (a.len === 4 && b.val <= 31);
+        if (aIsYear) { y = a.val; d = b.val; } else { d = a.val; y = b.val; }
+        const yTok = aIsYear ? a : b;
+        if (y >= 0 && y <= 49 && yTok.len <= 2) y += 2000;
+        else if (y >= 50 && y <= 99 && yTok.len <= 2) y += 1900;
+      } else {
+        if (nums.length !== 3) return NaN;
+        const a = nums[0], b = nums[1], c = nums[2];
+        if (a.val > 31 || a.len === 4) { y = a.val; mo = b.val - 1; d = c.val; }
+        else { mo = a.val - 1; d = b.val; y = c.val; }
+        if (y >= 0 && y <= 49 && c.len <= 2) y += 2000;
+        else if (y >= 50 && y <= 99 && c.len <= 2) y += 1900;
+      }
+      if (mo < 0 || mo > 11 || d < 1 || d > 31) return NaN;
+      let h = time ? time.h : 0, mi = time ? time.mi : 0, sc = time ? time.sc : 0, ms = time ? time.ms : 0;
+      if (ampm === 'pm' && h < 12) h += 12;
+      else if (ampm === 'am' && h === 12) h = 0;
+      if (h > 24 || mi > 59 || sc > 59 || (h === 24 && (mi || sc || ms))) return NaN;
+      const dt = new Date(0);
+      if (tzMin !== null) {
+        dt.setUTCFullYear(y, mo, d);
+        dt.setUTCHours(h, mi, sc, ms);
+        return dt.getTime() - tzMin * 60000;
+      }
+      dt.setFullYear(y, mo, d);
+      dt.setHours(h, mi, sc, ms);
+      return dt.getTime();
+    };
     const wrappedDateParse = function parse(str) {
       const res = origDateParse.call(this, str);
       if (!Number.isNaN(res)) return res;
-      if (typeof str === 'string') {
-        const s = str.trim();
-        const m1 = /^([A-Za-z]{3})[A-Za-z]*\s+(\d{1,2}),?\s+(\d{4})\s+(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?Z$/i.exec(s);
-        if (m1) {
-          const mon = MONTHS_3[m1[1].toLowerCase()];
-          if (mon !== undefined) {
-            const ms = m1[7] ? Number(m1[7].slice(0, 3).padEnd(3, '0')) : 0;
-            return Date.UTC(Number(m1[3]), mon, Number(m1[2]), Number(m1[4]), Number(m1[5]), Number(m1[6] || 0), ms);
-          }
-        }
-        const m2 = /^(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?\s+([+-])(\d{2}):?(\d{2})$/.exec(s);
-        if (m2) {
-          const ms = m2[7] ? Number(m2[7].slice(0, 3).padEnd(3, '0')) : 0;
-          const sign = m2[8] === '+' ? -1 : 1;
-          const offMs = sign * (Number(m2[9]) * 60 + Number(m2[10])) * 60000;
-          return Date.UTC(Number(m2[1]), Number(m2[2]) - 1, Number(m2[3]), Number(m2[4]), Number(m2[5]), Number(m2[6] || 0), ms) + offMs;
-        }
-      }
-      return res;
+      return parseV8DateFallback(str);
     };
     Object.defineProperty(wrappedDateParse, '__home_v8_parse_wrapped', { value: true });
+    Object.defineProperty(wrappedDateParse, '__home_v8_date_wrapped', { value: true });
     Date.parse = wrappedDateParse;
   }
 
@@ -43589,8 +43742,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       let capturedSites = null;
       const savedPrepare = Error.prepareStackTrace;
+      const hadOwnLimit = Object.prototype.hasOwnProperty.call(Error, 'stackTraceLimit');
+      const savedLimit = Error.stackTraceLimit;
       let fallbackRaw = '';
       try {
+        Error.stackTraceLimit = 10000;
         Error.prepareStackTrace = (_err, sites) => {
           capturedSites = Array.isArray(sites) ? sites.slice() : null;
           return '';
@@ -43599,6 +43755,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         fallbackRaw = typeof holder.stack === 'string' ? holder.stack : '';
       } finally {
         Error.prepareStackTrace = savedPrepare;
+        if (hadOwnLimit) Error.stackTraceLimit = savedLimit;
+        else { try { delete Error.stackTraceLimit; } catch {} }
       }
       if (capturedSites) {
         let startIdx = 0;
@@ -43625,7 +43783,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             frames = [];
           }
         }
-        const rawLimit = Error.stackTraceLimit;
+        const rawLimit = savedLimit;
         if (typeof rawLimit === 'number') {
           if (Number.isNaN(rawLimit) || rawLimit <= 0) frames = [];
           else if (Number.isFinite(rawLimit)) frames = frames.slice(0, Math.floor(rawLimit));
@@ -43636,7 +43794,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         let cachedStack;
         Object.defineProperty(targetObject, 'stack', {
           configurable: true,
-          enumerable: false,
+          enumerable: !(targetObject instanceof Error),
           get() {
             if (formatted) return cachedStack;
             formatted = true;
