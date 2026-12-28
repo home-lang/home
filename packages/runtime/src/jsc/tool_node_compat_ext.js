@@ -7731,40 +7731,336 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
     {
       const pathMod = builtins.path;
-      const globToRegExp = (pat) => {
-        let re = '^';
+      const expandBraces = (pat) => {
+        // Expand top-level {a,b,c} brace groups recursively (ignoring commas inside [] or () or escaped)
+        let depth = 0;
+        let inClass = false;
+        let inParen = 0;
+        let openIdx = -1;
+        let closeIdx = -1;
+        const commas = [];
         for (let i = 0; i < pat.length; i++) {
           const ch = pat[i];
-          if (ch === '*') {
-            if (pat[i + 1] === '*') {
-              i++;
-              if (pat[i + 1] === '/') { i++; re += '(?:.*/)?'; }
-              else re += '.*';
-            } else {
-              re += '[^/]*';
+          if (ch === '\\') { i++; continue; }
+          if (inClass) {
+            if (ch === ']') inClass = false;
+            continue;
+          }
+          if (ch === '[') { inClass = true; continue; }
+          if (ch === '(' && i > 0 && '+*?@!'.includes(pat[i - 1])) { inParen++; continue; }
+          if (ch === ')' && inParen > 0) { inParen--; continue; }
+          if (inParen > 0) continue;
+          if (ch === '{') {
+            if (depth === 0) { openIdx = i; commas.length = 0; }
+            depth++;
+          } else if (ch === '}' && depth > 0) {
+            depth--;
+            if (depth === 0) {
+              if (commas.length > 0) { closeIdx = i; break; }
+              openIdx = -1;
             }
-          } else if (ch === '?') {
-            re += '[^/]';
-          } else if ('\\^$.|+()[]{}'.includes(ch)) {
-            re += '\\' + ch;
-          } else {
-            re += ch;
+          } else if (ch === ',' && depth === 1) {
+            commas.push(i);
           }
         }
-        return new RegExp(re + '$');
-      };
-      const walkDirRel = (baseDir, relDir, out) => {
-        const fullDir = relDir ? pathMod.join(baseDir, relDir) : baseDir;
-        let entries;
-        try { entries = fs.readdirSync(fullDir, { withFileTypes: true }); } catch { return; }
-        for (const ent of entries) {
-          const name = typeof ent === 'string' ? ent : ent.name;
-          const rel = relDir ? `${relDir}/${name}` : name;
-          out.push({ rel, ent });
-          const isDir = typeof ent === 'object' && typeof ent.isDirectory === 'function' ? ent.isDirectory() : false;
-          if (isDir) walkDirRel(baseDir, rel, out);
+        if (openIdx === -1 || closeIdx === -1) return [pat];
+        const prefix = pat.slice(0, openIdx);
+        const suffix = pat.slice(closeIdx + 1);
+        const parts = [];
+        let start = openIdx + 1;
+        for (let ci = 0; ci < commas.length; ci++) {
+          parts.push(pat.slice(start, commas[ci]));
+          start = commas[ci] + 1;
         }
+        parts.push(pat.slice(start, closeIdx));
+        const res = [];
+        for (let pi = 0; pi < parts.length; pi++) {
+          const expanded = expandBraces(prefix + parts[pi] + suffix);
+          for (let ei = 0; ei < expanded.length; ei++) res.push(expanded[ei]);
+        }
+        return res;
       };
+
+      const compileSegmentPattern = (seg) => {
+        const parseSub = (s, start, stopAtParen) => {
+          let re = '';
+          let i = start;
+          while (i < s.length) {
+            const ch = s[i];
+            if (stopAtParen && ch === ')') return { re, next: i + 1 };
+            if (stopAtParen && ch === '|') { re += '|'; i++; continue; }
+            if (ch === '\\' && i + 1 < s.length) {
+              re += '\\' + s[i + 1];
+              i += 2;
+              continue;
+            }
+            if ((ch === '+' || ch === '*' || ch === '?' || ch === '@' || ch === '!') && s[i + 1] === '(') {
+              const inner = parseSub(s, i + 2, true);
+              if (ch === '!') {
+                re += `(?:(?!(?:${inner.re})$)[^/]*)`;
+              } else if (ch === '+') {
+                re += `(?:${inner.re})+`;
+              } else if (ch === '*') {
+                re += `(?:${inner.re})*`;
+              } else if (ch === '?') {
+                re += `(?:${inner.re})?`;
+              } else {
+                re += `(?:${inner.re})`;
+              }
+              i = inner.next;
+              continue;
+            }
+            if (ch === '*') {
+              re += '[^/]*';
+              i++;
+            } else if (ch === '?') {
+              re += '[^/]';
+              i++;
+            } else if (ch === '[') {
+              let j = i + 1;
+              let cls = '[';
+              if (j < s.length && (s[j] === '!' || s[j] === '^')) { cls += '^'; j++; }
+              if (j < s.length && s[j] === ']') { cls += '\\]'; j++; }
+              while (j < s.length && s[j] !== ']') {
+                if (s[j] === '\\' && j + 1 < s.length) { cls += '\\' + s[j + 1]; j += 2; }
+                else { cls += s[j]; j++; }
+              }
+              if (j < s.length && s[j] === ']') {
+                cls += ']';
+                re += cls;
+                i = j + 1;
+              } else {
+                re += '\\[';
+                i++;
+              }
+            } else if ('\\^$.|+()[]{}'.includes(ch)) {
+              re += '\\' + ch;
+              i++;
+            } else {
+              re += ch;
+              i++;
+            }
+          }
+          return { re, next: i };
+        };
+        const { re } = parseSub(seg, 0, false);
+        const allowDot = seg.startsWith('.');
+        const rx = new RegExp(`^${re}$`);
+        return (name) => {
+          if (!allowDot && name.startsWith('.')) return false;
+          return rx.test(name);
+        };
+      };
+
+      const isWildcardSeg = (seg) => /[*?[\]]|[+*?@!]\(/.test(seg);
+
+      const scanExpandedPattern = (rawPat, cwd, followSymlinks, outSet, checkExcludedDir) => {
+        const isAbs = rawPat.startsWith('/');
+        const dirsOnly = rawPat.length > 0 && rawPat.endsWith('/');
+        const trimmed = rawPat.replace(/\/+$/, '');
+        const rawParts = trimmed.split('/').filter((s, i) => s.length > 0 || (isAbs && i === 0));
+        // Strip leading empty root marker if absolute
+        let startIdx = 0;
+        if (isAbs && rawParts.length > 0 && rawParts[0] === '') startIdx = 1;
+        const rawSegs = rawParts.slice(startIdx);
+        // Track whether pattern started with explicit ./ (affects symlink edge step)
+        let hadDotSlash = false;
+        while (rawSegs.length > 0 && rawSegs[0] === '.') {
+          hadDotSlash = true;
+          rawSegs.shift();
+        }
+        // Collapse consecutive ** segments
+        const segs = [];
+        for (let i = 0; i < rawSegs.length; i++) {
+          if (rawSegs[i] === '**' && segs.length > 0 && segs[segs.length - 1] === '**') continue;
+          segs.push(rawSegs[i]);
+        }
+        if (segs.length === 0) {
+          if (isAbs) outSet.add('/');
+          return;
+        }
+        const matchers = segs.map((s) => (s === '**' || s === '.' || s === '..' || !isWildcardSeg(s) ? null : compileSegmentPattern(s)));
+        const rootFs = isAbs ? '/' : cwd;
+        let rootReal = null;
+        try { rootReal = fs.realpathSync(rootFs); } catch { rootReal = rootFs; }
+        const initAncestors = new Set([rootReal]);
+
+        const lstatSafe = (p) => { try { return fs.lstatSync(p); } catch { return null; } };
+        const statSafe = (p) => { try { return fs.statSync(p); } catch { return null; } };
+        const readdirSafe = (p) => { try { return fs.readdirSync(p, { withFileTypes: true }); } catch { return null; } };
+
+        const joinRel = (rel, name) => {
+          if (isAbs) return rel === '/' ? `/${name}` : `${rel}/${name}`;
+          return rel ? `${rel}/${name}` : name;
+        };
+        const fsPathFor = (rel) => {
+          if (isAbs) return rel || '/';
+          return rel ? pathMod.join(cwd, rel) : cwd;
+        };
+
+        const emitCandidate = (rel, st, lstatObj) => {
+          if (rel === '' && !isAbs) return;
+          if (dirsOnly) {
+            const effSt = st || statSafe(fsPathFor(rel));
+            if (!effSt || !effSt.isDirectory()) return;
+          }
+          outSet.add(rel);
+        };
+
+        const visitedStates = new Set();
+
+        const step = (rel, segIdx, ancestors, symlinkBudget) => {
+          const stateKey = `${rel}\0${segIdx}\0${symlinkBudget}`;
+          if (visitedStates.has(stateKey)) return;
+          visitedStates.add(stateKey);
+
+          const curFs = fsPathFor(rel);
+          if (rel !== '' && rel !== '/' && checkExcludedDir && checkExcludedDir(rel)) return;
+
+          if (segIdx >= segs.length) {
+            const lst = lstatSafe(curFs);
+            if (!lst) return;
+            const st = lst.isSymbolicLink() ? statSafe(curFs) : lst;
+            emitCandidate(rel, st, lst);
+            return;
+          }
+
+          const seg = segs[segIdx];
+          if (seg === '.') {
+            const st = statSafe(curFs);
+            if (!st || !st.isDirectory()) return;
+            step(rel, segIdx + 1, ancestors, symlinkBudget);
+            return;
+          }
+          if (seg === '..') {
+            const st = statSafe(curFs);
+            if (!st || !st.isDirectory()) return;
+            let parentRel;
+            if (isAbs) {
+              const lastSlash = rel.lastIndexOf('/');
+              parentRel = lastSlash <= 0 ? '/' : rel.slice(0, lastSlash);
+            } else {
+              const lastSlash = rel.lastIndexOf('/');
+              parentRel = lastSlash === -1 ? '' : rel.slice(0, lastSlash);
+            }
+            step(parentRel, segIdx + 1, ancestors, symlinkBudget);
+            return;
+          }
+
+          if (seg === '**') {
+            // Option 1: match zero directories (advance segIdx)
+            if (segIdx + 1 < segs.length) {
+              step(rel, segIdx + 1, ancestors, symlinkBudget);
+            } else if (rel !== '' && rel !== '/') {
+              const lst = lstatSafe(curFs);
+              if (lst) {
+                const st = lst.isSymbolicLink() ? statSafe(curFs) : lst;
+                emitCandidate(rel, st, lst);
+              }
+            }
+            // Option 2: descend into child entries of curFs
+            const entries = readdirSafe(curFs);
+            if (!entries) return;
+            for (let i = 0; i < entries.length; i++) {
+              const ent = entries[i];
+              const name = typeof ent === 'string' ? ent : ent.name;
+              if (name.startsWith('.')) continue;
+              const childRel = joinRel(rel, name);
+              if (checkExcludedDir && checkExcludedDir(childRel)) continue;
+              const childFs = fsPathFor(childRel);
+              const lst = lstatSafe(childFs);
+              if (!lst) continue;
+              const isLink = lst.isSymbolicLink();
+              const isDir = !isLink && lst.isDirectory();
+              if (segIdx + 1 === segs.length) {
+                const st = isLink ? statSafe(childFs) : lst;
+                emitCandidate(childRel, st, lst);
+              }
+              if (isDir) {
+                let nextAnc = ancestors;
+                if (followSymlinks) {
+                  let r = null;
+                  try { r = fs.realpathSync(childFs); } catch {}
+                  if (r) {
+                    if (ancestors.has(r)) continue;
+                    nextAnc = new Set(ancestors);
+                    nextAnc.add(r);
+                  }
+                }
+                step(childRel, segIdx, nextAnc, symlinkBudget);
+              } else if (isLink) {
+                const targetSt = statSafe(childFs);
+                if (targetSt && targetSt.isDirectory()) {
+                  if (followSymlinks) {
+                    let r = null;
+                    try { r = fs.realpathSync(childFs); } catch {}
+                    if (r && !ancestors.has(r)) {
+                      const nextAnc = new Set(ancestors);
+                      nextAnc.add(r);
+                      step(childRel, segIdx, nextAnc, symlinkBudget);
+                    }
+                  } else if (symlinkBudget > 0) {
+                    step(childRel, segIdx, ancestors, symlinkBudget - 1);
+                  } else if (segIdx + 1 < segs.length) {
+                    // Explicit segment following ** (e.g. a/symlink/a/**/*) can still match inside symlink dir
+                    step(childRel, segIdx + 1, ancestors, 0);
+                  }
+                }
+              }
+            }
+            return;
+          }
+
+          if (!matchers[segIdx]) {
+            // Literal segment
+            const childRel = joinRel(rel, seg);
+            const childFs = fsPathFor(childRel);
+            const lst = lstatSafe(childFs);
+            if (!lst) return;
+            if (segIdx + 1 === segs.length) {
+              const st = lst.isSymbolicLink() ? statSafe(childFs) : lst;
+              emitCandidate(childRel, st, lst);
+              return;
+            }
+            const nextIsDir = lst.isDirectory() || (lst.isSymbolicLink() && (() => { const s = statSafe(childFs); return Boolean(s && s.isDirectory()); })());
+            if (!nextIsDir) return;
+            step(childRel, segIdx + 1, ancestors, symlinkBudget);
+            return;
+          }
+
+          // Wildcard segment
+          const entries = readdirSafe(curFs);
+          if (!entries) return;
+          const matchFn = matchers[segIdx];
+          for (let i = 0; i < entries.length; i++) {
+            const ent = entries[i];
+            const name = typeof ent === 'string' ? ent : ent.name;
+            if (!matchFn(name)) continue;
+            const childRel = joinRel(rel, name);
+            const childFs = fsPathFor(childRel);
+            const lst = lstatSafe(childFs);
+            if (!lst) continue;
+            if (segIdx + 1 === segs.length) {
+              const st = lst.isSymbolicLink() ? statSafe(childFs) : lst;
+              emitCandidate(childRel, st, lst);
+            } else {
+              const nextIsDir = lst.isDirectory() || (lst.isSymbolicLink() && (() => { const s = statSafe(childFs); return Boolean(s && s.isDirectory()); })());
+              if (nextIsDir) step(childRel, segIdx + 1, ancestors, symlinkBudget);
+            }
+          }
+        };
+
+        // Leading ./ with ** allows one extra symlink hop per ** group matching Node.js glob.js semantics
+        let dotStarBudget = 0;
+        if (hadDotSlash && !followSymlinks) {
+          for (let i = 0; i < segs.length; i++) {
+            if (segs[i] === '**') dotStarBudget++;
+          }
+          if (dotStarBudget > 0 && segs[segs.length - 1] === '**') dotStarBudget = Math.max(1, dotStarBudget - 1);
+        }
+        step(isAbs ? '/' : '', 0, initAncestors, dotStarBudget);
+      };
+
       function globSync(pattern, opts) {
         if (typeof pattern !== 'string' && !Array.isArray(pattern)) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "pattern" argument must be of type string or an instance of Array.', TypeError);
@@ -7779,6 +8075,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
         }
         const o = opts || {};
+        if (o.followSymlinks !== undefined && typeof o.followSymlinks !== 'boolean') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.followSymlinks" property must be of type boolean.', TypeError);
+        }
+        const followSymlinks = Boolean(o.followSymlinks);
         let cwd = process.cwd();
         if (o.cwd !== undefined) {
           if (typeof o.cwd === 'string') cwd = o.cwd;
@@ -7788,24 +8088,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.cwd" property must be of type string or an instance of URL.', TypeError);
           }
         }
-        let excludeFn = null;
-        let excludeTakesDirent = false;
-        if (o.exclude !== undefined) {
-          if (typeof o.exclude === 'function') {
-            excludeFn = o.exclude;
-            excludeTakesDirent = Boolean(o.withFileTypes);
-          } else if (Array.isArray(o.exclude)) {
-            const exRegexes = o.exclude.map((p) => globToRegExp(String(p)));
-            excludeFn = (name) => exRegexes.some((rx) => rx.test(name));
-          } else {
-            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.exclude" property must be of type function or an instance of Array.', TypeError);
-          }
-        }
         const withFileTypes = Boolean(o.withFileTypes);
         const direntCache = new Map();
         const makeDirent = (rel) => {
           if (direntCache.has(rel)) return direntCache.get(rel);
-          const full = pathMod ? pathMod.join(cwd, rel) : `${cwd}/${rel}`;
+          const full = pathMod ? (pathMod.isAbsolute(rel) ? rel : pathMod.join(cwd, rel)) : `${cwd}/${rel}`;
           let st = null;
           try { st = fs.lstatSync(full); } catch {}
           const name = pathMod ? pathMod.basename(rel) : rel;
@@ -7826,45 +8113,61 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           direntCache.set(rel, d);
           return d;
         };
+        let excludeFn = null;
+        let excludedPathSet = null;
+        if (o.exclude !== undefined) {
+          if (typeof o.exclude === 'function') {
+            const fn = o.exclude;
+            excludeFn = (rel) => Boolean(fn(withFileTypes ? makeDirent(rel) : rel));
+          } else if (Array.isArray(o.exclude)) {
+            excludedPathSet = new Set();
+            for (let ei = 0; ei < o.exclude.length; ei++) {
+              const exPat = String(o.exclude[ei]);
+              const expandedEx = expandBraces(exPat);
+              for (let j = 0; j < expandedEx.length; j++) {
+                scanExpandedPattern(expandedEx[j], cwd, followSymlinks, excludedPathSet, null);
+              }
+            }
+          } else {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.exclude" property must be of type function or an instance of Array.', TypeError);
+          }
+        }
         const excludeCache = new Map();
         const isExcluded = (rel) => {
-          if (!excludeFn) return false;
-          const parts = rel.split('/');
+          if (!excludeFn && !excludedPathSet) return false;
+          if (excludeCache.has(rel)) return excludeCache.get(rel);
+          const isAbs = rel.startsWith('/');
+          const parts = (isAbs ? rel.slice(1) : rel).split('/');
           let prefix = '';
           for (let i = 0; i < parts.length; i++) {
-            prefix = i === 0 ? parts[0] : `${prefix}/${parts[i]}`;
+            prefix = i === 0 ? (isAbs ? '/' + parts[0] : parts[0]) : `${prefix}/${parts[i]}`;
             let ex = excludeCache.get(prefix);
             if (ex === undefined) {
-              ex = Boolean(excludeFn(excludeTakesDirent ? makeDirent(prefix) : prefix));
+              if (excludedPathSet && excludedPathSet.has(prefix)) ex = true;
+              else if (excludeFn) ex = excludeFn(prefix);
+              else ex = false;
               excludeCache.set(prefix, ex);
             }
-            if (ex) return true;
-          }
-          return false;
-        };
-        const seen = new Set();
-        const out = [];
-        const addMatch = (rel) => {
-          if (seen.has(rel)) return;
-          if (isExcluded(rel)) return;
-          seen.add(rel);
-          if (withFileTypes) out.push(makeDirent(rel));
-          else out.push(rel);
-        };
-        if (globalThis.Bun && typeof globalThis.Bun.Glob === 'function') {
-          for (const pat of patterns) {
-            const g = new globalThis.Bun.Glob(pat);
-            for (const m of g.scanSync({ cwd, onlyFiles: false })) addMatch(m);
-          }
-        } else {
-          const all = [];
-          walkDirRel(cwd, '', all);
-          for (const pat of patterns) {
-            const rx = globToRegExp(pat);
-            for (const item of all) {
-              if (rx.test(item.rel)) addMatch(item.rel);
+            if (ex) {
+              excludeCache.set(rel, true);
+              return true;
             }
           }
+          excludeCache.set(rel, false);
+          return false;
+        };
+        const rawMatches = new Set();
+        for (let i = 0; i < patterns.length; i++) {
+          const expanded = expandBraces(patterns[i]);
+          for (let j = 0; j < expanded.length; j++) {
+            scanExpandedPattern(expanded[j], cwd, followSymlinks, rawMatches, null);
+          }
+        }
+        const out = [];
+        for (const rel of rawMatches) {
+          if (isExcluded(rel)) continue;
+          if (withFileTypes) out.push(makeDirent(rel));
+          else out.push(rel);
         }
         return out;
       }
@@ -29802,7 +30105,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return this;
       }
       on(ev, fn) {
-        super.on(ev, fn);
+        EventEmitter.prototype.on.call(this, ev, fn);
         if (ev === 'data' && this._rxFlowing !== false) {
           this._rxFlowing = true;
           if ((this._rxChunks && this._rxChunks.length > 0) || this._rxPendingEnd) {
@@ -29815,7 +30118,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return this.on(ev, fn);
       }
       removeListener(ev, fn) {
-        super.removeListener(ev, fn);
+        EventEmitter.prototype.removeListener.call(this, ev, fn);
         if (ev === 'data' && !this._explicitResume && this.listenerCount('data') === 0) {
           this._rxFlowing = null;
         }
@@ -31732,23 +32035,27 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             this._pendingConnectRequests = [];
             const evName = this._rawSocket.encrypted ? 'secureConnect' : 'connect';
             this._rawSocket.once(evName, () => {
-              const queued = this._pendingConnectRequests ? this._pendingConnectRequests.splice(0) : [];
-              this._pendingConnectRequests = null;
-              if (this.destroyed || this.closed) return;
-              for (let qi = 0; qi < queued.length; qi++) {
-                const entry = queued[qi];
-                if (entry.stream.destroyed || entry.stream.closed || entry.stream._headersSentToWire) continue;
-                const mc = (this.remoteSettings && typeof this.remoteSettings.maxConcurrentStreams === 'number')
-                  ? this.remoteSettings.maxConcurrentStreams
-                  : 0xffffffff;
-                const inf = (this._activeOutStreams || 0) + (this._scheduledOutStreams || 0);
-                if (inf >= mc) {
-                  if (!this._pendingOutRequests) this._pendingOutRequests = [];
-                  this._pendingOutRequests.push(entry.sendHeadersNow);
-                } else {
-                  entry.sendHeadersNow(true);
+              const flushConnectQueued = () => {
+                const queued = this._pendingConnectRequests ? this._pendingConnectRequests.splice(0) : [];
+                this._pendingConnectRequests = null;
+                if (this.destroyed || this.closed) return;
+                for (let qi = 0; qi < queued.length; qi++) {
+                  const entry = queued[qi];
+                  if (entry.stream.destroyed || entry.stream.closed || entry.stream._headersSentToWire) continue;
+                  const mc = (this.remoteSettings && typeof this.remoteSettings.maxConcurrentStreams === 'number')
+                    ? this.remoteSettings.maxConcurrentStreams
+                    : 0xffffffff;
+                  const inf = (this._activeOutStreams || 0) + (this._scheduledOutStreams || 0);
+                  if (inf >= mc) {
+                    if (!this._pendingOutRequests) this._pendingOutRequests = [];
+                    this._pendingOutRequests.push(entry.sendHeadersNow);
+                  } else {
+                    entry.sendHeadersNow(true);
+                  }
                 }
-              }
+              };
+              if (typeof setImmediate === 'function') setImmediate(flushConnectQueued);
+              else queueMicrotask(flushConnectQueued);
             });
           }
           this._pendingConnectRequests.push({ stream, sendHeadersNow });
