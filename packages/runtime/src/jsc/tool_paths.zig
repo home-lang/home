@@ -126,19 +126,33 @@ fn resolveFromConfigPath(
 ) !?[]u8 {
     const directory = std.fs.path.dirname(path) orelse ".";
     const result = try config_graph.resolve(allocator, temporary, disk.fs(), path);
-    if (result.failure) |failure| {
-        if (disk.invalid_source) return error.InvalidRuntimeConfig;
-        // Published packages inside node_modules often ship a tsconfig.json
-        // extending a dev-only shared config (e.g. "@ljharb/tsconfig") that is
-        // not installed in consumers. Fall through to normal package lookup
-        // instead of aborting runtime module resolution.
-        if (failure.kind == .missing and isInsideNodeModules(path)) return null;
-        const message = try config_graph.formatFailure(temporary, failure);
-        std.debug.print("home-tool tsconfig: {s}\n", .{message});
-        return error.InvalidRuntimeConfig;
-    }
-    const config = result.config orelse return error.InvalidRuntimeConfig;
-    const paths = config.compiler_options.paths orelse return null;
+    const paths, const base = blk: {
+        if (result.failure) |failure| {
+            if (disk.invalid_source) return error.InvalidRuntimeConfig;
+            // Mirror Bun's runtime tsconfig loader: when a tsconfig.json references
+            // a missing `extends` target (common in generated subpackages and
+            // published node_modules packages), still honor the local file's own
+            // `compilerOptions.paths` / `baseUrl` and fall through to standard
+            // package resolution instead of aborting every import with TS5083.
+            if (failure.kind == .missing) {
+                if (isInsideNodeModules(path)) return null;
+                const local_src = std.Io.Dir.cwd().readFileAlloc(io, path, temporary, .limited(4 * 1024 * 1024)) catch return null;
+                const local_parsed = tsconfig.parseString(allocator, temporary, local_src) catch return null;
+                const local_paths = local_parsed.compiler_options.paths orelse return null;
+                const local_base = if (local_parsed.compiler_options.base_url) |raw_base|
+                    try std.fs.path.resolve(temporary, &.{ directory, raw_base })
+                else
+                    directory;
+                break :blk .{ local_paths, local_base };
+            }
+            const message = try config_graph.formatFailure(temporary, failure);
+            std.debug.print("home-tool tsconfig: {s}\n", .{message});
+            return error.InvalidRuntimeConfig;
+        }
+        const config = result.config orelse return error.InvalidRuntimeConfig;
+        const cfg_paths = config.compiler_options.paths orelse return null;
+        break :blk .{ cfg_paths, config.compiler_options.base_url orelse directory };
+    };
     // Exact keys precede wildcard keys. Among wildcard matches, prefer
     // the longest prefix, then longest suffix; retain source order on ties.
     var best: ?usize = null;
@@ -163,7 +177,6 @@ fn resolveFromConfigPath(
         }
     }
     const index = best orelse return null;
-    const base = config.compiler_options.base_url orelse directory;
     for (paths.substitutions[index]) |target| {
         if (std.mem.count(u8, target, "*") > 1) return error.UnsupportedPathsWildcard;
         const expanded = if (std.mem.indexOfScalar(u8, target, '*')) |star|
