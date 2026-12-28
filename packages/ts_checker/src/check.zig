@@ -193739,7 +193739,7 @@ pub const Checker = struct {
             // Mirrors `iterableArrayPattern25`. Unbounded array rests
             // (`...args: number[]`, where the number index gives a real
             // element type) keep their per-arg checks.
-            if (too_few and self.fixedTupleLength(rest_arr_t) != null) return;
+            if ((too_few or too_many) and self.fixedTupleLength(rest_arr_t) != null) return;
             const rest_target_t = if (elem_t == types.Primitive.none) rest_arr_t else elem_t;
             if (rest_target_t >= self.interner.pool.typeCount()) return;
             // tsc emits at most one TS2345 for a rest slot ÃÂ¢ÃÂÃÂ once the
@@ -327932,4 +327932,13 @@ test "checker: a union mismatch is reported on the wrong property" {
         try T.expectEqual(TsCodes.type_not_assignable, diagnostic.code);
         try T.expectEqualStrings(message, diagnostic.message);
     }
+}
+
+test "checker: an arity error hides extra tuple rest arguments" {
+    const s = try newSetup("declare function f(...a: [number]): void; f(1, \"x\"); declare function g(...a: []): void; g(1);");
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 2), checkerCountCode(s, TsCodes.expected_n_arguments));
+    try T.expectEqual(@as(usize, 2), s.checker.diagnostics.items.len);
 }
