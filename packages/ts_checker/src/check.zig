@@ -106575,8 +106575,12 @@ pub const Checker = struct {
 
     fn expressionNodeAssignableToTarget(self: *Checker, value_node: NodeId, value_t: TypeId, target_t: TypeId) CheckError!bool {
         if (try self.literalExpressionAssignableToTarget(value_node, target_t)) return true;
-        if (self.hir.kindOf(value_node) == .array_literal and
-            try self.arrayLiteralAssignableToTarget(value_node, target_t)) return true;
+        if (self.hir.kindOf(value_node) == .array_literal) {
+            // Only the caller knows whether a mismatch is an error.
+            const reported = self.diagnostics.items.len;
+            if (try self.arrayLiteralAssignableToTarget(value_node, target_t)) return true;
+            self.diagnostics.shrinkRetainingCapacity(reported);
+        }
         if (try self.templateExpressionAssignableToType(value_node, target_t)) return true;
         if (try self.conditionalExpressionAssignableToTarget(value_node, target_t)) return true;
         if (self.hir.kindOf(value_node) == .object_literal and
@@ -109338,10 +109342,39 @@ pub const Checker = struct {
         fallback: TypeId,
         target_t: TypeId,
     ) CheckError!TypeId {
-        if (target_t < self.interner.pool.typeCount() and self.interner.pool.flagsOf(target_t).is_literal) {
-            return self.expressionLiteralType(value_node, fallback);
+        // `number | null` is reported as `number`, which names no literal.
+        const reported_t = self.singleNonNullishUnionDiagnosticTarget(fallback, target_t) orelse target_t;
+        if (reported_t < self.interner.pool.typeCount() and
+            (self.interner.pool.flagsOf(reported_t).is_literal or self.typeCouldHaveTopLevelSingletonTypes(reported_t, 0)))
+        {
+            const literal_t = try self.expressionLiteralType(value_node, fallback);
+            if (self.contextKeepsLiteral(literal_t, reported_t)) return literal_t;
         }
         return self.diagnosticExpressionSourceType(value_node, fallback);
+    }
+
+    /// Whether `literal_t` stays a literal in the context of `context_t`. As
+    /// in TypeScript's `isLiteralOfContextualType`, the context must name a
+    /// literal of the same primitive: `"b"` keeps `"a"` but widens `1`.
+    fn contextKeepsLiteral(self: *Checker, literal_t: TypeId, context_t: TypeId) bool {
+        const base_t = self.widenLiteralType(literal_t);
+        if (base_t != types.Primitive.string_t and base_t != types.Primitive.number_t and
+            base_t != types.Primitive.boolean_t) return true;
+        if (context_t >= self.interner.pool.typeCount()) return false;
+        const flags = self.interner.pool.flagsOf(context_t);
+        if (flags.is_union) {
+            for (self.interner.unionMembers(context_t)) |member| {
+                if (self.contextKeepsLiteral(literal_t, member)) return true;
+            }
+            return false;
+        }
+        if (context_t == types.Primitive.null_t or context_t == types.Primitive.undefined_t) return false;
+        const context_base_t = self.widenLiteralType(context_t);
+        if (context_base_t == context_t and (context_t == types.Primitive.string_t or
+            context_t == types.Primitive.number_t or context_t == types.Primitive.boolean_t)) return false;
+        if (context_base_t == types.Primitive.string_t or context_base_t == types.Primitive.number_t or
+            context_base_t == types.Primitive.boolean_t) return context_base_t == base_t;
+        return self.typeCouldHaveTopLevelSingletonTypes(context_t, 0);
     }
 
     fn displayTypeWithFreeTypeParamsAsUnknown(self: *Checker, t: TypeId) CheckError!TypeId {
@@ -142153,7 +142186,8 @@ pub const Checker = struct {
             else if (self.isContextualFunctionExpressionLike(f.body))
                 try self.functionExpressionAssignableToTarget(f.body, ret_t)
             else
-                try self.contextualFunctionReturnAssignable(body_t, ret_t);
+                try self.contextualFunctionReturnAssignable(body_t, ret_t) or
+                    try self.expressionNodeAssignableToTarget(f.body, body_t, ret_t);
             if (check_return_assignability and
                 ret_t != types.Primitive.void_t and
                 ret_t != types.Primitive.any and
@@ -204045,8 +204079,11 @@ pub const Checker = struct {
         {
             const source_ret = self.interner.signatureReturn(arg_t) orelse types.Primitive.void_t;
             const target_ret = self.interner.signatureReturn(param_t) orelse types.Primitive.void_t;
+            // `() => "a"` infers `string`, but the expected return type keeps
+            // the body's literal.
             if (!self.containsFreeTypeParameter(target_ret) and
-                !try self.contextualFunctionReturnAssignable(source_ret, target_ret)) return false;
+                !try self.contextualFunctionReturnAssignable(source_ret, target_ret) and
+                !try self.contextualFunctionBodyAssignableToTargetReturn(arg_node, target_ret)) return false;
         }
         if (self.sameTypeParameterName(arg_t, param_t)) return true;
         if (try self.sameEnclosingTypeParameterDisplay(arg_node, arg_t, param_t)) return true;
@@ -205468,7 +205505,8 @@ pub const Checker = struct {
         }
         if (needs_contextual_literal_relation) {
             const relation_ret = self.interner.signatureReturn(relation_source_t) orelse types.Primitive.void_t;
-            if (!(self.engine.isAssignableTo(relation_ret, target_ret) catch false)) return false;
+            if (!(self.engine.isAssignableTo(relation_ret, target_ret) catch false) and
+                !try self.contextualFunctionBodyAssignableToTargetReturn(arg_node, target_ret)) return false;
         }
         if (!self.rest_signatures.contains(target_t) and
             self.functionExpressionRequiredValueParamCount(arg_node) > self.interner.signatureParams(target_t).len)
@@ -205577,10 +205615,17 @@ pub const Checker = struct {
     fn contextualFunctionBodyAssignableToTargetReturn(
         self: *Checker,
         fn_node: NodeId,
-        target_ret: TypeId,
+        expected_ret: TypeId,
     ) CheckError!bool {
         const function = hir_mod.fnDeclOf(self.hir, fn_node);
         if (function.body == hir_mod.none_node_id) return false;
+        // A declared return type is what the callback returns, and a
+        // generator's body is not the returned value.
+        if (function.return_type != hir_mod.none_node_id or function.flags.is_generator) return false;
+        // An async body supplies the value its promise resolves to.
+        const target_ret = if (function.flags.is_async) self.evalAwaited(expected_ret) else expected_ret;
+        if (function.flags.is_async and
+            !try self.checkerAssignableTo(try self.buildStructuralPromise(target_ret), expected_ret)) return false;
         if (self.hir.kindOf(function.body) != .block_stmt) {
             const body_t = if (self.hir.typeOf(function.body) != types.Primitive.none)
                 self.hir.typeOf(function.body)
@@ -206321,6 +206366,24 @@ pub const Checker = struct {
         return removed_return_mismatch;
     }
 
+    /// Drop the whole-body mismatch a contextual check of `owner` reported
+    /// among the first `limit` diagnostics, once a more precise one follows.
+    /// Returns where the following ones now start.
+    fn removeReturnRelationDiagnostics(self: *Checker, body: NodeId, owner: NodeId, limit: usize) usize {
+        var kept = limit;
+        var index: usize = 0;
+        while (index < kept) {
+            const prior = self.diagnostics.items[index];
+            if (prior.node == body and prior.return_relation_owner == owner and
+                prior.code == TsCodes.type_not_assignable)
+            {
+                _ = self.diagnostics.orderedRemove(index);
+                kept -= 1;
+            } else index += 1;
+        }
+        return kept;
+    }
+
     fn tryReportArrowFunctionReturnMismatch(
         self: *Checker,
         arg_node: NodeId,
@@ -206359,57 +206422,61 @@ pub const Checker = struct {
         if (returns.items.len == 0) return false;
         const target_return = try self.unionOrAny(returns.items);
         if (try self.checkerAssignableTo(source_return, target_return)) return false;
+        const infers_return = function.return_type == hir_mod.none_node_id;
+        if (infers_return and !function.flags.is_async and self.hir.kindOf(function.body) == .array_literal) {
+            const before_elements = self.diagnostics.items.len;
+            if (try self.tryReportArrayLiteralTupleReturnElementMismatch(function.body, target_return)) {
+                const start = self.removeReturnRelationDiagnostics(function.body, arg_node, before_elements);
+                for (self.diagnostics.items[start..]) |*diagnostic| diagnostic.return_relation_owner = arg_node;
+                return true;
+            }
+        }
+        const before_object = self.diagnostics.items.len;
         if (try self.tryReportObjectLiteralReturnMismatch(function.body, source_return, target_return, .{
             .owner = arg_node,
-            .expression_source = function.return_type == hir_mod.none_node_id,
-        })) return true;
+            .expression_source = infers_return,
+        })) {
+            if (infers_return) _ = self.removeReturnRelationDiagnostics(function.body, arg_node, before_object);
+            return true;
+        }
         if (try self.tryReportSinglePropertyMissing(function.body, function.body, source_return, target_return)) {
             // A missing return property refines the whole-object contextual
             // relation. Errors on individual properties or nested expressions
             // retain their own nodes and must survive this replacement.
-            var index: usize = 0;
-            while (index < self.diagnostics.items.len) {
-                const prior = self.diagnostics.items[index];
-                if (prior.node == function.body and prior.return_relation_owner == arg_node and
-                    prior.code == TsCodes.type_not_assignable and function.return_type == hir_mod.none_node_id)
-                {
-                    _ = self.diagnostics.orderedRemove(index);
-                } else index += 1;
-            }
+            if (infers_return) _ = self.removeReturnRelationDiagnostics(function.body, arg_node, self.diagnostics.items.len);
             self.diagnostics.items[self.diagnostics.items.len - 1].pos = function.body_start;
             self.diagnostics.items[self.diagnostics.items.len - 1].return_relation_owner = arg_node;
             return true;
         }
         const before = self.diagnostics.items.len;
-        const diagnostic_source = (try self.widenLiteralUnionForArgDiagnostic(source_return, target_return)) orelse if (target_return < self.interner.pool.typeCount() and
-            self.interner.pool.flagsOf(target_return).is_literal)
-            source_return
-        else
-            self.widenLiteralType(source_return);
+        const returned_target = if (function.flags.is_async) self.evalAwaited(target_return) else target_return;
+        const keeps_literal = infers_return and
+            (!function.flags.is_async or self.promiseAssignablePayload(target_return) != null) and
+            self.typeCouldHaveTopLevelSingletonTypes(
+                self.singleNonNullishUnionDiagnosticTarget(source_return, returned_target) orelse returned_target,
+                0,
+            );
+        const diagnostic_source = if (keeps_literal) blk: {
+            const literal_t = try self.expressionLiteralType(function.body, try self.checkedTypeOf(function.body));
+            const body_t = if (self.contextKeepsLiteral(literal_t, returned_target)) literal_t else self.widenLiteralType(literal_t);
+            break :blk if (function.flags.is_async) try self.buildStructuralPromise(self.evalAwaited(body_t)) else body_t;
+        } else (try self.widenLiteralUnionForArgDiagnostic(source_return, target_return)) orelse
+            if (target_return < self.interner.pool.typeCount() and self.interner.pool.flagsOf(target_return).is_literal)
+                source_return
+            else
+                self.widenLiteralType(source_return);
         try self.reportTypeNotAssignable(function.body, diagnostic_source, target_return, "Type is not assignable to function return type.");
         if (self.diagnostics.items.len == before) return false;
-        for (self.diagnostics.items[before..]) |*diagnostic| {
+        // The contextual check of a concise body reports the same relation.
+        // Distinct errors at the body, including a failed explicit annotation
+        // or assignment inside the expression, are kept.
+        const start = if (infers_return)
+            self.removeReturnRelationDiagnostics(function.body, arg_node, before)
+        else
+            before;
+        for (self.diagnostics.items[start..]) |*diagnostic| {
             diagnostic.pos = function.body_start;
             diagnostic.return_relation_owner = arg_node;
-        }
-        // Parameterless contextual checking may already have reported this
-        // same relation. Preserve distinct errors at the body, including a
-        // failed explicit annotation or assignment inside the expression.
-        if (self.diagnostics.items.len == before + 1) {
-            const added = self.diagnostics.items[before];
-            for (self.diagnostics.items[0..before]) |*prior| {
-                if (prior.node == added.node and prior.return_relation_owner == arg_node and
-                    prior.code == added.code and prior.code_prefix == added.code_prefix and
-                    prior.category == added.category and prior.is_global == added.is_global and
-                    std.mem.eql(u8, prior.message, added.message) and diagnosticChainsEqual(prior.chain, added.chain))
-                {
-                    // Keep its declaration provenance, but restore the
-                    // authored expression span for parenthesized bodies.
-                    prior.pos = function.body_start;
-                    self.diagnostics.shrinkRetainingCapacity(before);
-                    return true;
-                }
-            }
         }
         if (self.interner.isSignature(target_t)) try self.attachExpectedTypeFromSignatureReturnRelated(target_t);
         return true;
@@ -210117,6 +210184,7 @@ pub const Checker = struct {
             return .assignable;
         }
         if (try self.contextualFunctionReturnAssignable(source_ret, target_ret)) return .assignable;
+        if (try self.contextualFunctionBodyAssignableToTargetReturn(fn_node, target_ret)) return .assignable;
         return .{ .return_mismatch = target_t };
     }
 
@@ -329303,4 +329371,67 @@ test "checker: a nullish fallback may be a tuple literal" {
     try s.checker.checkSourceFile(s.root);
     try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(s, 2);
+}
+
+test "checker: a callback keeps the literal its expected return type names" {
+    const s = try newSetup(
+        \\declare function g(f: (x: string) => "a" | "b"): void; g(x => "a"); g(() => "a"); g(x => { return "a"; }); g(x => { if (x) return "a"; return "b"; });
+        \\declare function n(f: () => 1 | 2): void; n(() => 1); declare function t(f: () => true): void; t(() => true);
+        \\g(x => "c");
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expect(s.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: a mismatch names a literal only beside one of its kind" {
+    const s = try newSetup(
+        \\declare function p(x: (number | null)[]): void; p([true]);
+        \\declare function r(x: ("b" | null)[]): void; r(["a"]); r([1]);
+        \\declare function g(f: () => number | null): void; g(() => "a");
+        \\declare function h(f: () => "b" | undefined): void; h(() => "a");
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    const expected = [_][]const u8{
+        "Type 'boolean' is not assignable to type 'number'.",
+        "Type '\"a\"' is not assignable to type '\"b\"'.",
+        "Type 'number' is not assignable to type '\"b\"'.",
+        "Type 'string' is not assignable to type 'number'.",
+        "Type '\"a\"' is not assignable to type '\"b\"'.",
+    };
+    try T.expectEqual(expected.len, s.checker.diagnostics.items.len);
+    for (expected, s.checker.diagnostics.items) |message, diagnostic| try T.expectEqualStrings(message, diagnostic.message);
+}
+
+test "checker: a callback returns a literal object or tuple its context names" {
+    const s = try newSetup(
+        \\declare function o(f: () => { k: "a" | "b" }): void; o(() => ({ k: "a" })); o(() => { return { k: "b" }; });
+        \\declare function q(f: () => [string, number]): void; q(() => ["a", 1]); q(() => { return ["a", 1]; });
+        \\q(() => ["a", "b"]);
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expect(s.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: an async callback keeps the literal its promise names" {
+    const s = try newSetup(
+        \\declare function p(f: () => Promise<"x" | "y">): void; p(async () => "x"); p(async () => { return "y"; });
+        \\declare function q(f: () => Promise<{ k: "x" | "y" }>): void; q(async () => ({ k: "x" }));
+        \\p(async () => "z");
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expect(s.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 3);
 }
