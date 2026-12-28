@@ -12319,10 +12319,15 @@ pub const Checker = struct {
                         .recursive_then => try self.reportTypeReferencedInOwnThenCallback(self.asyncReturnDiagnosticAnchor(node)),
                     }
                 }
-                const ret_t = if (self.current_async_function_return_check)
+                var ret_t = if (self.current_async_function_return_check)
                     self.evalAwaited(raw_ret_t)
                 else
                     raw_ret_t;
+                if (self.current_function_return_t) |declared| {
+                    if (r.value != hir_mod.none_node_id and self.current_generator_info == null) {
+                        if (try self.contextualArgumentsResult(r.value, ret_t, declared)) |contextual_t| ret_t = contextual_t;
+                    }
+                }
                 if (self.current_generator_info) |gen| {
                     const enclosing_generator = self.enclosingFunctionLike(node);
                     const generator_is_async = if (enclosing_generator) |fn_node|
@@ -24430,7 +24435,9 @@ pub const Checker = struct {
             else
                 expr_t;
             if (self.current_function_return_t) |declared| {
-                if (try self.contextualGenericCallResult(f.body, body_expr_t, declared)) |contextual_t| {
+                if (try self.contextualArgumentsResult(f.body, body_expr_t, declared)) |contextual_t| {
+                    body_expr_t = contextual_t;
+                } else if (try self.contextualGenericCallResult(f.body, body_expr_t, declared)) |contextual_t| {
                     try self.checkContextualGenericCallFunctionArgs(f.body, body_expr_t, declared);
                     body_expr_t = contextual_t;
                 }
@@ -103470,7 +103477,9 @@ pub const Checker = struct {
                 }
             }
             if (declared_type != types.Primitive.none) {
-                if (try self.contextualGenericCallResult(v.init, init_type, declared_type)) |contextual_t| {
+                if (try self.contextualArgumentsResult(v.init, init_type, declared_type)) |contextual_t| {
+                    init_type = contextual_t;
+                } else if (try self.contextualGenericCallResult(v.init, init_type, declared_type)) |contextual_t| {
                     const unconstrained_init_type = init_type;
                     init_type = contextual_t;
                     if (!try self.checkContextualGenericCallFunctionArgsFromTypeNode(v.init, v.type_annotation)) {
@@ -103808,6 +103817,7 @@ pub const Checker = struct {
                 if (try self.freshReadonlyArrayLiteralAssignableToTarget(v.init, declared_type)) break :blk true;
                 if (self.readonlyArrayLikeAssignmentShouldFail(v.init, init_type, declared_type)) break :blk false;
                 if (try self.varDeclSignaturePredicateAssignmentMismatches(v.init, v.type_annotation, init_type, declared_type)) break :blk false;
+                if (try self.conditionalExpressionAssignableToTarget(v.init, declared_type)) break :blk true;
                 if (!self.home_rule_options.sound) {
                     if (try self.arrayElementAssignmentResult(init_type, declared_type)) |array_ok| break :blk array_ok;
                 }
@@ -106607,6 +106617,7 @@ pub const Checker = struct {
         }
         if (try self.templateExpressionAssignableToType(value_node, target_t)) return true;
         if (try self.conditionalExpressionAssignableToTarget(value_node, target_t)) return true;
+        if (try self.contextualArgumentsResult(value_node, value_t, target_t) != null) return true;
         if (self.hir.kindOf(value_node) == .object_literal and
             (self.objectLiteralAssignableToTarget(value_node, value_t, target_t) catch false))
         {
@@ -177982,8 +177993,104 @@ pub const Checker = struct {
         return self.unionWithUndefined(t) catch return error.OutOfMemory;
     }
 
+    /// The type a call or collection construction takes from its context when
+    /// its arguments only fit once the context types them. `return xs.map(x =>
+    /// [x, 1])` in a function declared to return `[string, number][]` infers
+    /// `U` from that return type, and `[x, 1]` is then a tuple. Null when the
+    /// call already fits, or does not fit even in context.
+    fn contextualArgumentsResult(self: *Checker, node: NodeId, source_t: TypeId, target_t: TypeId) CheckError!?TypeId {
+        const kind = self.hir.kindOf(node);
+        if (kind != .call_expr and kind != .new_expr) return null;
+        if (hir_mod.callTypeArgs(self.hir, node).len > 0) return null;
+        if (target_t == types.Primitive.none or target_t == types.Primitive.any or target_t == types.Primitive.unknown) return null;
+        if (source_t == types.Primitive.any or try self.checkerAssignableTo(source_t, target_t)) return null;
+        const expected_t = try self.nonNullishAccessType(target_t);
+        // The first check already reported whatever the arguments get wrong.
+        const reported = self.diagnostics.items.len;
+        defer self.diagnostics.shrinkRetainingCapacity(reported);
+        if (kind == .new_expr) return self.contextualCollectionResult(node, expected_t);
+
+        const args = hir_mod.callArgs(self.hir, node);
+        for (args) |arg| {
+            if (arg != hir_mod.none_node_id and self.isContextualFunctionExpressionLike(arg)) break;
+        } else return null;
+        const call = hir_mod.callOf(self.hir, node);
+        const is_optional_chain = call.optional or self.expressionIsOptionalChain(call.callee);
+        var callee_t = try self.checkedTypeOf(call.callee);
+        if (is_optional_chain) callee_t = try self.subtractNullUndefined(callee_t);
+        const sig = self.firstCallableSignatureForContextualReturn(callee_t) orelse return null;
+        const binders = self.generic_signature_params.get(sig) orelse return null;
+        const return_t = self.interner.signatureReturn(sig) orelse return null;
+        if (binders.len == 0 or self.rest_signatures.contains(sig) or
+            !try self.containsTypeParameterMatching(return_t, false, binders, null)) return null;
+        // A call its arguments left unresolved is inferred from its context by
+        // `contextualGenericCallResult`, which also checks its callbacks.
+        if (self.typeIsOrContainsUnknown(source_t) or
+            try self.containsTypeParameterMatching(source_t, false, binders, null)) return null;
+
+        var subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+        defer subs.deinit(self.gpa);
+        try self.inferFromPair(return_t, expected_t, &subs);
+        if (subs.count() == 0) return null;
+        const result_t = try self.substituteType(return_t, &subs);
+        if (try self.containsTypeParameterMatching(result_t, false, binders, null) or
+            !try self.checkerAssignableTo(result_t, expected_t)) return null;
+        // The context says nothing about the rest, such as `flatMap`'s `This`.
+        for (binders) |binder| {
+            const slot = try subs.getOrPut(self.gpa, binder);
+            if (!slot.found_existing) slot.value_ptr.* = types.Primitive.unknown;
+        }
+        for (binders) |binder| {
+            const constraint = self.typeParameterConstraint(binder) orelse continue;
+            if (!try self.checkerAssignableTo(subs.get(binder).?, try self.substituteType(constraint, &subs))) return null;
+        }
+        const params = try self.gpa.dupe(TypeId, self.interner.signatureParams(sig));
+        defer self.gpa.free(params);
+        if (args.len > params.len) return null;
+        for (args, params[0..args.len]) |arg, declared_param_t| {
+            if (arg == hir_mod.none_node_id or self.hir.kindOf(arg) == .spread) return null;
+            const param_t = try self.substituteType(declared_param_t, &subs);
+            if (try self.containsTypeParameterMatching(param_t, false, binders, null)) return null;
+            if (!try self.argumentFitsParam(arg, try self.checkedTypeOf(arg), param_t)) return null;
+        }
+        return try self.optionalChainResult(result_t, is_optional_chain);
+    }
+
+    fn argumentFitsParam(self: *Checker, arg: NodeId, arg_t: TypeId, param_t: TypeId) CheckError!bool {
+        return self.isArgumentAssignableToParam(arg, arg_t, param_t) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => false,
+        };
+    }
+
+    /// `new Map(...)` and `new Set(...)` read their type arguments from a
+    /// declared `Map<K, V>` or `Set<T>` the same way.
+    fn contextualCollectionResult(self: *Checker, node: NodeId, expected_t: TypeId) CheckError!?TypeId {
+        const callee = hir_mod.callOf(self.hir, node).callee;
+        if (self.hir.kindOf(callee) != .identifier) return null;
+        const name = self.string_interner.get(hir_mod.identifierOf(self.hir, callee).name);
+        const is_map = std.mem.eql(u8, name, "Map");
+        if (!is_map and !std.mem.eql(u8, name, "Set")) return null;
+        const args = hir_mod.callArgs(self.hir, node);
+        if (args.len != 1 or !self.isIterableLikeType(expected_t)) return null;
+        const entry_t = try self.iterableElementType(expected_t);
+        if (is_map and !self.isTupleShapedTarget(entry_t)) return null;
+        const result_t = if (is_map)
+            try self.builtinMapInstanceType(self.tupleElementType(entry_t, 0), self.tupleElementType(entry_t, 1))
+        else
+            try self.builtinSetInstanceType(entry_t);
+        if (!try self.checkerAssignableTo(result_t, expected_t)) return null;
+        const entries_t = try self.internMutableArrayType(entry_t);
+        const arg_t = try self.checkedTypeOf(args[0]);
+        if (try self.contextualArgumentsResult(args[0], arg_t, entries_t) == null and
+            !try self.argumentFitsParam(args[0], arg_t, entries_t)) return null;
+        return result_t;
+    }
+
     fn contextualGenericCallResult(self: *Checker, node: NodeId, source_t: TypeId, target_t: TypeId) CheckError!?TypeId {
-        if (node == hir_mod.none_node_id or self.hir.kindOf(node) != .call_expr) return null;
+        if (node == hir_mod.none_node_id) return null;
+        if (try self.contextualArgumentsResult(node, source_t, target_t)) |contextual_t| return contextual_t;
+        if (self.hir.kindOf(node) != .call_expr) return null;
         // Explicit arguments and their defaults are already fixed by the call.
         if (hir_mod.callTypeArgs(self.hir, node).len > 0) return null;
         if (target_t == types.Primitive.none or target_t == types.Primitive.any or target_t == types.Primitive.unknown) return null;
@@ -204152,6 +204259,8 @@ pub const Checker = struct {
             if (try self.logicalExpressionAssignableToTarget(arg_node, param_t)) return true;
         }
         if (try self.literalExpressionAssignableToTarget(arg_node, param_t)) return true;
+        if (!self.containsFreeTypeParameter(param_t) and
+            try self.contextualArgumentsResult(arg_node, arg_t, param_t) != null) return true;
         if (try self.templateExpressionAssignableToType(arg_node, param_t)) return true;
         if (try self.restTupleCallbackAssignableToParam(arg_node, param_t)) return true;
         if (try self.identityObjectSpreadFunctionAssignableToParam(arg_node, param_t)) return true;
@@ -329472,4 +329581,45 @@ test "checker: a parameter types the callback it defaults to" {
     try T.expect(s.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: a mapped array takes its element type from the declared return" {
+    const s = try newSetup(
+        \\const a = (xs: string[], ns: number[]): [string, number][] => xs.map((x, i) => [x, ns[i]]); function b<A, B>(xs: A[], ys: B[]): [A, B][] { return xs.map((x, i) => [x, ys[i]]); }
+        \\function c(xs: string[]): { k: "a" | "b" }[] { return xs.map(x => ({ k: "a" })); } function d(xs: string[]): ("a" | "b")[] { return xs.map(x => "a"); }
+        \\function e(xs: string[]): [string, number][] { return xs.map(x => [x, "z"]); }
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expect(s.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: a mapped array takes its element type from an annotation or parameter" {
+    const s = try newSetup(
+        \\declare const xs: string[]; declare const on: boolean; const a: [string, number][] = xs.flatMap(x => [[x, 1]]); const b: [string, number][] = on ? xs.map(x => [x, 1]) : [];
+        \\declare function take(x: [string, number][]): void; take(xs.map(x => [x, 1]));
+        \\take(xs.map(x => [x, "z"]));
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expect(s.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.argument_type_mismatch, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: a collection built from a mapped array fits its declared type" {
+    const s = try newSetup(
+        \\declare const xs: string[]; const m: Map<string, number> = new Map(xs.map(x => [x, 1])); const s: Set<"a" | "b"> = new Set(xs.map(x => "a")); const n = new Map(xs.map(x => [x, 1])); n.get("a")?.toFixed();
+        \\const bad: Map<string, number> = new Map(xs.map(x => [x, "z"]));
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expect(s.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 2);
 }
