@@ -39665,14 +39665,13 @@ pub const Checker = struct {
         }
     }
 
-    fn firstReturnExpressionTypeWithClassValue(
+    fn memberReturnExpressionType(
         self: *Checker,
-        node: NodeId,
+        value: NodeId,
         class_node: NodeId,
         class_key: ?hir_mod.StringId,
         static_this_t: TypeId,
-    ) CheckError!?TypeId {
-        if (node == hir_mod.none_node_id) return null;
+    ) CheckError!TypeId {
         const binding_name: ?hir_mod.StringId = blk: {
             if (!self.classNodeIsExpression(class_node)) break :blk null;
             const anchor = self.classExpressionBindingAnchor(class_node);
@@ -39688,51 +39687,128 @@ pub const Checker = struct {
                 return false;
             }
         }.run;
+        if (static_this_t != types.Primitive.none and self.hir.kindOf(value) == .identifier) {
+            const id = hir_mod.identifierOf(self.hir, value);
+            if (is_class_value_name(id.name, class_key, binding_name)) return static_this_t;
+        }
+        if (self.hir.kindOf(value) == .new_expr) {
+            const call = hir_mod.callOf(self.hir, value);
+            if (self.hir.kindOf(call.callee) == .identifier) {
+                const id = hir_mod.identifierOf(self.hir, call.callee);
+                if (is_class_value_name(id.name, class_key, binding_name)) {
+                    if (self.class_instance_types.get(id.name)) |inst| return inst;
+                    if (class_key) |key| {
+                        if (self.class_instance_types.get(key)) |inst| return inst;
+                    }
+                }
+            }
+        }
+        return try self.checkExpression(value);
+    }
+
+    /// Appends the type of every `return <value>` in a class member body.
+    /// Conditions narrow the branches they guard, so `if (!x) return x;`
+    /// contributes only the falsy part of `x`.
+    fn collectMemberReturnTypes(
+        self: *Checker,
+        node: NodeId,
+        class_node: NodeId,
+        class_key: ?hir_mod.StringId,
+        static_this_t: TypeId,
+        out: *std.ArrayListUnmanaged(TypeId),
+    ) CheckError!void {
+        if (node == hir_mod.none_node_id) return;
         switch (self.hir.kindOf(node)) {
             .return_stmt => {
                 const r = hir_mod.returnOf(self.hir, node);
-                if (r.value == hir_mod.none_node_id) return types.Primitive.void_t;
-                if (static_this_t != types.Primitive.none and self.hir.kindOf(r.value) == .identifier) {
-                    const id = hir_mod.identifierOf(self.hir, r.value);
-                    if (is_class_value_name(id.name, class_key, binding_name)) return static_this_t;
-                }
-                if (self.hir.kindOf(r.value) == .new_expr) {
-                    const call = hir_mod.callOf(self.hir, r.value);
-                    if (self.hir.kindOf(call.callee) == .identifier) {
-                        const id = hir_mod.identifierOf(self.hir, call.callee);
-                        if (is_class_value_name(id.name, class_key, binding_name)) {
-                            if (self.class_instance_types.get(id.name)) |inst| return inst;
-                            if (class_key) |key| {
-                                if (self.class_instance_types.get(key)) |inst| return inst;
-                            }
-                        }
-                    }
-                }
-                return try self.checkExpression(r.value);
+                if (r.value == hir_mod.none_node_id) return;
+                const value_t = try self.memberReturnExpressionType(r.value, class_node, class_key, static_this_t);
+                const return_t = if (self.initializerHasWideningFreshLiteral(r.value, value_t, true))
+                    try self.widenFreshLiteralType(value_t)
+                else
+                    self.widenLogicalNotLiteral(r.value, value_t);
+                try out.append(self.gpa, return_t);
             },
             .block_stmt => {
-                for (hir_mod.blockStmts(self.hir, node)) |s| {
-                    if (try self.firstReturnExpressionTypeWithClassValue(s, class_node, class_key, static_this_t)) |t| return t;
+                try self.pushNarrowScope();
+                defer self.popNarrowScope();
+                for (hir_mod.blockStmts(self.hir, node)) |statement| {
+                    try self.collectMemberReturnTypes(statement, class_node, class_key, static_this_t, out);
+                    if (self.hir.kindOf(statement) != .if_stmt) continue;
+                    const i = hir_mod.ifOf(self.hir, statement);
+                    if (i.else_branch == hir_mod.none_node_id and self.statementDefinitelyExits(i.then_branch)) {
+                        try self.applyTypeGuard(i.cond, false);
+                    }
                 }
-                return null;
             },
             .if_stmt => {
                 const i = hir_mod.ifOf(self.hir, node);
-                if (try self.firstReturnExpressionTypeWithClassValue(i.then_branch, class_node, class_key, static_this_t)) |t| return t;
-                return try self.firstReturnExpressionTypeWithClassValue(i.else_branch, class_node, class_key, static_this_t);
+                try self.collectGuardedMemberReturnTypes(i.cond, true, i.then_branch, class_node, class_key, static_this_t, out);
+                try self.collectGuardedMemberReturnTypes(i.cond, false, i.else_branch, class_node, class_key, static_this_t, out);
             },
             .try_stmt => {
                 const ts = hir_mod.tryOf(self.hir, node);
-                if (try self.firstReturnExpressionTypeWithClassValue(ts.block, class_node, class_key, static_this_t)) |t| return t;
-                if (try self.firstReturnExpressionTypeWithClassValue(ts.catch_block, class_node, class_key, static_this_t)) |t| return t;
-                return try self.firstReturnExpressionTypeWithClassValue(ts.finally_block, class_node, class_key, static_this_t);
+                try self.collectMemberReturnTypes(ts.block, class_node, class_key, static_this_t, out);
+                try self.collectMemberReturnTypes(ts.catch_block, class_node, class_key, static_this_t, out);
+                try self.collectMemberReturnTypes(ts.finally_block, class_node, class_key, static_this_t, out);
             },
-            .fn_decl, .fn_expr, .arrow_fn => return null,
-            else => return null,
+            .while_stmt => try self.collectMemberReturnTypes(hir_mod.whileOf(self.hir, node).body, class_node, class_key, static_this_t, out),
+            .do_while_stmt => try self.collectMemberReturnTypes(hir_mod.doWhileOf(self.hir, node).body, class_node, class_key, static_this_t, out),
+            .for_stmt => try self.collectMemberReturnTypes(hir_mod.forStmtOf(self.hir, node).body, class_node, class_key, static_this_t, out),
+            .for_in_stmt, .for_of_stmt => try self.collectMemberReturnTypes(hir_mod.forInOf(self.hir, node).body, class_node, class_key, static_this_t, out),
+            .switch_stmt => for (hir_mod.switchCases(self.hir, node)) |case| {
+                try self.collectMemberReturnTypes(case, class_node, class_key, static_this_t, out);
+            },
+            .switch_case => for (hir_mod.switchCaseStmts(self.hir, node)) |statement| {
+                try self.collectMemberReturnTypes(statement, class_node, class_key, static_this_t, out);
+            },
+            else => {},
         }
     }
 
-    fn firstReturnExpressionTypeWithClassMemberThis(
+    fn collectGuardedMemberReturnTypes(
+        self: *Checker,
+        cond: NodeId,
+        when_true: bool,
+        branch: NodeId,
+        class_node: NodeId,
+        class_key: ?hir_mod.StringId,
+        static_this_t: TypeId,
+        out: *std.ArrayListUnmanaged(TypeId),
+    ) CheckError!void {
+        if (branch == hir_mod.none_node_id) return;
+        try self.pushNarrowScope();
+        defer self.popNarrowScope();
+        try self.applyTypeGuard(cond, when_true);
+        try self.collectMemberReturnTypes(branch, class_node, class_key, static_this_t, out);
+    }
+
+    /// The type a class member body returns before the class type exists:
+    /// the union of all its `return` values, or null when it returns nothing.
+    fn inferredMemberReturnType(
+        self: *Checker,
+        body: NodeId,
+        class_node: NodeId,
+        class_key: ?hir_mod.StringId,
+        static_this_t: TypeId,
+    ) CheckError!?TypeId {
+        var returns: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer returns.deinit(self.gpa);
+        try self.collectMemberReturnTypes(body, class_node, class_key, static_this_t, &returns);
+        if (returns.items.len == 0) return if (self.fnBodyHasBareReturn(body)) types.Primitive.void_t else null;
+        for (returns.items) |return_t| {
+            if (return_t == types.Primitive.none or self.unionContainsAny(return_t)) return types.Primitive.any;
+        }
+        if (self.strict_flags.strict_null_checks and
+            (self.fnBodyHasBareReturn(body) or !self.statementDefinitelyExits(body)))
+        {
+            try returns.append(self.gpa, types.Primitive.undefined_t);
+        }
+        if (returns.items.len == 1) return returns.items[0];
+        return try self.bestCommonReturnType(returns.items);
+    }
+
+    fn memberReturnTypeWithClassMemberThis(
         self: *Checker,
         node: NodeId,
         class_node: NodeId,
@@ -39817,7 +39893,7 @@ pub const Checker = struct {
         // reports genuine errors. Pins privateClassPropertyAccessibleWithin*,
         // protectedClassPropertyAccessibleWithin*, typeOfThisInInstanceMember*.
         const diag_snapshot = self.diagnostics.items.len;
-        const inferred = try self.firstReturnExpressionTypeWithClassValue(
+        const inferred = try self.inferredMemberReturnType(
             node,
             class_node,
             class_key,
@@ -48687,7 +48763,7 @@ pub const Checker = struct {
                                     fn_p.return_type == hir_mod.none_node_id and
                                     !has_binding_pattern_parameter_property)
                                 {
-                                    getter_t = (try self.firstReturnExpressionTypeWithClassMemberThis(
+                                    getter_t = (try self.memberReturnTypeWithClassMemberThis(
                                         fn_p.body,
                                         node,
                                         class_privacy_key,
@@ -48867,7 +48943,7 @@ pub const Checker = struct {
                                     fn_p.return_type == hir_mod.none_node_id and
                                     !has_binding_pattern_parameter_property)
                                 {
-                                    getter_t = (try self.firstReturnExpressionTypeWithClassMemberThis(
+                                    getter_t = (try self.memberReturnTypeWithClassMemberThis(
                                         fn_p.body,
                                         node,
                                         class_privacy_key,
@@ -49057,7 +49133,7 @@ pub const Checker = struct {
                         (self.interner.signatureReturn(sig) orelse types.Primitive.any) == types.Primitive.any)
                     {
                         try self.checkClassMemberInferredInaccessibleThisType(fn_p.name, member_name, fn_p.body, true);
-                        var inferred_return = try self.firstReturnExpressionTypeWithClassMemberThis(
+                        var inferred_return = try self.memberReturnTypeWithClassMemberThis(
                             fn_p.body,
                             node,
                             class_privacy_key,
@@ -49073,11 +49149,18 @@ pub const Checker = struct {
                             parent_instance_t,
                             parent_static_t,
                         );
-                        if (inferred_return == null and !fn_p.flags.is_async and !fn_p.flags.is_generator) {
-                            inferred_return = if (self.statementDefinitelyExits(fn_p.body))
-                                types.Primitive.never
-                            else
-                                types.Primitive.void_t;
+                        if (fn_p.flags.is_generator) {
+                            inferred_return = null;
+                        } else {
+                            if (inferred_return == null) {
+                                inferred_return = if (self.statementDefinitelyExits(fn_p.body))
+                                    types.Primitive.never
+                                else
+                                    types.Primitive.void_t;
+                            }
+                            if (fn_p.flags.is_async) {
+                                inferred_return = try self.buildStructuralPromise(self.evalAwaited(inferred_return.?));
+                            }
                         }
                         if (inferred_return) |ret_t| {
                             const params = self.interner.signatureParams(sig);
@@ -326387,4 +326470,17 @@ test "checker: a string with an enum member's value is not that member" {
     try s.checker.checkSourceFile(s.root);
     try expectOnlyDiagnosticOnLine(s, 3);
     try T.expectEqualStrings("Type '\"x\"' is not assignable to type 'St'.", s.checker.diagnostics.items[0].message);
+}
+
+test "checker: a method returns the union of its returns" {
+    const s = try newSetup(
+        \\interface U { id: string }
+        \\interface R { find(id: string): Promise<U | null>; get(id: string): U | null; none(): Promise<void> }
+        \\class M implements R { d: Record<string, U> = {}; async find(id: string) { return this.d[id] ?? null; } get(id: string) { if (id) return this.d[id]; return null; } async none() {} }
+        \\const wrong: 1 = new M().get("a");
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try expectOnlyDiagnosticOnLine(s, 4);
 }
