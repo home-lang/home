@@ -1612,8 +1612,10 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     };
     if (typeof callback === 'function') {
       queueMicrotask(() => {
-        try { callback(null, produce()); }
-        catch (err) { callback(err); }
+        let out;
+        try { out = produce(); }
+        catch (err) { callback(err); return; }
+        callback(null, out);
       });
       return;
     }
@@ -1734,8 +1736,10 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     };
     if (typeof callback === 'function') {
       queueMicrotask(() => {
-        try { callback(null, produce()); }
-        catch (err) { callback(err); }
+        let out;
+        try { out = produce(); }
+        catch (err) { callback(err); return; }
+        callback(undefined, out);
       });
       return;
     }
@@ -11134,10 +11138,11 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
               sub.set(tmp);
             }
           }
-          callback(null, buf);
         } catch (err) {
           callback(err);
+          return;
         }
+        callback(null, buf);
       });
     };
   }
