@@ -213131,8 +213131,9 @@ pub const Checker = struct {
     fn closestStringLiteralUnionMember(self: *Checker, src_val: []const u8, target: TypeId) ?[]const u8 {
         if (target >= self.interner.pool.typeCount()) return null;
         if (!self.interner.pool.flagsOf(target).is_union) return null;
-        var best: []const u8 = "";
-        var best_dist: usize = std.math.maxInt(usize);
+        const max_length_difference = @max(@as(usize, 2), (src_val.len * 34) / 100);
+        var best: ?[]const u8 = null;
+        var best_distance = @as(f64, @floatFromInt((src_val.len * 4) / 10)) + 0.9;
         for (self.interner.unionMembers(target)) |m| {
             if (m >= self.interner.pool.typeCount()) continue;
             const mf = self.interner.pool.flagsOf(m);
@@ -213143,14 +213144,16 @@ pub const Checker = struct {
                 else => continue,
             };
             if (std.mem.eql(u8, cand, src_val)) return null; // actually a member
-            const dist = levenshteinIcase(src_val, cand);
-            if (dist < best_dist) {
-                best_dist = dist;
+            const length_difference = @max(cand.len, src_val.len) - @min(cand.len, src_val.len);
+            if (cand.len == 0 or length_difference > max_length_difference) continue;
+            if (cand.len < 3 and !std.ascii.eqlIgnoreCase(cand, src_val)) continue;
+            const distance = spellingSuggestionDistance(src_val, cand);
+            if (distance > best_distance) continue;
+            if (distance < best_distance or best == null or std.mem.order(u8, cand, best.?) == .lt) {
                 best = cand;
+                best_distance = distance;
             }
         }
-        const threshold: usize = @min((src_val.len * 4) / 10, @as(usize, 4));
-        if (best.len == 0 or best_dist == 0 or best_dist > threshold) return null;
         return best;
     }
 
@@ -328016,4 +328019,17 @@ test "checker: chained array callbacks keep the narrowed receiver" {
     s.checker.setStrictFlags(.{ .strict_null_checks = true });
     try s.checker.checkSourceFile(s.root);
     try expectOnlyDiagnosticOnLine(s, 4);
+}
+
+test "checker: string literal suggestions follow the edit distance rules" {
+    const s = try newSetup(
+        \\const a: "apple" | "pear" = "Apple"; const b: "center" | "right" = "centre";
+        \\const c: "a" | "b.c" = "a.x"; const d: "x-1" | "y" = "x-2"; const e: "abcdef" | "z" = "abcdxx";
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 2), checkerCountCode(s, TsCodes.type_not_assignable_did_you_mean));
+    try T.expectEqual(@as(usize, 3), checkerCountCode(s, TsCodes.type_not_assignable));
+    try T.expectEqual(@as(usize, 5), s.checker.diagnostics.items.len);
 }
