@@ -33109,3 +33109,72 @@ test "Program: an override sees the members every file gives an interface" {
         },
     );
 }
+
+test "Program: a class relates to its base through methods returning this in any file" {
+    try expectDeclarationFileDiagnostics(
+        &.{
+            .{ .path = "/proj/a.ts", .source =
+            \\import { EventEmitter } from "ev";
+            \\import { Agent, Server } from "ht";
+            \\import { Base, Low } from "./b";
+            \\const ok1: EventEmitter = new Agent(); const ok2: EventEmitter = new Server(); const ok3: Base = new Low();
+            \\declare const agent: Agent; declare const base: Base;
+            \\const ok4: { off(): Agent } = agent;
+            \\const bad1: { on(ev: string): string } = agent;
+            \\const bad2: { off(): Server } = agent;
+            \\const bad3: { on(ev: string): Low } = base;
+            },
+            .{ .path = "/proj/b.ts", .source =
+            \\export class Base { on(ev: string): this { return this; } }
+            \\export class Low extends Base { x = 1; on(ev: string): this { return this; } }
+            },
+            .{ .path = "/proj/m.d.ts", .source =
+            \\declare module "ev" { class EventEmitter { on(ev: string): this; off(): this; } export { EventEmitter }; }
+            \\declare module "ht" {
+            \\  import { EventEmitter } from "ev";
+            \\  class Agent extends EventEmitter { a: number; }
+            \\  class Server extends EventEmitter { on(ev: string): this; close(): this; }
+            \\  export { Agent, Server };
+            \\}
+            },
+        },
+        &.{
+            "a.ts(7,7): TS2322",
+            "a.ts(8,7): TS2322",
+            "a.ts(9,7): TS2322",
+        },
+    );
+}
+
+test "Program: a global interface method returns the members of every declaration" {
+    try expectDeclarationFileDiagnostics(
+        &.{
+            .{ .path = "/proj/a.ts", .source =
+            \\declare const a: Buf<AB>;
+            \\const ok1: Buf<AB> = a.cut();
+            \\const ok2: Buf<AB> = a.cut().cut();
+            \\const ok3: { tag2: "Buf" } = a.cut();
+            \\const bad1: Buf<string> = a.cut();
+            \\const bad2: { tag2: "AB" } = a.cut();
+            \\declare const b: Buf<string>;
+            \\const bad3: Buf<AB> = b;
+            },
+            .{ .path = "/proj/g0.d.ts", .source =
+            \\interface Buf<T> { readonly tag0: 0; }
+            },
+            .{ .path = "/proj/g1.d.ts", .source =
+            \\interface AB { readonly byteLength: number; slice(a?: number): AB; }
+            \\interface Buf<T = AB> { readonly buffer: T; cut(a?: number): Buf<AB>; same(): this; }
+            },
+            .{ .path = "/proj/g2.d.ts", .source =
+            \\interface AB { readonly tag: "AB"; }
+            \\interface Buf<T> { readonly tag2: "Buf"; }
+            },
+        },
+        &.{
+            "a.ts(5,7): TS2322",
+            "a.ts(6,7): TS2322",
+            "a.ts(8,7): TS2322",
+        },
+    );
+}

@@ -7319,6 +7319,12 @@ pub const Checker = struct {
             const next = if (subs.count() == 0) declaration.body else try self.substituteType(declaration.body, &subs);
             body = try self.mergeInterfaceDeclarationTypePreservingIndexes(body, next);
         }
+        // Each file inferred variance from its own members. A file that never
+        // mentions `T` calls it bivariant; the merged members decide.
+        if (binding.generic_declarations.len > 1 and !first.is_type_alias) for (params) |param| {
+            if (self.interner.typeParameterVariance(param) != .bivariant) continue;
+            try self.inferred_variance.put(self.gpa, param, self.inferVariance(body, param));
+        };
         if (binding.is_polymorphic_this_boundary) try self.polymorphic_this_boundaries.put(self.gpa, body, {});
         try self.merged_program_generics.put(self.gpa, binding.name, body);
         return .{ .params = params, .body = body };
@@ -7586,6 +7592,9 @@ pub const Checker = struct {
         }
         if (self.engine.indexed_access_write_constraint) |hook| {
             if (hook.context == @as(*anyopaque, @ptrCast(self))) self.engine.indexed_access_write_constraint = null;
+        }
+        if (self.engine.receiver_binding) |hook| {
+            if (hook.context == @as(*anyopaque, @ptrCast(self))) self.engine.receiver_binding = null;
         }
         if (self.engine.enum_member_union) |hook| {
             if (hook.context == @as(*anyopaque, @ptrCast(self))) self.engine.enum_member_union = null;
@@ -8451,6 +8460,7 @@ pub const Checker = struct {
         self.engine.enum_member_union = .{ .context = self, .resolve = enumMemberUnionForEngine };
         self.engine.primitive_apparent_type = .{ .context = self, .resolve = primitiveApparentTypeForEngine };
         self.engine.setThisTypeMarkers(&self.this_type_markers);
+        self.engine.receiver_binding = .{ .context = self, .bind = bindMemberReceiverForEngine, .owns = typeOwnsReceiverForEngine };
         if (self.source) |src| try self.scanDirectives(src);
         try self.checkReferenceLibDirectives(root);
         try self.checkRemovedCompilerOptionDirectives(root);
@@ -50280,6 +50290,8 @@ pub const Checker = struct {
 
         var instance_t = self.interner.internObjectTypeWithIndexAndSymbol(temporaries.instance_members.items, string_idx, number_idx, symbol_idx) catch return error.OutOfMemory;
         try self.polymorphic_this_boundaries.put(self.gpa, instance_t, {});
+        // Heritage checks below relate members through this class's `this`.
+        const heritage_this_t = try self.classThisTypeForNode(node, instance_t);
         try self.implicit_index_excluded_types.put(self.gpa, instance_t, {});
         self.engine.implicit_index_excluded_types = &self.implicit_index_excluded_types;
         if (readonly_domains.any()) try self.readonly_index_types.put(self.gpa, instance_t, readonly_domains);
@@ -50452,6 +50464,7 @@ pub const Checker = struct {
                 instance_t;
             if (merged_iface_t != null and final_instance_t != instance_t) {
                 try self.merged_class_instance_types.put(self.gpa, instance_t, final_instance_t);
+                try self.polymorphic_this_boundaries.put(self.gpa, final_instance_t, {});
             }
             // Forward-referenced classes resolve through the MERGED
             // type (see above), so record the base link under both
@@ -50663,10 +50676,10 @@ pub const Checker = struct {
                 if (try self.reportClassImplementsMemberMismatches(node, impl_node, implements_source_t, target_t)) {
                     continue;
                 }
-                if (!(self.classImplementsAssignable(implements_source_t, target_t) catch true)) {
+                if (!(self.classImplementsAssignable(implements_source_t, target_t, heritage_this_t) catch true)) {
                     const refreshed_source_t = self.class_instance_types.get(cid.name) orelse implements_source_t;
-                    if (!(self.classImplementsAssignable(refreshed_source_t, target_t) catch true) and
-                        !try self.reportOwnMembersNotImplementing(node, refreshed_source_t, target_t))
+                    if (!(self.classImplementsAssignable(refreshed_source_t, target_t, heritage_this_t) catch true) and
+                        !try self.reportOwnMembersNotImplementing(node, refreshed_source_t, target_t, heritage_this_t))
                     {
                         try self.reportClassIncorrectlyImplements(node, impl_node, target_t, cid.name);
                     }
@@ -51381,6 +51394,7 @@ pub const Checker = struct {
                     instance_t = self.mergeInterfaceDeclarationTypePreservingIndexes(iface_t, instance_t) catch instance_t;
                 }
             }
+            try self.polymorphic_this_boundaries.put(self.gpa, instance_t, {});
             const construct_name = self.string_interner.intern("__construct") catch return error.OutOfMemory;
             const empty_params: [0]TypeId = .{};
             const ctor_metadata_sig: ?TypeId = if (has_explicit_ctor) ctor_sig else inherited_ctor_sig;
@@ -51446,8 +51460,8 @@ pub const Checker = struct {
                     if (try self.reportClassImplementsMemberMismatches(node, impl_node, instance_t, target_t)) {
                         continue;
                     }
-                    if (!(self.classImplementsAssignable(instance_t, target_t) catch true) and
-                        !try self.reportOwnMembersNotImplementing(node, instance_t, target_t))
+                    if (!(self.classImplementsAssignable(instance_t, target_t, instance_this_t) catch true) and
+                        !try self.reportOwnMembersNotImplementing(node, instance_t, target_t, instance_this_t))
                     {
                         try self.reportClassIncorrectlyImplements(node, impl_node, target_t, cid.name);
                     }
@@ -51537,7 +51551,7 @@ pub const Checker = struct {
             if (try self.reportClassWeakTypeNoOverlap(class_node, class_node, instance_t, target_t, class_name)) {
                 continue;
             }
-            if (!(self.classImplementsAssignable(instance_t, target_t) catch true)) {
+            if (!(self.classImplementsAssignable(instance_t, target_t, instance_t) catch true)) {
                 if (try self.reportJsDocImplementsMemberMismatch(class_node, instance_t, target_t)) {
                     continue;
                 }
@@ -60960,7 +60974,10 @@ pub const Checker = struct {
         return null;
     }
 
-    fn classImplementsAssignable(self: *Checker, source: TypeId, target: TypeId) CheckError!bool {
+    /// `receiver` is what `this` means in the members of both types. A class
+    /// passes its own `this`: `on(): this` is met by `on(): this`, not by a
+    /// method that returns the class, as subclasses would break that promise.
+    fn classImplementsAssignable(self: *Checker, source: TypeId, target: TypeId, receiver: TypeId) CheckError!bool {
         if (!self.classImplementsPrivateMembersCompatible(source, target)) return false;
         if (!self.classImplementsProtectedMembersCompatible(source, target)) return false;
         if (source >= self.interner.pool.typeCount() or target >= self.interner.pool.typeCount()) return false;
@@ -60991,14 +61008,20 @@ pub const Checker = struct {
                 !(self.heritageMemberAssignable(pair.source, pair.target) catch false)) return false;
         }
         if (self.heritageAssignable(source, target) catch false) return true;
-        const source_members = self.interner.objectMembers(source);
-        const target_members = self.interner.objectMembers(target);
-        for (target_members) |tm| {
+        // Binding a receiver adds types, so own both member lists.
+        const source_members = try self.gpa.dupe(types.ObjectMember, self.interner.objectMembers(source));
+        defer self.gpa.free(source_members);
+        const target_members = try self.gpa.dupe(types.ObjectMember, self.interner.objectMembers(target));
+        defer self.gpa.free(target_members);
+        for (target_members) |*tm| {
+            tm.type = try self.bindMemberReceiver(tm.type, target, receiver);
             var saw_name = false;
-            for (source_members) |sm| {
+            for (source_members) |declared| {
+                var sm = declared;
                 if (sm.name != tm.name) continue;
                 saw_name = true;
                 if (!tm.is_optional and sm.is_optional) continue;
+                sm.type = try self.bindMemberReceiver(sm.type, source, receiver);
                 const ok = if (sm.is_method and tm.is_method)
                     try self.methodOverrideAssignable(sm.type, tm.type)
                 else
@@ -106563,10 +106586,15 @@ pub const Checker = struct {
             saw_common_member = true;
             if (!target_member.is_optional and source_member.is_optional) return false;
             if (source_member.visibility != target_member.visibility) return false;
-            if (self.engine.isAssignableTo(source_member.type, target_member.type) catch false) continue;
+            // The same inherited method on both sides; parameters of methods
+            // are bivariant, so `this` cannot tell them apart.
+            if (source_member.type == target_member.type and target_member.is_method) continue;
+            const source_member_t = try self.bindMemberReceiver(source_member.type, source_t, source_t);
+            const target_member_t = try self.bindMemberReceiver(target_member.type, target_t, target_t);
+            if (self.engine.isAssignableTo(source_member_t, target_member_t) catch false) continue;
             if (!try self.coinductiveObjectMembersAssignableInner(
-                source_member.type,
-                target_member.type,
+                source_member_t,
+                target_member_t,
                 seen,
                 depth + 1,
             )) return false;
@@ -127469,6 +127497,15 @@ pub const Checker = struct {
                     try self.program_type_display_names.put(self.gpa, result, name);
                 } else {
                     try self.registerResolvedGenericDisplayName(result, name, args);
+                    // The name is what identifies one library file's view of a
+                    // global interface, so the merged instance can only be
+                    // found now. It is still an instance of this definition.
+                    if (self.program_global_types.len != 0) {
+                        const merged = try self.mergedProgramGenericInstance(result);
+                        if (merged != result and !self.generic_instance_origins.contains(merged))
+                            try self.generic_instance_origins.put(self.gpa, merged, reference.origin);
+                        result = merged;
+                    }
                 }
             }
         }
@@ -142897,7 +142934,7 @@ pub const Checker = struct {
         }
 
         if (self.typeIsAnyLike(instance_t)) return;
-        if (self.classImplementsAssignable(instance_t, class_t) catch true) return;
+        if (self.classImplementsAssignable(instance_t, class_t, instance_t) catch true) return;
 
         const tag_text = self.nodeSourceTextOrEmpty(tag);
         if (tag_text.len == 0) return;
@@ -157956,6 +157993,9 @@ pub const Checker = struct {
         else
             self.interner.objectNumberIndex(target_t);
         if (source_elem == types.Primitive.none or target_elem == types.Primitive.none) return null;
+        // Elements decide the relation of two arrays, but any other type with
+        // a number index, such as `Uint8Array`, also has members to compare.
+        if (!self.typeHasArrayPrototype(source_t) and !self.generator_type_info.contains(target_t)) return null;
         if (source_elem == types.Primitive.any or
             target_elem == types.Primitive.any or target_elem == types.Primitive.unknown)
         {
@@ -180235,8 +180275,9 @@ pub const Checker = struct {
 
     /// Reports each member declared in the class whose type does not fit the
     /// implemented one (tsgo's `issueMemberSpecificError`). A missing or
-    /// inherited member leaves the error on the class itself.
-    fn reportOwnMembersNotImplementing(self: *Checker, class_node: NodeId, source_t: TypeId, raw_target_t: TypeId) CheckError!bool {
+    /// inherited member leaves the error on the class itself. `receiver` is what
+    /// `this` means on both sides, as in `classImplementsAssignable`.
+    fn reportOwnMembersNotImplementing(self: *Checker, class_node: NodeId, source_t: TypeId, raw_target_t: TypeId, receiver: TypeId) CheckError!bool {
         const target_t = try self.resolveGenericType(raw_target_t);
         if (source_t >= self.interner.pool.typeCount() or target_t >= self.interner.pool.typeCount()) return false;
         if (!self.interner.pool.flagsOf(source_t).is_object_type or !self.interner.pool.flagsOf(target_t).is_object_type) return false;
@@ -180249,10 +180290,12 @@ pub const Checker = struct {
             const source_member = self.interner.objectMemberInfo(source_t, target_member.name) orelse continue;
             if (source_member.visibility != .public or target_member.visibility != .public) continue;
             const source_undefined = source_member.is_optional and !target_member.is_optional;
+            const source_member_t = try self.bindMemberReceiver(source_member.type, source_t, receiver);
+            const target_member_t = try self.bindMemberReceiver(target_member.type, target_t, receiver);
             const assignable = !source_undefined and if (source_member.is_method and target_member.is_method)
-                try self.methodOverrideAssignable(source_member.type, target_member.type)
+                try self.methodOverrideAssignable(source_member_t, target_member_t)
             else
-                try self.heritageMemberAssignable(source_member.type, target_member.type);
+                try self.heritageMemberAssignable(source_member_t, target_member_t);
             if (assignable) continue;
             const prop_str = self.classOrInterfaceMemberDisplayName(class_node, target_member.name);
             const diagnostic_node = self.classOrInterfaceMemberDiagnosticNode(class_node, target_member.name);
@@ -191478,6 +191521,44 @@ pub const Checker = struct {
             if (p >= types.Primitive.first_dynamic) return false;
         }
         return true;
+    }
+
+    /// `member` of the class or interface `container`, with the `this` of that
+    /// declaration and its bases replaced by `receiver`. A `this` that only
+    /// arrives through a type argument, as in `Box<this>`, belongs to an
+    /// enclosing class and stays as it is.
+    fn bindMemberReceiver(self: *Checker, member: TypeId, container: TypeId, receiver: TypeId) CheckError!TypeId {
+        if (!self.containsThisTypeParameter(member) or !self.isPolymorphicThisBoundary(container)) return member;
+        var subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+        defer subs.deinit(self.gpa);
+        var visited: std.AutoHashMapUnmanaged(TypeId, void) = .empty;
+        defer visited.deinit(self.gpa);
+        try self.collectThisTypeParameterSubs(member, receiver, &subs, &visited);
+        if (subs.count() == 0) return member;
+        if (self.alias_type_args.get(container) orelse self.substituted_interface_display_args.get(container)) |arguments| {
+            var foreign: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+            defer foreign.deinit(self.gpa);
+            visited.clearRetainingCapacity();
+            for (arguments) |argument| try self.collectThisTypeParameterSubs(argument, receiver, &foreign, &visited);
+            var binders = foreign.keyIterator();
+            while (binders.next()) |binder| _ = subs.remove(binder.*);
+            if (subs.count() == 0) return member;
+        }
+        return self.substituteTypeWithFreshMemo(member, &subs);
+    }
+
+    fn bindMemberReceiverForEngine(context: *anyopaque, member: TypeId, container: TypeId, receiver: TypeId) anyerror!TypeId {
+        const self: *Checker = @ptrCast(@alignCast(context));
+        return self.bindMemberReceiver(member, container, receiver);
+    }
+
+    fn typeOwnsReceiverForEngine(context: *anyopaque, container: TypeId) anyerror!bool {
+        const self: *Checker = @ptrCast(@alignCast(context));
+        if (!self.isPolymorphicThisBoundary(container)) return false;
+        for (self.interner.objectMembers(container)) |member| {
+            if (self.containsThisTypeParameter(member.type)) return true;
+        }
+        return false;
     }
 
     fn substitutePolymorphicThisForReceiver(self: *Checker, ret: TypeId, receiver_t: TypeId) CheckError!TypeId {
@@ -327073,4 +327154,147 @@ test "checker: an interface over Array inherits the array methods" {
     s.checker.setStrictFlags(.{ .strict_null_checks = true });
     try s.checker.checkSourceFile(s.root);
     try expectOnlyDiagnosticOnLine(s, 4);
+}
+
+test "checker: a method returning this relates through each related type" {
+    const s = try newSetup(
+        \\class Emitter { on(): this { return this; } }
+        \\class Agent extends Emitter { a = 1; }
+        \\class Low extends Agent { b = 1; on(): this { return this; } }
+        \\class Plain extends Emitter {}
+        \\class Fresh { on(): Fresh { return new Fresh(); } }
+        \\declare const agent: Agent; declare const low: Low;
+        \\const ok1: Emitter = agent; const ok2: Agent = low; const ok3: Emitter[] = [low, new Plain(), new Fresh()];
+        \\declare function take(e: Emitter): void; take(agent); take(low);
+        \\class NotThis { on(): string { return ""; } }
+        \\class Wrong { on(): { q: number } { return { q: 1 }; } }
+        \\const bad1: Agent = new Emitter();
+        \\const bad2: Emitter = new NotThis();
+        \\const bad3: Emitter = new Wrong();
+        \\class Gen<T> { v!: T; set(v: T): this { return this; } }
+        \\class Sub<T> extends Gen<T[]> { w!: T; set(v: T[]): this { return this; } }
+        \\declare const sub: Sub<string>;
+        \\const ok4: Gen<string[]> = sub;
+        \\const bad4: Gen<number[]> = sub;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .strict_function_types = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.property_missing_required));
+    try T.expectEqual(@as(usize, 3), checkerCountCode(s, TsCodes.type_not_assignable));
+    try T.expectEqual(@as(usize, 4), s.checker.diagnostics.items.len);
+}
+
+test "checker: implements binds this to the class on both sides" {
+    const s = try newSetup(
+        \\interface F { with(k: string): this }
+        \\class A1 implements F { with(k: string): this { return this; } }
+        \\class Base { with(k: string): this { return this; } }
+        \\class A2 extends Base implements F { n = 1; }
+        \\interface G<T> { v: T; set(v: T): this }
+        \\class A3<T> implements G<T> { v!: T; set(v: T): this { return this; } }
+        \\const x: F = new A1(); const y: F = new A2(); const w: G<string> = new A3<string>();
+        \\class Bad1 implements F { with(k: string): Bad1 { return this; } }
+        \\class Bad2 implements F { with(k: string): string { return k; } }
+        \\const z: G<number> = new A3<string>();
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .strict_function_types = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 2), checkerCountCode(s, TsCodes.property_not_assignable_to_base));
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.type_not_assignable));
+    try T.expectEqual(@as(usize, 3), s.checker.diagnostics.items.len);
+}
+
+test "checker: this of an enclosing class stays itself inside a related type" {
+    const s = try newSetup(
+        \\class Box<T> { constructor(public v: T) {} set(v: T): this { return this; } }
+        \\class A {
+        \\  n = 1;
+        \\  on(): this { return this; }
+        \\  m() {
+        \\    const ok1: Box<this> = new Box<this>(this);
+        \\    const ok2: Box<A> = new Box<this>(this);
+        \\    const ok3: { on(): A } = this;
+        \\    const bad1: Box<this> = new Box<A>(new A());
+        \\    const bad2: { on(): string } = this;
+        \\  }
+        \\}
+        \\class B extends A { x = ""; on(): this { return this; } }
+        \\function f<T extends A>(t: T) {
+        \\  const ok1: { on(): T } = t;
+        \\  const ok2: { on(): A } = t;
+        \\  const bad: { on(): B } = t;
+        \\}
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .strict_function_types = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 3), checkerCountCode(s, TsCodes.type_not_assignable));
+    try T.expectEqual(@as(usize, 3), s.checker.diagnostics.items.len);
+}
+
+test "checker: types with a number index relate by their members too" {
+    const s = try newSetup(
+        \\interface W<T> { readonly buffer: T; [i: number]: number; readonly tag: "W" }
+        \\interface V<T> { readonly buffer: T; [i: number]: number; readonly tag: "V" }
+        \\declare const a: W<{ a: 1 }>;
+        \\const ok1: W<{ a: 1 }> = a; const ok2: { [i: number]: number } = a; const ok3: number[] = [1];
+        \\const bad1: V<{ a: 1 }> = a;
+        \\const bad2: W<{ a: 2 }> = a;
+        \\let bad3: V<{ a: 1 }>; bad3 = a;
+        \\declare function take(v: V<{ a: 1 }>): void; take(a);
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .strict_function_types = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 3), checkerCountCode(s, TsCodes.type_not_assignable));
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.argument_type_mismatch));
+    try T.expectEqual(@as(usize, 4), s.checker.diagnostics.items.len);
+}
+
+test "checker: a class with inferred members keeps its own this" {
+    const s = try newSetup(
+        \\class A { n = 1; on(): this { return this; } m() { return this.n; } }
+        \\class B extends A { x = ""; on(): this { return this; } }
+        \\function f<T extends A>(t: T) {
+        \\  const ok: { on(): T } = t;
+        \\  const bad: { on(): B } = t;
+        \\}
+        \\declare const b: B; const ok: A = b;
+        \\class C { n = 1; on(): this { return this; } m() { return 1; } }
+        \\interface C { k: string }
+        \\function g<T extends C>(t: T) { const ok: { on(): T; k: string } = t; }
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .strict_function_types = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.type_not_assignable));
+    try T.expectEqual(@as(usize, 1), s.checker.diagnostics.items.len);
+}
+
+test "checker: variance of a global generic comes from every declaration" {
+    const s = try newSetup("export {};");
+    defer destroySetup(s);
+    try s.checker.checkSourceFile(s.root);
+    const checker = &s.checker;
+    const name = try checker.string_interner.intern("T");
+    const none = types.Primitive.none;
+    // `interface Buf<T> {}` in one file, `interface Buf<T> { buffer: T }` in the next.
+    const first = try checker.interner.internFreshTypeParameterWithFlags(name, none, none, .bivariant, false);
+    const second = try checker.interner.internFreshTypeParameterWithFlags(name, none, none, .bivariant, false);
+    try checker.inferred_variance.put(checker.gpa, first, .bivariant);
+    const buffer: types.ObjectMember = .{ .name = try checker.string_interner.intern("buffer"), .type = second, .is_optional = false, .is_readonly = true, .is_method = false };
+    const bodies = [_]TypeId{ try checker.interner.internObjectType(&.{}), try checker.interner.internObjectType(&.{buffer}) };
+    const merged = try checker.mergedProgramGenericDeclaration(.{
+        .name = try checker.string_interner.intern("Buf"),
+        .type = bodies[1],
+        .generic_declarations = &.{
+            .{ .parameters = &.{first}, .defaults = &.{none}, .body = bodies[0] },
+            .{ .parameters = &.{second}, .defaults = &.{none}, .body = bodies[1] },
+        },
+    });
+    try T.expectEqual(first, merged.params[0]);
+    try T.expectEqual(first, checker.interner.objectMember(merged.body, buffer.name).?);
+    try T.expectEqual(types.Variance.covariant, checker.typeParameterVariance(first));
 }

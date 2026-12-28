@@ -437,6 +437,15 @@ pub const Engine = struct {
         context: *anyopaque,
         resolve: *const fn (*anyopaque, TypeId) anyerror!?TypeId,
     } = null,
+    /// `this` in the members of a class or interface means the type that is
+    /// related, not the declaring type: `bind` returns `member` of `container`
+    /// with that `this` replaced by `receiver`, and `owns` tells whether any
+    /// member of `container` mentions it. Mirrors `getTypeWithThisArgument`.
+    receiver_binding: ?struct {
+        context: *anyopaque,
+        bind: *const fn (*anyopaque, member: TypeId, container: TypeId, receiver: TypeId) anyerror!TypeId,
+        owns: *const fn (*anyopaque, container: TypeId) anyerror!bool,
+    } = null,
     /// The union of an enum's member literal types for its nominal type.
     /// tsc's enum type is that union, so a `kind: MyEnum` discriminant
     /// splits into one combination per member.
@@ -1835,6 +1844,13 @@ pub const Engine = struct {
         if (sf.is_type_parameter and !tf.is_type_parameter) {
             if (self.typeParameterConstraint(source)) |constraint| {
                 if (constraint != source and constraint != target) {
+                    // `this` in the constraint's members is this parameter:
+                    // inside `class A { on(): this }`, `this.on` returns `this`.
+                    if (tf.is_object_type) if (self.receiver_binding) |hook| {
+                        const apparent = try self.resolveRelationSurface(constraint);
+                        if (self.isPlainObjectType(apparent) and try hook.owns(hook.context, apparent))
+                            return self.computeObjectAssignableAs(apparent, target, source);
+                    };
                     return self.isAssignableTo(constraint, target) catch false;
                 }
                 if (constraint == target) return true;
@@ -1843,6 +1859,12 @@ pub const Engine = struct {
 
         // Primitive-vs-primitive: only identity matches at this layer.
         return false;
+    }
+
+    fn isPlainObjectType(self: *Engine, t: TypeId) bool {
+        if (t >= self.pool().typeCount()) return false;
+        const flags = self.pool().flagsOf(t);
+        return flags.is_object_type and !flags.is_union and !flags.is_intersection and !flags.is_signature;
     }
 
     fn conditionalCheckTypesRelated(self: *Engine, source: TypeId, target: TypeId) anyerror!bool {
@@ -3625,6 +3647,14 @@ pub const Engine = struct {
         return true;
     }
 
+    /// A type whose members are compared, and what `this` means in them.
+    const Receiver = struct { container: TypeId, this_type: TypeId };
+
+    fn bindReceiver(self: *Engine, member: TypeId, receiver: Receiver) anyerror!TypeId {
+        const hook = self.receiver_binding orelse return member;
+        return hook.bind(hook.context, member, receiver.container, receiver.this_type);
+    }
+
     /// Structural object-type assignability per TypeScript's
     /// "duck typing" rule:
     ///
@@ -3635,6 +3665,12 @@ pub const Engine = struct {
     ///   "fresh"-type checks happen at the call-site, not here).
     ///   Method-vs-property mismatch is not yet enforced (Phase 6).
     fn computeObjectAssignable(self: *Engine, source: TypeId, target: TypeId) anyerror!bool {
+        return self.computeObjectAssignableAs(source, target, source);
+    }
+
+    /// `source_this` is what `this` means in the source members. It differs
+    /// from `source` when a type parameter relates through its constraint.
+    fn computeObjectAssignableAs(self: *Engine, source: TypeId, target: TypeId, source_this: TypeId) anyerror!bool {
         // Recursive relation checks may intern optional unions and grow the
         // type pool. Own both member lists before that can invalidate the
         // interner-backed slices used throughout this function.
@@ -3815,7 +3851,12 @@ pub const Engine = struct {
             return false;
         }
         for (target_members) |tm| {
-            switch (try self.matchSourceMemberToTargetFromMembers(source_members, tm)) {
+            switch (try self.matchSourceMemberToTargetFromMembers(
+                source_members,
+                .{ .container = source, .this_type = source_this },
+                tm,
+                .{ .container = target, .this_type = target },
+            )) {
                 .matched_ok => continue,
                 .matched_incompatible => return false,
                 .not_found => {},
@@ -3932,14 +3973,14 @@ pub const Engine = struct {
                 if (member_t >= self.interner.pool.typeCount()) continue;
                 const mf = self.pool().flagsOf(member_t);
                 if (mf.is_intersection) {
-                    if (try self.computeIntersectionObjectMemberAssignable(member_t, tm)) {
+                    if (try self.computeIntersectionObjectMemberAssignable(member_t, source, tm, target)) {
                         found = true;
                         break;
                     }
                     continue;
                 }
                 if (!mf.is_object_type) continue;
-                if (try self.someSourceMemberAssignableToTarget(member_t, tm)) {
+                if (try self.someSourceMemberAssignableToTarget(member_t, source, tm, target)) {
                     found = true;
                     break;
                 }
@@ -4175,7 +4216,9 @@ pub const Engine = struct {
     fn computeIntersectionObjectMemberAssignable(
         self: *Engine,
         source: TypeId,
+        source_this: TypeId,
         target_member: types.ObjectMember,
+        target: TypeId,
     ) anyerror!bool {
         const members = try self.gpa.dupe(TypeId, self.interner.intersectionMembers(source));
         defer self.gpa.free(members);
@@ -4184,11 +4227,11 @@ pub const Engine = struct {
             if (member_t >= self.interner.pool.typeCount()) continue;
             const mf = self.pool().flagsOf(member_t);
             if (mf.is_intersection) {
-                if (try self.computeIntersectionObjectMemberAssignable(member_t, target_member)) return true;
+                if (try self.computeIntersectionObjectMemberAssignable(member_t, source_this, target_member, target)) return true;
                 continue;
             }
             if (!mf.is_object_type) continue;
-            if (try self.someSourceMemberAssignableToTarget(member_t, target_member)) return true;
+            if (try self.someSourceMemberAssignableToTarget(member_t, source_this, target_member, target)) return true;
         }
         return false;
     }
@@ -4301,17 +4344,24 @@ pub const Engine = struct {
     fn someSourceMemberAssignableToTarget(
         self: *Engine,
         source: TypeId,
+        source_this: TypeId,
         target_member: types.ObjectMember,
+        target: TypeId,
     ) anyerror!bool {
         const source_members = try self.gpa.dupe(types.ObjectMember, self.interner.objectMembers(source));
         defer self.gpa.free(source_members);
-        return self.someSourceMemberAssignableToTargetFromMembers(source_members, target_member);
+        return (try self.matchSourceMemberToTargetFromMembers(
+            source_members,
+            .{ .container = source, .this_type = source_this },
+            target_member,
+            .{ .container = target, .this_type = target },
+        )) == .matched_ok;
     }
 
     /// Relate one declared member using the same optionality, provenance and
     /// target method variance as the complete object relation.
     pub fn isMemberAssignableTo(self: *Engine, source: types.ObjectMember, target: types.ObjectMember) anyerror!bool {
-        return self.someSourceMemberAssignableToTargetFromMembers(&.{source}, target);
+        return (try self.matchSourceMemberToTargetFromMembers(&.{source}, null, target, null)) == .matched_ok;
     }
 
     fn objectLengthIsReadonly(self: *const Engine, t: TypeId) bool {
@@ -4329,22 +4379,18 @@ pub const Engine = struct {
         not_found,
     };
 
-    fn someSourceMemberAssignableToTargetFromMembers(
-        self: *Engine,
-        source_members: []const types.ObjectMember,
-        target_member: types.ObjectMember,
-    ) anyerror!bool {
-        return (try self.matchSourceMemberToTargetFromMembers(source_members, target_member)) == .matched_ok;
-    }
-
     fn matchSourceMemberToTargetFromMembers(
         self: *Engine,
         source_members: []const types.ObjectMember,
-        target_member: types.ObjectMember,
+        source_receiver: ?Receiver,
+        declared_target: types.ObjectMember,
+        target_receiver: ?Receiver,
     ) anyerror!MemberMatchResult {
+        var target_member = declared_target;
         var effective_target: ?TypeId = null;
         var saw_name = false;
-        for (source_members) |sm| {
+        for (source_members) |declared_source| {
+            var sm = declared_source;
             if (sm.name != target_member.name) continue;
             saw_name = true;
             if (!memberOriginsCompatible(sm, target_member)) return .matched_incompatible;
@@ -4356,6 +4402,11 @@ pub const Engine = struct {
                 self.sound_violation = .readonly_to_mutable;
                 return .matched_incompatible;
             }
+            // An inherited method is the same declaration on both sides.
+            // Methods relate bivariantly, so `this` cannot tell them apart.
+            if (sm.type == declared_target.type and target_member.is_method) return .matched_ok;
+            if (target_receiver) |receiver| target_member.type = try self.bindReceiver(declared_target.type, receiver);
+            if (source_receiver) |receiver| sm.type = try self.bindReceiver(sm.type, receiver);
             if (sm.type == target_member.type) return .matched_ok;
             if (target_member.is_method and
                 self.interner.isSignature(sm.type) and
