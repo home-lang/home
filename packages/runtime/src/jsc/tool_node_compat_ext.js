@@ -15377,11 +15377,21 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (options && options.type !== undefined && options.type !== 'bytes') {
         throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'options.type' must be 'bytes'. Received '${options.type}'`, TypeError);
       }
-      if (nodeReadable.destroyed) {
-        throw nodeErr('ERR_INVALID_STATE', 'The readable stream has already been destroyed.');
-      }
       const isBytes = Boolean(options && options.type === 'bytes');
       const strategy = options && options.strategy ? options.strategy : undefined;
+      if (nodeReadable.errored) {
+        const initErr = nodeReadable.errored;
+        return new globalThis.ReadableStream({
+          type: isBytes ? 'bytes' : undefined,
+          start(controller) { controller.error(initErr); },
+        }, strategy);
+      }
+      if (nodeReadable.destroyed || nodeReadable.readableEnded) {
+        return new globalThis.ReadableStream({
+          type: isBytes ? 'bytes' : undefined,
+          start(controller) { controller.close(); },
+        }, strategy);
+      }
       return new globalThis.ReadableStream({
         type: isBytes ? 'bytes' : undefined,
         start(controller) {
@@ -15476,7 +15486,35 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             )) {
               out = Buffer.from(out);
             }
-            nodeWritable.write(out, (err) => err ? reject(err) : resolve());
+            let settled = false;
+            let drained = false;
+            const cleanup = () => {
+              if (typeof nodeWritable.removeListener === 'function') {
+                nodeWritable.removeListener('drain', onDrain);
+                nodeWritable.removeListener('error', onErr);
+              }
+            };
+            const finish = (err) => {
+              if (settled) return;
+              settled = true;
+              cleanup();
+              if (err) reject(err);
+              else resolve();
+            };
+            const onDrain = () => { drained = true; finish(); };
+            const onErr = (err) => finish(err);
+            if (typeof nodeWritable.once === 'function') {
+              nodeWritable.once('drain', onDrain);
+              nodeWritable.once('error', onErr);
+            }
+            let ok;
+            try {
+              ok = nodeWritable.write(out, (err) => { if (err) finish(err); });
+            } catch (err) {
+              finish(err);
+              return;
+            }
+            if (ok || drained) finish();
           });
         },
         close() {
