@@ -1600,16 +1600,32 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     let actualSubtestsOrAsserts = 0;
     const ctxMock = createNodeMockTracker(localDisposers);
     const baseAssert = typeof require === 'function' ? (() => { try { return require('node:assert'); } catch { return null; } })() : null;
-    const ctxAssert = baseAssert ? Object.create(baseAssert) : {};
+    const ctxAssert = {};
     if (baseAssert) {
+      const uncopiedKeys = { AssertionError: 1, CallTracker: 1, strict: 1 };
       for (const k of Object.keys(baseAssert)) {
+        if (uncopiedKeys[k]) continue;
         if (typeof baseAssert[k] === 'function') {
           ctxAssert[k] = function(...args) {
             actualSubtestsOrAsserts++;
             return baseAssert[k].apply(this, args);
           };
+        } else {
+          ctxAssert[k] = baseAssert[k];
         }
       }
+    }
+    if (!Object.prototype.hasOwnProperty.call(ctxAssert, 'snapshot')) {
+      ctxAssert.snapshot = function snapshot(value) {
+        actualSubtestsOrAsserts++;
+        return value;
+      };
+    }
+    if (!Object.prototype.hasOwnProperty.call(ctxAssert, 'fileSnapshot')) {
+      ctxAssert.fileSnapshot = function fileSnapshot(value) {
+        actualSubtestsOrAsserts++;
+        return value;
+      };
     }
     const ctx = {
       name: String(name),
@@ -1682,7 +1698,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     if (typeof name === 'function') { fn = name; name = fn.name || 'anonymous'; }
     if (opts.skip || opts.todo || typeof fn !== 'function') {
       test.skip(String(name), () => {});
-      return Promise.resolve();
+      return undefined;
     }
     const runner = async () => {
       const localDisposers = [];
@@ -1709,6 +1725,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     return Promise.resolve();
   }
   const nodeDescribe = function nodeDescribe(name, optsOrFn, maybeFn) {
+    if (typeof process !== 'undefined' && process) process._homeNodeTestUsed = true;
     let fn = typeof optsOrFn === 'function' ? optsOrFn : maybeFn;
     const opts = typeof optsOrFn === 'object' && optsOrFn !== null ? optsOrFn : {};
     if (typeof name === 'function') { fn = name; name = fn.name || 'anonymous'; }

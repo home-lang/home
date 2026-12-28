@@ -21850,8 +21850,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               out.push(c);
             }
             i = delim + 1;
+          } else if (delim === 0) {
+            i = 1;
           }
           let n = INITIAL_N, bias = INITIAL_BIAS, idx = 0;
+          let decodedNonBasic = false;
           while (i < input.length) {
             const oldIdx = idx;
             let w = 1;
@@ -21867,17 +21870,80 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             const nextLen = out.length + 1;
             bias = adapt(idx - oldIdx, nextLen, oldIdx === 0);
             n += Math.floor(idx / nextLen);
+            if (n > 0x10ffff) throw new RangeError('Invalid Punycode code point');
             idx %= nextLen;
             out.splice(idx++, 0, n);
+            decodedNonBasic = true;
           }
+          if (!decodedNonBasic) throw new RangeError('Empty Punycode input');
           return String.fromCodePoint(...out);
         };
-        const toASCII = (domain, _lenient) => {
+        const isVirama = (cp) => cp === 0x094d || cp === 0x09cd || cp === 0x0a4d || cp === 0x0acd ||
+          cp === 0x0b4d || cp === 0x0bcd || cp === 0x0c4d || cp === 0x0ccd || cp === 0x0d4d ||
+          cp === 0x0dca || cp === 0x0e3a || cp === 0x0f84 || cp === 0x1039 || cp === 0x103a ||
+          cp === 0x1714 || cp === 0x1734 || cp === 0x17d2 || cp === 0x1a60 || cp === 0x1b44 ||
+          cp === 0x1baa || cp === 0x1bab || cp === 0xa806 || cp === 0xa8c4 || cp === 0xa953 || cp === 0xa9c0;
+        const isTransparent = (cp) => (cp >= 0x0300 && cp <= 0x036f) || (cp >= 0x0610 && cp <= 0x061a) ||
+          (cp >= 0x064b && cp <= 0x065f) || cp === 0x0670 || (cp >= 0x06d6 && cp <= 0x06ed);
+        const isArabicJoining = (cp) => (cp >= 0x0620 && cp <= 0x064a) || (cp >= 0x066e && cp <= 0x06d5) ||
+          (cp >= 0x0710 && cp <= 0x072f) || (cp >= 0x0750 && cp <= 0x077f) || (cp >= 0x08a0 && cp <= 0x08ff);
+        const isRtlCp = (cp) => (cp >= 0x0590 && cp <= 0x05ff) || (cp >= 0x0600 && cp <= 0x06ff) ||
+          (cp >= 0x0700 && cp <= 0x07bf) || (cp >= 0x07c0 && cp <= 0x07ff) || (cp >= 0x08a0 && cp <= 0x08ff) ||
+          (cp >= 0xfb1d && cp <= 0xfdff) || (cp >= 0xfe70 && cp <= 0xfefe);
+        const isLtrCp = (cp) => (cp >= 0x41 && cp <= 0x5a) || (cp >= 0x61 && cp <= 0x7a) ||
+          (cp >= 0xc0 && cp <= 0x2af) || (cp >= 0x370 && cp <= 0x52f);
+        const validateIdnaLabel = (label) => {
+          const cps = Array.from(label, ch => ch.codePointAt(0));
+          let hasRtl = false, hasLtr = false;
+          for (let j = 0; j < cps.length; j++) {
+            const cp = cps[j];
+            if (cp === 0xfffd || cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f) || (cp >= 0xd800 && cp <= 0xdfff)) return false;
+            if (cp === 0x200d) {
+              if (j === 0 || !isVirama(cps[j - 1])) return false;
+            } else if (cp === 0x200c) {
+              if (j === 0) return false;
+              if (!isVirama(cps[j - 1])) {
+                let l = j - 1;
+                while (l >= 0 && isTransparent(cps[l])) l--;
+                let r = j + 1;
+                while (r < cps.length && isTransparent(cps[r])) r++;
+                if (l < 0 || r >= cps.length || !isArabicJoining(cps[l]) || !isArabicJoining(cps[r])) return false;
+              }
+            }
+            if (isRtlCp(cp)) hasRtl = true;
+            else if (isLtrCp(cp)) hasLtr = true;
+          }
+          if (hasRtl && hasLtr) return false;
+          return true;
+        };
+        const toASCII = (domain, lenient) => {
           if (typeof domain !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "domain" argument must be of type string.', TypeError);
           if (domain.length === 0) return '';
+          const failIdna = () => {
+            throw nodeErr('ERR_INVALID_ARG_VALUE', 'Cannot convert name to ASCII', TypeError);
+          };
           return domain.split(/[\.\u3002\uff0e\uff61]/).map((label) => {
-            if (/^[\x00-\x7f]*$/.test(label)) return label.toLowerCase();
-            return 'xn--' + punycodeEncode(label.toLowerCase());
+            if (label.length === 0) return '';
+            const lower = label.toLowerCase();
+            if (lower.startsWith('xn--')) {
+              try {
+                const decoded = punycodeDecode(lower.slice(4));
+                if (!validateIdnaLabel(decoded)) {
+                  if (!lenient) failIdna();
+                }
+                return lower;
+              } catch (e) {
+                if (e && e.code === 'ERR_INVALID_ARG_VALUE') throw e;
+                if (!lenient) failIdna();
+                return lower;
+              }
+            }
+            if (/^[\x00-\x7f]*$/.test(label)) return lower;
+            const norm = lower.normalize('NFC');
+            if (!validateIdnaLabel(norm)) {
+              if (!lenient) failIdna();
+            }
+            return 'xn--' + punycodeEncode(norm);
           }).join('.');
         };
         const toUnicode = (domain, _lenient) => {
@@ -21964,10 +22030,26 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             this._bomChecked = this._ignoreBOM;
           }
         }
+        const KNOWN_CONVERTERS = new Set([
+          'utf-8', 'utf8', 'utf-16', 'utf16', 'utf-16le', 'utf16le', 'utf-16be', 'utf16be',
+          'ucs-2', 'ucs2', 'utf-32', 'utf32', 'utf-32le', 'utf32le', 'utf-32be', 'utf32be',
+          'ascii', 'us-ascii', 'latin1', 'latin-1', 'binary', 'iso-8859-1', 'iso8859-1', 'iso88591',
+          'iso-8859-2', 'iso-8859-3', 'iso-8859-4', 'iso-8859-5', 'iso-8859-6', 'iso-8859-7',
+          'iso-8859-8', 'iso-8859-9', 'iso-8859-10', 'iso-8859-13', 'iso-8859-14', 'iso-8859-15', 'iso-8859-16',
+          'windows-1250', 'windows-1251', 'windows-1252', 'windows-1253', 'windows-1254',
+          'windows-1255', 'windows-1256', 'windows-1257', 'windows-1258',
+          'shift_jis', 'shift-jis', 'sjis', 'euc-jp', 'euc-kr', 'gbk', 'gb18030', 'gb2312',
+          'big5', 'koi8-r', 'koi8-u', 'ibm866', 'macintosh',
+        ]);
+        const hasConverter = (enc) => {
+          if (typeof enc !== 'string') return false;
+          return KNOWN_CONVERTERS.has(enc.trim().toLowerCase());
+        };
         return {
           getVersion() { return '76.1'; },
           getStringLength(str) { return String(str).length; },
           getUnicodeWidth,
+          hasConverter,
           toASCII,
           toUnicode,
           normalize(str, form = 'NFC') { return String(str).normalize(form); },
@@ -38606,17 +38688,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (lower === 'ucs2' || lower === 'ucs-2' || lower === 'utf16le' || lower === 'utf-16le') return 'utf16le';
       if (lower === 'latin1' || lower === 'binary') return 'latin1';
       if (lower === 'ascii') return 'ascii';
-      throw nodeErr('ERR_UNKNOWN_ENCODING', `Unknown encoding: ${enc}`, TypeError);
+      throw new Error('Unable to transcode Buffer [U_ILLEGAL_ARGUMENT_ERROR]');
     };
     builtins.buffer.transcode = function transcode(source, fromEnc, toEnc) {
       if (!(source instanceof Uint8Array)) {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "source" argument must be an instance of Buffer or Uint8Array.', TypeError);
+        const recv = source === null ? 'null' : source === undefined ? 'undefined' : `type ${typeof source} (${String(source)})`;
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "source" argument must be an instance of Buffer or Uint8Array. Received ${recv}`, TypeError);
       }
       const from = normalizeTranscodeEnc(fromEnc);
       const to = normalizeTranscodeEnc(toEnc);
       if (source.byteLength === 0) return Buffer.alloc(0);
       const srcBuf = Buffer.isBuffer(source) ? source : Buffer.from(source.buffer, source.byteOffset, source.byteLength);
-      const str = srcBuf.toString(from);
+      const safeSrc = (from === 'utf16le' && (srcBuf.length & 1) === 1) ? srcBuf.subarray(0, srcBuf.length - 1) : srcBuf;
+      const str = safeSrc.toString(from);
       if (to === 'ascii') {
         const out = Buffer.allocUnsafe(str.length);
         for (let i = 0; i < str.length; i++) {
