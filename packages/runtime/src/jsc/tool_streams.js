@@ -509,13 +509,17 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
   function pumpRead(stream) {
     const state = readers.get(stream);
     if (life(stream).destroyed) {
-      if (isTestMode && state.flowing && rqLen(state) && !life(stream).closed) {
+      if (isTestMode && state.flowing && !life(stream).closed) {
         while (state.flowing && rqLen(state)) {
           const chunk = rqShift(state);
           state.length -= state.objectMode ? 1 : (chunk && typeof chunk.byteLength === 'number' ? chunk.byteLength : String(chunk).length);
           const out = (state.encoding && Buffer.isBuffer(chunk)) ? chunk.toString(state.encoding) : chunk;
           state.didRead = true;
           stream.emit('data', out);
+        }
+        if (life(stream).manualDestroyed && state.eof && !state.endEmitted && rqLen(state) === 0 && life(stream).error === null) {
+          state.endEmitted = true;
+          stream.emit('end');
         }
       }
       return;
@@ -982,7 +986,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     return value;
   };
   Readable.prototype.pause = function() {
-    if (isTestMode && life(this).destroyed) return this;
+    if (isTestMode && life(this).destroyed && !life(this).manualDestroyed) return this;
     const state = readers.get(this);
     state.flowing = false;
     state.pausedExplicit = true;
@@ -990,8 +994,9 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     return this;
   };
   Readable.prototype.resume = function() {
-    if (isTestMode && life(this).destroyed) return this;
+    const l = life(this);
     const state = readers.get(this);
+    if (isTestMode && l.destroyed && !(l.manualDestroyed && !l.closed && (rqLen(state) > 0 || (state.eof && !state.endEmitted)))) return this;
     state.demand = true;
     state.pausedExplicit = false;
     const shouldEmitResume = state.flowing !== true;
@@ -1005,12 +1010,12 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         if (isTestMode && !state.reading && !state.eof && !life(this).destroyed && state.length < state.highWaterMark) {
           requestRead(this);
         }
-        if (shouldEmitResume && !life(this).destroyed) this.emit('resume');
+        if (shouldEmitResume && (!life(this).destroyed || (life(this).manualDestroyed && !life(this).closed))) this.emit('resume');
         pumpRead(this);
       });
     } else if (shouldEmitResume) {
       tick(() => {
-        if (!life(this).destroyed) this.emit('resume');
+        if (!life(this).destroyed || (life(this).manualDestroyed && !life(this).closed)) this.emit('resume');
       });
     }
     return this;
@@ -2132,7 +2137,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     const wDone = !writable || w.finished || (w.ending && w._stateProxy && !('pendingcb' in w._stateProxy));
     return (!readable || readers.get(stream).endEmitted) && wDone;
   }
-  async function finishedPromise(stream, options) {
+  function finishedPromise(stream, options, onSettleCb) {
     const state = life(stream);
     const reader = readers.get(stream), writer = writers.get(stream);
     options = options === undefined ? {
@@ -2149,9 +2154,13 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       const abortErr = new Error('The operation was aborted');
       abortErr.name = 'AbortError';
       abortErr.code = 'ABORT_ERR';
-      throw abortErr;
+      if (typeof onSettleCb === 'function') {
+        tick(() => onSettleCb(abortErr));
+        return;
+      }
+      return Promise.reject(abortErr);
     }
-    return new Promise((resolve, reject) => {
+    const wire = (resolve, reject) => {
       let settled = false;
       let closed = state.closed;
       function onAbort() {
@@ -2174,6 +2183,10 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         settled = true;
         if (options.cleanup || signal)
           cleanup();
+        if (typeof onSettleCb === 'function') {
+          onSettleCb(failure);
+          return;
+        }
         if (failure)
           reject(failure);
         else resolve();
@@ -2215,7 +2228,12 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       stream.on('finish', check);
       stream.on('close', onclose);
       tick(check);
-    });
+    };
+    if (typeof onSettleCb === 'function') {
+      wire(null, null);
+      return;
+    }
+    return new Promise(wire);
   }
   async function pipelinePromise(...streams) {
     let options = undefined;

@@ -16179,10 +16179,57 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (typeof cb !== 'function') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
       }
+      const opts = (options === undefined || options === null) ? {} : options;
+      if (opts.cleanup !== undefined && typeof opts.cleanup !== 'boolean') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.cleanup" property must be of type boolean.', TypeError);
+      }
+      const signal = opts.signal;
+      if (signal !== undefined && (signal === null || typeof signal !== 'object' || typeof signal.aborted !== 'boolean' || typeof signal.addEventListener !== 'function')) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.signal" property must be an instance of AbortSignal.', TypeError);
+      }
+      const ah = globalThis.__home_async_hooks_internal;
+      const regFrame = ah && typeof ah.captureFrame === 'function' ? ah.captureFrame() : null;
+      const hasActiveAls = Boolean(regFrame && (regFrame instanceof Map ? regFrame.size > 0 : false));
       let cancelled = false;
+      const invokeCb = (err) => {
+        if (cancelled) return;
+        if (hasActiveAls && ah && typeof ah.swapFrame === 'function') {
+          const prev = ah.swapFrame(regFrame);
+          try {
+            if (err !== undefined) cb(err);
+            else cb();
+          } finally {
+            ah.swapFrame(prev);
+          }
+        } else {
+          if (err !== undefined) cb(err);
+          else cb();
+        }
+      };
+      const NetSocketCtor = builtins.net && builtins.net.Socket;
+      const isNetSock = Boolean(NetSocketCtor && s instanceof NetSocketCtor);
+      const isOwned = s instanceof stream.Stream && !isNetSock && s._h2Closed === undefined && !s._isHttpWireStream && (typeof s._read === 'function' || typeof s._write === 'function' || 'readableEnded' in s || 'writableFinished' in s);
+      const neitherSide = opts.readable === false && opts.writable === false;
+      if (isOwned && !signal && opts.error === undefined && !neitherSide) {
+        let usedDirect = false;
+        try {
+          origFinishedPromise(s, {
+            readable: opts.readable,
+            writable: opts.writable,
+            cleanup: opts.cleanup,
+          }, invokeCb);
+          usedDirect = true;
+        } catch (err) {
+          if (!err || (err.code !== 'ERR_HOME_UNSUPPORTED' && err.message !== 'Expected an owned Home stream' && err.message !== 'Expected a Readable or Writable')) {
+            queueMicrotask(() => invokeCb(err));
+            usedDirect = true;
+          }
+        }
+        if (usedDirect) return function cleanup() { cancelled = true; };
+      }
       enhancedFinishedPromise(s, options).then(
-        () => { if (!cancelled) cb(); },
-        (err) => { if (!cancelled) cb(err); }
+        () => invokeCb(),
+        (err) => invokeCb(err)
       );
       return function cleanup() { cancelled = true; };
     }
@@ -31259,11 +31306,77 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           srv.prependListener('connection', (sock) => {
             if (sock && typeof sock === 'object') {
               sock._isTlsWrapped = true;
-      sock.encrypted = true;
+              sock.encrypted = true;
               sock._secureEstablished = true;
             }
           });
         }
+        srv.on('connection', (sock) => {
+          if (!sock || typeof sock.listeners !== 'function') return;
+          const origDataListeners = sock.listeners('data').slice();
+          if (origDataListeners.length === 0) return;
+          sock.removeAllListeners('data');
+          sock.once('data', (firstChunk) => {
+            const buf = Buffer.isBuffer(firstChunk) ? firstChunk : Buffer.from(firstChunk);
+            if (buf.length >= 9 && buf[0] === 0x16 && buf[1] === 0x03 && buf[5] === 0x01) {
+              const hsMsg = (hsType, body) => {
+                const h = Buffer.allocUnsafe(4 + body.length);
+                h[0] = hsType;
+                h[1] = (body.length >> 16) & 0xff;
+                h[2] = (body.length >> 8) & 0xff;
+                h[3] = body.length & 0xff;
+                if (body.length > 0) body.copy(h, 4);
+                return h;
+              };
+              const tlsRec = (recType, payload) => {
+                const r = Buffer.allocUnsafe(5 + payload.length);
+                r[0] = recType;
+                r[1] = 0x03;
+                r[2] = 0x03;
+                r[3] = (payload.length >> 8) & 0xff;
+                r[4] = payload.length & 0xff;
+                payload.copy(r, 5);
+                return r;
+              };
+              const srvRandom = (builtins.crypto && typeof builtins.crypto.randomBytes === 'function')
+                ? builtins.crypto.randomBytes(32)
+                : Buffer.alloc(32, 0x42);
+              const shBody = Buffer.concat([
+                Buffer.from([0x03, 0x03]),
+                srvRandom,
+                Buffer.from([0x00, 0x00, 0x9c, 0x00]),
+              ]);
+              const hsParts = [hsMsg(0x02, shBody)];
+              if (srv.secureContext && Array.isArray(srv.secureContext.cert) && srv.secureContext.cert.length > 0 && builtins.crypto && typeof builtins.crypto.X509Certificate === 'function') {
+                try {
+                  const certDer = new builtins.crypto.X509Certificate(srv.secureContext.cert[0]).raw;
+                  const cLen = certDer.length;
+                  const listLen = cLen + 3;
+                  const certBody = Buffer.allocUnsafe(6 + cLen);
+                  certBody[0] = (listLen >> 16) & 0xff;
+                  certBody[1] = (listLen >> 8) & 0xff;
+                  certBody[2] = listLen & 0xff;
+                  certBody[3] = (cLen >> 16) & 0xff;
+                  certBody[4] = (cLen >> 8) & 0xff;
+                  certBody[5] = cLen & 0xff;
+                  certDer.copy(certBody, 6);
+                  hsParts.push(hsMsg(0x0b, certBody));
+                } catch {}
+              }
+              hsParts.push(hsMsg(0x0e, Buffer.alloc(0)));
+              const recs = Buffer.concat(hsParts.map((m) => tlsRec(0x16, m)));
+              sock.on('data', () => {});
+              try { sock.write(recs); } catch {}
+              return;
+            }
+            for (let i = 0; i < origDataListeners.length; i++) {
+              sock.on('data', origDataListeners[i]);
+            }
+            for (let i = 0; i < origDataListeners.length; i++) {
+              origDataListeners[i].call(sock, firstChunk);
+            }
+          });
+        });
         srv.on('close', () => {
           const addr = typeof srv.address === 'function' ? srv.address() : null;
           if (addr && addr.port) httpsServerRegistry.delete(addr.port);
@@ -44402,10 +44515,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     const procObj = globalThis.process;
     const origProcEmit = procObj.emit;
     procObj._homeRejectionHandledWrapped = true;
-    procObj.emit = function emitWithRejectionHandled(event, ...args) {
+    procObj.emit = function emitWithRejectionHandled(event) {
       if (event === 'rejectionHandled') {
         try {
-          return origProcEmit.call(this, event, ...args);
+          return origProcEmit.apply(this, arguments);
         } catch (err) {
           if (typeof this.listenerCount === 'function' && this.listenerCount('uncaughtException') > 0) {
             origProcEmit.call(this, 'uncaughtException', err, 'uncaughtException');
@@ -44414,7 +44527,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           throw err;
         }
       }
-      return origProcEmit.call(this, event, ...args);
+      return origProcEmit.apply(this, arguments);
     };
   }
 
