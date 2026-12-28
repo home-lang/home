@@ -3083,27 +3083,31 @@
 
     function openRealFd(targetPath, flags, mode) {
       const p = String(targetPath);
-      const rawFlags = typeof flags === 'string' ? flags : 'r';
       const m = typeof mode === 'number' ? mode : 0o666;
       let res;
-      if (rawFlags === 'wx+' || rawFlags === 'xw+') {
-        const excl = fsFdOpen(p, 'wx', m);
-        if (!excl || excl.error) throw makeErrnoError((excl && excl.error) || 'EIO', 'open', p);
-        fdClose(excl.fd);
-        res = fsFdOpen(p, 'r+', m);
-      } else if (rawFlags === 'ax' || rawFlags === 'xa' || rawFlags === 'ax+' || rawFlags === 'xa+') {
-        const excl = fsFdOpen(p, 'wx', m);
-        if (!excl || excl.error) throw makeErrnoError((excl && excl.error) || 'EIO', 'open', p);
-        fdClose(excl.fd);
-        res = fsFdOpen(p, rawFlags.includes('+') ? 'a+' : 'a', m);
+      if (typeof flags === 'number' && Number.isFinite(flags) && flags >= 0) {
+        res = fsFdOpen(p, Math.trunc(flags), m);
       } else {
-        let f = rawFlags;
-        if (f === 'xw') f = 'wx';
-        else if (f === 'sr') f = 'r';
-        else if (f === 'sr+') f = 'r+';
-        else if (f === 'as' || f === 'sa') f = 'a';
-        else if (f === 'as+' || f === 'sa+') f = 'a+';
-        res = fsFdOpen(p, f, m);
+        const rawFlags = typeof flags === 'string' ? flags : 'r';
+        if (rawFlags === 'wx+' || rawFlags === 'xw+') {
+          const excl = fsFdOpen(p, 'wx', m);
+          if (!excl || excl.error) throw makeErrnoError((excl && excl.error) || 'EIO', 'open', p);
+          fdClose(excl.fd);
+          res = fsFdOpen(p, 'r+', m);
+        } else if (rawFlags === 'ax' || rawFlags === 'xa' || rawFlags === 'ax+' || rawFlags === 'xa+') {
+          const excl = fsFdOpen(p, 'wx', m);
+          if (!excl || excl.error) throw makeErrnoError((excl && excl.error) || 'EIO', 'open', p);
+          fdClose(excl.fd);
+          res = fsFdOpen(p, rawFlags.includes('+') ? 'a+' : 'a', m);
+        } else {
+          let f = rawFlags;
+          if (f === 'xw') f = 'wx';
+          else if (f === 'sr') f = 'r';
+          else if (f === 'sr+') f = 'r+';
+          else if (f === 'as' || f === 'sa') f = 'a';
+          else if (f === 'as+' || f === 'sa+') f = 'a+';
+          res = fsFdOpen(p, f, m);
+        }
       }
       if (!res || res.error) throw makeErrnoError((res && res.error) || 'EIO', 'open', p);
       realFds.add(res.fd);

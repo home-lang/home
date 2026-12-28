@@ -3145,38 +3145,47 @@ fn fsFdOpenNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize
     const allocator = std.heap.smp_allocator;
     const path_z = valueToUtf8Z(allocator, cx, argv[0]) orelse return api.JSValueMakeNull(cx);
     defer allocator.free(path_z);
-    const mode_str = valueToUtf8(allocator, cx, argv[1]) orelse return api.JSValueMakeNull(cx);
-    defer allocator.free(mode_str);
     const perm: c_uint = @intFromFloat(@max(0, api.JSValueToNumber(cx, argv[2], null)));
 
     var flags: c.O = .{ .CLOEXEC = true };
-    if (std.mem.eql(u8, mode_str, "r") or std.mem.eql(u8, mode_str, "rs")) {
-        flags.ACCMODE = .RDONLY;
-    } else if (std.mem.eql(u8, mode_str, "r+") or std.mem.eql(u8, mode_str, "rs+")) {
-        flags.ACCMODE = .RDWR;
-    } else if (std.mem.eql(u8, mode_str, "w")) {
-        flags.ACCMODE = .WRONLY;
-        flags.CREAT = true;
-        flags.TRUNC = true;
-    } else if (std.mem.eql(u8, mode_str, "wx")) {
-        flags.ACCMODE = .WRONLY;
-        flags.CREAT = true;
-        flags.EXCL = true;
-        flags.TRUNC = true;
-    } else if (std.mem.eql(u8, mode_str, "w+")) {
-        flags.ACCMODE = .RDWR;
-        flags.CREAT = true;
-        flags.TRUNC = true;
-    } else if (std.mem.eql(u8, mode_str, "a")) {
-        flags.ACCMODE = .WRONLY;
-        flags.CREAT = true;
-        flags.APPEND = true;
-    } else if (std.mem.eql(u8, mode_str, "a+")) {
-        flags.ACCMODE = .RDWR;
-        flags.CREAT = true;
-        flags.APPEND = true;
+    if (api.JSValueIsNumber(cx, argv[1])) {
+        const num = api.JSValueToNumber(cx, argv[1], null);
+        if (std.math.isFinite(num) and num >= 0 and num <= @as(f64, @floatFromInt(std.math.maxInt(u32)))) {
+            const raw_u32: u32 = @intFromFloat(@trunc(num));
+            flags = @bitCast(raw_u32);
+            flags.CLOEXEC = true;
+        }
     } else {
-        flags.ACCMODE = .RDONLY;
+        const mode_str = valueToUtf8(allocator, cx, argv[1]) orelse return api.JSValueMakeNull(cx);
+        defer allocator.free(mode_str);
+        if (std.mem.eql(u8, mode_str, "r") or std.mem.eql(u8, mode_str, "rs")) {
+            flags.ACCMODE = .RDONLY;
+        } else if (std.mem.eql(u8, mode_str, "r+") or std.mem.eql(u8, mode_str, "rs+")) {
+            flags.ACCMODE = .RDWR;
+        } else if (std.mem.eql(u8, mode_str, "w")) {
+            flags.ACCMODE = .WRONLY;
+            flags.CREAT = true;
+            flags.TRUNC = true;
+        } else if (std.mem.eql(u8, mode_str, "wx")) {
+            flags.ACCMODE = .WRONLY;
+            flags.CREAT = true;
+            flags.EXCL = true;
+            flags.TRUNC = true;
+        } else if (std.mem.eql(u8, mode_str, "w+")) {
+            flags.ACCMODE = .RDWR;
+            flags.CREAT = true;
+            flags.TRUNC = true;
+        } else if (std.mem.eql(u8, mode_str, "a")) {
+            flags.ACCMODE = .WRONLY;
+            flags.CREAT = true;
+            flags.APPEND = true;
+        } else if (std.mem.eql(u8, mode_str, "a+")) {
+            flags.ACCMODE = .RDWR;
+            flags.CREAT = true;
+            flags.APPEND = true;
+        } else {
+            flags.ACCMODE = .RDONLY;
+        }
     }
 
     const obj = api.JSObjectMake(cx, null, null) orelse return api.JSValueMakeNull(cx);

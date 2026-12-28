@@ -30414,7 +30414,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             trusted = certTrustedByCas(selectedPeerCerts, defaultCACerts);
           } else {
             trusted = (extraCACertsFrozen.length > 0 && certTrustedByCas(selectedPeerCerts, extraCACertsFrozen))
-              || certTrustedByCas(selectedPeerCerts, rootCertsFrozen);
+              || certTrustedByCas(selectedPeerCerts, getRootCertsFrozen());
           }
         }
         if (!trusted) {
@@ -31272,18 +31272,26 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       ];
       const seen = new Set();
       const certs = [];
+      const BEGIN_MARK = '-----BEGIN CERTIFICATE-----';
+      const END_MARK = '-----END CERTIFICATE-----';
       if (fsM && typeof fsM.readFileSync === 'function') {
         for (const p of candidates) {
           try {
             const raw = String(fsM.readFileSync(p, 'utf8'));
-            const re = /-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g;
-            let m;
-            while ((m = re.exec(raw)) !== null) {
-              const norm = m[0].replace(/\r\n/g, '\n').trim();
+            let pos = 0;
+            while (true) {
+              const s = raw.indexOf(BEGIN_MARK, pos);
+              if (s === -1) break;
+              const e = raw.indexOf(END_MARK, s + BEGIN_MARK.length);
+              if (e === -1) break;
+              const endPos = e + END_MARK.length;
+              const chunk = raw.slice(s, endPos);
+              const norm = chunk.indexOf('\r') !== -1 ? chunk.replace(/\r\n/g, '\n').trim() : chunk.trim();
               if (!seen.has(norm)) {
                 seen.add(norm);
                 certs.push(norm);
               }
+              pos = endPos;
             }
             if (certs.length > 0) break;
           } catch {}
@@ -31291,11 +31299,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       return Object.freeze(certs);
     };
-    const rootCertsFrozen = loadSystemRootCerts();
+    let rootCertsFrozenCache = null;
+    function getRootCertsFrozen() {
+      if (rootCertsFrozenCache === null) rootCertsFrozenCache = loadSystemRootCerts();
+      return rootCertsFrozenCache;
+    }
     let defaultCACerts = null;
     let extraCACertsLoaded = false;
     let extraCACertsFrozen = Object.freeze([]);
-    let defaultWithExtraFrozen = rootCertsFrozen;
+    let defaultWithExtraFrozen = null;
     function ensureExtraCACertsLoaded() {
       if (extraCACertsLoaded) return;
       extraCACertsLoaded = true;
@@ -31320,7 +31332,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         extraCACertsFrozen = Object.freeze(extraList);
         if (extraList.length > 0) {
-          defaultWithExtraFrozen = Object.freeze(rootCertsFrozen.concat(extraList));
+          defaultWithExtraFrozen = Object.freeze(getRootCertsFrozen().concat(extraList));
         }
       } catch (err) {
         const isNotFound = Boolean(err && err.code === 'ENOENT');
@@ -31342,10 +31354,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (type !== 'default' && type !== 'system' && type !== 'bundled' && type !== 'extra') {
         throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'type' must be 'default', 'system', 'bundled', or 'extra'. Received '${type}'`, TypeError);
       }
-      if (type === 'bundled' || type === 'system') return rootCertsFrozen;
+      if (type === 'bundled' || type === 'system') return getRootCertsFrozen();
       ensureExtraCACertsLoaded();
       if (type === 'extra') return extraCACertsFrozen;
-      return defaultCACerts !== null ? defaultCACerts : defaultWithExtraFrozen;
+      if (defaultCACerts !== null) return defaultCACerts;
+      return defaultWithExtraFrozen !== null ? defaultWithExtraFrozen : getRootCertsFrozen();
     }
     function setDefaultCACertificates(certs) {
       if (!Array.isArray(certs)) {
@@ -31409,10 +31422,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       configurable: true,
     });
     Object.defineProperty(tlsMod, 'rootCertificates', {
-      value: rootCertsFrozen,
-      writable: false,
+      configurable: true,
       enumerable: true,
-      configurable: false,
+      get() {
+        const val = getRootCertsFrozen();
+        Object.defineProperty(tlsMod, 'rootCertificates', {
+          value: val,
+          writable: false,
+          enumerable: true,
+          configurable: false,
+        });
+        return val;
+      },
     });
     function translatePeerCertificate(c) {
       if (!c) return null;
