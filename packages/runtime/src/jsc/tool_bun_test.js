@@ -18,6 +18,15 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
   let currentSuite = rootSuite;
   const suiteNameStack = [];
   let hasOnly = false;
+  let defaultTimeoutOverride = undefined;
+
+  function resolveDeclaredTimeout(timeoutArg) {
+    if (typeof timeoutArg === 'number' && Number.isFinite(timeoutArg) && timeoutArg >= 0) return timeoutArg;
+    if (timeoutArg && typeof timeoutArg === 'object' && typeof timeoutArg.timeout === 'number' && Number.isFinite(timeoutArg.timeout) && timeoutArg.timeout >= 0) {
+      return timeoutArg.timeout;
+    }
+    return defaultTimeoutOverride;
+  }
 
   function addTest(name, fn, opts) {
     const entry = {
@@ -27,6 +36,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
       todo: Boolean(opts && opts.todo),
       only: Boolean(opts && opts.only),
       failing: Boolean(opts && opts.failing),
+      timeout: (opts && opts.timeout !== undefined) ? opts.timeout : defaultTimeoutOverride,
     };
     if (entry.only) hasOnly = true;
     currentSuite.tests.push(entry);
@@ -67,19 +77,25 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     function fn(name, body, _timeout) {
       if (typeof body === 'object' && body !== null && typeof _timeout === 'function') {
         const o = body;
-        addTest(name, _timeout, { ...(defaults || {}), skip: Boolean(o.skip), todo: Boolean(o.todo), only: Boolean(o.only) });
+        addTest(name, _timeout, {
+          ...(defaults || {}),
+          skip: Boolean(o.skip),
+          todo: Boolean(o.todo),
+          only: Boolean(o.only),
+          timeout: resolveDeclaredTimeout(o),
+        });
         return;
       }
       if (typeof body !== 'function' && !(defaults && defaults.todo)) {
         addTest(name, null, { ...(defaults || {}), todo: true });
         return;
       }
-      addTest(name, body, defaults || {});
+      addTest(name, body, { ...(defaults || {}), timeout: resolveDeclaredTimeout(_timeout) });
     }
-    const skipFn = function(name, body) { addTest(name, body, { ...(defaults || {}), skip: true }); };
-    const onlyFn = function(name, body) { addTest(name, body, { ...(defaults || {}), only: true }); };
+    const skipFn = function(name, body, _timeout) { addTest(name, body, { ...(defaults || {}), skip: true, timeout: resolveDeclaredTimeout(_timeout) }); };
+    const onlyFn = function(name, body, _timeout) { addTest(name, body, { ...(defaults || {}), only: true, timeout: resolveDeclaredTimeout(_timeout) }); };
     const todoFn = function(name, body) { addTest(name, body, { ...(defaults || {}), todo: true }); };
-    const failingFn = function(name, body) { addTest(name, body, { ...(defaults || {}), failing: true }); };
+    const failingFn = function(name, body, _timeout) { addTest(name, body, { ...(defaults || {}), failing: true, timeout: resolveDeclaredTimeout(_timeout) }); };
     skipFn.each = makeEach(skipFn);
     onlyFn.each = makeEach(onlyFn);
     todoFn.each = makeEach(todoFn);
@@ -102,7 +118,13 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
   const it = test;
   const xtest = test.skip;
   const xit = test.skip;
-  function setDefaultTimeout(_ms) {}
+  function setDefaultTimeout(ms) {
+    if (typeof ms === 'number' && Number.isFinite(ms) && ms > 0) {
+      defaultTimeoutOverride = ms;
+    } else {
+      defaultTimeoutOverride = undefined;
+    }
+  }
 
   function makeDescribe(defaults) {
     function desc(name, body) {
@@ -1005,19 +1027,20 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
       return s.only || s.tests.some(t => t.only) || s.suites.some(suiteHasOnly);
     }
 
-    function invokeWithTimeout(fn) {
+    function invokeWithTimeout(fn, perTestTimeout) {
       const res = invokeHookOrTest(fn);
       if (!(res && typeof res.then === 'function')) return res;
-      if (timeoutMs <= 0) return res;
+      const effectiveMs = perTestTimeout !== undefined ? perTestTimeout : timeoutMs;
+      if (effectiveMs <= 0) return res;
       let timer;
       return Promise.race([
         res,
         new Promise((_, reject) => {
           timer = setTimeout(() => {
-            const err = new Error(`Test timed out after ${timeoutMs}ms`);
+            const err = new Error(`Test timed out after ${effectiveMs}ms`);
             err.code = 'ERR_TEST_TIMEOUT';
             reject(err);
-          }, timeoutMs);
+          }, effectiveMs);
         }),
       ]).finally(() => {
         if (timer !== undefined) clearTimeout(timer);
@@ -1069,7 +1092,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
               pendingExpectations = [];
               currentTestSnapBase = fullSnapPrefix ? `${fullSnapPrefix} ${t.name}` : t.name;
               try {
-                if (typeof t.fn === 'function') await invokeWithTimeout(t.fn);
+                if (typeof t.fn === 'function') await invokeWithTimeout(t.fn, t.timeout);
                 if (pendingExpectations.length > 0) {
                   const pending = pendingExpectations.splice(0);
                   await Promise.all(pending);

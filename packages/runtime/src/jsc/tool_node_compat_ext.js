@@ -12869,6 +12869,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           this._terminated = false;
           this._channels = new Set();
           this._workerSelf = null;
+          this._pendingMessages = [];
           const rawUrl = scriptURL instanceof URL ? scriptURL.href : String(scriptURL);
 
           const runWorkerCode = (sourceCode) => {
@@ -12928,6 +12929,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                 workerSelf.addEventListener,
                 workerSelf.removeEventListener,
               );
+              const queued = workerInstance._pendingMessages.splice(0);
+              for (let i = 0; i < queued.length; i++) {
+                workerInstance._deliverToWorker(queued[i].data, queued[i].ports);
+              }
             } catch (err) {
               const ev = typeof globalThis.ErrorEvent === 'function'
                 ? new globalThis.ErrorEvent('error', { message: err && err.message ? err.message : String(err), error: err })
@@ -12973,13 +12978,47 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             }
           }
         }
-        postMessage(data) {
-          if (this._terminated) return;
+        _deliverToWorker(data, ports) {
           queueMicrotask(() => {
             if (this._terminated || !this._workerSelf) return;
-            const ev = new globalThis.MessageEvent('message', { data });
+            const ev = new globalThis.MessageEvent('message', { data, ports: Array.isArray(ports) ? ports : [] });
             if (typeof this._workerSelf.onmessage === 'function') this._workerSelf.onmessage(ev);
           });
+        }
+        postMessage(data, transfer) {
+          if (this._terminated) return;
+          const transferList = Array.isArray(transfer)
+            ? transfer
+            : (transfer && typeof transfer === 'object' && Array.isArray(transfer.transfer) ? transfer.transfer : null);
+          const transferredPorts = [];
+          const nonPortTransfers = [];
+          if (transferList) {
+            for (let i = 0; i < transferList.length; i++) {
+              const item = transferList[i];
+              if (typeof globalThis.MessagePort === 'function' && item instanceof globalThis.MessagePort) {
+                transferredPorts.push(item);
+              } else {
+                nonPortTransfers.push(item);
+              }
+            }
+          }
+          let cloned;
+          if (typeof globalThis.structuredClone === 'function') {
+            try {
+              cloned = nonPortTransfers.length > 0
+                ? globalThis.structuredClone(data, { transfer: nonPortTransfers })
+                : globalThis.structuredClone(data);
+            } catch {
+              cloned = data;
+            }
+          } else {
+            cloned = data;
+          }
+          if (!this._workerSelf) {
+            this._pendingMessages.push({ data: cloned, ports: transferredPorts });
+            return;
+          }
+          this._deliverToWorker(cloned, transferredPorts);
         }
         terminate() {
           if (this._terminated) return;
@@ -34278,6 +34317,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.rawTrailers = [];
         this._dataBuf = [];
         this._streamEnded = false;
+        this._endEmitted = false;
         this._flowing = false;
         this._paused = false;
         this.on('newListener', (ev) => {
@@ -34320,6 +34360,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           this.emit('close');
         });
         const onStreamError = (e) => {
+          if (e && e.code === 'ERR_HTTP2_STREAM_ERROR') return;
           if (stream.listenerCount('error') === 1 && this.listenerCount('error') > 0) {
             this.emit('error', e);
           }
@@ -34329,7 +34370,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       get socket() { return this._socketProxy; }
       get connection() { return this.socket; }
       get readable() { return !this.complete && !this.aborted && !this.destroyed; }
-      get readableEnded() { return this.complete; }
+      get readableEnded() { return Boolean(this._endEmitted); }
       get method() { return this._method; }
       set method(val) {
         if (typeof val !== 'string') {
@@ -34346,6 +34387,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         if (this._streamEnded && !this.complete && this._flowing) {
           this.complete = true;
+          this._endEmitted = true;
           this.emit('end');
         }
       }

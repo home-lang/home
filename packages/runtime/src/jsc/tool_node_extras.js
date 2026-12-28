@@ -8732,13 +8732,14 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (!s) throw new TypeError('Invalid MessagePort receiver');
       return s;
     }
-    function deliverMessage(port, s, data) {
+    function deliverMessage(port, s, data, ports) {
       if (s.closed) return;
+      const portList = Array.isArray(ports) ? ports : [];
       queueMicrotask(() => {
         if (s.closed) return;
         const ev = typeof globalThis.MessageEvent === 'function'
-          ? new globalThis.MessageEvent('message', { data })
-          : Object.assign(new Event('message'), { data });
+          ? new globalThis.MessageEvent('message', { data, ports: portList })
+          : Object.assign(new Event('message'), { data, ports: Object.freeze(portList.slice()) });
         port.dispatchEvent(ev);
         if (typeof s.onmessage === 'function') s.onmessage(ev);
       });
@@ -8768,16 +8769,39 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         if (s.started) return;
         s.started = true;
         const pending = s.queue.splice(0);
-        for (const data of pending) deliverMessage(this, s, data);
+        for (const item of pending) deliverMessage(this, s, item.data, item.ports);
       }
-      postMessage(data) {
+      postMessage(data, transfer) {
         const s = getMpState(this);
         if (s.closed || !s.peer) return;
         const peerState = mpState.get(s.peer);
         if (!peerState || peerState.closed) return;
-        const cloned = typeof globalThis.structuredClone === 'function' ? globalThis.structuredClone(data) : data;
-        if (peerState.started) deliverMessage(s.peer, peerState, cloned);
-        else peerState.queue.push(cloned);
+        const transferList = Array.isArray(transfer)
+          ? transfer
+          : (transfer && typeof transfer === 'object' && Array.isArray(transfer.transfer) ? transfer.transfer : null);
+        const transferredPorts = [];
+        const nonPortTransfers = [];
+        if (transferList) {
+          for (let i = 0; i < transferList.length; i++) {
+            const item = transferList[i];
+            if (item instanceof MessagePort) transferredPorts.push(item);
+            else nonPortTransfers.push(item);
+          }
+        }
+        let cloned;
+        if (typeof globalThis.structuredClone === 'function') {
+          try {
+            cloned = nonPortTransfers.length > 0
+              ? globalThis.structuredClone(data, { transfer: nonPortTransfers })
+              : globalThis.structuredClone(data);
+          } catch {
+            cloned = data;
+          }
+        } else {
+          cloned = data;
+        }
+        if (peerState.started) deliverMessage(s.peer, peerState, cloned, transferredPorts);
+        else peerState.queue.push({ data: cloned, ports: transferredPorts });
       }
       close() {
         const s = getMpState(this);

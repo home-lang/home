@@ -53,9 +53,10 @@ try {
     `,
     ['--timeout', '20'],
   )
-  assert.match(late.stderr, /1 pass/, late.stderr)
-  assert.match(late.stderr, /1 fail/, late.stderr)
-  assert.match(late.stderr, /timed out after 20ms/, late.stderr)
+  const lateOut = late.stdout + late.stderr
+  assert.match(lateOut, /1 pass/, lateOut)
+  assert.match(lateOut, /1 fail/, lateOut)
+  assert.match(lateOut, /timed out after 20ms/, lateOut)
 
   // A top-level call precedes collection, so it DOES apply.
   const early = run(
@@ -72,8 +73,9 @@ try {
     `,
     ['--timeout', '20'],
   )
-  assert.equal(early.status, 0, early.stderr)
-  assert.match(early.stderr, /1 pass/, early.stderr)
+  const earlyOut = early.stdout + early.stderr
+  assert.equal(early.status, 0, earlyOut)
+  assert.match(earlyOut, /1 pass/, earlyOut)
 } finally {
   rmSync(root, { force: true, recursive: true })
 }
