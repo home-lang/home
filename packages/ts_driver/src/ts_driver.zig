@@ -3581,69 +3581,17 @@ fn diagnosticChainsAreIdentical(a: []const DiagnosticChainEntry, b: []const Diag
     return true;
 }
 
+/// Order diagnostics like TypeScript's `compareDiagnostics`: by position, then
+/// span length, then code. Parser recovery keeps a few pairs in another order;
+/// those are applied afterwards, since as part of the comparison they would
+/// contradict the code order and leave the sort without a defined result.
 fn sortDiagnosticsBySourceOrder(diags: []Diagnostic) void {
     const lessThan = struct {
         fn lt(_: void, a: Diagnostic, b: Diagnostic) bool {
             if (a.pos != b.pos) return a.pos < b.pos;
-            // A template token recovered as a missing parameter produces
-            // TS7006 before the grammar TS1003 in tsgo, even though both
-            // diagnostics share the same zero-width start. Preserve that
-            // parameter-recovery order instead of applying the numeric-code
-            // tie-break below.
-            if ((a.code == 7006 and b.code == 1003) or
-                (a.code == 1003 and b.code == 7006))
-            {
-                return a.code == 7006;
-            }
-            // A missing first comma operand creates both the binder-style
-            // TS2695 and parser TS1109 at the same zero-width position.
-            // tsgo emits the comma-operand diagnostic first.
-            if ((a.code == 2695 and b.code == 1109) or
-                (a.code == 1109 and b.code == 2695))
-            {
-                return a.code == 2695;
-            }
-            // Reserved array-binding recovery parses the comma tail as a
-            // malformed parenthesized expression. tsgo retains TS2695 before
-            // its same-position TS1005 "'(' expected" diagnostic. Other
-            // TS1005/TS2695 pairs, such as a missing comma after `new`, keep
-            // their normal code order.
-            if ((a.code == 2695 and b.code == 1005 and std.mem.eql(u8, b.message, "'(' expected.")) or
-                (a.code == 1005 and b.code == 2695 and std.mem.eql(u8, a.message, "'(' expected.")))
-            {
-                return a.code == 2695;
-            }
-            // A malformed Closure-style JSDoc typedef binds the missing
-            // declaration before parser recovery reports the closing brace.
-            if ((a.code == 2300 and b.code == 1005) or
-                (a.code == 1005 and b.code == 2300))
-            {
-                return a.code == 2300;
-            }
-            // Duplicate variable/function declarations carry both the
-            // binder's TS2300 and the checker's TS2393 at the function name.
-            // tsgo preserves binder order before considering span length.
-            if ((a.code == 2300 and b.code == 2393) or
-                (a.code == 2393 and b.code == 2300))
-            {
-                return a.code == 2300;
-            }
-            // A malformed JSDoc heritage tag is first checked against the
-            // class heritage clause, then recovered as a missing type name.
-            // Both diagnostics share the same zero-width start in tsgo.
-            if ((a.code == 8023 and b.code == 1003) or
-                (a.code == 1003 and b.code == 8023))
-            {
-                return a.code == 8023;
-            }
-            // TypeScript's `compareDiagnostics` orders same-start
-            // diagnostics by span length before falling back to the
-            // diagnostic code. This matters when an identifier-level
-            // diagnostic (e.g. TS2454) shares the binary expression's
-            // start with a wider operator diagnostic (TS2365/TS2367).
-            if (a.span_len != 0 and b.span_len != 0 and a.span_len != b.span_len) {
-                return a.span_len < b.span_len;
-            }
+            // An identifier-level diagnostic (e.g. TS2454) shares the binary
+            // expression's start with a wider operator diagnostic (TS2365).
+            if (a.span_len != b.span_len) return a.span_len < b.span_len;
             if (a.code != b.code) return a.code < b.code;
             // Equal-span diagnostics must not inherit the order in which
             // contextual and declared return relations happened to run.
@@ -3651,6 +3599,39 @@ fn sortDiagnosticsBySourceOrder(diags: []Diagnostic) void {
         }
     }.lt;
     std.mem.sort(Diagnostic, diags, {}, lessThan);
+
+    var start: usize = 0;
+    for (diags, 0..) |diagnostic, i| {
+        if (diagnostic.pos != diags[start].pos) start = i;
+        for (diags[start..i], start..) |earlier, j| {
+            if (!reportedBeforeRecovery(diagnostic, earlier)) continue;
+            std.mem.copyBackwards(Diagnostic, diags[j + 1 .. i + 1], diags[j..i]);
+            diags[j] = diagnostic;
+            break;
+        }
+    }
+}
+
+/// Whether tsgo reports `first` ahead of `second` at the same position
+/// whatever their spans and codes are. No code is on both sides, so the pairs
+/// cannot contradict each other.
+fn reportedBeforeRecovery(first: Diagnostic, second: Diagnostic) bool {
+    return switch (first.code) {
+        // A malformed Closure-style JSDoc typedef binds the missing
+        // declaration before parser recovery reports the closing brace, and
+        // the binder reports duplicates before the checker's TS2393.
+        2300 => second.code == 1005 or second.code == 2393,
+        // A missing first comma operand creates both TS2695 and TS1109.
+        // Reserved array-binding recovery parses the comma tail as a malformed
+        // parenthesized expression. Other TS1005/TS2695 pairs, such as a
+        // missing comma after `new`, keep their normal code order.
+        2695 => second.code == 1109 or
+            (second.code == 1005 and std.mem.eql(u8, second.message, "'(' expected.")),
+        // A template token recovered as a missing parameter, and a malformed
+        // JSDoc heritage tag recovered as a missing type name.
+        7006, 8023 => second.code == 1003,
+        else => false,
+    };
 }
 
 fn explicitLegacyDecoratorsOption(source: []const u8, options: CompileOptions) ?bool {
@@ -5834,6 +5815,27 @@ test "driver: reserved binding comma recovery keeps semantic diagnostic first" {
 
     try T.expectEqual(@as(u32, 2695), diags[0].code);
     try T.expectEqual(@as(u32, 1005), diags[1].code);
+}
+
+test "driver: same-position diagnostics sort the same from any starting order" {
+    const row = struct {
+        fn make(code: u32, span_len: u32) Diagnostic {
+            return .{ .phase = .bind, .pos = 10, .line = 0, .span_len = span_len, .code = code, .message = "" };
+        }
+    }.make;
+    // Compared pair by pair, each of these sets used to form a circle.
+    const sets = [_][3]Diagnostic{
+        .{ row(2695, 0), row(1109, 0), row(2304, 0) },
+        .{ row(2339, 3), row(2454, 2), row(2365, 0) },
+        .{ row(2300, 12), row(2393, 2), row(2322, 4) },
+    };
+    const expected = [_][3]u32{ .{ 2695, 1109, 2304 }, .{ 2365, 2454, 2339 }, .{ 2300, 2393, 2322 } };
+    const orders = [_][3]usize{ .{ 0, 1, 2 }, .{ 0, 2, 1 }, .{ 1, 0, 2 }, .{ 1, 2, 0 }, .{ 2, 0, 1 }, .{ 2, 1, 0 } };
+    for (sets, expected) |set, codes| for (orders) |order| {
+        var diags = [_]Diagnostic{ set[order[0]], set[order[1]], set[order[2]] };
+        sortDiagnosticsBySourceOrder(diags[0..]);
+        for (diags, codes) |diagnostic, code| try T.expectEqual(code, diagnostic.code);
+    };
 }
 
 test "driver: duplicate identifiers sort before duplicate implementations" {
