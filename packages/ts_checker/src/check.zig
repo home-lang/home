@@ -48405,8 +48405,11 @@ pub const Checker = struct {
                     (op.value != hir_mod.none_node_id and
                         (self.hir.kindOf(op.value) == .fn_decl or self.hir.kindOf(op.value) == .fn_expr or self.hir.kindOf(op.value) == .arrow_fn) and
                         self.memberSourceLooksMethod(m));
-                if (op_is_computed and op_is_method) continue;
                 const member_name = (try self.classMemberNameFromPropertyKey(op.key, op_is_computed)) orelse continue;
+                // Of the computed methods only well-known symbols are known
+                // here. A class that iterates itself needs `[Symbol.iterator]`.
+                if (op_is_computed and op_is_method and
+                    !std.mem.startsWith(u8, self.string_interner.get(member_name), "Symbol.")) continue;
                 if (!op_is_method and op.value != hir_mod.none_node_id and op.type_annotation == hir_mod.none_node_id) {
                     const initializers = if (op.is_static) &temporaries.static_field_initializers else &temporaries.instance_field_initializers;
                     try initializers.put(self.gpa, member_name, m);
@@ -327322,6 +327325,18 @@ test "checker: an optional parameter can be cleared" {
     s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
     try s.checker.checkSourceFile(s.root);
     try expectOnlyDiagnosticOnLine(s, 4);
+}
+
+test "checker: a class can iterate itself" {
+    const s = try newSetup(
+        \\class Tree { l?: Tree; v = 1; *[Symbol.iterator](): IterableIterator<number> { if (this.l) yield* this.l; yield this.v; }
+        \\  sum() { let n = 0; for (const x of this) n += x; return n; } }
+        \\[...new Tree()].map(x => x.toFixed());
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 0), s.checker.diagnostics.items.len);
 }
 
 test "checker: any is assignable to a deferred conditional" {
