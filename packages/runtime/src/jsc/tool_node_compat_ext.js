@@ -17759,6 +17759,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         super();
         this._path = targetPath;
         this._absPath = (builtins.path && typeof builtins.path.resolve === 'function') ? builtins.path.resolve(String(targetPath)) : String(targetPath);
+        const maxWatchPathBytes = watchPlatform === 'linux' ? 4096 : (watchPlatform === 'darwin' ? 1024 : 98302);
+        if (Buffer.byteLength(this._absPath, 'utf8') >= maxWatchPathBytes || Buffer.byteLength(String(targetPath), 'utf8') >= maxWatchPathBytes) {
+          const err = new Error(`ENAMETOOLONG: name too long, watch '${targetPath}'`);
+          err.code = 'ENAMETOOLONG';
+          err.syscall = 'watch';
+          err.path = targetPath;
+          err.filename = targetPath;
+          throw err;
+        }
         this._encoding = (opts && opts.encoding) || 'utf8';
         this._persistent = !(opts && opts.persistent === false);
         this._recursive = Boolean(opts && opts.recursive);
@@ -17766,7 +17775,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._closed = false;
         this._handle = 0;
         this._timer = null;
-        const baseName = targetPath.split(watchPlatform === 'win32' ? /[\\/]/ : '/').pop() || targetPath;
+        const trimmedTarget = String(targetPath).replace(/[\\/]+$/, '') || String(targetPath);
+        const baseName = trimmedTarget.split(watchPlatform === 'win32' ? /[\\/]/ : '/').pop() || trimmedTarget;
         this._baseName = baseName;
         // A directory watcher tracks entry stats (recursively if requested) so
         // additions, removals, and in-place file updates are all detected.
@@ -17830,7 +17840,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             if (typeof this.listenerCount === 'function' && this.listenerCount('error') > 0) {
               let reason = opts.signal.reason;
               if (!(reason instanceof Error)) {
-                const ab = new Error('The operation was aborted');
+                const ab = new Error('The operation was aborted.');
                 ab.name = 'AbortError';
                 ab.code = 'ABORT_ERR';
                 if (reason !== undefined) ab.cause = reason;
