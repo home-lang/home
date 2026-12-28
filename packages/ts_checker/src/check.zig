@@ -24654,6 +24654,11 @@ pub const Checker = struct {
                 const w = hir_mod.doWhileOf(self.hir, node);
                 break :blk self.expressionIsLiteralTrue(w.cond) and !self.nodeContainsBreak(w.body);
             },
+            .for_stmt => blk: {
+                const f = hir_mod.forStmtOf(self.hir, node);
+                break :blk (f.cond == hir_mod.none_node_id or self.expressionIsLiteralTrue(f.cond)) and
+                    !self.nodeContainsBreak(f.body);
+            },
             .switch_stmt => self.switchDefinitelyExits(node),
             .labeled_stmt => blk: {
                 const ls = hir_mod.labeledStmtOf(self.hir, node);
@@ -24801,7 +24806,10 @@ pub const Checker = struct {
     fn switchDefinitelyExits(self: *Checker, node: NodeId) bool {
         const sw = hir_mod.switchOf(self.hir, node);
         const cases = hir_mod.switchCases(self.hir, node);
-        if (cases.len == 0 or self.nodeContainsBreak(node)) return false;
+        if (cases.len == 0) return false;
+        for (cases) |case| {
+            if (self.nodeContainsBreak(case)) return false;
+        }
         var has_default = false;
         var has_true = false;
         var has_false = false;
@@ -24839,45 +24847,51 @@ pub const Checker = struct {
             hir_mod.literalBoolOf(self.hir, node);
     }
 
+    /// Whether a `break` in `node` leaves the loop or switch around it. An
+    /// unlabeled one inside a nested loop or switch only leaves that.
     fn nodeContainsBreak(self: *Checker, node: NodeId) bool {
+        return self.nodeBreaksOut(node, false);
+    }
+
+    fn nodeBreaksOut(self: *Checker, node: NodeId, nested: bool) bool {
         if (node == hir_mod.none_node_id) return false;
         return switch (self.hir.kindOf(node)) {
-            .break_stmt => true,
+            .break_stmt => !nested or hir_mod.labelOf(self.hir, node).label != hir_mod.none_node_id,
             .fn_decl, .fn_expr, .arrow_fn => false,
             .block_stmt => blk: {
                 for (hir_mod.blockStmts(self.hir, node)) |stmt| {
-                    if (self.nodeContainsBreak(stmt)) break :blk true;
+                    if (self.nodeBreaksOut(stmt, nested)) break :blk true;
                 }
                 break :blk false;
             },
             .if_stmt => blk: {
                 const i = hir_mod.ifOf(self.hir, node);
-                break :blk self.nodeContainsBreak(i.then_branch) or self.nodeContainsBreak(i.else_branch);
+                break :blk self.nodeBreaksOut(i.then_branch, nested) or self.nodeBreaksOut(i.else_branch, nested);
             },
-            .while_stmt => self.nodeContainsBreak(hir_mod.whileOf(self.hir, node).body),
-            .do_while_stmt => self.nodeContainsBreak(hir_mod.doWhileOf(self.hir, node).body),
-            .for_stmt => self.nodeContainsBreak(hir_mod.forStmtOf(self.hir, node).body),
-            .for_in_stmt => self.nodeContainsBreak(hir_mod.forInOf(self.hir, node).body),
-            .for_of_stmt => self.nodeContainsBreak(hir_mod.forInOf(self.hir, node).body),
+            .while_stmt => self.nodeBreaksOut(hir_mod.whileOf(self.hir, node).body, true),
+            .do_while_stmt => self.nodeBreaksOut(hir_mod.doWhileOf(self.hir, node).body, true),
+            .for_stmt => self.nodeBreaksOut(hir_mod.forStmtOf(self.hir, node).body, true),
+            .for_in_stmt => self.nodeBreaksOut(hir_mod.forInOf(self.hir, node).body, true),
+            .for_of_stmt => self.nodeBreaksOut(hir_mod.forInOf(self.hir, node).body, true),
             .try_stmt => blk: {
                 const ts = hir_mod.tryOf(self.hir, node);
-                break :blk self.nodeContainsBreak(ts.block) or
-                    self.nodeContainsBreak(ts.catch_block) or
-                    self.nodeContainsBreak(ts.finally_block);
+                break :blk self.nodeBreaksOut(ts.block, nested) or
+                    self.nodeBreaksOut(ts.catch_block, nested) or
+                    self.nodeBreaksOut(ts.finally_block, nested);
             },
             .switch_case => blk: {
                 for (hir_mod.switchCaseStmts(self.hir, node)) |stmt| {
-                    if (self.nodeContainsBreak(stmt)) break :blk true;
+                    if (self.nodeBreaksOut(stmt, nested)) break :blk true;
                 }
                 break :blk false;
             },
             .switch_stmt => blk: {
                 for (hir_mod.switchCases(self.hir, node)) |case| {
-                    if (self.nodeContainsBreak(case)) break :blk true;
+                    if (self.nodeBreaksOut(case, true)) break :blk true;
                 }
                 break :blk false;
             },
-            .labeled_stmt => self.nodeContainsBreak(hir_mod.labeledStmtOf(self.hir, node).body),
+            .labeled_stmt => self.nodeBreaksOut(hir_mod.labeledStmtOf(self.hir, node).body, nested),
             else => false,
         };
     }
@@ -330228,5 +330242,19 @@ test "checker: a mapped type that removes undefined maps array elements" {
     try s.checker.checkSourceFile(s.root);
     try T.expect(s.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.property_does_not_exist, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: an endless loop needs no return after it" {
+    const s = try newSetup(
+        \\async function retry<T>(f: () => Promise<T>, n = 3): Promise<T> { for (let i = 0; ; i++) { try { return await f(); } catch (e) { if (i >= n) throw e; } } }
+        \\function a(xs: number[]): number { while (true) { for (const x of xs) { if (x) break; } if (xs.length) return 1; } } function b(n: number): string { for (;;) { switch (n) { case 1: break; default: return "a"; } } }
+        \\function c(n: number): string { for (;;) { if (n) break; if (n > 1) return "a"; } }
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expect(s.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.fn_lacks_ending_return, s.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(s, 3);
 }
