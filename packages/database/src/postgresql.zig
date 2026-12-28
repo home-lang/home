@@ -350,6 +350,7 @@ pub const PostgreSQL = struct {
         errdefer result.deinit();
 
         // Process response
+        var query_failed = false;
         while (true) {
             const msg = try self.receiveMessage();
             defer self.allocator.free(msg.payload);
@@ -370,13 +371,14 @@ pub const PostgreSQL = struct {
                     self.transaction_status = try TransactionStatus.fromByte(msg.payload[0]);
                     break;
                 },
-                'E' => { // ErrorResponse
-                    return error.QueryFailed;
+                'E' => { // ErrorResponse - drain remaining messages until ReadyForQuery ('Z')
+                    query_failed = true;
                 },
                 else => {},
             }
         }
 
+        if (query_failed) return error.QueryFailed;
         return result;
     }
 
@@ -556,6 +558,7 @@ pub const PostgreSQL = struct {
         };
         errdefer result.deinit();
 
+        var query_failed = false;
         while (true) {
             const msg = try self.receiveMessage();
             defer self.allocator.free(msg.payload);
@@ -574,13 +577,14 @@ pub const PostgreSQL = struct {
                     self.transaction_status = try TransactionStatus.fromByte(msg.payload[0]);
                     break;
                 },
-                'E' => {
-                    return error.QueryFailed;
+                'E' => { // ErrorResponse - drain remaining messages until ReadyForQuery ('Z')
+                    query_failed = true;
                 },
                 else => {},
             }
         }
 
+        if (query_failed) return error.QueryFailed;
         return result;
     }
 

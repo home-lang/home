@@ -51,7 +51,11 @@ pub const SchemaBuilder = struct {
 
     /// Drop table
     pub fn dropTable(self: *SchemaBuilder, name: []const u8) !void {
-        const sql = try std.fmt.allocPrint(self.allocator, "DROP TABLE IF EXISTS {s}", .{name});
+        var sql_buf: std.Io.Writer.Allocating = .init(self.allocator);
+        defer sql_buf.deinit();
+        try sql_buf.writer.writeAll("DROP TABLE IF EXISTS ");
+        try writeQuotedIdent(&sql_buf.writer, name);
+        const sql = try sql_buf.toOwnedSlice();
         defer self.allocator.free(sql);
 
         try self.connection.exec(sql);
@@ -59,11 +63,13 @@ pub const SchemaBuilder = struct {
 
     /// Rename table
     pub fn renameTable(self: *SchemaBuilder, old_name: []const u8, new_name: []const u8) !void {
-        const sql = try std.fmt.allocPrint(
-            self.allocator,
-            "ALTER TABLE {s} RENAME TO {s}",
-            .{ old_name, new_name },
-        );
+        var sql_buf: std.Io.Writer.Allocating = .init(self.allocator);
+        defer sql_buf.deinit();
+        try sql_buf.writer.writeAll("ALTER TABLE ");
+        try writeQuotedIdent(&sql_buf.writer, old_name);
+        try sql_buf.writer.writeAll(" RENAME TO ");
+        try writeQuotedIdent(&sql_buf.writer, new_name);
+        const sql = try sql_buf.toOwnedSlice();
         defer self.allocator.free(sql);
 
         try self.connection.exec(sql);
@@ -93,19 +99,10 @@ pub const SchemaBuilder = struct {
 
     /// Check if table exists
     pub fn hasTable(self: *SchemaBuilder, name: []const u8) !bool {
-        const escaped = try Migrator.escapeSqlString(self.allocator, name);
-        defer self.allocator.free(escaped);
-
-        const sql = try std.fmt.allocPrint(
-            self.allocator,
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='{s}'",
-            .{escaped},
-        );
-        defer self.allocator.free(sql);
-
-        var result = try self.connection.query(sql);
-        defer result.deinit();
-        return try result.next() != null;
+        var stmt = try self.connection.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?");
+        defer stmt.finalize();
+        try stmt.bindText(1, name);
+        return try stmt.step();
     }
 
     /// Check if column exists in table
@@ -593,55 +590,29 @@ pub const Migrator = struct {
 
     /// Check if migration is applied
     fn isApplied(self: *Migrator, name: []const u8) !bool {
-        const escaped = try escapeSqlString(self.allocator, name);
-        defer self.allocator.free(escaped);
-
-        const sql = try std.fmt.allocPrint(
-            self.allocator,
-            "SELECT COUNT(*) FROM migrations WHERE name = '{s}'",
-            .{escaped},
-        );
-        defer self.allocator.free(sql);
-
-        var result = try self.connection.query(sql);
-        defer result.deinit();
-
-        if (try result.next()) |row| {
-            return row.getInt(0) > 0;
-        }
-
-        return false;
+        var stmt = try self.connection.prepare("SELECT 1 FROM migrations WHERE name = ? LIMIT 1");
+        defer stmt.finalize();
+        try stmt.bindText(1, name);
+        return try stmt.step();
     }
 
     /// Record migration as applied
     fn recordMigration(self: *Migrator, name: []const u8) !void {
         const timestamp = std.Io.Clock.real.now(self.io).toSeconds();
-        const escaped = try escapeSqlString(self.allocator, name);
-        defer self.allocator.free(escaped);
-
-        const sql = try std.fmt.allocPrint(
-            self.allocator,
-            "INSERT INTO migrations (name, batch, applied_at) VALUES ('{s}', {d}, {d})",
-            .{ escaped, self.current_batch, timestamp },
-        );
-        defer self.allocator.free(sql);
-
-        try self.connection.exec(sql);
+        var stmt = try self.connection.prepare("INSERT INTO migrations (name, batch, applied_at) VALUES (?, ?, ?)");
+        defer stmt.finalize();
+        try stmt.bindText(1, name);
+        try stmt.bindInt(2, self.current_batch);
+        try stmt.bindInt(3, timestamp);
+        _ = try stmt.step();
     }
 
     /// Remove migration record
     fn removeMigration(self: *Migrator, name: []const u8) !void {
-        const escaped = try escapeSqlString(self.allocator, name);
-        defer self.allocator.free(escaped);
-
-        const sql = try std.fmt.allocPrint(
-            self.allocator,
-            "DELETE FROM migrations WHERE name = '{s}'",
-            .{escaped},
-        );
-        defer self.allocator.free(sql);
-
-        try self.connection.exec(sql);
+        var stmt = try self.connection.prepare("DELETE FROM migrations WHERE name = ?");
+        defer stmt.finalize();
+        try stmt.bindText(1, name);
+        _ = try stmt.step();
     }
 
     /// Get applied migrations

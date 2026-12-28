@@ -320,8 +320,16 @@ pub const Redis = struct {
 
         if (result.asArray()) |arr| {
             var values = try self.allocator.alloc(?[]const u8, arr.len);
+            var initialized: usize = 0;
+            errdefer {
+                for (values[0..initialized]) |maybe_v| {
+                    if (maybe_v) |v| self.allocator.free(v);
+                }
+                self.allocator.free(values);
+            }
             for (arr, 0..) |item, i| {
                 values[i] = if (item.asString()) |s| try self.allocator.dupe(u8, s) else null;
+                initialized += 1;
             }
             return values;
         }
@@ -590,8 +598,16 @@ pub const Redis = struct {
 
         if (result.asArray()) |arr| {
             var values = try self.allocator.alloc(?[]const u8, arr.len);
+            var initialized: usize = 0;
+            errdefer {
+                for (values[0..initialized]) |maybe_v| {
+                    if (maybe_v) |v| self.allocator.free(v);
+                }
+                self.allocator.free(values);
+            }
             for (arr, 0..) |item, i| {
                 values[i] = if (item.asString()) |s| try self.allocator.dupe(u8, s) else null;
+                initialized += 1;
             }
             return values;
         }
@@ -604,6 +620,14 @@ pub const Redis = struct {
         defer result.deinit(self.allocator);
 
         var map = std.StringHashMap([]const u8).init(self.allocator);
+        errdefer {
+            var it = map.iterator();
+            while (it.next()) |e| {
+                self.allocator.free(e.key_ptr.*);
+                self.allocator.free(e.value_ptr.*);
+            }
+            map.deinit();
+        }
 
         if (result.asArray()) |arr| {
             var i: usize = 0;
@@ -611,7 +635,13 @@ pub const Redis = struct {
                 if (arr[i].asString()) |field| {
                     if (arr[i + 1].asString()) |value| {
                         const owned_field = try self.allocator.dupe(u8, field);
+                        errdefer self.allocator.free(owned_field);
                         const owned_value = try self.allocator.dupe(u8, value);
+                        errdefer self.allocator.free(owned_value);
+                        if (map.fetchRemove(owned_field)) |old| {
+                            self.allocator.free(old.key);
+                            self.allocator.free(old.value);
+                        }
                         try map.put(owned_field, owned_value);
                     }
                 }
@@ -1141,13 +1171,17 @@ pub const Redis = struct {
         return line.toOwnedSlice(self.allocator);
     }
 
-    fn readInteger(self: *Self) !i64 {
+    fn readInteger(self: *Self) ResponseReadError!i64 {
         const line = try self.readLine();
         defer self.allocator.free(line);
-        return std.fmt.parseInt(i64, line, 10) catch 0;
+        return std.fmt.parseInt(i64, line, 10) catch {
+            // Protocol violation: disconnect to prevent permanent TCP stream desync
+            self.disconnect();
+            return RedisError.InvalidResponse;
+        };
     }
 
-    fn readBulkString(self: *Self) !RespValue {
+    fn readBulkString(self: *Self) ResponseReadError!RespValue {
         const len = try self.readInteger();
         if (len < 0) {
             return RespValue{ .bulk_string = null };
@@ -1169,9 +1203,13 @@ pub const Redis = struct {
             self.read_pos += available;
         }
 
-        // Consume trailing \r\n
-        _ = try self.readByte();
-        _ = try self.readByte();
+        // Verify trailing \r\n framing
+        const cr = try self.readByte();
+        const lf = try self.readByte();
+        if (cr != '\r' or lf != '\n') {
+            self.disconnect();
+            return RedisError.InvalidResponse;
+        }
 
         return RespValue{ .bulk_string = data };
     }
@@ -1256,7 +1294,9 @@ pub const RedisPool = struct {
         // Create new connection if under limit
         if (self.connections.items.len < self.config.pool_size * 2) {
             const conn = try self.allocator.create(Redis);
+            errdefer self.allocator.destroy(conn);
             conn.* = Redis.init(self.allocator, self.config);
+            errdefer conn.deinit();
             try conn.connect();
             try self.connections.append(self.allocator, conn);
             return conn;
