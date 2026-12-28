@@ -21829,7 +21829,7 @@ pub const Checker = struct {
                 const case_literal_t = if (self.hir.kindOf(case_p.value) == .literal_null)
                     types.Primitive.null_t
                 else
-                    try self.expressionNarrowLiteralType(case_p.value);
+                    try self.comparedLiteralType(case_p.value);
                 if (case_literal_t) |lit_t| {
                     try case_literal_types.append(self.gpa, lit_t);
                 }
@@ -21990,7 +21990,7 @@ pub const Checker = struct {
                     const other_p = hir_mod.switchCaseOf(self.hir, other);
                     if (other_p.value == hir_mod.none_node_id) continue;
                     try self.applyIdentifierLiteralNarrow(sw.discriminant, other_p.value, false);
-                    if (try self.expressionNarrowLiteralType(other_p.value)) |lit_t| {
+                    if (try self.comparedLiteralType(other_p.value)) |lit_t| {
                         const id = hir_mod.identifierOf(self.hir, sw.discriminant);
                         if (self.disc_aliases.get(id.name)) |alias| {
                             try self.applyDiscriminatedNarrowByObjectAndProp(alias.object, alias.prop, lit_t, false);
@@ -22085,7 +22085,7 @@ pub const Checker = struct {
         for (cases) |case_node| {
             const case_value = hir_mod.switchCaseOf(self.hir, case_node).value;
             if (case_value == hir_mod.none_node_id) continue;
-            const case_t = (try self.expressionNarrowLiteralType(case_value)) orelse return false;
+            const case_t = (try self.comparedLiteralType(case_value)) orelse return false;
             try case_types.append(self.gpa, case_t);
         }
         return self.switchLiteralUnionIsCovered(discriminant_t, case_types.items);
@@ -22103,7 +22103,7 @@ pub const Checker = struct {
         for (cases) |case_node| {
             const case_value = hir_mod.switchCaseOf(self.hir, case_node).value;
             if (case_value == hir_mod.none_node_id) continue;
-            const case_t = (try self.expressionNarrowLiteralType(case_value)) orelse return false;
+            const case_t = (try self.comparedLiteralType(case_value)) orelse return false;
             try case_types.append(self.gpa, case_t);
         }
         if (case_types.items.len == 0) return false;
@@ -22149,7 +22149,7 @@ pub const Checker = struct {
         for (cases) |case_node| {
             const case_value = hir_mod.switchCaseOf(self.hir, case_node).value;
             if (case_value == hir_mod.none_node_id) continue;
-            if (try self.expressionNarrowLiteralType(case_value)) |case_t| {
+            if (try self.comparedLiteralType(case_value)) |case_t| {
                 remaining = self.subtractTypeByPredicate(remaining, case_t) catch remaining;
             }
         }
@@ -22166,7 +22166,7 @@ pub const Checker = struct {
             const incoming = if (case_value == hir_mod.none_node_id)
                 remaining
             else
-                (try self.expressionNarrowLiteralType(case_value)) orelse continue;
+                (try self.comparedLiteralType(case_value)) orelse continue;
             const branch_t = (try self.switchCaseIdentifierResultType(
                 hir_mod.switchCaseStmts(self.hir, case_node),
                 id.name,
@@ -22514,9 +22514,9 @@ pub const Checker = struct {
         const b = hir_mod.binopOf(self.hir, case_value);
         if (b.op != .eq_strict and b.op != .eq and b.op != .neq_strict and b.op != .neq) return null;
         const lhs = self.switchTrueMemberGuardRootName(b.lhs);
-        if (lhs != null and (try self.expressionNarrowLiteralType(b.rhs)) != null) return lhs;
+        if (lhs != null and (try self.comparedLiteralType(b.rhs)) != null) return lhs;
         const rhs = self.switchTrueMemberGuardRootName(b.rhs);
-        if (rhs != null and (try self.expressionNarrowLiteralType(b.lhs)) != null) return rhs;
+        if (rhs != null and (try self.comparedLiteralType(b.lhs)) != null) return rhs;
         return null;
     }
 
@@ -22702,6 +22702,36 @@ pub const Checker = struct {
         };
     }
 
+    /// The literal type a comparison narrows to: a literal, or a reference
+    /// to a constant such as `K` or `Actions.Add`.
+    fn comparedLiteralType(self: *Checker, node: NodeId) CheckError!?TypeId {
+        if (try self.expressionNarrowLiteralType(node)) |literal_t| return literal_t;
+        const t = (try self.constantReferenceType(node, 0)) orelse return null;
+        if (t == types.Primitive.null_t or t == types.Primitive.undefined_t) return null;
+        return if (self.isUnitDiscriminantType(t)) t else null;
+    }
+
+    fn constantReferenceType(self: *Checker, node: NodeId, depth: u8) CheckError!?TypeId {
+        if (depth > 8) return null;
+        switch (self.hir.kindOf(node)) {
+            .identifier => {
+                const name = hir_mod.identifierOf(self.hir, node).name;
+                const t = self.lookupNarrow(name) orelse self.typeOfIdentifier(node);
+                return try self.valueNodeLiteralType(node, t);
+            },
+            .member_access => {
+                if (self.expressionIsOptionalChain(node)) return null;
+                const member = hir_mod.memberOf(self.hir, node);
+                const object_t = (try self.constantReferenceType(member.object, depth + 1)) orelse return null;
+                if (object_t >= self.interner.pool.typeCount()) return null;
+                const flags = self.interner.pool.flagsOf(object_t);
+                if (!flags.is_object_type or flags.is_union) return null;
+                return try self.lookupObjectMember(object_t, member.name);
+            },
+            else => return null,
+        }
+    }
+
     /// Narrow a bare-identifier discriminant in a switch `case`
     /// (or its default). Mirrors the bare-identifier branch of
     /// `applyTypeGuard`: positive ÃÂ¢ÃÂÃÂ record the literal type;
@@ -22712,7 +22742,7 @@ pub const Checker = struct {
         const lit_t = if (self.hir.kindOf(lit_node) == .literal_null)
             types.Primitive.null_t
         else
-            (try self.expressionNarrowLiteralType(lit_node)) orelse return;
+            (try self.comparedLiteralType(lit_node)) orelse return;
         const current = self.lookupNarrow(id.name) orelse self.typeOfIdentifier(ident);
         if (positive) {
             try self.recordNarrow(id.name, try self.narrowTypeByPredicate(current, lit_t));
@@ -154024,7 +154054,7 @@ pub const Checker = struct {
             for (cases) |case_node| {
                 const value = hir_mod.switchCaseOf(self.hir, case_node).value;
                 if (value == hir_mod.none_node_id or unmatched == null) continue;
-                const case_t = (try self.expressionNarrowLiteralType(value)) orelse continue;
+                const case_t = (try self.comparedLiteralType(value)) orelse continue;
                 const remaining = self.subtractTypeByPredicate(unmatched.?, case_t) catch unmatched.?;
                 unmatched = if (remaining == types.Primitive.never) null else remaining;
             }
@@ -154040,7 +154070,7 @@ pub const Checker = struct {
             if (narrows_discriminant) {
                 if (value == hir_mod.none_node_id) {
                     start = unmatched;
-                } else if (try self.expressionNarrowLiteralType(value)) |case_t| {
+                } else if (try self.comparedLiteralType(value)) |case_t| {
                     if (try self.checkerAssignableTo(case_t, after_discriminant.?)) start = case_t;
                 }
             }
@@ -155774,7 +155804,7 @@ pub const Checker = struct {
             .{ b.rhs, b.lhs }
         else
             return null;
-        const target = (try self.expressionNarrowLiteralType(literal_node)) orelse return null;
+        const target = (try self.comparedLiteralType(literal_node)) orelse return null;
         return .{
             .name = hir_mod.identifierOf(self.hir, identifier_node).name,
             .node = identifier_node,
@@ -156614,7 +156644,7 @@ pub const Checker = struct {
         // object types, keep the variants whose discriminant prop's
         // type matches the RHS literal.
         if (self.hir.kindOf(b.lhs) == .member_access) {
-            if (try self.expressionNarrowLiteralType(b.rhs)) |rhs_lit_t| {
+            if (try self.comparedLiteralType(b.rhs)) |rhs_lit_t| {
                 const optional_undefined_matches = rhs_lit_t == types.Primitive.undefined_t or
                     ((b.op == .eq or b.op == .neq) and self.nodeIsNullLiteralish(b.rhs));
                 try self.applyDiscriminatedNarrowWithLiteralType(b.lhs, rhs_lit_t, positive, optional_undefined_matches);
@@ -156638,7 +156668,7 @@ pub const Checker = struct {
             const alias_reference: NodeId = if (self.hir.kindOf(b.lhs) == .identifier) b.lhs else b.rhs;
             const lit_operand: NodeId = if (self.hir.kindOf(b.lhs) == .identifier) b.rhs else b.lhs;
             if (alias_id) |aid| {
-                if (try self.expressionNarrowLiteralType(lit_operand)) |lit_t| {
+                if (try self.comparedLiteralType(lit_operand)) |lit_t| {
                     if (self.disc_aliases.get(aid)) |alias| {
                         try self.applyDiscriminatedNarrowByObjectAndProp(alias.object, alias.prop, lit_t, positive);
                     }
@@ -156667,16 +156697,15 @@ pub const Checker = struct {
         // narrowing above handles the member-access case
         // (`x.kind === "circle"`); this branch handles the
         // bare-identifier case.
-        if (self.hir.kindOf(b.lhs) == .identifier and
-            !self.nodeIsNullLiteralish(b.rhs) and
-            !self.nodeIsUndefinedLiteralish(b.rhs) and
-            (try self.expressionNarrowLiteralType(b.rhs)) != null)
-        {
-            const id = hir_mod.identifierOf(self.hir, b.lhs);
+        for ([_][2]NodeId{ .{ b.lhs, b.rhs }, .{ b.rhs, b.lhs } }) |sides| {
+            const reference, const value = sides;
+            if (self.hir.kindOf(reference) != .identifier or
+                self.nodeIsNullLiteralish(value) or self.nodeIsUndefinedLiteralish(value)) continue;
             // Includes `42n` and `-42n`, whose literal types are canonical
             // base-ten values, as in an annotation.
-            const lit_t = (try self.expressionNarrowLiteralType(b.rhs)).?;
-            const current = self.lookupNarrow(id.name) orelse self.typeOfIdentifier(b.lhs);
+            const lit_t = (try self.comparedLiteralType(value)) orelse continue;
+            const id = hir_mod.identifierOf(self.hir, reference);
+            const current = self.lookupNarrow(id.name) orelse self.typeOfIdentifier(reference);
             if (positive) {
                 try self.recordNarrow(id.name, try self.narrowTypeByPredicate(current, lit_t));
             } else {
@@ -156876,7 +156905,7 @@ pub const Checker = struct {
                 // whole object when its type is a union; this
                 // records a property-level narrow so non-union
                 // object roots also see the literal type.
-                if (try self.expressionNarrowLiteralType(b.rhs)) |lit_t| {
+                if (try self.comparedLiteralType(b.rhs)) |lit_t| {
                     if (positive) {
                         try self.recordMemberNarrow(key, lit_t);
                     } else {
@@ -156901,7 +156930,7 @@ pub const Checker = struct {
             else if (self.nodeIsUndefinedLiteralish(b.rhs))
                 types.Primitive.undefined_t
             else
-                try self.expressionNarrowLiteralType(b.rhs);
+                try self.comparedLiteralType(b.rhs);
             if (compared_t) |rhs_t| {
                 const current = self.lookupMemberNarrow(target.key) orelse target.current;
                 if (current == types.Primitive.none) return;
@@ -157125,7 +157154,7 @@ pub const Checker = struct {
     /// If `obj` is a union of object types and one of its members'
     /// `disc` field matches `rhs_lit`, we narrow `obj` to that member.
     fn applyDiscriminatedNarrow(self: *Checker, lhs: NodeId, rhs_lit: NodeId, positive: bool) !void {
-        const lit_t = (try self.expressionNarrowLiteralType(rhs_lit)) orelse return;
+        const lit_t = (try self.comparedLiteralType(rhs_lit)) orelse return;
         try self.applyDiscriminatedNarrowWithLiteralType(lhs, lit_t, positive, lit_t == types.Primitive.undefined_t);
     }
 
@@ -330274,6 +330303,33 @@ test "checker: a spread copy is writable and keeps readonly class fields" {
     const s = try newSetup(
         \\const o = { a: 1 } as const; const z = { ...o, d: true }; z.a = 1; declare const ro: { readonly x: number }; const c = { ...ro }; c.x = 2; class A { readonly id: number = 1; n = 2; } const b = { ...new A() }; b.id.toFixed(); b.id = 3;
         \\c.x = "a";
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expect(s.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 2);
+}
+
+test "checker: values narrow against constants and const object members" {
+    const s = try newSetup(
+        \\const L = { A: "a", B: "b" } as const; type E = typeof L[keyof typeof L]; const K = "a"; function f(e: E) { if (e === L.A) { const x: "a" = e; } else { const y: "b" = e; } switch (e) { case L.A: return 1; case L.B: return 2; default: const n: never = e; return n; } } function g(e: "a" | "b") { if (e === K) { const x: "a" = e; } }
+        \\const T = { ADD: "add", DEL: "del" } as const; type A = { type: typeof T.ADD; n: number } | { type: typeof T.DEL; id: string }; function r(a: A) { switch (a.type) { case T.ADD: return a.n.toFixed(); case T.DEL: return a.id.trim(); } }
+        \\function h(e: E) { if (e === L.A) { const x: "b" = e; } }
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expect(s.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: a value on the right of a comparison narrows" {
+    const s = try newSetup(
+        \\function f(u: "a" | "b" | 0) { if ("a" === u) { const x: "a" = u; } else { const y: "b" | 0 = u; } if ("a" !== u) { const z: "b" | 0 = u; } }
+        \\function g(u: "a" | "b") { if ("a" === u) { const x: "b" = u; } }
     );
     defer destroySetup(s);
     s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
