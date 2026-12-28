@@ -7,13 +7,10 @@ const transcendental = @import("transcendental.zig");
 
 // Gamma function and related functions
 pub const Gamma = struct {
-    // Gamma function Γ(x)
+    // Gamma function Γ(x) — uses full Stirling series in log space for x > 12 (continuous with Lanczos)
     pub fn gamma(comptime T: type, x: T) T {
-        // Use Stirling's approximation for large x
         if (x > 12.0) {
-            const sqrt_2pi: T = 2.50662827463100050242;
-            const log_result = (x - 0.5) * @log(x) - x + @log(sqrt_2pi);
-            return @exp(log_result);
+            return @exp(lgamma(T, x));
         }
 
         // Use Lanczos approximation for smaller values
@@ -100,9 +97,9 @@ pub const Gamma = struct {
         return gamma(T, @as(T, @floatFromInt(n + 1)));
     }
 
-    // Beta function B(x, y) = Γ(x)Γ(y)/Γ(x+y)
+    // Beta function B(x, y) = exp(lgamma(x) + lgamma(y) - lgamma(x+y)) to avoid overflow for large x, y
     pub fn beta(comptime T: type, x: T, y: T) T {
-        return (gamma(T, x) * gamma(T, y)) / gamma(T, x + y);
+        return @exp(lgamma(T, x) + lgamma(T, y) - lgamma(T, x + y));
     }
 };
 
@@ -132,9 +129,22 @@ pub const ErrorFunc = struct {
         return sign * y;
     }
 
-    // Complementary error function erfc(x) = 1 - erf(x)
+    // Complementary error function erfc(x) without catastrophic cancellation for large positive x
     pub fn erfc(comptime T: type, x: T) T {
-        return 1.0 - erf(T, x);
+        if (x < 0.0) return 2.0 - erfc(T, -x);
+        if (x < 2.0) return 1.0 - erf(T, x);
+
+        // Continued fraction (Lentz / backward recurrence) for erfc(x) = exp(-x^2)/(x*sqrt(pi)) * CF
+        // CF = 1 / (1 + (1/2)/x^2 / (1 + (2/2)/x^2 / (1 + (3/2)/x^2 / ...)))
+        const inv_x2 = 1.0 / (x * x);
+        var cf: T = 1.0;
+        var k: i32 = 30;
+        while (k >= 1) : (k -= 1) {
+            const a = @as(T, @floatFromInt(k)) * 0.5 * inv_x2;
+            cf = 1.0 + a / cf;
+        }
+        const inv_sqrt_pi: T = 0.56418958354775628695;
+        return (@exp(-x * x) * inv_sqrt_pi) / (x * cf);
     }
 
     // Inverse error function

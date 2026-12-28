@@ -445,6 +445,18 @@ pub fn Mat4(comptime T: type) type {
                 0, 0, 0, 1,
             );
         }
+
+        // Transform a 3D point by this 4x4 matrix with perspective divide
+        pub fn transformPoint(self: Self, v: vector.Vec3(T)) vector.Vec3(T) {
+            const x = self.get(0, 0) * v.x + self.get(0, 1) * v.y + self.get(0, 2) * v.z + self.get(0, 3);
+            const y = self.get(1, 0) * v.x + self.get(1, 1) * v.y + self.get(1, 2) * v.z + self.get(1, 3);
+            const z = self.get(2, 0) * v.x + self.get(2, 1) * v.y + self.get(2, 2) * v.z + self.get(2, 3);
+            const w = self.get(3, 0) * v.x + self.get(3, 1) * v.y + self.get(3, 2) * v.z + self.get(3, 3);
+            if (@abs(w) > 1e-10) {
+                return vector.Vec3(T).init(x / w, y / w, z / w);
+            }
+            return vector.Vec3(T).init(x, y, z);
+        }
     };
 }
 
