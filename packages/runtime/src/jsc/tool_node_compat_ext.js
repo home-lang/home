@@ -11340,7 +11340,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     rlTarget.moveCursor = moveCursor;
     rlTarget[Symbol.for('__BUN_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED__')] = {
       CSI,
-      utils: { getStringWidth },
+      utils: {
+        getStringWidth,
+        stripVTControlCharacters: (builtins.util && typeof builtins.util.stripVTControlCharacters === 'function')
+          ? builtins.util.stripVTControlCharacters
+          : ((s) => String(s).replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')),
+      },
     };
     rlTarget.promises = readlinePromises;
     builtins.readline = rlTarget;
@@ -13954,21 +13959,26 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           },
           async return(value) {
             cleanup();
-            if (destroyOnReturn && !readable.destroyed && typeof readable.destroy === 'function') {
-              if (readable._deferDestroyOnReturn) {
-                queueMicrotask(() => {
-                  if (!readable.destroyed) readable.destroy();
-                });
-              } else {
-                readable.destroy();
+            if (destroyOnReturn && !readable.destroyed) {
+              if (typeof readable.destroy === 'function') {
+                if (readable._deferDestroyOnReturn) {
+                  queueMicrotask(() => {
+                    if (!readable.destroyed) readable.destroy();
+                  });
+                } else {
+                  readable.destroy();
+                }
+              } else if (typeof readable.close === 'function') {
+                readable.close();
               }
             }
             return { value, done: true };
           },
           async throw(e) {
             cleanup();
-            if (destroyOnReturn && !readable.destroyed && typeof readable.destroy === 'function') {
-              readable.destroy(e);
+            if (destroyOnReturn && !readable.destroyed) {
+              if (typeof readable.destroy === 'function') readable.destroy(e);
+              else if (typeof readable.close === 'function') readable.close();
             }
             throw e;
           },
@@ -14011,6 +14021,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         cleaned = true;
       }
 
+      const destroyOrCloseV1 = (errArg) => {
+        if (readable.destroyed) return;
+        if (typeof readable.destroy === 'function') {
+          if (errArg !== undefined) readable.destroy(errArg);
+          else readable.destroy();
+        } else if (typeof readable.close === 'function') {
+          readable.close();
+        }
+      };
       let nextDataTail = Promise.resolve();
       let dataErrConsumed = false;
       const nextData = async () => {
@@ -14024,6 +14043,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             err = null;
             dataErrConsumed = true;
             cleanup();
+            destroyOrCloseV1();
             throw e;
           }
           if (chunks.length > 0) {
@@ -14035,6 +14055,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }
           if (ended || readable.readableEnded) {
             cleanup();
+            destroyOrCloseV1();
             return { value: undefined, done: true };
           }
           if (closed || readable.closed) {
@@ -14057,16 +14078,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         },
         async return(value) {
           cleanup();
-          if (destroyOnReturn && !readable.destroyed && typeof readable.destroy === 'function') {
-            readable.destroy();
-          }
+          if (destroyOnReturn) destroyOrCloseV1();
           return { value, done: true };
         },
         async throw(e) {
           cleanup();
-          if (destroyOnReturn && !readable.destroyed && typeof readable.destroy === 'function') {
-            readable.destroy(e);
-          }
+          if (destroyOnReturn) destroyOrCloseV1(e);
           throw e;
         },
         [Symbol.asyncIterator]() { return this; },
@@ -15840,11 +15857,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (typeof lastStage === 'function' && lastStage.constructor && lastStage.constructor.name === 'AsyncGeneratorFunction') {
         const lastStream = Duplex.from(lastStage);
         seq[lastIdx] = lastStream;
-        const callArgs = Array.isArray(args[0]) ? [seq, ...args.slice(1)] : seq;
+        const callArgs = isSingleArrayCall ? [seq, ...args.slice(1)] : seq;
         enhancedPipelinePromise(...callArgs).then((res) => cb(null, res), (err) => cb(err));
         return lastStream;
       }
-      const finalArgs = Array.isArray(args[0]) ? [seq, ...args.slice(1)] : seq;
+      const finalArgs = isSingleArrayCall ? [seq, ...args.slice(1)] : seq;
       enhancedPipelinePromise(...finalArgs).then((res) => cb(null, res), (err) => cb(err));
       return seq[seq.length - 1];
     }
@@ -22788,13 +22805,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           err.code = 'ERR_INVALID_URI';
           throw err;
         }
-        const c2Raw = str.charCodeAt(i);
-        if (c2Raw < 0xdc00 || c2Raw > 0xdfff) {
-          const err = new URIError('URI malformed');
-          err.code = 'ERR_INVALID_URI';
-          throw err;
-        }
-        const c2 = c2Raw & 0x3ff;
+        const c2 = str.charCodeAt(i) & 0x3ff;
         lastPos = i + 1;
         c = 0x10000 + (((c & 0x3ff) << 10) | c2);
         out += hexTable[0xf0 | (c >> 18)] + hexTable[0x80 | ((c >> 12) & 0x3f)] + hexTable[0x80 | ((c >> 6) & 0x3f)] + hexTable[0x80 | (c & 0x3f)];
@@ -25920,8 +25931,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const sum = idleMs + activeMs;
       return { idle: idleMs, active: activeMs, utilization: sum > 0 ? activeMs / sum : 0 };
     };
+    perfProto._hasObserversFor = function _hasObserversFor(type) {
+      if (activeObservers.size === 0) return false;
+      for (const obs of activeObservers) {
+        if (obs._types && obs._types.has(type)) return true;
+      }
+      return false;
+    };
     perfProto._recordEntry = function _recordEntry(entry) {
-      perfEntries.push(entry);
+      const t = entry && entry.entryType;
+      if (t === 'mark' || t === 'measure' || t === 'resource') {
+        perfEntries.push(entry);
+      }
       notifyPerfObservers(entry);
       return entry;
     };
@@ -31098,10 +31119,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
 
     function recordH2PerfEntry(name, startTime, extra) {
-      if (globalThis.performance && typeof globalThis.performance._recordEntry === 'function') {
-        const duration = Math.max(0, globalThis.performance.now() - startTime);
+      const perf = globalThis.performance;
+      if (perf && typeof perf._recordEntry === 'function' && (typeof perf._hasObserversFor !== 'function' || perf._hasObserversFor('http2'))) {
+        const duration = Math.max(0, perf.now() - startTime);
         const detail = extra && typeof extra === 'object' ? Object.assign({}, extra) : {};
-        globalThis.performance._recordEntry(Object.assign({
+        perf._recordEntry(Object.assign({
           name,
           entryType: 'http2',
           startTime,
@@ -38834,6 +38856,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (typeof input === 'object' && input[kValidatedSource] === true) {
         return input;
       }
+      if (typeof input === 'object' && typeof input[toAsyncStreamable] === 'function' && input[toAsyncStreamable].name === 'readableToAsyncStreamable') {
+        const converted = input[toAsyncStreamable]();
+        if (converted && typeof converted === 'object' && converted[kValidatedSource] === true) {
+          return converted;
+        }
+      }
       if (typeof input !== 'string' && !ArrayBuffer.isView(input) && !isABLike(input) &&
           !(typeof input === 'object' && (typeof input.then === 'function' || typeof input.getReader === 'function' ||
             typeof input[toAsyncStreamable] === 'function' || typeof input[toStreamable] === 'function' ||
@@ -38844,15 +38872,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         async *[Symbol.asyncIterator]() {
           const queue = [];
           let resolveWait = null;
+          let resolveDrain = null;
           let done = false;
+          let cancelled = false;
           let err = null;
           const wake = () => { if (resolveWait) { const fn = resolveWait; resolveWait = null; fn(); } };
+          const wakeDrain = () => { if (resolveDrain) { const fn = resolveDrain; resolveDrain = null; fn(); } };
           const producer = (async () => {
             try {
               await flattenAsyncInput(input, async (batch) => {
+                if (cancelled) return;
                 if (batch && batch.length > 0) {
                   queue.push(batch);
                   wake();
+                  if (queue.length >= 2 && !cancelled) {
+                    await new Promise((r) => { resolveDrain = r; });
+                  }
                 }
               }, 0);
             } catch (e) {
@@ -38863,14 +38898,21 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             }
           })();
           producer.catch(() => {});
-          while (true) {
-            if (queue.length > 0) {
-              yield queue.shift();
-              continue;
+          try {
+            while (true) {
+              if (queue.length > 0) {
+                const nextBatch = queue.shift();
+                wakeDrain();
+                yield nextBatch;
+                continue;
+              }
+              if (err !== null) throw err;
+              if (done) break;
+              await new Promise((r) => { resolveWait = r; });
             }
-            if (err !== null) throw err;
-            if (done) break;
-            await new Promise((r) => { resolveWait = r; });
+          } finally {
+            cancelled = true;
+            wakeDrain();
           }
         },
       };

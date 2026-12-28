@@ -2149,7 +2149,8 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             return;
           }
           const req = new this._IncomingMessage(socket);
-          req._perfStart = globalThis.performance && typeof globalThis.performance.now === 'function' ? globalThis.performance.now() : 0;
+          const perf = globalThis.performance;
+          req._perfStart = (perf && typeof perf.now === 'function' && (typeof perf._hasObserversFor !== 'function' || perf._hasObserversFor('http'))) ? perf.now() : 0;
           if (this._highWaterMark !== undefined) req.readableHighWaterMark = this._highWaterMark;
           req.method = method;
           req.url = url;
@@ -2212,10 +2213,11 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
 
           res._onFinished = () => {
             if (requestTimer) { clearTimeout(requestTimer); requestTimer = null; }
-            if (globalThis.performance && typeof globalThis.performance._recordEntry === 'function') {
+            const perf = globalThis.performance;
+            if (perf && typeof perf._recordEntry === 'function' && (typeof perf._hasObserversFor !== 'function' || perf._hasObserversFor('http'))) {
               const st = req._perfStart || 0;
-              const now = typeof globalThis.performance.now === 'function' ? globalThis.performance.now() : st;
-              globalThis.performance._recordEntry({
+              const now = typeof perf.now === 'function' ? perf.now() : st;
+              perf._recordEntry({
                 name: 'HttpRequest',
                 entryType: 'http',
                 startTime: st,
@@ -3707,10 +3709,11 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           res._asyncFrame = this._asyncFrame;
           res._asyncId = this._asyncId;
           res._asyncTriggerId = this._asyncTriggerId;
-          if (globalThis.performance && typeof globalThis.performance._recordEntry === 'function') {
-            const st = this._perfStart || (typeof globalThis.performance.now === 'function' ? globalThis.performance.now() : 0);
-            const now = typeof globalThis.performance.now === 'function' ? globalThis.performance.now() : st;
-            globalThis.performance._recordEntry({
+          const perf = globalThis.performance;
+          if (perf && typeof perf._recordEntry === 'function' && (typeof perf._hasObserversFor !== 'function' || perf._hasObserversFor('http'))) {
+            const st = this._perfStart || (typeof perf.now === 'function' ? perf.now() : 0);
+            const now = typeof perf.now === 'function' ? perf.now() : st;
+            perf._recordEntry({
               name: 'HttpClient',
               entryType: 'http',
               startTime: st,
@@ -4064,7 +4067,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (err) this.errored = err;
       if (this._res && !this._res.destroyed) {
         this._res._abortSignal();
-        if (!this._res.complete && (err || this._res.listenerCount('error') > 0)) {
+        if (!this.aborted && !this._res.complete && (err || this._res.listenerCount('error') > 0)) {
           this._res.destroy(makeErr('ECONNRESET', 'aborted'));
         } else {
           this._res.destroy();
