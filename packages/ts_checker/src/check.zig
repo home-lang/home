@@ -211478,7 +211478,7 @@ pub const Checker = struct {
             if (flags.is_object_type and !flags.is_union and !flags.is_intersection) {
                 if (self.typeIsArrayLikeObject(member)) return null;
                 try candidates.append(self.gpa, member);
-            } else if (member < types.Primitive.first_dynamic or flags.is_literal) {
+            } else if (member < types.Primitive.first_dynamic or flags.is_literal or self.interner.isSignature(member)) {
                 only_objects = false;
             } else return null;
         }
@@ -328032,4 +328032,19 @@ test "checker: string literal suggestions follow the edit distance rules" {
     try T.expectEqual(@as(usize, 2), checkerCountCode(s, TsCodes.type_not_assignable_did_you_mean));
     try T.expectEqual(@as(usize, 3), checkerCountCode(s, TsCodes.type_not_assignable));
     try T.expectEqual(@as(usize, 5), s.checker.diagnostics.items.len);
+}
+
+test "checker: a union with a function member reports the wrong property" {
+    const s = try newSetup(
+        \\type S = { n: number; s: string }; declare function set(p: Partial<S> | ((s: S) => Partial<S>)): void;
+        \\set({ n: 1 }); set(s => ({ n: s.n + 1 }));
+        \\set({
+        \\  s: "a",
+        \\  n: "x" });
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 5);
 }
