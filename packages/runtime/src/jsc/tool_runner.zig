@@ -1223,7 +1223,18 @@ fn runSourceWindows(
     return host.naturalExit();
 }
 
+fn raiseNofileLimit() void {
+    if (comptime is_windows) return;
+    const lim = std.posix.getrlimit(.NOFILE) catch return;
+    const max_cap: @TypeOf(lim.cur) = if (@import("builtin").os.tag == .macos) 10240 else (1 << 20);
+    const target: @TypeOf(lim.cur) = @min(lim.max, max_cap);
+    if (lim.cur != target) {
+        std.posix.setrlimit(.NOFILE, .{ .cur = target, .max = lim.max }) catch {};
+    }
+}
+
 pub fn runUnifiedCli(init: std.process.Init) !void {
+    raiseNofileLimit();
     const allocator = std.heap.smp_allocator;
     if (try tryRunEmbeddedStandalone(allocator, init)) return;
     var iterator = try std.process.Args.Iterator.initAllocator(init.minimal.args, allocator);
@@ -1250,6 +1261,7 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
     var top_no_config = false;
     var top_config_path: ?[]const u8 = null;
     var interactive_mode = false;
+    var implicit_stdin = false;
     if (invoked_as_bunx) {
         var bx_argv: std.ArrayListUnmanaged([]const u8) = .empty;
         defer bx_argv.deinit(allocator);
@@ -1259,7 +1271,13 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
         if (code != 0) std.process.exit(code);
         return;
     }
-    var command = iterator.next() orelse usage();
+    var command = iterator.next() orelse blk: {
+        if (!is_windows and std.c.isatty(0) == 0) {
+            implicit_stdin = true;
+            break :blk "-";
+        }
+        usage();
+    };
     while (true) {
         if (std.mem.eql(u8, command, "--conditions")) {
             try conditions.append(allocator, iterator.next() orelse usage());
@@ -1381,7 +1399,14 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             }
             try exec_argv.append(allocator, command);
         } else break;
-        command = iterator.next() orelse if (interactive_mode) "--interactive" else usage();
+        command = iterator.next() orelse blk: {
+            if (interactive_mode) break :blk "--interactive";
+            if (!is_windows and std.c.isatty(0) == 0) {
+                implicit_stdin = true;
+                break :blk "-";
+            }
+            usage();
+        };
     }
     g_exec_argv = exec_argv.items;
 
@@ -1482,9 +1507,16 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
                 try stdin_buf.appendSlice(allocator, chunk[0..@intCast(n)]);
             }
         }
+        if (implicit_stdin and stdin_buf.items.len == 0 and top_preloads.items.len == 0) {
+            return;
+        }
         var stdin_argv: std.ArrayListUnmanaged([]const u8) = .empty;
         defer stdin_argv.deinit(allocator);
-        try stdin_argv.appendSlice(allocator, &.{ argv0, "-" });
+        if (implicit_stdin) {
+            try stdin_argv.append(allocator, argv0);
+        } else {
+            try stdin_argv.appendSlice(allocator, &.{ argv0, "-" });
+        }
         while (iterator.next()) |a| try stdin_argv.append(allocator, a);
         const emitted_stdin = try emitTypeScript(allocator, stdin_buf.items, false);
         defer allocator.free(emitted_stdin);

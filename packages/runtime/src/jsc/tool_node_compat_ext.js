@@ -23019,11 +23019,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (options !== undefined && (options === null || typeof options !== 'object')) {
             throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
           }
-          this[kSmPayload] = Object.assign({}, payload);
+          this[kSmPayload] = payload;
           this[kSmEntries] = decodeSourceMapMappings(payload);
-          this[kSmLineLengths] = options && Array.isArray(options.lineLengths) ? options.lineLengths.slice() : undefined;
+          this[kSmLineLengths] = options && Array.isArray(options.lineLengths) ? options.lineLengths : undefined;
         }
-        get payload() { return Object.assign({}, this[kSmPayload]); }
+        get payload() { return this[kSmPayload]; }
         get lineLengths() { return this[kSmLineLengths]; }
         findEntry(lineOffset, columnOffset) {
           if (typeof lineOffset !== 'number' || typeof columnOffset !== 'number') {

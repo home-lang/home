@@ -3679,14 +3679,21 @@
       ee.exitCode = null;
       ee.signalCode = null;
       ee.killed = false;
-      const stdioOpt = opts.stdio;
-      const wantsIn = stdioOpt === undefined || stdioOpt === 'pipe' || (Array.isArray(stdioOpt) && (stdioOpt[0] === undefined || stdioOpt[0] === 'pipe'));
-      const wantsOut = stdioOpt === undefined || stdioOpt === 'pipe' || (Array.isArray(stdioOpt) && (stdioOpt[1] === undefined || stdioOpt[1] === 'pipe'));
-      const wantsErr = stdioOpt === undefined || stdioOpt === 'pipe' || (Array.isArray(stdioOpt) && (stdioOpt[2] === undefined || stdioOpt[2] === 'pipe'));
-      ee.stdin = wantsIn ? createWritablePipe(-1) : null;
-      ee.stdout = wantsOut ? createPipeStream(-1) : null;
-      ee.stderr = wantsErr ? createPipeStream(-1) : null;
-      ee.stdio = [ee.stdin, ee.stdout, ee.stderr];
+      if (info.error === 'EMFILE' || info.error === 'ENFILE') {
+        ee.stdin = undefined;
+        ee.stdout = undefined;
+        ee.stderr = undefined;
+        ee.stdio = undefined;
+      } else {
+        const stdioOpt = opts.stdio;
+        const wantsIn = stdioOpt === undefined || stdioOpt === 'pipe' || (Array.isArray(stdioOpt) && (stdioOpt[0] === undefined || stdioOpt[0] === 'pipe'));
+        const wantsOut = stdioOpt === undefined || stdioOpt === 'pipe' || (Array.isArray(stdioOpt) && (stdioOpt[1] === undefined || stdioOpt[1] === 'pipe'));
+        const wantsErr = stdioOpt === undefined || stdioOpt === 'pipe' || (Array.isArray(stdioOpt) && (stdioOpt[2] === undefined || stdioOpt[2] === 'pipe'));
+        ee.stdin = wantsIn ? createWritablePipe(-1) : null;
+        ee.stdout = wantsOut ? createPipeStream(-1) : null;
+        ee.stderr = wantsErr ? createPipeStream(-1) : null;
+        ee.stdio = [ee.stdin, ee.stdout, ee.stderr];
+      }
       ee.kill = function () { return false; };
       ee.unref = function () {};
       ee.ref = function () {};
