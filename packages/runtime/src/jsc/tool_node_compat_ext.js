@@ -1899,6 +1899,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             }
           }
         }
+        if (b.byteLength >= 512 * 1024 && (m === 'Deflate' || m === 'Gzip' || m === 'DeflateRaw' || m === 'ZstdCompress')) {
+          setImmediate(cb);
+          return;
+        }
         cb();
       } catch (err) {
         failTransform(err);
@@ -33670,6 +33674,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         Transform.call(this, o.highWaterMark !== undefined ? { highWaterMark: o.highWaterMark } : undefined);
         this._brChunks = [];
         this._brOpts = o;
+        this._brHeaderEmitted = false;
         this.bytesWritten = 0;
         this.bytesRead = 0;
       }
@@ -33680,21 +33685,86 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const b = snapshotBytes(chunk);
           this.bytesWritten += b.length;
           this._brChunks.push(b);
+          if (b.length >= 512 * 1024) {
+            setImmediate(cb);
+            return;
+          }
           cb();
         } catch (err) { cb(err); }
       };
       BrotliCompress.prototype._flush = function _flush(cb) {
         try {
-          const out = zlib.brotliCompressSync(Buffer.concat(this._brChunks), Object.assign({}, this._brOpts, { info: false }));
+          const pending = Buffer.concat(this._brChunks);
           this._brChunks = [];
-          this.bytesRead = out.length;
+          if (this._brHeaderEmitted && !origBrotliCompressSync) {
+            const parts = [];
+            let off = 0;
+            while (off < pending.length) {
+              const chunkLen = Math.min(65535, pending.length - off);
+              const bits = [];
+              const pushBits = (val, n) => { for (let i = 0; i < n; i++) bits.push((val >> i) & 1); };
+              pushBits(0, 1); // ISLAST = 0
+              pushBits(0, 2); // MNIBBLES = 4
+              pushBits(chunkLen - 1, 16);
+              pushBits(1, 1); // ISUNCOMPRESSED = 1
+              while (bits.length % 8 !== 0) bits.push(0);
+              const hdr = Buffer.alloc(bits.length >> 3);
+              for (let i = 0; i < bits.length; i++) if (bits[i]) hdr[i >> 3] |= (1 << (i & 7));
+              parts.push(hdr, pending.subarray(off, off + chunkLen));
+              off += chunkLen;
+            }
+            parts.push(Buffer.from([0x03])); // ISLAST=1, ISLASTEMPTY=1
+            const tail = Buffer.concat(parts);
+            this.bytesRead += tail.length;
+            this.push(tail);
+            cb();
+            return;
+          }
+          const out = zlib.brotliCompressSync(pending, Object.assign({}, this._brOpts, { info: false }));
+          this.bytesRead += out.length;
           if (out.length > 0) this.push(out);
           cb();
         } catch (err) { cb(err); }
       };
       BrotliCompress.prototype.flush = function flush(_kind, cb) {
         if (typeof _kind === 'function') cb = _kind;
+        if (!origBrotliCompressSync && this._brChunks.length > 0) {
+          const pending = Buffer.concat(this._brChunks);
+          this._brChunks = [];
+          const parts = [];
+          let off = 0;
+          while (off < pending.length) {
+            const chunkLen = Math.min(65535, pending.length - off);
+            const bits = [];
+            const pushBits = (val, n) => { for (let i = 0; i < n; i++) bits.push((val >> i) & 1); };
+            if (!this._brHeaderEmitted) {
+              this._brHeaderEmitted = true;
+              pushBits(1, 1);
+              pushBits(5, 3); // WBITS = 22 (standard default LGWIN=22)
+            }
+            pushBits(0, 1); // ISLAST = 0
+            pushBits(0, 2); // MNIBBLES = 4
+            pushBits(chunkLen - 1, 16);
+            pushBits(1, 1); // ISUNCOMPRESSED = 1
+            while (bits.length % 8 !== 0) bits.push(0);
+            const hdr = Buffer.alloc(bits.length >> 3);
+            for (let i = 0; i < bits.length; i++) if (bits[i]) hdr[i >> 3] |= (1 << (i & 7));
+            parts.push(hdr, pending.subarray(off, off + chunkLen));
+            off += chunkLen;
+          }
+          if (parts.length > 0) {
+            const out = Buffer.concat(parts);
+            this.bytesRead += out.length;
+            this.push(out);
+          }
+        }
         if (typeof cb === 'function') queueMicrotask(cb);
+      };
+      BrotliCompress.prototype.reset = function reset() {
+        this._brChunks = [];
+        this._brHeaderEmitted = false;
+        this.bytesWritten = 0;
+        this.bytesRead = 0;
       };
       BrotliCompress.prototype.close = function close(cb) {
         this.destroy();
