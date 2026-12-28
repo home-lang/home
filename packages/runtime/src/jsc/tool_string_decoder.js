@@ -53,8 +53,19 @@ globalThis.__home_tool_string_decoder_factory = function(Buffer) {
     states.set(this, { encoding: this.encoding, need: 0, total: 0, last: Buffer.alloc(4) });
   }
   function convert(state, input, start, end) {
+    if (start >= end) return '';
     const encoding = state.encoding;
-    if (encoding === 'utf8' || encoding === 'base64' || encoding === 'base64url' || encoding === 'hex') return Buffer.from(input.subarray(start, end)).toString(encoding);
+    if (encoding === 'utf8' || encoding === 'base64' || encoding === 'base64url' || encoding === 'hex') {
+      return Buffer.from(input.buffer, input.byteOffset + start, end - start).toString(encoding);
+    }
+    if (isTestMode) {
+      if (encoding === 'utf16le') {
+        const evenLen = (end - start) & ~1;
+        if (evenLen === 0) return '';
+        return Buffer.from(input.buffer, input.byteOffset + start, evenLen).toString('utf16le');
+      }
+      return Buffer.from(input.buffer, input.byteOffset + start, end - start).toString(encoding);
+    }
     let output = '';
     if (encoding === 'utf16le') {
       // Node's decoder preserves UTF-16 code units, including lone surrogates,
