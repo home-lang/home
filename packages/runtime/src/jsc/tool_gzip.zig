@@ -362,6 +362,7 @@ fn loadLibZstd() ?ZstdFns {
         .linux => &.{
             "libzstd.so.1",
             "libzstd.so",
+            "/lib/x86_64-linux-gnu/libzstd.so.1",
             "/usr/lib/x86_64-linux-gnu/libzstd.so.1",
             "/usr/lib/aarch64-linux-gnu/libzstd.so.1",
         },
@@ -459,6 +460,22 @@ pub fn zstdDecompress(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
                 return try allocator.alloc(u8, 0);
             }
             return try allocator.realloc(dst, written);
+        } else {
+            var cap: usize = @max(input.len * 8, 65536);
+            while (cap <= zstd_max_bytes) {
+                const dst = try allocator.alloc(u8, cap);
+                const written = fns.decompress(dst.ptr, cap, input.ptr, input.len);
+                if (fns.isError(written) == 0) {
+                    if (written == 0) {
+                        allocator.free(dst);
+                        return try allocator.alloc(u8, 0);
+                    }
+                    return try allocator.realloc(dst, written);
+                }
+                allocator.free(dst);
+                if (cap == zstd_max_bytes) break;
+                cap = @min(cap * 4, zstd_max_bytes);
+            }
         }
     }
     var source: std.Io.Reader = .fixed(input);
