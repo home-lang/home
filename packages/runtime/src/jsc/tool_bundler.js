@@ -632,6 +632,9 @@
     const modName = mod.moduleBinding || 'module';
     const importName = mod.importBinding || '__home_imp';
     const dynName = mod.dynamicImportBinding || '__home_dyn';
+    const evalDepsName = mod.evalDepsBinding || '__home_eval_deps';
+    const hasHoist = mod.esModule && mod.evalDepsBinding && mod.code.includes(mod.evalDepsBinding) ? 1 : 0;
+    const staticIds = `[${(mod.staticDepIds || []).join(',')}]`;
 
     // Map specifiers resolved from this module to bundled IDs or externals.
     const staticDepEntries = [];
@@ -658,7 +661,7 @@
       ? `${strict}return (${isAsyncMod ? 'async ' : ''}() => {\n${mod.code}\n})();`
       : mod.code;
 
-    return `${mod.id}:[${depObj},${mod.esModule ? 1 : 0},${isAsyncMod ? 1 : 0},${fnPrefix}(exports,require,${modName},__filename,__dirname,${metaName},${importName},${dynName}){\n${body}\n}]`;
+    return `${mod.id}:[${depObj},${mod.esModule ? 1 : 0},${isAsyncMod ? 1 : 0},${fnPrefix}(exports,require,${modName},__filename,__dirname,${metaName},${importName},${dynName},${evalDepsName}){\n${body}\n},${hasHoist},${staticIds}]`;
   }
 
   function emitLoaderFunctions(format, hasAsync, usesMeta) {
@@ -684,6 +687,8 @@
 
     const lines = [
       `var __meta = ${metaExpr};`,
+      'var __st = {};',
+      'function __noop() {}',
       'function __makeReq(deps) {',
       '  return function __req(s) {',
       '    var d = deps[s];',
@@ -709,14 +714,135 @@
       `    ${fallbackDyn}`,
       '  };',
       '}',
+      'function __callMod(rec, mod, evalDeps) {',
+      `  return rec[3].call(rec[1] ? undefined : mod.exports, mod.exports, __makeReq(rec[0]), mod, ${filenameExpr}, ${dirnameExpr}, __meta, __makeImp(rec[0]), __makeDyn(rec[0]), evalDeps || __noop);`,
+      '}',
+      'function __hasCycle(rootId) {',
+      '  var visiting = {}, visited = {};',
+      '  function dfs(id) {',
+      '    if (__st[id] === 2 || __st[id] === 3) return false;',
+      '    var rec = __m[id];',
+      '    if (!rec || rec[2]) return false;',
+      '    if (visiting[id]) return true;',
+      '    if (visited[id]) return false;',
+      '    visiting[id] = 1;',
+      '    var sdeps = rec[5] || [];',
+      '    for (var i = 0; i < sdeps.length; i++) { if (dfs(sdeps[i])) return true; }',
+      '    delete visiting[id];',
+      '    visited[id] = 1;',
+      '    return false;',
+      '  }',
+      '  return dfs(rootId);',
+      '}',
+      'function __loadCyclic(rootId) {',
+      '  var postOrder = [], seen = {};',
+      '  function collect(id) {',
+      '    if (seen[id] || __st[id] === 2 || __st[id] === 3) return;',
+      '    var rec = __m[id];',
+      '    if (!rec || rec[2]) return;',
+      '    seen[id] = 1;',
+      '    var sdeps = rec[5] || [];',
+      '    for (var i = 0; i < sdeps.length; i++) collect(sdeps[i]);',
+      '    postOrder.push(id);',
+      '  }',
+      '  collect(rootId);',
+      '  if (postOrder.length === 0) return __c[rootId].exports;',
+      '  for (var i = 0; i < postOrder.length; i++) {',
+      '    var pid = postOrder[i], prec = __m[pid];',
+      '    if (prec[1] && !__hasOwn.call(__c, pid)) {',
+      '      var pm = { exports: {} };',
+      '      __defProp(pm.exports, "__esModule", { value: true });',
+      '      __c[pid] = pm;',
+      '      __st[pid] = 1;',
+      '    }',
+      '  }',
+      '  var wirers = [], entered = [];',
+      '  function evalSingle(mid) {',
+      '    if (__st[mid] === 2 || __st[mid] === 3) return;',
+      '    var mrec = __m[mid];',
+      '    var m = __hasOwn.call(__c, mid) ? __c[mid] : { exports: {} };',
+      '    if (mrec[1] && !__hasOwn.call(__c, mid)) __defProp(m.exports, "__esModule", { value: true });',
+      '    __c[mid] = m;',
+      '    __st[mid] = 2;',
+      '    try {',
+      '      __callMod(mrec, m, __noop);',
+      '      __st[mid] = 3;',
+      '    } catch (e) {',
+      '      __st[mid] = 4;',
+      '      if (!mrec[1]) delete __c[mid];',
+      '      throw e;',
+      '    }',
+      '  }',
+      '  function runStep(idx) {',
+      '    var cur = idx;',
+      '    while (cur >= 0 && !(__m[postOrder[cur]] && __m[postOrder[cur]][4])) cur--;',
+      '    if (cur < 0) {',
+      '      for (var pass = 0; pass < 8 && wirers.length > 0; pass++) {',
+      '        var before = 0;',
+      '        for (var a = 0; a < entered.length; a++) before += Object.keys(__c[entered[a]].exports).length;',
+      '        for (var w = 0; w < wirers.length; w++) wirers[w]();',
+      '        var after = 0;',
+      '        for (var b = 0; b < entered.length; b++) after += Object.keys(__c[entered[b]].exports).length;',
+      '        if (after === before) break;',
+      '      }',
+      '      for (var j = 0; j <= idx; j++) evalSingle(postOrder[j]);',
+      '      return;',
+      '    }',
+      '    var mid = postOrder[cur], mrec = __m[mid];',
+      '    var m = __hasOwn.call(__c, mid) ? __c[mid] : { exports: {} };',
+      '    if (mrec[1] && !__hasOwn.call(__c, mid)) __defProp(m.exports, "__esModule", { value: true });',
+      '    __c[mid] = m;',
+      '    __st[mid] = 2;',
+      '    entered.push(mid);',
+      '    try {',
+      '      __callMod(mrec, m, function(wire) {',
+      '        if (typeof wire === "function") wirers.push(wire);',
+      '        runStep(cur - 1);',
+      '      });',
+      '      __st[mid] = 3;',
+      '    } catch (e) {',
+      '      __st[mid] = 4;',
+      '      if (!mrec[1]) delete __c[mid];',
+      '      throw e;',
+      '    }',
+      '    for (var j = cur + 1; j <= idx; j++) evalSingle(postOrder[j]);',
+      '  }',
+      '  try {',
+      '    runStep(postOrder.length - 1);',
+      '  } catch (err) {',
+      '    for (var k = 0; k < postOrder.length; k++) {',
+      '      var cid = postOrder[k];',
+      '      if (__st[cid] === 1) { delete __st[cid]; delete __c[cid]; }',
+      '    }',
+      '    throw err;',
+      '  }',
+      '  return __c[rootId].exports;',
+      '}',
       'function __load(id) {',
-      '  if (__hasOwn.call(__c, id)) return __c[id].exports;',
+      '  if (__st[id] === 1 || __st[id] === 2 || __st[id] === 3) return __c[id].exports;',
+      '  if (__hasOwn.call(__c, id) && __st[id] !== 4) return __c[id].exports;',
       '  var rec = __m[id];',
       '  if (!rec) throw new Error("Missing bundled module #" + id);',
+      '  if (rec[1] && __hasCycle(id)) return __loadCyclic(id);',
       '  var mod = { exports: {} };',
       '  if (rec[1]) __defProp(mod.exports, "__esModule", { value: true });',
       '  __c[id] = mod;',
-      `  rec[3].call(rec[1] ? undefined : mod.exports, mod.exports, __makeReq(rec[0]), mod, ${filenameExpr}, ${dirnameExpr}, __meta, __makeImp(rec[0]), __makeDyn(rec[0]));`,
+      '  __st[id] = 2;',
+      '  try {',
+      '    if (rec[4]) {',
+      '      __callMod(rec, mod, function() {',
+      '        var sdeps = rec[5] || [];',
+      '        for (var i = 0; i < sdeps.length; i++) __load(sdeps[i]);',
+      '      });',
+      '    } else {',
+      '      __callMod(rec, mod, __noop);',
+      '    }',
+      '    __st[id] = 3;',
+      '  } catch (e) {',
+      '    __st[id] = 4;',
+      '    if (!rec[1]) delete __c[id];',
+      '    throw e;',
+      '  }',
       '  return mod.exports;',
       '}',
     ];
@@ -725,7 +851,8 @@
         'var __p = {};',
         'async function __loadAsync(id) {',
         '  if (__hasOwn.call(__p, id)) return __p[id];',
-        '  if (__hasOwn.call(__c, id)) return __c[id].exports;',
+        '  if (__st[id] === 2 || __st[id] === 3) return __c[id].exports;',
+        '  if (__hasOwn.call(__c, id) && __st[id] !== 4) return __c[id].exports;',
         '  var rec = __m[id];',
         '  if (!rec) throw new Error("Missing bundled module #" + id);',
         '  var deps = rec[0];',
@@ -737,7 +864,8 @@
         '  var mod = { exports: {} };',
         '  if (rec[1]) __defProp(mod.exports, "__esModule", { value: true });',
         '  __c[id] = mod;',
-        `  var p = Promise.resolve(rec[3].call(rec[1] ? undefined : mod.exports, mod.exports, __makeReq(deps), mod, ${filenameExpr}, ${dirnameExpr}, __meta, __makeImp(deps), __makeDyn(deps))).then(function() { return mod.exports; });`,
+        '  __st[id] = 2;',
+        '  var p = Promise.resolve(__callMod(rec, mod, __noop)).then(function() { __st[id] = 3; return mod.exports; }, function(e) { __st[id] = 4; if (!rec[1]) delete __c[id]; throw e; });',
         '  __p[id] = p;',
         '  return p;',
         '}',
@@ -1074,6 +1202,8 @@
       mod.moduleBinding = transpiled.moduleBinding || null;
       mod.importBinding = transpiled.importBinding || null;
       mod.dynamicImportBinding = transpiled.dynamicImportBinding || null;
+      mod.evalDepsBinding = transpiled.evalDepsBinding || null;
+      mod.staticDepIds = [];
       mod.exportNames = JSON.parse(transpiled.exportNames || '[]');
       mod.starExports = JSON.parse(transpiled.starExports || '[]');
 
@@ -1093,6 +1223,7 @@
           const child = await loadModule(resolved.path, resolved.namespace);
           if (!child) return null;
           mod.depMap.set(spec, { external: false, id: child.id });
+          mod.staticDepIds.push(child.id);
         }
       }
 

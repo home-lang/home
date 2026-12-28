@@ -44,6 +44,8 @@ const TranspileBundleModuleOut = extern struct {
     import_len: usize = 0,
     dynamic_ptr: ?[*]u8 = null,
     dynamic_len: usize = 0,
+    eval_deps_ptr: ?[*]u8 = null,
+    eval_deps_len: usize = 0,
     static_imports_ptr: ?[*]u8 = null,
     static_imports_len: usize = 0,
     export_names_ptr: ?[*]u8 = null,
@@ -647,6 +649,7 @@ fn transpileBundleModuleNative(
         home_tsc_free_bytes(out.module_ptr, out.module_len);
         home_tsc_free_bytes(out.import_ptr, out.import_len);
         home_tsc_free_bytes(out.dynamic_ptr, out.dynamic_len);
+        home_tsc_free_bytes(out.eval_deps_ptr, out.eval_deps_len);
         home_tsc_free_bytes(out.static_imports_ptr, out.static_imports_len);
         home_tsc_free_bytes(out.export_names_ptr, out.export_names_len);
         home_tsc_free_bytes(out.star_exports_ptr, out.star_exports_len);
@@ -662,6 +665,7 @@ fn transpileBundleModuleNative(
     if (out.module_ptr) |p| setProperty(c, result, "moduleBinding", stringValue(c, p[0..out.module_len]));
     if (out.import_ptr) |p| setProperty(c, result, "importBinding", stringValue(c, p[0..out.import_len]));
     if (out.dynamic_ptr) |p| setProperty(c, result, "dynamicImportBinding", stringValue(c, p[0..out.dynamic_len]));
+    if (out.eval_deps_ptr) |p| setProperty(c, result, "evalDepsBinding", stringValue(c, p[0..out.eval_deps_len]));
     if (out.static_imports_ptr) |p| setProperty(c, result, "staticImports", stringValue(c, p[0..out.static_imports_len]));
     if (out.export_names_ptr) |p| setProperty(c, result, "exportNames", stringValue(c, p[0..out.export_names_len]));
     if (out.star_exports_ptr) |p| setProperty(c, result, "starExports", stringValue(c, p[0..out.star_exports_len]));

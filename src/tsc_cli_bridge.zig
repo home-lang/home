@@ -482,6 +482,8 @@ pub const TranspileBundleModuleOut = extern struct {
     import_len: usize = 0,
     dynamic_ptr: ?[*]u8 = null,
     dynamic_len: usize = 0,
+    eval_deps_ptr: ?[*]u8 = null,
+    eval_deps_len: usize = 0,
     static_imports_ptr: ?[*]u8 = null,
     static_imports_len: usize = 0,
     export_names_ptr: ?[*]u8 = null,
@@ -757,6 +759,8 @@ export fn home_tsc_transpile_bundle_module(
     defer if (!committed) if (module_binding) |b| c_alloc.free(b);
     var import_binding: ?[]u8 = null;
     defer if (!committed) if (import_binding) |b| c_alloc.free(b);
+    var eval_deps_binding: ?[]u8 = null;
+    defer if (!committed) if (eval_deps_binding) |b| c_alloc.free(b);
 
     if (is_esm) {
         suffix = 0;
@@ -777,6 +781,18 @@ export fn home_tsc_transpile_bundle_module(
             }
         }
         options.emit.commonjs_import_binding = import_binding;
+        options.emit.live_cjs_imports = true;
+        if (!top_await and hasHoistedExportOrReExport(&compilation.hir, &compilation.interner, compilation.root)) {
+            suffix = 0;
+            while (true) : (suffix += 1) {
+                const name = std.fmt.bufPrint(&buffer, "__home_eval_deps_{d}", .{suffix}) catch return 1;
+                if (compilation.interner.lookup(name) == null) {
+                    eval_deps_binding = c_alloc.dupe(u8, name) catch return 1;
+                    break;
+                }
+            }
+            options.emit.commonjs_eval_deps_binding = eval_deps_binding;
+        }
     }
 
     const emitted = ts_driver.emitPreparedSource(compilation, options.emit) catch |err| {
@@ -798,6 +814,8 @@ export fn home_tsc_transpile_bundle_module(
         .import_len = if (import_binding) |b| b.len else 0,
         .dynamic_ptr = dynamic_binding.ptr,
         .dynamic_len = dynamic_binding.len,
+        .eval_deps_ptr = if (eval_deps_binding) |b| b.ptr else null,
+        .eval_deps_len = if (eval_deps_binding) |b| b.len else 0,
         .static_imports_ptr = static_json.ptr,
         .static_imports_len = static_json.len,
         .export_names_ptr = exports_json.ptr,
