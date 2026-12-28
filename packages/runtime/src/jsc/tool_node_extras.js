@@ -754,10 +754,19 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   assert.ifError = function ifError(err) {
     if (err !== null && err !== undefined) {
       let detail;
-      if (typeof err === 'object' && typeof err.message === 'string') {
-        if (err.message.length > 0) detail = err.message;
-        else if (err.constructor && err.constructor.name) detail = err.constructor.name;
-        else detail = '';
+      if (typeof err === 'object') {
+        const msg = err.message;
+        if (typeof msg === 'string') {
+          if (msg.length > 0) detail = msg;
+          else {
+            const ctor = err.constructor;
+            detail = (ctor && ctor.name) ? ctor.name : '';
+          }
+        } else if (typeof utilApi.inspect === 'function') {
+          detail = utilApi.inspect(err);
+        } else {
+          detail = String(err);
+        }
       } else if (typeof utilApi.inspect === 'function') {
         detail = utilApi.inspect(err);
       } else {
@@ -1851,11 +1860,14 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     const sepStr = (sep === undefined || sep === null || sep === '') ? '&' : String(sep);
     const eqStr = (eq === undefined || eq === null || eq === '') ? '=' : String(eq);
     let maxKeys = 1000;
-    if (options && typeof options.maxKeys === 'number') {
-      maxKeys = options.maxKeys;
+    let rawDecode;
+    if (options && typeof options === 'object') {
+      const rawMaxKeys = options.maxKeys;
+      if (typeof rawMaxKeys === 'number') maxKeys = rawMaxKeys;
+      rawDecode = options.decodeURIComponent;
     }
-    const decode = (options && typeof options.decodeURIComponent === 'function')
-      ? options.decodeURIComponent
+    const decode = typeof rawDecode === 'function'
+      ? rawDecode
       : ((typeof querystringApi === 'object' && querystringApi && typeof querystringApi.unescape === 'function') ? querystringApi.unescape : qsUnescape);
     const safeDecode = (s) => { try { return decode(s); } catch { return s; } };
     const parts = str.split(sepStr);
@@ -1890,7 +1902,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   }
   function qsStringify(obj, sep, eq, options) {
     if (obj === null || typeof obj !== 'object') return '';
-    const encode = (options && typeof options.encodeURIComponent === 'function') ? options.encodeURIComponent : qsEscape;
+    const rawEncode = (options && typeof options === 'object') ? options.encodeURIComponent : undefined;
+    const encode = typeof rawEncode === 'function' ? rawEncode : qsEscape;
     const s = (sep === undefined || sep === null || sep === '') ? '&' : String(sep);
     const e = (eq === undefined || eq === null || eq === '') ? '=' : String(eq);
     const pairs = [];
@@ -2451,6 +2464,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     let rawTailPath = null;
     let isIpv6SchemeHost = false;
     let literalIpv6Hostname = null;
+    let literalAsciiHostname = null;
     if (schemeMatch) {
       const protoLower = schemeMatch[1].toLowerCase();
       const rest = urlStr.slice(schemeMatch[0].length);
@@ -2526,6 +2540,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       const hostOnly0 = hostPort0.startsWith('[')
         ? hostPort0
         : (hostPort0.includes(':') ? hostPort0.slice(0, hostPort0.indexOf(':')) : hostPort0);
+      if (!hostPort0.startsWith('[') && hostOnly0.length > 0 && /^[\x21-\x7e]+$/.test(hostOnly0) && !hostOnly0.includes('%')) {
+        literalAsciiHostname = hostOnly0.toLowerCase();
+      }
       const nonNumericPort0 = !hostPort0.startsWith('[') && hostPort0.includes(':') && hostPort0.slice(hostPort0.indexOf(':') + 1).length > 0 && !/^\d+$/.test(hostPort0.slice(hostPort0.indexOf(':') + 1));
       if (nonNumericPort0) {
         if (!emittedDep0170 && globalThis.process && typeof globalThis.process.emitWarning === 'function') {
@@ -2762,6 +2779,13 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (oldHost && oldHost !== hostOut && hrefOut.includes(oldHost)) {
         hrefOut = hrefOut.replace(oldHost, hostOut);
       }
+    } else if (!clearOversizedHost && literalAsciiHostname !== null && hostnameOut && hostnameOut !== literalAsciiHostname && /^\d+\.\d+\.\d+\.\d+$/.test(hostnameOut)) {
+      const oldHost = parsed.host;
+      hostnameOut = literalAsciiHostname;
+      hostOut = portOut ? `${literalAsciiHostname}:${portOut}` : literalAsciiHostname;
+      if (oldHost && oldHost !== hostOut && hrefOut.includes(oldHost)) {
+        hrefOut = hrefOut.replace(oldHost, hostOut);
+      }
     } else if (!clearOversizedHost && !parsed.port && explicitRawPort && hostOut) {
       hostOut = `${hostOut}:${explicitRawPort}`;
       const authPart = rawAuth !== null ? `${rawAuth}@` : '';
@@ -2802,25 +2826,32 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     }
     const URLCtor = urlApi.URL || globalThis.URL;
     if (URLCtor && urlObj instanceof URLCtor) {
-      if (options !== undefined && (options === null || typeof options !== 'object')) {
+      if (options && (typeof options !== 'object' || Array.isArray(options))) {
         argError('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.' + formatReceivedType(options));
       }
-      const opts = options || {};
-      const auth = opts.auth === undefined ? true : Boolean(opts.auth);
-      const fragment = opts.fragment === undefined ? true : Boolean(opts.fragment);
-      const search = opts.search === undefined ? true : Boolean(opts.search);
+      const opts = (options && typeof options === 'object') ? options : {};
+      const auth = (opts.auth === undefined || opts.auth === null) ? true : Boolean(opts.auth);
+      const fragment = (opts.fragment === undefined || opts.fragment === null) ? true : Boolean(opts.fragment);
+      const search = (opts.search === undefined || opts.search === null) ? true : Boolean(opts.search);
       const unicode = Boolean(opts.unicode);
-      if (auth && fragment && search && !unicode) return urlObj.href;
+      const rawHref = urlObj.href || '';
+      if (auth && fragment && search && !unicode) return rawHref;
+      const hashIdx = rawHref.indexOf('#');
+      const rawHash = hashIdx !== -1 ? rawHref.slice(hashIdx) : '';
+      const beforeHash = hashIdx !== -1 ? rawHref.slice(0, hashIdx) : rawHref;
+      const qIdx = beforeHash.indexOf('?');
+      const rawSearch = qIdx !== -1 ? beforeHash.slice(qIdx) : '';
       let out = urlObj.protocol || '';
       const hasAuthority = Boolean(urlObj.host || urlObj.hostname || urlObj.username || urlObj.password || urlObj.protocol === 'file:');
-      if (hasAuthority && urlObj.href && urlObj.href.startsWith(out + '//')) out += '//';
+      if (hasAuthority && rawHref.startsWith(out + '//')) out += '//';
       if (auth && (urlObj.username || urlObj.password)) {
         out += urlObj.username || '';
         if (urlObj.password) out += ':' + urlObj.password;
         out += '@';
       }
       if (urlObj.hostname) {
-        const host = unicode && typeof urlApi.domainToUnicode === 'function'
+        const isIpv6 = urlObj.hostname.startsWith('[');
+        const host = (unicode && !isIpv6 && typeof urlApi.domainToUnicode === 'function')
           ? urlApi.domainToUnicode(urlObj.hostname)
           : urlObj.hostname;
         out += host;
@@ -2829,14 +2860,14 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         out += urlObj.host;
       }
       out += urlObj.pathname || '';
-      if (search && urlObj.search) out += urlObj.search;
-      if (fragment && urlObj.hash) out += urlObj.hash;
+      if (search && rawSearch) out += rawSearch;
+      if (fragment && rawHash) out += rawHash;
       return out;
     }
     const proto = urlObj.protocol ? (urlObj.protocol.endsWith(':') ? urlObj.protocol : urlObj.protocol + ':') : '';
     const isSlashProto = /^(?:http|https|ws|wss|ftp|gopher|file):$/i.test(proto);
     const slashes = urlObj.slashes || (isSlashProto && ((proto.toLowerCase() === 'file:' && urlObj.slashes !== null && urlObj.slashes !== false) || (urlObj.host !== undefined && urlObj.host !== null) || (urlObj.hostname !== undefined && urlObj.hostname !== null))) ? '//' : '';
-    const auth = urlObj.auth ? encodeURIComponent(String(urlObj.auth)).replace(/%3A/i, ':') + '@' : '';
+    const auth = urlObj.auth ? encodeURIComponent(String(urlObj.auth)).replace(/%3A/gi, ':') + '@' : '';
     let fmtHostname = urlObj.hostname || '';
     if (fmtHostname.includes(':') && !fmtHostname.startsWith('[')) fmtHostname = `[${fmtHostname}]`;
     const host = urlObj.host || (fmtHostname ? fmtHostname + (urlObj.port ? ':' + urlObj.port : '') : '');

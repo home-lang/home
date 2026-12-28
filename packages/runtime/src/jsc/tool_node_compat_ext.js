@@ -16291,8 +16291,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (typeof urlObject !== 'string' && (typeof urlObject !== 'object' || urlObject === null)) {
         throw nodeErr('ERR_INVALID_ARG_TYPE', `The "urlObject" argument must be one of type Object or string.${fmtUrlRecv(urlObject)}`, TypeError);
       }
-      if (options !== undefined && (typeof options !== 'object' || options === null)) {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${fmtUrlRecv(options)}`, TypeError);
+      const URLCtor = builtins.url.URL || globalThis.URL;
+      if (URLCtor && urlObject instanceof URLCtor) {
+        if (options && (typeof options !== 'object' || Array.isArray(options))) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${fmtUrlRecv(options)}`, TypeError);
+        }
       }
       return origUrlFormat.call(this, urlObject, options);
     };
