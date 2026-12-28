@@ -20,6 +20,7 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
   const subarray = Bytes.prototype.subarray;
   const setBytes = Bytes.prototype.set;
   const fillBytes = Bytes.prototype.fill;
+  const copyWithinBytes = Bytes.prototype.copyWithin;
   const rawLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get;
   const sharedLength = typeof SharedArrayBuffer === 'function'
     ? Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength').get : null;
@@ -823,6 +824,11 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
       fail('ERR_INVALID_ARG_TYPE', isTestMode ? `The "otherBuffer" argument must be of type Buffer or Uint8Array.${formatReceived(other)}` : 'Buffer.equals requires Uint8Array', TypeError);
     }
     if (this.length !== other.length) return false;
+    if (this.length === 0) return true;
+    if (typeof nativeBufCompare === 'function') {
+      const ord = nativeBufCompare(this, 0, this.length, other, 0, other.length);
+      if (typeof ord === 'number') return ord === 0;
+    }
     for (let index = 0; index < this.length; index++) if (this[index] !== other[index]) return false;
     return true;
   };
@@ -872,7 +878,20 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
       }
       fillBytes.call(this, 0, start, end);
     }
-    else for (let index = start; index < end; index++) this[index] = pattern[(index - start) % pattern.length];
+    else if (pattern.length === 1) {
+      fillBytes.call(this, pattern[0], start, end);
+    } else {
+      const targetLen = end - start;
+      const firstLen = pattern.length < targetLen ? pattern.length : targetLen;
+      setBytes.call(this, firstLen === pattern.length ? pattern : subarray.call(pattern, 0, firstLen), start);
+      let filled = firstLen;
+      while (filled < targetLen) {
+        const rem = targetLen - filled;
+        const copyLen = filled < rem ? filled : rem;
+        copyWithinBytes.call(this, start + filled, start, start + copyLen);
+        filled += copyLen;
+      }
+    }
     return this;
   };
   const api = { Buffer, kMaxLength: maxLength };

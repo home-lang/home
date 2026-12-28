@@ -22178,6 +22178,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             this._chunkRemaining = 0;
             this._bodyRemaining = isChunked ? -1 : (contentLength >= 0 ? contentLength : (this._type === NativeHTTPParser.REQUEST ? 0 : -1));
             this._buf = this._buf.subarray(idx + 4);
+            if (typeof this[NativeHTTPParser.kOnHeaders] === 'function' && typeof this[NativeHTTPParser.kOnHeadersComplete] !== 'function') {
+              this[NativeHTTPParser.kOnHeaders](headers, url || '');
+            }
             if (typeof this[NativeHTTPParser.kOnHeadersComplete] === 'function') {
               const hcRes = this[NativeHTTPParser.kOnHeadersComplete](
                 versionMajor,

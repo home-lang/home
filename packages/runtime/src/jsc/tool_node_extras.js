@@ -92,7 +92,19 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       } else {
         const ua = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
         const ub = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
-        for (let i = 0; i < ua.length; i++) if (ua[i] !== ub[i]) return false;
+        if (ua.length > 0) {
+          const nativeCmp = globalThis.__home_tool_buf_compare;
+          if (typeof nativeCmp === 'function') {
+            const ord = nativeCmp(ua, 0, ua.length, ub, 0, ub.length);
+            if (typeof ord === 'number') {
+              if (ord !== 0) return false;
+            } else {
+              for (let i = 0; i < ua.length; i++) if (ua[i] !== ub[i]) return false;
+            }
+          } else {
+            for (let i = 0; i < ua.length; i++) if (ua[i] !== ub[i]) return false;
+          }
+        }
       }
       // Fall through to check extra own properties / symbols on TypedArray/Buffer/DataView
     }
@@ -198,6 +210,19 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         }
       }
 
+      if (isViewA && typeof a.length === 'number' && a.length >= 65536) {
+        if (strictMode) {
+          const symsA = Object.getOwnPropertySymbols(a).filter(s => Object.prototype.propertyIsEnumerable.call(a, s));
+          const symsB = Object.getOwnPropertySymbols(b).filter(s => Object.prototype.propertyIsEnumerable.call(b, s));
+          if (symsA.length !== symsB.length) return false;
+          for (let i = 0; i < symsA.length; i++) {
+            const s = symsA[i];
+            if (!Object.prototype.hasOwnProperty.call(b, s)) return false;
+            if (!innerDeepEqual(a[s], b[s], strictMode, memos)) return false;
+          }
+        }
+        return true;
+      }
       const keysA = ownComparableKeys(a, strictMode);
       const keysB = ownComparableKeys(b, strictMode);
       if (keysA.length !== keysB.length) return false;
