@@ -333,6 +333,7 @@
           const bareDirs = Module._resolveLookupPaths(request, parent);
           const bareHit = resolveCompatBareFromDirs(request, bareDirs);
           if (bareHit !== null) return bareHit;
+          throw moduleError('MODULE_NOT_FOUND', `Cannot find package '${request}' from '${parentPath(parent)}'`);
         }
         throw moduleError('MODULE_NOT_FOUND', `Cannot find module '${request}'`);
       }
@@ -401,14 +402,14 @@
         return Module._resolveFilename(moduleId(request, 'request'), module, false, options);
       } catch (err) {
         if (isCompatMode() && err && err.code === 'ERR_UNKNOWN_BUILTIN_MODULE') {
-          throw moduleError('MODULE_NOT_FOUND', `Cannot find module '${request}'`);
+          throw moduleError('MODULE_NOT_FOUND', `Cannot find package '${request}' from '${parentPath(module)}'`);
         }
         if (isCompatMode() && err && err.code === 'MODULE_NOT_FOUND' && typeof request === 'string') {
           const isRelOrAbs = pathApi.isAbsolute(request) || request === '.' || request === '..' ||
             request.startsWith('./') || request.startsWith('../') ||
             (isWindows && (request.startsWith('.\\') || request.startsWith('..\\')));
           if (!isRelOrAbs && !request.startsWith('node:')) {
-            throw moduleError('MODULE_NOT_FOUND', `Cannot find package '${request}'`);
+            throw moduleError('MODULE_NOT_FOUND', `Cannot find package '${request}' from '${parentPath(module)}'`);
           }
         }
         throw err;
@@ -493,13 +494,71 @@
         specifier = builtins['node:url'].fileURLToPath(specifier);
       }
     }
+    if (isCompatMode() && importMode && typeof specifier === 'string' && specifier.slice(0, 5).toLowerCase() === 'data:') {
+      if (Object.prototype.hasOwnProperty.call(records, specifier)) return records[specifier];
+      if (typeof rawTranspileVirtual !== 'function') throw new Error('Virtual module transpiler unavailable');
+      const comma = specifier.indexOf(',');
+      if (comma === -1) throw moduleError('ERR_INVALID_URL', `Invalid data URL: ${specifier}`);
+      const meta = specifier.slice(5, comma);
+      const rawBody = specifier.slice(comma + 1);
+      const isBase64 = /;\s*base64\b/i.test(meta);
+      let codeStr;
+      if (isBase64) {
+        const cleaned = rawBody.replace(/[\r\n\t ]/g, '');
+        if (cleaned.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(cleaned)) {
+          const b64Err = new Error('Base64DecodeError: Invalid base64 data URL');
+          b64Err.name = 'Base64DecodeError';
+          throw b64Err;
+        }
+        const BufCtor = globalThis.Buffer || (builtins.buffer && builtins.buffer.Buffer);
+        try {
+          codeStr = BufCtor ? BufCtor.from(cleaned, 'base64').toString('utf8') : globalThis.atob(cleaned);
+        } catch {
+          const b64Err = new Error('Base64DecodeError: Invalid base64 data URL');
+          b64Err.name = 'Base64DecodeError';
+          throw b64Err;
+        }
+      } else {
+        try { codeStr = decodeURIComponent(rawBody); } catch { codeStr = rawBody; }
+      }
+      const isJsonData = /^application\/json\b/i.test(meta.trim());
+      const vpath = `/__home_data_module_${Object.keys(records).length}.${isJsonData ? 'json' : 'mjs'}`;
+      const payload = isJsonData
+        ? { path: vpath, esModule: false, topLevelAwait: false, format: 'json', source: codeStr, staticImports: '[]' }
+        : rawTranspileVirtual(codeStr, vpath);
+      if (payload === null) throw new Error(`cannot emit data module ${specifier}`);
+      const record = { payload: payload, logicalPath: vpath, cacheKey: specifier, urlSuffix: '', dependencies: [], asynchronous: !!(payload.esModule && payload.topLevelAwait), state: 'linked' };
+      records[specifier] = record;
+      try {
+        JSON.parse(payload.staticImports || '[]').forEach(function(request) {
+          record.dependencies.push({ request: request, record: link(request, payload.path, true) });
+        });
+      } catch (error) {
+        record.state = 'failed';
+        record.error = error;
+        throw error;
+      }
+      return record;
+    }
     if (isBuiltin(specifier)) {
       const key = specifier.startsWith('node:') ? specifier.slice(5) : specifier;
       if (!builtinRecords[key]) builtinRecords[key] = { builtin: true, exports: builtins[specifier] };
       return builtinRecords[key];
     }
+    if (isCompatMode() && typeof specifier === 'string' && specifier.startsWith('node:')) {
+      throw moduleError('ERR_UNKNOWN_BUILTIN_MODULE', `No such built-in module: ${specifier}`);
+    }
     const resolved = resolveNative(specifier, parentPath || '', true, importMode);
-    if (resolved === null) throw moduleError(importMode ? 'ERR_MODULE_NOT_FOUND' : 'MODULE_NOT_FOUND', `cannot resolve module ${specifier} from ${parentPath}`);
+    if (resolved === null) {
+      if (isCompatMode()) {
+        const isRelOrAbs = isPathRequest(specifier) || specifier === '.' || specifier === '..';
+        const msg = isRelOrAbs
+          ? `Cannot find module '${specifier}' from '${parentPath || ''}'`
+          : `Cannot find package '${specifier}' from '${parentPath || ''}'`;
+        throw moduleError(importMode ? 'ERR_MODULE_NOT_FOUND' : 'MODULE_NOT_FOUND', msg);
+      }
+      throw moduleError(importMode ? 'ERR_MODULE_NOT_FOUND' : 'MODULE_NOT_FOUND', `cannot resolve module ${specifier} from ${parentPath}`);
+    }
     const suffix = urlSuffix || '';
     const logicalPath = (isCompatMode() && isPreserveSymlinks() && typeof specifier === 'string' && pathApi.isAbsolute(specifier) && statIsFile(specifier))
       ? specifier
