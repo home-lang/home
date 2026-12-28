@@ -1274,6 +1274,161 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return err;
     }
 
+    function inflatePartialDeflate(buf, codecName) {
+      let pos = 0;
+      const len = buf.byteLength;
+      if (codecName === 'gunzip' || (codecName === 'unzip' && len >= 2 && buf[0] === 0x1f && buf[1] === 0x8b)) {
+        if (len < 10 || buf[0] !== 0x1f || buf[1] !== 0x8b || buf[2] !== 8) return Buffer.alloc(0);
+        const flg = buf[3];
+        pos = 10;
+        if (flg & 4) { if (pos + 2 > len) return Buffer.alloc(0); pos += 2 + (buf[pos] | (buf[pos + 1] << 8)); }
+        if (flg & 8) { while (pos < len && buf[pos] !== 0) pos++; pos++; }
+        if (flg & 16) { while (pos < len && buf[pos] !== 0) pos++; pos++; }
+        if (flg & 2) pos += 2;
+      } else if (codecName === 'inflate' || codecName === 'unzip') {
+        if (len < 2) return Buffer.alloc(0);
+        const flg = buf[1];
+        pos = 2 + ((flg & 0x20) ? 4 : 0);
+      }
+      if (pos >= len) return Buffer.alloc(0);
+      let bitBuf = 0;
+      let bitCnt = 0;
+      let eof = false;
+      const readBits = (n) => {
+        while (bitCnt < n) {
+          if (pos >= len) { eof = true; return 0; }
+          bitBuf |= buf[pos++] << bitCnt;
+          bitCnt += 8;
+        }
+        const v = bitBuf & ((1 << n) - 1);
+        bitBuf >>>= n;
+        bitCnt -= n;
+        return v;
+      };
+      const buildHuff = (lengths) => {
+        let maxLen = 0;
+        for (let i = 0; i < lengths.length; i++) if (lengths[i] > maxLen) maxLen = lengths[i];
+        if (maxLen === 0) return null;
+        const count = new Int32Array(maxLen + 1);
+        for (let i = 0; i < lengths.length; i++) if (lengths[i] > 0) count[lengths[i]]++;
+        const nextCode = new Int32Array(maxLen + 1);
+        let code = 0;
+        for (let b = 1; b <= maxLen; b++) {
+          code = (code + count[b - 1]) << 1;
+          nextCode[b] = code;
+        }
+        const symByLen = Array.from({ length: maxLen + 1 }, () => new Map());
+        for (let s = 0; s < lengths.length; s++) {
+          const l = lengths[s];
+          if (l > 0) symByLen[l].set(nextCode[l]++, s);
+        }
+        return { maxLen, symByLen };
+      };
+      const decodeSym = (h) => {
+        let code = 0;
+        for (let l = 1; l <= h.maxLen; l++) {
+          const bit = readBits(1);
+          if (eof) return -1;
+          code = (code << 1) | bit;
+          const m = h.symByLen[l];
+          if (m.has(code)) return m.get(code);
+        }
+        eof = true;
+        return -1;
+      };
+      const LEN_BASE = [3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258];
+      const LEN_EXTRA = [0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0];
+      const DIST_BASE = [1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577];
+      const DIST_EXTRA = [0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13];
+      const CL_ORDER = [16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15];
+      const out = [];
+      let isFinal = 0;
+      while (!eof && !isFinal) {
+        isFinal = readBits(1);
+        const btype = readBits(2);
+        if (eof) break;
+        if (btype === 0) {
+          bitBuf = 0; bitCnt = 0;
+          if (pos + 4 > len) break;
+          const blen = buf[pos] | (buf[pos + 1] << 8);
+          pos += 4;
+          const avail = Math.min(blen, len - pos);
+          for (let i = 0; i < avail; i++) out.push(buf[pos++]);
+          if (avail < blen) break;
+        } else if (btype === 1 || btype === 2) {
+          let litHuff, distHuff;
+          if (btype === 1) {
+            const ll = new Uint8Array(288);
+            for (let i = 0; i <= 143; i++) ll[i] = 8;
+            for (let i = 144; i <= 255; i++) ll[i] = 9;
+            for (let i = 256; i <= 279; i++) ll[i] = 7;
+            for (let i = 280; i <= 287; i++) ll[i] = 8;
+            const dl = new Uint8Array(32).fill(5);
+            litHuff = buildHuff(ll);
+            distHuff = buildHuff(dl);
+          } else {
+            const hlit = readBits(5) + 257;
+            const hdist = readBits(5) + 1;
+            const hclen = readBits(4) + 4;
+            if (eof) break;
+            const clLens = new Uint8Array(19);
+            for (let i = 0; i < hclen; i++) clLens[CL_ORDER[i]] = readBits(3);
+            if (eof) break;
+            const clHuff = buildHuff(clLens);
+            if (!clHuff) break;
+            const allLens = new Uint8Array(hlit + hdist);
+            let idx = 0;
+            while (idx < allLens.length && !eof) {
+              const s = decodeSym(clHuff);
+              if (s < 0) break;
+              if (s < 16) { allLens[idx++] = s; }
+              else if (s === 16) {
+                const rep = readBits(2) + 3;
+                if (eof) break;
+                const prev = idx > 0 ? allLens[idx - 1] : 0;
+                for (let r = 0; r < rep && idx < allLens.length; r++) allLens[idx++] = prev;
+              } else if (s === 17) {
+                const rep = readBits(3) + 3;
+                if (eof) break;
+                idx = Math.min(allLens.length, idx + rep);
+              } else {
+                const rep = readBits(7) + 11;
+                if (eof) break;
+                idx = Math.min(allLens.length, idx + rep);
+              }
+            }
+            if (eof || idx < allLens.length) break;
+            litHuff = buildHuff(allLens.subarray(0, hlit));
+            distHuff = buildHuff(allLens.subarray(hlit));
+          }
+          if (!litHuff) break;
+          while (!eof) {
+            const sym = decodeSym(litHuff);
+            if (sym < 0 || sym === 256) break;
+            if (sym < 256) {
+              out.push(sym);
+            } else {
+              const li = sym - 257;
+              if (li >= LEN_BASE.length) { eof = true; break; }
+              const extraL = LEN_EXTRA[li] ? readBits(LEN_EXTRA[li]) : 0;
+              if (eof) break;
+              const matchLen = LEN_BASE[li] + extraL;
+              const di = distHuff ? decodeSym(distHuff) : -1;
+              if (di < 0 || di >= DIST_BASE.length) { eof = true; break; }
+              const extraD = DIST_EXTRA[di] ? readBits(DIST_EXTRA[di]) : 0;
+              if (eof) break;
+              const dist = DIST_BASE[di] + extraD;
+              if (dist > out.length) { eof = true; break; }
+              for (let k = 0; k < matchLen; k++) out.push(out[out.length - dist]);
+            }
+          }
+        } else {
+          break;
+        }
+      }
+      return Buffer.from(out);
+    }
+
     function wrapSync(origFn, storedFn, getEngineCtor, windowBitsMode, codecName) {
       return function(input, opts) {
         const o = validateZlibOpts(opts, windowBitsMode);
@@ -1282,7 +1437,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         try {
           res = (o.level === 0 && typeof storedFn === 'function') ? storedFn(buf) : origFn(buf);
         } catch (err) {
-          throw normalizeZlibNativeError(err, buf, codecName);
+          const norm = normalizeZlibNativeError(err, buf, codecName);
+          if (o.finishFlush !== undefined && o.finishFlush !== 4 && norm && norm.code === 'Z_BUF_ERROR' &&
+              (codecName === 'gunzip' || codecName === 'inflate' || codecName === 'inflateRaw')) {
+            res = inflatePartialDeflate(buf, codecName);
+            return applyMaxOutput(res, o, getEngineCtor ? getEngineCtor() : null, buf.byteLength);
+          }
+          throw norm;
         }
         return applyMaxOutput(res, o, getEngineCtor ? getEngineCtor() : null, buf.byteLength);
       };
@@ -1302,7 +1463,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       try {
         res = isGzip ? origGunzipSync(buf) : origInflateSync(buf);
       } catch (err) {
-        throw normalizeZlibNativeError(err, buf, 'unzip');
+        const norm = normalizeZlibNativeError(err, buf, 'unzip');
+        if (o.finishFlush !== undefined && o.finishFlush !== 4 && norm && norm.code === 'Z_BUF_ERROR') {
+          res = inflatePartialDeflate(buf, 'unzip');
+          return applyMaxOutput(res, o, Unzip, buf.byteLength);
+        }
+        throw norm;
       }
       return applyMaxOutput(res, o, Unzip, buf.byteLength);
     };
@@ -1524,6 +1690,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       this._zlibMode = modeName || '';
       this._zlibHeaderChecked = false;
       this._zlibDone = false;
+      this._zlibHeaderEmitted = false;
+      this._zlibAdlerS1 = 1;
+      this._zlibAdlerS2 = 0;
       this._zlibChunks = [];
       this._handle = {};
       this._closed = false;
@@ -1668,6 +1837,25 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           cb();
           return;
         }
+        if (this._zlibHeaderEmitted && this._zlibMode === 'Deflate' && this._level === 0) {
+          const finalParts = [];
+          if (all.byteLength > 0) {
+            for (let i = 0; i < all.byteLength; i++) {
+              this._zlibAdlerS1 = (this._zlibAdlerS1 + all[i]) % 65521;
+              this._zlibAdlerS2 = (this._zlibAdlerS2 + this._zlibAdlerS1) % 65521;
+            }
+            finalParts.push(encodeDeflateRawStored(all));
+          } else {
+            finalParts.push(Buffer.from([0x01, 0x00, 0x00, 0xff, 0xff]));
+          }
+          const chk = ((this._zlibAdlerS2 << 16) | this._zlibAdlerS1) >>> 0;
+          finalParts.push(Buffer.from([(chk >>> 24) & 0xff, (chk >>> 16) & 0xff, (chk >>> 8) & 0xff, chk & 0xff]));
+          const tailOut = Buffer.concat(finalParts);
+          this.bytesRead += tailOut.byteLength;
+          this.push(tailOut);
+          cb();
+          return;
+        }
         const out = this._zlibSyncFn(all, { ...this._zlibOpts, info: false });
         const effMaxOut = typeof this._zlibOpts.maxOutputLength === 'number'
           ? this._zlibOpts.maxOutputLength
@@ -1679,7 +1867,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return;
         }
         this.bytesRead += out.byteLength;
-        if (out.byteLength > 0) this.push(out);
+        if (out.byteLength > 0) {
+          const pushChunkSize = (typeof this._zlibOpts.chunkSize === 'number' && this._zlibOpts.chunkSize > 0) ? this._zlibOpts.chunkSize : 16384;
+          if (out.byteLength <= pushChunkSize) {
+            this.push(out);
+          } else {
+            for (let off = 0; off < out.byteLength; off += pushChunkSize) {
+              if (this.destroyed || this._closed) break;
+              this.push(out.subarray(off, Math.min(out.byteLength, off + pushChunkSize)));
+            }
+          }
+        }
         cb();
       } catch (err) {
         this._closed = true;
@@ -1699,6 +1897,42 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (this.destroyed || this._closed) {
         if (typeof cb === 'function') queueMicrotask(() => cb());
         return;
+      }
+      if (this._zlibMode === 'Deflate' && this._level === 0) {
+        if (kind === 0) {
+          if (!this._zlibHeaderEmitted) {
+            this._zlibHeaderEmitted = true;
+            const hdr = Buffer.from([0x78, 0x01]);
+            this.bytesRead += hdr.byteLength;
+            this.push(hdr);
+          }
+        } else if (kind === 2 || kind === 3 || kind === 1) {
+          const parts = [];
+          if (!this._zlibHeaderEmitted) {
+            this._zlibHeaderEmitted = true;
+            parts.push(Buffer.from([0x78, 0x01]));
+          }
+          const pending = this._zlibChunks.length === 0 ? Buffer.alloc(0) : Buffer.concat(this._zlibChunks);
+          this._zlibChunks = [];
+          if (pending.byteLength > 0) {
+            for (let i = 0; i < pending.byteLength; i++) {
+              this._zlibAdlerS1 = (this._zlibAdlerS1 + pending[i]) % 65521;
+              this._zlibAdlerS2 = (this._zlibAdlerS2 + this._zlibAdlerS1) % 65521;
+            }
+            let srcOff = 0;
+            while (srcOff < pending.byteLength) {
+              const chunkLen = Math.min(65535, pending.byteLength - srcOff);
+              const nlen = (~chunkLen) & 0xffff;
+              parts.push(Buffer.from([0x00, chunkLen & 0xff, (chunkLen >>> 8) & 0xff, nlen & 0xff, (nlen >>> 8) & 0xff]));
+              parts.push(pending.subarray(srcOff, srcOff + chunkLen));
+              srcOff += chunkLen;
+            }
+          }
+          parts.push(Buffer.from([0x00, 0x00, 0x00, 0xff, 0xff]));
+          const flushed = Buffer.concat(parts);
+          this.bytesRead += flushed.byteLength;
+          this.push(flushed);
+        }
       }
       if (typeof cb === 'function') queueMicrotask(() => cb());
     };
