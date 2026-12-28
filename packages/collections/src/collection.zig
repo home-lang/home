@@ -176,6 +176,7 @@ pub fn Collection(comptime T: type) type {
         /// Map collection to new type
         pub fn map(self: *const Self, comptime U: type, callback: fn (item: T) U) !Collection(U) {
             var result = Collection(U).init(self.allocator);
+            errdefer result.deinit();
             try result.items.ensureTotalCapacity(self.count());
 
             for (self.items.items) |item| {
@@ -188,6 +189,7 @@ pub fn Collection(comptime T: type) type {
         /// Filter collection by predicate
         pub fn filter(self: *const Self, predicate: fn (item: T) bool) !Self {
             var result = Self.init(self.allocator);
+            errdefer result.deinit();
 
             for (self.items.items) |item| {
                 if (predicate(item)) {
@@ -201,6 +203,7 @@ pub fn Collection(comptime T: type) type {
         /// Filter and reject items matching predicate
         pub fn reject(self: *const Self, predicate: fn (item: T) bool) !Self {
             var result = Self.init(self.allocator);
+            errdefer result.deinit();
 
             for (self.items.items) |item| {
                 if (!predicate(item)) {
@@ -265,7 +268,9 @@ pub fn Collection(comptime T: type) type {
 
         /// Split collection into chunks of given size
         pub fn chunk(self: *const Self, size: usize) !Collection([]const T) {
+            if (size == 0) return error.InvalidChunkSize;
             var result = Collection([]const T).init(self.allocator);
+            errdefer result.deinit();
 
             var i: usize = 0;
             while (i < self.count()) {
@@ -281,27 +286,47 @@ pub fn Collection(comptime T: type) type {
         /// Concatenate with another collection
         pub fn concat(self: *const Self, other: *const Self) !Self {
             var result = try self.clone();
+            errdefer result.deinit();
             try result.items.appendSlice(other.items.items);
             return result;
         }
 
-        /// Get unique items (requires items to be comparable)
+        /// Get unique items (O(N) via hash set for hashable types, fallback to equality scan)
         pub fn unique(self: *const Self) !Self {
             var result = Self.init(self.allocator);
-            var seen = ArrayList.init(self.allocator);
-            defer seen.deinit();
+            errdefer result.deinit();
 
-            for (self.items.items) |item| {
-                var found = false;
-                for (seen.items) |seen_item| {
-                    if (std.meta.eql(item, seen_item)) {
-                        found = true;
-                        break;
+            const can_hash = comptime switch (@typeInfo(T)) {
+                .int, .bool, .@"enum", .error_set => true,
+                else => false,
+            };
+
+            if (comptime can_hash) {
+                var seen = std.AutoHashMap(T, void).init(self.allocator);
+                defer seen.deinit();
+                try seen.ensureTotalCapacity(@intCast(self.count()));
+                for (self.items.items) |item| {
+                    const gop = try seen.getOrPut(item);
+                    if (!gop.found_existing) {
+                        try result.push(item);
                     }
                 }
-                if (!found) {
-                    try result.push(item);
-                    try seen.append(item);
+            } else {
+                var seen = ArrayList.init(self.allocator);
+                defer seen.deinit();
+
+                for (self.items.items) |item| {
+                    var found = false;
+                    for (seen.items) |seen_item| {
+                        if (std.meta.eql(item, seen_item)) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        try result.push(item);
+                        try seen.append(item);
+                    }
                 }
             }
 
@@ -433,7 +458,11 @@ pub fn Collection(comptime T: type) type {
         pub fn avg(self: *const Self) f64 {
             if (self.isEmpty()) return 0.0;
             const total = self.sum();
-            return @as(f64, @floatFromInt(total)) / @as(f64, @floatFromInt(self.count()));
+            const total_f64: f64 = switch (@typeInfo(T)) {
+                .float, .comptime_float => @floatCast(total),
+                else => @floatFromInt(total),
+            };
+            return total_f64 / @as(f64, @floatFromInt(self.count()));
         }
 
         /// Find minimum value (requires T to be orderable)

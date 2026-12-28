@@ -31,6 +31,9 @@ pub const Arena = struct {
     /// via the wrapped allocator interface below).
     live_bytes: usize,
     peak_live_bytes: usize,
+    /// End address of the most recent allocation so `vtableFree` only decrements
+    /// `live_bytes` when `std.heap.ArenaAllocator` actually reclaims a tail slot.
+    last_alloc_end: usize = 0,
 
     /// Construct an arena with a static label. The label is borrowed and
     /// must outlive the arena (typical use: a string literal).
@@ -41,6 +44,7 @@ pub const Arena = struct {
             .cumulative_bytes = 0,
             .live_bytes = 0,
             .peak_live_bytes = 0,
+            .last_alloc_end = 0,
         };
     }
 
@@ -54,6 +58,7 @@ pub const Arena = struct {
     pub fn reset(self: *Arena) void {
         _ = self.inner.reset(.retain_capacity);
         self.live_bytes = 0;
+        self.last_alloc_end = 0;
     }
 
     /// Free everything and shrink internal capacity back to zero. Useful at
@@ -62,6 +67,7 @@ pub const Arena = struct {
     pub fn resetFree(self: *Arena) void {
         _ = self.inner.reset(.free_all);
         self.live_bytes = 0;
+        self.last_alloc_end = 0;
     }
 
     /// Returns an `std.mem.Allocator` interface bound to this arena. The
@@ -100,9 +106,10 @@ pub const Arena = struct {
         const self: *Arena = @ptrCast(@alignCast(ctx));
         const inner_alloc = self.inner.allocator();
         const ptr = inner_alloc.rawAlloc(len, alignment, ret_addr) orelse return null;
-        self.cumulative_bytes += len;
-        self.live_bytes += len;
+        self.cumulative_bytes +|= len;
+        self.live_bytes +|= len;
         if (self.live_bytes > self.peak_live_bytes) self.peak_live_bytes = self.live_bytes;
+        self.last_alloc_end = @intFromPtr(ptr) +% len;
         return ptr;
     }
 
@@ -113,11 +120,14 @@ pub const Arena = struct {
         if (ok) {
             // Adjust counters: cumulative tracks growth only; live tracks delta.
             if (new_len > buf.len) {
-                self.cumulative_bytes += (new_len - buf.len);
-                self.live_bytes += (new_len - buf.len);
+                self.cumulative_bytes +|= (new_len - buf.len);
+                self.live_bytes +|= (new_len - buf.len);
                 if (self.live_bytes > self.peak_live_bytes) self.peak_live_bytes = self.live_bytes;
             } else if (new_len < buf.len) {
                 self.live_bytes -|= (buf.len - new_len);
+            }
+            if (@intFromPtr(buf.ptr) +% buf.len == self.last_alloc_end) {
+                self.last_alloc_end = @intFromPtr(buf.ptr) +% new_len;
             }
         }
         return ok;
@@ -128,11 +138,14 @@ pub const Arena = struct {
         const inner_alloc = self.inner.allocator();
         const ptr = inner_alloc.rawRemap(buf, alignment, new_len, ret_addr) orelse return null;
         if (new_len > buf.len) {
-            self.cumulative_bytes += (new_len - buf.len);
-            self.live_bytes += (new_len - buf.len);
+            self.cumulative_bytes +|= (new_len - buf.len);
+            self.live_bytes +|= (new_len - buf.len);
             if (self.live_bytes > self.peak_live_bytes) self.peak_live_bytes = self.live_bytes;
         } else if (new_len < buf.len) {
             self.live_bytes -|= (buf.len - new_len);
+        }
+        if (ptr != buf.ptr or @intFromPtr(buf.ptr) +% buf.len == self.last_alloc_end) {
+            self.last_alloc_end = @intFromPtr(ptr) +% new_len;
         }
         return ptr;
     }
@@ -141,13 +154,13 @@ pub const Arena = struct {
         const self: *Arena = @ptrCast(@alignCast(ctx));
         const inner_alloc = self.inner.allocator();
         inner_alloc.rawFree(buf, alignment, ret_addr);
-        // ArenaAllocator's free is a no-op for individual allocations, but
-        // we still decrement live_bytes so that peak tracking stays
-        // semantically correct if the user calls free explicitly.
-        if (self.live_bytes >= buf.len) {
-            self.live_bytes -= buf.len;
-        } else {
-            self.live_bytes = 0;
+        // std.heap.ArenaAllocator only reclaims memory when freeing the most recent
+        // tail allocation; non-tail allocations remain retained until reset().
+        // Only decrement live_bytes on tail reclamation so peak/live accounting
+        // accurately reflects retained arena memory.
+        if (buf.len > 0 and @intFromPtr(buf.ptr) +% buf.len == self.last_alloc_end) {
+            self.live_bytes -|= buf.len;
+            self.last_alloc_end = @intFromPtr(buf.ptr);
         }
     }
 };
