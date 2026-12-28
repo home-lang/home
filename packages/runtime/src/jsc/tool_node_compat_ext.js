@@ -16238,29 +16238,33 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         // Plain sync function: validate return value synchronously (does not destroy sibling streams on throw)
         const ret = i === 0 ? st({}) : st(seq[i - 1]);
         const isIter = ret !== null && ret !== undefined && (typeof ret[Symbol.asyncIterator] === 'function' || typeof ret[Symbol.iterator] === 'function');
-        const isPromise = ret !== null && ret !== undefined && typeof ret.then === 'function';
+        const thenFn = (ret !== null && (typeof ret === 'object' || typeof ret === 'function')) ? ret.then : undefined;
+        const isPromise = typeof thenFn === 'function';
         const isStrm = ret instanceof stream.Stream || (ret !== null && typeof ret === 'object' && (typeof ret.pipe === 'function' || typeof ret.write === 'function'));
+        const wrappedRet = isPromise ? new Promise((resolve, reject) => {
+          try { thenFn.call(ret, resolve, reject); } catch (e) { reject(e); }
+        }) : ret;
         if (i === lastIdx) {
           if (!isPromise && !isIter && !isStrm) {
             throw nodeErr('ERR_INVALID_RETURN_VALUE', 'Expected AsyncIterable or Promise to be returned from function', TypeError);
           }
-          seq[i] = isStrm ? ret : () => ret;
+          seq[i] = isStrm ? ret : () => wrappedRet;
         } else {
           if (!isIter && !isPromise && !isStrm) {
             throw nodeErr('ERR_INVALID_RETURN_VALUE', 'Expected readable stream, iterable, or promise to be returned from function', TypeError);
           }
-          seq[i] = isStrm ? ret : (i === 0 ? Readable.from(isIter ? ret : ret.then((v) => (v === undefined ? [] : [v]))) : Duplex.from(ret));
+          seq[i] = isStrm ? ret : (i === 0 ? Readable.from(isIter ? ret : wrappedRet.then((v) => (v === undefined ? [] : [v]))) : Duplex.from(wrappedRet));
         }
       }
       if (typeof lastStage === 'function' && lastStage.constructor && lastStage.constructor.name === 'AsyncGeneratorFunction') {
         const lastStream = Duplex.from(lastStage);
         seq[lastIdx] = lastStream;
         const callArgs = isSingleArrayCall ? [seq, ...args.slice(1)] : seq;
-        enhancedPipelinePromise(...callArgs).then((res) => cb(null, res), (err) => cb(err));
+        enhancedPipelinePromise(...callArgs).then((res) => cb(undefined, res), (err) => cb(err));
         return lastStream;
       }
       const finalArgs = isSingleArrayCall ? [seq, ...args.slice(1)] : seq;
-      enhancedPipelinePromise(...finalArgs).then((res) => cb(null, res), (err) => cb(err));
+      enhancedPipelinePromise(...finalArgs).then((res) => cb(undefined, res), (err) => cb(err));
       return seq[seq.length - 1];
     }
 
