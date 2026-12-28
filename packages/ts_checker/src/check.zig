@@ -84378,6 +84378,7 @@ pub const Checker = struct {
             std.mem.eql(u8, raw, "Iterable") or
             std.mem.eql(u8, raw, "AsyncIterable") or
             std.mem.eql(u8, raw, "IterableIterator") or
+            isNamedLibraryIterator(raw) or
             std.mem.eql(u8, raw, "AsyncIterableIterator") or
             std.mem.eql(u8, raw, "PromiseLike") or
             std.mem.eql(u8, raw, "TypedPropertyDescriptor") or
@@ -87974,6 +87975,16 @@ pub const Checker = struct {
                                 try self.lowererLowerWithTypeParams(args[0]),
                                 std.mem.eql(u8, name_str, "ReadonlySet"),
                             );
+                        }
+                        if (r.args_len == 1 and isNamedLibraryIterator(name_str) and
+                            !self.visibleTypeDeclarationExistsAt(type_node, r.name) and
+                            !self.programHasGlobalTypeName(r.name))
+                        {
+                            const element_t = try self.lowererLowerWithTypeParams(hir_mod.typeRefArgs(self.hir, type_node)[0]);
+                            const iterator_t = lib.iteratorObjectType(self.interner, self.string_interner, element_t, false) catch
+                                return error.OutOfMemory;
+                            try self.nameIteratorObjectType(iterator_t, name_str, element_t);
+                            return iterator_t;
                         }
                         if (std.mem.eql(u8, name_str, "WeakMap") and r.args_len == 2) {
                             const args = hir_mod.typeRefArgs(self.hir, type_node);
@@ -96202,6 +96213,10 @@ pub const Checker = struct {
             "Iterable",
             "AsyncIterable",
             "IterableIterator",
+            "ArrayIterator",
+            "MapIterator",
+            "SetIterator",
+            "StringIterator",
             "AsyncIterableIterator",
             "ArrayBufferView",
             "Uint8Array",
@@ -124704,6 +124719,15 @@ pub const Checker = struct {
     /// Without a name, a diagnostic about an iterator receiver renders no
     /// type at all. The recorded type arguments let generic instantiation
     /// re-render the name for the substituted element.
+    /// The iterators the library's own collections return. Each is an
+    /// `IteratorObject` over its single type argument.
+    fn isNamedLibraryIterator(name: []const u8) bool {
+        for ([_][]const u8{ "ArrayIterator", "MapIterator", "SetIterator", "StringIterator" }) |known| {
+            if (std.mem.eql(u8, name, known)) return true;
+        }
+        return false;
+    }
+
     fn nameIteratorObjectType(
         self: *Checker,
         iterator: TypeId,
@@ -329007,5 +329031,17 @@ test "checker: a promise that never resolves adds nothing to a race" {
     try s.checker.checkSourceFile(s.root);
     try T.expect(s.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.property_does_not_exist, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 2);
+}
+
+test "checker: collection iterators have names" {
+    const s = try newSetup(
+        \\const a: SetIterator<number> = new Set([1]).values(); const b: MapIterator<string> = new Map<string, number>().keys(); const c: ArrayIterator<number> = [1].values(); for (const v of a) v.toFixed();
+        \\const bad: SetIterator<string> = a;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(s, 2);
 }
