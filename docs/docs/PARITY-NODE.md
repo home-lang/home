@@ -5,9 +5,9 @@ description: Live Node.js compatibility pass rates across the official Node.js t
 
 # Node.js Compatibility
 
-_Automatically updated on 2026-12-28 13:56 UTC against commit `2e40cc6f5` (`zig-js@0.2.4`) from the official `nodejs/node` (`test/parallel`, `test/sequential`) and Bun `js/node` test suites._
+_Automatically updated on 2026-12-28 13:59 UTC against commit `0a3e493bb` (`zig-js@0.2.4`) from the official `nodejs/node` (`test/parallel`, `test/sequential`) and Bun `js/node` test suites._
 
-> **Overall Node.js Test Parity:** **94.5%** runnable pass rate (2,844 / 3,009 runnable tests) · **90.8%** overall 100%-denominator progress (2,844 / 3,133 total, 124 skipped) `█████████░`
+> **Overall Node.js Test Parity:** **94.5%** runnable pass rate (2,845 / 3,009 runnable tests) · **90.8%** overall 100%-denominator progress (2,845 / 3,133 total, 124 skipped) `█████████░`
 >
 > **Core API Export Surface (v26.13.1):** **100.0%** (1,243 / 1,243 core exports across 53 `node:*` modules) `██████████`
 
@@ -17,7 +17,7 @@ See the cross-ecosystem dashboard in [Compatibility & 100% Coverage Roadmap](/do
 
 | Suite | Source | Passed | Skipped | Failed | Total | Runnable Pass % | Overall Progress |
 |---|---|---:|---:|---:|---:|---:|---|
-| **Official Node.js (test/parallel)** | `packages/runtime/test/test/js/node/test/parallel/test-*` | 2,654 | 96 | 68 | 2,818 | **97.5%** | `█████████░` **94.2%** |
+| **Official Node.js (test/parallel)** | `packages/runtime/test/test/js/node/test/parallel/test-*` | 2,655 | 96 | 67 | 2,818 | **97.5%** | `█████████░` **94.2%** |
 | **Official Node.js (test/sequential)** | `packages/runtime/test/test/js/node/test/sequential/test-*` | 35 | 12 | 3 | 50 | **92.1%** | `███████░░░` **70.0%** |
 | **Bun Node.js Compat (js/node)** | `packages/runtime/test/test/js/node/**/*.test.*` | 155 | 16 | 94 | 265 | **62.2%** | `██████░░░░` **58.5%** |
 
@@ -63,7 +63,7 @@ See the cross-ecosystem dashboard in [Compatibility & 100% Coverage Roadmap](/do
 | `node:test` | 🟡 Partial | — | 7 / 0 / 7 | 0 / 1 | **87.5%** | `█████████░` | Subtests, reporters, coverage, concurrency, mock timers |
 | `node:timers` | 🟢 High | **100.0%** (7/7) | 54 / 2 / 56 | 0 / 1 | **98.2%** | `██████████` | Full ref/unref/refresh/hasRef handle semantics |
 | `node:timers/promises` | 🟢 High | **100.0%** (4/4) | 54 / 2 / 56 | 1 / 1 | **100.0%** | `██████████` | setInterval async iterator & AbortSignal cancellation |
-| `node:tls` | 🟢 High | **100.0%** (19/19) | 133 / 13 / 151 | 10 / 22 | **91.1%** | `█████████░` | Native TLS sockets, ALPN, SNI, mutual TLS, custom CA bundles |
+| `node:tls` | 🟢 High | **100.0%** (19/19) | 134 / 13 / 151 | 10 / 22 | **91.7%** | `█████████░` | Native TLS sockets, ALPN, SNI, mutual TLS, custom CA bundles |
 | `node:trace_events` | 🔴 Planned | **100.0%** (2/2) | — | — | — | — | V8/runtime trace category recording |
 | `node:tty` | 🟢 High | **100.0%** (3/3) | 3 / 0 / 3 | — | **100.0%** | `██████████` | ReadStream raw mode, WriteStream resize events |
 | `node:url` | 🟢 High | **100.0%** (14/14) | 37 / 0 / 38 | 9 / 17 | **92.0%** | `█████████░` | Full WHATWG URL / URLPattern / legacy url edge cases |
@@ -78,18 +78,18 @@ See the cross-ecosystem dashboard in [Compatibility & 100% Coverage Roadmap](/do
 
 | Count | Top Error |
 |---:|---|
-| 20 | `TIMEOUT (6.0s)` |
+| 21 | `TIMEOUT (6.0s)` |
 | 18 | `at NodeAssertionError (<anonymous>:<line>)` |
-| 3 | `AssertionError: Expected values to be strictly deep-equal:` |
+| 2 | `AssertionError: Expected values to be strictly deep-equal:` |
 | 2 | `Uncaught uncaughtException: Error: error:1E08010C:DECODER routines::unsupported` |
-| 2 | `Uncaught uncaughtException: Error: Client network socket disconnected before secure TLS connection was established` |
+| 1 | `"Error: Expected values to be strictly deep-equal:\n+ actual - expected\n... Skipped lines\n\n+ [\n+   1,\n+   1,\n+   1` |
 | 1 | `'RangeError: Invalid string length'` |
 | 1 | `PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-common-gc.js (0 pass, 0 skip, 0 todo)` |
 | 1 | `TypeError: The "val" argument must be of type boolean. Received type number (1)` |
-| 1 | `-   code: 'ERR_OSSL_ILLEGAL_OR_UNSUPPORTED_PADDING_MODE',` |
 | 1 | `PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-http-server-connections-checking-leak.js (0` |
 | 1 | `Uncaught uncaughtException: Error: Cannot find module '../common/websocket-server'` |
 | 1 | `PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-https-server-connections-checking-leak.js (` |
+| 1 | `Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:41739` |
 
 ## Updating Locally
 

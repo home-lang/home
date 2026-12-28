@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-28 13:56 UTC",
-  "git_sha": "2e40cc6f5",
+  "generated_at": "2026-12-28 13:59 UTC",
+  "git_sha": "0a3e493bb",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1270,7 +1270,7 @@
       "failed": 94,
       "pass_rate_pct": 62.25,
       "coverage_pct": 58.49,
-      "elapsed_sec": 106.2,
+      "elapsed_sec": 111.3,
       "categories": {
         "(root)": {
           "passed": 14,
@@ -1595,11 +1595,11 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 61433446 >= 62429593",
+          "error": "Error: Expected 61498982 >= 62495129",
           "count": 1
         },
         {
-          "error": "Error: Expected { address: '2a00:<line>:c0f::8a', family: 6 } to equal { address: '2a00:<line>:c0f::8b', family: 6 }",
+          "error": "Error: getnameinfo ENOTFOUND 1.1.1.1",
           "count": 1
         },
         {
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2654,
+      "passed": 2655,
       "skipped": 96,
-      "failed": 68,
-      "pass_rate_pct": 97.5,
-      "coverage_pct": 94.18,
-      "elapsed_sec": 371.5,
+      "failed": 67,
+      "pass_rate_pct": 97.54,
+      "coverage_pct": 94.22,
+      "elapsed_sec": 397.5,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -2489,12 +2489,12 @@
           "coverage_pct": 96.4
         },
         "tls": {
-          "passed": 133,
+          "passed": 134,
           "skipped": 13,
-          "failed": 5,
+          "failed": 4,
           "total": 151,
-          "pass_rate_pct": 96.4,
-          "coverage_pct": 88.1
+          "pass_rate_pct": 97.1,
+          "coverage_pct": 88.7
         },
         "tty": {
           "passed": 3,
@@ -2620,7 +2620,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 20
+          "count": 21
         },
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
@@ -2628,15 +2628,15 @@
         },
         {
           "error": "AssertionError: Expected values to be strictly deep-equal:",
-          "count": 3
+          "count": 2
         },
         {
           "error": "Uncaught uncaughtException: Error: error:1E08010C:DECODER routines::unsupported",
           "count": 2
         },
         {
-          "error": "Uncaught uncaughtException: Error: Client network socket disconnected before secure TLS connection was established",
-          "count": 2
+          "error": "\"Error: Expected values to be strictly deep-equal:\\n+ actual - expected\\n... Skipped lines\\n\\n+ [\\n+   1,\\n+   1,\\n+   1",
+          "count": 1
         },
         {
           "error": "'RangeError: Invalid string length'",
@@ -2648,10 +2648,6 @@
         },
         {
           "error": "TypeError: The \"val\" argument must be of type boolean. Received type number (1)",
-          "count": 1
-        },
-        {
-          "error": "-   code: 'ERR_OSSL_ILLEGAL_OR_UNSUPPORTED_PADDING_MODE',",
           "count": 1
         },
         {
@@ -2667,11 +2663,11 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:37225",
+          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:41739",
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:35835",
+          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:42077",
           "count": 1
         },
         {
@@ -2684,6 +2680,10 @@
         },
         {
           "error": "PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-stream2-writable.js (0 pass, 0 skip, 0 todo",
+          "count": 1
+        },
+        {
+          "error": "Uncaught uncaughtException: Error: Client network socket disconnected before secure TLS connection was established",
           "count": 1
         },
         {
@@ -2710,7 +2710,7 @@
       "failed": 3,
       "pass_rate_pct": 92.11,
       "coverage_pct": 70.0,
-      "elapsed_sec": 41.3,
+      "elapsed_sec": 43.8,
       "categories": {
         "buffer": {
           "passed": 0,
@@ -2855,7 +2855,7 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:46483",
+          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:45663",
           "count": 1
         },
         {
