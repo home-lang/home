@@ -723,9 +723,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (!p.release) {
       p.release = { name: 'node', lts: 'Jod', sourceUrl: '', headersUrl: '' };
     }
-    if (!p.allowedNodeEnvironmentFlags) {
-      p.allowedNodeEnvironmentFlags = new Set(['--no-warnings', '--no-deprecation', '--trace-warnings', '--max-old-space-size', '--conditions', '--expose-gc']);
-    }
   }
 
   // ---- 3. node:util extensions (debuglog, parseEnv, getSystemError*, toUSVString, aborted) ----
@@ -770,7 +767,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof content !== 'string') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "content" argument must be of type string.', TypeError);
         }
-        const out = {};
+        const out = Object.create(null);
         const text = content.replace(/\r\n?/g, '\n');
         let i = 0;
         const len = text.length;
@@ -20706,7 +20703,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             }
           }
           imports.push({ specifier: spec, bindings, attributes: attrs });
-          return `${lead}/* import ${spec} */`;
+          return `${lead}/* import ${spec} */;`;
         }
       );
 
@@ -20720,7 +20717,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }
           addDep(spec, attrs);
           imports.push({ specifier: spec, bindings: [], attributes: attrs });
-          return `${lead}/* import ${spec} */`;
+          return `${lead}/* import ${spec} */;`;
         }
       );
 
@@ -20731,7 +20728,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           addDep(spec, {});
           if (alias) exportNames.add(alias);
           reExports.push({ specifier: spec, all: !alias, alias: alias || null, names: [] });
-          return `${lead}/* export * from ${spec} */`;
+          return `${lead}/* export * from ${spec} */;`;
         }
       );
 
@@ -20749,7 +20746,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             else { names.push({ imported: p, exported: p }); exportNames.add(p); }
           }
           reExports.push({ specifier: spec, all: false, alias: null, names });
-          return `${lead}/* export {} from ${spec} */`;
+          return `${lead}/* export {} from ${spec} */;`;
         }
       );
 
@@ -22725,13 +22722,24 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           out += hexTable[0xe0 | (c >> 12)] + hexTable[0x80 | ((c >> 6) & 0x3f)] + hexTable[0x80 | (c & 0x3f)];
           continue;
         }
+        if (c >= 0xdc00) {
+          const err = new URIError('URI malformed');
+          err.code = 'ERR_INVALID_URI';
+          throw err;
+        }
         ++i;
         if (i >= len) {
           const err = new URIError('URI malformed');
           err.code = 'ERR_INVALID_URI';
           throw err;
         }
-        const c2 = str.charCodeAt(i) & 0x3ff;
+        const c2Raw = str.charCodeAt(i);
+        if (c2Raw < 0xdc00 || c2Raw > 0xdfff) {
+          const err = new URIError('URI malformed');
+          err.code = 'ERR_INVALID_URI';
+          throw err;
+        }
+        const c2 = c2Raw & 0x3ff;
         lastPos = i + 1;
         c = 0x10000 + (((c & 0x3ff) << 10) | c2);
         out += hexTable[0xf0 | (c >> 18)] + hexTable[0x80 | ((c >> 12) & 0x3f)] + hexTable[0x80 | ((c >> 6) & 0x3f)] + hexTable[0x80 | (c & 0x3f)];
@@ -27209,7 +27217,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         unregister(obj) { finMap.delete(obj); },
       };
     }
-    if (!proc.report) {
+    if (!proc.report || !proc.report.__home_full_report) {
       let reportDir = '';
       let reportFilename = '';
       let reportCompact = false;
@@ -27407,6 +27415,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           reportExcludeEnv = val;
         },
       };
+      Object.defineProperty(makeReportObj, '__home_full_report', { value: true, enumerable: false, configurable: false });
       proc.report = makeReportObj;
     }
   }
@@ -27644,12 +27653,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (opts.ecdhCurve !== undefined && opts.ecdhCurve !== null && typeof opts.ecdhCurve !== 'string') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.ecdhCurve" property must be of type string.${tlsRecv(opts.ecdhCurve)}`, TypeError);
         }
+        if (opts.privateKeyEngine !== undefined && opts.privateKeyEngine !== null && typeof opts.privateKeyEngine !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.privateKeyEngine" property must be of type string, null, or undefined.${tlsRecv(opts.privateKeyEngine)}`, TypeError);
+        }
         if (opts.privateKeyIdentifier !== undefined && opts.privateKeyIdentifier !== null) {
           if (opts.privateKeyEngine === undefined || opts.privateKeyEngine === null) {
             throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'options.privateKeyEngine' is invalid. Received ${opts.privateKeyEngine}`, TypeError);
-          }
-          if (typeof opts.privateKeyEngine !== 'string') {
-            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.privateKeyEngine" property must be of type string, null, or undefined.${tlsRecv(opts.privateKeyEngine)}`, TypeError);
           }
           if (typeof opts.privateKeyIdentifier !== 'string') {
             throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.privateKeyIdentifier" property must be of type string, null, or undefined.${tlsRecv(opts.privateKeyIdentifier)}`, TypeError);
@@ -42135,16 +42144,31 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   if (globalThis.crypto && builtins.crypto && typeof builtins.crypto.randomFillSync === 'function') {
     const validCryptoReceivers = new Set([globalThis.crypto, builtins.crypto]);
     if (builtins.crypto.webcrypto) validCryptoReceivers.add(builtins.crypto.webcrypto);
+    const validIntTypedArrayTags = new Set([
+      '[object Int8Array]', '[object Uint8Array]', '[object Uint8ClampedArray]',
+      '[object Int16Array]', '[object Uint16Array]',
+      '[object Int32Array]', '[object Uint32Array]',
+      '[object BigInt64Array]', '[object BigUint64Array]',
+    ]);
     const webGetRandomValues = function getRandomValues(typedArray) {
       if (!validCryptoReceivers.has(this)) {
         throw nodeErr('ERR_INVALID_THIS', 'Value of "this" must be of type Crypto', TypeError);
       }
-      if (!ArrayBuffer.isView(typedArray)) {
+      if (!ArrayBuffer.isView(typedArray) || !validIntTypedArrayTags.has(Object.prototype.toString.call(typedArray))) {
         const err = typeof DOMException === 'function'
-          ? new DOMException("The provided value is not of type '(ArrayBufferView)'", 'TypeMismatchError')
+          ? new DOMException("The provided value is not of type '(ArrayBufferView)' or is not an integer TypedArray", 'TypeMismatchError')
           : Object.assign(new TypeError('Invalid typedArray for getRandomValues'), { name: 'TypeMismatchError' });
         if (err.code !== 17) {
           try { Object.defineProperty(err, 'code', { value: 17, configurable: true, enumerable: true, writable: true }); } catch {}
+        }
+        throw err;
+      }
+      if (typedArray.byteLength > 65536) {
+        const err = typeof DOMException === 'function'
+          ? new DOMException(`The ArrayBufferView's byte length (${typedArray.byteLength}) exceeds the number of bytes of entropy available via this API (65536).`, 'QuotaExceededError')
+          : Object.assign(new Error('QuotaExceededError: byteLength exceeds 65536'), { name: 'QuotaExceededError' });
+        if (err.code !== 22) {
+          try { Object.defineProperty(err, 'code', { value: 22, configurable: true, enumerable: true, writable: true }); } catch {}
         }
         throw err;
       }

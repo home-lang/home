@@ -4085,6 +4085,15 @@
             throw err;
           }
         }
+        if (opts.timeout !== undefined && opts.timeout !== null) {
+          const t = opts.timeout;
+          if (typeof t !== 'number') {
+            throw makeCpErr('ERR_INVALID_ARG_TYPE', 'The "options.timeout" property must be of type number.');
+          }
+          if (!Number.isInteger(t) || t < 0 || t > 0xffffffff) {
+            throw makeCpErr('ERR_OUT_OF_RANGE', `The value of "options.timeout" is out of range. Received ${t}`, RangeError);
+          }
+        }
         const killSignal = opts.killSignal !== undefined ? opts.killSignal : 'SIGTERM';
         const maxBuffer = opts.maxBuffer !== undefined ? opts.maxBuffer : (1024 * 1024);
         const makeAbortErr = (sig) => {

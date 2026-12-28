@@ -1375,25 +1375,59 @@ describe('Node.js compatibility wave 3', () => {
   });
 
   test('Waves F85-F88: stream/iter, zlib/iter, stream compose/toWeb/finished/promises/awaitDrainWriters, timers Reflect.apply/_repeat', async () => {
-    const streamIter = require('node:stream/iter');
-    const zlibIter = require('node:zlib/iter');
     const streamPromises = require('node:stream/promises');
 
-    // Waves F85-F86: node:stream/iter & node:zlib/iter
-    expect(Object.isFrozen(streamIter.Stream)).toBe(true);
-    expect(await streamIter.text(streamIter.from(['hello ', 'world']))).toBe('hello world');
-    expect(streamIter.textSync(streamIter.fromSync(['sync ', 'iter']))).toBe('sync iter');
-    const { writer, broadcast } = streamIter.Broadcast.from({ highWaterMark: 4 });
-    const c1 = broadcast.push();
-    await writer.write('alpha');
-    await writer.write('beta');
-    await writer.end();
-    expect(await streamIter.text(c1)).toBe('alphabeta');
-    const mergedText = await streamIter.text(streamIter.merge(streamIter.from(['A']), streamIter.from(['B'])));
-    expect(mergedText.includes('A') && mergedText.includes('B')).toBe(true);
-    const compressed = await streamIter.bytes(streamIter.pull(streamIter.from(['compress-me '.repeat(10)]), zlibIter.compressGzip()));
-    const decompressed = await streamIter.text(streamIter.pull(streamIter.from([compressed]), zlibIter.decompressGzip()));
-    expect(decompressed).toBe('compress-me '.repeat(10));
+    // Waves F85-F86: node:stream/iter & node:zlib/iter (gated behind --experimental-stream-iter)
+    if (process.execArgv.includes('--experimental-stream-iter')) {
+      const streamIter = require('node:stream/iter');
+      const zlibIter = require('node:zlib/iter');
+      expect(Object.isFrozen(streamIter.Stream)).toBe(true);
+      expect(await streamIter.text(streamIter.from(['hello ', 'world']))).toBe('hello world');
+      expect(streamIter.textSync(streamIter.fromSync(['sync ', 'iter']))).toBe('sync iter');
+      const { writer, broadcast } = streamIter.broadcast({ highWaterMark: 4 });
+      const c1 = broadcast.push();
+      await writer.write('alpha');
+      await writer.write('beta');
+      await writer.end();
+      expect(await streamIter.text(c1)).toBe('alphabeta');
+      const mergedText = await streamIter.text(streamIter.merge(streamIter.from(['A']), streamIter.from(['B'])));
+      expect(mergedText.includes('A') && mergedText.includes('B')).toBe(true);
+      const compressed = await streamIter.bytes(streamIter.pull(streamIter.from(['compress-me '.repeat(10)]), zlibIter.compressGzip()));
+      const decompressed = await streamIter.text(streamIter.pull(streamIter.from([compressed]), zlibIter.decompressGzip()));
+      expect(decompressed).toBe('compress-me '.repeat(10));
+    } else {
+      expect(() => require('node:stream/iter')).toThrow(/No such built-in module/);
+      const out = childProcess.execFileSync(
+        process.execPath,
+        [
+          '--experimental-stream-iter',
+          '-e',
+          `
+            (async () => {
+              const streamIter = require('node:stream/iter');
+              const zlibIter = require('node:zlib/iter');
+              if (!Object.isFrozen(streamIter.Stream)) throw new Error('Stream not frozen');
+              if (await streamIter.text(streamIter.from(['hello ', 'world'])) !== 'hello world') throw new Error('text mismatch');
+              if (streamIter.textSync(streamIter.fromSync(['sync ', 'iter'])) !== 'sync iter') throw new Error('textSync mismatch');
+              const { writer, broadcast } = streamIter.broadcast({ highWaterMark: 4 });
+              const c1 = broadcast.push();
+              await writer.write('alpha');
+              await writer.write('beta');
+              await writer.end();
+              if (await streamIter.text(c1) !== 'alphabeta') throw new Error('broadcast mismatch');
+              const mergedText = await streamIter.text(streamIter.merge(streamIter.from(['A']), streamIter.from(['B'])));
+              if (!(mergedText.includes('A') && mergedText.includes('B'))) throw new Error('merge mismatch');
+              const compressed = await streamIter.bytes(streamIter.pull(streamIter.from(['compress-me '.repeat(10)]), zlibIter.compressGzip()));
+              const decompressed = await streamIter.text(streamIter.pull(streamIter.from([compressed]), zlibIter.decompressGzip()));
+              if (decompressed !== 'compress-me '.repeat(10)) throw new Error('zlib/iter mismatch');
+              console.log('STREAM_ITER_OK');
+            })().catch((e) => { console.error(e); process.exit(1); });
+          `,
+        ],
+        { encoding: 'utf8' },
+      );
+      expect(out.trim()).toBe('STREAM_ITER_OK');
+    }
 
     // Wave F87: stream Duplex.toWeb, Duplex.from, compose, finished/promises, awaitDrainWriters
     const dWeb = stream.Duplex.toWeb(new stream.PassThrough(), { readableType: 'bytes' } as any);
@@ -1409,6 +1443,7 @@ describe('Node.js compatibility wave 3', () => {
     const dstPipe = new stream.Writable({ highWaterMark: 2, write(_c, _e, _cb) {} });
     srcPipe.pipe(dstPipe);
     srcPipe.push('abcd');
+    await new Promise<void>((r) => setImmediate(r));
     expect((srcPipe as any)._readableState.awaitDrainWriters).toBe(dstPipe);
 
     // Wave F88: timers Reflect.apply resilience & _repeat rescheduling
@@ -1648,7 +1683,7 @@ describe('Node.js compatibility wave 3', () => {
     // Wave F134: FSWatcher[Symbol.dispose], fs.watch validation, Readable.from default highWaterMark
     expect(typeof (fs as any).FSWatcher.prototype[Symbol.dispose]).toBe('function');
     expect(() => fs.watch(__filename, { persistent: 'yes' as any })).toThrow();
-    expect(stream.Readable.from(['a'], { objectMode: false }).readableHighWaterMark).toBe(16384);
+    expect(stream.Readable.from(['a'], { objectMode: false }).readableHighWaterMark).toBe((stream as any).getDefaultHighWaterMark(false));
     expect(stream.Readable.from([1, 2]).readableHighWaterMark).toBe(16);
 
     // Wave F135: node:repl REPLServer & node:trace_events validation/tracking
@@ -1917,23 +1952,55 @@ describe('Node.js compatibility wave 3', () => {
     expect(() => zlib.deflate('hi', { level: 99 }, () => {})).toThrow();
 
     // Wave F167: FileHandle.prototype.pull, pullSync, and writer for stream/iter
-    const streamIter = require('node:stream/iter');
     const fhPath = path.join(os.tmpdir(), `home-fh-iter-${process.pid}-${Date.now()}.txt`);
     try {
-      const wfh = await fs.promises.open(fhPath, 'w');
-      const writer = (wfh as any).writer({ autoClose: true });
-      await writer.write('hello ');
-      await writer.writev([Buffer.from('stream'), Buffer.from('/iter')]);
-      const totalWritten = await writer.end();
-      expect(totalWritten).toBe(17);
+      if (process.execArgv.includes('--experimental-stream-iter')) {
+        const streamIter = require('node:stream/iter');
+        const wfh = await fs.promises.open(fhPath, 'w');
+        const writer = (wfh as any).writer({ autoClose: true });
+        await writer.write('hello ');
+        await writer.writev([Buffer.from('stream'), Buffer.from('/iter')]);
+        const totalWritten = await writer.end();
+        expect(totalWritten).toBe(17);
 
-      const rfh = await fs.promises.open(fhPath, 'r');
-      const pulledText = await streamIter.text((rfh as any).pull({ autoClose: true }));
-      expect(pulledText).toBe('hello stream/iter');
+        const rfh = await fs.promises.open(fhPath, 'r');
+        const pulledText = await streamIter.text((rfh as any).pull({ autoClose: true }));
+        expect(pulledText).toBe('hello stream/iter');
 
-      const rfhSync = await fs.promises.open(fhPath, 'r');
-      const syncText = streamIter.textSync((rfhSync as any).pullSync({ autoClose: true }));
-      expect(syncText).toBe('hello stream/iter');
+        const rfhSync = await fs.promises.open(fhPath, 'r');
+        const syncText = streamIter.textSync((rfhSync as any).pullSync({ autoClose: true }));
+        expect(syncText).toBe('hello stream/iter');
+      } else {
+        const out = childProcess.execFileSync(
+          process.execPath,
+          [
+            '--experimental-stream-iter',
+            '-e',
+            `
+              (async () => {
+                const fs = require('node:fs');
+                const streamIter = require('node:stream/iter');
+                const fhPath = ${JSON.stringify(fhPath)};
+                const wfh = await fs.promises.open(fhPath, 'w');
+                const writer = wfh.writer({ autoClose: true });
+                await writer.write('hello ');
+                await writer.writev([Buffer.from('stream'), Buffer.from('/iter')]);
+                const totalWritten = await writer.end();
+                if (totalWritten !== 17) throw new Error('totalWritten=' + totalWritten);
+                const rfh = await fs.promises.open(fhPath, 'r');
+                const pulledText = await streamIter.text(rfh.pull({ autoClose: true }));
+                if (pulledText !== 'hello stream/iter') throw new Error('pulledText=' + pulledText);
+                const rfhSync = await fs.promises.open(fhPath, 'r');
+                const syncText = streamIter.textSync(rfhSync.pullSync({ autoClose: true }));
+                if (syncText !== 'hello stream/iter') throw new Error('syncText=' + syncText);
+                console.log('FH_ITER_OK');
+              })().catch((e) => { console.error(e); process.exit(1); });
+            `,
+          ],
+          { encoding: 'utf8' },
+        );
+        expect(out.trim()).toBe('FH_ITER_OK');
+      }
     } finally {
       try { fs.unlinkSync(fhPath); } catch {}
     }
