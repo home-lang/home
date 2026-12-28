@@ -3054,6 +3054,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             }
             return `${header} {\n${propLines.join(',\n')}\n${indent}}`;
           }
+          if (typeof v === 'string') {
+            const nlParts = v.split('\n');
+            if (nlParts.length > 2) {
+              const lines = [];
+              for (let i = 0; i < nlParts.length - 1; i++) {
+                const seg = JSON.stringify(nlParts[i] + '\n').slice(1, -1).replace(/'/g, "\\'").replace(/\\"/g, '"');
+                lines.push((i === 0 ? '' : '  ') + `'${seg}' +`);
+              }
+              const lastSeg = JSON.stringify(nlParts[nlParts.length - 1]).slice(1, -1).replace(/'/g, "\\'").replace(/\\"/g, '"');
+              lines.push(`  '${lastSeg}'`);
+              return lines.join('\n');
+            }
+          }
           if (typeof globalThis.__home_util_inspect === 'function') {
             try {
               const raw = globalThis.__home_util_inspect(v, { compact: false, depth: 1000, colors: false, sorted: true });
@@ -3168,6 +3181,32 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       toString() {
         return `${this.name} [${this.code}]: ${this.message}`;
+      }
+      [Symbol.for('nodejs.util.inspect.custom')]() {
+        const formatField = (val) => {
+          if (typeof val === 'string') {
+            const lines = val.split('\n');
+            if (lines.length > 10) {
+              let out = `'${JSON.stringify(lines[0] + '\n').slice(1, -1).replace(/'/g, "\\'").replace(/\\"/g, '"')}' +`;
+              for (let i = 1; i < 10; i++) {
+                const seg = JSON.stringify(lines[i] + '\n').slice(1, -1).replace(/'/g, "\\'").replace(/\\"/g, '"');
+                out += `\n    '${seg}' +`;
+              }
+              out += `\n    '...'`;
+              return out;
+            }
+            if (val.length > 488) {
+              const sliced = JSON.stringify(val.slice(0, 488)).slice(1, -1).replace(/'/g, "\\'").replace(/\\"/g, '"');
+              return `'${sliced}...'`;
+            }
+          }
+          if (typeof globalThis.__home_util_inspect === 'function') {
+            try { return globalThis.__home_util_inspect(val, { colors: false }); } catch {}
+          }
+          return String(val);
+        };
+        const base = typeof this.stack === 'string' && this.stack.length > 0 ? this.stack : this.toString();
+        return `${base} {\n  generatedMessage: ${this.generatedMessage},\n  code: '${this.code}',\n  actual: ${formatField(this.actual)},\n  expected: ${formatField(this.expected)},\n  operator: '${this.operator}'\n}`;
       }
     }
     Object.defineProperty(NodeAssertionError, Symbol.hasInstance, {
@@ -28805,6 +28844,33 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             this.emit('secureConnection', rawSock);
           }
         });
+      }
+      listen(...args) {
+        const sc = this.secureContext;
+        if (sc && Array.isArray(sc.key) && sc.key.length > 0 && builtins.crypto && typeof builtins.crypto.createPrivateKey === 'function') {
+          const pass = this._tlsOptions ? this._tlsOptions.passphrase : undefined;
+          for (let i = 0; i < sc.key.length; i++) {
+            const k = sc.key[i];
+            const kStr = Buffer.isBuffer(k) ? k.toString('utf8') : (typeof k === 'string' ? k : '');
+            if (kStr.includes('Proc-Type: 4,ENCRYPTED') || kStr.includes('-----BEGIN ENCRYPTED PRIVATE KEY-----')) {
+              let keyErr = null;
+              if (typeof pass === 'string' && pass.length > 1024) {
+                keyErr = nodeErr('ERR_OSSL_PEM_BAD_PASSWORD_READ', 'bad password read', Error);
+              } else {
+                try {
+                  builtins.crypto.createPrivateKey(pass !== undefined ? { key: k, passphrase: pass } : { key: k });
+                } catch (e) {
+                  keyErr = e;
+                }
+              }
+              if (keyErr) {
+                queueMicrotask(() => this.emit('error', keyErr));
+                return this;
+              }
+            }
+          }
+        }
+        return super.listen(...args);
       }
       addContext(servername, context) {
         if (typeof servername !== 'string') {
