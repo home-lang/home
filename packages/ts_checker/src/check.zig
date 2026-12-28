@@ -31198,9 +31198,19 @@ pub const Checker = struct {
                 try self.collectIdentifierRefs(e.object, out);
                 try self.collectIdentifierRefs(e.index, out);
             },
-            .as_expr, .satisfies_expr, .type_assertion => {
+            .as_expr, .satisfies_expr, .type_assertion, .non_null_expr => {
                 const a = hir_mod.asExpressionOf(self.hir, node);
                 try self.collectIdentifierRefs(a.expr, out);
+            },
+            .await_expr => try self.collectIdentifierRefs(hir_mod.awaitExprOf(self.hir, node).expr, out),
+            .yield_expr => try self.collectIdentifierRefs(hir_mod.yieldExprOf(self.hir, node).expr, out),
+            .template_literal => for (hir_mod.templateLiteralExprs(self.hir, node)) |part| {
+                try self.collectIdentifierRefs(part, out);
+            },
+            .for_in_stmt, .for_of_stmt => {
+                const loop = hir_mod.forInOf(self.hir, node);
+                try self.collectIdentifierRefs(loop.source, out);
+                try self.collectIdentifierRefs(loop.body, out);
             },
             .throw_stmt => {
                 const t = hir_mod.throwOf(self.hir, node);
@@ -328086,4 +328096,18 @@ test "checker: an index signature mismatch is reported on the property" {
     try s.checker.checkSourceFile(s.root);
     try T.expectEqualStrings("Type 'string' is not assignable to type 'number'.", s.checker.diagnostics.items[0].message);
     try expectOnlyDiagnosticOnLine(s, 2);
+}
+
+test "checker: awaiting a tested promise counts as a use" {
+    const s = try newSetup(
+        \\declare function log(s: string): void;
+        \\async function f(p: Promise<string>, l: Promise<string>) { if (p) { await p; } if (p) { log(`${await p}`); } if (p) { for (const x of [p]) x; } return p ? await p : ""; }
+        \\async function* g(p: Promise<string>) { if (p) { yield p; } }
+        \\async function h(p: Promise<string>) { if (p) { return 1; } }
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(TsCodes.condition_type_always_defined, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 4);
 }
