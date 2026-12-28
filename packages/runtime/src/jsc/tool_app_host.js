@@ -3568,8 +3568,8 @@
               const line = ipcRecvRaw.subarray(0, nl).toString('utf8');
               ipcRecvRaw = ipcRecvRaw.subarray(nl + 1);
               if (!line) continue;
+              let parsed;
               try {
-                let parsed;
                 if (useAdvIpc) {
                   const v8Mod = builtins['node:v8'] || builtins.v8;
                   parsed = v8Mod && typeof v8Mod.deserialize === 'function'
@@ -3578,8 +3578,12 @@
                 } else {
                   parsed = JSON.parse(line);
                 }
-                ee.emit('message', parsed);
-              } catch {}
+              } catch { continue; }
+              const msgToEmit = parsed;
+              const schedIpc = (globalThis.process && typeof globalThis.process.nextTick === 'function')
+                ? globalThis.process.nextTick
+                : queueMicrotask;
+              schedIpc(() => { ee.emit('message', msgToEmit); });
             }
           });
           sock.on('close', () => {
@@ -4437,8 +4441,8 @@
             const line = recvRaw.subarray(0, nl).toString('utf8');
             recvRaw = recvRaw.subarray(nl + 1);
             if (!line) continue;
+            let parsed;
             try {
-              let parsed;
               if (childAdvIpc) {
                 const v8Mod = builtins['node:v8'] || builtins.v8;
                 parsed = v8Mod && typeof v8Mod.deserialize === 'function'
@@ -4447,12 +4451,14 @@
               } else {
                 parsed = JSON.parse(line);
               }
-              if (parsed && typeof parsed === 'object' && parsed.cmd === 'HOME_CLUSTER' && typeof process._onHomeClusterMsg === 'function') {
-                process._onHomeClusterMsg(parsed);
-              } else {
-                process.emit('message', parsed);
-              }
-            } catch {}
+            } catch { continue; }
+            if (parsed && typeof parsed === 'object' && parsed.cmd === 'HOME_CLUSTER' && typeof process._onHomeClusterMsg === 'function') {
+              try { process._onHomeClusterMsg(parsed); } catch {}
+            } else {
+              const msgToEmit = parsed;
+              const schedIpc = (typeof process.nextTick === 'function') ? process.nextTick : queueMicrotask;
+              schedIpc(() => { process.emit('message', msgToEmit); });
+            }
           }
         });
         sock.on('close', () => {

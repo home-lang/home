@@ -9444,8 +9444,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
                 const line = recvBuf.slice(0, nl);
                 recvBuf = recvBuf.slice(nl + 1);
                 if (!line) continue;
+                let parsed;
                 try {
-                  let parsed;
                   if (useAdvForkIpc) {
                     const v8Mod = builtins['node:v8'] || builtins.v8;
                     parsed = v8Mod && typeof v8Mod.deserialize === 'function'
@@ -9454,8 +9454,12 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
                   } else {
                     parsed = JSON.parse(line);
                   }
-                  if (child) child.emit('message', parsed);
-                } catch {}
+                } catch { continue; }
+                const msgToEmit = parsed;
+                const schedForkIpc = (globalThis.process && typeof globalThis.process.nextTick === 'function')
+                  ? globalThis.process.nextTick
+                  : queueMicrotask;
+                schedForkIpc(() => { if (child) child.emit('message', msgToEmit); });
               }
             });
             sock.on('close', () => {
