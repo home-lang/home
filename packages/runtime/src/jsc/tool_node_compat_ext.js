@@ -1600,6 +1600,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.pledgedSrcSize" is out of range. Received ${o.pledgedSrcSize}`, RangeError);
         }
       }
+      if (o.flush !== undefined && (typeof o.flush !== 'number' || !Number.isInteger(o.flush) || o.flush < 0 || o.flush > 2)) {
+        throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.flush" is out of range. It must be >= 0 and <= 2. Received ${o.flush}`, RangeError);
+      }
+      if (o.finishFlush !== undefined && (typeof o.finishFlush !== 'number' || !Number.isInteger(o.finishFlush) || o.finishFlush < 0 || o.finishFlush > 2)) {
+        throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.finishFlush" is out of range. It must be >= 0 and <= 2. Received ${o.finishFlush}`, RangeError);
+      }
       if (o.params !== undefined) {
         if (o.params === null || typeof o.params !== 'object') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.params" property must be of type object.', TypeError);
@@ -1607,8 +1613,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const validSet = isDecompress ? VALID_ZSTD_D_PARAMS : VALID_ZSTD_C_PARAMS;
         for (const k of Object.keys(o.params)) {
           const numKey = Number(k);
-          if (!Number.isInteger(numKey) || !validSet.has(numKey)) {
+          if (!Number.isInteger(numKey) || String(numKey) !== k || !validSet.has(numKey)) {
             throw nodeErr('ERR_ZSTD_INVALID_PARAM', `${k} is not a valid zstd parameter`, RangeError);
+          }
+          const v = o.params[k];
+          if (!isDecompress && numKey === 107 && (typeof v !== 'number' || !Number.isInteger(v) || v < 0 || v > 9)) {
+            throw nodeErr('ERR_ZLIB_INITIALIZATION_FAILED', 'Setting parameter failed', Error);
+          }
+          if (isDecompress && numKey === 100 && (typeof v !== 'number' || !Number.isInteger(v) || (v !== 0 && (v < 10 || v > 31)))) {
+            throw nodeErr('ERR_ZLIB_INITIALIZATION_FAILED', 'Setting parameter failed', Error);
           }
         }
       }
@@ -2463,10 +2476,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         const chunks = [];
         const ts = new globalThis.TransformStream({
-          transform(chunk) { chunks.push(toStreamChunkBuf(chunk)); },
+          transform(chunk, controller) {
+            try {
+              chunks.push(toStreamChunkBuf(chunk));
+            } catch (e) {
+              if (controller && typeof controller.error === 'function') controller.error(e);
+              return Promise.reject(e);
+            }
+          },
           flush(controller) {
-            const out = entry[0]()(Buffer.concat(chunks));
-            controller.enqueue(new Uint8Array(out.buffer, out.byteOffset, out.byteLength));
+            try {
+              const out = entry[0]()(Buffer.concat(chunks));
+              controller.enqueue(new Uint8Array(out.buffer, out.byteOffset, out.byteLength));
+            } catch (e) {
+              if (controller && typeof controller.error === 'function') controller.error(e);
+              return Promise.reject(e);
+            }
           },
         });
         compState.set(this, ts);
@@ -2494,7 +2519,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         const chunks = [];
         const ts = new globalThis.TransformStream({
-          transform(chunk) { chunks.push(toStreamChunkBuf(chunk)); },
+          transform(chunk, controller) {
+            try {
+              chunks.push(toStreamChunkBuf(chunk));
+            } catch (e) {
+              if (controller && typeof controller.error === 'function') controller.error(e);
+              return Promise.reject(e);
+            }
+          },
           flush(controller) {
             let out;
             try {
@@ -2502,7 +2534,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             } catch (err) {
               const te = new TypeError(err && err.message ? err.message : 'Decompression failed');
               if (err && err.code) te.code = err.code;
-              throw te;
+              if (controller && typeof controller.error === 'function') controller.error(te);
+              return Promise.reject(te);
             }
             controller.enqueue(new Uint8Array(out.buffer, out.byteOffset, out.byteLength));
           },
