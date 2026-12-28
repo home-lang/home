@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-28 11:20 UTC",
-  "git_sha": "0befdccba",
+  "generated_at": "2026-12-28 12:21 UTC",
+  "git_sha": "e7d4e7835",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1265,12 +1265,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 152,
+      "passed": 151,
       "skipped": 16,
-      "failed": 97,
-      "pass_rate_pct": 61.04,
-      "coverage_pct": 57.36,
-      "elapsed_sec": 78.2,
+      "failed": 98,
+      "pass_rate_pct": 60.64,
+      "coverage_pct": 56.98,
+      "elapsed_sec": 77.5,
       "categories": {
         "(root)": {
           "passed": 14,
@@ -1353,20 +1353,20 @@
           "coverage_pct": 100.0
         },
         "fs": {
-          "passed": 11,
+          "passed": 10,
           "skipped": 2,
-          "failed": 8,
+          "failed": 9,
           "total": 21,
-          "pass_rate_pct": 57.9,
-          "coverage_pct": 52.4
+          "pass_rate_pct": 52.6,
+          "coverage_pct": 47.6
         },
         "http": {
-          "passed": 9,
+          "passed": 8,
           "skipped": 1,
-          "failed": 12,
+          "failed": 13,
           "total": 22,
-          "pass_rate_pct": 42.9,
-          "coverage_pct": 40.9
+          "pass_rate_pct": 38.1,
+          "coverage_pct": 36.4
         },
         "http2": {
           "passed": 1,
@@ -1473,12 +1473,12 @@
           "coverage_pct": 0.0
         },
         "timers": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 1,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "timers.promises": {
           "passed": 1,
@@ -1556,7 +1556,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 36
+          "count": 34
         },
         {
           "error": "Uncaught uncaughtException: Error: Test runner did not settle before exit",
@@ -1564,7 +1564,7 @@
         },
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
-          "count": 3
+          "count": 4
         },
         {
           "error": "Error: Failed to spawn process: null",
@@ -1583,7 +1583,7 @@
           "count": 2
         },
         {
-          "error": "Error: Expected 57.125 < 40",
+          "error": "Error: Expected 57.25 < 40",
           "count": 1
         },
         {
@@ -1595,7 +1595,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 60753510 >= 61749657",
+          "error": "Error: Expected 61041868 >= 62038016",
           "count": 1
         },
         {
@@ -1607,6 +1607,10 @@
           "count": 1
         },
         {
+          "error": "Error: Failed to open library \"/usr/lib/libc.so\": /usr/lib/libc.so: cannot open shared object file: No such file or dire",
+          "count": 1
+        },
+        {
           "error": "Error: Expected \"Error: ENOENT: no such file or directory, stat '/nonexistent-path/does-not-exist.txt'\\n    at fsOperati",
           "count": 1
         },
@@ -1615,19 +1619,15 @@
           "count": 1
         },
         {
-          "error": "TypeError: (0, __home_cjs_import_2_0.translateUVErrorToE) is not a function. (In '(0, __home_cjs_import_2_0.translateUVE",
-          "count": 1
-        },
-        {
           "error": "Error: Expected 'Uncaught uncaughtException: Error: expected readdirSync to throw (symlink loop not triggering error pat",
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: Cannot find package 'node-fetch' from '/root/home-compat/packages/runtime/test/test/j",
+          "error": "TypeError: (0, __home_cjs_import_2_0.translateUVErrorToE) is not a function. (In '(0, __home_cjs_import_2_0.translateUVE",
           "count": 1
         },
         {
-          "error": "Error: Cannot find package 'node-fetch' from '/root/home-compat/packages/runtime/test/test/js/node/http/node-fetch-primo",
+          "error": "Uncaught uncaughtException: Error: Cannot find package 'node-fetch' from '/root/home-compat/packages/runtime/test/test/j",
           "count": 1
         },
         {
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2648,
+      "passed": 2652,
       "skipped": 96,
-      "failed": 74,
-      "pass_rate_pct": 97.28,
-      "coverage_pct": 93.97,
-      "elapsed_sec": 260.5,
+      "failed": 70,
+      "pass_rate_pct": 97.43,
+      "coverage_pct": 94.11,
+      "elapsed_sec": 264.1,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -1777,12 +1777,12 @@
           "coverage_pct": 100.0
         },
         "cluster": {
-          "passed": 52,
+          "passed": 51,
           "skipped": 0,
-          "failed": 2,
+          "failed": 3,
           "total": 54,
-          "pass_rate_pct": 96.3,
-          "coverage_pct": 96.3
+          "pass_rate_pct": 94.4,
+          "coverage_pct": 94.4
         },
         "common": {
           "passed": 2,
@@ -1817,12 +1817,12 @@
           "coverage_pct": 0.0
         },
         "crypto": {
-          "passed": 100,
+          "passed": 99,
           "skipped": 1,
-          "failed": 6,
+          "failed": 7,
           "total": 107,
-          "pass_rate_pct": 94.3,
-          "coverage_pct": 93.5
+          "pass_rate_pct": 93.4,
+          "coverage_pct": 92.5
         },
         "datetime": {
           "passed": 1,
@@ -2033,12 +2033,12 @@
           "coverage_pct": 100.0
         },
         "http": {
-          "passed": 349,
+          "passed": 351,
           "skipped": 1,
-          "failed": 7,
+          "failed": 5,
           "total": 357,
-          "pass_rate_pct": 98.0,
-          "coverage_pct": 97.8
+          "pass_rate_pct": 98.6,
+          "coverage_pct": 98.3
         },
         "http2": {
           "passed": 267,
@@ -2329,12 +2329,12 @@
           "coverage_pct": 0.0
         },
         "readline": {
-          "passed": 18,
+          "passed": 19,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 19,
-          "pass_rate_pct": 94.7,
-          "coverage_pct": 94.7
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "ref": {
           "passed": 1,
@@ -2425,12 +2425,12 @@
           "coverage_pct": 100.0
         },
         "stream": {
-          "passed": 250,
+          "passed": 253,
           "skipped": 0,
-          "failed": 10,
+          "failed": 7,
           "total": 260,
-          "pass_rate_pct": 96.2,
-          "coverage_pct": 96.2
+          "pass_rate_pct": 97.3,
+          "coverage_pct": 97.3
         },
         "streams": {
           "passed": 1,
@@ -2489,12 +2489,12 @@
           "coverage_pct": 96.4
         },
         "tls": {
-          "passed": 133,
+          "passed": 134,
           "skipped": 13,
-          "failed": 5,
+          "failed": 4,
           "total": 151,
-          "pass_rate_pct": 96.4,
-          "coverage_pct": 88.1
+          "pass_rate_pct": 97.1,
+          "coverage_pct": 88.7
         },
         "tty": {
           "passed": 3,
@@ -2529,12 +2529,12 @@
           "coverage_pct": 100.0
         },
         "util": {
-          "passed": 16,
+          "passed": 15,
           "skipped": 4,
-          "failed": 2,
+          "failed": 3,
           "total": 22,
-          "pass_rate_pct": 88.9,
-          "coverage_pct": 72.7
+          "pass_rate_pct": 83.3,
+          "coverage_pct": 68.2
         },
         "v8": {
           "passed": 4,
@@ -2620,23 +2620,23 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 28
+          "count": 24
         },
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
-          "count": 16
+          "count": 19
         },
         {
-          "error": "AssertionError: Thrown error did not match expected specification",
-          "count": 4
-        },
-        {
-          "error": "at AssertionError (<anonymous>:<line>)",
+          "error": "AssertionError: Expected values to be strictly deep-equal:",
           "count": 2
         },
         {
           "error": "Uncaught uncaughtException: Error: error:1E08010C:DECODER routines::unsupported",
           "count": 2
+        },
+        {
+          "error": "code: 'ERR_INVALID_ARG_VALUE',",
+          "count": 1
         },
         {
           "error": "'RangeError: Invalid string length'",
@@ -2655,10 +2655,6 @@
           "count": 1
         },
         {
-          "error": "PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-http-writable-true-after-close.js (0 pass, ",
-          "count": 1
-        },
-        {
           "error": "Uncaught uncaughtException: Error: Cannot find module '../common/websocket-server'",
           "count": 1
         },
@@ -2667,15 +2663,11 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:45825",
+          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:37571",
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect ECONNRESET 127.0.0.1:42579",
-          "count": 1
-        },
-        {
-          "error": "Uncaught uncaughtException: Error: Test runner did not settle before exit",
+          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:33595",
           "count": 1
         },
         {
@@ -2691,11 +2683,19 @@
           "count": 1
         },
         {
-          "error": "PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-tls-disable-renegotiation.js (0 pass, 0 ski",
+          "error": "Uncaught uncaughtException: Error: Client network socket disconnected before secure TLS connection was established",
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: Client network socket disconnected before secure TLS connection was established",
+          "error": "TypeError: The \"key\" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, DataView, KeyObj",
+          "count": 1
+        },
+        {
+          "error": "-   stack: 'Error: Sample Error\\n    at <anonymous> (file:///:<line>)'",
+          "count": 1
+        },
+        {
+          "error": "Uncaught uncaughtException: TypeError: async context belongs to another active realm",
           "count": 1
         }
       ],
@@ -2710,7 +2710,7 @@
       "failed": 3,
       "pass_rate_pct": 92.11,
       "coverage_pct": 70.0,
-      "elapsed_sec": 41.5,
+      "elapsed_sec": 42.2,
       "categories": {
         "buffer": {
           "passed": 0,
@@ -2855,7 +2855,7 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:41335",
+          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:38051",
           "count": 1
         },
         {
