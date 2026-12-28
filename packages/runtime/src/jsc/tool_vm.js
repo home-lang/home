@@ -19,20 +19,27 @@ globalThis.__home_tool_vm_factory = function(nativeScript) {
     else if (typeof options === 'string') options = {filename: options};
     else if (options === null || typeof options !== 'object') invalid('options');
     for (const key of keys(options)) {
-      if (key !== 'filename' && key !== 'lineOffset' && key !== 'columnOffset' && key !== 'displayErrors') unsupported(typeof key === 'symbol' ? 'symbol options' : key);
+      if (key !== 'filename' && key !== 'lineOffset' && key !== 'columnOffset' && key !== 'displayErrors' && key !== 'timeout') unsupported(typeof key === 'symbol' ? 'symbol options' : key);
     }
-    // Also refuse inherited execution/cache options, rather than silently
-    // accepting a timeout or loader that the native evaluator cannot enforce.
-    for (const key of ['timeout', 'breakOnSigint', 'cachedData', 'produceCachedData', 'importModuleDynamically', 'microtaskMode', 'contextCodeGeneration']) {
+    // Refuse unsupported cache/module loader options rather than silently ignoring them.
+    for (const key of ['breakOnSigint', 'cachedData', 'produceCachedData', 'importModuleDynamically', 'microtaskMode', 'contextCodeGeneration']) {
       if (options[key] !== undefined) unsupported(key);
     }
     const filenameOption = options.filename;
     const filename = filenameOption === undefined ? 'evalmachine.<anonymous>' : filenameOption;
     if (typeof filename !== 'string') invalid('filename');
-    for (const key of ['lineOffset', 'columnOffset']) {
-      const value = options[key];
-      if (value !== undefined && typeof value !== 'number') invalid(key);
-      if (value !== undefined && value !== 0) unsupported(key);
+    if (options.lineOffset !== undefined && typeof options.lineOffset !== 'number') invalid('lineOffset');
+    if (options.columnOffset !== undefined) {
+      if (typeof options.columnOffset !== 'number') invalid('columnOffset');
+      if (options.columnOffset !== 0) unsupported('columnOffset');
+    }
+    if (options.timeout !== undefined) {
+      if (typeof options.timeout !== 'number') invalid('timeout');
+      if (!Number.isInteger(options.timeout) || options.timeout <= 0) {
+        const err = new RangeError('The value of "timeout" is out of range. It must be > 0.');
+        err.code = 'ERR_OUT_OF_RANGE';
+        throw err;
+      }
     }
     const displayErrors = options.displayErrors;
     if (displayErrors !== undefined && typeof displayErrors !== 'boolean') invalid('displayErrors');

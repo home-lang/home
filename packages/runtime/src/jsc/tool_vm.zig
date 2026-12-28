@@ -244,7 +244,7 @@ fn vmEvalRealm(
     const host = active orelse return null;
     if (count < 3 or !api.JSValueIsNumber(c, args[0]) or !api.JSValueIsString(c, args[1]) or !api.JSValueIsString(c, args[2])) return null;
     const id_num = api.JSValueToNumber(c, args[0], null);
-    if (!std.math.isFinite(id_num) or id_num <= 0) return null;
+    if (!std.math.isFinite(id_num) or id_num <= 0 or id_num > @as(f64, @floatFromInt(std.math.maxInt(u32)))) return null;
     const id: u32 = @intFromFloat(id_num);
     const entry = host.realms.get(id) orelse return null;
 
@@ -279,7 +279,7 @@ fn vmReleaseRealm(
     const host = active orelse return api.JSValueMakeBoolean(c, false);
     if (count < 1 or !api.JSValueIsNumber(c, args[0])) return api.JSValueMakeBoolean(c, false);
     const id_num = api.JSValueToNumber(c, args[0], null);
-    if (!std.math.isFinite(id_num) or id_num <= 0) return api.JSValueMakeBoolean(c, false);
+    if (!std.math.isFinite(id_num) or id_num <= 0 or id_num > @as(f64, @floatFromInt(std.math.maxInt(u32)))) return api.JSValueMakeBoolean(c, false);
     const id: u32 = @intFromFloat(id_num);
     if (host.realms.fetchRemove(id)) |kv| {
         api.JSGlobalContextRelease(kv.value.sub_ctx);
