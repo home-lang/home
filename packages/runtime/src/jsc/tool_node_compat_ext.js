@@ -5242,12 +5242,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   if (typeof globalThis.WebSocket !== 'function' && builtins.net && builtins.crypto) {
     const net = builtins.net;
     const crypto = builtins.crypto;
-    const wsStates = new WeakMap();
-    function getWsState(ws) {
-      const s = wsStates.get(ws);
-      if (!s) throw new TypeError('Invalid WebSocket receiver');
-      return s;
-    }
     class WebSocket extends EventTarget {
       constructor(url, protocols) {
         super();
@@ -5255,44 +5249,36 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (u.protocol !== 'ws:' && u.protocol !== 'wss:') {
           throw new SyntaxError(`The URL's scheme must be either 'ws' or 'wss'. '${u.protocol}' is not allowed.`);
         }
+        this.url = u.href;
+        this.protocol = '';
+        this.extensions = '';
+        this.bufferedAmount = 0;
+        this.binaryType = 'blob';
+        this.readyState = 0; // CONNECTING
+        this.onopen = null;
+        this.onmessage = null;
+        this.onerror = null;
+        this.onclose = null;
 
         const ah = globalThis.__home_async_hooks_internal;
-        const alsCtor = builtins.async_hooks && builtins.async_hooks.AsyncLocalStorage;
-        const wsAlsRun = (alsCtor && typeof alsCtor.snapshot === 'function') ? alsCtor.snapshot() : null;
         const wsFrame = ah ? ah.captureFrame() : undefined;
         const wsAsyncId = ah ? ah.allocId() : 0;
         const wsTriggerId = ah ? ah.executionAsyncId() : 0;
         if (ah && wsAsyncId > 0) ah.emitInit(wsAsyncId, 'WebSocket', wsTriggerId, this);
         const runInWsScope = (fn) => {
-          const runBody = () => {
-            if (ah && wsAsyncId > 0) {
-              return ah.runWithScope(wsAsyncId, wsTriggerId, this, wsFrame, fn, this, []);
-            }
-            return fn();
-          };
-          return wsAlsRun ? wsAlsRun(runBody) : runBody();
+          if (ah && wsAsyncId > 0) {
+            return ah.runWithScope(wsAsyncId, wsTriggerId, this, wsFrame, fn, this, []);
+          }
+          return fn();
         };
+        this._runInWsScope = runInWsScope;
+        this._wsAsyncId = wsAsyncId;
 
         const port = Number(u.port) || (u.protocol === 'wss:' ? 443 : 80);
         const host = u.hostname || '127.0.0.1';
         const key = crypto.randomBytes(16).toString('base64');
         const sock = net.connect(port, host);
-        const state = {
-          url: u.href,
-          protocol: '',
-          extensions: '',
-          bufferedAmount: 0,
-          binaryType: 'blob',
-          readyState: 0, // CONNECTING
-          onopen: null,
-          onmessage: null,
-          onerror: null,
-          onclose: null,
-          runInWsScope,
-          wsAsyncId,
-          sock,
-        };
-        wsStates.set(this, state);
+        this._sock = sock;
         let upgraded = false;
         let rxChunks = [];
         let rxLen = 0;
@@ -5376,7 +5362,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             const head = buf.subarray(0, idx).toString('utf8');
             consumeRx(idx + 4);
             if (!head.startsWith('HTTP/1.1 101')) {
-              runInWsScope(() => this._fail(new Error('WebSocket handshake failed'), 1002));
+              runInWsScope(() => this._fail(new Error('WebSocket handshake failed')));
               return;
             }
             const hdrLines = head.split('\r\n').slice(1);
@@ -5387,18 +5373,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               const hk = line.slice(0, colon).trim().toLowerCase();
               const hv = line.slice(colon + 1).trim();
               if (hk === 'sec-websocket-accept') gotAccept = hv;
-              else if (hk === 'sec-websocket-protocol') state.protocol = hv;
-              else if (hk === 'sec-websocket-extensions') state.extensions = hv;
+              else if (hk === 'sec-websocket-protocol') this.protocol = hv;
+              else if (hk === 'sec-websocket-extensions') this.extensions = hv;
             }
             if (gotAccept !== expectedAccept) {
-              runInWsScope(() => this._fail(new Error('Invalid Sec-WebSocket-Accept header'), 1002));
+              runInWsScope(() => this._fail(new Error('Invalid Sec-WebSocket-Accept header')));
               return;
             }
             upgraded = true;
-            state.readyState = 1; // OPEN
+            this.readyState = 1; // OPEN
             const ev = new Event('open');
             runInWsScope(() => {
-              if (typeof state.onopen === 'function') state.onopen.call(this, ev);
+              if (typeof this.onopen === 'function') this.onopen(ev);
               this.dispatchEvent(ev);
             });
           }
@@ -5462,46 +5448,29 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               }
               const data = finalOpcode === 0x1
                 ? finalPayload.toString('utf8')
-                : (state.binaryType === 'arraybuffer'
+                : (this.binaryType === 'arraybuffer'
                     ? finalPayload.buffer.slice(finalPayload.byteOffset, finalPayload.byteOffset + finalPayload.byteLength)
-                    : (state.binaryType === 'nodebuffer' ? finalPayload : new Blob([finalPayload])));
+                    : (this.binaryType === 'nodebuffer' ? finalPayload : new Blob([finalPayload])));
               const ev = new MessageEvent('message', { data });
               runInWsScope(() => {
-                if (typeof state.onmessage === 'function') state.onmessage.call(this, ev);
+                if (typeof this.onmessage === 'function') this.onmessage(ev);
                 this.dispatchEvent(ev);
               });
             }
           }
         });
 
-        sock.on('error', (err) => runInWsScope(() => this._fail(err, 1006)));
+        sock.on('error', (err) => runInWsScope(() => this._fail(err)));
         sock.on('close', () => {
-          if (state.readyState !== 3) {
+          if (this.readyState !== 3) {
             runInWsScope(() => this._finishClose(1006, '', false));
           }
           if (ah && wsAsyncId > 0) ah.emitDestroy(wsAsyncId);
         });
       }
 
-      get url() { return getWsState(this).url; }
-      get protocol() { return getWsState(this).protocol; }
-      get extensions() { return getWsState(this).extensions; }
-      get bufferedAmount() { return getWsState(this).bufferedAmount; }
-      get readyState() { return getWsState(this).readyState; }
-      get binaryType() { return getWsState(this).binaryType; }
-      set binaryType(val) { getWsState(this).binaryType = String(val); }
-      get onopen() { return getWsState(this).onopen; }
-      set onopen(fn) { getWsState(this).onopen = typeof fn === 'function' ? fn : null; }
-      get onmessage() { return getWsState(this).onmessage; }
-      set onmessage(fn) { getWsState(this).onmessage = typeof fn === 'function' ? fn : null; }
-      get onerror() { return getWsState(this).onerror; }
-      set onerror(fn) { getWsState(this).onerror = typeof fn === 'function' ? fn : null; }
-      get onclose() { return getWsState(this).onclose; }
-      set onclose(fn) { getWsState(this).onclose = typeof fn === 'function' ? fn : null; }
-
       _sendFrame(opcode, payloadBuf) {
-        const state = getWsState(this);
-        if (!state.sock || (state.readyState !== 1 && !(opcode === 0x8 && state.readyState === 2))) return;
+        if (!this._sock || (this.readyState !== 1 && !(opcode === 0x8 && this.readyState === 2))) return;
         const len = payloadBuf.byteLength;
         const mask = crypto.randomBytes(4);
         let header;
@@ -5517,13 +5486,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         const masked = Buffer.allocUnsafe(len);
         for (let i = 0; i < len; i++) masked[i] = payloadBuf[i] ^ mask[i & 3];
-        state.sock.write(Buffer.concat([header, mask, masked]));
+        this._sock.write(Buffer.concat([header, mask, masked]));
       }
 
       send(data) {
-        const state = getWsState(this);
-        if (state.readyState === 0) throw new DOMException('WebSocket is still in CONNECTING state.', 'InvalidStateError');
-        if (state.readyState !== 1) return;
+        if (this.readyState === 0) throw new DOMException('WebSocket is still in CONNECTING state.', 'InvalidStateError');
+        if (this.readyState !== 1) return;
         if (typeof data === 'string') {
           this._sendFrame(0x1, Buffer.from(data, 'utf8'));
         } else if (ArrayBuffer.isView(data)) {
@@ -5536,10 +5504,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
 
       close(code = 1000, reason = '') {
-        const state = getWsState(this);
-        if (state.readyState >= 2) return;
-        const wasOpen = state.readyState === 1;
-        state.readyState = 2;
+        if (this.readyState >= 2) return;
+        const wasOpen = this.readyState === 1;
+        this.readyState = 2;
         if (wasOpen) {
           const rBuf = Buffer.from(String(reason), 'utf8');
           const payload = Buffer.alloc(2 + rBuf.byteLength);
@@ -5551,32 +5518,30 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._finishClose(code, String(reason), true);
       }
 
-      _fail(err, closeCode = 1006) {
-        const state = getWsState(this);
+      _fail(err) {
         const ev = new Event('error');
         ev.error = err;
         ev.message = err && err.message || '';
-        if (typeof state.onerror === 'function') state.onerror.call(this, ev);
+        if (typeof this.onerror === 'function') this.onerror(ev);
         this.dispatchEvent(ev);
-        this._finishClose(closeCode, '', false);
+        this._finishClose(1006, '', false);
       }
 
       _finishClose(code, reason, wasClean) {
-        const state = getWsState(this);
-        if (state.readyState === 3) return;
-        state.readyState = 3;
-        if (state.sock && !state.sock.destroyed) {
+        if (this.readyState === 3) return;
+        this.readyState = 3;
+        if (this._sock && !this._sock.destroyed) {
           if (wasClean) {
-            try { state.sock.end(); } catch { state.sock.destroy(); }
+            try { this._sock.end(); } catch { this._sock.destroy(); }
           } else {
-            state.sock.destroy();
+            this._sock.destroy();
           }
         }
         const ev = new Event('close');
         ev.code = code;
         ev.reason = reason;
         ev.wasClean = wasClean;
-        if (typeof state.onclose === 'function') state.onclose.call(this, ev);
+        if (typeof this.onclose === 'function') this.onclose(ev);
         this.dispatchEvent(ev);
       }
     }
@@ -15443,6 +15408,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         type: isBytes ? 'bytes' : undefined,
         start(controller) {
           let closed = false;
+          if (typeof nodeReadable.pause === 'function') nodeReadable.pause();
           nodeReadable.on('data', (chunk) => {
             if (closed) return;
             const out = (!nodeReadable.readableObjectMode && Buffer.isBuffer(chunk))
@@ -15452,12 +15418,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                 : chunk);
             try {
               controller.enqueue(out);
-              if (controller.desiredSize !== null && controller.desiredSize <= 0 && typeof nodeReadable.pause === 'function') {
+              const isEnded = Boolean(nodeReadable.readableEnded || (nodeReadable._readableState && nodeReadable._readableState.ended));
+              if (!isEnded && controller.desiredSize !== null && controller.desiredSize <= 0 && typeof nodeReadable.pause === 'function') {
                 nodeReadable.pause();
               }
             } catch {}
           });
-          if (typeof nodeReadable.pause === 'function') nodeReadable.pause();
           nodeReadable.once('end', () => {
             if (closed) return;
             closed = true;
@@ -17778,6 +17744,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             err.code = code;
             err.syscall = 'watch';
             err.path = targetPath;
+            err.filename = targetPath;
             throw err;
           }
           this._handle = res.handle;
@@ -17799,6 +17766,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             err.code = 'ENOENT';
             err.syscall = 'watch';
             err.path = targetPath;
+            err.filename = targetPath;
             throw err;
           }
           const interval = Math.max(25, Number(opts && opts.interval) || 40);
@@ -17818,10 +17786,25 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (!this._persistent && this._timer && typeof this._timer.unref === 'function') this._timer.unref();
         activeFsWatchers.add(this);
         if (opts && opts.signal) {
+          const onWatchAbort = () => {
+            if (this._closed) return;
+            if (typeof this.listenerCount === 'function' && this.listenerCount('error') > 0) {
+              let reason = opts.signal.reason;
+              if (!(reason instanceof Error)) {
+                const ab = new Error('The operation was aborted');
+                ab.name = 'AbortError';
+                ab.code = 'ABORT_ERR';
+                if (reason !== undefined) ab.cause = reason;
+                reason = ab;
+              }
+              this.emit('error', reason);
+            }
+            this.close();
+          };
           if (opts.signal.aborted) {
-            queueMicrotask(() => this.close());
+            queueMicrotask(onWatchAbort);
           } else if (typeof opts.signal.addEventListener === 'function') {
-            opts.signal.addEventListener('abort', () => this.close(), { once: true });
+            opts.signal.addEventListener('abort', onWatchAbort, { once: true });
           }
         }
       }
@@ -17908,6 +17891,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         return true;
       }
+      start() {
+        return this;
+      }
       ref() {
         this._persistent = true;
         if (this._timer && typeof this._timer.ref === 'function') this._timer.ref();
@@ -17957,7 +17943,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       else if (options !== undefined && options !== null && typeof options !== 'object') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object or string.', TypeError);
       }
-      const p = normalizeFsPath(filename);
+      const rawFile = (typeof filename === 'string' && filename.startsWith('file://') && builtins.url && typeof builtins.url.fileURLToPath === 'function')
+        ? builtins.url.fileURLToPath(filename)
+        : filename;
+      const p = normalizeFsPath(rawFile);
       const optsObj = options && typeof options === 'object' ? Object.assign({}, options) : {};
       if (optsObj.persistent !== undefined && typeof optsObj.persistent !== 'boolean') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.persistent" property must be of type boolean.', TypeError);
@@ -42077,8 +42066,28 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     const streamIterMod = Object.assign({ Stream: StreamNamespace }, StreamNamespace);
     globalThis.__home_stream_iter_internal = streamIterMod;
     if (hasStreamIterFlag2) {
-      builtins['stream/iter'] = streamIterMod;
-      builtins['node:stream/iter'] = streamIterMod;
+      let streamIterWarned = false;
+      const getStreamIterWithWarn = () => {
+        if (!streamIterWarned) {
+          streamIterWarned = true;
+          if (globalThis.process && typeof globalThis.process.emitWarning === 'function') {
+            try {
+              globalThis.process.emitWarning('The stream/iter API is an experimental feature and might change at any time', 'ExperimentalWarning');
+            } catch {}
+          }
+        }
+        return streamIterMod;
+      };
+      Object.defineProperty(builtins, 'stream/iter', {
+        get: getStreamIterWithWarn,
+        configurable: true,
+        enumerable: true,
+      });
+      Object.defineProperty(builtins, 'node:stream/iter', {
+        get: getStreamIterWithWarn,
+        configurable: true,
+        enumerable: true,
+      });
     }
 
     // node:zlib/iter transforms backed by node:zlib
@@ -43200,7 +43209,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   if (globalThis.Bun && builtins.crypto && typeof builtins.crypto.createHash === 'function') {
     const CH_ALGS = Object.freeze([
       'blake2b256', 'blake2b512', 'blake2s256',
-      'md4', 'md5',
+      'md4', 'md5', 'ripemd160',
       'sha1', 'sha224', 'sha256', 'sha384', 'sha512',
       'sha512-224', 'sha512-256',
       'sha3-224', 'sha3-256', 'sha3-384', 'sha3-512',

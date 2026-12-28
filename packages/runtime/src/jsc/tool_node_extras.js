@@ -253,13 +253,120 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     return String(val);
   }
 
+  function addNumSep(str) {
+    if (typeof str !== 'string' || str.length < 4) return str;
+    if (str.includes('e') || str.includes('E') || str === 'NaN' || str === 'Infinity' || str === '-Infinity') return str;
+    let sign = '';
+    let s = str;
+    if (s[0] === '-' || s[0] === '+') { sign = s[0]; s = s.slice(1); }
+    let suffix = '';
+    if (s.endsWith('n')) { suffix = 'n'; s = s.slice(0, -1); }
+    const dot = s.indexOf('.');
+    let intPart = dot === -1 ? s : s.slice(0, dot);
+    let fracPart = dot === -1 ? '' : s.slice(dot + 1);
+    if (intPart.length >= 4 && /^\d+$/.test(intPart)) {
+      let out = '';
+      for (let i = intPart.length; i > 0; i -= 3) {
+        const start = Math.max(0, i - 3);
+        out = (start > 0 ? '_' : '') + intPart.slice(start, i) + out;
+      }
+      intPart = out;
+    }
+    if (fracPart.length >= 4 && /^\d+$/.test(fracPart)) {
+      let out = '';
+      for (let i = 0; i < fracPart.length; i += 3) {
+        out += (i > 0 ? '_' : '') + fracPart.slice(i, i + 3);
+      }
+      fracPart = out;
+    }
+    return sign + intPart + (dot === -1 ? '' : '.' + fracPart) + suffix;
+  }
+
+  function applyNumericSepToFormat(opts, args) {
+    const defSep = utilApi.inspect && utilApi.inspect.defaultOptions ? Boolean(utilApi.inspect.defaultOptions.numericSeparator) : false;
+    const useSep = opts && opts.numericSeparator !== undefined ? Boolean(opts.numericSeparator) : defSep;
+    if (!useSep || args.length === 0 || typeof args[0] !== 'string') return { opts, args };
+    const fmt = args[0];
+    const nextArgs = args.slice();
+    let newFmt = '';
+    let argIdx = 1;
+    for (let i = 0; i < fmt.length; i++) {
+      if (fmt[i] !== '%' || i + 1 >= fmt.length) {
+        newFmt += fmt[i];
+        continue;
+      }
+      const code = fmt[i + 1];
+      if (code === '%') {
+        newFmt += '%%';
+        i++;
+        continue;
+      }
+      if (argIdx >= nextArgs.length) {
+        newFmt += '%' + code;
+        i++;
+        continue;
+      }
+      if (code === 'd' || code === 'i' || code === 'f') {
+        const v = nextArgs[argIdx];
+        let numStr;
+        if (typeof v === 'bigint') {
+          numStr = code === 'f' ? 'NaN' : addNumSep(v.toString() + 'n');
+        } else if (typeof v === 'symbol') {
+          numStr = 'NaN';
+        } else {
+          const n = code === 'i' ? parseInt(v, 10) : (code === 'f' ? parseFloat(v) : Number(v));
+          numStr = Object.is(n, -0) ? '-0' : addNumSep(String(n));
+        }
+        nextArgs[argIdx++] = numStr;
+        newFmt += '%s';
+        i++;
+        continue;
+      }
+      if (code === 's') {
+        const v = nextArgs[argIdx];
+        if (typeof v === 'number') {
+          nextArgs[argIdx++] = Object.is(v, -0) ? '-0' : addNumSep(String(v));
+        } else if (typeof v === 'bigint') {
+          nextArgs[argIdx++] = addNumSep(v.toString() + 'n');
+        } else {
+          argIdx++;
+        }
+        newFmt += '%s';
+        i++;
+        continue;
+      }
+      if (code === 'j' || code === 'o' || code === 'O' || code === 'c') {
+        argIdx++;
+        newFmt += '%' + code;
+        i++;
+        continue;
+      }
+      newFmt += '%';
+    }
+    nextArgs[0] = newFmt;
+    return { opts: Object.assign({}, opts, { numericSeparator: true }), args: nextArgs };
+  }
+
   function formatWithOptions(inspectOptions, ...args) {
-    if (inspectMod) return inspectMod.formatUtilWithOptions(inspectOptions, ...args);
+    if (inspectMod) {
+      if (typeof inspectOptions !== 'object' || inspectOptions === null) {
+        return inspectMod.formatUtilWithOptions(inspectOptions, ...args);
+      }
+      const adj = applyNumericSepToFormat(inspectOptions, args);
+      return inspectMod.formatUtilWithOptions(adj.opts, ...adj.args);
+    }
     return args.map(String).join(' ');
   }
 
   function format(...args) {
-    if (inspectMod) return inspectMod.formatUtil(...args);
+    if (inspectMod) {
+      const defSep = utilApi.inspect && utilApi.inspect.defaultOptions ? Boolean(utilApi.inspect.defaultOptions.numericSeparator) : false;
+      if (defSep) {
+        const adj = applyNumericSepToFormat({ numericSeparator: true }, args);
+        return inspectMod.formatUtilWithOptions(adj.opts, ...adj.args);
+      }
+      return inspectMod.formatUtil(...args);
+    }
     return args.map(String).join(' ');
   }
 
@@ -10508,10 +10615,6 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         this._refd = true;
         this._pendingMessages = [];
         this._started = false;
-        const alsCtor = builtins && builtins.async_hooks && builtins.async_hooks.AsyncLocalStorage;
-        const workerAlsRun = (alsCtor && typeof alsCtor.snapshot === 'function') ? alsCtor.snapshot() : null;
-        const emitInWorkerCtx = (...evArgs) => (workerAlsRun ? workerAlsRun(() => this.emit(...evArgs)) : this.emit(...evArgs));
-        this._emitInWorkerCtx = emitInWorkerCtx;
         installWorkerExitHook();
         if (globalThis.process && typeof globalThis.process.emit === 'function') {
           globalThis.process.emit('worker', this);
@@ -10642,7 +10745,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
               if (selfWorker._terminated) return;
               const clonedMsg = cloneMessage(val);
               queueMicrotask(() => {
-                if (!selfWorker._terminated) emitInWorkerCtx('message', clonedMsg);
+                if (!selfWorker._terminated) selfWorker.emit('message', clonedMsg);
               });
             };
             inProcPort.close = function() {};
@@ -10703,11 +10806,11 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
                 selfWorker._terminated = true;
                 selfWorker._exitCode = Number(code) | 0;
                 selfWorker.threadId = -1;
-                queueMicrotask(() => emitInWorkerCtx('exit', selfWorker._exitCode));
+                queueMicrotask(() => selfWorker.emit('exit', selfWorker._exitCode));
               }
               throw kWorkerExit;
             };
-            emitInWorkerCtx('online');
+            this.emit('online');
             try {
               const rawCode = isEval ? target : String(fsModSab.readFileSync(target, 'utf8')).replace(/^#![^\n]*\n/, '');
               const pathModSab = builtins['node:path'] || builtins.path;
@@ -10729,8 +10832,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
               this._terminated = true;
               this._exitCode = 1;
               this.threadId = -1;
-              emitInWorkerCtx('error', err);
-              emitInWorkerCtx('exit', 1);
+              this.emit('error', err);
+              this.emit('exit', 1);
             }
             return;
           }
@@ -10754,9 +10857,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
                   if (line.startsWith(IPC_PREFIX)) {
                     const rawPayload = line.slice(IPC_PREFIX.length);
                     try {
-                      emitInWorkerCtx('message', decodeWorkerMsg(rawPayload));
+                      this.emit('message', decodeWorkerMsg(rawPayload));
                     } catch (e) {
-                      emitInWorkerCtx('messageerror', e);
+                      this.emit('messageerror', e);
                     }
                   } else if (this.stdout) {
                     this.stdout.push(Buffer.from(line + '\n', 'utf8'));
@@ -10768,7 +10871,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
               child.stdout.on('end', () => {
                 if (stdoutBuf.startsWith(IPC_PREFIX)) {
                   const rawPayload = stdoutBuf.slice(IPC_PREFIX.length);
-                  try { emitInWorkerCtx('message', decodeWorkerMsg(rawPayload)); } catch {}
+                  try { this.emit('message', decodeWorkerMsg(rawPayload)); } catch {}
                 } else if (this.stdout) {
                   if (stdoutBuf.length > 0) this.stdout.push(Buffer.from(stdoutBuf, 'utf8'));
                   this.stdout.push(null);
@@ -10797,7 +10900,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
                 });
               }
             }
-            emitInWorkerCtx('online');
+            this.emit('online');
             child.on('close', (code) => {
               activeWorkers.delete(this);
               if (this._exitingParent) return;
@@ -10828,14 +10931,14 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
                     err.name = errName;
                   }
                 }
-                if (err) emitInWorkerCtx('error', err);
+                if (err) this.emit('error', err);
               }
-              emitInWorkerCtx('exit', this._exitCode);
+              this.emit('exit', this._exitCode);
             });
-            child.on('error', (err) => emitInWorkerCtx('error', err));
+            child.on('error', (err) => this.emit('error', err));
           } else {
-            emitInWorkerCtx('online');
-            emitInWorkerCtx('exit', 0);
+            this.emit('online');
+            this.emit('exit', 0);
           }
         });
       }
@@ -10876,7 +10979,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           this._inProcessPort = null;
           this._exitCode = 0;
           this.threadId = -1;
-          queueMicrotask(() => (this._emitInWorkerCtx ? this._emitInWorkerCtx('exit', 0) : this.emit('exit', 0)));
+          queueMicrotask(() => this.emit('exit', 0));
           return Promise.resolve(0);
         }
         if (this._child && typeof this._child.kill === 'function') {
