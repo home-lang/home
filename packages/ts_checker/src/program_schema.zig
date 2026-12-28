@@ -321,7 +321,11 @@ pub const Schema = struct {
         defer active_parameters.deinit(gpa);
         var bindings: std.AutoHashMapUnmanaged(*const Parameter, *const Expression) = .empty;
         defer bindings.deinit(gpa);
-        return recordKeySupported(key, gpa, &visited, &active_parameters, &bindings);
+        var known: std.AutoHashMapUnmanaged(*const Expression, bool) = .empty;
+        defer known.deinit(gpa);
+        var budget: usize = 8192;
+        var cycle_events: u64 = 0;
+        return recordKeySupported(key, gpa, &visited, &active_parameters, &bindings, &known, &budget, &cycle_events);
     }
 
     fn recordKeySupported(
@@ -330,19 +334,39 @@ pub const Schema = struct {
         visited: *std.AutoHashMapUnmanaged(*const Expression, void),
         active_parameters: *std.AutoHashMapUnmanaged(*const Parameter, void),
         bindings: *std.AutoHashMapUnmanaged(*const Parameter, *const Expression),
+        known: *std.AutoHashMapUnmanaged(*const Expression, bool),
+        budget: *usize,
+        cycle_events: *u64,
     ) !bool {
-        // Only track cycle-detection on expressions evaluated with empty parameter
-        // bindings so nested non-cyclic generic key aliases (e.g. `Wrap<Wrap<string>>`)
-        // are not falsely rejected when the alias body is revisited with different bindings.
-        const track_visited = bindings.count() == 0;
-        if (track_visited) {
-            const entry = try visited.getOrPut(gpa, key);
-            if (entry.found_existing) return false;
+        const is_closed = bindings.count() == 0 and active_parameters.count() == 0;
+        if (is_closed) {
+            if (known.get(key)) |cached| return cached;
         }
-        defer if (track_visited) {
+        if (budget.* == 0) {
+            cycle_events.* += 1;
+            return false;
+        }
+        budget.* -= 1;
+
+        // Only track unparameterized/closed expressions in `visited` so nested non-cyclic
+        // generic instantiations with distinct type arguments (e.g. `Wrap<Wrap<string>>`)
+        // are not falsely rejected as cycles; parameterized recursion is bounded by `budget`
+        // and `active_parameters`.
+        var inserted_visited = false;
+        if (is_closed) {
+            const entry = try visited.getOrPut(gpa, key);
+            if (entry.found_existing) {
+                cycle_events.* += 1;
+                return false;
+            }
+            inserted_visited = true;
+        }
+        defer if (inserted_visited) {
             _ = visited.remove(key);
         };
-        return switch (key.*) {
+
+        const cycles_before = cycle_events.*;
+        const result = switch (key.*) {
             .primitive => |primitive| primitive == types.Primitive.any or
                 primitive == types.Primitive.string_t or
                 primitive == types.Primitive.number_t or
@@ -350,15 +374,18 @@ pub const Schema = struct {
                 primitive == types.Primitive.never,
             .string, .number, .unique_symbol => true,
             .union_type => |members| blk: {
-                for (members) |member| if (!try recordKeySupported(member, gpa, visited, active_parameters, bindings)) break :blk false;
+                for (members) |member| if (!try recordKeySupported(member, gpa, visited, active_parameters, bindings, known, budget, cycle_events)) break :blk false;
                 break :blk true;
             },
             .parameter => |parameter| blk: {
                 const parameter_entry = try active_parameters.getOrPut(gpa, parameter);
-                if (parameter_entry.found_existing) break :blk false;
+                if (parameter_entry.found_existing) {
+                    cycle_events.* += 1;
+                    break :blk false;
+                }
                 defer _ = active_parameters.remove(parameter);
                 const value = bindings.get(parameter) orelse parameter.constraint orelse break :blk false;
-                break :blk try recordKeySupported(value, gpa, visited, active_parameters, bindings);
+                break :blk try recordKeySupported(value, gpa, visited, active_parameters, bindings, known, budget, cycle_events);
             },
             .reference => |reference| blk: {
                 if (reference.projection_only or reference.contextual_projection or
@@ -366,6 +393,9 @@ pub const Schema = struct {
                     break :blk false;
                 if (reference.arguments.len > reference.declaration.parameters.len) break :blk false;
                 const body = reference.declaration.body orelse break :blk false;
+                if (reference.declaration.parameters.len == 0) {
+                    break :blk try recordKeySupported(body, gpa, visited, active_parameters, bindings, known, budget, cycle_events);
+                }
                 var nested: std.AutoHashMapUnmanaged(*const Parameter, *const Expression) = .empty;
                 defer nested.deinit(gpa);
                 var binding_iterator = bindings.iterator();
@@ -377,10 +407,14 @@ pub const Schema = struct {
                         parameter.default orelse break :blk false;
                     try nested.put(gpa, parameter, value);
                 }
-                break :blk try recordKeySupported(body, gpa, visited, active_parameters, &nested);
+                break :blk try recordKeySupported(body, gpa, visited, active_parameters, &nested, known, budget, cycle_events);
             },
             else => false,
         };
+        if (is_closed and cycle_events.* == cycles_before) {
+            try known.put(gpa, key, result);
+        }
+        return result;
     }
 
     fn pendingSupported(
