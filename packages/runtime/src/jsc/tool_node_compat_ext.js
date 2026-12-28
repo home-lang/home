@@ -15687,8 +15687,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             const iter = st({ signal });
             if (iter && (typeof iter[Symbol.asyncIterator] === 'function' || typeof iter[Symbol.iterator] === 'function')) {
               converted.push(Readable.from(iter));
+            } else if (iter instanceof stream.Stream || (iter && typeof iter.pipe === 'function')) {
+              converted.push(iter);
+            } else if (iter && typeof iter.then === 'function') {
+              converted.push(Readable.from(iter.then((v) => v === undefined ? [] : [v])));
             } else {
-              converted.push(Readable.from(Promise.resolve(iter).then((v) => v === undefined ? [] : [v])));
+              throw nodeErr('ERR_INVALID_RETURN_VALUE', 'Expected readable stream, iterable, or promise to be returned from function', TypeError);
             }
           } else {
             converted.push(Duplex.from(st));
@@ -15783,14 +15787,40 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       const lastIdx = seq.length - 1;
       const lastStage = lastIdx >= 0 ? seq[lastIdx] : null;
-      if (typeof lastStage === 'function' && lastStage.constructor && (lastStage.constructor.name === 'AsyncGeneratorFunction' || lastStage.constructor.name === 'GeneratorFunction')) {
+      if (typeof lastStage === 'function' && lastStage.constructor && lastStage.constructor.name === 'GeneratorFunction') {
+        throw nodeErr('ERR_INVALID_RETURN_VALUE', 'Expected AsyncIterable to be returned from function', TypeError);
+      }
+      for (let i = 0; i < seq.length; i++) {
+        const st = seq[i];
+        if (typeof st !== 'function') continue;
+        const cname = st.constructor && st.constructor.name;
+        if (cname === 'AsyncFunction' || cname === 'AsyncGeneratorFunction' || cname === 'GeneratorFunction') continue;
+        // Plain sync function: validate return value synchronously (does not destroy sibling streams on throw)
+        const ret = i === 0 ? st({}) : st(seq[i - 1]);
+        const isIter = ret !== null && ret !== undefined && (typeof ret[Symbol.asyncIterator] === 'function' || typeof ret[Symbol.iterator] === 'function');
+        const isPromise = ret !== null && ret !== undefined && typeof ret.then === 'function';
+        const isStrm = ret instanceof stream.Stream || (ret !== null && typeof ret === 'object' && (typeof ret.pipe === 'function' || typeof ret.write === 'function'));
+        if (i === lastIdx) {
+          if (!isPromise && !isIter && !isStrm) {
+            throw nodeErr('ERR_INVALID_RETURN_VALUE', 'Expected AsyncIterable or Promise to be returned from function', TypeError);
+          }
+          seq[i] = isStrm ? ret : () => ret;
+        } else {
+          if (!isIter && !isPromise && !isStrm) {
+            throw nodeErr('ERR_INVALID_RETURN_VALUE', 'Expected readable stream, iterable, or promise to be returned from function', TypeError);
+          }
+          seq[i] = isStrm ? ret : (i === 0 ? Readable.from(isIter ? ret : ret.then((v) => (v === undefined ? [] : [v]))) : Duplex.from(ret));
+        }
+      }
+      if (typeof lastStage === 'function' && lastStage.constructor && lastStage.constructor.name === 'AsyncGeneratorFunction') {
         const lastStream = Duplex.from(lastStage);
         seq[lastIdx] = lastStream;
         const callArgs = Array.isArray(args[0]) ? [seq, ...args.slice(1)] : seq;
         enhancedPipelinePromise(...callArgs).then((res) => cb(null, res), (err) => cb(err));
         return lastStream;
       }
-      enhancedPipelinePromise(...args).then((res) => cb(null, res), (err) => cb(err));
+      const finalArgs = Array.isArray(args[0]) ? [seq, ...args.slice(1)] : seq;
+      enhancedPipelinePromise(...finalArgs).then((res) => cb(null, res), (err) => cb(err));
       return seq[seq.length - 1];
     }
 

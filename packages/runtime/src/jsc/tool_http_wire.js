@@ -574,14 +574,26 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       let err = null;
       let wake = null;
       const notify = () => { if (wake) { const w = wake; wake = null; w(); } };
-      this.on('data', (c) => { q.push(c); notify(); });
-      this.on('end', () => { done = true; notify(); });
-      this.on('error', (e) => { err = e; done = true; notify(); });
-      while (true) {
-        while (q.length > 0) yield q.shift();
-        if (err) throw err;
-        if (done) return;
-        await new Promise(r => { wake = r; });
+      const onData = (c) => { q.push(c); notify(); };
+      const onEnd = () => { done = true; notify(); };
+      const onClose = () => { done = true; notify(); };
+      const onErr = (e) => { err = e; done = true; notify(); };
+      this.on('data', onData);
+      this.once('end', onEnd);
+      this.once('close', onClose);
+      this.once('error', onErr);
+      try {
+        while (true) {
+          while (q.length > 0) yield q.shift();
+          if (err) throw err;
+          if (done) return;
+          await new Promise(r => { wake = r; });
+        }
+      } finally {
+        this.removeListener('data', onData);
+        this.removeListener('end', onEnd);
+        this.removeListener('close', onClose);
+        this.removeListener('error', onErr);
       }
     }
   }
@@ -4049,7 +4061,11 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (err) this.errored = err;
       if (this._res && !this._res.destroyed) {
         this._res._abortSignal();
-        this._res.destroy();
+        if (!this._res.complete && (err || this._res.listenerCount('error') > 0)) {
+          this._res.destroy(makeErr('ECONNRESET', 'aborted'));
+        } else {
+          this._res.destroy();
+        }
       }
       if (!this.aborted && this._agent && this._agentKey && this._agent.requests && this._agent.requests[this._agentKey]) {
         const q = this._agent.requests[this._agentKey];
