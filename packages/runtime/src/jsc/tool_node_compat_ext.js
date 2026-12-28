@@ -16265,6 +16265,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const thenFn = (ret !== null && (typeof ret === 'object' || typeof ret === 'function')) ? ret.then : undefined;
         const isPromise = typeof thenFn === 'function';
         const isStrm = ret instanceof stream.Stream || (ret !== null && typeof ret === 'object' && (typeof ret.pipe === 'function' || typeof ret.write === 'function'));
+        const isWritableStrm = ret !== null && typeof ret === 'object' && typeof ret.write === 'function';
         const wrappedRet = isPromise ? new Promise((resolve, reject) => {
           try { thenFn.call(ret, resolve, reject); } catch (e) { reject(e); }
         }) : ret;
@@ -16272,7 +16273,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (!isPromise && !isIter && !isStrm) {
             throw nodeErr('ERR_INVALID_RETURN_VALUE', 'Expected AsyncIterable or Promise to be returned from function', TypeError);
           }
-          seq[i] = isStrm ? ret : () => wrappedRet;
+          seq[i] = isWritableStrm ? ret : () => wrappedRet;
         } else {
           if (!isIter && !isPromise && !isStrm) {
             throw nodeErr('ERR_INVALID_RETURN_VALUE', 'Expected readable stream, iterable, or promise to be returned from function', TypeError);
