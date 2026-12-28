@@ -1142,7 +1142,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         return this;
       }
 
-      if (host === 'localhost') {
+      if (host === 'localhost' && useAutoSelect) {
         this.connecting = true;
         const resolvedFam = family === 6 ? 6 : 4;
         const resolvedAddr = resolvedFam === 6 ? '::1' : '127.0.0.1';
@@ -1156,7 +1156,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         return this;
       }
 
-      const isHostIpOrLocal = host === '127.0.0.1' || host === '::1' || checkIsIP(host) !== 0;
+      const isHostIpOrLocal = host === 'localhost' || host === '127.0.0.1' || host === '::1' || checkIsIP(host) !== 0;
       if (!isHostIpOrLocal && builtins.dns && typeof builtins.dns.lookup === 'function') {
         this.connecting = true;
         const lookupOpts = { family, hints: opts.hints || 0 };

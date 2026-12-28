@@ -21156,6 +21156,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (done) return;
           done = true;
           try {
+            if (syscall === 'getHostByAddr' && (hostname === '127.0.0.1' || hostname === '::1') && (!globalThis.Bun || !globalThis.Bun.dns || globalThis.Bun.dns.resolve === bunDns.resolve)) {
+              cb(null, ['localhost']);
+              return;
+            }
             const target = (globalThis.Bun && globalThis.Bun.dns && typeof globalThis.Bun.dns.resolve === 'function')
               ? globalThis.Bun.dns.resolve
               : bunDns.resolve;
@@ -29876,6 +29880,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }
         }
         if (typeof cb === 'function') this.once('close', cb);
+        if (!this._headersSentToWire && typeof this._sendHeadersNow === 'function' && !this.destroyed && this.session && !this.session.destroyed && !this.session.closed) {
+          this._sendHeadersNow();
+        }
         this.rstCode = code >>> 0;
         const payload = Buffer.alloc(4);
         payload.writeUInt32BE(this.rstCode, 0);
@@ -30680,6 +30687,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (o.waitForTrailers !== undefined && typeof o.waitForTrailers !== 'boolean') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.waitForTrailers" property must be of type boolean.', TypeError);
         }
+        void o.paddingStrategy;
         if (this.destroyed || this.closed) {
           const deadStream = new ClientHttp2Stream(this, undefined);
           deadStream.closed = true;
@@ -30896,18 +30904,39 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             stream._flushData();
           }
         };
+        stream._sendHeadersNow = sendHeadersNow;
         const maxConc = (this.remoteSettings && typeof this.remoteSettings.maxConcurrentStreams === 'number')
           ? this.remoteSettings.maxConcurrentStreams
           : 0xffffffff;
         const inFlightOut = (this._activeOutStreams || 0) + (this._scheduledOutStreams || 0);
-        if (inFlightOut >= maxConc) {
+        if (this._rawSocket && this._rawSocket.connecting) {
+          if (!this._pendingConnectRequests) {
+            this._pendingConnectRequests = [];
+            const evName = this._rawSocket.encrypted ? 'secureConnect' : 'connect';
+            this._rawSocket.once(evName, () => {
+              const queued = this._pendingConnectRequests ? this._pendingConnectRequests.splice(0) : [];
+              this._pendingConnectRequests = null;
+              if (this.destroyed || this.closed) return;
+              for (let qi = 0; qi < queued.length; qi++) {
+                const entry = queued[qi];
+                if (entry.stream.destroyed || entry.stream.closed || entry.stream._headersSentToWire) continue;
+                const mc = (this.remoteSettings && typeof this.remoteSettings.maxConcurrentStreams === 'number')
+                  ? this.remoteSettings.maxConcurrentStreams
+                  : 0xffffffff;
+                const inf = (this._activeOutStreams || 0) + (this._scheduledOutStreams || 0);
+                if (inf >= mc) {
+                  if (!this._pendingOutRequests) this._pendingOutRequests = [];
+                  this._pendingOutRequests.push(entry.sendHeadersNow);
+                } else {
+                  entry.sendHeadersNow();
+                }
+              }
+            });
+          }
+          this._pendingConnectRequests.push({ stream, sendHeadersNow });
+        } else if (inFlightOut >= maxConc) {
           if (!this._pendingOutRequests) this._pendingOutRequests = [];
           this._pendingOutRequests.push(sendHeadersNow);
-        } else if (this._rawSocket && this._rawSocket.connecting) {
-          stream._slotReserved = true;
-          this._scheduledOutStreams = (this._scheduledOutStreams || 0) + 1;
-          const evName = this._rawSocket.encrypted ? 'secureConnect' : 'connect';
-          this._rawSocket.once(evName, sendHeadersNow);
         } else if (this._processingFrames || this._abortSignal) {
           stream._slotReserved = true;
           this._scheduledOutStreams = (this._scheduledOutStreams || 0) + 1;
@@ -33276,7 +33305,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof v === 'function') return ` Received function ${v.name}`;
         return ` Received an instance of ${(v && v.constructor && v.constructor.name) || 'Object'}`;
       };
-      function Event(type, options) {
+      function Event(type, options = undefined) {
         if (!new.target) {
           throw new TypeError("Class constructor Event cannot be invoked without 'new'");
         }
@@ -38740,7 +38769,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   }
 
   // ---- Wave F102: buffer.transcode(source, fromEnc, toEnc) ----
-  if (builtins.buffer && typeof builtins.buffer.transcode !== 'function') {
+  if (builtins.buffer) {
     const normalizeTranscodeEnc = (enc) => {
       if (typeof enc !== 'string') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "encoding" argument must be of type string.', TypeError);

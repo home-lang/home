@@ -7637,11 +7637,13 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         let error = null;
         let finished = false;
         let pausedForHwm = false;
+        const firstEventParam = Boolean(options && options[Symbol.for('nodejs.kFirstEventParam')]);
         const onEvent = (...args) => {
+          const item = firstEventParam ? args[0] : args;
           if (unconsumedPromises.length > 0) {
-            unconsumedPromises.shift().resolve({ value: args, done: false });
+            unconsumedPromises.shift().resolve({ value: item, done: false });
           } else {
-            unconsumedEvents.push(args);
+            unconsumedEvents.push(item);
             if (!pausedForHwm && unconsumedEvents.length >= highWatermark && typeof emitter.pause === 'function') {
               pausedForHwm = true;
               emitter.pause();
