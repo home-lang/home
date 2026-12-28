@@ -3100,13 +3100,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           try { return String(v); } catch { return '[Object]'; }
         };
         let msg;
-        if (hasMsg) {
+        if (hasMsg && !(options.operator === 'strictEqual' && String(options.message).length > 0 && ('actual' in options || 'expected' in options))) {
           msg = String(options.message);
         } else if (options.operator === 'deepStrictEqual') {
           msg = buildDeepDiff(options.actual, options.expected, 'strictly deep-equal');
         } else if (options.operator === 'deepEqual') {
           msg = buildDeepDiff(options.actual, options.expected, 'loosely deep-equal');
         } else if (options.operator === 'strictEqual') {
+          const customHead = (hasMsg && String(options.message).length > 0) ? String(options.message) : null;
           const actObj = options.actual !== null && (typeof options.actual === 'object' || typeof options.actual === 'function');
           const expObj = options.expected !== null && (typeof options.expected === 'object' || typeof options.expected === 'function');
           if (actObj && expObj) {
@@ -3115,22 +3116,24 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             const out = [];
             for (let i = 0; i < aLines.length; i++) out.push('+ ' + aLines[i]);
             for (let i = 0; i < eLines.length; i++) out.push('- ' + eLines[i]);
-            msg = `Expected "actual" to be reference-equal to "expected":\n+ actual - expected\n\n${out.join('\n')}\n`;
+            const head = customHead || 'Expected "actual" to be reference-equal to "expected":';
+            msg = `${head}\n+ actual - expected\n\n${out.join('\n')}\n`;
           } else {
             const aFmt = formatForDiff(options.actual);
             const eFmt = formatForDiff(options.expected);
             const isShort = !aFmt.includes('\n') && !eFmt.includes('\n') &&
               typeof options.actual !== 'function' && typeof options.expected !== 'function' &&
               (aFmt.length + eFmt.length) < 60;
+            const head = customHead || 'Expected values to be strictly equal:';
             if (isShort) {
-              msg = `Expected values to be strictly equal:\n\n${aFmt} !== ${eFmt}\n`;
+              msg = `${head}\n\n${aFmt} !== ${eFmt}\n`;
             } else {
               const aLines = aFmt.split('\n');
               const eLines = eFmt.split('\n');
               const out = [];
               for (let i = 0; i < aLines.length; i++) out.push('+ ' + aLines[i]);
               for (let i = 0; i < eLines.length; i++) out.push('- ' + eLines[i]);
-              msg = `Expected values to be strictly equal:\n+ actual - expected\n\n${out.join('\n')}\n`;
+              msg = `${head}\n+ actual - expected\n\n${out.join('\n')}\n`;
             }
           }
         } else if (options.operator === 'notStrictEqual') {
@@ -15407,7 +15410,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return;
         }
       }
-      const isOwned = s instanceof stream.Stream && s._h2Closed === undefined && (typeof s._read === 'function' || typeof s._write === 'function' || 'readableEnded' in s || 'writableFinished' in s);
+      const isOwned = s instanceof stream.Stream && s._h2Closed === undefined && !s._isHttpWireStream && (typeof s._read === 'function' || typeof s._write === 'function' || 'readableEnded' in s || 'writableFinished' in s);
       const neitherSide = opts.readable === false && opts.writable === false;
       if (isOwned && !signal && opts.error === undefined && !neitherSide) {
         try {
@@ -15562,6 +15565,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const allOwned = !signal && opts.end === undefined && stages.every((s, idx) =>
         (s instanceof stream.Stream) &&
         s._h2Closed === undefined &&
+        !s._isHttpWireStream &&
         (idx === stages.length - 1 || typeof s.pipe === 'function') &&
         (idx === 0 || typeof s.write === 'function')
       );

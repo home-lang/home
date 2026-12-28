@@ -212,6 +212,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
   class IncomingMessage extends EventEmitter {
     constructor(socket) {
       super();
+      this._isHttpWireStream = true;
       this.socket = socket;
       this.httpVersionMajor = 1;
       this.httpVersionMinor = 1;
@@ -593,6 +594,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
   class OutgoingMessage extends EventEmitter {
     constructor() {
       super();
+      this._isHttpWireStream = true;
       this.socket = null;
       this.connection = null;
       this._hdrMap = new Map(); // lower -> { name, value }
@@ -1706,6 +1708,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       this._idleSockets = new Set();
       this._allSockets = new Set();
       this._unrefed = false;
+      this.httpAllowHalfOpen = false;
       this._rejectNonStandardBodyWrites = Boolean(opts.rejectNonStandardBodyWrites);
       this._IncomingMessage = opts.IncomingMessage || IncomingMessage;
       this._ServerResponse = opts.ServerResponse || ServerResponse;
@@ -1872,6 +1875,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       socket.on('close', onClose);
       socket.on('end', () => {
         if (activeDecoder) activeDecoder.eof();
+        if (!this.httpAllowHalfOpen && !detached && !socket.destroyed && !socket.writableEnded) {
+          socket.end();
+        }
       });
       let emittingClientErrorOnSock = false;
       socket.on('error', (err) => {

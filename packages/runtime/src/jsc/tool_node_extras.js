@@ -627,11 +627,11 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (error === undefined || matchesErrorSpec(e, error)) {
         const detail = e && e.message ? e.message : String(e);
         const fullMsg = message instanceof Error
-          ? message
+          ? `Got unwanted exception: ${message.message}\nActual message: "${detail}"`
           : (typeof message === 'string'
             ? `Got unwanted exception: ${message}\nActual message: "${detail}"`
             : `Got unwanted exception.\nActual message: "${detail}"`);
-        failAssert(e, undefined, 'doesNotThrow', fullMsg, doesNotThrow);
+        failAssert(e, error, 'doesNotThrow', fullMsg, doesNotThrow);
       }
       throw e;
     }
