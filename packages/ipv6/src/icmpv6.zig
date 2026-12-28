@@ -61,7 +61,8 @@ pub const EchoMessage = struct {
     }
 
     pub fn serialize(self: *EchoMessage, allocator: std.mem.Allocator) ![]u8 {
-        const total_len = @sizeOf(Header) + 4 + self.data.len;
+        const total_len = std.math.add(usize, @sizeOf(Header) + 4, self.data.len) catch return error.PayloadTooLarge;
+        if (total_len > std.math.maxInt(u32)) return error.PayloadTooLarge;
         var buffer = try allocator.alloc(u8, total_len);
 
         // Write header (will update checksum later)
@@ -169,52 +170,59 @@ pub const ParameterProblem = struct {
     }
 };
 
-/// Compute ICMPv6 checksum
+/// Compute ICMPv6 checksum (RFC 1071 / RFC 4443) using a 64-bit accumulator
+/// so carries are never dropped on large payloads.
+pub fn computeChecksumChecked(
+    source: ipv6.Address,
+    destination: ipv6.Address,
+    payload: []const u8,
+) !u16 {
+    if (payload.len > std.math.maxInt(u32)) {
+        return error.PayloadTooLarge;
+    }
+
+    var sum: u64 = 0;
+
+    // Add source and destination addresses (16-bit big-endian words)
+    for (0..8) |i| {
+        const src_word = (@as(u64, source.octets[i * 2]) << 8) | @as(u64, source.octets[i * 2 + 1]);
+        const dst_word = (@as(u64, destination.octets[i * 2]) << 8) | @as(u64, destination.octets[i * 2 + 1]);
+        sum += src_word + dst_word;
+    }
+
+    // Add ICMPv6 upper-layer packet length (32-bit) and next header (ICMPv6 = 58)
+    const length: u32 = @intCast(payload.len);
+    sum += @as(u64, length >> 16);
+    sum += @as(u64, length & 0xFFFF);
+    sum += @as(u64, @intFromEnum(ipv6.Protocol.icmpv6));
+
+    // Add payload in 16-bit words
+    var i: usize = 0;
+    while (i + 1 < payload.len) : (i += 2) {
+        const word = (@as(u64, payload[i]) << 8) | @as(u64, payload[i + 1]);
+        sum += word;
+    }
+
+    // Add final odd byte if present
+    if (i < payload.len) {
+        sum += @as(u64, payload[i]) << 8;
+    }
+
+    // Fold 64-bit sum to 16 bits
+    while (sum >> 16 != 0) {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+
+    return ~@as(u16, @intCast(sum));
+}
+
+/// Compute ICMPv6 checksum (returns 0 if payload exceeds RFC 8200 32-bit upper-layer length)
 pub fn computeChecksum(
     source: ipv6.Address,
     destination: ipv6.Address,
     payload: []const u8,
 ) u16 {
-    var sum: u32 = 0;
-
-    // Add source address
-    for (0..8) |i| {
-        const word = (@as(u16, source.octets[i * 2]) << 8) | @as(u16, source.octets[i * 2 + 1]);
-        sum +%= word;
-    }
-
-    // Add destination address
-    for (0..8) |i| {
-        const word = (@as(u16, destination.octets[i * 2]) << 8) | @as(u16, destination.octets[i * 2 + 1]);
-        sum +%= word;
-    }
-
-    // Add ICMPv6 length (upper layer packet length)
-    const length: u32 = @intCast(payload.len);
-    sum +%= @intCast(length >> 16);
-    sum +%= @intCast(length & 0xFFFF);
-
-    // Add next header (ICMPv6 = 58)
-    sum +%= 58;
-
-    // Add payload in 16-bit words
-    var i: usize = 0;
-    while (i + 1 < payload.len) : (i += 2) {
-        const word = (@as(u16, payload[i]) << 8) | @as(u16, payload[i + 1]);
-        sum +%= word;
-    }
-
-    // Add final odd byte if present
-    if (i < payload.len) {
-        sum +%= @as(u16, payload[i]) << 8;
-    }
-
-    // Fold 32-bit sum to 16 bits
-    while (sum >> 16 != 0) {
-        sum = (sum & 0xFFFF) +% (sum >> 16);
-    }
-
-    return ~@as(u16, @intCast(sum));
+    return computeChecksumChecked(source, destination, payload) catch 0;
 }
 
 /// Verify ICMPv6 checksum (zero heap allocation — computes checksum skipping checksum field)
@@ -223,37 +231,37 @@ pub fn verifyChecksum(
     destination: ipv6.Address,
     payload: []const u8,
 ) bool {
-    if (payload.len < 4) return false;
+    if (payload.len < 4 or payload.len > std.math.maxInt(u32)) return false;
 
     const original_checksum = (@as(u16, payload[2]) << 8) | @as(u16, payload[3]);
 
-    var sum: u32 = 0;
+    var sum: u64 = 0;
 
     // Pseudo-header: source & destination addresses
     for (0..8) |idx| {
-        sum +%= (@as(u16, source.octets[idx * 2]) << 8) | @as(u16, source.octets[idx * 2 + 1]);
-        sum +%= (@as(u16, destination.octets[idx * 2]) << 8) | @as(u16, destination.octets[idx * 2 + 1]);
+        sum += (@as(u64, source.octets[idx * 2]) << 8) | @as(u64, source.octets[idx * 2 + 1]);
+        sum += (@as(u64, destination.octets[idx * 2]) << 8) | @as(u64, destination.octets[idx * 2 + 1]);
     }
 
     // Upper-layer packet length (32-bit) & next header (ICMPv6 = 58)
     const length: u32 = @intCast(payload.len);
-    sum +%= length >> 16;
-    sum +%= length & 0xFFFF;
-    sum +%= @intFromEnum(ipv6.Protocol.icmpv6);
+    sum += @as(u64, length >> 16);
+    sum += @as(u64, length & 0xFFFF);
+    sum += @as(u64, @intFromEnum(ipv6.Protocol.icmpv6));
 
     // Payload in 16-bit words, treating bytes [2..4] (checksum field) as zero
     var i: usize = 0;
     while (i + 1 < payload.len) : (i += 2) {
         if (i == 2) continue;
-        const word = (@as(u16, payload[i]) << 8) | @as(u16, payload[i + 1]);
-        sum +%= word;
+        const word = (@as(u64, payload[i]) << 8) | @as(u64, payload[i + 1]);
+        sum += word;
     }
     if (i < payload.len) {
-        sum +%= @as(u16, payload[i]) << 8;
+        sum += @as(u64, payload[i]) << 8;
     }
 
     while (sum >> 16 != 0) {
-        sum = (sum & 0xFFFF) +% (sum >> 16);
+        sum = (sum & 0xFFFF) + (sum >> 16);
     }
 
     const computed = ~@as(u16, @intCast(sum));

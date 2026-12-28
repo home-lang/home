@@ -55,7 +55,7 @@ pub const Route = struct {
 /// Routing table
 pub const RoutingTable = struct {
     routes: std.ArrayList(Route),
-    mutex: std.Io.Mutex,
+    mutex: compat.Mutex,
     allocator: std.mem.Allocator,
 
     pub fn init(allocator: std.mem.Allocator) RoutingTable {
@@ -72,8 +72,8 @@ pub const RoutingTable = struct {
 
     /// Add route to table
     pub fn addRoute(self: *RoutingTable, route: Route) !void {
-        self.mutex.lockUncancelable(compat.io());
-        defer self.mutex.unlock(compat.io());
+        self.mutex.lock();
+        defer self.mutex.unlock();
 
         try self.routes.append(self.allocator, route);
         self.sortRoutes();
@@ -81,8 +81,8 @@ pub const RoutingTable = struct {
 
     /// Remove route
     pub fn removeRoute(self: *RoutingTable, destination: ipv6.Prefix) bool {
-        self.mutex.lockUncancelable(compat.io());
-        defer self.mutex.unlock(compat.io());
+        self.mutex.lock();
+        defer self.mutex.unlock();
 
         for (self.routes.items, 0..) |route, i| {
             if (route.destination.address.eql(destination.address) and
@@ -98,8 +98,8 @@ pub const RoutingTable = struct {
 
     /// Lookup best matching route
     pub fn lookup(self: *RoutingTable, addr: ipv6.Address) ?Route {
-        self.mutex.lockUncancelable(compat.io());
-        defer self.mutex.unlock(compat.io());
+        self.mutex.lock();
+        defer self.mutex.unlock();
 
         // Remove expired routes
         var i: usize = 0;
@@ -146,8 +146,8 @@ pub const RoutingTable = struct {
 
     /// Get route count
     pub fn getRouteCount(self: *RoutingTable) usize {
-        self.mutex.lockUncancelable(compat.io());
-        defer self.mutex.unlock(compat.io());
+        self.mutex.lock();
+        defer self.mutex.unlock();
         return self.routes.items.len;
     }
 
@@ -172,8 +172,8 @@ pub const RoutingType = enum(u8) {
     _,
 };
 
-/// Routing header
-pub const RoutingHeader = packed struct {
+/// Routing header (extern struct so 4-byte array field is valid in Zig)
+pub const RoutingHeader = extern struct {
     next_header: u8,
     hdr_ext_len: u8,
     routing_type: u8,
@@ -241,10 +241,12 @@ pub const PathMTU = struct {
     }
 };
 
-/// Path MTU cache
+/// Bounded Path MTU cache with expired/oldest eviction to prevent Packet Too Big memory DoS
 pub const PathMTUCache = struct {
+    pub const MAX_ENTRIES: usize = 4096;
+
     entries: std.AutoHashMap(ipv6.Address, PathMTU),
-    mutex: std.Io.Mutex,
+    mutex: compat.Mutex,
     timeout: i64, // Seconds
 
     pub fn init(allocator: std.mem.Allocator, timeout: i64) PathMTUCache {
@@ -259,17 +261,40 @@ pub const PathMTUCache = struct {
         self.entries.deinit();
     }
 
-    pub fn update(self: *PathMTUCache, destination: ipv6.Address, mtu: u32) !void {
-        self.mutex.lockUncancelable(compat.io());
-        defer self.mutex.unlock(compat.io());
+    fn evictOneLocked(self: *PathMTUCache) void {
+        var evict_key: ?ipv6.Address = null;
+        var oldest_ts: i64 = std.math.maxInt(i64);
+        var it = self.entries.iterator();
+        while (it.next()) |entry| {
+            // Prefer evicting an already-expired entry immediately
+            if (entry.value_ptr.isExpired(self.timeout)) {
+                evict_key = entry.key_ptr.*;
+                break;
+            }
+            if (entry.value_ptr.timestamp < oldest_ts) {
+                oldest_ts = entry.value_ptr.timestamp;
+                evict_key = entry.key_ptr.*;
+            }
+        }
+        if (evict_key) |k| {
+            _ = self.entries.remove(k);
+        }
+    }
 
+    pub fn update(self: *PathMTUCache, destination: ipv6.Address, mtu: u32) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        if (!self.entries.contains(destination) and self.entries.count() >= MAX_ENTRIES) {
+            self.evictOneLocked();
+        }
         const entry = PathMTU.init(destination, mtu);
         try self.entries.put(destination, entry);
     }
 
     pub fn lookup(self: *PathMTUCache, destination: ipv6.Address) ?u32 {
-        self.mutex.lockUncancelable(compat.io());
-        defer self.mutex.unlock(compat.io());
+        self.mutex.lock();
+        defer self.mutex.unlock();
 
         if (self.entries.get(destination)) |entry| {
             if (!entry.isExpired(self.timeout)) {

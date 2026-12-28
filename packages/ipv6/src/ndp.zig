@@ -277,7 +277,7 @@ pub const NeighborCache = struct {
     pub const MAX_ENTRIES: usize = 4096;
 
     entries: std.AutoHashMap(ipv6.Address, NeighborEntry),
-    mutex: std.Io.Mutex,
+    mutex: compat.Mutex,
     allocator: std.mem.Allocator,
 
     pub fn init(allocator: std.mem.Allocator) NeighborCache {
@@ -308,8 +308,8 @@ pub const NeighborCache = struct {
     }
 
     pub fn add(self: *NeighborCache, address: ipv6.Address, link_layer: [6]u8) !void {
-        self.mutex.lockUncancelable(compat.io());
-        defer self.mutex.unlock(compat.io());
+        self.mutex.lock();
+        defer self.mutex.unlock();
 
         if (!self.entries.contains(address) and self.entries.count() >= MAX_ENTRIES) {
             self.evictOldestLocked();
@@ -319,15 +319,15 @@ pub const NeighborCache = struct {
     }
 
     pub fn lookup(self: *NeighborCache, address: ipv6.Address) ?NeighborEntry {
-        self.mutex.lockUncancelable(compat.io());
-        defer self.mutex.unlock(compat.io());
+        self.mutex.lock();
+        defer self.mutex.unlock();
 
         return self.entries.get(address);
     }
 
     pub fn update(self: *NeighborCache, address: ipv6.Address, link_layer: [6]u8, is_router: bool) !void {
-        self.mutex.lockUncancelable(compat.io());
-        defer self.mutex.unlock(compat.io());
+        self.mutex.lock();
+        defer self.mutex.unlock();
 
         if (self.entries.getPtr(address)) |entry| {
             entry.link_layer = link_layer;
@@ -344,15 +344,15 @@ pub const NeighborCache = struct {
     }
 
     pub fn remove(self: *NeighborCache, address: ipv6.Address) bool {
-        self.mutex.lockUncancelable(compat.io());
-        defer self.mutex.unlock(compat.io());
+        self.mutex.lock();
+        defer self.mutex.unlock();
 
         return self.entries.remove(address);
     }
 
     pub fn getEntryCount(self: *NeighborCache) usize {
-        self.mutex.lockUncancelable(compat.io());
-        defer self.mutex.unlock(compat.io());
+        self.mutex.lock();
+        defer self.mutex.unlock();
         return self.entries.count();
     }
 };

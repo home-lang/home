@@ -37,6 +37,23 @@ pub const Address = struct {
         return segments;
     }
 
+    fn parseHexGroup(part: []const u8) !u16 {
+        if (part.len == 0 or part.len > 4) return error.InvalidAddress;
+        var val: u16 = 0;
+        for (part) |c| {
+            const digit: u16 = if (c >= '0' and c <= '9')
+                c - '0'
+            else if (c >= 'a' and c <= 'f')
+                c - 'a' + 10
+            else if (c >= 'A' and c <= 'F')
+                c - 'A' + 10
+            else
+                return error.InvalidAddress;
+            val = (val << 4) | digit;
+        }
+        return val;
+    }
+
     /// Parse from string (RFC 5952 format)
     pub fn parse(str: []const u8) !Address {
         if (str.len == 0) return error.InvalidAddress;
@@ -54,9 +71,8 @@ pub const Address = struct {
             if (pos > 0) {
                 var before_parts = std.mem.splitScalar(u8, str[0..pos], ':');
                 while (before_parts.next()) |part| {
-                    if (part.len == 0 or part.len > 4) return error.InvalidAddress;
                     if (before_count >= 7) return error.InvalidAddress;
-                    before_segs[before_count] = try std.fmt.parseInt(u16, part, 16);
+                    before_segs[before_count] = try parseHexGroup(part);
                     before_count += 1;
                 }
             }
@@ -66,9 +82,8 @@ pub const Address = struct {
             if (pos + 2 < str.len) {
                 var after_parts = std.mem.splitScalar(u8, str[pos + 2 ..], ':');
                 while (after_parts.next()) |part| {
-                    if (part.len == 0 or part.len > 4) return error.InvalidAddress;
                     if (after_count >= 7) return error.InvalidAddress;
-                    after_segs[after_count] = try std.fmt.parseInt(u16, part, 16);
+                    after_segs[after_count] = try parseHexGroup(part);
                     after_count += 1;
                 }
             }
@@ -92,9 +107,8 @@ pub const Address = struct {
             var idx: usize = 0;
 
             while (parts.next()) |part| {
-                if (part.len == 0 or part.len > 4) return error.InvalidAddress;
                 if (idx >= 16) return error.InvalidAddress;
-                const value = try std.fmt.parseInt(u16, part, 16);
+                const value = try parseHexGroup(part);
                 addr.octets[idx] = @intCast(value >> 8);
                 addr.octets[idx + 1] = @intCast(value & 0xFF);
                 idx += 2;
@@ -194,13 +208,50 @@ pub const Address = struct {
         return (self.octets[0] & 0xfe) == 0xfc;
     }
 
-    /// Check if address is global unicast
+    /// Check if address is documentation range (2001:db8::/32 or 3fff::/20)
+    pub fn isDocumentation(self: Address) bool {
+        if (self.octets[0] == 0x20 and self.octets[1] == 0x01 and
+            self.octets[2] == 0x0d and self.octets[3] == 0xb8)
+        {
+            return true;
+        }
+        if (self.octets[0] == 0x3f and self.octets[1] == 0xff and (self.octets[2] & 0xf0) == 0x00) {
+            return true;
+        }
+        return false;
+    }
+
+    /// Check if address is IPv4-mapped (::ffff:0:0/96)
+    pub fn isIpv4Mapped(self: Address) bool {
+        const prefix = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
+        return std.mem.eql(u8, self.octets[0..12], &prefix);
+    }
+
+    /// Check if address is deprecated site-local (fec0::/10)
+    pub fn isSiteLocal(self: Address) bool {
+        return self.octets[0] == 0xfe and (self.octets[1] & 0xc0) == 0xc0;
+    }
+
+    /// Check if address is strictly globally routable unicast (2000::/3,
+    /// excluding documentation, benchmarking, ORCHID, mapped, site-local, and reserved ranges)
     pub fn isGlobalUnicast(self: Address) bool {
-        return !self.isUnspecified() and
-            !self.isLoopback() and
-            !self.isMulticast() and
-            !self.isLinkLocal() and
-            !self.isUniqueLocal();
+        // Must lie in 2000::/3 (IANA Global Unicast space)
+        if ((self.octets[0] & 0xe0) != 0x20) return false;
+        if (self.isDocumentation()) return false;
+        // Exclude 2001:2::/48 (RFC 5180 benchmarking)
+        if (self.octets[0] == 0x20 and self.octets[1] == 0x01 and
+            self.octets[2] == 0x00 and self.octets[3] == 0x02 and
+            self.octets[4] == 0x00 and self.octets[5] == 0x00)
+        {
+            return false;
+        }
+        // Exclude 2001:10::/28 and 2001:20::/28 (ORCHID / ORCHIDv2)
+        if (self.octets[0] == 0x20 and self.octets[1] == 0x01 and
+            self.octets[2] == 0x00 and ((self.octets[3] & 0xf0) == 0x10 or (self.octets[3] & 0xf0) == 0x20))
+        {
+            return false;
+        }
+        return true;
     }
 
     /// Get multicast scope
@@ -403,8 +454,20 @@ test "IPv6 address properties" {
     const unique_local = try Address.parse("fc00::1");
     try testing.expect(unique_local.isUniqueLocal());
 
-    const global = try Address.parse("2001:db8::1");
+    const global = try Address.parse("2606:2800:220:1:248:1893:25c8:1946");
     try testing.expect(global.isGlobalUnicast());
+
+    const doc = try Address.parse("2001:db8::1");
+    try testing.expect(doc.isDocumentation());
+    try testing.expect(!doc.isGlobalUnicast());
+
+    const mapped = try Address.parse("::ffff:7f00:1");
+    try testing.expect(mapped.isIpv4Mapped());
+    try testing.expect(!mapped.isGlobalUnicast());
+
+    const site_local = try Address.parse("fec0::1");
+    try testing.expect(site_local.isSiteLocal());
+    try testing.expect(!site_local.isGlobalUnicast());
 }
 
 test "IPv6 prefix" {
