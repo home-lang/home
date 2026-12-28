@@ -131,7 +131,7 @@ pub const ValidationContext = struct {
         return .{
             .io = io,
             .config = config,
-            .start_time = std.Io.Clock.real.now(io).toMilliseconds(),
+            .start_time = std.Io.Clock.awake.now(io).toMilliseconds(),
         };
     }
 
@@ -147,13 +147,13 @@ pub const ValidationContext = struct {
     }
 
     pub fn recordToken(self: *ValidationContext) ValidationError!void {
+        if (self.token_count >= self.config.max_tokens) return ValidationError.TooManyTokens;
         self.token_count += 1;
-        if (self.token_count > self.config.max_tokens) return ValidationError.TooManyTokens;
     }
 
     pub fn recordAstNode(self: *ValidationContext) ValidationError!void {
+        if (self.ast_node_count >= self.config.max_ast_nodes) return ValidationError.TooManyAstNodes;
         self.ast_node_count += 1;
-        if (self.ast_node_count > self.config.max_ast_nodes) return ValidationError.TooManyAstNodes;
     }
 
     pub fn enterImport(self: *ValidationContext) ValidationError!void {
@@ -174,13 +174,15 @@ pub const ValidationContext = struct {
             .code_generation => self.config.codegen_timeout_ms,
         };
         if (timeout_ms == 0) return;
-        const elapsed = std.Io.Clock.real.now(self.io).toMilliseconds() - self.start_time;
-        if (elapsed > @as(i64, @intCast(timeout_ms))) return ValidationError.Timeout;
+        const now_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
+        if (now_ms <= self.start_time) return;
+        const elapsed: u64 = @intCast(now_ms - self.start_time);
+        if (elapsed > timeout_ms) return ValidationError.Timeout;
     }
 
     pub fn setPhase(self: *ValidationContext, phase: Phase) void {
         self.phase = phase;
-        self.start_time = std.Io.Clock.real.now(self.io).toMilliseconds();
+        self.start_time = std.Io.Clock.awake.now(self.io).toMilliseconds();
     }
 };
 

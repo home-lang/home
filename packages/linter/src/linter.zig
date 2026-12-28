@@ -151,8 +151,8 @@ pub const Linter = struct {
         };
         defer program.deinit(self.allocator);
 
-        // Run all enabled rules (unreachable code handled in a single AST pass below)
-        try self.checkNoUnusedVariables(program);
+        // Run all enabled rules (reusing the single token slice across all token-based rules)
+        try self.checkNoUnusedVariables(program, tokens.items);
         try self.checkNoConsoleLog(program);
         try self.checkPreferConst(program);
         try self.checkNoVarKeyword(program);
@@ -163,9 +163,9 @@ pub const Linter = struct {
         try self.checkNoMultipleEmptyLines();
         try self.checkEofNewline();
         try self.checkNoMixedSpacesAndTabs();
-        try self.checkQuoteStyle(program);
-        try self.checkSemicolons(program);
-        try self.checkTrailingComma(program);
+        try self.checkQuoteStyle(program, tokens.items);
+        try self.checkSemicolons(program, tokens.items);
+        try self.checkTrailingComma(program, tokens.items);
         try self.checkNoShadowedVariables(program);
         try self.checkExplicitReturnTypes(program);
         try self.checkNoMagicNumbers(program);
@@ -227,7 +227,7 @@ pub const Linter = struct {
 
     // Rule implementations
 
-    fn checkNoUnusedVariables(self: *Linter, program: *ast.Program) !void {
+    fn checkNoUnusedVariables(self: *Linter, program: *ast.Program, tokens: []const @import("lexer").Token) !void {
         const rule_id = "no-unused-vars";
         const config = self.config.getRule(rule_id) orelse return;
         if (!config.enabled) return;
@@ -235,12 +235,8 @@ pub const Linter = struct {
 
         // Token-based scan: catches the common case (let/const binding never
         // referenced again). Full AST scope tracking lives in the type checker.
-        var lex = @import("lexer").Lexer.init(self.allocator, self.source);
-        var tokens = lex.tokenize() catch return;
-        defer tokens.deinit(self.allocator);
-
         var rule = @import("rules/unused_variable.zig").UnusedVariable.init(.{});
-        const errors = rule.check(self.allocator, tokens.items) catch return;
+        const errors = rule.check(self.allocator, tokens) catch return;
         defer {
             for (errors) |*err| err.deinit(self.allocator);
             self.allocator.free(errors);
@@ -265,18 +261,14 @@ pub const Linter = struct {
         }
     }
 
-    fn checkDeadCodeAfterReturn(self: *Linter, program: *ast.Program) !void {
+    fn checkDeadCodeAfterReturn(self: *Linter, program: *ast.Program, tokens: []const @import("lexer").Token) !void {
         const rule_id = "no-unreachable";
         const config = self.config.getRule(rule_id) orelse return;
         if (!config.enabled) return;
         _ = program;
 
-        var lex = @import("lexer").Lexer.init(self.allocator, self.source);
-        var tokens = lex.tokenize() catch return;
-        defer tokens.deinit(self.allocator);
-
         var rule = @import("rules/dead_code_after_return.zig").DeadCodeAfterReturn.init();
-        const errors = rule.check(self.allocator, tokens.items) catch return;
+        const errors = rule.check(self.allocator, tokens) catch return;
         defer {
             for (errors) |*err| err.deinit(self.allocator);
             self.allocator.free(errors);
@@ -507,7 +499,11 @@ pub const Linter = struct {
 
         for (self.source, 0..) |char, i| {
             if (char == '\n') {
-                const line_length = i - line_start;
+                var line_end = i;
+                if (line_end > line_start and self.source[line_end - 1] == '\r') {
+                    line_end -= 1;
+                }
+                const line_length = line_end - line_start;
                 if (line_length == 0) {
                     empty_lines += 1;
                     if (empty_lines > 1) {
@@ -609,18 +605,14 @@ pub const Linter = struct {
         }
     }
 
-    fn checkQuoteStyle(self: *Linter, program: *ast.Program) !void {
+    fn checkQuoteStyle(self: *Linter, program: *ast.Program, tokens: []const @import("lexer").Token) !void {
         const rule_id = "quotes";
         const config = self.config.getRule(rule_id) orelse return;
         if (!config.enabled) return;
         _ = program;
 
-        var lex = @import("lexer").Lexer.init(self.allocator, self.source);
-        var tokens = lex.tokenize() catch return;
-        defer tokens.deinit(self.allocator);
-
         const want_char: u8 = if (self.config.quote_style == .single) '\'' else '"';
-        for (tokens.items) |tok| {
+        for (tokens) |tok| {
             if (tok.type != .String or tok.lexeme.len < 2) continue;
             const quote = tok.lexeme[0];
             if ((quote == '"' or quote == '\'') and quote != want_char) {
@@ -640,18 +632,12 @@ pub const Linter = struct {
         }
     }
 
-    fn checkSemicolons(self: *Linter, program: *ast.Program) !void {
+    fn checkSemicolons(self: *Linter, program: *ast.Program, tokens: []const @import("lexer").Token) !void {
         const rule_id = "semi";
         const config = self.config.getRule(rule_id) orelse return;
         if (!config.enabled) return;
 
         _ = program;
-
-        // Tokenize source to check semicolon usage
-        var lex = @import("lexer").Lexer.init(self.allocator, self.source);
-
-        var tokens = lex.tokenize() catch return;
-        defer tokens.deinit(self.allocator);
 
         // Check for unnecessary/missing semicolons based on style
         const style: @import("rules/semicolon_style.zig").SemicolonStyle.Config.Style =
@@ -661,7 +647,7 @@ pub const Linter = struct {
             .style = style,
         });
 
-        const errors = rule.check(self.allocator, tokens.items) catch return;
+        const errors = rule.check(self.allocator, tokens) catch return;
         defer {
             for (errors) |*err| {
                 err.deinit(self.allocator);
@@ -689,20 +675,16 @@ pub const Linter = struct {
         }
     }
 
-    fn checkTrailingComma(self: *Linter, program: *ast.Program) !void {
+    fn checkTrailingComma(self: *Linter, program: *ast.Program, tokens: []const @import("lexer").Token) !void {
         const rule_id = "comma-dangle";
         const config = self.config.getRule(rule_id) orelse return;
         if (!config.enabled) return;
         _ = program;
 
-        var lex = @import("lexer").Lexer.init(self.allocator, self.source);
-        var tokens = lex.tokenize() catch return;
-        defer tokens.deinit(self.allocator);
-
-        if (tokens.items.len < 2) return;
-        for (0..tokens.items.len - 1) |i| {
-            const cur = tokens.items[i];
-            const next = tokens.items[i + 1];
+        if (tokens.len < 2) return;
+        for (0..tokens.len - 1) |i| {
+            const cur = tokens[i];
+            const next = tokens[i + 1];
             const is_close = next.type == .RightBracket or next.type == .RightBrace or next.type == .RightParen;
             if (!is_close) continue;
             if (!self.config.trailing_comma and cur.type == .Comma) {

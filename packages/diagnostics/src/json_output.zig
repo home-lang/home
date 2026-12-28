@@ -86,10 +86,10 @@ pub const JsonDiagnosticWriter = struct {
             try writer.writeAll(",\n");
             try writer.writeAll("          \"range\": {\n");
             try writer.writeAll("            \"start\": { \"line\": ");
-            try writer.print("{d}", .{diag.location.line});
+            try writer.print("{d}", .{lsp_line});
             try writer.writeAll(", \"character\": 0 },\n");
             try writer.writeAll("            \"end\": { \"line\": ");
-            try writer.print("{d}", .{diag.location.line});
+            try writer.print("{d}", .{lsp_line});
             try writer.writeAll(", \"character\": ");
             try writer.print("{d}", .{source_line.len});
             try writer.writeAll(" }\n");

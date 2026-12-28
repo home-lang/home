@@ -112,24 +112,67 @@ pub const EnhancedReporter = struct {
         try self.source_files.put(path_copy, source_copy);
     }
 
-    /// Report an enhanced diagnostic with location and source context
+    const BufWriter = struct {
+        allocator: std.mem.Allocator,
+        list: *std.ArrayList(u8),
+
+        pub fn writeAll(self: BufWriter, bytes: []const u8) !void {
+            try self.list.appendSlice(self.allocator, bytes);
+        }
+
+        pub fn print(self: BufWriter, comptime fmt: []const u8, args: anytype) !void {
+            var stack_buf: [2048]u8 = undefined;
+            const rendered = std.fmt.bufPrint(&stack_buf, fmt, args) catch |err| switch (err) {
+                error.NoSpaceLeft => {
+                    const heap = try std.fmt.allocPrint(self.allocator, fmt, args);
+                    defer self.allocator.free(heap);
+                    try self.list.appendSlice(self.allocator, heap);
+                    return;
+                },
+            };
+            try self.list.appendSlice(self.allocator, rendered);
+        }
+    };
+
+    /// Report an enhanced diagnostic with location, code, source context, notes, help, and suggestions
     pub fn report(self: *EnhancedReporter, diagnostic: EnhancedDiagnostic, file_path: []const u8) !void {
         var aw: std.Io.Writer.Allocating = .init(self.allocator);
         defer aw.deinit();
         const writer = &aw.writer;
 
         if (self.use_color) {
-            try writer.print("{s}{s}{s}: {s}\n", .{
-                Color.Bold.code(),
-                diagnostic.severity.label(),
-                Color.Reset.code(),
-                diagnostic.message,
-            });
+            if (diagnostic.code) |code| {
+                try writer.print("{s}{s}[{s}]{s}: {s}\n", .{
+                    Color.Bold.code(),
+                    diagnostic.severity.label(),
+                    code,
+                    Color.Reset.code(),
+                    diagnostic.message,
+                });
+            } else {
+                try writer.print("{s}{s}{s}: {s}\n", .{
+                    Color.Bold.code(),
+                    diagnostic.severity.label(),
+                    Color.Reset.code(),
+                    diagnostic.message,
+                });
+            }
         } else {
-            try writer.print("{s}: {s}\n", .{ diagnostic.severity.label(), diagnostic.message });
+            if (diagnostic.code) |code| {
+                try writer.print("{s}[{s}]: {s}\n", .{ diagnostic.severity.label(), code, diagnostic.message });
+            } else {
+                try writer.print("{s}: {s}\n", .{ diagnostic.severity.label(), diagnostic.message });
+            }
         }
         try self.printLocation(writer, file_path, diagnostic.location);
-        try self.printSourceContext(writer, file_path, diagnostic);
+        if (self.show_context) try self.printSourceContext(writer, file_path, diagnostic);
+        for (diagnostic.notes) |note| try self.printNote(writer, note);
+        if (diagnostic.help) |help| try self.printHelp(writer, help);
+        if (self.show_suggestions) {
+            if (diagnostic.suggestion) |suggestion| {
+                try self.printSuggestion(writer, suggestion, file_path);
+            }
+        }
         std.debug.print("{s}", .{aw.written()});
     }
 
@@ -172,18 +215,21 @@ pub const EnhancedReporter = struct {
             const is_primary = line_num == primary_line;
             const line_content = if (line_num <= line_contents.items.len) line_contents.items[line_num - 1] else "";
 
-            // Line number and content
+            // Line number and content (right-aligned to `max_line_width`)
+            const num_width = std.fmt.count("{d}", .{line_num});
+            try writer.writeAll(" ");
+            if (self.use_color) try writer.writeAll(Color.Blue.code());
+            var pad: usize = max_line_width -| num_width;
+            while (pad > 0) : (pad -= 1) try writer.writeAll(" ");
+            try writer.print("{d}", .{line_num});
             if (self.use_color) {
-                try writer.print(" {[0]s}{[1]d:>[2]}{[3]s} {[4]s}|{[5]s} ", .{
-                    Color.Blue.code(),
-                    line_num,
-                    max_line_width,
+                try writer.print("{s} {s}|{s} ", .{
                     Color.Reset.code(),
                     Color.Blue.code(),
                     if (is_primary) Color.Reset.code() else Color.Dim.code(),
                 });
             } else {
-                try writer.print(" {[0]d:>[1]} | ", .{ line_num, max_line_width });
+                try writer.writeAll(" | ");
             }
 
             try writer.print("{s}\n", .{line_content});
@@ -204,9 +250,9 @@ pub const EnhancedReporter = struct {
 
     fn printGutter(self: *EnhancedReporter, writer: anytype, width: usize) !void {
         if (self.use_color) {
-            try writer.print("   {s}", .{Color.Blue.code()});
+            try writer.print("  {s}", .{Color.Blue.code()});
         } else {
-            try writer.writeAll("   ");
+            try writer.writeAll("  ");
         }
 
         var i: usize = 0;
@@ -224,18 +270,19 @@ pub const EnhancedReporter = struct {
     fn printCarets(self: *EnhancedReporter, writer: anytype, diagnostic: EnhancedDiagnostic, line: []const u8, gutter_width: usize) !void {
         const col = diagnostic.location.column;
 
-        // Print spaces before gutter
-        try writer.writeAll("   ");
+        // Print spaces before gutter (aligned with `" " + width + " | "` on source lines)
+        try writer.writeAll("  ");
         var i: usize = 0;
         while (i < gutter_width) : (i += 1) {
             try writer.writeAll(" ");
         }
         try writer.writeAll("| ");
 
-        // Print spaces up to error column
-        i = 1;
-        while (i < col) : (i += 1) {
-            if (i < line.len and line[i - 1] == '\t') {
+        // Print spaces up to error column (col is 1-based)
+        const caret_offset = col -| 1;
+        i = 0;
+        while (i < caret_offset) : (i += 1) {
+            if (i < line.len and line[i] == '\t') {
                 try writer.writeAll("\t");
             } else {
                 try writer.writeAll(" ");

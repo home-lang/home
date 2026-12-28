@@ -425,6 +425,7 @@ pub const SignatureHelpProvider = struct {
         var i: usize = @min(character, line_text.len);
 
         // First, find the matching opening parenthesis
+        var found_open = false;
         while (i > 0) {
             i -= 1;
             const c = line_text[i];
@@ -434,14 +435,15 @@ pub const SignatureHelpProvider = struct {
             } else if (c == '(') {
                 if (paren_depth == 0) {
                     // Found the opening paren for our call
+                    found_open = true;
                     break;
                 }
                 paren_depth -= 1;
             }
         }
 
-        if (i == 0 and line_text[0] != '(') {
-            return null; // No opening paren found
+        if (!found_open) {
+            return null; // No unmatched opening paren found
         }
 
         // Extract function name before the opening paren

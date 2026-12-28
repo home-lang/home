@@ -96,6 +96,18 @@ pub const Formatter = struct {
                     if (i > 0) try self.output.append(self.allocator, '.');
                     try self.output.appendSlice(self.allocator, seg);
                 }
+                if (decl.imports) |imports| {
+                    try self.output.appendSlice(self.allocator, " { ");
+                    for (imports, 0..) |imp, idx| {
+                        if (idx > 0) try self.output.appendSlice(self.allocator, ", ");
+                        try self.output.appendSlice(self.allocator, imp);
+                    }
+                    try self.output.appendSlice(self.allocator, " }");
+                }
+                if (decl.alias) |alias| {
+                    try self.output.appendSlice(self.allocator, " as ");
+                    try self.output.appendSlice(self.allocator, alias);
+                }
                 try self.writeSemicolonIfEnabled();
             },
             .WhileStmt => |while_stmt| {
@@ -118,14 +130,24 @@ pub const Formatter = struct {
                 try self.formatExpression(defer_stmt.body);
                 try self.writeSemicolonIfEnabled();
             },
-            .BreakStmt => {
+            .BreakStmt => |brk| {
                 try self.writeIndent();
                 try self.output.appendSlice(self.allocator, "break");
+                if (brk.label) |label| {
+                    try self.output.append(self.allocator, ' ');
+                    if (!std.mem.startsWith(u8, label, "'")) try self.output.append(self.allocator, '\'');
+                    try self.output.appendSlice(self.allocator, label);
+                }
                 try self.writeSemicolonIfEnabled();
             },
-            .ContinueStmt => {
+            .ContinueStmt => |cont| {
                 try self.writeIndent();
                 try self.output.appendSlice(self.allocator, "continue");
+                if (cont.label) |label| {
+                    try self.output.append(self.allocator, ' ');
+                    if (!std.mem.startsWith(u8, label, "'")) try self.output.append(self.allocator, '\'');
+                    try self.output.appendSlice(self.allocator, label);
+                }
                 try self.writeSemicolonIfEnabled();
             },
             .TypeAliasDecl => |ta| {
@@ -762,6 +784,9 @@ pub const Formatter = struct {
 
     fn formatBlockStmt(self: *Formatter, block: *const ast.BlockStmt) !void {
         try self.writeIndent();
+        if (block.is_unsafe) {
+            try self.output.appendSlice(self.allocator, "unsafe ");
+        }
         try self.output.appendSlice(self.allocator, "{\n");
         self.indent_level += 1;
 
@@ -828,20 +853,39 @@ pub const Formatter = struct {
             .CallExpr => |call| {
                 try self.formatExpression(call.callee);
                 try self.output.append(self.allocator, '(');
-                for (call.args, 0..) |arg, i| {
-                    if (i > 0) {
+                var emitted_any = false;
+                for (call.args) |arg| {
+                    if (emitted_any) {
                         try self.output.appendSlice(self.allocator, ", ");
                     }
                     try self.formatExpression(arg);
+                    emitted_any = true;
+                }
+                for (call.named_args) |na| {
+                    if (emitted_any) {
+                        try self.output.appendSlice(self.allocator, ", ");
+                    }
+                    try self.output.appendSlice(self.allocator, na.name);
+                    try self.output.appendSlice(self.allocator, ": ");
+                    try self.formatExpression(na.value);
+                    emitted_any = true;
                 }
                 try self.output.append(self.allocator, ')');
             },
             .TryExpr => |try_expr| {
                 try self.output.appendSlice(self.allocator, "try ");
                 try self.formatExpression(try_expr.operand);
+                if (try_expr.else_branch) |eb| {
+                    try self.output.appendSlice(self.allocator, " else ");
+                    try self.formatExpression(eb);
+                }
             },
-            .NullLiteral => {
-                try self.output.appendSlice(self.allocator, "null");
+            .NullLiteral => |lit| {
+                if (lit.isUndefined()) {
+                    try self.output.appendSlice(self.allocator, "undefined");
+                } else {
+                    try self.output.appendSlice(self.allocator, "null");
+                }
             },
             .ArrayLiteral => |arr| {
                 try self.output.append(self.allocator, '[');
@@ -875,19 +919,25 @@ pub const Formatter = struct {
                 try self.formatExpression(assign.value);
             },
             .CharLiteral => |ch| {
-                try self.output.append(self.allocator, '\'');
-                for (ch.value) |c| {
-                    switch (c) {
-                        '\'' => try self.output.appendSlice(self.allocator, "\\'"),
-                        '\\' => try self.output.appendSlice(self.allocator, "\\\\"),
-                        '\n' => try self.output.appendSlice(self.allocator, "\\n"),
-                        '\r' => try self.output.appendSlice(self.allocator, "\\r"),
-                        '\t' => try self.output.appendSlice(self.allocator, "\\t"),
-                        0 => try self.output.appendSlice(self.allocator, "\\0"),
-                        else => try self.output.append(self.allocator, c),
+                // Parser stores token.lexeme already wrapped in single quotes; emit verbatim
+                // when already quoted so `'a'` never turns into `'''a'''`.
+                if (ch.value.len >= 2 and ch.value[0] == '\'' and ch.value[ch.value.len - 1] == '\'') {
+                    try self.output.appendSlice(self.allocator, ch.value);
+                } else {
+                    try self.output.append(self.allocator, '\'');
+                    for (ch.value) |c| {
+                        switch (c) {
+                            '\'' => try self.output.appendSlice(self.allocator, "\\'"),
+                            '\\' => try self.output.appendSlice(self.allocator, "\\\\"),
+                            '\n' => try self.output.appendSlice(self.allocator, "\\n"),
+                            '\r' => try self.output.appendSlice(self.allocator, "\\r"),
+                            '\t' => try self.output.appendSlice(self.allocator, "\\t"),
+                            0 => try self.output.appendSlice(self.allocator, "\\0"),
+                            else => try self.output.append(self.allocator, c),
+                        }
                     }
+                    try self.output.append(self.allocator, '\'');
                 }
-                try self.output.append(self.allocator, '\'');
             },
             .InterpolatedString => |istr| {
                 const quote: u8 = switch (self.opts.quote_style) {
