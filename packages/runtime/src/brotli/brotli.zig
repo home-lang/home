@@ -130,30 +130,32 @@ pub const BrotliReaderArrayList = struct {
         home_rt.assert(this.list.items.ptr != this.input.ptr);
 
         while (this.state == State.Uninitialized or this.state == State.Inflating) {
+            const remaining_budget = this.max_output_size -| this.list.items.len;
             var unused_capacity = this.list.unusedCapacitySlice();
 
-            if (unused_capacity.len < 4096) {
-                try this.list.ensureUnusedCapacity(this.list_allocator, 4096);
+            if (unused_capacity.len < 4096 and remaining_budget > unused_capacity.len) {
+                try this.list.ensureUnusedCapacity(this.list_allocator, @min(remaining_budget, 4096));
                 unused_capacity = this.list.unusedCapacitySlice();
             }
 
-            home_rt.assert(unused_capacity.len > 0);
-
-            var next_in = this.input[this.total_in..];
+            const next_in = this.input[this.total_in..];
+            var next_in_ptr: [*]const u8 = next_in.ptr;
+            var next_out_ptr: [*]u8 = unused_capacity.ptr;
 
             var in_remaining = next_in.len;
-            var out_remaining = unused_capacity.len;
+            const initial_out_remaining = @min(unused_capacity.len, remaining_budget);
+            var out_remaining = initial_out_remaining;
 
             // https://github.com/google/brotli/blob/fef82ea10435abb1500b615b1b2c6175d429ec6c/go/cbrotli/reader.go#L15-L27
             const result = this.brotli.decompressStream(
                 &in_remaining,
-                @ptrCast(&next_in),
+                @ptrCast(&next_in_ptr),
                 &out_remaining,
-                @ptrCast(&unused_capacity.ptr),
+                @ptrCast(&next_out_ptr),
                 null,
             );
 
-            const bytes_written = unused_capacity.len -| out_remaining;
+            const bytes_written = initial_out_remaining -| out_remaining;
             const bytes_read = next_in.len -| in_remaining;
 
             this.list.items.len += bytes_written;
@@ -195,7 +197,12 @@ pub const BrotliReaderArrayList = struct {
                     return error.ShortRead;
                 },
                 .needs_more_output => {
-                    try this.list.ensureTotalCapacity(this.list_allocator, this.list.capacity + 4096);
+                    const rem = this.max_output_size -| this.list.items.len;
+                    if (rem == 0) {
+                        this.state = .Error;
+                        return error.BrotliDecompressionError;
+                    }
+                    try this.list.ensureUnusedCapacity(this.list_allocator, @min(rem, 4096));
                     this.state = .Inflating;
                 },
             }
@@ -294,6 +301,7 @@ pub const BrotliCompressionStream = struct {
             pub fn end(self: Self) !usize {
                 const decompressed = try self.compressor.end();
                 try self.input_writer.writeAll(decompressed);
+                return decompressed.len;
             }
 
             pub fn writer(self: Self) Writer {

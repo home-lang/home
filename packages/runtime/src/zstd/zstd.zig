@@ -176,7 +176,10 @@ pub fn decompressAlloc(allocator: std.mem.Allocator, src: []const u8) ![]u8 {
 
     const result = decompress(output, src);
     return switch (result) {
-        .success => |actual_size| output[0..actual_size],
+        .success => |actual_size| if (actual_size == size)
+            output
+        else
+            try allocator.realloc(output, actual_size),
         // `output` is freed by the errdefer above.
         .err => error.DecompressionFailed,
     };
@@ -288,11 +291,12 @@ pub const ZstdReaderArrayList = struct {
 
         if (this.state == .End or this.state == .Error) return;
 
+        var needs_flush = false;
         while (this.state == .Uninitialized or this.state == .Inflating) {
             const next_in = this.input[this.total_in..];
 
-            // If we have no input to process
-            if (next_in.len == 0) {
+            // If we have no input to process and no buffered output to flush
+            if (next_in.len == 0 and !needs_flush) {
                 if (is_done) {
                     // If we're in the middle of inflating and stream is done, it's truncated
                     if (this.state == .Inflating) {
@@ -305,19 +309,21 @@ pub const ZstdReaderArrayList = struct {
                 return;
             }
 
+            const remaining_budget = this.max_output_size -| this.list.items.len;
             var unused = this.list.unusedCapacitySlice();
-            if (unused.len < 4096) {
-                try this.list.ensureUnusedCapacity(this.list_allocator, 4096);
+            if (unused.len < 4096 and remaining_budget > unused.len) {
+                try this.list.ensureUnusedCapacity(this.list_allocator, @min(remaining_budget, 4096));
                 unused = this.list.unusedCapacitySlice();
             }
+            const out_cap = @min(unused.len, remaining_budget);
             var in_buf: c.ZSTD_inBuffer = .{
                 .src = if (next_in.len > 0) next_in.ptr else null,
                 .size = next_in.len,
                 .pos = 0,
             };
             var out_buf: c.ZSTD_outBuffer = .{
-                .dst = if (unused.len > 0) unused.ptr else null,
-                .size = unused.len,
+                .dst = if (out_cap > 0) unused.ptr else null,
+                .size = out_cap,
                 .pos = 0,
             };
 
@@ -339,6 +345,7 @@ pub const ZstdReaderArrayList = struct {
 
             if (rc == 0) {
                 // Frame is complete
+                needs_flush = false;
                 this.state = .Uninitialized; // Reset state since frame is complete
 
                 // Check if there's more input (multiple frames)
@@ -360,18 +367,22 @@ pub const ZstdReaderArrayList = struct {
                 continue;
             }
 
-            // If rc > 0, decompressor needs more data
-            if (rc > 0) {
-                this.state = .Inflating;
+            // If rc > 0, decompressor has buffered output or needs more data
+            this.state = .Inflating;
+
+            if (bytes_written > 0) {
+                // Keep flushing buffered output even if all input bytes were consumed
+                needs_flush = (bytes_read == next_in.len);
+                continue;
+            }
+
+            needs_flush = false;
+            if (out_cap == 0 and this.list.items.len >= this.max_output_size) {
+                this.state = .Error;
+                return error.ZstdDecompressionError;
             }
 
             if (bytes_read == next_in.len) {
-                // We've consumed all available input
-                if (bytes_written > 0) {
-                    // We wrote some output, continue to see if we need more output space
-                    continue;
-                }
-
                 if (is_done) {
                     // Stream is truncated - we're at EOF but need more data
                     this.state = .Error;

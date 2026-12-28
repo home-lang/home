@@ -80,13 +80,18 @@ pub fn release(this: *ThreadSafeStreamBuffer) void {
     this.mutex.unlock();
 }
 
-/// Should only be called from the main thread, before this buffer is
-/// scheduled onto the http thread.
+/// Sets the drain callback under `this.mutex` so it cannot race with `reportDrain`.
 pub fn setDrainCallback(this: *ThreadSafeStreamBuffer, comptime T: type, callback_fn: *const fn (*T) void, context: *T) void {
+    this.mutex.lock();
+    defer this.mutex.unlock();
     this.callback = Callback.init(T, callback_fn, context);
 }
 
+/// Clears the drain callback under `this.mutex` so `reportDrain` cannot observe
+/// a torn callback or invoke a destroyed context concurrently.
 pub fn clearDrainCallback(this: *ThreadSafeStreamBuffer) void {
+    this.mutex.lock();
+    defer this.mutex.unlock();
     this.callback = null;
 }
 

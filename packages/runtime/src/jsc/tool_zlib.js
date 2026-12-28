@@ -1,7 +1,7 @@
 // Real RFC 1950/1951/1952 bytes over the owned native codecs and managed streams.
 globalThis.__home_tool_zlib_factory = function(nativeGzip, Buffer, Transform, scheduleImmediate) {
   'use strict';
-  const maxBytes = 2 * 1024 * 1024;
+  const maxBytes = 64 * 1024 * 1024;
   function fail(code, message, Type) {
     const error = new (Type || Error)(message);
     error.code = code;

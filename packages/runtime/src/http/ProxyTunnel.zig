@@ -149,7 +149,7 @@ fn onHandshake(this: *HTTPClient, handshake_success: bool, ssl_error: uws.us_bun
         const handshake_error = HTTPCertError{
             .error_no = ssl_error.error_no,
             .code = if (ssl_error.code == null) "" else ssl_error.code[0..bun.len(ssl_error.code) :0],
-            .reason = if (ssl_error.code == null) "" else ssl_error.reason[0..bun.len(ssl_error.reason) :0],
+            .reason = if (ssl_error.reason == null) "" else ssl_error.reason[0..bun.len(ssl_error.reason) :0],
         };
         if (handshake_success) {
             log("ProxyTunnel onHandshake success", .{});

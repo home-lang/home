@@ -72,7 +72,16 @@ pub fn decodeAlloc(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
         allocator.free(dest);
         return error.DecodingFailed;
     }
-    return dest[0..result.count];
+    if (result.count == dest.len) return dest;
+    if (allocator.resize(dest, result.count)) {
+        return dest[0..result.count];
+    }
+    const exact = allocator.dupe(u8, dest[0..result.count]) catch |err| {
+        allocator.free(dest);
+        return err;
+    };
+    allocator.free(dest);
+    return exact;
 }
 
 pub fn encode(destination: []u8, source: []const u8) usize {

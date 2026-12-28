@@ -38,6 +38,13 @@ pub const Decompressor = union(enum) {
         }
     }
 
+    fn hasZlibHeader(buffer: []const u8) bool {
+        if (buffer.len < 2) return false;
+        const cmf = buffer[0];
+        const flg = buffer[1];
+        return (cmf & 0x0f) == 8 and (cmf >> 4) <= 7 and ((@as(u16, cmf) << 8) | flg) % 31 == 0;
+    }
+
     pub fn updateBuffers(this: *Decompressor, encoding: Encoding, buffer: []const u8, body_out_str: *MutableString) !void {
         if (!encoding.isCompressed()) {
             return;
@@ -54,9 +61,9 @@ pub const Decompressor = union(enum) {
                         .{
                             // zlib.MAX_WBITS = 15
                             // to (de-)compress deflate format, use wbits = -zlib.MAX_WBITS
-                            // to (de-)compress deflate format with headers we use wbits = 0 (we can detect the first byte using 120)
+                            // to (de-)compress deflate format with headers we use wbits = 0 (validated via RFC 1950 CMF/FLG check)
                             // to (de-)compress gzip format, use wbits = zlib.MAX_WBITS | 16
-                            .windowBits = if (encoding == Encoding.gzip) Zlib.MAX_WBITS | 16 else (if (buffer.len > 1 and buffer[0] == 120) 0 else -Zlib.MAX_WBITS),
+                            .windowBits = if (encoding == Encoding.gzip) Zlib.MAX_WBITS | 16 else (if (hasZlibHeader(buffer)) 0 else -Zlib.MAX_WBITS),
                         },
                     );
                     this.* = .{ .zlib = reader };
@@ -89,20 +96,29 @@ pub const Decompressor = union(enum) {
         switch (this.*) {
             .zlib => |reader| {
                 home_rt.assert(reader.zlib.avail_in == 0);
+                reader.input = buffer;
+                const chunk_in: usize = @min(buffer.len, std.math.maxInt(u32));
+                reader.input_offset = chunk_in;
                 reader.zlib.next_in = buffer.ptr;
-                reader.zlib.avail_in = @as(u32, @truncate(buffer.len));
+                reader.zlib.avail_in = @intCast(chunk_in);
 
                 const initial = body_out_str.list.items.len;
-                body_out_str.list.expandToCapacity();
-                if (body_out_str.list.capacity == initial) {
-                    try body_out_str.list.ensureUnusedCapacity(body_out_str.allocator, 4096);
+                if (initial > std.math.maxInt(Zlib.uLong)) {
+                    return error.ZlibError;
+                }
+                const remaining_budget = reader.max_output_size -| initial;
+                if (remaining_budget > 0) {
+                    if (body_out_str.list.capacity == initial) {
+                        try body_out_str.list.ensureUnusedCapacity(body_out_str.allocator, @min(remaining_budget, 4096));
+                    }
                     body_out_str.list.expandToCapacity();
                 }
                 reader.list = body_out_str.list;
-                reader.zlib.next_out = @ptrCast(&body_out_str.list.items[initial]);
-                reader.zlib.avail_out = @as(u32, @truncate(body_out_str.list.capacity - initial));
+                reader.zlib.next_out = body_out_str.list.items.ptr + initial;
+                const avail_out = @min(body_out_str.list.capacity - initial, remaining_budget, std.math.maxInt(u32));
+                reader.zlib.avail_out = @intCast(avail_out);
                 // we reset the total out so we can track how much we decompressed this time
-                reader.zlib.total_out = @truncate(initial);
+                reader.zlib.total_out = @intCast(initial);
             },
             .brotli => |reader| {
                 reader.input = buffer;

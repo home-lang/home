@@ -166,6 +166,7 @@ pub const ZlibReaderArrayList = struct {
     };
 
     input: []const u8,
+    input_offset: usize = 0,
     list: std.ArrayListUnmanaged(u8),
     list_allocator: std.mem.Allocator,
     list_ptr: *std.ArrayListUnmanaged(u8),
@@ -206,9 +207,14 @@ pub const ZlibReaderArrayList = struct {
     }
 
     pub fn initWithOptionsAndListAllocator(input: []const u8, list: *std.ArrayListUnmanaged(u8), list_allocator: std.mem.Allocator, allocator: std.mem.Allocator, options: Options) ZlibError!*ZlibReader {
+        if (list.items.len > std.math.maxInt(uLong)) {
+            return error.InvalidArgument;
+        }
         var zlib_reader = try allocator.create(ZlibReader);
+        const initial_in: usize = @min(input.len, std.math.maxInt(u32));
         zlib_reader.* = ZlibReader{
             .input = input,
+            .input_offset = initial_in,
             .list = list.*,
             .list_allocator = list_allocator,
             .list_ptr = list,
@@ -218,12 +224,12 @@ pub const ZlibReaderArrayList = struct {
 
         zlib_reader.zlib = zStream_struct{
             .next_in = input.ptr,
-            .avail_in = @truncate(input.len),
-            .total_in = @truncate(input.len),
+            .avail_in = @intCast(initial_in),
+            .total_in = 0,
 
-            .next_out = zlib_reader.list.items.ptr,
-            .avail_out = @truncate(zlib_reader.list.items.len),
-            .total_out = @truncate(zlib_reader.list.items.len),
+            .next_out = zlib_reader.list.items.ptr + zlib_reader.list.items.len,
+            .avail_out = 0,
+            .total_out = @intCast(zlib_reader.list.items.len),
 
             .err_msg = null,
             .alloc_func = ZlibAllocator.alloc,
@@ -238,7 +244,14 @@ pub const ZlibReaderArrayList = struct {
         };
 
         switch (inflateInit2_(&zlib_reader.zlib, options.windowBits, zlibVersion(), @sizeOf(zStream_struct))) {
-            ReturnCode.Ok => return zlib_reader,
+            ReturnCode.Ok => {
+                // inflateInit2_ resets total_out to 0; preserve preexisting list prefix length
+                // and leave avail_out = 0 so readAll allocates and clamps cleanly.
+                zlib_reader.zlib.next_out = zlib_reader.list.items.ptr + zlib_reader.list.items.len;
+                zlib_reader.zlib.avail_out = 0;
+                zlib_reader.zlib.total_out = @intCast(zlib_reader.list.items.len);
+                return zlib_reader;
+            },
             ReturnCode.MemError => {
                 zlib_reader.deinit();
                 return error.OutOfMemory;
@@ -265,15 +278,24 @@ pub const ZlibReaderArrayList = struct {
 
     pub fn readAll(this: *ZlibReader, is_done: bool) ZlibError!void {
         defer {
-            if (this.list.items.len > this.zlib.total_out) {
-                this.list.shrinkRetainingCapacity(this.zlib.total_out);
-            } else if (this.zlib.total_out < this.list.capacity) {
-                this.list.items.len = this.zlib.total_out;
+            const total_out: usize = @intCast(this.zlib.total_out);
+            if (this.list.items.len > total_out) {
+                this.list.shrinkRetainingCapacity(total_out);
+            } else if (total_out <= this.list.capacity) {
+                this.list.items.len = total_out;
             }
             this.list_ptr.* = this.list;
         }
 
         while (this.state == State.Uninitialized or this.state == State.Inflating) {
+            if (this.zlib.avail_in == 0 and this.input_offset < this.input.len) {
+                const remaining_in = this.input.len - this.input_offset;
+                const chunk_in = @min(remaining_in, std.math.maxInt(u32));
+                this.zlib.next_in = this.input.ptr + this.input_offset;
+                this.zlib.avail_in = @intCast(chunk_in);
+                this.input_offset += chunk_in;
+            }
+
             if (this.zlib.avail_out == 0) {
                 const produced: usize = @intCast(this.zlib.total_out);
                 const remaining_budget = this.max_output_size -| produced;
@@ -384,8 +406,8 @@ pub const ZlibCompressorArrayList = struct {
     allocator: std.mem.Allocator,
     state: State = State.Uninitialized,
 
-    pub fn alloc(_: *anyopaque, items: uInt, len: uInt) callconv(.c) *anyopaque {
-        return mimalloc.mi_malloc(items * len) orelse @panic("zlib: mimalloc out of memory");
+    pub fn alloc(_: *anyopaque, items: uInt, len: uInt) callconv(.c) ?*anyopaque {
+        return mimalloc.mi_calloc(items, len);
     }
 
     pub fn free(_: *anyopaque, data: *anyopaque) callconv(.c) void {
@@ -457,7 +479,7 @@ pub const ZlibCompressorArrayList = struct {
                     return error.OutOfMemory;
                 };
                 zlib_reader.list_ptr.* = zlib_reader.list;
-                zlib_reader.zlib.avail_out = @truncate(zlib_reader.list.capacity);
+                zlib_reader.zlib.avail_out = @intCast(@min(zlib_reader.list.capacity, std.math.maxInt(u32)));
                 zlib_reader.zlib.next_out = zlib_reader.list.items.ptr;
 
                 return zlib_reader;
@@ -488,17 +510,19 @@ pub const ZlibCompressorArrayList = struct {
 
     pub fn readAll(this: *ZlibCompressor) ZlibError!void {
         defer {
-            this.list.shrinkRetainingCapacity(this.zlib.total_out);
+            const total_out: usize = @intCast(this.zlib.total_out);
+            this.list.items.len = @min(total_out, this.list.capacity);
             this.list_ptr.* = this.list;
         }
 
         while (this.state == State.Uninitialized or this.state == State.Inflating) {
             if (this.zlib.avail_out == 0) {
-                const initial = this.list.items.len;
+                const produced: usize = @intCast(this.zlib.total_out);
+                this.list.items.len = produced;
                 try this.list.ensureUnusedCapacity(this.list_allocator, 4096);
                 this.list.expandToCapacity();
-                this.zlib.next_out = @ptrCast(&this.list.items[initial]);
-                this.zlib.avail_out = @truncate(this.list.items.len -| initial);
+                this.zlib.next_out = @ptrCast(&this.list.items[produced]);
+                this.zlib.avail_out = @intCast(@min(this.list.items.len - produced, std.math.maxInt(u32)));
             }
 
             if (this.zlib.avail_out == 0) {
@@ -510,7 +534,7 @@ pub const ZlibCompressorArrayList = struct {
 
             switch (rc) {
                 ReturnCode.StreamEnd => {
-                    this.list.items.len = this.zlib.total_out;
+                    this.list.items.len = @intCast(this.zlib.total_out);
                     this.end();
 
                     return;
