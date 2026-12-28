@@ -36817,7 +36817,7 @@ pub const Checker = struct {
             const receiver_t = if (try self.staticClassMemberAccess(member.object, member.name)) |static_access|
                 static_access.receiver_t
             else
-                try self.checkExpression(member.object);
+                self.checkedReceiverType(member.object) orelse try self.checkExpression(member.object);
             if (try self.contextualMemberOverload(call_node, receiver_t, member.name, args)) |signature| return signature;
             if (try self.lookupObjectMember(receiver_t, member.name)) |member_t| {
                 if (try self.singleResolvedUnionCallSignature(member_t)) |signature| return signature;
@@ -146261,8 +146261,17 @@ pub const Checker = struct {
                 self.removePriorDiagnosticForNode(node, TsCodes.property_does_not_exist);
                 break :blk member_t;
             },
-            else => null,
+            else => self.checkedReceiverType(node),
         };
+    }
+
+    /// The type a call's receiver already has. A callback resolves its
+    /// parameters inside its own flow container, where the narrowings that
+    /// `list.map(...)` was checked under no longer apply.
+    fn checkedReceiverType(self: *Checker, node: NodeId) ?TypeId {
+        if (self.narrow_lookup_floor == 0) return null;
+        const t = self.hir.typeOf(node);
+        return if (t == types.Primitive.none or t == types.Primitive.any) null else t;
     }
 
     fn identifierIsDestructuringDeclarationInitializer(self: *Checker, node: NodeId) bool {
@@ -327994,4 +328003,17 @@ test "checker: library constructors without type parameters reject type argument
     try s.checker.checkSourceFile(s.root);
     try T.expectEqual(@as(usize, 4), checkerCountCode(s, TsCodes.expected_n_type_arguments));
     try T.expectEqual(@as(usize, 4), s.checker.diagnostics.items.len);
+}
+
+test "checker: chained array callbacks keep the narrowed receiver" {
+    const s = try newSetup(
+        \\type Json = string | null | Json[] | { [k: string]: Json };
+        \\function w(j: Json): number { if (Array.isArray(j)) return j.map(w).reduce((a, b) => a + b, 0); return 1; }
+        \\function l(j: null | string[], o: { n?: { l: number[] } } | null) { if (o && o.n) o.n.l.map(x => x + 1).filter(x => x > 1); return j ? j.map(x => 1).map(x => x + 1) : []; }
+        \\function m(j: string | string[]) { if (typeof j !== "string") return j.slice(1).map(x => x.length).sort((a, b) => a - b); return j.map(x => x); }
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try expectOnlyDiagnosticOnLine(s, 4);
 }
