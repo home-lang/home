@@ -32633,7 +32633,7 @@ pub const Checker = struct {
             const key_name = (try self.objectBindingElementKeyName(elem, p.name)) orelse continue;
             try omitted.put(self.gpa, key_name, {});
         }
-        return try self.objectRestTypeExcluding(rest_source_t, &omitted);
+        return try self.objectRestTypeWithout(rest_source_t, &omitted);
     }
 
     fn objectRestAssignmentType(self: *Checker, pattern_node: NodeId, source_t: TypeId, rest_index: usize) CheckError!TypeId {
@@ -32648,7 +32648,7 @@ pub const Checker = struct {
             const key_name = (try self.classMemberNameFromPropertyKey(prop.key, prop.is_computed)) orelse continue;
             try omitted.put(self.gpa, key_name, {});
         }
-        return try self.objectRestTypeExcluding(rest_source_t, &omitted);
+        return try self.objectRestTypeWithout(rest_source_t, &omitted);
     }
 
     fn objectRestStructuralSourceType(self: *Checker, source_t: TypeId) CheckError!?TypeId {
@@ -32669,7 +32669,26 @@ pub const Checker = struct {
             }
             return merged_t;
         }
+        if (flags.is_union) {
+            const members = try self.gpa.dupe(TypeId, self.interner.unionMembers(source_t));
+            defer self.gpa.free(members);
+            for (members) |*member| member.* = (try self.objectRestStructuralSourceType(member.*)) orelse return null;
+            return self.interner.internUnion(members) catch return error.OutOfMemory;
+        }
         return if (flags.is_object_type) source_t else null;
+    }
+
+    /// What `...rest` holds: each member of a union without the named keys.
+    fn objectRestTypeWithout(
+        self: *Checker,
+        source_t: TypeId,
+        omitted: *const std.AutoHashMapUnmanaged(hir_mod.StringId, void),
+    ) CheckError!TypeId {
+        if (!self.interner.pool.flagsOf(source_t).is_union) return self.objectRestTypeExcluding(source_t, omitted);
+        const members = try self.gpa.dupe(TypeId, self.interner.unionMembers(source_t));
+        defer self.gpa.free(members);
+        for (members) |*member| member.* = try self.objectRestTypeExcluding(member.*, omitted);
+        return self.interner.internUnion(members) catch return error.OutOfMemory;
     }
 
     fn objectRestTypeExcluding(
@@ -329684,6 +329703,19 @@ test "checker: Headers and FormData can be looped over" {
     const s = try newSetup(
         \\const h = new Headers({ a: "b" }); for (const [k, v] of h) k.trim() + v.trim(); [...h.keys()].map(k => k.length); h.get("a")?.trim(); const f = new FormData(); for (const [k] of f) k.trim();
         \\for (const k of h.keys()) k.nope;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expect(s.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 2);
+}
+
+test "checker: the rest of a union keeps each member" {
+    const s = try newSetup(
+        \\declare const r: { ok: true; v: number } | { ok: false; e: string }; const { ok, ...rest } = r; const a: { v: number } | { e: string } = rest; if ("v" in rest) rest.v.toFixed(); else rest.e.trim();
+        \\rest.v;
     );
     defer destroySetup(s);
     s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
