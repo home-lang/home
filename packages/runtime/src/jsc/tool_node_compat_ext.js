@@ -19166,6 +19166,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       });
       Object.defineProperty(proc, 'config', { value: cfg, writable: false, enumerable: true, configurable: false });
     } catch {}
+    if (proc.env && proc.env.NODE_V8_COVERAGE && proc.features && !proc.features.inspector) {
+      const warnMsg = 'The inspector is disabled, coverage could not be collected';
+      if (typeof proc.emitWarning === 'function') {
+        proc.emitWarning(warnMsg);
+      } else if (proc.stderr && typeof proc.stderr.write === 'function') {
+        proc.stderr.write(`(node:${proc.pid || 0}) Warning: ${warnMsg}\n`);
+      }
+    }
   }
 
   // 23c. node:os constants.priority + getPriority / setPriority
