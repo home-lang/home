@@ -103579,7 +103579,9 @@ pub const Checker = struct {
                         self.interner.pool.flagsOf(declared_type).is_union and
                         self.objectLiteralHasContextualFunctionProperty(v.init) and
                         try self.tryReportContextualFunctionUnionPropertyMismatch(v.init, declared_type);
-                    if (!callable_union_property_diag_emitted and
+                    const union_excess_property_diag_emitted = excess_property_diag_emitted and
+                        self.interner.pool.flagsOf(declared_type).is_union;
+                    if (!callable_union_property_diag_emitted and !union_excess_property_diag_emitted and
                         !direct_shorthand_excess_property_diag_emitted and !callable_excess_covers_missing_fn and
                         (self.hir.kindOf(v.init) == .array_literal or
                             !(try self.tryReportSinglePropertyMissing(diag_node, v.init, init_type, declared_type))))
@@ -103589,8 +103591,7 @@ pub const Checker = struct {
                         // not assignable, anchor the diagnostic at the
                         // value position with full type prose. Mirrors
                         // upstream `nonPrimitiveAsProperty.ts(7,28)`.
-                        if (self.objectLiteralUnionMismatchReportsAtDeclaration(v.init, declared_type) or
-                            !try self.tryReportObjectLiteralPropertyMismatch(v.init, declared_type))
+                        if (!try self.tryReportObjectLiteralPropertyMismatch(v.init, declared_type))
                         {
                             if (!try self.tryReportStringLiteralUnionSuggestionNode(diag_node, v.init, declared_type)) {
                                 const tuple_annotation_mismatch = if (v.type_annotation != hir_mod.none_node_id and self.hir.kindOf(v.init) == .array_literal)
@@ -210447,7 +210448,8 @@ pub const Checker = struct {
                 widen_literal_sources,
             );
         }
-        const resolved_target = try self.diagnosticObjectTypeFromMaybeOptional(init_node, instantiated_target, 0) orelse return false;
+        const resolved_target = (try self.diagnosticObjectTypeFromMaybeOptional(init_node, instantiated_target, 0)) orelse
+            (try self.unionElaborationTarget(init_node, instantiated_target)) orelse return false;
         if (self.typeHasAliasDisplayPrefix(target_t, "RecursivePartial<") or
             self.typeHasAliasDisplayPrefix(resolved_target, "RecursivePartial<"))
         {
@@ -211157,6 +211159,130 @@ pub const Checker = struct {
     /// Peel an optional generic instance down to its one structural object
     /// while ignoring a `ThisType<T>` marker. This is diagnostic-only: normal
     /// assignability still checks the complete intersection.
+    /// The property types an object literal is explained against when its target
+    /// is a union: the type across the whole union when every member declares
+    /// the property, else its type in the best-matching member. Mirrors
+    /// `getBestMatchIndexedAccessTypeOrUndefined`.
+    fn unionElaborationTarget(self: *Checker, literal: NodeId, union_t: TypeId) CheckError!?TypeId {
+        if (union_t >= self.interner.pool.typeCount() or !self.interner.pool.flagsOf(union_t).is_union) return null;
+        var candidates: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer candidates.deinit(self.gpa);
+        var only_objects = true;
+        const constituents = try self.gpa.dupe(TypeId, self.interner.unionMembers(union_t));
+        defer self.gpa.free(constituents);
+        for (constituents) |constituent| {
+            const member = try self.resolveGenericType(constituent);
+            if (self.typeIsNullishOnly(member)) continue;
+            const flags = self.interner.pool.flagsOf(member);
+            if (flags.is_object_type and !flags.is_union and !flags.is_intersection) {
+                if (self.typeIsArrayLikeObject(member)) return null;
+                try candidates.append(self.gpa, member);
+            } else if (member < types.Primitive.first_dynamic or flags.is_literal) {
+                only_objects = false;
+            } else return null;
+        }
+        if (candidates.items.len == 0) return null;
+
+        const best = try self.bestUnionMembersForLiteral(literal, candidates.items);
+        defer self.gpa.free(best);
+        var members: std.ArrayListUnmanaged(types.ObjectMember) = .empty;
+        defer members.deinit(self.gpa);
+        for (hir_mod.objectLiteralProps(self.hir, literal)) |property_node| {
+            if (self.hir.kindOf(property_node) != .object_property) continue;
+            const property = hir_mod.objectPropertyOf(self.hir, property_node);
+            if (property.value == hir_mod.none_node_id) continue;
+            const name = (if (property.is_computed)
+                try self.classMemberNameFromPropertyKey(property.key, true)
+            else
+                self.propertyNameFromKeyNode(property.key)) orelse continue;
+            const across_union = if (only_objects) try self.unionedMember(candidates.items, name) else null;
+            if (across_union orelse try self.unionedMember(best, name)) |member| try members.append(self.gpa, member);
+        }
+        if (members.items.len == 0) return null;
+        return self.interner.internObjectType(members.items) catch return error.OutOfMemory;
+    }
+
+    /// Property `name` across `objects`, or null when one of them lacks it.
+    fn unionedMember(self: *Checker, objects: []const TypeId, name: hir_mod.StringId) CheckError!?types.ObjectMember {
+        if (objects.len == 0) return null;
+        var result: ?types.ObjectMember = null;
+        for (objects) |object| {
+            const member = for (self.interner.objectMembers(object)) |candidate| {
+                if (candidate.name == name) break candidate;
+            } else return null;
+            if (result) |*merged| {
+                if (merged.type != member.type) {
+                    merged.type = self.interner.internUnion(&.{ merged.type, member.type }) catch return error.OutOfMemory;
+                }
+                merged.is_optional = merged.is_optional or member.is_optional;
+                merged.write_type = null;
+            } else result = member;
+        }
+        return result;
+    }
+
+    /// The union members TypeScript explains a literal against: those its
+    /// discriminants select, else the last one sharing the most keys with it.
+    /// The caller owns the returned slice.
+    fn bestUnionMembersForLiteral(self: *Checker, literal: NodeId, candidates: []const TypeId) CheckError![]TypeId {
+        const included = try self.gpa.alloc(bool, candidates.len);
+        defer self.gpa.free(included);
+        @memset(included, true);
+        const shared_keys = try self.gpa.alloc(usize, candidates.len);
+        defer self.gpa.free(shared_keys);
+        @memset(shared_keys, 0);
+        const matches = try self.gpa.alloc(bool, candidates.len);
+        defer self.gpa.free(matches);
+        for (hir_mod.objectLiteralProps(self.hir, literal)) |property_node| {
+            if (self.hir.kindOf(property_node) != .object_property) continue;
+            const property = hir_mod.objectPropertyOf(self.hir, property_node);
+            if (property.value == hir_mod.none_node_id) continue;
+            const name = (if (property.is_computed)
+                try self.classMemberNameFromPropertyKey(property.key, true)
+            else
+                self.propertyNameFromKeyNode(property.key)) orelse continue;
+            var is_discriminant = false;
+            for (candidates, shared_keys) |candidate, *count| {
+                const member_t = self.interner.objectMember(candidate, name) orelse continue;
+                count.* += 1;
+                is_discriminant = is_discriminant or self.isUnitDiscriminantType(member_t);
+            }
+            if (!is_discriminant) continue;
+            const value_t = if (self.hir.kindOf(property.value) == .literal_null)
+                types.Primitive.null_t
+            else
+                (try self.expressionNarrowLiteralType(property.value)) orelse self.hir.typeOf(property.value);
+            if (value_t == types.Primitive.none) continue;
+            var matched = false;
+            for (candidates, included, matches) |candidate, include, *match| {
+                const member_t = self.interner.objectMember(candidate, name) orelse {
+                    match.* = true;
+                    continue;
+                };
+                match.* = try self.checkerAssignableTo(value_t, member_t);
+                matched = matched or (include and match.*);
+            }
+            if (!matched) continue;
+            for (included, matches) |*include, match| include.* = include.* and match;
+        }
+        var best: std.ArrayListUnmanaged(TypeId) = .empty;
+        errdefer best.deinit(self.gpa);
+        for (candidates, included) |candidate, include| {
+            if (include) try best.append(self.gpa, candidate);
+        }
+        if (best.items.len == candidates.len) {
+            best.clearRetainingCapacity();
+            var most: usize = 1;
+            for (candidates, shared_keys) |candidate, count| {
+                if (count < most) continue;
+                most = count;
+                best.clearRetainingCapacity();
+                try best.append(self.gpa, candidate);
+            }
+        }
+        return best.toOwnedSlice(self.gpa);
+    }
+
     fn diagnosticObjectTypeFromMaybeOptional(self: *Checker, literal: NodeId, t: TypeId, depth: u8) CheckError!?TypeId {
         if (depth == 8 or t < types.Primitive.first_dynamic or t >= self.interner.pool.typeCount()) return null;
         const flags = self.interner.pool.flagsOf(t);
@@ -211360,7 +211486,7 @@ pub const Checker = struct {
         self: *Checker,
         init_node: NodeId,
         target_t: TypeId,
-    ) !bool {
+    ) CheckError!bool {
         if (self.hir.kindOf(init_node) != .array_literal) return false;
         const resolved_target = self.arrayTypeFromMaybeOptional(target_t) orelse return false;
         if (self.isTupleShapedTarget(resolved_target)) return false;
@@ -211465,6 +211591,14 @@ pub const Checker = struct {
                     emitted = true;
                     continue;
                 }
+            }
+            if (!elem_target_is_object and self.hir.kindOf(elem_node) == .object_literal and
+                resolved_elem_target_t < self.interner.pool.typeCount() and
+                self.interner.pool.flagsOf(resolved_elem_target_t).is_union and
+                try self.tryReportObjectLiteralPropertyMismatch(elem_node, resolved_elem_target_t))
+            {
+                emitted = true;
+                continue;
             }
             // A nested array literal owns the element diagnostic one level
             // down; when it declines — an all-spread literal reports as a
@@ -327443,4 +327577,30 @@ test "checker: any is assignable to a deferred conditional" {
     s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
     try s.checker.checkSourceFile(s.root);
     try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: a union mismatch is reported on the wrong property" {
+    const s = try newSetup(
+        \\type A = { type: "add"; n: number } | { type: "reset" }; declare function f(a: A): void;
+        \\const a: A = { type: "nope" };
+        \\const b: A | undefined = { type: "add", n: "x" };
+        \\f({ type: "add", n: "x" });
+        \\const c: A[] = [{ type: "add", n: "x" }];
+        \\function g(): A { return { type: "nope" }; }
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    const messages = [_][]const u8{
+        "Type '\"nope\"' is not assignable to type '\"add\" | \"reset\"'.",
+        "Type 'string' is not assignable to type 'number'.",
+        "Type 'string' is not assignable to type 'number'.",
+        "Type 'string' is not assignable to type 'number'.",
+        "Type '\"nope\"' is not assignable to type '\"add\" | \"reset\"'.",
+    };
+    try T.expectEqual(messages.len, s.checker.diagnostics.items.len);
+    for (messages, s.checker.diagnostics.items) |message, diagnostic| {
+        try T.expectEqual(TsCodes.type_not_assignable, diagnostic.code);
+        try T.expectEqualStrings(message, diagnostic.message);
+    }
 }
