@@ -16116,6 +16116,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof d.resume === 'function' && d.readable !== false) d.resume();
         return await enhancedFinishedPromise(d, opts);
       }
+      for (let i = 1; i < stages.length; i++) {
+        const dst = stages[i];
+        if (dst && typeof dst === 'object' && (dst.destroyed || dst.closed)) {
+          const pipeErr = nodeErr('ERR_STREAM_UNABLE_TO_PIPE', 'Cannot pipe to a closed or destroyed stream');
+          for (let j = 0; j < stages.length; j++) {
+            const st = stages[j];
+            if (st && typeof st === 'object' && typeof st.destroy === 'function' && !st.destroyed) {
+              if (typeof st.on === 'function') st.on('error', () => {});
+              try { st.destroy(pipeErr); } catch {}
+            }
+          }
+          throw pipeErr;
+        }
+      }
       const allOwned = !signal && opts.end === undefined && stages.every((s, idx) => {
         if (!s || s._h2Closed !== undefined || s._isHttpWireStream) return false;
         if (globalThis.process && (s === globalThis.process.stdout || s === globalThis.process.stderr || s === globalThis.process.stdin)) return false;
