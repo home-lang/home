@@ -223,9 +223,10 @@ pub fn runLoop(allocator: std.mem.Allocator, ctx: *JSContextRef) void {
         if (extern_fns.JSValueGetTypedArrayType(ctx, resp_v, null) == .kJSTypedArrayTypeNone) continue;
         const obj = extern_fns.JSValueToObject(ctx, resp_v, null) orelse continue;
         const len = extern_fns.JSObjectGetTypedArrayByteLength(ctx, obj, null);
+        const off = extern_fns.JSObjectGetTypedArrayByteOffset(ctx, obj, null);
         const ptr = extern_fns.JSObjectGetTypedArrayBytesPtr(ctx, obj, null);
         if (len > 0 and ptr != null) {
-            writeAll(client, @as([*]const u8, @ptrCast(ptr.?))[0..len]);
+            writeAll(client, @as([*]const u8, @ptrCast(ptr.?))[off .. off + len]);
         }
     }
 }

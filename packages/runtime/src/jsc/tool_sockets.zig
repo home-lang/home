@@ -140,8 +140,28 @@ fn argInt(ctx: *JSContextRef, count: usize, args: [*c]const ?*JSValue, idx: usiz
         return default_val;
     }
     const n = api.JSValueToNumber(ctx, args[idx], null);
-    if (std.math.isNan(n) or std.math.isInf(n)) return default_val;
+    if (!std.math.isFinite(n)) return default_val;
+    const min_f: f64 = @floatFromInt(std.math.minInt(c_int));
+    const max_f: f64 = @floatFromInt(std.math.maxInt(c_int));
+    if (n < min_f) return std.math.minInt(c_int);
+    if (n > max_f) return std.math.maxInt(c_int);
     return @intFromFloat(n);
+}
+
+fn typedArrayViewMut(ctx: *JSContextRef, obj: *JSObject) ?[]u8 {
+    const len = api.JSObjectGetTypedArrayByteLength(ctx, obj, null);
+    if (len == 0) return &.{};
+    const off = api.JSObjectGetTypedArrayByteOffset(ctx, obj, null);
+    const ptr = api.JSObjectGetTypedArrayBytesPtr(ctx, obj, null) orelse return null;
+    return @as([*]u8, @ptrCast(ptr))[off .. off + len];
+}
+
+fn typedArrayViewConst(ctx: *JSContextRef, obj: *JSObject) ?[]const u8 {
+    const len = api.JSObjectGetTypedArrayByteLength(ctx, obj, null);
+    if (len == 0) return &.{};
+    const off = api.JSObjectGetTypedArrayByteOffset(ctx, obj, null);
+    const ptr = api.JSObjectGetTypedArrayBytesPtr(ctx, obj, null) orelse return null;
+    return @as([*]const u8, @ptrCast(ptr))[off .. off + len];
 }
 
 fn argBool(ctx: *JSContextRef, count: usize, args: [*c]const ?*JSValue, idx: usize, default_val: bool) bool {
@@ -598,17 +618,17 @@ fn sockWrite(
         return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(@intFromEnum(c.E.INVAL))));
     }
     const obj = api.JSValueToObject(cx, args[1], null) orelse return api.JSValueMakeNumber(cx, 0);
-    const base_len = api.JSObjectGetTypedArrayByteLength(cx, obj, null);
-    const ptr = api.JSObjectGetTypedArrayBytesPtr(cx, obj, null) orelse return api.JSValueMakeNumber(cx, 0);
+    const view = typedArrayViewConst(cx, obj) orelse return api.JSValueMakeNumber(cx, 0);
+    const base_len = view.len;
+    const default_len_i: c_int = @intCast(@min(base_len, @as(usize, @intCast(std.math.maxInt(c_int)))));
     const off_i = argInt(cx, count, args, 2, 0);
-    const len_i = argInt(cx, count, args, 3, @intCast(base_len));
+    const len_i = argInt(cx, count, args, 3, default_len_i);
     const off: usize = @min(@as(usize, @intCast(@max(0, off_i))), base_len);
     const rem = base_len - off;
     const len: usize = @min(@as(usize, @intCast(@max(0, len_i))), rem);
     if (len == 0) return api.JSValueMakeNumber(cx, 0);
 
-    const bytes: [*]const u8 = @ptrCast(ptr);
-    const n = c.send(fd, bytes + off, len, MSG_NOSIGNAL_FLAG);
+    const n = c.send(fd, view.ptr + off, len, MSG_NOSIGNAL_FLAG);
     if (n >= 0) return api.JSValueMakeNumber(cx, @floatFromInt(n));
     const err = getErrno();
     if (isWouldBlock(err)) return api.JSValueMakeNull(cx);
@@ -806,11 +826,13 @@ fn sockPoll(
 ) callconv(.c) ?*JSValue {
     const cx = ctx orelse return null;
     if (count < 1 or args[0] == null) return api.JSValueMakeNull(cx);
+    if (api.JSValueGetTypedArrayType(cx, args[0], null) != .kJSTypedArrayTypeInt32Array) return api.JSValueMakeNull(cx);
     const fds_obj = api.JSValueToObject(cx, args[0], null) orelse return api.JSValueMakeNull(cx);
     const n_fds = blk: {
         const len = api.JSObjectGetTypedArrayLength(cx, fds_obj, null);
         if (count >= 5 and args[4] != null) {
-            const explicit = argInt(cx, count, args, 4, @intCast(len));
+            const default_len_i: c_int = @intCast(@min(len, @as(usize, @intCast(std.math.maxInt(c_int)))));
+            const explicit = argInt(cx, count, args, 4, default_len_i);
             if (explicit >= 0 and @as(usize, @intCast(explicit)) <= len) break :blk @as(usize, @intCast(explicit));
         }
         break :blk len;
@@ -821,11 +843,12 @@ fn sockPoll(
         }
         return @ptrCast(api.JSObjectMakeTypedArray(cx, .kJSTypedArrayTypeUint8Array, 0, null) orelse return api.JSValueMakeNull(cx));
     }
-    const fds_ptr = api.JSObjectGetTypedArrayBytesPtr(cx, fds_obj, null) orelse return api.JSValueMakeNull(cx);
-    const fds_slice: [*]const i32 = @ptrCast(@alignCast(fds_ptr));
+    const fds_bytes = typedArrayViewConst(cx, fds_obj) orelse return api.JSValueMakeNull(cx);
+    if (fds_bytes.len < n_fds * @sizeOf(i32)) return api.JSValueMakeNull(cx);
+    const fds_slice: [*]const i32 = @ptrCast(@alignCast(fds_bytes.ptr));
 
     const timeout_ms = argInt(cx, count, args, 2, 0);
-    const reused_out: ?*JSObject = if (count >= 4 and args[3] != null and api.JSValueGetTypedArrayType(cx, args[3], null) != .kJSTypedArrayTypeNone) blk: {
+    const reused_out: ?*JSObject = if (count >= 4 and args[3] != null and api.JSValueGetTypedArrayType(cx, args[3], null) == .kJSTypedArrayTypeUint8Array) blk: {
         const out_obj = api.JSValueToObject(cx, args[3], null) orelse break :blk null;
         if (api.JSObjectGetTypedArrayLength(cx, out_obj, null) < n_fds) break :blk null;
         break :blk out_obj;
@@ -844,9 +867,8 @@ fn sockPoll(
         has_cached_revents = false;
         if (matches) {
             const out_ta = reused_out orelse (api.JSObjectMakeTypedArray(cx, .kJSTypedArrayTypeUint8Array, n_fds, null) orelse return api.JSValueMakeNull(cx));
-            if (api.JSObjectGetTypedArrayBytesPtr(cx, out_ta, null)) |dst_ptr| {
-                const dst: [*]u8 = @ptrCast(dst_ptr);
-                @memcpy(dst[0..n_fds], tracked_revents[0..n_fds]);
+            if (typedArrayViewMut(cx, out_ta)) |dst| {
+                if (dst.len >= n_fds) @memcpy(dst[0..n_fds], tracked_revents[0..n_fds]);
             }
             return @ptrCast(out_ta);
         }
@@ -862,32 +884,33 @@ fn sockPoll(
     defer if (heap_pfds) |owned| allocator.free(owned);
     const pfds: []PollFd = heap_pfds orelse local_pfds[0..n_fds];
 
-    const want_out_ptr: ?[*]const u8 = if (count >= 2 and args[1] != null and api.JSValueGetTypedArrayType(cx, args[1], null) != .kJSTypedArrayTypeNone) blk: {
+    const want_out_slice: ?[]const u8 = if (count >= 2 and args[1] != null and api.JSValueGetTypedArrayType(cx, args[1], null) == .kJSTypedArrayTypeUint8Array) blk: {
         const wo_obj = api.JSValueToObject(cx, args[1], null) orelse break :blk null;
-        if (api.JSObjectGetTypedArrayLength(cx, wo_obj, null) < n_fds) break :blk null;
-        const p = api.JSObjectGetTypedArrayBytesPtr(cx, wo_obj, null) orelse break :blk null;
-        break :blk @ptrCast(p);
+        const v = typedArrayViewConst(cx, wo_obj) orelse break :blk null;
+        if (v.len < n_fds) break :blk null;
+        break :blk v;
     } else null;
 
     for (0..n_fds) |i| {
-        const ev: c_short = if (want_out_ptr != null and want_out_ptr.?[i] != 0) (POLLIN | POLLOUT) else POLLIN;
+        const ev: c_short = if (want_out_slice != null and want_out_slice.?[i] != 0) (POLLIN | POLLOUT) else POLLIN;
         pfds[i] = .{ .fd = @intCast(fds_slice[i]), .events = ev, .revents = 0 };
     }
 
     const pr = poll(pfds.ptr, @intCast(n_fds), timeout_ms);
     const out_ta = reused_out orelse (api.JSObjectMakeTypedArray(cx, .kJSTypedArrayTypeUint8Array, n_fds, null) orelse return api.JSValueMakeNull(cx));
-    if (api.JSObjectGetTypedArrayBytesPtr(cx, out_ta, null)) |dst_ptr| {
-        const dst: [*]u8 = @ptrCast(dst_ptr);
-        if (pr <= 0) {
-            @memset(dst[0..n_fds], 0);
-        } else {
-            for (0..n_fds) |i| {
-                var mask: u8 = 0;
-                if ((pfds[i].revents & POLLIN) != 0) mask |= 1;
-                if ((pfds[i].revents & POLLOUT) != 0) mask |= 2;
-                if ((pfds[i].revents & (POLLERR | POLLNVAL)) != 0) mask |= 4;
-                if ((pfds[i].revents & POLLHUP) != 0) mask |= 8;
-                dst[i] = mask;
+    if (typedArrayViewMut(cx, out_ta)) |dst| {
+        if (dst.len >= n_fds) {
+            if (pr <= 0) {
+                @memset(dst[0..n_fds], 0);
+            } else {
+                for (0..n_fds) |i| {
+                    var mask: u8 = 0;
+                    if ((pfds[i].revents & POLLIN) != 0) mask |= 1;
+                    if ((pfds[i].revents & POLLOUT) != 0) mask |= 2;
+                    if ((pfds[i].revents & (POLLERR | POLLNVAL)) != 0) mask |= 4;
+                    if ((pfds[i].revents & POLLHUP) != 0) mask |= 8;
+                    dst[i] = mask;
+                }
             }
         }
     }
@@ -966,31 +989,40 @@ fn syncHostPoll(
         tracked_count = 0;
         return api.JSValueMakeUndefined(cx);
     }
+    if (api.JSValueGetTypedArrayType(cx, args[0], null) != .kJSTypedArrayTypeInt32Array) {
+        tracked_count = 0;
+        return api.JSValueMakeUndefined(cx);
+    }
     const fds_obj = api.JSValueToObject(cx, args[0], null) orelse {
         tracked_count = 0;
         return api.JSValueMakeUndefined(cx);
     };
     const arr_len = api.JSObjectGetTypedArrayLength(cx, fds_obj, null);
-    const explicit = if (count >= 3) argInt(cx, count, args, 2, @intCast(arr_len)) else @as(c_int, @intCast(arr_len));
+    const default_len_i: c_int = @intCast(@min(arr_len, @as(usize, @intCast(std.math.maxInt(c_int)))));
+    const explicit = if (count >= 3) argInt(cx, count, args, 2, default_len_i) else default_len_i;
     const n_fds: usize = @min(@min(arr_len, @as(usize, @intCast(@max(0, explicit)))), MAX_TRACKED_POLL_FDS);
     if (n_fds == 0) {
         tracked_count = 0;
         return api.JSValueMakeUndefined(cx);
     }
-    const fds_ptr = api.JSObjectGetTypedArrayBytesPtr(cx, fds_obj, null) orelse {
+    const fds_bytes = typedArrayViewConst(cx, fds_obj) orelse {
         tracked_count = 0;
         return api.JSValueMakeUndefined(cx);
     };
-    const fds_slice: [*]const i32 = @ptrCast(@alignCast(fds_ptr));
-    const want_out_ptr: ?[*]const u8 = if (count >= 2 and args[1] != null and api.JSValueGetTypedArrayType(cx, args[1], null) != .kJSTypedArrayTypeNone) blk: {
+    if (fds_bytes.len < n_fds * @sizeOf(i32)) {
+        tracked_count = 0;
+        return api.JSValueMakeUndefined(cx);
+    }
+    const fds_slice: [*]const i32 = @ptrCast(@alignCast(fds_bytes.ptr));
+    const want_out_slice: ?[]const u8 = if (count >= 2 and args[1] != null and api.JSValueGetTypedArrayType(cx, args[1], null) == .kJSTypedArrayTypeUint8Array) blk: {
         const wo_obj = api.JSValueToObject(cx, args[1], null) orelse break :blk null;
-        if (api.JSObjectGetTypedArrayLength(cx, wo_obj, null) < n_fds) break :blk null;
-        const p = api.JSObjectGetTypedArrayBytesPtr(cx, wo_obj, null) orelse break :blk null;
-        break :blk @ptrCast(p);
+        const v = typedArrayViewConst(cx, wo_obj) orelse break :blk null;
+        if (v.len < n_fds) break :blk null;
+        break :blk v;
     } else null;
     for (0..n_fds) |i| {
         tracked_fds[i] = @intCast(fds_slice[i]);
-        tracked_want_out[i] = if (want_out_ptr != null and want_out_ptr.?[i] != 0) 1 else 0;
+        tracked_want_out[i] = if (want_out_slice != null and want_out_slice.?[i] != 0) 1 else 0;
     }
     tracked_count = n_fds;
     has_cached_revents = false;
@@ -1084,8 +1116,11 @@ fn udpConnect(
     defer if (host) |h| allocator.free(h);
     const port_i = argInt(cx, count, args, 2, 0);
     const fam = argInt(cx, count, args, 3, 4);
+    if (port_i < 0 or port_i > 65535) {
+        return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(@intFromEnum(c.E.INVAL))));
+    }
 
-    const ep = parseEndpoint(host orelse (if (fam == 6) "::1" else "127.0.0.1"), @intCast(@max(0, port_i)), fam) orelse
+    const ep = parseEndpoint(host orelse (if (fam == 6) "::1" else "127.0.0.1"), @intCast(port_i), fam) orelse
         return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(@intFromEnum(c.E.INVAL))));
     if (connect(fd, &ep.addr.sa, ep.len) != 0) {
         return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(getErrno())));
@@ -1107,11 +1142,15 @@ fn udpSendTo(
     if (fd < 0 or count < 2 or args[1] == null) {
         return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(@intFromEnum(c.E.BADF))));
     }
+    if (api.JSValueGetTypedArrayType(cx, args[1], null) == .kJSTypedArrayTypeNone) {
+        return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(@intFromEnum(c.E.INVAL))));
+    }
     const obj = api.JSValueToObject(cx, args[1], null) orelse return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(@intFromEnum(c.E.INVAL))));
-    const base_len = api.JSObjectGetTypedArrayByteLength(cx, obj, null);
-    const ptr = api.JSObjectGetTypedArrayBytesPtr(cx, obj, null);
+    const view = typedArrayViewConst(cx, obj) orelse return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(@intFromEnum(c.E.INVAL))));
+    const base_len = view.len;
+    const default_len_i: c_int = @intCast(@min(base_len, @as(usize, @intCast(std.math.maxInt(c_int)))));
     const off_i = argInt(cx, count, args, 2, 0);
-    const len_i = argInt(cx, count, args, 3, @intCast(base_len));
+    const len_i = argInt(cx, count, args, 3, default_len_i);
     const off: usize = @min(@as(usize, @intCast(@max(0, off_i))), base_len);
     const len: usize = @min(@as(usize, @intCast(@max(0, len_i))), base_len - off);
 
@@ -1119,9 +1158,12 @@ fn udpSendTo(
     defer if (host) |h| allocator.free(h);
     const port_i = argInt(cx, count, args, 5, 0);
     const fam = argInt(cx, count, args, 6, 4);
+    if (port_i < 0 or port_i > 65535) {
+        return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(@intFromEnum(c.E.INVAL))));
+    }
 
     var dummy: u8 = 0;
-    const data_ptr: *const anyopaque = if (len > 0 and ptr != null) @ptrCast(@as([*]const u8, @ptrCast(ptr.?)) + off) else @ptrCast(&dummy);
+    const data_ptr: *const anyopaque = if (len > 0) @ptrCast(view.ptr + off) else @ptrCast(&dummy);
 
     const n: isize = if (port_i > 0) blk: {
         const ep = parseEndpoint(host orelse (if (fam == 6) "::1" else "127.0.0.1"), @intCast(port_i), fam) orelse
@@ -1231,7 +1273,7 @@ fn unixSocketPair(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, _: usize, _
 fn dupFd(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
     const cx = ctx orelse return null;
     if (argc < 1) return api.JSValueMakeNumber(cx, -1);
-    const old_fd: c_int = @intFromFloat(api.JSValueToNumber(cx, argv[0], null));
+    const old_fd = argInt(cx, argc, argv, 0, -1);
     if (old_fd < 0) return api.JSValueMakeNumber(cx, -1);
     const new_fd = dup(old_fd);
     if (new_fd < 0) return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(getErrno())));
@@ -1242,8 +1284,8 @@ fn dupFd(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [
 fn sendFd(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, exception: api.ExceptionRef) callconv(.c) ?*JSValue {
     const cx = ctx orelse return null;
     if (argc < 3) return makeErrObj(cx, @intFromEnum(c.E.INVAL));
-    const ipc_fd: c_int = @intFromFloat(api.JSValueToNumber(cx, argv[0], null));
-    const handle_fd: c_int = @intFromFloat(api.JSValueToNumber(cx, argv[2], null));
+    const ipc_fd = argInt(cx, argc, argv, 0, -1);
+    const handle_fd = argInt(cx, argc, argv, 2, -1);
     if (ipc_fd < 0 or handle_fd < 0) return makeErrObj(cx, @intFromEnum(c.E.BADF));
     // Verify handle_fd is a valid open descriptor before sending
     if (c.fcntl(handle_fd, c.F.GETFD) < 0) return makeErrObj(cx, @intFromEnum(c.E.BADF));
@@ -1292,12 +1334,10 @@ fn sendFd(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: 
 fn recvFd(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, exception: api.ExceptionRef) callconv(.c) ?*JSValue {
     const cx = ctx orelse return null;
     if (argc < 1) return makeErrObj(cx, @intFromEnum(c.E.INVAL));
-    const ipc_fd: c_int = @intFromFloat(api.JSValueToNumber(cx, argv[0], null));
+    const ipc_fd = argInt(cx, argc, argv, 0, -1);
     if (ipc_fd < 0) return makeErrObj(cx, @intFromEnum(c.E.BADF));
-    const max_len: usize = if (argc >= 2 and api.JSValueIsNumber(cx, argv[1]))
-        @min(@as(usize, 262144), @max(@as(usize, 1), @as(usize, @intFromFloat(api.JSValueToNumber(cx, argv[1], null)))))
-    else
-        4096;
+    const max_len_i = argInt(cx, argc, argv, 1, 4096);
+    const max_len: usize = @intCast(@min(@max(max_len_i, 1), 262144));
 
     const allocator = std.heap.smp_allocator;
     const data_buf = allocator.alloc(u8, max_len) catch return makeErrObj(cx, @intFromEnum(c.E.NOMEM));
@@ -1364,10 +1404,19 @@ fn setFn(ctx: *JSContextRef, obj: *JSObject, name: [:0]const u8, cb: api.JSObjec
     api.JSObjectSetProperty(ctx, obj, js_name, @ptrCast(fn_obj), 0, null);
 }
 
+fn errnoNameFn(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, count: usize, args: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    const err_i = argInt(cx, count, args, 0, 0);
+    const abs_err: c_int = if (err_i < 0) (0 -| err_i) else err_i;
+    if (abs_err == @intFromEnum(c.E.INPROGRESS)) return makeJsString(cx, "EINPROGRESS");
+    return makeJsString(cx, errnoCodeName(abs_err));
+}
+
 pub fn install(ctx: *JSContextRef, global: *opaques.JSGlobalObject) void {
     const host_obj = api.JSObjectMake(ctx, null, null) orelse return;
     api.JSValueProtect(ctx, @ptrCast(host_obj));
     defer api.JSValueUnprotect(ctx, @ptrCast(host_obj));
+    setFn(ctx, host_obj, "errnoName", errnoNameFn);
     setFn(ctx, host_obj, "tcpListen", tcpListen);
     setFn(ctx, host_obj, "ipcListen", ipcListen);
     setFn(ctx, host_obj, "tcpAccept", tcpAccept);

@@ -40,8 +40,9 @@ fn typedArrayBytes(ctx: *JSContextRef, value: *JSValue) ?[]const u8 {
     const obj = extern_fns.JSValueToObject(ctx, value, null) orelse return null;
     const len = extern_fns.JSObjectGetTypedArrayByteLength(ctx, obj, null);
     if (len == 0) return "";
+    const off = extern_fns.JSObjectGetTypedArrayByteOffset(ctx, obj, null);
     const ptr = extern_fns.JSObjectGetTypedArrayBytesPtr(ctx, obj, null) orelse return "";
-    return @as([*]const u8, @ptrCast(ptr))[0..len];
+    return @as([*]const u8, @ptrCast(ptr))[off .. off + len];
 }
 
 fn makeJsString(ctx: *JSContextRef, s: []const u8) ?*JSValue {

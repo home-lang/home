@@ -59,7 +59,9 @@ fn bufFromStr(
     if (count < 2 or !api.JSValueIsString(c, args[0]) or !api.JSValueIsNumber(c, args[1])) {
         return api.JSValueMakeNull(c);
     }
-    const enc: i32 = @intFromFloat(api.JSValueToNumber(c, args[1], exception));
+    const enc_f = api.JSValueToNumber(c, args[1], exception);
+    if (!std.math.isFinite(enc_f) or enc_f < 0 or enc_f > 6) return api.JSValueMakeNull(c);
+    const enc: i32 = @intFromFloat(enc_f);
     const js_str = api.JSValueToStringCopy(c, args[0], exception) orelse return null;
     defer api.JSStringRelease(js_str);
 
@@ -94,11 +96,11 @@ fn bufFromStr(
             var out_i: usize = 0;
             var i: usize = 0;
             while (i + 1 < len) : (i += 2) {
-                const c0: u8 = @truncate(chars[i]);
-                const c1: u8 = @truncate(chars[i + 1]);
-                if (c0 >= 128 or c1 >= 128) break;
-                const h = HEX_LUT[c0];
-                const l = HEX_LUT[c1];
+                const raw0 = chars[i];
+                const raw1 = chars[i + 1];
+                if (raw0 >= 128 or raw1 >= 128) break;
+                const h = HEX_LUT[@as(u8, @truncate(raw0))];
+                const l = HEX_LUT[@as(u8, @truncate(raw1))];
                 if (h < 0 or l < 0) break;
                 buf[out_i] = (@as(u8, @intCast(h)) << 4) | @as(u8, @intCast(l));
                 out_i += 1;
@@ -113,10 +115,9 @@ fn bufFromStr(
             var pending: u32 = 0;
             var bits: u5 = 0;
             for (chars) |raw_ch| {
-                const ch: u8 = @truncate(raw_ch);
-                if (ch == '=') break;
-                if (ch >= 128) continue;
-                const v = B64_LUT[ch];
+                if (raw_ch == '=') break;
+                if (raw_ch >= 128) continue;
+                const v = B64_LUT[@as(u8, @truncate(raw_ch))];
                 if (v < 0) continue;
                 pending = (pending << 6) | @as(u32, @intCast(v));
                 bits += 6;
@@ -209,10 +210,19 @@ fn bufToStr(
     const total_len = api.JSObjectGetTypedArrayByteLength(c, obj, exception);
     const start_f = api.JSValueToNumber(c, args[1], exception);
     const end_f = api.JSValueToNumber(c, args[2], exception);
-    const enc: i32 = @intFromFloat(api.JSValueToNumber(c, args[3], exception));
+    const enc_f = api.JSValueToNumber(c, args[3], exception);
+    if (!std.math.isFinite(enc_f) or enc_f < 0 or enc_f > 6) return api.JSValueMakeNull(c);
+    const enc: i32 = @intFromFloat(enc_f);
 
-    const start: usize = if (std.math.isFinite(start_f) and start_f > 0) @min(total_len, @as(usize, @intFromFloat(start_f))) else 0;
-    const end: usize = if (std.math.isFinite(end_f) and end_f > 0) @min(total_len, @as(usize, @intFromFloat(end_f))) else 0;
+    const total_len_f: f64 = @floatFromInt(total_len);
+    const start: usize = if (std.math.isFinite(start_f) and start_f > 0)
+        (if (start_f >= total_len_f) total_len else @as(usize, @intFromFloat(start_f)))
+    else
+        0;
+    const end: usize = if (std.math.isFinite(end_f) and end_f > 0)
+        (if (end_f >= total_len_f) total_len else @as(usize, @intFromFloat(end_f)))
+    else
+        0;
     if (end <= start) {
         const empty = api.JSStringCreateWithUTF8CString("") orelse return api.JSValueMakeNull(c);
         defer api.JSStringRelease(empty);
