@@ -96146,6 +96146,47 @@ pub const Checker = struct {
         return array_t;
     }
 
+    /// `{ [K in keyof T]: X }` with `T` bound to a union maps each constituent,
+    /// and with `T` bound to an array gives an array of the mapped element.
+    /// Null for any other mapped type. Mirrors tsgo's `instantiateMappedType`
+    /// and `instantiateMappedArrayType`.
+    fn evalHomomorphicMappedConstituents(
+        self: *Checker,
+        node: NodeId,
+        m: hir_mod.MappedTypePayload,
+        key_param: hir_mod.StringId,
+    ) CheckError!?TypeId {
+        if (self.hir.kindOf(m.constraint) != .keyof_type) return null;
+        const operand = hir_mod.keyofTypeOf(self.hir, m.constraint).operand;
+        if (operand == hir_mod.none_node_id or self.hir.kindOf(operand) != .type_ref) return null;
+        const ref = hir_mod.typeRefOf(self.hir, operand);
+        if (ref.args_len != 0 or ref.qualifier_len != 0) return null;
+        const source_t = self.lookupNarrow(ref.name) orelse return null;
+        if (source_t >= self.interner.pool.typeCount()) return null;
+        if (self.interner.pool.flagsOf(source_t).is_union) {
+            const members = try self.gpa.dupe(TypeId, self.interner.unionMembers(source_t));
+            defer self.gpa.free(members);
+            for (members) |*member| {
+                try self.pushNarrowScope();
+                defer self.popNarrowScope();
+                try self.recordNarrow(ref.name, member.*);
+                member.* = try self.evalMappedType(node);
+            }
+            return self.interner.internUnion(members) catch return error.OutOfMemory;
+        }
+        if (m.remap != hir_mod.none_node_id or !self.array_origin_types.contains(source_t) or
+            self.isActualTupleType(source_t)) return null;
+        if (self.interner.objectNumberIndex(source_t) == types.Primitive.none) return null;
+        var element_t = try self.lowerMappedIndexValue(node, m, key_param, types.Primitive.number_t, "number");
+        if (m.optional == 2) element_t = self.subtractType(element_t, types.Primitive.undefined_t) catch return error.OutOfMemory;
+        const readonly = switch (m.readonly) {
+            1 => true,
+            2 => false,
+            else => self.readonly_index_types.contains(source_t),
+        };
+        return if (readonly) try self.internReadonlyArrayType(element_t) else try self.internMutableArrayType(element_t);
+    }
+
     fn evalMappedType(self: *Checker, node: NodeId) CheckError!TypeId {
         const m = hir_mod.mappedTypeOf(self.hir, node);
         if (m.constraint == hir_mod.none_node_id or m.value == hir_mod.none_node_id) {
@@ -96188,6 +96229,7 @@ pub const Checker = struct {
             try self.mapped_type_params.put(self.gpa, m.type_param, fresh);
             break :blk fresh;
         };
+        if (try self.evalHomomorphicMappedConstituents(node, m, tp.name)) |mapped_t| return mapped_t;
         try self.pushNarrowScope();
         defer self.popNarrowScope();
         try self.recordNarrow(tp.name, tp_id);
@@ -221569,6 +221611,16 @@ pub const Checker = struct {
         // name on it would label every other use of that literal (#1002).
         const result_flags = self.interner.pool.flagsOf(t);
         if (result_flags.is_literal and !result_flags.is_union and !result_flags.is_intersection) return;
+        // `type L<T> = T[]` names its array, but an array computed by a mapped
+        // or conditional alias is a plain reference to `Array<T>`.
+        if (result_flags.is_object_type and self.array_origin_types.contains(t) and !self.isActualTupleType(t)) {
+            if (self.generic_aliases.get(alias_name)) |info| if (info.body_node != hir_mod.none_node_id) {
+                switch (self.hir.kindOf(info.body_node)) {
+                    .mapped_type, .conditional_type => return,
+                    else => {},
+                }
+            };
+        }
         // Skip display-name registration for deeply-nested intermediate
         // instantiations. Only the outermost result of a recursive
         // alias expansion is ever surfaced in diagnostic prose; the
@@ -326290,4 +326342,19 @@ test "checker: an index variable narrows an element only while never reassigned"
     s.checker.setStrictFlags(.{ .strict_null_checks = true });
     try s.checker.checkSourceFile(s.root);
     try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: a mapped type over an array maps its elements" {
+    const s = try newSetup(
+        \\type DP<T> = { [K in keyof T]?: DP<T[K]> }; type W<T> = { [K in keyof T]: { v: T[K] } };
+        \\declare const a: DP<{ a: { b: number; c: string[] } }>; a.a?.b?.toFixed(); a.a?.c?.map(x => x?.length);
+        \\declare const o: DP<{ a?: { b: string[] } }>; const items: (string | undefined)[] | undefined = o.a?.b;
+        \\declare const w: W<string[]>; w[0].v.length; w.map(x => x.v.length);
+        \\const wrong: 1 = w;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try expectOnlyDiagnosticOnLine(s, 5);
+    try T.expectEqualStrings("Type '{ v: string; }[]' is not assignable to type '1'.", s.checker.diagnostics.items[0].message);
 }
