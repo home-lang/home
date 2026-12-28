@@ -97756,14 +97756,19 @@ pub const Checker = struct {
             return true;
         };
         const suffix_len = elems.len - ri - 1;
-        if (values.len < ri + suffix_len) return false;
+        var required_prefix = ri;
+        while (required_prefix > 0 and
+            (self.hir.kindOf(elems[required_prefix - 1]) == .optional_type or
+                self.tupleElementHasOptionalMarker(elems[required_prefix - 1]))) required_prefix -= 1;
+        if (values.len < required_prefix + suffix_len) return false;
+        const prefix_len = @min(ri, values.len - suffix_len);
         var i: usize = 0;
-        while (i < ri) : (i += 1) {
+        while (i < prefix_len) : (i += 1) {
             if (values[i] == hir_mod.none_node_id) continue;
             if (!try self.expressionAssignableToTypeNode(values[i], elems[i])) return false;
         }
         const rest_type_node = self.tupleRestElementTypeNode(elems[ri]);
-        var mid = ri;
+        var mid = prefix_len;
         const mid_end = values.len - suffix_len;
         while (mid < mid_end) : (mid += 1) {
             if (values[mid] == hir_mod.none_node_id) continue;
@@ -153953,6 +153958,10 @@ pub const Checker = struct {
                 subs,
             );
         }
+        // Once the bare rest parameter holds the callback's parameter list, a
+        // single annotation is not another candidate for the whole list.
+        const rest_list_inferred = self.signatureHasBareGenericRestParam(param_sig) and
+            subs.contains(target_params[target_params.len - 1]);
         if (has_annotated_rest_before_fixed_target) {
             for (target_params) |target_param| {
                 const type_param = self.firstFreeTypeParameter(target_param) orelse continue;
@@ -153991,7 +154000,7 @@ pub const Checker = struct {
                         try self.inferFromPair(target_params[i], rest_source_t, subs);
                     }
                 }
-                if (target_has_rest) {
+                if (target_has_rest and !rest_list_inferred) {
                     const rest_target_t = target_params[target_params.len - 1];
                     const rest_elem_t = self.interner.objectNumberIndex(rest_target_t);
                     try self.inferFromPair(if (rest_elem_t != types.Primitive.none) rest_elem_t else rest_target_t, rest_source_t, subs);
@@ -154002,7 +154011,7 @@ pub const Checker = struct {
             if (target_has_rest and has_unannotated_rest_param and !pp.flags.is_rest) continue;
             if (value_index < fixed_target_count) {
                 try self.inferFromPair(target_params[value_index], source_t, subs);
-            } else if (target_has_rest) {
+            } else if (target_has_rest and !rest_list_inferred) {
                 const rest_target_t = target_params[target_params.len - 1];
                 const rest_elem_t = self.interner.objectNumberIndex(rest_target_t);
                 try self.inferFromPair(if (rest_elem_t != types.Primitive.none) rest_elem_t else rest_target_t, source_t, subs);
@@ -192568,19 +192577,27 @@ pub const Checker = struct {
             // (`...args: number[]`, where the number index gives a real
             // element type) keep their per-arg checks.
             if (too_few and self.fixedTupleLength(rest_arr_t) != null) return;
-            const target_t = if (elem_t == types.Primitive.none) rest_arr_t else elem_t;
-            if (target_t >= self.interner.pool.typeCount()) return;
+            const rest_target_t = if (elem_t == types.Primitive.none) rest_arr_t else elem_t;
+            if (rest_target_t >= self.interner.pool.typeCount()) return;
             // tsc emits at most one TS2345 for a rest slot ÃÂ¢ÃÂÃÂ once the
             // first trailing argument mismatches the rest element type,
             // subsequent mismatches on the same call/new expression are
             // suppressed. This also covers tagged-template substitutions,
             // which are desugared as rest arguments here.
-            if (self.interner.pool.flagsOf(target_t).is_type_parameter) {
-                try self.reportGenericRestSatisfiesMismatch(args, arg_types, fixed_count, target_t);
+            if (self.interner.pool.flagsOf(rest_target_t).is_type_parameter) {
+                try self.reportGenericRestSatisfiesMismatch(args, arg_types, fixed_count, rest_target_t);
             } else {
                 var j: usize = fixed_count;
                 var emitted_rest_mismatch = false;
+                // `...a: [number, string?]` checks each argument against the
+                // element at its position.
+                const array_element_t = rest_target_t;
+                const positional = self.isActualTupleType(rest_arr_t) and for (args) |arg| {
+                    if (self.hir.kindOf(arg) == .spread) break false;
+                } else true;
                 while (j < args.len) : (j += 1) {
+                    const position_t = if (positional) self.tupleElementType(rest_arr_t, j - fixed_count) else types.Primitive.none;
+                    const target_t = if (position_t != types.Primitive.none) position_t else array_element_t;
                     var arg_t = arg_types[j];
                     if (self.hir.kindOf(args[j]) == .spread) {
                         const spread_elem_t = self.interner.objectNumberIndex(arg_t);
@@ -325687,6 +325704,31 @@ fn expectOnlyDiagnosticOnLine(s: *TestSetup, line: usize) !void {
     const start = s.checker.hir.spanOf(s.checker.diagnostics.items[0].node).start;
     const before = (s.checker.source orelse return error.TestUnexpectedResult)[0..start];
     try T.expectEqual(line, 1 + std.mem.count(u8, before, "\n"));
+}
+
+test "checker: optional parameters keep a generic rest tuple intact" {
+    const s = try newSetup(
+        \\declare function id<A extends any[]>(f: (...a: A) => void): (...a: A) => void;
+        \\id((a: number, b?: string) => {})(1);
+        \\id((a: number, b?: string) => {})(1, "x");
+        \\id((a: number, b?: string) => {})("x");
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try expectOnlyDiagnosticOnLine(s, 4);
+}
+
+test "checker: a tuple's optional elements may be left out before a rest element" {
+    const s = try newSetup(
+        \\const a: [string, number?, ...boolean[]] = ["a"];
+        \\const b: [string, number?, ...boolean[]] = ["a", 1, true, false];
+        \\const c: [string, number?, ...boolean[]] = ["a", true];
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try expectOnlyDiagnosticOnLine(s, 3);
 }
 
 test "checker: weak references and finalizers keep their type argument" {
