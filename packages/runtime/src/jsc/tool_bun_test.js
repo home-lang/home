@@ -67,7 +67,8 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
               return String(cur);
             });
           }
-          registerFn(title, () => body(...args));
+          const wantsDone = typeof body === 'function' && body.length > args.length;
+          registerFn(title, wantsDone ? function(done) { return body(...args, done); } : () => body(...args));
         }
       };
     };

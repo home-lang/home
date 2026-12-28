@@ -491,7 +491,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     if (typeof error === 'function' || utilTypes.isRegExp(error)) return;
     if (typeof error === 'object') {
       if (!(error instanceof Error) && !utilTypes.isNativeError(error) && Object.keys(error).length === 0) {
-        argError('ERR_INVALID_ARG_VALUE', "The argument 'error' may not be an empty object");
+        argError('ERR_INVALID_ARG_VALUE', "The argument 'error' may not be an empty object. Received {}");
       }
       return;
     }
