@@ -9500,58 +9500,122 @@ pub const Checker = struct {
         if (self.source) |src| {
             if (std.mem.indexOf(u8, src, "prototype") == null) return;
         }
-        var function_node: NodeId = 1;
-        while (function_node < self.hir.nodeCount()) : (function_node += 1) {
-            if (self.hir.kindOf(function_node) != .fn_decl or
-                !self.nodeIsDirectSourceFileStatement(function_node) or
-                !self.virtualSectionIsJsLike(function_node))
-            {
+        const ProtoKey = struct {
+            section: usize,
+            owner: hir_mod.StringId,
+        };
+        const CandidateFn = struct {
+            node: NodeId,
+            name: hir_mod.StringId,
+            section: usize,
+            start: u32,
+            end: u32,
+        };
+        const SpanKey = struct {
+            start: u32,
+            end: u32,
+        };
+
+        var earliest_proto: std.AutoHashMapUnmanaged(ProtoKey, u32) = .empty;
+        defer earliest_proto.deinit(self.gpa);
+        var candidates: std.ArrayListUnmanaged(CandidateFn) = .empty;
+        defer candidates.deinit(self.gpa);
+
+        // Single O(N) pre-pass: record earliest prototype assignment per
+        // (virtual_section, owner_name) and collect candidate JS constructor
+        // functions.
+        var node: NodeId = 1;
+        while (node < self.hir.nodeCount()) : (node += 1) {
+            const kind = self.hir.kindOf(node);
+            if (kind == .assignment) {
+                const assignment = hir_mod.assignmentOf(self.hir, node);
+                if (assignment.op != null) continue;
+                const owner: ?hir_mod.StringId = self.ctorPrototypeOwnerName(assignment.target) orelse blk_owner: {
+                    const base = switch (self.hir.kindOf(assignment.target)) {
+                        .member_access => hir_mod.memberOf(self.hir, assignment.target).object,
+                        .element_access => hir_mod.elementOf(self.hir, assignment.target).object,
+                        else => break :blk_owner null,
+                    };
+                    break :blk_owner self.ctorPrototypeOwnerName(base);
+                };
+                if (owner) |owner_name| {
+                    const key: ProtoKey = .{
+                        .section = self.virtualSectionStartForNode(node),
+                        .owner = owner_name,
+                    };
+                    const start = self.hir.spanOf(node).start;
+                    const gop = try earliest_proto.getOrPut(self.gpa, key);
+                    if (!gop.found_existing or start < gop.value_ptr.*) {
+                        gop.value_ptr.* = start;
+                    }
+                }
+            } else if (kind == .fn_decl) {
+                if (!self.nodeIsDirectSourceFileStatement(node) or
+                    !self.virtualSectionIsJsLike(node))
+                {
+                    continue;
+                }
+                const function = hir_mod.fnDeclOf(self.hir, node);
+                if (function.flags.is_method or function.flags.is_constructor or
+                    function.name == hir_mod.none_node_id or
+                    self.hir.kindOf(function.name) != .identifier or
+                    self.functionDeclHasExplicitThisParam(node) or
+                    !self.checkJsFunctionHasConstructThisAssignment(node))
+                {
+                    continue;
+                }
+                const span = self.hir.spanOf(node);
+                try candidates.append(self.gpa, .{
+                    .node = node,
+                    .name = hir_mod.identifierOf(self.hir, function.name).name,
+                    .section = self.virtualSectionStartForNode(node),
+                    .start = span.start,
+                    .end = span.end,
+                });
+            }
+        }
+
+        if (candidates.items.len == 0 or earliest_proto.count() == 0) return;
+
+        var flagged_nodes: std.AutoHashMapUnmanaged(NodeId, void) = .empty;
+        defer flagged_nodes.deinit(self.gpa);
+        var flagged_spans: std.AutoHashMapUnmanaged(SpanKey, void) = .empty;
+        defer flagged_spans.deinit(self.gpa);
+
+        for (candidates.items) |cand| {
+            const proto_start = earliest_proto.get(.{ .section = cand.section, .owner = cand.name }) orelse continue;
+            if (proto_start >= cand.start) continue;
+            try flagged_nodes.put(self.gpa, cand.node, {});
+            try flagged_spans.put(self.gpa, .{ .start = cand.start, .end = cand.end }, {});
+        }
+        if (flagged_nodes.count() == 0) return;
+
+        // Single O(N) pass to report `this` implicit-any diagnostics for all
+        // flagged functions without scanning the full HIR per function.
+        var candidate: NodeId = 1;
+        while (candidate < self.hir.nodeCount()) : (candidate += 1) {
+            if (self.hir.kindOf(candidate) != .member_access) continue;
+            const member = hir_mod.memberOf(self.hir, candidate);
+            if (!self.nodeIsThisReference(member.object)) continue;
+            const owner_fn = self.enclosingNonArrowFunction(member.object) orelse continue;
+            if (flagged_nodes.contains(owner_fn)) {
+                try self.reportThisImplicitlyAny(member.object);
                 continue;
             }
-            const function = hir_mod.fnDeclOf(self.hir, function_node);
-            if (function.flags.is_method or function.flags.is_constructor or
-                function.name == hir_mod.none_node_id or
-                self.hir.kindOf(function.name) != .identifier or
-                self.functionDeclHasExplicitThisParam(function_node) or
-                !self.checkJsFunctionHasConstructThisAssignment(function_node))
-            {
-                continue;
+            const owner_span = self.hir.spanOf(owner_fn);
+            if (flagged_spans.contains(.{ .start = owner_span.start, .end = owner_span.end })) {
+                try self.reportThisImplicitlyAny(member.object);
             }
-            const name = hir_mod.identifierOf(self.hir, function.name).name;
-            if (!self.hasPriorCheckJsPrototypeAssignment(function_node, name)) continue;
-            try self.reportDirectFunctionThisImplicitAny(function_node);
         }
     }
 
-    fn hasPriorCheckJsPrototypeAssignment(
-        self: *Checker,
-        function_node: NodeId,
-        function_name: hir_mod.StringId,
-    ) bool {
-        const function_start = self.hir.spanOf(function_node).start;
-        const section = self.virtualSectionStartForNode(function_node);
-        var candidate: NodeId = 1;
-        while (candidate < self.hir.nodeCount()) : (candidate += 1) {
-            if (self.hir.kindOf(candidate) != .assignment or
-                self.hir.spanOf(candidate).start >= function_start or
-                self.virtualSectionStartForNode(candidate) != section)
-            {
-                continue;
-            }
-            const assignment = hir_mod.assignmentOf(self.hir, candidate);
-            if (assignment.op != null) continue;
-            var target = assignment.target;
-            if (self.ctorPrototypeOwnerName(target)) |owner| {
-                if (owner == function_name) return true;
-            }
-            target = switch (self.hir.kindOf(target)) {
-                .member_access => hir_mod.memberOf(self.hir, target).object,
-                .element_access => hir_mod.elementOf(self.hir, target).object,
-                else => continue,
-            };
-            if ((self.ctorPrototypeOwnerName(target) orelse continue) == function_name) return true;
+    fn enclosingNonArrowFunction(self: *Checker, node: NodeId) ?NodeId {
+        var cur = self.hir.parentOf(node);
+        while (cur != hir_mod.none_node_id) : (cur = self.hir.parentOf(cur)) {
+            const kind = self.hir.kindOf(cur);
+            if (kind == .fn_decl or kind == .fn_expr) return cur;
         }
-        return false;
+        return null;
     }
 
     fn prototypeReplacementDiagnosticType(self: *Checker, object_node: NodeId, object_t: TypeId) CheckError!TypeId {
