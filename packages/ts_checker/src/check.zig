@@ -132410,14 +132410,8 @@ pub const Checker = struct {
                         var elem_t: TypeId = types.Primitive.any;
                         if (type_arg_nodes.len > 0) {
                             elem_t = self.lowererLowerWithTypeParams(type_arg_nodes[0]) catch types.Primitive.any;
-                        } else if (args.len > 0 and self.hir.kindOf(args[0]) == .array_literal) {
-                            var elem_types: std.ArrayListUnmanaged(TypeId) = .empty;
-                            defer elem_types.deinit(self.gpa);
-                            for (hir_mod.arrayLiteralElements(self.hir, args[0])) |el| {
-                                if (el == hir_mod.none_node_id) continue;
-                                try elem_types.append(self.gpa, try self.checkExpression(el));
-                            }
-                            elem_t = try self.unionOrAny(elem_types.items);
+                        } else if (args.len > 0) {
+                            elem_t = try self.iterableArgumentElementType(args[0]);
                         }
                         break :blk try self.builtinSetInstanceType(elem_t);
                     }
@@ -132434,14 +132428,8 @@ pub const Checker = struct {
                         var value_t: TypeId = types.Primitive.any;
                         if (type_arg_nodes.len > 0) {
                             value_t = self.lowererLowerWithTypeParams(type_arg_nodes[0]) catch types.Primitive.any;
-                        } else if (args.len > 0 and self.hir.kindOf(args[0]) == .array_literal) {
-                            var value_types: std.ArrayListUnmanaged(TypeId) = .empty;
-                            defer value_types.deinit(self.gpa);
-                            for (hir_mod.arrayLiteralElements(self.hir, args[0])) |element| {
-                                if (element == hir_mod.none_node_id) continue;
-                                try value_types.append(self.gpa, try self.checkExpression(element));
-                            }
-                            value_t = try self.unionOrAny(value_types.items);
+                        } else if (args.len > 0) {
+                            value_t = try self.iterableArgumentElementType(args[0]);
                         }
                         break :blk try self.builtinWeakSetInstanceType(value_t);
                     }
@@ -162558,9 +162546,109 @@ pub const Checker = struct {
         invalid_mixed_value_node: NodeId = hir_mod.none_node_id,
     };
 
+    /// The `T` that `new Set<T>(values?: Iterable<T> | null)` reads from its
+    /// argument, or `any` when the argument is not iterable.
+    fn iterableArgumentElementType(self: *Checker, arg: NodeId) CheckError!TypeId {
+        if (self.hir.kindOf(arg) != .array_literal) return self.iteratedArgumentType(arg);
+        var elements: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer elements.deinit(self.gpa);
+        for (hir_mod.arrayLiteralElements(self.hir, arg)) |element| {
+            if (element == hir_mod.none_node_id) continue;
+            try elements.append(self.gpa, if (self.hir.kindOf(element) == .spread)
+                try self.iteratedArgumentType(hir_mod.spreadOf(self.hir, element).expression)
+            else
+                try self.checkExpression(element));
+        }
+        return self.unionOrAny(elements.items);
+    }
+
+    fn iteratedArgumentType(self: *Checker, node: NodeId) CheckError!TypeId {
+        var source_t = self.hir.typeOf(node);
+        if (source_t == types.Primitive.none) source_t = try self.checkExpression(node);
+        source_t = try self.nonNullishAccessType(source_t);
+        return if (self.isIterableLikeType(source_t)) self.iterableElementType(source_t) else types.Primitive.any;
+    }
+
+    /// Append the key and value of a `Map` entry type, or of each entry in a
+    /// union of them. Anything that is not a pair leaves both sides `any`.
+    fn appendMapEntryParts(
+        self: *Checker,
+        entry_t: TypeId,
+        keys: *std.ArrayListUnmanaged(TypeId),
+        values: *std.ArrayListUnmanaged(TypeId),
+    ) CheckError!void {
+        const resolved = try self.resolveGenericType(entry_t);
+        if (resolved < self.interner.pool.typeCount() and self.interner.pool.flagsOf(resolved).is_union) {
+            const members = try self.gpa.dupe(TypeId, self.interner.unionMembers(resolved));
+            defer self.gpa.free(members);
+            for (members) |member| try self.appendMapEntryParts(member, keys, values);
+            return;
+        }
+        const is_tuple = resolved < self.interner.pool.typeCount() and self.isTupleShapedTarget(resolved);
+        const key_t = if (is_tuple) self.tupleElementType(resolved, 0) else types.Primitive.none;
+        const value_t = if (is_tuple) self.tupleElementType(resolved, 1) else types.Primitive.none;
+        const is_pair = key_t != types.Primitive.none and value_t != types.Primitive.none;
+        try keys.append(self.gpa, if (is_pair) key_t else types.Primitive.any);
+        try values.append(self.gpa, if (is_pair) value_t else types.Primitive.any);
+    }
+
+    /// `new Map(xs.map(x => [k, v]))`: the constructor's `readonly [K, V]`
+    /// contextually types the callback's `[k, v]`, so it is a pair.
+    fn appendMappedPairParts(
+        self: *Checker,
+        node: NodeId,
+        keys: *std.ArrayListUnmanaged(TypeId),
+        values: *std.ArrayListUnmanaged(TypeId),
+    ) CheckError!bool {
+        if (self.hir.kindOf(node) != .call_expr) return false;
+        const callee = hir_mod.callOf(self.hir, node).callee;
+        if (self.hir.kindOf(callee) != .member_access or
+            !std.mem.eql(u8, self.string_interner.get(hir_mod.memberOf(self.hir, callee).name), "map")) return false;
+        const args = hir_mod.callArgs(self.hir, node);
+        if (args.len == 0 or !self.isContextualFunctionExpressionLike(args[0])) return false;
+        if (!self.typeIsArrayLikeObject(self.hir.typeOf(hir_mod.memberOf(self.hir, callee).object))) return false;
+        const callback = hir_mod.fnDeclOf(self.hir, args[0]);
+        if (callback.return_type != hir_mod.none_node_id or callback.flags.is_async or callback.flags.is_generator or
+            callback.body == hir_mod.none_node_id) return false;
+        var returned: std.ArrayListUnmanaged(NodeId) = .empty;
+        defer returned.deinit(self.gpa);
+        if (self.hir.kindOf(callback.body) == .block_stmt) {
+            try self.collectReturnExpressions(callback.body, &returned);
+        } else {
+            try returned.append(self.gpa, callback.body);
+        }
+        for (returned.items) |value| {
+            if (self.hir.kindOf(value) != .array_literal) return false;
+            const pair = hir_mod.arrayLiteralElements(self.hir, value);
+            if (pair.len != 2) return false;
+            for (pair) |part| {
+                if (part == hir_mod.none_node_id or self.hir.kindOf(part) == .spread) return false;
+            }
+        }
+        for (returned.items) |value| {
+            const pair = hir_mod.arrayLiteralElements(self.hir, value);
+            try keys.append(self.gpa, self.widenLiteralType(try self.checkedTypeOf(pair[0])));
+            try values.append(self.gpa, self.widenLiteralType(try self.checkedTypeOf(pair[1])));
+        }
+        return returned.items.len > 0;
+    }
+
+    fn checkedTypeOf(self: *Checker, node: NodeId) CheckError!TypeId {
+        const known = self.hir.typeOf(node);
+        return if (known != types.Primitive.none) known else self.checkExpression(node);
+    }
+
     fn inferMapEntryTypes(self: *Checker, args: []const NodeId) CheckError!MapEntryTypes {
-        if (args.len == 0 or self.hir.kindOf(args[0]) != .array_literal) {
-            return .{ .key = types.Primitive.any, .value = types.Primitive.any };
+        if (args.len == 0) return .{ .key = types.Primitive.any, .value = types.Primitive.any };
+        if (self.hir.kindOf(args[0]) != .array_literal) {
+            var keys: std.ArrayListUnmanaged(TypeId) = .empty;
+            defer keys.deinit(self.gpa);
+            var values: std.ArrayListUnmanaged(TypeId) = .empty;
+            defer values.deinit(self.gpa);
+            if (!try self.appendMappedPairParts(args[0], &keys, &values)) {
+                try self.appendMapEntryParts(try self.iteratedArgumentType(args[0]), &keys, &values);
+            }
+            return .{ .key = try self.unionOrAny(keys.items), .value = try self.unionOrAny(values.items) };
         }
         var key_types: std.ArrayListUnmanaged(TypeId) = .empty;
         defer key_types.deinit(self.gpa);
@@ -162571,7 +162659,14 @@ pub const Checker = struct {
         var invalid_mixed_value_entries = false;
         var invalid_mixed_value_node: NodeId = hir_mod.none_node_id;
         for (hir_mod.arrayLiteralElements(self.hir, args[0])) |entry_node| {
-            if (entry_node == hir_mod.none_node_id or self.hir.kindOf(entry_node) != .array_literal) continue;
+            if (entry_node == hir_mod.none_node_id) continue;
+            if (self.hir.kindOf(entry_node) != .array_literal) {
+                try self.appendMapEntryParts(if (self.hir.kindOf(entry_node) == .spread)
+                    try self.iteratedArgumentType(hir_mod.spreadOf(self.hir, entry_node).expression)
+                else
+                    try self.checkExpression(entry_node), &key_types, &value_types);
+                continue;
+            }
             const entry_elems = hir_mod.arrayLiteralElements(self.hir, entry_node);
             if (entry_elems.len < 2) continue;
             const raw_key_t = try self.checkExpression(entry_elems[0]);
@@ -329104,4 +329199,29 @@ test "checker: a generic callback infers through a structured parameter" {
     try s.checker.checkSourceFile(s.root);
     try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: Set and Map read their element types from any iterable" {
+    const s = try newSetup(
+        \\declare const us: { id: string; n: number }[]; const ids = new Set(us.map(u => u.id)); const list: string[] = [...ids]; const wide: Set<string | number> = new Set(us.map(u => u.id));
+        \\const byId = new Map(us.map(u => [u.id, u] as const)); const n: number | undefined = byId.get("a")?.n; const both = new Set([...ids, 1]); both.add(2);
+        \\ids.add(1);
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(TsCodes.argument_type_mismatch, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: a Map built from pairs keeps its value type" {
+    const s = try newSetup(
+        \\declare const us: { id: string; n: number }[]; const m = new Map(us.map((u): [string, number] => [u.id, u.n])); m.set("a", 1); const c = new Map([...m, ["z", 2]]); c.get("z")?.toFixed();
+        \\m.set("a", "b");
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(TsCodes.argument_type_mismatch, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 2);
 }
