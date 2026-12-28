@@ -98,14 +98,18 @@ pub const BufferReadStream = struct {
         offset: lib.la_int64_t,
     ) callconv(.c) lib.la_int64_t {
         var this = fromCtx(ctx_);
+        if (this.buf.len == 0) {
+            this.pos = 0;
+            return 0;
+        }
 
-        const buflen = @as(isize, @intCast(this.buf.len));
-        const pos = @as(isize, @intCast(this.pos));
+        const buflen: i128 = @intCast(this.buf.len);
+        const pos: i128 = @intCast(@min(this.pos, this.buf.len));
 
-        const proposed = pos + offset;
-        const new_pos = @min(@max(proposed, 0), buflen - 1);
-        this.pos = @as(usize, @intCast(new_pos));
-        return new_pos - pos;
+        const proposed: i128 = pos + @as(i128, offset);
+        const new_pos: i128 = std.math.clamp(proposed, 0, buflen);
+        this.pos = @intCast(new_pos);
+        return @intCast(new_pos - pos);
     }
 
     pub fn archive_seek_callback(
@@ -115,27 +119,24 @@ pub const BufferReadStream = struct {
         whence: c_int,
     ) callconv(.c) lib.la_int64_t {
         var this = fromCtx(ctx_);
-
-        const buflen = @as(isize, @intCast(this.buf.len));
-        const pos = @as(isize, @intCast(this.pos));
-
-        switch (@as(Seek, @fromBackingInt(@intCast(whence)))) {
-            Seek.current => {
-                const new_pos = @max(@min(pos + offset, buflen - 1), 0);
-                this.pos = @as(usize, @intCast(new_pos));
-                return new_pos;
-            },
-            Seek.end => {
-                const new_pos = @max(@min(buflen - offset, buflen), 0);
-                this.pos = @as(usize, @intCast(new_pos));
-                return new_pos;
-            },
-            Seek.set => {
-                const new_pos = @max(@min(offset, buflen - 1), 0);
-                this.pos = @as(usize, @intCast(new_pos));
-                return new_pos;
-            },
+        if (this.buf.len == 0) {
+            this.pos = 0;
+            return 0;
         }
+
+        const buflen: i128 = @intCast(this.buf.len);
+        const pos: i128 = @intCast(@min(this.pos, this.buf.len));
+        const off: i128 = @intCast(offset);
+
+        const proposed: i128 = switch (whence) {
+            std.posix.SEEK_CUR => pos + off,
+            std.posix.SEEK_END => buflen + off,
+            std.posix.SEEK_SET => off,
+            else => return -1,
+        };
+        const new_pos: i128 = std.math.clamp(proposed, 0, buflen);
+        this.pos = @intCast(new_pos);
+        return @intCast(new_pos);
     }
 
     // pub fn archive_write_callback(
@@ -213,6 +214,87 @@ fn isSymlinkTargetSafe(symlink_path: []const u8, link_target: [:0]const u8, syml
 
     // Unsafe if the normalized relative path climbs above the root.
     return !(std.mem.eql(u8, resolved, "..") or strings.hasPrefixComptime(resolved, "../"));
+}
+
+/// Result of traversing parent directories of a relative extraction path on POSIX
+/// without following any symlinks.
+const ParentDirResult = struct {
+    dir_fd: bun.FD,
+    owned: bool,
+    basename: [:0]const u8,
+
+    fn deinit(self: ParentDirResult) void {
+        if (self.owned) self.dir_fd.close();
+    }
+};
+
+/// Opens (and optionally creates) every parent directory component of `rel_path`
+/// relative to `root_fd` step-by-step using `O_DIRECTORY | O_NOFOLLOW` so that
+/// chained symlinks cannot escape `root_fd`. Returns `error.SymlinkInPath` if
+/// any intermediate directory component is a symlink or non-directory.
+fn openParentDirNoFollow(
+    root_fd: bun.FD,
+    rel_path: []const u8,
+    basename_buf: *bun.PathBuffer,
+    create_missing: bool,
+) !ParentDirResult {
+    var cur_fd = root_fd;
+    var cur_owned = false;
+    errdefer if (cur_owned) cur_fd.close();
+
+    var it = std.mem.tokenizeScalar(u8, rel_path, '/');
+    var prev = it.next() orelse return error.InvalidPath;
+    while (it.next()) |next_comp| {
+        if (prev.len == 0 or std.mem.eql(u8, prev, ".") or std.mem.eql(u8, prev, "..")) {
+            return error.InvalidPath;
+        }
+        var comp_buf: bun.PathBuffer = undefined;
+        if (prev.len >= comp_buf.len) return error.NameTooLong;
+        @memcpy(comp_buf[0..prev.len], prev);
+        comp_buf[prev.len] = 0;
+        const comp_z: [:0]const u8 = comp_buf[0..prev.len :0];
+
+        const open_flags = bun.O.RDONLY | bun.O.DIRECTORY | bun.O.NOFOLLOW | bun.O.CLOEXEC;
+        const next_fd: bun.FD = switch (bun.sys.openat(cur_fd, comp_z, open_flags, 0)) {
+            .result => |fd| fd,
+            .err => |e| switch (e.getErrno()) {
+                .NOENT => if (create_missing) blk: {
+                    switch (bun.sys.mkdiratZ(cur_fd, comp_z, 0o777)) {
+                        .result => {},
+                        .err => |me| if (me.getErrno() != .EXIST) {
+                            return bun.errnoToZigErr(me.errno);
+                        },
+                    }
+                    break :blk switch (bun.sys.openat(cur_fd, comp_z, open_flags, 0)) {
+                        .result => |fd| fd,
+                        .err => |oe| switch (oe.getErrno()) {
+                            .LOOP, .NOTDIR => return error.SymlinkInPath,
+                            else => return bun.errnoToZigErr(oe.errno),
+                        },
+                    };
+                } else return error.FileNotFound,
+                .LOOP, .NOTDIR => return error.SymlinkInPath,
+                else => return bun.errnoToZigErr(e.errno),
+            },
+        };
+        if (cur_owned) cur_fd.close();
+        cur_fd = next_fd;
+        cur_owned = true;
+        prev = next_comp;
+    }
+
+    if (prev.len == 0 or std.mem.eql(u8, prev, ".") or std.mem.eql(u8, prev, "..")) {
+        return error.InvalidPath;
+    }
+    if (prev.len >= basename_buf.len) return error.NameTooLong;
+    @memcpy(basename_buf[0..prev.len], prev);
+    basename_buf[prev.len] = 0;
+
+    return .{
+        .dir_fd = cur_fd,
+        .owned = cur_owned,
+        .basename = basename_buf[0..prev.len :0],
+    };
 }
 
 /// Returns true when resolving a relative archive pathname would climb above
@@ -333,26 +415,36 @@ pub const Archiver = struct {
                     }
 
                     var pathname_ = tokenizer.rest();
+                    if (pathname_.len == 0) continue :loop;
                     pathname = std.mem.sliceTo(pathname_.ptr[0..pathname_.len :0], 0);
-                    const dirname = std.mem.trim(u8, std.fs.path.dirname(bun.asByteSlice(pathname)) orelse "", std.fs.path.sep_str);
+                    const pathname_slice = bun.asByteSlice(pathname);
+                    if (pathname_slice.len == 0 or std.fs.path.isAbsolute(pathname_slice) or pathEscapesExtractionRoot(u8, pathname_slice)) {
+                        continue :loop;
+                    }
+                    const dirname = std.mem.trim(u8, std.fs.path.dirname(pathname_slice) orelse "", std.fs.path.sep_str);
 
                     const size: usize = @intCast(@max(entry.size(), 0));
                     if (size > 0) {
-                        const opened = dir.openFile(io, pathname, .{ .mode = .write_only }) catch continue :loop;
+                        const opened = dir.openFile(io, pathname, .{ .mode = .read_only }) catch continue :loop;
                         defer opened.close(io);
                         const stat_size = (try opened.stat(io)).size;
 
                         if (stat_size > 0) {
                             const is_already_top_level = dirname.len == 0;
                             const path_to_use_: string = brk: {
-                                const __pathname: string = bun.asByteSlice(pathname);
+                                const __pathname: string = pathname_slice;
 
                                 if (is_already_top_level) break :brk __pathname;
 
-                                const index = std.mem.indexOfScalar(u8, __pathname, std.fs.path.sep).?;
+                                const index = if (comptime Environment.isWindows)
+                                    std.mem.indexOfAny(u8, __pathname, "/\\") orelse break :brk __pathname
+                                else
+                                    std.mem.indexOfScalar(u8, __pathname, std.fs.path.sep) orelse break :brk __pathname;
                                 break :brk __pathname[0..index];
                             };
-                            var temp_buf: [1024]u8 = undefined;
+                            var temp_buf: bun.PathBuffer = undefined;
+                            const needed_len = path_to_use_.len + @intFromBool(!is_already_top_level);
+                            if (needed_len > temp_buf.len) continue :loop;
                             bun.copy(u8, &temp_buf, path_to_use_);
                             var path_to_use: string = temp_buf[0..path_to_use_.len];
                             if (!is_already_top_level) {
@@ -533,13 +625,21 @@ pub const Archiver = struct {
                             if (comptime Environment.isWindows) {
                                 try bun.MakePath.makePath(u16, dir, path);
                             } else {
-                                bun.sys.mkdiratZ(.fromStdDir(dir), path, @intCast(mode)).unwrap() catch |err| {
+                                var basename_buf: bun.PathBuffer = undefined;
+                                const parent = openParentDirNoFollow(.fromNative(dir_fd), path_slice, &basename_buf, true) catch |err| switch (err) {
+                                    error.SymlinkInPath, error.InvalidPath => {
+                                        count -= 1;
+                                        continue :loop;
+                                    },
+                                    else => return err,
+                                };
+                                defer parent.deinit();
+                                bun.sys.mkdiratZ(parent.dir_fd, parent.basename, @intCast(mode)).unwrap() catch |err| {
                                     // It's possible for some tarballs to return a directory twice, with and
                                     // without `./` in the beginning. So if it already exists, continue to the
                                     // next entry.
                                     if (err == error.PathAlreadyExists or err == error.NotDir) continue;
-                                    bun.makePath(dir, std.fs.path.dirname(path_slice) orelse return err) catch {};
-                                    _ = bun.sys.mkdiratZ(.fromStdDir(dir), path, 0o777);
+                                    return err;
                                 };
                             }
                         },
@@ -557,17 +657,25 @@ pub const Archiver = struct {
                                             link_target,
                                         });
                                     }
+                                    count -= 1;
                                     continue;
                                 }
-                                bun.sys.symlinkat(link_target, .fromNative(dir_fd), path).unwrap() catch |err| brk: {
-                                    switch (err) {
-                                        error.EPERM, error.ENOENT => {
-                                            bun.MakePath.makePath(u8, dir, std.fs.path.dirname(path_slice) orelse return err) catch {};
-                                            break :brk try bun.sys.symlinkat(link_target, .fromNative(dir_fd), path).unwrap();
-                                        },
-                                        else => return err,
-                                    }
+                                var basename_buf: bun.PathBuffer = undefined;
+                                const parent = openParentDirNoFollow(.fromNative(dir_fd), path_slice, &basename_buf, true) catch |err| switch (err) {
+                                    error.SymlinkInPath, error.InvalidPath => {
+                                        if (options.log) {
+                                            Output.warn("Skipping symlink traversing symlinked parent: {f} -> {s}\n", .{
+                                                bun.fmt.fmtOSPath(path_slice, .{}),
+                                                link_target,
+                                            });
+                                        }
+                                        count -= 1;
+                                        continue :loop;
+                                    },
+                                    else => return err,
                                 };
+                                defer parent.deinit();
+                                try bun.sys.symlinkat(link_target, parent.dir_fd, parent.basename).unwrap();
                             }
                         },
                         .file => {
@@ -580,7 +688,7 @@ pub const Archiver = struct {
                             const mode: bun.Mode = if (comptime Environment.isWindows) 0 else @intCast(entry.perm() | 0o666);
 
                             const flags = bun.O.WRONLY | bun.O.CREAT | bun.O.TRUNC;
-                            const file_handle_native: bun.FD = if (Environment.isWindows)
+                            const file_handle_native: bun.FD = if (comptime Environment.isWindows)
                                 switch (bun.sys.openatWindows(.fromNative(dir_fd), path, flags, 0)) {
                                     .result => |fd| fd,
                                     .err => |e| switch (e.errno) {
@@ -593,21 +701,35 @@ pub const Archiver = struct {
                                         else => return bun.errnoToZigErr(e.errno),
                                     },
                                 }
-                            else
-                                .fromStdFile(dir.createFile(std.Options.debug_io, path, .{
-                                    .truncate = true,
-                                    .permissions = .fromMode(mode),
-                                }) catch |err|
-                                    switch (err) {
-                                        error.AccessDenied, error.FileNotFound => brk: {
-                                            bun.MakePath.makePath(u8, dir, std.fs.path.dirname(path_slice) orelse return err) catch {};
-                                            break :brk try dir.createFile(std.Options.debug_io, path, .{
-                                                .truncate = true,
-                                                .permissions = .fromMode(mode),
+                            else posix_open: {
+                                var basename_buf: bun.PathBuffer = undefined;
+                                const parent = openParentDirNoFollow(.fromNative(dir_fd), path_slice, &basename_buf, true) catch |err| switch (err) {
+                                    error.SymlinkInPath, error.InvalidPath => {
+                                        if (options.log) {
+                                            Output.warn("Skipping file traversing symlinked parent: {f}\n", .{
+                                                bun.fmt.fmtOSPath(path_slice, .{}),
                                             });
+                                        }
+                                        count -= 1;
+                                        continue :loop;
+                                    },
+                                    else => return err,
+                                };
+                                defer parent.deinit();
+                                const posix_flags = flags | bun.O.NOFOLLOW | bun.O.CLOEXEC;
+                                break :posix_open switch (bun.sys.openat(parent.dir_fd, parent.basename, posix_flags, mode)) {
+                                    .result => |fd| fd,
+                                    .err => |e| switch (e.getErrno()) {
+                                        .LOOP, .MLINK => retry_open: {
+                                            // Overwriting a pre-existing symlink: unlink the symlink itself
+                                            // and reopen with O_NOFOLLOW so we never follow it.
+                                            _ = bun.sys.unlinkat(parent.dir_fd, parent.basename);
+                                            break :retry_open try bun.sys.openat(parent.dir_fd, parent.basename, posix_flags, mode).unwrap();
                                         },
-                                        else => return err,
-                                    });
+                                        else => return bun.errnoToZigErr(e.errno),
+                                    },
+                                };
+                            };
 
                             const file_handle = brk: {
                                 errdefer _ = file_handle_native.close();
@@ -648,13 +770,16 @@ pub const Archiver = struct {
                                         }
                                     }
 
+                                    const max_plucked_size: usize = 64 * 1024 * 1024;
                                     for (ctx_.pluckers) |*plucker_| {
                                         if (plucker_.filename_hash == hash) {
+                                            if (size > max_plucked_size) return error.Fail;
                                             try plucker_.contents.inflate(size);
-                                            plucker_.contents.list.expandToCapacity();
                                             const read = archive.readData(plucker_.contents.list.items);
-                                            try plucker_.contents.inflate(@as(usize, @intCast(read)));
-                                            plucker_.found = read > 0;
+                                            if (read < 0) return error.Fail;
+                                            const read_len: usize = @intCast(read);
+                                            plucker_.contents.list.items.len = @min(read_len, plucker_.contents.list.items.len);
+                                            plucker_.found = read_len > 0;
                                             plucker_.fd = file_handle;
                                             plucked_file = true;
                                             continue :loop;

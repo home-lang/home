@@ -105,11 +105,11 @@ npm_mode: bool = true,
 bytes_received: usize = 0,
 entry_count: u32 = 0,
 fail: ?anyerror = null,
-/// Paths of symlinks created during this extraction (Posix only). A later
-/// entry whose path traverses one of these is skipped, so a symlink like
+/// ASCII-lowercased paths of symlinks created during this extraction (Posix only).
+/// A later entry whose path traverses one of these is skipped, so a symlink like
 /// `pkg -> ../../elsewhere` followed by `pkg/file` cannot write outside the
 /// extraction root (defense-in-depth behind the per-target symlink check).
-created_symlinks: std.ArrayListUnmanaged([]const u8) = .empty,
+created_symlinks: std.StringHashMapUnmanaged(void) = .empty,
 
 allocator: std.mem.Allocator,
 
@@ -175,7 +175,8 @@ pub fn deinit(this: *TarballStream) void {
     if (this.tmpname.len > 0) this.allocator.free(this.tmpname);
     this.pending.deinit(this.allocator);
     this.reading.deinit(this.allocator);
-    for (this.created_symlinks.items) |s| this.allocator.free(s);
+    var sym_it = this.created_symlinks.keyIterator();
+    while (sym_it.next()) |k| this.allocator.free(k.*);
     this.created_symlinks.deinit(this.allocator);
     bun.destroy(this);
 }
@@ -612,9 +613,15 @@ fn beginEntry(this: *TarballStream, entry: *lib.Archive.Entry) !void {
         .sym_link => {
             if (comptime Environment.isPosix) {
                 if (makeSymlink(entry, dest, path, path_slice)) {
-                    // Record it so a later entry traversing this symlink is skipped.
-                    const owned = bun.handleOom(this.allocator.dupe(u8, path_slice));
-                    bun.handleOom(this.created_symlinks.append(this.allocator, owned));
+                    // Record ASCII-lowercased symlink path for O(depth) lookup.
+                    const lowered = bun.handleOom(this.allocator.alloc(u8, path_slice.len));
+                    for (path_slice, 0..) |c, idx| {
+                        lowered[idx] = std.ascii.toLower(c);
+                    }
+                    const gop = bun.handleOom(this.created_symlinks.getOrPut(this.allocator, lowered));
+                    if (gop.found_existing) {
+                        this.allocator.free(lowered);
+                    }
                 }
             }
             this.phase = .want_data;
@@ -710,15 +717,23 @@ fn makeDirectory(
 /// of `path` and matches it against the recorded symlink paths. Case-insensitive
 /// because APFS (macOS default) matches `LINK/x` against a `link` symlink.
 fn pathTraversesCreatedSymlink(this: *const TarballStream, path: []const u8) bool {
-    if (this.created_symlinks.items.len == 0) return false;
+    if (this.created_symlinks.count() == 0) return false;
+    var stack_buf: [4096]u8 = undefined;
+    const lowered: []u8 = if (path.len <= stack_buf.len)
+        stack_buf[0..path.len]
+    else
+        bun.handleOom(this.allocator.alloc(u8, path.len));
+    defer if (path.len > stack_buf.len) this.allocator.free(lowered);
+    for (path, 0..) |c, idx| {
+        lowered[idx] = std.ascii.toLower(c);
+    }
+
     var end: usize = 0;
-    while (end <= path.len) : (end += 1) {
-        if (end == path.len or path[end] == '/') {
-            const prefix = path[0..end];
-            if (prefix.len > 0) {
-                for (this.created_symlinks.items) |recorded| {
-                    if (strings.eqlCaseInsensitiveASCII(recorded, prefix, true)) return true;
-                }
+    while (end <= lowered.len) : (end += 1) {
+        if (end == lowered.len or lowered[end] == '/') {
+            const prefix = lowered[0..end];
+            if (prefix.len > 0 and this.created_symlinks.contains(prefix)) {
+                return true;
             }
         }
     }
