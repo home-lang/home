@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-28 05:55 UTC",
-  "git_sha": "c2d1fa243",
+  "generated_at": "2026-12-28 06:13 UTC",
+  "git_sha": "3cf23c6b9",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1270,7 +1270,7 @@
       "failed": 106,
       "pass_rate_pct": 57.43,
       "coverage_pct": 53.96,
-      "elapsed_sec": 84.1,
+      "elapsed_sec": 85.0,
       "categories": {
         "(root)": {
           "passed": 14,
@@ -1556,7 +1556,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 46
+          "count": 44
         },
         {
           "error": "Uncaught uncaughtException: Error: Test runner did not settle before exit",
@@ -1567,11 +1567,19 @@
           "count": 4
         },
         {
+          "error": "Error: Failed to spawn process: null",
+          "count": 2
+        },
+        {
           "error": "Uncaught uncaughtException: Error: spawn node ENOENT",
           "count": 2
         },
         {
           "error": "Uncaught uncaughtException: Error: Failed to build native addon",
+          "count": 2
+        },
+        {
+          "error": "Error: Inline snapshot mismatch:",
           "count": 2
         },
         {
@@ -1583,7 +1591,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected '[object Object]\\n' to contain 'TMPDIR: \"/tmp\"'",
+          "error": "Error: Expected 'hellOnOde\\nwOrld\\n' to strictly equal 'hellO\\nnOde\\nwOrld\\n'",
           "count": 1
         },
         {
@@ -1591,15 +1599,11 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 58905395 >= 59691827",
+          "error": "Error: Expected 58967654 >= 59806515",
           "count": 1
         },
         {
           "error": "Error: Expected '[]' to be '[[\"hello\"]]'",
-          "count": 1
-        },
-        {
-          "error": "Error: Expected function to throw",
           "count": 1
         },
         {
@@ -1611,6 +1615,10 @@
           "count": 1
         },
         {
+          "error": "Error: Expected function to throw",
+          "count": 1
+        },
+        {
           "error": "Error: Expected \"Error: ENOENT: no such file or directory, stat '/nonexistent-path/does-not-exist.txt'\\n    at fsOperati",
           "count": 1
         },
@@ -1619,19 +1627,11 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 'Uncaught uncaughtException: Error: expected readdirSync to throw (symlink loop not triggering error pat",
-          "count": 1
-        },
-        {
           "error": "TypeError: (0, __home_cjs_import_2_0.translateUVErrorToE) is not a function. (In '(0, __home_cjs_import_2_0.translateUVE",
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: Cannot find package 'node-fetch' from '/root/home-compat/packages/runtime/test/test/j",
-          "count": 1
-        },
-        {
-          "error": "Uncaught uncaughtException: Error: Cannot find package '@vercel/fetch' from '/root/home-compat/packages/runtime/test/tes",
+          "error": "Error: Expected 'Uncaught uncaughtException: Error: expected readdirSync to throw (symlink loop not triggering error pat",
           "count": 1
         }
       ],
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2554,
+      "passed": 2558,
       "skipped": 95,
-      "failed": 169,
-      "pass_rate_pct": 93.79,
-      "coverage_pct": 90.63,
-      "elapsed_sec": 321.9,
+      "failed": 165,
+      "pass_rate_pct": 93.94,
+      "coverage_pct": 90.77,
+      "elapsed_sec": 318.6,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -1801,12 +1801,12 @@
           "coverage_pct": 0.0
         },
         "console": {
-          "passed": 13,
+          "passed": 14,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 14,
-          "pass_rate_pct": 92.9,
-          "coverage_pct": 92.9
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "coverage": {
           "passed": 0,
@@ -1817,12 +1817,12 @@
           "coverage_pct": 0.0
         },
         "crypto": {
-          "passed": 97,
+          "passed": 96,
           "skipped": 0,
-          "failed": 10,
+          "failed": 11,
           "total": 107,
-          "pass_rate_pct": 90.7,
-          "coverage_pct": 90.7
+          "pass_rate_pct": 89.7,
+          "coverage_pct": 89.7
         },
         "datetime": {
           "passed": 1,
@@ -2161,12 +2161,12 @@
           "coverage_pct": 100.0
         },
         "module": {
-          "passed": 41,
+          "passed": 42,
           "skipped": 2,
-          "failed": 2,
+          "failed": 1,
           "total": 45,
-          "pass_rate_pct": 95.3,
-          "coverage_pct": 91.1
+          "pass_rate_pct": 97.7,
+          "coverage_pct": 93.3
         },
         "net": {
           "passed": 135,
@@ -2201,12 +2201,12 @@
           "coverage_pct": 100.0
         },
         "parse": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 1,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "path": {
           "passed": 16,
@@ -2585,12 +2585,12 @@
           "coverage_pct": 100.0
         },
         "whatwg": {
-          "passed": 8,
+          "passed": 9,
           "skipped": 1,
-          "failed": 1,
+          "failed": 0,
           "total": 10,
-          "pass_rate_pct": 88.9,
-          "coverage_pct": 80.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 90.0
         },
         "windows": {
           "passed": 0,
@@ -2601,12 +2601,12 @@
           "coverage_pct": 0.0
         },
         "worker_threads": {
-          "passed": 51,
+          "passed": 52,
           "skipped": 0,
-          "failed": 4,
+          "failed": 3,
           "total": 55,
-          "pass_rate_pct": 92.7,
-          "coverage_pct": 92.7
+          "pass_rate_pct": 94.5,
+          "coverage_pct": 94.5
         },
         "zlib": {
           "passed": 49,
@@ -2620,11 +2620,11 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 69
+          "count": 71
         },
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
-          "count": 28
+          "count": 25
         },
         {
           "error": "at AssertionError (<anonymous>:<line>)",
@@ -2659,10 +2659,6 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Missing expected exception (TypeError).",
-          "count": 1
-        },
-        {
           "error": "TypeError: The \"val\" argument must be of type boolean. Received type number (1)",
           "count": 1
         },
@@ -2672,10 +2668,6 @@
         },
         {
           "error": "Error: Glob: ERR_HOME_UNSUPPORTED_GLOB",
-          "count": 1
-        },
-        {
-          "error": "Uncaught uncaughtException: RangeError: evaluation step budget exceeded",
           "count": 1
         },
         {
@@ -2691,11 +2683,19 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect ECONNRESET 127.0.0.1:40573",
+          "error": "Uncaught uncaughtException: Error: connect ECONNRESET 127.0.0.1:36597",
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:36215",
+          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:34063",
+          "count": 1
+        },
+        {
+          "error": "Uncaught uncaughtException: Error: Cannot resolve pkgexports/no-addons from /root/home-compat/packages/runtime/test/test",
+          "count": 1
+        },
+        {
+          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: fs._homeFifoCoord was exposed but is neither on the supporte",
           "count": 1
         }
       ],
@@ -2710,7 +2710,7 @@
       "failed": 9,
       "pass_rate_pct": 76.32,
       "coverage_pct": 58.0,
-      "elapsed_sec": 57.4,
+      "elapsed_sec": 57.2,
       "categories": {
         "buffer": {
           "passed": 0,
@@ -2871,7 +2871,7 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:38881",
+          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:44091",
           "count": 1
         },
         {
