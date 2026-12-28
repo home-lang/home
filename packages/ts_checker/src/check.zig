@@ -80120,23 +80120,32 @@ pub const Checker = struct {
     const EnumBitOp = enum { bit_or, bit_and, bit_xor };
     const EnumShiftOp = enum { shl, shr, shr_unsigned };
 
-    fn enumIntValue(value: f64) ?i64 {
-        if (value != @floor(value)) return null;
-        const min: f64 = @floatFromInt(std.math.minInt(i64));
-        const max: f64 = @floatFromInt(std.math.maxInt(i64));
-        if (value < min or value > max) return null;
-        return @intFromFloat(value);
+    /// ECMAScript 7.1.7 `ToUint32(argument)`.
+    /// Returns 0 for NaN, ±0, ±Infinity; otherwise reduces `trunc(value)`
+    /// modulo 2^32 into `[0, 2^32 - 1]`.
+    fn jsToUint32(value: f64) u32 {
+        if (!std.math.isFinite(value) or value == 0.0) return 0;
+        const truncated = @trunc(value);
+        const two_pow_32: f64 = 4294967296.0;
+        var rem = @mod(truncated, two_pow_32);
+        if (rem < 0.0) rem += two_pow_32;
+        if (rem >= two_pow_32 or !std.math.isFinite(rem)) return 0;
+        return @intFromFloat(rem);
+    }
+
+    /// ECMAScript 7.1.6 `ToInt32(argument)`.
+    fn jsToInt32(value: f64) i32 {
+        return @bitCast(jsToUint32(value));
     }
 
     fn bitNotEnumValue(value: f64) ?f64 {
-        const int_value = enumIntValue(value) orelse return null;
-        return @floatFromInt(~int_value);
+        return @floatFromInt(~jsToInt32(value));
     }
 
     fn bitwiseEnumValue(lhs: f64, rhs: f64, op: EnumBitOp) ?f64 {
-        const lhs_int = enumIntValue(lhs) orelse return null;
-        const rhs_int = enumIntValue(rhs) orelse return null;
-        const result = switch (op) {
+        const lhs_int = jsToInt32(lhs);
+        const rhs_int = jsToInt32(rhs);
+        const result: i32 = switch (op) {
             .bit_or => lhs_int | rhs_int,
             .bit_and => lhs_int & rhs_int,
             .bit_xor => lhs_int ^ rhs_int,
@@ -80145,16 +80154,15 @@ pub const Checker = struct {
     }
 
     fn shiftEnumValue(lhs: f64, rhs: f64, op: EnumShiftOp) ?f64 {
-        const lhs_int = enumIntValue(lhs) orelse return null;
-        const rhs_int = enumIntValue(rhs) orelse return null;
-        if (rhs_int < 0) return null;
-        const amount: u6 = @intCast(@as(u64, @intCast(rhs_int)) & 63);
-        const result = switch (op) {
-            .shl => lhs_int << amount,
-            .shr => lhs_int >> amount,
-            .shr_unsigned => lhs_int >> amount,
+        const amount: u5 = @truncate(jsToUint32(rhs));
+        return switch (op) {
+            .shl => blk: {
+                const shifted: i32 = @bitCast(jsToUint32(lhs) << amount);
+                break :blk @floatFromInt(shifted);
+            },
+            .shr => @floatFromInt(jsToInt32(lhs) >> amount),
+            .shr_unsigned => @floatFromInt(jsToUint32(lhs) >> amount),
         };
-        return @floatFromInt(result);
     }
 
     /// If `obj_name` resolves to a `const enum` declaration and
