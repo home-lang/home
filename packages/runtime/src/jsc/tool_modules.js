@@ -1382,6 +1382,12 @@
     const filename = Module._resolveFilename(specifier, parent, asMain);
     if (typeof filename !== 'string') throw new TypeError('Module resolution must return a filename string');
     if (isBuiltin(filename)) {
+      if ((filename === '_stream_wrap' || filename === 'node:_stream_wrap') && !globalThis.__home_warned_stream_wrap) {
+        globalThis.__home_warned_stream_wrap = true;
+        if (globalThis.process && typeof globalThis.process.emitWarning === 'function') {
+          globalThis.process.emitWarning('The _stream_wrap module is deprecated.', 'DeprecationWarning', 'DEP0125');
+        }
+      }
       if ((filename === 'zlib' || filename === 'node:zlib') && builtins.zlib && builtins.zlib._capturedMaxLength === undefined && builtins.buffer && typeof builtins.buffer.kMaxLength === 'number') {
         builtins.zlib._capturedMaxLength = builtins.buffer.kMaxLength;
       }

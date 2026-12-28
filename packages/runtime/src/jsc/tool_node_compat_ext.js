@@ -11882,6 +11882,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
   // Web Platform Globals (ErrorEvent, CloseEvent, CustomEvent, ProgressEvent, Performance*, Math.sumPrecise, global EventTarget)
   if (typeof globalThis.Event === 'function') {
+    const messageEventState = new WeakMap();
     if (typeof globalThis.MessageEvent !== 'function') {
       const isValidMessagePort = (v) => {
         if (!v || typeof v !== 'object') return false;
@@ -11889,13 +11890,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (builtins.worker_threads && typeof builtins.worker_threads.MessagePort === 'function' && v instanceof builtins.worker_threads.MessagePort) return true;
         return false;
       };
+      const requireMeState = (self) => {
+        const st = (self && typeof self === 'object') ? messageEventState.get(self) : null;
+        if (!st) throw new TypeError('Illegal invocation');
+        return st;
+      };
       globalThis.MessageEvent = class MessageEvent extends globalThis.Event {
         constructor(type, init = {}) {
           super(type, init);
           Object.setPrototypeOf(this, new.target.prototype);
-          this.data = init && init.data !== undefined ? init.data : null;
-          this.origin = init && init.origin !== undefined ? String(init.origin) : '';
-          this.lastEventId = init && init.lastEventId !== undefined ? String(init.lastEventId) : '';
           let src = null;
           if (init && init.source !== undefined && init.source !== null) {
             if (!isValidMessagePort(init.source)) {
@@ -11904,7 +11907,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             }
             src = init.source;
           }
-          this.source = src;
           let ports = [];
           if (init && init.ports !== undefined) {
             if (init.ports === null || typeof init.ports[Symbol.iterator] !== 'function') {
@@ -11917,9 +11919,21 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               }
             }
           }
-          this.ports = ports;
+          messageEventState.set(this, {
+            data: init && init.data !== undefined ? init.data : null,
+            origin: init && init.origin !== undefined ? String(init.origin) : '',
+            lastEventId: init && init.lastEventId !== undefined ? String(init.lastEventId) : '',
+            source: src,
+            ports: Object.freeze(ports),
+          });
         }
+        get data() { return requireMeState(this).data; }
+        get origin() { return requireMeState(this).origin; }
+        get lastEventId() { return requireMeState(this).lastEventId; }
+        get source() { return requireMeState(this).source; }
+        get ports() { return requireMeState(this).ports; }
       };
+      Object.defineProperty(globalThis.MessageEvent.prototype, Symbol.toStringTag, { value: 'MessageEvent', configurable: true });
     }
     if (typeof globalThis.MessageEvent.prototype.initMessageEvent !== 'function') {
       globalThis.MessageEvent.prototype.initMessageEvent = function initMessageEvent(
@@ -11935,11 +11949,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         try { Object.defineProperty(this, 'type', { value: String(type), configurable: true, writable: true }); } catch {}
         try { Object.defineProperty(this, 'bubbles', { value: Boolean(bubbles), configurable: true, writable: true }); } catch {}
         try { Object.defineProperty(this, 'cancelable', { value: Boolean(cancelable), configurable: true, writable: true }); } catch {}
-        try { Object.defineProperty(this, 'data', { value: data, configurable: true, writable: true }); } catch { this.data = data; }
-        try { Object.defineProperty(this, 'origin', { value: origin !== undefined ? String(origin) : '', configurable: true, writable: true }); } catch {}
-        try { Object.defineProperty(this, 'lastEventId', { value: lastEventId !== undefined ? String(lastEventId) : '', configurable: true, writable: true }); } catch {}
-        try { Object.defineProperty(this, 'source', { value: source ?? null, configurable: true, writable: true }); } catch {}
-        try { Object.defineProperty(this, 'ports', { value: Array.isArray(ports) ? ports : [], configurable: true, writable: true }); } catch {}
+        const st = messageEventState.get(this);
+        if (st) {
+          st.data = data;
+          st.origin = origin !== undefined ? String(origin) : '';
+          st.lastEventId = lastEventId !== undefined ? String(lastEventId) : '';
+          st.source = source ?? null;
+          st.ports = Object.freeze(Array.isArray(ports) ? ports.slice() : []);
+        } else {
+          try { Object.defineProperty(this, 'data', { value: data, configurable: true, writable: true }); } catch { this.data = data; }
+          try { Object.defineProperty(this, 'origin', { value: origin !== undefined ? String(origin) : '', configurable: true, writable: true }); } catch {}
+          try { Object.defineProperty(this, 'lastEventId', { value: lastEventId !== undefined ? String(lastEventId) : '', configurable: true, writable: true }); } catch {}
+          try { Object.defineProperty(this, 'source', { value: source ?? null, configurable: true, writable: true }); } catch {}
+          try { Object.defineProperty(this, 'ports', { value: Array.isArray(ports) ? ports : [], configurable: true, writable: true }); } catch {}
+        }
       };
     }
     if (typeof globalThis.Worker !== 'function' && typeof globalThis.EventTarget === 'function') {
@@ -25999,6 +26022,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (!builtins._http_common) builtins._http_common = builtins['node:_http_common'] = { CRLF: '\r\n', chunkExpression: /(?:^|\W)chunked(?:$|\W)/i, continueExpression: /(?:^|\W)100-continue(?:$|\W)/i };
     if (!builtins._http_incoming) builtins._http_incoming = builtins['node:_http_incoming'] = { IncomingMessage: builtins.http.IncomingMessage };
     if (!builtins._http_outgoing) builtins._http_outgoing = builtins['node:_http_outgoing'] = { OutgoingMessage: builtins.http.OutgoingMessage };
+    if (builtins.http.OutgoingMessage && builtins.http.OutgoingMessage.prototype) {
+      builtins.http.OutgoingMessage.prototype.pipe = function pipe() {
+        throw nodeErr('ERR_STREAM_CANNOT_PIPE', 'Cannot pipe, not readable', Error);
+      };
+    }
   }
   // Native TLS SecureContext ownership/validation (#532) & ALPNProtocols negotiation (#875)
   {
@@ -39940,6 +39968,59 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       };
     }
     Object.defineProperty(Date.prototype, '__home_tz_locale_wrapped', { value: true });
+  }
+
+  // Ensure all WHATWG Streams classes exist as globals with exact Symbol.toStringTag descriptors
+  {
+    const webStreamClassNames = [
+      'WritableStream', 'WritableStreamDefaultWriter', 'WritableStreamDefaultController',
+      'ReadableStream', 'ReadableStreamBYOBRequest', 'ReadableStreamDefaultReader',
+      'ReadableStreamBYOBReader', 'ReadableStreamDefaultController', 'ReadableByteStreamController',
+      'ByteLengthQueuingStrategy', 'CountQueuingStrategy', 'TransformStream',
+      'TransformStreamDefaultController',
+    ];
+    for (const name of webStreamClassNames) {
+      if (typeof globalThis[name] !== 'function') {
+        const Cls = { [name]: class {} }[name];
+        globalThis[name] = Cls;
+      }
+      const proto = globalThis[name] && globalThis[name].prototype;
+      if (proto) {
+        const desc = Object.getOwnPropertyDescriptor(proto, Symbol.toStringTag);
+        if (!desc || desc.value !== name || desc.enumerable !== false || desc.writable !== false || desc.configurable !== true) {
+          try {
+            Object.defineProperty(proto, Symbol.toStringTag, {
+              configurable: true,
+              enumerable: false,
+              value: name,
+              writable: false,
+            });
+          } catch {}
+        }
+      }
+    }
+  }
+
+  // Strict queueMicrotask argument validation, 0-arg callback invocation, & class-ctor error text
+  if (typeof globalThis.queueMicrotask === 'function' && !globalThis.queueMicrotask.__home_qm_wrapped) {
+    const origQM = globalThis.queueMicrotask;
+    const wrappedQM = function queueMicrotask(callback) {
+      if (typeof callback !== 'function') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+      }
+      return origQM.call(globalThis, () => {
+        try {
+          callback();
+        } catch (err) {
+          if (err instanceof TypeError && /cannot be invoked without 'new'|cannot call a class constructor/i.test(String(err.message))) {
+            err.message = 'Cannot call a class constructor without |new|';
+          }
+          throw err;
+        }
+      });
+    };
+    Object.defineProperty(wrappedQM, '__home_qm_wrapped', { value: true });
+    globalThis.queueMicrotask = wrappedQM;
   }
 
   // Emit stderr warning if NODE_V8_COVERAGE is set while inspector is disabled

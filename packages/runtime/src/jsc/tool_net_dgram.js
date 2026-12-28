@@ -1964,6 +1964,14 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           self.emit('connection', sock);
         },
         close(cb2) { self.close(cb2); },
+        getsockname(out) {
+          if (out && typeof out === 'object' && self._address && typeof self._address === 'object') {
+            out.address = self._address.address;
+            out.family = self._address.family;
+            out.port = self._address.port;
+          }
+          return 0;
+        },
         ref() { self.ref(); },
         unref() { self.unref(); },
       };
@@ -2063,6 +2071,18 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
 
     address() {
       if (!this.listening) return null;
+      if (this._handle && typeof this._handle.getsockname === 'function') {
+        const out = {};
+        const err = this._handle.getsockname(out);
+        if (typeof err === 'number' && err < 0) {
+          const name = ERRNO_NAMES[-err] || String(-err);
+          const e = new Error(`address ${name}`);
+          e.code = name;
+          e.errno = err;
+          e.syscall = 'address';
+          throw e;
+        }
+      }
       return this._address;
     }
 
@@ -2844,27 +2864,137 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
 
   // Augment node:net with SocketAddress (#1154)
   if (builtins.net && typeof builtins.net.SocketAddress !== 'function') {
+    function parseIpv4Part(part) {
+      if (!part.length) return -1;
+      if (/^0[xX][0-9a-fA-F]*$/.test(part)) {
+        if (part.length === 2) return 0;
+        return parseInt(part.slice(2), 16);
+      }
+      if (/^0[0-7]+$/.test(part)) return parseInt(part, 8);
+      if (/^\d+$/.test(part)) return parseInt(part, 10);
+      return -1;
+    }
+    function parseFlexibleIpv4(raw) {
+      if (!raw || raw.startsWith('.') || raw.endsWith('..')) return null;
+      const parts = raw.endsWith('.') ? raw.slice(0, -1).split('.') : raw.split('.');
+      if (parts.length === 0 || parts.length > 4) return null;
+      const nums = [];
+      for (let i = 0; i < parts.length; i++) {
+        const n = parseIpv4Part(parts[i]);
+        if (n < 0 || !Number.isFinite(n)) return null;
+        nums.push(n);
+      }
+      for (let i = 0; i < nums.length - 1; i++) {
+        if (nums[i] > 255) return null;
+      }
+      const last = nums[nums.length - 1];
+      const maxLast = Math.pow(256, 5 - nums.length);
+      if (last >= maxLast) return null;
+      let val = last;
+      for (let i = 0; i < nums.length - 1; i++) {
+        val += nums[i] * Math.pow(256, 3 - i);
+      }
+      return `${(val >>> 24) & 255}.${(val >>> 16) & 255}.${(val >>> 8) & 255}.${val & 255}`;
+    }
+    function normalizeIpv6(raw) {
+      if (!builtins.net.isIPv6(raw)) return null;
+      const pct = raw.indexOf('%');
+      const zone = pct !== -1 ? raw.slice(pct) : '';
+      const addr = pct !== -1 ? raw.slice(0, pct) : raw;
+      const halves = addr.split('::');
+      if (halves.length > 2) return null;
+      const parseSide = (side) => {
+        if (!side) return [];
+        const segs = side.split(':');
+        const out = [];
+        for (let i = 0; i < segs.length; i++) {
+          const seg = segs[i];
+          if (seg.includes('.') && i === segs.length - 1) {
+            const p4 = seg.split('.').map(Number);
+            if (p4.length !== 4 || p4.some((x) => !Number.isInteger(x) || x < 0 || x > 255)) return null;
+            out.push((p4[0] << 8) | p4[1], (p4[2] << 8) | p4[3]);
+          } else {
+            if (!/^[0-9a-fA-F]{1,4}$/.test(seg)) return null;
+            out.push(parseInt(seg, 16));
+          }
+        }
+        return out;
+      };
+      const left = parseSide(halves[0]);
+      const right = halves.length === 2 ? parseSide(halves[1]) : [];
+      if (!left || !right) return null;
+      let groups;
+      if (halves.length === 2) {
+        const fill = 8 - left.length - right.length;
+        if (fill < 1) return null;
+        groups = left.concat(new Array(fill).fill(0), right);
+      } else {
+        if (left.length !== 8) return null;
+        groups = left;
+      }
+      let bestStart = -1, bestLen = 0, curStart = -1, curLen = 0;
+      for (let i = 0; i < 8; i++) {
+        if (groups[i] === 0) {
+          if (curStart === -1) { curStart = i; curLen = 1; } else { curLen++; }
+          if (curLen > bestLen) { bestStart = curStart; bestLen = curLen; }
+        } else {
+          curStart = -1; curLen = 0;
+        }
+      }
+      if (bestLen < 2) bestStart = -1;
+      const hex = groups.map((g) => g.toString(16));
+      if (bestStart === -1) return hex.join(':') + zone;
+      const before = hex.slice(0, bestStart).join(':');
+      const after = hex.slice(bestStart + bestLen).join(':');
+      return `${before}::${after}${zone}`;
+    }
     class SocketAddress {
       constructor(options = {}) {
         if (options !== undefined && (options === null || typeof options !== 'object')) {
           throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${fmtNetReceived(options)}`, TypeError);
         }
         const opts = options || {};
-        const family = opts.family !== undefined ? String(opts.family).toLowerCase() : 'ipv4';
-        if (family !== 'ipv4' && family !== 'ipv6') {
-          throw makeNodeError('ERR_INVALID_ARG_VALUE', `Invalid SocketAddress family: ${family}`, TypeError);
+        let family = 'ipv4';
+        if (opts.family !== undefined) {
+          if (typeof opts.family !== 'string') {
+            throw makeNodeError('ERR_INVALID_ARG_VALUE', `The property 'options.family' is invalid.${fmtNetReceived(opts.family)}`, TypeError);
+          }
+          family = opts.family.toLowerCase();
+          if (family !== 'ipv4' && family !== 'ipv6') {
+            throw makeNodeError('ERR_INVALID_ARG_VALUE', `Invalid SocketAddress family: ${family}`, TypeError);
+          }
         }
-        const address = opts.address !== undefined ? String(opts.address) : (family === 'ipv6' ? '::' : '127.0.0.1');
-        if ((family === 'ipv4' && !builtins.net.isIPv4(address)) || (family === 'ipv6' && !builtins.net.isIPv6(address))) {
+        let address;
+        if (opts.address !== undefined) {
+          if (typeof opts.address !== 'string') {
+            throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "options.address" property must be of type string.${fmtNetReceived(opts.address)}`, TypeError);
+          }
+          address = opts.address;
+        } else {
+          address = family === 'ipv6' ? '::' : '127.0.0.1';
+        }
+        if (family === 'ipv6') {
+          const norm6 = normalizeIpv6(address);
+          if (!norm6) {
+            throw makeNodeError('ERR_INVALID_ADDRESS', `Invalid ${family} address: ${address}`, Error);
+          }
+          address = norm6;
+        } else if (!builtins.net.isIPv4(address)) {
           throw makeNodeError('ERR_INVALID_ADDRESS', `Invalid ${family} address: ${address}`, Error);
         }
-        const port = opts.port !== undefined ? Number(opts.port) : 0;
-        if (!Number.isInteger(port) || port < 0 || port > 65535) {
-          throw makeNodeError('ERR_SOCKET_BAD_PORT', `Invalid port: ${port}`, RangeError);
+        let port = 0;
+        if (opts.port !== undefined) {
+          if (typeof opts.port !== 'number' || !Number.isInteger(opts.port) || opts.port < 0 || opts.port > 65535) {
+            throw makeNodeError('ERR_SOCKET_BAD_PORT', `Invalid port: ${opts.port}`, RangeError);
+          }
+          port = opts.port;
         }
-        const flowlabel = opts.flowlabel !== undefined ? Number(opts.flowlabel) : 0;
-        if (!Number.isInteger(flowlabel) || flowlabel < 0 || flowlabel > 0xfffff) {
-          throw makeNodeError('ERR_INVALID_ARG_VALUE', `Invalid flowlabel: ${flowlabel}`, RangeError);
+        let flowlabel = 0;
+        if (opts.flowlabel !== undefined) {
+          if (typeof opts.flowlabel !== 'number' || !Number.isInteger(opts.flowlabel) || opts.flowlabel < 0 || opts.flowlabel > 0xfffff) {
+            throw makeNodeError('ERR_OUT_OF_RANGE', `The value of "options.flowlabel" is out of range. It must be >= 0 and <= 1048575. Received ${opts.flowlabel}`, RangeError);
+          }
+          flowlabel = opts.flowlabel;
         }
         Object.defineProperties(this, {
           address: { value: address, enumerable: true, configurable: true },
@@ -2876,6 +3006,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       static parse(input) {
         if (typeof input !== 'string') return undefined;
         const s = input.trim();
+        if (!s) return undefined;
         let address = s;
         let port = 0;
         let family = 'ipv4';
@@ -2884,16 +3015,27 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           if (close === -1) return undefined;
           address = s.slice(1, close);
           family = 'ipv6';
-          if (s[close + 1] === ':') port = Number(s.slice(close + 2));
+          const tail = s.slice(close + 1);
+          if (tail.length > 0) {
+            if (!tail.startsWith(':') || !/^\d+$/.test(tail.slice(1))) return undefined;
+            port = Number(tail.slice(1));
+          }
         } else {
           const firstColon = s.indexOf(':');
           const lastColon = s.lastIndexOf(':');
           if (firstColon !== -1 && firstColon === lastColon) {
             address = s.slice(0, firstColon);
-            port = Number(s.slice(firstColon + 1));
+            const pStr = s.slice(firstColon + 1);
+            if (!/^\d+$/.test(pStr)) return undefined;
+            port = Number(pStr);
           } else if (firstColon !== -1) {
             family = 'ipv6';
           }
+        }
+        if (family === 'ipv4') {
+          const norm4 = parseFlexibleIpv4(address);
+          if (!norm4) return undefined;
+          address = norm4;
         }
         try { return new SocketAddress({ address, family, port }); }
         catch { return undefined; }
