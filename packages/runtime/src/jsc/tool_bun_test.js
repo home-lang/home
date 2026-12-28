@@ -611,7 +611,9 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
         check(arr.some(el => matchEqual(el, item, false)), `Expected ${fmt(actual)} to contain equal ${fmt(item)}`);
       },
       toHaveLength(len) {
-        const got = actual != null ? (actual.length !== undefined ? actual.length : actual.size) : undefined;
+        const got = actual != null
+          ? (actual.length !== undefined ? actual.length : (actual.size !== undefined ? actual.size : actual.byteLength))
+          : undefined;
         check(got === len, `Expected length ${len}, got ${got}`);
       },
       toHaveProperty(path, val) {
