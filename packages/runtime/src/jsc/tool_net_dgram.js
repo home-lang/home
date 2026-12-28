@@ -775,8 +775,9 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         }
       }
       if (flushedAny && this._writeQueue.length === 0) {
+        const shouldDrain = this._needDrain;
         this._needDrain = false;
-        this.emit('drain');
+        if (shouldDrain) this.emit('drain');
       }
       if (this._wantEnd && this._writeQueue.length === 0 && !this._shutdownSent) {
         this._shutdownSent = true;
@@ -1475,6 +1476,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           if (this._timeoutMs > 0 || this._timeoutTimer !== null) this._resetTimeout();
           this._writeQueue.push({ buf: res, cb });
           this._writeOffset = 0;
+          this._needDrain = true;
           scheduleBurst();
           return false;
         }
@@ -1511,11 +1513,13 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           if (this._timeoutMs > 0 || this._timeoutTimer !== null) this._resetTimeout();
           this._writeQueue.push({ buf, cb });
           this._writeOffset = n;
+          this._needDrain = true;
           scheduleBurst();
           return false;
         }
         // EAGAIN (n === null) -> fall through to queue
         this._writeQueue.push({ buf, cb });
+        this._needDrain = true;
         scheduleBurst();
         return false;
       }
@@ -1524,7 +1528,11 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         this._flushWrites();
         if (this._writeQueue.length > 0) scheduleBurst();
       }
-      return this._writeQueue.length === 0;
+      if (this._writeQueue.length > 0) {
+        this._needDrain = true;
+        return false;
+      }
+      return true;
     }
 
     _emitPendingLocalLookup() {
