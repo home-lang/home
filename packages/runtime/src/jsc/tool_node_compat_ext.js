@@ -28215,6 +28215,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       };
     }
     if (!proc.report || !proc.report.__home_full_report) {
+      let nativeReportHeader = null;
+      if (proc.report && typeof proc.report.getReport === 'function') {
+        try {
+          const prevRep = proc.report.getReport();
+          if (prevRep && prevRep.header && typeof prevRep.header === 'object') {
+            nativeReportHeader = prevRep.header;
+          }
+        } catch {}
+      }
       let reportDir = '';
       let reportFilename = '';
       let reportCompact = false;
@@ -28264,6 +28273,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             wordSize: 64,
             arch: proc.arch || 'arm64',
             platform: proc.platform || 'darwin',
+            ...(nativeReportHeader && nativeReportHeader.glibcVersionRuntime ? { glibcVersionRuntime: nativeReportHeader.glibcVersionRuntime } : {}),
             componentVersions: Object.assign({}, proc.versions || {}),
             release: Object.assign({ name: 'node' }, proc.release || {}),
             osName: typeof osMod.type === 'function' ? osMod.type() : (proc.platform || 'Darwin'),
@@ -29331,16 +29341,111 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return store;
     }
 
+    const caDerIndexCache = new WeakMap();
+    function getCaDerIndex(clientCas) {
+      const cached = caDerIndexCache.get(clientCas);
+      if (cached && cached.len === clientCas.length) return cached;
+      const caBlocks = splitPemCerts(clientCas);
+      if (caBlocks.length === 0) return null;
+      const caSet = new Set();
+      const pemStrs = [];
+      const pemBufs = [];
+      const derBufs = [];
+      for (let i = 0; i < caBlocks.length; i++) {
+        const s = caBlocks[i].toString('utf8').trim();
+        caSet.add(s);
+        pemStrs.push(s);
+        pemBufs.push(caBlocks[i]);
+        const b64 = s.replace(/-----BEGIN [^-]+-----/g, '').replace(/-----END [^-]+-----/g, '').replace(/\s+/g, '');
+        let der = null;
+        try { der = Buffer.from(b64, 'base64'); } catch {}
+        derBufs.push(der);
+      }
+      const idx = { len: clientCas.length, caSet, pemStrs, pemBufs, derBufs };
+      caDerIndexCache.set(clientCas, idx);
+      return idx;
+    }
+
+    function pickAsciiIssuerNeedle(cert) {
+      const attrs = cert && cert._issuerAttrs;
+      if (!attrs || typeof attrs !== 'object') return null;
+      const lists = [attrs.CN, attrs.O];
+      let best = null;
+      for (let li = 0; li < lists.length; li++) {
+        const arr = lists[li];
+        if (!Array.isArray(arr)) continue;
+        for (let ai = 0; ai < arr.length; ai++) {
+          const v = arr[ai];
+          if (typeof v !== 'string' || v.length < 2) continue;
+          let ascii = true;
+          for (let ci = 0; ci < v.length; ci++) {
+            const cc = v.charCodeAt(ci);
+            if (cc < 0x20 || cc > 0x7e) { ascii = false; break; }
+          }
+          if (ascii && (!best || v.length > best.length)) best = v;
+        }
+      }
+      return best;
+    }
+
     function certTrustedByCas(serverCerts, clientCas) {
       const srvBlocks = splitPemCerts(serverCerts);
       if (srvBlocks.length === 0) return false;
+      const srvStrs = srvBlocks.map((b) => b.toString('utf8').trim());
+      const hasX509 = Boolean(builtins.crypto && typeof builtins.crypto.X509Certificate === 'function');
+      // Fast path for large unparsed CA stores (e.g. 140+ system root CAs):
+      // avoid eagerly ASN.1-parsing every root CA by pre-filtering raw DER bytes
+      // using the chain cert's issuer CN/O attribute (exact ASCII or UTF-16BE BMPString).
+      if (hasX509 && Array.isArray(clientCas) && clientCas.length >= 24 && !caTrustStoreCache.has(clientCas)) {
+        const idx = getCaDerIndex(clientCas);
+        if (!idx) return false;
+        for (let i = 0; i < srvStrs.length; i++) {
+          if (idx.caSet.has(srvStrs[i])) return true;
+        }
+        try {
+          const chain = [];
+          const needles = [];
+          let allHaveNeedle = true;
+          for (let i = 0; i < srvBlocks.length; i++) {
+            const c = getCachedX509(srvStrs[i], srvBlocks[i]);
+            if (c) {
+              chain.push(c);
+              const needle = pickAsciiIssuerNeedle(c);
+              if (!needle) { allHaveNeedle = false; break; }
+              needles.push(needle);
+            }
+          }
+          if (allHaveNeedle) {
+            for (let i = 0; i < chain.length; i++) {
+              const issuer = chain[i].issuer;
+              const needleStr = needles[i];
+              const needleBuf = Buffer.from(needleStr, 'ascii');
+              const needleU16 = Buffer.allocUnsafe(needleStr.length * 2);
+              for (let ci = 0; ci < needleStr.length; ci++) {
+                needleU16[ci * 2] = 0;
+                needleU16[ci * 2 + 1] = needleStr.charCodeAt(ci);
+              }
+              for (let k = 0; k < idx.derBufs.length; k++) {
+                const db = idx.derBufs[k];
+                if (!db || (db.indexOf(needleBuf) === -1 && db.indexOf(needleU16) === -1)) continue;
+                const cand = getCachedX509(idx.pemStrs[k], idx.pemBufs[k]);
+                if (!cand) continue;
+                if (issuer && cand.subject && cand.subject !== issuer) continue;
+                try {
+                  if (chain[i].verify(cand.publicKey)) return true;
+                } catch {}
+              }
+            }
+            return false;
+          }
+        } catch {}
+      }
       const store = getParsedCaStore(clientCas);
       if (!store) return false;
-      const srvStrs = srvBlocks.map((b) => b.toString('utf8').trim());
       for (let i = 0; i < srvStrs.length; i++) {
         if (store.caSet.has(srvStrs[i])) return true;
       }
-      if (builtins.crypto && typeof builtins.crypto.X509Certificate === 'function') {
+      if (hasX509) {
         try {
           const chain = [];
           for (let i = 0; i < srvBlocks.length; i++) {

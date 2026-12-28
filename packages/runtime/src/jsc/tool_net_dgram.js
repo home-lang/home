@@ -743,66 +743,64 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
 
     _flushWrites() {
       if (this.destroyed || this._fd < 0 || this.connecting || this._corked > 0) return;
-      const q = this._writeQueue;
-      let qIdx = 0;
-      let flushedAny = false;
-      while (qIdx < q.length) {
-        const head = q[qIdx];
-        const rem = head.buf.byteLength - this._writeOffset;
-        if (rem <= 0) {
-          qIdx++;
-          this._writeOffset = 0;
-          if (typeof head.cb === 'function') head.cb(null);
-          continue;
-        }
-        const n = native.write(this._fd, head.buf, this._writeOffset, rem);
-        if (n === null) break; // EAGAIN, wait for POLLOUT
-        if (n < 0) {
-          const err = makeSysError(n, 'write');
-          const cbs = q.splice(qIdx);
-          q.length = 0;
-          this._writeOffset = 0;
-          this._writeQueueBytes = 0;
-          for (const item of cbs) {
-            if (typeof item.cb === 'function') item.cb(err);
+      if (this._flushingWrites) return;
+      this._flushingWrites = true;
+      try {
+        const q = this._writeQueue;
+        let flushedAny = false;
+        while (q.length > 0 && !this.destroyed && this._fd >= 0 && !this.connecting && this._corked === 0) {
+          const head = q[0];
+          const rem = head.buf.byteLength - this._writeOffset;
+          if (rem <= 0) {
+            q.shift();
+            this._writeOffset = 0;
+            if (typeof head.cb === 'function') head.cb(null);
+            continue;
           }
-          this.destroy(err);
-          return;
+          const n = native.write(this._fd, head.buf, this._writeOffset, rem);
+          if (n === null) break; // EAGAIN, wait for POLLOUT
+          if (n < 0) {
+            const err = makeSysError(n, 'write');
+            const cbs = q.splice(0);
+            this._writeOffset = 0;
+            this._writeQueueBytes = 0;
+            for (const item of cbs) {
+              if (typeof item.cb === 'function') item.cb(err);
+            }
+            this.destroy(err);
+            return;
+          }
+          this._bytesWritten += n;
+          this._writeOffset += n;
+          this._writeQueueBytes = Math.max(0, (this._writeQueueBytes || 0) - n);
+          if (this._timeoutMs > 0 || this._timeoutTimer !== null) this._resetTimeout();
+          if (this._writeOffset >= head.buf.byteLength) {
+            q.shift();
+            this._writeOffset = 0;
+            flushedAny = true;
+            if (typeof head.cb === 'function') head.cb(null);
+          } else {
+            break;
+          }
         }
-        this._bytesWritten += n;
-        this._writeOffset += n;
-        this._writeQueueBytes = Math.max(0, (this._writeQueueBytes || 0) - n);
-        if (this._timeoutMs > 0 || this._timeoutTimer !== null) this._resetTimeout();
-        if (this._writeOffset >= head.buf.byteLength) {
-          qIdx++;
-          this._writeOffset = 0;
-          flushedAny = true;
-          if (typeof head.cb === 'function') head.cb(null);
-        } else {
-          break;
+        if (flushedAny && q.length === 0) {
+          const shouldDrain = this._needDrain;
+          this._needDrain = false;
+          if (shouldDrain) this.emit('drain');
         }
-      }
-      if (qIdx === q.length) {
-        q.length = 0;
-        this._writeQueueBytes = 0;
-      } else if (qIdx > 0) {
-        q.splice(0, qIdx);
-      }
-      if (flushedAny && q.length === 0) {
-        const shouldDrain = this._needDrain;
-        this._needDrain = false;
-        if (shouldDrain) this.emit('drain');
-      }
-      if (this._wantEnd && q.length === 0 && !this._shutdownSent) {
-        this._shutdownSent = true;
-        native.shutdownWrite(this._fd);
-        this._writableFinished = true;
-        this.emit('finish');
-        if (this._readableEnded) {
-          const closeFn = () => { if (!this._destroyed) this._closeNative(false); };
-          if (typeof setImmediate === 'function') setImmediate(closeFn);
-          else queueMicrotask(closeFn);
+        if (this._wantEnd && q.length === 0 && !this._shutdownSent && !this.destroyed && this._fd >= 0) {
+          this._shutdownSent = true;
+          native.shutdownWrite(this._fd);
+          this._writableFinished = true;
+          this.emit('finish');
+          if (this._readableEnded) {
+            const closeFn = () => { if (!this._destroyed) this._closeNative(false); };
+            if (typeof setImmediate === 'function') setImmediate(closeFn);
+            else queueMicrotask(closeFn);
+          }
         }
+      } finally {
+        this._flushingWrites = false;
       }
     }
 
@@ -3588,12 +3586,10 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         if (opts.tls && builtins.tls && typeof builtins.tls.connect === 'function') {
           const tlsOpts = (typeof opts.tls === 'object' && opts.tls !== null) ? Object.assign({}, opts.tls) : {};
           const hasHandshake = typeof handlers.handshake === 'function';
-          const envRejectUnauth = !(globalThis.process && globalThis.process.env && globalThis.process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0');
-          const wantsVerify = tlsOpts.rejectUnauthorized !== undefined ? Boolean(tlsOpts.rejectUnauthorized) : envRejectUnauth;
           const connectOpts = Object.assign({}, tlsOpts, {
             host: opts.hostname || 'localhost',
             port: opts.port,
-            rejectUnauthorized: hasHandshake ? (tlsOpts.rejectUnauthorized === true) : wantsVerify,
+            rejectUnauthorized: tlsOpts.rejectUnauthorized === true,
           });
           if (tlsOpts.serverName !== undefined && connectOpts.servername === undefined) {
             connectOpts.servername = tlsOpts.serverName;
