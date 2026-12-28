@@ -137034,7 +137034,16 @@ pub const Checker = struct {
                                 removeObjectMemberByName(&members, m.name);
                                 continue;
                             }
-                            if (source_is_class_instance and (m.is_method or m.is_readonly or self.memberNameIsEcmaPrivate(m.name))) continue;
+                            // Methods and accessors live on the prototype; a
+                            // `readonly` field is copied like any other.
+                            const from_prototype = m.is_method or if (m.decl_node != hir_mod.none_node_id and m.declaration_origin == 0)
+                                switch (self.hir.kindOf(m.decl_node)) {
+                                    .fn_decl, .fn_expr => true,
+                                    else => false,
+                                }
+                            else
+                                m.is_readonly;
+                            if (source_is_class_instance and (from_prototype or self.memberNameIsEcmaPrivate(m.name))) continue;
                             if (source_is_class_static and m.name != prototype_name) continue;
                             if (!m.is_optional and !spread_may_be_empty) {
                                 if (explicit_props.get(m.name)) |prop_node| {
@@ -137045,6 +137054,8 @@ pub const Checker = struct {
                             // `undefined` (spread takes the getter type; none ⇒
                             // undefined). objectSpreadSetonlyAccessor.ts.
                             var spread_m = m;
+                            // The copy is a new object, so nothing in it is read-only.
+                            spread_m.is_readonly = false;
                             if (try self.objectLiteralMemberIsSetOnlyAccessor(spread_expr, m.name)) {
                                 spread_m.type = types.Primitive.undefined_t;
                                 spread_m.is_method = false;
@@ -330257,4 +330268,17 @@ test "checker: an endless loop needs no return after it" {
     try T.expect(s.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.fn_lacks_ending_return, s.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: a spread copy is writable and keeps readonly class fields" {
+    const s = try newSetup(
+        \\const o = { a: 1 } as const; const z = { ...o, d: true }; z.a = 1; declare const ro: { readonly x: number }; const c = { ...ro }; c.x = 2; class A { readonly id: number = 1; n = 2; } const b = { ...new A() }; b.id.toFixed(); b.id = 3;
+        \\c.x = "a";
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expect(s.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 2);
 }
