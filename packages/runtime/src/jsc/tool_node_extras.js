@@ -10298,7 +10298,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
             && (isEval || (fsModSab && typeof fsModSab.existsSync === 'function' && fsModSab.existsSync(target)));
           if (canRunInProcSab) {
             const selfWorker = this;
-            const kWorkerExit = Symbol('kWorkerExit');
+            const kWorkerExit = globalThis.__home_worker_exit_sentinel || (globalThis.__home_worker_exit_sentinel = Symbol('kWorkerExit'));
             const inProcPort = new EventEmitterCls();
             inProcPort.postMessage = function(val) {
               if (selfWorker._terminated) return;
@@ -10367,7 +10367,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
                 selfWorker.threadId = -1;
                 queueMicrotask(() => selfWorker.emit('exit', selfWorker._exitCode));
               }
-              if (inSyncEval) throw kWorkerExit;
+              throw kWorkerExit;
             };
             this.emit('online');
             try {

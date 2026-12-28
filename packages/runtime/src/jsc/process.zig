@@ -460,6 +460,7 @@ const install_glue =
     \\    };
     \\  }
     \\  function uncaughtTick(error, origin, rejectedPromise) {
+    \\    if (error && error === globalThis.__home_worker_exit_sentinel) return;
     \\    var p = globalThis.process;
     \\    if (origin === undefined) origin = "uncaughtException";
     \\    if (origin === "unhandledRejection") {
