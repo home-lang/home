@@ -193020,6 +193020,7 @@ pub const Checker = struct {
                             !self.typeIsNullishOnly(arg_types[i]) and
                             !self.signatureOwnsTypeParameter(sig, param_t) and
                             !self.sameTypeParameterName(arg_types[i], param_t) and
+                            !self.intersectionHasConstituentWithinTarget(arg_types[i], param_t) and
                             !try self.sameEnclosingTypeParameterDisplay(args[i], arg_types[i], param_t) and
                             !try self.typeParameterConstraintAssignableToParam(arg_types[i], param_t) and
                             arg_types[i] != types.Primitive.any and
@@ -203337,6 +203338,7 @@ pub const Checker = struct {
     fn isArgumentAssignableToParam(self: *Checker, arg_node: NodeId, arg_t: TypeId, param_t: TypeId) !bool {
         if (arg_t == types.Primitive.any) return param_t != types.Primitive.never;
         if (self.noInferInnerType(param_t)) |inner| return self.isArgumentAssignableToParam(arg_node, arg_t, inner);
+        if (self.intersectionHasConstituentWithinTarget(arg_t, param_t)) return true;
         if (try self.resolveExactIndexedAccessForArgument(param_t, 0)) |resolved| {
             if (resolved != param_t) return self.isArgumentAssignableToParam(arg_node, arg_t, resolved);
         }
@@ -206206,7 +206208,7 @@ pub const Checker = struct {
     }
 
     fn contextualReturnTypeParameterConstraintMismatch(self: *Checker, source_ret: TypeId, target_ret: TypeId) CheckError!bool {
-        if (source_ret == target_ret) return false;
+        if (source_ret == target_ret or self.intersectionHasConstituentWithinTarget(source_ret, target_ret)) return false;
         if (!self.strict_flags.strict_null_checks and
             (source_ret == types.Primitive.null_t or source_ret == types.Primitive.undefined_t))
         {
@@ -328164,4 +328166,17 @@ test "checker: a mapped lookup with a generic key stays correlated" {
     try s.checker.checkSourceFile(s.root);
     try T.expectEqual(TsCodes.argument_type_mismatch, s.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(s, 5);
+}
+
+test "checker: an intersection is accepted where its type parameter is" {
+    const s = try newSetup(
+        \\declare function f<T extends { id: string }>(t: T): void;
+        \\function a<T extends { id: string }>(p: T & {}, q: T & { x: 1 }): T { f<T>(p); f<T>(q); if (q.x) return q; return p; }
+        \\function b<T extends { id: string }>(c: T, p: Partial<T>): T { return { ...c, ...p }; }
+        \\function c<T extends { id: string }, U extends { id: string }>(u: U & { x: 1 }): T { return u; }
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try expectOnlyDiagnosticOnLine(s, 4);
 }
