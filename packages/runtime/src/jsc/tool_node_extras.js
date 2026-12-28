@@ -2009,6 +2009,48 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
 
   // ---- node:diagnostics_channel ----
   const channels = new Map();
+  const activeChannels = new Set();
+  const useWeakChannels = typeof WeakRef === 'function';
+  const channelRegistry = (useWeakChannels && typeof FinalizationRegistry === 'function')
+    ? new FinalizationRegistry((name) => {
+        const ref = channels.get(name);
+        if (ref && typeof ref.deref === 'function' && ref.deref() === undefined) {
+          channels.delete(name);
+        }
+      })
+    : null;
+  function lookupChannel(name) {
+    const entry = channels.get(name);
+    if (!entry) return undefined;
+    if (useWeakChannels && entry instanceof WeakRef) {
+      const ch = entry.deref();
+      if (!ch) {
+        channels.delete(name);
+        return undefined;
+      }
+      return ch;
+    }
+    return entry;
+  }
+  function storeChannel(name, ch) {
+    if (useWeakChannels) {
+      channels.set(name, new WeakRef(ch));
+      if (channelRegistry) channelRegistry.register(ch, name);
+    } else {
+      channels.set(name, ch);
+    }
+  }
+  function syncChannelActive(ch) {
+    if (ch.hasSubscribers) {
+      activeChannels.add(ch);
+    } else {
+      activeChannels.delete(ch);
+      if (!ch._dcPinned) {
+        const cur = lookupChannel(ch.name);
+        if (cur === ch) channels.delete(ch.name);
+      }
+    }
+  }
   const kDcSubscribers = Symbol('kDcSubscribers');
   const kDcStores = Symbol('kDcStores');
   function dcTriggerUncaught(err) {
@@ -2036,12 +2078,14 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     subscribe(onMessage) {
       if (typeof onMessage !== 'function') argError('ERR_INVALID_ARG_TYPE', 'subscriber must be a function');
       this[kDcSubscribers].push(onMessage);
+      syncChannelActive(this);
     }
     unsubscribe(onMessage) {
       const subs = this[kDcSubscribers];
       const idx = subs.indexOf(onMessage);
       if (idx === -1) return false;
       subs.splice(idx, 1);
+      syncChannelActive(this);
       return true;
     }
     bindStore(store, transform) {
@@ -2052,9 +2096,12 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         argError('ERR_INVALID_ARG_TYPE', 'The "transform" argument must be of type function.');
       }
       this[kDcStores].set(store, transform || null);
+      syncChannelActive(this);
     }
     unbindStore(store) {
-      return this[kDcStores].delete(store);
+      const ok = this[kDcStores].delete(store);
+      syncChannelActive(this);
+      return ok;
     }
     publish(message) {
       const snap = this[kDcSubscribers].slice();
@@ -2089,9 +2136,15 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       return runAt(0);
     }
   }
-  function getChannel(name) {
-    let ch = channels.get(name);
-    if (!ch) { ch = new Channel(name); channels.set(name, ch); }
+  function getChannel(name, pin = true) {
+    let ch = lookupChannel(name);
+    if (!ch) {
+      ch = new Channel(name);
+      ch._dcPinned = Boolean(pin);
+      storeChannel(name, ch);
+    } else if (pin) {
+      ch._dcPinned = true;
+    }
     return ch;
   }
   class TracingChannel {
@@ -2245,15 +2298,21 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   const diagnosticsChannelApi = {
     Channel,
     BoundedChannel,
-    channel: getChannel,
+    channel(name) { return getChannel(name, true); },
     boundedChannel(name, options) {
-      let ch = channels.get(name);
-      if (!ch) { ch = new BoundedChannel(name, options); channels.set(name, ch); }
+      let ch = lookupChannel(name);
+      if (!ch) {
+        ch = new BoundedChannel(name, options);
+        ch._dcPinned = true;
+        storeChannel(name, ch);
+      } else {
+        ch._dcPinned = true;
+      }
       return ch;
     },
-    hasSubscribers(name) { const ch = channels.get(name); return ch ? ch.hasSubscribers : false; },
-    subscribe(name, onMessage) { getChannel(name).subscribe(onMessage); },
-    unsubscribe(name, onMessage) { const ch = channels.get(name); return ch ? ch.unsubscribe(onMessage) : false; },
+    hasSubscribers(name) { const ch = lookupChannel(name); return ch ? ch.hasSubscribers : false; },
+    subscribe(name, onMessage) { getChannel(name, false).subscribe(onMessage); },
+    unsubscribe(name, onMessage) { const ch = lookupChannel(name); return ch ? ch.unsubscribe(onMessage) : false; },
     tracingChannel(nameOrChannels) { return new TracingChannel(nameOrChannels); },
   };
   builtins.diagnostics_channel = diagnosticsChannelApi;

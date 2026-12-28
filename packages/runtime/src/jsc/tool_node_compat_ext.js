@@ -21003,8 +21003,23 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
     }
 
-    vmMod.Script = Script;
-    vmMod.createScript = function createScript(code, options) { return new Script(code, options); };
+    const ScriptProxy = typeof Proxy === 'function'
+      ? new Proxy(Script, {
+          apply() {
+            throw new TypeError("Class constructor Script cannot be invoked without 'new'");
+          },
+        })
+      : Script;
+    try {
+      Object.defineProperty(Script.prototype, 'constructor', {
+        value: ScriptProxy,
+        writable: true,
+        configurable: true,
+        enumerable: false,
+      });
+    } catch {}
+    vmMod.Script = ScriptProxy;
+    vmMod.createScript = function createScript(code, options) { return new ScriptProxy(code, options); };
 
     vmMod.compileFunction = function compileFunction(code, params = [], options = {}) {
       if (typeof code !== 'string') {
@@ -43224,6 +43239,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       '[object Int16Array]', '[object Uint16Array]',
       '[object Int32Array]', '[object Uint32Array]',
       '[object BigInt64Array]', '[object BigUint64Array]',
+      '[object Float16Array]', '[object Float32Array]', '[object Float64Array]',
     ]);
     const webGetRandomValues = function getRandomValues(typedArray) {
       if (!validCryptoReceivers.has(this)) {
