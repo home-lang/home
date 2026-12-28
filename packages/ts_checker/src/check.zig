@@ -136613,6 +136613,12 @@ pub const Checker = struct {
                                 try self.collectUnionSpreadCommonMembers(st, &union_members_buf);
                                 break :src_members_blk union_members_buf.items;
                             }
+                            if (st < self.interner.pool.typeCount() and
+                                self.interner.pool.flagsOf(st).is_intersection)
+                            {
+                                try self.collectIntersectionSpreadMembers(st, &union_members_buf);
+                                break :src_members_blk union_members_buf.items;
+                            }
                             break :src_members_blk self.interner.objectMembers(st);
                         };
                         const source_is_class_instance = self.class_name_by_instance.contains(st);
@@ -139638,6 +139644,22 @@ pub const Checker = struct {
         if (result_types.items.len == 0) return null;
         if (result_types.items.len == 1) return result_types.items[0];
         return self.interner.internUnion(result_types.items) catch return error.OutOfMemory;
+    }
+
+    /// `{ ...t }` with `t: Omit<A, "id"> & { id?: string }` has the
+    /// properties of both parts. A part that is still generic is kept by
+    /// the caller as a deferred spread.
+    fn collectIntersectionSpreadMembers(
+        self: *Checker,
+        intersection_t: TypeId,
+        out: *std.ArrayListUnmanaged(types.ObjectMember),
+    ) CheckError!void {
+        const parts = try self.gpa.dupe(TypeId, self.interner.intersectionMembers(intersection_t));
+        defer self.gpa.free(parts);
+        for (parts) |part| {
+            const expanded = try self.resolveGenericType(part);
+            try self.collectIntersectionObjectMembers(expanded, out);
+        }
     }
 
     fn collectUnionSpreadCommonMembers(
@@ -328565,4 +328587,17 @@ test "checker: enum members widen in mutable object literals" {
     try s.checker.checkSourceFile(s.root);
     try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(s, 4);
+}
+
+test "checker: spreading an intersection keeps the members of every part" {
+    const s = try newSetup(
+        \\type A = { id: string; n: number }; type B = Pick<A, "n"> & { id?: string };
+        \\declare const b: B; const a: A = { id: "x", ...b }; const n: number = { ...b }.n;
+        \\const bad: string = { ...b }.n;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 3);
 }
