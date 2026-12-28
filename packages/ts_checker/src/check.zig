@@ -81601,10 +81601,27 @@ pub const Checker = struct {
     fn genericAliasHasContainerBody(self: *Checker, body: NodeId) bool {
         if (body == hir_mod.none_node_id) return false;
         if (self.typeNodeIsContainer(body)) return true;
+        // `{ [K in keyof T]: T[K] extends object ? D<T[K]> : T[K] }`
+        if (self.hir.kindOf(body) == .mapped_type) {
+            const declaration = self.hir.parentOf(body);
+            if (declaration == hir_mod.none_node_id or self.hir.kindOf(declaration) != .type_alias_decl) return false;
+            const name = self.declarationName(declaration) orelse return false;
+            const value = hir_mod.mappedTypeOf(self.hir, body).value;
+            if (value == hir_mod.none_node_id or self.hir.kindOf(value) != .conditional_type) return false;
+            const conditional = hir_mod.conditionalTypeOf(self.hir, value);
+            return self.typeNodeIsReferenceTo(conditional.true_branch, name) or
+                self.typeNodeIsReferenceTo(conditional.false_branch, name);
+        }
         if (self.hir.kindOf(body) == .union_type) for (hir_mod.unionTypeMembers(self.hir, body)) |member| {
             if (self.typeNodeIsContainer(member)) return true;
         };
         return false;
+    }
+
+    fn typeNodeIsReferenceTo(self: *Checker, node: NodeId, name: hir_mod.StringId) bool {
+        if (node == hir_mod.none_node_id or self.hir.kindOf(node) != .type_ref) return false;
+        const reference = hir_mod.typeRefOf(self.hir, node);
+        return reference.qualifier_len == 0 and reference.name == name;
     }
 
     /// Object, tuple, array and function type syntax. `Array<X>` and
@@ -88435,6 +88452,11 @@ pub const Checker = struct {
                                 if (preserve_reducing_tuple_subs) {
                                     return self.substituteType(info.body, &subs) catch info.body;
                                 }
+                                // `D<T[K]>` inside `D<T>`: keep the argument,
+                                // or a caller's `T` never reaches the nested part.
+                                if (info.body < self.interner.pool.typeCount() and self.interner.pool.flagsOf(info.body).is_mapped) {
+                                    if (try self.substitutionReference(info.body, &subs, null)) |reference| return reference;
+                                }
                                 return info.body;
                             },
                             .infinite_cycle => {
@@ -93254,6 +93276,13 @@ pub const Checker = struct {
         if (check == types.Primitive.object_t) return true;
         if (check >= self.interner.pool.typeCount()) return false;
         const flags = self.interner.pool.flagsOf(check);
+        // A union header carries every member's flags.
+        if (flags.is_union) {
+            for (self.interner.unionMembers(check)) |member| {
+                if (!try self.conditionalCheckSatisfiesObject(member)) return false;
+            }
+            return true;
+        }
         if (flags.is_object_type or flags.is_signature or flags.is_mapped) return true;
         if (flags.is_intersection) {
             for (self.interner.intersectionMembers(check)) |member| {
@@ -128223,6 +128252,11 @@ pub const Checker = struct {
                 }
             }
         }
+        // A recursive mapped alias such as `DeepReadonly<T>` keeps its name.
+        const result_flags = self.interner.pool.flagsOf(result);
+        if (self.interner.pool.flagsOf(definition.body).is_mapped and result == substituted and definition.name != 0 and
+            (result_flags.is_object_type or result_flags.is_mapped) and args.len > 0)
+            try self.registerResolvedGenericDisplayName(result, definition.name, args);
         if (self.program_definition_classes.get(reference.origin)) |class| {
             try self.synthetic_program_class_origins.put(self.gpa, result, class.origin);
             try self.class_name_by_instance.put(self.gpa, result, class.name);
@@ -191109,6 +191143,51 @@ pub const Checker = struct {
         return ia.index;
     }
 
+    /// A homomorphic mapped type maps each member of a union on its own,
+    /// leaves primitives alone, and finds no keys on a function.
+    fn mappedOverConstituents(
+        self: *Checker,
+        mapped_t: TypeId,
+        source_tp: TypeId,
+        source_t: TypeId,
+        subs: *const std.AutoHashMapUnmanaged(TypeId, TypeId),
+    ) CheckError!?TypeId {
+        if (source_t == types.Primitive.any or source_t == types.Primitive.unknown or source_t == types.Primitive.none or
+            source_t == types.Primitive.object_t or source_t >= self.interner.pool.typeCount()) return null;
+        if (source_t < types.Primitive.first_dynamic) return source_t;
+        const flags = self.interner.pool.flagsOf(source_t);
+        if (flags.is_union) {
+            const members = try self.gpa.dupe(TypeId, self.interner.unionMembers(source_t));
+            defer self.gpa.free(members);
+            for (members) |*member| {
+                var member_subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+                defer member_subs.deinit(self.gpa);
+                try self.copyInferSubs(subs, &member_subs);
+                try member_subs.put(self.gpa, source_tp, member.*);
+                member.* = try self.substituteTypeWithFreshMemo(mapped_t, &member_subs);
+            }
+            return self.interner.internUnion(members) catch return error.OutOfMemory;
+        }
+        if (flags.is_literal and !flags.is_intersection) return source_t;
+        if (flags.is_signature and !flags.is_object_type and !flags.is_intersection)
+            return self.interner.internObjectType(&.{}) catch return error.OutOfMemory;
+        return null;
+    }
+
+    fn substitutionMentionsKey(
+        self: *Checker,
+        key: TypeId,
+        subs: *const std.AutoHashMapUnmanaged(TypeId, TypeId),
+    ) CheckError!bool {
+        if (!self.interner.isDirectTypeParameter(key)) return false;
+        var entries = subs.iterator();
+        while (entries.next()) |entry| {
+            if (entry.key_ptr.* == key or entry.value_ptr.* == key) continue;
+            if (try self.containsTypeParameterMatching(entry.value_ptr.*, false, &.{key}, null)) return true;
+        }
+        return false;
+    }
+
     fn substituteMappedType(
         self: *Checker,
         mapped_t: TypeId,
@@ -191124,14 +191203,18 @@ pub const Checker = struct {
             self.mappedTemplateKeyTypeParameter(m.template);
         if (self.homomorphicMappedTypeParameter(mapped_t)) |source_tp| {
             const source_t = try self.substituteType(source_tp, subs);
+            if (source_t != source_tp) {
+                if (try self.mappedOverConstituents(mapped_t, source_tp, source_t, subs)) |result| return result;
+            }
             if (source_t == types.Primitive.any and self.typeParameterHasArrayOrTupleConstraint(source_tp)) {
                 const array_t = try self.instantiateMappedArrayType(m, raw_key_tp, subs);
                 return try self.finishSubstitutedTypeMetadata(mapped_t, array_t, subs);
             }
-            if (m.readonly == .add and m.optional == .none and
-                self.array_origin_types.contains(source_t) and !self.isActualTupleType(source_t))
-            {
-                return try self.instantiateMappedArrayType(m, raw_key_tp, subs);
+            if (self.array_origin_types.contains(source_t) and !self.isActualTupleType(source_t)) {
+                const array_t = try self.instantiateMappedArrayType(m, raw_key_tp, subs);
+                if (m.readonly == .none and self.readonly_index_types.contains(source_t))
+                    return try self.internReadonlyArrayType(self.interner.objectNumberIndex(array_t));
+                return array_t;
             }
             if (m.readonly == .add and m.optional == .none and self.isActualTupleType(source_t)) {
                 if (self.indexedAccessPayloadOrNull(m.template)) |indexed| {
@@ -191153,10 +191236,20 @@ pub const Checker = struct {
             defer self.keyof_apparent_suppressed -= 1;
             break :substituted try self.substituteType(m.constraint, subs);
         };
-        const deferred_key_tp = if (raw_key_tp != types.Primitive.none)
-            try self.substituteType(raw_key_tp, subs)
+        const deferred_key_tp = if (raw_key_tp == types.Primitive.none)
+            types.Primitive.none
+        else if (try self.substitutionMentionsKey(raw_key_tp, subs))
+            // `D<T[K]>` inside `D<T>`: the argument's `K` is the outer one, so
+            // this mapped type needs a key of its own.
+            self.interner.internFreshTypeParameterWithFlags(
+                self.typeParameterName(raw_key_tp) orelse 0,
+                constraint,
+                types.Primitive.none,
+                .bivariant,
+                false,
+            ) catch return error.OutOfMemory
         else
-            types.Primitive.none;
+            try self.substituteType(raw_key_tp, subs);
         if (constraint == types.Primitive.never) {
             const empty = self.interner.internObjectType(&.{}) catch return error.OutOfMemory;
             return try self.finishSubstitutedTypeMetadata(mapped_t, empty, subs);
@@ -222830,6 +222923,28 @@ pub const Checker = struct {
         return text;
     }
 
+    /// `DeepReadonly<U>` while `U` is still a type parameter.
+    fn allocMappedReferenceName(self: *Checker, t: TypeId) CheckError!?[]const u8 {
+        const index = self.interner.pool.payloadOf(t);
+        if (index >= self.interner.pool.instantiation_payloads.items.len) return null;
+        const reference = self.interner.pool.instantiation_payloads.items[index];
+        if (reference.args_len == 0 or !self.local_alias_origins.contains(reference.origin)) return null;
+        const definition = self.interner.genericDefinition(reference.origin) orelse return null;
+        if (definition.name == 0 or definition.body >= self.interner.pool.typeCount() or
+            !self.interner.pool.flagsOf(definition.body).is_mapped) return null;
+        const args = try self.gpa.dupe(TypeId, self.interner.pool.type_arg_pool.items[reference.args_start..][0..reference.args_len]);
+        defer self.gpa.free(args);
+        const arena = self.diag_arena.allocator();
+        var text: std.ArrayListUnmanaged(u8) = .empty;
+        try text.appendSlice(arena, self.string_interner.get(definition.name));
+        for (args, 0..) |arg, n| {
+            try text.appendSlice(arena, if (n == 0) "<" else ", ");
+            try text.appendSlice(arena, (try self.allocSimpleTypeName(arg)) orelse return null);
+        }
+        try text.append(arena, '>');
+        return text.items;
+    }
+
     fn allocSimpleTypeName(self: *Checker, t: TypeId) CheckError!?[]const u8 {
         // Defensive recursion cap. The evaluation guards above keep
         // types finite, but a self-referential structural shape that
@@ -222880,6 +222995,11 @@ pub const Checker = struct {
                     }
                     if (early_flags.is_string_mapping and !early_flags.is_union and !early_flags.is_intersection) {
                         if (try self.allocStringMappingTypeName(t)) |display| break :blk display;
+                    }
+                    if (early_flags.is_instantiation and !early_flags.is_union and !early_flags.is_intersection and
+                        !self.alias_display_names.contains(t))
+                    {
+                        if (try self.allocMappedReferenceName(t)) |display| break :blk display;
                     }
                 }
                 const expand_string_named_export = self.string_named_export_types.contains(t);
@@ -330038,6 +330158,34 @@ test "checker: satisfies reads array elements against their target" {
         \\type A = { t: "a"; x: string } | { t: "b"; id: number }; [{ t: "a", x: "1" }, { t: "b", id: 1 }] satisfies A[]; const c = { list: [{ t: "b", id: 2 }] } satisfies { list: A[] };
         \\const d = ["a"] satisfies ("a" | "b")[]; const e: "a" = d[0]; const f = { k: ["a", 1] } satisfies Record<string, [string, number]>; f.k[1].toFixed();
         \\const g = ["c"] satisfies ("a" | "b")[];
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expect(s.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: a recursive mapped type reaches every level through a generic call" {
+    const s = try newSetup(
+        \\type D<T> = { readonly [K in keyof T]: T[K] extends object ? D<T[K]> : T[K] }; declare function fr<U>(t: U): D<U>; const f = fr({ a: { b: { c: { d: 1 } } }, s: "x" }); f.a.b.c.d.toFixed(); f.s.trim();
+        \\interface Tree { v: number; next: Tree | null; kids: Tree[] } declare const t: Tree; const g = fr(t); g.next?.v.toFixed(); g.kids[0].v.toFixed();
+        \\f.a.b.c.d = 2;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expect(s.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.readonly_property, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: a recursive mapped type leaves functions without keys" {
+    const s = try newSetup(
+        \\type P<T> = { [K in keyof T]?: T[K] extends object ? P<T[K]> : T[K] }; interface C { db: { host: string; ports: number[] }; f: () => void } declare const c: C; declare function up(c: C, p: P<C>): C;
+        \\up(c, { db: { host: "h" } }); up(c, { f() {} }); const all: P<C> = c;
+        \\up(c, { db: { host: 1 } });
     );
     defer destroySetup(s);
     s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
