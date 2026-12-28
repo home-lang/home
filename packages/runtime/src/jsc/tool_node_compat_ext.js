@@ -3081,7 +3081,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }
           if (typeof globalThis.__home_util_inspect === 'function') {
             try {
-              const raw = globalThis.__home_util_inspect(v, { compact: false, depth: 1000, colors: false, sorted: true, customInspect: false });
+              let raw = globalThis.__home_util_inspect(v, { compact: false, depth: 1000, colors: false, sorted: true, customInspect: false });
+              if (Object.prototype.toString.call(v) === '[object Arguments]' && raw.startsWith('{')) {
+                raw = '[Arguments] ' + raw;
+              }
               return indent ? raw.replace(/\n/g, '\n' + indent) : raw;
             } catch {}
           }
@@ -3097,13 +3100,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               dp[i][j] = sameLine(aLines[i], eLines[j]) ? 1 + dp[i + 1][j + 1] : Math.max(dp[i + 1][j], dp[i][j + 1]);
             }
           }
+          const snakeLen = (ai, ej) => {
+            let k = 0;
+            while (ai + k < m && ej + k < n && sameLine(aLines[ai + k], eLines[ej + k])) k++;
+            return k;
+          };
           const rawOps = [];
           let i = 0, j = 0;
           while (i < m || j < n) {
             if (i < m && j < n && sameLine(aLines[i], eLines[j])) {
               rawOps.push({ t: ' ', l: aLines[i] });
               i++; j++;
-            } else if (i < m && (j === n || dp[i + 1][j] >= dp[i][j + 1])) {
+            } else if (i < m && (j === n || dp[i + 1][j] > dp[i][j + 1] || (dp[i + 1][j] === dp[i][j + 1] && snakeLen(i + 1, j) >= snakeLen(i, j + 1)))) {
               rawOps.push({ t: '+', l: aLines[i] });
               i++;
             } else {
