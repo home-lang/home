@@ -17813,9 +17813,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               this.close();
               return;
             }
+            const inoChanged = Boolean(now.ino && last.ino && now.ino !== last.ino);
             const changed = now.mtimeMs !== last.mtimeMs || now.ctimeMs !== last.ctimeMs || now.size !== last.size;
             last = now;
-            if (!this._reportEntries() && changed) this._report('change', this._baseName);
+            if (!this._reportEntries()) {
+              if (inoChanged) this._report('rename', this._baseName);
+              else if (changed) this._report('change', this._baseName);
+            }
           }, interval);
         }
         if (!this._persistent && this._timer && typeof this._timer.unref === 'function') this._timer.unref();
@@ -17867,6 +17871,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               mtimeMs: childSt ? childSt.mtimeMs : 0,
               ctimeMs: childSt ? childSt.ctimeMs : 0,
               size: childSt ? childSt.size : 0,
+              ino: childSt ? childSt.ino : 0,
               isDir,
             });
             if (this._recursive && isDir && !isSymlink) {
@@ -17901,7 +17906,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         for (const [rel, cur] of after) {
           if (this._closed) return true;
           const prev = before.get(rel);
-          if (!prev) {
+          if (!prev || (cur.ino && prev.ino && cur.ino !== prev.ino)) {
             this._report('rename', rel);
           } else if (!cur.isDir && (cur.mtimeMs !== prev.mtimeMs || cur.ctimeMs !== prev.ctimeMs || cur.size !== prev.size)) {
             this._report('change', rel);
