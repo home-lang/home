@@ -880,7 +880,10 @@ pub const Query = struct {
             }
             // An imported type merges with a local value of the same name:
             // `import { A } from "./types"; const A = 0; export { A };`.
-            const scope = boundScope(c, state.scope).?;
+            const scope = boundScope(c, state.scope) orelse {
+                self.result.complete = false;
+                return;
+            };
             inline for (.{ .{ "values", "value" }, .{ "namespaces", "namespace" } }) |fields| {
                 if (@field(scope, fields[0]).get(name)) |symbol| for (symbol.decls.items) |decl| switch (c.hir.kindOf(decl)) {
                     .var_decl, .let_decl, .const_decl, .fn_decl, .class_decl, .enum_decl, .namespace_decl => {
@@ -899,9 +902,13 @@ pub const Query = struct {
             }
             return;
         }
+        const scope = boundScope(c, state.scope) orelse {
+            self.result.complete = false;
+            return;
+        };
         var found_local = false;
         inline for (.{ .{ "values", "value" }, .{ "types", "type" }, .{ "namespaces", "namespace" } }) |fields| {
-            if (@field(boundScope(c, state.scope).?, fields[0]).get(name)) |symbol| resolved_symbol: {
+            if (@field(scope, fields[0]).get(name)) |symbol| resolved_symbol: {
                 if (symbol.flags.is_import or symbol.decls.items.len == 0) break :resolved_symbol;
                 found_local = true;
                 // `namespace A {}` alone has no runtime value, so the value
