@@ -13624,7 +13624,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return Readable.from(gen(), { objectMode: true, signal: opts.signal });
     };
 
-    Readable.prototype.drop = function drop(limit, options) {
+    Readable.prototype.drop = ({ drop(limit, options = undefined) {
       const n = coerceHelperLimit(limit);
       const opts = validateHelperOpts(options);
       const src = this;
@@ -13657,9 +13657,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
       }
       return out;
-    };
+    } }).drop;
 
-    Readable.prototype.take = function take(limit, options) {
+    Readable.prototype.take = ({ take(limit, options = undefined) {
       const n = coerceHelperLimit(limit);
       const opts = validateHelperOpts(options);
       const src = this;
@@ -13694,7 +13694,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
       }
       return out;
-    };
+    } }).take;
 
     Readable.prototype.forEach = async function forEach(fn, options) {
       validateHelperFn(fn);
@@ -13922,7 +13922,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
     };
 
-    Readable.prototype.every = async function every(fn, options) {
+    Readable.prototype.every = async function every(fn, options = undefined) {
       validateHelperFn(fn);
       const opts = validateHelperOpts(options);
       const concurrency = opts.concurrency !== undefined ? Math.floor(Number(opts.concurrency)) : 1;
@@ -14048,6 +14048,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       return acc;
     };
+    for (const helperName of ['map', 'filter', 'flatMap', 'drop', 'take', 'forEach', 'toArray', 'some', 'find', 'every', 'reduce']) {
+      if (typeof Readable.prototype[helperName] === 'function') {
+        Object.defineProperty(Readable.prototype, helperName, {
+          value: Readable.prototype[helperName],
+          writable: true,
+          enumerable: false,
+          configurable: true,
+        });
+      }
+    }
 
     // 20c. node:stream/consumers
     async function collectConsumerBytes(src, strictText) {
