@@ -8059,7 +8059,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             }
             const nextIsDir = lst.isDirectory() || (lst.isSymbolicLink() && (() => { const s = statSafe(childFs); return Boolean(s && s.isDirectory()); })());
             if (!nextIsDir) return;
-            step(childRel, segIdx + 1, ancestors, symlinkBudget);
+            let nextAnc = ancestors;
+            if (followSymlinks) {
+              const r = realpathSafe(childFs);
+              if (r) {
+                if (ancestors.has(r)) return;
+                nextAnc = new Set(ancestors);
+                nextAnc.add(r);
+              }
+            }
+            step(childRel, segIdx + 1, nextAnc, symlinkBudget);
             return;
           }
 
@@ -8080,7 +8089,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               emitCandidate(childRel, st, lst);
             } else {
               const nextIsDir = lst.isDirectory() || (lst.isSymbolicLink() && (() => { const s = statSafe(childFs); return Boolean(s && s.isDirectory()); })());
-              if (nextIsDir) step(childRel, segIdx + 1, ancestors, symlinkBudget);
+              if (nextIsDir) {
+                let nextAnc = ancestors;
+                if (followSymlinks) {
+                  const r = realpathSafe(childFs);
+                  if (r) {
+                    if (ancestors.has(r)) continue;
+                    nextAnc = new Set(ancestors);
+                    nextAnc.add(r);
+                  }
+                }
+                step(childRel, segIdx + 1, nextAnc, symlinkBudget);
+              }
             }
           }
         };

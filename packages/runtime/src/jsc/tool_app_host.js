@@ -3569,6 +3569,7 @@
         if (useAdvIpc) ipcExtraEnv.HOME_IPC_SERIALIZATION = 'advanced';
         opts.env = Object.assign({}, opts.env || process.env, ipcExtraEnv);
         const cleanupIpc = () => {
+          if (ipcSocket) { try { ipcSocket.destroy(); } catch {} ipcSocket = null; }
           if (ipcServer) { try { ipcServer.close(); } catch {} ipcServer = null; }
           if (ipcSockPath) { try { if (fsMod) fsMod.unlinkSync(ipcSockPath); } catch {} ipcSockPath = null; }
         };
