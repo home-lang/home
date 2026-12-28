@@ -6946,8 +6946,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               }
             }
           }
-          if (this._pullLocked) {
-            throw nodeErr('ERR_INVALID_STATE', 'FileHandle is currently locked by an active pull() stream');
+          if (this._pullLocked || this._writerLocked) {
+            throw nodeErr('ERR_INVALID_STATE', 'FileHandle is currently locked by an active stream');
           }
           this._pullLocked = true;
           const chunkSize = typeof opts.chunkSize === 'number' ? opts.chunkSize : 16384;
@@ -7046,32 +7046,47 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (opts.signal !== undefined && (opts.signal === null || typeof opts.signal !== 'object' || typeof opts.signal.aborted !== 'boolean' || typeof opts.signal.addEventListener !== 'function')) {
             throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.signal" property must be an instance of AbortSignal.', TypeError);
           }
-          for (const numKey of ['start', 'position', 'highWaterMark']) {
+          for (const numKey of ['start', 'position', 'highWaterMark', 'limit', 'chunkSize']) {
             const v = opts[numKey];
             if (v !== undefined) {
               if (typeof v !== 'number') {
                 throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.${numKey}" property must be of type number.`, TypeError);
               }
-              const minVal = numKey === 'highWaterMark' ? 1 : 0;
+              const minVal = (numKey === 'highWaterMark' || numKey === 'chunkSize') ? 1 : 0;
               if (!Number.isInteger(v) || v < minVal) {
                 throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.${numKey}" is out of range. Received ${v}`, RangeError);
               }
             }
           }
-          if (this._writerLocked) {
+          if (this._writerLocked || this._pullLocked) {
             throw nodeErr('ERR_INVALID_STATE', 'FileHandle is currently locked by an active writer');
           }
           this._writerLocked = true;
           const self = this;
           const autoClose = Boolean(opts && opts.autoClose);
+          const maxLimit = (opts && typeof opts.limit === 'number') ? opts.limit : Infinity;
           let pos = (opts && typeof opts.position === 'number') ? opts.position : (opts && typeof opts.start === 'number' ? opts.start : null);
           let totalBytes = 0;
+          let pendingBytes = 0;
           let closed = false;
           let failed = false;
           let failErr = null;
           let inFlight = 0;
           let deferredClose = false;
+          let endPromise = null;
           const deferredWaiters = [];
+          const makeAbortErr = (sig) => {
+            const err = new Error('The operation was aborted');
+            err.name = 'AbortError';
+            err.code = 'ABORT_ERR';
+            if (sig && sig.reason !== undefined) err.cause = sig.reason;
+            return err;
+          };
+          const checkSignal = (opOpts) => {
+            const sig = opOpts && typeof opOpts === 'object' ? opOpts.signal : undefined;
+            if (sig && sig.aborted) throw makeAbortErr(sig);
+            if (opts && opts.signal && opts.signal.aborted) throw makeAbortErr(opts.signal);
+          };
           const toBuf = (c) => {
             if (Buffer.isBuffer(c)) return c;
             if (typeof c === 'string') return Buffer.from(c, 'utf8');
@@ -7080,7 +7095,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           };
           const ensureWritable = () => {
             if (failed) throw failErr || nodeErr('ERR_INVALID_STATE', 'Writer has failed');
-            if (closed) throw nodeErr('ERR_INVALID_STATE', 'Writer is already closed');
+            if (closed) throw nodeErr('ERR_INVALID_STATE', 'Writer is already closed', TypeError);
             if (self._closed || self.fd < 0) throw nodeErr('ERR_INVALID_STATE', 'FileHandle is closed');
           };
           const closeHandleSync = () => {
@@ -7102,78 +7117,96 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               while (deferredWaiters.length > 0) deferredWaiters.shift()();
             }
           };
-          return {
+          const writerObj = {
             get desiredSize() { return (closed || failed) ? null : 1; },
-            async write(chunk) {
+            async write(chunk, writeOpts) {
+              checkSignal(writeOpts);
               ensureWritable();
               const buf = toBuf(chunk);
               if (buf.byteLength === 0) return;
+              if (totalBytes + pendingBytes + buf.byteLength > maxLimit) {
+                throw nodeErr('ERR_OUT_OF_RANGE', `Write exceeds configured limit of ${maxLimit} bytes`, RangeError);
+              }
               const writePos = pos;
               if (pos !== null) pos += buf.byteLength;
               inFlight++;
+              pendingBytes += buf.byteLength;
               try {
                 const { bytesWritten } = await self.write(buf, 0, buf.byteLength, writePos);
                 totalBytes += bytesWritten;
               } finally {
+                pendingBytes -= buf.byteLength;
                 finishInFlight();
               }
             },
-            async writev(chunks) {
+            async writev(chunks, writeOpts) {
+              checkSignal(writeOpts);
               ensureWritable();
               if (!Array.isArray(chunks)) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "chunks" argument must be an instance of Array.', TypeError);
               const bufs = chunks.map(toBuf).filter((b) => b.byteLength > 0);
               if (bufs.length === 0) return;
-              const writePos = pos;
-              if (pos !== null) {
-                let sum = 0;
-                for (let i = 0; i < bufs.length; i++) sum += bufs[i].byteLength;
-                pos += sum;
+              let sum = 0;
+              for (let i = 0; i < bufs.length; i++) sum += bufs[i].byteLength;
+              if (totalBytes + pendingBytes + sum > maxLimit) {
+                throw nodeErr('ERR_OUT_OF_RANGE', `Write exceeds configured limit of ${maxLimit} bytes`, RangeError);
               }
+              const writePos = pos;
+              if (pos !== null) pos += sum;
               inFlight++;
+              pendingBytes += sum;
               try {
                 const { bytesWritten } = await self.writev(bufs, writePos);
                 totalBytes += bytesWritten;
               } finally {
+                pendingBytes -= sum;
                 finishInFlight();
               }
             },
             writeSync(chunk) {
-              ensureWritable();
+              if (inFlight > 0 || closed || failed || self._closed || self.fd < 0) return false;
               const buf = toBuf(chunk);
               if (buf.byteLength === 0) return true;
+              if (totalBytes + buf.byteLength > maxLimit) return false;
               const bytesWritten = fs.writeSync(self._ioFd(), buf, 0, buf.byteLength, pos);
               if (pos !== null) pos += bytesWritten;
               totalBytes += bytesWritten;
               return true;
             },
             writevSync(chunks) {
-              ensureWritable();
+              if (inFlight > 0 || closed || failed || self._closed || self.fd < 0) return false;
               if (!Array.isArray(chunks)) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "chunks" argument must be an instance of Array.', TypeError);
               const bufs = chunks.map(toBuf).filter((b) => b.byteLength > 0);
               if (bufs.length === 0) return true;
+              let sum = 0;
+              for (let i = 0; i < bufs.length; i++) sum += bufs[i].byteLength;
+              if (totalBytes + sum > maxLimit) return false;
               const bytesWritten = fs.writevSync(self._ioFd(), bufs, pos);
               if (pos !== null) pos += bytesWritten;
               totalBytes += bytesWritten;
               return true;
             },
-            async end() {
-              if (failed) throw failErr || nodeErr('ERR_INVALID_STATE', 'Writer has failed');
-              if (closed) return totalBytes;
+            end(endOpts) {
+              try { checkSignal(endOpts); } catch (e) { return Promise.reject(e); }
+              if (failed) return Promise.reject(failErr || nodeErr('ERR_INVALID_STATE', 'Writer has failed'));
+              if (endPromise) return endPromise;
+              if (closed) return Promise.resolve(totalBytes);
               closed = true;
-              if (inFlight > 0) {
-                deferredClose = true;
-                await new Promise((r) => deferredWaiters.push(r));
+              endPromise = (async () => {
+                if (inFlight > 0) {
+                  deferredClose = true;
+                  await new Promise((r) => deferredWaiters.push(r));
+                  return totalBytes;
+                }
+                self._writerLocked = false;
+                if (autoClose && !self._closed) await self.close();
                 return totalBytes;
-              }
-              self._writerLocked = false;
-              if (autoClose && !self._closed) await self.close();
-              return totalBytes;
+              })();
+              return endPromise;
             },
             endSync() {
-              if (failed) throw failErr || nodeErr('ERR_INVALID_STATE', 'Writer has failed');
+              if (failed || inFlight > 0) return -1;
               if (closed) return totalBytes;
               closed = true;
-              if (inFlight > 0) { deferredClose = true; return totalBytes; }
               closeHandleSync();
               return totalBytes;
             },
@@ -7185,12 +7218,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               closeHandleSync();
             },
             async [Symbol.asyncDispose]() {
-              if (!closed && !failed) { closed = true; self._writerLocked = false; if (autoClose && !self._closed) await self.close(); }
+              if (endPromise) {
+                await endPromise;
+                return;
+              }
+              if (!closed && !failed) writerObj.fail();
             },
             [Symbol.dispose]() {
-              if (!closed && !failed) { closed = true; closeHandleSync(); }
+              if (!closed && !failed) writerObj.fail();
             },
           };
+          return writerObj;
         }
         async close() {
           if (this._closed) return;
