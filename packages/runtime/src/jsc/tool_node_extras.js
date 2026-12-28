@@ -1366,16 +1366,20 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     return computeJsHash(algId, outerIn);
   }
 
+  const kKeyObjectHandle = Object.freeze({});
   class KeyObject {
     constructor(type, handle) {
-      if (type !== undefined && type !== 'secret' && type !== 'public' && type !== 'private') {
+      if (type !== 'secret' && type !== 'public' && type !== 'private') {
         argError('ERR_INVALID_ARG_VALUE', `The argument 'type' is invalid. Received '${type}'`);
       }
-      if (arguments.length >= 2 && (handle === null || typeof handle !== 'object')) {
-        const rec = handle === null ? 'null' : (typeof handle === 'string' ? `type string ('${handle}')` : `type ${typeof handle} (${String(handle)})`);
+      if (handle === null || typeof handle !== 'object') {
+        const rec = handle === null ? 'null' : (handle === undefined ? 'undefined' : (typeof handle === 'string' ? `type string ('${handle}')` : `type ${typeof handle} (${String(handle)})`));
         argError('ERR_INVALID_ARG_TYPE', `The "handle" argument must be of type object. Received ${rec}`);
       }
-      this.type = type || 'secret';
+      if (handle !== kKeyObjectHandle) {
+        argError('ERR_INVALID_ARG_TYPE', 'The "handle" argument must be an instance of KeyObjectHandle.');
+      }
+      this.type = type;
     }
     equals(other) {
       if (!(other instanceof KeyObject)) {
@@ -1421,7 +1425,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           ? Buffer.from(new Uint8Array(key.buffer, key.byteOffset, key.byteLength))
           : null));
     if (!raw) argError('ERR_INVALID_ARG_TYPE', 'The "key" argument must be a string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView');
-    const ko = new KeyObject('secret');
+    const ko = new KeyObject('secret', kKeyObjectHandle);
     const copy = Buffer.from(raw);
     ko.symmetricKeySize = copy.byteLength;
     ko.export = function exportSecret(opts) {
@@ -4330,7 +4334,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     const keyDetails = pssParams
       ? { modulusLength, publicExponent, hashAlgorithm: pssParams.hashAlgorithm, mgf1HashAlgorithm: pssParams.mgf1HashAlgorithm, saltLength: pssParams.saltLength }
       : { modulusLength, publicExponent };
-    return Object.assign(new KeyObject(type), {
+    return Object.assign(new KeyObject(type, kKeyObjectHandle), {
       type,
       asymmetricKeyType: isPss ? 'rsa-pss' : 'rsa',
       asymmetricKeySize: Math.ceil(modulusLength / 8),
@@ -4385,34 +4389,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           if (keyType === 'pkcs1') { der = encodeRsaPkcs1Private(rsa); label = 'RSA PRIVATE KEY'; }
           else { der = isPss ? derSeq([derInt('0'), pssAlgId, derTag(0x04, encodeRsaPkcs1Private(rsa))]) : encodeRsaPkcs8(rsa); label = 'PRIVATE KEY'; }
         }
-        if (format === 'der') return der;
-        if (type === 'private' && opts.cipher && opts.passphrase !== undefined) {
-          const cipherName = String(opts.cipher).toLowerCase();
-          const spec = CIPHER_SPECS[cipherName];
-          const ivLen = spec ? (spec.ivLen || 16) : 16;
-          const keyLen = spec ? spec.keyLen : 16;
-          const iv = cryptoApi.randomBytes(ivLen);
-          const passBuf = Buffer.isBuffer(opts.passphrase) ? opts.passphrase : (ArrayBuffer.isView(opts.passphrase) ? Buffer.from(opts.passphrase.buffer, opts.passphrase.byteOffset, opts.passphrase.byteLength) : (opts.passphrase instanceof ArrayBuffer ? Buffer.from(opts.passphrase) : Buffer.from(String(opts.passphrase), 'utf8')));
-          const salt = iv.subarray(0, Math.min(8, iv.length));
-          let derived = Buffer.alloc(0);
-          let prev = Buffer.alloc(0);
-          while (derived.length < keyLen) {
-            const h = cryptoApi.createHash('md5');
-            if (prev.length > 0) h.update(prev);
-            h.update(passBuf);
-            h.update(salt);
-            prev = h.digest();
-            derived = Buffer.concat([derived, prev]);
-          }
-          const encKey = derived.subarray(0, keyLen);
-          const cipherIv = /-ecb$/i.test(cipherName) ? Buffer.alloc(0) : iv;
-          const c = cryptoApi.createCipheriv(cipherName, encKey, cipherIv);
-          const encDer = Buffer.concat([c.update(der), c.final()]);
-          const b64Enc = encDer.toString('base64').replace(/.{1,64}/g, '$&\n');
-          return `-----BEGIN ${label}-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: ${cipherName.toUpperCase()},${iv.toString('hex').toUpperCase()}\n\n${b64Enc}-----END ${label}-----\n`;
-        }
-        const b64 = der.toString('base64').replace(/.{1,64}/g, '$&\n');
-        return `-----BEGIN ${label}-----\n${b64}-----END ${label}-----\n`;
+        return formatAsymExport(der, label, type, keyType === 'pkcs8', format, opts);
       },
     });
   }
@@ -4506,6 +4483,87 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       e.code = 'ERR_OSSL_BAD_DECRYPT';
       throw e;
     }
+  }
+  function encryptPkcs8Pbes2(plainDer, cipherName, passphrase) {
+    const passBuf = Buffer.isBuffer(passphrase)
+      ? passphrase
+      : (ArrayBuffer.isView(passphrase)
+        ? Buffer.from(passphrase.buffer, passphrase.byteOffset, passphrase.byteLength)
+        : (passphrase instanceof ArrayBuffer ? Buffer.from(passphrase) : Buffer.from(String(passphrase), 'utf8')));
+    if (passBuf.length > 1024) {
+      const e = new Error('error:04800068:PEM routines::bad password read');
+      e.code = 'ERR_OSSL_PEM_BAD_PASSWORD_READ';
+      throw e;
+    }
+    const cn = String(cipherName).toLowerCase();
+    const pbes2Ciphers = {
+      'aes-128-cbc': { oid: '608648016503040102', keyLen: 16, ivLen: 16 },
+      'aes-192-cbc': { oid: '608648016503040116', keyLen: 24, ivLen: 16 },
+      'aes-256-cbc': { oid: '60864801650304012a', keyLen: 32, ivLen: 16 },
+      'des-ede3-cbc': { oid: '2a864886f70d0307', keyLen: 24, ivLen: 8 },
+    };
+    const cinfo = pbes2Ciphers[cn];
+    if (!cinfo) {
+      const e = new Error(`Unknown cipher: ${cipherName}`);
+      e.code = 'ERR_CRYPTO_UNKNOWN_CIPHER';
+      throw e;
+    }
+    const salt = cryptoApi.randomBytes(8);
+    const iterations = 2048;
+    const iv = cryptoApi.randomBytes(cinfo.ivLen);
+    const dk = cryptoApi.pbkdf2Sync(passBuf, salt, iterations, cinfo.keyLen, 'sha256');
+    const c = cryptoApi.createCipheriv(cn, dk, iv);
+    const ciphertext = Buffer.concat([c.update(plainDer), c.final()]);
+    const prfAlg = derSeq([derTag(0x06, hexToBytes('2a864886f70d0209')), derTag(0x05, new Uint8Array(0))]);
+    const pbkdf2Params = derSeq([derTag(0x04, salt), derInt('0800'), prfAlg]);
+    const kdfAlg = derSeq([derTag(0x06, hexToBytes('2a864886f70d01050c')), pbkdf2Params]);
+    const encAlg = derSeq([derTag(0x06, hexToBytes(cinfo.oid)), derTag(0x04, iv)]);
+    const pbes2Alg = derSeq([derTag(0x06, hexToBytes('2a864886f70d01050d')), derSeq([kdfAlg, encAlg])]);
+    return derSeq([pbes2Alg, derTag(0x04, ciphertext)]);
+  }
+  function formatAsymExport(der, label, type, isPkcs8, format, opts) {
+    if (type === 'private' && opts.passphrase !== undefined && !opts.cipher) {
+      argError('ERR_INVALID_ARG_VALUE', `The property 'options.cipher' is invalid. Received ${opts.cipher === undefined ? 'undefined' : String(opts.cipher)}`);
+    }
+    if (type === 'private' && opts.cipher && opts.passphrase !== undefined) {
+      if (isPkcs8) {
+        const encDer = encryptPkcs8Pbes2(der, opts.cipher, opts.passphrase);
+        if (format === 'der') return encDer;
+        const b64Enc = encDer.toString('base64').replace(/.{1,64}/g, '$&\n');
+        return `-----BEGIN ENCRYPTED PRIVATE KEY-----\n${b64Enc}-----END ENCRYPTED PRIVATE KEY-----\n`;
+      }
+      if (format === 'der') {
+        const e = new Error('The selected key encoding does not support encryption.');
+        e.code = 'ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS';
+        throw e;
+      }
+      const cipherName = String(opts.cipher).toLowerCase();
+      const spec = CIPHER_SPECS[cipherName];
+      const ivLen = spec ? (spec.ivLen || 16) : 16;
+      const keyLen = spec ? spec.keyLen : 16;
+      const iv = cryptoApi.randomBytes(ivLen);
+      const passBuf = Buffer.isBuffer(opts.passphrase) ? opts.passphrase : (ArrayBuffer.isView(opts.passphrase) ? Buffer.from(opts.passphrase.buffer, opts.passphrase.byteOffset, opts.passphrase.byteLength) : (opts.passphrase instanceof ArrayBuffer ? Buffer.from(opts.passphrase) : Buffer.from(String(opts.passphrase), 'utf8')));
+      const salt = iv.subarray(0, Math.min(8, iv.length));
+      let derived = Buffer.alloc(0);
+      let prev = Buffer.alloc(0);
+      while (derived.length < keyLen) {
+        const h = cryptoApi.createHash('md5');
+        if (prev.length > 0) h.update(prev);
+        h.update(passBuf);
+        h.update(salt);
+        prev = h.digest();
+        derived = Buffer.concat([derived, prev]);
+      }
+      const encKey = derived.subarray(0, keyLen);
+      const cipherIv = /-ecb$/i.test(cipherName) ? Buffer.alloc(0) : iv;
+      const c = cryptoApi.createCipheriv(cipherName, encKey, cipherIv);
+      const encDer = Buffer.concat([c.update(der), c.final()]);
+      const b64Enc = encDer.toString('base64').replace(/.{1,64}/g, '$&\n');
+      return `-----BEGIN ${label}-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: ${cipherName.toUpperCase()},${iv.toString('hex').toUpperCase()}\n\n${b64Enc}-----END ${label}-----\n`;
+    }
+    if (format === 'der') return der;
+    const b64 = der.toString('base64').replace(/.{1,64}/g, '$&\n');
+    return `-----BEGIN ${label}-----\n${b64}-----END ${label}-----\n`;
   }
 
   // RFC 8032 Ed448 (Edwards448 curve over p = 2^448 - 2^224 - 1, SHAKE256)
@@ -7387,7 +7445,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       const derived = nativeEcdsa(1, curve.id, priv);
       if (derived instanceof Uint8Array) pub = new Uint8Array(derived);
     }
-    return Object.assign(new KeyObject(type), {
+    return Object.assign(new KeyObject(type, kKeyObjectHandle), {
       type,
       asymmetricKeyType: 'ec',
       asymmetricKeyDetails: { namedCurve: curve.namedCurve },
@@ -7433,34 +7491,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           der = encodeEcPkcs8(curve, priv, pub);
           label = 'PRIVATE KEY';
         }
-        if (format === 'der') return der;
-        if (type === 'private' && opts.cipher && opts.passphrase !== undefined) {
-          const cipherName = String(opts.cipher).toLowerCase();
-          const spec = CIPHER_SPECS[cipherName];
-          const ivLen = spec ? (spec.ivLen || 16) : 16;
-          const keyLen = spec ? spec.keyLen : 16;
-          const iv = cryptoApi.randomBytes(ivLen);
-          const passBuf = Buffer.isBuffer(opts.passphrase) ? opts.passphrase : (ArrayBuffer.isView(opts.passphrase) ? Buffer.from(opts.passphrase.buffer, opts.passphrase.byteOffset, opts.passphrase.byteLength) : (opts.passphrase instanceof ArrayBuffer ? Buffer.from(opts.passphrase) : Buffer.from(String(opts.passphrase), 'utf8')));
-          const salt = iv.subarray(0, Math.min(8, iv.length));
-          let derived = Buffer.alloc(0);
-          let prev = Buffer.alloc(0);
-          while (derived.length < keyLen) {
-            const h = cryptoApi.createHash('md5');
-            if (prev.length > 0) h.update(prev);
-            h.update(passBuf);
-            h.update(salt);
-            prev = h.digest();
-            derived = Buffer.concat([derived, prev]);
-          }
-          const encKey = derived.subarray(0, keyLen);
-          const cipherIv = /-ecb$/i.test(cipherName) ? Buffer.alloc(0) : iv;
-          const c = cryptoApi.createCipheriv(cipherName, encKey, cipherIv);
-          const encDer = Buffer.concat([c.update(der), c.final()]);
-          const b64Enc = encDer.toString('base64').replace(/.{1,64}/g, '$&\n');
-          return `-----BEGIN ${label}-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: ${cipherName.toUpperCase()},${iv.toString('hex').toUpperCase()}\n\n${b64Enc}-----END ${label}-----\n`;
-        }
-        const b64 = der.toString('base64').replace(/.{1,64}/g, '$&\n');
-        return `-----BEGIN ${label}-----\n${b64}-----END ${label}-----\n`;
+        return formatAsymExport(der, label, type, type === 'private' && encType === 'pkcs8', format, opts);
       },
     });
   }
@@ -7512,7 +7543,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
 
   function makeX448KeyObject(type, raw56) {
     const raw = new Uint8Array(raw56);
-    return Object.assign(new KeyObject(type), {
+    return Object.assign(new KeyObject(type, kKeyObjectHandle), {
       type,
       asymmetricKeyType: 'x448',
       asymmetricKeyDetails: {},
@@ -7537,17 +7568,15 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         const der = Buffer.allocUnsafe(prefix.length + 56);
         der.set(prefix, 0);
         der.set(raw, prefix.length);
-        if (format === 'der') return der;
         const label = type === 'public' ? 'PUBLIC KEY' : 'PRIVATE KEY';
-        const b64 = der.toString('base64').replace(/.{1,64}/g, '$&\n');
-        return `-----BEGIN ${label}-----\n${b64}-----END ${label}-----\n`;
+        return formatAsymExport(der, label, type, type === 'private', format, opts);
       },
     });
   }
 
   function makeEd448KeyObject(type, raw57) {
     const raw = new Uint8Array(raw57);
-    return Object.assign(new KeyObject(type), {
+    return Object.assign(new KeyObject(type, kKeyObjectHandle), {
       type,
       asymmetricKeyType: 'ed448',
       asymmetricKeyDetails: {},
@@ -7572,16 +7601,14 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         const der = Buffer.allocUnsafe(prefix.length + 57);
         der.set(prefix, 0);
         der.set(raw, prefix.length);
-        if (format === 'der') return der;
         const label = type === 'public' ? 'PUBLIC KEY' : 'PRIVATE KEY';
-        const b64 = der.toString('base64').replace(/.{1,64}/g, '$&\n');
-        return `-----BEGIN ${label}-----\n${b64}-----END ${label}-----\n`;
+        return formatAsymExport(der, label, type, type === 'private', format, opts);
       },
     });
   }
 
   function makeDhKeyObject(type, dh) {
-    return Object.assign(new KeyObject(type), {
+    return Object.assign(new KeyObject(type, kKeyObjectHandle), {
       type,
       asymmetricKeyType: 'dh',
       asymmetricKeyDetails: {},
@@ -7596,18 +7623,17 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           e.code = 'ERR_CRYPTO_JWK_UNSUPPORTED_KEY_TYPE';
           throw e;
         }
-        const der = (type === 'public' || opts.type === 'spki') ? encodeDhSpki(dh) : encodeDhPkcs8(dh);
-        if (format === 'der') return der;
-        const label = (type === 'public' || opts.type === 'spki') ? 'PUBLIC KEY' : 'PRIVATE KEY';
-        const b64 = der.toString('base64').replace(/.{1,64}/g, '$&\n');
-        return `-----BEGIN ${label}-----\n${b64}-----END ${label}-----\n`;
+        const isPub = type === 'public' || opts.type === 'spki';
+        const der = isPub ? encodeDhSpki(dh) : encodeDhPkcs8(dh);
+        const label = isPub ? 'PUBLIC KEY' : 'PRIVATE KEY';
+        return formatAsymExport(der, label, type, !isPub, format, opts);
       },
     });
   }
 
   function makeDsaKeyObject(type, dsa) {
     const details = { modulusLength: bigBitLen(dsa.p), divisorLength: bigBitLen(dsa.q) };
-    return Object.assign(new KeyObject(type), {
+    return Object.assign(new KeyObject(type, kKeyObjectHandle), {
       type,
       asymmetricKeyType: 'dsa',
       asymmetricKeyDetails: details,
@@ -7622,18 +7648,17 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           e.code = 'ERR_CRYPTO_JWK_UNSUPPORTED_KEY_TYPE';
           throw e;
         }
-        const der = (type === 'public' || opts.type === 'spki') ? encodeDsaSpki(dsa) : encodeDsaPkcs8(dsa);
-        if (format === 'der') return der;
-        const label = (type === 'public' || opts.type === 'spki') ? 'PUBLIC KEY' : 'PRIVATE KEY';
-        const b64 = der.toString('base64').replace(/.{1,64}/g, '$&\n');
-        return `-----BEGIN ${label}-----\n${b64}-----END ${label}-----\n`;
+        const isPub = type === 'public' || opts.type === 'spki';
+        const der = isPub ? encodeDsaSpki(dsa) : encodeDsaPkcs8(dsa);
+        const label = isPub ? 'PUBLIC KEY' : 'PRIVATE KEY';
+        return formatAsymExport(der, label, type, !isPub, format, opts);
       },
     });
   }
 
   function makeEd25519KeyObject(type, raw32) {
     const raw = new Uint8Array(raw32);
-    return Object.assign(new KeyObject(type), {
+    return Object.assign(new KeyObject(type, kKeyObjectHandle), {
       type,
       asymmetricKeyType: 'ed25519',
       asymmetricKeyDetails: {},
@@ -7667,17 +7692,15 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         const der = Buffer.allocUnsafe(prefix.length + 32);
         der.set(prefix, 0);
         der.set(raw, prefix.length);
-        if (format === 'der') return der;
         const label = type === 'public' ? 'PUBLIC KEY' : 'PRIVATE KEY';
-        const b64 = der.toString('base64').replace(/.{1,64}/g, '$&\n');
-        return `-----BEGIN ${label}-----\n${b64}-----END ${label}-----\n`;
+        return formatAsymExport(der, label, type, type === 'private', format, opts);
       },
     });
   }
 
   function makeX25519KeyObject(type, raw32) {
     const raw = new Uint8Array(raw32);
-    return Object.assign(new KeyObject(type), {
+    return Object.assign(new KeyObject(type, kKeyObjectHandle), {
       type,
       asymmetricKeyType: 'x25519',
       asymmetricKeyDetails: {},
@@ -7711,10 +7734,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         const der = Buffer.allocUnsafe(prefix.length + 32);
         der.set(prefix, 0);
         der.set(raw, prefix.length);
-        if (format === 'der') return der;
         const label = type === 'public' ? 'PUBLIC KEY' : 'PRIVATE KEY';
-        const b64 = der.toString('base64').replace(/.{1,64}/g, '$&\n');
-        return `-----BEGIN ${label}-----\n${b64}-----END ${label}-----\n`;
+        return formatAsymExport(der, label, type, type === 'private', format, opts);
       },
     });
   }

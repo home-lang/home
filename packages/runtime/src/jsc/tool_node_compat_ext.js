@@ -16931,6 +16931,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       this._constructCb = cb;
       this.open();
     };
+    const fsReadScratchPool = [];
     ReadStream.prototype._read = function _read(n) {
       if (typeof this.fd !== 'number') {
         this.once('open', () => this._read(n));
@@ -16946,19 +16947,27 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.push(null);
         return;
       }
-      const ab = new ArrayBuffer(toRead);
-      const buf = Buffer.from(ab, 0, toRead);
+      const readFn = (this._fs && this._fs.read) || fsMod.read;
+      const useScratch = !this._handle && !this._fs && readFn === fsMod.read && toRead <= 65536;
+      const buf = useScratch
+        ? (fsReadScratchPool.length > 0 ? fsReadScratchPool.pop() : Buffer.allocUnsafe(65536))
+        : Buffer.from(new ArrayBuffer(toRead), 0, toRead);
       const posArg = this.pos === undefined ? null : this.pos;
       this._reading = true;
       const onReadDone = (err, bytesRead, outBuf) => {
         this._reading = false;
+        const releaseScratch = () => {
+          if (useScratch && fsReadScratchPool.length < 16) fsReadScratchPool.push(buf);
+        };
         if (this._pendingDestroy) {
+          releaseScratch();
           const pd = this._pendingDestroy;
           this._pendingDestroy = null;
           pd();
           return;
         }
         if (err) {
+          releaseScratch();
           if (this.autoClose) this.destroy(err);
           else this.emit('error', err);
           return;
@@ -16967,9 +16976,21 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           this.bytesRead += bytesRead;
           if (this.pos !== undefined) this.pos += bytesRead;
           const b = outBuf || buf;
-          const slice = bytesRead === b.length ? b : Buffer.from(b.subarray(0, bytesRead));
+          let slice;
+          if (useScratch) {
+            if (bytesRead === b.length) {
+              slice = b;
+            } else {
+              slice = Buffer.allocUnsafe(bytesRead);
+              b.copy(slice, 0, 0, bytesRead);
+              releaseScratch();
+            }
+          } else {
+            slice = bytesRead === b.length ? b : Buffer.from(b.subarray(0, bytesRead));
+          }
           this.push(slice);
         } else {
+          releaseScratch();
           this.push(null);
         }
       };
@@ -16980,7 +17001,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         );
         return;
       }
-      const readFn = (this._fs && this._fs.read) || fsMod.read;
       readFn(this.fd, buf, 0, toRead, posArg, onReadDone);
     };
     ReadStream.prototype._destroy = function _destroy(err, cb) {
