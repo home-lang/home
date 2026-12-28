@@ -188667,6 +188667,7 @@ pub const Checker = struct {
 
     /// `omit(o, ["a", "b"])` with `ks: readonly K[]` and `K extends keyof T`
     /// infers `"a" | "b"`, because the constraint asks for literals.
+    /// `K extends string` keeps them too.
     fn inferLiteralKeysFromArrayLiteral(
         self: *Checker,
         param_t: TypeId,
@@ -188682,7 +188683,8 @@ pub const Checker = struct {
         if (self.interner.typeParameterIsConst(element_t) or subs.contains(element_t)) return false;
         const raw_constraint = self.typeParameterConstraint(element_t) orelse return false;
         const constraint = self.substituteType(raw_constraint, subs) catch raw_constraint;
-        if (!self.typeIsKeyofLikeLiteralConstraint(constraint)) return false;
+        const closed_keys = self.typeIsKeyofLikeLiteralConstraint(constraint);
+        if (!closed_keys and !self.typeIsPropertyKeyDomain(constraint, 0)) return false;
         const elements = hir_mod.arrayLiteralElements(self.hir, arg_node);
         if (elements.len == 0) return false;
         var keys: std.ArrayListUnmanaged(TypeId) = .empty;
@@ -188690,7 +188692,11 @@ pub const Checker = struct {
         for (elements) |element| {
             if (element == hir_mod.none_node_id or self.hir.kindOf(element) != .literal_string) return false;
             const key = try self.literalizeForAsConst(element, types.Primitive.string_t);
-            if (!try self.literalTypeAssignableToLiteralConstraint(key, constraint)) return false;
+            const allowed = if (closed_keys)
+                try self.literalTypeAssignableToLiteralConstraint(key, constraint)
+            else
+                try self.checkerAssignableTo(key, constraint);
+            if (!allowed) return false;
             try self.appendUniqueTypeId(&keys, key);
         }
         const inferred = if (keys.items.len == 1)
@@ -330437,4 +330443,17 @@ test "checker: an enum narrows to its members" {
     try T.expect(s.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: string keys in an array argument stay literal" {
+    const s = try newSetup(
+        \\declare function rec<K extends string>(ks: K[]): Record<K, number>; rec(["a", "b"]).a.toFixed(); declare function obj<K extends string, V>(ks: readonly K[], f: (k: K) => V): { [P in K]: V }; obj(["a", "b"], k => k.length).b.toFixed();
+        \\rec(["a", "b"]).c;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expect(s.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 2);
 }
