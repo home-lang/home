@@ -78,6 +78,7 @@ pub const Registry = struct {
     owners: std.ArrayListUnmanaged(?Source) = .empty,
     nodes: std.ArrayListUnmanaged(NodeKey) = .empty,
     node_ids: std.AutoHashMapUnmanaged(NodeKey, hir.NodeId) = .empty,
+    owner_nodes: std.AutoHashMapUnmanaged(OwnerId, std.ArrayListUnmanaged(u32)) = .empty,
     target_types: std.AutoHashMapUnmanaged(*const checker.Interner, TargetTypes) = .empty,
     row_indexes: std.AutoHashMapUnmanaged(OwnerId, *RowIndex) = .empty,
 
@@ -92,6 +93,9 @@ pub const Registry = struct {
         var indexes = self.row_indexes.valueIterator();
         while (indexes.next()) |index| self.destroyRowIndex(index.*);
         self.row_indexes.deinit(self.allocator);
+        var owner_lists = self.owner_nodes.valueIterator();
+        while (owner_lists.next()) |list| list.deinit(self.allocator);
+        self.owner_nodes.deinit(self.allocator);
         self.node_ids.deinit(self.allocator);
         self.nodes.deinit(self.allocator);
         self.owners.deinit(self.allocator);
@@ -114,11 +118,23 @@ pub const Registry = struct {
 
     /// Invalidate before freeing the borrowed compilation. Tombstone IDs are
     /// retained, but no source pointers remain reachable through this owner.
-    /// Dependent imported records must no longer be used for semantic lookup.
+    /// Purge dead `node_ids` entries belonging to this owner so long-lived
+    /// watch/LSP sessions do not grow `node_ids` monotonically.
     pub fn unregister(self: *Registry, id: OwnerId) Error!void {
         const view = try self.source(id);
         self.forgetTarget(view.types);
         if (self.row_indexes.fetchRemove(id)) |entry| self.destroyRowIndex(entry.value);
+        if (self.owner_nodes.fetchRemove(id)) |entry| {
+            var list = entry.value;
+            defer list.deinit(self.allocator);
+            for (list.items) |node_idx| {
+                const key = &self.nodes.items[node_idx];
+                if (key.owner == id) {
+                    _ = self.node_ids.remove(key.*);
+                    key.owner = .none;
+                }
+            }
+        }
         self.owners.items[@backingInt(id) - 1] = null;
     }
 
@@ -177,18 +193,31 @@ pub const Registry = struct {
         const key: NodeKey = .{ .owner = owner, .node = node };
         if (self.node_ids.get(key)) |id| return id;
         if (self.nodes.items.len == declaration_handle_index_mask) return error.TypeIdOverflow;
+        const owner_list_entry = try self.owner_nodes.getOrPut(self.allocator, owner);
+        if (!owner_list_entry.found_existing) owner_list_entry.value_ptr.* = .empty;
+        try owner_list_entry.value_ptr.ensureUnusedCapacity(self.allocator, 1);
         try self.nodes.ensureUnusedCapacity(self.allocator, 1);
         try self.node_ids.ensureUnusedCapacity(self.allocator, 1);
+        const node_idx: u32 = @intCast(self.nodes.items.len);
         self.nodes.appendAssumeCapacity(key);
+        owner_list_entry.value_ptr.appendAssumeCapacity(node_idx);
         const id: hir.NodeId = declaration_handle_tag | @as(hir.NodeId, @intCast(self.nodes.items.len));
         self.node_ids.putAssumeCapacityNoClobber(key, id);
         return id;
     }
 
     fn cancelDeclarations(self: *Registry, first: usize) void {
-        for (self.nodes.items[first..]) |key| {
+        var idx = self.nodes.items.len;
+        while (idx > first) {
+            idx -= 1;
+            const key = self.nodes.items[idx];
             const removed = self.node_ids.remove(key);
             std.debug.assert(removed);
+            if (self.owner_nodes.getPtr(key.owner)) |list| {
+                if (list.items.len > 0 and list.items[list.items.len - 1] == @as(u32, @intCast(idx))) {
+                    _ = list.pop();
+                }
+            }
         }
         self.nodes.items.len = first;
     }
@@ -295,10 +324,11 @@ pub const Registry = struct {
             .declaration = Context.node,
             .reuse_type = Context.reuseType,
         };
-        const imported = if (selection) |selected|
+        var imported = if (selection) |selected|
             try checker.checked_transfer.appendSelection(target, view.types, view.checked, callbacks, selected)
         else
             try checker.checked_transfer.append(target, view.types, view.checked, callbacks);
+        errdefer imported.deinit();
         // Capacity was reserved before the payload transaction. Still guard
         // against any intermediate helper types interned during transfer so
         // origins.items.len can never exceed origins.capacity.
