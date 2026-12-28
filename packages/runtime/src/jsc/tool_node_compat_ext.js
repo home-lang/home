@@ -3054,6 +3054,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             }
             return `${header} {\n${propLines.join(',\n')}\n${indent}}`;
           }
+          if (Array.isArray(v) && Object.keys(v).length === v.length) {
+            if (v.length === 0) return '[]';
+            const innerIndent = indent + '  ';
+            const items = [];
+            for (let i = 0; i < v.length; i++) {
+              items.push(`${innerIndent}${formatForDiff(v[i], innerIndent)}${i < v.length - 1 ? ',' : ''}`);
+            }
+            return `[\n${items.join('\n')}\n${indent}]`;
+          }
           if (typeof v === 'string') {
             const nlParts = v.split('\n');
             if (nlParts.length > 2) {
@@ -3078,24 +3087,47 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const buildDeepDiff = (act, exp, strictLabel) => {
           const aLines = formatForDiff(act).split('\n');
           const eLines = formatForDiff(exp).split('\n');
-          const out = [];
-          if (aLines.length === eLines.length && aLines.length > 1 && aLines[0] === eLines[0]) {
-            let prefix = 0;
-            while (prefix < aLines.length && aLines[prefix] === eLines[prefix]) {
-              out.push('  ' + aLines[prefix]);
-              prefix++;
+          let out = [];
+          let skipped = false;
+          if (aLines.length > 1 && eLines.length > 1 && aLines[0] === eLines[0] && aLines.length <= 200 && eLines.length <= 200) {
+            const m = aLines.length, n = eLines.length;
+            const dp = Array.from({ length: m + 1 }, () => new Int32Array(n + 1));
+            for (let i = m - 1; i >= 0; i--) {
+              for (let j = n - 1; j >= 0; j--) {
+                dp[i][j] = aLines[i] === eLines[j] ? 1 + dp[i + 1][j + 1] : Math.max(dp[i + 1][j], dp[i][j + 1]);
+              }
             }
-            let aEnd = aLines.length - 1;
-            let eEnd = eLines.length - 1;
-            const tail = [];
-            while (aEnd >= prefix && eEnd >= prefix && aLines[aEnd] === eLines[eEnd]) {
-              tail.unshift('  ' + aLines[aEnd]);
-              aEnd--;
-              eEnd--;
+            const rawOps = [];
+            let i = 0, j = 0;
+            while (i < m || j < n) {
+              if (i < m && j < n && aLines[i] === eLines[j]) {
+                rawOps.push({ t: ' ', l: aLines[i] });
+                i++; j++;
+              } else if (i < m && (j === n || dp[i + 1][j] >= dp[i][j + 1])) {
+                rawOps.push({ t: '+', l: aLines[i] });
+                i++;
+              } else {
+                rawOps.push({ t: '-', l: eLines[j] });
+                j++;
+              }
             }
-            for (let i = prefix; i <= aEnd; i++) out.push('+ ' + aLines[i]);
-            for (let i = prefix; i <= eEnd; i++) out.push('- ' + eLines[i]);
-            for (let i = 0; i < tail.length; i++) out.push(tail[i]);
+            // Apply Node-style leading context elision when > 7 leading unchanged lines before first diff
+            let firstDiff = rawOps.findIndex((o) => o.t !== ' ');
+            if (firstDiff > 7) {
+              skipped = true;
+              for (let k = 0; k < 5; k++) out.push('  ' + rawOps[k].l);
+              out.push('...');
+              out.push('  ' + rawOps[firstDiff - 1].l);
+              for (let k = firstDiff; k < rawOps.length; k++) {
+                const op = rawOps[k];
+                out.push((op.t === ' ' ? '  ' : op.t + ' ') + op.l);
+              }
+            } else {
+              for (let k = 0; k < rawOps.length; k++) {
+                const op = rawOps[k];
+                out.push((op.t === ' ' ? '  ' : op.t + ' ') + op.l);
+              }
+            }
           } else {
             for (let i = 0; i < aLines.length; i++) out.push('+ ' + aLines[i]);
             for (let i = 0; i < eLines.length; i++) out.push('- ' + eLines[i]);
@@ -3103,8 +3135,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (out.length > 50) {
             out.length = 50;
             out.push('...');
+            skipped = true;
           }
-          return `Expected values to be ${strictLabel}:\n+ actual - expected\n\n${out.join('\n')}\n`;
+          const skipHdr = skipped ? '\n... Skipped lines' : '';
+          return `Expected values to be ${strictLabel}:\n+ actual - expected${skipHdr}\n\n${out.join('\n')}\n`;
         };
         const safeStr = (v) => {
           if (typeof globalThis.__home_util_inspect === 'function') {
@@ -10220,7 +10254,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     };
     a.ok = function ok(value, message) {
       if (!value) {
-        if (arguments.length === 0) throw new AE({ actual: undefined, expected: true, operator: '==', message: 'No value argument passed to `assert.ok()`' });
+        if (arguments.length === 0) {
+          const e = new AE({ actual: undefined, expected: true, operator: '==', message: 'No value argument passed to `assert.ok()`' });
+          e.generatedMessage = true;
+          throw e;
+        }
         failWith(value, true, '==', message);
       }
     };
@@ -10238,6 +10276,23 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       a.strict.notStrictEqual = a.notStrictEqual;
       a.strict.equal = a.strictEqual;
       a.strict.notEqual = a.notStrictEqual;
+    }
+    const assertProxy = new Proxy(a, {
+      apply(_target, thisArg, argList) {
+        return a.ok.apply(thisArg, argList);
+      },
+    });
+    builtins.assert = assertProxy;
+    builtins['node:assert'] = assertProxy;
+    if (a.strict) {
+      const strictProxy = new Proxy(a.strict, {
+        apply(_target, thisArg, argList) {
+          return a.ok.apply(thisArg, argList);
+        },
+      });
+      a.strict = strictProxy;
+      builtins['assert/strict'] = strictProxy;
+      builtins['node:assert/strict'] = strictProxy;
     }
   }
 

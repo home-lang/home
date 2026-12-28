@@ -612,6 +612,26 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           defaultMsg = errMsg
             ? `The error is expected to be an instance of "${expName}". Received "${actName}"\n\nError message:\n\n${errMsg}`
             : `The error is expected to be an instance of "${expName}". Received "${actName}"`;
+        } else if (typeof error === 'object' && error !== null && !(error instanceof Error)) {
+          const errKeys = Object.keys(error).sort();
+          const lines = ['  Comparison {'];
+          const fmt = (v) => (typeof utilApi.inspect === 'function' ? utilApi.inspect(v, { colors: false }) : String(v));
+          for (let i = 0; i < errKeys.length; i++) {
+            const k = errKeys[i];
+            const comma = i < errKeys.length - 1 ? ',' : '';
+            const hasOnThrown = Boolean(thrown && typeof thrown === 'object' && (k in thrown));
+            const aVal = hasOnThrown ? thrown[k] : undefined;
+            const eVal = error[k];
+            const matched = hasOnThrown && (utilTypes.isRegExp(eVal) ? (typeof aVal === 'string' && eVal.test(aVal)) : isDeepStrictEqual(aVal, eVal));
+            if (matched) {
+              lines.push(`    ${k}: ${fmt(aVal)}${comma}`);
+            } else {
+              if (hasOnThrown) lines.push(`+   ${k}: ${fmt(aVal)}${comma}`);
+              lines.push(`-   ${k}: ${fmt(eVal)}${comma}`);
+            }
+          }
+          lines.push('  }');
+          defaultMsg = `Expected values to be strictly deep-equal:\n+ actual - expected\n\n${lines.join('\n')}\n`;
         }
         failAssert(thrown, error, 'throws', message, throws, defaultMsg);
       }
