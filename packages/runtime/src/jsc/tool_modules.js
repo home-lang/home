@@ -394,6 +394,11 @@
     const sync = function() {
       if (exports !== null && (typeof exports === 'object' || typeof exports === 'function')) {
         const isFn = typeof exports === 'function';
+        const prevNames = Object.keys(snap);
+        for (let i = 0; i < prevNames.length; i++) {
+          const pk = prevNames[i];
+          if (!(pk in exports)) delete snap[pk];
+        }
         const names = Object.getOwnPropertyNames(exports);
         for (let i = 0; i < names.length; i++) {
           const k = names[i];
@@ -1253,17 +1258,31 @@
   }
   function executeAsyncModule(module) {
     try {
-      const result = module.execute();
+      module.executingBody = true;
+      let result;
+      if (evalAncestry) {
+        const prev = evalAncestry.getStore();
+        const next = new Set(prev ? Array.from(prev) : []);
+        next.add(module);
+        result = evalAncestry.run(next, function() {
+          return module.execute();
+        });
+      } else {
+        result = module.execute();
+      }
       Promise.resolve(result).then(function() {
+        module.executingBody = false;
         asyncModuleExecutionFulfilled(module);
       }, function(error) {
+        module.executingBody = false;
         asyncModuleExecutionRejected(module, error);
       });
     } catch (error) {
+      module.executingBody = false;
       asyncModuleExecutionRejected(module, error);
     }
   }
-  function innerModuleEvaluation(module, stack, index, asMain) {
+  function innerModuleEvaluation(module, stack, index, asMain, causalAncestry) {
     if (module.builtin) return index;
     if (module.state === 'evaluated') return index;
     if (module.state === 'failed') throw module.error;
@@ -1284,7 +1303,7 @@
     for (let i = 0; i < module.dependencies.length; i++) {
       const dep = module.dependencies[i].record;
       if (dep.builtin) continue;
-      index = innerModuleEvaluation(dep, stack, index, false);
+      index = innerModuleEvaluation(dep, stack, index, false, causalAncestry);
       if (dep.state === 'evaluating') {
         module.dfsAncestorIndex = Math.min(module.dfsAncestorIndex, dep.dfsAncestorIndex);
         if (dep.asyncEvaluation > 0 && dep.asyncParentModules.indexOf(module) === -1) {
@@ -1294,7 +1313,13 @@
       } else {
         const depRoot = dep.cycleRoot || dep;
         if (depRoot.state === 'failed') throw depRoot.error;
-        if (depRoot.state === 'evaluating-async' && depRoot.asyncParentModules.indexOf(module) === -1) {
+        const isCausalAncestor = Boolean(
+          causalAncestry && (
+            (dep.executingBody && causalAncestry.has(dep)) ||
+            (depRoot.executingBody && causalAncestry.has(depRoot))
+          )
+        );
+        if (!isCausalAncestor && depRoot.state === 'evaluating-async' && depRoot.asyncParentModules.indexOf(module) === -1) {
           depRoot.asyncParentModules.push(module);
           module.pendingAsyncDependencies += 1;
         }
@@ -1326,12 +1351,14 @@
     }
     return index;
   }
-  function evaluateAsyncGraph(root, asMain) {
+  function evaluateAsyncGraph(root, asMain, causalAncestry) {
     if (root.builtin || !root.asynchronous) return Promise.resolve(evaluateSync(root, asMain));
     if (root.state === 'failed') return Promise.reject(root.error);
     if (root.state === 'evaluated') return Promise.resolve(root);
     if (root.state === 'evaluating-async') {
+      if (root.executingBody && causalAncestry && causalAncestry.has(root)) return Promise.resolve(root);
       const target = root.cycleRoot || root;
+      if (target.executingBody && causalAncestry && causalAncestry.has(target)) return Promise.resolve(root);
       if (target.topLevelCapability) return target.topLevelCapability.promise;
       target.topLevelCapability = createCapability();
       return target.topLevelCapability.promise;
@@ -1340,7 +1367,7 @@
     root.topLevelCapability = capability;
     const stack = [];
     try {
-      innerModuleEvaluation(root, stack, 0, asMain);
+      innerModuleEvaluation(root, stack, 0, asMain, causalAncestry);
       if (root.state === 'evaluated') {
         resolveCapability(capability, root);
       } else if (root.state === 'failed') {
@@ -1361,7 +1388,7 @@
   }
   function evaluateAsync(record, asMain, ancestors, causalAncestry) {
     if (record.builtin || !record.asynchronous) return Promise.resolve(evaluateSync(record, asMain));
-    if (isCompatMode()) return evaluateAsyncGraph(record, asMain);
+    if (isCompatMode()) return evaluateAsyncGraph(record, asMain, causalAncestry);
     if (record.state === 'failed') return Promise.reject(record.error);
     if (record.state === 'evaluated') return Promise.resolve(record);
     if (ancestors.indexOf(record) !== -1) return Promise.reject(moduleError('ERR_HOME_ASYNC_MODULE_CYCLE', `Async module cycles are not implemented: ${record.payload.path}`));
@@ -1706,15 +1733,27 @@
 
     if (isBuiltin(specifier)) {
       const bare = specifier.startsWith('node:') ? specifier.slice(5) : specifier;
+      const prefixed = specifier.startsWith('node:') ? specifier : ('node:' + specifier);
       const target = builtins[specifier];
+      const altTarget = builtins[bare] !== target ? builtins[bare] : (builtins[prefixed] !== target ? builtins[prefixed] : null);
       const origDescs = Object.getOwnPropertyDescriptors(target);
+      const altOrigDescs = altTarget ? Object.getOwnPropertyDescriptors(altTarget) : null;
+      const syncLiveBuiltin = () => {
+        if (typeof globalThis.__home_sync_builtin_esm_exports === 'function') {
+          globalThis.__home_sync_builtin_esm_exports();
+        }
+        if (builtinRecords[bare]) delete builtinRecords[bare].namespace;
+        if (builtinRecords[prefixed]) delete builtinRecords[prefixed].namespace;
+      };
       const applyVal = (val) => {
         applyMockExportsInPlace(target, val, false);
-        if (builtinRecords[bare]) delete builtinRecords[bare].namespace;
+        if (altTarget) applyMockExportsInPlace(altTarget, val, false);
+        syncLiveBuiltin();
       };
       const clear = () => {
         restoreMockDescriptors(target, origDescs);
-        if (builtinRecords[bare]) delete builtinRecords[bare].namespace;
+        if (altTarget && altOrigDescs) restoreMockDescriptors(altTarget, altOrigDescs);
+        syncLiveBuiltin();
       };
       const handle = { clear, [disposeSym]: clear };
       const out = factory();

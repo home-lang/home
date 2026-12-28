@@ -42637,5 +42637,48 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
   }
 
+  // WHATWG Streams 4.2.5: ReadableStream.prototype.values / [Symbol.asyncIterator]
+  // Using getReader() + reader.releaseLock() ensures reader.[[closedPromise]] is
+  // marked handled when an async iterator returns early (e.g. preventCancel: true).
+  if (typeof globalThis.ReadableStream === 'function' && globalThis.ReadableStream.prototype) {
+    const RSProto = globalThis.ReadableStream.prototype;
+    const valuesFn = function values(options) {
+      const preventCancel = Boolean(options && options.preventCancel);
+      const reader = this.getReader();
+      let finished = false;
+      const iter = {
+        next() {
+          if (finished) return Promise.resolve({ value: undefined, done: true });
+          return reader.read().then((result) => {
+            if (result && result.done) {
+              finished = true;
+              reader.releaseLock();
+            }
+            return result;
+          }, (err) => {
+            finished = true;
+            try { reader.releaseLock(); } catch {}
+            throw err;
+          });
+        },
+        return(value) {
+          if (finished) return Promise.resolve({ value, done: true });
+          finished = true;
+          if (!preventCancel) {
+            const p = reader.cancel(value);
+            reader.releaseLock();
+            return p.then(() => ({ value, done: true }));
+          }
+          reader.releaseLock();
+          return Promise.resolve({ value, done: true });
+        },
+        [Symbol.asyncIterator]() { return this; },
+      };
+      return iter;
+    };
+    Object.defineProperty(RSProto, 'values', { value: valuesFn, writable: true, enumerable: true, configurable: true });
+    Object.defineProperty(RSProto, Symbol.asyncIterator, { value: valuesFn, writable: true, enumerable: false, configurable: true });
+  }
+
   // Done.
 };

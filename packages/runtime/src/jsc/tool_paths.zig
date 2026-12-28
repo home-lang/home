@@ -163,7 +163,7 @@ fn resolveFromConfigPath(
         }
     }
     const index = best orelse return null;
-    const base = config.compiler_options.base_url orelse directory;
+    const base = config.compiler_options.base_url orelse config.paths_base_path orelse directory;
     for (paths.substitutions[index]) |target| {
         if (std.mem.count(u8, target, "*") > 1) return error.UnsupportedPathsWildcard;
         const expanded = if (std.mem.indexOfScalar(u8, target, '*')) |star|
