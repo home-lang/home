@@ -130134,6 +130134,40 @@ pub const Checker = struct {
         return try self.instantiateGenericClassWithSubstitutions(class_name, info, &subs);
     }
 
+    /// `new Date<string>()`: no constructor of these library values takes type
+    /// arguments. Returns whether the callee is one of them.
+    fn reportNonGenericBuiltinTypeArguments(
+        self: *Checker,
+        callee: NodeId,
+        callee_t: TypeId,
+        type_arg_nodes: []const NodeId,
+    ) CheckError!bool {
+        if (type_arg_nodes.len == 0 or self.hir.kindOf(callee) != .identifier) return false;
+        const name = hir_mod.identifierOf(self.hir, callee).name;
+        const names = [_][]const u8{
+            "Boolean", "DataView", "Date", "Error", "EvalError", "Number", "Object", "RangeError",
+            "ReferenceError", "RegExp", "String", "SyntaxError", "TypeError", "URIError",
+        };
+        for (names) |builtin| {
+            if (std.mem.eql(u8, self.string_interner.get(name), builtin)) break;
+        } else return false;
+        if (self.class_instance_types.contains(name) or self.generic_aliases.contains(name)) return false;
+        var constructs: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer constructs.deinit(self.gpa);
+        try self.collectConstructSignatures(callee_t, &constructs);
+        for (constructs.items) |sig| {
+            if (self.generic_signature_params.contains(sig)) return false;
+        }
+        try self.reportUnresolvedCallTypeArgumentNodes(type_arg_nodes);
+        const msg = try std.fmt.allocPrint(
+            self.diag_arena.allocator(),
+            "Expected 0 type arguments, but got {d}.",
+            .{type_arg_nodes.len},
+        );
+        try self.reportOnce(type_arg_nodes[0], TsCodes.expected_n_type_arguments, msg);
+        return true;
+    }
+
     fn reportNonGenericClassTypeArguments(
         self: *Checker,
         class_name: hir_mod.StringId,
@@ -131949,6 +131983,7 @@ pub const Checker = struct {
                     if (self.hir.kindOf(c.callee) == .identifier) {
                         const class_name = hir_mod.identifierOf(self.hir, c.callee).name;
                         try self.reportNonGenericClassTypeArguments(class_name, hir_mod.callTypeArgs(self.hir, node));
+                        _ = try self.reportNonGenericBuiltinTypeArguments(c.callee, callee_t, hir_mod.callTypeArgs(self.hir, node));
                         if (self.sourceHasCheckJsDirective()) {
                             if (self.jsConstructorFunctionDeclForName(c.callee, class_name)) |fn_node| {
                                 if (self.fnProvidesCheckJsConstructorInstance(fn_node)) {
@@ -149785,6 +149820,11 @@ pub const Checker = struct {
         if (type_arg_nodes.len == 0) return callee_t;
 
         const callee = hir_mod.callOf(self.hir, node).callee;
+        // `new Date<A>` at the end of a file is still a construction.
+        const parent = self.hir.parentOf(node);
+        if (parent != hir_mod.none_node_id and self.hir.kindOf(parent) == .new_expr and
+            hir_mod.callOf(self.hir, parent).callee == node and
+            try self.reportNonGenericBuiltinTypeArguments(callee, callee_t, type_arg_nodes)) return callee_t;
         if (self.hir.kindOf(callee) == .identifier) {
             const name = self.string_interner.get(hir_mod.identifierOf(self.hir, callee).name);
             if (std.mem.eql(u8, name, "Array")) {
@@ -327941,4 +327981,17 @@ test "checker: an arity error hides extra tuple rest arguments" {
     try s.checker.checkSourceFile(s.root);
     try T.expectEqual(@as(usize, 2), checkerCountCode(s, TsCodes.expected_n_arguments));
     try T.expectEqual(@as(usize, 2), s.checker.diagnostics.items.len);
+}
+
+test "checker: library constructors without type parameters reject type arguments" {
+    const s = try newSetup(
+        \\interface A {} new Date<string>(); new Date<A>(1); new Error<string>("x"); new RegExp<string>("x");
+        \\new Map<string, A>(); new Set<A>(); new Promise<A>(() => {}); new Date(); new Error("x");
+        \\class Error2<T> { x?: T } new Error2<A>();
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 4), checkerCountCode(s, TsCodes.expected_n_type_arguments));
+    try T.expectEqual(@as(usize, 4), s.checker.diagnostics.items.len);
 }
