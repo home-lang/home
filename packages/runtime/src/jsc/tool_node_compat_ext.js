@@ -16588,8 +16588,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.ffree = ffree;
       }
     }
-    fsMod.StatFs = StatFs;
-    if (builtins['node:fs']) builtins['node:fs'].StatFs = StatFs;
+    Object.defineProperty(fsMod, 'StatFs', {
+      value: StatFs,
+      writable: true,
+      configurable: true,
+      enumerable: false,
+    });
+    if (builtins['node:fs'] && builtins['node:fs'] !== fsMod) {
+      Object.defineProperty(builtins['node:fs'], 'StatFs', {
+        value: StatFs,
+        writable: true,
+        configurable: true,
+        enumerable: false,
+      });
+    }
     function validateStatFsOpts(options) {
       if (options === undefined) return false;
       if (options === null || typeof options !== 'object') {

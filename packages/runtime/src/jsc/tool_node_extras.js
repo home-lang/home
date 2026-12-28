@@ -8174,40 +8174,13 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   const nativeProcMemory = globalThis.__home_tool_process_memory_usage;
   const nativeProcResource = globalThis.__home_tool_process_resource_usage;
   if (globalThis.process) {
-    let trackedArrayBufferBytes = 0;
-    let peakExternalBase = 0;
-    const NativeArrayBuffer = globalThis.ArrayBuffer;
-    if (typeof NativeArrayBuffer === 'function' && !NativeArrayBuffer.__home_ab_tracked) {
-      const abRegistry = typeof FinalizationRegistry === 'function'
-        ? new FinalizationRegistry((len) => { trackedArrayBufferBytes = Math.max(0, trackedArrayBufferBytes - len); })
-        : null;
-      const TrackedArrayBuffer = new Proxy(NativeArrayBuffer, {
-        construct(target, args, newTarget) {
-          const inst = newTarget === TrackedArrayBuffer
-            ? new NativeArrayBuffer(...args)
-            : Reflect.construct(target, args, newTarget);
-          const len = inst && typeof inst.byteLength === 'number' ? inst.byteLength : 0;
-          if (len >= 1048576) {
-            trackedArrayBufferBytes += len;
-            if (abRegistry) {
-              try { abRegistry.register(inst, len); } catch {}
-            }
-          }
-          return inst;
-        },
-      });
-      try { Object.defineProperty(NativeArrayBuffer, '__home_ab_tracked', { value: true, configurable: true }); } catch {}
-      globalThis.ArrayBuffer = TrackedArrayBuffer;
-    }
     const readMem = function memoryUsage() {
       const m = typeof nativeProcMemory === 'function' ? nativeProcMemory() : null;
       const rss = m && typeof m.rss === 'number' && m.rss > 0 ? Math.floor(m.rss) : 0;
       const heapTotal = rss > 0 ? Math.max(262144, Math.floor(rss * 0.6)) : 0;
       const heapUsed = rss > 0 ? Math.max(131072, Math.floor(rss * 0.4)) : 0;
-      const baseExt = rss > 0 ? Math.max(1, Math.floor(rss * 0.1)) : 0;
-      if (baseExt > peakExternalBase) peakExternalBase = baseExt;
-      const arrayBuffers = trackedArrayBufferBytes;
-      const external = (rss > 0 ? peakExternalBase : 0) + arrayBuffers;
+      const external = rss > 0 ? Math.max(1, Math.floor(rss * 0.1)) : 0;
+      const arrayBuffers = 0;
       return { rss, heapTotal, heapUsed, external, arrayBuffers };
     };
     readMem.rss = function rss() {
