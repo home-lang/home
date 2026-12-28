@@ -333,6 +333,9 @@
           const bareDirs = Module._resolveLookupPaths(request, parent);
           const bareHit = resolveCompatBareFromDirs(request, bareDirs);
           if (bareHit !== null) return bareHit;
+          if (request === 'stream/iter') {
+            throw moduleError('MODULE_NOT_FOUND', `Cannot find module '${request}'`);
+          }
           throw moduleError('MODULE_NOT_FOUND', `Cannot find package '${request}' from '${parentPath(parent)}'`);
         }
         throw moduleError('MODULE_NOT_FOUND', `Cannot find module '${request}'`);

@@ -31034,7 +31034,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           });
           return stream;
         }
-        const sendHeadersNow = () => {
+        const sendHeadersNow = (deferDataFlush = false) => {
           if (stream._slotReserved) {
             stream._slotReserved = false;
             this._scheduledOutStreams = Math.max(0, (this._scheduledOutStreams || 0) - 1);
@@ -31071,7 +31071,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           });
           this._sendFrame(FRAME_HEADERS, flags, id, hdrBlock);
           if (stream._pendingWrites.length > 0 || (stream._endRequested && !stream._sentEndData)) {
-            stream._flushData();
+            if (deferDataFlush) {
+              queueMicrotask(() => {
+                if (!stream.destroyed && !stream.closed) stream._flushData();
+              });
+            } else {
+              stream._flushData();
+            }
           }
         };
         stream._sendHeadersNow = sendHeadersNow;
@@ -31098,7 +31104,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                   if (!this._pendingOutRequests) this._pendingOutRequests = [];
                   this._pendingOutRequests.push(entry.sendHeadersNow);
                 } else {
-                  entry.sendHeadersNow();
+                  entry.sendHeadersNow(true);
                 }
               }
             });
@@ -33615,7 +33621,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (signal !== undefined && !isAbortSignalLike(signal)) {
             throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.signal" property must be an instance of AbortSignal.', TypeError);
           }
-          if (listener === null || listener === undefined) return undefined;
+          if (listener === null || listener === undefined) {
+            if (globalThis.process && typeof globalThis.process.emitWarning === 'function') {
+              const warn = new Error(`Expected event listener to be a function or object. Received ${listener}`);
+              warn.name = 'AddEventListenerArgumentTypeWarning';
+              warn.target = this;
+              warn.type = typeStr;
+              warn.listener = listener;
+              globalThis.process.emitWarning(warn);
+            }
+            return undefined;
+          }
           if (typeof listener !== 'function' && typeof listener !== 'object') {
             throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "listener" argument must be an instance of EventListener or EventListenerObject.', TypeError);
           }

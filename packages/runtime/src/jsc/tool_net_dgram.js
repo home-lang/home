@@ -1142,7 +1142,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         return this;
       }
 
-      if (host === 'localhost' && useAutoSelect) {
+      if (host === 'localhost' && opts.autoSelectFamily === true) {
         this.connecting = true;
         const resolvedFam = family === 6 ? 6 : 4;
         const resolvedAddr = resolvedFam === 6 ? '::1' : '127.0.0.1';

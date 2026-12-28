@@ -192,7 +192,7 @@ globalThis.__home_tool_timers_factory = function(schedule, control, scheduleImme
             if (item.hasContext) swapContext(previous);
           }
         }
-        if (!threw && !anyThrew && typeof globalThis.__home_flush_next_ticks === 'function') {
+        if (!threw && typeof globalThis.__home_flush_next_ticks === 'function') {
           globalThis.__home_flush_next_ticks(uncaught);
         }
       }
