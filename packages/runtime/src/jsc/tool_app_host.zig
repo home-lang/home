@@ -2506,7 +2506,7 @@ fn parseArgvAndEnv(
                             if (item != .object) continue;
                             const tgt_v = item.object.get("target") orelse continue;
                             const src_v = item.object.get("src") orelse continue;
-                            if (tgt_v == .integer and src_v == .integer and tgt_v.integer >= 3 and src_v.integer >= 0) {
+                            if (tgt_v == .integer and src_v == .integer and tgt_v.integer >= 0 and src_v.integer >= 0) {
                                 try extra_fds_list.append(arena, .{
                                     .target = @intCast(tgt_v.integer),
                                     .src = @intCast(src_v.integer),
@@ -2673,7 +2673,7 @@ fn spawnAsyncNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
             }
         }
         for (spec.extra_fds) |ef| {
-            if (ef.target >= 3 and ef.src >= 0) {
+            if (ef.target >= 0 and ef.src >= 0) {
                 if (ef.src != ef.target) {
                     _ = c.dup2(ef.src, ef.target);
                 } else {

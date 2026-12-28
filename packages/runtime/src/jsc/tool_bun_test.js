@@ -36,6 +36,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
       todo: Boolean(opts && opts.todo),
       only: Boolean(opts && opts.only),
       failing: Boolean(opts && opts.failing),
+      concurrent: (opts && opts.concurrent !== undefined) ? Boolean(opts.concurrent) : undefined,
       timeout: (opts && opts.timeout !== undefined) ? opts.timeout : defaultTimeoutOverride,
     };
     if (entry.only) hasOnly = true;
@@ -105,8 +106,8 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     fn.only = onlyFn;
     fn.todo = todoFn;
     fn.failing = failingFn;
-    fn.concurrent = fn;
-    fn.serial = fn;
+    fn.concurrent = (defaults && defaults.concurrent === true) ? fn : makeTestFn({ ...(defaults || {}), concurrent: true });
+    fn.serial = (defaults && defaults.concurrent === false) ? fn : makeTestFn({ ...(defaults || {}), concurrent: false });
     fn.if = function(cond) { return cond ? fn : skipFn; };
     fn.skipIf = function(cond) { return cond ? skipFn : fn; };
     fn.todoIf = function(cond) { return cond ? todoFn : fn; };
@@ -139,6 +140,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
         afterEach: [],
         only: Boolean(defaults && defaults.only),
         skip: Boolean(defaults && defaults.skip),
+        concurrent: (defaults && defaults.concurrent !== undefined) ? Boolean(defaults.concurrent) : undefined,
       };
       if (suite.only) hasOnly = true;
       currentSuite.suites.push(suite);
@@ -159,7 +161,8 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     desc.skip = skipDesc;
     desc.only = onlyDesc;
     desc.todo = function(name) { makeDescribe({ ...(defaults || {}), skip: true })(name, () => {}); };
-    desc.concurrent = desc;
+    desc.concurrent = (defaults && defaults.concurrent === true) ? desc : makeDescribe({ ...(defaults || {}), concurrent: true });
+    desc.serial = (defaults && defaults.concurrent === false) ? desc : makeDescribe({ ...(defaults || {}), concurrent: false });
     desc.if = function(cond) { return cond ? desc : skipDesc; };
     desc.skipIf = function(cond) { return cond ? skipDesc : desc; };
     desc.todoIf = function(cond) { return cond ? desc.todo : desc; };
@@ -1088,12 +1091,13 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
       });
     }
 
-    async function runSuite(suite, prefix, snapPrefix, inheritedBeforeEach, inheritedAfterEach, parentOnly, parentSkip) {
+    async function runSuite(suite, prefix, snapPrefix, inheritedBeforeEach, inheritedAfterEach, parentOnly, parentSkip, parentConcurrent) {
       if (stats.bailed) return;
       const fullPrefix = suite.name ? (prefix ? `${prefix} > ${suite.name}` : suite.name) : prefix;
       const fullSnapPrefix = suite.name ? (snapPrefix ? `${snapPrefix} ${suite.name}` : suite.name) : snapPrefix;
       const effectiveSkip = parentSkip || suite.skip;
       const effectiveOnly = parentOnly || suite.only;
+      const effectiveConcurrent = suite.concurrent !== undefined ? suite.concurrent : Boolean(parentConcurrent);
       if (hasOnly && !effectiveOnly && !suiteHasOnly(suite)) return;
 
       const myBeforeEach = inheritedBeforeEach.concat(suite.beforeEach);
@@ -1103,77 +1107,116 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
         for (let i = 0; i < suite.beforeAll.length; i++) await invokeHookOrTest(suite.beforeAll[i]);
       }
 
+      const runSingleTest = async (t) => {
+        const label = fullPrefix ? `${fullPrefix} > ${t.name}` : t.name;
+        for (let runIdx = 0; runIdx < rerunEach; runIdx++) {
+          if (stats.bailed) break;
+          const caseStart = Date.now();
+          try {
+            for (let hi = 0; hi < myBeforeEach.length; hi++) await invokeHookOrTest(myBeforeEach[hi]);
+            assertionCount = 0;
+            expectedAssertionCount = null;
+            requireAtLeastOneAssertion = false;
+            pendingExpectations = [];
+            currentTestSnapBase = fullSnapPrefix ? `${fullSnapPrefix} ${t.name}` : t.name;
+            try {
+              if (typeof t.fn === 'function') await invokeWithTimeout(t.fn, t.timeout);
+              if (pendingExpectations.length > 0) {
+                const pending = pendingExpectations.splice(0);
+                await Promise.all(pending);
+              }
+              if (expectedAssertionCount !== null && assertionCount !== expectedAssertionCount) {
+                throw new Error(`Expected ${expectedAssertionCount} assertions, got ${assertionCount}`);
+              }
+              if (requireAtLeastOneAssertion && assertionCount === 0) {
+                throw new Error('Expected at least one assertion to be called');
+              }
+              if (t.failing) throw new Error('Expected failing test to fail, but it passed');
+            } finally {
+              currentTestSnapBase = '';
+              for (let hi = 0; hi < myAfterEach.length; hi++) await invokeHookOrTest(myAfterEach[hi]);
+            }
+            stats.pass++;
+            stats.cases.push({ classname: fullPrefix || 'root', name: t.name, status: 'pass', durationMs: Date.now() - caseStart });
+          } catch (err) {
+            if (t.failing) {
+              stats.pass++;
+              stats.cases.push({ classname: fullPrefix || 'root', name: t.name, status: 'pass', durationMs: Date.now() - caseStart });
+            } else {
+              stats.fail++;
+              const msg = err && err.stack ? err.stack : String(err);
+              stats.failures.push({ label, error: msg });
+              stats.cases.push({ classname: fullPrefix || 'root', name: t.name, status: 'fail', durationMs: Date.now() - caseStart, error: msg });
+              if (bailLimit > 0 && stats.fail >= bailLimit) stats.bailed = true;
+              console.error(`FAIL ${label}\n  ${msg}`);
+            }
+          }
+          if (typeof realTimers.setImmediate === 'function' && ((stats.pass + stats.fail) & 7) === 7) {
+            await new Promise(resolve => realTimers.setImmediate(resolve));
+          }
+        }
+      };
+
+      const canRunConcurrently = myBeforeEach.length === 0 && myAfterEach.length === 0 && rerunEach === 1;
+      const isTestConcurrent = (t) => canRunConcurrently && (t.concurrent !== undefined ? t.concurrent : effectiveConcurrent);
+
       try {
-        for (let ti = 0; ti < suite.tests.length; ti++) {
+        let ti = 0;
+        while (ti < suite.tests.length) {
           const t = suite.tests[ti];
           if (stats.bailed) break;
           const label = fullPrefix ? `${fullPrefix} > ${t.name}` : t.name;
           if (nameRegex && !nameRegex.test(label)) {
             stats.filtered++;
+            ti++;
             continue;
           }
           if (t.todo && !runTodo) {
             stats.todo++;
             stats.cases.push({ classname: fullPrefix || 'root', name: t.name, status: 'todo', durationMs: 0 });
+            ti++;
             continue;
           }
           if (effectiveSkip || t.skip || (hasOnly && !effectiveOnly && !t.only)) {
             stats.skip++;
             stats.cases.push({ classname: fullPrefix || 'root', name: t.name, status: 'skip', durationMs: 0 });
+            ti++;
             continue;
           }
-          for (let runIdx = 0; runIdx < rerunEach; runIdx++) {
-            if (stats.bailed) break;
-            const caseStart = Date.now();
-            try {
-              for (let hi = 0; hi < myBeforeEach.length; hi++) await invokeHookOrTest(myBeforeEach[hi]);
-              assertionCount = 0;
-              expectedAssertionCount = null;
-              requireAtLeastOneAssertion = false;
-              pendingExpectations = [];
-              currentTestSnapBase = fullSnapPrefix ? `${fullSnapPrefix} ${t.name}` : t.name;
-              try {
-                if (typeof t.fn === 'function') await invokeWithTimeout(t.fn, t.timeout);
-                if (pendingExpectations.length > 0) {
-                  const pending = pendingExpectations.splice(0);
-                  await Promise.all(pending);
-                }
-                if (expectedAssertionCount !== null && assertionCount !== expectedAssertionCount) {
-                  throw new Error(`Expected ${expectedAssertionCount} assertions, got ${assertionCount}`);
-                }
-                if (requireAtLeastOneAssertion && assertionCount === 0) {
-                  throw new Error('Expected at least one assertion to be called');
-                }
-                if (t.failing) throw new Error('Expected failing test to fail, but it passed');
-              } finally {
-                currentTestSnapBase = '';
-                for (let hi = 0; hi < myAfterEach.length; hi++) await invokeHookOrTest(myAfterEach[hi]);
-              }
-              stats.pass++;
-              stats.cases.push({ classname: fullPrefix || 'root', name: t.name, status: 'pass', durationMs: Date.now() - caseStart });
-            } catch (err) {
-              if (t.failing) {
-                stats.pass++;
-                stats.cases.push({ classname: fullPrefix || 'root', name: t.name, status: 'pass', durationMs: Date.now() - caseStart });
-              } else {
-                stats.fail++;
-                const msg = err && err.stack ? err.stack : String(err);
-                stats.failures.push({ label, error: msg });
-                stats.cases.push({ classname: fullPrefix || 'root', name: t.name, status: 'fail', durationMs: Date.now() - caseStart, error: msg });
-                if (bailLimit > 0 && stats.fail >= bailLimit) stats.bailed = true;
-              console.error(`FAIL ${label}\n  ${msg}`);
-              }
+          if (isTestConcurrent(t)) {
+            const batch = [];
+            while (ti < suite.tests.length) {
+              const cand = suite.tests[ti];
+              const candLabel = fullPrefix ? `${fullPrefix} > ${cand.name}` : cand.name;
+              if (nameRegex && !nameRegex.test(candLabel)) { stats.filtered++; ti++; continue; }
+              if (cand.todo && !runTodo) { stats.todo++; stats.cases.push({ classname: fullPrefix || 'root', name: cand.name, status: 'todo', durationMs: 0 }); ti++; continue; }
+              if (effectiveSkip || cand.skip || (hasOnly && !effectiveOnly && !cand.only)) { stats.skip++; stats.cases.push({ classname: fullPrefix || 'root', name: cand.name, status: 'skip', durationMs: 0 }); ti++; continue; }
+              if (!isTestConcurrent(cand)) break;
+              batch.push(cand);
+              ti++;
             }
-            if (typeof realTimers.setImmediate === 'function' && ((stats.pass + stats.fail) & 7) === 7) {
-              await new Promise(resolve => realTimers.setImmediate(resolve));
-            }
+            const MAX_CONC = 6;
+            let nextIdx = 0;
+            const worker = async () => {
+              while (nextIdx < batch.length && !stats.bailed) {
+                const item = batch[nextIdx++];
+                await runSingleTest(item);
+              }
+            };
+            const workers = [];
+            const numWorkers = Math.min(MAX_CONC, batch.length);
+            for (let w = 0; w < numWorkers; w++) workers.push(worker());
+            await Promise.all(workers);
+            continue;
           }
+          await runSingleTest(t);
+          ti++;
         }
 
         for (let ci = 0; ci < suite.suites.length; ci++) {
           const child = suite.suites[ci];
           if (stats.bailed) break;
-          await runSuite(child, fullPrefix, fullSnapPrefix, myBeforeEach, myAfterEach, effectiveOnly, effectiveSkip);
+          await runSuite(child, fullPrefix, fullSnapPrefix, myBeforeEach, myAfterEach, effectiveOnly, effectiveSkip, effectiveConcurrent);
         }
       } finally {
         if (!effectiveSkip) {

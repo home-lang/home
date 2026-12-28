@@ -2326,26 +2326,41 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (typeof cb === 'function') queueMicrotask(() => cb());
     };
 
-    function makeZlibCtor(name, syncFn, windowBitsMode) {
+    function Zlib(syncFn, opts, windowBitsMode, modeName) {
+      if (!(this instanceof Zlib)) return new Zlib(syncFn, opts, windowBitsMode, modeName);
+      ZlibBase.call(this, syncFn, opts, windowBitsMode, modeName);
+    }
+    Object.setPrototypeOf(Zlib.prototype, ZlibBase.prototype);
+    Object.setPrototypeOf(Zlib, ZlibBase);
+
+    function Zstd(syncFn, opts, windowBitsMode, modeName) {
+      if (!(this instanceof Zstd)) return new Zstd(syncFn, opts, windowBitsMode, modeName);
+      ZlibBase.call(this, syncFn, opts, windowBitsMode, modeName);
+    }
+    Object.setPrototypeOf(Zstd.prototype, ZlibBase.prototype);
+    Object.setPrototypeOf(Zstd, ZlibBase);
+
+    function makeZlibCtor(name, syncFn, windowBitsMode, parentCtor) {
+      const Parent = parentCtor || Zlib;
       function Ctor(o) {
         if (!(this instanceof Ctor)) return new Ctor(o);
-        ZlibBase.call(this, syncFn, o, windowBitsMode, name);
+        Parent.call(this, syncFn, o, windowBitsMode, name);
       }
       Object.defineProperty(Ctor, 'name', { value: name });
-      Object.setPrototypeOf(Ctor.prototype, ZlibBase.prototype);
-      Object.setPrototypeOf(Ctor, ZlibBase);
+      Object.setPrototypeOf(Ctor.prototype, Parent.prototype);
+      Object.setPrototypeOf(Ctor, Parent);
       return Ctor;
     }
 
-    Gzip = makeZlibCtor('Gzip', zlib.gzipSync, 'gzip');
-    Gunzip = makeZlibCtor('Gunzip', zlib.gunzipSync, 'inflate');
-    Deflate = makeZlibCtor('Deflate', zlib.deflateSync, 'deflate');
-    Inflate = makeZlibCtor('Inflate', zlib.inflateSync, 'inflate');
-    DeflateRaw = makeZlibCtor('DeflateRaw', zlib.deflateRawSync, 'deflate');
-    InflateRaw = makeZlibCtor('InflateRaw', zlib.inflateRawSync, 'deflate');
-    Unzip = makeZlibCtor('Unzip', zlib.unzipSync, 'inflate');
-    ZstdCompress = typeof zlib.zstdCompressSync === 'function' ? makeZlibCtor('ZstdCompress', zlib.zstdCompressSync, 'zstd-c') : null;
-    ZstdDecompress = typeof zlib.zstdDecompressSync === 'function' ? makeZlibCtor('ZstdDecompress', zlib.zstdDecompressSync, 'zstd-d') : null;
+    Gzip = makeZlibCtor('Gzip', zlib.gzipSync, 'gzip', Zlib);
+    Gunzip = makeZlibCtor('Gunzip', zlib.gunzipSync, 'inflate', Zlib);
+    Deflate = makeZlibCtor('Deflate', zlib.deflateSync, 'deflate', Zlib);
+    Inflate = makeZlibCtor('Inflate', zlib.inflateSync, 'inflate', Zlib);
+    DeflateRaw = makeZlibCtor('DeflateRaw', zlib.deflateRawSync, 'deflate', Zlib);
+    InflateRaw = makeZlibCtor('InflateRaw', zlib.inflateRawSync, 'deflate', Zlib);
+    Unzip = makeZlibCtor('Unzip', zlib.unzipSync, 'inflate', Zlib);
+    ZstdCompress = typeof zlib.zstdCompressSync === 'function' ? makeZlibCtor('ZstdCompress', zlib.zstdCompressSync, 'zstd-c', Zstd) : null;
+    ZstdDecompress = typeof zlib.zstdDecompressSync === 'function' ? makeZlibCtor('ZstdDecompress', zlib.zstdDecompressSync, 'zstd-d', Zstd) : null;
     if (ZstdCompress) {
       const OrigZstdC = ZstdCompress;
       ZstdCompress = function ZstdCompress(o) {
@@ -2355,7 +2370,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return inst;
       };
       ZstdCompress.prototype = OrigZstdC.prototype;
-      Object.setPrototypeOf(ZstdCompress, OrigZstdC);
+      ZstdCompress.prototype.constructor = ZstdCompress;
+      Object.setPrototypeOf(ZstdCompress, Zstd);
     }
     if (ZstdDecompress) {
       const OrigZstdD = ZstdDecompress;
@@ -2366,11 +2382,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return inst;
       };
       ZstdDecompress.prototype = OrigZstdD.prototype;
-      Object.setPrototypeOf(ZstdDecompress, OrigZstdD);
+      ZstdDecompress.prototype.constructor = ZstdDecompress;
+      Object.setPrototypeOf(ZstdDecompress, Zstd);
     }
 
     zlib.ZlibBase = ZlibBase;
-    zlib.Zlib = ZlibBase;
+    zlib.Zlib = Zlib;
+    zlib.Zstd = Zstd;
     zlib.Gzip = Gzip;
     zlib.Gunzip = Gunzip;
     zlib.Deflate = Deflate;
@@ -3637,13 +3655,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         } else if (typeof offset === 'string') {
           effEnc = offset;
         }
+        const target = (this instanceof Buffer) ? this : Buffer.from(this.buffer, this.byteOffset, this.byteLength);
         const encLow = effEnc.toLowerCase();
         if (encLow === 'ucs2' || encLow === 'ucs-2' || encLow === 'utf16le' || encLow === 'utf-16le') {
           const evenLen = effLen & ~1;
           if (evenLen < 2) return 0;
-          return origBufWrite.call(this, string, effOff, evenLen, effEnc);
+          return origBufWrite.call(target, string, effOff, evenLen, effEnc);
         }
-        return origBufWrite.apply(this, arguments);
+        return origBufWrite.apply(target, arguments);
       };
     }
     for (const [mName, encName] of [
@@ -3663,7 +3682,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (Number.isNaN(off) || Number.isNaN(len) || off < 0 || len < 0 || off > size || off + len > size) {
           throw nodeErr('ERR_BUFFER_OUT_OF_BOUNDS', 'Attempt to write outside buffer bounds', RangeError);
         }
-        return this.write(string, off, len, encName);
+        return Buffer.prototype.write.call(this, string, off, len, encName);
       };
     }
   }
@@ -29361,7 +29380,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         try { der = Buffer.from(b64, 'base64'); } catch {}
         derBufs.push(der);
       }
-      const idx = { len: clientCas.length, caSet, pemStrs, pemBufs, derBufs };
+      const idx = { len: clientCas.length, caSet, pemStrs, pemBufs, derBufs, resultCache: new Map() };
       caDerIndexCache.set(clientCas, idx);
       return idx;
     }
@@ -29399,8 +29418,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (hasX509 && Array.isArray(clientCas) && clientCas.length >= 24 && !caTrustStoreCache.has(clientCas)) {
         const idx = getCaDerIndex(clientCas);
         if (!idx) return false;
+        const decisionKey = srvStrs.length === 1 ? srvStrs[0] : srvStrs.join('\0');
+        const cachedDecision = idx.resultCache.get(decisionKey);
+        if (cachedDecision !== undefined) return cachedDecision;
+        const rememberDecision = (v) => {
+          if (idx.resultCache.size >= 64) idx.resultCache.clear();
+          idx.resultCache.set(decisionKey, v);
+          return v;
+        };
         for (let i = 0; i < srvStrs.length; i++) {
-          if (idx.caSet.has(srvStrs[i])) return true;
+          if (idx.caSet.has(srvStrs[i])) return rememberDecision(true);
         }
         try {
           const chain = [];
@@ -29432,11 +29459,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                 if (!cand) continue;
                 if (issuer && cand.subject && cand.subject !== issuer) continue;
                 try {
-                  if (chain[i].verify(cand.publicKey)) return true;
+                  if (chain[i].verify(cand.publicKey)) return rememberDecision(true);
                 } catch {}
               }
             }
-            return false;
+            return rememberDecision(false);
           }
         } catch {}
       }
@@ -38057,6 +38084,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (builtins.stream && typeof builtins.stream.Transform === 'function') {
       const Transform = builtins.stream.Transform;
       const BaseCtor = typeof zlib.ZlibBase === 'function' ? zlib.ZlibBase : Transform;
+      function Brotli(opts) {
+        if (!(this instanceof Brotli)) return new Brotli(opts);
+        Transform.call(this, opts);
+      }
+      Object.setPrototypeOf(Brotli.prototype, BaseCtor.prototype);
+      Object.setPrototypeOf(Brotli, BaseCtor);
+      zlib.Brotli = Brotli;
       function BrotliCompress(opts) {
         if (!(this instanceof BrotliCompress)) return new BrotliCompress(opts);
         const o = validateBrotliOpts(opts);
@@ -38071,8 +38105,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           close() {},
         };
       }
-      Object.setPrototypeOf(BrotliCompress.prototype, BaseCtor.prototype);
-      Object.setPrototypeOf(BrotliCompress, BaseCtor);
+      Object.setPrototypeOf(BrotliCompress.prototype, Brotli.prototype);
+      Object.setPrototypeOf(BrotliCompress, Brotli);
       BrotliCompress.prototype._transform = function _transform(chunk, _enc, cb) {
         try {
           const b = snapshotBytes(chunk);
@@ -38239,8 +38273,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           },
         };
       }
-      Object.setPrototypeOf(BrotliDecompress.prototype, BaseCtor.prototype);
-      Object.setPrototypeOf(BrotliDecompress, BaseCtor);
+      Object.setPrototypeOf(BrotliDecompress.prototype, Brotli.prototype);
+      Object.setPrototypeOf(BrotliDecompress, Brotli);
       BrotliDecompress.prototype._brStepLoop = function _brStepLoop(u8, off, cb) {
         while (!this.destroyed && !this._brDone && this._brDecHandle > 0) {
           const res = nativeBrotli.decStep(this._brDecHandle, u8, off, this._brChunkSize);

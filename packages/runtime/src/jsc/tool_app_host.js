@@ -3432,11 +3432,16 @@
     if (stdinMode === 0) stdinMode = 'inherit';
     if (stdoutMode === 1) stdoutMode = 'inherit';
     if (stderrMode === 2) stderrMode = 'inherit';
+    const extraFds = [];
+    const inTargetFd = resolveStdioFd(stdinMode);
+    if (inTargetFd >= 0) {
+      stdinMode = 'inherit';
+      if (inTargetFd !== 0) extraFds.push({ target: 0, src: inTargetFd });
+    }
     const outTargetFd = resolveStdioFd(stdoutMode);
     if (outTargetFd >= 0) stdoutMode = 'pipe';
     const errTargetFd = resolveStdioFd(stderrMode);
     if (errTargetFd >= 0) stderrMode = 'pipe';
-    const extraFds = [];
     if (Array.isArray(stdio)) {
       for (let i = 3; i < stdio.length; i++) {
         const srcFd = resolveStdioFd(stdio[i]);
