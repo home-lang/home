@@ -1293,13 +1293,18 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
         } else if (std.mem.startsWith(u8, command, "--conditions=")) {
             try conditions.append(allocator, command["--conditions=".len..]);
         } else if (std.mem.eql(u8, command, "--env-file")) {
-            try env_files.append(allocator, iterator.next() orelse usage());
+            const ef = iterator.next() orelse usage();
+            try env_files.append(allocator, ef);
+            try exec_argv.append(allocator, command);
+            try exec_argv.append(allocator, ef);
         } else if (std.mem.startsWith(u8, command, "--env-file=")) {
             try env_files.append(allocator, command["--env-file=".len..]);
+            try exec_argv.append(allocator, command);
         } else if (std.mem.eql(u8, command, "--no-env-file")) {
             top_no_env_file = true;
         } else if (std.mem.eql(u8, command, "--bun") or std.mem.eql(u8, command, "-b")) {
             top_use_bun = true;
+            try exec_argv.append(allocator, command);
         } else if (std.mem.eql(u8, command, "--silent")) {
             top_silent = true;
         } else if (std.mem.eql(u8, command, "--if-present")) {
@@ -2007,13 +2012,17 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
                 arg_idx += 1;
             } else if (std.mem.eql(u8, path, "--env-file")) {
                 if (arg_idx >= raw_run_args.items.len) usage();
-                try env_files.append(allocator, raw_run_args.items[arg_idx]);
+                const ef = raw_run_args.items[arg_idx];
+                try env_files.append(allocator, ef);
+                try exec_argv.append(allocator, path);
+                try exec_argv.append(allocator, ef);
                 arg_idx += 1;
                 if (arg_idx >= raw_run_args.items.len) usage();
                 path = raw_run_args.items[arg_idx];
                 arg_idx += 1;
             } else if (std.mem.startsWith(u8, path, "--env-file=")) {
                 try env_files.append(allocator, path["--env-file=".len..]);
+                try exec_argv.append(allocator, path);
                 if (arg_idx >= raw_run_args.items.len) usage();
                 path = raw_run_args.items[arg_idx];
                 arg_idx += 1;
@@ -2024,6 +2033,7 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
                 arg_idx += 1;
             } else if (std.mem.eql(u8, path, "--bun") or std.mem.eql(u8, path, "-b")) {
                 run_use_bun = true;
+                try exec_argv.append(allocator, path);
                 if (arg_idx >= raw_run_args.items.len) usage();
                 path = raw_run_args.items[arg_idx];
                 arg_idx += 1;
@@ -2056,6 +2066,7 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
                 break;
             } else break;
         }
+        g_exec_argv = exec_argv.items;
         const base_cwd = try std.process.currentPathAlloc(g_io, allocator);
         defer allocator.free(base_cwd);
         const cwd = if (run_cwd_override) |d| try std.fs.path.resolve(allocator, &.{ base_cwd, d }) else try allocator.dupe(u8, base_cwd);

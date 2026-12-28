@@ -114,7 +114,11 @@ fn ptySetRawMode(
     const fd: c_int = @intFromFloat(@trunc(fd_n));
     const raw = api.JSValueToBoolean(c, args[1]);
     var term: std.posix.termios = undefined;
-    if (std.c.errno(std.posix.system.tcgetattr(@intCast(fd), &term)) != .SUCCESS) {
+    const get_ok = if (comptime builtin.os.tag == .linux)
+        std.os.linux.errno(std.os.linux.tcgetattr(@intCast(fd), &term)) == .SUCCESS
+    else
+        std.c.errno(std.posix.system.tcgetattr(@intCast(fd), &term)) == .SUCCESS;
+    if (!get_ok) {
         return api.JSValueMakeBoolean(c, false);
     }
     if (fd == 0 and saved_stdin_termios == null) {
@@ -145,7 +149,10 @@ fn ptySetRawMode(
         term.lflag.ISIG = true;
         term.oflag.OPOST = true;
     }
-    const ok = std.c.errno(std.posix.system.tcsetattr(@intCast(fd), .NOW, &term)) == .SUCCESS;
+    const ok = if (comptime builtin.os.tag == .linux)
+        std.os.linux.errno(std.os.linux.tcsetattr(@intCast(fd), .NOW, &term)) == .SUCCESS
+    else
+        std.c.errno(std.posix.system.tcsetattr(@intCast(fd), .NOW, &term)) == .SUCCESS;
     return api.JSValueMakeBoolean(c, ok);
 }
 
