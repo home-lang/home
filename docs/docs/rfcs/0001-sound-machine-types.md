@@ -29,7 +29,7 @@ Under `home.sound` (`#784`), Home introduces nominal primitive types backed by n
 
 ### Assignability & Arithmetic Semantics
 
-- **No implicit cross-width mixing**: Mixing `i32` and `u32`, `i32` and `f64`, or `i64` and `number` in binary operations produces an `HM` sound-mode diagnostic (`HM9010`), requiring an explicit conversion (`i32(x)`, `f64(x)`, `u32.wrap(x)`).
+- **No implicit cross-width mixing**: Mixing `i32` and `u32`, `i32` and `f64`, or `i64` and `number` in binary operations produces an `HM` sound-mode diagnostic (`HM9009`), requiring an explicit conversion (`i32(x)`, `f64(x)`, `u32.wrap(x)`).
 - **Explicit overflow policy**:
   - Default `+`, `-`, `*` on integer types use **checked arithmetic** (trap/throw `RangeError` on overflow in debug/safe AOT, matching Home's `D006` integer overflow rule).
   - Explicit wrapping helpers (`i32.wrapAdd`, `u32.wrapMul`, or bitwise ops `|`, `&`, `^`, `<<`, `>>`, `>>>`) lower directly to wrapping machine instructions with zero branch overhead.

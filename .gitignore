@@ -6,48 +6,11 @@ node_modules
 
 # Home package manager
 /pantry/
-/packages/kernel/.zig-cache
-/packages/ffi/.zig-cache
-/packages/linker/.zig-cache
-/packages/variadic/.zig-cache
-packages/.DS_Store
-/packages/drivers/.zig-cache
-/packages/inline/.zig-cache
-/packages/regalloc/.zig-cache
-/packages/platform/.zig-cache
-/packages/volatile/.zig-cache
-/packages/intrinsics/.zig-cache
-/packages/build/.zig-cache
-/packages/build/.test-cache
 /pantry_modules
-/packages/collections/.zig-cache
-/packages/io/.zig-cache
-/packages/video/.zig-cache
-/packages/audio/.zig-cache
-/packages/events/.zig-cache
-/packages/storage/.zig-cache
-/packages/websocket/.zig-cache
-/packages/session/.zig-cache
-/packages/auth/.zig-cache
-/packages/validation/.zig-cache
-/packages/queue/.zig-cache
-/packages/notifications/.zig-cache
-/packages/cache/.zig-cache
-/packages/ratelimit/.zig-cache
-/packages/i18n/.zig-cache
-/packages/scheduler/.zig-cache
-/packages/mail/.zig-cache
-/packages/logging/.zig-cache
-/packages/cloud/.zig-cache
-/packages/config/.zig-cache
-/packages/http-client/.zig-cache
-/packages/middleware/.zig-cache
-/packages/templates/.zig-cache
-/packages/database/.zig-cache
-/packages/routing/.zig-cache
-/packages/app/.zig-cache
-/packages/compression/.zig-cache
 /dist
+
+# Cloud deployment state (never commit live server IPs / credentials)
+/storage/cloud/state/
 
 # Catch-all for Zig build artifacts in any subdirectory
 # (covers new packages without needing per-package entries above)
@@ -77,7 +40,6 @@ packages/.DS_Store
 /examples/async_basic
 /examples/trait_basic
 /examples/fibonacci
-pantry
 
 # Test pass-count gate artifacts (scripts/check-test-count.sh)
 /test-summary.log
