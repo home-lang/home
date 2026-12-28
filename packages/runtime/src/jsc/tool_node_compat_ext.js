@@ -1960,7 +1960,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                 const delta = partial.subarray(prevEmitted);
                 this._gunzipEmittedLen = partial.byteLength;
                 this.bytesRead += delta.byteLength;
-                this.push(delta);
+                const pushCs = (this._zlibOpts && typeof this._zlibOpts.chunkSize === 'number' && this._zlibOpts.chunkSize > 0) ? this._zlibOpts.chunkSize : 16384;
+                if (delta.byteLength <= pushCs) {
+                  this.push(delta);
+                } else {
+                  for (let off = 0; off < delta.byteLength; off += pushCs) {
+                    if (this.destroyed || this._closed) break;
+                    this.push(delta.subarray(off, Math.min(delta.byteLength, off + pushCs)));
+                  }
+                }
               }
             }
           }
@@ -2146,6 +2154,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     };
     ZlibBase.prototype.flush = function flush(kind, cb) {
       if (typeof kind === 'function') { cb = kind; kind = 3; }
+      if (kind === undefined) kind = 3;
       if (kind !== undefined) {
         if (typeof kind !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "kind" argument must be of type number. Received ${fmtZlibReceived(kind)}`, TypeError);
         if (!Number.isFinite(kind)) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "kind" is out of range. It must be a finite number. Received ${kind}`, RangeError);
