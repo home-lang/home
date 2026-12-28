@@ -6,19 +6,27 @@ set -euo pipefail
 
 # Get the root directory
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-ROOT_TOML="${ROOT_DIR}/ion.toml"
+ROOT_TOML="${ROOT_DIR}/home.toml"
 
-# Extract version from root ion.toml
-ROOT_VERSION=$(grep '^version = ' "$ROOT_TOML" | head -1 | sed 's/version = "\(.*\)"/\1/')
+# Extract version from root home.toml, falling back to package.json
+if [[ -f "$ROOT_TOML" ]]; then
+    ROOT_VERSION=$(grep '^version = ' "$ROOT_TOML" | head -1 | sed 's/version = "\(.*\)"/\1/')
+elif [[ -f "${ROOT_DIR}/package.json" ]]; then
+    ROOT_VERSION=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "${ROOT_DIR}/package.json")
+else
+    echo "ERROR: Neither home.toml nor package.json found at ${ROOT_DIR}" >&2
+    exit 1
+fi
 
 echo "Root version: ${ROOT_VERSION}"
 echo ""
 
-# Find all package ion.toml files and check versions
+# Find all package home.toml files and check versions
+shopt -s nullglob
 MISMATCHED=0
 TOTAL=0
 
-for toml_file in "$ROOT_DIR"/packages/*/ion.toml; do
+for toml_file in "$ROOT_DIR"/packages/*/home.toml; do
     if [[ ! -f "$toml_file" ]]; then
         continue
     fi

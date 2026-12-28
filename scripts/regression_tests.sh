@@ -44,9 +44,10 @@ run_case() {
     local bin="$TMP_DIR/$name"
     printf '%s\n' "$source" > "$src"
 
-    if ! "$HOME_BIN" build "$src" >/tmp/regression_build.log 2>&1; then
+    local build_log="$TMP_DIR/$name.build.log"
+    if ! "$HOME_BIN" build "$src" >"$build_log" 2>&1; then
         echo "  BUILD FAIL: $name"
-        sed 's/^/    /' /tmp/regression_build.log
+        sed 's/^/    /' "$build_log"
         fail=$((fail + 1))
         failed_tests+=("$name (build)")
         return

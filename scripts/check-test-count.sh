@@ -25,7 +25,7 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 baseline_file="${repo_root}/docs/docs/test-baseline.txt"
 log_file="${repo_root}/test-summary.log"
 count_file="${repo_root}/test-count.txt"
-expected_zig_version="0.17.0-dev.2163+89ff10d56"
+expected_zig_version="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["dependencies"]["ziglang.org"])' "${repo_root}/pantry.json")"
 zig_bin="${repo_root}/pantry/.bin/zig"
 
 if [[ ! -x "${zig_bin}" ]]; then

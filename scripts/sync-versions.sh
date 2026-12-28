@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Version Sync Script for Home
-# Synchronizes version numbers across all package ion.toml files
+# Synchronizes version numbers across all package home.toml files
 
 set -euo pipefail
 
@@ -13,35 +13,37 @@ NC='\033[0m' # No Color
 
 # Get the root directory
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-ROOT_TOML="${ROOT_DIR}/ion.toml"
+ROOT_TOML="${ROOT_DIR}/home.toml"
 
 echo -e "${BLUE}Home Version Sync Script${NC}"
 echo "========================"
 echo ""
 
-# Check if root ion.toml exists
-if [[ ! -f "$ROOT_TOML" ]]; then
-    echo -e "${RED}Error: Root ion.toml not found at ${ROOT_TOML}${NC}"
+# Extract version from root home.toml, falling back to package.json / pantry.json
+if [[ -f "$ROOT_TOML" ]]; then
+    ROOT_VERSION=$(grep '^version = ' "$ROOT_TOML" | head -1 | sed 's/version = "\(.*\)"/\1/')
+elif [[ -f "${ROOT_DIR}/package.json" ]]; then
+    ROOT_VERSION=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "${ROOT_DIR}/package.json")
+else
+    echo -e "${RED}Error: Neither home.toml nor package.json found at ${ROOT_DIR}${NC}"
     exit 1
 fi
 
-# Extract version from root ion.toml
-ROOT_VERSION=$(grep '^version = ' "$ROOT_TOML" | head -1 | sed 's/version = "\(.*\)"/\1/')
-
 if [[ -z "$ROOT_VERSION" ]]; then
-    echo -e "${RED}Error: Could not extract version from root ion.toml${NC}"
+    echo -e "${RED}Error: Could not extract root version${NC}"
     exit 1
 fi
 
 echo -e "${GREEN}Root version:${NC} ${ROOT_VERSION}"
 echo ""
 
-# Find all package ion.toml files
-PACKAGE_TOMLS=$(find "$ROOT_DIR/packages" -name "home.toml" -type f 2>/dev/null)
-PACKAGE_COUNT=$(echo "$PACKAGE_TOMLS" | wc -l | tr -d ' ')
+# Find all package home.toml files
+shopt -s nullglob
+PACKAGE_TOMLS=("$ROOT_DIR"/packages/*/home.toml)
+PACKAGE_COUNT=${#PACKAGE_TOMLS[@]}
 
 if [[ $PACKAGE_COUNT -eq 0 ]]; then
-    echo -e "${YELLOW}Warning: No package ion.toml files found${NC}"
+    echo -e "${YELLOW}Warning: No package home.toml files found${NC}"
     exit 0
 fi
 
@@ -54,7 +56,7 @@ SKIPPED=0
 ERRORS=0
 
 # Process each package
-for toml_file in $ROOT_DIR/packages/*/ion.toml; do
+for toml_file in "${PACKAGE_TOMLS[@]}"; do
     if [[ ! -f "$toml_file" ]]; then
         continue
     fi

@@ -20,6 +20,9 @@ if [[ ! -x "${HOME_BIN}" ]]; then
 fi
 
 shopt -s nullglob
+LOG_FILE="$(mktemp -t check-examples.XXXXXX.log)"
+trap 'rm -f "${LOG_FILE}"' EXIT
+
 fail_count=0
 pass_count=0
 skipped=()
@@ -33,13 +36,13 @@ for src in "${ROOT}"/examples/*.home "${ROOT}"/examples/*.hm; do
         continue
     fi
 
-    if "${HOME_BIN}" check "${src}" >/tmp/check-examples.log 2>&1; then
+    if "${HOME_BIN}" check "${src}" >"${LOG_FILE}" 2>&1; then
         pass_count=$((pass_count + 1))
         echo "ok    ${name}"
     else
         fail_count=$((fail_count + 1))
         echo "FAIL  ${name}"
-        sed 's/^/      /' /tmp/check-examples.log
+        sed 's/^/      /' "${LOG_FILE}"
     fi
 done
 

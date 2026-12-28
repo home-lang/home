@@ -70,40 +70,65 @@ SIGN_APP=true
 SIGN_IDENTITY=""
 
 # Parse command line arguments
+require_arg() {
+    if [[ $# -lt 2 ]] || [[ -z "$2" ]]; then
+        echo "❌ Error: Option $1 requires a value" >&2
+        exit 2
+    fi
+}
+
+xml_escape() {
+    local s="$1"
+    s="${s//&/&amp;}"
+    s="${s//</&lt;}"
+    s="${s//>/&gt;}"
+    s="${s//\"/&quot;}"
+    s="${s//\'/&apos;}"
+    printf '%s' "$s"
+}
+
 while [[ $# -gt 0 ]]; do
     case $1 in
         --help|-h)
             show_usage
             ;;
         --assets)
+            require_arg "$1" "${2:-}"
             ASSETS_DIR="$2"
             shift 2
             ;;
         --resources)
+            require_arg "$1" "${2:-}"
             RESOURCES_DIRS="$2"
             shift 2
             ;;
         --bundle-id)
+            require_arg "$1" "${2:-}"
             BUNDLE_ID="$2"
             shift 2
             ;;
         --category)
+            require_arg "$1" "${2:-}"
             APP_CATEGORY="$2"
             shift 2
             ;;
         --min-os)
+            require_arg "$1" "${2:-}"
             MIN_MACOS="$2"
             shift 2
             ;;
         --compiler)
+            require_arg "$1" "${2:-}"
             HOME_COMPILER="$2"
             shift 2
             ;;
         --output)
+            require_arg "$1" "${2:-}"
             OUTPUT_DMG="$2"
             shift 2
             ;;
         --icon)
+            require_arg "$1" "${2:-}"
             ICON_FILE="$2"
             shift 2
             ;;
@@ -112,11 +137,12 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         --sign-id)
+            require_arg "$1" "${2:-}"
             SIGN_IDENTITY="$2"
             shift 2
             ;;
         -*)
-            echo "❌ Unknown option: $1"
+            echo "❌ Unknown option: $1" >&2
             show_usage
             ;;
         *)
@@ -124,7 +150,7 @@ while [[ $# -gt 0 ]]; do
                 SOURCE_FILE="$1"
             elif [ -z "$APP_NAME" ]; then
                 APP_NAME="$1"
-            elif [ -z "$VERSION" ] || [ "$VERSION" = "1.0.0" ]; then
+            elif [ "$VERSION" = "1.0.0" ]; then
                 VERSION="$1"
             fi
             shift
@@ -144,16 +170,21 @@ if [ ! -f "$SOURCE_FILE" ]; then
     exit 1
 fi
 
+if [[ "$APP_NAME" == *"/"* || "$APP_NAME" == *".."* ]]; then
+    echo "❌ Error: Invalid application name (must not contain '/' or '..'): $APP_NAME" >&2
+    exit 1
+fi
+
 # Auto-detect Home compiler if not specified
 if [ -z "$HOME_COMPILER" ]; then
+    PATH_HOME="$(command -v home || true)"
     # Try common locations
     for location in \
         "$(dirname "$0")/../zig-out/bin/home" \
-        "/Users/$USER/Code/home/zig-out/bin/home" \
-        "$(which home)" \
+        "$PATH_HOME" \
         "./zig-out/bin/home"
     do
-        if [ -f "$location" ]; then
+        if [ -n "$location" ] && [ -f "$location" ]; then
             HOME_COMPILER="$location"
             break
         fi
@@ -176,10 +207,22 @@ if [ -z "$OUTPUT_DMG" ]; then
     OUTPUT_DMG="${APP_NAME}-${VERSION}.dmg"
 fi
 
-# Configuration
-BUILD_DIR="build"
+# Configuration — use an exclusive staging directory with EXIT cleanup so we
+# never clobber an existing ./build directory or leave mounted DMGs behind.
+BUILD_DIR="$(mktemp -d -t home-dmg-build.XXXXXX)"
 APP_BUNDLE="${BUILD_DIR}/${APP_NAME}.app"
 DMG_DIR="${BUILD_DIR}/dmg"
+MOUNT_DIR=""
+
+cleanup() {
+    if [ -n "$MOUNT_DIR" ] && [ -d "$MOUNT_DIR" ]; then
+        hdiutil detach "$MOUNT_DIR" >/dev/null 2>&1 || true
+    fi
+    if [ -n "$BUILD_DIR" ] && [ -d "$BUILD_DIR" ]; then
+        rm -rf "$BUILD_DIR"
+    fi
+}
+trap cleanup EXIT
 
 echo "🏠 Home Compiler - macOS DMG Builder"
 echo "===================================="
@@ -199,10 +242,7 @@ if [ -n "$RESOURCES_DIRS" ]; then
 fi
 echo ""
 
-# Clean previous builds
-echo "🧹 Cleaning previous builds..."
-rm -rf "$BUILD_DIR"
-mkdir -p "$BUILD_DIR"
+# Prepare staging directories
 mkdir -p "$DMG_DIR"
 
 # Compile the application
@@ -256,6 +296,12 @@ if [ -n "$ICON_FILE" ]; then
     <string>AppIcon</string>"
 fi
 
+XML_APP_NAME="$(xml_escape "$APP_NAME")"
+XML_BUNDLE_ID="$(xml_escape "$BUNDLE_ID")"
+XML_VERSION="$(xml_escape "$VERSION")"
+XML_MIN_MACOS="$(xml_escape "$MIN_MACOS")"
+XML_APP_CATEGORY="$(xml_escape "$APP_CATEGORY")"
+
 cat > "${APP_BUNDLE}/Contents/Info.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -264,29 +310,29 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" << EOF
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleExecutable</key>
-    <string>${APP_NAME}</string>
+    <string>${XML_APP_NAME}</string>
     <key>CFBundleIdentifier</key>
-    <string>${BUNDLE_ID}</string>
+    <string>${XML_BUNDLE_ID}</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>${APP_NAME}</string>
+    <string>${XML_APP_NAME}</string>
     <key>CFBundleDisplayName</key>
-    <string>${APP_NAME}</string>
+    <string>${XML_APP_NAME}</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>${VERSION}</string>
+    <string>${XML_VERSION}</string>
     <key>CFBundleVersion</key>
     <string>1</string>
     <key>LSMinimumSystemVersion</key>
-    <string>${MIN_MACOS}</string>
+    <string>${XML_MIN_MACOS}</string>
     <key>NSHumanReadableCopyright</key>
     <string>Built with Home Programming Language</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>LSApplicationCategoryType</key>
-    <string>${APP_CATEGORY}</string>
+    <string>${XML_APP_CATEGORY}</string>
 ${ICON_KEY}
 </dict>
 </plist>
@@ -330,7 +376,7 @@ Home: The speed of Zig. The safety of Rust. The joy of TypeScript.
 Learn more: https://github.com/home-lang
 
 Built: $(date)
-Compiler: Home $(${HOME_COMPILER} --version 2>/dev/null || echo "latest")
+Compiler: Home $("$HOME_COMPILER" --version 2>/dev/null || echo "latest")
 EOF
 
 # Get the size of the content
@@ -359,26 +405,29 @@ hdiutil attach "$TEMP_DMG" -mountpoint "$MOUNT_DIR"
 echo "🎨 Customizing DMG appearance..."
 sleep 2
 
-# Use AppleScript to set window properties
-osascript << EOF || true
-tell application "Finder"
-    tell disk "${APP_NAME}"
-        open
-        set current view of container window to icon view
-        set toolbar visible of container window to false
-        set statusbar visible of container window to false
-        set the bounds of container window to {100, 100, 700, 500}
-        set viewOptions to the icon view options of container window
-        set arrangement of viewOptions to not arranged
-        set icon size of viewOptions to 128
-        set position of item "${APP_NAME}.app" of container window to {150, 200}
-        set position of item "Applications" of container window to {450, 200}
-        close
-        open
-        update without registering applications
-        delay 2
+# Use AppleScript to set window properties (pass APP_NAME via argv to prevent injection)
+osascript - "$APP_NAME" << 'EOF' || true
+on run argv
+    set appName to item 1 of argv
+    tell application "Finder"
+        tell disk appName
+            open
+            set current view of container window to icon view
+            set toolbar visible of container window to false
+            set statusbar visible of container window to false
+            set the bounds of container window to {100, 100, 700, 500}
+            set viewOptions to the icon view options of container window
+            set arrangement of viewOptions to not arranged
+            set icon size of viewOptions to 128
+            set position of item (appName & ".app") of container window to {150, 200}
+            set position of item "Applications" of container window to {450, 200}
+            close
+            open
+            update without registering applications
+            delay 2
+        end tell
     end tell
-end tell
+end run
 EOF
 
 sync
@@ -387,6 +436,7 @@ sleep 2
 # Unmount the temporary DMG
 echo "💾 Finalizing DMG..."
 hdiutil detach "$MOUNT_DIR" || true
+MOUNT_DIR=""
 sleep 2
 
 # Convert to compressed, read-only DMG

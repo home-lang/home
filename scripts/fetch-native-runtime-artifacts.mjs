@@ -115,17 +115,25 @@ if (import.meta.main) {
   let expectedSha256 = null
 
   for (let i = 0; i < args.length; i++) {
-    if (args[i] === '--target' && args[i + 1]) {
-      target = args[++i]
+    const arg = args[i]
+    if (arg === '--target' || arg === '--out-root' || arg === '--sha256') {
+      const value = args[i + 1]
+      if (!value || value.startsWith('--')) {
+        console.error(`Missing value for ${arg}`)
+        process.exit(2)
+      }
+      i++
+      if (arg === '--target') target = value
+      else if (arg === '--out-root') outRoot = value
+      else expectedSha256 = value
     }
-    else if (args[i] === '--out-root' && args[i + 1]) {
-      outRoot = args[++i]
-    }
-    else if (args[i] === '--sha256' && args[i + 1]) {
-      expectedSha256 = args[++i]
-    }
-    else if (args[i] === '--dry-run') {
+    else if (arg === '--dry-run') {
       dryRun = true
+    }
+    else {
+      console.error(`Unknown argument: ${arg}`)
+      console.error('Usage: fetch-native-runtime-artifacts.mjs [--target <t>] [--out-root <dir>] [--sha256 <hex>] [--dry-run]')
+      process.exit(2)
     }
   }
 

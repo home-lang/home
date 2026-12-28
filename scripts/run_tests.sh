@@ -9,7 +9,7 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-EXPECTED_ZIG_VERSION="0.17.0-dev.2163+89ff10d56"
+EXPECTED_ZIG_VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["dependencies"]["ziglang.org"])' "$ROOT/pantry.json")"
 ZIG="$ROOT/pantry/.bin/zig"
 
 if [[ -z "$ZIG" || ! -x "$ZIG" ]]; then
@@ -46,19 +46,22 @@ modules=(
     'comptime|--dep ast -Mroot=packages/comptime/src/comptime.zig --dep lexer -Mast=packages/ast/src/ast.zig -Mlexer=packages/lexer/src/lexer.zig'
 )
 
+LOG_FILE="$(mktemp -t home_run_tests.XXXXXX.log)"
+trap 'rm -f "$LOG_FILE"' EXIT
+
 for entry in "${modules[@]}"; do
     label="${entry%%|*}"
     args="${entry#*|}"
 
     printf '== %-45s ' "$label"
     # shellcheck disable=SC2086
-    if "$ZIG" test $args >/tmp/run_tests.log 2>&1; then
+    if "$ZIG" test $args >"$LOG_FILE" 2>&1; then
         # Pull the "All N tests passed." footer.
-        tail -1 /tmp/run_tests.log
+        tail -1 "$LOG_FILE"
         pass=$((pass + 1))
     else
         echo "FAIL"
-        sed 's/^/    /' /tmp/run_tests.log
+        sed 's/^/    /' "$LOG_FILE"
         fail=$((fail + 1))
         failed_modules+=("$label")
     fi
