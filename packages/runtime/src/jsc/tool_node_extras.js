@@ -604,7 +604,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       return Boolean(v && typeof v === 'object' && (
         v instanceof KeyObject ||
         v[Symbol.toStringTag] === 'KeyObject' ||
-        Boolean(v._ed25519Raw) || Boolean(v._x25519Raw) || Boolean(v._ed448Raw) || Boolean(v._rsa) || Boolean(v._ec) || Boolean(v._dsa)
+        Boolean(v._ed25519Raw) || Boolean(v._x25519Raw) || Boolean(v._ed448Raw) || Boolean(v._x448Raw) || Boolean(v._rsa) || Boolean(v._ec) || Boolean(v._dsa)
       ));
     },
   };
@@ -4030,24 +4030,62 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   function encodeRsaPkcs8(k) {
     return derSeq([derInt('0'), RSA_ALGID_DER, derTag(0x04, encodeRsaPkcs1Private(k))]);
   }
+  const RSA_PSS_OID_BYTES = new Uint8Array([0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a]);
+  function oidBytesToHashName(oidVal) {
+    const hex = bytesToHex(oidVal);
+    if (hex === '2b0e03021a') return 'sha1';
+    if (hex === '608648016503040201') return 'sha256';
+    if (hex === '608648016503040202') return 'sha384';
+    if (hex === '608648016503040203') return 'sha512';
+    if (hex === '608648016503040204') return 'sha224';
+    return 'sha1';
+  }
+  function parseRsaPssParams(algParts) {
+    if (algParts.length < 2 || algParts[1].tag !== 0x30) return null;
+    const res = { hashAlgorithm: 'sha1', mgf1HashAlgorithm: 'sha1', saltLength: 20 };
+    const items = derReadChildren(algParts[1].value);
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (it.tag === 0xa0) {
+        const seq = derReadTlv(it.value, 0);
+        const parts = derReadChildren(seq.value);
+        if (parts.length >= 1 && parts[0].tag === 0x06) res.hashAlgorithm = oidBytesToHashName(parts[0].value);
+      } else if (it.tag === 0xa1) {
+        const mgfSeq = derReadTlv(it.value, 0);
+        const mgfParts = derReadChildren(mgfSeq.value);
+        if (mgfParts.length >= 2 && mgfParts[1].tag === 0x30) {
+          const innerHash = derReadChildren(mgfParts[1].value);
+          if (innerHash.length >= 1 && innerHash[0].tag === 0x06) res.mgf1HashAlgorithm = oidBytesToHashName(innerHash[0].value);
+        }
+      } else if (it.tag === 0xa2) {
+        const sTlv = derReadTlv(it.value, 0);
+        if (sTlv.tag === 0x02) res.saltLength = Number(bytesToBigBE(sTlv.value));
+      }
+    }
+    return res;
+  }
   function parseRsaDer(bytes) {
     const root = derReadTlv(bytes, 0);
     if (root.tag !== 0x30) throw new Error('Invalid RSA DER: root must be SEQUENCE');
     const children = derReadChildren(root.value);
-    // SPKI: SEQUENCE { algId SEQUENCE { RSA_OID, NULL }, BIT STRING(PKCS1 pub) }
+    // SPKI: SEQUENCE { algId SEQUENCE { RSA_OID|RSA_PSS_OID, ... }, BIT STRING(PKCS1 pub) }
     if (children.length === 2 && children[0].tag === 0x30 && children[1].tag === 0x03) {
       const algParts = derReadChildren(children[0].value);
-      if (algParts.length >= 1 && bytesPrefixMatch(algParts[0].value, RSA_OID.subarray(2))) {
+      const isRsa = algParts.length >= 1 && algParts[0].value.byteLength === RSA_OID.length - 2 && bytesPrefixMatch(algParts[0].value, RSA_OID.subarray(2));
+      const isPss = algParts.length >= 1 && algParts[0].value.byteLength === RSA_PSS_OID_BYTES.length && bytesPrefixMatch(algParts[0].value, RSA_PSS_OID_BYTES);
+      if (isRsa || isPss) {
         const innerBytes = children[1].value.subarray(1);
         const pubSeq = derReadTlv(innerBytes, 0);
         const pubParts = derReadChildren(pubSeq.value);
-        return { type: 'public', rsa: { n: derIntToHex(pubParts[0]), e: derIntToHex(pubParts[1]) } };
+        return { type: 'public', rsa: { n: derIntToHex(pubParts[0]), e: derIntToHex(pubParts[1]) }, isPss, pssParams: isPss ? parseRsaPssParams(algParts) : null, algIdDer: children[0].value };
       }
     }
-    // PKCS8: SEQUENCE { version INTEGER(0), algId SEQUENCE { RSA_OID, NULL }, OCTET STRING(PKCS1 priv) }
+    // PKCS8: SEQUENCE { version INTEGER(0), algId SEQUENCE { RSA_OID|RSA_PSS_OID, ... }, OCTET STRING(PKCS1 priv) }
     if (children.length >= 3 && children[0].tag === 0x02 && children[1].tag === 0x30 && children[2].tag === 0x04) {
       const algParts = derReadChildren(children[1].value);
-      if (algParts.length >= 1 && bytesPrefixMatch(algParts[0].value, RSA_OID.subarray(2))) {
+      const isRsa = algParts.length >= 1 && algParts[0].value.byteLength === RSA_OID.length - 2 && bytesPrefixMatch(algParts[0].value, RSA_OID.subarray(2));
+      const isPss = algParts.length >= 1 && algParts[0].value.byteLength === RSA_PSS_OID_BYTES.length && bytesPrefixMatch(algParts[0].value, RSA_PSS_OID_BYTES);
+      if (isRsa || isPss) {
         const privSeq = derReadTlv(children[2].value, 0);
         const p = derReadChildren(privSeq.value);
         if (p.length >= 9) {
@@ -4057,6 +4095,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
               n: derIntToHex(p[1]), e: derIntToHex(p[2]), d: derIntToHex(p[3]),
               p: derIntToHex(p[4]), q: derIntToHex(p[5]), dp: derIntToHex(p[6]), dq: derIntToHex(p[7]), qi: derIntToHex(p[8]),
             },
+            isPss,
+            pssParams: isPss ? parseRsaPssParams(algParts) : null,
+            algIdDer: children[1].value,
           };
         }
       }
@@ -4140,8 +4181,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     t.copy(expected, k - t.length);
     return cryptoApi.timingSafeEqual(em, expected);
   }
-  function rsaPssSign(rsa, data, hashName, saltLen) {
+  function rsaPssSign(rsa, data, hashName, saltLen, mgf1HashName) {
     const h = normHashName(hashName);
+    const mgfH = mgf1HashName ? normHashName(mgf1HashName) : h;
     const mHash = cryptoApi.createHash(h).update(data).digest();
     const hLen = mHash.length;
     const modBits = rsaModBitLen(rsa);
@@ -4162,7 +4204,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     const H = cryptoApi.createHash(h).update(mPrime).digest();
     const ps = Buffer.alloc(emLen - sLen - hLen - 2);
     const db = Buffer.concat([ps, Buffer.from([0x01]), salt]);
-    const dbMask = mgf1(H, emLen - hLen - 1, h);
+    const dbMask = mgf1(H, emLen - hLen - 1, mgfH);
     const maskedDb = Buffer.alloc(db.length);
     for (let i = 0; i < db.length; i++) maskedDb[i] = db[i] ^ dbMask[i];
     const unusedBits = 8 * emLen - emBits;
@@ -4171,8 +4213,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     const sigHex = nativeRsa(1, bytesToHex(em), rsa.d, rsa.n);
     return hexToBytes(sigHex, rsaModByteLen(rsa));
   }
-  function rsaPssVerify(rsa, data, sig, hashName, saltLen) {
+  function rsaPssVerify(rsa, data, sig, hashName, saltLen, mgf1HashName) {
     const h = normHashName(hashName);
+    const mgfH = mgf1HashName ? normHashName(mgf1HashName) : h;
     const k = rsaModByteLen(rsa);
     if (sig.length !== k) return false;
     const modBits = rsaModBitLen(rsa);
@@ -4189,7 +4232,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     const H = em.subarray(emLen - hLen - 1, emLen - 1);
     const unusedBits = 8 * emLen - emBits;
     if (unusedBits > 0 && (maskedDb[0] & (0xff << (8 - unusedBits))) !== 0) return false;
-    const dbMask = mgf1(H, maskedDb.length, h);
+    const dbMask = mgf1(H, maskedDb.length, mgfH);
     const db = Buffer.alloc(maskedDb.length);
     for (let i = 0; i < db.length; i++) db[i] = maskedDb[i] ^ dbMask[i];
     if (unusedBits > 0) db[0] &= (0xff >> unusedBits);
@@ -4252,21 +4295,32 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     if (idx >= db.length || db[idx] !== 0x01) throw new Error('RSA-OAEP decryption error');
     return Buffer.from(db.subarray(idx + 1));
   }
-  function makeRsaKeyObject(type, rsa) {
+  function makeRsaKeyObject(type, rsa, isPss, pssParams, algIdDer) {
     const modulusLength = rsaModBitLen(rsa);
     const publicExponent = BigInt('0x' + rsa.e);
+    const keyDetails = pssParams
+      ? { modulusLength, publicExponent, hashAlgorithm: pssParams.hashAlgorithm, mgf1HashAlgorithm: pssParams.mgf1HashAlgorithm, saltLength: pssParams.saltLength }
+      : { modulusLength, publicExponent };
     return Object.assign(new KeyObject(type), {
       type,
-      asymmetricKeyType: 'rsa',
+      asymmetricKeyType: isPss ? 'rsa-pss' : 'rsa',
       asymmetricKeySize: Math.ceil(modulusLength / 8),
-      asymmetricKeyDetails: { modulusLength, publicExponent },
+      asymmetricKeyDetails: keyDetails,
       _rsa: rsa,
+      _rsaIsPss: Boolean(isPss),
+      _rsaPssParams: pssParams || null,
+      _rsaAlgIdDer: algIdDer || null,
       export(opts) {
         if (opts === null || typeof opts !== 'object') {
           argError('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${cryptoRecv(opts)}`);
         }
         const format = opts.format || 'pem';
         if (format === 'jwk') {
+          if (isPss) {
+            const e = new Error('Unsupported JWK Key Type.');
+            e.code = 'ERR_CRYPTO_JWK_UNSUPPORTED_KEY_TYPE';
+            throw e;
+          }
           if (opts.passphrase !== undefined || opts.cipher !== undefined) {
             const e = new Error('The selected key encoding jwk does not support encryption.');
             e.code = 'ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS';
@@ -4283,15 +4337,24 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           }
           return jwk;
         }
+        if (type === 'private' && opts.passphrase !== undefined && !opts.cipher) {
+          argError('ERR_INVALID_ARG_VALUE', `The property 'options.cipher' is invalid. Received ${opts.cipher === undefined ? 'undefined' : String(opts.cipher)}`);
+        }
         const keyType = opts.type || (type === 'public' ? 'spki' : 'pkcs8');
+        if (isPss && keyType === 'pkcs1') {
+          const e = new Error('RSA-PSS keys cannot be exported as PKCS#1');
+          e.code = 'ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS';
+          throw e;
+        }
         let der;
         let label;
+        const pssAlgId = algIdDer ? derTag(0x30, algIdDer) : derSeq([derTag(0x06, RSA_PSS_OID_BYTES)]);
         if (type === 'public') {
           if (keyType === 'pkcs1') { der = encodeRsaPkcs1Public(rsa); label = 'RSA PUBLIC KEY'; }
-          else { der = encodeRsaSpki(rsa); label = 'PUBLIC KEY'; }
+          else { der = isPss ? derSeq([pssAlgId, derBitString(encodeRsaPkcs1Public(rsa))]) : encodeRsaSpki(rsa); label = 'PUBLIC KEY'; }
         } else {
           if (keyType === 'pkcs1') { der = encodeRsaPkcs1Private(rsa); label = 'RSA PRIVATE KEY'; }
-          else { der = encodeRsaPkcs8(rsa); label = 'PRIVATE KEY'; }
+          else { der = isPss ? derSeq([derInt('0'), pssAlgId, derTag(0x04, encodeRsaPkcs1Private(rsa))]) : encodeRsaPkcs8(rsa); label = 'PRIVATE KEY'; }
         }
         if (format === 'der') return der;
         if (type === 'private' && opts.cipher && opts.passphrase !== undefined) {
@@ -4339,6 +4402,69 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   const X25519_PKCS8_PREFIX = new Uint8Array([0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e, 0x04, 0x22, 0x04, 0x20]);
   const ED448_SPKI_PREFIX = new Uint8Array([0x30, 0x43, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x71, 0x03, 0x3a, 0x00]);
   const ED448_PKCS8_PREFIX = new Uint8Array([0x30, 0x47, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x71, 0x04, 0x3b, 0x04, 0x39]);
+  const X448_SPKI_PREFIX = new Uint8Array([0x30, 0x42, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6f, 0x03, 0x39, 0x00]);
+  const X448_PKCS8_PREFIX = new Uint8Array([0x30, 0x46, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6f, 0x04, 0x3a, 0x04, 0x38]);
+  function x448PublicFromPriv(priv56) {
+    const baseU = new Uint8Array(56);
+    baseU[0] = 5;
+    return x448ScalarMult(priv56, baseU);
+  }
+  function decryptPkcs8Pbes2(encDer, passphrase) {
+    const passBuf = Buffer.isBuffer(passphrase) ? passphrase : (ArrayBuffer.isView(passphrase) ? Buffer.from(passphrase.buffer, passphrase.byteOffset, passphrase.byteLength) : (passphrase instanceof ArrayBuffer ? Buffer.from(passphrase) : Buffer.from(String(passphrase), 'utf8')));
+    if (passBuf.length > 1024) {
+      const e = new Error('error:04800068:PEM routines::bad password read');
+      e.code = 'ERR_OSSL_PEM_BAD_PASSWORD_READ';
+      throw e;
+    }
+    const root = derReadTlv(encDer, 0);
+    if (root.tag !== 0x30) throw new Error('Invalid EncryptedPrivateKeyInfo');
+    const top = derReadChildren(root.value);
+    if (top.length < 2 || top[0].tag !== 0x30 || top[1].tag !== 0x04) throw new Error('Invalid EncryptedPrivateKeyInfo');
+    const algSeq = derReadChildren(top[0].value);
+    const algOidHex = bytesToHex(algSeq[0].value);
+    const ciphertext = top[1].value;
+    if (algOidHex !== '2a864886f70d01050d' || algSeq.length < 2 || algSeq[1].tag !== 0x30) {
+      throw new Error('Unsupported PKCS#8 encryption algorithm');
+    }
+    const pbes2Parts = derReadChildren(algSeq[1].value);
+    if (pbes2Parts.length < 2) throw new Error('Invalid PBES2 parameters');
+    const kdfParts = derReadChildren(pbes2Parts[0].value);
+    const pbkdf2Params = derReadChildren(kdfParts[1].value);
+    const salt = pbkdf2Params[0].value;
+    const iterations = Number(bytesToBigBE(pbkdf2Params[1].value));
+    let keyLen = null;
+    let prf = 'sha1';
+    for (let i = 2; i < pbkdf2Params.length; i++) {
+      if (pbkdf2Params[i].tag === 0x02) {
+        keyLen = Number(bytesToBigBE(pbkdf2Params[i].value));
+      } else if (pbkdf2Params[i].tag === 0x30) {
+        const prfOid = bytesToHex(derReadChildren(pbkdf2Params[i].value)[0].value);
+        if (prfOid === '2a864886f70d0207') prf = 'sha1';
+        else if (prfOid === '2a864886f70d0208') prf = 'sha224';
+        else if (prfOid === '2a864886f70d0209') prf = 'sha256';
+        else if (prfOid === '2a864886f70d020a') prf = 'sha384';
+        else if (prfOid === '2a864886f70d020b') prf = 'sha512';
+      }
+    }
+    const encParts = derReadChildren(pbes2Parts[1].value);
+    const encOid = bytesToHex(encParts[0].value);
+    const iv = encParts.length >= 2 && encParts[1].tag === 0x04 ? encParts[1].value : Buffer.alloc(0);
+    let cipherName = 'aes-256-cbc';
+    let defaultKeyLen = 32;
+    if (encOid === '608648016503040102') { cipherName = 'aes-128-cbc'; defaultKeyLen = 16; }
+    else if (encOid === '608648016503040116') { cipherName = 'aes-192-cbc'; defaultKeyLen = 24; }
+    else if (encOid === '60864801650304012a') { cipherName = 'aes-256-cbc'; defaultKeyLen = 32; }
+    else if (encOid === '2a864886f70d0307') { cipherName = 'des-ede3-cbc'; defaultKeyLen = 24; }
+    const dk = cryptoApi.pbkdf2Sync(passBuf, salt, iterations, keyLen || defaultKeyLen, prf);
+    try {
+      const dec = cryptoApi.createDecipheriv(cipherName, dk, iv);
+      return Buffer.concat([dec.update(ciphertext), dec.final()]);
+    } catch {
+      const e = new Error('error:1C800064:Provider routines::bad decrypt');
+      e.code = 'ERR_OSSL_BAD_DECRYPT';
+      throw e;
+    }
+  }
 
   // RFC 8032 Ed448 (Edwards448 curve over p = 2^448 - 2^224 - 1, SHAKE256)
   const ED448_P = (1n << 448n) - (1n << 224n) - 1n;
@@ -7153,6 +7279,41 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     return new Uint8Array(buf);
   }
 
+  function makeX448KeyObject(type, raw56) {
+    const raw = new Uint8Array(raw56);
+    return Object.assign(new KeyObject(type), {
+      type,
+      asymmetricKeyType: 'x448',
+      asymmetricKeyDetails: {},
+      _x448Raw: raw,
+      export(opts) {
+        if (opts === null || typeof opts !== 'object') {
+          argError('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${cryptoRecv(opts)}`);
+        }
+        const format = opts.format || 'pem';
+        if (format === 'jwk') {
+          if (opts.passphrase !== undefined || opts.cipher !== undefined) {
+            const e = new Error('The selected key encoding jwk does not support encryption.');
+            e.code = 'ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS';
+            throw e;
+          }
+          const pub = type === 'public' ? raw : x448PublicFromPriv(raw);
+          const jwk = { crv: 'X448', x: bytesToB64Url(pub), kty: 'OKP' };
+          if (type === 'private') jwk.d = bytesToB64Url(raw);
+          return jwk;
+        }
+        const prefix = type === 'public' ? X448_SPKI_PREFIX : X448_PKCS8_PREFIX;
+        const der = Buffer.allocUnsafe(prefix.length + 56);
+        der.set(prefix, 0);
+        der.set(raw, prefix.length);
+        if (format === 'der') return der;
+        const label = type === 'public' ? 'PUBLIC KEY' : 'PRIVATE KEY';
+        const b64 = der.toString('base64').replace(/.{1,64}/g, '$&\n');
+        return `-----BEGIN ${label}-----\n${b64}-----END ${label}-----\n`;
+      },
+    });
+  }
+
   function makeEd448KeyObject(type, raw57) {
     const raw = new Uint8Array(raw57);
     return Object.assign(new KeyObject(type), {
@@ -7423,7 +7584,11 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         return makeEcKeyObject('public', input._ec.curve, null, input._ec.pub || (typeof nativeEcdsa === 'function' ? nativeEcdsa(1, input._ec.curve.id, input._ec.priv) : null));
       }
       if (input && typeof input === 'object' && input._rsa) {
-        return makeRsaKeyObject('public', { n: input._rsa.n, e: input._rsa.e });
+        return makeRsaKeyObject('public', { n: input._rsa.n, e: input._rsa.e }, input._rsaIsPss, input._rsaPssParams, input._rsaAlgIdDer);
+      }
+      if (input && typeof input === 'object' && input._x448Raw) {
+        if (input.type === 'public') return input;
+        return makeX448KeyObject('public', x448PublicFromPriv(input._x448Raw));
       }
       if (input && typeof input === 'object' && input._ed448Raw) {
         if (input.type === 'public') return input;
@@ -7434,7 +7599,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         const { p, q, g, y } = input._dsa;
         return makeDsaKeyObject('public', { p, q, g, y: y !== undefined ? y : modPowBig(g, input._dsa.x, p) });
       }
-      if (input && typeof input === 'object' && 'key' in input && input.key && typeof input.key === 'object' && (input.key._ed25519Raw || input.key._x25519Raw || input.key._ed448Raw || input.key._ec || input.key._rsa || input.key._dsa)) {
+      if (input && typeof input === 'object' && 'key' in input && input.key && typeof input.key === 'object' && (input.key._ed25519Raw || input.key._x25519Raw || input.key._ed448Raw || input.key._x448Raw || input.key._ec || input.key._rsa || input.key._dsa)) {
         return cryptoApi.createPublicKey(input.key);
       }
       if (input && typeof input === 'object' && input.format === 'jwk' && input.key) {
@@ -7450,6 +7615,16 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
             const x = b64UrlToExactBytes(input.key.x, 32);
             if (!x) throw new Error('Invalid Ed25519 JWK public key');
             return makeEd25519KeyObject('public', x);
+          }
+          if (input.key.crv === 'X448') {
+            if (input.key.d !== undefined) {
+              const d = b64UrlToExactBytes(input.key.d, 56);
+              if (!d) throw new Error('Invalid X448 JWK private key');
+              return makeX448KeyObject('public', x448PublicFromPriv(d));
+            }
+            const x = b64UrlToExactBytes(input.key.x, 56);
+            if (!x) throw new Error('Invalid X448 JWK public key');
+            return makeX448KeyObject('public', x);
           }
           if (input.key.crv === 'Ed448') {
             if (input.key.d !== undefined) {
@@ -7523,7 +7698,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           const dec = cryptoApi.createDecipheriv(cipherName, derived.subarray(0, keyLen), cipherIv);
           bytes = Buffer.concat([dec.update(encDer), dec.final()]);
         } else {
-          bytes = decodePemOrDer(keyData);
+          bytes = decryptPkcs8Pbes2(decodePemOrDer(keyData), passphrase);
         }
       } else {
         bytes = decodePemOrDer(keyData);
@@ -7546,6 +7721,12 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           return makeX25519KeyObject('public', pub);
         }
       }
+      if (bytes.byteLength === X448_SPKI_PREFIX.length + 56 && bytesPrefixMatch(bytes, X448_SPKI_PREFIX)) {
+        return makeX448KeyObject('public', bytes.subarray(X448_SPKI_PREFIX.length));
+      }
+      if (bytes.byteLength === X448_PKCS8_PREFIX.length + 56 && bytesPrefixMatch(bytes, X448_PKCS8_PREFIX)) {
+        return makeX448KeyObject('public', x448PublicFromPriv(bytes.subarray(X448_PKCS8_PREFIX.length)));
+      }
       if (bytes.byteLength === ED448_SPKI_PREFIX.length + 57 && bytesPrefixMatch(bytes, ED448_SPKI_PREFIX)) {
         return makeEd448KeyObject('public', bytes.subarray(ED448_SPKI_PREFIX.length));
       }
@@ -7564,7 +7745,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       let parsedRsa = null;
       try { parsedRsa = parseRsaDer(bytes); } catch {}
       if (parsedRsa) {
-        return makeRsaKeyObject('public', { n: parsedRsa.rsa.n, e: parsedRsa.rsa.e });
+        return makeRsaKeyObject('public', { n: parsedRsa.rsa.n, e: parsedRsa.rsa.e }, parsedRsa.isPss, parsedRsa.pssParams, parsedRsa.algIdDer);
       }
       if (typeof cryptoApi.X509Certificate === 'function') {
         try {
@@ -7586,13 +7767,19 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (input && typeof input === 'object' && input._x25519Raw && input.type === 'private') return input;
       if (input && typeof input === 'object' && input._ec && input.type === 'private') return input;
       if (input && typeof input === 'object' && input._rsa && input.type === 'private') return input;
+      if (input && typeof input === 'object' && input._x448Raw && input.type === 'private') return input;
       if (input && typeof input === 'object' && input._ed448Raw && input.type === 'private') return input;
       if (input && typeof input === 'object' && input._dsa && input.type === 'private') return input;
-      if (input && typeof input === 'object' && 'key' in input && input.key && typeof input.key === 'object' && (input.key._ed25519Raw || input.key._x25519Raw || input.key._ed448Raw || input.key._ec || input.key._rsa || input.key._dsa)) {
+      if (input && typeof input === 'object' && 'key' in input && input.key && typeof input.key === 'object' && (input.key._ed25519Raw || input.key._x25519Raw || input.key._ed448Raw || input.key._x448Raw || input.key._ec || input.key._rsa || input.key._dsa)) {
         return cryptoApi.createPrivateKey(input.key);
       }
       if (input && typeof input === 'object' && input.format === 'jwk' && input.key) {
         if (input.key.kty === 'OKP' && input.key.d !== undefined) {
+          if (input.key.crv === 'X448') {
+            const dx448 = b64UrlToExactBytes(input.key.d, 56);
+            if (!dx448) throw new Error('Invalid X448 JWK private key');
+            return makeX448KeyObject('private', dx448);
+          }
           if (input.key.crv === 'Ed448') {
             const d448 = b64UrlToExactBytes(input.key.d, 57);
             if (!d448) throw new Error('Invalid Ed448 JWK private key');
@@ -7660,7 +7847,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           const dec = cryptoApi.createDecipheriv(cipherName, derived.subarray(0, keyLen), cipherIv);
           bytes = Buffer.concat([dec.update(encDer), dec.final()]);
         } else {
-          bytes = decodePemOrDer(keyData);
+          bytes = decryptPkcs8Pbes2(decodePemOrDer(keyData), passphrase);
         }
       } else {
         bytes = decodePemOrDer(keyData);
@@ -7670,6 +7857,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       }
       if (typeof nativeX25519 === 'function' && bytes.byteLength === X25519_PKCS8_PREFIX.length + 32 && bytesPrefixMatch(bytes, X25519_PKCS8_PREFIX)) {
         return makeX25519KeyObject('private', bytes.subarray(X25519_PKCS8_PREFIX.length));
+      }
+      if (bytes.byteLength === X448_PKCS8_PREFIX.length + 56 && bytesPrefixMatch(bytes, X448_PKCS8_PREFIX)) {
+        return makeX448KeyObject('private', bytes.subarray(X448_PKCS8_PREFIX.length));
       }
       if (bytes.byteLength === ED448_PKCS8_PREFIX.length + 57 && bytesPrefixMatch(bytes, ED448_PKCS8_PREFIX)) {
         return makeEd448KeyObject('private', bytes.subarray(ED448_PKCS8_PREFIX.length));
@@ -7685,7 +7875,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       let parsedRsa = null;
       try { parsedRsa = parseRsaDer(bytes); } catch {}
       if (parsedRsa && parsedRsa.type === 'private') {
-        return makeRsaKeyObject('private', parsedRsa.rsa);
+        return makeRsaKeyObject('private', parsedRsa.rsa, parsedRsa.isPss, parsedRsa.pssParams, parsedRsa.algIdDer);
       }
       const err = new Error('error:1E08010C:DECODER routines::unsupported');
       err.library = 'DECODER routines';
@@ -7710,6 +7900,16 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         if (!(pair instanceof Uint8Array) || pair.byteLength !== 64) throw new Error('Ed25519 key generation failed');
         const priv = makeEd25519KeyObject('private', pair.subarray(0, 32));
         const pub = makeEd25519KeyObject('public', pair.subarray(32, 64));
+        return {
+          publicKey: options && options.publicKeyEncoding ? pub.export(options.publicKeyEncoding) : pub,
+          privateKey: options && options.privateKeyEncoding ? priv.export(options.privateKeyEncoding) : priv,
+        };
+      }
+      if (kind === 'x448') {
+        const privRaw = new Uint8Array(cryptoApi.randomBytes(56));
+        const pubRaw = x448PublicFromPriv(privRaw);
+        const priv = makeX448KeyObject('private', privRaw);
+        const pub = makeX448KeyObject('public', pubRaw);
         return {
           publicKey: options && options.publicKeyEncoding ? pub.export(options.publicKeyEncoding) : pub,
           privateKey: options && options.privateKeyEncoding ? priv.export(options.privateKeyEncoding) : priv,
@@ -7861,7 +8061,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         if (!(sig instanceof Uint8Array)) throw new Error('ECDSA signing failed');
         return Buffer.from(sig);
       }
-      if (kObj.asymmetricKeyType === 'rsa' && kObj.type === 'private') {
+      if ((kObj.asymmetricKeyType === 'rsa' || kObj.asymmetricKeyType === 'rsa-pss') && kObj.type === 'private') {
         const pad = key && typeof key === 'object' ? key.padding : undefined;
         if (pad !== undefined && pad !== 1 /* RSA_PKCS1_PADDING */ && pad !== 6 /* RSA_PKCS1_PSS_PADDING */) {
           const err = new Error('error:1C8000A5:Provider routines::illegal or unsupported padding mode');
@@ -7869,8 +8069,21 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           throw err;
         }
         const normAlg = normalizeSignAlgorithm(algorithm || 'sha256');
-        if (pad === 6 /* RSA_PKCS1_PSS_PADDING */) {
-          return rsaPssSign(kObj._rsa, msg, normAlg, key.saltLength);
+        if (kObj.asymmetricKeyType === 'rsa-pss' || pad === 6 /* RSA_PKCS1_PSS_PADDING */) {
+          const pp = kObj._rsaPssParams;
+          let effSalt = key && typeof key === 'object' ? key.saltLength : undefined;
+          let mgfH = undefined;
+          if (pp) {
+            if (effSalt !== undefined && effSalt >= 0 && effSalt < pp.saltLength) {
+              throw new Error('error:020000A4:rsa routines::pss saltlen too small');
+            }
+            if (normAlg !== pp.hashAlgorithm) {
+              throw new Error('error:020000A6:rsa routines::digest not allowed');
+            }
+            if (effSalt === undefined) effSalt = pp.saltLength;
+            mgfH = pp.mgf1HashAlgorithm;
+          }
+          return rsaPssSign(kObj._rsa, msg, normAlg, effSalt, mgfH);
         }
         return rsaPkcs1Sign(kObj._rsa, msg, normAlg);
       }
@@ -7934,7 +8147,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         const pub = kObj._ec.pub || nativeEcdsa(1, kObj._ec.curve.id, kObj._ec.priv);
         return Boolean(nativeEcdsa(3, kObj._ec.curve.id, ecHashId(algorithm, kObj._ec.curve.defaultHash), pub, msg, sig, ieee));
       }
-      if (kObj.asymmetricKeyType === 'rsa') {
+      if (kObj.asymmetricKeyType === 'rsa' || kObj.asymmetricKeyType === 'rsa-pss') {
         const pad = key && typeof key === 'object' ? key.padding : undefined;
         if (pad !== undefined && pad !== 1 /* RSA_PKCS1_PADDING */ && pad !== 6 /* RSA_PKCS1_PSS_PADDING */) {
           const err = new Error('error:1C8000A5:Provider routines::illegal or unsupported padding mode');
@@ -7942,8 +8155,20 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           throw err;
         }
         const normAlg = normalizeSignAlgorithm(algorithm || 'sha256');
-        if (pad === 6 /* RSA_PKCS1_PSS_PADDING */) {
-          return rsaPssVerify(kObj._rsa, msg, sig, normAlg, key.saltLength);
+        if (kObj.asymmetricKeyType === 'rsa-pss' || pad === 6 /* RSA_PKCS1_PSS_PADDING */) {
+          const pp = kObj._rsaPssParams;
+          let effSalt = key && typeof key === 'object' ? key.saltLength : undefined;
+          let mgfH = undefined;
+          if (pp) {
+            if (effSalt !== undefined && effSalt >= 0 && effSalt < pp.saltLength) {
+              throw new Error('error:020000A4:rsa routines::pss saltlen too small');
+            }
+            if (normAlg !== pp.hashAlgorithm) {
+              throw new Error('error:020000A6:rsa routines::digest not allowed');
+            }
+            mgfH = pp.mgf1HashAlgorithm;
+          }
+          return rsaPssVerify(kObj._rsa, msg, sig, normAlg, effSalt, mgfH);
         }
         return rsaPkcs1Verify(kObj._rsa, msg, sig, normAlg);
       }
