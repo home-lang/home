@@ -3900,7 +3900,11 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     const digest = cryptoApi.createHash(h).update(data).digest();
     const t = Buffer.concat([Buffer.from(prefix), digest]);
     const k = rsaModByteLen(rsa);
-    if (k < t.length + 11) throw new Error('RSA modulus too short for PKCS1-v1_5 signature');
+    if (k < t.length + 11) {
+      const err = new Error('error:02000070:rsa routines::digest too big for rsa key');
+      err.code = 'ERR_OSSL_RSA_DIGEST_TOO_BIG_FOR_RSA_KEY';
+      throw err;
+    }
     const em = Buffer.alloc(k);
     em[0] = 0x00;
     em[1] = 0x01;
@@ -7098,9 +7102,17 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           argError('ERR_INVALID_ARG_VALUE', `The property 'options.saltLength' is invalid.${cryptoRecv(key.saltLength)}`);
         }
       }
+      if (key && typeof key === 'object' && key.format === 'jwk' && (key.key === null || typeof key.key !== 'object')) {
+        argError('ERR_INVALID_ARG_TYPE', `The "key.key" property must be of type object.${cryptoRecv(key.key)}`);
+      }
       const innerKey = (key && typeof key === 'object' && 'key' in key && key.key instanceof KeyObject) ? key.key : key;
-      const kObj = (innerKey && (innerKey._ed25519Raw || innerKey._ec || innerKey._rsa)) ? innerKey : cryptoApi.createPrivateKey(key);
+      const kObj = (innerKey && (innerKey._ed25519Raw || innerKey._ec || innerKey._rsa || innerKey._x25519Raw)) ? innerKey : cryptoApi.createPrivateKey(key);
       const msg = data instanceof ArrayBuffer ? Buffer.from(data) : Buffer.from(toBytes(data));
+      if (kObj.asymmetricKeyType === 'x25519') {
+        const err = new Error('error:03000096:digital envelope routines::operation not supported for this keytype');
+        err.code = 'ERR_OSSL_EVP_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE';
+        throw err;
+      }
       if (kObj.asymmetricKeyType === 'ed25519' && kObj.type === 'private') {
         const sig = nativeEd25519(2, kObj._ed25519Raw, msg);
         if (!(sig instanceof Uint8Array)) throw new Error('Ed25519 signing failed');
@@ -7148,10 +7160,18 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           argError('ERR_INVALID_ARG_VALUE', `The property 'options.saltLength' is invalid.${cryptoRecv(key.saltLength)}`);
         }
       }
+      if (key && typeof key === 'object' && key.format === 'jwk' && (key.key === null || typeof key.key !== 'object')) {
+        argError('ERR_INVALID_ARG_TYPE', `The "key.key" property must be of type object.${cryptoRecv(key.key)}`);
+      }
       const innerKey = (key && typeof key === 'object' && 'key' in key && key.key instanceof KeyObject) ? key.key : key;
-      const kObj = (innerKey && (innerKey._ed25519Raw || innerKey._ec || innerKey._rsa)) ? innerKey : cryptoApi.createPublicKey(key);
+      const kObj = (innerKey && (innerKey._ed25519Raw || innerKey._ec || innerKey._rsa || innerKey._x25519Raw)) ? innerKey : cryptoApi.createPublicKey(key);
       const msg = data instanceof ArrayBuffer ? Buffer.from(data) : Buffer.from(toBytes(data));
       const sig = signature instanceof ArrayBuffer ? Buffer.from(signature) : Buffer.from(toBytes(signature));
+      if (kObj.asymmetricKeyType === 'x25519') {
+        const err = new Error('error:03000096:digital envelope routines::operation not supported for this keytype');
+        err.code = 'ERR_OSSL_EVP_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE';
+        throw err;
+      }
       if (kObj.asymmetricKeyType === 'ed25519') {
         const pubRaw = kObj.type === 'public' ? kObj._ed25519Raw : nativeEd25519(1, kObj._ed25519Raw);
         return Boolean(nativeEd25519(3, pubRaw, msg, sig));
@@ -7212,8 +7232,28 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         return this;
       };
       signStream.sign = function sign(privateKey, outputEncoding) {
+        if (privateKey === null || privateKey === undefined || privateKey === '') {
+          const err = new Error('No key provided to sign');
+          err.code = 'ERR_CRYPTO_SIGN_KEY_REQUIRED';
+          throw err;
+        }
         if (outputEncoding !== undefined && outputEncoding !== 'buffer' && (typeof outputEncoding !== 'string' || !Buffer.isEncoding(outputEncoding))) {
           argError('ERR_UNKNOWN_ENCODING', `Unknown encoding: ${outputEncoding}`);
+        }
+        if (privateKey && typeof privateKey === 'object' && privateKey.format === 'jwk' && (privateKey.key === null || typeof privateKey.key !== 'object')) {
+          argError('ERR_INVALID_ARG_TYPE', `The "key.key" property must be of type object.${cryptoRecv(privateKey.key)}`);
+        }
+        const innerK = (privateKey && typeof privateKey === 'object' && 'key' in privateKey && privateKey.key instanceof KeyObject) ? privateKey.key : privateKey;
+        const kCheck = (innerK && (innerK._ed25519Raw || innerK._ec || innerK._rsa || innerK._x25519Raw)) ? innerK : cryptoApi.createPrivateKey(privateKey);
+        if (kCheck && kCheck.asymmetricKeyType === 'ed25519') {
+          const err = new Error('Unsupported crypto operation');
+          err.code = 'ERR_CRYPTO_UNSUPPORTED_OPERATION';
+          throw err;
+        }
+        if (kCheck && kCheck.asymmetricKeyType === 'x25519') {
+          const err = new Error('error:03000096:digital envelope routines::operation not supported for this keytype');
+          err.code = 'ERR_OSSL_EVP_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE';
+          throw err;
         }
         const msg = chunks.length === 1 ? chunks[0] : (chunks.length === 0 ? Buffer.alloc(0) : Buffer.concat(chunks));
         const sig = cryptoApi.sign(alg, msg, privateKey);
@@ -7258,6 +7298,21 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       verifyStream.verify = function verify(publicKey, signature, signatureEncoding) {
         if (signatureEncoding !== undefined && signatureEncoding !== 'buffer' && (typeof signatureEncoding !== 'string' || !Buffer.isEncoding(signatureEncoding))) {
           argError('ERR_UNKNOWN_ENCODING', `Unknown encoding: ${signatureEncoding}`);
+        }
+        if (publicKey && typeof publicKey === 'object' && publicKey.format === 'jwk' && (publicKey.key === null || typeof publicKey.key !== 'object')) {
+          argError('ERR_INVALID_ARG_TYPE', `The "key.key" property must be of type object.${cryptoRecv(publicKey.key)}`);
+        }
+        const innerK = (publicKey && typeof publicKey === 'object' && 'key' in publicKey && publicKey.key instanceof KeyObject) ? publicKey.key : publicKey;
+        const kCheck = (innerK && (innerK._ed25519Raw || innerK._ec || innerK._rsa || innerK._x25519Raw)) ? innerK : cryptoApi.createPublicKey(publicKey);
+        if (kCheck && kCheck.asymmetricKeyType === 'ed25519') {
+          const err = new Error('Unsupported crypto operation');
+          err.code = 'ERR_CRYPTO_UNSUPPORTED_OPERATION';
+          throw err;
+        }
+        if (kCheck && kCheck.asymmetricKeyType === 'x25519') {
+          const err = new Error('error:03000096:digital envelope routines::operation not supported for this keytype');
+          err.code = 'ERR_OSSL_EVP_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE';
+          throw err;
         }
         const msg = chunks.length === 1 ? chunks[0] : (chunks.length === 0 ? Buffer.alloc(0) : Buffer.concat(chunks));
         const sigBuf = typeof signature === 'string'

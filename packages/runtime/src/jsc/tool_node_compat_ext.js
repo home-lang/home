@@ -16118,11 +16118,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       const allOwned = !signal && opts.end === undefined && stages.every((s, idx) => {
         if (!s || s._h2Closed !== undefined || s._isHttpWireStream) return false;
+        if (globalThis.process && (s === globalThis.process.stdout || s === globalThis.process.stderr || s === globalThis.process.stdin)) return false;
         if (idx === 0) return (s instanceof Readable || s instanceof Duplex);
         if (idx === stages.length - 1) return (s instanceof Writable || s instanceof Duplex);
         return (s instanceof Duplex);
       });
-      if (allOwned) return origPipelinePromise(...stages);
+      if (allOwned) {
+        try {
+          return await origPipelinePromise(...stages);
+        } catch (err) {
+          if (!err || (err.code !== 'ERR_HOME_UNSUPPORTED' && err.message !== 'Home pipeline requires owned Readable/Writable stages')) throw err;
+        }
+      }
 
       // General pipeline supporting async iterables, generator functions, Web Streams, options, and signal
       const converted = [];
@@ -39435,6 +39442,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     function encodeSiChunk(val) {
       if (typeof val === 'string') return textEncoder.encode(val);
       if (ArrayBuffer.isView(val)) {
+        if (Buffer.isBuffer(val) && !isSharedAB(val.buffer)) return val;
         const view = new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
         if (isSharedAB(val.buffer)) {
           const copy = new Uint8Array(view.byteLength);
