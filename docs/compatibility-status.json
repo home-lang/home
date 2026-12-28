@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-28 07:21 UTC",
-  "git_sha": "08baa1a92",
+  "generated_at": "2026-12-28 07:36 UTC",
+  "git_sha": "13207bd52",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1595,7 +1595,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 58753024 >= 59696742",
+          "error": "Error: Expected 58900480 >= 59896627",
           "count": 1
         },
         {
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2590,
+      "passed": 2595,
       "skipped": 96,
-      "failed": 132,
-      "pass_rate_pct": 95.15,
-      "coverage_pct": 91.91,
-      "elapsed_sec": 287.3,
+      "failed": 127,
+      "pass_rate_pct": 95.33,
+      "coverage_pct": 92.09,
+      "elapsed_sec": 289.7,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -1753,12 +1753,12 @@
           "coverage_pct": 100.0
         },
         "child_process": {
-          "passed": 77,
+          "passed": 78,
           "skipped": 3,
-          "failed": 9,
+          "failed": 8,
           "total": 89,
-          "pass_rate_pct": 89.5,
-          "coverage_pct": 86.5
+          "pass_rate_pct": 90.7,
+          "coverage_pct": 87.6
         },
         "cli": {
           "passed": 2,
@@ -1817,12 +1817,12 @@
           "coverage_pct": 0.0
         },
         "crypto": {
-          "passed": 94,
+          "passed": 95,
           "skipped": 1,
-          "failed": 12,
+          "failed": 11,
           "total": 107,
-          "pass_rate_pct": 88.7,
-          "coverage_pct": 87.9
+          "pass_rate_pct": 89.6,
+          "coverage_pct": 88.8
         },
         "datetime": {
           "passed": 1,
@@ -2009,12 +2009,12 @@
           "coverage_pct": 100.0
         },
         "fs": {
-          "passed": 309,
+          "passed": 310,
           "skipped": 11,
-          "failed": 8,
+          "failed": 7,
           "total": 328,
-          "pass_rate_pct": 97.5,
-          "coverage_pct": 94.2
+          "pass_rate_pct": 97.8,
+          "coverage_pct": 94.5
         },
         "global": {
           "passed": 4,
@@ -2033,12 +2033,12 @@
           "coverage_pct": 100.0
         },
         "http": {
-          "passed": 346,
+          "passed": 344,
           "skipped": 1,
-          "failed": 10,
+          "failed": 12,
           "total": 357,
-          "pass_rate_pct": 97.2,
-          "coverage_pct": 96.9
+          "pass_rate_pct": 96.6,
+          "coverage_pct": 96.4
         },
         "http2": {
           "passed": 261,
@@ -2609,33 +2609,29 @@
           "coverage_pct": 94.5
         },
         "zlib": {
-          "passed": 50,
+          "passed": 54,
           "skipped": 0,
-          "failed": 7,
+          "failed": 3,
           "total": 57,
-          "pass_rate_pct": 87.7,
-          "coverage_pct": 87.7
+          "pass_rate_pct": 94.7,
+          "coverage_pct": 94.7
         }
       },
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 63
+          "count": 64
         },
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
-          "count": 21
-        },
-        {
-          "error": "at AssertionError (<anonymous>:<line>)",
-          "count": 5
+          "count": 19
         },
         {
           "error": "AssertionError: Thrown error did not match expected specification",
-          "count": 4
+          "count": 5
         },
         {
-          "error": "Uncaught uncaughtException: Error: Decompression failed: invalid Brotli metablock",
+          "error": "at AssertionError (<anonymous>:<line>)",
           "count": 3
         },
         {
@@ -2671,7 +2667,15 @@
           "count": 1
         },
         {
-          "error": "PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-http-client-incomingmessage-destroy.js (0 p",
+          "error": "PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-http-abort-client.js (0 pass, 0 skip, 0 tod",
+          "count": 1
+        },
+        {
+          "error": "PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-http-client-aborted-event.js (0 pass, 0 ski",
+          "count": 1
+        },
+        {
+          "error": "PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-http-outgoing-message-capture-rejection.js ",
           "count": 1
         },
         {
@@ -2693,10 +2697,6 @@
         {
           "error": "PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-https-server-connections-checking-leak.js (",
           "count": 1
-        },
-        {
-          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:39845",
-          "count": 1
         }
       ],
       "title": "Official Node.js (test/parallel)",
@@ -2705,11 +2705,11 @@
     "node_sequential": {
       "name": "node_sequential",
       "total": 50,
-      "passed": 32,
+      "passed": 33,
       "skipped": 12,
-      "failed": 6,
-      "pass_rate_pct": 84.21,
-      "coverage_pct": 64.0,
+      "failed": 5,
+      "pass_rate_pct": 86.84,
+      "coverage_pct": 66.0,
       "elapsed_sec": 46.2,
       "categories": {
         "buffer": {
@@ -2721,12 +2721,12 @@
           "coverage_pct": 0.0
         },
         "child_process": {
-          "passed": 2,
+          "passed": 3,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 3,
-          "pass_rate_pct": 66.7,
-          "coverage_pct": 66.7
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "crypto": {
           "passed": 1,
@@ -2851,10 +2851,6 @@
       },
       "top_errors": [
         {
-          "error": "at NodeAssertionError (<anonymous>:<line>)",
-          "count": 2
-        },
-        {
           "error": "TIMEOUT (6.0s)",
           "count": 2
         },
@@ -2863,7 +2859,11 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:46345",
+          "error": "at NodeAssertionError (<anonymous>:<line>)",
+          "count": 1
+        },
+        {
+          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:34495",
           "count": 1
         }
       ],
