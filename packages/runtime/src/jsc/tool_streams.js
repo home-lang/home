@@ -530,6 +530,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       stream.emit('data', out);
     }
     if (state.eof) {
+      if (isTestMode && state.flowing === false && stream.listenerCount('readable') === 0) return;
       if (isTestMode && state.flowing === true && !(stream instanceof Transform) && state.pushedCount === 0 && !state.didRead && !state.endEmitted && !state.endScheduled) {
         state.endScheduled = true;
         tick(function() {

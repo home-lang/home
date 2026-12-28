@@ -13238,6 +13238,33 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       const zInv3 = (zInv2 * zInv) % p;
       return [ecMod(res[0] * zInv2, p), ecMod(res[1] * zInv3, p)];
     }
+    function ecModSqrt(a, p) {
+      a = ecMod(a, p);
+      if (a === 0n) return 0n;
+      if ((p & 3n) === 3n) {
+        const r = modPowBig(a, (p + 1n) >> 2n, p);
+        return (r * r) % p === a ? r : null;
+      }
+      if (modPowBig(a, (p - 1n) >> 1n, p) !== 1n) return null;
+      let q = p - 1n, s = 0n;
+      while ((q & 1n) === 0n) { q >>= 1n; s += 1n; }
+      let z = 2n;
+      while (modPowBig(z, (p - 1n) >> 1n, p) !== p - 1n) z += 1n;
+      let m = s;
+      let c = modPowBig(z, q, p);
+      let t = modPowBig(a, q, p);
+      let r = modPowBig(a, (q + 1n) >> 1n, p);
+      while (t !== 1n) {
+        let i = 1n, tmp = (t * t) % p;
+        while (tmp !== 1n) { tmp = (tmp * tmp) % p; i += 1n; }
+        const b = modPowBig(c, 1n << (m - i - 1n), p);
+        m = i;
+        c = (b * b) % p;
+        t = (t * c) % p;
+        r = (r * b) % p;
+      }
+      return (r * r) % p === a ? r : null;
+    }
     function ecDecodePoint(buf, c, forComputeSecret = false) {
       const failPt = () => {
         if (forComputeSecret) {
@@ -13260,7 +13287,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         x = bytesToBigInt(buf.subarray(1, 1 + L));
         if (x >= c.p) failPt();
         const rhs = ecMod(modPowBig(x, 3n, c.p) + c.a * x + c.b, c.p);
-        y = modPowBig(rhs, (c.p + 1n) >> 2n, c.p);
+        y = ecModSqrt(rhs, c.p);
+        if (y === null) failPt();
         const wantOdd = prefix === 3;
         if (((y & 1n) === 1n) !== wantOdd) y = c.p - y;
       } else {
