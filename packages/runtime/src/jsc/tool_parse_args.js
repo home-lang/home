@@ -18,9 +18,14 @@ globalThis.__home_tool_parse_args_factory = function(Process) {
   function boolean(value, name) {
     if (typeof value !== 'boolean') fail('ERR_INVALID_ARG_TYPE', `${name} must be a boolean`);
   }
+  function getDefaultArgs() {
+    const execArgv = isArray(Process.execArgv) ? Process.execArgv : [];
+    const hasEval = execArgv.some((a) => a === '-e' || a === '--eval' || a === '-p' || a === '--print' || a === '-pe' || a === '-ep');
+    return Process.argv.slice(hasEval ? 1 : 2);
+  }
   function parseArgs(config = {}) {
     object(config, 'config');
-    const args = config.args ?? Process.argv.slice(2);
+    const args = config.args ?? getDefaultArgs();
     const options = config.options ?? {};
     const strict = config.strict ?? true, allowPositionals = config.allowPositionals ?? !strict;
     const allowNegative = config.allowNegative ?? false, wantTokens = config.tokens ?? false;
@@ -63,7 +68,10 @@ globalThis.__home_tool_parse_args_factory = function(Process) {
     }
     function option(name, rawName, index, value, inlineValue) {
       const base = allowNegative && name.startsWith('no-') ? name.slice(3) : undefined;
-      const isNegatableBool = base !== undefined && own(definitions, base) && definitions[base].type === 'boolean';
+      const isNegatableBool = base !== undefined && (
+        (own(definitions, base) && definitions[base].type === 'boolean') ||
+        (!strict && !own(definitions, name) && !own(definitions, base) && base.length > 0)
+      );
       const checkName = isNegatableBool ? base : name;
       let definition = own(definitions, checkName) ? definitions[checkName] : undefined;
       if (strict) {

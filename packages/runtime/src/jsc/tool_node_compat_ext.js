@@ -7597,8 +7597,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           this.emit('close');
         }
       }
-      fs.Utf8Stream = Utf8Stream;
-      if (builtins['node:fs'] && builtins['node:fs'] !== fs) builtins['node:fs'].Utf8Stream = Utf8Stream;
+      Object.defineProperty(fs, 'Utf8Stream', {
+        value: Utf8Stream,
+        writable: true,
+        configurable: true,
+        enumerable: false,
+      });
+      if (builtins['node:fs'] && builtins['node:fs'] !== fs) {
+        Object.defineProperty(builtins['node:fs'], 'Utf8Stream', {
+          value: Utf8Stream,
+          writable: true,
+          configurable: true,
+          enumerable: false,
+        });
+      }
     }
 
     {
@@ -12350,7 +12362,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (strategy && typeof strategy === 'object' && strategy.size !== undefined) {
           throw new RangeError('A byte stream queuing strategy cannot have a size() function');
         }
-        const byobState = { currentRequest: null, closed: false, pendingReadView: null };
+        const byobState = {
+          currentRequest: null,
+          closed: false,
+          pendingReadView: null,
+          startPromise: null,
+          pullChain: Promise.resolve(),
+        };
         let byteCtrl = null;
         const autoSize = underlyingSource.autoAllocateChunkSize;
         if (autoSize !== undefined && (!Number.isInteger(autoSize) || autoSize <= 0)) {
@@ -12358,31 +12376,48 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         const innerStrategy = strategy && typeof strategy === 'object' && strategy.highWaterMark !== undefined
           ? { highWaterMark: Number(strategy.highWaterMark) }
-          : undefined;
+          : { highWaterMark: 0 };
         const rs = new NativeRS({
           start(c) {
             byteCtrl = new ReadableByteStreamController(c, byobState);
-            if (typeof underlyingSource.start === 'function') return underlyingSource.start(byteCtrl);
+            if (typeof underlyingSource.start === 'function') {
+              const res = underlyingSource.start(byteCtrl);
+              byobState.startPromise = Promise.resolve(res);
+              return res;
+            }
           },
           pull(c) {
             if (!byteCtrl) byteCtrl = new ReadableByteStreamController(c, byobState);
             const runPull = () => {
               const reqView = byobState.pendingReadView || (autoSize ? new Uint8Array(autoSize) : null);
-              if (reqView) {
-                byobState.currentRequest = new ReadableStreamBYOBRequest(
-                  reqView,
-                  (bytesWritten, v) => {
-                    byobState.currentRequest = null;
-                    if (bytesWritten > 0) c.enqueue(v.slice(0, bytesWritten));
-                  },
-                  (newView) => {
-                    byobState.currentRequest = null;
-                    const b = new Uint8Array(newView.buffer, newView.byteOffset, newView.byteLength);
-                    if (b.byteLength > 0) c.enqueue(b.slice());
-                  },
-                );
-              }
-              if (typeof underlyingSource.pull === 'function') return underlyingSource.pull(byteCtrl);
+              byobState.pendingReadView = null;
+              const exec = async () => {
+                if (byobState.startPromise) {
+                  await byobState.startPromise;
+                  byobState.startPromise = null;
+                }
+                if (byobState.closed) return;
+                if (reqView) {
+                  byobState.currentRequest = new ReadableStreamBYOBRequest(
+                    reqView,
+                    (bytesWritten, v) => {
+                      byobState.currentRequest = null;
+                      if (bytesWritten > 0) c.enqueue(v.slice(0, bytesWritten));
+                    },
+                    (newView) => {
+                      byobState.currentRequest = null;
+                      const b = new Uint8Array(newView.buffer, newView.byteOffset, newView.byteLength);
+                      if (b.byteLength > 0) c.enqueue(b.slice());
+                    },
+                  );
+                }
+                if (typeof underlyingSource.pull === 'function') {
+                  await underlyingSource.pull(byteCtrl);
+                }
+              };
+              const next = byobState.pullChain.then(exec, exec);
+              byobState.pullChain = next.catch(() => {});
+              return next;
             };
             if (!byobState.pendingReadView && !autoSize) {
               byobState.deferredPull = runPull;
@@ -12664,9 +12699,26 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const callArgs = new Array(args.length + 1);
         callArgs[0] = opts;
         for (let i = 0; i < args.length; i++) callArgs[i + 1] = args[i];
-        return utilMod.formatWithOptions.apply(utilMod, callArgs);
+        try {
+          return utilMod.formatWithOptions.apply(utilMod, callArgs);
+        } catch (e) {
+          if (e instanceof TypeError && /Symbol\.iterator/.test(String(e.message))) {
+            return args.map(String).join(' ');
+          }
+          throw e;
+        }
       }
-      return typeof utilMod.format === 'function' ? utilMod.format.apply(utilMod, args) : args.map(String).join(' ');
+      if (typeof utilMod.format === 'function') {
+        try {
+          return utilMod.format.apply(utilMod, args);
+        } catch (e) {
+          if (e instanceof TypeError && /Symbol\.iterator/.test(String(e.message))) {
+            return args.map(String).join(' ');
+          }
+          throw e;
+        }
+      }
+      return args.map(String).join(' ');
     };
     NodeConsole.prototype.log = function log() {
       const callArgs = new Array(arguments.length + 1);
@@ -12833,17 +12885,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           globalThis.console[m] = defaultConsole[m];
         } else {
           const origCur = cur;
-          const wrapped = function wrapped() {
-            try {
-              return origCur.apply(globalThis.console, arguments);
-            } catch (e) {
-              if (e instanceof TypeError && /Symbol\.iterator/.test(String(e.message)) && typeof defaultConsole[m] === 'function') {
-                return defaultConsole[m].apply(defaultConsole, arguments);
+          const wrapped = ({
+            [m]() {
+              try {
+                return origCur.apply(globalThis.console, arguments);
+              } catch (e) {
+                if (e instanceof TypeError && /Symbol\.iterator/.test(String(e.message)) && typeof defaultConsole[m] === 'function') {
+                  return defaultConsole[m].apply(defaultConsole, arguments);
+                }
+                throw e;
               }
-              throw e;
-            }
-          };
-          Object.defineProperty(wrapped, 'name', { value: m, configurable: true });
+            },
+          })[m];
           globalThis.console[m] = wrapped;
         }
       }
