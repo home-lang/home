@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-28 18:56 UTC",
-  "git_sha": "89ec79288",
+  "generated_at": "2026-12-28 19:30 UTC",
+  "git_sha": "c5c2a0cca",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1265,12 +1265,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 162,
+      "passed": 165,
       "skipped": 16,
-      "failed": 87,
-      "pass_rate_pct": 65.06,
-      "coverage_pct": 61.13,
-      "elapsed_sec": 107.2,
+      "failed": 84,
+      "pass_rate_pct": 66.27,
+      "coverage_pct": 62.26,
+      "elapsed_sec": 102.7,
       "categories": {
         "(root)": {
           "passed": 14,
@@ -1369,12 +1369,12 @@
           "coverage_pct": 45.5
         },
         "http2": {
-          "passed": 2,
+          "passed": 3,
           "skipped": 0,
-          "failed": 3,
+          "failed": 2,
           "total": 5,
-          "pass_rate_pct": 40.0,
-          "coverage_pct": 40.0
+          "pass_rate_pct": 60.0,
+          "coverage_pct": 60.0
         },
         "inspector": {
           "passed": 2,
@@ -1449,12 +1449,12 @@
           "coverage_pct": 71.4
         },
         "stream": {
-          "passed": 1,
+          "passed": 2,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 2,
-          "pass_rate_pct": 50.0,
-          "coverage_pct": 50.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "string_decoder": {
           "passed": 0,
@@ -1473,12 +1473,12 @@
           "coverage_pct": 0.0
         },
         "timers": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 1,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "timers.promises": {
           "passed": 1,
@@ -1556,7 +1556,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 31
+          "count": 28
         },
         {
           "error": "Error: Failed to spawn process: null",
@@ -1595,7 +1595,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 62036377 >= 63242240",
+          "error": "Error: Expected 62070784 >= 63276646",
           "count": 1
         },
         {
@@ -1646,7 +1646,7 @@
       "failed": 54,
       "pass_rate_pct": 98.02,
       "coverage_pct": 94.68,
-      "elapsed_sec": 394.9,
+      "elapsed_sec": 378.4,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -1777,12 +1777,12 @@
           "coverage_pct": 100.0
         },
         "cluster": {
-          "passed": 52,
+          "passed": 51,
           "skipped": 0,
-          "failed": 2,
+          "failed": 3,
           "total": 54,
-          "pass_rate_pct": 96.3,
-          "coverage_pct": 96.3
+          "pass_rate_pct": 94.4,
+          "coverage_pct": 94.4
         },
         "common": {
           "passed": 2,
@@ -2009,12 +2009,12 @@
           "coverage_pct": 100.0
         },
         "fs": {
-          "passed": 315,
+          "passed": 316,
           "skipped": 11,
-          "failed": 2,
+          "failed": 1,
           "total": 328,
-          "pass_rate_pct": 99.4,
-          "coverage_pct": 96.0
+          "pass_rate_pct": 99.7,
+          "coverage_pct": 96.3
         },
         "global": {
           "passed": 4,
@@ -2289,12 +2289,12 @@
           "coverage_pct": 100.0
         },
         "promises": {
-          "passed": 3,
+          "passed": 4,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 4,
-          "pass_rate_pct": 75.0,
-          "coverage_pct": 75.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "punycode": {
           "passed": 1,
@@ -2425,12 +2425,12 @@
           "coverage_pct": 100.0
         },
         "stream": {
-          "passed": 259,
+          "passed": 258,
           "skipped": 0,
-          "failed": 1,
+          "failed": 2,
           "total": 260,
-          "pass_rate_pct": 99.6,
-          "coverage_pct": 99.6
+          "pass_rate_pct": 99.2,
+          "coverage_pct": 99.2
         },
         "streams": {
           "passed": 1,
@@ -2620,11 +2620,11 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 19
+          "count": 18
         },
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
-          "count": 15
+          "count": 16
         },
         {
           "error": "AssertionError: Expected values to be strictly deep-equal:",
@@ -2655,11 +2655,11 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:41525",
+          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:42921",
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:42367",
+          "error": "Uncaught uncaughtException: Error: connect ECONNREFUSED 127.0.0.1:44645",
           "count": 1
         },
         {
@@ -2667,7 +2667,7 @@
           "count": 1
         },
         {
-          "error": "TypeError: The \"key\" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, DataView, KeyObj",
+          "error": "Uncaught uncaughtException: Error: read ECONNRESET",
           "count": 1
         },
         {
@@ -2710,7 +2710,7 @@
       "failed": 3,
       "pass_rate_pct": 92.11,
       "coverage_pct": 70.0,
-      "elapsed_sec": 45.9,
+      "elapsed_sec": 42.1,
       "categories": {
         "buffer": {
           "passed": 0,
@@ -2855,7 +2855,7 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:33301",
+          "error": "Uncaught uncaughtException: Error: connect EADDRINUSE 127.0.0.1:45671",
           "count": 1
         },
         {
