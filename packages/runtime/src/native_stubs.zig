@@ -98,60 +98,20 @@ comptime {
         // so `alert()/confirm()/prompt()` actually work in the `.Exe` build.
     }
 
+    // JSValue-returning host stubs: return encoded JS `undefined` (0xa) instead
+    // of `void` so callers never observe uninitialized return registers or the
+    // empty JSValue sentinel (0).
     for ([_][]const u8{
-        // ConcurrentCppTask__createAndRun now has its real export in
-        // jsc/CppTask.zig. The old no-op silently discarded WebCrypto work
-        // queue jobs, leaving promises such as subtle.sign(HMAC, ...) pending.
-        // toUTF16AllocSentinel now has its real export in
-        // jsc/js2native_workarounds.zig — the noop returned garbage.
         "JS2Zig___src_bun_zig__getUseSystemCA",
         "JS2Zig___src_crash_handler_crash_handler_zig__js_bindings_generate_workaround",
-        // H2/H3 liveCounts/quicLiveCounts now have real exports in
-        // js2native_workarounds.zig (the noops returned undefined counts → NaN).
-        // ini IniTestingAPIs now have real exports in js2native_workarounds.zig.
         "JS2Zig___src_install_dependency_zig__Version_Tag_inferFromJS",
         "JS2Zig___src_install_dependency_zig__fromJS",
-        // hostedGitInfo fromUrl/parseUrl now have real exports in
-        // jsc/js2native_workarounds.zig (the noops returned globalThis).
         "JS2Zig___src_install_jsc_install_binding_zig__bun_install_js_bindings_generate_workaround",
-        // PackageManifest.bindings.generate now has its real export in
-        // js2native_workarounds.zig (the noop left parseManifest undefined).
         "JS2Zig___src_jsc_bindgen_test_zig__getBindgenTestFunctions_workaround",
-        // event_loop getActiveTasks now has its real export in js2native_workarounds.zig.
-        // IPC handle delivery has its real host export in js2native_workarounds.zig.
-        // setSyntheticAllocationLimitForTesting now has its real export in
-        // js2native_workarounds.zig (the noop left the OOM tests unable to
-        // lower the limit, so they never threw the OOM they assert on).
         "JS2Zig___src_runtime_api_bun_subprocess_zig__TestingAPIs_injectStdioReadError",
-        // patch TestingAPIs now have real exports in js2native_workarounds.zig.
-        // pack readTarball now has its real host-function export in
-        // jsc/js2native_workarounds.zig.
-        // upgrade_test_helpers now has its real lazy binding in
-        // jsc/js2native_workarounds.zig.
-        // getBunServerAllClosedPromise now has a real export in js2native_workarounds.zig.
-        // shell TestingAPIs (shellLex/shellParse/disabledOnThisPlatform) now
-        // have real exports in jsc/js2native_workarounds.zig — the noops made
-        // lex.test.ts / parse.test.ts skip (garbage return from the hooks).
-        // FileSink fileSinkLiveCount now has its real export in js2native_workarounds.zig.
-        // InternalSourceMap fromVLQ/toVLQ/find now have real exports in
-        // jsc/js2native_workarounds.zig (the noops returned garbage — byteLength
-        // / generatedLine came back undefined in the roundtrip test).
-        // jsEscapeRegExp{,ForPackageNameMatching} now have real exports in
-        // jsc/js2native_workarounds.zig — the noops returned garbage (globalThis)
-        // from Bun.escapeRegExp / the internal-for-testing bindings.
         "JS2Zig___src_sys_sys_zig__TestingAPIs_sigactionLayout",
         "bindgen_Bindgen_test_dispatchAdd1",
         "bindgen_Bindgen_test_dispatchRequiredAndOptionalArg1",
-        // bindgen_BunObject_dispatch{Braces1,Gc1} now have real exports in
-        // jsc/js2native_workarounds.zig. The noops returned garbage —
-        // `$.braces(...)` yielded globalThis; `Bun.gc()` yielded an
-        // uninitialized heap-size (the out-param was never written).
-        // bindgen_Fmt_jsc_dispatchFmtString1 + js2native_bindgen_fmt_jsc_fmtString
-        // now have real exports in jsc/js2native_workarounds.zig (the noops made
-        // highlightJavaScript throw "fmtBinding is not a function").
-        // bindgen_NodeModuleModule_dispatch_stat1 now has its real export in
-        // jsc/js2native_workarounds.zig — the noop left Module._stat's i32
-        // out-param uninitialized (garbage file/dir kind for the CJS resolver).
         "bindgen_Node_os_dispatchCpus1",
         "bindgen_Node_os_dispatchFreemem1",
         "bindgen_Node_os_dispatchGetPriority1",
@@ -167,7 +127,7 @@ comptime {
         "bindgen_Node_os_dispatchUserInfo1",
         "bindgen_Node_os_dispatchVersion1",
     }) |name| {
-        @export(&noop, .{ .name = name });
+        @export(&unsupportedEncoded, .{ .name = name });
     }
 }
 
