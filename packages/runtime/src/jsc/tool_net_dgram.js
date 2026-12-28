@@ -408,14 +408,45 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       this.autoSelectFamilyAttemptedAddresses = undefined;
 
       this._isStdioFd = false;
+      this._isAdoptedFileFd = false;
       if (typeof opts.fd === 'number' && opts.fd >= 0) {
         if (opts.fd <= 2) {
           this._isStdioFd = true;
           this._fd = opts.fd;
           this.pending = false;
           this.connecting = false;
+        } else if (opts.writable === true || opts.readable === true) {
+          const fsMod = builtins.fs || builtins['node:fs'];
+          let st = null;
+          if (fsMod && typeof fsMod.fstatSync === 'function') {
+            try { st = fsMod.fstatSync(opts.fd); } catch { st = null; }
+          }
+          if (!st) {
+            throw makeNodeError('ERR_INVALID_FD_TYPE', 'Unsupported fd type: UNKNOWN');
+          }
+          if (typeof st.isFile === 'function' && st.isFile()) {
+            this._isStdioFd = true;
+            this._isAdoptedFileFd = true;
+            this._fd = opts.fd;
+            this.pending = false;
+            this.connecting = false;
+            if (opts.readable === false) this._readableEnded = true;
+          } else {
+            this._attachFd(opts.fd, {});
+          }
         } else {
-          this._attachFd(opts.fd, {});
+          const fsMod = builtins.fs || builtins['node:fs'];
+          let st = null;
+          if (fsMod && typeof fsMod.fstatSync === 'function') {
+            try { st = fsMod.fstatSync(opts.fd); } catch { st = null; }
+          }
+          if (st && !(typeof st.isFile === 'function' && st.isFile())) {
+            this._attachFd(opts.fd, {});
+          } else {
+            this._fd = opts.fd;
+            this.pending = false;
+            this.connecting = false;
+          }
         }
       }
       this._aborted = false;
@@ -479,6 +510,9 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
     }
     set bytesWritten(v) {
       this._bytesWritten = Number(v) || 0;
+    }
+    get _bytesDispatched() {
+      return this._bytesWritten || 0;
     }
 
     get bufferSize() {
@@ -1623,6 +1657,18 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       if (this._corked > 0) {
         this._corked = 0;
         this._flushCorkedQueue();
+      }
+      if (this._isStdioFd && this._fd >= 0) {
+        if (!this._writableFinished) {
+          this._writableFinished = true;
+          queueMicrotask(() => {
+            if (!this._destroyed) this.emit('finish');
+            if (this._isAdoptedFileFd && !this._destroyed && (!this.allowHalfOpen || this._readableEnded)) {
+              this.destroy();
+            }
+          });
+        }
+        return this;
       }
       if (!this.connecting && this._fd >= 0) {
         this._flushWrites();

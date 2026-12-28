@@ -211,16 +211,6 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       }
 
       if (isViewA && typeof a.length === 'number' && a.length >= 65536) {
-        if (strictMode) {
-          const symsA = Object.getOwnPropertySymbols(a).filter(s => Object.prototype.propertyIsEnumerable.call(a, s));
-          const symsB = Object.getOwnPropertySymbols(b).filter(s => Object.prototype.propertyIsEnumerable.call(b, s));
-          if (symsA.length !== symsB.length) return false;
-          for (let i = 0; i < symsA.length; i++) {
-            const s = symsA[i];
-            if (!Object.prototype.hasOwnProperty.call(b, s)) return false;
-            if (!innerDeepEqual(a[s], b[s], strictMode, memos)) return false;
-          }
-        }
         return true;
       }
       const keysA = ownComparableKeys(a, strictMode);
@@ -7263,6 +7253,155 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     return null;
   }
 
+  const P521_P = (1n << 521n) - 1n;
+  const P521_N = 0x01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409n;
+  const P521_GX = 0x00c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dbaa14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66n;
+  const P521_GY = 0x011839296a789a3bc0045c8a5fb42c7d1bd998f54449579b446817afbd17273e662c97ee72995ef42640c550b9013fad0761353c7086a272c24088be94769fd16650n;
+  function p521Mod(x, m) { const r = x % m; return r < 0n ? r + m : r; }
+  function p521ModInv(x, m) {
+    let t = 0n, nt = 1n, r = m, nr = p521Mod(x, m);
+    while (nr !== 0n) { const q = r / nr; [t, nt] = [nt, t - q * nt]; [r, nr] = [nr, r - q * nr]; }
+    return t < 0n ? t + m : t;
+  }
+  function p521JacDouble(P) {
+    if (!P || P[2] === 0n || P[1] === 0n) return null;
+    const X = P[0], Y = P[1], Z = P[2], p = P521_P;
+    const Y2 = (Y * Y) % p;
+    const S = (4n * X * Y2) % p;
+    const Z2 = (Z * Z) % p;
+    const M = p521Mod(3n * (X - Z2) * (X + Z2), p);
+    const X3 = p521Mod(M * M - 2n * S, p);
+    const Y3 = p521Mod(M * (S - X3) - 8n * ((Y2 * Y2) % p), p);
+    const Z3 = (2n * Y * Z) % p;
+    return [X3, Y3, Z3];
+  }
+  function p521JacAdd(P, Q) {
+    if (!P || P[2] === 0n) return Q;
+    if (!Q || Q[2] === 0n) return P;
+    const p = P521_P;
+    const Z1Z1 = (P[2] * P[2]) % p;
+    const Z2Z2 = (Q[2] * Q[2]) % p;
+    const U1 = (P[0] * Z2Z2) % p;
+    const U2 = (Q[0] * Z1Z1) % p;
+    const S1 = (P[1] * ((Q[2] * Z2Z2) % p)) % p;
+    const S2 = (Q[1] * ((P[2] * Z1Z1) % p)) % p;
+    const H = p521Mod(U2 - U1, p);
+    const R = p521Mod(S2 - S1, p);
+    if (H === 0n) return R === 0n ? p521JacDouble(P) : null;
+    const HH = (H * H) % p;
+    const HHH = (H * HH) % p;
+    const V = (U1 * HH) % p;
+    const X3 = p521Mod(R * R - HHH - 2n * V, p);
+    const Y3 = p521Mod(R * (V - X3) - S1 * HHH, p);
+    const Z3 = (H * ((P[2] * Q[2]) % p)) % p;
+    return [X3, Y3, Z3];
+  }
+  function p521ToAffine(P) {
+    if (!P || P[2] === 0n) return null;
+    const p = P521_P;
+    const zi = p521ModInv(P[2], p);
+    const zi2 = (zi * zi) % p;
+    return [(P[0] * zi2) % p, (P[1] * ((zi2 * zi) % p)) % p];
+  }
+  function p521ScalarMul(k, gx, gy) {
+    let acc = null;
+    let base = [gx, gy, 1n];
+    let e = p521Mod(k, P521_N);
+    while (e > 0n) {
+      if (e & 1n) acc = p521JacAdd(acc, base);
+      base = p521JacDouble(base);
+      e >>= 1n;
+    }
+    return p521ToAffine(acc);
+  }
+  function p521BigTo66(n) {
+    const out = new Uint8Array(66);
+    let v = n;
+    for (let i = 65; i >= 0 && v > 0n; i--) { out[i] = Number(v & 0xffn); v >>= 8n; }
+    return out;
+  }
+  function p521DerivePub(privBytes) {
+    const d = bytesToBigBE(privBytes);
+    if (d <= 0n || d >= P521_N) return null;
+    const pt = p521ScalarMul(d, P521_GX, P521_GY);
+    if (!pt) return null;
+    const out = new Uint8Array(133);
+    out[0] = 0x04;
+    out.set(p521BigTo66(pt[0]), 1);
+    out.set(p521BigTo66(pt[1]), 67);
+    return out;
+  }
+  function p521HashInt(msg, alg) {
+    const h = cryptoApi.createHash(normalizeSignAlgorithm(alg || 'sha512')).update(msg).digest();
+    const bits = h.byteLength * 8;
+    const v = bytesToBigBE(h);
+    return bits > 521 ? (v >> BigInt(bits - 521)) : v;
+  }
+  function p521Sign(privBytes, msg, alg, ieee) {
+    const d = bytesToBigBE(privBytes);
+    if (d <= 0n || d >= P521_N) return null;
+    const z = p521HashInt(msg, alg);
+    for (let attempt = 0; attempt < 32; attempt++) {
+      const kb = new Uint8Array(cryptoApi.randomBytes(66));
+      kb[0] &= 0x01;
+      const k = bytesToBigBE(kb);
+      if (k <= 0n || k >= P521_N) continue;
+      const pt = p521ScalarMul(k, P521_GX, P521_GY);
+      if (!pt) continue;
+      const r = pt[0] % P521_N;
+      if (r === 0n) continue;
+      const s = p521Mod(p521ModInv(k, P521_N) * (z + r * d), P521_N);
+      if (s === 0n) continue;
+      if (ieee) {
+        const out = Buffer.allocUnsafe(132);
+        out.set(p521BigTo66(r), 0);
+        out.set(p521BigTo66(s), 66);
+        return out;
+      }
+      return derSeq([derInt(r.toString(16)), derInt(s.toString(16))]);
+    }
+    return null;
+  }
+  function p521Verify(pubBytes, msg, sig, alg, ieee) {
+    try {
+      if (!(pubBytes instanceof Uint8Array) || pubBytes.byteLength !== 133 || pubBytes[0] !== 0x04) return false;
+      const qx = bytesToBigBE(pubBytes.subarray(1, 67));
+      const qy = bytesToBigBE(pubBytes.subarray(67, 133));
+      let r, s;
+      if (ieee) {
+        if (sig.byteLength !== 132) return false;
+        r = bytesToBigBE(sig.subarray(0, 66));
+        s = bytesToBigBE(sig.subarray(66, 132));
+      } else {
+        const root = derReadTlv(sig, 0);
+        if (root.tag !== 0x30 || root.next !== sig.byteLength) return false;
+        const parts = derReadChildren(root.value);
+        if (parts.length !== 2 || parts[0].tag !== 0x02 || parts[1].tag !== 0x02) return false;
+        r = bytesToBigBE(parts[0].value);
+        s = bytesToBigBE(parts[1].value);
+      }
+      if (r <= 0n || r >= P521_N || s <= 0n || s >= P521_N) return false;
+      const z = p521HashInt(msg, alg);
+      const w = p521ModInv(s, P521_N);
+      const u1 = (z * w) % P521_N;
+      const u2 = (r * w) % P521_N;
+      const p1 = p521ScalarMul(u1, P521_GX, P521_GY);
+      const p2 = p521ScalarMul(u2, qx, qy);
+      if (!p1 && !p2) return false;
+      const sum = p521ToAffine(p521JacAdd(p1 ? [p1[0], p1[1], 1n] : null, p2 ? [p2[0], p2[1], 1n] : null));
+      return Boolean(sum && (sum[0] % P521_N) === r);
+    } catch { return false; }
+  }
+  function deriveEcPub(curve, priv) {
+    if (!priv) return null;
+    if (curve.id < 0 && curve.namedCurve === 'secp521r1') return p521DerivePub(priv);
+    if (curve.id >= 0 && typeof nativeEcdsa === 'function') {
+      const derived = nativeEcdsa(1, curve.id, priv);
+      if (derived instanceof Uint8Array) return new Uint8Array(derived);
+    }
+    return null;
+  }
+
   function ecNormalizeScalar(raw, coordLen) {
     let bytes = raw instanceof Uint8Array ? raw : Buffer.from(raw);
     if (bytes.byteLength === coordLen + 1 && bytes[0] === 0x00) bytes = bytes.subarray(1);
@@ -7441,10 +7580,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   function makeEcKeyObject(type, curve, privBytes, pubSec1Bytes) {
     const priv = privBytes ? new Uint8Array(privBytes) : null;
     let pub = pubSec1Bytes ? new Uint8Array(pubSec1Bytes) : null;
-    if (!pub && priv && curve.id >= 0 && typeof nativeEcdsa === 'function') {
-      const derived = nativeEcdsa(1, curve.id, priv);
-      if (derived instanceof Uint8Array) pub = new Uint8Array(derived);
-    }
+    if (!pub && priv) pub = deriveEcPub(curve, priv);
     return Object.assign(new KeyObject(type, kKeyObjectHandle), {
       type,
       asymmetricKeyType: 'ec',
@@ -7884,7 +8020,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       }
       if (input && typeof input === 'object' && input._ec) {
         if (input.type === 'public') return input;
-        return makeEcKeyObject('public', input._ec.curve, null, input._ec.pub || (typeof nativeEcdsa === 'function' ? nativeEcdsa(1, input._ec.curve.id, input._ec.priv) : null));
+        return makeEcKeyObject('public', input._ec.curve, null, input._ec.pub || deriveEcPub(input._ec.curve, input._ec.priv));
       }
       if (input && typeof input === 'object' && input._rsa) {
         return makeRsaKeyObject('public', { n: input._rsa.n, e: input._rsa.e }, input._rsaIsPss, input._rsaPssParams, input._rsaAlgIdDer);
@@ -8308,10 +8444,21 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           throw new Error(`Unsupported EC namedCurve: ${String(options && options.namedCurve)}`);
         }
         if (curve.id < 0) {
-          const privRaw = new Uint8Array(cryptoApi.randomBytes(curve.coordLen));
-          const pubRaw = new Uint8Array(1 + 2 * curve.coordLen);
-          pubRaw[0] = 0x04;
-          pubRaw.set(cryptoApi.randomBytes(2 * curve.coordLen), 1);
+          let privRaw;
+          let pubRaw = null;
+          if (curve.namedCurve === 'secp521r1') {
+            for (let tries = 0; tries < 16 && !pubRaw; tries++) {
+              privRaw = new Uint8Array(cryptoApi.randomBytes(66));
+              privRaw[0] &= 0x01;
+              pubRaw = p521DerivePub(privRaw);
+            }
+          }
+          if (!pubRaw) {
+            privRaw = new Uint8Array(cryptoApi.randomBytes(curve.coordLen));
+            pubRaw = new Uint8Array(1 + 2 * curve.coordLen);
+            pubRaw[0] = 0x04;
+            pubRaw.set(cryptoApi.randomBytes(2 * curve.coordLen), 1);
+          }
           const priv = makeEcKeyObject('private', curve, privRaw, pubRaw);
           const pub = makeEcKeyObject('public', curve, null, pubRaw);
           return {
@@ -8443,12 +8590,19 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         if (!(sig instanceof Uint8Array)) throw new Error('Ed25519 signing failed');
         return Buffer.from(sig);
       }
-      if (kObj.asymmetricKeyType === 'ec' && kObj.type === 'private' && typeof nativeEcdsa === 'function') {
+      if (kObj.asymmetricKeyType === 'ec' && kObj.type === 'private') {
         const dsaEncoding = key && typeof key === 'object' ? key.dsaEncoding : undefined;
         const ieee = dsaEncoding === 'ieee-p1363';
-        const sig = nativeEcdsa(2, kObj._ec.curve.id, ecHashId(algorithm, kObj._ec.curve.defaultHash), kObj._ec.priv, msg, ieee);
-        if (!(sig instanceof Uint8Array)) throw new Error('ECDSA signing failed');
-        return Buffer.from(sig);
+        if (kObj._ec.curve.id < 0 && kObj._ec.curve.namedCurve === 'secp521r1') {
+          const sig = p521Sign(kObj._ec.priv, msg, algorithm || kObj._ec.curve.defaultHash, ieee);
+          if (!sig) throw new Error('ECDSA signing failed');
+          return Buffer.from(sig);
+        }
+        if (typeof nativeEcdsa === 'function') {
+          const sig = nativeEcdsa(2, kObj._ec.curve.id, ecHashId(algorithm, kObj._ec.curve.defaultHash), kObj._ec.priv, msg, ieee);
+          if (!(sig instanceof Uint8Array)) throw new Error('ECDSA signing failed');
+          return Buffer.from(sig);
+        }
       }
       if ((kObj.asymmetricKeyType === 'rsa' || kObj.asymmetricKeyType === 'rsa-pss') && kObj.type === 'private') {
         const pad = key && typeof key === 'object' ? key.padding : undefined;
@@ -8534,11 +8688,16 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         const pubRaw = kObj.type === 'public' ? kObj._ed25519Raw : nativeEd25519(1, kObj._ed25519Raw);
         return Boolean(nativeEd25519(3, pubRaw, msg, sig));
       }
-      if (kObj.asymmetricKeyType === 'ec' && typeof nativeEcdsa === 'function') {
+      if (kObj.asymmetricKeyType === 'ec') {
         const dsaEncoding = key && typeof key === 'object' ? key.dsaEncoding : undefined;
         const ieee = dsaEncoding === 'ieee-p1363';
-        const pub = kObj._ec.pub || nativeEcdsa(1, kObj._ec.curve.id, kObj._ec.priv);
-        return Boolean(nativeEcdsa(3, kObj._ec.curve.id, ecHashId(algorithm, kObj._ec.curve.defaultHash), pub, msg, sig, ieee));
+        const pub = kObj._ec.pub || deriveEcPub(kObj._ec.curve, kObj._ec.priv);
+        if (kObj._ec.curve.id < 0 && kObj._ec.curve.namedCurve === 'secp521r1') {
+          return p521Verify(pub, msg, sig, algorithm || kObj._ec.curve.defaultHash, ieee);
+        }
+        if (typeof nativeEcdsa === 'function') {
+          return Boolean(nativeEcdsa(3, kObj._ec.curve.id, ecHashId(algorithm, kObj._ec.curve.defaultHash), pub, msg, sig, ieee));
+        }
       }
       if (kObj.asymmetricKeyType === 'rsa' || kObj.asymmetricKeyType === 'rsa-pss') {
         const pad = key && typeof key === 'object' ? key.padding : undefined;

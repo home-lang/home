@@ -234,6 +234,9 @@ globalThis.__home_tool_inspect_factory = function(deps) {
 
   function mapStackFrameLine(line) {
     const str = StringCtor(line);
+    if (sourceMapByEmittedUrl.size === 0 && !str.includes('?home-emitted')) {
+      return str;
+    }
     const parsed = parseRawStackFrame(str);
     if (!parsed) {
       return str.replace(/\?home-emitted(?=:\d+:\d+|\)|\s|$)/g, '');
@@ -704,6 +707,9 @@ globalThis.__home_tool_inspect_factory = function(deps) {
 
   function formatErrorFrames(stack, indent) {
     if (!stack || typeof stack !== 'string') return '';
+    if (errorFormatterHooks.mapFrame === mapStackFrameLine && sourceMapByEmittedUrl.size === 0 && !stack.includes('?home-emitted')) {
+      return indent ? stack.replace(/\n/g, '\n' + indent) : stack;
+    }
     const lines = stack.split('\n');
     const out = [];
     for (let i = 0; i < lines.length; i++) {
