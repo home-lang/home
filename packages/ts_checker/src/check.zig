@@ -194529,7 +194529,7 @@ pub const Checker = struct {
 
         const target_sig = target_sigs.items[0];
         const source_sig = source_sigs.items[0];
-        if (self.constructSourceSignatureIsGeneric(source_sig)) return true;
+        if (self.constructSourceSignatureIsGeneric(source_sig)) return !self.interner.isDirectTypeParameter(param_t);
 
         const target_params = self.interner.signatureParams(target_sig);
         const source_params = self.interner.signatureParams(source_sig);
@@ -194539,7 +194539,9 @@ pub const Checker = struct {
         const target_ret = self.interner.signatureReturn(target_sig) orelse types.Primitive.void_t;
         const source_ret = self.interner.signatureReturn(source_sig) orelse types.Primitive.void_t;
         try self.forceInferTypeParameters(target_ret, source_ret, subs);
-        return true;
+        // `c: C` reads its signatures from the constraint of `C`. The argument
+        // is still the candidate for `C` itself, which the caller records.
+        return !self.interner.isDirectTypeParameter(param_t);
     }
 
     fn forceInferTypeParameters(
@@ -327827,6 +327829,19 @@ test "checker: function utility types resolve through a generic call" {
     s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
     try s.checker.checkSourceFile(s.root);
     try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: a constructor argument binds its type parameter" {
+    const s = try newSetup(
+        \\class P { constructor(public n: number) {} } class Box<T> { constructor(public v: T) {} }
+        \\function make<C extends new (...a: any[]) => any>(c: C, ...a: ConstructorParameters<C>): InstanceType<C> { return new c(...a); }
+        \\make(P, 1).n.toFixed(); make(Box, 1).v; make(Map).size;
+        \\make(P, "x");
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try expectOnlyDiagnosticOnLine(s, 4);
 }
 
 test "checker: function utility types read callable intersections" {
