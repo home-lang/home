@@ -646,7 +646,19 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       rqCompact(state);
       state.queue.unshift(value);
       state.length += state.objectMode ? 1 : (typeof value === 'string' ? value.length : value.byteLength);
-      if (state.flowing) scheduleRead(this);
+      if (state.flowing) {
+        scheduleRead(this);
+      } else if (isTestMode && (state.needReadable || state.length >= state.highWaterMark) && !state.emittedReadable && this.listenerCount('readable') > 0) {
+        state.needReadable = false;
+        state.emittedReadable = true;
+        const self = this;
+        tick(function() {
+          if (!life(self).destroyed && !state.flowing && (rqLen(state) > 0 || state.eof)) {
+            state.emittedReadable = false;
+            self.emit('readable');
+          }
+        });
+      }
       return state.length < state.highWaterMark;
     };
     Readable.prototype.wrap = function wrap(oldStream) {
@@ -1043,7 +1055,8 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         stream.emit('readable');
         if (isTestMode && state.eof && rqLen(state) === 0 && !state.endEmitted && !life(stream).destroyed && stream.listenerCount('readable') > 0 && state.highWaterMark > 0) {
           state.demand = true;
-          endReadable(stream);
+          if (state.readingMore) scheduleRead(stream);
+          else endReadable(stream);
         }
       }
     });
