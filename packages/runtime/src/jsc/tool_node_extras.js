@@ -4148,6 +4148,23 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     }
     return Buffer.concat(chunks).subarray(0, maskLen);
   }
+  function rsaPrivateModPow(emBuf, rsa) {
+    if (rsa.p && rsa.q && rsa.dp && rsa.dq && rsa.qi) {
+      const m = BigInt('0x' + bytesToHex(emBuf));
+      const p = BigInt('0x' + rsa.p);
+      const q = BigInt('0x' + rsa.q);
+      const mp = (m % p).toString(16);
+      const mq = (m % q).toString(16);
+      const m1 = BigInt('0x' + nativeRsa(1, mp, rsa.dp, rsa.p));
+      const m2 = BigInt('0x' + nativeRsa(1, mq, rsa.dq, rsa.q));
+      const qi = BigInt('0x' + rsa.qi);
+      let diff = (m1 - m2) % p;
+      if (diff < 0n) diff += p;
+      const h = (qi * diff) % p;
+      return (m2 + h * q).toString(16);
+    }
+    return nativeRsa(1, bytesToHex(emBuf), rsa.d, rsa.n);
+  }
   function rsaPkcs1Sign(rsa, data, hashName) {
     const h = normHashName(hashName);
     const prefix = DIGEST_INFO_PREFIX[h];
@@ -4166,7 +4183,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     em.fill(0xff, 2, k - t.length - 1);
     em[k - t.length - 1] = 0x00;
     t.copy(em, k - t.length);
-    const sigHex = nativeRsa(1, bytesToHex(em), rsa.d, rsa.n);
+    const sigHex = rsaPrivateModPow(em, rsa);
     return hexToBytes(sigHex, k);
   }
   function rsaPkcs1Verify(rsa, data, sig, hashName) {
@@ -4217,7 +4234,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     const unusedBits = 8 * emLen - emBits;
     if (unusedBits > 0) maskedDb[0] &= (0xff >> unusedBits);
     const em = Buffer.concat([maskedDb, H, Buffer.from([0xbc])]);
-    const sigHex = nativeRsa(1, bytesToHex(em), rsa.d, rsa.n);
+    const sigHex = rsaPrivateModPow(em, rsa);
     return hexToBytes(sigHex, rsaModByteLen(rsa));
   }
   function rsaPssVerify(rsa, data, sig, hashName, saltLen, mgf1HashName) {
@@ -4285,7 +4302,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     const lHash = cryptoApi.createHash(h).update(label || Buffer.alloc(0)).digest();
     const hLen = lHash.length;
     if (k < 2 * hLen + 2) throw new Error('RSA-OAEP decryption error');
-    const emHex = nativeRsa(1, bytesToHex(cipher), rsa.d, rsa.n);
+    const emHex = rsaPrivateModPow(cipher, rsa);
     const em = hexToBytes(emHex, k);
     if (em[0] !== 0x00) throw new Error('RSA-OAEP decryption error');
     const maskedSeed = em.subarray(1, 1 + hLen);
@@ -7759,7 +7776,33 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   }
 
   if (typeof nativeEd25519 === 'function') {
+    const pubKeyPemCache = new Map();
+    const cloneKeyObj = (k) => Object.assign(Object.create(Object.getPrototypeOf(k)), k);
     cryptoApi.createPublicKey = function createPublicKey(input) {
+      let pemCacheKey = null;
+      if (typeof input === 'string' && input.length > 0 && input.length <= 16384 && input.includes('-----BEGIN ')) {
+        pemCacheKey = input;
+      } else if (Buffer.isBuffer(input) && input.byteLength > 20 && input.byteLength <= 16384 && input[0] === 0x2d) {
+        pemCacheKey = input.toString('utf8');
+      } else if (input && typeof input === 'object' && !(input instanceof KeyObject) && !ArrayBuffer.isView(input) && !(input instanceof ArrayBuffer) && input.passphrase === undefined && input.format === undefined && input.type === undefined && input.encoding === undefined) {
+        if (typeof input.key === 'string' && input.key.length > 0 && input.key.length <= 16384 && input.key.includes('-----BEGIN ')) {
+          pemCacheKey = input.key;
+        } else if (Buffer.isBuffer(input.key) && input.key.byteLength > 20 && input.key.byteLength <= 16384 && input.key[0] === 0x2d) {
+          pemCacheKey = input.key.toString('utf8');
+        }
+      }
+      if (pemCacheKey !== null) {
+        const hit = pubKeyPemCache.get(pemCacheKey);
+        if (hit) return cloneKeyObj(hit);
+      }
+      const cacheRet = (res) => {
+        if (pemCacheKey !== null && res) {
+          if (pubKeyPemCache.size >= 64) pubKeyPemCache.clear();
+          pubKeyPemCache.set(pemCacheKey, res);
+          return cloneKeyObj(res);
+        }
+        return res;
+      };
       if (input instanceof KeyObject && input.type !== 'private') {
         argError('ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE', `Invalid key object type ${input.type}, expected private.`);
       }
@@ -7917,58 +7960,58 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         }
       }
       if (bytes.byteLength === ED25519_SPKI_PREFIX.length + 32 && bytesPrefixMatch(bytes, ED25519_SPKI_PREFIX)) {
-        return makeEd25519KeyObject('public', bytes.subarray(ED25519_SPKI_PREFIX.length));
+        return cacheRet(makeEd25519KeyObject('public', bytes.subarray(ED25519_SPKI_PREFIX.length)));
       }
       if (bytes.byteLength === ED25519_PKCS8_PREFIX.length + 32 && bytesPrefixMatch(bytes, ED25519_PKCS8_PREFIX)) {
         const pub = nativeEd25519(1, bytes.subarray(ED25519_PKCS8_PREFIX.length));
         if (!(pub instanceof Uint8Array)) throw new Error('Failed to derive Ed25519 public key');
-        return makeEd25519KeyObject('public', pub);
+        return cacheRet(makeEd25519KeyObject('public', pub));
       }
       if (typeof nativeX25519 === 'function') {
         if (bytes.byteLength === X25519_SPKI_PREFIX.length + 32 && bytesPrefixMatch(bytes, X25519_SPKI_PREFIX)) {
-          return makeX25519KeyObject('public', bytes.subarray(X25519_SPKI_PREFIX.length));
+          return cacheRet(makeX25519KeyObject('public', bytes.subarray(X25519_SPKI_PREFIX.length)));
         }
         if (bytes.byteLength === X25519_PKCS8_PREFIX.length + 32 && bytesPrefixMatch(bytes, X25519_PKCS8_PREFIX)) {
           const pub = nativeX25519(1, bytes.subarray(X25519_PKCS8_PREFIX.length));
           if (!(pub instanceof Uint8Array)) throw new Error('Failed to derive X25519 public key');
-          return makeX25519KeyObject('public', pub);
+          return cacheRet(makeX25519KeyObject('public', pub));
         }
       }
       if (bytes.byteLength === X448_SPKI_PREFIX.length + 56 && bytesPrefixMatch(bytes, X448_SPKI_PREFIX)) {
-        return makeX448KeyObject('public', bytes.subarray(X448_SPKI_PREFIX.length));
+        return cacheRet(makeX448KeyObject('public', bytes.subarray(X448_SPKI_PREFIX.length)));
       }
       if (bytes.byteLength === X448_PKCS8_PREFIX.length + 56 && bytesPrefixMatch(bytes, X448_PKCS8_PREFIX)) {
-        return makeX448KeyObject('public', x448PublicFromPriv(bytes.subarray(X448_PKCS8_PREFIX.length)));
+        return cacheRet(makeX448KeyObject('public', x448PublicFromPriv(bytes.subarray(X448_PKCS8_PREFIX.length))));
       }
       if (bytes.byteLength === ED448_SPKI_PREFIX.length + 57 && bytesPrefixMatch(bytes, ED448_SPKI_PREFIX)) {
-        return makeEd448KeyObject('public', bytes.subarray(ED448_SPKI_PREFIX.length));
+        return cacheRet(makeEd448KeyObject('public', bytes.subarray(ED448_SPKI_PREFIX.length)));
       }
       if (bytes.byteLength === ED448_PKCS8_PREFIX.length + 57 && bytesPrefixMatch(bytes, ED448_PKCS8_PREFIX)) {
-        return makeEd448KeyObject('public', ed448PublicFromSeed(bytes.subarray(ED448_PKCS8_PREFIX.length)));
+        return cacheRet(makeEd448KeyObject('public', ed448PublicFromSeed(bytes.subarray(ED448_PKCS8_PREFIX.length))));
       }
       const parsedDsaPub = parseDsaDer(bytes);
       if (parsedDsaPub) {
         const dsa = parsedDsaPub.dsa;
-        return makeDsaKeyObject('public', { p: dsa.p, q: dsa.q, g: dsa.g, y: dsa.y });
+        return cacheRet(makeDsaKeyObject('public', { p: dsa.p, q: dsa.q, g: dsa.g, y: dsa.y }));
       }
       const parsedDhPub = parseDhDer(bytes);
       if (parsedDhPub) {
         const dh = parsedDhPub.dh;
-        return makeDhKeyObject('public', { p: dh.p, g: dh.g, l: dh.l, y: dh.y });
+        return cacheRet(makeDhKeyObject('public', { p: dh.p, g: dh.g, l: dh.l, y: dh.y }));
       }
       const parsedEc = parseEcDer(bytes);
       if (parsedEc) {
-        return makeEcKeyObject('public', parsedEc.curve, null, parsedEc.pub);
+        return cacheRet(makeEcKeyObject('public', parsedEc.curve, null, parsedEc.pub));
       }
       let parsedRsa = null;
       try { parsedRsa = parseRsaDer(bytes); } catch {}
       if (parsedRsa) {
-        return makeRsaKeyObject('public', { n: parsedRsa.rsa.n, e: parsedRsa.rsa.e }, parsedRsa.isPss, parsedRsa.pssParams, parsedRsa.algIdDer);
+        return cacheRet(makeRsaKeyObject('public', { n: parsedRsa.rsa.n, e: parsedRsa.rsa.e }, parsedRsa.isPss, parsedRsa.pssParams, parsedRsa.algIdDer));
       }
       if (typeof cryptoApi.X509Certificate === 'function') {
         try {
           const x509 = new cryptoApi.X509Certificate(keyData);
-          if (x509 && x509.publicKey) return x509.publicKey;
+          if (x509 && x509.publicKey) return cacheRet(x509.publicKey);
         } catch {}
       }
       throw new Error('Unsupported public key format');
@@ -8519,7 +8562,10 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           throw err;
         }
         const msg = chunks.length === 1 ? chunks[0] : (chunks.length === 0 ? Buffer.alloc(0) : Buffer.concat(chunks));
-        const sig = cryptoApi.sign(alg, msg, privateKey);
+        const signArg = (privateKey && typeof privateKey === 'object' && !(privateKey instanceof KeyObject) && !ArrayBuffer.isView(privateKey) && !(privateKey instanceof ArrayBuffer))
+          ? Object.assign({}, privateKey, { key: kCheck })
+          : kCheck;
+        const sig = cryptoApi.sign(alg, msg, signArg);
         return (outputEncoding && outputEncoding !== 'buffer') ? sig.toString(outputEncoding) : sig;
       };
       return signStream;
@@ -8588,7 +8634,10 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         const sigBuf = typeof signature === 'string'
           ? Buffer.from(signature, (signatureEncoding && signatureEncoding !== 'buffer') ? signatureEncoding : 'utf8')
           : (signature instanceof ArrayBuffer ? Buffer.from(signature) : Buffer.from(toCryptoInputBytes(signature, 'signature')));
-        return cryptoApi.verify(alg, msg, publicKey, sigBuf);
+        const verArg = (publicKey && typeof publicKey === 'object' && !(publicKey instanceof KeyObject) && !ArrayBuffer.isView(publicKey) && !(publicKey instanceof ArrayBuffer))
+          ? Object.assign({}, publicKey, { key: kCheck })
+          : kCheck;
+        return cryptoApi.verify(alg, msg, verArg, sigBuf);
       };
       return verifyStream;
     };
@@ -12544,7 +12593,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   }
   if (typeof cryptoApi.getCurves !== 'function') {
     cryptoApi.getCurves = function getCurves() {
-      return ['prime256v1', 'secp256k1', 'secp384r1', 'secp521r1'];
+      return ['prime256v1', 'secp224r1', 'secp256k1', 'secp384r1', 'secp521r1', 'brainpoolP256r1', 'brainpoolP384r1', 'brainpoolP512r1'];
     };
   }
 
