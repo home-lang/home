@@ -32556,9 +32556,8 @@ pub const Checker = struct {
     fn objectRestStructuralSourceType(self: *Checker, source_t: TypeId) CheckError!?TypeId {
         if (source_t >= self.interner.pool.typeCount()) return null;
         const flags = self.interner.pool.flagsOf(source_t);
-        if (flags.is_type_parameter) {
-            const constraint = self.typeParameterConstraint(source_t) orelse return null;
-            if (constraint == source_t) return null;
+        if (self.interner.isDirectTypeParameter(source_t)) {
+            const constraint = self.resolveBaseConstraint(source_t) orelse return null;
             return try self.objectRestStructuralSourceType(constraint);
         }
         if (flags.is_intersection) {
@@ -36977,9 +36976,8 @@ pub const Checker = struct {
             const resolved = try self.resolveGenericType(parameter_t);
             if (resolved != parameter_t) return self.contextualOverloadParameterAcceptsProperty(resolved, name);
         }
-        if (flags.is_type_parameter) {
-            const constraint = self.typeParameterConstraint(parameter_t) orelse return true;
-            if (constraint == parameter_t) return true;
+        if (self.interner.isDirectTypeParameter(parameter_t)) {
+            const constraint = self.resolveBaseConstraint(parameter_t) orelse return true;
             return self.contextualOverloadParameterAcceptsProperty(constraint, name);
         }
         if (flags.is_union or flags.is_intersection) {
@@ -37079,9 +37077,9 @@ pub const Checker = struct {
                 if (self.firstConstructSignatureType(member)) |signature| return signature;
             }
         }
-        if (flags.is_type_parameter) {
-            if (self.typeParameterConstraint(t)) |constraint| {
-                if (constraint != t) return self.firstConstructSignatureType(constraint);
+        if (self.interner.isDirectTypeParameter(t)) {
+            if (self.resolveBaseConstraint(t)) |constraint| {
+                return self.firstConstructSignatureType(constraint);
             }
         }
         return null;
@@ -38078,8 +38076,8 @@ pub const Checker = struct {
 
     fn contextualRestTupleElementType(self: *Checker, rest_t: TypeId, index: usize) ?TypeId {
         if (rest_t >= self.interner.pool.typeCount()) return null;
-        if (self.interner.pool.flagsOf(rest_t).is_type_parameter) {
-            const constraint = self.typeParameterConstraint(rest_t) orelse return null;
+        if (self.interner.isDirectTypeParameter(rest_t)) {
+            const constraint = self.resolveBaseConstraint(rest_t) orelse return null;
             if (!self.restParamTypeIsValidArrayLike(constraint)) return null;
             return self.contextualRestTupleElementType(constraint, index);
         }
@@ -38505,8 +38503,8 @@ pub const Checker = struct {
         if (t >= self.interner.pool.typeCount()) return false;
         const flags = self.interner.pool.flagsOf(t);
         if (self.interner.isDirectTypeParameter(t)) {
-            const constraint = self.typeParameterConstraint(t) orelse return false;
-            return constraint != t and self.arrayCallbackReceiverIsArrayLike(constraint);
+            const constraint = self.resolveBaseConstraint(t) orelse return false;
+            return self.arrayCallbackReceiverIsArrayLike(constraint);
         }
         if (flags.is_union) {
             const members = self.interner.unionMembers(t);
@@ -38825,8 +38823,8 @@ pub const Checker = struct {
         if (flags.is_conditional or flags.is_mapped or flags.is_indexed_access or
             flags.is_keyof or flags.is_infer or flags.is_template_literal or
             flags.is_string_mapping or flags.is_instantiation or flags.is_typeof) return true;
-        if (flags.is_type_parameter) {
-            const constraint = self.typeParameterConstraint(t) orelse return true;
+        if (self.interner.isDirectTypeParameter(t)) {
+            const constraint = self.resolveBaseConstraint(t) orelse return true;
             return self.restParamTypeIsValidArrayLike(constraint);
         }
         if (flags.is_union) {
@@ -41371,8 +41369,7 @@ pub const Checker = struct {
         if (t >= self.interner.pool.typeCount()) return false;
         const flags = self.interner.pool.flagsOf(t);
         if (self.interner.isDirectTypeParameter(t)) {
-            const constraint = self.typeParameterConstraint(t) orelse return false;
-            if (constraint == t) return false;
+            const constraint = self.resolveBaseConstraint(t) orelse return false;
             return self.isIterableLikeType(constraint);
         }
         if (self.iterableLookupConstraint(t)) |constraint| return self.isIterableLikeType(constraint);
@@ -41417,8 +41414,7 @@ pub const Checker = struct {
         if (t >= self.interner.pool.typeCount()) return false;
         const flags = self.interner.pool.flagsOf(t);
         if (self.interner.isDirectTypeParameter(t)) {
-            const constraint = self.typeParameterConstraint(t) orelse return false;
-            if (constraint == t) return false;
+            const constraint = self.resolveBaseConstraint(t) orelse return false;
             return self.isAsyncIterableLikeType(constraint);
         }
         if (flags.is_union) {
@@ -41453,8 +41449,7 @@ pub const Checker = struct {
         if (t >= self.interner.pool.typeCount()) return false;
         const flags = self.interner.pool.flagsOf(t);
         if (self.interner.isDirectTypeParameter(t)) {
-            const constraint = self.typeParameterConstraint(t) orelse return false;
-            if (constraint == t) return false;
+            const constraint = self.resolveBaseConstraint(t) orelse return false;
             return self.isForAwaitIterableLikeType(constraint);
         }
         if (flags.is_union) {
@@ -41532,8 +41527,7 @@ pub const Checker = struct {
         const flags = self.interner.pool.flagsOf(t);
         if (flags.is_string and !flags.is_union and !flags.is_intersection and !flags.is_object_type) return types.Primitive.string_t;
         if (self.interner.isDirectTypeParameter(t)) {
-            const constraint = self.typeParameterConstraint(t) orelse return types.Primitive.any;
-            if (constraint == t) return types.Primitive.any;
+            const constraint = self.resolveBaseConstraint(t) orelse return types.Primitive.any;
             return try self.iterableElementType(constraint);
         }
         if (try self.concreteLookupReceiver(t)) |receiver| return self.iterableElementType(receiver);
@@ -57961,8 +57955,7 @@ pub const Checker = struct {
             return false;
         }
         if (f.is_type_parameter) {
-            const constraint = self.typeParameterConstraint(t) orelse return false;
-            if (constraint == t) return false;
+            const constraint = self.resolveBaseConstraint(t) orelse return false;
             return try self.indexSignatureParameterTypeIsValid(constraint);
         }
         return f.is_template_literal or self.typeMaybeStringLike(t) or self.typeMaybeNumberIndexLike(t) or f.is_symbol;
@@ -86130,8 +86123,7 @@ pub const Checker = struct {
             return false;
         }
         if (flags.is_type_parameter) {
-            const constraint = self.typeParameterConstraint(arg_t) orelse return false;
-            if (constraint == arg_t) return false;
+            const constraint = self.resolveBaseConstraint(arg_t) orelse return false;
             return self.stringMappingArgSatisfiesStringConstraint(constraint);
         }
         return false;
@@ -97112,8 +97104,7 @@ pub const Checker = struct {
             return broad;
         }
         if (flags.is_type_parameter) {
-            const constraint = self.typeParameterConstraint(t) orelse return false;
-            if (constraint == t) return false;
+            const constraint = self.resolveBaseConstraint(t) orelse return false;
             return self.typeContainsBroadKey(constraint, broad_key);
         }
         return false;
@@ -108277,12 +108268,18 @@ pub const Checker = struct {
                 }
             }
         }
-        if (source_flags.is_type_parameter) {
-            if (self.typeParameterConstraint(source_t)) |constraint| {
-                if (constraint != source_t) {
-                    if (constraint == target_t) return true;
-                    if (try self.typeArgumentAssignableTo(constraint, target_t)) return true;
-                }
+        if (self.interner.isDirectTypeParameter(source_t)) {
+            var cur = self.typeParameterConstraint(source_t);
+            var steps: usize = 0;
+            while (cur) |c| : (steps += 1) {
+                if (c == target_t) return true;
+                if (c == source_t or steps >= 64) break;
+                if (!self.interner.isDirectTypeParameter(c)) break;
+                cur = self.typeParameterConstraint(c);
+            }
+            if (self.resolveBaseConstraint(source_t)) |constraint| {
+                if (constraint == target_t) return true;
+                if (try self.typeArgumentAssignableTo(constraint, target_t)) return true;
             }
         }
         if (target_flags.is_type_parameter) return false;
@@ -117623,9 +117620,8 @@ pub const Checker = struct {
                 return info.enum_name == target_enum;
             }
             const flags = self.interner.pool.flagsOf(source_t);
-            if (flags.is_type_parameter) {
-                const constraint = self.typeParameterConstraint(source_t) orelse return false;
-                if (constraint == source_t) return false;
+            if (self.interner.isDirectTypeParameter(source_t)) {
+                const constraint = self.resolveBaseConstraint(source_t) orelse return false;
                 return try self.sourceAssignableToEnumTarget(value_node, constraint, target_enum);
             }
             if (flags.is_union) {
@@ -119580,8 +119576,7 @@ pub const Checker = struct {
         if (self.ownInterfaceMemberOwner(obj_t, name)) |own| return self.objectMemberAccessIsOptional(own, name);
         const flags = self.interner.pool.flagsOf(obj_t);
         if (self.interner.isDirectTypeParameter(obj_t)) {
-            const constraint = self.typeParameterConstraint(obj_t) orelse return false;
-            if (constraint == obj_t) return false;
+            const constraint = self.resolveBaseConstraint(obj_t) orelse return false;
             return self.objectMemberAccessIsOptional(constraint, name);
         }
         if (flags.is_union) {
@@ -119624,8 +119619,7 @@ pub const Checker = struct {
         if (self.ownInterfaceMemberOwner(obj_t, name)) |own| return self.objectMemberAccessHasRequired(own, name);
         const flags = self.interner.pool.flagsOf(obj_t);
         if (self.interner.isDirectTypeParameter(obj_t)) {
-            const constraint = self.typeParameterConstraint(obj_t) orelse return false;
-            if (constraint == obj_t) return false;
+            const constraint = self.resolveBaseConstraint(obj_t) orelse return false;
             return self.objectMemberAccessHasRequired(constraint, name);
         }
         if (flags.is_union) {
@@ -123026,8 +123020,8 @@ pub const Checker = struct {
         // individually below because a negative predicate cannot refine them.
         if (!current_flags.is_union and self.typeIsAny(current)) return current;
         if (self.isBareTypeParameter(current)) {
-            const constraint = self.typeParameterConstraint(current) orelse return current;
-            if (constraint != current) return try self.subtractTypeByPredicate(constraint, relation_target);
+            const constraint = self.resolveBaseConstraint(current) orelse return current;
+            return try self.subtractTypeByPredicate(constraint, relation_target);
         }
         if (current_flags.is_union) {
             const target_is_unit = relation_target == types.Primitive.null_t or
@@ -123252,9 +123246,8 @@ pub const Checker = struct {
         if (t >= self.interner.pool.typeCount()) return null;
         const flags = self.interner.pool.flagsOf(t);
         if (flags.is_string and !flags.is_object_type) return null;
-        if (flags.is_type_parameter) {
-            const constraint = self.typeParameterConstraint(t) orelse return null;
-            if (constraint == t) return null;
+        if (self.interner.isDirectTypeParameter(t)) {
+            const constraint = self.resolveBaseConstraint(t) orelse return null;
             return self.es5ForOfDownlevelRequiredType(constraint);
         }
         if (flags.is_union) {
@@ -123304,8 +123297,7 @@ pub const Checker = struct {
     fn arrayElementType(self: *Checker, obj_t: TypeId) CheckError!TypeId {
         const flags = self.interner.pool.flagsOf(obj_t);
         if (self.interner.isDirectTypeParameter(obj_t)) {
-            const constraint = self.typeParameterConstraint(obj_t) orelse return types.Primitive.none;
-            if (constraint == obj_t) return types.Primitive.none;
+            const constraint = self.resolveBaseConstraint(obj_t) orelse return types.Primitive.none;
             return self.arrayElementType(constraint);
         }
         if (flags.is_union) {
@@ -139141,9 +139133,9 @@ pub const Checker = struct {
     ) CheckError!void {
         if (spread_t >= self.interner.pool.typeCount()) return;
         const flags = self.interner.pool.flagsOf(spread_t);
-        if (flags.is_type_parameter) {
-            const constraint = self.typeParameterConstraint(spread_t) orelse return;
-            if (constraint != spread_t) try self.appendJsxSpreadMembers(members, constraint);
+        if (self.interner.isDirectTypeParameter(spread_t)) {
+            const constraint = self.resolveBaseConstraint(spread_t) orelse return;
+            try self.appendJsxSpreadMembers(members, constraint);
             return;
         }
         if (flags.is_intersection) {
@@ -139242,8 +139234,7 @@ pub const Checker = struct {
             return false;
         }
         if (flags.is_type_parameter) {
-            const constraint = self.typeParameterConstraint(t) orelse return true;
-            if (constraint == t) return false;
+            const constraint = self.resolveBaseConstraint(t) orelse return true;
             return try self.jsxSpreadTypeIsValid(constraint);
         }
         return flags.is_object_type or flags.is_object or flags.is_signature;
@@ -139266,8 +139257,7 @@ pub const Checker = struct {
             return false;
         }
         if (flags.is_type_parameter) {
-            const constraint = self.typeParameterConstraint(t) orelse return true;
-            if (constraint == t) return false;
+            const constraint = self.resolveBaseConstraint(t) orelse return true;
             return try self.jsxSpreadChildTypeIsValid(constraint);
         }
         return try self.arrayElementType(t) != types.Primitive.none;
@@ -139433,8 +139423,7 @@ pub const Checker = struct {
             return false;
         }
         if (flags.is_type_parameter) {
-            const constraint = self.typeParameterConstraint(t) orelse return true;
-            if (constraint == t) return true;
+            const constraint = self.resolveBaseConstraint(t) orelse return true;
             return try self.objectSpreadSourceIsValid(constraint);
         }
         if (flags.is_conditional) {
@@ -140865,8 +140854,7 @@ pub const Checker = struct {
             return false;
         }
         if (flags.is_type_parameter) {
-            const constraint = self.typeParameterConstraint(target) orelse return false;
-            if (constraint == target) return false;
+            const constraint = self.resolveBaseConstraint(target) orelse return false;
             return try self.jsxTargetHasPropertyInAnyConstituent(constraint, name);
         }
         if (!flags.is_object_type) return false;
@@ -140889,8 +140877,7 @@ pub const Checker = struct {
             return true;
         }
         if (flags.is_type_parameter) {
-            const constraint = self.typeParameterConstraint(target) orelse return true;
-            if (constraint == target) return true;
+            const constraint = self.resolveBaseConstraint(target) orelse return true;
             return try self.jsxRequiredPropsAssignable(constraint, attrs_t);
         }
         if (!flags.is_object_type) return false;
@@ -141062,9 +141049,8 @@ pub const Checker = struct {
     fn jsxPropsTargetHasNonChildrenMember(self: *Checker, t: TypeId) bool {
         if (t >= self.interner.pool.typeCount()) return false;
         const flags = self.interner.pool.flagsOf(t);
-        if (flags.is_type_parameter) {
-            const constraint = self.typeParameterConstraint(t) orelse return false;
-            if (constraint == t) return false;
+        if (self.interner.isDirectTypeParameter(t)) {
+            const constraint = self.resolveBaseConstraint(t) orelse return false;
             return self.jsxPropsTargetHasNonChildrenMember(constraint);
         }
         if (flags.is_union) {
@@ -141090,9 +141076,8 @@ pub const Checker = struct {
     fn jsxPropsTargetHasNamedMembers(self: *Checker, t: TypeId) bool {
         if (t >= self.interner.pool.typeCount()) return false;
         const flags = self.interner.pool.flagsOf(t);
-        if (flags.is_type_parameter) {
-            const constraint = self.typeParameterConstraint(t) orelse return false;
-            if (constraint == t) return false;
+        if (self.interner.isDirectTypeParameter(t)) {
+            const constraint = self.resolveBaseConstraint(t) orelse return false;
             return self.jsxPropsTargetHasNamedMembers(constraint);
         }
         if (flags.is_union) {
@@ -141125,9 +141110,8 @@ pub const Checker = struct {
     fn jsxPropsHasNamedMember(self: *Checker, t: TypeId, name: hir_mod.StringId) CheckError!bool {
         if (t >= self.interner.pool.typeCount()) return false;
         const flags = self.interner.pool.flagsOf(t);
-        if (flags.is_type_parameter) {
-            const constraint = self.typeParameterConstraint(t) orelse return false;
-            if (constraint == t) return false;
+        if (self.interner.isDirectTypeParameter(t)) {
+            const constraint = self.resolveBaseConstraint(t) orelse return false;
             return try self.jsxPropsHasNamedMember(constraint, name);
         }
         if (flags.is_union) {
@@ -146025,9 +146009,9 @@ pub const Checker = struct {
     ) !void {
         if (parent_t >= self.interner.pool.typeCount()) return;
         const flags = self.interner.pool.flagsOf(parent_t);
-        if (flags.is_type_parameter) {
-            if (self.typeParameterConstraint(parent_t)) |constraint| {
-                if (constraint != parent_t) try self.copyMemberPredicatesFromReceiver(receiver_t, constraint);
+        if (self.interner.isDirectTypeParameter(parent_t)) {
+            if (self.resolveBaseConstraint(parent_t)) |constraint| {
+                try self.copyMemberPredicatesFromReceiver(receiver_t, constraint);
             }
             return;
         }
@@ -146056,9 +146040,9 @@ pub const Checker = struct {
         }
         if (receiver_t >= self.interner.pool.typeCount()) return null;
         const flags = self.interner.pool.flagsOf(receiver_t);
-        if (flags.is_type_parameter) {
-            if (self.typeParameterConstraint(receiver_t)) |constraint| {
-                if (constraint != receiver_t) return self.lookupMemberPredicate(constraint, member_name);
+        if (self.interner.isDirectTypeParameter(receiver_t)) {
+            if (self.resolveBaseConstraint(receiver_t)) |constraint| {
+                return self.lookupMemberPredicate(constraint, member_name);
             }
         }
         if (flags.is_intersection) {
@@ -150093,8 +150077,7 @@ pub const Checker = struct {
             );
         }
         if (flags.is_type_parameter) {
-            const constraint = self.typeParameterConstraint(t) orelse return t;
-            if (constraint == t) return t;
+            const constraint = self.resolveBaseConstraint(t) orelse return t;
             return try self.filteredInstantiationExpressionType(node, constraint, type_arg_nodes);
         }
         if (!flags.is_object_type) return t;
@@ -154648,9 +154631,9 @@ pub const Checker = struct {
     ) ?NodeId {
         if (receiver_t >= self.interner.pool.typeCount()) return null;
         const flags = self.interner.pool.flagsOf(receiver_t);
-        if (flags.is_type_parameter) {
-            if (self.typeParameterConstraint(receiver_t)) |constraint| {
-                if (constraint != receiver_t) return self.unannotatedAssertionMemberName(constraint, member_name);
+        if (self.interner.isDirectTypeParameter(receiver_t)) {
+            if (self.resolveBaseConstraint(receiver_t)) |constraint| {
+                return self.unannotatedAssertionMemberName(constraint, member_name);
             }
             return null;
         }
@@ -157504,8 +157487,7 @@ pub const Checker = struct {
     ) CheckError!?TypeId {
         const flags = self.interner.pool.flagsOf(static_t);
         if (self.isBareTypeParameter(static_t)) {
-            const constraint = self.typeParameterConstraint(static_t) orelse return null;
-            if (constraint == static_t) return null;
+            const constraint = self.resolveBaseConstraint(static_t) orelse return null;
             return try self.discriminatedNarrowResult(constraint, prop_name, lit_t, positive);
         }
         // A property comparison only discriminates a single object when the
@@ -157596,9 +157578,8 @@ pub const Checker = struct {
     ) CheckError!?TypeId {
         if (union_t >= self.interner.pool.typeCount()) return null;
         const flags = self.interner.pool.flagsOf(union_t);
-        if (flags.is_type_parameter) {
-            const constraint = self.typeParameterConstraint(union_t) orelse return null;
-            if (constraint == union_t) return null;
+        if (self.interner.isDirectTypeParameter(union_t)) {
+            const constraint = self.resolveBaseConstraint(union_t) orelse return null;
             return try self.narrowUnionByPropertyTruthiness(constraint, prop_name, when_true);
         }
         if (flags.is_intersection and !flags.is_union) {
@@ -161211,16 +161192,23 @@ pub const Checker = struct {
 
         const declared_flags = self.interner.pool.flagsOf(declared_t);
         if (self.isBareTypeParameter(declared_t)) {
-            const constraint = self.typeParameterConstraint(declared_t) orelse return false;
-            if (constraint == declared_t) return false;
+            var cur = self.typeParameterConstraint(declared_t);
+            var steps: usize = 0;
+            while (cur) |c| : (steps += 1) {
+                if (c == flow_t or self.sameTypeParameterName(c, flow_t)) return true;
+                if (c == declared_t or steps >= 64) break;
+                if (!self.interner.isDirectTypeParameter(c)) break;
+                cur = self.typeParameterConstraint(c);
+            }
+            const constraint = self.resolveBaseConstraint(declared_t) orelse return false;
             return self.flowTypeFitsDeclaredType(flow_t, constraint);
         }
         if (!declared_flags.is_union) return false;
         for (self.interner.unionMembers(declared_t)) |member| {
             if (member == flow_t or self.sameTypeParameterName(member, flow_t)) return true;
             if (self.isBareTypeParameter(member)) {
-                const constraint = self.typeParameterConstraint(member) orelse continue;
-                if (constraint != member and self.flowTypeFitsDeclaredType(flow_t, constraint)) return true;
+                const constraint = self.resolveBaseConstraint(member) orelse continue;
+                if (self.flowTypeFitsDeclaredType(flow_t, constraint)) return true;
             }
         }
         return false;
@@ -170650,8 +170638,7 @@ pub const Checker = struct {
             }
         }
         if (f.is_type_parameter) {
-            const constraint = self.typeParameterConstraint(t) orelse return false;
-            if (constraint == t) return false;
+            const constraint = self.resolveBaseConstraint(t) orelse return false;
             return try self.computedPropertyKeyTypeIsValid(constraint);
         }
         return false;
@@ -170693,9 +170680,13 @@ pub const Checker = struct {
     }
 
     fn indexTypeExcludesSymbol(self: *Checker, t: TypeId) bool {
-        if (t >= self.interner.pool.typeCount()) return false;
+        return self.indexTypeExcludesSymbolDepth(t, 0);
+    }
+
+    fn indexTypeExcludesSymbolDepth(self: *Checker, t: TypeId, depth: u8) bool {
+        if (depth >= 32 or t >= self.interner.pool.typeCount()) return false;
         const flags = self.interner.pool.flagsOf(t);
-        if (flags.is_type_parameter) {
+        if (flags.is_type_parameter and !flags.is_union and !flags.is_intersection) {
             const resolved = self.resolvedTypeParameterPlaceholder(t);
             if (self.type_parameter_decl_nodes.get(resolved)) |decl_node| {
                 if (self.nodeBelongsToCurrentHir(decl_node) and self.hir.kindOf(decl_node) == .type_parameter) {
@@ -170705,7 +170696,7 @@ pub const Checker = struct {
             }
             const constraint = self.typeParameterConstraint(t) orelse return false;
             if (constraint == t) return false;
-            return self.indexTypeExcludesSymbol(constraint);
+            return self.indexTypeExcludesSymbolDepth(constraint, depth + 1);
         }
         if (self.alias_display_names.get(t)) |display| {
             const compact = std.mem.trim(u8, display, " \t\r\n");
@@ -170763,6 +170754,96 @@ pub const Checker = struct {
         const tp = self.interner.pool.type_parameter_payloads.items[payload_idx];
         if (tp.constraint == types.Primitive.none or tp.constraint == types.Primitive.unknown) return null;
         return self.resolvedTypeParameterPlaceholder(tp.constraint);
+    }
+
+    /// Resolve a type parameter to its concrete base constraint safely,
+    /// returning `null` if the constraint chain is cyclic (both direct cycles
+    /// like `<T extends U, U extends T>` and indirect cycles through unions or
+    /// intersections like `<T extends U | number, U extends T | string>`) or
+    /// terminates in an unconstrained type parameter.
+    fn resolveBaseConstraint(self: *Checker, t: TypeId) ?TypeId {
+        const start = self.resolvedTypeParameterPlaceholder(t);
+        if (!self.interner.isDirectTypeParameter(start)) return null;
+        var cur = self.typeParameterConstraint(start) orelse return null;
+        var slow = start;
+        var fast = cur;
+        var steps: usize = 0;
+        const max_steps: usize = 64;
+        while (steps < max_steps) : (steps += 1) {
+            if (cur == start) return null;
+            if (!self.interner.isDirectTypeParameter(cur)) {
+                if (cur < self.interner.pool.typeCount()) {
+                    const cf = self.interner.pool.flagsOf(cur);
+                    if ((cf.is_type_parameter or cf.is_intersection) and
+                        self.constraintReachesTypeParam(cur, start))
+                    {
+                        return null;
+                    }
+                }
+                return cur;
+            }
+            const next = self.typeParameterConstraint(cur) orelse return null;
+            if (next == cur) return null;
+            cur = next;
+            slow = self.typeParameterConstraint(slow) orelse types.Primitive.none;
+            const fast_one = self.typeParameterConstraint(fast) orelse types.Primitive.none;
+            fast = self.typeParameterConstraint(fast_one) orelse types.Primitive.none;
+            if (fast != types.Primitive.none and slow == fast) return null;
+        }
+        return null;
+    }
+
+    fn constraintReachesTypeParam(self: *Checker, root: TypeId, target_tp: TypeId) bool {
+        var stack: [32]TypeId = undefined;
+        var stack_len: usize = 0;
+        var visited: [32]TypeId = undefined;
+        var visited_len: usize = 0;
+        stack[0] = root;
+        stack_len = 1;
+        while (stack_len > 0) {
+            stack_len -= 1;
+            const cur = stack[stack_len];
+            if (cur == target_tp) return true;
+            if (cur >= self.interner.pool.typeCount()) continue;
+            var seen = false;
+            for (visited[0..visited_len]) |v| {
+                if (v == cur) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (seen) continue;
+            if (visited_len >= visited.len) return true;
+            visited[visited_len] = cur;
+            visited_len += 1;
+            const flags = self.interner.pool.flagsOf(cur);
+            if (flags.is_union) {
+                for (self.interner.unionMembers(cur)) |m| {
+                    if (m == target_tp) return true;
+                    if (stack_len < stack.len) {
+                        stack[stack_len] = m;
+                        stack_len += 1;
+                    }
+                }
+            } else if (flags.is_intersection) {
+                for (self.interner.intersectionMembers(cur)) |m| {
+                    if (m == target_tp) return true;
+                    if (stack_len < stack.len) {
+                        stack[stack_len] = m;
+                        stack_len += 1;
+                    }
+                }
+            } else if (self.interner.isDirectTypeParameter(cur)) {
+                if (self.typeParameterConstraint(cur)) |next| {
+                    if (next == target_tp) return true;
+                    if (stack_len < stack.len) {
+                        stack[stack_len] = next;
+                        stack_len += 1;
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     /// Follow a chain of type-parameter constraints to its concrete base.
@@ -178254,9 +178335,9 @@ pub const Checker = struct {
     fn contextualObjectLiteralMemberTarget(self: *Checker, obj_t: TypeId, name: hir_mod.StringId) CheckError!?TypeId {
         if (obj_t < types.Primitive.first_dynamic or obj_t >= self.interner.pool.typeCount()) return null;
         const flags = self.interner.pool.flagsOf(obj_t);
-        if (flags.is_type_parameter) {
-            if (self.typeParameterConstraint(obj_t)) |constraint| {
-                if (constraint != obj_t) return try self.contextualObjectLiteralMemberTarget(constraint, name);
+        if (self.interner.isDirectTypeParameter(obj_t)) {
+            if (self.resolveBaseConstraint(obj_t)) |constraint| {
+                return try self.contextualObjectLiteralMemberTarget(constraint, name);
             }
             return null;
         }
@@ -178860,9 +178941,8 @@ pub const Checker = struct {
             return true;
         }
         if (target_part < types.Primitive.first_dynamic or target_part >= self.interner.pool.typeCount()) {
-            if (source_flags.is_type_parameter) {
-                const constraint = self.typeParameterConstraint(source_part) orelse return target_part == types.Primitive.string_t;
-                if (constraint == source_part) return false;
+            if (self.interner.isDirectTypeParameter(source_part)) {
+                const constraint = self.resolveBaseConstraint(source_part) orelse return target_part == types.Primitive.string_t;
                 return try self.templateSourcePartAssignableToPlaceholder(constraint, target_part);
             }
             if (target_part == types.Primitive.number_t) return source_part == types.Primitive.number_t or (source_flags.is_literal and source_flags.is_number);
@@ -178893,15 +178973,13 @@ pub const Checker = struct {
         if (source_flags.is_literal and source_flags.is_number) return target_part == types.Primitive.number_t or (self.engine.isAssignableTo(source_part, target_part) catch false);
         if (source_flags.is_literal and source_flags.is_boolean) return target_part == types.Primitive.boolean_t or (self.engine.isAssignableTo(source_part, target_part) catch false);
         if (source_flags.is_literal and source_flags.is_bigint) return target_part == types.Primitive.bigint_t or (self.engine.isAssignableTo(source_part, target_part) catch false);
-        if (target_flags.is_type_parameter) {
+        if (self.interner.isDirectTypeParameter(target_part)) {
             if (self.engine.isAssignableTo(source_part, target_part) catch false) return true;
-            const constraint = self.typeParameterConstraint(target_part) orelse return true;
-            if (constraint == target_part) return true;
+            const constraint = self.resolveBaseConstraint(target_part) orelse return true;
             return try self.templateSourcePartAssignableToPlaceholder(source_part, constraint);
         }
-        if (source_flags.is_type_parameter) {
-            const constraint = self.typeParameterConstraint(source_part) orelse return target_part == types.Primitive.string_t;
-            if (constraint == source_part) return false;
+        if (self.interner.isDirectTypeParameter(source_part)) {
+            const constraint = self.resolveBaseConstraint(source_part) orelse return target_part == types.Primitive.string_t;
             return try self.templateSourcePartAssignableToPlaceholder(constraint, target_part);
         }
         return self.engine.isAssignableTo(source_part, target_part) catch false;
@@ -178996,8 +179074,7 @@ pub const Checker = struct {
             return true;
         }
         if (flags.is_type_parameter) {
-            const constraint = self.typeParameterConstraint(t) orelse return false;
-            if (constraint == t) return false;
+            const constraint = self.resolveBaseConstraint(t) orelse return false;
             return try self.expandFiniteStringLikeType(constraint, out, limit);
         }
         if (flags.is_string_mapping) {
@@ -179284,8 +179361,7 @@ pub const Checker = struct {
             return false;
         }
         if (f.is_type_parameter) {
-            const constraint = self.typeParameterConstraint(t) orelse return false;
-            if (constraint == t) return false;
+            const constraint = self.resolveBaseConstraint(t) orelse return false;
             return self.isArithmeticOperandAllowed(constraint);
         }
         if (!self.strict_flags.strict_null_checks and (f.is_null or f.is_undefined)) return true;
@@ -180371,8 +180447,8 @@ pub const Checker = struct {
 
     fn allocPropertyMissingTargetTypeName(self: *Checker, target_t: TypeId) !?[]const u8 {
         if (self.isThisTypeParameter(target_t)) {
-            if (self.typeParameterConstraint(target_t)) |constraint| {
-                if (constraint != target_t) return self.allocPropertyMissingTargetTypeName(constraint);
+            if (self.resolveBaseConstraint(target_t)) |constraint| {
+                return self.allocPropertyMissingTargetTypeName(constraint);
             }
         }
         if (self.class_name_by_static.get(target_t)) |class_name| {
@@ -182470,11 +182546,6 @@ pub const Checker = struct {
     fn typeMaybeStringLike(self: *Checker, t: TypeId) bool {
         const f = self.interner.pool.flagsOf(t);
         if (f.is_string) return true;
-        if (f.is_type_parameter) {
-            const constraint = self.typeParameterConstraint(t) orelse return false;
-            if (constraint == t) return false;
-            return self.typeMaybeStringLike(constraint);
-        }
         if (f.is_union) {
             for (self.interner.unionMembers(t)) |member| {
                 if (self.typeMaybeStringLike(member)) return true;
@@ -182484,6 +182555,11 @@ pub const Checker = struct {
             for (self.interner.intersectionMembers(t)) |member| {
                 if (self.typeMaybeStringLike(member)) return true;
             }
+            return false;
+        }
+        if (f.is_type_parameter) {
+            const constraint = self.resolveBaseConstraint(t) orelse return false;
+            return self.typeMaybeStringLike(constraint);
         }
         return false;
     }
@@ -182558,8 +182634,7 @@ pub const Checker = struct {
             return false;
         }
         if (f.is_type_parameter) {
-            const constraint = self.typeParameterConstraint(t) orelse return false;
-            if (constraint == t) return false;
+            const constraint = self.resolveBaseConstraint(t) orelse return false;
             return self.typeMaybeNumericLike(constraint);
         }
         if (f.is_boolean or f.is_string or f.is_symbol or f.is_object or f.is_object_type or f.is_signature or f.is_tuple) return false;
@@ -182585,8 +182660,7 @@ pub const Checker = struct {
             return true;
         }
         if (flags.is_type_parameter) {
-            const constraint = self.typeParameterConstraint(t) orelse return false;
-            if (constraint == t) return false;
+            const constraint = self.resolveBaseConstraint(t) orelse return false;
             return self.typeEntirelyNumberIndexLike(constraint);
         }
         return flags.is_number;
@@ -182609,8 +182683,7 @@ pub const Checker = struct {
             return false;
         }
         if (f.is_type_parameter) {
-            const constraint = self.typeParameterConstraint(t) orelse return false;
-            if (constraint == t) return false;
+            const constraint = self.resolveBaseConstraint(t) orelse return false;
             return self.typeMaybeBigintLike(constraint);
         }
         return false;
@@ -182639,8 +182712,7 @@ pub const Checker = struct {
             return false;
         }
         if (f.is_type_parameter) {
-            const constraint = self.typeParameterConstraint(t) orelse return false;
-            if (constraint == t) return false;
+            const constraint = self.resolveBaseConstraint(t) orelse return false;
             return self.typeAssignableToBigIntKind(constraint, strict);
         }
         return f.is_bigint;
@@ -182770,8 +182842,7 @@ pub const Checker = struct {
             return false;
         }
         if (f.is_type_parameter) {
-            const constraint = self.typeParameterConstraint(t) orelse return false;
-            if (constraint == t) return false;
+            const constraint = self.resolveBaseConstraint(t) orelse return false;
             return self.typeMaybeNumberLike(constraint);
         }
         return false;
@@ -182830,8 +182901,7 @@ pub const Checker = struct {
             return true;
         }
         if (f.is_type_parameter) {
-            const constraint = self.typeParameterConstraint(t) orelse return false;
-            if (constraint == t) return false;
+            const constraint = self.resolveBaseConstraint(t) orelse return false;
             return self.isInstanceofRightAllowed(constraint);
         }
         if (f.is_signature) return true;
@@ -182934,8 +183004,7 @@ pub const Checker = struct {
             return false;
         }
         if (f.is_type_parameter) {
-            const constraint = self.typeParameterConstraint(t) orelse return false;
-            if (constraint == t) return false;
+            const constraint = self.resolveBaseConstraint(t) orelse return false;
             return self.isInLeftOperandAllowed(constraint);
         }
         if (f.is_keyof) return true;
@@ -182961,8 +183030,7 @@ pub const Checker = struct {
             return false;
         }
         if (f.is_type_parameter) {
-            const constraint = self.typeParameterConstraint(t) orelse return false;
-            if (constraint == t) return false;
+            const constraint = self.resolveBaseConstraint(t) orelse return false;
             return self.isInRightOperandAllowed(constraint);
         }
         return f.is_object or f.is_object_type or f.is_signature or f.is_tuple;
@@ -186041,11 +186109,8 @@ pub const Checker = struct {
         arg_t: TypeId,
         subs: *std.AutoHashMapUnmanaged(TypeId, TypeId),
     ) CheckError!bool {
-        if (param_t >= self.interner.pool.typeCount()) return false;
-        if (!self.interner.pool.flagsOf(param_t).is_indexed_access) return false;
-        const ia = self.interner.pool.indexed_access_payloads.items[self.interner.pool.payloadOf(param_t)];
-        if (ia.object >= self.interner.pool.typeCount()) return false;
-        if (!self.interner.pool.flagsOf(ia.object).is_type_parameter) return false;
+        const ia = self.indexedAccessPayloadOrNull(param_t) orelse return false;
+        if (!self.interner.isDirectTypeParameter(ia.object)) return false;
         const index_t = self.substituteType(ia.index, subs) catch ia.index;
         if (index_t == types.Primitive.number_t) {
             try self.mergeNumberIndexInference(ia.object, arg_t, subs);
@@ -186453,7 +186518,7 @@ pub const Checker = struct {
     }
 
     fn pathSegmentType(self: *Checker, container_t: TypeId, segment: hir_mod.StringId) CheckError!?TypeId {
-        const t = self.typeParameterConstraint(container_t) orelse container_t;
+        const t = self.resolveBaseConstraint(container_t) orelse container_t;
         if (t >= self.interner.pool.typeCount()) return null;
         const flags = self.interner.pool.flagsOf(t);
         if (flags.is_union) {
@@ -186596,32 +186661,19 @@ pub const Checker = struct {
     }
 
     fn homomorphicMappedSourceTypeParameter(self: *Checker, mapped_t: TypeId) ?TypeId {
-        if (mapped_t >= self.interner.pool.typeCount()) return null;
-        const flags = self.interner.pool.flagsOf(mapped_t);
-        if (!flags.is_mapped) return null;
-        const m = self.interner.mappedPayload(mapped_t);
-        if (m.constraint >= self.interner.pool.typeCount()) return null;
-        const constraint_flags = self.interner.pool.flagsOf(m.constraint);
-        if (!constraint_flags.is_keyof) return null;
-        const k = self.interner.pool.keyof_payloads.items[self.interner.pool.payloadOf(m.constraint)];
-        if (k.operand >= self.interner.pool.typeCount()) return null;
-        if (!self.interner.pool.flagsOf(k.operand).is_type_parameter) return null;
-        if (m.template >= self.interner.pool.typeCount()) return null;
-        const template_flags = self.interner.pool.flagsOf(m.template);
-        if (!template_flags.is_indexed_access) return null;
+        const m = self.interner.mappedPayloadOrNull(mapped_t) orelse return null;
+        const operand = self.directKeyofOperand(m.constraint) orelse return null;
+        if (!self.interner.isDirectTypeParameter(operand)) return null;
         const ia = self.indexedAccessPayloadOrNull(m.template) orelse return null;
-        if (ia.object != k.operand) return null;
-        if (ia.index >= self.interner.pool.typeCount()) return null;
-        if (!self.interner.pool.flagsOf(ia.index).is_type_parameter) return null;
-        return k.operand;
+        if (ia.object != operand) return null;
+        if (!self.interner.isDirectTypeParameter(ia.index)) return null;
+        return operand;
     }
 
     fn homomorphicMappedTypeParameter(self: *Checker, mapped_t: TypeId) ?TypeId {
-        if (mapped_t >= self.interner.pool.typeCount()) return null;
-        if (!self.interner.pool.flagsOf(mapped_t).is_mapped) return null;
-        const operand = self.directKeyofOperand(self.interner.mappedPayload(mapped_t).constraint) orelse return null;
-        if (operand >= self.interner.pool.typeCount()) return null;
-        if (!self.interner.pool.flagsOf(operand).is_type_parameter) return null;
+        const m = self.interner.mappedPayloadOrNull(mapped_t) orelse return null;
+        const operand = self.directKeyofOperand(m.constraint) orelse return null;
+        if (!self.interner.isDirectTypeParameter(operand)) return null;
         return operand;
     }
 
@@ -186642,8 +186694,7 @@ pub const Checker = struct {
             return true;
         }
         if (flags.is_type_parameter) {
-            const constraint = self.typeParameterConstraint(t) orelse return false;
-            if (constraint == t) return false;
+            const constraint = self.resolveBaseConstraint(t) orelse return false;
             return self.everyTypeIsArrayOrTuple(constraint);
         }
         return self.isTupleShapedTarget(t) or self.objectTypeIsArrayLikeContainer(t);
@@ -189158,7 +189209,7 @@ pub const Checker = struct {
         // visited constituent by constituent. A single literal constraint
         // does not enter LiteralKeyof inference at all.
         if (self.interner.isDirectTypeParameter(source)) {
-            if (self.typeParameterConstraint(source)) |constraint| {
+            if (self.resolveBaseConstraint(source)) |constraint| {
                 const apparent = try self.keyofConstraintBaseDomain(constraint);
                 if (apparent != source and apparent < self.interner.pool.typeCount() and
                     self.interner.pool.flagsOf(apparent).is_union)
@@ -190738,8 +190789,7 @@ pub const Checker = struct {
             return combined;
         }
         if (self.isBareTypeParameter(source_t)) {
-            const constraint = self.typeParameterConstraint(source_t) orelse return null;
-            if (constraint == source_t) return null;
+            const constraint = self.resolveBaseConstraint(source_t) orelse return null;
             return self.mappedSourceMemberInfo(constraint, name);
         }
         return self.interner.objectMemberInfo(source_t, name);
@@ -196236,8 +196286,8 @@ pub const Checker = struct {
         if (start >= end) return true;
         if (rest_operand_t == types.Primitive.any or rest_operand_t == types.Primitive.unknown) return true;
         if (rest_operand_t >= self.interner.pool.typeCount()) return true;
-        if (self.interner.pool.flagsOf(rest_operand_t).is_type_parameter) {
-            const constraint = self.typeParameterConstraint(rest_operand_t) orelse return true;
+        if (self.interner.isDirectTypeParameter(rest_operand_t)) {
+            const constraint = self.resolveBaseConstraint(rest_operand_t) orelse return true;
             if (constraint == types.Primitive.any or constraint == types.Primitive.unknown) return true;
             return try self.restTupleMiddleArgsSatisfyRestOperand(args, arg_types, start, end, constraint);
         }
@@ -202057,11 +202107,10 @@ pub const Checker = struct {
             return true;
         }
         if (index_t == types.Primitive.never) return false;
-        if (flags.is_type_parameter) {
-            const constraint = self.typeParameterConstraint(index_t) orelse {
+        if (self.interner.isDirectTypeParameter(index_t)) {
+            const constraint = self.resolveBaseConstraint(index_t) orelse {
                 return try self.reportInvalidTypeLevelIndexType(index_node, index_t);
             };
-            if (constraint == index_t) return try self.reportInvalidTypeLevelIndexType(index_node, index_t);
             return try self.reportInvalidTypeLevelIndexTypesInner(index_node, object_t, constraint, expand_boolean);
         }
         if (flags.is_keyof or flags.is_string or flags.is_number or flags.is_symbol) return false;
@@ -202628,7 +202677,7 @@ pub const Checker = struct {
             return self.resolveObjectIndexedAccessTypeWithOptions(reduced, index_t, options);
         }
         const obj = (try self.nonNullableIntersectionConstraint(object_t)) orelse
-            self.typeParameterConstraint(object_t) orelse
+            self.resolveBaseConstraint(object_t) orelse
             object_t;
         if (obj >= self.interner.pool.typeCount()) return null;
         const obj_flags = self.interner.pool.flagsOf(obj);
@@ -202841,8 +202890,7 @@ pub const Checker = struct {
         const flags = self.interner.pool.flagsOf(object_t);
         if (flags.is_any) return types.Primitive.any;
         if (self.interner.isDirectTypeParameter(object_t)) {
-            const constraint = self.typeParameterConstraint(object_t) orelse return null;
-            if (constraint == object_t) return null;
+            const constraint = self.resolveBaseConstraint(object_t) orelse return null;
             return try self.effectiveStringIndexType(constraint);
         }
         if (flags.is_intersection) {
@@ -202887,7 +202935,7 @@ pub const Checker = struct {
     }
 
     fn indexTypeHasKeysMissingFromObject(self: *Checker, object_t: TypeId, index_t: TypeId) bool {
-        const obj = self.typeParameterConstraint(object_t) orelse object_t;
+        const obj = self.resolveBaseConstraint(object_t) orelse object_t;
         if (obj >= self.interner.pool.typeCount()) return false;
         const obj_flags = self.interner.pool.flagsOf(obj);
         if (obj_flags.is_union) {
@@ -202920,8 +202968,7 @@ pub const Checker = struct {
         if (t >= self.interner.pool.typeCount()) return false;
         const flags = self.interner.pool.flagsOf(t);
         if (self.interner.isDirectTypeParameter(t)) {
-            const constraint = self.typeParameterConstraint(t) orelse return false;
-            if (constraint == t) return false;
+            const constraint = self.resolveBaseConstraint(t) orelse return false;
             return self.collectKnownStringKeysFromIndexType(constraint, out);
         }
         if (flags.is_union) {
@@ -213102,8 +213149,7 @@ pub const Checker = struct {
             return try self.stringLiteralSatisfiesKnownKeyof(sid, part_t);
         }
         if (flags.is_type_parameter) {
-            const constraint = self.typeParameterConstraint(part_t) orelse return true;
-            if (constraint == part_t) return true;
+            const constraint = self.resolveBaseConstraint(part_t) orelse return true;
             return try self.templatePlaceholderAcceptsSlice(constraint, slice);
         }
         return false;
@@ -224387,8 +224433,8 @@ pub const Checker = struct {
         keep_with_prop: bool,
     ) CheckError!TypeId {
         if (self.isBareTypeParameter(t)) {
-            const constraint = self.typeParameterConstraint(t) orelse return t;
-            if (constraint != t) return try self.narrowByPropertyPresence(constraint, prop_name, keep_with_prop);
+            const constraint = self.resolveBaseConstraint(t) orelse return t;
+            return try self.narrowByPropertyPresence(constraint, prop_name, keep_with_prop);
         }
         var arms: std.ArrayListUnmanaged(TypeId) = .empty;
         defer arms.deinit(self.gpa);
@@ -224732,8 +224778,8 @@ pub const Checker = struct {
         // generic key-iteration loops like
         // `function f<K extends string>(obj: { [P in K]: V }, k: K) { for (k in obj) ... }`
         // wrongly trip TS2405. Mirrors `keyofAndForIn.ts` upstream.
-        if (f.is_type_parameter) {
-            if (self.typeParameterConstraint(t)) |constraint| {
+        if (self.interner.isDirectTypeParameter(t)) {
+            if (self.resolveBaseConstraint(t)) |constraint| {
                 if (self.forInTargetTypeAllowed(constraint)) return true;
             }
         }
@@ -226464,8 +226510,8 @@ pub const Checker = struct {
             return .both;
         }
         if (self.isBareTypeParameter(t)) {
-            if (self.typeParameterConstraint(t)) |constraint| {
-                if (constraint != t) return self.nullishKindOf(constraint);
+            if (self.resolveBaseConstraint(t)) |constraint| {
+                return self.nullishKindOf(constraint);
             }
         }
         // Use the existing typeIncludesNull/typeIncludesUndefined
@@ -227630,11 +227676,6 @@ pub const Checker = struct {
         const resolved_t = self.resolvedRecursiveInterfaceType(object_t);
         if (resolved_t >= self.interner.pool.typeCount()) return false;
         const flags = self.interner.pool.flagsOf(resolved_t);
-        if (flags.is_type_parameter) {
-            const constraint = self.typeParameterConstraint(resolved_t) orelse return false;
-            if (constraint == resolved_t) return false;
-            return self.objectHasExplicitUncheckedIndexProperty(constraint, key);
-        }
         if (flags.is_union) {
             for (self.interner.unionMembers(resolved_t)) |member_t| {
                 if (!self.objectHasExplicitUncheckedIndexProperty(member_t, key)) return false;
@@ -227647,6 +227688,10 @@ pub const Checker = struct {
             }
             return false;
         }
+        if (self.interner.isDirectTypeParameter(resolved_t)) {
+            const constraint = self.resolveBaseConstraint(resolved_t) orelse return false;
+            return self.objectHasExplicitUncheckedIndexProperty(constraint, key);
+        }
         return flags.is_object_type and self.interner.objectMember(resolved_t, key) != null;
     }
 
@@ -227658,8 +227703,7 @@ pub const Checker = struct {
         if (t == to_remove) return types.Primitive.never;
         const flags = self.interner.pool.flagsOf(t);
         if (self.isBareTypeParameter(t)) {
-            const constraint = self.typeParameterConstraint(t) orelse return t;
-            if (constraint == t) return t;
+            const constraint = self.resolveBaseConstraint(t) orelse return t;
             const narrowed = try self.subtractType(constraint, to_remove);
             return if (narrowed == constraint) t else narrowed;
         }
@@ -228391,7 +228435,7 @@ pub const Checker = struct {
 
     fn exactOptionalPropertyWriteTargetType(self: *Checker, obj_t: TypeId, name: hir_mod.StringId) ?TypeId {
         if (obj_t >= self.interner.pool.typeCount()) return null;
-        const constrained_t = self.typeParameterConstraint(obj_t) orelse obj_t;
+        const constrained_t = self.resolveBaseConstraint(obj_t) orelse obj_t;
         const non_null_obj = self.subtractNullUndefined(constrained_t) catch constrained_t;
         if (non_null_obj >= self.interner.pool.typeCount()) return null;
         const flags = self.interner.pool.flagsOf(non_null_obj);
