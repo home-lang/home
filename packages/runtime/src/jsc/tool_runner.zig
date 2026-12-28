@@ -909,7 +909,7 @@ fn runSourceImpl(
     is_app: bool,
 ) !u8 {
     if (comptime is_windows) return runSourceWindows(allocator, source, source_url, argv, print_result, module_completion, conditions, is_app);
-    var engine = try tool_runtime.Engine.init(allocator);
+    var engine = try tool_runtime.Engine.initGarbageCollected(allocator, true);
     defer engine.deinit();
 
     const ctx = engine.currentContext();
