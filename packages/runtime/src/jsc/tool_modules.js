@@ -393,16 +393,35 @@
     const snap = Object.create(null);
     const sync = function() {
       if (exports !== null && (typeof exports === 'object' || typeof exports === 'function')) {
-        const keys = Object.keys(exports);
-        for (let i = 0; i < keys.length; i++) {
-          const k = keys[i];
+        const isFn = typeof exports === 'function';
+        const names = Object.getOwnPropertyNames(exports);
+        for (let i = 0; i < names.length; i++) {
+          const k = names[i];
           if (k === 'default' || k === '__esModule') continue;
+          const desc = Object.getOwnPropertyDescriptor(exports, k);
+          if (isFn && (!desc || !desc.enumerable) && (k === 'length' || k === 'name' || k === 'prototype' || k === 'arguments' || k === 'caller')) {
+            continue;
+          }
           try { snap[k] = namespaceMember(exports, k); } catch {}
           if (!(k in ns)) {
             Object.defineProperty(ns, k, {
-              enumerable: true,
+              enumerable: Boolean(desc && desc.enumerable),
               configurable: true,
               get: function() { return snap[k]; },
+            });
+          }
+        }
+        const syms = Object.getOwnPropertySymbols(exports);
+        for (let i = 0; i < syms.length; i++) {
+          const s = syms[i];
+          if (s === Symbol.toStringTag) continue;
+          const desc = Object.getOwnPropertyDescriptor(exports, s);
+          try { snap[s] = exports[s]; } catch {}
+          if (!Object.prototype.hasOwnProperty.call(ns, s)) {
+            Object.defineProperty(ns, s, {
+              enumerable: Boolean(desc && desc.enumerable),
+              configurable: true,
+              get: function() { return snap[s]; },
             });
           }
         }

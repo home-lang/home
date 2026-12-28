@@ -14756,7 +14756,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             pushChunk(value);
           }
         } finally {
-          reader.releaseLock();
+          try {
+            reader.releaseLock();
+            if (reader.closed && typeof reader.closed.catch === 'function') {
+              reader.closed.catch(() => {});
+            }
+          } catch {}
         }
       } else if (src && (typeof src[Symbol.asyncIterator] === 'function' || typeof src[Symbol.iterator] === 'function')) {
         for await (const chunk of src) pushChunk(chunk);
@@ -38636,7 +38641,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             }
           }
         } finally {
-          try { reader.releaseLock(); } catch {}
+          try {
+            reader.releaseLock();
+            if (reader.closed && typeof reader.closed.catch === 'function') {
+              reader.closed.catch(() => {});
+            }
+          } catch {}
         }
         return;
       }
@@ -42475,6 +42485,29 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     clusterModW4._maxListeners = undefined;
     if (builtins['node:cluster'] && builtins['node:cluster'] !== clusterModW4) {
       builtins['node:cluster']._maxListeners = undefined;
+    }
+  }
+
+  // WHATWG Streams 4.3.4: ReadableStreamReaderGenericRelease marks reader.[[closedPromise]] handled.
+  for (const ctorName of ['ReadableStreamDefaultReader', 'ReadableStreamBYOBReader']) {
+    const ReaderCtor = globalThis[ctorName];
+    if (ReaderCtor && ReaderCtor.prototype && typeof ReaderCtor.prototype.releaseLock === 'function' && !ReaderCtor.prototype.releaseLock.__home_closed_handled) {
+      const origReleaseLock = ReaderCtor.prototype.releaseLock;
+      const wrappedReleaseLock = function releaseLock() {
+        const res = origReleaseLock.apply(this, arguments);
+        try {
+          const closed = this && this.closed;
+          if (closed && typeof closed.catch === 'function') closed.catch(() => {});
+        } catch {}
+        return res;
+      };
+      try { Object.defineProperty(wrappedReleaseLock, '__home_closed_handled', { value: true }); } catch {}
+      Object.defineProperty(ReaderCtor.prototype, 'releaseLock', {
+        value: wrappedReleaseLock,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
     }
   }
 

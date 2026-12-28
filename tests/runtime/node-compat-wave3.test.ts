@@ -689,7 +689,8 @@ describe('Node.js compatibility wave 3', () => {
 
   test('util.getCallSites returns structured call site frames', () => {
     function helperFrame() {
-      return util.getCallSites(3);
+      const captured = util.getCallSites(3);
+      return captured;
     }
     const sites = helperFrame();
     expect(Array.isArray(sites)).toBe(true);

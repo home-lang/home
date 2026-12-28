@@ -4227,6 +4227,29 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     get WebSocket() { return globalThis.WebSocket; },
     get CloseEvent() { return globalThis.CloseEvent; },
     get MessageEvent() { return globalThis.MessageEvent; },
+    websocketMask(source, mask, output, offset, length) {
+      if (!ArrayBuffer.isView(source) || !ArrayBuffer.isView(mask) || !ArrayBuffer.isView(output)) {
+        const err = new TypeError('websocketMask requires Buffer or Uint8Array arguments.');
+        err.code = 'ERR_INVALID_ARG_TYPE';
+        throw err;
+      }
+      const s = new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
+      const m = new Uint8Array(mask.buffer, mask.byteOffset, mask.byteLength);
+      const o = new Uint8Array(output.buffer, output.byteOffset, output.byteLength);
+      const off = offset === undefined ? 0 : offset | 0;
+      const len = length === undefined ? s.length : length | 0;
+      for (let i = 0; i < len; i++) o[off + i] = s[i] ^ m[i & 3];
+    },
+    websocketUnmask(buffer, mask) {
+      if (!ArrayBuffer.isView(buffer) || !ArrayBuffer.isView(mask)) {
+        const err = new TypeError('websocketUnmask requires Buffer or Uint8Array arguments.');
+        err.code = 'ERR_INVALID_ARG_TYPE';
+        throw err;
+      }
+      const b = new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+      const m = new Uint8Array(mask.buffer, mask.byteOffset, mask.byteLength);
+      for (let i = 0; i < b.length; i++) b[i] ^= m[i & 3];
+    },
   };
   if (builtins.http && typeof builtins.http === 'object') {
     for (const k of Object.keys(builtins.http)) {

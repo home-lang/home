@@ -647,8 +647,10 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
           if (expected === undefined) { check(true, 'Expected function not to throw'); return; }
           let ok = false;
           const msg = err && err.message !== undefined ? String(err.message) : String(err);
-          if (typeof expected === 'string') ok = msg.includes(expected);
-          else if (expected instanceof RegExp) ok = expected.test(msg);
+          const errCode = err && err.code !== undefined ? String(err.code) : '';
+          const full = errCode ? `${errCode}: ${msg}` : msg;
+          if (typeof expected === 'string') ok = msg.includes(expected) || errCode === expected || full.includes(expected);
+          else if (expected instanceof RegExp) ok = expected.test(msg) || (errCode !== '' && expected.test(errCode)) || expected.test(full);
           else if (typeof expected === 'function') ok = err instanceof expected;
           else if (expected && expected[ASYM]) ok = Boolean(expected.match(err));
           else if (expected instanceof Error) ok = err === expected || (err instanceof expected.constructor && msg === expected.message);
