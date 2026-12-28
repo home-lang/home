@@ -78506,10 +78506,14 @@ pub const Checker = struct {
             else
                 lowered_parent;
             if (ext_idx < extends_type_cache.len) extends_type_cache[ext_idx] = parent_t;
-            const member_parent = if (self.compactReadonlyArrayElement(parent_t)) |element|
-                try self.readonlyArrayStructuralType(element)
-            else
-                parent_t;
+            const member_parent = if (self.compactReadonlyArrayElement(parent_t)) |element| blk: {
+                const structural = try self.readonlyArrayStructuralType(element);
+                for (0..self.interner.objectMembers(structural).len) |index| {
+                    const member = self.interner.objectMembers(structural)[index];
+                    try self.registerSyntheticArrayMethodTypeParameters(member.name, member.type);
+                }
+                break :blk structural;
+            } else parent_t;
             try self.appendInheritedInterfaceMembers(member_parent, &child_names, &inherited_names, &inherited);
             self.inheritInterfaceIndexSignatures(parent_t, string_idx, number_idx, symbol_idx);
             // An `any` base contributes `[x: string]: any`.
@@ -101847,8 +101851,19 @@ pub const Checker = struct {
     }
 
     fn typeHasArrayPrototype(self: *Checker, t: TypeId) bool {
-        return self.array_origin_types.contains(t) or self.interner.objectIsArrayType(t) or
-            self.tuple_origin_types.contains(t) or self.isActualTupleType(t);
+        if (self.array_origin_types.contains(t) or self.interner.objectIsArrayType(t) or
+            self.tuple_origin_types.contains(t) or self.isActualTupleType(t)) return true;
+        if (t < types.Primitive.first_dynamic) return false;
+        // `interface X extends Array<T> { ... }` inherits the array methods.
+        var base = t;
+        for (0..16) |_| {
+            const declared = self.decl_single_base.get(base) orelse return false;
+            // A generic base stays a reference until its members are read.
+            base = self.resolveGenericType(declared) catch return false;
+            if (self.array_origin_types.contains(base) or self.interner.objectIsArrayType(base) or
+                self.tuple_origin_types.contains(base) or self.isActualTupleType(base)) return true;
+        }
+        return false;
     }
 
     fn reportTupleIndexOutOfBoundsText(self: *Checker, index_node: NodeId, target: TypeId, index_text: []const u8, length: u64) CheckError!void {
@@ -326957,4 +326972,17 @@ test "checker: a primitive shares no property with an all-optional type" {
     try T.expectEqual(@as(usize, 5), checkerCountCode(s, TsCodes.no_properties_in_common));
     try T.expectEqual(@as(usize, 5), s.checker.diagnostics.items.len);
     try T.expectEqualStrings("Type '1' has no properties in common with type 'W'.", s.checker.diagnostics.items[0].message);
+}
+
+test "checker: an interface over Array inherits the array methods" {
+    const s = try newSetup(
+        \\interface X<T> extends Array<T> { extra?: number } declare const x: X<string>; x.map(v => v.length); x.extra?.toFixed();
+        \\interface Y extends X<number> { b: 1 } declare const y: Y; y.push(1); y.map(v => v.toFixed());
+        \\interface R extends ReadonlyArray<string> { raw: 1 } declare const r: R; r.map(v => v.length);
+        \\r.push("a");
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try expectOnlyDiagnosticOnLine(s, 4);
 }
