@@ -2150,17 +2150,31 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     try { stream.write(str + '\n'); } catch (e) { if (!ignoreErrors) throw e; }
   }
   function consoleFormatLine(self, args) {
-    const text = self._inspectOptions
-      ? (typeof utilApi.formatWithOptions === 'function' ? utilApi.formatWithOptions(self._inspectOptions, ...args) : format(...args))
-      : format(...args);
+    let text;
+    if (self._inspectOptions && typeof utilApi.formatWithOptions === 'function') {
+      const callArgs = new Array(args.length + 1);
+      callArgs[0] = self._inspectOptions;
+      for (let i = 0; i < args.length; i++) callArgs[i + 1] = args[i];
+      text = utilApi.formatWithOptions.apply(utilApi, callArgs);
+    } else {
+      text = format.apply(null, args);
+    }
     if (!self._groupIndent) return text;
     const pad = ' '.repeat(self._groupIndent);
     return text.split('\n').map((l) => pad + l).join('\n');
   }
-  ConsoleCtor.prototype.log = function(...args) { consoleWrite(this._stdout, this._ignoreErrors, consoleFormatLine(this, args)); };
+  ConsoleCtor.prototype.log = function() {
+    const args = new Array(arguments.length);
+    for (let i = 0; i < arguments.length; i++) args[i] = arguments[i];
+    consoleWrite(this._stdout, this._ignoreErrors, consoleFormatLine(this, args));
+  };
   ConsoleCtor.prototype.info = ConsoleCtor.prototype.log;
   ConsoleCtor.prototype.debug = ConsoleCtor.prototype.log;
-  ConsoleCtor.prototype.warn = function(...args) { consoleWrite(this._stderr, this._ignoreErrors, consoleFormatLine(this, args)); };
+  ConsoleCtor.prototype.warn = function() {
+    const args = new Array(arguments.length);
+    for (let i = 0; i < arguments.length; i++) args[i] = arguments[i];
+    consoleWrite(this._stderr, this._ignoreErrors, consoleFormatLine(this, args));
+  };
   ConsoleCtor.prototype.error = ConsoleCtor.prototype.warn;
   ConsoleCtor.prototype.dir = function(obj, opts) {
     const merged = this._inspectOptions ? Object.assign({}, this._inspectOptions, opts || {}) : (opts || {});
@@ -8296,13 +8310,13 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
                 : (ctrl.enqueue(chunk), undefined);
               if (res && typeof res.then === 'function') {
                 return res.catch((e) => {
-                  queueMicrotask(() => { try { ctrl.error(e); } catch {} });
+                  Promise.resolve().then(() => Promise.resolve()).then(() => { try { ctrl.error(e); } catch {} });
                   throw e;
                 });
               }
               return Promise.resolve();
             } catch (e) {
-              queueMicrotask(() => { try { ctrl.error(e); } catch {} });
+              Promise.resolve().then(() => Promise.resolve()).then(() => { try { ctrl.error(e); } catch {} });
               return Promise.reject(e);
             }
           },
@@ -8311,7 +8325,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
               if (typeof transformer.flush === 'function') await transformer.flush(ctrl);
               ctrl.close();
             } catch (e) {
-              queueMicrotask(() => { try { ctrl.error(e); } catch {} });
+              Promise.resolve().then(() => Promise.resolve()).then(() => { try { ctrl.error(e); } catch {} });
               throw e;
             }
           },

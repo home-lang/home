@@ -12804,7 +12804,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           globalThis.console[m] = defaultConsole[m];
         } else {
           const origCur = cur;
-          const wrapped = (...args) => origCur.apply(globalThis.console, args);
+          const wrapped = function wrapped() {
+            try {
+              return origCur.apply(globalThis.console, arguments);
+            } catch (e) {
+              if (e instanceof TypeError && /Symbol\.iterator/.test(String(e.message)) && typeof defaultConsole[m] === 'function') {
+                return defaultConsole[m].apply(defaultConsole, arguments);
+              }
+              throw e;
+            }
+          };
           Object.defineProperty(wrapped, 'name', { value: m, configurable: true });
           globalThis.console[m] = wrapped;
         }
@@ -19729,7 +19738,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             if (ch === '"' || ch === "'" || ch === '`') { inStr = ch; continue; }
             if (ch === '(' || ch === '[' || ch === '{') { depth++; continue; }
             if (ch === ')' || ch === ']' || ch === '}') { depth--; continue; }
-            if (ch === ',' && depth === 0) {
+            if (i === rest.length || (ch === ',' && depth === 0)) {
               parts.push(rest.slice(segStart, i).trim());
               segStart = i + 1;
             }

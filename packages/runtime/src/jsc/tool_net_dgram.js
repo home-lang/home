@@ -3436,9 +3436,16 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
             if (typeof handlers.open === 'function') handlers.open(w);
             if (hasHandshake) {
               const authOk = Boolean(sock.authorized);
-              const verifyErr = authOk ? null : (sock.authorizationError
-                ? Object.assign(new Error(String(sock.authorizationError)), { code: String(sock.authorizationError) })
-                : Object.assign(new Error('self-signed certificate'), { code: 'DEPTH_ZERO_SELF_SIGNED_CERT' }));
+              let errCode = sock.authorizationError ? String(sock.authorizationError) : 'DEPTH_ZERO_SELF_SIGNED_CERT';
+              if (!authOk && !tlsOpts.ca && errCode === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' && typeof sock.getPeerCertificate === 'function') {
+                try {
+                  const pc = sock.getPeerCertificate();
+                  if (pc && pc.subject && pc.issuer && JSON.stringify(pc.subject) === JSON.stringify(pc.issuer)) {
+                    errCode = 'DEPTH_ZERO_SELF_SIGNED_CERT';
+                  }
+                } catch {}
+              }
+              const verifyErr = authOk ? null : Object.assign(new Error(errCode), { code: errCode });
               queueMicrotask(() => handlers.handshake(w, authOk, verifyErr));
             }
             resolve(w);
