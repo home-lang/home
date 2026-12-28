@@ -3469,6 +3469,15 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         get localPort() { return netSock.localPort || 0; },
         get remoteAddress() { return netSock.remoteAddress || ''; },
         get readyState() { return netSock.destroyed ? 0 : (netSock.connecting ? 2 : 1); },
+        get authorized() { return Boolean(netSock.authorized); },
+        getAuthorizationError() {
+          if (netSock.authorized) return null;
+          const code = wrapper._bunAuthErrCode || netSock.authorizationError;
+          if (!code) return null;
+          const err = new Error(String(code));
+          err.code = String(code);
+          return err;
+        },
         write(chunk, offset, length) {
           let buf = toBytes(chunk);
           if (typeof offset === 'number') {
@@ -3556,6 +3565,9 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
             port: opts.port,
             rejectUnauthorized: hasHandshake ? (tlsOpts.rejectUnauthorized === true) : wantsVerify,
           });
+          if (tlsOpts.serverName !== undefined && connectOpts.servername === undefined) {
+            connectOpts.servername = tlsOpts.serverName;
+          }
           if (opts.unix) connectOpts.path = opts.unix;
           const sock = builtins.tls.connect(connectOpts);
           const w = wrapBunTcpSocket(sock, handlers, opts.data);
@@ -3566,7 +3578,9 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
             if (hasHandshake) {
               const authOk = Boolean(sock.authorized);
               let errCode = sock.authorizationError ? String(sock.authorizationError) : 'DEPTH_ZERO_SELF_SIGNED_CERT';
-              if (!authOk && !tlsOpts.ca && errCode === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' && typeof sock.getPeerCertificate === 'function') {
+              if (!authOk && errCode === 'ERR_TLS_CERT_ALTNAME_INVALID') {
+                errCode = 'HOSTNAME_MISMATCH';
+              } else if (!authOk && !tlsOpts.ca && errCode === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' && typeof sock.getPeerCertificate === 'function') {
                 try {
                   const pc = sock.getPeerCertificate();
                   if (pc && pc.subject && pc.issuer && JSON.stringify(pc.subject) === JSON.stringify(pc.issuer)) {
@@ -3574,6 +3588,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
                   }
                 } catch {}
               }
+              if (!authOk) w._bunAuthErrCode = errCode;
               const verifyErr = authOk ? null : Object.assign(new Error(errCode), { code: errCode });
               queueMicrotask(() => handlers.handshake(w, authOk, verifyErr));
             }
