@@ -6556,6 +6556,9 @@ pub const Checker = struct {
     local_alias_origins: std.AutoHashMapUnmanaged(TypeId, NodeId) = .empty,
     /// Re-entry depth of `nonNullableBaseConstraint`'s nested-access walk.
     non_nullable_constraint_depth: u8 = 0,
+    /// The argument being inferred from reads declared literal types, which
+    /// do not widen the way a literal written in place does.
+    inference_keeps_literals: bool = false,
     /// The built-in `Promise` value. Object types are not deduplicated, so
     /// it is built once and calls on the unshadowed global match its id.
     promise_global_t: TypeId = types.Primitive.none,
@@ -133720,7 +133723,7 @@ pub const Checker = struct {
                                                     inference_arg_t,
                                                     param_t,
                                                 );
-                                                try self.inferFromPair(param_t, inferred_callback_t, &call_subs);
+                                                try self.inferFromCallbackSignature(param_t, inferred_callback_t, args[i], &call_subs);
                                             } else if (self.signatureIsConstruct(param_t)) {
                                                 _ = try self.inferFromConstructSignatureArgument(param_t, arg_types.items[i], &call_subs);
                                             } else {
@@ -184967,6 +184970,55 @@ pub const Checker = struct {
         }
     }
 
+    /// Only literals written in place widen: `es.map(e => e)` over
+    /// `("a" | "b")[]` keeps its element type.
+    fn widenInferenceCandidate(self: *Checker, t: TypeId) TypeId {
+        if (self.inference_keeps_literals and t < self.interner.pool.typeCount()) {
+            const flags = self.interner.pool.flagsOf(t);
+            if ((flags.is_string or flags.is_number) and !flags.is_boolean) return t;
+        }
+        return self.widenForInference(t);
+    }
+
+    fn inferFromCallbackSignature(
+        self: *Checker,
+        param_t: TypeId,
+        callback_t: TypeId,
+        callback_node: NodeId,
+        subs: *std.AutoHashMapUnmanaged(TypeId, TypeId),
+    ) CheckError!void {
+        const prior_keeps_literals = self.inference_keeps_literals;
+        defer self.inference_keeps_literals = prior_keeps_literals;
+        self.inference_keeps_literals = try self.argumentReadsDeclaredLiterals(callback_node, callback_t);
+        try self.inferFromPair(param_t, callback_t, subs);
+    }
+
+    fn argumentReadsDeclaredLiterals(self: *Checker, node: NodeId, t: TypeId) CheckError!bool {
+        if (node == hir_mod.none_node_id) return false;
+        if (!self.isContextualFunctionExpressionLike(node)) return self.expressionReadsDeclaredLiteral(node, t);
+        const function = hir_mod.fnDeclOf(self.hir, node);
+        if (function.body == hir_mod.none_node_id or function.flags.is_async or function.flags.is_generator) return false;
+        if (function.return_type != hir_mod.none_node_id) return true;
+        if (self.hir.kindOf(function.body) != .block_stmt)
+            return self.expressionReadsDeclaredLiteral(function.body, self.hir.typeOf(function.body));
+        var returned: std.ArrayListUnmanaged(NodeId) = .empty;
+        defer returned.deinit(self.gpa);
+        try self.collectReturnExpressions(function.body, &returned);
+        for (returned.items) |value| {
+            if (!self.expressionReadsDeclaredLiteral(value, self.hir.typeOf(value))) return false;
+        }
+        return returned.items.len != 0;
+    }
+
+    fn expressionReadsDeclaredLiteral(self: *Checker, node: NodeId, t: TypeId) bool {
+        if (node == hir_mod.none_node_id) return false;
+        return switch (self.hir.kindOf(node)) {
+            .identifier, .member_access, .element_access => !self.initializerHasWideningFreshLiteral(node, t, true),
+            .call_expr => true,
+            else => false,
+        };
+    }
+
     /// Widen a literal type (`42`, `"hi"`, `true`) to its base
     /// primitive (`number`, `string`, `boolean`) when binding a fresh
     /// type-parameter from an argument. Matches tsc's call-site
@@ -185366,7 +185418,7 @@ pub const Checker = struct {
             var inferred = if (tp.is_const or self.typeParameterConstraintPrefersLiteralInference(param_t))
                 arg_t
             else
-                self.widenForInference(arg_t);
+                self.widenInferenceCandidate(arg_t);
             inferred = self.substituteType(inferred, subs) catch inferred;
             if (self.scalarTypeParameterConstraint(param_t)) |raw_constraint_t| {
                 const substituted_constraint_t = self.substituteType(raw_constraint_t, subs) catch raw_constraint_t;
@@ -185664,7 +185716,7 @@ pub const Checker = struct {
             self.interner.pool.flagsOf(param_t).is_type_parameter)
         {
             if (subs.get(param_t)) |existing| {
-                const inferred = self.widenForInference(arg_t);
+                const inferred = self.widenInferenceCandidate(arg_t);
                 const unrelated = !(self.engine.isAssignableTo(existing, inferred) catch false) and
                     !(self.engine.isAssignableTo(inferred, existing) catch false);
                 if (unrelated and
@@ -187355,6 +187407,9 @@ pub const Checker = struct {
         const prior_pass = self.object_inference_pass;
         defer self.object_inference_pass = prior_pass;
         if (self.hir.kindOf(arg_node) != .object_literal) self.object_inference_pass = .all;
+        const prior_keeps_literals = self.inference_keeps_literals;
+        defer self.inference_keeps_literals = prior_keeps_literals;
+        self.inference_keeps_literals = try self.argumentReadsDeclaredLiterals(arg_node, arg_t);
         // An imported interface or alias arrives as an unexpanded reference.
         // The object-literal phases below need its members.
         if (param_t < self.interner.pool.typeCount() and self.hir.kindOf(arg_node) == .object_literal) {
@@ -328716,6 +328771,19 @@ test "checker: an optional options object takes part in inference" {
         \\declare function req<F extends "json" | "text" = "json">(u: string, o?: { fmt?: F }): F extends "text" ? string : number;
         \\const s: string = req("x", { fmt: "text" }); const n: number = req("x");
         \\const bad: number = req("x", { fmt: "text" });
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: declared literal types survive callback inference" {
+    const s = try newSetup(
+        \\type E = "a" | "b"; declare const es: E[]; declare function id<T>(t: T): T; declare function mp<T, U>(l: T[], f: (t: T) => U): U[];
+        \\const a: E[] = es.map(e => e); const b = mp(es, e => { return e; }); const c: E[] = b; const d = id(es[0]); const e: E = d;
+        \\const w = mp(es, () => "a"); w.push("z"); const bad: E[] = w;
     );
     defer destroySetup(s);
     s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
