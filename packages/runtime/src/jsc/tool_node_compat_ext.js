@@ -10652,7 +10652,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return prefix;
     }
 
-    class Interface extends EventEmitter {
+    class InterfaceImpl extends EventEmitter {
       constructor(input, output, completer, terminal) {
         super();
         let opts;
@@ -10661,8 +10661,27 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         } else {
           opts = { input, output, completer, terminal };
         }
-        if (opts.tabSize !== undefined && (typeof opts.tabSize !== 'number' || !Number.isInteger(opts.tabSize) || opts.tabSize < 1)) {
-          throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "options.tabSize" is out of range.', RangeError);
+        if (opts.completer !== undefined && typeof opts.completer !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_VALUE', "The property 'options.completer' is invalid.", TypeError);
+        }
+        if (opts.history !== undefined && !Array.isArray(opts.history)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.history" property must be an instance of Array.', TypeError);
+        }
+        if (opts.historySize !== undefined) {
+          if (typeof opts.historySize !== 'number') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.historySize" property must be of type number.', TypeError);
+          }
+          if (Number.isNaN(opts.historySize) || opts.historySize < 0) {
+            throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "options.historySize" is out of range.', RangeError);
+          }
+        }
+        if (opts.tabSize !== undefined) {
+          if (typeof opts.tabSize !== 'number') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.tabSize" property must be of type number.', TypeError);
+          }
+          if (!Number.isInteger(opts.tabSize) || opts.tabSize < 1) {
+            throw nodeErr('ERR_OUT_OF_RANGE', `The value of "tabSize" is out of range. It must be an integer. Received ${opts.tabSize}`, RangeError);
+          }
         }
         if (opts.escapeCodeTimeout !== undefined) {
           if (typeof opts.escapeCodeTimeout !== 'number' || Number.isNaN(opts.escapeCodeTimeout) || opts.escapeCodeTimeout < 0) {
@@ -10678,8 +10697,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.terminal = opts.terminal !== undefined ? Boolean(opts.terminal) : Boolean(this.output && this.output.isTTY);
         this.line = '';
         this.cursor = 0;
+        this.tabSize = opts.tabSize !== undefined ? opts.tabSize : 8;
         this.history = Array.isArray(opts.history) ? opts.history.slice() : [];
         this.historySize = opts.historySize !== undefined ? opts.historySize : 30;
+        this.removeHistoryDuplicates = Boolean(opts.removeHistoryDuplicates);
+        this.historyIndex = -1;
+        this._substringSearch = null;
+        this._killRing = [];
+        this._killRingCursor = 0;
+        this._lastWasYank = false;
+        this._yankLen = 0;
+        this._undoStack = [];
+        this._redoStack = [];
+        this._savedPrompt = null;
         this._prompt = opts.prompt !== undefined ? String(opts.prompt) : '> ';
         this.crlfDelay = opts.crlfDelay === Infinity ? Infinity : Math.max(100, Number(opts.crlfDelay) || 100);
         this.closed = false;
@@ -10714,7 +10744,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         };
         const onKeypress = (s, key) => {
           if (this.closed) return;
-          if (key && (key.ctrl || key.meta || key.name === 'home' || key.name === 'end' || key.name === 'left' || key.name === 'right' || key.name === 'backspace' || key.name === 'delete')) {
+          if (key && (key.ctrl || key.meta || key.sequence === '\x1f' || key.sequence === '\x1e' ||
+              key.name === 'home' || key.name === 'end' || key.name === 'left' || key.name === 'right' ||
+              key.name === 'up' || key.name === 'down' || key.name === 'backspace' || key.name === 'delete')) {
             this.write(s, key);
             return;
           }
@@ -10923,6 +10955,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const printable = s.replace(/\r?\n/g, '\r\n');
           if (printable) this.output.write(printable);
         }
+        if (s.length > 0 && !s.includes('\r') && !s.includes('\n') && this.cursor < this._pendingBuf.length) {
+          this._substringSearch = null;
+          this.historyIndex = -1;
+          this._lastWasYank = false;
+          this._pendingBuf = this._pendingBuf.slice(0, this.cursor) + s + this._pendingBuf.slice(this.cursor);
+          this.line = this._pendingBuf;
+          this.cursor += s.length;
+          return;
+        }
         let buf = this._pendingBuf + s;
         this._pendingBuf = '';
         let i = 0;
@@ -10967,14 +11008,31 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       _emitLine(line) {
         this.line = '';
         this.cursor = 0;
-        if (this.historySize > 0 && line.length > 0 && this.history[0] !== line) {
-          this.history.unshift(line);
-          if (this.history.length > this.historySize) this.history.pop();
-          this.emit('history', this.history);
+        this.historyIndex = -1;
+        this._substringSearch = null;
+        this._lastWasYank = false;
+        this._undoStack.length = 0;
+        this._redoStack.length = 0;
+        if (this.historySize > 0 && line.length > 0) {
+          if (this.removeHistoryDuplicates) {
+            const dupIdx = this.history.indexOf(line);
+            if (dupIdx !== -1) this.history.splice(dupIdx, 1);
+            this.history.unshift(line);
+            if (this.history.length > this.historySize) this.history.pop();
+            this.emit('history', this.history);
+          } else if (this.history[0] !== line) {
+            this.history.unshift(line);
+            if (this.history.length > this.historySize) this.history.pop();
+            this.emit('history', this.history);
+          }
         }
         if (this._questionCallback) {
           const cb = this._questionCallback;
           this._questionCallback = null;
+          if (this._savedPrompt !== null) {
+            this._prompt = this._savedPrompt;
+            this._savedPrompt = null;
+          }
           cb(line);
         } else {
           this.emit('line', line);
@@ -10984,10 +11042,47 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const columns = (this.output && typeof this.output.columns === 'number' && this.output.columns > 0)
           ? this.output.columns
           : Infinity;
-        const strBeforeCursor = this._prompt + this.line.slice(0, this.cursor);
-        const totalWidth = getStringWidth(strBeforeCursor);
-        if (!Number.isFinite(columns)) return { rows: 0, cols: totalWidth };
-        return { rows: Math.floor(totalWidth / columns), cols: totalWidth % columns };
+        const tabSize = this.tabSize || 8;
+        const strBeforeCursor = (this._prompt + this.line.slice(0, this.cursor)).replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '');
+        const lines = strBeforeCursor.split('\n');
+        let rows = 0;
+        let cols = 0;
+        for (let li = 0; li < lines.length; li++) {
+          let lineCols = 0;
+          let prevZwj = false;
+          for (const ch of lines[li]) {
+            const cp = ch.codePointAt(0);
+            if (cp === 0x09) {
+              prevZwj = false;
+              lineCols += tabSize - (lineCols % tabSize);
+            } else if (cp === 0x200d) {
+              prevZwj = true;
+            } else if (cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f)) {
+              prevZwj = false;
+            } else if (isZeroWidthCodePoint(cp)) {
+              // zero width
+            } else if (prevZwj) {
+              prevZwj = false;
+            } else {
+              lineCols += isFullWidthCodePoint(cp) ? 2 : 1;
+            }
+          }
+          if (li < lines.length - 1) {
+            if (Number.isFinite(columns) && lineCols > columns) {
+              rows += Math.ceil(lineCols / columns);
+            } else {
+              rows += 1;
+            }
+          } else {
+            if (Number.isFinite(columns)) {
+              rows += Math.floor(lineCols / columns);
+              cols = lineCols % columns;
+            } else {
+              cols = lineCols;
+            }
+          }
+        }
+        return { rows, cols };
       }
       setPrompt(prompt) { this._prompt = String(prompt); }
       getPrompt() { return this._prompt; }
@@ -10999,26 +11094,191 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
         const opts = typeof optsOrCb === 'function' ? {} : (optsOrCb || {});
         if (opts && opts.signal && opts.signal.aborted) return;
-        if (this.output && typeof this.output.write === 'function' && query) this.output.write(String(query));
+        const qStr = query !== undefined && query !== null ? String(query) : '';
+        if (this._savedPrompt === null) this._savedPrompt = this._prompt;
+        this._prompt = qStr;
+        if (this.output && typeof this.output.write === 'function' && qStr) this.output.write(qStr);
         if (typeof cb === 'function') this._questionCallback = cb;
+      }
+      _pushUndo() {
+        this._undoStack.push({ line: this.line, cursor: this.cursor });
+        this._redoStack.length = 0;
+      }
+      _pushKill(text) {
+        if (!text) return;
+        this._killRing.unshift(text);
+        if (this._killRing.length > 32) this._killRing.pop();
+        this._killRingCursor = 0;
+      }
+      _prevCharOffset(pos) {
+        if (pos <= 0) return 0;
+        const c = this.line.charCodeAt(pos - 1);
+        if (pos >= 2 && c >= 0xdc00 && c <= 0xdfff) {
+          const hi = this.line.charCodeAt(pos - 2);
+          if (hi >= 0xd800 && hi <= 0xdbff) return pos - 2;
+        }
+        return pos - 1;
+      }
+      _nextCharOffset(pos) {
+        if (pos >= this.line.length) return this.line.length;
+        const c = this.line.charCodeAt(pos);
+        if (pos + 1 < this.line.length && c >= 0xd800 && c <= 0xdbff) {
+          const lo = this.line.charCodeAt(pos + 1);
+          if (lo >= 0xdc00 && lo <= 0xdfff) return pos + 2;
+        }
+        return pos + 1;
+      }
+      _historyNext() {
+        if (this.history.length === 0) return;
+        if (this.historyIndex === -1 && this._substringSearch === null && this.line.length > 0) {
+          this._substringSearch = this.line;
+        }
+        const search = this._substringSearch;
+        if (search !== null) {
+          let idx = this.historyIndex + 1;
+          while (idx < this.history.length) {
+            if (this.history[idx].startsWith(search)) {
+              this.historyIndex = idx;
+              this.line = this.history[idx];
+              this._pendingBuf = this.line;
+              this.cursor = this.line.length;
+              return;
+            }
+            idx++;
+          }
+          this.historyIndex = this.history.length;
+          this.line = search;
+          this._pendingBuf = this.line;
+          this.cursor = this.line.length;
+          return;
+        }
+        if (this.historyIndex + 1 < this.history.length) {
+          this.historyIndex++;
+          this.line = this.history[this.historyIndex];
+          this._pendingBuf = this.line;
+          this.cursor = this.line.length;
+        }
+      }
+      _historyPrev() {
+        if (this.history.length === 0) return;
+        if (this.historyIndex === -1) {
+          this._substringSearch = this.line;
+          return;
+        }
+        const search = this._substringSearch;
+        if (search !== null) {
+          let idx = Math.min(this.historyIndex - 1, this.history.length - 1);
+          while (idx >= 0) {
+            if (this.history[idx].startsWith(search)) {
+              this.historyIndex = idx;
+              this.line = this.history[idx];
+              this._pendingBuf = this.line;
+              this.cursor = this.line.length;
+              return;
+            }
+            idx--;
+          }
+          this.historyIndex = -1;
+          this.line = search;
+          this._pendingBuf = this.line;
+          this.cursor = this.line.length;
+          return;
+        }
+        if (this.historyIndex > 0) {
+          this.historyIndex--;
+          this.line = this.history[this.historyIndex];
+          this._pendingBuf = this.line;
+          this.cursor = this.line.length;
+        } else {
+          this.historyIndex = -1;
+          this._substringSearch = this.line;
+        }
       }
       write(data, key) {
         if (this.paused) this.resume();
         if (key && typeof key === 'object') {
+          const isYankPop = Boolean(key.meta && key.name === 'y');
+          if (!isYankPop) this._lastWasYank = false;
+          if (key.sequence === '\x1f') {
+            if (this._undoStack.length > 0) {
+              this._redoStack.push({ line: this.line, cursor: this.cursor });
+              const st = this._undoStack.pop();
+              this.line = st.line;
+              this._pendingBuf = this.line;
+              this.cursor = st.cursor;
+            }
+            return;
+          }
+          if (key.sequence === '\x1e') {
+            if (this._redoStack.length > 0) {
+              this._undoStack.push({ line: this.line, cursor: this.cursor });
+              const st = this._redoStack.pop();
+              this.line = st.line;
+              this._pendingBuf = this.line;
+              this.cursor = st.cursor;
+            }
+            return;
+          }
+          if ((key.name === 'up' && !key.ctrl && !key.meta) || (key.ctrl && key.name === 'p')) {
+            this._historyNext();
+            return;
+          }
+          if ((key.name === 'down' && !key.ctrl && !key.meta) || (key.ctrl && key.name === 'n')) {
+            this._historyPrev();
+            return;
+          }
+          this._substringSearch = null;
+          this.historyIndex = -1;
           if (key.ctrl && key.name === 'c') {
             if (this.listenerCount('SIGINT') > 0) this.emit('SIGINT');
             else this.close();
             return;
           }
-          if (key.ctrl && key.name === 'u') {
-            this.line = this.line.slice(this.cursor);
-            this._pendingBuf = this.line;
-            this.cursor = 0;
+          if (key.ctrl && key.name === 'l') {
             return;
           }
-          if (key.ctrl && key.name === 'k') {
-            this.line = this.line.slice(0, this.cursor);
-            this._pendingBuf = this.line;
+          if ((key.ctrl && key.name === 'u') || (key.ctrl && key.shift && key.name === 'backspace')) {
+            if (this.cursor > 0) {
+              this._pushUndo();
+              this._pushKill(this.line.slice(0, this.cursor));
+              this.line = this.line.slice(this.cursor);
+              this._pendingBuf = this.line;
+              this.cursor = 0;
+            }
+            return;
+          }
+          if ((key.ctrl && key.name === 'k') || (key.ctrl && key.shift && key.name === 'delete')) {
+            if (this.cursor < this.line.length) {
+              this._pushUndo();
+              this._pushKill(this.line.slice(this.cursor));
+              this.line = this.line.slice(0, this.cursor);
+              this._pendingBuf = this.line;
+            }
+            return;
+          }
+          if (key.ctrl && key.name === 'y') {
+            if (this._killRing.length > 0) {
+              this._pushUndo();
+              const txt = this._killRing[0];
+              this._killRingCursor = 0;
+              this.line = this.line.slice(0, this.cursor) + txt + this.line.slice(this.cursor);
+              this._pendingBuf = this.line;
+              this.cursor += txt.length;
+              this._lastWasYank = true;
+              this._yankLen = txt.length;
+            }
+            return;
+          }
+          if (key.meta && key.name === 'y') {
+            if (this._lastWasYank && this._killRing.length > 1) {
+              this._killRingCursor = (this._killRingCursor + 1) % this._killRing.length;
+              const txt = this._killRing[this._killRingCursor];
+              const start = this.cursor - this._yankLen;
+              this.line = this.line.slice(0, start) + txt + this.line.slice(this.cursor);
+              this._pendingBuf = this.line;
+              this.cursor = start + txt.length;
+              this._yankLen = txt.length;
+            }
             return;
           }
           if (key.ctrl && key.name === 'a') {
@@ -11037,47 +11297,68 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             this.cursor = this.line.length;
             return;
           }
-          if (key.name === 'left' && !key.ctrl && !key.meta) {
-            if (this.cursor > 0) this.cursor--;
+          if ((key.name === 'left' && !key.ctrl && !key.meta) || (key.ctrl && key.name === 'b')) {
+            this.cursor = this._prevCharOffset(this.cursor);
             return;
           }
-          if (key.name === 'right' && !key.ctrl && !key.meta) {
-            if (this.cursor < this.line.length) this.cursor++;
+          if ((key.name === 'right' && !key.ctrl && !key.meta) || (key.ctrl && key.name === 'f')) {
+            this.cursor = this._nextCharOffset(this.cursor);
             return;
           }
           if ((key.meta && key.name === 'f') || (key.ctrl && key.name === 'right')) {
             const tail = this.line.slice(this.cursor);
-            const m = /^\s*(?:[a-zA-Z0-9_]+|[^a-zA-Z0-9_\s])\s*/.exec(tail);
+            const m = /^\s*(?:[a-zA-Z0-9_]+|[^a-zA-Z0-9_\s]+)\s*/.exec(tail);
             if (m) this.cursor += m[0].length;
             else this.cursor = this.line.length;
             return;
           }
           if ((key.meta && key.name === 'b') || (key.ctrl && key.name === 'left')) {
             const head = this.line.slice(0, this.cursor);
-            const m = /(?:[a-zA-Z0-9_]+|[^a-zA-Z0-9_\s])\s*$/.exec(head);
+            const m = /(?:[a-zA-Z0-9_]+|[^a-zA-Z0-9_\s]+)\s*$/.exec(head);
             if (m) this.cursor -= m[0].length;
             else this.cursor = 0;
             return;
           }
-          if (key.meta && key.name === 'd') {
-            const tail = this.line.slice(this.cursor);
-            const m = /^\s*(?:[a-zA-Z0-9_]+|[^a-zA-Z0-9_\s])\s*/.exec(tail);
-            const delLen = m ? m[0].length : tail.length;
-            this.line = this.line.slice(0, this.cursor) + this.line.slice(this.cursor + delLen);
-            this._pendingBuf = this.line;
-            return;
-          }
-          if (key.name === 'backspace') {
+          if ((key.ctrl && key.name === 'w') || ((key.ctrl || key.meta) && !key.shift && key.name === 'backspace')) {
             if (this.cursor > 0) {
-              this.line = this.line.slice(0, this.cursor - 1) + this.line.slice(this.cursor);
+              this._pushUndo();
+              const head = this.line.slice(0, this.cursor);
+              const m = /(?:[a-zA-Z0-9_]+|[^a-zA-Z0-9_\s]+)\s*$/.exec(head);
+              const newPos = m ? this.cursor - m[0].length : 0;
+              this._pushKill(this.line.slice(newPos, this.cursor));
+              this.line = this.line.slice(0, newPos) + this.line.slice(this.cursor);
               this._pendingBuf = this.line;
-              this.cursor--;
+              this.cursor = newPos;
             }
             return;
           }
-          if (key.name === 'delete') {
+          if ((key.meta && key.name === 'd') || ((key.ctrl || key.meta) && !key.shift && key.name === 'delete')) {
             if (this.cursor < this.line.length) {
-              this.line = this.line.slice(0, this.cursor) + this.line.slice(this.cursor + 1);
+              this._pushUndo();
+              const tail = this.line.slice(this.cursor);
+              const m = /^\s*(?:[a-zA-Z0-9_]+|[^a-zA-Z0-9_\s]+)\s*/.exec(tail);
+              const delLen = m ? m[0].length : tail.length;
+              this._pushKill(this.line.slice(this.cursor, this.cursor + delLen));
+              this.line = this.line.slice(0, this.cursor) + this.line.slice(this.cursor + delLen);
+              this._pendingBuf = this.line;
+            }
+            return;
+          }
+          if ((key.name === 'backspace' && !key.ctrl && !key.meta) || (key.ctrl && key.name === 'h')) {
+            if (this.cursor > 0) {
+              this._pushUndo();
+              const prev = this._prevCharOffset(this.cursor);
+              this.line = this.line.slice(0, prev) + this.line.slice(this.cursor);
+              this._pendingBuf = this.line;
+              this.cursor = prev;
+            }
+            return;
+          }
+          if ((key.name === 'delete' && !key.ctrl && !key.meta) || (key.ctrl && key.name === 'd')) {
+            if (this.cursor < this.line.length) {
+              this._pushUndo();
+              const next = this._nextCharOffset(this.cursor);
+              this.line = this.line.slice(0, this.cursor) + this.line.slice(next);
               this._pendingBuf = this.line;
             }
             return;
@@ -11233,11 +11514,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       [Symbol.asyncDispose]() { this.close(); return Promise.resolve(); }
     }
 
+    function Interface(input, output, completer, terminal) {
+      return new InterfaceImpl(input, output, completer, terminal);
+    }
+    Interface.prototype = InterfaceImpl.prototype;
+    Object.setPrototypeOf(Interface, InterfaceImpl);
+
     function createInterface(input, output, completer, terminal) {
-      return new Interface(input, output, completer, terminal);
+      return new InterfaceImpl(input, output, completer, terminal);
     }
 
-    class PromisesInterface extends Interface {
+    class PromisesInterface extends InterfaceImpl {
       constructor(input, output, completer, terminal) {
         super(input, output, completer, terminal);
         this._asyncCompleter = true;
