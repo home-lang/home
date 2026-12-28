@@ -429,4 +429,16 @@
   ffiModule.default = ffiModule;
 
   builtins['bun:ffi'] = ffiModule;
+  if (globalThis.Bun && !globalThis.Bun.FFI) {
+    globalThis.Bun.FFI = {
+      viewSource,
+      dlopen,
+      linkSymbols,
+      toBuffer,
+      toArrayBuffer,
+      CString,
+      ptr,
+      read,
+    };
+  }
 })();

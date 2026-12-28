@@ -4370,4 +4370,174 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     }
     globalThis.ResolveError = ResolveError;
   }
+
+  // Bun.FetchSession (reusable HTTP session with base headers and cookie persistence)
+  if (typeof bunApi.FetchSession !== 'function') {
+    class FetchSession {
+      constructor(options) {
+        const opts = (options && typeof options === 'object') ? options : {};
+        this._baseURL = typeof opts.baseURL === 'string' ? opts.baseURL : '';
+        this._defaultHeaders = opts.headers ? new Headers(opts.headers) : null;
+        this._cookies = new Map();
+        this._closed = false;
+      }
+      async fetch(input, init) {
+        let target = input;
+        if (typeof target === 'string' && this._baseURL && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(target)) {
+          target = new URL(target, this._baseURL).href;
+        }
+        const mergedInit = init ? Object.assign({}, init) : {};
+        const headers = new Headers(this._defaultHeaders || undefined);
+        if (mergedInit.headers) {
+          const extra = new Headers(mergedInit.headers);
+          extra.forEach((v, k) => headers.set(k, v));
+        }
+        if (this._cookies.size > 0 && !headers.has('cookie')) {
+          const pairs = [];
+          for (const [k, v] of this._cookies) pairs.push(`${k}=${v}`);
+          headers.set('cookie', pairs.join('; '));
+        }
+        mergedInit.headers = headers;
+        const res = await bunApi.fetch(target, mergedInit);
+        try {
+          const setCookies = typeof res.headers.getSetCookie === 'function'
+            ? res.headers.getSetCookie()
+            : (res.headers.get('set-cookie') ? [res.headers.get('set-cookie')] : []);
+          for (const sc of setCookies) {
+            const first = String(sc).split(';')[0];
+            const eq = first.indexOf('=');
+            if (eq > 0) this._cookies.set(first.slice(0, eq).trim(), first.slice(eq + 1).trim());
+          }
+        } catch {}
+        return res;
+      }
+      async close() {
+        this._closed = true;
+        this._cookies.clear();
+      }
+    }
+    bunApi.FetchSession = FetchSession;
+  }
+
+  // Bun.ModuleGraph (in-memory / virtual module graph loader)
+  if (typeof bunApi.ModuleGraph !== 'function') {
+    class ModuleGraph {
+      constructor(options) {
+        this._files = new Map();
+        this._cache = new Map();
+        this._disposed = false;
+        if (options && typeof options === 'object') {
+          const fileMap = (options.files && typeof options.files === 'object') ? options.files : options;
+          for (const [k, v] of Object.entries(fileMap)) {
+            if (typeof v === 'string') this._files.set(k, v);
+          }
+        }
+      }
+      async import(specifier) {
+        if (this._disposed) throw new Error('ModuleGraph has been disposed');
+        const key = String(specifier);
+        if (this._cache.has(key)) return this._cache.get(key);
+        let source = this._files.get(key);
+        if (source === undefined && key.startsWith('./')) source = this._files.get(key.slice(2));
+        if (source === undefined && !key.startsWith('./')) source = this._files.get('./' + key);
+        if (source === undefined) {
+          throw new globalThis.ResolveMessage(`Cannot find module '${key}'`, { specifier: key });
+        }
+        const exportsObj = {};
+        const moduleObj = { exports: exportsObj };
+        const transformed = source
+          .replace(/\bexport\s+default\s+/g, 'module.exports.default = ')
+          .replace(/\bexport\s+(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=/g, 'const $1 = exports.$1 =')
+          .replace(/\bexport\s+function\s+([A-Za-z_$][\w$]*)\s*\(/g, 'exports.$1 = function $1(');
+        const fn = new Function('exports', 'module', 'require', transformed);
+        const localReq = (req) => {
+          if (this._cache.has(req)) return this._cache.get(req);
+          if (typeof globalThis.require === 'function') return globalThis.require(req);
+          throw new Error(`Cannot resolve '${req}' inside ModuleGraph`);
+        };
+        fn(exportsObj, moduleObj, localReq);
+        const ns = Object.assign(Object.create(null), moduleObj.exports);
+        this._cache.set(key, ns);
+        return ns;
+      }
+      async run(specifier) {
+        if (specifier !== undefined) return await this.import(specifier);
+        const firstKey = this._files.keys().next().value;
+        if (firstKey === undefined) return undefined;
+        return await this.import(firstKey);
+      }
+      dispose() {
+        this._disposed = true;
+        this._files.clear();
+        this._cache.clear();
+      }
+    }
+    bunApi.ModuleGraph = ModuleGraph;
+  }
+
+  // Web console prompt globals: alert, confirm, prompt, postMessage
+  function readPromptLine(label) {
+    if (typeof process !== 'undefined' && process.stdout && typeof process.stdout.write === 'function') {
+      process.stdout.write(label);
+    }
+    try {
+      const buf = Buffer.alloc(1);
+      const bytes = [];
+      while (true) {
+        let n = 0;
+        try { n = fs.readSync(0, buf, 0, 1, null); } catch { break; }
+        if (n <= 0) {
+          if (bytes.length === 0) return null;
+          break;
+        }
+        if (buf[0] === 0x0a) break;
+        if (buf[0] !== 0x0d) bytes.push(buf[0]);
+      }
+      return Buffer.from(bytes).toString('utf8');
+    } catch {
+      return null;
+    }
+  }
+  if (typeof globalThis.alert !== 'function') {
+    globalThis.alert = function alert(message) {
+      const text = message !== undefined ? String(message) : 'Alert';
+      readPromptLine(`${text} [Enter] `);
+    };
+  }
+  if (typeof globalThis.confirm !== 'function') {
+    globalThis.confirm = function confirm(message) {
+      const text = message !== undefined ? String(message) : 'Confirm';
+      const line = readPromptLine(`${text} [y/N] `);
+      if (line === null) return false;
+      const trimmed = line.trim().toLowerCase();
+      return trimmed === 'y' || trimmed === 'yes';
+    };
+  }
+  if (typeof globalThis.prompt !== 'function') {
+    globalThis.prompt = function prompt(message, defaultValue) {
+      const text = message !== undefined ? String(message) : 'Prompt';
+      const suffix = defaultValue !== undefined ? ` [${String(defaultValue)}]` : '';
+      const line = readPromptLine(`${text}${suffix} `);
+      if (line === null) return null;
+      if (line.length === 0 && defaultValue !== undefined) return String(defaultValue);
+      return line;
+    };
+  }
+  if (typeof globalThis.postMessage !== 'function') {
+    globalThis.postMessage = function postMessage(message) {
+      let cloned = message;
+      try { if (typeof globalThis.structuredClone === 'function') cloned = globalThis.structuredClone(message); } catch {}
+      queueMicrotask(() => {
+        const ev = typeof globalThis.MessageEvent === 'function'
+          ? new globalThis.MessageEvent('message', { data: cloned })
+          : { type: 'message', data: cloned };
+        if (typeof globalThis.dispatchEvent === 'function') {
+          try { globalThis.dispatchEvent(ev); } catch {}
+        }
+        if (typeof globalThis.onmessage === 'function') {
+          try { globalThis.onmessage(ev); } catch {}
+        }
+      });
+    };
+  }
 };
