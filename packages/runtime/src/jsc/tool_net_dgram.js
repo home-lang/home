@@ -1458,8 +1458,11 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       }
       // Ultra-fast path for UTF-8 strings: encode into native thread-local scratch
       // and send() in one C-API call with zero JS Buffer allocation!
+      const syncBurstCap = 262144;
+      const syncBytes = this._syncWrittenBytes || 0;
       if (typeof chunk === 'string' && (!encoding || encoding === 'utf8' || encoding === 'utf-8') &&
           this._writeQueue.length === 0 && !this.connecting && this._fd >= 0 &&
+          syncBytes < syncBurstCap &&
           typeof native.writeString === 'function') {
         const schedCb = (fn, arg) => {
           const nt = (globalThis.process && typeof globalThis.process.nextTick === 'function') ? globalThis.process.nextTick : queueMicrotask;
@@ -1473,6 +1476,8 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         if (typeof res === 'number') {
           if (res >= 0) {
             this._bytesWritten += res;
+            if (syncBytes === 0) queueMicrotask(() => { this._syncWrittenBytes = 0; });
+            this._syncWrittenBytes = syncBytes + res;
             if (this._timeoutMs > 0 || this._timeoutTimer !== null) this._resetTimeout();
             if (!globalThis.__home_tool_net_host_integrated) scheduleBurst();
             if (typeof cb === 'function') schedCb(cb, null);
@@ -1497,7 +1502,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       const buf = toBytes(chunk, encoding);
       // Fast path: write directly when socket is connected and queue is empty
       // (avoids queue allocation, array shift, and redundant host poll sync).
-      if (this._writeQueue.length === 0 && !this.connecting && this._fd >= 0) {
+      if (this._writeQueue.length === 0 && !this.connecting && this._fd >= 0 && syncBytes < syncBurstCap) {
         const schedCb = (fn, arg) => {
           const nt = (globalThis.process && typeof globalThis.process.nextTick === 'function') ? globalThis.process.nextTick : queueMicrotask;
           nt(() => fn(arg));
@@ -1510,6 +1515,8 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         const n = native.write(this._fd, buf, 0, len);
         if (n === len) {
           this._bytesWritten += n;
+          if (syncBytes === 0) queueMicrotask(() => { this._syncWrittenBytes = 0; });
+          this._syncWrittenBytes = syncBytes + n;
           if (this._timeoutMs > 0 || this._timeoutTimer !== null) this._resetTimeout();
           if (!globalThis.__home_tool_net_host_integrated) scheduleBurst();
           if (typeof cb === 'function') schedCb(cb, null);
@@ -1537,9 +1544,11 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         return false;
       }
       this._writeQueue.push({ buf, cb });
-      if (!this.connecting && this._fd >= 0) {
+      if (!this.connecting && this._fd >= 0 && syncBytes < syncBurstCap) {
         this._flushWrites();
         if (this._writeQueue.length > 0) scheduleBurst();
+      } else if (!this.connecting && this._fd >= 0) {
+        scheduleBurst();
       }
       if (this._writeQueue.length > 0) {
         this._needDrain = true;

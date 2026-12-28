@@ -1207,6 +1207,26 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       const sc = this._lockedStatusCode !== undefined ? this._lockedStatusCode : this.statusCode;
       const sm = this._lockedStatusCode !== undefined ? this._lockedStatusMessage : this.statusMessage;
       const msg = sm !== undefined ? sm : (STATUS_CODES[sc] || 'unknown');
+      if (sc === 200 && msg === 'OK' && typeof knownLength === 'number' && !this._explicitWriteHead &&
+          this._hdrMap.size === 0 && this._removedHeaders.size === 0 && this._method !== 'HEAD') {
+        this._headSentToSocket = true;
+        this.headersSent = true;
+        this.chunkedEncoding = false;
+        const dateLine = this.sendDate ? `Date: ${getHttpDateHeader()}\r\n` : '';
+        const connLine = this.shouldKeepAlive ? 'Connection: keep-alive\r\n' : 'Connection: close\r\n';
+        let kaLine = '';
+        if (this.shouldKeepAlive) {
+          const srv = this._server || (this.socket && this.socket.server);
+          const kaMs = srv && typeof srv.keepAliveTimeout === 'number' ? srv.keepAliveTimeout : 0;
+          const kaSec = Math.trunc(kaMs / 1000);
+          if (kaSec > 0) {
+            const maxReq = srv && typeof srv.maxRequestsPerSocket === 'number' && srv.maxRequestsPerSocket > 0 ? srv.maxRequestsPerSocket : 0;
+            kaLine = maxReq > 0 ? `Keep-Alive: timeout=${kaSec}, max=${maxReq}\r\n` : `Keep-Alive: timeout=${kaSec}\r\n`;
+          }
+        }
+        this._lastHeadWasAscii = true;
+        return `HTTP/1.1 200 OK\r\n${dateLine}${connLine}${kaLine}Content-Length: ${knownLength}\r\n\r\n`;
+      }
       if (typeof msg === 'string' && hasInvalidHeaderChar(msg)) {
         throw makeErr('ERR_INVALID_CHAR', 'Invalid character in statusMessage', TypeError);
       }
@@ -1507,8 +1527,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       this.writableEnded = true;
       if (chunkByteLen > 0 && this._hasBody()) this._bytesWritten += chunkByteLen;
       if (!this._headSentToSocket) {
+        this._lastHeadWasAscii = false;
         const head = this._buildHead(chunkByteLen);
-        const headIsAscii = /^[\x00-\x7f]*$/.test(head);
+        const headIsAscii = this._lastHeadWasAscii || /^[\x00-\x7f]*$/.test(head);
         if (this.socket && !this.socket.destroyed && !sockAlreadyClosed) {
           if (this._hasBody() && !this.chunkedEncoding && isUtf8StringChunk && headIsAscii) {
             // Single UTF-8 encode + single send() syscall for ASCII-header string responses.
@@ -1516,15 +1537,15 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           } else if (this._hasBody() && !this.chunkedEncoding && (isUtf8StringChunk || (buf && buf.byteLength > 0))) {
             // Coalesce latin1 response headers + small body into one socket write;
             // avoid copying large bodies (>= 4 KB) on every pipelined response.
-            const headBytes = toBuf(head, 'latin1');
             const bodyBytes = isUtf8StringChunk ? toBuf(chunk, 'utf8') : buf;
             if (bodyBytes.byteLength < 4096) {
+              const headBytes = toBuf(head, 'latin1');
               const combined = new Uint8Array(headBytes.byteLength + bodyBytes.byteLength);
               combined.set(headBytes, 0);
               combined.set(bodyBytes, headBytes.byteLength);
               this.socket.write(combined);
             } else {
-              this.socket.write(headBytes);
+              this.socket.write(headIsAscii ? head : toBuf(head, 'latin1'));
               this.socket.write(bodyBytes);
             }
           } else {
@@ -1891,6 +1912,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       let activeRes = null;
       const responseQueue = [];
       let responsePending = false;
+      let inProcessBuffer = false;
       let waitingDrain = false;
       let detached = false;
       let keepAliveAfter = true;
@@ -2024,7 +2046,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       };
 
       const processBuffer = () => {
-        if (detached || socket.destroyed || waitingDrain) return;
+        if (detached || socket.destroyed || waitingDrain || inProcessBuffer) return;
+        inProcessBuffer = true;
+        try {
         while (!detached && !socket.destroyed && !waitingDrain) {
           if (activeDecoder) {
             if (rawBuf.byteLength === 0) break;
@@ -2373,7 +2397,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
                       processBuffer();
                     });
                   }
-                } else {
+                } else if (!inProcessBuffer) {
                   queueMicrotask(processBuffer);
                 }
               }
@@ -2475,6 +2499,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
               responseQueue.length < 64 && rawBuf.byteLength > 0 && rawBuf.indexOf(CRLF2_BUF) !== -1;
             if (!canPipeline) break;
           }
+        }
+        } finally {
+          inProcessBuffer = false;
         }
       };
 

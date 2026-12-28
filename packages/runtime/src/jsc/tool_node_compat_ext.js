@@ -10336,8 +10336,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         (code >= 0xfe30 && code <= 0xfe6f) ||
         (code >= 0xff00 && code <= 0xff60) ||
         (code >= 0xffe0 && code <= 0xffe6) ||
+        (code >= 0x1f200 && code <= 0x1f2ff) ||
         (code >= 0x1f300 && code <= 0x1f64f) ||
+        (code >= 0x1f680 && code <= 0x1f6ff) ||
         (code >= 0x1f900 && code <= 0x1f9ff) ||
+        (code >= 0x1fa00 && code <= 0x1faff) ||
         (code >= 0x20000 && code <= 0x3fffd)
       );
     }
@@ -10359,10 +10362,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (typeof str !== 'string' || str.length === 0) return 0;
       const stripped = str.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '');
       let width = 0;
+      let prevZwj = false;
       for (const ch of stripped) {
         const cp = ch.codePointAt(0);
-        if (cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f)) continue;
+        if (cp === 0x200d) {
+          prevZwj = true;
+          continue;
+        }
+        if (cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f)) {
+          prevZwj = false;
+          continue;
+        }
         if (isZeroWidthCodePoint(cp)) continue;
+        if (prevZwj) {
+          prevZwj = false;
+          continue;
+        }
         width += isFullWidthCodePoint(cp) ? 2 : 1;
       }
       return width;
