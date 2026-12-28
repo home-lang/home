@@ -598,7 +598,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       return Boolean(v && typeof v === 'object' && (
         v instanceof KeyObject ||
         v[Symbol.toStringTag] === 'KeyObject' ||
-        Boolean(v._ed25519Raw) || Boolean(v._x25519Raw) || Boolean(v._rsa) || Boolean(v._ec)
+        Boolean(v._ed25519Raw) || Boolean(v._x25519Raw) || Boolean(v._ed448Raw) || Boolean(v._rsa) || Boolean(v._ec) || Boolean(v._dsa)
       ));
     },
   };
@@ -4331,6 +4331,301 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   const ED25519_PKCS8_PREFIX = new Uint8Array([0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20]);
   const X25519_SPKI_PREFIX = new Uint8Array([0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e, 0x03, 0x21, 0x00]);
   const X25519_PKCS8_PREFIX = new Uint8Array([0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e, 0x04, 0x22, 0x04, 0x20]);
+  const ED448_SPKI_PREFIX = new Uint8Array([0x30, 0x43, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x71, 0x03, 0x3a, 0x00]);
+  const ED448_PKCS8_PREFIX = new Uint8Array([0x30, 0x47, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x71, 0x04, 0x3b, 0x04, 0x39]);
+
+  // RFC 8032 Ed448 (Edwards448 curve over p = 2^448 - 2^224 - 1, SHAKE256)
+  const ED448_P = (1n << 448n) - (1n << 224n) - 1n;
+  const ED448_D = ED448_P - 39081n;
+  const ED448_L = (1n << 446n) - 0x8335dc163bb124b65129c96fde933d8d723a70aadc873d6d54a7bb0dn;
+  const ED448_BX = 0x4f1970c66bed0ded221d15a622bf36da9e146570470f1767ea6de324a3d3a46412ae1af72ab66511433b80e18b00938e2626a82bc70cc05en;
+  const ED448_BY = 0x693f46716eb6bc248876203756c9c7624bea73736ca3984087789c1e05a0c2d73ad3ff1ce67c39c4fdbd132c4ed7c8ad9808795bf230fa14n;
+  function ed448Mod(x) { const r = x % ED448_P; return r < 0n ? r + ED448_P : r; }
+  function ed448Pow(b, e) {
+    let r = 1n, base = ed448Mod(b), exp = e;
+    while (exp > 0n) {
+      if (exp & 1n) r = (r * base) % ED448_P;
+      base = (base * base) % ED448_P;
+      exp >>= 1n;
+    }
+    return r;
+  }
+  function ed448Add(P1, P2) {
+    const X1 = P1[0], Y1 = P1[1], Z1 = P1[2];
+    const X2 = P2[0], Y2 = P2[1], Z2 = P2[2];
+    const A = (Z1 * Z2) % ED448_P;
+    const B = (A * A) % ED448_P;
+    const C = (X1 * X2) % ED448_P;
+    const D = (Y1 * Y2) % ED448_P;
+    const E = ((ED448_D * C) % ED448_P * D) % ED448_P;
+    const F = ed448Mod(B - E);
+    const G = (B + E) % ED448_P;
+    const H = ((X1 + Y1) * (X2 + Y2)) % ED448_P;
+    return [
+      ((A * F) % ED448_P * ed448Mod(H - C - D)) % ED448_P,
+      ((A * G) % ED448_P * ed448Mod(D - C)) % ED448_P,
+      (F * G) % ED448_P,
+    ];
+  }
+  function ed448Double(P1) {
+    const X1 = P1[0], Y1 = P1[1], Z1 = P1[2];
+    const B = ((X1 + Y1) * (X1 + Y1)) % ED448_P;
+    const C = (X1 * X1) % ED448_P;
+    const D = (Y1 * Y1) % ED448_P;
+    const E = (C + D) % ED448_P;
+    const H = (Z1 * Z1) % ED448_P;
+    const J = ed448Mod(E - 2n * H);
+    return [
+      (ed448Mod(B - E) * J) % ED448_P,
+      (E * ed448Mod(C - D)) % ED448_P,
+      (E * J) % ED448_P,
+    ];
+  }
+  function ed448Mul(P, s) {
+    let R = [0n, 1n, 1n], Q = P, k = s;
+    while (k > 0n) {
+      if (k & 1n) R = ed448Add(R, Q);
+      Q = ed448Double(Q);
+      k >>= 1n;
+    }
+    return R;
+  }
+  function ed448BytesToIntLE(b) {
+    let v = 0n;
+    for (let i = b.length - 1; i >= 0; i--) v = (v << 8n) | BigInt(b[i]);
+    return v;
+  }
+  function ed448IntToBytesLE(v, len) {
+    const out = new Uint8Array(len);
+    let x = v;
+    for (let i = 0; i < len; i++) { out[i] = Number(x & 0xffn); x >>= 8n; }
+    return out;
+  }
+  function ed448EncodePoint(P) {
+    const zi = ed448Pow(P[2], ED448_P - 2n);
+    const x = (P[0] * zi) % ED448_P;
+    const y = (P[1] * zi) % ED448_P;
+    const out = ed448IntToBytesLE(y, 57);
+    if (x & 1n) out[56] |= 0x80;
+    return out;
+  }
+  function ed448DecodePoint(b) {
+    if (!b || b.length !== 57) return null;
+    if ((b[56] & 0x7f) !== 0) return null;
+    const xSign = (b[56] >> 7) & 1;
+    const yBytes = new Uint8Array(b);
+    yBytes[56] = 0;
+    const y = ed448BytesToIntLE(yBytes);
+    if (y >= ED448_P) return null;
+    const y2 = (y * y) % ED448_P;
+    const u = ed448Mod(y2 - 1n);
+    const v = ed448Mod(ED448_D * y2 - 1n);
+    const a = (u * ed448Pow(v, ED448_P - 2n)) % ED448_P;
+    let x = ed448Pow(a, (ED448_P + 1n) >> 2n);
+    if ((x * x) % ED448_P !== a) return null;
+    if (x === 0n && xSign === 1) return null;
+    if (Number(x & 1n) !== xSign) x = ED448_P - x;
+    return [x, y, 1n];
+  }
+  function ed448Shake114(chunks) {
+    const h = cryptoApi.createHash('shake256', { outputLength: 114 });
+    for (let i = 0; i < chunks.length; i++) h.update(chunks[i]);
+    return h.digest();
+  }
+  function ed448Dom4(ctx) {
+    const c = ctx && ctx.byteLength ? ctx : new Uint8Array(0);
+    const out = new Uint8Array(10 + c.byteLength);
+    out[0] = 0x53; out[1] = 0x69; out[2] = 0x67; out[3] = 0x45;
+    out[4] = 0x64; out[5] = 0x34; out[6] = 0x34; out[7] = 0x38;
+    out[8] = 0; out[9] = c.byteLength & 0xff;
+    if (c.byteLength) out.set(c, 10);
+    return out;
+  }
+  function ed448Clamp(h57) {
+    const a = new Uint8Array(h57);
+    a[0] &= 0xfc;
+    a[55] |= 0x80;
+    a[56] = 0;
+    return ed448BytesToIntLE(a);
+  }
+  function ed448PublicFromSeed(seed57) {
+    const h = ed448Shake114([seed57]);
+    const s = ed448Clamp(h.subarray(0, 57));
+    return ed448EncodePoint(ed448Mul([ED448_BX, ED448_BY, 1n], s));
+  }
+  function ed448Sign(seed57, msg, ctx) {
+    const h = ed448Shake114([seed57]);
+    const s = ed448Clamp(h.subarray(0, 57));
+    const prefix = h.subarray(57, 114);
+    const A = ed448EncodePoint(ed448Mul([ED448_BX, ED448_BY, 1n], s));
+    const dom = ed448Dom4(ctx);
+    const r = ed448BytesToIntLE(ed448Shake114([dom, prefix, msg])) % ED448_L;
+    const R = ed448EncodePoint(ed448Mul([ED448_BX, ED448_BY, 1n], r));
+    const k = ed448BytesToIntLE(ed448Shake114([dom, R, A, msg])) % ED448_L;
+    const S = (r + k * s) % ED448_L;
+    const sig = new Uint8Array(114);
+    sig.set(R, 0);
+    sig.set(ed448IntToBytesLE(S, 57), 57);
+    return sig;
+  }
+  function ed448Verify(pub57, msg, sig114, ctx) {
+    if (!sig114 || sig114.byteLength !== 114) return false;
+    const A = ed448DecodePoint(pub57);
+    const R = ed448DecodePoint(sig114.subarray(0, 57));
+    if (!A || !R) return false;
+    const S = ed448BytesToIntLE(sig114.subarray(57, 114));
+    if (S >= ED448_L) return false;
+    const dom = ed448Dom4(ctx);
+    const k = ed448BytesToIntLE(ed448Shake114([dom, sig114.subarray(0, 57), pub57, msg])) % ED448_L;
+    const lhs = ed448Double(ed448Double(ed448Mul([ED448_BX, ED448_BY, 1n], S)));
+    const rhs = ed448Double(ed448Double(ed448Add(R, ed448Mul(A, k))));
+    const lhsE = ed448EncodePoint(lhs), rhsE = ed448EncodePoint(rhs);
+    for (let i = 0; i < 57; i++) if (lhsE[i] !== rhsE[i]) return false;
+    return true;
+  }
+
+  // FIPS 186-4 DSA (SPKI, PKCS#8, SSLeay PEM/DER, sign & verify with DER or IEEE-P1363)
+  const DSA_OID_BYTES = new Uint8Array([0x2a, 0x86, 0x48, 0xce, 0x38, 0x04, 0x01]);
+  const DSA_OID_DER = new Uint8Array([0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x38, 0x04, 0x01]);
+  function bigBitLen(n) {
+    if (n <= 0n) return 0;
+    return n.toString(2).length;
+  }
+  function bigModInv(a, m) {
+    let t = 0n, newT = 1n;
+    let r = m, newR = ((a % m) + m) % m;
+    while (newR !== 0n) {
+      const q = r / newR;
+      const tmpT = t - q * newT; t = newT; newT = tmpT;
+      const tmpR = r - q * newR; r = newR; newR = tmpR;
+    }
+    if (r !== 1n) return null;
+    return t < 0n ? t + m : t;
+  }
+  function bytesToBigBE(buf) {
+    let v = 0n;
+    for (let i = 0; i < buf.length; i++) v = (v << 8n) | BigInt(buf[i]);
+    return v;
+  }
+  function bigToFixedBE(n, len) {
+    const out = Buffer.alloc(len, 0);
+    let x = n;
+    for (let i = len - 1; i >= 0 && x > 0n; i--) { out[i] = Number(x & 0xffn); x >>= 8n; }
+    return out;
+  }
+  function encodeDsaSpki(dsa) {
+    const params = derSeq([derInt(dsa.p.toString(16)), derInt(dsa.q.toString(16)), derInt(dsa.g.toString(16))]);
+    const algId = derSeq([DSA_OID_DER, params]);
+    return derSeq([algId, derBitString(derInt(dsa.y.toString(16)))]);
+  }
+  function encodeDsaPkcs8(dsa) {
+    const params = derSeq([derInt(dsa.p.toString(16)), derInt(dsa.q.toString(16)), derInt(dsa.g.toString(16))]);
+    const algId = derSeq([DSA_OID_DER, params]);
+    return derSeq([derInt('0'), algId, derTag(0x04, derInt(dsa.x.toString(16)))]);
+  }
+  function parseDsaDer(bytes) {
+    try {
+      const root = derReadTlv(bytes, 0);
+      if (root.tag !== 0x30) return null;
+      const children = derReadChildren(root.value);
+      if (children.length === 2 && children[0].tag === 0x30 && children[1].tag === 0x03) {
+        const algParts = derReadChildren(children[0].value);
+        if (algParts.length === 2 && algParts[0].tag === 0x06 && algParts[0].value.byteLength === DSA_OID_BYTES.length && bytesPrefixMatch(algParts[0].value, DSA_OID_BYTES) && algParts[1].tag === 0x30) {
+          const pParts = derReadChildren(algParts[1].value);
+          if (pParts.length === 3 && pParts[0].tag === 0x02 && pParts[1].tag === 0x02 && pParts[2].tag === 0x02) {
+            const yTlv = derReadTlv(children[1].value.subarray(1), 0);
+            if (yTlv.tag === 0x02) {
+              const p = bytesToBigBE(pParts[0].value), q = bytesToBigBE(pParts[1].value), g = bytesToBigBE(pParts[2].value), y = bytesToBigBE(yTlv.value);
+              return { type: 'public', dsa: { p, q, g, y } };
+            }
+          }
+        }
+      }
+      if (children.length >= 3 && children[0].tag === 0x02 && children[1].tag === 0x30 && children[2].tag === 0x04) {
+        const algParts = derReadChildren(children[1].value);
+        if (algParts.length === 2 && algParts[0].tag === 0x06 && algParts[0].value.byteLength === DSA_OID_BYTES.length && bytesPrefixMatch(algParts[0].value, DSA_OID_BYTES) && algParts[1].tag === 0x30) {
+          const pParts = derReadChildren(algParts[1].value);
+          if (pParts.length === 3 && pParts[0].tag === 0x02 && pParts[1].tag === 0x02 && pParts[2].tag === 0x02) {
+            const xTlv = derReadTlv(children[2].value, 0);
+            if (xTlv.tag === 0x02) {
+              const p = bytesToBigBE(pParts[0].value), q = bytesToBigBE(pParts[1].value), g = bytesToBigBE(pParts[2].value), x = bytesToBigBE(xTlv.value);
+              const y = modPowBig(g, x, p);
+              return { type: 'private', dsa: { p, q, g, y, x } };
+            }
+          }
+        }
+      }
+      if (children.length === 6 && children.every(c => c.tag === 0x02) && bytesToBigBE(children[0].value) === 0n) {
+        const p = bytesToBigBE(children[1].value), q = bytesToBigBE(children[2].value), g = bytesToBigBE(children[3].value);
+        const y = bytesToBigBE(children[4].value), x = bytesToBigBE(children[5].value);
+        if (p > 2n && q > 2n && g > 1n && modPowBig(g, x, p) === y) {
+          return { type: 'private', dsa: { p, q, g, y, x } };
+        }
+      }
+    } catch {}
+    return null;
+  }
+  function dsaDigestToInt(msg, alg, qBits) {
+    const hashAlg = normalizeSignAlgorithm(alg || 'sha256');
+    const digest = cryptoApi.createHash(hashAlg).update(msg).digest();
+    const qBytes = Math.ceil(qBits / 8);
+    const take = Math.min(digest.length, qBytes);
+    let z = bytesToBigBE(digest.subarray(0, take));
+    const excess = take * 8 - qBits;
+    if (excess > 0) z >>= BigInt(excess);
+    return z;
+  }
+  function dsaSign(dsa, msg, alg, dsaEncoding) {
+    const { p, q, g, x } = dsa;
+    const qBits = bigBitLen(q);
+    const qBytes = Math.ceil(qBits / 8);
+    const z = dsaDigestToInt(msg, alg, qBits);
+    for (let tries = 0; tries < 64; tries++) {
+      const kRaw = cryptoApi.randomBytes(qBytes);
+      const k = (bytesToBigBE(kRaw) % (q - 1n)) + 1n;
+      const r = modPowBig(g, k, p) % q;
+      if (r === 0n) continue;
+      const kInv = bigModInv(k, q);
+      if (kInv === null) continue;
+      const s = (kInv * ((z + x * r) % q)) % q;
+      if (s === 0n) continue;
+      if (dsaEncoding === 'ieee-p1363') {
+        return Buffer.concat([bigToFixedBE(r, qBytes), bigToFixedBE(s, qBytes)]);
+      }
+      return derSeq([derInt(r.toString(16)), derInt(s.toString(16))]);
+    }
+    throw new Error('DSA signing failed');
+  }
+  function dsaVerify(dsa, msg, sig, alg, dsaEncoding) {
+    const { p, q, g, y } = dsa;
+    const qBits = bigBitLen(q);
+    const qBytes = Math.ceil(qBits / 8);
+    let r, s;
+    if (dsaEncoding === 'ieee-p1363') {
+      if (sig.byteLength !== 2 * qBytes) return false;
+      r = bytesToBigBE(sig.subarray(0, qBytes));
+      s = bytesToBigBE(sig.subarray(qBytes, 2 * qBytes));
+    } else {
+      try {
+        const root = derReadTlv(sig, 0);
+        if (root.tag !== 0x30 || root.next !== sig.byteLength) return false;
+        const parts = derReadChildren(root.value);
+        if (parts.length !== 2 || parts[0].tag !== 0x02 || parts[1].tag !== 0x02) return false;
+        r = bytesToBigBE(parts[0].value);
+        s = bytesToBigBE(parts[1].value);
+      } catch {
+        return false;
+      }
+    }
+    if (r <= 0n || r >= q || s <= 0n || s >= q) return false;
+    const w = bigModInv(s, q);
+    if (w === null) return false;
+    const z = dsaDigestToInt(msg, alg, qBits);
+    const u1 = (z * w) % q;
+    const u2 = (r * w) % q;
+    const v = ((modPowBig(g, u1, p) * modPowBig(y, u2, p)) % p) % q;
+    return v === r;
+  }
 
   class CryptoKey {
     constructor(type, extractable, algorithm, usages) {
@@ -4679,6 +4974,15 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           privateKey: makeCryptoKey('private', Boolean(extractable), { name: 'Ed25519' }, usages.filter(u => u === 'sign'), { _ed25519Raw: seed, _ed25519Pub: pub }),
         };
       }
+      if (algName === 'ED448') {
+        const seed = new Uint8Array(cryptoApi.randomBytes(57));
+        const pub = ed448PublicFromSeed(seed);
+        const usages = Array.from(keyUsages || []);
+        return {
+          publicKey: makeCryptoKey('public', true, { name: 'Ed448' }, usages.filter(u => u === 'verify'), { _ed448Raw: pub }),
+          privateKey: makeCryptoKey('private', Boolean(extractable), { name: 'Ed448' }, usages.filter(u => u === 'sign'), { _ed448Raw: seed, _ed448Pub: pub }),
+        };
+      }
       if (algName === 'X25519') {
         if (typeof nativeX25519 !== 'function') throw subtleErr('Native X25519 unavailable', 'NotSupportedError');
         const pair = nativeX25519(0);
@@ -4769,6 +5073,43 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     async importKey(format, keyData, algorithm, extractable, keyUsages) {
       const alg = typeof algorithm === 'string' ? { name: algorithm } : { ...algorithm };
       const algName = String(alg.name || '').toUpperCase();
+      if (algName === 'ED448') {
+        if (format === 'raw') {
+          const raw = keyData instanceof ArrayBuffer ? new Uint8Array(keyData.slice(0)) : new Uint8Array(toBytes(keyData));
+          if (raw.byteLength !== 57) throw subtleErr('Invalid Ed448 raw public key length', 'DataError');
+          return makeCryptoKey('public', Boolean(extractable), { name: 'Ed448' }, keyUsages, { _ed448Raw: raw });
+        }
+        if (format === 'spki') {
+          const bytes = keyData instanceof ArrayBuffer ? new Uint8Array(keyData) : new Uint8Array(toBytes(keyData));
+          if (bytes.byteLength !== ED448_SPKI_PREFIX.length + 57 || !bytesPrefixMatch(bytes, ED448_SPKI_PREFIX)) {
+            throw subtleErr('Invalid Ed448 SPKI key', 'DataError');
+          }
+          const pub = new Uint8Array(bytes.subarray(ED448_SPKI_PREFIX.length));
+          return makeCryptoKey('public', Boolean(extractable), { name: 'Ed448' }, keyUsages, { _ed448Raw: pub });
+        }
+        if (format === 'pkcs8') {
+          const bytes = keyData instanceof ArrayBuffer ? new Uint8Array(keyData) : new Uint8Array(toBytes(keyData));
+          if (bytes.byteLength !== ED448_PKCS8_PREFIX.length + 57 || !bytesPrefixMatch(bytes, ED448_PKCS8_PREFIX)) {
+            throw subtleErr('Invalid Ed448 PKCS8 key', 'DataError');
+          }
+          const priv = new Uint8Array(bytes.subarray(ED448_PKCS8_PREFIX.length));
+          const pub = ed448PublicFromSeed(priv);
+          return makeCryptoKey('private', Boolean(extractable), { name: 'Ed448' }, keyUsages, { _ed448Raw: priv, _ed448Pub: pub });
+        }
+        if (format === 'jwk') {
+          if (!keyData || typeof keyData !== 'object' || keyData.kty !== 'OKP' || keyData.crv !== 'Ed448' || typeof keyData.x !== 'string') {
+            throw subtleErr('Invalid Ed448 JWK', 'DataError');
+          }
+          const pub = new Uint8Array(Buffer.from(keyData.x, 'base64url'));
+          if (pub.byteLength !== 57) throw subtleErr('Invalid Ed448 JWK x length', 'DataError');
+          if (typeof keyData.d === 'string') {
+            const priv = new Uint8Array(Buffer.from(keyData.d, 'base64url'));
+            if (priv.byteLength !== 57) throw subtleErr('Invalid Ed448 JWK d length', 'DataError');
+            return makeCryptoKey('private', Boolean(extractable), { name: 'Ed448' }, keyUsages, { _ed448Raw: priv, _ed448Pub: pub });
+          }
+          return makeCryptoKey('public', Boolean(extractable), { name: 'Ed448' }, keyUsages, { _ed448Raw: pub });
+        }
+      }
       if (algName === 'ED25519' || algName === 'X25519') {
         const isEd = algName === 'ED25519';
         const canonName = isEd ? 'Ed25519' : 'X25519';
@@ -4895,6 +5236,39 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     async exportKey(format, key) {
       if (!key) throw new TypeError('Invalid key');
       if (!key.extractable) throw subtleErr('Key is not extractable', 'InvalidAccessError');
+      if (key._ed448Raw) {
+        const raw = key._ed448Raw;
+        const pub = key.type === 'public' ? raw : (key._ed448Pub || ed448PublicFromSeed(raw));
+        if (format === 'raw') {
+          if (key.type !== 'public') throw subtleErr('Cannot export private Ed448 key as raw', 'InvalidAccessError');
+          return raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
+        }
+        if (format === 'spki') {
+          if (key.type !== 'public') throw subtleErr('Cannot export private Ed448 key as spki', 'InvalidAccessError');
+          const out = new Uint8Array(ED448_SPKI_PREFIX.length + 57);
+          out.set(ED448_SPKI_PREFIX, 0);
+          out.set(raw, ED448_SPKI_PREFIX.length);
+          return out.buffer;
+        }
+        if (format === 'pkcs8') {
+          if (key.type !== 'private') throw subtleErr('Cannot export public Ed448 key as pkcs8', 'InvalidAccessError');
+          const out = new Uint8Array(ED448_PKCS8_PREFIX.length + 57);
+          out.set(ED448_PKCS8_PREFIX, 0);
+          out.set(raw, ED448_PKCS8_PREFIX.length);
+          return out.buffer;
+        }
+        if (format === 'jwk') {
+          const jwk = {
+            kty: 'OKP',
+            crv: 'Ed448',
+            x: Buffer.from(pub).toString('base64url'),
+            ext: true,
+            key_ops: Array.from(key.usages || []),
+          };
+          if (key.type === 'private') jwk.d = Buffer.from(raw).toString('base64url');
+          return jwk;
+        }
+      }
       if (key._ed25519Raw || key._x25519Raw) {
         const isEd = Boolean(key._ed25519Raw);
         const canonName = isEd ? 'Ed25519' : 'X25519';
@@ -4999,6 +5373,14 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       checkKeyUsage(key, 'sign');
       const algName = (typeof algorithm === 'string' ? algorithm : algorithm && algorithm.name || '').toUpperCase();
       const bytes = data instanceof ArrayBuffer ? Buffer.from(data) : Buffer.from(toBytes(data));
+      if (algName === 'ED448' && key && key._ed448Raw) {
+        if (key.type !== 'private') throw subtleErr('Ed448 signing requires a private key', 'InvalidAccessError');
+        const ctx = algorithm && typeof algorithm === 'object' && algorithm.context
+          ? (algorithm.context instanceof ArrayBuffer ? new Uint8Array(algorithm.context) : toBytes(algorithm.context))
+          : undefined;
+        const sig = ed448Sign(key._ed448Raw, bytes, ctx);
+        return sig.buffer.slice(sig.byteOffset, sig.byteOffset + sig.byteLength);
+      }
       if (algName === 'ED25519' && key && key._ed25519Raw && typeof nativeEd25519 === 'function') {
         if (key.type !== 'private') throw subtleErr('Ed25519 signing requires a private key', 'InvalidAccessError');
         const sig = nativeEd25519(2, key._ed25519Raw, bytes);
@@ -5032,6 +5414,13 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       const algName = (typeof algorithm === 'string' ? algorithm : algorithm && algorithm.name || '').toUpperCase();
       const actual = signature instanceof ArrayBuffer ? Buffer.from(signature) : Buffer.from(toBytes(signature));
       const bytes = data instanceof ArrayBuffer ? Buffer.from(data) : Buffer.from(toBytes(data));
+      if (algName === 'ED448' && key && key._ed448Raw) {
+        const pub = key.type === 'public' ? key._ed448Raw : (key._ed448Pub || ed448PublicFromSeed(key._ed448Raw));
+        const ctx = algorithm && typeof algorithm === 'object' && algorithm.context
+          ? (algorithm.context instanceof ArrayBuffer ? new Uint8Array(algorithm.context) : toBytes(algorithm.context))
+          : undefined;
+        return ed448Verify(pub, bytes, actual, ctx);
+      }
       if (algName === 'ED25519' && key && key._ed25519Raw && typeof nativeEd25519 === 'function') {
         const pub = key.type === 'public' ? key._ed25519Raw : (key._ed25519Pub || nativeEd25519(1, key._ed25519Raw));
         return Boolean(nativeEd25519(3, pub, bytes, actual));
@@ -6406,6 +6795,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         '1.2.840.10045.4.3.3': 'sha384',
         '1.2.840.10045.4.3.4': 'sha512',
         '1.3.101.112': null, // Ed25519
+        '1.3.101.113': null, // Ed448
+        '2.16.840.1.101.3.4.3.2': 'sha256', // DSA-SHA256
       };
       if (!Object.prototype.hasOwnProperty.call(oidHashMap, this._sigAlgOid)) return false;
       const hashAlg = oidHashMap[this._sigAlgOid];
@@ -6756,6 +7147,67 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     return new Uint8Array(buf);
   }
 
+  function makeEd448KeyObject(type, raw57) {
+    const raw = new Uint8Array(raw57);
+    return Object.assign(new KeyObject(type), {
+      type,
+      asymmetricKeyType: 'ed448',
+      asymmetricKeyDetails: {},
+      _ed448Raw: raw,
+      export(opts) {
+        if (opts === null || typeof opts !== 'object') {
+          argError('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${cryptoRecv(opts)}`);
+        }
+        const format = opts.format || 'pem';
+        if (format === 'jwk') {
+          if (opts.passphrase !== undefined || opts.cipher !== undefined) {
+            const e = new Error('The selected key encoding jwk does not support encryption.');
+            e.code = 'ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS';
+            throw e;
+          }
+          const pub = type === 'public' ? raw : ed448PublicFromSeed(raw);
+          const jwk = { crv: 'Ed448', x: bytesToB64Url(pub), kty: 'OKP' };
+          if (type === 'private') jwk.d = bytesToB64Url(raw);
+          return jwk;
+        }
+        const prefix = type === 'public' ? ED448_SPKI_PREFIX : ED448_PKCS8_PREFIX;
+        const der = Buffer.allocUnsafe(prefix.length + 57);
+        der.set(prefix, 0);
+        der.set(raw, prefix.length);
+        if (format === 'der') return der;
+        const label = type === 'public' ? 'PUBLIC KEY' : 'PRIVATE KEY';
+        const b64 = der.toString('base64').replace(/.{1,64}/g, '$&\n');
+        return `-----BEGIN ${label}-----\n${b64}-----END ${label}-----\n`;
+      },
+    });
+  }
+
+  function makeDsaKeyObject(type, dsa) {
+    const details = { modulusLength: bigBitLen(dsa.p), divisorLength: bigBitLen(dsa.q) };
+    return Object.assign(new KeyObject(type), {
+      type,
+      asymmetricKeyType: 'dsa',
+      asymmetricKeyDetails: details,
+      _dsa: dsa,
+      export(opts) {
+        if (opts === null || typeof opts !== 'object') {
+          argError('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${cryptoRecv(opts)}`);
+        }
+        const format = opts.format || 'pem';
+        if (format === 'jwk') {
+          const e = new Error('Unsupported JWK Key Type.');
+          e.code = 'ERR_CRYPTO_JWK_UNSUPPORTED_KEY_TYPE';
+          throw e;
+        }
+        const der = (type === 'public' || opts.type === 'spki') ? encodeDsaSpki(dsa) : encodeDsaPkcs8(dsa);
+        if (format === 'der') return der;
+        const label = (type === 'public' || opts.type === 'spki') ? 'PUBLIC KEY' : 'PRIVATE KEY';
+        const b64 = der.toString('base64').replace(/.{1,64}/g, '$&\n');
+        return `-----BEGIN ${label}-----\n${b64}-----END ${label}-----\n`;
+      },
+    });
+  }
+
   function makeEd25519KeyObject(type, raw32) {
     const raw = new Uint8Array(raw32);
     return Object.assign(new KeyObject(type), {
@@ -6967,7 +7419,16 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (input && typeof input === 'object' && input._rsa) {
         return makeRsaKeyObject('public', { n: input._rsa.n, e: input._rsa.e });
       }
-      if (input && typeof input === 'object' && 'key' in input && input.key && typeof input.key === 'object' && (input.key._ed25519Raw || input.key._x25519Raw || input.key._ec || input.key._rsa)) {
+      if (input && typeof input === 'object' && input._ed448Raw) {
+        if (input.type === 'public') return input;
+        return makeEd448KeyObject('public', ed448PublicFromSeed(input._ed448Raw));
+      }
+      if (input && typeof input === 'object' && input._dsa) {
+        if (input.type === 'public') return input;
+        const { p, q, g, y } = input._dsa;
+        return makeDsaKeyObject('public', { p, q, g, y: y !== undefined ? y : modPowBig(g, input._dsa.x, p) });
+      }
+      if (input && typeof input === 'object' && 'key' in input && input.key && typeof input.key === 'object' && (input.key._ed25519Raw || input.key._x25519Raw || input.key._ed448Raw || input.key._ec || input.key._rsa || input.key._dsa)) {
         return cryptoApi.createPublicKey(input.key);
       }
       if (input && typeof input === 'object' && input.format === 'jwk' && input.key) {
@@ -6983,6 +7444,16 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
             const x = b64UrlToExactBytes(input.key.x, 32);
             if (!x) throw new Error('Invalid Ed25519 JWK public key');
             return makeEd25519KeyObject('public', x);
+          }
+          if (input.key.crv === 'Ed448') {
+            if (input.key.d !== undefined) {
+              const d = b64UrlToExactBytes(input.key.d, 57);
+              if (!d) throw new Error('Invalid Ed448 JWK private key');
+              return makeEd448KeyObject('public', ed448PublicFromSeed(d));
+            }
+            const x = b64UrlToExactBytes(input.key.x, 57);
+            if (!x) throw new Error('Invalid Ed448 JWK public key');
+            return makeEd448KeyObject('public', x);
           }
           if (input.key.crv === 'X25519' && typeof nativeX25519 === 'function') {
             if (input.key.d !== undefined) {
@@ -7069,6 +7540,17 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           return makeX25519KeyObject('public', pub);
         }
       }
+      if (bytes.byteLength === ED448_SPKI_PREFIX.length + 57 && bytesPrefixMatch(bytes, ED448_SPKI_PREFIX)) {
+        return makeEd448KeyObject('public', bytes.subarray(ED448_SPKI_PREFIX.length));
+      }
+      if (bytes.byteLength === ED448_PKCS8_PREFIX.length + 57 && bytesPrefixMatch(bytes, ED448_PKCS8_PREFIX)) {
+        return makeEd448KeyObject('public', ed448PublicFromSeed(bytes.subarray(ED448_PKCS8_PREFIX.length)));
+      }
+      const parsedDsaPub = parseDsaDer(bytes);
+      if (parsedDsaPub) {
+        const dsa = parsedDsaPub.dsa;
+        return makeDsaKeyObject('public', { p: dsa.p, q: dsa.q, g: dsa.g, y: dsa.y });
+      }
       const parsedEc = parseEcDer(bytes);
       if (parsedEc) {
         return makeEcKeyObject('public', parsedEc.curve, null, parsedEc.pub);
@@ -7098,11 +7580,18 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (input && typeof input === 'object' && input._x25519Raw && input.type === 'private') return input;
       if (input && typeof input === 'object' && input._ec && input.type === 'private') return input;
       if (input && typeof input === 'object' && input._rsa && input.type === 'private') return input;
-      if (input && typeof input === 'object' && 'key' in input && input.key && typeof input.key === 'object' && (input.key._ed25519Raw || input.key._x25519Raw || input.key._ec || input.key._rsa)) {
+      if (input && typeof input === 'object' && input._ed448Raw && input.type === 'private') return input;
+      if (input && typeof input === 'object' && input._dsa && input.type === 'private') return input;
+      if (input && typeof input === 'object' && 'key' in input && input.key && typeof input.key === 'object' && (input.key._ed25519Raw || input.key._x25519Raw || input.key._ed448Raw || input.key._ec || input.key._rsa || input.key._dsa)) {
         return cryptoApi.createPrivateKey(input.key);
       }
       if (input && typeof input === 'object' && input.format === 'jwk' && input.key) {
         if (input.key.kty === 'OKP' && input.key.d !== undefined) {
+          if (input.key.crv === 'Ed448') {
+            const d448 = b64UrlToExactBytes(input.key.d, 57);
+            if (!d448) throw new Error('Invalid Ed448 JWK private key');
+            return makeEd448KeyObject('private', d448);
+          }
           const d = b64UrlToExactBytes(input.key.d, 32);
           if (!d) throw new Error('Invalid OKP JWK private key');
           if (input.key.crv === 'Ed25519') return makeEd25519KeyObject('private', d);
@@ -7176,6 +7665,13 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (typeof nativeX25519 === 'function' && bytes.byteLength === X25519_PKCS8_PREFIX.length + 32 && bytesPrefixMatch(bytes, X25519_PKCS8_PREFIX)) {
         return makeX25519KeyObject('private', bytes.subarray(X25519_PKCS8_PREFIX.length));
       }
+      if (bytes.byteLength === ED448_PKCS8_PREFIX.length + 57 && bytesPrefixMatch(bytes, ED448_PKCS8_PREFIX)) {
+        return makeEd448KeyObject('private', bytes.subarray(ED448_PKCS8_PREFIX.length));
+      }
+      const parsedDsaPriv = parseDsaDer(bytes);
+      if (parsedDsaPriv && parsedDsaPriv.type === 'private') {
+        return makeDsaKeyObject('private', parsedDsaPriv.dsa);
+      }
       const parsedEc = parseEcDer(bytes);
       if (parsedEc && parsedEc.type === 'private') {
         return makeEcKeyObject('private', parsedEc.curve, parsedEc.priv, parsedEc.pub);
@@ -7208,6 +7704,16 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         if (!(pair instanceof Uint8Array) || pair.byteLength !== 64) throw new Error('Ed25519 key generation failed');
         const priv = makeEd25519KeyObject('private', pair.subarray(0, 32));
         const pub = makeEd25519KeyObject('public', pair.subarray(32, 64));
+        return {
+          publicKey: options && options.publicKeyEncoding ? pub.export(options.publicKeyEncoding) : pub,
+          privateKey: options && options.privateKeyEncoding ? priv.export(options.privateKeyEncoding) : priv,
+        };
+      }
+      if (kind === 'ed448') {
+        const seed = new Uint8Array(cryptoApi.randomBytes(57));
+        const pubRaw = ed448PublicFromSeed(seed);
+        const priv = makeEd448KeyObject('private', seed);
+        const pub = makeEd448KeyObject('public', pubRaw);
         return {
           publicKey: options && options.publicKeyEncoding ? pub.export(options.publicKeyEncoding) : pub,
           privateKey: options && options.privateKeyEncoding ? priv.export(options.privateKeyEncoding) : priv,
@@ -7323,12 +7829,19 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         argError('ERR_INVALID_ARG_TYPE', `The "key.key" property must be of type object.${cryptoRecv(key.key)}`);
       }
       const innerKey = (key && typeof key === 'object' && 'key' in key && key.key instanceof KeyObject) ? key.key : key;
-      const kObj = (innerKey && (innerKey._ed25519Raw || innerKey._ec || innerKey._rsa || innerKey._x25519Raw)) ? innerKey : cryptoApi.createPrivateKey(key);
+      const kObj = (innerKey && (innerKey._ed25519Raw || innerKey._ed448Raw || innerKey._ec || innerKey._rsa || innerKey._dsa || innerKey._x25519Raw)) ? innerKey : cryptoApi.createPrivateKey(key);
       const msg = data instanceof ArrayBuffer ? Buffer.from(data) : Buffer.from(toBytes(data));
       if (kObj.asymmetricKeyType === 'x25519') {
         const err = new Error('error:03000096:digital envelope routines::operation not supported for this keytype');
         err.code = 'ERR_OSSL_EVP_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE';
         throw err;
+      }
+      if (kObj.asymmetricKeyType === 'ed448' && kObj.type === 'private') {
+        return Buffer.from(ed448Sign(kObj._ed448Raw, msg));
+      }
+      if (kObj.asymmetricKeyType === 'dsa' && kObj.type === 'private') {
+        const dsaEncoding = key && typeof key === 'object' ? key.dsaEncoding : undefined;
+        return dsaSign(kObj._dsa, msg, algorithm, dsaEncoding);
       }
       if (kObj.asymmetricKeyType === 'ed25519' && kObj.type === 'private') {
         const sig = nativeEd25519(2, kObj._ed25519Raw, msg);
@@ -7389,13 +7902,21 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         argError('ERR_INVALID_ARG_TYPE', `The "key.key" property must be of type object.${cryptoRecv(key.key)}`);
       }
       const innerKey = (key && typeof key === 'object' && 'key' in key && key.key instanceof KeyObject) ? key.key : key;
-      const kObj = (innerKey && (innerKey._ed25519Raw || innerKey._ec || innerKey._rsa || innerKey._x25519Raw)) ? innerKey : cryptoApi.createPublicKey(key);
+      const kObj = (innerKey && (innerKey._ed25519Raw || innerKey._ed448Raw || innerKey._ec || innerKey._rsa || innerKey._dsa || innerKey._x25519Raw)) ? innerKey : cryptoApi.createPublicKey(key);
       const msg = data instanceof ArrayBuffer ? Buffer.from(data) : Buffer.from(toBytes(data));
       const sig = signature instanceof ArrayBuffer ? Buffer.from(signature) : Buffer.from(toBytes(signature));
       if (kObj.asymmetricKeyType === 'x25519') {
         const err = new Error('error:03000096:digital envelope routines::operation not supported for this keytype');
         err.code = 'ERR_OSSL_EVP_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE';
         throw err;
+      }
+      if (kObj.asymmetricKeyType === 'ed448') {
+        const pubRaw = kObj.type === 'public' ? kObj._ed448Raw : ed448PublicFromSeed(kObj._ed448Raw);
+        return ed448Verify(pubRaw, msg, sig);
+      }
+      if (kObj.asymmetricKeyType === 'dsa') {
+        const dsaEncoding = key && typeof key === 'object' ? key.dsaEncoding : undefined;
+        return dsaVerify(kObj._dsa, msg, sig, algorithm, dsaEncoding);
       }
       if (kObj.asymmetricKeyType === 'ed25519') {
         const pubRaw = kObj.type === 'public' ? kObj._ed25519Raw : nativeEd25519(1, kObj._ed25519Raw);
@@ -7470,8 +7991,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           argError('ERR_INVALID_ARG_TYPE', `The "key.key" property must be of type object.${cryptoRecv(privateKey.key)}`);
         }
         const innerK = (privateKey && typeof privateKey === 'object' && 'key' in privateKey && privateKey.key instanceof KeyObject) ? privateKey.key : privateKey;
-        const kCheck = (innerK && (innerK._ed25519Raw || innerK._ec || innerK._rsa || innerK._x25519Raw)) ? innerK : cryptoApi.createPrivateKey(privateKey);
-        if (kCheck && kCheck.asymmetricKeyType === 'ed25519') {
+        const kCheck = (innerK && (innerK._ed25519Raw || innerK._ed448Raw || innerK._ec || innerK._rsa || innerK._dsa || innerK._x25519Raw)) ? innerK : cryptoApi.createPrivateKey(privateKey);
+        if (kCheck && (kCheck.asymmetricKeyType === 'ed25519' || kCheck.asymmetricKeyType === 'ed448')) {
           const err = new Error('Unsupported crypto operation');
           err.code = 'ERR_CRYPTO_UNSUPPORTED_OPERATION';
           throw err;
@@ -7536,8 +8057,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           argError('ERR_INVALID_ARG_TYPE', `The "key.key" property must be of type object.${cryptoRecv(publicKey.key)}`);
         }
         const innerK = (publicKey && typeof publicKey === 'object' && 'key' in publicKey && publicKey.key instanceof KeyObject) ? publicKey.key : publicKey;
-        const kCheck = (innerK && (innerK._ed25519Raw || innerK._ec || innerK._rsa || innerK._x25519Raw)) ? innerK : cryptoApi.createPublicKey(publicKey);
-        if (kCheck && kCheck.asymmetricKeyType === 'ed25519') {
+        const kCheck = (innerK && (innerK._ed25519Raw || innerK._ed448Raw || innerK._ec || innerK._rsa || innerK._dsa || innerK._x25519Raw)) ? innerK : cryptoApi.createPublicKey(publicKey);
+        if (kCheck && (kCheck.asymmetricKeyType === 'ed25519' || kCheck.asymmetricKeyType === 'ed448')) {
           const err = new Error('Unsupported crypto operation');
           err.code = 'ERR_CRYPTO_UNSUPPORTED_OPERATION';
           throw err;
