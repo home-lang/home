@@ -50665,7 +50665,9 @@ pub const Checker = struct {
                 }
                 if (!(self.classImplementsAssignable(implements_source_t, target_t) catch true)) {
                     const refreshed_source_t = self.class_instance_types.get(cid.name) orelse implements_source_t;
-                    if (!(self.classImplementsAssignable(refreshed_source_t, target_t) catch true)) {
+                    if (!(self.classImplementsAssignable(refreshed_source_t, target_t) catch true) and
+                        !try self.reportOwnMembersNotImplementing(node, refreshed_source_t, target_t))
+                    {
                         try self.reportClassIncorrectlyImplements(node, impl_node, target_t, cid.name);
                     }
                 }
@@ -51444,7 +51446,9 @@ pub const Checker = struct {
                     if (try self.reportClassImplementsMemberMismatches(node, impl_node, instance_t, target_t)) {
                         continue;
                     }
-                    if (!(self.classImplementsAssignable(instance_t, target_t) catch true)) {
+                    if (!(self.classImplementsAssignable(instance_t, target_t) catch true) and
+                        !try self.reportOwnMembersNotImplementing(node, instance_t, target_t))
+                    {
                         try self.reportClassIncorrectlyImplements(node, impl_node, target_t, cid.name);
                     }
                 }
@@ -180229,6 +180233,40 @@ pub const Checker = struct {
         return reported;
     }
 
+    /// Reports each member declared in the class whose type does not fit the
+    /// implemented one (tsgo's `issueMemberSpecificError`). A missing or
+    /// inherited member leaves the error on the class itself.
+    fn reportOwnMembersNotImplementing(self: *Checker, class_node: NodeId, source_t: TypeId, raw_target_t: TypeId) CheckError!bool {
+        const target_t = try self.resolveGenericType(raw_target_t);
+        if (source_t >= self.interner.pool.typeCount() or target_t >= self.interner.pool.typeCount()) return false;
+        if (!self.interner.pool.flagsOf(source_t).is_object_type or !self.interner.pool.flagsOf(target_t).is_object_type) return false;
+        const target_members = try self.gpa.dupe(types.ObjectMember, self.interner.objectMembers(target_t));
+        defer self.gpa.free(target_members);
+        var reported = false;
+        for (target_members) |target_member| {
+            const own_node = self.classOrInterfaceMemberNode(class_node, target_member.name);
+            if (own_node == class_node) continue;
+            const source_member = self.interner.objectMemberInfo(source_t, target_member.name) orelse continue;
+            if (source_member.visibility != .public or target_member.visibility != .public) continue;
+            const source_undefined = source_member.is_optional and !target_member.is_optional;
+            const assignable = !source_undefined and if (source_member.is_method and target_member.is_method)
+                try self.methodOverrideAssignable(source_member.type, target_member.type)
+            else
+                try self.heritageMemberAssignable(source_member.type, target_member.type);
+            if (assignable) continue;
+            const prop_str = self.classOrInterfaceMemberDisplayName(class_node, target_member.name);
+            const diagnostic_node = self.classOrInterfaceMemberDiagnosticNode(class_node, target_member.name);
+            try self.diagnostics.append(self.gpa, .{
+                .node = diagnostic_node,
+                .pos = self.computedMemberDiagnosticPos(diagnostic_node, prop_str),
+                .code = TsCodes.property_not_assignable_to_base,
+                .message = try self.allocPropertyNotAssignableToBaseMessage(class_node, prop_str, raw_target_t),
+            });
+            reported = true;
+        }
+        return reported;
+    }
+
     fn reportClassIncorrectlyImplements(
         self: *Checker,
         class_node: NodeId,
@@ -249096,7 +249134,8 @@ test "checker: class implements weak interface reports TS2559 only without overl
     defer destroySetup(s);
     try s.checker.checkSourceFile(s.root);
     try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.no_properties_in_common));
-    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.class_incorrectly_implements_interface));
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.property_not_assignable_to_base));
+    try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.class_incorrectly_implements_interface));
     const msg = checkerFirstMessageForCode(s, TsCodes.no_properties_in_common) orelse return error.MissingDiagnostic;
     try T.expectEqualStrings("Type 'NoOverlap' has no properties in common with type 'Weak'.", msg);
 }
@@ -326991,6 +327030,23 @@ test "checker: a primitive shares no property with an all-optional type" {
     try T.expectEqual(@as(usize, 5), checkerCountCode(s, TsCodes.no_properties_in_common));
     try T.expectEqual(@as(usize, 5), s.checker.diagnostics.items.len);
     try T.expectEqualStrings("Type '1' has no properties in common with type 'W'.", s.checker.diagnostics.items[0].message);
+}
+
+test "checker: a wrong member is reported where it is declared" {
+    const s = try newSetup(
+        \\interface I { a(): string; b: number }
+        \\class X implements I {
+        \\  a() { return 1; }
+        \\  b = "x";
+        \\}
+        \\class Y implements I { a() { return ""; } }
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 2), checkerCountCode(s, TsCodes.property_not_assignable_to_base));
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.class_incorrectly_implements_interface));
+    try T.expectEqual(@as(usize, 3), s.checker.diagnostics.items.len);
 }
 
 test "checker: a match array has its captures and the array methods" {
