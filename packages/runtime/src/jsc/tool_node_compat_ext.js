@@ -43094,6 +43094,25 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     Object.defineProperty(Date.prototype, '__home_tz_locale_wrapped', { value: true });
   }
 
+  // V8/Node Date.parse compatibility fallback for non-ISO trailing 'Z' and space-separated offset forms
+  if (typeof Date.parse === 'function' && !Date.parse.__home_v8_parse_wrapped) {
+    const origDateParse = Date.parse;
+    const wrappedDateParse = function parse(str) {
+      const res = origDateParse.call(this, str);
+      if (!Number.isNaN(res)) return res;
+      if (typeof str === 'string') {
+        const s = str.trim();
+        const m1 = /^([A-Za-z]{3,9}\s+\d{1,2},?\s+\d{4}\s+\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?)Z$/i.exec(s);
+        if (m1) return origDateParse.call(this, m1[1] + ' UTC');
+        const m2 = /^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)\s+([+-]\d{2}:?\d{2}|Z)$/i.exec(s);
+        if (m2) return origDateParse.call(this, `${m2[1]}T${m2[2]}${m2[3]}`);
+      }
+      return res;
+    };
+    Object.defineProperty(wrappedDateParse, '__home_v8_parse_wrapped', { value: true });
+    Date.parse = wrappedDateParse;
+  }
+
   // Ensure all WHATWG Streams classes exist as globals with exact Symbol.toStringTag descriptors
   {
     const webStreamClassNames = [
