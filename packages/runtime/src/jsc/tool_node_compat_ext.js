@@ -9153,6 +9153,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return ` Received an instance of ${(val && val.constructor && val.constructor.name) || 'Object'}`;
     };
 
+    const activeWorkerChildren = new Set();
+    if (globalThis.process && typeof globalThis.process.on === 'function') {
+      globalThis.process.on('exit', () => {
+        for (const ch of Array.from(activeWorkerChildren)) {
+          try { if (ch && typeof ch.kill === 'function') ch.kill('SIGKILL'); } catch {}
+        }
+        activeWorkerChildren.clear();
+      });
+    }
     class Worker extends EventEmitter {
       constructor(filename, options = {}) {
         super();
@@ -9224,17 +9233,30 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
         const cp = builtins.child_process;
         if (cp && typeof cp.spawn === 'function') {
-          const child = cp.spawn(process.execPath, childArgs, { env });
+          const workerStdio = [
+            options.stdin ? 'pipe' : 'ignore',
+            options.stdout ? 'pipe' : 'inherit',
+            options.stderr ? 'pipe' : 'inherit',
+          ];
+          const child = cp.spawn(process.execPath, childArgs, { env, stdio: workerStdio });
           this._child = child;
+          if (options.stdin) this.stdin = child.stdin;
+          if (options.stdout) this.stdout = child.stdout;
+          if (options.stderr) this.stderr = child.stderr;
+          activeWorkerChildren.add(child);
           queueMicrotask(() => { if (!this._terminated) emitInWorkerScope('online'); });
           child.on('exit', (code) => {
+            activeWorkerChildren.delete(child);
             this._exited = true;
             this._exitCode = code ?? 0;
             this.threadId = -1;
             emitInWorkerScope('exit', this._exitCode);
             if (ah && workerAsyncId > 0) ah.emitDestroy(workerAsyncId);
           });
-          child.on('error', (err) => emitInWorkerScope('error', err));
+          child.on('error', (err) => {
+            activeWorkerChildren.delete(child);
+            emitInWorkerScope('error', err);
+          });
         } else {
           queueMicrotask(() => {
             emitInWorkerScope('online');
