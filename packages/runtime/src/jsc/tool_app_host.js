@@ -3581,8 +3581,57 @@
             try { sock.write(item.payload, item.cb); } catch (err) { if (item.cb) item.cb(err); }
           }
           const ipcChunks = [];
+          let advNeed = -1;
+          let advAvail = 0;
+          const consumeAdv = (n) => {
+            if (n === 0) return BufferCtor.alloc(0);
+            if (ipcChunks.length === 1 && ipcChunks[0].byteLength === n) {
+              advAvail -= n;
+              return ipcChunks.pop();
+            }
+            const out = BufferCtor.allocUnsafe(n);
+            let off = 0;
+            while (off < n) {
+              const head = ipcChunks[0];
+              const take = Math.min(n - off, head.byteLength);
+              head.copy(out, off, 0, take);
+              off += take;
+              if (take === head.byteLength) ipcChunks.shift();
+              else ipcChunks[0] = head.subarray(take);
+            }
+            advAvail -= n;
+            return out;
+          };
           sock.on('data', (chunk) => {
             const b = BufferCtor.isBuffer(chunk) ? chunk : BufferCtor.from(chunk);
+            if (useAdvIpc) {
+              if (b.byteLength === 0) return;
+              ipcChunks.push(b);
+              advAvail += b.byteLength;
+              const v8Mod = builtins['node:v8'] || builtins.v8;
+              while (true) {
+                if (advNeed === -1) {
+                  if (advAvail < 4) break;
+                  const hdr = consumeAdv(4);
+                  advNeed = hdr.readUInt32BE(0);
+                }
+                if (advAvail < advNeed) break;
+                const msgBuf = consumeAdv(advNeed);
+                advNeed = -1;
+                let parsed;
+                try {
+                  parsed = v8Mod && typeof v8Mod.deserialize === 'function'
+                    ? v8Mod.deserialize(msgBuf)
+                    : JSON.parse(msgBuf.toString('utf8'));
+                } catch { continue; }
+                const msgToEmit = parsed;
+                const schedIpc = (globalThis.process && typeof globalThis.process.nextTick === 'function')
+                  ? globalThis.process.nextTick
+                  : queueMicrotask;
+                schedIpc(() => { ee.emit('message', msgToEmit); });
+              }
+              return;
+            }
             let pos = 0;
             let nl;
             while ((nl = b.indexOf(0x0a, pos)) !== -1) {
@@ -3598,14 +3647,7 @@
               if (lineBuf.length === 0) continue;
               let parsed;
               try {
-                if (useAdvIpc) {
-                  const v8Mod = builtins['node:v8'] || builtins.v8;
-                  parsed = v8Mod && typeof v8Mod.deserialize === 'function'
-                    ? v8Mod.deserialize(BufferCtor.from(lineBuf.toString('latin1'), 'base64'))
-                    : JSON.parse(lineBuf.toString('utf8'));
-                } else {
-                  parsed = JSON.parse(lineBuf.toString('utf8'));
-                }
+                parsed = JSON.parse(lineBuf.toString('utf8'));
               } catch { continue; }
               const msgToEmit = parsed;
               const schedIpc = (globalThis.process && typeof globalThis.process.nextTick === 'function')
@@ -3671,9 +3713,14 @@
           let payload;
           if (useAdvIpc) {
             const v8Mod = builtins['node:v8'] || builtins.v8;
-            payload = (v8Mod && typeof v8Mod.serialize === 'function'
-              ? BufferCtor.from(v8Mod.serialize(message)).toString('base64')
-              : JSON.stringify(message)) + '\n';
+            const rawSer = v8Mod && typeof v8Mod.serialize === 'function'
+              ? v8Mod.serialize(message)
+              : BufferCtor.from(JSON.stringify(message), 'utf8');
+            const serBuf = BufferCtor.isBuffer(rawSer) ? rawSer : BufferCtor.from(rawSer.buffer, rawSer.byteOffset, rawSer.byteLength);
+            const frame = BufferCtor.allocUnsafe(4 + serBuf.byteLength);
+            frame.writeUInt32BE(serBuf.byteLength, 0);
+            serBuf.copy(frame, 4);
+            payload = frame;
           } else {
             payload = JSON.stringify(message) + '\n';
           }
@@ -4483,8 +4530,59 @@
           configurable: true,
         });
         const recvChunks = [];
+        let childAdvNeed = -1;
+        let childAdvAvail = 0;
+        const consumeChildAdv = (n) => {
+          if (n === 0) return BufferCtor.alloc(0);
+          if (recvChunks.length === 1 && recvChunks[0].byteLength === n) {
+            childAdvAvail -= n;
+            return recvChunks.pop();
+          }
+          const out = BufferCtor.allocUnsafe(n);
+          let off = 0;
+          while (off < n) {
+            const head = recvChunks[0];
+            const take = Math.min(n - off, head.byteLength);
+            head.copy(out, off, 0, take);
+            off += take;
+            if (take === head.byteLength) recvChunks.shift();
+            else recvChunks[0] = head.subarray(take);
+          }
+          childAdvAvail -= n;
+          return out;
+        };
         sock.on('data', (chunk) => {
           const b = BufferCtor.isBuffer(chunk) ? chunk : BufferCtor.from(chunk);
+          if (childAdvIpc) {
+            if (b.byteLength === 0) return;
+            recvChunks.push(b);
+            childAdvAvail += b.byteLength;
+            const v8Mod = builtins['node:v8'] || builtins.v8;
+            while (true) {
+              if (childAdvNeed === -1) {
+                if (childAdvAvail < 4) break;
+                const hdr = consumeChildAdv(4);
+                childAdvNeed = hdr.readUInt32BE(0);
+              }
+              if (childAdvAvail < childAdvNeed) break;
+              const msgBuf = consumeChildAdv(childAdvNeed);
+              childAdvNeed = -1;
+              let parsed;
+              try {
+                parsed = v8Mod && typeof v8Mod.deserialize === 'function'
+                  ? v8Mod.deserialize(msgBuf)
+                  : JSON.parse(msgBuf.toString('utf8'));
+              } catch { continue; }
+              if (parsed && typeof parsed === 'object' && parsed.cmd === 'HOME_CLUSTER' && typeof process._onHomeClusterMsg === 'function') {
+                try { process._onHomeClusterMsg(parsed); } catch {}
+              } else {
+                const msgToEmit = parsed;
+                const schedIpc = (typeof process.nextTick === 'function') ? process.nextTick : queueMicrotask;
+                schedIpc(() => { process.emit('message', msgToEmit); });
+              }
+            }
+            return;
+          }
           let pos = 0;
           let nl;
           while ((nl = b.indexOf(0x0a, pos)) !== -1) {
@@ -4500,14 +4598,7 @@
             if (lineBuf.length === 0) continue;
             let parsed;
             try {
-              if (childAdvIpc) {
-                const v8Mod = builtins['node:v8'] || builtins.v8;
-                parsed = v8Mod && typeof v8Mod.deserialize === 'function'
-                  ? v8Mod.deserialize(BufferCtor.from(lineBuf.toString('latin1'), 'base64'))
-                  : JSON.parse(lineBuf.toString('utf8'));
-              } else {
-                parsed = JSON.parse(lineBuf.toString('utf8'));
-              }
+              parsed = JSON.parse(lineBuf.toString('utf8'));
             } catch { continue; }
             if (parsed && typeof parsed === 'object' && parsed.cmd === 'HOME_CLUSTER' && typeof process._onHomeClusterMsg === 'function') {
               try { process._onHomeClusterMsg(parsed); } catch {}
@@ -4560,13 +4651,14 @@
           let payload;
           if (childAdvIpc) {
             const v8Mod = builtins['node:v8'] || builtins.v8;
-            if (v8Mod && typeof v8Mod.serialize === 'function') {
-              const rawSer = v8Mod.serialize(message);
-              const serBuf = BufferCtor.isBuffer(rawSer) ? rawSer : BufferCtor.from(rawSer.buffer, rawSer.byteOffset, rawSer.byteLength);
-              payload = serBuf.toString('base64') + '\n';
-            } else {
-              payload = JSON.stringify(message) + '\n';
-            }
+            const rawSer = v8Mod && typeof v8Mod.serialize === 'function'
+              ? v8Mod.serialize(message)
+              : BufferCtor.from(JSON.stringify(message), 'utf8');
+            const serBuf = BufferCtor.isBuffer(rawSer) ? rawSer : BufferCtor.from(rawSer.buffer, rawSer.byteOffset, rawSer.byteLength);
+            const frame = BufferCtor.allocUnsafe(4 + serBuf.byteLength);
+            frame.writeUInt32BE(serBuf.byteLength, 0);
+            serBuf.copy(frame, 4);
+            payload = frame;
           } else {
             payload = JSON.stringify(message) + '\n';
           }
