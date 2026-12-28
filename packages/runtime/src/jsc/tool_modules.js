@@ -348,6 +348,42 @@
   let mainModule = null;
   const records = Object.create(null);
   const builtinRecords = Object.create(null);
+  const builtinEsmSnapshots = [];
+  function builtinEsmNamespaceFor(record) {
+    if (record.esmNamespace) return record.esmNamespace;
+    const exports = record.exports;
+    const ns = Object.create(null);
+    const snap = Object.create(null);
+    const sync = function() {
+      if (exports !== null && (typeof exports === 'object' || typeof exports === 'function')) {
+        const keys = Object.keys(exports);
+        for (let i = 0; i < keys.length; i++) {
+          const k = keys[i];
+          if (k === 'default' || k === '__esModule') continue;
+          try { snap[k] = namespaceMember(exports, k); } catch {}
+          if (!(k in ns)) {
+            Object.defineProperty(ns, k, {
+              enumerable: true,
+              configurable: true,
+              get: function() { return snap[k]; },
+            });
+          }
+        }
+      }
+    };
+    sync();
+    Object.defineProperty(ns, 'default', { enumerable: true, value: exports });
+    Object.defineProperty(ns, '__esModule', { enumerable: false, value: true });
+    Object.defineProperty(ns, Symbol.toStringTag, { value: 'Module' });
+    builtinEsmSnapshots.push(sync);
+    record.esmNamespace = ns;
+    return ns;
+  }
+  globalThis.__home_sync_builtin_esm_exports = function() {
+    for (let i = 0; i < builtinEsmSnapshots.length; i++) {
+      try { builtinEsmSnapshots[i](); } catch {}
+    }
+  };
   // Preserve emitted ESM identity while adapting genuine CommonJS values.
   globalThis.__importDefault = function(value) {
     return value && value.__esModule ? value : { default: value };
@@ -688,7 +724,9 @@
       });
       if (!edge) throw moduleError('ERR_HOME_MODULE_LINK', `Unlinked static import ${request}`);
       const dependency = edge.record;
-      if (dependency.builtin) return dependency.exports;
+      if (dependency.builtin) {
+        return isCompatMode() ? builtinEsmNamespaceFor(dependency) : dependency.exports;
+      }
       if (dependency.state === 'failed') throw dependency.error;
       if (dependency.asynchronous && dependency.state !== 'evaluated' && !dependency.executingBody) {
         if (!isCompatMode() || (dependency.state !== 'evaluating' && dependency.state !== 'evaluating-async')) {

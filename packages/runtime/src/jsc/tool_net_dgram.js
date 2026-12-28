@@ -3251,7 +3251,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       });
       const addr = srv.address();
       if (opts.tls && addr && typeof addr === 'object' && addr.port && typeof builtins._registerBunTlsServer === 'function') {
-        try { builtins._registerBunTlsServer(srv, addr.port, opts.tls); } catch {}
+        try { builtins._registerBunTlsServer(addr.port, opts.tls); } catch {}
       }
       return {
         get hostname() { return typeof addr === 'object' && addr ? addr.address : (opts.hostname || '0.0.0.0'); },

@@ -8311,7 +8311,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
               if (typeof transformer.flush === 'function') await transformer.flush(ctrl);
               ctrl.close();
             } catch (e) {
-              try { ctrl.error(e); } catch {}
+              queueMicrotask(() => { try { ctrl.error(e); } catch {} });
               throw e;
             }
           },

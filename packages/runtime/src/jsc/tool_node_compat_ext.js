@@ -634,6 +634,23 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         } else {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "signal" argument must be of type number or string.${fmtProcVal(signal)}`, TypeError);
         }
+        if (numPid === p.pid && sigNum !== 0) {
+          let sigName = (typeof signal === 'string' && Object.prototype.hasOwnProperty.call(sigConsts, signal)) ? signal : null;
+          if (!sigName) {
+            for (const k of Object.keys(sigConsts)) {
+              if (sigConsts[k] === sigNum) { sigName = k; break; }
+            }
+          }
+          if ((sigName === 'SIGUSR1' || sigName === 'SIGUSR2') && typeof p.listenerCount === 'function' && p.listenerCount(sigName) > 0) {
+            const sched = typeof globalThis.setImmediate === 'function' ? globalThis.setImmediate : (fn) => setTimeout(fn, 0);
+            sched(() => {
+              if (typeof p.listenerCount === 'function' && p.listenerCount(sigName) > 0 && typeof p.emit === 'function') {
+                p.emit(sigName, sigName);
+              }
+            });
+            return true;
+          }
+        }
         const r = p._kill(numPid, sigNum);
         if (typeof r === 'number' && r < 0) {
           const code = r === -3 ? 'ESRCH' : (r === -1 ? 'EPERM' : 'EINVAL');
@@ -1611,9 +1628,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.params" property must be of type object.', TypeError);
         }
         const validSet = isDecompress ? VALID_ZSTD_D_PARAMS : VALID_ZSTD_C_PARAMS;
-        for (const k of Object.keys(o.params)) {
+        const paramKeys = Object.keys(o.params);
+        for (const k of paramKeys) {
           const numKey = Number(k);
-          if (!Number.isInteger(numKey) || String(numKey) !== k || !validSet.has(numKey)) {
+          if (!Number.isInteger(numKey) || String(numKey) !== k) {
+            throw nodeErr('ERR_ZSTD_INVALID_PARAM', `${k} is not a valid zstd parameter`, RangeError);
+          }
+        }
+        for (const k of paramKeys) {
+          const numKey = Number(k);
+          if (!validSet.has(numKey)) {
             throw nodeErr('ERR_ZSTD_INVALID_PARAM', `${k} is not a valid zstd parameter`, RangeError);
           }
           const v = o.params[k];
@@ -2476,22 +2500,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         const chunks = [];
         const ts = new globalThis.TransformStream({
-          transform(chunk, controller) {
-            try {
-              chunks.push(toStreamChunkBuf(chunk));
-            } catch (e) {
-              if (controller && typeof controller.error === 'function') controller.error(e);
-              return Promise.reject(e);
-            }
+          transform(chunk) {
+            chunks.push(toStreamChunkBuf(chunk));
           },
           flush(controller) {
-            try {
-              const out = entry[0]()(Buffer.concat(chunks));
-              controller.enqueue(new Uint8Array(out.buffer, out.byteOffset, out.byteLength));
-            } catch (e) {
-              if (controller && typeof controller.error === 'function') controller.error(e);
-              return Promise.reject(e);
-            }
+            const out = entry[0]()(Buffer.concat(chunks));
+            controller.enqueue(new Uint8Array(out.buffer, out.byteOffset, out.byteLength));
           },
         });
         compState.set(this, ts);
@@ -2519,13 +2533,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         const chunks = [];
         const ts = new globalThis.TransformStream({
-          transform(chunk, controller) {
-            try {
-              chunks.push(toStreamChunkBuf(chunk));
-            } catch (e) {
-              if (controller && typeof controller.error === 'function') controller.error(e);
-              return Promise.reject(e);
-            }
+          transform(chunk) {
+            chunks.push(toStreamChunkBuf(chunk));
           },
           flush(controller) {
             let out;
@@ -2534,8 +2543,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             } catch (err) {
               const te = new TypeError(err && err.message ? err.message : 'Decompression failed');
               if (err && err.code) te.code = err.code;
-              if (controller && typeof controller.error === 'function') controller.error(te);
-              return Promise.reject(te);
+              throw te;
             }
             controller.enqueue(new Uint8Array(out.buffer, out.byteOffset, out.byteLength));
           },
@@ -12528,26 +12536,45 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         stream.write(out);
       }
     };
-    NodeConsole.prototype._format = function _format(stream, ...args) {
+    NodeConsole.prototype._format = function _format(stream) {
+      const args = new Array(Math.max(0, arguments.length - 1));
+      for (let i = 1; i < arguments.length; i++) args[i - 1] = arguments[i];
       const opts = Object.assign({ colors: this._resolveColors(stream) }, this._inspectOptions);
-      return typeof utilMod.formatWithOptions === 'function'
-        ? utilMod.formatWithOptions(opts, ...args)
-        : (typeof utilMod.format === 'function' ? utilMod.format(...args) : args.map(String).join(' '));
+      if (typeof utilMod.formatWithOptions === 'function') {
+        const callArgs = new Array(args.length + 1);
+        callArgs[0] = opts;
+        for (let i = 0; i < args.length; i++) callArgs[i + 1] = args[i];
+        return utilMod.formatWithOptions.apply(utilMod, callArgs);
+      }
+      return typeof utilMod.format === 'function' ? utilMod.format.apply(utilMod, args) : args.map(String).join(' ');
     };
-    NodeConsole.prototype.log = function log(...args) { this._write(this._stdout, this._format(this._stdout, ...args)); };
-    NodeConsole.prototype.info = function info(...args) { this.log(...args); };
-    NodeConsole.prototype.debug = function debug(...args) { this.log(...args); };
-    NodeConsole.prototype.warn = function warn(...args) { this._write(this._stderr, this._format(this._stderr, ...args)); };
-    NodeConsole.prototype.error = function error(...args) { this.warn(...args); };
+    NodeConsole.prototype.log = function log() {
+      const callArgs = new Array(arguments.length + 1);
+      callArgs[0] = this._stdout;
+      for (let i = 0; i < arguments.length; i++) callArgs[i + 1] = arguments[i];
+      this._write(this._stdout, this._format.apply(this, callArgs));
+    };
+    NodeConsole.prototype.info = function info() { return this.log.apply(this, arguments); };
+    NodeConsole.prototype.debug = function debug() { return this.log.apply(this, arguments); };
+    NodeConsole.prototype.warn = function warn() {
+      const callArgs = new Array(arguments.length + 1);
+      callArgs[0] = this._stderr;
+      for (let i = 0; i < arguments.length; i++) callArgs[i + 1] = arguments[i];
+      this._write(this._stderr, this._format.apply(this, callArgs));
+    };
+    NodeConsole.prototype.error = function error() { return this.warn.apply(this, arguments); };
     NodeConsole.prototype.dir = function dir(obj, opts) {
       const str = typeof utilMod.inspect === 'function'
         ? utilMod.inspect(obj, Object.assign({ customInspect: false, colors: this._resolveColors(this._stdout) }, this._inspectOptions, opts || {}))
         : String(obj);
       this._write(this._stdout, str);
     };
-    NodeConsole.prototype.dirxml = function dirxml(...args) { this.log(...args); };
-    NodeConsole.prototype.trace = function trace(...args) {
-      const err = { name: 'Trace', message: this._format(this._stderr, ...args) };
+    NodeConsole.prototype.dirxml = function dirxml() { return this.log.apply(this, arguments); };
+    NodeConsole.prototype.trace = function trace() {
+      const callArgs = new Array(arguments.length + 1);
+      callArgs[0] = this._stderr;
+      for (let i = 0; i < arguments.length; i++) callArgs[i + 1] = arguments[i];
+      const err = { name: 'Trace', message: this._format.apply(this, callArgs) };
       if (typeof Error.captureStackTrace === 'function') Error.captureStackTrace(err, this.trace);
       this.error(err.stack || `Trace: ${err.message}`);
     };
@@ -22515,6 +22542,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               try { prefixed[key] = bare[key]; } catch {}
             }
           }
+        }
+        if (typeof globalThis.__home_sync_builtin_esm_exports === 'function') {
+          globalThis.__home_sync_builtin_esm_exports();
         }
       };
     }
@@ -33735,6 +33765,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         try { return origDispatch.call(this, ev); }
         finally { if (ev && typeof ev === 'object') ev._eventPhase = 0; }
       };
+      for (const mName of ['addEventListener', 'removeEventListener', 'dispatchEvent']) {
+        const d = Object.getOwnPropertyDescriptor(ETP, mName);
+        if (d && d.configurable && !d.enumerable) {
+          Object.defineProperty(ETP, mName, Object.assign({}, d, { enumerable: true }));
+        }
+      }
       Object.defineProperty(ETP, '__home_et_phase', { value: true });
     }
     function CustomEvent(type, init = {}) {
