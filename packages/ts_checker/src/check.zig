@@ -24436,6 +24436,19 @@ pub const Checker = struct {
                 }
                 const object_literal_assignable = self.hir.kindOf(f.body) == .object_literal and
                     (self.objectLiteralAssignableToTarget(f.body, body_expr_t, declared) catch false);
+                // The declared tuple contextually types `=> [a, b]`, exactly
+                // as it does for `{ return [a, b]; }`.
+                const before_branches = self.diagnostics.items.len;
+                const branch_assignable = switch (self.hir.kindOf(f.body)) {
+                    .array_literal => try self.arrayLiteralAssignableToTarget(f.body, declared),
+                    .conditional => try self.conditionalExpressionAssignableToTarget(f.body, declared),
+                    .logical_op => try self.logicalExpressionAssignableToTarget(f.body, declared),
+                    else => false,
+                };
+                // A mismatch already reported on an element is not repeated
+                // for the whole literal.
+                const element_reported = !branch_assignable and
+                    diagnosticsIncludeCode(self.diagnostics.items[before_branches..], TsCodes.type_not_assignable);
                 if (self.hir.kindOf(f.body) == .satisfies_expr) {
                     _ = try self.checkSatisfiesExpressionInContext(f.body, body_expr_t, declared, .assignment);
                 } else if (try self.tryReportRemappedMappedElementAccessReturnMismatch(f.body, body_expr_t, declared)) {
@@ -24445,6 +24458,8 @@ pub const Checker = struct {
                 } else if (self.diagnosticExists(f.body, TsCodes.conversion_may_be_mistake)) {
                     // The failed assertion is the primary diagnostic.
                 } else if (!object_literal_assignable and
+                    !branch_assignable and
+                    !element_reported and
                     !(try self.literalExpressionAssignableToTarget(f.body, declared)) and
                     // A returned callable owns its body return diagnostics
                     // once its parameters fit the contextual signature, just
@@ -24454,7 +24469,12 @@ pub const Checker = struct {
                         self.functionReturnMismatchAlreadyReported(f.body)) and
                     !(try self.checkerAssignableTo(body_expr_t, declared)))
                 {
-                    if (!try self.tryReportObjectLiteralReturnMismatch(f.body, body_expr_t, declared, .{ .owner = node, .expression_source = true })) {
+                    if (!try self.tryReportArrayLiteralTupleReturnElementMismatch(f.body, declared) and
+                        !(self.hir.kindOf(f.body) == .array_literal and
+                            (try self.tryReportArrayLiteralArrayElementMismatch(f.body, declared) or
+                                try self.tryReportArrayLiteralTupleAssignmentMismatch(f.body, f.body, declared, "Type is not assignable to function return type."))) and
+                        !try self.tryReportObjectLiteralReturnMismatch(f.body, body_expr_t, declared, .{ .owner = node, .expression_source = true }))
+                    {
                         const before_return = self.diagnostics.items.len;
                         try self.reportTypeNotAssignable(f.body, body_expr_t, declared, "Type is not assignable to function return type.");
                         for (self.diagnostics.items[before_return..]) |*diagnostic| {
@@ -109515,6 +109535,11 @@ pub const Checker = struct {
         return self.engine.isAssignableTo(constraint, target_t) catch return error.OutOfMemory;
     }
 
+    fn diagnosticsIncludeCode(items: []const Diagnostic, code: u32) bool {
+        for (items) |diagnostic| if (diagnostic.code == code) return true;
+        return false;
+    }
+
     fn conditionalExpressionAssignableToTarget(self: *Checker, value_node: NodeId, target_t: TypeId) CheckError!bool {
         if (value_node == hir_mod.none_node_id or self.hir.kindOf(value_node) != .conditional) return false;
         const c = hir_mod.conditionalOf(self.hir, value_node);
@@ -109535,10 +109560,19 @@ pub const Checker = struct {
                 else_t = try self.contextualFunctionSignatureWithInferredReturn(c.else_branch, sig);
             }
         }
+        // Literals in a branch are related element by element, so each branch
+        // needs the narrowing its condition gives it: `s ? [s, 1] : undefined`.
+        try self.pushNarrowScope();
+        try self.applyTypeGuard(c.cond, true);
         const then_ok = if (target_sig != null and self.isContextualFunctionExpressionLike(c.then_branch))
             try self.contextualFunctionSignatureAssignable(then_t, target_sig.?)
         else
             try self.expressionNodeAssignableToTarget(c.then_branch, then_t, target_t);
+        self.popNarrowScope();
+
+        try self.pushNarrowScope();
+        try self.applyTypeGuard(c.cond, false);
+        defer self.popNarrowScope();
         const else_ok = if (target_sig != null and self.isContextualFunctionExpressionLike(c.else_branch))
             try self.contextualFunctionSignatureAssignable(else_t, target_sig.?)
         else
@@ -109591,20 +109625,21 @@ pub const Checker = struct {
     fn logicalExpressionAssignableToTarget(self: *Checker, value_node: NodeId, target_t: TypeId) CheckError!bool {
         if (value_node == hir_mod.none_node_id or self.hir.kindOf(value_node) != .logical_op) return false;
         const l = hir_mod.logicalOf(self.hir, value_node);
-        if (l.op != .@"and" and l.op != .@"or") return false;
         const lhs_t = if (self.hir.typeOf(l.lhs) != types.Primitive.none)
             self.hir.typeOf(l.lhs)
         else
             try self.checkExpression(l.lhs);
         const literal_lhs_t = try self.expressionLiteralType(l.lhs, lhs_t);
-        const short_circuit_t = if (l.op == .@"and")
-            try self.logicalAndFalsyType(literal_lhs_t)
-        else
-            try self.logicalOrTruthyType(literal_lhs_t);
-        const rhs_reachable = if (l.op == .@"and")
-            self.logicalTypeCanBeTruthy(literal_lhs_t)
-        else
-            self.logicalTypeCanBeFalsy(literal_lhs_t);
+        const short_circuit_t = switch (l.op) {
+            .@"and" => try self.logicalAndFalsyType(literal_lhs_t),
+            .@"or" => try self.logicalOrTruthyType(literal_lhs_t),
+            .nullish => try self.subtractNullUndefined(literal_lhs_t),
+        };
+        const rhs_reachable = switch (l.op) {
+            .@"and" => self.logicalTypeCanBeTruthy(literal_lhs_t),
+            .@"or" => self.logicalTypeCanBeFalsy(literal_lhs_t),
+            .nullish => true,
+        };
         if (!rhs_reachable) {
             return try self.expressionNodeAssignableToTarget(l.lhs, short_circuit_t, target_t);
         }
@@ -155164,7 +155199,10 @@ pub const Checker = struct {
 
         const f = hir_mod.fnDeclOf(self.hir, fn_node);
         var ret_t = self.interner.signatureReturn(fallback) orelse types.Primitive.any;
-        if (f.body != hir_mod.none_node_id and self.hir.kindOf(f.body) != .block_stmt) {
+        // An annotated arrow returns what it declares, not what its body reads as.
+        if (f.return_type == hir_mod.none_node_id and
+            f.body != hir_mod.none_node_id and self.hir.kindOf(f.body) != .block_stmt)
+        {
             const body_t = if (self.hir.typeOf(f.body) != types.Primitive.none)
                 self.hir.typeOf(f.body)
             else
@@ -204050,6 +204088,7 @@ pub const Checker = struct {
             if (logical.op == .@"and" or logical.op == .@"or") {
                 return try self.logicalExpressionAssignableToTarget(arg_node, param_t);
             }
+            if (try self.logicalExpressionAssignableToTarget(arg_node, param_t)) return true;
         }
         if (try self.literalExpressionAssignableToTarget(arg_node, param_t)) return true;
         if (try self.templateExpressionAssignableToType(arg_node, param_t)) return true;
@@ -206051,11 +206090,13 @@ pub const Checker = struct {
             if (annotated_params.len != target_params.len) return annotated_sig;
             @memcpy(target_params, annotated_params);
         }
-        var ret_t: TypeId = if (f.flags.is_generator)
+        // A declared return type is the callback's return, whatever its body reads as.
+        const declares_return = f.return_type != hir_mod.none_node_id or f.flags.is_generator;
+        var ret_t: TypeId = if (declares_return)
             self.interner.signatureReturn(source_t) orelse types.Primitive.none
         else
             types.Primitive.none;
-        if (!f.flags.is_generator and self.hir.kindOf(f.body) == .block_stmt) {
+        if (!declares_return and self.hir.kindOf(f.body) == .block_stmt) {
             var ret_types: std.ArrayListUnmanaged(TypeId) = .empty;
             defer ret_types.deinit(self.gpa);
             try self.collectReturnTypes(f.body, &ret_types);
@@ -206065,7 +206106,7 @@ pub const Checker = struct {
                 ret_types.items[0]
             else
                 self.interner.internUnion(ret_types.items) catch return error.OutOfMemory;
-        } else if (!f.flags.is_generator) {
+        } else if (!declares_return) {
             ret_t = self.hir.typeOf(f.body);
             if (ret_t == types.Primitive.none) ret_t = try self.checkExpression(f.body);
             if (self.isContextualFunctionExpressionLike(f.body) and self.interner.isSignature(ret_t)) {
@@ -329223,5 +329264,43 @@ test "checker: a Map built from pairs keeps its value type" {
     s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
     try s.checker.checkSourceFile(s.root);
     try T.expectEqual(TsCodes.argument_type_mismatch, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 2);
+}
+
+test "checker: an arrow body reads its declared tuple type" {
+    const s = try newSetup(
+        \\const a = (u: string): [string, number] => [u, 1]; const b = <A>(u: A): readonly [A, number] => [u, 1];
+        \\const c = (u?: string): [string, number] | undefined => u ? [u, 1] : undefined; declare const p: [string, number] | null; const d = (): [string, number] => p ?? ["a", 1];
+        \\const bad = (u: string): [string, number] => [u, "x"];
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: a declared callback return type is what the callback returns" {
+    const s = try newSetup(
+        \\declare const us: { id: string }[]; const a: ("a" | "b")[] = us.map((u): "a" | "b" => "a"); const b: (1 | 2)[] = us.map((u): 1 | 2 => { return 1; });
+        \\const c: [string, number][] = us.map((u): [string, number] => [u.id, 1]);
+        \\const bad: "a"[] = us.map((u): "a" | "b" => "a");
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: a nullish fallback may be a tuple literal" {
+    const s = try newSetup(
+        \\declare const p: [string, number] | undefined; const a: [string, number] = p ?? ["a", 1];
+        \\const bad: [string, number] = p ?? ["a", "b"];
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(s, 2);
 }
