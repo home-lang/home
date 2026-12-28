@@ -5955,6 +5955,12 @@ pub const Checker = struct {
     /// the inference-control marker.
     no_infer_types: TypeIdMap,
     mapped_type_origins: TypeIdMap,
+    /// Generic definition of a class whose members are still being lowered, to
+    /// the shape its members have so far. `map<U>(): List<U>` inside `List`
+    /// refers to the definition, which is completed with the finished class.
+    class_partial_definitions: TypeIdMap,
+    /// The definition above by class name.
+    class_open_definitions: TypeIdMap,
     /// Object TypeIds whose index signatures are readonly by key domain.
     /// The object payload stores value types but not write permissions.
     readonly_index_types: std.AutoHashMapUnmanaged(TypeId, ReadonlyIndexDomains),
@@ -6779,6 +6785,8 @@ pub const Checker = struct {
             .program_qualified_interface_decl = .empty,
             .no_infer_types = .empty,
             .mapped_type_origins = .empty,
+            .class_partial_definitions = .empty,
+            .class_open_definitions = .empty,
             .readonly_index_types = .empty,
             .polymorphic_this_boundaries = .empty,
             .generic_polymorphic_this_types = .empty,
@@ -7921,6 +7929,8 @@ pub const Checker = struct {
         self.program_qualified_interface_decl.deinit(self.gpa);
         self.no_infer_types.deinit(self.gpa);
         self.mapped_type_origins.deinit(self.gpa);
+        self.class_partial_definitions.deinit(self.gpa);
+        self.class_open_definitions.deinit(self.gpa);
         self.readonly_index_types.deinit(self.gpa);
         self.polymorphic_this_boundaries.deinit(self.gpa);
         self.generic_polymorphic_this_types.deinit(self.gpa);
@@ -48763,6 +48773,7 @@ pub const Checker = struct {
         }
         try self.reportCircularClassFieldInitializers(members, &temporaries.instance_field_initializers, &temporaries.static_field_initializers);
 
+        var open_definition: TypeId = types.Primitive.none;
         if (class_name_scope) {
             const cid = hir_mod.identifierOf(self.hir, c.name);
             const partial_instance_t = self.interner.internObjectTypeWithIndexAndSymbol(
@@ -48782,6 +48793,12 @@ pub const Checker = struct {
             try self.class_name_by_static.put(self.gpa, partial_static_t, cid.name);
             try self.class_static_types.put(self.gpa, cid.name, partial_static_t);
             if (class_param_ids.items.len > 0 and !self.generic_aliases.contains(cid.name)) {
+                const definition = try self.interner.reserveGenericDefinition();
+                self.interner.setGenericDefinitionName(definition, cid.name);
+                self.engine.type_resolver = .{ .context = self, .resolve = resolveGenericTypeForEngine };
+                try self.class_partial_definitions.put(self.gpa, definition, partial_instance_t);
+                try self.class_open_definitions.put(self.gpa, cid.name, definition);
+                open_definition = definition;
                 const partial_params = try self.gpa.dupe(TypeId, class_param_ids.items);
                 try self.generic_aliases.put(self.gpa, cid.name, .{
                     .params = partial_params,
@@ -50776,6 +50793,14 @@ pub const Checker = struct {
                     try self.inferred_variance.put(self.gpa, tp_id, variance);
                 }
                 if (self.generic_aliases.get(cid.name)) |old| {
+                    if (open_definition != types.Primitive.none) {
+                        _ = self.class_partial_definitions.remove(open_definition);
+                        _ = self.class_open_definitions.remove(cid.name);
+                        self.interner.completeGenericDefinition(open_definition, class_param_ids.items, final_instance_t) catch |err| switch (err) {
+                            error.OutOfMemory => return error.OutOfMemory,
+                            error.InvalidTypeGraph => unreachable,
+                        };
+                    }
                     self.gpa.free(old.params);
                 }
                 const owned_params = class_param_ids.toOwnedSlice(self.gpa) catch return error.OutOfMemory;
@@ -87034,6 +87059,10 @@ pub const Checker = struct {
             const result_flags = self.interner.pool.flagsOf(result);
             if (result_flags.is_instantiation and !result_flags.is_union and !result_flags.is_intersection) {
                 const reference = self.interner.pool.instantiation_payloads.items[self.interner.pool.payloadOf(result)];
+                if (self.class_partial_definitions.contains(reference.origin)) {
+                    self.instantiation_defer_events +%= 1;
+                    return result;
+                }
                 if (self.local_alias_origins.get(reference.origin)) |declaration| {
                     if (self.deferred_type_position_depth != 0 and
                         self.hir.kindOf(declaration) == .type_alias_decl and
@@ -88575,6 +88604,13 @@ pub const Checker = struct {
                                 const at = subs.get(param_t) orelse param_t;
                                 try alias_arg_list.append(self.gpa, at);
                             }
+                        }
+
+                        if (self.class_open_definitions.get(r.name)) |definition| {
+                            const arguments = try self.gpa.alloc(TypeId, info.params.len);
+                            defer self.gpa.free(arguments);
+                            for (info.params, arguments) |param_t, *argument| argument.* = subs.get(param_t) orelse param_t;
+                            return self.interner.internInstantiation(definition, arguments) catch return error.OutOfMemory;
                         }
 
                         // ---- Generic-alias instantiation memo (mirrors
@@ -128274,6 +128310,10 @@ pub const Checker = struct {
         if (index >= self.interner.pool.instantiation_payloads.items.len) return t;
         const reference = self.interner.pool.instantiation_payloads.items[index];
         var definition = self.interner.genericDefinition(reference.origin) orelse return t;
+        if (self.class_partial_definitions.get(reference.origin)) |partial_t| {
+            self.instantiation_defer_events +%= 1;
+            return partial_t;
+        }
         var local_parameters: ?[]const TypeId = null;
         if (self.local_alias_origins.get(reference.origin)) |decl| {
             if (definition.body == types.Primitive.none) {
@@ -150938,8 +150978,8 @@ pub const Checker = struct {
     /// mention stay generic and are inferred from the arguments.
     fn bindReceiverTypeParameters(self: *Checker, callee: NodeId, callee_t: TypeId) CheckError!TypeId {
         if (!self.interner.isSignature(callee_t)) return callee_t;
-        const this_t = self.signatureThisParam(callee_t) orelse return callee_t;
         const recorded = self.generic_signature_params.get(callee_t) orelse return callee_t;
+        const this_t = try self.resolveGenericType(self.signatureThisParam(callee_t) orelse return callee_t);
         const object = switch (self.hir.kindOf(callee)) {
             .member_access => hir_mod.memberOf(self.hir, callee).object,
             .element_access => hir_mod.elementOf(self.hir, callee).object,
@@ -330449,6 +330489,19 @@ test "checker: string keys in an array argument stay literal" {
     const s = try newSetup(
         \\declare function rec<K extends string>(ks: K[]): Record<K, number>; rec(["a", "b"]).a.toFixed(); declare function obj<K extends string, V>(ks: readonly K[], f: (k: K) => V): { [P in K]: V }; obj(["a", "b"], k => k.length).b.toFixed();
         \\rec(["a", "b"]).c;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expect(s.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 2);
+}
+
+test "checker: a generic class can return itself with other arguments" {
+    const s = try newSetup(
+        \\class L<T> implements Iterable<T> { v!: T; *[Symbol.iterator](): Iterator<T> { yield this.v; } map<U>(f: (v: T) => U): L<U> { return null!; } } const b = new L<number>().map(x => String(x)); b.map(s => s.trim()).v.trim(); b.v.trim();
+        \\b.map(s => s.length).v.nope;
     );
     defer destroySetup(s);
     s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
