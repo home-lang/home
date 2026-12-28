@@ -8353,7 +8353,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           argError('ERR_INVALID_ARG_VALUE', `The property 'options.saltLength' is invalid.${cryptoRecv(key.saltLength)}`);
         }
         if ('dsaEncoding' in key && key.dsaEncoding !== undefined && key.dsaEncoding !== 'der' && key.dsaEncoding !== 'ieee-p1363') {
-          argError('ERR_INVALID_ARG_VALUE', `The property 'options.dsaEncoding' is invalid.${cryptoRecv(key.dsaEncoding)}`);
+          const rec = typeof key.dsaEncoding === 'string' ? ` Received '${key.dsaEncoding}'` : cryptoRecv(key.dsaEncoding);
+          argError('ERR_INVALID_ARG_VALUE', `The property 'options.dsaEncoding' is invalid.${rec}`);
         }
       }
       if (key && typeof key === 'object' && key.format === 'jwk' && (key.key === null || typeof key.key !== 'object')) {
@@ -8442,7 +8443,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           argError('ERR_INVALID_ARG_VALUE', `The property 'options.saltLength' is invalid.${cryptoRecv(key.saltLength)}`);
         }
         if ('dsaEncoding' in key && key.dsaEncoding !== undefined && key.dsaEncoding !== 'der' && key.dsaEncoding !== 'ieee-p1363') {
-          argError('ERR_INVALID_ARG_VALUE', `The property 'options.dsaEncoding' is invalid.${cryptoRecv(key.dsaEncoding)}`);
+          const rec = typeof key.dsaEncoding === 'string' ? ` Received '${key.dsaEncoding}'` : cryptoRecv(key.dsaEncoding);
+          argError('ERR_INVALID_ARG_VALUE', `The property 'options.dsaEncoding' is invalid.${rec}`);
         }
       }
       if (key && typeof key === 'object' && key.format === 'jwk' && (key.key === null || typeof key.key !== 'object')) {
@@ -12593,7 +12595,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   }
   if (typeof cryptoApi.getCurves !== 'function') {
     cryptoApi.getCurves = function getCurves() {
-      return ['prime256v1', 'secp224r1', 'secp256k1', 'secp384r1', 'secp521r1', 'brainpoolP256r1', 'brainpoolP384r1', 'brainpoolP512r1'];
+      return ['prime256v1', 'secp224r1', 'secp256k1', 'secp384r1', 'secp521r1'];
     };
   }
 
@@ -13123,6 +13125,15 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         gx: 0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798n,
         gy: 0x483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8n,
       },
+      secp224r1: {
+        byteLen: 28,
+        p: 0xffffffffffffffffffffffffffffffff000000000000000000000001n,
+        a: 0xfffffffffffffffffffffffffffffffefffffffffffffffffffffffen,
+        b: 0xb4050a850c04b3abf54132565044b0b7d7bfd8ba270b39432355ffb4n,
+        n: 0xffffffffffffffffffffffffffff16a2e0b8f03e13dd29455c5c2a3dn,
+        gx: 0xb70e0cbd6bb4bf7f321390b94a03c1d356c21122343280d6115c1d21n,
+        gy: 0xbd376388b5f723fb4c22dfe6cd4375a05a07476444d5819985007e34n,
+      },
       secp384r1: {
         byteLen: 48,
         p: 0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffffn,
@@ -13142,7 +13153,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         gy: 0x011839296a789a3bc0045c8a5fb42c7d1bd998f54449579b446817afbd17273e662c97ee72995ef42640c550b9013fad0761353c7086a272c24088be94769fd16650n,
       },
     };
-    const EC_ALIASES = { 'p-256': 'prime256v1', secp256r1: 'prime256v1', 'p-384': 'secp384r1', 'p-521': 'secp521r1' };
+    const EC_ALIASES = { 'p-224': 'secp224r1', 'p-256': 'prime256v1', secp256r1: 'prime256v1', 'p-384': 'secp384r1', 'p-521': 'secp521r1' };
     function getEcCurve(name) {
       if (typeof name !== 'string') {
         const got = name === undefined ? 'undefined' : (name === null ? 'null' : `type ${typeof name}`);

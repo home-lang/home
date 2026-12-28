@@ -994,6 +994,9 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       state.scheduled = true;
       tick(() => {
         state.scheduled = false;
+        if (isTestMode && !state.reading && !state.eof && !life(this).destroyed && state.length < state.highWaterMark) {
+          requestRead(this);
+        }
         if (shouldEmitResume && !life(this).destroyed) this.emit('resume');
         pumpRead(this);
       });
