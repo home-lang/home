@@ -221679,6 +221679,15 @@ pub const Checker = struct {
         });
     }
 
+    /// Whether tsc names `node` in "'a.b' is possibly 'null'". A reference
+    /// that starts at `this` has no such name.
+    fn nodeIsNamedReference(self: *Checker, node: NodeId) bool {
+        if (!self.nodeIsEntityNameExpression(node)) return false;
+        var root = node;
+        while (self.hir.kindOf(root) == .member_access) root = hir_mod.memberOf(self.hir, root).object;
+        return !self.nodeIsThisReference(root);
+    }
+
     fn nodeIsEntityNameExpression(self: *Checker, node: NodeId) bool {
         return switch (self.hir.kindOf(node)) {
             .identifier => true,
@@ -224580,11 +224589,8 @@ pub const Checker = struct {
             .both => "'null' or 'undefined'",
         };
         // Identifier operands use the NAMED forms (TS18047/18048/18049).
-        // Dotted optional-property operands that are only undefined use
-        // the same TS18048 named form: `a.name.toLowerCase()` reports
-        // `'a.name' is possibly 'undefined'.` Nullable dotted receivers
-        // keep the UNNAMED "Object is possibly …" form, as upstream does
-        // for `a.b.c` when `a.b` can be null.
+        // So do dotted ones: `a.name.toLowerCase()` reports
+        // `'a.name' is possibly 'undefined'.`
         const obj_kind = self.hir.kindOf(obj_node);
         if (self.nullishLiteralOperandName(obj_node)) |name| {
             try self.reportNullishLiteralBinaryOperand(obj_node, name);
@@ -224597,9 +224603,7 @@ pub const Checker = struct {
             return;
         }
         if (obj_kind == .identifier or
-            (obj_kind == .member_access and
-                kind == .only_undefined and
-                self.identifierRootedMemberKey(obj_node) != null))
+            (obj_kind == .member_access and self.nodeIsNamedReference(obj_node)))
         {
             const code: u32 = switch (kind) {
                 .only_null => TsCodes.object_possibly_null,
@@ -235119,7 +235123,7 @@ test "checker: TS2552 (error) for the same name typo in a .ts file" {
     try T.expect(!checkerHasCode(b, TsCodes.could_not_find_name_did_you_mean));
 }
 
-test "checker: TS2531 'Object is possibly null' for a non-identifier nullable operand" {
+test "checker: TS18047 names a nullable member access operand" {
     const b = try newBoundSetup(
         \\declare const a: { b: { c: number } | null };
         \\const x = a.b.c;
@@ -235127,7 +235131,7 @@ test "checker: TS2531 'Object is possibly null' for a non-identifier nullable op
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true });
     try b.base.checker.checkSourceFile(b.base.root);
-    try T.expect(checkerHasCodeWithMessage(b, TsCodes.object_possibly_null_2531, "Object is possibly 'null'."));
+    try T.expect(checkerHasCodeWithMessage(b, TsCodes.object_possibly_null, "'a.b' is possibly 'null'."));
 }
 
 test "checker: literal null member access uses TS18050" {
