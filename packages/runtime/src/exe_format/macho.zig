@@ -15,16 +15,18 @@ pub const MachoFile = struct {
     };
 
     pub fn init(allocator: Allocator, obj_file: []const u8, blob_to_embed_length: usize) !*MachoFile {
+        if (obj_file.len < @sizeOf(macho.mach_header_64)) return error.InvalidObject;
         var data = try std.array_list.Managed(u8).initCapacity(allocator, obj_file.len + blob_to_embed_length);
+        errdefer data.deinit();
         try data.appendSlice(obj_file);
 
-        const header: *const macho.mach_header_64 = @ptrCast(@alignCast(data.items.ptr));
+        const header = std.mem.bytesToValue(macho.mach_header_64, data.items[0..@sizeOf(macho.mach_header_64)]);
 
         const self = try allocator.create(MachoFile);
         errdefer allocator.destroy(self);
 
         self.* = .{
-            .header = header.*,
+            .header = header,
             .data = data,
             .segment = std.mem.zeroes(macho.segment_command_64),
             .section = std.mem.zeroes(macho.section_64),
@@ -71,9 +73,13 @@ pub const MachoFile = struct {
                     if (mem.eql(u8, command.segName(), "__BUN")) {
                         if (command.nsects > 0) {
                             const section_offset = @intFromPtr(entry.data.ptr) - @intFromPtr(self.data.items.ptr);
-                            const sections = @as([*]macho.section_64, @ptrCast(@alignCast(&self.data.items[section_offset + @sizeOf(macho.segment_command_64)])))[0..command.nsects];
+                            const sects_start = section_offset +| @sizeOf(macho.segment_command_64);
+                            const sects_bytes = @as(usize, command.nsects) *| @sizeOf(macho.section_64);
+                            if (sects_start +| sects_bytes > self.data.items.len) return error.InvalidObject;
+                            const sections = @as([*]align(1) macho.section_64, @ptrCast(&self.data.items[sects_start]))[0..command.nsects];
                             for (sections) |*sect| {
-                                if (mem.eql(u8, sect.sectName(), "__bun")) {
+                                const current = sect.*;
+                                if (mem.eql(u8, current.sectName(), "__bun")) {
                                     found_bun = true;
                                     original_fileoff = sect.offset;
                                     original_vmaddr = sect.addr;
@@ -128,6 +134,7 @@ pub const MachoFile = struct {
 
         // Calculate how much larger/smaller the section will be compared to its current size
         const size_diff = @as(i64, @intCast(aligned_size)) - @as(i64, @intCast(original_segsize));
+        if (size_diff < 0 or @mod(size_diff, @as(i64, @intCast(PAGE_SIZE))) != 0) return error.InvalidObject;
 
         // We assume that the section is page-aligned, so we can calculate the number of new pages
         const num_of_new_pages = @divExact(size_diff, PAGE_SIZE);

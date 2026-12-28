@@ -232,6 +232,7 @@ pub const PEFile = struct {
     pub fn init(allocator: Allocator, pe_data: []const u8) !*PEFile {
         // 1. Reserve capacity as before
         var data = try std.array_list.Managed(u8).initCapacity(allocator, pe_data.len + 64 * 1024);
+        errdefer data.deinit();
         try data.appendSlice(pe_data);
 
         const self = try allocator.create(PEFile);
@@ -313,14 +314,19 @@ pub const PEFile = struct {
                     if (section.pointer_to_raw_data < first_raw) {
                         first_raw = section.pointer_to_raw_data;
                     }
-                    const file_end = section.pointer_to_raw_data + section.size_of_raw_data;
+                    const file_end_res = @addWithOverflow(section.pointer_to_raw_data, section.size_of_raw_data);
+                    if (file_end_res[1] != 0) return error.InvalidPEFile;
+                    const file_end = file_end_res[0];
                     if (file_end > last_file_end) {
                         last_file_end = file_end;
                     }
                 }
                 // Use effective virtual size (max of virtual_size and size_of_raw_data)
                 const vs_effective = @max(section.virtual_size, section.size_of_raw_data);
-                const va_end = section.virtual_address + (try alignUpU32(vs_effective, optional_header.section_alignment));
+                const aligned_vs = try alignUpU32(vs_effective, optional_header.section_alignment);
+                const va_end_res = @addWithOverflow(section.virtual_address, aligned_vs);
+                if (va_end_res[1] != 0) return error.InvalidPEFile;
+                const va_end = va_end_res[0];
                 if (va_end > last_va_end) {
                     last_va_end = va_end;
                 }
