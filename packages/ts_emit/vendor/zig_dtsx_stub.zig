@@ -18,6 +18,10 @@
 
 const std = @import("std");
 
+/// Marker detected by `d_ts_fast.zig` so callers know when the real
+/// `@stacksjs/zig-dtsx` pantry package is not linked.
+pub const is_stub: bool = true;
+
 /// Opaque declaration record. The real scanner populates these from the
 /// source; the stub leaves the list empty.
 pub const Declaration = struct {};

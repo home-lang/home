@@ -18,10 +18,9 @@
 const std = @import("std");
 const dtsx = @import("zig_dtsx");
 
-/// True at compile time — the fast path is wired in via build.zig.
-/// Previously this gated a stub fallback; now that pantry is the
-/// canonical source, both flavors of `home tsc` ship the fast path.
-pub const have_dtsx: bool = true;
+/// True at compile time when the real `@stacksjs/zig-dtsx` pantry package is linked
+/// (false when compiled against the fallback stub `vendor/zig_dtsx_stub.zig`).
+pub const have_dtsx: bool = !@hasDecl(dtsx, "is_stub");
 
 pub const EmitError = error{
     OutOfMemory,
@@ -66,8 +65,10 @@ pub fn emit(gpa: std.mem.Allocator, source: []const u8) EmitError![]u8 {
 
 const T = std.testing;
 
-test "fast .d.ts: have_dtsx is true (zig-dtsx wired via pantry)" {
-    try T.expect(have_dtsx);
+test "fast .d.ts: have_dtsx says whether the real package produces output" {
+    const out = try emit(T.allocator, "export declare const a: number;");
+    defer T.allocator.free(out);
+    try T.expectEqual(have_dtsx, std.mem.indexOf(u8, out, "a: number") != null);
 }
 
 test "fast .d.ts: empty source produces empty output" {

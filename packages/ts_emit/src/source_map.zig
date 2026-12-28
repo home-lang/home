@@ -96,6 +96,14 @@ pub const SourceMap = struct {
         return idx;
     }
 
+    /// Deduplicated name interning for renamed/mangled symbol mappings.
+    pub fn internName(self: *SourceMap, name: []const u8) !u32 {
+        for (self.names.items, 0..) |existing, i| {
+            if (std.mem.eql(u8, existing, name)) return @intCast(i);
+        }
+        return self.addName(name);
+    }
+
     pub fn addMapping(self: *SourceMap, m: Mapping) !void {
         if (self.mappings.items.len > 0) {
             const previous = &self.mappings.items[self.mappings.items.len - 1];

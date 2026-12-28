@@ -114,7 +114,10 @@ pub const Diagnostic = struct {
 pub const EmitError = error{
     OutOfMemory,
     UnsupportedNode,
+    NestingTooDeep,
 };
+
+const MAX_RECURSION_DEPTH: u32 = 1024;
 
 pub const Emitter = struct {
     gpa: std.mem.Allocator,
@@ -131,6 +134,7 @@ pub const Emitter = struct {
     options: Options,
     depth: u32,
     namespace_depth: u32,
+    recursion_depth: u32 = 0,
     source: ?[]const u8 = null,
     import_uses: std.StringHashMapUnmanaged(void) = .empty,
     type_names: std.AutoHashMapUnmanaged(ts_checker.TypeId, []const u8) = .empty,
@@ -875,6 +879,9 @@ pub const Emitter = struct {
     }
 
     fn emitDeclaration(self: *Emitter, node: NodeId) anyerror!void {
+        if (self.recursion_depth >= MAX_RECURSION_DEPTH) return error.NestingTooDeep;
+        self.recursion_depth += 1;
+        defer self.recursion_depth -= 1;
         try self.indent();
         const skip_outer_map = self.hir.kindOf(node) == .export_decl and blk: {
             const ex = hir_mod.exportOf(self.hir, node);
@@ -1014,12 +1021,29 @@ pub const Emitter = struct {
         };
     }
 
+    fn appendEscapedRawHirString(buf: *std.ArrayListUnmanaged(u8), gpa: std.mem.Allocator, raw: []const u8) !void {
+        const needs_decode = std.mem.indexOfScalar(u8, raw, '\\') != null or
+            std.mem.indexOfScalar(u8, raw, '\r') != null;
+        if (needs_decode) {
+            var cooked: std.ArrayListUnmanaged(u8) = .empty;
+            defer cooked.deinit(gpa);
+            try ts_checker.string_literal.appendCookedStringText(gpa, raw, &cooked);
+            try appendEscapedDoubleQuoted(buf, gpa, cooked.items);
+        } else {
+            try appendEscapedDoubleQuoted(buf, gpa, raw);
+        }
+    }
+
     fn appendEscapedDoubleQuoted(buf: *std.ArrayListUnmanaged(u8), gpa: std.mem.Allocator, s: []const u8) !void {
         try buf.append(gpa, '"');
         var i: usize = 0;
         while (i < s.len) {
             const c = s[i];
             switch (c) {
+                '\\' => {
+                    try buf.appendSlice(gpa, "\\\\");
+                    i += 1;
+                },
                 '\n' => {
                     try buf.appendSlice(gpa, "\\n");
                     i += 1;
@@ -1045,7 +1069,9 @@ pub const Emitter = struct {
                     i += 1;
                 },
                 0 => {
-                    try buf.appendSlice(gpa, "\\0");
+                    // `\0` in front of a digit would read as an octal escape.
+                    const digit_follows = i + 1 < s.len and std.ascii.isDigit(s[i + 1]);
+                    try buf.appendSlice(gpa, if (digit_follows) "\\x00" else "\\0");
                     i += 1;
                 },
                 '"' => {
@@ -1053,10 +1079,17 @@ pub const Emitter = struct {
                     i += 1;
                 },
                 else => {
+                    if (c < 0x20) {
+                        var hex_buf: [6]u8 = undefined;
+                        const esc = std.fmt.bufPrint(&hex_buf, "\\u{X:0>4}", .{@as(u16, c)}) catch unreachable;
+                        try buf.appendSlice(gpa, esc);
+                        i += 1;
+                        continue;
+                    }
                     if (c >= 0x80) {
                         const seq_len = std.unicode.utf8ByteSequenceLength(c) catch 0;
                         if (seq_len > 0 and i + seq_len <= s.len) {
-                            if (std.unicode.utf8Decode(s[i .. i + seq_len])) |cp| {
+                            if (std.unicode.wtf8Decode(s[i .. i + seq_len])) |cp| {
                                 var hex_buf: [12]u8 = undefined;
                                 if (cp <= 0xFFFF) {
                                     const esc = std.fmt.bufPrint(&hex_buf, "\\u{X:0>4}", .{cp}) catch unreachable;
@@ -1110,19 +1143,10 @@ pub const Emitter = struct {
         if (value.setString(base, body)) |_| {
             const is_zero = value.eqlZero();
             if (negative and !is_zero) try buf.append(gpa, '-');
-            if (base == 16) {
-                if (is_zero) {
-                    try buf.appendSlice(gpa, "0n");
-                } else {
-                    try buf.appendSlice(gpa, plain);
-                    try buf.append(gpa, 'n');
-                }
-            } else {
-                const decimal = try value.toString(gpa, 10, .lower);
-                defer gpa.free(decimal);
-                try buf.appendSlice(gpa, decimal);
-                try buf.append(gpa, 'n');
-            }
+            const decimal = try value.toString(gpa, 10, .lower);
+            defer gpa.free(decimal);
+            try buf.appendSlice(gpa, decimal);
+            try buf.append(gpa, 'n');
         } else |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             if (negative) try buf.append(gpa, '-');
@@ -1138,7 +1162,7 @@ pub const Emitter = struct {
         switch (self.hir.kindOf(init_node)) {
             .literal_string => {
                 const s = hir_mod.literalStringOf(self.hir, init_node);
-                try appendEscapedDoubleQuoted(&buf, self.gpa, self.interner.get(s.value));
+                try appendEscapedRawHirString(&buf, self.gpa, self.interner.get(s.value));
             },
             .literal_number => {
                 var nbuf: [64]u8 = undefined;
@@ -1228,7 +1252,7 @@ pub const Emitter = struct {
         } else {
             var qbuf: std.ArrayListUnmanaged(u8) = .empty;
             defer qbuf.deinit(self.gpa);
-            try appendEscapedDoubleQuoted(&qbuf, self.gpa, canonical);
+            try appendEscapedRawHirString(&qbuf, self.gpa, canonical);
             try self.write("[");
             try self.write(qbuf.items);
             try self.write("]");
@@ -1422,7 +1446,7 @@ pub const Emitter = struct {
                 }
             }
             switch (ti.literalOf(id)) {
-                .string_lit => |sid| try appendEscapedDoubleQuoted(buf, self.gpa, self.interner.get(sid)),
+                .string_lit => |sid| try appendEscapedRawHirString(buf, self.gpa, self.interner.get(sid)),
                 .number_lit => |bits| {
                     const v: f64 = @bitCast(bits);
                     var nbuf: [64]u8 = undefined;
@@ -1843,7 +1867,7 @@ pub const Emitter = struct {
 
     fn appendImportType(self: *Emitter, buf: *std.ArrayListUnmanaged(u8), module: []const u8) error{OutOfMemory}!void {
         try buf.appendSlice(self.gpa, "import(");
-        try appendEscapedDoubleQuoted(buf, self.gpa, module);
+        try appendEscapedRawHirString(buf, self.gpa, module);
         try buf.appendSlice(self.gpa, ").");
     }
 
@@ -2963,7 +2987,7 @@ pub const Emitter = struct {
             if (!std.ascii.isDigit(c)) break false;
         } else true;
         if (numeric or isSimpleJsIdentifier(name) or std.mem.startsWith(u8, name, "#")) return buf.appendSlice(self.gpa, name);
-        try appendEscapedDoubleQuoted(buf, self.gpa, name);
+        try appendEscapedRawHirString(buf, self.gpa, name);
     }
 
     fn findModifierBefore(self: *const Emitter, before_pos: u32, keyword: []const u8) ?u32 {
@@ -3470,13 +3494,13 @@ pub const Emitter = struct {
                 if (key_kind == .literal_string) {
                     var qbuf: std.ArrayListUnmanaged(u8) = .empty;
                     defer qbuf.deinit(self.gpa);
-                    try appendEscapedDoubleQuoted(&qbuf, self.gpa, self.interner.get(hir_mod.literalStringOf(self.hir, op.key).value));
+                    try appendEscapedRawHirString(&qbuf, self.gpa, self.interner.get(hir_mod.literalStringOf(self.hir, op.key).value));
                     try self.write(qbuf.items);
                     try self.mapAt(key_span.end);
                 } else if (key_kind == .identifier and !isSimpleJsIdentifier(self.interner.get(hir_mod.identifierOf(self.hir, op.key).name))) {
                     var qbuf: std.ArrayListUnmanaged(u8) = .empty;
                     defer qbuf.deinit(self.gpa);
-                    try appendEscapedDoubleQuoted(&qbuf, self.gpa, self.interner.get(hir_mod.identifierOf(self.hir, op.key).name));
+                    try appendEscapedRawHirString(&qbuf, self.gpa, self.interner.get(hir_mod.identifierOf(self.hir, op.key).name));
                     try self.write(qbuf.items);
                     try self.mapAt(key_span.end);
                 } else {
@@ -3498,7 +3522,7 @@ pub const Emitter = struct {
                         .string => |s| {
                             var sbuf: std.ArrayListUnmanaged(u8) = .empty;
                             defer sbuf.deinit(self.gpa);
-                            try appendEscapedDoubleQuoted(&sbuf, self.gpa, s);
+                            try appendEscapedRawHirString(&sbuf, self.gpa, s);
                             try self.write(sbuf.items);
                         },
                     }
@@ -4501,6 +4525,9 @@ pub const Emitter = struct {
 
     /// Emit a type node without the grouping parentheses written around it.
     fn emitBareTypeNode(self: *Emitter, node: NodeId) anyerror!void {
+        if (self.recursion_depth >= MAX_RECURSION_DEPTH) return error.NestingTooDeep;
+        self.recursion_depth += 1;
+        defer self.recursion_depth -= 1;
         const span = self.hir.spanOf(node);
         try self.mapAt(span.start);
         switch (self.hir.kindOf(node)) {
@@ -4649,9 +4676,9 @@ pub const Emitter = struct {
                 try self.write("typeof ");
                 switch (self.hir.kindOf(t.operand)) {
                     .type_ref => try self.emitTypeNode(t.operand),
-                    // `typeof f<string>`
+                    // `typeof f<string>` or `typeof ns.f<string>`
                     .call_expr => {
-                        try self.emitReference(hir_mod.callOf(self.hir, t.operand).callee);
+                        try self.emitExpressionAsRef(hir_mod.callOf(self.hir, t.operand).callee);
                         try self.write("<");
                         for (hir_mod.callTypeArgs(self.hir, t.operand), 0..) |arg, i| {
                             if (i > 0) try self.write(", ");
@@ -4659,7 +4686,7 @@ pub const Emitter = struct {
                         }
                         try self.write(">");
                     },
-                    else => try self.emitReference(t.operand),
+                    else => try self.emitExpressionAsRef(t.operand),
                 }
             },
             .indexed_access_type => {
@@ -4687,7 +4714,7 @@ pub const Emitter = struct {
                 switch (self.hir.kindOf(lt.literal)) {
                     .literal_string => if (written) |text| try self.write(text) else {
                         const s = hir_mod.literalStringOf(self.hir, lt.literal);
-                        try appendEscapedDoubleQuoted(&self.out, self.gpa, self.interner.get(s.value));
+                        try appendEscapedRawHirString(&self.out, self.gpa, self.interner.get(s.value));
                     },
                     .literal_number => if (written) |text| try self.write(text) else {
                         var nbuf: [64]u8 = undefined;
@@ -4869,6 +4896,9 @@ pub const Emitter = struct {
 
     /// `extends` clause expression — emit as a type reference.
     fn emitExpressionAsRef(self: *Emitter, node: NodeId) anyerror!void {
+        if (self.recursion_depth >= MAX_RECURSION_DEPTH) return error.NestingTooDeep;
+        self.recursion_depth += 1;
+        defer self.recursion_depth -= 1;
         switch (self.hir.kindOf(node)) {
             .identifier => try self.emitReference(node),
             .type_ref => try self.emitTypeNode(node),
@@ -4881,6 +4911,25 @@ pub const Emitter = struct {
                 if (span.end >= name_str.len) try self.mapAt(span.end - @as(u32, @intCast(name_str.len)));
                 try self.write(name_str);
                 try self.mapAt(span.end);
+            },
+            .call_expr => {
+                const c = hir_mod.callOf(self.hir, node);
+                const targs = hir_mod.callTypeArgs(self.hir, node);
+                if (c.is_instantiation or targs.len > 0) {
+                    try self.emitExpressionAsRef(c.callee);
+                    if (targs.len > 0) {
+                        try self.write("<");
+                        for (targs, 0..) |arg, i| {
+                            if (i > 0) try self.write(", ");
+                            try self.emitTypeNode(arg);
+                        }
+                        try self.write(">");
+                    }
+                } else if (self.sourceSlice(self.hir.spanOf(node))) |text| {
+                    try self.write(text);
+                } else {
+                    try self.emitExpressionAsRef(c.callee);
+                }
             },
             else => try self.write("unknown"),
         }
