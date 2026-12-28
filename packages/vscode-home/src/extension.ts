@@ -20,6 +20,7 @@ import { TimeTravelDebugger } from './timeTravelDebugger';
 import { registerWorkspaceProviders } from './workspaceSymbols';
 
 let client: LanguageClient | undefined;
+let fileWatchers: vscode.FileSystemWatcher[] = [];
 let profiler!: HomeProfiler;
 let packageManager!: HomePackageManager;
 let cpuProfiler!: CPUProfiler;
@@ -293,21 +294,12 @@ export function activate(context: vscode.ExtensionContext) {
 }
 
 export function deactivate(): Thenable<void> | undefined {
-    if (profiler) {
-        profiler.dispose();
+    // profiler, packageManager, cpuProfiler, gcProfiler, memoryProfiler are
+    // already registered in context.subscriptions (disposed by VS Code).
+    for (const watcher of fileWatchers) {
+        watcher.dispose();
     }
-    if (packageManager) {
-        packageManager.dispose();
-    }
-    if (cpuProfiler) {
-        cpuProfiler.dispose();
-    }
-    if (gcProfiler) {
-        gcProfiler.dispose();
-    }
-    if (memoryProfiler) {
-        memoryProfiler.dispose();
-    }
+    fileWatchers = [];
     if (multiThreadDebugger) {
         multiThreadDebugger.clear();
     }
@@ -321,6 +313,12 @@ export function deactivate(): Thenable<void> | undefined {
 }
 
 function startLanguageServer(_context: vscode.ExtensionContext) {
+    // Dispose any prior watchers before creating new ones on restart.
+    for (const watcher of fileWatchers) {
+        watcher.dispose();
+    }
+    fileWatchers = [];
+
     // Server options - launch the LSP server
     const serverOptions: ServerOptions = {
         command: getHomePath(),
@@ -335,15 +333,18 @@ function startLanguageServer(_context: vscode.ExtensionContext) {
     // where `home lsp` looks for tsconfig.json.
     const serveTypeScript = vscode.workspace.getConfiguration('home').get<boolean>('typescript.enabled', true);
     const documentSelector = [{ scheme: 'file', language: 'home' }];
+    fileWatchers.push(vscode.workspace.createFileSystemWatcher('**/*.{home,hm}'));
     if (serveTypeScript) {
         for (const language of TYPESCRIPT_LANGUAGES) {
             documentSelector.push({ scheme: 'file', language });
         }
+        fileWatchers.push(vscode.workspace.createFileSystemWatcher('**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}'));
+        fileWatchers.push(vscode.workspace.createFileSystemWatcher('**/tsconfig*.json'));
     }
     const clientOptions: LanguageClientOptions = {
         documentSelector,
         synchronize: {
-            fileEvents: vscode.workspace.createFileSystemWatcher('**/*.home'),
+            fileEvents: fileWatchers,
         },
     };
 
@@ -394,7 +395,9 @@ async function buildProgram(): Promise<void> {
     const ctx = await getActiveHomeFile();
     if (!ctx) return;
 
-    const outputPath = ctx.filePath.replace(/\.home$/, '');
+    const stripped = ctx.filePath.replace(/\.(home|hm)$/, '');
+    // Never overwrite the source file if extension stripping left the path unchanged.
+    const outputPath = stripped === ctx.filePath ? `${ctx.filePath}.out` : stripped;
     const terminal = vscode.window.createTerminal('Home Build');
     terminal.show();
     terminal.sendText(
@@ -447,7 +450,24 @@ function formatDocumentProvider(document: vscode.TextDocument): Promise<vscode.T
 
         let stdout = '';
         let stderr = '';
+        let settled = false;
 
+        const finish = (edits: vscode.TextEdit[]) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve(edits);
+        };
+
+        const timer = setTimeout(() => {
+            child.kill();
+            vscode.window.showErrorMessage('Formatting timed out');
+            finish([]);
+        }, 15_000);
+
+        child.stdin.on('error', () => {
+            // Ignore EPIPE when the formatter exits early before consuming stdin.
+        });
         child.stdin.write(document.getText());
         child.stdin.end();
 
@@ -460,18 +480,18 @@ function formatDocumentProvider(document: vscode.TextDocument): Promise<vscode.T
                     document.lineAt(0).range.start,
                     document.lineAt(document.lineCount - 1).range.end
                 );
-                resolve([vscode.TextEdit.replace(fullRange, stdout)]);
+                finish([vscode.TextEdit.replace(fullRange, stdout)]);
             } else {
                 if (stderr) {
                     vscode.window.showErrorMessage(`Formatting failed: ${stderr}`);
                 }
-                resolve([]);
+                finish([]);
             }
         });
 
         child.on('error', (error) => {
             vscode.window.showErrorMessage(`Formatting failed: ${error.message}`);
-            resolve([]);
+            finish([]);
         });
     });
 }

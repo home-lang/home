@@ -104,6 +104,15 @@ export class HomePackageManager {
             return;
         }
 
+        if (!/^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/i.test(pkgName)) {
+            vscode.window.showErrorMessage(`Invalid package name: ${pkgName}`);
+            return;
+        }
+        if (pkgVersion && pkgVersion !== 'latest' && !/^[0-9A-Za-z.+-]+$/.test(pkgVersion)) {
+            vscode.window.showErrorMessage(`Invalid package version: ${pkgVersion}`);
+            return;
+        }
+
         this._outputChannel.clear();
         this._outputChannel.appendLine(`Installing ${pkgName}${pkgVersion ? `@${pkgVersion}` : ''}...`);
         this._outputChannel.show();
@@ -111,10 +120,11 @@ export class HomePackageManager {
         const config = vscode.workspace.getConfiguration('home');
         const ionPath = config.get<string>('path') || 'home';
 
-        const installArgs = ['package', 'install', pkgName];
+        const installArgs = ['package', 'install'];
         if (pkgVersion && pkgVersion !== 'latest') {
             installArgs.push(`--version=${pkgVersion}`);
         }
+        installArgs.push('--', pkgName);
 
         return new Promise((resolve, reject) => {
             const child = spawn(ionPath, installArgs, {
@@ -127,6 +137,12 @@ export class HomePackageManager {
 
             child.stderr?.on('data', (data: Buffer) => {
                 this._outputChannel.appendLine(`[ERROR] ${data.toString()}`);
+            });
+
+            child.on('error', (error) => {
+                this._outputChannel.appendLine(`[ERROR] Failed to launch '${ionPath}': ${error.message}`);
+                vscode.window.showErrorMessage(`Failed to install ${pkgName}: ${error.message}`);
+                reject(error);
             });
 
             child.on('exit', (code) => {
@@ -187,6 +203,12 @@ export class HomePackageManager {
                 this._outputChannel.appendLine(`[ERROR] ${data.toString()}`);
             });
 
+            child.on('error', (error) => {
+                this._outputChannel.appendLine(`[ERROR] Failed to launch '${ionPath}': ${error.message}`);
+                vscode.window.showErrorMessage(`Failed to publish package: ${error.message}`);
+                reject(error);
+            });
+
             child.on('exit', (code) => {
                 if (code === 0) {
                     this._outputChannel.appendLine('Package published successfully');
@@ -228,6 +250,12 @@ export class HomePackageManager {
                 this._outputChannel.appendLine(`[ERROR] ${data.toString()}`);
             });
 
+            child.on('error', (error) => {
+                this._outputChannel.appendLine(`[ERROR] Failed to launch '${ionPath}': ${error.message}`);
+                vscode.window.showErrorMessage(`Failed to update packages: ${error.message}`);
+                reject(error);
+            });
+
             child.on('exit', (code) => {
                 if (code === 0) {
                     this._outputChannel.appendLine('Packages updated successfully');
@@ -242,23 +270,47 @@ export class HomePackageManager {
         });
     }
 
-    private async fetchPackages(query: string): Promise<PackageInfo[]> {
+    private async fetchPackages(query: string, redirectsRemaining = 5, targetUrl?: string): Promise<PackageInfo[]> {
+        const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+        const url = targetUrl ?? `${this.REGISTRY_URL}/search?q=${encodeURIComponent(query)}`;
         return new Promise((resolve, reject) => {
-            const url = `${this.REGISTRY_URL}/search?q=${encodeURIComponent(query)}`;
             const options: https.RequestOptions = {
                 headers: { 'User-Agent': 'home-vscode-extension' },
                 timeout: HTTP_TIMEOUT_MS,
             };
 
             const req = https.get(url, options, (res) => {
-                if (res.statusCode && res.statusCode >= 400) {
+                const status = res.statusCode ?? 0;
+                if (status >= 300 && status < 400 && res.headers.location) {
                     res.resume();
-                    reject(new Error(`Registry responded with HTTP ${res.statusCode}`));
+                    if (redirectsRemaining <= 0) {
+                        reject(new Error('Too many redirects from registry'));
+                        return;
+                    }
+                    const nextUrl = new URL(res.headers.location, url).toString();
+                    if (!nextUrl.startsWith('https://')) {
+                        reject(new Error('Refusing non-HTTPS redirect from registry'));
+                        return;
+                    }
+                    this.fetchPackages(query, redirectsRemaining - 1, nextUrl).then(resolve, reject);
+                    return;
+                }
+                if (status >= 400) {
+                    res.resume();
+                    reject(new Error(`Registry responded with HTTP ${status}`));
                     return;
                 }
 
                 const chunks: Buffer[] = [];
-                res.on('data', (chunk: Buffer) => { chunks.push(chunk); });
+                let totalBytes = 0;
+                res.on('data', (chunk: Buffer) => {
+                    totalBytes += chunk.length;
+                    if (totalBytes > MAX_RESPONSE_BYTES) {
+                        req.destroy(new Error('Registry response exceeded size limit'));
+                        return;
+                    }
+                    chunks.push(chunk);
+                });
                 res.on('end', () => {
                     try {
                         const result = JSON.parse(Buffer.concat(chunks).toString('utf-8')) as SearchResponse;

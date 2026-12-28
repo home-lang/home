@@ -67,6 +67,7 @@ export class HomeDebugSession extends LoggingDebugSession {
     private readonly _variableHandles = new Handles<VariableData[]>();
     private readonly _scopeHandles = new Handles<number>(); // Maps to environment/frame ID
     private _ionProcess: ChildProcess | undefined;
+    private _launchCwd: string | undefined;
     private readonly _breakpoints = new Map<string, DebugProtocol.Breakpoint[]>();
     private _profilerEnabled = false;
     private readonly _profilerData: ProfilerEntry[] = [];
@@ -94,8 +95,8 @@ export class HomeDebugSession extends LoggingDebugSession {
         // The adapter implements the configurationDoneRequest
         response.body.supportsConfigurationDoneRequest = true;
 
-        // Make VS Code use 'evaluate' when hovering over source
-        response.body.supportsEvaluateForHovers = true;
+        // Accurately declare evaluation capability until runtime eval is wired
+        response.body.supportsEvaluateForHovers = false;
 
         // Make VS Code show a 'step back' button
         response.body.supportsStepBack = false;
@@ -186,13 +187,24 @@ export class HomeDebugSession extends LoggingDebugSession {
             this.sendEvent(new OutputEvent('Profiler enabled\n', 'console'));
         }
 
-        // Start the Home process
+        // Start the Home process with piped stdin so debugger commands can be sent
         const cwd = args.cwd || path.dirname(args.program);
+        this._launchCwd = cwd;
+        const homeBin = (args as LaunchRequestArguments & { homePath?: string }).homePath || 'home';
         const ionArgs = ['debug', args.program, ...(args.args || [])];
 
-        this._ionProcess = spawn('home', ionArgs, {
+        this._ionProcess = spawn(homeBin, ionArgs, {
             cwd,
-            stdio: ['ignore', 'pipe', 'pipe']
+            stdio: ['pipe', 'pipe', 'pipe']
+        });
+
+        this._ionProcess.stdin?.on('error', () => {
+            // Ignore EPIPE if child terminates before consuming a command
+        });
+
+        this._ionProcess.on('error', (err) => {
+            this.sendEvent(new OutputEvent(`Failed to launch '${homeBin}': ${err.message}\n`, 'stderr'));
+            this.sendEvent(new TerminatedEvent());
         });
 
         this._ionProcess.stdout?.on('data', (data) => {
@@ -226,11 +238,10 @@ export class HomeDebugSession extends LoggingDebugSession {
             this.sendEvent(new TerminatedEvent());
         });
 
-        // Stop on entry if requested
+        // Only emit StoppedEvent('entry') when stopOnEntry was explicitly requested;
+        // runtime breakpoints emit StoppedEvent from parseDebugOutput.
         if (args.stopOnEntry) {
             this.sendEvent(new StoppedEvent('entry', HomeDebugSession.THREAD_ID));
-        } else {
-            this.sendEvent(new StoppedEvent('breakpoint', HomeDebugSession.THREAD_ID));
         }
 
         this.sendResponse(response);
@@ -407,32 +418,33 @@ export class HomeDebugSession extends LoggingDebugSession {
 
     protected continueRequest(
         response: DebugProtocol.ContinueResponse,
-        args: DebugProtocol.ContinueArguments
+        _args: DebugProtocol.ContinueArguments
     ): void {
+        this._ionProcess?.stdin?.write('continue\n');
         this.sendResponse(response);
     }
 
     protected nextRequest(
         response: DebugProtocol.NextResponse,
-        args: DebugProtocol.NextArguments
+        _args: DebugProtocol.NextArguments
     ): void {
-        this.sendEvent(new StoppedEvent('step', HomeDebugSession.THREAD_ID));
+        this._ionProcess?.stdin?.write('next\n');
         this.sendResponse(response);
     }
 
     protected stepInRequest(
         response: DebugProtocol.StepInResponse,
-        args: DebugProtocol.StepInArguments
+        _args: DebugProtocol.StepInArguments
     ): void {
-        this.sendEvent(new StoppedEvent('step', HomeDebugSession.THREAD_ID));
+        this._ionProcess?.stdin?.write('step\n');
         this.sendResponse(response);
     }
 
     protected stepOutRequest(
         response: DebugProtocol.StepOutResponse,
-        args: DebugProtocol.StepOutArguments
+        _args: DebugProtocol.StepOutArguments
     ): void {
-        this.sendEvent(new StoppedEvent('step', HomeDebugSession.THREAD_ID));
+        this._ionProcess?.stdin?.write('finish\n');
         this.sendResponse(response);
     }
 
@@ -440,25 +452,22 @@ export class HomeDebugSession extends LoggingDebugSession {
         response: DebugProtocol.EvaluateResponse,
         args: DebugProtocol.EvaluateArguments
     ): void {
-        // Evaluate an expression
-        response.body = {
-            result: `Evaluated: ${args.expression}`,
-            variablesReference: 0
-        };
-        this.sendResponse(response);
+        this.sendErrorResponse(
+            response,
+            2002,
+            `Runtime expression evaluation is not yet supported for '${args.expression}'.`
+        );
     }
 
     protected setVariableRequest(
         response: DebugProtocol.SetVariableResponse,
         args: DebugProtocol.SetVariableArguments
     ): void {
-        // Set a variable value
-        response.body = {
-            value: args.value,
-            type: 'string',
-            variablesReference: 0
-        };
-        this.sendResponse(response);
+        this.sendErrorResponse(
+            response,
+            2003,
+            `Runtime variable mutation is not yet supported for '${args.name}'.`
+        );
     }
 
     protected disconnectRequest(
@@ -501,7 +510,8 @@ export class HomeDebugSession extends LoggingDebugSession {
             data: this._profilerData
         };
 
-        const reportPath = path.join(process.cwd(), 'ion-profile.json');
+        const reportDir = this._launchCwd || process.cwd();
+        const reportPath = path.join(reportDir, 'home-profile.json');
         fs.writeFileSync(reportPath, JSON.stringify(report, null, 2));
 
         this.sendEvent(new OutputEvent(`Profiler report saved to ${reportPath}\n`, 'console'));
