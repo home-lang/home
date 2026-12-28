@@ -16,7 +16,7 @@ pub fn markMessageStart(this: @This()) void {
 }
 
 pub fn ensureLength(this: @This(), length: usize) bool {
-    return this.buffer.len >= (this.offset.* + length);
+    return this.offset.* <= this.buffer.len and length <= this.buffer.len - this.offset.*;
 }
 
 pub fn init(buffer: []const u8, offset: *usize, message_start: *usize) NewReader(StackReader) {
@@ -33,15 +33,11 @@ pub fn peek(this: StackReader) []const u8 {
     return this.buffer[this.offset.*..];
 }
 pub fn skip(this: StackReader, count: usize) void {
-    if (this.offset.* + count > this.buffer.len) {
-        this.offset.* = this.buffer.len;
-        return;
-    }
-
-    this.offset.* += count;
+    const rem = this.buffer.len -| this.offset.*;
+    this.offset.* += @min(count, rem);
 }
 pub fn ensureCapacity(this: StackReader, count: usize) bool {
-    return this.buffer.len >= (this.offset.* + count);
+    return this.offset.* <= this.buffer.len and count <= this.buffer.len - this.offset.*;
 }
 pub fn read(this: StackReader, count: usize) AnyPostgresError!Data {
     const offset = this.offset.*;

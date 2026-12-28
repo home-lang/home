@@ -21,10 +21,23 @@ pub fn deinit(this: *@This()) void {
 }
 
 pub fn decodeInternal(this: *@This(), comptime Container: type, reader: NewReader(Container)) !void {
-    var remaining_bytes = try reader.length();
-    remaining_bytes -|= 4;
+    const raw_length = try reader.length();
+    if (raw_length < 6) {
+        return error.InvalidMessageLength;
+    }
+    const remaining_bytes: usize = @intCast(raw_length - 4);
+    const start_remaining = reader.peek().len;
 
-    const field_count: usize = @intCast(@max(try reader.short(), 0));
+    const raw_field_count = try reader.short();
+    if (raw_field_count < 0) {
+        return error.InvalidMessage;
+    }
+    const field_count: usize = @intCast(raw_field_count);
+    // Each FieldDescription requires at least 19 bytes on the wire (1-byte NUL name + 18 bytes fixed fields).
+    if ((remaining_bytes - 2) / 19 < field_count) {
+        return error.InvalidMessageLength;
+    }
+
     var fields = try home_rt.default_allocator.alloc(
         FieldDescription,
         field_count,
@@ -41,6 +54,12 @@ pub fn decodeInternal(this: *@This(), comptime Container: type, reader: NewReade
         try remaining[0].decodeInternal(Container, reader);
         remaining = remaining[1..];
     }
+
+    const end_remaining = reader.peek().len;
+    if (start_remaining >= end_remaining and start_remaining - end_remaining != remaining_bytes) {
+        return error.InvalidMessageLength;
+    }
+
     this.* = .{
         .fields = fields,
     };

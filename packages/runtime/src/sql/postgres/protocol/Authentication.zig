@@ -48,6 +48,9 @@ pub const Authentication = union(enum) {
     pub fn deinit(this: *@This()) void {
         switch (this.*) {
             .MD5Password => {},
+            .GSSContinue => {
+                this.GSSContinue.data.zdeinit();
+            },
             .SASL => {},
             .SASLContinue => {
                 this.SASLContinue.data.zdeinit();
@@ -133,7 +136,7 @@ pub const Authentication = union(enum) {
                 var s: ?[]const u8 = null;
 
                 while (iter.next()) |item| {
-                    if (item.len > 2) {
+                    if (item.len > 2 and item[1] == '=') {
                         const key = item[0];
                         const after_equals = item[2..];
                         if (key == 'r') {

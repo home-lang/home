@@ -291,6 +291,7 @@ pub const ValkeyReader = struct {
         }
 
         const format = try allocator.dupe(u8, content_with_format[0..3]);
+        errdefer allocator.free(format);
         const content = try allocator.dupe(u8, content_with_format[4..]);
 
         return VerbatimString{
