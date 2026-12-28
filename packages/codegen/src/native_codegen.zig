@@ -324,35 +324,30 @@ pub const Vectorizer = struct {
         }
     }
 
+    /// Scalar i32 division fallback for SSE (4 lanes) and AVX2 (8 lanes).
+    /// Integer division is unavailable in x86-64 SIMD. Saves `rdx` (dst pointer)
+    /// into `r11` because `cdq` and `idiv` clobber `rdx`, uses 32-bit loads/stores
+    /// so adjacent lanes and past-end memory are never overread/overwritten, and
+    /// restores `rdx` before returning so subsequent chunks see the intact dst pointer.
+    fn compileScalarI32DivChunk(assembler: *x64.Assembler, offset: i32, lane_count: usize) !void {
+        // rdi = src1, rsi = src2, rdx = dst. Preserve dst in r11 across cdq/idiv.
+        try assembler.movRegReg(.r11, .rdx);
+        var lane: usize = 0;
+        while (lane < lane_count) : (lane += 1) {
+            const lane_off = offset + @as(i32, @intCast(lane * 4));
+            try assembler.movReg32Mem(.rax, .rdi, lane_off);
+            try assembler.movReg32Mem(.rcx, .rsi, lane_off);
+            try assembler.cdq();
+            try assembler.idivReg32(.rcx);
+            try assembler.movMem32Reg32(.r11, lane_off, .rax);
+        }
+        try assembler.movRegReg(.rdx, .r11);
+    }
+
     /// Generate SSE code for a single 128-bit chunk
     fn compileSseChunk(pattern: VectorizablePattern, assembler: *x64.Assembler, offset: i32) !void {
-        // Integer division isn't available in SSE/AVX, so for .div we
-        // emit a scalar fallback that processes the 4 lanes one at a time
-        // through rax/rcx. All other ops use the packed instructions.
         if (pattern.op == .div) {
-            // Per-lane scalar idiv. Loads 4 × i32 from the two input
-            // arrays, divides, writes back.
-            //
-            // rdi = src1, rsi = src2, rdx = dst. The vectorizer already
-            // owns these registers for the duration of the chunk. We
-            // clobber rax/rcx/r11; callers save them.
-            var lane: usize = 0;
-            while (lane < 4) : (lane += 1) {
-                const lane_off = offset + @as(i32, @intCast(lane * 4));
-
-                // Load 32-bit lane from src1 into eax (sign-extended to rax).
-                try assembler.movRegMem(.rax, .rdi, lane_off);
-                // Load 32-bit lane from src2 into rcx.
-                try assembler.movRegMem(.rcx, .rsi, lane_off);
-
-                // Sign-extend rax into rdx:rax and divide.
-                try assembler.cqo();
-                try assembler.idivReg(.rcx);
-
-                // Store 32-bit quotient back to dst lane.
-                try assembler.movMemReg(.rdx, lane_off, .rax);
-            }
-            return;
+            return compileScalarI32DivChunk(assembler, offset, 4);
         }
 
         // Load first operand into xmm0
@@ -375,6 +370,10 @@ pub const Vectorizer = struct {
 
     /// Generate AVX2 code for a single 256-bit chunk
     fn compileAvx2Chunk(pattern: VectorizablePattern, assembler: *x64.Assembler, offset: i32) !void {
+        if (pattern.op == .div) {
+            return compileScalarI32DivChunk(assembler, offset, 8);
+        }
+
         // Load first operand into ymm0
         try assembler.vmovdqaYmmMem(.ymm0, .rdi, offset);
 
@@ -386,9 +385,7 @@ pub const Vectorizer = struct {
             .add => try assembler.vpadddYmmYmmYmm(.ymm2, .ymm0, .ymm1),
             .sub => try assembler.vpsubdYmmYmmYmm(.ymm2, .ymm0, .ymm1),
             .mul => try assembler.vpmulldYmmYmmYmm(.ymm2, .ymm0, .ymm1),
-            .div => {
-                // Integer division not available in SIMD
-            },
+            .div => unreachable, // handled above
         }
 
         // Store result

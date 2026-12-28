@@ -210,10 +210,28 @@ pub const Assembler = struct {
         try self.emitMemModRM(@intFromEnum(dst), base, offset);
     }
 
+    /// mov r32, dword ptr [base + offset] - Load 32-bit lane from memory (zero-extends to 64-bit).
+    pub fn movReg32Mem(self: *Assembler, dst: Register, base: Register, offset: i32) !void {
+        if (dst.needsRexPrefix() or base.needsRexPrefix()) {
+            try self.emitRex(false, dst.needsRexPrefix(), false, base.needsRexPrefix());
+        }
+        try self.code.append(self.allocator, 0x8B);
+        try self.emitMemModRM(@intFromEnum(dst), base, offset);
+    }
+
     /// mov [base + offset], src - Store register to memory. Same SIB rule
     /// as movRegMem — see that function for details.
     pub fn movMemReg(self: *Assembler, base: Register, offset: i32, src: Register) !void {
         try self.emitRex(true, src.needsRexPrefix(), false, base.needsRexPrefix());
+        try self.code.append(self.allocator, 0x89);
+        try self.emitMemModRM(@intFromEnum(src), base, offset);
+    }
+
+    /// mov dword ptr [base + offset], r32 - Store 32-bit lane to memory.
+    pub fn movMem32Reg32(self: *Assembler, base: Register, offset: i32, src: Register) !void {
+        if (src.needsRexPrefix() or base.needsRexPrefix()) {
+            try self.emitRex(false, src.needsRexPrefix(), false, base.needsRexPrefix());
+        }
         try self.code.append(self.allocator, 0x89);
         try self.emitMemModRM(@intFromEnum(src), base, offset);
     }
@@ -456,10 +474,25 @@ pub const Assembler = struct {
         try self.emitModRM(0b11, 7, @intFromEnum(divisor));
     }
 
-    /// cqo - sign extend rax into rdx:rax (for division)
+    /// idiv r32 (signed 32-bit divide: edx:eax / r32 -> eax=quotient, edx=remainder)
+    /// Caller must set up edx:eax via cdq.
+    pub fn idivReg32(self: *Assembler, divisor: Register) !void {
+        if (divisor.needsRexPrefix()) {
+            try self.emitRex(false, false, false, true);
+        }
+        try self.code.append(self.allocator, 0xF7);
+        try self.emitModRM(0b11, 7, @intFromEnum(divisor));
+    }
+
+    /// cqo - sign extend rax into rdx:rax (for 64-bit division)
     pub fn cqo(self: *Assembler) !void {
         // REX.W + 99
         try self.emitRex(true, false, false, false);
+        try self.code.append(self.allocator, 0x99);
+    }
+
+    /// cdq - sign extend eax into edx:eax (for 32-bit division)
+    pub fn cdq(self: *Assembler) !void {
         try self.code.append(self.allocator, 0x99);
     }
 

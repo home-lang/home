@@ -237,19 +237,19 @@ pub fn deadCodeElimination(func: *IR.Function) !bool {
             var remove = false;
 
             switch (inst) {
-                // Preserve trapping `.div`, `.load`, and `.vec_load` even when their
-                // destination register is unused.
+                // Preserve trapping `.div`, `.load`, `.vec_load`, and any instruction
+                // writing to non-register destinations (`.global`, `.stack_slot`).
                 .add, .sub, .mul, .and_, .or_, .xor, .shl, .shr => |op| {
-                    if (!used.contains(op.dest)) remove = true;
+                    if (op.dest == .register and !used.contains(op.dest)) remove = true;
                 },
                 .move => |op| {
-                    if (!used.contains(op.dest)) remove = true;
+                    if (op.dest == .register and !used.contains(op.dest)) remove = true;
                 },
                 .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => |op| {
-                    if (!used.contains(op.dest)) remove = true;
+                    if (op.dest == .register and !used.contains(op.dest)) remove = true;
                 },
                 .vec_add, .vec_mul => |op| {
-                    if (!used.contains(op.dest)) remove = true;
+                    if (op.dest == .register and !used.contains(op.dest)) remove = true;
                 },
                 else => {},
             }
@@ -395,6 +395,20 @@ pub fn commonSubexpressionElimination(func: *IR.Function) !bool {
                         try expressions.append(func.allocator, .{ .key = key, .dest_reg = op.dest.register });
                     }
                 },
+                .store, .vec_store => {
+                    // Stores may alias globals or stack slots; invalidate memory-dependent entries.
+                    var k: usize = 0;
+                    while (k < expressions.items.len) {
+                        const e = expressions.items[k];
+                        const mem_dep = (e.key.lhs == .global or e.key.lhs == .stack_slot or
+                            e.key.rhs == .global or e.key.rhs == .stack_slot);
+                        if (mem_dep) {
+                            _ = expressions.swapRemove(k);
+                        } else {
+                            k += 1;
+                        }
+                    }
+                },
                 .call => {
                     // A call may clobber caller-saved state / globals; conservatively clear.
                     expressions.clearRetainingCapacity();
@@ -505,6 +519,15 @@ pub fn copyPropagation(func: *IR.Function) !bool {
                         op.value = src;
                         changed = true;
                     }
+                    var k: usize = 0;
+                    while (k < copies.items.len) {
+                        const e = copies.items[k];
+                        if (e.dest == .global or e.dest == .stack_slot or e.src == .global or e.src == .stack_slot) {
+                            _ = copies.swapRemove(k);
+                        } else {
+                            k += 1;
+                        }
+                    }
                 },
                 .vec_store => |*op| {
                     if (lookupCopy(copies.items, op.addr)) |src| {
@@ -514,6 +537,15 @@ pub fn copyPropagation(func: *IR.Function) !bool {
                     if (lookupCopy(copies.items, op.value)) |src| {
                         op.value = src;
                         changed = true;
+                    }
+                    var k: usize = 0;
+                    while (k < copies.items.len) {
+                        const e = copies.items[k];
+                        if (e.dest == .global or e.dest == .stack_slot or e.src == .global or e.src == .stack_slot) {
+                            _ = copies.swapRemove(k);
+                        } else {
+                            k += 1;
+                        }
                     }
                 },
                 .branch => |*op| {

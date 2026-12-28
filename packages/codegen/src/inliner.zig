@@ -266,7 +266,22 @@ pub const FunctionInliner = struct {
         const caller_max: usize = if (maxRegisterInFunc(caller)) |m| @as(usize, m) + 1 else 0;
         const callee_max: usize = if (maxRegisterInFunc(callee)) |m| @as(usize, m) else 0;
         if (caller_max + callee_max > 255) return false;
+        if (caller_max + call_inst.call.args.len > 255) return false;
         const reg_offset: u8 = @intCast(caller_max);
+
+        // If reg_offset != 0 and callee contains a nested `.call` passing register args,
+        // decline to inline because `IR.Instruction.call.args` is a non-owned const slice.
+        if (reg_offset != 0) {
+            for (callee.blocks.items) |*cb| {
+                for (cb.instructions.items) |inst| {
+                    if (inst == .call) {
+                        for (inst.call.args) |a| {
+                            if (a == .register) return false;
+                        }
+                    }
+                }
+            }
+        }
 
         // Single-block callee without internal jumps can be spliced directly in place.
         if (callee.blocks.items.len == 1) {
@@ -329,7 +344,6 @@ pub const FunctionInliner = struct {
             try call_block.successors.append(self.allocator, callee_base_block);
 
             for (call_inst.call.args, 0..) |arg, arg_i| {
-                if (caller_max + arg_i > 255) return false;
                 try call_block.instructions.append(self.allocator, .{ .move = .{
                     .dest = .{ .register = reg_offset + @as(u8, @intCast(arg_i)) },
                     .src = arg,

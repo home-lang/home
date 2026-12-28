@@ -104,8 +104,9 @@ const ExternStubFixup = struct {
 
 const OwnedHeapLocal = struct {
     name: []const u8,
-    slot: u32,
-    freed: bool = false,
+    /// Dedicated stack slot holding the owned pointer to free at scope exit,
+    /// or NULL (0) once freed/moved/escaped at runtime (`free(NULL)` is a no-op).
+    drop_slot: u32,
 };
 
 const LIBSYSTEM_IMPORTS = [_][]const u8{
@@ -1341,6 +1342,9 @@ pub const Aarch64NativeCodegen = struct {
                 try self.generateExpr(decl.value.?);
                 try self.assembler.movRegReg(dest_reg, .x0);
             }
+            if (!isHeapAllocExpr(decl.value.?)) {
+                try self.emitNullEscapedHeapRefsInExpr(decl.value.?);
+            }
             try self.local_regs.put(decl.name, dest_reg);
             return;
         }
@@ -1355,14 +1359,22 @@ pub const Aarch64NativeCodegen = struct {
         // delta is 0 here — top-level statement, no expr in flight.
         try self.assembler.strRegMem(.x0, .sp, @intCast(slot));
 
-        // Track heap allocations (`let p = alloc(...)` / `heap_alloc(...)`) so
-        // they are automatically freed at scope/loop-iteration exit.
+        // Track heap allocations (`let p = alloc(...)` / `heap_alloc(...)`) using a
+        // dedicated runtime ownership slot so conditional frees, reassignments, and
+        // moves/escapes are tracked accurately across branches without UAF or leaks.
         if (isHeapAllocExpr(decl.value.?)) {
+            const drop_slot = self.next_slot;
+            if (drop_slot + 8 > self.frame_size) return error.FrameTooLarge;
+            self.next_slot += 8;
+            try self.assembler.strRegMem(.x0, .sp, @intCast(drop_slot));
             try self.owned_heap_locals.append(self.allocator, .{
                 .name = decl.name,
-                .slot = slot,
-                .freed = false,
+                .drop_slot = drop_slot,
             });
+        } else {
+            // Aliasing/moving an owned heap local into this new binding transfers
+            // responsibility out of the original local's auto-drop slot.
+            try self.emitNullEscapedHeapRefsInExpr(decl.value.?);
         }
     }
 
@@ -1400,6 +1412,7 @@ pub const Aarch64NativeCodegen = struct {
             if (call.args.len > 1 or call.named_args.len != 0) return error.NotImplemented;
             if (call.args.len == 1) {
                 try self.generateExpr(call.args[0]);
+                try self.emitNullEscapedHeapRefsInExpr(call.args[0]);
                 has_payload = true;
             }
         }
@@ -1433,6 +1446,7 @@ pub const Aarch64NativeCodegen = struct {
             try self.generateExpr(field.value); // x0 = field value
             const offset = fieldOffset(sdecl, field.name) orelse return error.UndefinedField;
             try self.assembler.strRegMem(.x0, .sp, @intCast(base_slot + offset));
+            try self.emitNullEscapedHeapRefsInExpr(field.value);
         }
     }
 
@@ -1448,6 +1462,7 @@ pub const Aarch64NativeCodegen = struct {
             try self.generateExpr(elem); // x0 = element value
             const off: u32 = base_slot + @as(u32, @intCast(i)) * 8;
             try self.assembler.strRegMem(.x0, .sp, @intCast(off));
+            try self.emitNullEscapedHeapRefsInExpr(elem);
         }
     }
 
@@ -1467,27 +1482,27 @@ pub const Aarch64NativeCodegen = struct {
             } else {
                 try self.generateExpr(value);
             }
+            // Any owned heap local referenced by the returned expression escapes;
+            // null its runtime drop slot so emitDropHeapLocals does not UAF it.
+            try self.emitNullEscapedHeapRefsInExpr(value);
         } else {
             try self.assembler.movRegImm64(.x0, 0);
         }
 
-        // Drop all owned heap locals in reverse order, skipping any returned local.
-        const returned_ident: ?[]const u8 = if (ret.value) |v| switch (v.*) {
-            .Identifier => |id| id.name,
-            else => null,
-        } else null;
-        if (self.hasUnfreedHeapLocals(0, returned_ident)) {
+        // Drop all remaining owned heap locals in reverse order; escaped or
+        // already-freed locals have NULL in their drop slot (`free(NULL)` is a no-op).
+        if (self.hasUnfreedHeapLocals(0, null)) {
             if (returns_enum) {
                 // Preserve both x0 (enum tag) and x1 (enum payload) across heap drops!
                 try self.assembler.stpPreIndex(.x0, .x1, .sp, -16);
                 self.stack_delta += 16;
-                try self.emitDropHeapLocals(0, returned_ident);
+                try self.emitDropHeapLocals(0, null);
                 try self.assembler.ldpPostIndex(.x0, .x1, .sp, 16);
                 self.stack_delta -= 16;
             } else {
                 try self.assembler.pushReg(.x0);
                 self.stack_delta += 16;
-                try self.emitDropHeapLocals(0, returned_ident);
+                try self.emitDropHeapLocals(0, null);
                 try self.assembler.popReg(.x0);
                 self.stack_delta -= 16;
             }
@@ -2075,17 +2090,11 @@ pub const Aarch64NativeCodegen = struct {
             self.uses_threading = true;
             try self.generateExpr(call.args[0]);
             try self.emitPendingBl("__ext__free");
-            // Mark matching local as explicitly freed so scope-exit drop won't double-free.
+            // Store NULL (0) into the local's runtime ownership drop slot so scope-exit
+            // auto-drop becomes a no-op on this dynamic path without suppressing drops on
+            // sibling branches where `free` did not execute.
             if (call.args[0].* == .Identifier) {
-                const freed_name = call.args[0].Identifier.name;
-                var idx = self.owned_heap_locals.items.len;
-                while (idx > 0) {
-                    idx -= 1;
-                    if (!self.owned_heap_locals.items[idx].freed and std.mem.eql(u8, self.owned_heap_locals.items[idx].name, freed_name)) {
-                        self.owned_heap_locals.items[idx].freed = true;
-                        break;
-                    }
-                }
+                try self.emitNullOwnedHeapSlot(call.args[0].Identifier.name);
             }
             try self.assembler.movRegImm64(.x0, 0);
             return;
@@ -2248,7 +2257,13 @@ pub const Aarch64NativeCodegen = struct {
                 if (!emitted_direct) {
                     try self.generateExpr(assign.value);
                     try self.assembler.movRegReg(dest_reg, .x0);
+                    if (!isHeapAllocExpr(assign.value)) {
+                        try self.emitNullEscapedHeapRefsInExpr(assign.value);
+                    }
                     return; // x0 already holds the assigned value
+                }
+                if (!isHeapAllocExpr(assign.value)) {
+                    try self.emitNullEscapedHeapRefsInExpr(assign.value);
                 }
                 if (need_x0) try self.assembler.movRegReg(.x0, dest_reg);
                 return;
@@ -2264,6 +2279,26 @@ pub const Aarch64NativeCodegen = struct {
                 const base = self.locals.get(ident.name) orelse return error.UndefinedIdentifier;
                 const offset: u32 = base + self.stack_delta;
                 try self.assembler.strRegMem(.x0, .sp, @intCast(offset));
+                if (self.findOwnedHeapLocal(ident.name)) |item| {
+                    // Preserve x0 across freeing any previously owned allocation in this slot,
+                    // then record the new owned pointer (if reassigned from alloc) or NULL.
+                    self.uses_threading = true;
+                    try self.assembler.pushReg(.x0);
+                    self.stack_delta += 16;
+                    try self.assembler.ldrRegMem(.x0, .sp, @intCast(item.drop_slot + self.stack_delta));
+                    try self.emitPendingBl("__ext__free");
+                    try self.assembler.popReg(.x0);
+                    self.stack_delta -= 16;
+                    if (isHeapAllocExpr(assign.value)) {
+                        try self.assembler.strRegMem(.x0, .sp, @intCast(item.drop_slot + self.stack_delta));
+                    } else {
+                        try self.assembler.movRegImm64(.x9, 0);
+                        try self.assembler.strRegMem(.x9, .sp, @intCast(item.drop_slot + self.stack_delta));
+                        try self.emitNullEscapedHeapRefsInExpr(assign.value);
+                    }
+                } else if (!isHeapAllocExpr(assign.value)) {
+                    try self.emitNullEscapedHeapRefsInExpr(assign.value);
+                }
             },
             .MemberExpr => |member| {
                 const ident = switch (member.object.*) {
@@ -2276,6 +2311,7 @@ pub const Aarch64NativeCodegen = struct {
                 const off = fieldOffset(sdecl, member.member) orelse return error.UndefinedField;
                 const total: u32 = base + off + self.stack_delta;
                 try self.assembler.strRegMem(.x0, .sp, @intCast(total));
+                try self.emitNullEscapedHeapRefsInExpr(assign.value);
             },
             .IndexExpr => |idx| {
                 // arr[i] = value. Value is already in x0.
@@ -2599,12 +2635,75 @@ pub const Aarch64NativeCodegen = struct {
         return std.mem.eql(u8, name, "alloc") or std.mem.eql(u8, name, "heap_alloc");
     }
 
+    fn findOwnedHeapLocal(self: *const Aarch64NativeCodegen, name: []const u8) ?OwnedHeapLocal {
+        var idx = self.owned_heap_locals.items.len;
+        while (idx > 0) {
+            idx -= 1;
+            const item = self.owned_heap_locals.items[idx];
+            if (std.mem.eql(u8, item.name, name)) return item;
+        }
+        return null;
+    }
+
+    fn emitNullOwnedHeapSlot(self: *Aarch64NativeCodegen, name: []const u8) CodegenError!void {
+        const item = self.findOwnedHeapLocal(name) orelse return;
+        try self.assembler.movRegImm64(.x9, 0);
+        try self.assembler.strRegMem(.x9, .sp, @intCast(item.drop_slot + self.stack_delta));
+    }
+
+    fn emitNullEscapedHeapRefsInExpr(self: *Aarch64NativeCodegen, expr: *const ast.Expr) CodegenError!void {
+        if (self.owned_heap_locals.items.len == 0) return;
+        switch (expr.*) {
+            .Identifier => |id| try self.emitNullOwnedHeapSlot(id.name),
+            .BinaryExpr => |b| {
+                try self.emitNullEscapedHeapRefsInExpr(b.left);
+                try self.emitNullEscapedHeapRefsInExpr(b.right);
+            },
+            .UnaryExpr => |u| try self.emitNullEscapedHeapRefsInExpr(u.operand),
+            .CallExpr => |c| {
+                try self.emitNullEscapedHeapRefsInExpr(c.callee);
+                for (c.args) |a| try self.emitNullEscapedHeapRefsInExpr(a);
+                for (c.named_args) |na| try self.emitNullEscapedHeapRefsInExpr(na.value);
+            },
+            .MemberExpr => |m| try self.emitNullEscapedHeapRefsInExpr(m.object),
+            .IndexExpr => |ix| {
+                try self.emitNullEscapedHeapRefsInExpr(ix.array);
+                try self.emitNullEscapedHeapRefsInExpr(ix.index);
+            },
+            .StructLiteral => |sl| {
+                for (sl.fields) |f| try self.emitNullEscapedHeapRefsInExpr(f.value);
+            },
+            .ArrayLiteral => |al| {
+                for (al.elements) |el| try self.emitNullEscapedHeapRefsInExpr(el);
+            },
+            .TupleExpr => |te| {
+                for (te.elements) |el| try self.emitNullEscapedHeapRefsInExpr(el);
+            },
+            .TernaryExpr => |te| {
+                try self.emitNullEscapedHeapRefsInExpr(te.condition);
+                try self.emitNullEscapedHeapRefsInExpr(te.true_val);
+                try self.emitNullEscapedHeapRefsInExpr(te.false_val);
+            },
+            .IfExpr => |ie| {
+                try self.emitNullEscapedHeapRefsInExpr(ie.condition);
+                try self.emitNullEscapedHeapRefsInExpr(ie.then_branch);
+                try self.emitNullEscapedHeapRefsInExpr(ie.else_branch);
+            },
+            .MatchExpr => |me| {
+                try self.emitNullEscapedHeapRefsInExpr(me.value);
+                for (me.arms) |arm| try self.emitNullEscapedHeapRefsInExpr(arm.body);
+            },
+            .TypeCastExpr => |ce| try self.emitNullEscapedHeapRefsInExpr(ce.value),
+            .AssignmentExpr => |ae| try self.emitNullEscapedHeapRefsInExpr(ae.value),
+            else => {},
+        }
+    }
+
     fn hasUnfreedHeapLocals(self: *const Aarch64NativeCodegen, mark: usize, skip_name: ?[]const u8) bool {
         var idx = self.owned_heap_locals.items.len;
         while (idx > mark) {
             idx -= 1;
             const item = self.owned_heap_locals.items[idx];
-            if (item.freed) continue;
             if (skip_name) |sn| {
                 if (std.mem.eql(u8, item.name, sn)) continue;
             }
@@ -2618,12 +2717,11 @@ pub const Aarch64NativeCodegen = struct {
         while (idx > mark) {
             idx -= 1;
             const item = self.owned_heap_locals.items[idx];
-            if (item.freed) continue;
             if (skip_name) |sn| {
                 if (std.mem.eql(u8, item.name, sn)) continue;
             }
             self.uses_threading = true;
-            try self.assembler.ldrRegMem(.x0, .sp, @intCast(item.slot + self.stack_delta));
+            try self.assembler.ldrRegMem(.x0, .sp, @intCast(item.drop_slot + self.stack_delta));
             try self.emitPendingBl("__ext__free");
         }
     }
@@ -3239,6 +3337,9 @@ fn countSlotsInStmt(
                             }
                         }
                     }
+                }
+                if (Aarch64NativeCodegen.isHeapAllocExpr(v)) {
+                    break :blk 2 + nested_match_slots;
                 }
                 break :blk 1 + nested_match_slots;
             }
