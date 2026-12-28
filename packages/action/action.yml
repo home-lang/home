@@ -20,9 +20,11 @@ inputs:
     required: false
     default: 'true'
 
-  scope:
-    description: 'Scope for package registry authentication'
-    required: false
+outputs:
+  home-version:
+    description: 'The resolved Home version that was installed'
+  home-path:
+    description: 'The filesystem path where Home was installed'
 
 runs:
   using: 'node20'
