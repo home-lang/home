@@ -14023,11 +14023,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
       const destroyOrCloseV1 = (errArg) => {
         if (readable.destroyed) return;
-        if (typeof readable.destroy === 'function') {
+        const baseDestroy = stream.Stream && stream.Stream.prototype ? stream.Stream.prototype.destroy : null;
+        const hasOwnDestroy = typeof readable.destroy === 'function' && readable.destroy !== baseDestroy;
+        if (hasOwnDestroy) {
           if (errArg !== undefined) readable.destroy(errArg);
           else readable.destroy();
         } else if (typeof readable.close === 'function') {
           readable.close();
+        } else if (typeof readable.destroy === 'function') {
+          if (errArg !== undefined) readable.destroy(errArg);
+          else readable.destroy();
         }
       };
       let nextDataTail = Promise.resolve();

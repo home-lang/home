@@ -403,10 +403,11 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       stream.destroy();
   }
   function bytes(chunk, encoding) {
+    if (Buffer.isBuffer(chunk)) return chunk;
     if (typeof chunk === 'string')
       return Buffer.from(chunk, encoding === undefined ? 'utf8' : encoding);
     if (ArrayBuffer.isView(chunk) && chunk instanceof Uint8Array)
-      return Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+      return Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
     if (ArrayBuffer.isView(chunk)) {
       if (isTestMode)
         return Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
@@ -904,24 +905,41 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     else {
       rqCompact(state);
       const wanted = size === undefined ? state.length : Math.min(size, state.length);
-      const chunks = [];
-      let remaining = wanted;
-      let consumed = 0;
-      while (remaining > 0 && consumed < state.queue.length) {
-        const next = state.queue[consumed];
-        const count = Math.min(remaining, next.byteLength);
-        chunks.push(Buffer.from(next.buffer, next.byteOffset, count));
-        if (count < next.byteLength) {
-          state.queue[consumed] = next.subarray(count);
+      const first = state.queue[0];
+      if (first && first.byteLength >= wanted) {
+        if (first.byteLength === wanted) {
+          value = state.queue.length === 1 ? (state.queue.length = 0, first) : rqShift(state);
         } else {
-          consumed++;
+          value = Buffer.from(first.buffer, first.byteOffset, wanted);
+          state.queue[0] = first.subarray(wanted);
         }
-        remaining -= count;
+        state.length -= wanted;
+      } else {
+        const out = Buffer.allocUnsafe(wanted);
+        let off = 0;
+        let remaining = wanted;
+        let consumed = 0;
+        while (remaining > 0 && consumed < state.queue.length) {
+          const next = state.queue[consumed];
+          const len = next.byteLength;
+          if (len <= remaining) {
+            if (len === 1) out[off] = next[0];
+            else out.set(next, off);
+            off += len;
+            remaining -= len;
+            consumed++;
+          } else {
+            out.set(next.subarray(0, remaining), off);
+            state.queue[consumed] = next.subarray(remaining);
+            off += remaining;
+            remaining = 0;
+          }
+        }
+        if (consumed === state.queue.length) state.queue.length = 0;
+        else if (consumed > 0) state.queue.splice(0, consumed);
+        state.length -= wanted;
+        value = out;
       }
-      if (consumed === state.queue.length) state.queue.length = 0;
-      else if (consumed > 0) state.queue.splice(0, consumed);
-      state.length -= wanted;
-      value = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, wanted);
     }
     if (state.eof && !rqLen(state))
       scheduleRead(this);

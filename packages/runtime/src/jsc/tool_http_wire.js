@@ -1276,11 +1276,64 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       return head;
     }
 
+    _enqueueOutput(data, cb) {
+      const len = typeof data === 'string' ? Buffer.byteLength(data, 'utf8') : (data ? data.byteLength : 0);
+      this.outputData.push({ data, callback: cb || null, len });
+      this.outputSize += len;
+    }
+
+    _flushQueued(sock) {
+      this._queued = false;
+      const queued = this.outputData;
+      this.outputData = [];
+      this.outputSize = 0;
+      if (sock && !sock.destroyed) {
+        for (let i = 0; i < queued.length; i++) {
+          const item = queued[i];
+          if (item.data !== undefined && item.data !== null) {
+            sock.write(item.data, item.callback || undefined);
+          } else if (typeof item.callback === 'function') {
+            queueMicrotask(() => item.callback(null));
+          }
+        }
+      } else {
+        for (let i = 0; i < queued.length; i++) {
+          if (typeof queued[i].callback === 'function') queueMicrotask(() => queued[i].callback(null));
+        }
+      }
+      if (this._queuedFinished) {
+        this._queuedFinished = false;
+        while (this._corked > 0) this.uncork();
+        const sockClosed = Boolean(sock && (sock.destroyed || sock.writableEnded));
+        if (!sockClosed) {
+          this.writableFinished = true;
+          this.finished = true;
+        }
+        this._pendingWriteBytes = 0;
+        const done = this._onFinished;
+        this._onFinished = null;
+        if (typeof done === 'function') done();
+        queueMicrotask(() => {
+          if (!sockClosed && !this._closeEmitted && !this.destroyed) {
+            this.emit('finish');
+          }
+          if (!this._closeEmitted) {
+            this._closeEmitted = true;
+            this.closed = true;
+            this.emit('close');
+          }
+        });
+      }
+    }
+
     _sendHead(knownLength) {
       if (this._headSentToSocket) return;
       const head = this._buildHead(knownLength);
-      if (this.socket && !this.socket.destroyed) {
-        this.socket.write(/^[\x00-\x7f]*$/.test(head) ? head : toBuf(head, 'latin1'));
+      const wireHead = /^[\x00-\x7f]*$/.test(head) ? head : toBuf(head, 'latin1');
+      if (this._queued) {
+        this._enqueueOutput(wireHead);
+      } else if (this.socket && !this.socket.destroyed) {
+        this.socket.write(wireHead);
       }
     }
 
@@ -1339,6 +1392,16 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         return true;
       }
       this._bytesWritten += buf.byteLength;
+      if (this._queued) {
+        if (this.chunkedEncoding) {
+          this._enqueueOutput(`${buf.byteLength.toString(16)}\r\n`);
+          this._enqueueOutput(buf);
+          this._enqueueOutput('\r\n', cb);
+        } else {
+          this._enqueueOutput(buf, cb);
+        }
+        return this.outputSize < this.writableHighWaterMark;
+      }
       if (this.socket && !this.socket.destroyed) {
         const beforeSockLen = typeof this.socket.writableLength === 'number' ? this.socket.writableLength : 0;
         let wireLen = buf.byteLength;
@@ -1412,6 +1475,34 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         }
       }
       if (typeof cb === 'function') this.once('finish', cb);
+      if (this._queued) {
+        this.writableEnded = true;
+        if (chunkByteLen > 0 && this._hasBody()) this._bytesWritten += chunkByteLen;
+        if (!this._headSentToSocket) {
+          const head = this._buildHead(chunkByteLen);
+          this._enqueueOutput(/^[\x00-\x7f]*$/.test(head) ? head : toBuf(head, 'latin1'));
+        }
+        if (this._hasBody()) {
+          const bodyBuf = isUtf8StringChunk ? toBuf(chunk, 'utf8') : buf;
+          if (bodyBuf && bodyBuf.byteLength > 0) {
+            if (this.chunkedEncoding) {
+              this._enqueueOutput(`${bodyBuf.byteLength.toString(16)}\r\n`);
+              this._enqueueOutput(bodyBuf);
+              this._enqueueOutput('\r\n');
+            } else {
+              this._enqueueOutput(bodyBuf);
+            }
+          }
+          if (this.chunkedEncoding) {
+            let tail = '0\r\n';
+            for (const [k, v] of this._trailers) tail += `${k}: ${v}\r\n`;
+            tail += '\r\n';
+            this._enqueueOutput(tail);
+          }
+        }
+        this._queuedFinished = true;
+        return this;
+      }
       const sockAlreadyClosed = Boolean(this.socket && (this.socket.destroyed || this.socket.writableEnded));
       this.writableEnded = true;
       if (chunkByteLen > 0 && this._hasBody()) this._bytesWritten += chunkByteLen;
@@ -1798,6 +1889,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       let activeDecoder = null;
       let activeReq = null;
       let activeRes = null;
+      const responseQueue = [];
       let responsePending = false;
       let waitingDrain = false;
       let detached = false;
@@ -1893,6 +1985,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         }
         activeReq = null;
         activeRes = null;
+        responseQueue.length = 0;
       };
       socket.on('close', onClose);
       socket.on('end', () => {
@@ -1972,7 +2065,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
                 }
               }
             }
-            break;
+            const canPipeline = !activeDecoder && keepAliveAfter && this.maxRequestsPerSocket <= 0 &&
+              responseQueue.length < 64 && rawBuf.byteLength > 0 && rawBuf.indexOf(CRLF2_BUF) !== -1;
+            if (!canPipeline) break;
           } // Wait until current response completes before next pipelined req
             continue;
           }
@@ -2005,7 +2100,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
                 }
               }
             }
-            break;
+            const canPipeline = !activeDecoder && keepAliveAfter && this.maxRequestsPerSocket <= 0 &&
+              responseQueue.length < 64 && rawBuf.byteLength > 0 && rawBuf.indexOf(CRLF2_BUF) !== -1;
+            if (!canPipeline) break;
           }
           // RFC 7230 §3.5: ignore empty leading CRLF lines before request-line
           while (rawBuf.byteLength >= 2 && rawBuf[0] === 0x0d && rawBuf[1] === 0x0a) {
@@ -2190,11 +2287,16 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           if (this.maxRequestsPerSocket > 0 && socketReqCount >= this.maxRequestsPerSocket) {
             res.shouldKeepAlive = false;
           }
-          activeReq = req;
-          activeRes = res;
-          responsePending = true;
-          keepAliveAfter = res.shouldKeepAlive;
-          armRequestTimer();
+          if (responsePending) {
+            res._queued = true;
+            responseQueue.push({ req, res });
+          } else {
+            activeReq = req;
+            activeRes = res;
+            responsePending = true;
+            keepAliveAfter = res.shouldKeepAlive;
+            armRequestTimer();
+          }
 
           let mode = 'none';
           let cl = 0;
@@ -2235,6 +2337,15 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
               req.resume();
             }
             keepAliveAfter = res.shouldKeepAlive;
+            if (responseQueue.length > 0 && keepAliveAfter && !socket.destroyed) {
+              const nextItem = responseQueue.shift();
+              activeReq = nextItem.req;
+              activeRes = nextItem.res;
+              responsePending = true;
+              keepAliveAfter = nextItem.res.shouldKeepAlive;
+              nextItem.res._flushQueued(socket);
+              return;
+            }
             if (!keepAliveAfter || !this.listening) {
               if (this.listening && rawBuf.byteLength > 0 && this.maxRequestsPerSocket > 0 && socketReqCount >= this.maxRequestsPerSocket) {
                 queueMicrotask(processBuffer);
@@ -2360,7 +2471,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
                 }
               }
             }
-            break;
+            const canPipeline = !activeDecoder && keepAliveAfter && this.maxRequestsPerSocket <= 0 &&
+              responseQueue.length < 64 && rawBuf.byteLength > 0 && rawBuf.indexOf(CRLF2_BUF) !== -1;
+            if (!canPipeline) break;
           }
         }
       };
