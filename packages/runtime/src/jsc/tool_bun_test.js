@@ -1301,6 +1301,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
   let fakeNow = Date.now();
   let nextFakeId = 1;
   const fakeQueue = new Map();
+  const fakeEntries = new WeakMap();
   const realTimers = {
     setTimeout: globalThis.setTimeout,
     clearTimeout: globalThis.clearTimeout,
@@ -1348,30 +1349,31 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
   function scheduleFake(fn, delay, interval, args) {
     const id = nextFakeId++;
     const ms = Math.max(0, Number(delay) || 0);
-    const entry = { id, fn, delay: ms, runAt: fakeNow + ms, interval: interval ? Math.max(1, ms) : 0, args, refed: true, cleared: false, handle: null };
+    const entry = { id, fn, delay: ms, runAt: fakeNow + ms, interval: interval ? Math.max(1, ms) : 0, args, refed: true, fired: false, cleared: false, handle: null };
     const handle = {
       _id: id,
       _destroyed: false,
       ref() { if (!entry.cleared) entry.refed = true; return handle; },
       unref() { entry.refed = false; return handle; },
-      hasRef() { return !entry.cleared && entry.refed; },
+      hasRef() { return !entry.cleared && !entry.fired && entry.refed; },
       refresh() {
         if (entry.cleared || !fakeTimersActive) return handle;
         entry.runAt = fakeNow + entry.delay;
+        entry.fired = false;
+        handle._destroyed = false;
         fakeQueue.set(id, entry);
         return handle;
       },
       [Symbol.toPrimitive]() { return id; },
     };
     entry.handle = handle;
+    fakeEntries.set(handle, entry);
     fakeQueue.set(id, entry);
     return handle;
   }
   function clearFake(idOrHandle) {
-    const id = (idOrHandle && typeof idOrHandle === 'object' && typeof idOrHandle._id === 'number')
-      ? idOrHandle._id
-      : idOrHandle;
-    const entry = fakeQueue.get(id);
+    // A timer that has fired has left the queue, but clearing it still counts.
+    const entry = fakeEntries.get(idOrHandle) ?? fakeQueue.get(idOrHandle);
     if (entry) disposeFakeEntry(entry);
   }
   function nextDueTimer(limitTime) {
@@ -1390,7 +1392,10 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     if (t.interval > 0) {
       t.runAt = fakeNow + t.interval;
     } else {
-      disposeFakeEntry(t);
+      // Unlike a cleared timer, one that has fired can still be refreshed.
+      t.fired = true;
+      if (t.handle) t.handle._destroyed = true;
+      fakeQueue.delete(t.id);
     }
     if (typeof fn === 'function') fn(...args);
   }
