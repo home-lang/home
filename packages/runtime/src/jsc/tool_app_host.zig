@@ -709,7 +709,10 @@ fn statusReason(status: u16) []const u8 {
 // Background Native Zig HTTP/TLS 1.3 Fetch Pool (lock-free atomic slots)
 // ---------------------------------------------------------------------------
 
-const MAX_FETCH_SLOTS = 32;
+/// How many requests run at once. More wait their turn, as in Bun.
+const MAX_FETCH_SLOTS = 256;
+/// A response is read no further than this ahead of whoever is reading it.
+const FETCH_LIVE_LIMIT = 1024 * 1024;
 const FETCH_DISK_THRESHOLD = 256 * 1024;
 
 const FetchSlot = struct {
@@ -732,6 +735,50 @@ const FetchSlot = struct {
     resp_body: ?[]u8 = null,
     resp_file_path: ?[]u8 = null,
     err_msg: ?[]u8 = null,
+    // A body of unknown length is handed over as it arrives. The worker sets
+    // `head_ready` once the response fields above are final, and fills `live`.
+    // `lock` guards `live`, `fd` and `cancelled`.
+    head_ready: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    head_taken: bool = false,
+    lock: c.pthread_mutex_t = .{},
+    room: c.pthread_cond_t = .{},
+    live: std.ArrayListUnmanaged(u8) = .empty,
+    /// The open connection, so that cancelling can end a read in progress.
+    fd: c_int = -1,
+    cancelled: bool = false,
+
+    fn setConnection(self: *FetchSlot, fd: c_int) error{Cancelled}!void {
+        _ = c.pthread_mutex_lock(&self.lock);
+        defer _ = c.pthread_mutex_unlock(&self.lock);
+        self.fd = fd;
+        if (self.cancelled) return error.Cancelled;
+    }
+
+    /// Runs before the connection closes, so a later owner of the same number is never shut down.
+    fn clearConnection(self: *FetchSlot) void {
+        _ = c.pthread_mutex_lock(&self.lock);
+        defer _ = c.pthread_mutex_unlock(&self.lock);
+        self.fd = -1;
+    }
+
+    fn cancel(self: *FetchSlot) void {
+        _ = c.pthread_mutex_lock(&self.lock);
+        defer _ = c.pthread_mutex_unlock(&self.lock);
+        self.cancelled = true;
+        if (self.fd >= 0) _ = c.shutdown(self.fd, c.SHUT.RDWR);
+        _ = c.pthread_cond_signal(&self.room);
+    }
+
+    fn pushLive(self: *FetchSlot, allocator: std.mem.Allocator, bytes: []const u8) !void {
+        {
+            _ = c.pthread_mutex_lock(&self.lock);
+            defer _ = c.pthread_mutex_unlock(&self.lock);
+            while (self.live.items.len >= FETCH_LIVE_LIMIT and !self.cancelled) _ = c.pthread_cond_wait(&self.room, &self.lock);
+            if (self.cancelled) return error.Cancelled;
+            try self.live.appendSlice(allocator, bytes);
+        }
+        wakeEventLoop();
+    }
 };
 
 var g_fetch_slots: [MAX_FETCH_SLOTS]FetchSlot = @splat(.{});
@@ -777,6 +824,8 @@ fn runUnixFetchJob(allocator: std.mem.Allocator, slot: *FetchSlot, unix_path: []
     if (c.connect(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.un)) != 0) {
         return error.ConnectionRefused;
     }
+    defer slot.clearConnection();
+    try slot.setConnection(fd);
 
     const uri = try std.Uri.parse(slot.req_url);
     const raw_path = switch (uri.path) {
@@ -994,6 +1043,8 @@ fn runFetchJob(allocator: std.mem.Allocator, slot: *FetchSlot) !void {
     });
     defer req.deinit();
     req.accept_encoding[@backingInt(std.http.ContentEncoding.zstd)] = true;
+    defer slot.clearConnection();
+    if (req.connection) |conn| try slot.setConnection(conn.stream_reader.stream.socket.handle);
 
     if (method.requestHasBody()) {
         const payload = slot.req_body orelse &[_]u8{};
@@ -1008,6 +1059,8 @@ fn runFetchJob(allocator: std.mem.Allocator, slot: *FetchSlot) !void {
 
     const redirect_buf = try arena.alloc(u8, 16 * 1024);
     var response = try req.receiveHead(redirect_buf);
+    // A redirect may have moved the request to another connection.
+    if (req.connection) |conn| try slot.setConnection(conn.stream_reader.stream.socket.handle);
 
     slot.status = @intFromEnum(response.head.status);
     // Reflect the actual post-redirect URI from `req.uri` so `response.url` and `response.redirected` are accurate.
@@ -1062,6 +1115,21 @@ fn runFetchJob(allocator: std.mem.Allocator, slot: *FetchSlot) !void {
         };
         break :blk response.readerDecompressing(&transfer_buf, &decompress_state, decompress_buf);
     } else response.reader(&transfer_buf);
+
+    if (content_length == null and !slot.stream_to_file) {
+        // Nobody knows when this ends: an event stream may stay open for days.
+        slot.head_ready.store(true, .release);
+        wakeEventLoop();
+        var part: [64 * 1024]u8 = undefined;
+        while (true) {
+            var target = [_][]u8{&part};
+            const n = reader.readVec(&target) catch |err| switch (err) {
+                error.EndOfStream => return,
+                error.ReadFailed => return response.bodyErr() orelse error.ReadFailed,
+            };
+            if (n > 0) try slot.pushLive(allocator, part[0..n]);
+        }
+    }
 
     const use_temp_file = slot.stream_to_file or (content_length != null and content_length.? > FETCH_DISK_THRESHOLD);
     if (use_temp_file) {
@@ -1200,6 +1268,7 @@ pub const Host = struct {
         // Native non-blocking TLS fetch
         callback.registerCallback(self.ctx, global, "__home_app_fetch_start", fetchStartNative);
         callback.registerCallback(self.ctx, global, "__home_app_fetch_poll", fetchPollNative);
+        callback.registerCallback(self.ctx, global, "__home_app_fetch_cancel", fetchCancelNative);
 
         // Async process spawn, pipes, detached spawn, POSIX signals
         callback.registerCallback(self.ctx, global, "__home_app_spawn_async", spawnAsyncNative);
@@ -1348,7 +1417,9 @@ pub const Host = struct {
 
     fn hasActiveFetches() bool {
         for (&g_fetch_slots) |*slot| {
-            if (slot.state.load(.acquire) != 0) return true;
+            // Once its head is delivered a live body matters only while JavaScript
+            // waits for more of it, which the event tick reports.
+            if (slot.state.load(.acquire) != 0 and !slot.head_taken) return true;
         }
         return false;
     }
@@ -2658,6 +2729,9 @@ fn httpStopNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize
 // Native Callbacks — Background Native TLS fetch()
 // ---------------------------------------------------------------------------
 
+/// `fetchStart` returns this when every slot is taken, and the request should wait.
+const FETCH_BUSY: f64 = -2;
+
 fn fetchStartNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
     const cx = ctx orelse return null;
     if (argc < 3) return api.JSValueMakeNumber(cx, -1);
@@ -2709,7 +2783,7 @@ fn fetchStartNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
         allocator.free(headers_json);
         if (req_body) |b| allocator.free(b);
         if (unix_path) |u| allocator.free(u);
-        return api.JSValueMakeNumber(cx, -1);
+        return api.JSValueMakeNumber(cx, FETCH_BUSY);
     };
 
     const id = g_next_fetch_id;
@@ -2730,6 +2804,11 @@ fn fetchStartNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
     slot.resp_body = null;
     slot.resp_file_path = null;
     slot.err_msg = null;
+    slot.head_ready.store(false, .release);
+    slot.head_taken = false;
+    slot.live = .empty;
+    slot.fd = -1;
+    slot.cancelled = false;
 
     const thread = std.Thread.spawn(.{}, fetchWorker, .{idx}) catch {
         allocator.free(method);
@@ -2745,6 +2824,32 @@ fn fetchStartNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
     return api.JSValueMakeNumber(cx, @floatFromInt(id));
 }
 
+/// Args: (id). Ends a request that is still running. `fetchPoll` reports it as finished soon after.
+fn fetchCancelNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    if (argc < 1) return api.JSValueMakeUndefined(cx);
+    const id: u64 = @intFromFloat(api.JSValueToNumber(cx, argv[0], null));
+    for (&g_fetch_slots) |*slot| {
+        if (slot.id == id and slot.state.load(.acquire) == 1) slot.cancel();
+    }
+    return api.JSValueMakeUndefined(cx);
+}
+
+/// Moves what has arrived of a live body into JavaScript.
+fn takeLive(cx: *JSContextRef, allocator: std.mem.Allocator, slot: *FetchSlot, obj: *JSObject) void {
+    _ = c.pthread_mutex_lock(&slot.lock);
+    var bytes = slot.live;
+    slot.live = .empty;
+    _ = c.pthread_cond_signal(&slot.room);
+    _ = c.pthread_mutex_unlock(&slot.lock);
+    defer bytes.deinit(allocator);
+    if (bytes.items.len > 0) setObjProp(cx, obj, "chunk", makeJsUint8Array(cx, bytes.items));
+}
+
+/// Null while there is nothing to report, else one of:
+/// - `{ error }` or a whole response, once the request is over;
+/// - `{ status, url, headersJson, live: true }`, when the body is still arriving;
+/// - `{ chunk }` for each later part of such a body, and `{ chunk?, error?, done: true }` for its end.
 fn fetchPollNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
     const cx = ctx orelse return null;
     if (argc < 1) return api.JSValueMakeNull(cx);
@@ -2754,14 +2859,40 @@ fn fetchPollNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usiz
     for (&g_fetch_slots) |*slot| {
         if (slot.id != id) continue;
         const st = slot.state.load(.acquire);
-        if (st == 1) return api.JSValueMakeNull(cx); // still running
+        if (st == 1) {
+            if (!slot.head_ready.load(.acquire)) return api.JSValueMakeNull(cx);
+            if (!slot.head_taken) {
+                const head = api.JSObjectMake(cx, null, null) orelse return api.JSValueMakeNull(cx);
+                slot.head_taken = true;
+                setObjProp(cx, head, "status", api.JSValueMakeNumber(cx, @floatFromInt(slot.status)));
+                setObjProp(cx, head, "url", makeJsString(cx, slot.final_url));
+                setObjProp(cx, head, "headersJson", makeJsString(cx, slot.resp_headers_json));
+                setObjProp(cx, head, "live", api.JSValueMakeBoolean(cx, true));
+                return @ptrCast(head);
+            }
+            _ = c.pthread_mutex_lock(&slot.lock);
+            const waiting = slot.live.items.len;
+            _ = c.pthread_mutex_unlock(&slot.lock);
+            if (waiting == 0) return api.JSValueMakeNull(cx);
+            const part = api.JSObjectMake(cx, null, null) orelse return api.JSValueMakeNull(cx);
+            takeLive(cx, allocator, slot, part);
+            return @ptrCast(part);
+        }
         if (st == 2) {
             const obj = api.JSObjectMake(cx, null, null) orelse return api.JSValueMakeNull(cx);
+            if (slot.head_taken) {
+                takeLive(cx, allocator, slot, obj);
+                setObjProp(cx, obj, "done", api.JSValueMakeBoolean(cx, true));
+            } else if (slot.err_msg == null and slot.head_ready.load(.acquire)) {
+                // It ended before anyone looked, so it is like any other response.
+                slot.resp_body = slot.live.toOwnedSlice(allocator) catch null;
+            }
+            defer slot.live.deinit(allocator);
             if (slot.err_msg) |em| {
                 setObjProp(cx, obj, "error", makeJsString(cx, em));
                 allocator.free(em);
                 slot.err_msg = null;
-            } else {
+            } else if (!slot.head_taken) {
                 setObjProp(cx, obj, "status", api.JSValueMakeNumber(cx, @floatFromInt(slot.status)));
                 setObjProp(cx, obj, "url", makeJsString(cx, slot.final_url));
                 setObjProp(cx, obj, "headersJson", makeJsString(cx, slot.resp_headers_json));
