@@ -429,22 +429,52 @@ globalThis.__home_tool_init_tls = function(deps) {
     return target;
   };
 
-  const readCertificate = der => ({ der, text: native.certificate(der), key: native.certificateKey(der) });
-
-  /** A certificate that was read, as getPeerCertificate() gives it: new each time, for whoever asks may change it. */
-  function legacyCertificate({ der, text, key }) {
+  /** What a certificate says, to be handed out by `legacyCertificate`. */
+  function readCertificate(der) {
+    const text = native.certificate(der);
     if (typeof text !== 'string') return undefined;
     const said = JSON.parse(text);
-    const out = {
-      subject: said.subject.length ? grouped(said.subject, { __proto__: null }, true) : undefined,
-      issuer: said.issuer.length ? grouped(said.issuer, { __proto__: null }, true) : undefined,
-      subjectaltname: said.subjectaltname ?? undefined,
-      infoAccess: said.infoAccess.length ? grouped(said.infoAccess, { __proto__: null }, false) : undefined,
+    const names = (pairs, single) => {
+      if (pairs.length === 0) return undefined;
+      const all = grouped(pairs, { __proto__: null }, single);
+      return { all, lists: Object.keys(all).filter(name => Array.isArray(all[name])) };
     };
-    if (said.modulus !== null) Object.assign(out, { modulus: said.modulus, exponent: said.exponent, bits: said.bits, pubkey: Buffer.from(key) });
-    else if (said.asn1Curve !== null) Object.assign(out, { bits: said.bits, pubkey: Buffer.from(key), asn1Curve: said.asn1Curve, nistCurve: said.nistCurve });
-    const { valid_from, valid_to, fingerprint, fingerprint256, fingerprint512, ext_key_usage, serialNumber, ca } = said;
-    return Object.assign(out, { valid_from, valid_to, fingerprint, fingerprint256, fingerprint512, ext_key_usage: ext_key_usage ?? undefined, serialNumber, raw: Buffer.from(der), ca });
+    return { der, key: native.certificateKey(der), said, subject: names(said.subject, true), issuer: names(said.issuer, true), infoAccess: names(said.infoAccess, false) };
+  }
+  const copyBytes = bytes => Object.setPrototypeOf(bytes.slice(), Buffer.prototype);
+  function copyNames(names) {
+    if (names === undefined) return undefined;
+    const copy = { __proto__: null, ...names.all };
+    for (const name of names.lists) copy[name] = copy[name].slice();
+    return copy;
+  }
+
+  /** A certificate that was read, as getPeerCertificate() gives it: new each time, for whoever asks may change it. */
+  function legacyCertificate(read) {
+    if (read === undefined) return undefined;
+    const { said } = read;
+    const out = { subject: copyNames(read.subject), issuer: copyNames(read.issuer), subjectaltname: said.subjectaltname ?? undefined, infoAccess: copyNames(read.infoAccess) };
+    if (said.modulus !== null) {
+      out.modulus = said.modulus;
+      out.exponent = said.exponent;
+      out.bits = said.bits;
+      out.pubkey = copyBytes(read.key);
+    } else if (said.asn1Curve !== null) {
+      out.bits = said.bits;
+      out.pubkey = copyBytes(read.key);
+      out.asn1Curve = said.asn1Curve;
+      out.nistCurve = said.nistCurve;
+    }
+    out.valid_from = said.valid_from;
+    out.valid_to = said.valid_to;
+    out.fingerprint = said.fingerprint;
+    out.fingerprint256 = said.fingerprint256;
+    out.fingerprint512 = said.fingerprint512;
+    out.ext_key_usage = said.ext_key_usage?.slice();
+    out.serialNumber = said.serialNumber;
+    out.raw = copyBytes(read.der);
+    out.ca = said.ca;
+    return out;
   }
 
   const unfqdn = name => name.replace(/[.]$/, '');
