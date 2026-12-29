@@ -69,6 +69,13 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
+      - name: Checkout zig-tls for the encryption of the embedded runtime
+        uses: actions/checkout@v6
+        with:
+          repository: zig-utils/zig-tls
+          ref: v0.2.0
+          path: pantry/zig-tls
+
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
         with:
