@@ -154,3 +154,25 @@ describe('NODE_EXTRA_CA_CERTS', () => {
     expect(await trusts(bundle)).toEqual({ code: 0, stdout: 'UNABLE_TO_VERIFY_LEAF_SIGNATURE UNABLE_TO_VERIFY_LEAF_SIGNATURE 0', warnings: 1 })
   })
 })
+
+test('gives the certificates of a connection anew each time it is asked', async () => {
+  const mine = await new Promise<tls.TLSSocket>((resolve) => {
+    const made = tls.createServer({ ...server, ca, requestCert: true }, resolve)
+    made.listen(0, '127.0.0.1', () => {
+      const socket = tls.connect({ port: (made.address() as { port: number }).port, host: '127.0.0.1', servername: 'localhost', ca, ...clients.trusted })
+      socket.on('error', () => {})
+      open.push(() => { socket.destroy(); made.close() })
+    })
+  })
+  for (const read of [() => mine.getPeerCertificate(), () => mine.getPeerCertificate(true), () => mine.getCertificate() as tls.PeerCertificate]) {
+    const first = read()
+    const { fingerprint256, raw, subject } = read()
+    first.raw.fill(0)
+    first.subject.CN = 'someone else'
+    expect(read().raw.equals(raw)).toBe(true)
+    expect(read().subject).toEqual(subject)
+    expect(read().fingerprint256).toBe(fingerprint256)
+  }
+  expect((mine.getPeerCertificate(true) as tls.DetailedPeerCertificate).issuerCertificate.fingerprint256).toBe(new (await import('node:crypto')).X509Certificate(ca).fingerprint256)
+  mine.destroy()
+})
