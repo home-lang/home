@@ -6210,7 +6210,7 @@ pub export fn __home_rt_process_argv() callconv(.c) ?*PackedArray {
             _ = __home_rt_packed_arr_push(arr, @intFromPtr(ss));
         }
     } else if (builtin.os.tag == .linux) {
-        const fd = std.c.open("/proc/self/cmdline", .{ .ACCMODE = .RDONLY }, 0);
+        const fd = std.c.open("/proc/self/cmdline", .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
         if (fd >= 0) {
             defer _ = std.c.close(fd);
             var buf: [8192]u8 = undefined;
@@ -6321,7 +6321,7 @@ fn fillCsprngBytes(dst: []u8) void {
         }
         return;
     }
-    if (comptime builtin.os.tag == .linux) {
+    if (comptime @import("builtin").os.tag == .linux) {
         var off: usize = 0;
         while (off < dst.len) {
             const rc = std.os.linux.getrandom(dst.ptr + off, dst.len - off, 0);
@@ -6334,7 +6334,7 @@ fn fillCsprngBytes(dst: []u8) void {
         }
         if (off == dst.len) return;
     }
-    const fd = std.c.open("/dev/urandom", .{ .ACCMODE = .RDONLY }, 0);
+    const fd = std.c.open("/dev/urandom", .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
     if (fd >= 0) {
         defer _ = std.c.close(fd);
         var off: usize = 0;
@@ -7386,22 +7386,33 @@ pub const FsStat = extern struct {
     is_symlink: i64,
 };
 
+const PathStat = struct { mode: u32, size: i64, mtime_sec: i64, mtime_nsec: i64 };
+
+/// What is at a path, or at the end of its links when `follow` is set.
+/// On Linux `std.c` has `statx` and no `stat`.
+fn statPath(path: [*:0]const u8, follow: bool) ?PathStat {
+    const flags: u32 = if (follow) 0 else std.c.AT.SYMLINK_NOFOLLOW;
+    if (comptime @import("builtin").os.tag == .linux) {
+        var stx: std.os.linux.Statx = undefined;
+        if (std.c.statx(std.c.AT.FDCWD, path, flags, .{ .TYPE = true, .MODE = true, .SIZE = true, .MTIME = true }, &stx) != 0) return null;
+        return .{ .mode = stx.mode, .size = @intCast(stx.size), .mtime_sec = stx.mtime.sec, .mtime_nsec = stx.mtime.nsec };
+    }
+    var st: std.c.Stat = undefined;
+    if (std.c.fstatat(std.c.AT.FDCWD, path, &st, flags) != 0) return null;
+    const mtime = st.mtime();
+    return .{ .mode = st.mode, .size = @intCast(st.size), .mtime_sec = @intCast(mtime.sec), .mtime_nsec = @intCast(mtime.nsec) };
+}
+
 pub export fn __home_rt_fs_stat_obj(p_opt: ?*const SimpleStr, is_lstat_i: i64) callconv(.c) ?*FsStat {
     const mem = g_nursery.alloc(@sizeOf(FsStat)) orelse return null;
     const out: *FsStat = @ptrCast(mem);
     out.* = .{ .size = 0, .mtime_ms = 0.0, .is_file = 0, .is_dir = 0, .is_symlink = 0 };
     var zbuf: [4096]u8 = undefined;
     const zp = pathToZ(p_opt, &zbuf) orelse return out;
-    var st: std.c.Stat = undefined;
-    const rc = if (is_lstat_i != 0)
-        std.c.fstatat(std.c.AT.FDCWD, zp, &st, std.c.AT.SYMLINK_NOFOLLOW)
-    else
-        std.c.stat(zp, &st);
-    if (rc != 0) return out;
+    const st = statPath(zp, is_lstat_i == 0) orelse return out;
     const ftype = st.mode & 0o170000;
-    out.size = @intCast(st.size);
-    const mt = st.mtime();
-    out.mtime_ms = @as(f64, @floatFromInt(mt.sec)) * 1000.0 + @as(f64, @floatFromInt(mt.nsec)) / 1_000_000.0;
+    out.size = st.size;
+    out.mtime_ms = @as(f64, @floatFromInt(st.mtime_sec)) * 1000.0 + @as(f64, @floatFromInt(st.mtime_nsec)) / 1_000_000.0;
     out.is_file = if (ftype == 0o100000) 1 else 0;
     out.is_dir = if (ftype == 0o040000) 1 else 0;
     out.is_symlink = if (ftype == 0o120000) 1 else 0;
@@ -7451,8 +7462,7 @@ pub export fn __home_rt_fs_rmdir(p_opt: ?*const SimpleStr) callconv(.c) void {
 
 fn fsRmTreeZ(zp: [*:0]const u8, depth: u8) void {
     if (depth >= 64) return;
-    var st: std.c.Stat = undefined;
-    if (std.c.fstatat(std.c.AT.FDCWD, zp, &st, std.c.AT.SYMLINK_NOFOLLOW) != 0) return;
+    const st = statPath(zp, false) orelse return;
     if ((st.mode & 0o170000) == 0o040000) {
         if (std.c.opendir(zp)) |dir| {
             defer _ = std.c.closedir(dir);
