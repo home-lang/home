@@ -95810,6 +95810,51 @@ pub const Checker = struct {
         return true;
     }
 
+    /// `Schema<string>` against `Schema<infer T>`: two instances of one
+    /// generic declaration match argument by argument, so a member that
+    /// returns another `Schema` never takes part.
+    fn matchInferFromSameGeneric(
+        self: *Checker,
+        check: TypeId,
+        ext: TypeId,
+        subs: *std.AutoHashMapUnmanaged(TypeId, TypeId),
+    ) CheckError!bool {
+        const source = (try self.namedGenericInstance(check)) orelse return false;
+        const target = (try self.namedGenericInstance(ext)) orelse return false;
+        if (source.name != target.name or source.args.len == 0 or source.args.len != target.args.len) return false;
+        if (!self.sameMemberNames(check, ext)) return false;
+        const source_args = try self.gpa.dupe(TypeId, source.args);
+        defer self.gpa.free(source_args);
+        const target_args = try self.gpa.dupe(TypeId, target.args);
+        defer self.gpa.free(target_args);
+        var trial: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+        defer trial.deinit(self.gpa);
+        try self.copyInferSubs(subs, &trial);
+        for (source_args, target_args) |source_arg, target_arg| {
+            if (source_arg == target_arg) continue;
+            if (!self.containsInferTypeParameter(target_arg) or
+                !try self.matchInfer(source_arg, target_arg, &trial)) return false;
+        }
+        subs.clearRetainingCapacity();
+        try self.copyInferSubs(&trial, subs);
+        return true;
+    }
+
+    fn namedGenericInstance(self: *Checker, t: TypeId) CheckError!?GenericInstance {
+        if (self.genericInstanceNameAndArgs(t)) |instance| return instance;
+        const args = self.alias_type_args.get(t) orelse return null;
+        return .{ .name = (try self.genericInstanceBaseName(t)) orelse return null, .args = args };
+    }
+
+    /// Two files can each declare a `Schema`, so a shared name is not enough.
+    fn sameMemberNames(self: *Checker, a: TypeId, b: TypeId) bool {
+        const left = self.interner.objectMembers(self.resolvedRecursiveInterfaceType(self.resolveGenericType(a) catch a));
+        const right = self.interner.objectMembers(self.resolvedRecursiveInterfaceType(self.resolveGenericType(b) catch b));
+        if (left.len == 0 or left.len != right.len) return false;
+        for (left, right) |left_member, right_member| if (left_member.name != right_member.name) return false;
+        return true;
+    }
+
     fn matchInfer(
         self: *Checker,
         check: TypeId,
@@ -95835,6 +95880,7 @@ pub const Checker = struct {
         }
         const ef = self.interner.pool.flagsOf(ext);
         const cf = self.interner.pool.flagsOf(check);
+        if (try self.matchInferFromSameGeneric(check, ext, subs)) return true;
         if (self.typeIsAnyLike(check) and ef.is_signature and try self.bindUtilityPatternToAny(ext, subs)) return true;
         if (ef.is_union) {
             // A union inherits its members' flags, but its payload belongs to
@@ -335271,4 +335317,19 @@ test "checker: a type parameter is asserted to what its constraint may be" {
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.conversion_may_be_mistake, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: infer matches two instances of one generic by their arguments" {
+    const b = try newBoundSetup(
+        \\type Schema<T> = { parse(x: unknown): T; optional(): Schema<T | undefined>; array(): Schema<T[]> }; type Infer<S> = S extends Schema<infer T> ? T : never; declare const str: Schema<string>; const a: Infer<typeof str> = "a"; const o = str.optional(); const b: Infer<typeof o> = undefined;
+        \\type Shape = Record<string, Schema<any>>; type Opt<S extends Shape> = { [K in keyof S]: undefined extends Infer<S[K]> ? K : never }[keyof S]; type Obj<S extends Shape> = { [K in Exclude<keyof S, Opt<S>>]: Infer<S[K]> } & { [K in Opt<S>]?: Infer<S[K]> }; declare function obj<S extends Shape>(s: S): Schema<Obj<S>>;
+        \\const user = obj({ name: str, nick: str.optional() }); type User = Infer<typeof user>; const u: User = { name: "a" }; u.name.length;
+        \\const c: Infer<typeof str> = 1;
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 4);
 }
