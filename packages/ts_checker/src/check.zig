@@ -53012,42 +53012,51 @@ pub const Checker = struct {
 
     fn constructorHasBindingPatternParameterProperty(self: *Checker, ctor_node: NodeId) bool {
         if (self.hir.kindOf(ctor_node) != .fn_decl and self.hir.kindOf(ctor_node) != .fn_expr and self.hir.kindOf(ctor_node) != .arrow_fn) return false;
-        if (self.source) |src| {
-            const span = self.hir.spanOf(ctor_node);
-            const end: usize = @min(src.len, span.end);
-            if (span.start < end) {
-                const text = src[span.start..end];
-                const malformed_markers = [_][]const u8{
-                    "private [",   "private {",
-                    "public [",    "public {",
-                    "protected [", "protected {",
-                    "readonly [",  "readonly {",
-                };
-                for (malformed_markers) |marker| {
-                    if (std.mem.indexOf(u8, text, marker) != null) return true;
-                }
-            }
-        }
         for (hir_mod.fnParams(self.hir, ctor_node)) |param_node| {
             const pp = hir_mod.parameterOf(self.hir, param_node);
-            if (!pp.flags.is_parameter_property) continue;
-            if (self.source) |src| {
-                const span = self.hir.spanOf(param_node);
-                const end: usize = @min(src.len, span.end);
-                if (span.start < end) {
-                    const text = src[span.start..end];
-                    if (std.mem.indexOfScalar(u8, text, '[') != null or
-                        std.mem.indexOfScalar(u8, text, '{') != null)
-                    {
-                        return true;
-                    }
-                }
+            if (!pp.flags.is_parameter_property or pp.name == hir_mod.none_node_id) continue;
+            if (self.hir.kindOf(pp.name) != .identifier) return true;
+        }
+        const src = self.source orelse return false;
+        const span = self.hir.spanOf(ctor_node);
+        const end: usize = @min(src.len, span.end);
+        if (span.start >= end) return false;
+        return parameterListModifiesBindingPattern(src[span.start..end]);
+    }
+
+    /// `constructor(private [a, b]: Pair)` is an error that the parser recovers
+    /// from without a parameter property. The brackets of a parameter's type,
+    /// as in `private items: T[]`, declare nothing.
+    fn parameterListModifiesBindingPattern(text: []const u8) bool {
+        const name = std.mem.indexOf(u8, text, "constructor") orelse return false;
+        var i = std.mem.indexOfScalarPos(u8, text, name, '(') orelse return false;
+        var depth: usize = 0;
+        while (i < text.len) : (i += 1) {
+            switch (text[i]) {
+                '(', '[', '{', '<' => depth += 1,
+                ')', ']', '}' => depth -|= 1,
+                '>' => if (text[i - 1] != '=') {
+                    depth -|= 1;
+                },
+                ',' => {},
+                else => continue,
             }
-            if (pp.name == hir_mod.none_node_id) continue;
-            return switch (self.hir.kindOf(pp.name)) {
-                .identifier => false,
-                else => true,
-            };
+            if (depth == 0) return false;
+            if (depth != 1 or (text[i] != '(' and text[i] != ',')) continue;
+            var rest = std.mem.trimStart(u8, text[i + 1 ..], " \t\r\n");
+            var has_modifier = false;
+            modifiers: while (true) {
+                for ([_][]const u8{ "private", "public", "protected", "readonly", "override" }) |modifier| {
+                    if (!std.mem.startsWith(u8, rest, modifier)) continue;
+                    const after = std.mem.trimStart(u8, rest[modifier.len..], " \t\r\n");
+                    if (after.len == 0 or (after.len == rest.len - modifier.len and after[0] != '[' and after[0] != '{')) continue;
+                    rest = after;
+                    has_modifier = true;
+                    continue :modifiers;
+                }
+                break;
+            }
+            if (has_modifier and rest.len > 0 and (rest[0] == '[' or rest[0] == '{')) return true;
         }
         return false;
     }
@@ -335628,5 +335637,18 @@ test "checker: destructuring options with a {} fallback reads the declared prope
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: a class with an array parameter property infers its methods" {
+    const b = try newBoundSetup(
+        \\class A<T> { constructor(private items: T[], readonly o: { n: number }) {} size() { return this.items.length; } n() { return this.o.n; } all() { return this.items; } first() { return this.all()[0]!; } } declare const a: A<string>; a.first().length; a.size().toFixed(); a.n().toFixed(); const all: string[] = a.all();
+        \\a.first().nope;
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
 }
