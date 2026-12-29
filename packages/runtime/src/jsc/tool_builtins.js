@@ -3353,7 +3353,9 @@
       }
       // Full node:http createServer / Server / IncomingMessage / ServerResponse / request / get
       // backed by native app_host Bun.serve + fetch (app-only fallback; compat mode lazy-loads http_wire).
-      const useLazyCompat = typeof globalThis.__home_tool_eval_lazy === 'function';
+      // Compiled programs start without the compat layer, and http_wire builds on it.
+      const useLazyCompat = typeof globalThis.__home_tool_eval_lazy === 'function'
+        && typeof globalThis.__home_tool_install_compat_ext === 'function';
       const httpMod = useLazyCompat ? {} : (builtins['node:http'] || builtins.http || {});
       if (!useLazyCompat && typeof httpMod.createServer !== 'function' && typeof bunApi.serve === 'function') {
         const STATUS_CODES = {
