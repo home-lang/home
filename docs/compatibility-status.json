@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-29 20:40 UTC",
-  "git_sha": "7cbf55b9d",
+  "generated_at": "2026-12-29 22:47 UTC",
+  "git_sha": "3019ae44f",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1270,7 +1270,7 @@
       "failed": 56,
       "pass_rate_pct": 77.51,
       "coverage_pct": 72.83,
-      "elapsed_sec": 170.3,
+      "elapsed_sec": 152.7,
       "categories": {
         "(root)": {
           "passed": 16,
@@ -1313,12 +1313,12 @@
           "coverage_pct": 100.0
         },
         "crypto": {
-          "passed": 15,
+          "passed": 14,
           "skipped": 0,
-          "failed": 2,
+          "failed": 3,
           "total": 17,
-          "pass_rate_pct": 88.2,
-          "coverage_pct": 88.2
+          "pass_rate_pct": 82.4,
+          "coverage_pct": 82.4
         },
         "dgram": {
           "passed": 1,
@@ -1369,12 +1369,12 @@
           "coverage_pct": 50.0
         },
         "http2": {
-          "passed": 3,
+          "passed": 4,
           "skipped": 0,
-          "failed": 2,
+          "failed": 1,
           "total": 5,
-          "pass_rate_pct": 60.0,
-          "coverage_pct": 60.0
+          "pass_rate_pct": 80.0,
+          "coverage_pct": 80.0
         },
         "inspector": {
           "passed": 2,
@@ -1556,7 +1556,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 19
+          "count": 17
         },
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
@@ -1575,7 +1575,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected { address: '2a00:<line>:c17::8a', family: 6 } to equal { address: '2a00:<line>:c17::8b', family: 6 }",
+          "error": "Error: Expected { address: '2a00:<line>:c0f::65', family: 6 } to equal { address: '2a00:<line>:c0f::64', family: 6 }",
           "count": 1
         },
         {
@@ -1584,6 +1584,10 @@
         },
         {
           "error": "Error: Expected 'Uncaught uncaughtException: Error: expected readdirSync to throw (symlink loop not triggering error pat",
+          "count": 1
+        },
+        {
+          "error": "RangeError: The value of \"length\" is out of range. It must be >= 0 && <= 0. Received 8",
           "count": 1
         },
         {
@@ -1619,19 +1623,15 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 31.62890625 < 25",
+          "error": "Error: Expected 27.0703125 < 25",
           "count": 1
         },
         {
-          "error": "Error: Expected 'Uncaught uncaughtException: Error: boom\\n    at <anonymous> (/tmp/sourcemap-truncated-vlq_9UdLTX/entry.",
+          "error": "Error: Expected 'Uncaught uncaughtException: Error: boom\\n    at <anonymous> (/tmp/sourcemap-truncated-vlq_m7BJFT/entry.",
           "count": 1
         },
         {
           "error": "SyntaxError: JSON Parse error: Unexpected EOF",
-          "count": 1
-        },
-        {
-          "error": "Error: Expected 'Uncaught uncaughtException: Error: Cannot load native addon because loading addons is disabled.\\n    at",
           "count": 1
         }
       ],
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2692,
+      "passed": 2694,
       "skipped": 96,
-      "failed": 30,
-      "pass_rate_pct": 98.9,
-      "coverage_pct": 95.53,
-      "elapsed_sec": 663.0,
+      "failed": 28,
+      "pass_rate_pct": 98.97,
+      "coverage_pct": 95.6,
+      "elapsed_sec": 676.4,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -1777,12 +1777,12 @@
           "coverage_pct": 100.0
         },
         "cluster": {
-          "passed": 53,
+          "passed": 54,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 54,
-          "pass_rate_pct": 98.1,
-          "coverage_pct": 98.1
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "common": {
           "passed": 3,
@@ -2033,12 +2033,12 @@
           "coverage_pct": 100.0
         },
         "http": {
-          "passed": 352,
+          "passed": 353,
           "skipped": 1,
-          "failed": 4,
+          "failed": 3,
           "total": 357,
-          "pass_rate_pct": 98.9,
-          "coverage_pct": 98.6
+          "pass_rate_pct": 99.2,
+          "coverage_pct": 98.9
         },
         "http2": {
           "passed": 268,
@@ -2489,12 +2489,12 @@
           "coverage_pct": 96.4
         },
         "tls": {
-          "passed": 136,
+          "passed": 137,
           "skipped": 13,
-          "failed": 2,
+          "failed": 1,
           "total": 151,
-          "pass_rate_pct": 98.6,
-          "coverage_pct": 90.1
+          "pass_rate_pct": 99.3,
+          "coverage_pct": 90.7
         },
         "tty": {
           "passed": 3,
@@ -2545,12 +2545,12 @@
           "coverage_pct": 100.0
         },
         "vm": {
-          "passed": 94,
+          "passed": 93,
           "skipped": 0,
-          "failed": 3,
+          "failed": 4,
           "total": 97,
-          "pass_rate_pct": 96.9,
-          "coverage_pct": 96.9
+          "pass_rate_pct": 95.9,
+          "coverage_pct": 95.9
         },
         "warn": {
           "passed": 1,
@@ -2619,12 +2619,12 @@
       },
       "top_errors": [
         {
-          "error": "TIMEOUT (6.0s)",
-          "count": 10
+          "error": "at NodeAssertionError (<anonymous>:<line>)",
+          "count": 9
         },
         {
-          "error": "at NodeAssertionError (<anonymous>:<line>)",
-          "count": 10
+          "error": "TIMEOUT (6.0s)",
+          "count": 9
         },
         {
           "error": "AssertionError: Expected values to be strictly deep-equal:",
@@ -2674,7 +2674,7 @@
       "failed": 2,
       "pass_rate_pct": 94.74,
       "coverage_pct": 72.0,
-      "elapsed_sec": 37.2,
+      "elapsed_sec": 40.7,
       "categories": {
         "buffer": {
           "passed": 0,
