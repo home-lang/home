@@ -94053,7 +94053,7 @@ pub const Checker = struct {
                 var constructs: std.ArrayListUnmanaged(TypeId) = .empty;
                 defer constructs.deinit(self.gpa);
                 try self.collectConstructSignatures(check, &constructs);
-                const construct_t = constructs.getLastOrNull() orelse {
+                const construct_t = if (constructs.items.len > 0) constructs.items[constructs.items.len - 1] else {
                     // A library value without a declared constructor leaves
                     // the parts of the utility unknown.
                     return self.bindUtilityPatternToAny(ext, subs);
@@ -128589,7 +128589,8 @@ pub const Checker = struct {
         if (!declaration.contextual_projection) return null;
         var bindings: std.AutoHashMapUnmanaged(*const ProgramClassSchema.Parameter, ProgramProjectionBinding) = .empty;
         defer bindings.deinit(self.gpa);
-        for (declaration.parameters, args) |*parameter, argument| {
+        const param_bound = @min(declaration.parameters.len, args.len);
+        for (declaration.parameters[0..param_bound], args[0..param_bound]) |*parameter, argument| {
             try bindings.put(self.gpa, parameter, .{ .type_id = argument });
         }
         var active: std.AutoHashMapUnmanaged(*const ProgramClassSchema.Declaration, void) = .empty;
@@ -128819,7 +128820,8 @@ pub const Checker = struct {
                     if (declaration.contextual_only) types.Primitive.any else error.UnsupportedProgramType;
             },
             .parameter => |parameter| {
-                for (declaration.parameters, args) |*param, arg| if (param == parameter) return arg;
+                const param_bound = @min(declaration.parameters.len, args.len);
+                for (declaration.parameters[0..param_bound], args[0..param_bound]) |*param, arg| if (param == parameter) return arg;
                 return self.programExpressionParameter(parameter);
             },
             .string => |value| return self.interner.internStringLiteral(self.string_interner.intern(value) catch return error.OutOfMemory),
@@ -129497,13 +129499,23 @@ pub const Checker = struct {
                 continue;
             }
             const base = part.reference.declaration;
-            const base_args = try self.gpa.alloc(TypeId, part.reference.arguments.len);
+            const base_args = try self.gpa.alloc(TypeId, base.parameters.len);
             defer self.gpa.free(base_args);
-            for (part.reference.arguments, base_args) |argument, *base_arg| {
+            @memset(base_args, types.Primitive.any);
+            const supplied = @min(part.reference.arguments.len, base.parameters.len);
+            for (part.reference.arguments[0..supplied], base_args[0..supplied]) |argument, *base_arg| {
                 base_arg.* = self.lowerProgramExpression(argument, declaration, args) catch |err| switch (err) {
                     error.UnsupportedProgramType => types.Primitive.any,
                     error.OutOfMemory => return error.OutOfMemory,
                 };
+            }
+            for (base.parameters[supplied..], supplied..) |parameter, index| {
+                if (parameter.default) |default| {
+                    base_args[index] = self.lowerProgramExpression(default, base, base_args[0..index]) catch |err| switch (err) {
+                        error.UnsupportedProgramType => types.Primitive.any,
+                        error.OutOfMemory => return error.OutOfMemory,
+                    };
+                }
             }
             var own = base.body orelse continue;
             if (own.* == .intersection) {

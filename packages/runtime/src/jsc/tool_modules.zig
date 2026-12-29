@@ -262,6 +262,13 @@ fn resolvePackageImport(allocator: std.mem.Allocator, specifier: []const u8, par
 
 const PackageExport = union(enum) { absent, path: []u8 };
 
+fn hasBunCondition(conditions: []const []const u8) bool {
+    for (conditions) |cond| {
+        if (std.mem.eql(u8, cond, "bun")) return true;
+    }
+    return false;
+}
+
 fn packageExport(allocator: std.mem.Allocator, directory: []const u8, subpath: []const u8, mode: package_exports.Mode, conditions: []const []const u8, self_name: ?[]const u8) !PackageExport {
     const package_path = try std.fs.path.join(allocator, &.{ directory, "package.json" });
     defer allocator.free(package_path);
@@ -286,8 +293,14 @@ fn packageExport(allocator: std.mem.Allocator, directory: []const u8, subpath: [
     const target = try std.fs.path.join(allocator, &.{ directory, relative });
     defer allocator.free(target);
     // Exports selects an exact file, never extension/index/array fallbacks
-    // chosen by filesystem existence. A missing selected target stays failed.
-    return .{ .path = resolvedFile(allocator, target) orelse return error.ExportedFileNotFound };
+    // chosen by filesystem existence. A missing selected target stays failed,
+    // except Bun-compat `<pkg>/package.json` when a wildcard export (like
+    // `"./*": "./dist/*.js"`) expands to a missing file rather than blocking it.
+    if (resolvedFile(allocator, target)) |resolved| return .{ .path = resolved };
+    if (hasBunCondition(conditions) and std.mem.eql(u8, subpath, "./package.json")) {
+        if (resolvedFile(allocator, package_path)) |manifest| return .{ .path = manifest };
+    }
+    return error.ExportedFileNotFound;
 }
 
 fn resolvePackage(allocator: std.mem.Allocator, specifier: []const u8, parent_dir: []const u8, mode: package_exports.Mode, conditions: []const []const u8) !?[]u8 {

@@ -1822,6 +1822,47 @@ pub const Scanner = struct {
             .kw_false,
             .kw_null,
             .kw_undefined,
+            // Contextual & non-strict keywords that are valid identifiers in
+            // expression position and cannot introduce a regex literal
+            // (e.g. `number/100`, `string/2`, `type/2`).
+            .kw_abstract,
+            .kw_any,
+            .kw_asserts,
+            .kw_async,
+            .kw_bigint,
+            .kw_boolean,
+            .kw_constructor,
+            .kw_declare,
+            .kw_from,
+            .kw_get,
+            .kw_global,
+            .kw_implements,
+            .kw_infer,
+            .kw_interface,
+            .kw_is,
+            .kw_keyof,
+            .kw_module,
+            .kw_namespace,
+            .kw_never,
+            .kw_number,
+            .kw_object,
+            .kw_out,
+            .kw_override,
+            .kw_package,
+            .kw_private,
+            .kw_protected,
+            .kw_public,
+            .kw_readonly,
+            .kw_require,
+            .kw_set,
+            .kw_static,
+            .kw_string,
+            .kw_symbol,
+            .kw_type,
+            .kw_unique,
+            .kw_unknown,
+            .kw_using,
+            .kw_accessor,
             // See the comment in the equality/comparison block above:
             // bare `<` / `>` get the divide treatment so TSX
             // close-tags and generic-arg lists scan correctly. The
@@ -3009,4 +3050,28 @@ test "Scanner: postfix non-null bang before slash scans as division while prefix
         }
         try t.expectEqual(@as(usize, 3), regex_count);
     }
+}
+
+test "Scanner: contextual and type keywords before slash scan as division" {
+    const cases = [_][]const u8{
+        "export function f(number) { return [number/100, 1/2]; }",
+        "export function f(string, boolean, type, any) { return string/2 + boolean/2 + type/2 + any/2; }",
+        "export function f(unknown, never, object, symbol, bigint) { return unknown/2 + never/2 + object/2 + symbol/2 + bigint/2; }",
+        "export function f(from, get, set, module, namespace, readonly) { return from/2 + get/2 + set/2 + module/2 + namespace/2 + readonly/2; }",
+    };
+    for (cases) |src| {
+        var s = Scanner.init(t.allocator, src);
+        defer s.deinit(t.allocator);
+        var toks = try s.tokenize(t.allocator);
+        defer toks.deinit(t.allocator);
+        for (toks.items) |tok| {
+            try t.expect(tok.kind != .regex_literal);
+        }
+    }
+    try t.expect(!Scanner.slashStartsRegex(.kw_number));
+    try t.expect(!Scanner.slashStartsRegex(.kw_string));
+    try t.expect(!Scanner.slashStartsRegex(.kw_type));
+    try t.expect(Scanner.slashStartsRegex(.kw_return));
+    try t.expect(Scanner.slashStartsRegex(.kw_of));
+    try t.expect(Scanner.slashStartsRegex(.kw_await));
 }
