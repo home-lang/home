@@ -4261,31 +4261,68 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   {
     const existingClusterDesc = Object.getOwnPropertyDescriptor(builtins, 'cluster');
     const existingCluster = existingClusterDesc && !existingClusterDesc.get ? existingClusterDesc.value : null;
-    defineLazyBuiltin(['cluster', 'node:cluster'], () => {
-      let baseCluster = existingCluster;
-      if (!baseCluster || typeof baseCluster.emit !== 'function') {
-        baseCluster = new EventEmitter();
-        baseCluster.isPrimary = true;
-        baseCluster.isMaster = true;
-        baseCluster.isWorker = false;
-        baseCluster.SCHED_NONE = 1;
-        baseCluster.SCHED_RR = 2;
-        baseCluster.schedulingPolicy = 2;
-        baseCluster.workers = {};
-        baseCluster.settings = {};
+    const isClusterWorkerEnv = Boolean(
+      globalThis.process && globalThis.process.env &&
+      (globalThis.process.env.HOME_CLUSTER_WORKER_ID !== undefined || globalThis.process.env.NODE_UNIQUE_ID !== undefined)
+    );
+    let baseCluster = existingCluster;
+    if (!baseCluster || typeof baseCluster.emit !== 'function') {
+      baseCluster = new EventEmitter();
+      baseCluster.isPrimary = !isClusterWorkerEnv;
+      baseCluster.isMaster = !isClusterWorkerEnv;
+      baseCluster.isWorker = isClusterWorkerEnv;
+      baseCluster.SCHED_NONE = 1;
+      baseCluster.SCHED_RR = 2;
+      baseCluster.schedulingPolicy = 2;
+      baseCluster.workers = {};
+      baseCluster.settings = {};
+    }
+    const lazyClusterProps = ['fork', 'setupPrimary', 'setupMaster', 'disconnect', 'Worker', 'worker', 'settings', 'workers', 'schedulingPolicy'];
+    const clusterPropOverrides = new Map();
+    let clusterLoaded = false;
+    const ensureClusterLoaded = () => {
+      if (!clusterLoaded) {
+        clusterLoaded = true;
+        for (let i = 0; i < lazyClusterProps.length; i++) {
+          const p = lazyClusterProps[i];
+          if (!clusterPropOverrides.has(p)) delete baseCluster[p];
+        }
+        Object.defineProperty(builtins, 'cluster', { value: baseCluster, writable: true, enumerable: true, configurable: true });
+        Object.defineProperty(builtins, 'node:cluster', { value: baseCluster, writable: true, enumerable: true, configurable: true });
+        if (typeof globalThis.__home_tool_eval_lazy === 'function') globalThis.__home_tool_eval_lazy('node_cluster');
+        const initFn = globalThis.__home_tool_init_cluster;
+        delete globalThis.__home_tool_init_cluster;
+        if (typeof initFn === 'function') initFn({ builtins, Buffer, EventEmitter, nodeErr });
+        for (const [k, v] of clusterPropOverrides) {
+          Object.defineProperty(baseCluster, k, { value: v, writable: true, enumerable: true, configurable: true });
+        }
+        clusterPropOverrides.clear();
       }
+      return baseCluster;
+    };
+    if (isClusterWorkerEnv) {
+      defineLazyBuiltin(['cluster', 'node:cluster'], ensureClusterLoaded);
+    } else {
       Object.defineProperty(builtins, 'cluster', { value: baseCluster, writable: true, enumerable: true, configurable: true });
       Object.defineProperty(builtins, 'node:cluster', { value: baseCluster, writable: true, enumerable: true, configurable: true });
-      if (typeof globalThis.__home_tool_eval_lazy === 'function') globalThis.__home_tool_eval_lazy('node_cluster');
-      const initFn = globalThis.__home_tool_init_cluster;
-      delete globalThis.__home_tool_init_cluster;
-      return typeof initFn === 'function' ? initFn({ builtins, Buffer, EventEmitter, nodeErr }) : baseCluster;
-    });
+      for (let i = 0; i < lazyClusterProps.length; i++) {
+        const p = lazyClusterProps[i];
+        Object.defineProperty(baseCluster, p, {
+          get() { ensureClusterLoaded(); return baseCluster[p]; },
+          set(v) {
+            clusterPropOverrides.set(p, v);
+            Object.defineProperty(baseCluster, p, { value: v, writable: true, enumerable: true, configurable: true });
+          },
+          enumerable: true,
+          configurable: true,
+        });
+      }
+    }
   }
   // ---- 18. Batch 17: Bun.CSRF, Bun.concatArrayBuffers, Bun.isMainThread, DOMException options, AbortSignal reason, ObjectURL, Web Globals ----
   if (globalThis.Bun) {
     const bunTarget = globalThis.Bun;
-    const isMain = builtins.worker_threads ? Boolean(builtins.worker_threads.isMainThread) : true;
+    const isMain = !(globalThis.process && globalThis.process.env && globalThis.process.env.HOME_WORKER_THREAD_ID);
     bunTarget.isMainThread = isMain;
     if (builtins.bun && typeof builtins.bun === 'object') builtins.bun.isMainThread = isMain;
 
@@ -11678,7 +11715,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (globalThis.process.revision === undefined && globalThis.Bun.revision !== undefined) {
       try { globalThis.process.revision = globalThis.Bun.revision; } catch {}
     }
-    if (typeof globalThis.Bun.jest !== 'function' && builtins['bun:test']) {
+    if (typeof globalThis.Bun.jest !== 'function' && Object.prototype.hasOwnProperty.call(builtins, 'bun:test')) {
       globalThis.Bun.jest = function jestFactory() {
         return builtins['bun:test'];
       };

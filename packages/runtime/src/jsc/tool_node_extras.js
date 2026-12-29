@@ -5587,21 +5587,47 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
 
   // ---- Lazy-loaded node:worker_threads & worker_threads (#1040) ----
   {
+    const isSubWorkerEnv = Boolean(globalThis.process && globalThis.process.env && globalThis.process.env.HOME_WORKER_THREAD_ID);
     let wtLoaded = false;
-    let wtMod = null;
+    const wtMod = {
+      isMainThread: !isSubWorkerEnv,
+      isInternalThread: false,
+      threadId: isSubWorkerEnv ? Number(globalThis.process.env.HOME_WORKER_THREAD_ID) : 0,
+      threadName: isSubWorkerEnv ? (globalThis.process.env.HOME_WORKER_NAME || '') : '',
+      parentPort: null,
+      workerData: null,
+      SHARE_ENV: Symbol.for('nodejs.worker_threads.SHARE_ENV'),
+      resourceLimits: {},
+    };
+    const lazyWtProps = [
+      'Worker', 'MessageChannel', 'MessagePort', 'BroadcastChannel',
+      'receiveMessageOnPort', 'markAsUntransferable', 'isMarkedAsUntransferable',
+      'markAsUncloneable', 'moveMessagePortToContext', 'postMessageToThread',
+      'getEnvironmentData', 'setEnvironmentData', 'locks',
+    ];
+    const wtPropOverrides = new Map();
     const ensureWorkerThreads = () => {
       if (!wtLoaded) {
         wtLoaded = true;
-        delete builtins.worker_threads;
-        delete builtins['node:worker_threads'];
+        for (let i = 0; i < lazyWtProps.length; i++) {
+          const p = lazyWtProps[i];
+          if (!wtPropOverrides.has(p)) delete wtMod[p];
+        }
         if (typeof globalThis.__home_tool_eval_lazy === 'function') {
           globalThis.__home_tool_eval_lazy('node_worker_threads');
         }
         const initFn = globalThis.__home_tool_init_worker_threads;
         delete globalThis.__home_tool_init_worker_threads;
-        wtMod = typeof initFn === 'function'
+        const fullWt = typeof initFn === 'function'
           ? initFn({ builtins, Buffer, eventsApi, argError, urlApi, childProcess, cryptoApi, formatReceivedType, ensureCryptoExt })
-          : { isMainThread: true, threadId: 0, workerData: null, resourceLimits: {}, parentPort: null };
+          : null;
+        if (fullWt && typeof fullWt === 'object') {
+          Object.defineProperties(wtMod, Object.getOwnPropertyDescriptors(fullWt));
+        }
+        for (const [k, v] of wtPropOverrides) {
+          Object.defineProperty(wtMod, k, { value: v, writable: true, enumerable: true, configurable: true });
+        }
+        wtPropOverrides.clear();
         builtins.worker_threads = wtMod;
         builtins['node:worker_threads'] = wtMod;
         const hooks = builtins[Symbol.for('home.lazyHooks')];
@@ -5615,18 +5641,18 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       }
       return wtMod;
     };
-    if (globalThis.process && globalThis.process.env && globalThis.process.env.HOME_WORKER_THREAD_ID) {
+    builtins.worker_threads = wtMod;
+    builtins['node:worker_threads'] = wtMod;
+    if (isSubWorkerEnv) {
       ensureWorkerThreads();
     } else {
-      const wtNames = ['worker_threads', 'node:worker_threads'];
-      for (let i = 0; i < wtNames.length; i++) {
-        const wn = wtNames[i];
-        Object.defineProperty(builtins, wn, {
-          get: ensureWorkerThreads,
+      for (let i = 0; i < lazyWtProps.length; i++) {
+        const p = lazyWtProps[i];
+        Object.defineProperty(wtMod, p, {
+          get() { ensureWorkerThreads(); return wtMod[p]; },
           set(v) {
-            wtLoaded = true;
-            wtMod = v;
-            Object.defineProperty(builtins, wn, { value: v, writable: true, enumerable: true, configurable: true });
+            wtPropOverrides.set(p, v);
+            Object.defineProperty(wtMod, p, { value: v, writable: true, enumerable: true, configurable: true });
           },
           enumerable: true,
           configurable: true,
