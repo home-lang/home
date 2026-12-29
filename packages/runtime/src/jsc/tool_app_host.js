@@ -4934,7 +4934,7 @@
   if (typeof globalThis.Home === 'object' && globalThis.Home) {
     globalThis.Home.serve = serve;
   }
-  if (typeof bunApi.sleep !== 'function') {
+  if (!Object.getOwnPropertyDescriptor(bunApi, 'sleep')) {
     bunApi.sleep = function sleep(ms) { return new Promise(r => setTimeout(r, Math.max(0, Number(ms) || 0))); };
   }
   if (typeof gcRequestNative === 'function') {
@@ -5423,7 +5423,7 @@
     }
 
     // Native Bun.which (PATH executable resolution)
-    if (typeof bunApi.which !== 'function' || fullAppMode) {
+    if (!Object.getOwnPropertyDescriptor(bunApi, 'which') || fullAppMode) {
       bunApi.which = function bunWhich(command, opts) {
         const cmd = String(command || '');
         if (!cmd) return null;
@@ -5912,7 +5912,7 @@
     if (typeof globalThis.Home === 'object' && globalThis.Home && typeof globalThis.Home.createRequire !== 'function') {
       globalThis.Home.createRequire = () => homeRequire;
     }
-    if (typeof bunApi.password !== 'object' && cryptoMod && typeof cryptoMod.pbkdf2Sync === 'function') {
+    if (!Object.getOwnPropertyDescriptor(bunApi, 'password') && cryptoMod && typeof cryptoMod.pbkdf2Sync === 'function') {
       const hashSync = (pw) => {
         const salt = cryptoMod.randomBytes(16).toString('base64');
         const dk = cryptoMod.pbkdf2Sync(String(pw), salt, 100000, 32, 'sha256').toString('base64');

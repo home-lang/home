@@ -993,6 +993,8 @@ pub fn build(b: *std.Build) void {
             "packages/runtime/src/jsc/tool_node_ws.js",
             "packages/runtime/src/jsc/tool_node_urlpattern.js",
             "packages/runtime/src/jsc/tool_node_worker_threads.js",
+            "packages/runtime/src/jsc/tool_node_sqlite.js",
+            "packages/runtime/src/jsc/tool_node_testing_internals.js",
             "packages/runtime/src/jsc/tool_node_compat_ext.js",
             "packages/runtime/src/jsc/tool_builtins.js",
             "packages/runtime/src/jsc/tool_app_host.js",

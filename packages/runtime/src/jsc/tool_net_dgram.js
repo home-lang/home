@@ -3027,8 +3027,8 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
   builtins.dgram = dgramApi;
   builtins['node:dgram'] = dgramApi;
 
-  // Lightweight node:cluster primary-process surface
-  if (!builtins.cluster) {
+  // Lightweight node:cluster primary-process surface (only if not already registered)
+  if (!Object.getOwnPropertyDescriptor(builtins, 'cluster')) {
     const clusterMod = new EventEmitter();
     clusterMod.isPrimary = true;
     clusterMod.isMaster = true;

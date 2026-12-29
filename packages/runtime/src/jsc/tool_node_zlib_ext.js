@@ -1,7 +1,7 @@
 // Lazy-loaded node:zlib streaming classes, unzip, crc32, Brotli & Zstd.
 globalThis.__home_tool_init_zlib_ext = function(deps) {
   'use strict';
-  const { builtins, Buffer, Transform, nodeErr, nativeBrotli } = deps;
+  const { builtins, Buffer, Transform, nodeErr, nativeBrotli: nativeBrotliDep } = deps;
   // ---- 4. node:zlib streaming classes + unzip + crc32 + option validation ----
   if (builtins.zlib) {
     const zlib = builtins.zlib;
@@ -1647,7 +1647,7 @@ globalThis.__home_tool_init_zlib_ext = function(deps) {
 
     const origBrotliCompressSync = typeof zlib.brotliCompressSync === 'function' ? zlib.brotliCompressSync.bind(zlib) : null;
     const origBrotliDecompressSync = typeof zlib.brotliDecompressSync === 'function' ? zlib.brotliDecompressSync.bind(zlib) : null;
-    const nativeBrotli = (nativeBrotli || builtins.__nativeBrotli) || null;
+    const nativeBrotli = (nativeBrotliDep || builtins.__nativeBrotli) || null;
     const packBrotliParams = (params) => {
       if (!params || typeof params !== 'object') return null;
       const pairs = [];

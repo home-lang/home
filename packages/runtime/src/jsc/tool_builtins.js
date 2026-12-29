@@ -2060,11 +2060,29 @@
   assert.strict = strict;
   builtins['assert/strict'] = strict;
   builtins['node:assert/strict'] = strict;
-  const sqliteFactory = globalThis.__home_tool_sqlite_factory;
   const sqliteNative = globalThis.__home_tool_sqlite;
-  delete globalThis.__home_tool_sqlite_factory;
   delete globalThis.__home_tool_sqlite;
-  builtins['bun:sqlite'] = sqliteFactory(sqliteNative, bufferApi.Buffer);
+  let sqliteLoaded = false;
+  let sqliteModVal = null;
+  const ensureBunSqlite = () => {
+    if (!sqliteLoaded) {
+      sqliteLoaded = true;
+      if (typeof globalThis.__home_tool_sqlite_factory !== 'function' && typeof globalThis.__home_tool_eval_lazy === 'function') {
+        globalThis.__home_tool_eval_lazy('bun_sqlite');
+      }
+      const sqliteFactory = globalThis.__home_tool_sqlite_factory;
+      delete globalThis.__home_tool_sqlite_factory;
+      sqliteModVal = typeof sqliteFactory === 'function' ? sqliteFactory(sqliteNative, bufferApi.Buffer) : {};
+      Object.defineProperty(builtins, 'bun:sqlite', { value: sqliteModVal, writable: true, enumerable: true, configurable: true });
+    }
+    return sqliteModVal;
+  };
+  Object.defineProperty(builtins, 'bun:sqlite', {
+    get: ensureBunSqlite,
+    set(v) { sqliteLoaded = true; sqliteModVal = v; Object.defineProperty(builtins, 'bun:sqlite', { value: v, writable: true, enumerable: true, configurable: true }); },
+    enumerable: true,
+    configurable: true,
+  });
   const functionMocksFactory = globalThis.__home_tool_function_mocks_factory;
   delete globalThis.__home_tool_function_mocks_factory;
   builtins['bun:test'] = typeof functionMocksFactory === 'function' ? functionMocksFactory() : {};
@@ -2131,8 +2149,20 @@
   const nativeGlob = globalThis.__home_tool_glob;
   delete globalThis.__home_tool_glob_factory;
   delete globalThis.__home_tool_glob;
-  const markdownApi = globalThis.__home_tool_markdown_api;
-  delete globalThis.__home_tool_markdown_api;
+  let markdownLoaded = false;
+  let markdownModVal = null;
+  const ensureBunMarkdown = () => {
+    if (!markdownLoaded) {
+      markdownLoaded = true;
+      if (!globalThis.__home_tool_markdown_api && typeof globalThis.__home_tool_eval_lazy === 'function') {
+        globalThis.__home_tool_eval_lazy('bun_markdown');
+      }
+      markdownModVal = globalThis.__home_tool_markdown_api || {};
+      delete globalThis.__home_tool_markdown_api;
+      Object.defineProperty(bunApi, 'markdown', { value: markdownModVal, writable: true, enumerable: true, configurable: true });
+    }
+    return markdownModVal;
+  };
   const spawnFactory = globalThis.__home_tool_spawn_factory;
   const nativeChild = globalThis.__home_tool_child;
   delete globalThis.__home_tool_spawn_factory;
@@ -2159,7 +2189,13 @@
     if (!Number.isSafeInteger(result.bytesWritten) || result.bytesWritten < 0) throw new Error('Native write returned no byte count');
     return result.bytesWritten;
   }
-  const bunApi = { write, spawn: spawnFactory(nativeChild, timers), markdown: markdownApi, Glob: globFactory(nativeGlob), YAML: { parse: Home.parseYAML }, file: fileFactory(fsOperation, bufferApi.Buffer) };
+  const bunApi = { write, spawn: spawnFactory(nativeChild, timers), Glob: globFactory(nativeGlob), YAML: { parse: Home.parseYAML }, file: fileFactory(fsOperation, bufferApi.Buffer) };
+  Object.defineProperty(bunApi, 'markdown', {
+    get: ensureBunMarkdown,
+    set(v) { markdownLoaded = true; markdownModVal = v; Object.defineProperty(bunApi, 'markdown', { value: v, writable: true, enumerable: true, configurable: true }); },
+    enumerable: true,
+    configurable: true,
+  });
   if (typeof globalThis.Event === 'function') {
     const NativeEvent = globalThis.Event;
     const Event = function Event(type, eventInitDict) {
@@ -2396,26 +2432,163 @@
     nativeEcdsa: nativeCryptoEcdsa,
     nativeScrypt: nativeCryptoScrypt,
   });
-  const bunExtrasFactory = globalThis.__home_tool_bun_extras_factory;
-  delete globalThis.__home_tool_bun_extras_factory;
-  bunExtrasFactory({
-    bunApi,
-    Buffer: bufferApi.Buffer,
-    inspectMod,
-    cryptoApi,
-    zlibApi,
-    urlApi,
-    posixPath,
-    childProcess,
-    timers,
-    isDeepStrictEqual: nodeExtras.isDeepStrictEqual,
-    isDeepEqual: nodeExtras.isDeepEqual,
-    inspectValue: nodeExtras.inspectValue,
-    fs,
-    sqliteApi: builtins['bun:sqlite'],
-    nativePasswordHash: nativeCryptoPasswordHash,
-    nativePasswordVerify: nativeCryptoPasswordVerify,
+  // Eagerly attach lightweight Bun.* metadata/helpers; lazy-load the 192 KB tool_bun_extras.js on first use.
+  bunApi.version = '1.4.4';
+  bunApi.revision = 'home-zig-js';
+  if (process.argv && process.argv.length > 1) bunApi.main = process.argv[1];
+  bunApi.pathToFileURL = urlApi.pathToFileURL;
+  bunApi.fileURLToPath = urlApi.fileURLToPath;
+  bunApi.inspect = inspectMod ? inspectMod.bunInspect : function inspect(val, opts) { return nodeExtras.inspectValue(val, opts, 0, null); };
+  bunApi.inspect.custom = Symbol.for('nodejs.util.inspect.custom');
+
+  let bunExtrasLoaded = false;
+  let rawBunExtrasSpawn = null;
+  let rawBunExtrasSpawnSync = null;
+  const bunExtrasProps = [
+    'deepEquals', 'escapeHTML', 'stringWidth', 'hash', 'JSONC',
+    'gzipSync', 'gunzipSync', 'deflateSync', 'inflateSync',
+    'zstdCompressSync', 'zstdDecompressSync', 'zstdCompress', 'zstdDecompress',
+    'Archive', 'sleep', 'sleepSync', 'nanoseconds', 'which', 'semver',
+    'JSONL', 'JSON5', 'TOML', 'allocUnsafe', 'concatArrayBuffers',
+    'readableStreamToArray', 'readableStreamToBytes', 'readableStreamToArrayBuffer',
+    'readableStreamToText', 'readableStreamToJSON', 'stripANSI', 'randomUUIDv7',
+    'Cookie', 'CookieMap', 'ArrayBufferSink', 'peek', '$', 'Terminal',
+    'HTMLRewriter', 'SQL', 'S3Client', 'S3Error', 'Image', 'password',
+    'resolveSync', 'resolve', 'enableANSIColors', 'fetch', 'sha', 'deepMatch',
+    'randomUUIDv5', 'readableStreamToBlob', 'readableStreamToFormData',
+    'color', 'sliceAnsi', 'wrapAnsi', 'shrink', 'generateHeapSnapshot',
+    'FileSystemRouter', 'XML', 'mmap', 'openInEditor', 'plugin',
+    'FetchSession', 'ModuleGraph',
+  ];
+  const bunExtrasGlobals = [
+    'HTMLRewriter', 'BuildMessage', 'ResolveMessage', 'BuildError', 'ResolveError',
+    'alert', 'confirm', 'prompt', 'postMessage',
+  ];
+  const bunExtrasPreserve = [
+    'spawn', 'spawnSync', 'file', 'write', 'fileURLToPath', 'CryptoHasher',
+    'listen', 'connect', 'udpSocket', 'serve', 'dns', 'jest', 'gc', 'unsafe',
+    'Transpiler', 'indexOfLine', 'cron', 'CSRF', 'inspect', 'markdown',
+    'which', 'concatArrayBuffers',
+  ];
+  function ensureBunExtras() {
+    if (bunExtrasLoaded) return;
+    bunExtrasLoaded = true;
+    const saved = Object.create(null);
+    const savedPresent = Object.create(null);
+    for (let i = 0; i < bunExtrasPreserve.length; i++) {
+      const k = bunExtrasPreserve[i];
+      const d = Object.getOwnPropertyDescriptor(bunApi, k);
+      if (d) { saved[k] = d; savedPresent[k] = true; }
+    }
+    for (let i = 0; i < bunExtrasProps.length; i++) {
+      const k = bunExtrasProps[i];
+      const d = Object.getOwnPropertyDescriptor(bunApi, k);
+      if (d && d.get) delete bunApi[k];
+    }
+    for (let i = 0; i < bunExtrasGlobals.length; i++) {
+      const k = bunExtrasGlobals[i];
+      const d = Object.getOwnPropertyDescriptor(globalThis, k);
+      if (d && d.get) delete globalThis[k];
+    }
+    const yamlStrDesc = bunApi.YAML && Object.getOwnPropertyDescriptor(bunApi.YAML, 'stringify');
+    if (yamlStrDesc && yamlStrDesc.get) delete bunApi.YAML.stringify;
+    const inspTblDesc = bunApi.inspect && Object.getOwnPropertyDescriptor(bunApi.inspect, 'table');
+    if (inspTblDesc && inspTblDesc.get) delete bunApi.inspect.table;
+
+    if (typeof globalThis.__home_tool_bun_extras_factory !== 'function' && typeof globalThis.__home_tool_eval_lazy === 'function') {
+      globalThis.__home_tool_eval_lazy('bun_extras');
+    }
+    const bunExtrasFactory = globalThis.__home_tool_bun_extras_factory;
+    delete globalThis.__home_tool_bun_extras_factory;
+    if (typeof bunExtrasFactory === 'function') {
+      bunExtrasFactory({
+        bunApi,
+        Buffer: bufferApi.Buffer,
+        inspectMod,
+        cryptoApi,
+        zlibApi,
+        urlApi,
+        posixPath,
+        childProcess,
+        timers,
+        isDeepStrictEqual: nodeExtras.isDeepStrictEqual,
+        isDeepEqual: nodeExtras.isDeepEqual,
+        inspectValue: nodeExtras.inspectValue,
+        fs,
+        sqliteApi: builtins['bun:sqlite'],
+        nativePasswordHash: nativeCryptoPasswordHash,
+        nativePasswordVerify: nativeCryptoPasswordVerify,
+      });
+    }
+    rawBunExtrasSpawn = bunApi.spawn;
+    rawBunExtrasSpawnSync = bunApi.spawnSync;
+    const newInspectTable = bunApi.inspect && bunApi.inspect.table;
+    for (let i = 0; i < bunExtrasPreserve.length; i++) {
+      const k = bunExtrasPreserve[i];
+      if (savedPresent[k]) {
+        Object.defineProperty(bunApi, k, saved[k]);
+      }
+    }
+    if (newInspectTable && bunApi.inspect && !bunApi.inspect.table) {
+      bunApi.inspect.table = newInspectTable;
+    }
+    if (typeof bunApi.$ === 'function' && typeof bunApi.$.Shell !== 'function') {
+      bunApi.$.Shell = class Shell {
+        constructor() {
+          const fn = (...args) => bunApi.$(...args);
+          fn.cwd = () => fn;
+          fn.env = () => fn;
+          fn.nothrow = () => fn;
+          fn.throws = () => fn;
+          fn.quiet = () => fn;
+          return fn;
+        }
+      };
+    }
+  }
+  for (let i = 0; i < bunExtrasProps.length; i++) {
+    const k = bunExtrasProps[i];
+    if (Object.getOwnPropertyDescriptor(bunApi, k) === undefined) {
+      Object.defineProperty(bunApi, k, {
+        get() { ensureBunExtras(); return bunApi[k]; },
+        set(v) { Object.defineProperty(bunApi, k, { value: v, writable: true, enumerable: true, configurable: true }); },
+        enumerable: true,
+        configurable: true,
+      });
+    }
+  }
+  for (let i = 0; i < bunExtrasGlobals.length; i++) {
+    const k = bunExtrasGlobals[i];
+    if (Object.getOwnPropertyDescriptor(globalThis, k) === undefined) {
+      Object.defineProperty(globalThis, k, {
+        get() { ensureBunExtras(); return globalThis[k]; },
+        set(v) { Object.defineProperty(globalThis, k, { value: v, writable: true, enumerable: false, configurable: true }); },
+        enumerable: false,
+        configurable: true,
+      });
+    }
+  }
+  Object.defineProperty(bunApi.YAML, 'stringify', {
+    get() { ensureBunExtras(); return bunApi.YAML.stringify; },
+    set(v) { Object.defineProperty(bunApi.YAML, 'stringify', { value: v, writable: true, enumerable: true, configurable: true }); },
+    enumerable: true,
+    configurable: true,
   });
+  Object.defineProperty(bunApi.inspect, 'table', {
+    get() { ensureBunExtras(); return bunApi.inspect.table; },
+    set(v) { Object.defineProperty(bunApi.inspect, 'table', { value: v, writable: true, enumerable: true, configurable: true }); },
+    enumerable: true,
+    configurable: true,
+  });
+  globalThis.__home_tool_spawn_with_terminal = function spawnWithTerminalLazy() {
+    ensureBunExtras();
+    const fn = globalThis.__home_tool_spawn_with_terminal;
+    return typeof fn === 'function' && fn !== spawnWithTerminalLazy ? fn.apply(this, arguments) : undefined;
+  };
+  bunApi.spawnSync = function spawnSyncLazy() {
+    ensureBunExtras();
+    return typeof rawBunExtrasSpawnSync === 'function' ? rawBunExtrasSpawnSync.apply(this, arguments) : undefined;
+  };
   if (typeof globalThis.ReadableStream === 'function' && globalThis.ReadableStream.prototype) {
     const rsProto = globalThis.ReadableStream.prototype;
     if (typeof rsProto.values !== 'function') {
@@ -2531,7 +2704,10 @@
       },
     };
     // Test-mode Bun.spawn & Bun.spawnSync supporting `{ cmd, stdout: 'pipe', stderr: 'pipe' }`
-    const origBunSpawn = bunApi.spawn;
+    const origBunSpawn = function origBunSpawnLazy() {
+      ensureBunExtras();
+      return typeof rawBunExtrasSpawn === 'function' ? rawBunExtrasSpawn.apply(this, arguments) : undefined;
+    };
     const origBunSpawnSync = bunApi.spawnSync;
     function bytesToReadableStream(buf) {
       const bytes = buf && buf.byteLength ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength) : new Uint8Array(0);
@@ -2835,391 +3011,28 @@
       const domainApi = { Domain, create: () => new Domain(), active: null };
       builtins.domain = builtins['node:domain'] = domainApi;
     }
-    // node:sqlite (Node 22+ DatabaseSync & StatementSync backed by native bun:sqlite)
-    if (!builtins['node:sqlite'] && builtins['bun:sqlite'] && builtins['bun:sqlite'].Database) {
-      const BunDb = builtins['bun:sqlite'].Database;
-      const kSqliteDb = Symbol('kSqliteDb');
-      const kSqliteStmt = Symbol('kSqliteStmt');
-      const kSqliteOpts = Symbol('kSqliteOpts');
-      const kSqliteSql = Symbol('kSqliteSql');
-      const kSqliteOpen = Symbol('kSqliteOpen');
-      const kSqliteLoc = Symbol('kSqliteLoc');
-      const kSqliteSecret = Symbol('kSqliteSecret');
-
-      function sqliteTypeErr(code, message) {
-        const err = new TypeError(message);
-        err.code = code;
-        return err;
-      }
-
-      function normalizeSqliteLocation(location) {
-        if (typeof location === 'string') return location;
-        if (Buffer.isBuffer(location) || location instanceof Uint8Array) return Buffer.from(location).toString('utf8');
-        if (location && typeof location === 'object' && location.protocol === 'file:' && builtins.url && typeof builtins.url.fileURLToPath === 'function') {
-          return builtins.url.fileURLToPath(location);
+    // Lazy-loaded node:sqlite (Node 22+ DatabaseSync & StatementSync backed by native bun:sqlite)
+    if (Object.getOwnPropertyDescriptor(builtins, 'node:sqlite') === undefined) {
+      let nodeSqliteLoaded = false;
+      let nodeSqliteMod = null;
+      const ensureNodeSqlite = () => {
+        if (!nodeSqliteLoaded) {
+          nodeSqliteLoaded = true;
+          delete builtins['node:sqlite'];
+          if (typeof globalThis.__home_tool_eval_lazy === 'function') globalThis.__home_tool_eval_lazy('node_sqlite');
+          const initFn = globalThis.__home_tool_init_node_sqlite;
+          delete globalThis.__home_tool_init_node_sqlite;
+          nodeSqliteMod = typeof initFn === 'function' ? initFn({ builtins, Buffer: bufferApi.Buffer }) : undefined;
+          if (nodeSqliteMod) builtins['node:sqlite'] = nodeSqliteMod;
         }
-        throw sqliteTypeErr('ERR_INVALID_ARG_TYPE', 'The "location" argument must be of type string or an instance of Buffer or URL.');
-      }
-
-      function toNullProtoRow(row) {
-        if (row === null || row === undefined) return undefined;
-        const out = Object.create(null);
-        const keys = Object.keys(row);
-        for (let i = 0; i < keys.length; i++) out[keys[i]] = row[keys[i]];
-        return out;
-      }
-
-      function prepareSqliteArgs(params, allowBare, allowUnknown) {
-        if (!params.length) return params;
-        const first = params[0];
-        if (first !== null && typeof first === 'object' && !Array.isArray(first) && !ArrayBuffer.isView(first) && !(first instanceof ArrayBuffer)) {
-          if (params.length === 1) {
-            if (!allowBare) return [first];
-            return [first];
-          }
-          // Node allows (namedParams, ...positionalParams)
-          return params;
-        }
-        return params;
-      }
-
-      class StatementSync {
-        constructor(secret, db, rawStmt, sql, opts) {
-          if (secret !== kSqliteSecret) {
-            throw sqliteTypeErr('ERR_ILLEGAL_CONSTRUCTOR', 'Illegal constructor');
-          }
-          this[kSqliteDb] = db;
-          this[kSqliteStmt] = rawStmt;
-          this[kSqliteSql] = sql;
-          this[kSqliteOpts] = {
-            readBigInts: Boolean(opts.readBigInts),
-            returnArrays: Boolean(opts.returnArrays),
-            allowBareNamedParameters: opts.allowBareNamedParameters !== false,
-            allowUnknownNamedParameters: Boolean(opts.allowUnknownNamedParameters),
-          };
-          if (this[kSqliteOpts].readBigInts && typeof rawStmt.safeIntegers === 'function') {
-            rawStmt.safeIntegers(true);
-          }
-        }
-        get sourceSQL() { return this[kSqliteSql]; }
-        get expandedSQL() {
-          try { return String(this[kSqliteStmt].toString()); }
-          catch { return this[kSqliteSql]; }
-        }
-        run(...params) {
-          if (!this[kSqliteDb] || !this[kSqliteDb].isOpen) throw new Error('database is not open');
-          const args = prepareSqliteArgs(params, this[kSqliteOpts].allowBareNamedParameters, this[kSqliteOpts].allowUnknownNamedParameters);
-          const res = this[kSqliteStmt].run(...args);
-          const big = this[kSqliteOpts].readBigInts;
-          return {
-            changes: big ? BigInt(res.changes) : Number(res.changes),
-            lastInsertRowid: big ? BigInt(res.lastInsertRowid) : Number(res.lastInsertRowid),
-          };
-        }
-        get(...params) {
-          if (!this[kSqliteDb] || !this[kSqliteDb].isOpen) throw new Error('database is not open');
-          const args = prepareSqliteArgs(params, this[kSqliteOpts].allowBareNamedParameters, this[kSqliteOpts].allowUnknownNamedParameters);
-          if (this[kSqliteOpts].returnArrays) {
-            const rows = this[kSqliteStmt].values(...args);
-            return rows.length > 0 ? rows[0] : undefined;
-          }
-          const row = this[kSqliteStmt].get(...args);
-          return row === null || row === undefined ? undefined : toNullProtoRow(row);
-        }
-        all(...params) {
-          if (!this[kSqliteDb] || !this[kSqliteDb].isOpen) throw new Error('database is not open');
-          const args = prepareSqliteArgs(params, this[kSqliteOpts].allowBareNamedParameters, this[kSqliteOpts].allowUnknownNamedParameters);
-          if (this[kSqliteOpts].returnArrays) {
-            return this[kSqliteStmt].values(...args);
-          }
-          const rows = this[kSqliteStmt].all(...args);
-          return rows.map(toNullProtoRow);
-        }
-        *iterate(...params) {
-          if (!this[kSqliteDb] || !this[kSqliteDb].isOpen) throw new Error('database is not open');
-          const args = prepareSqliteArgs(params, this[kSqliteOpts].allowBareNamedParameters, this[kSqliteOpts].allowUnknownNamedParameters);
-          if (this[kSqliteOpts].returnArrays) {
-            const rows = this[kSqliteStmt].values(...args);
-            for (let i = 0; i < rows.length; i++) yield rows[i];
-            return;
-          }
-          for (const row of this[kSqliteStmt].iterate(...args)) {
-            yield toNullProtoRow(row);
-          }
-        }
-        columns() {
-          const names = this[kSqliteStmt].columnNames || [];
-          return names.map((name) => ({ name, column: name, database: null, table: null, type: null }));
-        }
-        setReadBigInts(enabled) {
-          if (typeof enabled !== 'boolean') throw sqliteTypeErr('ERR_INVALID_ARG_TYPE', 'The "enabled" argument must be of type boolean.');
-          this[kSqliteOpts].readBigInts = enabled;
-          if (typeof this[kSqliteStmt].safeIntegers === 'function') this[kSqliteStmt].safeIntegers(enabled);
-        }
-        setReturnArrays(enabled) {
-          if (typeof enabled !== 'boolean') throw sqliteTypeErr('ERR_INVALID_ARG_TYPE', 'The "enabled" argument must be of type boolean.');
-          this[kSqliteOpts].returnArrays = enabled;
-        }
-        setAllowBareNamedParameters(enabled) {
-          if (typeof enabled !== 'boolean') throw sqliteTypeErr('ERR_INVALID_ARG_TYPE', 'The "enabled" argument must be of type boolean.');
-          this[kSqliteOpts].allowBareNamedParameters = enabled;
-        }
-        setAllowUnknownNamedParameters(enabled) {
-          if (typeof enabled !== 'boolean') throw sqliteTypeErr('ERR_INVALID_ARG_TYPE', 'The "enabled" argument must be of type boolean.');
-          this[kSqliteOpts].allowUnknownNamedParameters = enabled;
-        }
-      }
-
-      class DatabaseSync {
-        constructor(location, options = {}) {
-          const loc = normalizeSqliteLocation(location);
-          if (options !== undefined && (typeof options !== 'object' || options === null)) {
-            throw sqliteTypeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.');
-          }
-          const opts = options || {};
-          for (const boolKey of [
-            'open', 'readOnly', 'enableForeignKeyConstraints', 'readBigInts',
-            'returnArrays', 'allowBareNamedParameters', 'allowUnknownNamedParameters',
-            'enableDoubleQuotedStringLiterals', 'defensive', 'allowExtension',
-          ]) {
-            if (opts[boolKey] !== undefined && typeof opts[boolKey] !== 'boolean') {
-              throw sqliteTypeErr('ERR_INVALID_ARG_TYPE', `The "options.${boolKey}" property must be of type boolean.`);
-            }
-          }
-          if (opts.timeout !== undefined) {
-            if (typeof opts.timeout !== 'number') {
-              throw sqliteTypeErr('ERR_INVALID_ARG_TYPE', 'The "options.timeout" property must be of type number.');
-            }
-            if (!Number.isInteger(opts.timeout) || opts.timeout < 0) {
-              throw Object.assign(new RangeError('The value of "options.timeout" is out of range.'), { code: 'ERR_OUT_OF_RANGE' });
-            }
-          }
-          this[kSqliteLoc] = loc;
-          this[kSqliteOpts] = {
-            open: opts.open !== false,
-            readOnly: Boolean(opts.readOnly),
-            enableForeignKeyConstraints: opts.enableForeignKeyConstraints !== false,
-            readBigInts: Boolean(opts.readBigInts),
-            returnArrays: Boolean(opts.returnArrays),
-            allowBareNamedParameters: opts.allowBareNamedParameters !== false,
-            allowUnknownNamedParameters: Boolean(opts.allowUnknownNamedParameters),
-            allowExtension: Boolean(opts.allowExtension),
-            timeout: typeof opts.timeout === 'number' ? opts.timeout : 0,
-          };
-          this[kSqliteDb] = null;
-          this[kSqliteOpen] = false;
-          if (this[kSqliteOpts].open) this.open();
-        }
-        get isOpen() { return this[kSqliteOpen]; }
-        get isTransaction() {
-          return this[kSqliteOpen] && this[kSqliteDb] ? Boolean(this[kSqliteDb].inTransaction) : false;
-        }
-        location(dbName = 'main') {
-          if (!this[kSqliteOpen]) throw new Error('database is not open');
-          if (typeof dbName !== 'string') throw sqliteTypeErr('ERR_INVALID_ARG_TYPE', 'The "dbName" argument must be of type string.');
-          if (dbName !== 'main') return null;
-          const loc = this[kSqliteLoc];
-          return (!loc || loc === ':memory:') ? null : loc;
-        }
-        open() {
-          if (this[kSqliteOpen]) throw new Error('database is already open');
-          const o = this[kSqliteOpts];
-          const bunOpts = {
-            readonly: o.readOnly,
-            safeIntegers: o.readBigInts,
-            strict: !o.allowBareNamedParameters,
-          };
-          if (!o.readOnly) { bunOpts.readwrite = true; bunOpts.create = true; }
-          this[kSqliteDb] = new BunDb(this[kSqliteLoc], bunOpts);
-          this[kSqliteOpen] = true;
-          if (!o.readOnly) {
-            try { this[kSqliteDb].exec(o.enableForeignKeyConstraints ? 'PRAGMA foreign_keys = ON' : 'PRAGMA foreign_keys = OFF'); } catch {}
-          }
-          if (o.timeout > 0) {
-            try { this[kSqliteDb].exec(`PRAGMA busy_timeout = ${Math.trunc(o.timeout)}`); } catch {}
-          }
-        }
-        close() {
-          if (!this[kSqliteOpen]) throw new Error('database is not open');
-          this[kSqliteDb].close(true);
-          this[kSqliteOpen] = false;
-          this[kSqliteDb] = null;
-        }
-        exec(sql) {
-          if (!this[kSqliteOpen]) throw new Error('database is not open');
-          if (typeof sql !== 'string') throw sqliteTypeErr('ERR_INVALID_ARG_TYPE', 'The "sql" argument must be of type string.');
-          this[kSqliteDb].exec(sql);
-        }
-        prepare(sql) {
-          if (!this[kSqliteOpen]) throw new Error('database is not open');
-          if (typeof sql !== 'string') throw sqliteTypeErr('ERR_INVALID_ARG_TYPE', 'The "sql" argument must be of type string.');
-          const rawStmt = this[kSqliteDb].prepare(sql);
-          return new StatementSync(kSqliteSecret, this, rawStmt, sql, this[kSqliteOpts]);
-        }
-        enableLoadExtension(allow) {
-          if (!this[kSqliteOpen]) throw new Error('database is not open');
-          if (typeof allow !== 'boolean') {
-            throw sqliteTypeErr('ERR_INVALID_ARG_TYPE', 'The "allow" argument must be of type boolean.');
-          }
-          if (allow && !this[kSqliteOpts].allowExtension) {
-            throw Object.assign(new Error('Cannot enable extension loading because allowExtension option was not set'), { code: 'ERR_INVALID_STATE' });
-          }
-          this[kSqliteOpts].allowExtension = allow;
-        }
-        loadExtension(pathArg, entryPoint) {
-          if (!this[kSqliteOpen]) throw new Error('database is not open');
-          if (typeof pathArg !== 'string') {
-            throw sqliteTypeErr('ERR_INVALID_ARG_TYPE', 'The "path" argument must be of type string.');
-          }
-          if (entryPoint !== undefined && typeof entryPoint !== 'string') {
-            throw sqliteTypeErr('ERR_INVALID_ARG_TYPE', 'The "entryPoint" argument must be of type string.');
-          }
-          if (!this[kSqliteOpts].allowExtension) {
-            throw Object.assign(new Error('Extension loading is not allowed'), { code: 'ERR_INVALID_STATE' });
-          }
-          if (typeof this[kSqliteDb].loadExtension === 'function') {
-            this[kSqliteDb].loadExtension(pathArg, entryPoint);
-          } else {
-            throw new Error('SQLite loadExtension is not supported in this build');
-          }
-        }
-        setAuthorizer(cb) {
-          if (!this[kSqliteOpen]) throw new Error('database is not open');
-          if (cb !== null && typeof cb !== 'function') {
-            throw sqliteTypeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function or null.');
-          }
-          this._authorizer = cb;
-        }
-        function(name, optionsOrFn, maybeFn) {
-          if (!this[kSqliteOpen]) throw new Error('database is not open');
-          if (typeof name !== 'string') throw sqliteTypeErr('ERR_INVALID_ARG_TYPE', 'The "name" argument must be of type string.');
-          const fn = typeof optionsOrFn === 'function' ? optionsOrFn : maybeFn;
-          const opts = typeof optionsOrFn === 'function' ? {} : optionsOrFn;
-          if (opts !== undefined && (typeof opts !== 'object' || opts === null)) {
-            throw sqliteTypeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.');
-          }
-          if (typeof fn !== 'function') throw sqliteTypeErr('ERR_INVALID_ARG_TYPE', 'The "function" argument must be of type function.');
-          if (typeof this[kSqliteDb].function === 'function') {
-            this[kSqliteDb].function(name, opts, fn);
-          } else {
-            throw new Error('SQLite custom functions are not supported by the underlying driver');
-          }
-        }
-        aggregate(name, options) {
-          if (!this[kSqliteOpen]) throw new Error('database is not open');
-          if (typeof name !== 'string') throw sqliteTypeErr('ERR_INVALID_ARG_TYPE', 'The "name" argument must be of type string.');
-          if (typeof options !== 'object' || options === null) {
-            throw sqliteTypeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.');
-          }
-          if (typeof options.step !== 'function') {
-            throw sqliteTypeErr('ERR_INVALID_ARG_TYPE', 'The "options.step" property must be of type function.');
-          }
-          if (options.result !== undefined && typeof options.result !== 'function') {
-            throw sqliteTypeErr('ERR_INVALID_ARG_TYPE', 'The "options.result" property must be of type function.');
-          }
-          if (typeof this[kSqliteDb].aggregate === 'function') {
-            this[kSqliteDb].aggregate(name, options);
-          } else {
-            throw new Error('SQLite custom aggregates are not supported by the underlying driver');
-          }
-        }
-        createTagStore(maxSize = 1000) {
-          if (!Number.isInteger(maxSize) || maxSize < 0) {
-            throw Object.assign(new RangeError('The value of "maxSize" is out of range.'), { code: 'ERR_OUT_OF_RANGE' });
-          }
-          const db = this;
-          const cache = new Map();
-          const getStmt = (strings) => {
-            const sql = strings.join('?');
-            let stmt = cache.get(sql);
-            if (!stmt) {
-              stmt = db.prepare(sql);
-              if (maxSize > 0) {
-                if (cache.size >= maxSize) cache.delete(cache.keys().next().value);
-                cache.set(sql, stmt);
-              }
-            }
-            return stmt;
-          };
-          return {
-            get db() { return db; },
-            get capacity() { return maxSize; },
-            get size() { return cache.size; },
-            clear() { cache.clear(); },
-            run(strings, ...values) { return getStmt(strings).run(...values); },
-            get(strings, ...values) { return getStmt(strings).get(...values); },
-            all(strings, ...values) { return getStmt(strings).all(...values); },
-            iterate(strings, ...values) { return getStmt(strings).iterate(...values); },
-          };
-        }
-      }
-      if (typeof Symbol.dispose === 'symbol') {
-        Object.defineProperty(DatabaseSync.prototype, Symbol.dispose, {
-          value() { if (this[kSqliteOpen]) this.close(); },
-          configurable: true,
-        });
-      }
-
-      const sqliteConstants = Object.freeze({
-        SQLITE_CHANGESET_OMIT: 0,
-        SQLITE_CHANGESET_REPLACE: 1,
-        SQLITE_CHANGESET_ABORT: 2,
-        SQLITE_CHANGESET_DATA: 1,
-        SQLITE_CHANGESET_NOTFOUND: 2,
-        SQLITE_CHANGESET_CONFLICT: 3,
-        SQLITE_CHANGESET_CONSTRAINT: 4,
-        SQLITE_CHANGESET_FOREIGN_KEY: 5,
-        SQLITE_OK: 0,
-        SQLITE_DENY: 1,
-        SQLITE_IGNORE: 2,
-        SQLITE_CREATE_INDEX: 1,
-        SQLITE_CREATE_TABLE: 2,
-        SQLITE_CREATE_TEMP_INDEX: 3,
-        SQLITE_CREATE_TEMP_TABLE: 4,
-        SQLITE_CREATE_TEMP_TRIGGER: 5,
-        SQLITE_CREATE_TEMP_VIEW: 6,
-        SQLITE_CREATE_TRIGGER: 7,
-        SQLITE_CREATE_VIEW: 8,
-        SQLITE_DELETE: 9,
-        SQLITE_DROP_INDEX: 10,
-        SQLITE_DROP_TABLE: 11,
-        SQLITE_DROP_TEMP_INDEX: 12,
-        SQLITE_DROP_TEMP_TABLE: 13,
-        SQLITE_DROP_TEMP_TRIGGER: 14,
-        SQLITE_DROP_TEMP_VIEW: 15,
-        SQLITE_DROP_TRIGGER: 16,
-        SQLITE_DROP_VIEW: 17,
-        SQLITE_INSERT: 18,
-        SQLITE_PRAGMA: 19,
-        SQLITE_READ: 20,
-        SQLITE_SELECT: 21,
-        SQLITE_TRANSACTION: 22,
-        SQLITE_UPDATE: 23,
-        SQLITE_ATTACH: 24,
-        SQLITE_DETACH: 25,
-        SQLITE_ALTER_TABLE: 26,
-        SQLITE_REINDEX: 27,
-        SQLITE_ANALYZE: 28,
-        SQLITE_CREATE_VTABLE: 29,
-        SQLITE_DROP_VTABLE: 30,
-        SQLITE_FUNCTION: 31,
-        SQLITE_SAVEPOINT: 32,
-        SQLITE_COPY: 0,
-        SQLITE_RECURSIVE: 33,
+        return nodeSqliteMod;
+      };
+      Object.defineProperty(builtins, 'node:sqlite', {
+        get: ensureNodeSqlite,
+        set(v) { nodeSqliteLoaded = true; nodeSqliteMod = v; Object.defineProperty(builtins, 'node:sqlite', { value: v, writable: true, enumerable: true, configurable: true }); },
+        enumerable: true,
+        configurable: true,
       });
-      async function backup(sourceDb, pathArg, options) {
-        if (!(sourceDb instanceof DatabaseSync)) {
-          throw sqliteTypeErr('ERR_INVALID_ARG_TYPE', 'The "sourceDb" argument must be an instance of DatabaseSync.');
-        }
-        const dest = normalizeSqliteLocation(pathArg);
-        const escaped = dest.replace(/'/g, "''");
-        sourceDb.exec(`VACUUM INTO '${escaped}'`);
-        if (options && typeof options.progress === 'function') {
-          options.progress({ totalPages: 1, remainingPages: 0 });
-        }
-        return 1;
-      }
-      builtins['node:sqlite'] = { DatabaseSync, StatementSync, constants: sqliteConstants, backup };
     }
     if (!builtins.dns && builtins['node:dns/promises']) {
       const dnsP = builtins['node:dns/promises'];

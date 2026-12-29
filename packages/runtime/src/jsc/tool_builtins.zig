@@ -55,6 +55,16 @@ fn evalLazyBuiltin(
         minified_js.tool_node_urlpattern
     else if (std.mem.eql(u8, name, "node_worker_threads"))
         minified_js.tool_node_worker_threads
+    else if (std.mem.eql(u8, name, "bun_extras"))
+        minified_js.tool_bun_extras
+    else if (std.mem.eql(u8, name, "bun_sqlite"))
+        minified_js.tool_sqlite
+    else if (std.mem.eql(u8, name, "bun_markdown"))
+        minified_js.tool_markdown
+    else if (std.mem.eql(u8, name, "node_sqlite"))
+        minified_js.tool_node_sqlite
+    else if (std.mem.eql(u8, name, "node_testing_internals"))
+        minified_js.tool_node_testing_internals
     else
         null;
     if (src) |s| {
@@ -93,11 +103,9 @@ fn installImpl(allocator: std.mem.Allocator, ctx: *opaques.JSContextRef, comptim
         minified_js.tool_file ++ "\n;\n" ++
         minified_js.tool_async_hooks ++ "\n;\n" ++
         minified_js.tool_performance ++ "\n;\n" ++
-        minified_js.tool_markdown ++ "\n;\n" ++
         minified_js.tool_timers ++ "\n;\n" ++
         minified_js.tool_spawn ++ "\n;\n" ++
         minified_js.tool_exec ++ "\n;\n" ++
-        minified_js.tool_sqlite ++ "\n;\n" ++
         minified_js.tool_v8 ++ "\n;\n" ++
         minified_js.tool_net ++ "\n;\n" ++
         minified_js.tool_dns ++ "\n;\n" ++
@@ -106,13 +114,12 @@ fn installImpl(allocator: std.mem.Allocator, ctx: *opaques.JSContextRef, comptim
         (if (!is_app) minified_js.tool_function_mocks ++ "\n;\n" else "") ++
         minified_js.tool_parse_args ++ "\n;\n" ++
         minified_js.tool_inspect ++ "\n;\n" ++
-        minified_js.tool_node_extras ++ "\n;\n" ++
-        minified_js.tool_bun_extras ++ "\n;\n";
+        minified_js.tool_node_extras ++ "\n;\n";
 
+    if (api.JSContextGetGlobalObject(ctx)) |g| {
+        callback.registerCallback(ctx, @ptrCast(g), "__home_tool_eval_lazy", evalLazyBuiltin);
+    }
     if (include_compat) {
-        if (api.JSContextGetGlobalObject(ctx)) |g| {
-            callback.registerCallback(ctx, @ptrCast(g), "__home_tool_eval_lazy", evalLazyBuiltin);
-        }
         const compat_bundle = core_prefix ++
             minified_js.tool_node_compat_ext ++ "\n;\n" ++
             minified_js.tool_builtins;
