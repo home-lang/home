@@ -3376,6 +3376,13 @@ const DependentBindingKey = struct {
     owner: NodeId,
 };
 
+/// `f("a", 1)` for `...rest: A` with nothing before it leaves `A` two arguments,
+/// which splits a `[...A, ...B]` elsewhere in the signature.
+const ImpliedRestArity = struct {
+    param: TypeId,
+    count: usize,
+};
+
 const SymbolicTupleSegment = struct {
     type: TypeId,
     is_variadic: bool,
@@ -6143,6 +6150,7 @@ pub const Checker = struct {
     /// The enclosing call owns these low-priority candidates. Recursive
     /// inference reaches nested arrays and object members, while this scope
     /// prevents an unrelated call's type parameters from receiving them.
+    implied_rest_arity: ?ImpliedRestArity = null,
     keyof_inference_context: ?*KeyofInferenceContext = null,
     /// Which members of an object-literal argument take part in inference.
     /// A call with several arguments reads the plain members of every one
@@ -134648,6 +134656,9 @@ pub const Checker = struct {
                         var call_subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
                         defer call_subs.deinit(self.gpa);
                         try self.checkConstructConstrainedArgsBeforeInference(node, args, arg_types.items, effective_callee_t);
+                        const previous_rest_arity = self.implied_rest_arity;
+                        self.implied_rest_arity = self.impliedRestArity(effective_callee_t, param_ts, args);
+                        defer self.implied_rest_arity = previous_rest_arity;
                         if (self.rest_signatures.contains(effective_callee_t) and param_ts.len > 0) {
                             const fixed_count: usize = param_ts.len - 1;
                             const n = @min(fixed_count, arg_types.items.len);
@@ -187606,6 +187617,7 @@ pub const Checker = struct {
             null;
         for (0..m) |i| {
             const actual_param = ap[i];
+            if (i + 1 == pp.len and self.rest_signatures.contains(param_t) and self.symbolic_tuple_layouts.contains(pp[i])) continue;
             // A generic callback is read in the context of the expected
             // signature: `<T>(x: T[]) => T` passed for `(x: number[]) => U`
             // binds `T` from the parameter before `U` is taken from the result.
@@ -188922,6 +188934,67 @@ pub const Checker = struct {
         return k.operand;
     }
 
+    fn impliedRestArity(self: *Checker, sig: TypeId, params: []const TypeId, args: []const NodeId) ?ImpliedRestArity {
+        if (!self.rest_signatures.contains(sig) or params.len == 0 or args.len + 1 < params.len) return null;
+        const rest_param = params[params.len - 1];
+        if (rest_param >= self.interner.pool.typeCount() or !self.interner.pool.flagsOf(rest_param).is_type_parameter) return null;
+        for (args) |arg| if (self.hir.kindOf(arg) == .spread) return null;
+        return .{ .param = rest_param, .count = args.len + 1 - params.len };
+    }
+
+    /// Infers `A` and `B` in `(...args: [...A, ...B]) => R` from a callable's
+    /// parameters. Two open-ended parts split only where the call says how
+    /// many elements the first one has.
+    fn inferVariadicPartsFromSignatureParams(
+        self: *Checker,
+        layout: []const SymbolicTupleSegment,
+        fixed_count: usize,
+        arg_sig: TypeId,
+        arg_params: []const TypeId,
+        subs: *std.AutoHashMapUnmanaged(TypeId, TypeId),
+    ) CheckError!void {
+        if (self.rest_signatures.contains(arg_sig)) return;
+        var logical_args: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer logical_args.deinit(self.gpa);
+        const source_min = try self.appendLogicalSignatureInferenceParams(arg_sig, arg_params, &logical_args);
+        if (logical_args.items.len < fixed_count) return;
+        const elements = logical_args.items[fixed_count..];
+        const required = source_min -| fixed_count;
+        var fixed_segments: usize = 0;
+        for (layout) |segment| {
+            if (!segment.is_variadic) fixed_segments += 1;
+        }
+        const variadic_segments = layout.len - fixed_segments;
+        if (variadic_segments == 0 or variadic_segments > 2 or elements.len < fixed_segments) return;
+        var first_count = elements.len - fixed_segments;
+        if (variadic_segments == 2) {
+            const arity = self.implied_rest_arity orelse return;
+            for (layout) |segment| {
+                if (!segment.is_variadic) continue;
+                if (segment.type != arity.param) return;
+                break;
+            }
+            first_count = @min(first_count, arity.count);
+        }
+        var index: usize = 0;
+        var first = true;
+        for (layout) |segment| {
+            if (!segment.is_variadic) {
+                try self.inferFromPair(segment.type, elements[index], subs);
+                index += 1;
+                continue;
+            }
+            const count = if (first) first_count else elements.len - fixed_segments - first_count;
+            first = false;
+            const part = elements[index .. index + count];
+            const part_t = try self.internTupleFromTypesWithMinRequired(part, @min(count, required -| index), false);
+            index += count;
+            if (subs.contains(segment.type) or segment.type >= self.interner.pool.typeCount() or
+                !self.interner.pool.flagsOf(segment.type).is_type_parameter) continue;
+            try subs.put(self.gpa, segment.type, part_t);
+        }
+    }
+
     fn inferRestTupleFromSignatureParams(
         self: *Checker,
         param_sig: TypeId,
@@ -188933,9 +189006,12 @@ pub const Checker = struct {
         if (!self.rest_signatures.contains(param_sig) or param_params.len == 0) return;
         const rest_param_t = param_params[param_params.len - 1];
         if (rest_param_t >= self.interner.pool.typeCount()) return;
+        const fixed_count = param_params.len - 1;
+        if (self.symbolic_tuple_layouts.get(rest_param_t)) |layout| {
+            return self.inferVariadicPartsFromSignatureParams(layout, fixed_count, arg_sig, arg_params, subs);
+        }
         if (!self.interner.pool.flagsOf(rest_param_t).is_type_parameter) return;
         if (subs.contains(rest_param_t)) return;
-        const fixed_count = param_params.len - 1;
         // Inferring `A` in `(...args: A) => R` from a callable with an
         // unbounded rest must preserve that tail. Treating the source rest
         // array as one fixed tuple slot would turn `...checks: Check[]` into
@@ -191467,6 +191543,9 @@ pub const Checker = struct {
         const previous_keyof_context = self.keyof_inference_context;
         self.keyof_inference_context = &keyof_context;
         defer self.keyof_inference_context = previous_keyof_context;
+        const previous_rest_arity = self.implied_rest_arity;
+        self.implied_rest_arity = self.impliedRestArity(sig, param_ts, args);
+        defer self.implied_rest_arity = previous_rest_arity;
         if (self.rest_signatures.contains(sig) and param_ts.len > 0) {
             const fixed_count: usize = param_ts.len - 1;
             const n = @min(fixed_count, arg_types.len);
@@ -332239,6 +332318,19 @@ test "checker: a subclass with protected members satisfies its base as a constra
     const b = try newBoundSetup(
         \\class M<A> { constructor(protected a: A, private b: A) {} } class U extends M<number> { hi() { return "a"; } } declare function f<T extends M<any>>(c: T): T; declare function g<T extends M<number>>(c: T): T; declare const u: U; f(u).hi().length; g(u).hi(); type X = U extends M<any> ? 1 : 0; const x: X = 1;
         \\f({ a: 1, b: 1 });
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.argument_type_mismatch, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: a leading rest argument list splits a variadic tuple" {
+    const b = try newBoundSetup(
+        \\declare function bind<A extends unknown[], B extends unknown[], R>(f: (...x: [...A, ...B]) => R, ...a: A): (...b: B) => R; const add = (a: number, b: number) => a + b; bind(add, 1)(2).toFixed(); bind(add)(1, 2).toFixed(); bind(add, 1, 2)().toFixed(); bind((a: string, b: number, c: boolean) => c, "a", 1)(true);
+        \\bind(add, 1)("a");
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
