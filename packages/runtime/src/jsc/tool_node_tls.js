@@ -145,8 +145,20 @@ globalThis.__home_tool_init_tls = function(deps) {
     const internalClientCtxCache = new Map();
     function getMemoizedClientContext(opts) {
       if (opts && opts.secureContext instanceof SecureContext) return opts.secureContext;
+      let caFileSig = '';
+      if (opts && typeof opts.caFile === 'string' && opts.caFile.length > 0) {
+        caFileSig = opts.caFile;
+        const fsM = builtins.fs || builtins['node:fs'];
+        if (fsM && typeof fsM.statSync === 'function') {
+          try {
+            const st = fsM.statSync(opts.caFile);
+            caFileSig += `|${st.size}|${st.mtimeMs}`;
+          } catch {}
+        }
+      }
       const key = JSON.stringify([
         opts && opts.ca ? String(opts.ca) : '',
+        caFileSig,
         opts && opts.cert ? String(opts.cert) : '',
         opts && opts.key ? String(opts.key) : '',
         opts && opts.ciphers ? String(opts.ciphers) : '',
@@ -1464,16 +1476,25 @@ globalThis.__home_tool_init_tls = function(deps) {
         };
         this.on('connection', (rawSock) => {
           let preHandshakeDone = false;
-          const onPreHandshakeErr = (err) => {
-            if (!preHandshakeDone && rawSock.listenerCount('error') <= 1) {
+          const onSockErrGuard = (err) => {
+            if (rawSock.listenerCount('error') > 1) return;
+            if (!preHandshakeDone) {
               if (this.listenerCount('tlsClientError') > 0) this.emit('tlsClientError', err, rawSock);
+              return;
             }
+            if (err && (err.code === 'ECONNRESET' || err.code === 'EPIPE') &&
+                (rawSock.writableEnded || rawSock._writableFinished || rawSock.destroyed || rawSock._closed)) {
+              if (this.listenerCount('tlsClientError') > 0) this.emit('tlsClientError', err, rawSock);
+              if (!rawSock.destroyed) rawSock.destroy();
+              return;
+            }
+            rawSock.removeListener('error', onSockErrGuard);
+            rawSock.emit('error', err);
           };
-          rawSock.on('error', onPreHandshakeErr);
+          rawSock.on('error', onSockErrGuard);
           const finishPreHandshake = () => {
             if (preHandshakeDone) return;
             preHandshakeDone = true;
-            rawSock.removeListener('error', onPreHandshakeErr);
           };
           const clientMeta = this._pendingClientMeta.shift() || null;
           const sniName = clientMeta && clientMeta.servername ? clientMeta.servername : null;
@@ -2347,8 +2368,38 @@ globalThis.__home_tool_init_tls = function(deps) {
       }
 
       let sock;
+      const isCustomDuplexSocket = Boolean(opts.socket && typeof opts.socket.on === 'function' && !(netBase.Socket && opts.socket instanceof netBase.Socket));
       if (opts.socket && typeof opts.socket.on === 'function') {
         sock = opts.socket;
+        if (isCustomDuplexSocket) {
+          const innerNet = (sock.socket && typeof sock.socket.on === 'function')
+            ? sock.socket
+            : ((sock._socket && typeof sock._socket.on === 'function') ? sock._socket : null);
+          if (innerNet) {
+            innerNet._isTlsWrapped = true;
+            const trackInnerPort = () => {
+              if (typeof innerNet.localPort === 'number' && innerNet.localPort > 0) {
+                const lp = innerNet.localPort;
+                tlsClientLocalPorts.add(lp);
+                innerNet.once('close', () => tlsClientLocalPorts.delete(lp));
+              }
+            };
+            trackInnerPort();
+            if (innerNet.connecting) innerNet.once('connect', trackInnerPort);
+            if (!opts.allowHalfOpen) {
+              let innerClosed = Boolean(innerNet.destroyed || innerNet.readableEnded);
+              let duplexFinished = Boolean(sock.writableFinished);
+              const maybeCloseDuplex = () => {
+                if (innerClosed && duplexFinished && !sock.destroyed && !sock._closed) {
+                  sock.destroy();
+                }
+              };
+              innerNet.once('end', () => { innerClosed = true; maybeCloseDuplex(); });
+              innerNet.once('close', () => { innerClosed = true; maybeCloseDuplex(); });
+              sock.once('finish', () => { duplexFinished = true; maybeCloseDuplex(); });
+            }
+          }
+        }
       } else {
         const netOpts = {};
         const defaultHwm = (globalThis.process && globalThis.process.platform === 'win32') ? 16 * 1024 : 64 * 1024;
@@ -2545,6 +2596,7 @@ globalThis.__home_tool_init_tls = function(deps) {
             sock.emit('keylog', Buffer.from(line, 'ascii'));
           }
         }
+        sock.emit('secure');
         sock.emit('secureConnect');
         if (!sock._sessionReused && sock._session) {
           if (negProto === 'TLSv1.3') {

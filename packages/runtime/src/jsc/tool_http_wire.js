@@ -2221,7 +2221,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             handleClientError(parsed.error);
             return;
           }
-          if (this.requireHostHeader && major === 1 && minor >= 1 && parsed.headers.host === undefined && !parsed.headers.upgrade) {
+          if (this.requireHostHeader && major === 1 && minor >= 1 && parsed.headers.host === undefined && !parsed.headers.upgrade && method !== 'CONNECT') {
             socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
             return;
           }

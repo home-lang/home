@@ -406,22 +406,42 @@ globalThis.__home_tool_init_http2 = function(deps) {
       return out;
     }
 
+    const REQUEST_PSEUDO_HEADERS = new Set([':method', ':path', ':scheme', ':authority', ':protocol']);
+    const SINGLE_VALUE_H2_HEADERS = new Set([
+      'content-length', 'age', 'authorization', 'content-type', 'etag', 'expires',
+      'from', 'host', 'if-modified-since', 'if-unmodified-since', 'last-modified',
+      'location', 'max-forwards', 'proxy-authorization', 'referer', 'retry-after',
+      'server', 'user-agent',
+    ]);
+    const H2_WS_EDGE_RE = /^[ \t]|[ \t]$/;
+    const H2_BAD_PATH_RE = /[\x00-\x20\x7f]/;
+
+    function hasBadH2HeaderVal(s) {
+      for (let j = 0; j < s.length; j++) {
+        const ch = s.charCodeAt(j);
+        if (ch > 0xff || ch === 0x0d || ch === 0x0a || ch === 0x00 || (ch < 0x20 && ch !== 0x09) || ch === 0x7f) return true;
+      }
+      return false;
+    }
+
     // #533: Strict RFC 7540 header validation
     function validateH2Headers(headers, isResponse, strictSingleValue = true) {
       if (!headers || typeof headers !== 'object') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'Headers must be an object', TypeError);
       }
-      const pseudo = Object.create(null);
-      const regular = Object.create(null);
-      for (const key of Object.keys(headers)) {
+      const resObj = Object.create(null);
+      let regular = null;
+      const keys = Object.keys(headers);
+      for (let ki = 0; ki < keys.length; ki++) {
+        const key = keys[ki];
         if (key === '') continue;
         const val = headers[key];
         if (val === undefined) continue;
-        if (key.startsWith(':')) {
+        if (key.charCodeAt(0) === 58) {
           if (isResponse && key !== ':status') {
             throw nodeErr('ERR_HTTP2_INVALID_PSEUDOHEADER', `Invalid response pseudo-header: ${key}`);
           }
-          if (!isResponse && ![':method', ':path', ':scheme', ':authority', ':protocol'].includes(key)) {
+          if (!isResponse && !REQUEST_PSEUDO_HEADERS.has(key)) {
             throw nodeErr('ERR_HTTP2_INVALID_PSEUDOHEADER', `Invalid request pseudo-header: ${key}`);
           }
           if (key === ':status') {
@@ -429,9 +449,9 @@ globalThis.__home_tool_init_http2 = function(deps) {
             if (!Number.isInteger(code) || code < 100 || code > 599) {
               throw nodeErr('ERR_HTTP2_STATUS_INVALID', `Invalid status code: ${val}`, RangeError);
             }
-            pseudo[key] = code;
+            resObj[key] = code;
           } else {
-            pseudo[key] = String(val);
+            resObj[key] = String(val);
           }
           continue;
         }
@@ -445,53 +465,53 @@ globalThis.__home_tool_init_http2 = function(deps) {
         if (lowerKey === 'te' && String(val).toLowerCase() !== 'trailers') {
           throw nodeErr('ERR_HTTP2_INVALID_CONNECTION_HEADERS', 'Only "trailers" is allowed for the "te" header in HTTP/2', TypeError);
         }
-        if (
-          strictSingleValue &&
-          (lowerKey === 'content-length' || lowerKey === 'age' || lowerKey === 'authorization' ||
-            lowerKey === 'content-type' || lowerKey === 'etag' || lowerKey === 'expires' ||
-            lowerKey === 'from' || lowerKey === 'host' || lowerKey === 'if-modified-since' ||
-            lowerKey === 'if-unmodified-since' || lowerKey === 'last-modified' || lowerKey === 'location' ||
-            lowerKey === 'max-forwards' || lowerKey === 'proxy-authorization' || lowerKey === 'referer' ||
-            lowerKey === 'retry-after' || lowerKey === 'server' || lowerKey === 'user-agent') &&
-          (Object.prototype.hasOwnProperty.call(regular, lowerKey) || (Array.isArray(val) && val.length > 1))
-        ) {
+        if (regular === null) regular = Object.create(null);
+        const hasPrev = Object.prototype.hasOwnProperty.call(regular, lowerKey);
+        if (strictSingleValue && SINGLE_VALUE_H2_HEADERS.has(lowerKey) && (hasPrev || (Array.isArray(val) && val.length > 1))) {
           throw nodeErr('ERR_HTTP2_HEADER_SINGLE_VALUE', `Header field "${lowerKey}" must only have a single value`, TypeError);
         }
-        const hasBadHeaderVal = (s) => {
-          for (let j = 0; j < s.length; j++) {
-            const ch = s.charCodeAt(j);
-            if (ch > 0xff || ch === 0x0d || ch === 0x0a || ch === 0x00 || (ch < 0x20 && ch !== 0x09) || ch === 0x7f) return true;
-          }
-          return false;
-        };
-        const appendRegular = (lk, items) => {
-          if (Object.prototype.hasOwnProperty.call(regular, lk)) {
-            const prev = regular[lk];
-            if (Array.isArray(prev)) {
-              if (Array.isArray(items)) prev.push(...items);
-              else prev.push(items);
-            } else {
-              regular[lk] = Array.isArray(items) ? [prev, ...items] : [prev, items];
-            }
-          } else {
-            regular[lk] = items;
-          }
-        };
+        let itemVal;
         if (isResponse) {
           if (Array.isArray(val)) {
-            const kept = val.map(String).filter((s) => !hasBadHeaderVal(s));
-            if (kept.length > 0) appendRegular(lowerKey, kept);
+            const kept = [];
+            for (let vi = 0; vi < val.length; vi++) {
+              const s = String(val[vi]);
+              if (!hasBadH2HeaderVal(s)) kept.push(s);
+            }
+            if (kept.length === 0) continue;
+            itemVal = kept;
           } else {
             const s = String(val);
-            if (!hasBadHeaderVal(s)) appendRegular(lowerKey, s);
+            if (hasBadH2HeaderVal(s)) continue;
+            itemVal = s;
+          }
+        } else if (Array.isArray(val)) {
+          const arr = new Array(val.length);
+          for (let vi = 0; vi < val.length; vi++) arr[vi] = String(val[vi]);
+          itemVal = arr;
+        } else {
+          itemVal = String(val);
+        }
+        if (hasPrev) {
+          const prev = regular[lowerKey];
+          if (Array.isArray(prev)) {
+            if (Array.isArray(itemVal)) prev.push(...itemVal);
+            else prev.push(itemVal);
+          } else {
+            regular[lowerKey] = Array.isArray(itemVal) ? [prev, ...itemVal] : [prev, itemVal];
           }
         } else {
-          appendRegular(lowerKey, Array.isArray(val) ? val.map(String) : String(val));
+          regular[lowerKey] = itemVal;
         }
       }
-      const resObj = Object.assign(Object.create(null), pseudo, regular);
+      if (regular !== null) {
+        for (const rk in regular) resObj[rk] = regular[rk];
+      }
       if (headers[sensitiveHeaders] && Array.isArray(headers[sensitiveHeaders])) {
-        resObj[sensitiveHeaders] = headers[sensitiveHeaders].map((h) => String(h).toLowerCase());
+        const sIn = headers[sensitiveHeaders];
+        const sOut = new Array(sIn.length);
+        for (let si = 0; si < sIn.length; si++) sOut[si] = String(sIn[si]).toLowerCase();
+        resObj[sensitiveHeaders] = sOut;
       }
       return resObj;
     }
@@ -603,33 +623,43 @@ globalThis.__home_tool_init_http2 = function(deps) {
       return out;
     }
 
-    function encodeHeaderBlock(headers, rawPairs) {
+    function encodeHeaderBlock(headers, rawPairs, alreadyOrdered = false) {
       let sensSet = null;
-      if (headers && Array.isArray(headers[sensitiveHeaders]) && headers[sensitiveHeaders].length > 0) {
+      const sensList = headers && headers[sensitiveHeaders];
+      if (Array.isArray(sensList) && sensList.length > 0) {
         sensSet = new Set();
-        for (const name of headers[sensitiveHeaders]) sensSet.add(String(name).toLowerCase());
+        for (let i = 0; i < sensList.length; i++) sensSet.add(String(sensList[i]).toLowerCase());
       }
       if (headers && typeof headers.cookie === 'string' && headers.cookie.length < 20) {
         if (!sensSet) sensSet = new Set();
         sensSet.add('cookie');
       }
-      const orderedHdrs = Object.create(null);
-      if (headers && typeof headers === 'object') {
-        const keys = Object.keys(headers);
-        for (let i = 0; i < keys.length; i++) {
-          if (keys[i].charCodeAt(0) === 58) orderedHdrs[keys[i]] = headers[keys[i]];
-        }
-        for (let i = 0; i < keys.length; i++) {
-          if (keys[i].charCodeAt(0) !== 58) orderedHdrs[keys[i]] = headers[keys[i]];
+      const effRaw = Array.isArray(rawPairs) ? rawPairs : (headers && Array.isArray(headers[kRawH2Headers]) ? headers[kRawH2Headers] : null);
+      if (alreadyOrdered && !sensSet && !effRaw) {
+        return Buffer.from(JSON.stringify(headers), 'utf8');
+      }
+      let orderedHdrs;
+      if (alreadyOrdered) {
+        orderedHdrs = headers;
+      } else {
+        orderedHdrs = Object.create(null);
+        if (headers && typeof headers === 'object') {
+          const keys = Object.keys(headers);
+          for (let i = 0; i < keys.length; i++) {
+            if (keys[i].charCodeAt(0) === 58) orderedHdrs[keys[i]] = headers[keys[i]];
+          }
+          for (let i = 0; i < keys.length; i++) {
+            if (keys[i].charCodeAt(0) !== 58) orderedHdrs[keys[i]] = headers[keys[i]];
+          }
         }
       }
-      const effRaw = Array.isArray(rawPairs) ? rawPairs : (headers && Array.isArray(headers[kRawH2Headers]) ? headers[kRawH2Headers] : null);
       if ((sensSet && sensSet.size > 0) || effRaw) {
         const wire = Object.assign(Object.create(null), orderedHdrs);
         if (sensSet && sensSet.size > 0) {
           const ordered = [];
-          for (const k of Object.keys(orderedHdrs)) {
-            if (sensSet.has(k.toLowerCase())) ordered.push(k.toLowerCase());
+          for (const k in orderedHdrs) {
+            const lk = k.toLowerCase();
+            if (sensSet.has(lk)) ordered.push(lk);
           }
           wire.__h2_sensitive = ordered;
         }
@@ -850,7 +880,7 @@ globalThis.__home_tool_init_http2 = function(deps) {
       Object.defineProperty(out, kRawH2Headers, { value: raw, enumerable: false, configurable: true });
       return out;
     }
-    function decodeHeaderBlock(buf) {
+    function decodeHeaderBlock(buf, stripWs = false) {
       if (buf && buf.length === 1 && buf[0] === 0x88) {
         const out = Object.create(null);
         out[':status'] = '200';
@@ -859,26 +889,60 @@ globalThis.__home_tool_init_http2 = function(deps) {
         return out;
       }
       if (buf && buf.length > 0 && buf[0] !== 0x7b) {
-        return decodeHpackHeaderBlock(buf);
+        const h = decodeHpackHeaderBlock(buf);
+        if (stripWs) {
+          for (const hk in h) {
+            if (hk.charCodeAt(0) === 58) continue;
+            const hv = h[hk];
+            if (Array.isArray(hv)) {
+              const kept = hv.filter((v) => !H2_WS_EDGE_RE.test(String(v)));
+              if (kept.length === 0) delete h[hk];
+              else h[hk] = kept;
+            } else if (H2_WS_EDGE_RE.test(String(hv))) {
+              delete h[hk];
+            }
+          }
+        }
+        return h;
       }
       const parsed = JSON.parse(buf.toString('utf8'));
       const sens = Array.isArray(parsed.__h2_sensitive) ? parsed.__h2_sensitive : [];
       const explicitRaw = Array.isArray(parsed.__h2_raw) ? parsed.__h2_raw : null;
-      delete parsed.__h2_sensitive;
-      delete parsed.__h2_raw;
-      const out = Object.create(null);
-      for (const k of Object.keys(parsed)) {
-        out[k] = parsed[k];
-      }
-      const raw = explicitRaw || buildRawH2Pairs(out);
-      for (const k of Object.keys(out)) {
-        if (k !== 'set-cookie' && !k.startsWith(':') && Array.isArray(out[k])) {
-          out[k] = out[k].map(String).join(k === 'cookie' ? '; ' : ', ');
+      if (parsed.__h2_sensitive !== undefined) delete parsed.__h2_sensitive;
+      if (parsed.__h2_raw !== undefined) delete parsed.__h2_raw;
+      Object.setPrototypeOf(parsed, null);
+      const raw = explicitRaw || [];
+      for (const k in parsed) {
+        let v = parsed[k];
+        if (v === undefined) continue;
+        const isPseudo = k.charCodeAt(0) === 58;
+        if (!explicitRaw) {
+          const lk = k.toLowerCase();
+          if (Array.isArray(v)) {
+            for (let vi = 0; vi < v.length; vi++) raw.push(lk, String(v[vi]));
+          } else {
+            raw.push(lk, String(v));
+          }
+        }
+        if (!isPseudo) {
+          if (k !== 'set-cookie' && Array.isArray(v)) {
+            v = v.map(String).join(k === 'cookie' ? '; ' : ', ');
+            parsed[k] = v;
+          }
+          if (stripWs) {
+            if (Array.isArray(v)) {
+              const kept = v.filter((item) => !H2_WS_EDGE_RE.test(String(item)));
+              if (kept.length === 0) delete parsed[k];
+              else parsed[k] = kept;
+            } else if (H2_WS_EDGE_RE.test(String(v))) {
+              delete parsed[k];
+            }
+          }
         }
       }
-      out[sensitiveHeaders] = sens;
-      if (raw) Object.defineProperty(out, kRawH2Headers, { value: raw, enumerable: false, configurable: true });
-      return out;
+      parsed[sensitiveHeaders] = sens;
+      Object.defineProperty(parsed, kRawH2Headers, { value: raw, enumerable: false, configurable: true });
+      return parsed;
     }
 
     function recordH2PerfEntry(name, startTime, extra) {
@@ -933,7 +997,7 @@ globalThis.__home_tool_init_http2 = function(deps) {
         this._flushScheduled = false;
         this._endRequested = false;
         this._encoding = null;
-        this._startTime = globalThis.performance ? globalThis.performance.now() : 0;
+        this._startTime = hasH2PerfObs() ? globalThis.performance.now() : 0;
         this._firstByteTime = 0;
         this._firstHeaderTime = 0;
         this._bytesRead = 0;
@@ -995,6 +1059,21 @@ globalThis.__home_tool_init_http2 = function(deps) {
           if ((this._rxChunks && this._rxChunks.length > 0) || this._rxPendingEnd) {
             queueMicrotask(() => this._drainRxChunks());
           }
+        } else if (ev === 'ready' && this._readyPending) {
+          this._readyPending = false;
+          queueMicrotask(() => {
+            if (!this.destroyed && !this.closed) this.emit('ready');
+          });
+        }
+        return this;
+      }
+      prependListener(ev, fn) {
+        EventEmitter.prototype.prependListener.call(this, ev, fn);
+        if (ev === 'ready' && this._readyPending) {
+          this._readyPending = false;
+          queueMicrotask(() => {
+            if (!this.destroyed && !this.closed) this.emit('ready');
+          });
         }
         return this;
       }
@@ -1235,12 +1314,22 @@ globalThis.__home_tool_init_http2 = function(deps) {
         this.session._sendFrame(FRAME_PUSH_PROMISE, FLAG_END_HEADERS, this.id, payload);
         queueMicrotask(() => cb(null, pushStream, validated));
       }
-      emit(ev, ...args) {
-        const ah = globalThis.__home_async_hooks_internal;
-        if (ah && this._asyncFrame !== undefined) {
-          return ah.runWithScope(this._asyncId || 0, this._asyncTriggerId || 0, this, this._asyncFrame, super.emit, this, [ev, ...args]);
+      emit(ev, a1, a2, a3) {
+        if (this._asyncFrame === undefined) {
+          const alen = arguments.length;
+          if (alen === 1) return EventEmitter.prototype.emit.call(this, ev);
+          if (alen === 2) return EventEmitter.prototype.emit.call(this, ev, a1);
+          if (alen === 3) return EventEmitter.prototype.emit.call(this, ev, a1, a2);
+          if (alen === 4) return EventEmitter.prototype.emit.call(this, ev, a1, a2, a3);
+          return EventEmitter.prototype.emit.apply(this, arguments);
         }
-        return super.emit(ev, ...args);
+        const ah = globalThis.__home_async_hooks_internal;
+        if (ah) {
+          const args = new Array(arguments.length);
+          for (let i = 0; i < arguments.length; i++) args[i] = arguments[i];
+          return ah.runWithScope(this._asyncId || 0, this._asyncTriggerId || 0, this, this._asyncFrame, EventEmitter.prototype.emit, this, args);
+        }
+        return EventEmitter.prototype.emit.apply(this, arguments);
       }
       get state() {
         if (this.destroyed || !this.session || this.session.destroyed) return {};
@@ -1260,12 +1349,26 @@ globalThis.__home_tool_init_http2 = function(deps) {
         if (this.headersSent) throw nodeErr('ERR_HTTP2_HEADERS_SENT', 'Response has already been initiated.');
         if (failWithNghttpHook(this, 'respond')) return;
         const isRawArr = Array.isArray(headers);
-        const normIn = normalizeH2InputHeaders(headers);
-        const preservedSent = normIn._sentHeadersPreserveCase || null;
-        const rawPairs = normIn[kRawH2Headers] || null;
-        delete normIn._sentHeadersPreserveCase;
-        const merged = Object.assign(Object.create(null), { ':status': 200 }, normIn);
-        if (headers && Array.isArray(headers[sensitiveHeaders])) merged[sensitiveHeaders] = headers[sensitiveHeaders];
+        let preservedSent = null;
+        let rawPairs = null;
+        let merged;
+        if (isRawArr) {
+          const normIn = normalizeH2InputHeaders(headers);
+          preservedSent = normIn._sentHeadersPreserveCase || null;
+          rawPairs = normIn[kRawH2Headers] || null;
+          delete normIn._sentHeadersPreserveCase;
+          merged = Object.assign(Object.create(null), { ':status': 200 }, normIn);
+          if (Array.isArray(headers[sensitiveHeaders])) merged[sensitiveHeaders] = headers[sensitiveHeaders];
+        } else if (headers && typeof headers === 'object') {
+          if (headers[':status'] === undefined) {
+            merged = Object.assign(Object.create(null), { ':status': 200 }, headers);
+            if (Array.isArray(headers[sensitiveHeaders])) merged[sensitiveHeaders] = headers[sensitiveHeaders];
+          } else {
+            merged = headers;
+          }
+        } else {
+          merged = { ':status': 200 };
+        }
         const strictSingle = !this.session || this.session._strictSingleValueFields !== false;
         const validated = validateH2Headers(merged, true, strictSingle);
         if (opts._sendDate !== false && validated.date === undefined) validated.date = getH2DateStr();
@@ -1300,7 +1403,7 @@ globalThis.__home_tool_init_http2 = function(deps) {
         const respPadStrategy = this.session ? this.session._paddingStrategy : 0;
         const respHdrBlock = respPadStrategy === HTTP2_CONSTANTS.PADDING_STRATEGY_ALIGNED
           ? encodeHpackHeaderBlock(validated)
-          : encodeHeaderBlock(validated, wireRaw);
+          : encodeHeaderBlock(validated, wireRaw, true);
         this.session._sendFrame(FRAME_HEADERS, flags, this.id, respHdrBlock, respPadStrategy);
         if (endStream) {
           this._endRequested = true;
@@ -1661,14 +1764,16 @@ globalThis.__home_tool_init_http2 = function(deps) {
         }
         this._endRequested = true;
         if (isClient) {
-          this._flushDcWriteBatch();
-          if (!this._dcBodySentPublished) {
+          if (this._dcWriteBatch && this._dcWriteBatch.length > 0) this._flushDcWriteBatch();
+          if (!this._dcBodySentPublished && hasH2DcSubs('http2.client.stream.bodySent')) {
             this._dcBodySentPublished = true;
             publishH2Dc('http2.client.stream.bodySent', { stream: this });
           }
         }
         if (isClient && (chunk === undefined || chunk === null) && this._pendingWrites.length === 0) {
-          if (!this._flushScheduled) {
+          if (this._headersSentToWire && !this._waitForTrailers) {
+            this._flushData();
+          } else if (!this._flushScheduled) {
             this._flushScheduled = true;
             queueMicrotask(() => {
               this._flushScheduled = false;
@@ -1869,7 +1974,9 @@ globalThis.__home_tool_init_http2 = function(deps) {
         if (this.closed) return;
         if (this._endRequested && this._remoteEnded && this._pendingWrites.length === 0 && (!this._waitForTrailers || this._trailersSent)) {
           this.closed = true;
+          this._readyPending = false;
           this.session._streams.delete(this.id);
+          if (this._headersSentToWire) this.session._onClientStreamClosed(this);
           if (hasH2PerfObs()) {
             recordH2PerfEntry('Http2Stream', this._startTime, {
               id: this.id,
@@ -1927,7 +2034,9 @@ globalThis.__home_tool_init_http2 = function(deps) {
         payload.writeUInt32BE(this.rstCode, 0);
         this.session._sendFrame(FRAME_RST_STREAM, 0, this.id, payload);
         this.closed = true;
+        this._readyPending = false;
         this.session._streams.delete(this.id);
+        if (this._headersSentToWire) this.session._onClientStreamClosed(this);
         const rstErr = (this.rstCode !== HTTP2_CONSTANTS.NGHTTP2_NO_ERROR && !this._suppressLocalRstError)
           ? nodeErr('ERR_HTTP2_STREAM_ERROR', `Stream closed with error code ${nghttp2ErrorName(this.rstCode)}`)
           : null;
@@ -1967,7 +2076,11 @@ globalThis.__home_tool_init_http2 = function(deps) {
             this.session._sendFrame(FRAME_RST_STREAM, 0, this.id, payload);
           }
         }
-        this.session._streams.delete(this.id);
+        this._readyPending = false;
+        if (this.session) {
+          this.session._streams.delete(this.id);
+          if (this._headersSentToWire) this.session._onClientStreamClosed(this);
+        }
         queueMicrotask(() => {
           this._destroy(err || null, (dErr) => {
             const errToEmit = dErr || err;
@@ -2237,6 +2350,21 @@ globalThis.__home_tool_init_http2 = function(deps) {
         this._bytesWritten += buf.length;
         this._rawSocket.write(buf);
       }
+      _onClientStreamClosed(stream) {
+        if (stream._headersSentToWire) {
+          stream._headersSentToWire = false;
+          this._activeOutStreams = Math.max(0, (this._activeOutStreams || 0) - 1);
+        }
+        if (Array.isArray(this._pendingOutRequests) && this._pendingOutRequests.length > 0 && !this.destroyed && !this.closed) {
+          const maxConc = (this.remoteSettings && typeof this.remoteSettings.maxConcurrentStreams === 'number')
+            ? this.remoteSettings.maxConcurrentStreams
+            : 0xffffffff;
+          while (this._pendingOutRequests.length > 0 && ((this._activeOutStreams || 0) + (this._scheduledOutStreams || 0)) < maxConc) {
+            const nextSend = this._pendingOutRequests.shift();
+            nextSend();
+          }
+        }
+      }
       [Symbol.for('nodejs.rejection')](err, event, ...args) {
         if (event === 'stream' && args[0]) {
           const stream = args[0];
@@ -2309,6 +2437,54 @@ globalThis.__home_tool_init_http2 = function(deps) {
         p.writeUInt32BE(increment & 0x7fffffff, 0);
         this._sendFrame(FRAME_WINDOW_UPDATE, 0, streamId, p);
       }
+      _drainPartialData() {
+        while (!this.destroyed && this._partialData) {
+          const pd = this._partialData;
+          if (pd.needPadByte) {
+            if (this._rxBuf.length < 1) return false;
+            const padLen = this._rxBuf[0];
+            this._rxBuf = this._rxBuf.subarray(1);
+            pd.totalRemaining -= 1;
+            if (padLen > pd.totalRemaining) {
+              this._partialData = null;
+              this._failSession(HTTP2_CONSTANTS.NGHTTP2_PROTOCOL_ERROR, 'NGHTTP2_PROTOCOL_ERROR');
+              return false;
+            }
+            pd.dataRemaining = pd.totalRemaining - padLen;
+            pd.padRemaining = padLen;
+            pd.needPadByte = false;
+          }
+          if (pd.dataRemaining > 0) {
+            if (this._rxBuf.length === 0) return false;
+            const take = Math.min(pd.dataRemaining, this._rxBuf.length);
+            const dataSlice = this._rxBuf.subarray(0, take);
+            this._rxBuf = this._rxBuf.subarray(take);
+            pd.dataRemaining -= take;
+            pd.totalRemaining -= take;
+            const endNow = pd.isEnd && pd.dataRemaining === 0 && pd.padRemaining === 0;
+            if (endNow) pd.endDelivered = true;
+            const stream = this._streams.get(pd.streamId);
+            if (stream) stream._onRemoteData(dataSlice, endNow);
+            if (this.destroyed) return false;
+          }
+          if (pd.dataRemaining === 0 && pd.padRemaining > 0) {
+            if (this._rxBuf.length === 0) return false;
+            const skip = Math.min(pd.padRemaining, this._rxBuf.length);
+            this._rxBuf = this._rxBuf.subarray(skip);
+            pd.padRemaining -= skip;
+            pd.totalRemaining -= skip;
+          }
+          if (pd.dataRemaining === 0 && pd.padRemaining === 0) {
+            this._partialData = null;
+            this._framesReceived++;
+            if (pd.isEnd && !pd.endDelivered) {
+              const stream = this._streams.get(pd.streamId);
+              if (stream) stream._onRemoteData(EMPTY_H2_BUF, true);
+            }
+          }
+        }
+        return !this.destroyed;
+      }
       _onSocketData(chunk) {
         if (this.destroyed) return;
         this._bytesRead += chunk.length;
@@ -2335,61 +2511,13 @@ globalThis.__home_tool_init_http2 = function(deps) {
         }
         this._processingFrames = true;
         try {
-          const drainPartialData = () => {
-            while (!this.destroyed && this._partialData) {
-              const pd = this._partialData;
-              if (pd.needPadByte) {
-                if (this._rxBuf.length < 1) return false;
-                const padLen = this._rxBuf[0];
-                this._rxBuf = this._rxBuf.subarray(1);
-                pd.totalRemaining -= 1;
-                if (padLen > pd.totalRemaining) {
-                  this._partialData = null;
-                  this._failSession(HTTP2_CONSTANTS.NGHTTP2_PROTOCOL_ERROR, 'NGHTTP2_PROTOCOL_ERROR');
-                  return false;
-                }
-                pd.dataRemaining = pd.totalRemaining - padLen;
-                pd.padRemaining = padLen;
-                pd.needPadByte = false;
-              }
-              if (pd.dataRemaining > 0) {
-                if (this._rxBuf.length === 0) return false;
-                const take = Math.min(pd.dataRemaining, this._rxBuf.length);
-                const dataSlice = this._rxBuf.subarray(0, take);
-                this._rxBuf = this._rxBuf.subarray(take);
-                pd.dataRemaining -= take;
-                pd.totalRemaining -= take;
-                const endNow = pd.isEnd && pd.dataRemaining === 0 && pd.padRemaining === 0;
-                if (endNow) pd.endDelivered = true;
-                const stream = this._streams.get(pd.streamId);
-                if (stream) stream._onRemoteData(dataSlice, endNow);
-                if (this.destroyed) return false;
-              }
-              if (pd.dataRemaining === 0 && pd.padRemaining > 0) {
-                if (this._rxBuf.length === 0) return false;
-                const skip = Math.min(pd.padRemaining, this._rxBuf.length);
-                this._rxBuf = this._rxBuf.subarray(skip);
-                pd.padRemaining -= skip;
-                pd.totalRemaining -= skip;
-              }
-              if (pd.dataRemaining === 0 && pd.padRemaining === 0) {
-                this._partialData = null;
-                this._framesReceived++;
-                if (pd.isEnd && !pd.endDelivered) {
-                  const stream = this._streams.get(pd.streamId);
-                  if (stream) stream._onRemoteData(Buffer.alloc(0), true);
-                }
-              }
-            }
-            return !this.destroyed;
-          };
-          if (this._partialData && !drainPartialData()) return;
+          if (this._partialData && !this._drainPartialData()) return;
           while (!this.destroyed && this._rxBuf.length >= 9) {
             const len = (this._rxBuf[0] << 16) | (this._rxBuf[1] << 8) | (this._rxBuf[2]);
             const maxRxFrame = (this.localSettings && this.localSettings.maxFrameSize) || 16384;
             const type = this._rxBuf[3];
             const flags = this._rxBuf[4];
-            const streamId = this._rxBuf.readUInt32BE(5) & 0x7fffffff;
+            const streamId = (((this._rxBuf[5] & 0x7f) << 24) | (this._rxBuf[6] << 16) | (this._rxBuf[7] << 8) | this._rxBuf[8]) >>> 0;
             if (this._rxBuf.length < 9 + len) {
               if (type === FRAME_DATA && len <= maxRxFrame && this._rxBuf.length > 9) {
                 const isPadded = Boolean(flags & 0x08);
@@ -2409,7 +2537,7 @@ globalThis.__home_tool_init_http2 = function(deps) {
                   needPadByte: isPadded,
                   endDelivered: false,
                 };
-                if (!drainPartialData()) return;
+                if (!this._drainPartialData()) return;
                 continue;
               }
               if (len > maxRxFrame && this._rxBuf.length === 9 && !this._oversizedFrameTimer) {
@@ -2428,8 +2556,8 @@ globalThis.__home_tool_init_http2 = function(deps) {
               break;
             }
             if (this._oversizedFrameTimer) { clearTimeout(this._oversizedFrameTimer); this._oversizedFrameTimer = null; }
-            const payload = this._rxBuf.subarray(9, 9 + len);
-            this._rxBuf = this._rxBuf.subarray(9 + len);
+            const payload = len > 0 ? this._rxBuf.subarray(9, 9 + len) : EMPTY_H2_BUF;
+            this._rxBuf = (9 + len === this._rxBuf.length) ? EMPTY_H2_BUF : this._rxBuf.subarray(9 + len);
             this._framesReceived++;
             if (len > maxRxFrame) {
               try { this.goaway(HTTP2_CONSTANTS.NGHTTP2_FRAME_SIZE_ERROR); } catch {}
@@ -2658,23 +2786,9 @@ globalThis.__home_tool_init_http2 = function(deps) {
             hdrPayload = hdrPayload.subarray(0, hdrPayload.length - padLen);
           }
           let headers;
-          try { headers = decodeHeaderBlock(hdrPayload); } catch {
+          try { headers = decodeHeaderBlock(hdrPayload, this._strictFieldWhitespaceValidation !== false); } catch {
             this.goaway(HTTP2_CONSTANTS.NGHTTP2_COMPRESSION_ERROR);
             return;
-          }
-          if (this._strictFieldWhitespaceValidation !== false) {
-            const wsRe = /^[ \t]|[ \t]$/;
-            for (const hk of Object.keys(headers)) {
-              if (hk.startsWith(':')) continue;
-              const hv = headers[hk];
-              if (Array.isArray(hv)) {
-                const kept = hv.filter((v) => !wsRe.test(String(v)));
-                if (kept.length === 0) delete headers[hk];
-                else headers[hk] = kept;
-              } else if (wsRe.test(String(hv))) {
-                delete headers[hk];
-              }
-            }
           }
           const endStream = Boolean(flags & FLAG_END_STREAM);
           const rawHeaders = Array.isArray(headers[kRawH2Headers]) ? headers[kRawH2Headers] : buildRawH2Pairs(headers);
@@ -2758,7 +2872,7 @@ globalThis.__home_tool_init_http2 = function(deps) {
             const stream = new ServerHttp2Stream(this, streamId);
             stream.endAfterHeaders = endStream;
             stream._requestHeaders = headers;
-            stream._firstHeaderTime = globalThis.performance ? globalThis.performance.now() : 0;
+            if (hasH2PerfObs()) stream._firstHeaderTime = globalThis.performance.now();
             this._streams.set(streamId, stream);
             if (streamId > (this._lastProcStreamId || 0)) this._lastProcStreamId = streamId;
             if (hasH2DcSubs('http2.server.stream.created')) publishH2Dc('http2.server.stream.created', { stream, headers });
@@ -2771,7 +2885,8 @@ globalThis.__home_tool_init_http2 = function(deps) {
           } else {
             const stream = this._streams.get(streamId);
             if (stream) {
-              stream._firstHeaderTime = globalThis.performance ? globalThis.performance.now() : 0;
+              stream._readyPending = false;
+              if (hasH2PerfObs()) stream._firstHeaderTime = globalThis.performance.now();
               if (stream._responseReceived) {
                 stream.emit('trailers', headers, flags, rawHeaders);
                 if (endStream) {
@@ -3042,11 +3157,21 @@ globalThis.__home_tool_init_http2 = function(deps) {
           });
           return deadStream;
         }
-        const inputHeaders = normalizeH2InputHeaders(headers);
-        const preservedSent = inputHeaders._sentHeadersPreserveCase || null;
-        const inputRawPairs = inputHeaders[kRawH2Headers] || null;
-        delete inputHeaders._sentHeadersPreserveCase;
-        const isConnectMethod = String(inputHeaders[':method'] || '').toUpperCase() === 'CONNECT';
+        const isRawArr = Array.isArray(headers);
+        let inputHeaders;
+        let preservedSent = null;
+        let inputRawPairs = null;
+        if (isRawArr) {
+          inputHeaders = normalizeH2InputHeaders(headers);
+          preservedSent = inputHeaders._sentHeadersPreserveCase || null;
+          inputRawPairs = inputHeaders[kRawH2Headers] || null;
+          delete inputHeaders._sentHeadersPreserveCase;
+        } else if (headers && typeof headers === 'object') {
+          inputHeaders = headers;
+        } else {
+          inputHeaders = Object.create(null);
+        }
+        const isConnectMethod = inputHeaders[':method'] !== undefined && String(inputHeaders[':method']).toUpperCase() === 'CONNECT';
         const isExtendedConnect = isConnectMethod && inputHeaders[':protocol'] !== undefined;
         if (isConnectMethod && !isExtendedConnect) {
           if (inputHeaders[':authority'] === undefined) {
@@ -3059,22 +3184,27 @@ globalThis.__home_tool_init_http2 = function(deps) {
             throw nodeErr('ERR_HTTP2_CONNECT_PATH', 'The :path header is forbidden for CONNECT requests');
           }
         }
-        const defaults = Object.create(null);
-        defaults[':method'] = 'GET';
-        if (!isConnectMethod || isExtendedConnect) {
-          if (this._authority && inputHeaders.host === undefined && inputHeaders[':authority'] === undefined) {
-            defaults[':authority'] = this._authority;
-          }
-          if (this._scheme) defaults[':scheme'] = this._scheme;
-          defaults[':path'] = '/';
+        const mergedRaw = Object.create(null);
+        const inKeys = Object.keys(inputHeaders);
+        for (let ik = 0; ik < inKeys.length; ik++) {
+          const k = inKeys[ik];
+          if (k === '' || inputHeaders[k] === undefined) continue;
+          mergedRaw[k] = inputHeaders[k];
         }
-        const mergedRaw = Object.assign(Object.create(null), inputHeaders);
-        for (const dk of Object.keys(defaults)) {
-          if (mergedRaw[dk] === undefined) mergedRaw[dk] = defaults[dk];
+        if (mergedRaw[':method'] === undefined) mergedRaw[':method'] = 'GET';
+        if (!isConnectMethod || isExtendedConnect) {
+          if (mergedRaw[':authority'] === undefined && this._authority && inputHeaders.host === undefined) {
+            mergedRaw[':authority'] = this._authority;
+          }
+          if (mergedRaw[':scheme'] === undefined && this._scheme) mergedRaw[':scheme'] = this._scheme;
+          if (mergedRaw[':path'] === undefined) mergedRaw[':path'] = '/';
+        }
+        if (Array.isArray(inputHeaders[sensitiveHeaders])) {
+          mergedRaw[sensitiveHeaders] = inputHeaders[sensitiveHeaders];
         }
         const validated = validateH2Headers(mergedRaw, false, this._strictSingleValueFields !== false);
         const rawPath = validated[':path'];
-        if (typeof rawPath === 'string' && /[\x00-\x20\x7f]/.test(rawPath)) {
+        if (typeof rawPath === 'string' && H2_BAD_PATH_RE.test(rawPath)) {
           const id = this._nextStreamId;
           this._nextStreamId += 2;
           const badStream = new ClientHttp2Stream(this, id);
@@ -3130,17 +3260,20 @@ globalThis.__home_tool_init_http2 = function(deps) {
         const stream = new ClientHttp2Stream(this, id);
         const ah = globalThis.__home_async_hooks_internal;
         if (ah) {
-          stream._asyncFrame = ah.captureFrame();
-          stream._asyncId = ah.allocId();
-          stream._asyncTriggerId = ah.executionAsyncId();
+          const frame = ah.captureFrame();
+          if (frame !== undefined || (typeof ah.enabledHooksExist === 'function' && ah.enabledHooksExist())) {
+            stream._asyncFrame = frame;
+            stream._asyncId = ah.allocId();
+            stream._asyncTriggerId = ah.executionAsyncId();
+          }
         }
         let wireRaw = inputRawPairs ? inputRawPairs.slice() : null;
         if (preservedSent) {
           const prefixRaw = [];
           for (const dk of [':method', ':authority', ':scheme', ':path']) {
-            if (defaults[dk] !== undefined && preservedSent[dk] === undefined && !(dk === ':authority' && inputHeaders.host !== undefined)) {
-              preservedSent[dk] = defaults[dk];
-              if (wireRaw) prefixRaw.push(dk, defaults[dk]);
+            if (mergedRaw[dk] !== undefined && preservedSent[dk] === undefined && !(dk === ':authority' && inputHeaders.host !== undefined)) {
+              preservedSent[dk] = mergedRaw[dk];
+              if (wireRaw) prefixRaw.push(dk, mergedRaw[dk]);
             }
           }
           if (wireRaw && prefixRaw.length > 0) wireRaw = prefixRaw.concat(wireRaw);
@@ -3186,7 +3319,7 @@ globalThis.__home_tool_init_http2 = function(deps) {
         stream._paddingStrategy = reqPadStrategy;
         const hdrBlock = reqPadStrategy === HTTP2_CONSTANTS.PADDING_STRATEGY_ALIGNED
           ? encodeHpackHeaderBlock(validated)
-          : encodeHeaderBlock(validated, wireRaw);
+          : encodeHeaderBlock(validated, wireRaw, true);
         if (hdrBlock.length > this._maxSendHeaderBlockLength) {
           this._streams.delete(id);
           stream.rstCode = HTTP2_CONSTANTS.NGHTTP2_REFUSED_STREAM;
@@ -3233,21 +3366,6 @@ globalThis.__home_tool_init_http2 = function(deps) {
           }
           stream._headersSentToWire = true;
           this._activeOutStreams = (this._activeOutStreams || 0) + 1;
-          stream.once('close', () => {
-            if (stream._headersSentToWire) {
-              stream._headersSentToWire = false;
-              this._activeOutStreams = Math.max(0, (this._activeOutStreams || 0) - 1);
-            }
-            if (Array.isArray(this._pendingOutRequests) && this._pendingOutRequests.length > 0 && !this.destroyed && !this.closed) {
-              const maxConc = (this.remoteSettings && typeof this.remoteSettings.maxConcurrentStreams === 'number')
-                ? this.remoteSettings.maxConcurrentStreams
-                : 0xffffffff;
-              while (this._pendingOutRequests.length > 0 && ((this._activeOutStreams || 0) + (this._scheduledOutStreams || 0)) < maxConc) {
-                const nextSend = this._pendingOutRequests.shift();
-                nextSend();
-              }
-            }
-          });
           this._sendFrame(FRAME_HEADERS, flags, id, hdrBlock, reqPadStrategy);
           if (stream._pendingWrites.length > 0 || (stream._endRequested && !stream._sentEndData)) {
             if (deferDataFlush) {
@@ -3318,9 +3436,7 @@ globalThis.__home_tool_init_http2 = function(deps) {
           stream._endRequested = true;
           stream._sentEndData = true;
         }
-        queueMicrotask(() => {
-          if (!stream.destroyed && !stream.closed) stream.emit('ready');
-        });
+        stream._readyPending = true;
         if (o.signal) {
           const sig = o.signal;
           const onAbort = () => {
