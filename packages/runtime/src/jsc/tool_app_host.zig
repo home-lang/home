@@ -1470,6 +1470,7 @@ pub const Host = struct {
                 if (try timers.checkpoint(uncaught_handler)) |diag| return diag;
                 return null;
             }
+            if (try timers.flushNextTicks(uncaught_handler)) |diag| return diag;
 
             // Check loop liveness BEFORE running timers/immediates (matching libuv
             // uv__loop_alive), so unref'd immediates/timers never run when nothing
@@ -1560,6 +1561,7 @@ pub const Host = struct {
                 if (try timers.checkpoint(uncaught_handler)) |diag| return diag;
                 return null;
             }
+            if (try timers.flushNextTicks(uncaught_handler)) |diag| return diag;
             const keep_alive = timers.hasReferences() or self.hasActiveServer() or tick.active or hasActiveFetches();
             if (!keep_alive) {
                 // Loop back to the top-of-loop idle check so `beforeExit` is emitted

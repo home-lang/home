@@ -3492,7 +3492,7 @@
         if (stdio[i] === 'pipe') { hasExtraPipe = true; break; }
       }
       if (hasExtraPipe && !globalThis.__home_tool_ipc_sockets && builtins) {
-        void builtins.net;
+        void (builtins.net && builtins.net.Socket);
       }
       const ipcSocks = globalThis.__home_tool_ipc_sockets;
       for (let i = 3; i < stdio.length; i++) {

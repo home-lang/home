@@ -649,14 +649,48 @@ globalThis.__home_tool_inspect_factory = function(deps) {
       } catch {}
       return `[class ${name}${superName}]`;
     }
-    const tag = safeToStringTag(fn);
     let kind = 'Function';
-    if (tag === '[object AsyncGeneratorFunction]') kind = 'AsyncGeneratorFunction';
-    else if (tag === '[object AsyncFunction]') kind = 'AsyncFunction';
-    else if (tag === '[object GeneratorFunction]') kind = 'GeneratorFunction';
+    if (/^async\s+function\s*\*/.test(trimmed)) kind = 'AsyncGeneratorFunction';
+    else if (/^async\s+function\b/.test(trimmed) || (/^async(?:\s*\(|\s+[A-Za-z_$])/.test(trimmed) && trimmed.includes('=>'))) kind = 'AsyncFunction';
+    else if (/^function\s*\*/.test(trimmed)) kind = 'GeneratorFunction';
+    else {
+      const tag = safeToStringTag(fn);
+      if (tag === '[object AsyncGeneratorFunction]') kind = 'AsyncGeneratorFunction';
+      else if (tag === '[object AsyncFunction]') kind = 'AsyncFunction';
+      else if (tag === '[object GeneratorFunction]') kind = 'GeneratorFunction';
+    }
     const name = fn.name;
-    if (name) return `[${kind}: ${name}]`;
-    return isBun ? `[${kind}]` : `[${kind} (anonymous)]`;
+    let proto = null;
+    try { proto = ObjectGetPrototypeOf(fn); } catch {}
+    const hasName = name !== '' && name !== undefined;
+    let head;
+    if (proto === null) {
+      head = hasName ? `[${kind} (null prototype): ${name}]` : `[${kind} (null prototype)]`;
+    } else if (hasName) {
+      head = `[${kind}: ${name}]`;
+    } else {
+      head = isBun ? `[${kind}]` : `[${kind} (anonymous)]`;
+    }
+    if (proto !== null && !isBun) {
+      let protoCtorName = '';
+      try {
+        if (proto.constructor && typeof proto.constructor.name === 'string') {
+          protoCtorName = proto.constructor.name;
+        }
+      } catch {}
+      if (protoCtorName && protoCtorName !== kind && protoCtorName !== 'Function') {
+        head += ` ${protoCtorName}`;
+      }
+    }
+    if (!isBun) {
+      try {
+        if (ObjectPrototype.hasOwnProperty.call(fn, Symbol.toStringTag) && typeof fn[Symbol.toStringTag] === 'string') {
+          const ownTag = fn[Symbol.toStringTag];
+          if (ownTag && ownTag !== kind) head += ` [${ownTag}]`;
+        }
+      } catch {}
+    }
+    return head;
   }
 
   function formatNumberWithSeparator(numStr) {
@@ -1526,7 +1560,7 @@ globalThis.__home_tool_inspect_factory = function(deps) {
       const ctorName = getConstructorName(val) || 'TypedArray';
       const isBig = ctorName.startsWith('Big');
       const len = val.length;
-      if (len === 0) return `${ctorName}(0) []`;
+      if (len === 0 && !opts.showHidden) return `${ctorName}(0) []`;
       const limit = Math.min(len, maxArrayLength);
       const items = [];
       for (let i = 0; i < limit; i++) {
@@ -1535,6 +1569,14 @@ globalThis.__home_tool_inspect_factory = function(deps) {
           : utilStylize(formatNumberPlain(val[i], numericSeparator), 'number', opts));
       }
       if (len > limit) items.push(`... ${len - limit} more items`);
+      if (opts.showHidden) {
+        items.push(`[BYTES_PER_ELEMENT]: ${utilStylize(StringCtor(val.BYTES_PER_ELEMENT), 'number', opts)}`);
+        items.push(`[length]: ${utilStylize(StringCtor(val.length), 'number', opts)}`);
+        items.push(`[byteLength]: ${utilStylize(StringCtor(val.byteLength), 'number', opts)}`);
+        items.push(`[byteOffset]: ${utilStylize(StringCtor(val.byteOffset), 'number', opts)}`);
+        items.push(`[buffer]: ArrayBuffer { [byteLength]: ${utilStylize(StringCtor(val.buffer.byteLength), 'number', opts)} }`);
+        return `${ctorName}(${len}) [\n${nextIndent}${items.join(',\n' + nextIndent)}\n${indentStr}]`;
+      }
       const single = `${ctorName}(${len}) [ ${items.join(', ')} ]`;
       if (stripAnsi(single).length <= breakLength) return single;
       return `${ctorName}(${len}) [\n${nextIndent}${items.join(', ')}\n${indentStr}]`;
@@ -1801,9 +1843,14 @@ globalThis.__home_tool_inspect_factory = function(deps) {
   }
 
   function formatUtilError(err, opts, depth, seen, circSet, circIds, indentStr, nextIndent) {
-    const header = err.stack
-      ? formatErrorFrames(err.stack, indentStr)
-      : `[${err.name || 'Error'}${err.message ? ': ' + err.message : ''}]`;
+    let header;
+    if (typeof err.stack === 'string' && err.stack.length > 0) {
+      header = err.stack.includes('\n')
+        ? formatErrorFrames(err.stack, indentStr)
+        : `[${err.stack}]`;
+    } else {
+      header = `[${err.name || 'Error'}${err.message ? ': ' + err.message : ''}]`;
+    }
     const props = [];
     const ownKeys = ObjectKeys(err);
     for (let i = 0; i < ownKeys.length; i++) {

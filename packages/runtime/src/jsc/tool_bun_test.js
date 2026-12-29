@@ -1150,6 +1150,9 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
             pendingExpectations = [];
             currentTestSnapBase = fullSnapPrefix ? `${fullSnapPrefix} ${t.name}` : t.name;
             try {
+              if (typeof globalThis.__home_post_microtask_flush === 'function') {
+                globalThis.__home_post_microtask_flush();
+              }
               if (typeof t.fn === 'function') await invokeWithTimeout(t.fn, t.timeout);
               if (pendingExpectations.length > 0) {
                 const pending = pendingExpectations.splice(0);

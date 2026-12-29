@@ -11095,7 +11095,88 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
     if (typeof proc.nextTick === 'function') {
       const origNextTick = proc.nextTick.bind(proc);
+      const origQueueMicrotask = typeof globalThis.queueMicrotask === 'function' ? globalThis.queueMicrotask : null;
+      const markNextTickDirty = typeof globalThis.__home_tool_mark_next_tick_dirty === 'function'
+        ? globalThis.__home_tool_mark_next_tick_dirty
+        : null;
       const deferredNextTicks = [];
+      const ntQueue = [];
+      let ntHead = 0;
+      let inMicrotaskCheckpoint = false;
+      let drainScheduled = false;
+
+      function dispatchUncaughtTick(err) {
+        try {
+          if (typeof proc._uncaughtExceptionCaptureCb === 'function') {
+            proc._uncaughtExceptionCaptureCb(err);
+            return;
+          }
+          if (typeof proc.emit === 'function') {
+            proc.emit('uncaughtExceptionMonitor', err, 'uncaughtException');
+            if (proc.emit('uncaughtException', err, 'uncaughtException')) return;
+          }
+        } catch (handlerErr) {
+          ntQueue.length = 0;
+          ntHead = 0;
+          origNextTick(() => { throw handlerErr; });
+          return;
+        }
+        ntQueue.length = 0;
+        ntHead = 0;
+        origNextTick(() => { throw err; });
+      }
+
+      function runNextTickItem(item) {
+        const ah = item.ah;
+        if (ah) {
+          const prev = ah.swapFrame(item.frame);
+          try {
+            Reflect.apply(item.cb, undefined, item.args);
+          } catch (err) {
+            dispatchUncaughtTick(err);
+          } finally {
+            ah.swapFrame(prev);
+          }
+        } else {
+          try {
+            Reflect.apply(item.cb, undefined, item.args);
+          } catch (err) {
+            dispatchUncaughtTick(err);
+          }
+        }
+      }
+
+      function drainNextTickQueue() {
+        while (ntHead < ntQueue.length) {
+          const item = ntQueue[ntHead];
+          ntQueue[ntHead++] = undefined;
+          if (ntHead === ntQueue.length) {
+            ntQueue.length = 0;
+            ntHead = 0;
+          }
+          if (proc._exiting) {
+            ntQueue.length = 0;
+            ntHead = 0;
+            break;
+          }
+          runNextTickItem(item);
+        }
+      }
+
+      function drainPhase1And2() {
+        drainScheduled = false;
+        drainNextTickQueue();
+        if (markNextTickDirty) {
+          inMicrotaskCheckpoint = true;
+          markNextTickDirty();
+        }
+      }
+
+      globalThis.__home_post_microtask_flush = function flushPostMicrotaskNextTicks() {
+        inMicrotaskCheckpoint = false;
+        drainNextTickQueue();
+      };
+
       globalThis.__home_flush_next_ticks = function flushDeferredNextTicks(uncaughtFn) {
         while (deferredNextTicks.length > 0) {
           const item = deferredNextTicks.shift();
@@ -11107,16 +11188,58 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           }
         }
       };
-      proc.nextTick = function nextTick(cb, ...args) {
-        if (typeof cb !== 'function') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
-        }
-        if (globalThis.__home_defer_next_ticks) {
-          deferredNextTicks.push({ cb, args });
-          return;
-        }
-        return origNextTick(cb, ...args);
-      };
+
+      if (origQueueMicrotask) {
+        proc.nextTick = function nextTick(cb, ...args) {
+          if (typeof cb !== 'function') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+          }
+          if (globalThis.__home_defer_next_ticks) {
+            deferredNextTicks.push({ cb, args });
+            return;
+          }
+          if (proc._exiting) return;
+          const ah = globalThis.__home_async_hooks_internal || null;
+          const frame = ah ? ah.captureFrame() : undefined;
+          ntQueue.push({ cb, args, ah, frame });
+          if (inMicrotaskCheckpoint && markNextTickDirty) {
+            markNextTickDirty();
+          } else if (!drainScheduled) {
+            drainScheduled = true;
+            origQueueMicrotask(drainPhase1And2);
+          }
+        };
+        globalThis.queueMicrotask = function queueMicrotask(cb) {
+          if (typeof cb !== 'function') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+          }
+          if (inMicrotaskCheckpoint) {
+            origQueueMicrotask(cb);
+            return;
+          }
+          origQueueMicrotask(function runQueuedMicrotask() {
+            if (!inMicrotaskCheckpoint) {
+              drainNextTickQueue();
+              if (markNextTickDirty) {
+                inMicrotaskCheckpoint = true;
+                markNextTickDirty();
+              }
+            }
+            cb();
+          });
+        };
+      } else {
+        proc.nextTick = function nextTick(cb, ...args) {
+          if (typeof cb !== 'function') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+          }
+          if (globalThis.__home_defer_next_ticks) {
+            deferredNextTicks.push({ cb, args });
+            return;
+          }
+          return origNextTick(cb, ...args);
+        };
+      }
     }
     if (!Array.isArray(proc.moduleLoadList)) proc.moduleLoadList = [];
     if (typeof proc.threadCpuUsage !== 'function') {

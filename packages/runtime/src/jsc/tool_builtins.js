@@ -3996,14 +3996,73 @@
     builtins.dns = dnsSyncMod;
     builtins['node:dns'] = dnsSyncMod;
   }
-  // Install lazy net/dgram getters BEFORE tool_app_host runs so forked IPC workers
-  // (HOME_IPC_SOCKET) can connect via builtins['node:net'] during app_host init while
-  // normal processes keep tool_net_dgram.js 100% unloaded.
+  // Expose lightweight net helpers (isIP*, get/setDefaultAutoSelectFamily*) eagerly on
+  // builtins.net / builtins['node:net'] while keeping the heavy POSIX socket/server/dgram
+  // layer (tool_net_dgram.js) lazy behind property getters. This avoids ~15ms of startup work
+  // whenever a script (such as Node's test/common/index.js) requires 'net' only to read or set
+  // autoSelectFamily defaults.
   const baseNetApiShared = builtins.net || {};
   const baseDgramApiShared = builtins.dgram;
+  const netAutoSelectState = { family: true, timeout: 500, initialized: false };
+  globalThis.__home_net_autoselect = netAutoSelectState;
+  function initNetAutoSelectState() {
+    if (netAutoSelectState.initialized) return;
+    netAutoSelectState.initialized = true;
+    if (globalThis.process && Array.isArray(globalThis.process.execArgv)) {
+      const ea = globalThis.process.execArgv;
+      for (let i = 0; i < ea.length; i++) {
+        const arg = ea[i];
+        if (arg === '--no-network-family-autoselection') netAutoSelectState.family = false;
+        else if (arg === '--network-family-autoselection') netAutoSelectState.family = true;
+        else if (arg.startsWith('--network-family-autoselection-attempt-timeout=')) {
+          const ms = Number(arg.slice('--network-family-autoselection-attempt-timeout='.length));
+          if (Number.isInteger(ms) && ms > 0) netAutoSelectState.timeout = ms;
+        }
+      }
+    }
+  }
+  baseNetApiShared.getDefaultAutoSelectFamily = () => {
+    initNetAutoSelectState();
+    return netAutoSelectState.family;
+  };
+  baseNetApiShared.setDefaultAutoSelectFamily = (v) => {
+    initNetAutoSelectState();
+    if (typeof v !== 'boolean') {
+      const err = new TypeError('The "value" argument must be of type boolean.');
+      err.code = 'ERR_INVALID_ARG_TYPE';
+      throw err;
+    }
+    netAutoSelectState.family = v;
+  };
+  baseNetApiShared.getDefaultAutoSelectFamilyAttemptTimeout = () => {
+    initNetAutoSelectState();
+    return netAutoSelectState.timeout;
+  };
+  baseNetApiShared.setDefaultAutoSelectFamilyAttemptTimeout = (v) => {
+    initNetAutoSelectState();
+    if (typeof v !== 'number' || v < 1) {
+      const err = new RangeError('The value of "value" is out of range.');
+      err.code = 'ERR_OUT_OF_RANGE';
+      throw err;
+    }
+    netAutoSelectState.timeout = v < 10 ? 10 : v;
+  };
+
+  const lazyNetPropNames = [
+    'Server', 'Socket', 'Stream', 'createServer', 'createConnection', 'connect',
+    '_normalizeArgs', '_setSimultaneousAccepts', 'SocketAddress', 'BlockList',
+  ];
+  const lazyNetPropOverrides = new Map();
+
   function ensureNetDgramShared() {
     if (!lazyHooks.netDgramLoaded) {
       lazyHooks.netDgramLoaded = true;
+      for (let i = 0; i < lazyNetPropNames.length; i++) {
+        const prop = lazyNetPropNames[i];
+        if (!lazyNetPropOverrides.has(prop)) {
+          delete baseNetApiShared[prop];
+        }
+      }
       Object.defineProperty(builtins, 'net', { value: baseNetApiShared, writable: true, enumerable: true, configurable: true });
       Object.defineProperty(builtins, 'node:net', { value: baseNetApiShared, writable: true, enumerable: true, configurable: true });
       Object.defineProperty(builtins, 'dgram', { value: baseDgramApiShared, writable: true, enumerable: true, configurable: true });
@@ -4020,15 +4079,35 @@
         lazyHooks.netDgram[i](builtins);
       }
       lazyHooks.netDgram.length = 0;
+      if (lazyNetPropOverrides.size > 0) {
+        for (const [k, v] of lazyNetPropOverrides) {
+          Object.defineProperty(baseNetApiShared, k, { value: v, writable: true, enumerable: true, configurable: true });
+        }
+        lazyNetPropOverrides.clear();
+      }
     }
   }
   if (typeof globalThis.__home_tool_eval_lazy === 'function' && globalThis.__home_tool_sockets) {
-    const netNamesPre = ['net', 'node:net', 'dgram', 'node:dgram'];
-    for (let i = 0; i < netNamesPre.length; i++) {
-      const nn = netNamesPre[i];
-      Object.defineProperty(builtins, nn, {
-        get() { ensureNetDgramShared(); return builtins[nn]; },
-        set(v) { Object.defineProperty(builtins, nn, { value: v, writable: true, enumerable: true, configurable: true }); },
+    Object.defineProperty(builtins, 'net', { value: baseNetApiShared, writable: true, enumerable: true, configurable: true });
+    Object.defineProperty(builtins, 'node:net', { value: baseNetApiShared, writable: true, enumerable: true, configurable: true });
+    for (let i = 0; i < lazyNetPropNames.length; i++) {
+      const prop = lazyNetPropNames[i];
+      Object.defineProperty(baseNetApiShared, prop, {
+        get() { ensureNetDgramShared(); return baseNetApiShared[prop]; },
+        set(v) {
+          lazyNetPropOverrides.set(prop, v);
+          Object.defineProperty(baseNetApiShared, prop, { value: v, writable: true, enumerable: true, configurable: true });
+        },
+        enumerable: true,
+        configurable: true,
+      });
+    }
+    const dgramNamesPre = ['dgram', 'node:dgram'];
+    for (let i = 0; i < dgramNamesPre.length; i++) {
+      const dn = dgramNamesPre[i];
+      Object.defineProperty(builtins, dn, {
+        get() { ensureNetDgramShared(); return builtins[dn]; },
+        set(v) { Object.defineProperty(builtins, dn, { value: v, writable: true, enumerable: true, configurable: true }); },
         enumerable: true,
         configurable: true,
       });

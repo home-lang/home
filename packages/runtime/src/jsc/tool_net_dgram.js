@@ -315,20 +315,24 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
   globalThis.__home_tool_net_sync_host_mode = syncTimerRef;
 
   // ---- node:net ----
-  let defaultAutoSelectFamily = true;
-  let defaultAutoSelectFamilyAttemptTimeout = 500;
-  if (globalThis.process && Array.isArray(globalThis.process.execArgv)) {
-    const ea = globalThis.process.execArgv;
-    for (let i = 0; i < ea.length; i++) {
-      const arg = ea[i];
-      if (arg === '--no-network-family-autoselection') defaultAutoSelectFamily = false;
-      else if (arg === '--network-family-autoselection') defaultAutoSelectFamily = true;
-      else if (arg.startsWith('--network-family-autoselection-attempt-timeout=')) {
-        const ms = Number(arg.slice('--network-family-autoselection-attempt-timeout='.length));
-        if (Number.isInteger(ms) && ms > 0) defaultAutoSelectFamilyAttemptTimeout = ms;
+  const sharedAutoSelect = globalThis.__home_net_autoselect || { family: true, timeout: 500, initialized: false };
+  if (!sharedAutoSelect.initialized) {
+    sharedAutoSelect.initialized = true;
+    if (globalThis.process && Array.isArray(globalThis.process.execArgv)) {
+      const ea = globalThis.process.execArgv;
+      for (let i = 0; i < ea.length; i++) {
+        const arg = ea[i];
+        if (arg === '--no-network-family-autoselection') sharedAutoSelect.family = false;
+        else if (arg === '--network-family-autoselection') sharedAutoSelect.family = true;
+        else if (arg.startsWith('--network-family-autoselection-attempt-timeout=')) {
+          const ms = Number(arg.slice('--network-family-autoselection-attempt-timeout='.length));
+          if (Number.isInteger(ms) && ms > 0) sharedAutoSelect.timeout = ms;
+        }
       }
     }
   }
+  let defaultAutoSelectFamily = sharedAutoSelect.family;
+  let defaultAutoSelectFamilyAttemptTimeout = sharedAutoSelect.timeout;
 
   class NetSocket extends Duplex {
     constructor(options) {
@@ -887,7 +891,10 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         this._server = null;
       }
       const had = Boolean(hadError || this._hadError);
-      queueMicrotask(() => this.emit('close', had));
+      const sched = (globalThis.process && typeof globalThis.process.nextTick === 'function')
+        ? globalThis.process.nextTick
+        : queueMicrotask;
+      sched(() => this.emit('close', had));
     }
 
     connect(...args) {
@@ -2367,11 +2374,13 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
   netApi.setDefaultAutoSelectFamily = (v) => {
     if (typeof v !== 'boolean') throw makeNodeError('ERR_INVALID_ARG_TYPE', 'The "value" argument must be of type boolean.', TypeError);
     defaultAutoSelectFamily = v;
+    sharedAutoSelect.family = v;
   };
   netApi.getDefaultAutoSelectFamilyAttemptTimeout = () => defaultAutoSelectFamilyAttemptTimeout;
   netApi.setDefaultAutoSelectFamilyAttemptTimeout = (v) => {
     if (typeof v !== 'number' || v < 1) throw makeNodeError('ERR_OUT_OF_RANGE', 'The value of "value" is out of range.', RangeError);
     defaultAutoSelectFamilyAttemptTimeout = v < 10 ? 10 : v;
+    sharedAutoSelect.timeout = defaultAutoSelectFamilyAttemptTimeout;
   };
   builtins.net = netApi;
   builtins['node:net'] = netApi;

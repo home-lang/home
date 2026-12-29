@@ -82,6 +82,8 @@ pub const Loop = struct {
     ctx: *types.JSContextRef,
     kernel: ?Kernel = null,
     noop_fn: ?*types.JSObject = null,
+    flush_next_ticks_fn: ?*types.JSObject = null,
+    post_microtask_dirty: bool = false,
     tasks: std.ArrayListUnmanaged(Task) = .empty,
     immediates: std.ArrayListUnmanaged(Task) = .empty,
     next_id: u64 = 1,
@@ -104,6 +106,7 @@ pub const Loop = struct {
         callback.registerCallback(self.ctx, global, "__home_tool_timer_schedule", schedule);
         callback.registerCallback(self.ctx, global, "__home_tool_timer_control", control);
         callback.registerCallback(self.ctx, global, "__home_tool_immediate_schedule", scheduleImmediate);
+        callback.registerCallback(self.ctx, global, "__home_tool_mark_next_tick_dirty", markNextTickDirty);
     }
 
     fn release(self: *Loop, task: Task) void {
@@ -119,6 +122,10 @@ pub const Loop = struct {
         if (self.noop_fn) |nf| {
             api.JSValueUnprotect(self.ctx, @ptrCast(nf));
             self.noop_fn = null;
+        }
+        if (self.flush_next_ticks_fn) |ff| {
+            api.JSValueUnprotect(self.ctx, @ptrCast(ff));
+            self.flush_next_ticks_fn = null;
         }
         if (self.kernel) |k| {
             _ = std.c.close(k.fd);
@@ -146,6 +153,7 @@ pub const Loop = struct {
     }
 
     pub fn hasReferences(self: *Loop) bool {
+        if (self.post_microtask_dirty) return true;
         for (self.tasks.items) |task| if (task.referenced) return true;
         for (self.immediates.items) |task| if (task.referenced) return true;
         return false;
@@ -283,7 +291,41 @@ pub const Loop = struct {
         return obj;
     }
 
+    fn ensureFlushNextTicksFn(self: *Loop) ?*types.JSObject {
+        if (self.flush_next_ticks_fn) |ff| return ff;
+        var exc: ?*types.JSValue = null;
+        const src = "(function(){ if (typeof globalThis.__home_post_microtask_flush === 'function') globalThis.__home_post_microtask_flush(); })";
+        const val = api.ZJSEvaluateScriptUTF8(self.ctx, src.ptr, src.len, null, null, 1, &exc) orelse return null;
+        const obj = api.JSValueToObject(self.ctx, val, null) orelse return null;
+        api.JSValueProtect(self.ctx, @ptrCast(obj));
+        self.flush_next_ticks_fn = obj;
+        return obj;
+    }
+
+    pub fn flushNextTicks(self: *Loop, handler: *types.JSValue) !?[]u8 {
+        if (!self.post_microtask_dirty) return null;
+        while (self.post_microtask_dirty) {
+            self.post_microtask_dirty = false;
+            var exception: ?*types.JSValue = null;
+            if (self.ensureFlushNextTicksFn()) |ff| {
+                _ = api.JSObjectCallAsFunction(self.ctx, ff, null, 0, null, &exception);
+            }
+            if (exception) |thrown| {
+                api.JSValueProtect(self.ctx, thrown);
+                defer api.JSValueUnprotect(self.ctx, thrown);
+                const uncaught = api.JSValueToObject(self.ctx, handler, null) orelse return error.InvalidUncaughtHandler;
+                const arguments = [_]?*types.JSValue{thrown};
+                exception = null;
+                const handled = api.JSObjectCallAsFunction(self.ctx, uncaught, null, 1, &arguments, &exception);
+                if (exception) |failure| return try evaluate.valueToUtf8(self.allocator, self.ctx, failure);
+                if (handled == null) return error.TimerDispatchFailed;
+            }
+        }
+        return null;
+    }
+
     pub fn checkpointRejectionsOnly(self: *Loop, handler: *types.JSValue) !?[]u8 {
+        if (try self.flushNextTicks(handler)) |diagnostic| return diagnostic;
         if (comptime options.use_zig_js) return rejections.checkpoint(self.allocator, self.ctx, handler);
         return null;
     }
@@ -300,6 +342,7 @@ pub const Loop = struct {
                 _ = api.ZJSEvaluateScriptUTF8(self.ctx, "", 0, null, null, 1, &exception);
             }
             if (exception) |thrown| return try evaluate.valueToUtf8(self.allocator, self.ctx, thrown);
+            if (try self.flushNextTicks(handler)) |diagnostic| return diagnostic;
             return rejections.checkpoint(self.allocator, self.ctx, handler);
         }
         const jobs = try evaluate.evaluateUtf8Detailed(self.allocator, self.ctx, "", "home:timer-checkpoint", 1);
@@ -362,6 +405,19 @@ pub const Loop = struct {
 fn owner(ctx: *types.JSContextRef) ?*Loop {
     const loop = active orelse return null;
     return if (loop.ctx == ctx) loop else null;
+}
+
+fn markNextTickDirty(ctx: ?*types.JSContextRef, function: ?*types.JSObject, this: ?*types.JSObject, count: usize, args: [*c]const ?*types.JSValue, exception: api.ExceptionRef) callconv(.c) ?*types.JSValue {
+    _ = function;
+    _ = this;
+    _ = count;
+    _ = args;
+    _ = exception;
+    const c = ctx orelse return null;
+    if (owner(c)) |loop| {
+        loop.post_microtask_dirty = true;
+    }
+    return api.JSValueMakeUndefined(c);
 }
 
 fn schedule(ctx: ?*types.JSContextRef, function: ?*types.JSObject, this: ?*types.JSObject, count: usize, args: [*c]const ?*types.JSValue, exception: api.ExceptionRef) callconv(.c) ?*types.JSValue {
