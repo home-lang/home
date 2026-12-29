@@ -5,7 +5,7 @@ description: Live per-category pass counts across the complete upstream TypeScri
 
 # Compatibility & 100% Coverage Roadmap
 
-_Generated on 2026-12-28 23:42 UTC against commit `03744126e` (`zig-js@0.2.4`) directly from the real upstream **TypeScript**, **Node.js**, **Bun**, and **Web Platform** test suites vendored in this repository._
+_Generated on 2026-12-29 01:55 UTC against commit `3b0b3b09d` (`zig-js@0.2.4`) directly from the real upstream **TypeScript**, **Node.js**, **Bun**, and **Web Platform** test suites vendored in this repository._
 
 > **100% honest accounting:** Every upstream test suite required for true 100% compatibility is included in the denominator — including suites we have not wired yet (such as TypeScript `fourslash/`, Bun `napi/`, or Node.js `http2`/`tls`/`dgram`/`cluster`). Platform or environment skips (`1..0 # Skipped:`, Windows/Linux-only guards, or Bun `*.test.*` files with `0 pass`) are reported strictly under **Skipped** and are **never** counted as passing.
 
@@ -78,9 +78,9 @@ _Generated on 2026-12-28 23:42 UTC against commit `03744126e` (`zig-js@0.2.4`) d
 
 | Suite | Source | Genuine Passed | Skipped | Failed | Total | Runnable Pass Rate | Overall Progress |
 |---|---|---:|---:|---:|---:|---:|---|
-| **Official Node.js (test/parallel)** | `packages/runtime/test/test/js/node/test/parallel/test-*` | 2,678 | 96 | 44 | 2,818 | **98.4%** | `██████████` 95.0% |
+| **Official Node.js (test/parallel)** | `packages/runtime/test/test/js/node/test/parallel/test-*` | 2,679 | 96 | 43 | 2,818 | **98.4%** | `██████████` 95.1% |
 | **Official Node.js (test/sequential)** | `packages/runtime/test/test/js/node/test/sequential/test-*` | 36 | 12 | 2 | 50 | **94.7%** | `███████░░░` 72.0% |
-| **Bun Node.js Compat (js/node)** | `packages/runtime/test/test/js/node/**/*.test.*` | 175 | 16 | 74 | 265 | **70.3%** | `███████░░░` 66.0% |
+| **Bun Node.js Compat (js/node)** | `packages/runtime/test/test/js/node/**/*.test.*` | 174 | 16 | 75 | 265 | **69.9%** | `███████░░░` 65.7% |
 
 ### Complete 47-Module Node.js Core Roadmap
 
@@ -93,10 +93,10 @@ _Generated on 2026-12-28 23:42 UTC against commit `03744126e` (`zig-js@0.2.4`) d
 | `node:cluster` | 🟢 High | 53 / 0 / 54 | — | Multi-worker process clustering & shared socket dispatch |
 | `node:console` | 🟢 High | 14 / 0 / 14 | 2 / 2 | Custom Console formatting, colors, inspect options & TTY width |
 | `node:constants` | 🟢 High | — | — | POSIX errno/fs flags verified via native_constants.mjs; crypto/zlib constants partial |
-| `node:crypto` | 🟢 High | 103 / 1 / 107 | 15 / 17 | OpenSSL-compat ciphers, sign/verify RSA/EC/Ed25519, X509, DH |
+| `node:crypto` | 🟢 High | 104 / 1 / 107 | 15 / 17 | OpenSSL-compat ciphers, sign/verify RSA/EC/Ed25519, X509, DH |
 | `node:dgram` | 🟢 High | 65 / 1 / 66 | 1 / 1 | Native UDP sockets (createSocket, bind, send, multicast) |
 | `node:diagnostics_channel` | 🟢 High | 35 / 0 / 35 | 0 / 1 | TracingChannel async store binding & built-in hooks |
-| `node:dns` | 🟢 High | 23 / 0 / 23 | 3 / 3 | Full c-ares / native record resolvers (resolve4/6/MX/TXT/SRV/Resolver) |
+| `node:dns` | 🟢 High | 23 / 0 / 23 | 2 / 3 | Full c-ares / native record resolvers (resolve4/6/MX/TXT/SRV/Resolver) |
 | `node:domain` | 🟢 High | 4 / 0 / 4 | — | Legacy domain error-catching context |
 | `node:events` | 🟢 High | 39 / 0 / 39 | 1 / 1 | EventEmitter errorMonitor, captureRejections, maxListeners warnings |
 | `node:fs` | 🟢 High | 316 / 11 / 328 | 11 / 21 | ReadStream/WriteStream, fs.watch/watchFile, FileHandle, full errno parity |
@@ -135,7 +135,7 @@ _Generated on 2026-12-28 23:42 UTC against commit `03744126e` (`zig-js@0.2.4`) d
 | `node:worker_threads` | 🟢 High | 53 / 0 / 55 | 3 / 5 | Real OS-thread JS isolates, MessageChannel transferables, SharedArrayBuffer |
 | `node:zlib` | 🟢 High | 56 / 0 / 57 | 7 / 9 | Streaming Deflate/Inflate/Gzip/Gunzip/Brotli/Zstd classes & options |
 
-### Official Node.js `test/parallel` by Subsystem (2678/2722 runnable passed, 96 skipped)
+### Official Node.js `test/parallel` by Subsystem (2679/2722 runnable passed, 96 skipped)
 
 | Category | Passed | Skipped | Failed | Total | Runnable Pass Rate | Progress |
 |---|---:|---:|---:|---:|---:|---|
@@ -145,7 +145,7 @@ _Generated on 2026-12-28 23:42 UTC against commit `03744126e` (`zig-js@0.2.4`) d
 | `stream` | 259 | 0 | 1 | 260 | **99.6%** | `██████████` |
 | `tls` | 136 | 13 | 2 | 151 | **98.6%** | `██████████` |
 | `net` | 141 | 0 | 2 | 143 | **98.6%** | `██████████` |
-| `crypto` | 103 | 1 | 3 | 107 | **97.2%** | `██████████` |
+| `crypto` | 104 | 1 | 2 | 107 | **98.1%** | `██████████` |
 | `vm` | 91 | 0 | 6 | 97 | **93.8%** | `█████████░` |
 | `child_process` | 86 | 3 | 0 | 89 | **100.0%** | `██████████` |
 | `process` | 82 | 1 | 1 | 84 | **98.8%** | `██████████` |
@@ -256,7 +256,7 @@ _Generated on 2026-12-28 23:42 UTC against commit `03744126e` (`zig-js@0.2.4`) d
 |---|---|---:|---:|---:|---:|---:|---|
 | **Bun Core Runtime (js/bun)** | `packages/runtime/test/test/js/bun/**` | 94 | 15 | 319 | 428 | **22.8%** | `██░░░░░░░░` 22.0% |
 | **Bun Regressions (regression/)** | `packages/runtime/test/test/regression/**` | 62 | 18 | 316 | 396 | **16.4%** | `██░░░░░░░░` 15.7% |
-| **Bun Node.js Compat (js/node)** | `packages/runtime/test/test/js/node/**/*.test.*` | 175 | 16 | 74 | 265 | **70.3%** | `███████░░░` 66.0% |
+| **Bun Node.js Compat (js/node)** | `packages/runtime/test/test/js/node/**/*.test.*` | 174 | 16 | 75 | 265 | **69.9%** | `███████░░░` 65.7% |
 | **Bun CLI (cli/)** | `packages/runtime/test/test/cli/**` | 7 | 3 | 142 | 152 | **4.7%** | `░░░░░░░░░░` 4.6% |
 | **Web Platform APIs (js/web)** | `packages/runtime/test/test/js/web/**` | 33 | 6 | 112 | 151 | **22.8%** | `██░░░░░░░░` 21.9% |
 | **Bun Third-Party Ecosystem (js/third_party/)** | `packages/runtime/test/test/js/third_party/**` | 0 | 2 | 118 | 120 | **0.0%** | `░░░░░░░░░░` 0.0% |
@@ -361,8 +361,8 @@ _Generated on 2026-12-28 23:42 UTC against commit `03744126e` (`zig-js@0.2.4`) d
 | 1 | `'RangeError: Invalid string length'` |
 | 1 | `PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-common-gc.js (0 pass, 0 skip, 0 todo)` |
 | 1 | `TypeError: The "val" argument must be of type boolean. Received type number (1)` |
-| 1 | `Uncaught uncaughtException: Error: Unknown cipher: aes-128-ecb` |
 | 1 | `PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-http-server-connections-checking-leak.js (0` |
+| 1 | `Uncaught uncaughtException: Error: Cannot find module '../common/websocket-server'` |
 
 ### Bun Core Runtime (js/bun)
 
@@ -401,7 +401,7 @@ _Generated on 2026-12-28 23:42 UTC against commit `03744126e` (`zig-js@0.2.4`) d
 | 2 | `Uncaught uncaughtException: Error: Failed to build native addon` |
 | 1 | `Error: Expected 57.25 < 40` |
 | 1 | `Error: Expected function to throw` |
-| 1 | `Error: Expected 61913497 >= 63066931` |
+| 1 | `Error: Expected 61980672 >= 63134105` |
 
 ### Official TypeScript Conformance Suite (coarse)
 

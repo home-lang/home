@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-28 23:42 UTC",
-  "git_sha": "03744126e",
+  "generated_at": "2026-12-29 01:55 UTC",
+  "git_sha": "3b0b3b09d",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1265,12 +1265,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 175,
+      "passed": 174,
       "skipped": 16,
-      "failed": 74,
-      "pass_rate_pct": 70.28,
-      "coverage_pct": 66.04,
-      "elapsed_sec": 88.6,
+      "failed": 75,
+      "pass_rate_pct": 69.88,
+      "coverage_pct": 65.66,
+      "elapsed_sec": 87.1,
       "categories": {
         "(root)": {
           "passed": 15,
@@ -1337,12 +1337,12 @@
           "coverage_pct": 0.0
         },
         "dns": {
-          "passed": 3,
+          "passed": 2,
           "skipped": 0,
-          "failed": 0,
+          "failed": 1,
           "total": 3,
-          "pass_rate_pct": 100.0,
-          "coverage_pct": 100.0
+          "pass_rate_pct": 66.7,
+          "coverage_pct": 66.7
         },
         "events": {
           "passed": 1,
@@ -1583,7 +1583,11 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 61913497 >= 63066931",
+          "error": "Error: Expected 61980672 >= 63134105",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected { address: '2a00:<line>:c0f::8b', family: 6 } to equal { address: '2a00:<line>:c0f::71', family: 6 }",
           "count": 1
         },
         {
@@ -1629,10 +1633,6 @@
         {
           "error": "Error: Expected 'FAIL: could not find internal handle\\n' to be ''",
           "count": 1
-        },
-        {
-          "error": "Uncaught uncaughtException: Error: Cannot find package 'ws' from '/root/home-compat/packages/runtime/test/test/js/node/h",
-          "count": 1
         }
       ],
       "title": "Bun Node.js Compat (js/node)",
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2678,
+      "passed": 2679,
       "skipped": 96,
-      "failed": 44,
-      "pass_rate_pct": 98.38,
-      "coverage_pct": 95.03,
-      "elapsed_sec": 311.7,
+      "failed": 43,
+      "pass_rate_pct": 98.42,
+      "coverage_pct": 95.07,
+      "elapsed_sec": 320.9,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -1817,12 +1817,12 @@
           "coverage_pct": 0.0
         },
         "crypto": {
-          "passed": 103,
+          "passed": 104,
           "skipped": 1,
-          "failed": 3,
+          "failed": 2,
           "total": 107,
-          "pass_rate_pct": 97.2,
-          "coverage_pct": 96.3
+          "pass_rate_pct": 98.1,
+          "coverage_pct": 97.2
         },
         "datetime": {
           "passed": 1,
@@ -2643,10 +2643,6 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: Unknown cipher: aes-128-ecb",
-          "count": 1
-        },
-        {
           "error": "PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-http-server-connections-checking-leak.js (0",
           "count": 1
         },
@@ -2706,7 +2702,7 @@
       "failed": 2,
       "pass_rate_pct": 94.74,
       "coverage_pct": 72.0,
-      "elapsed_sec": 36.0,
+      "elapsed_sec": 36.9,
       "categories": {
         "buffer": {
           "passed": 0,
