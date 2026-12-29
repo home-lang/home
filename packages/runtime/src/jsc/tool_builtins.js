@@ -663,20 +663,20 @@
     if (!(this instanceof Stats)) {
       return new Stats(dev, mode, nlink, uid, gid, rdev, blksize, ino, size, blocks, atimeMs, mtimeMs, ctimeMs, birthtimeMs);
     }
-    this.dev = dev || 0;
-    this.mode = mode || 0;
-    this.nlink = nlink || 0;
-    this.uid = uid || 0;
-    this.gid = gid || 0;
-    this.rdev = rdev || 0;
-    this.blksize = blksize || 0;
-    this.ino = ino || 0;
-    this.size = size || 0;
-    this.blocks = blocks || 0;
-    this.atimeMs = atimeMs || 0;
-    this.mtimeMs = mtimeMs || 0;
-    this.ctimeMs = ctimeMs || 0;
-    this.birthtimeMs = birthtimeMs || 0;
+    this.dev = dev ?? 0;
+    this.mode = mode ?? 0;
+    this.nlink = nlink ?? 0;
+    this.uid = uid ?? 0;
+    this.gid = gid ?? 0;
+    this.rdev = rdev ?? 0;
+    this.blksize = blksize ?? 0;
+    this.ino = ino ?? 0;
+    this.size = size ?? 0;
+    this.blocks = blocks ?? 0;
+    this.atimeMs = atimeMs ?? 0;
+    this.mtimeMs = mtimeMs ?? 0;
+    this.ctimeMs = ctimeMs ?? 0;
+    this.birthtimeMs = birthtimeMs ?? 0;
     this.atime = new Date(Number(this.atimeMs));
     this.mtime = new Date(Number(this.mtimeMs));
     this.ctime = new Date(Number(this.ctimeMs));
@@ -1487,18 +1487,23 @@
       if (typeof ProviderURL !== 'function') unsupported('Home pathToFileURL requires the linked provider URL constructor');
       let resolved = posixPath.resolve(path);
       if (path.endsWith('/') && !resolved.endsWith('/')) resolved += '/';
-      let encoded = '';
-      // Preserve filename bytes as URL path data, including NUL, percent,
-      // backslashes and delimiters. Never let them become URL syntax.
-      // https://nodejs.org/api/url.html#urlpathtofileurlpath-options
-      for (const original of resolved) {
-        let point = original.codePointAt(0);
-        const character = point >= 0xd800 && point <= 0xdfff ? '\ufffd' : original;
-        point = character.codePointAt(0);
-        if (point > 0x7e) encoded += encodeURIComponent(character);
-        else if (point <= 0x20 || '"#%<>?[\\]^`{|}~'.includes(character))
-          encoded += '%' + point.toString(16).toUpperCase().padStart(2, '0');
-        else encoded += character;
+      let encoded;
+      if (!/[\x00-\x20"#%<>?\[\\\]^`{|}~\x7f-\uffff]/.test(resolved)) {
+        encoded = resolved;
+      } else {
+        encoded = '';
+        // Preserve filename bytes as URL path data, including NUL, percent,
+        // backslashes and delimiters. Never let them become URL syntax.
+        // https://nodejs.org/api/url.html#urlpathtofileurlpath-options
+        for (const original of resolved) {
+          let point = original.codePointAt(0);
+          const character = point >= 0xd800 && point <= 0xdfff ? '\ufffd' : original;
+          point = character.codePointAt(0);
+          if (point > 0x7e) encoded += encodeURIComponent(character);
+          else if (point <= 0x20 || '"#%<>?[\\]^`{|}~'.includes(character))
+            encoded += '%' + point.toString(16).toUpperCase().padStart(2, '0');
+          else encoded += character;
+        }
       }
       const result = new ProviderURL('file://' + encoded);
       // Retain the provider's real URL data and prototype when user code

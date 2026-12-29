@@ -811,7 +811,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof content !== 'string') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "content" argument must be of type string.', TypeError);
         }
-        const out = Object.create(null);
+        const out = {};
         const text = content.replace(/\r\n?/g, '\n');
         let i = 0;
         const len = text.length;
@@ -7007,6 +7007,31 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     };
 
     function normalizeString(pathStr, allowAboveRoot, separator, isPathSep) {
+      if (separator === '/') {
+        const len = pathStr.length;
+        if (len === 0) return '';
+        if (pathStr.indexOf('//') === -1 && pathStr.indexOf('/.') === -1 && pathStr.charCodeAt(0) !== 46) {
+          const start = pathStr.charCodeAt(0) === 47 ? 1 : 0;
+          const end = len > start && pathStr.charCodeAt(len - 1) === 47 ? len - 1 : len;
+          return start === 0 && end === len ? pathStr : pathStr.slice(start, end);
+        }
+        const parts = pathStr.split('/');
+        const segs = [];
+        for (let i = 0; i < parts.length; i++) {
+          const seg = parts[i];
+          if (seg.length === 0 || seg === '.') continue;
+          if (seg === '..') {
+            if (segs.length > 0 && segs[segs.length - 1] !== '..') {
+              segs.pop();
+            } else if (allowAboveRoot) {
+              segs.push('..');
+            }
+          } else {
+            segs.push(seg);
+          }
+        }
+        return segs.join('/');
+      }
       const segs = [];
       let lastSlash = -1;
       let dots = 0;
@@ -13442,6 +13467,44 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         timerClockMs() {
           return Math.floor(typeof globalThis.performance === 'object' && typeof globalThis.performance.now === 'function' ? globalThis.performance.now() : Date.now());
         },
+      };
+    }
+    if (typeof target.createStatsForIno !== 'function') {
+      target.createStatsForIno = function createStatsForIno(ino, isBigInt) {
+        const fsApi = builtins.fs || builtins['node:fs'];
+        const u64 = BigInt.asUintN(64, typeof ino === 'bigint' ? ino : BigInt(ino));
+        const val = isBigInt ? BigInt.asIntN(64, u64) : Number(u64);
+        const z = isBigInt ? 0n : 0;
+        return new fsApi.Stats(z, z, z, z, z, z, z, val, z, z, z, z, z, z);
+      };
+    }
+    if (typeof target.translateNtStatusToE !== 'function') {
+      const ntStatusMap = {
+        0x00000000: 'SUCCESS',
+        0xc0000022: 'PERM',
+        0xc00000ba: 'ISDIR',
+        0xc0000034: 'NOENT',
+        0xc0000101: 'NOTEMPTY',
+        0xc0000056: 'BUSY',
+        0xc0000043: 'BUSY',
+        0xc0000121: 'PERM',
+      };
+      target.translateNtStatusToE = function translateNtStatusToE(status) {
+        if (!globalThis.process || globalThis.process.platform !== 'win32') return undefined;
+        const u = status >>> 0;
+        return Object.prototype.hasOwnProperty.call(ntStatusMap, u) ? ntStatusMap[u] : 'UNKNOWN';
+      };
+    }
+    if (typeof target.translateUVErrorToE !== 'function') {
+      const uvErrMap = {
+        [-4058]: 'NOENT',
+        [-4083]: 'BADF',
+        [-4094]: 'UNKNOWN',
+      };
+      target.translateUVErrorToE = function translateUVErrorToE(code) {
+        if (!globalThis.process || globalThis.process.platform !== 'win32') return undefined;
+        const n = Number(code) | 0;
+        return Object.prototype.hasOwnProperty.call(uvErrMap, n) ? uvErrMap[n] : 'UNKNOWN';
       };
     }
   }

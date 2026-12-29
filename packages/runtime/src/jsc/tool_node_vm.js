@@ -983,7 +983,8 @@ globalThis.__home_tool_init_vm = function(deps) {
     globalThis.__home_vm_missing_import = function __home_vm_missing_import() {
       return Promise.reject(nodeErr('ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING', 'A dynamic import callback was not specified.', Error));
     };
-    const scriptInstances = new WeakSet();
+    const kVmScriptBrand = Symbol('kVmScriptBrand');
+    const isVmScript = (self) => Boolean(self && typeof self === 'object' && Object.prototype.hasOwnProperty.call(self, kVmScriptBrand));
     class Script {
       constructor(code, options) {
         const o = parseScriptConstructOpts(options, true);
@@ -1008,10 +1009,10 @@ globalThis.__home_tool_init_vm = function(deps) {
         } catch (err) {
           if (err instanceof SyntaxError) throw err;
         }
-        scriptInstances.add(this);
+        Object.defineProperty(this, kVmScriptBrand, { value: true });
       }
       runInThisContext(options) {
-        if (!scriptInstances.has(this)) {
+        if (!isVmScript(this)) {
           throw nodeErr('ERR_INVALID_THIS', 'Value of "this" must be of type Script', TypeError);
         }
         const e = parseScriptExecOpts(options, false);
@@ -1049,7 +1050,7 @@ globalThis.__home_tool_init_vm = function(deps) {
         }
       }
       runInContext(contextifiedObject, options) {
-        if (!scriptInstances.has(this)) {
+        if (!isVmScript(this)) {
           throw nodeErr('ERR_INVALID_THIS', 'Value of "this" must be of type Script', TypeError);
         }
         if (contextifiedObject === null || typeof contextifiedObject !== 'object') {
@@ -1069,7 +1070,7 @@ globalThis.__home_tool_init_vm = function(deps) {
         if (!this || typeof this.runInContext !== 'function') {
           throw new TypeError('this.runInContext is not a function');
         }
-        if (!scriptInstances.has(this)) {
+        if (!isVmScript(this)) {
           throw nodeErr('ERR_INVALID_THIS', 'Value of "this" must be of type Script', TypeError);
         }
         const e = parseScriptExecOpts(options, true);
@@ -1095,7 +1096,7 @@ globalThis.__home_tool_init_vm = function(deps) {
         return this.runInContext(ctx, options);
       }
       createCachedData() {
-        if (!scriptInstances.has(this)) {
+        if (!isVmScript(this)) {
           throw nodeErr('ERR_INVALID_THIS', 'Value of "this" must be of type Script', TypeError);
         }
         return Buffer.from(this._code, 'utf8');
