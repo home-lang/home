@@ -4025,10 +4025,6 @@ globalThis.__home_tool_init_http2 = function(deps) {
         this._sessions = new Set();
         this._http1Sockets = new Set();
         this._alpnCallback = isSecure && typeof opts.ALPNCallback === 'function' ? opts.ALPNCallback : null;
-        this._alpnProtocols = isSecure
-          ? (this._alpnCallback ? [] : (opts.ALPNProtocols ? builtins.tls._parseAlpnProtocols(opts.ALPNProtocols) : (this._allowHTTP1 ? ['h2', 'http/1.1'] : ['h2'])))
-          : ['h2c'];
-        this._pendingTlsClients = [];
         if (!isSecure) {
           if (!builtins._httpPlainServerPorts) builtins._httpPlainServerPorts = new Set();
           this.on('listening', () => {
@@ -4045,50 +4041,15 @@ globalThis.__home_tool_init_http2 = function(deps) {
             }
           });
         }
-        if (isSecure && builtins.tls && builtins.tls._tlsServerRegistry) {
-          const tlsReg = builtins.tls._tlsServerRegistry;
-          const sc = opts.secureContext || (typeof builtins.tls.createSecureContext === 'function' ? builtins.tls.createSecureContext(opts) : null);
-          const getRegKey = () => {
-            const addr = typeof this.address === 'function' ? this.address() : null;
-            if (!addr) return null;
-            return typeof addr === 'string' ? addr : (addr.port || null);
-          };
-          this.on('listening', () => {
-            const key = getRegKey();
-            if (key !== null) {
-              this._tlsRegKey = key;
-              tlsReg.set(key, {
-                alpnProtocols: this._alpnProtocols,
-                alpnCallback: this._alpnCallback,
-                secureContext: sc,
-                pendingClients: this._pendingTlsClients,
-                ticketGeneration: 1,
-                serverOpts: this._h2Opts,
-                server: this,
-                isH2Server: true,
-              });
-            }
-          });
-          this.on('close', () => {
-            const key = this._tlsRegKey !== undefined ? this._tlsRegKey : getRegKey();
-            if (key !== null) tlsReg.delete(key);
-          });
+        if (isSecure) {
+          const ALPNProtocols = this._alpnCallback ? undefined : opts.ALPNProtocols || (this._allowHTTP1 ? ['h2', 'http/1.1'] : ['h2']);
+          builtins.tls[Symbol.for('home.tls.internals')].secure(this, Object.assign({}, opts, { ALPNProtocols }));
         }
         if (typeof onRequest === 'function') this.on('request', onRequest);
 
-        this.on('connection', (sock) => {
-          const tlsClientMeta = isSecure ? (this._pendingTlsClients.shift() || null) : null;
+        this.on(isSecure ? 'secureConnection' : 'connection', (sock) => {
           if (isSecure) {
-            sock._isTlsWrapped = true;
-      sock.encrypted = true;
-            sock.servername = (tlsClientMeta && tlsClientMeta.servername) || 'localhost';
-            if (tlsClientMeta && tlsClientMeta.negotiatedAlpn !== undefined) {
-              sock.alpnProtocol = tlsClientMeta.negotiatedAlpn;
-            } else {
-              sock.alpnProtocol = this._alpnProtocols[0] || 'h2';
-            }
-            this.emit('secureConnection', sock);
-            if (tlsClientMeta && sock.alpnProtocol !== 'h2' && sock.alpnProtocol !== 'h2c') {
+            if (sock.alpnProtocol !== 'h2') {
               if (this._allowHTTP1 && (sock.alpnProtocol === 'http/1.1' || sock.alpnProtocol === false)) {
                 // Fall through to HTTP/1.1 protocol detection below
               } else {
@@ -4115,7 +4076,7 @@ globalThis.__home_tool_init_http2 = function(deps) {
             }
           }
           const startH2 = (initialChunk) => {
-            if (!sock.alpnProtocol) sock.alpnProtocol = isSecure ? 'h2' : 'h2c';
+            if (!isSecure && !sock.alpnProtocol) sock.alpnProtocol = 'h2c';
             const session = new Http2Session(HTTP2_CONSTANTS.NGHTTP2_SESSION_SERVER, sock, this._h2Opts);
             if (isSecure) {
               session._scheme = 'https';
@@ -4186,7 +4147,7 @@ globalThis.__home_tool_init_http2 = function(deps) {
             if (initialChunk && initialChunk.length > 0) session._onSocketData(initialChunk);
           };
 
-          if (this._allowHTTP1) {
+          if (this._allowHTTP1 && !(isSecure && sock.alpnProtocol === 'h2')) {
             // Real protocol detection on first bytes: HTTP/2 preface vs HTTP/1.1 request (#423)
             let peeked = Buffer.alloc(0);
             const onFirstData = (chunk) => {
@@ -4379,15 +4340,12 @@ globalThis.__home_tool_init_http2 = function(deps) {
           tlsOpts.servername = effectiveServername;
         }
         sock = builtins.tls.connect(tlsOpts);
-        sock.once('secureConnect', () => {
-          if (sock.alpnProtocol === false) sock.alpnProtocol = 'h2';
-        });
       } else {
         sock = netMod.connect(netConnectOpts);
       }
-      if (!sock.alpnProtocol) sock.alpnProtocol = isHttps ? 'h2' : 'h2c';
-      if (isHttps && !sock.servername) sock.servername = effectiveServername;
+      if (!sock.alpnProtocol && !sock.encrypted) sock.alpnProtocol = isHttps ? 'h2' : 'h2c';
       const session = new Http2Session(HTTP2_CONSTANTS.NGHTTP2_SESSION_CLIENT, sock, opts);
+      if (sock.encrypted) sock.once('secureConnect', () => { session.alpnProtocol = sock.alpnProtocol; });
       session._scheme = (u.protocol || 'http:').replace(/:$/, '');
       const authBaseHost = isHttps ? effectiveServername : host;
       const authHost = authBaseHost.includes(':') && !authBaseHost.startsWith('[') ? `[${authBaseHost}]` : authBaseHost;
@@ -4937,9 +4895,8 @@ globalThis.__home_tool_init_http2 = function(deps) {
           for (const [k, v] of Object.entries(headers)) this.setHeader(k, v);
         }
         this._writeHeadCalled = true;
-        if (this.stream && this.stream._requestHeaders && this.stream._requestHeaders[':method'] === 'HEAD') {
-          this._ensureHeaders(true);
-        }
+        // At once: the stream may go to somebody who waits for the client, as with CONNECT.
+        this._ensureHeaders(Boolean(this.stream._requestHeaders && this.stream._requestHeaders[':method'] === 'HEAD'));
         return this;
       }
       _ensureHeaders(endStream) {
