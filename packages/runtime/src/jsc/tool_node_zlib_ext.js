@@ -233,7 +233,15 @@ globalThis.__home_tool_init_zlib_ext = function(deps) {
             } else if (mode === 'inflate' || mode === 'unzip') {
               if ((buf[0] & 0x0f) !== 8) msg = 'unknown compression method';
               else if ((((buf[0] << 8) | buf[1]) % 31) !== 0) msg = 'incorrect header check';
+            } else if (mode === 'inflateRaw') {
+              const btype = (buf[0] >> 1) & 3;
+              if (btype === 0) msg = 'invalid stored block lengths';
+              else if (btype === 3) msg = 'invalid block type';
             }
+          } else if (buf && buf.byteLength >= 1 && mode === 'inflateRaw') {
+            const btype = (buf[0] >> 1) & 3;
+            if (btype === 0) msg = 'invalid stored block lengths';
+            else if (btype === 3) msg = 'invalid block type';
           }
           err.message = msg;
         }
@@ -914,6 +922,59 @@ globalThis.__home_tool_init_zlib_ext = function(deps) {
                   }
                 }
               }
+            }
+          }
+        }
+        if (m === 'ZstdDecompress' && this._zlibHeaderChecked && this.bytesWritten <= 262144) {
+          const all = this._zlibChunks.length === 1 ? this._zlibChunks[0] : Buffer.concat(this._zlibChunks);
+          let frameEnd = -1;
+          if (all.byteLength >= 8 && all[0] === 0x28 && all[1] === 0xb5 && all[2] === 0x2f && all[3] === 0xfd) {
+            const fhd = all[4];
+            const fcsFlag = (fhd >> 6) & 3;
+            const singleSeg = (fhd >> 5) & 1;
+            const hasChecksum = (fhd >> 2) & 1;
+            const dictIdFlag = fhd & 3;
+            const dictIdBytes = dictIdFlag === 0 ? 0 : (dictIdFlag === 1 ? 1 : (dictIdFlag === 2 ? 2 : 4));
+            const fcsBytes = fcsFlag === 0 ? (singleSeg ? 1 : 0) : (fcsFlag === 1 ? 2 : (fcsFlag === 2 ? 4 : 8));
+            let pos = 5 + (singleSeg ? 0 : 1) + dictIdBytes + fcsBytes;
+            let validFrame = pos <= all.byteLength;
+            while (validFrame && pos + 3 <= all.byteLength) {
+              const hdr = all[pos] | (all[pos + 1] << 8) | (all[pos + 2] << 16);
+              pos += 3;
+              const lastBlock = hdr & 1;
+              const blockType = (hdr >> 1) & 3;
+              const blockSize = hdr >>> 3;
+              if (blockType === 3) { validFrame = false; break; }
+              const step = blockType === 1 ? 1 : blockSize;
+              if (pos + step > all.byteLength) { validFrame = false; break; }
+              pos += step;
+              if (lastBlock) {
+                const endPos = pos + (hasChecksum ? 4 : 0);
+                if (endPos <= all.byteLength) frameEnd = endPos;
+                break;
+              }
+            }
+          }
+          if (frameEnd > 0) {
+            const noInfoOpts = Object.assign({}, this._zlibOpts, { info: false });
+            let decOut = null;
+            try {
+              decOut = this._zlibSyncFn(all.subarray(0, frameEnd), noInfoOpts);
+            } catch {}
+            if (decOut !== null) {
+              const effMaxOut = typeof this._zlibOpts.maxOutputLength === 'number'
+                ? this._zlibOpts.maxOutputLength
+                : (typeof zlib._capturedMaxLength === 'number' ? zlib._capturedMaxLength : Infinity);
+              if (decOut.byteLength > effMaxOut) {
+                failTransform(nodeErr('ERR_BUFFER_TOO_LARGE', `Cannot create a Buffer larger than ${effMaxOut} bytes`, RangeError));
+                return;
+              }
+              this._zlibDone = true;
+              this._zlibChunks = [];
+              this.bytesWritten = frameEnd;
+              this.bytesRead += decOut.byteLength;
+              if (decOut.byteLength > 0) this.push(decOut);
+              this.push(null);
             }
           }
         }

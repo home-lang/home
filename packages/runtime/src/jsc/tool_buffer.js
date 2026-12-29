@@ -583,16 +583,36 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
     return count;
   };
   if (isTestMode) {
+    const nativeProtoWrite = Buffer.prototype.write;
     function writeEncodedDirect(buf, string, offset, length, encName) {
       if (typeof string !== 'string') fail('ERR_INVALID_ARG_TYPE', 'The "string" argument must be of type string.', TypeError);
       if (!byteView(buf)) fail('ERR_INVALID_ARG_TYPE', 'Buffer.write requires byte storage', TypeError);
       const size = viewLength.call(buf);
-      const off = offset === undefined ? 0 : Math.trunc(+offset);
-      const len = length === undefined ? (size - off) : Math.trunc(+length);
+      let off;
+      let len;
+      if (offset === undefined) {
+        off = 0;
+        len = length === undefined ? size : Math.trunc(+length);
+      } else {
+        const rawOff = +offset;
+        if (Number.isNaN(rawOff)) {
+          off = 0;
+          const rawLen = length === undefined ? size : +length;
+          len = Number.isNaN(rawLen) ? 0 : Math.min(size, Math.max(0, Math.trunc(rawLen)));
+        } else {
+          off = Math.trunc(rawOff);
+          if (length === undefined) {
+            len = size - off;
+          } else {
+            const rawLen = +length;
+            len = Number.isNaN(rawLen) ? 0 : Math.trunc(rawLen);
+          }
+        }
+      }
       if (off < 0 || len < 0 || off > size || off + len > size) {
         fail('ERR_BUFFER_OUT_OF_BOUNDS', 'Attempt to write outside buffer bounds', RangeError);
       }
-      return buf.write(string, off, len, encName);
+      return nativeProtoWrite.call(buf, string, off, len, encName);
     }
     Buffer.prototype.asciiWrite = function(s, o, l) { return writeEncodedDirect(this, s, o, l, 'ascii'); };
     Buffer.prototype.latin1Write = function(s, o, l) { return writeEncodedDirect(this, s, o, l, 'latin1'); };
@@ -866,7 +886,16 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
       return this;
     }
     if (isTestMode && typeof value !== 'string' && !byteView(value)) {
-      fillBytes.call(this, (+value) & 0xff, start, end);
+      const byteVal = (+value) & 0xff;
+      let curLen = 0;
+      try {
+        const rawBuf = bufferApply(viewBuffer, this, []);
+        curLen = (rawBuf && rawBuf.detached) ? 0 : bufferApply(viewLength, this, []);
+      } catch {
+        curLen = 0;
+      }
+      const effEnd = Math.min(end, curLen);
+      if (start < effEnd) fillBytes.call(this, byteVal, start, effEnd);
       return this;
     }
     const pattern = typeof value === 'string' ? Buffer.from(value, name) : byteView(value) ? Buffer.from(value) : null;

@@ -177,6 +177,12 @@ globalThis.__home_tool_init_fs_ext = function(deps) {
         delete cleaned.signal;
         if (cleaned.flag === null || cleaned.flag === undefined) delete cleaned.flag;
         else cleaned.flag = numericFlagToString(cleaned.flag);
+        if (cleaned.mode !== undefined && cleaned.mode !== null) {
+          const parsedMode = parseFsMode(cleaned.mode);
+          if (typeof parsedMode === 'number' && Number.isInteger(parsedMode) && parsedMode >= 0 && parsedMode <= 0xffffffff) {
+            cleaned.mode = parsedMode & 0o777;
+          }
+        }
         if (enc && !isUtf8Enc(enc)) delete cleaned.encoding;
       }
       if (allowIterable) {
@@ -4062,9 +4068,17 @@ globalThis.__home_tool_init_fs_ext = function(deps) {
       doClose();
     };
     ReadStream.prototype.close = function close(cb) {
+      const premature = !this.readableEnded && !this.closed;
       if (typeof cb === 'function') {
-        if (this.closed) process.nextTick(cb);
-        else this.once('close', () => cb());
+        if (this.closed) {
+          process.nextTick(cb);
+        } else {
+          this.once('close', () => {
+            if (this.errored) cb(this.errored);
+            else if (premature && !this.readableEnded) cb(nodeErr('ERR_STREAM_PREMATURE_CLOSE', 'Premature close'));
+            else cb();
+          });
+        }
       }
       this.destroy();
     };
@@ -5070,6 +5084,14 @@ globalThis.__home_tool_init_fs_ext = function(deps) {
           if (!last) {
             const err = new Error(`ENOENT: no such file or directory, watch '${targetPath}'`);
             err.code = 'ENOENT';
+            err.syscall = 'watch';
+            err.path = targetPath;
+            err.filename = targetPath;
+            throw err;
+          }
+          if (watchPlatform !== 'win32' && typeof last.mode === 'number' && (last.mode & 0o444) === 0) {
+            const err = new Error(`EACCES: permission denied, watch '${targetPath}'`);
+            err.code = 'EACCES';
             err.syscall = 'watch';
             err.path = targetPath;
             err.filename = targetPath;
