@@ -106074,7 +106074,7 @@ pub const Checker = struct {
                     (mutable_unannotated_decl or
                         try self.shouldRecordDeclaredVariableFlowNarrow(declared_type, flow_t, final_type)))
             else
-                contextual_array_flow_t != null or
+                contextual_array_flow_t != null or (annotated_const_decl and record_t != final_type) or
                     try self.shouldRecordDeclaredVariableFlowNarrow(declared_type, record_t, final_type);
             if (record_t != types.Primitive.none and
                 record_t != types.Primitive.any and
@@ -106659,11 +106659,12 @@ pub const Checker = struct {
     /// so `let x: string = "a"` reads as `string`.
     fn assignmentReducedType(self: *Checker, declared: TypeId, assigned: TypeId) CheckError!TypeId {
         if (declared == assigned) return declared;
-        if (assigned == types.Primitive.never) return assigned;
         const declared_is_union = declared == types.Primitive.boolean_t or
             (declared >= types.Primitive.first_dynamic and declared < self.interner.pool.typeCount() and
                 self.interner.pool.flagsOf(declared).is_union);
         if (!declared_is_union) return declared;
+        // `null!` empties a declared union, and no other declared type.
+        if (assigned == types.Primitive.never) return assigned;
         // Relating members can intern types and move the pool, so iterate a
         // copy rather than the interner's slice.
         const members: []const TypeId = if (declared == types.Primitive.boolean_t)
@@ -334932,4 +334933,17 @@ test "checker: an argument error names both types" {
         "Argument of type '{ label: string; size: \"m\"; }' is not assignable to parameter of type 'Props & { id?: string | undefined; }'.",
         "Argument of type '\"z\"' is not assignable to parameter of type '\"a\" | \"b\"'.",
     }, b.base.checker.diagnostics.items) |want, got| try T.expectEqualStrings(want, got.message);
+}
+
+test "checker: an annotated constant narrows to its initial value" {
+    const b = try newBoundSetup(
+        \\const s: string | undefined = "a"; s.length; const u: string | number = 1; u.toFixed(); function k() { const t: string | null = "b"; return t.length; } enum L { A, B } const m: { [K in L]: K } = null!; const y: L.B = m[L.B];
+        \\const z: null = m;
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
 }
