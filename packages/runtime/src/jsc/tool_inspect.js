@@ -4,6 +4,7 @@ globalThis.__home_tool_inspect_factory = function(deps) {
   const BufferCtor = deps.Buffer;
   const nativeIsPromise = deps.nativeIsPromise;
   const nativeIsProxy = deps.nativeIsProxy;
+  const readFileSync = typeof deps.readFileSync === 'function' ? deps.readFileSync : null;
 
   // Capture intrinsics at install time so user code poisoning globals does not
   // break console or inspect formatting.
@@ -244,7 +245,14 @@ globalThis.__home_tool_inspect_factory = function(deps) {
 
   function getSourceExcerptLines(fileOrUrl, lineNum, colNum) {
     const entry = sourceByOriginalPath.get(fileOrUrl) || sourceMapByEmittedUrl.get(fileOrUrl);
-    if (!entry || !entry.source) return null;
+    if (!entry) return null;
+    if (!entry.source && entry.originalPath && readFileSync) {
+      try {
+        const text = readFileSync(entry.originalPath, 'utf8');
+        if (typeof text === 'string' && text.length > 0) entry.source = text;
+      } catch {}
+    }
+    if (!entry.source) return null;
     if (!entry.lines) entry.lines = entry.source.split(/\r?\n/);
     if (lineNum < 1 || lineNum > entry.lines.length) return null;
     const startLine = Math.max(1, lineNum - 3);

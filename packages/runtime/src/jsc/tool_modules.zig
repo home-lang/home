@@ -517,7 +517,8 @@ fn resolveModuleNative(
     const object = extern_fns.JSObjectMake(c, null, null) orelse return extern_fns.JSValueMakeNull(c);
     setProperty(c, object, "path", stringValue(c, path));
     setProperty(c, object, "source", stringValue(c, emitted));
-    setProperty(c, object, "originalSource", stringValue(c, source));
+    // Disk modules load originalSource lazily on stack-excerpt formatting in
+    // tool_inspect.js instead of pinning every loaded file's raw text in the JS heap.
     if (source_map) |sm| setProperty(c, object, "sourceMap", stringValue(c, sm));
     if (meta_binding) |name| setProperty(c, object, "metaBinding", stringValue(c, name));
     if (module_binding) |name| setProperty(c, object, "moduleBinding", stringValue(c, name));

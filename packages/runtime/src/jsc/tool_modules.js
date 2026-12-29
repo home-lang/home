@@ -908,6 +908,7 @@
     record.execute = function(evalDepsFn) {
       if (payload.format === 'json') {
         module.exports = JSON.parse(payload.source);
+        payload.source = '';
         return;
       }
       // The import accessor is separate from explicit source require(): only
@@ -948,6 +949,11 @@
       // Zig-js retains the directive without a new evaluation boundary, so
       // its enclosing evaluation budget remains shared across module loads.
       const factory = rawEvaluate ? rawEvaluate(factorySource, `${metadata.url}?home-emitted`) : (0, eval)(factorySource);
+      // Release large emitted/original/source-map buffers once compiled so
+      // cached module records do not pin source text in the JS heap.
+      payload.source = '';
+      payload.originalSource = '';
+      payload.sourceMap = '';
       const wrapper = factory(metadata, module, staticImport, dynamicImport, evalDepsFn || function() {});
       return wrapper.call(payload.esModule ? undefined : module.exports, module.exports, localRequire, module, modPath, directory);
     };
