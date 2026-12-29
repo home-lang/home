@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-29 17:08 UTC",
-  "git_sha": "08ddb2272",
+  "generated_at": "2026-12-29 18:03 UTC",
+  "git_sha": "cc9c02e91",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -8,10 +8,10 @@
     "transpile": 0
   },
   "node_api_surface": {
-    "node_version": "v26.13.1",
+    "node_version": "v22.18.0",
     "modules_checked": 53,
-    "covered_exports": 1243,
-    "total_exports": 1243,
+    "covered_exports": 1213,
+    "total_exports": 1213,
     "surface_pct": 100,
     "per_module": {
       "node:assert": {
@@ -50,13 +50,13 @@
         "pct": 100
       },
       "node:constants": {
-        "covered": 236,
-        "total": 236,
+        "covered": 235,
+        "total": 235,
         "pct": 100
       },
       "node:crypto": {
-        "covered": 73,
-        "total": 73,
+        "covered": 67,
+        "total": 67,
         "pct": 100
       },
       "node:dgram": {
@@ -65,8 +65,8 @@
         "pct": 100
       },
       "node:diagnostics_channel": {
-        "covered": 8,
-        "total": 8,
+        "covered": 6,
+        "total": 6,
         "pct": 100
       },
       "node:dns": {
@@ -90,18 +90,18 @@
         "pct": 100
       },
       "node:fs": {
-        "covered": 104,
-        "total": 104,
+        "covered": 105,
+        "total": 105,
         "pct": 100
       },
       "node:fs/promises": {
-        "covered": 33,
-        "total": 33,
+        "covered": 32,
+        "total": 32,
         "pct": 100
       },
       "node:http": {
-        "covered": 24,
-        "total": 24,
+        "covered": 19,
+        "total": 19,
         "pct": 100
       },
       "node:https": {
@@ -115,8 +115,8 @@
         "pct": 100
       },
       "node:inspector": {
-        "covered": 9,
-        "total": 9,
+        "covered": 7,
+        "total": 7,
         "pct": 100
       },
       "node:module": {
@@ -125,8 +125,8 @@
         "pct": 100
       },
       "node:net": {
-        "covered": 16,
-        "total": 16,
+        "covered": 15,
+        "total": 15,
         "pct": 100
       },
       "node:os": {
@@ -150,13 +150,13 @@
         "pct": 100
       },
       "node:perf_hooks": {
-        "covered": 15,
-        "total": 15,
+        "covered": 11,
+        "total": 11,
         "pct": 100
       },
       "node:process": {
-        "covered": 68,
-        "total": 68,
+        "covered": 67,
+        "total": 67,
         "pct": 100
       },
       "node:punycode": {
@@ -180,13 +180,13 @@
         "pct": 100
       },
       "node:repl": {
-        "covered": 7,
-        "total": 7,
+        "covered": 6,
+        "total": 6,
         "pct": 100
       },
       "node:sqlite": {
-        "covered": 7,
-        "total": 7,
+        "covered": 4,
+        "total": 4,
         "pct": 100
       },
       "node:stream": {
@@ -195,8 +195,8 @@
         "pct": 100
       },
       "node:stream/consumers": {
-        "covered": 6,
-        "total": 6,
+        "covered": 5,
+        "total": 5,
         "pct": 100
       },
       "node:stream/promises": {
@@ -205,8 +205,8 @@
         "pct": 100
       },
       "node:stream/web": {
-        "covered": 18,
-        "total": 18,
+        "covered": 17,
+        "total": 17,
         "pct": 100
       },
       "node:string_decoder": {
@@ -215,8 +215,8 @@
         "pct": 100
       },
       "node:timers": {
-        "covered": 7,
-        "total": 7,
+        "covered": 10,
+        "total": 10,
         "pct": 100
       },
       "node:timers/promises": {
@@ -225,8 +225,8 @@
         "pct": 100
       },
       "node:tls": {
-        "covered": 19,
-        "total": 19,
+        "covered": 18,
+        "total": 18,
         "pct": 100
       },
       "node:trace_events": {
@@ -240,13 +240,13 @@
         "pct": 100
       },
       "node:url": {
-        "covered": 14,
-        "total": 14,
+        "covered": 13,
+        "total": 13,
         "pct": 100
       },
       "node:util": {
-        "covered": 35,
-        "total": 35,
+        "covered": 45,
+        "total": 45,
         "pct": 100
       },
       "node:util/types": {
@@ -255,8 +255,8 @@
         "pct": 100
       },
       "node:v8": {
-        "covered": 25,
-        "total": 25,
+        "covered": 22,
+        "total": 22,
         "pct": 100
       },
       "node:vm": {
@@ -270,13 +270,13 @@
         "pct": 100
       },
       "node:worker_threads": {
-        "covered": 21,
-        "total": 21,
+        "covered": 19,
+        "total": 19,
         "pct": 100
       },
       "node:zlib": {
-        "covered": 55,
-        "total": 55,
+        "covered": 47,
+        "total": 47,
         "pct": 100
       }
     }
@@ -1265,12 +1265,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 185,
+      "passed": 191,
       "skipped": 16,
-      "failed": 64,
-      "pass_rate_pct": 74.3,
-      "coverage_pct": 69.81,
-      "elapsed_sec": 73.8,
+      "failed": 58,
+      "pass_rate_pct": 76.71,
+      "coverage_pct": 72.08,
+      "elapsed_sec": 74.7,
       "categories": {
         "(root)": {
           "passed": 16,
@@ -1289,12 +1289,12 @@
           "coverage_pct": 100.0
         },
         "async_hooks": {
-          "passed": 4,
+          "passed": 5,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 5,
-          "pass_rate_pct": 80.0,
-          "coverage_pct": 80.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "child_process": {
           "passed": 7,
@@ -1361,12 +1361,12 @@
           "coverage_pct": 71.4
         },
         "http": {
-          "passed": 10,
+          "passed": 11,
           "skipped": 1,
-          "failed": 11,
+          "failed": 10,
           "total": 22,
-          "pass_rate_pct": 47.6,
-          "coverage_pct": 45.5
+          "pass_rate_pct": 52.4,
+          "coverage_pct": 50.0
         },
         "http2": {
           "passed": 3,
@@ -1393,12 +1393,12 @@
           "coverage_pct": 50.0
         },
         "net": {
-          "passed": 3,
+          "passed": 4,
           "skipped": 0,
-          "failed": 4,
+          "failed": 3,
           "total": 7,
-          "pass_rate_pct": 42.9,
-          "coverage_pct": 42.9
+          "pass_rate_pct": 57.1,
+          "coverage_pct": 57.1
         },
         "os": {
           "passed": 1,
@@ -1425,20 +1425,20 @@
           "coverage_pct": 100.0
         },
         "process": {
-          "passed": 12,
+          "passed": 13,
           "skipped": 1,
-          "failed": 4,
+          "failed": 3,
           "total": 17,
-          "pass_rate_pct": 75.0,
-          "coverage_pct": 70.6
+          "pass_rate_pct": 81.2,
+          "coverage_pct": 76.5
         },
         "promise": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 1,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "readline": {
           "passed": 6,
@@ -1505,12 +1505,12 @@
           "coverage_pct": 52.9
         },
         "util": {
-          "passed": 12,
+          "passed": 13,
           "skipped": 0,
-          "failed": 5,
+          "failed": 4,
           "total": 17,
-          "pass_rate_pct": 70.6,
-          "coverage_pct": 70.6
+          "pass_rate_pct": 76.5,
+          "coverage_pct": 76.5
         },
         "v8": {
           "passed": 1,
@@ -1556,15 +1556,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 15
-        },
-        {
-          "error": "Error: Failed to spawn process: null",
-          "count": 2
-        },
-        {
-          "error": "Uncaught uncaughtException: Error: spawn node ENOENT",
-          "count": 2
+          "count": 16
         },
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
@@ -1587,7 +1579,11 @@
           "count": 1
         },
         {
-          "error": "Error: Expected { address: '2a00:<line>:c0f::71', family: 6 } to equal { address: '2a00:<line>:c0f::8b', family: 6 }",
+          "error": "Error: Expected { address: '2a00:<line>:c17::8b', family: 6 } to equal { address: '2a00:<line>:c17::65', family: 6 }",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected thrown error (error:1E08010C:DECODER routines::unsupported) to match 'error:06000066:public key routines",
           "count": 1
         },
         {
@@ -1603,11 +1599,11 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: Cannot find package '@vercel/fetch' from '/root/home-compat/packages/runtime/test/tes",
+          "error": "Error: Cannot find package 'node-fetch' from '/root/home-compat/packages/runtime/test/test/js/node/http/node-fetch-primo",
           "count": 1
         },
         {
-          "error": "Error: Cannot find package 'node-fetch' from '/root/home-compat/packages/runtime/test/test/js/node/http/node-fetch-primo",
+          "error": "Uncaught uncaughtException: Error: Cannot find package '@vercel/fetch' from '/root/home-compat/packages/runtime/test/tes",
           "count": 1
         },
         {
@@ -1627,11 +1623,15 @@
           "count": 1
         },
         {
-          "error": "TypeError: The \"path\" argument must be of type string.",
+          "error": "Error: Expected thrown error (The value of \"code\" is out of range. It must be >= 0 && <= 4294967295. Received -1) to mat",
           "count": 1
         },
         {
-          "error": "Error: Expected 69.76171875 < 25",
+          "error": "Error: Expected 'Uncaught uncaughtException: Error: boom\\n    at <anonymous> (/tmp/sourcemap-truncated-vlq_tB1N4A/entry.",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected 69.80859375 < 25",
           "count": 1
         }
       ],
@@ -1646,7 +1646,7 @@
       "failed": 32,
       "pass_rate_pct": 98.82,
       "coverage_pct": 95.46,
-      "elapsed_sec": 271.9,
+      "elapsed_sec": 273.0,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -2686,7 +2686,7 @@
       "failed": 2,
       "pass_rate_pct": 94.74,
       "coverage_pct": 72.0,
-      "elapsed_sec": 28.6,
+      "elapsed_sec": 30.5,
       "categories": {
         "buffer": {
           "passed": 0,
