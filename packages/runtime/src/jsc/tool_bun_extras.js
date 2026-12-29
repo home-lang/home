@@ -2488,7 +2488,47 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
       if (!defaultSqlHandle) defaultSqlHandle = createSqlHandle(undefined);
       return defaultSqlHandle;
     },
+    set(v) {
+      Object.defineProperty(bunApi, 'sql', { value: v, writable: true, enumerable: true, configurable: true });
+    },
   });
+  Object.defineProperty(bunApi, 'postgres', {
+    configurable: true,
+    enumerable: true,
+    get() {
+      return bunApi.sql;
+    },
+    set(v) {
+      Object.defineProperty(bunApi, 'postgres', { value: v, writable: true, enumerable: true, configurable: true });
+    },
+  });
+
+  const macroRegistry = globalThis.__home_macros instanceof Map ? globalThis.__home_macros : new Map();
+  if (!(globalThis.__home_macros instanceof Map)) {
+    Object.defineProperty(globalThis, '__home_macros', {
+      value: macroRegistry,
+      writable: false,
+      enumerable: false,
+      configurable: true,
+    });
+  }
+  bunApi.registerMacro = function registerMacro(id, fn = undefined) {
+    if (arguments.length < 2 || typeof id !== 'number') {
+      const e = new TypeError('Internal error registering macros: invalid args');
+      e.code = 'ERR_INVALID_ARG_TYPE';
+      throw e;
+    }
+    if (typeof fn !== 'function') {
+      throw new Error('Macro must be a function');
+    }
+    const macroId = Math.trunc(id);
+    if (!Number.isFinite(macroId) || macroId <= 0) {
+      const e = new TypeError('Internal error registering macros: invalid id');
+      e.code = 'ERR_INVALID_ARG_TYPE';
+      throw e;
+    }
+    macroRegistry.set(macroId, fn);
+  };
 
   // =========================================================================
   // Native Bun.S3Client / Bun.s3 (#597) — AWS SigV4 HMAC-SHA256 signing,

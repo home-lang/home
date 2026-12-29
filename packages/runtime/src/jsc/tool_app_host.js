@@ -6178,14 +6178,34 @@
     if (typeof bunApi.RedisClient !== 'function') {
       bunApi.RedisClient = RedisClientCtor;
     }
+    let defaultRedisClient = null;
+    const getDefaultRedis = () => {
+      if (!defaultRedisClient) defaultRedisClient = new RedisClientCtor();
+      return defaultRedisClient;
+    };
+    const defineRedisProp = (target) => {
+      if (!Object.getOwnPropertyDescriptor(target, 'redis')) {
+        Object.defineProperty(target, 'redis', {
+          get: getDefaultRedis,
+          set(v) {
+            Object.defineProperty(target, 'redis', { value: v, writable: true, enumerable: true, configurable: true });
+          },
+          enumerable: true,
+          configurable: true,
+        });
+      }
+    };
+    defineRedisProp(bunApi);
     if (builtins.bun === undefined) {
       builtins.bun = {
         ...bunApi,
         default: bunApi,
         RedisClient: RedisClientCtor,
       };
-    } else if (!builtins.bun.RedisClient) {
-      builtins.bun.RedisClient = RedisClientCtor;
+      defineRedisProp(builtins.bun);
+    } else {
+      if (!builtins.bun.RedisClient) builtins.bun.RedisClient = RedisClientCtor;
+      if (builtins.bun !== bunApi) defineRedisProp(builtins.bun);
     }
     const ensureBuiltin = (name, mod) => {
       if (!Object.getOwnPropertyDescriptor(builtins, 'node:' + name) && !Object.getOwnPropertyDescriptor(builtins, name)) {

@@ -2509,12 +2509,12 @@
     'readableStreamToArray', 'readableStreamToBytes', 'readableStreamToArrayBuffer',
     'readableStreamToText', 'readableStreamToJSON', 'stripANSI', 'randomUUIDv7',
     'Cookie', 'CookieMap', 'ArrayBufferSink', 'peek', '$', 'Terminal',
-    'HTMLRewriter', 'SQL', 'S3Client', 'S3Error', 'Image', 'password',
+    'HTMLRewriter', 'SQL', 'sql', 'postgres', 'S3Client', 'S3Error', 's3', 'Image', 'password',
     'resolveSync', 'resolve', 'enableANSIColors', 'fetch', 'sha', 'deepMatch',
     'randomUUIDv5', 'readableStreamToBlob', 'readableStreamToFormData',
     'color', 'sliceAnsi', 'wrapAnsi', 'shrink', 'generateHeapSnapshot',
     'FileSystemRouter', 'XML', 'mmap', 'openInEditor', 'plugin',
-    'FetchSession', 'ModuleGraph',
+    'FetchSession', 'ModuleGraph', 'registerMacro',
   ];
   const bunExtrasGlobals = [
     'HTMLRewriter', 'BuildMessage', 'ResolveMessage', 'BuildError', 'ResolveError',
