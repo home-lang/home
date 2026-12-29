@@ -190,7 +190,25 @@ server.listen(0, '127.0.0.1', () => {
     assert.equal(utf8Run.status, 0, utf8Run.stderr)
     assert.equal(utf8Run.stdout, 'résumé こんにちは\n')
 
-    // 4. Fail closed when `--bytecode` is passed without `--compile`.
+    // 4. Top-level await, in the entry and in what it imports, and its failures.
+    writeFileSync(join(benchDir, 'late.ts'), `export const word: string = await Promise.resolve('late')\n`)
+    const awaitTs = join(benchDir, 'await.ts')
+    const awaitBin = join(benchDir, 'await-bin')
+    writeFileSync(awaitTs, `import { sep } from 'node:path'
+import { word } from './late'
+try { console.log(word, sep, await Promise.resolve('works')) }
+finally { if (process.argv[2]) await Promise.reject(new Error(process.argv[2])) }
+`)
+    const rAwait = buildCompiled(['--compile', awaitTs, '--outfile', awaitBin], benchDir)
+    assert.equal(rAwait.status, 0, rAwait.stderr)
+    const awaitRun = spawnSync(awaitBin, [], { env: { PATH: '' }, encoding: 'utf8', timeout: 15000 })
+    assert.equal(awaitRun.stdout, 'late / works\n', awaitRun.stderr)
+    assert.equal(awaitRun.status, 0)
+    const awaitFail = spawnSync(awaitBin, ['broken on purpose'], { env: { PATH: '' }, encoding: 'utf8', timeout: 15000 })
+    assert.notEqual(awaitFail.status, 0)
+    assert.match(awaitFail.stderr, /broken on purpose/)
+
+    // 5. Fail closed when `--bytecode` is passed without `--compile`.
     const rBad = buildCompiled(['--bytecode', utf8Ts], benchDir)
     assert.notEqual(rBad.status, 0)
     assert.match(rBad.stderr, /--bytecode.*requires.*--compile/i)
