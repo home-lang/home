@@ -115,7 +115,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
       }
       const effDelay = Number.isFinite(d) && d > 0 && d <= 2147483647 ? Math.trunc(d) : 1;
-      const numericId = kind === 'immediate' ? 0 : nextTimerNumericId++;
+      const numericId = nextTimerNumericId++;
       const alsCtor = builtins.async_hooks && builtins.async_hooks.AsyncLocalStorage;
       const alsRun = (alsCtor && typeof alsCtor.snapshot === 'function') ? alsCtor.snapshot() : null;
       const invokeCb = (cbArgs) => (alsRun ? alsRun(() => Reflect.apply(fn, wrapper, cbArgs)) : Reflect.apply(fn, wrapper, cbArgs));
@@ -208,13 +208,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           else origClearTimeout(inner);
         },
       });
-      if (kind !== 'immediate') {
-        wrapper[Symbol.toPrimitive] = () => numericId;
-      } else {
+      wrapper[Symbol.toPrimitive] = () => numericId;
+      if (kind === 'immediate') {
         wrapper._onImmediate = fn;
       }
       handleMap.set(wrapper, entry);
-      if (numericId) idToWrapper.set(numericId, wrapper);
+      if (numericId && kind !== 'immediate') idToWrapper.set(numericId, wrapper);
       return wrapper;
     }
 
@@ -7810,6 +7809,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     posixImpl._makeLong = posixImpl.toNamespacedPath;
 
     const targetWin32 = pathMod.win32 || {};
+    // Preserve tool_path_win32.js Node v26 normalize/isAbsolute (device roots, reserved names, CVE-2024-36139)
+    if (typeof targetWin32.normalize === 'function') win32Impl.normalize = targetWin32.normalize;
+    if (typeof targetWin32.isAbsolute === 'function') win32Impl.isAbsolute = targetWin32.isAbsolute;
     Object.assign(targetWin32, win32Impl);
     const targetPosix = pathMod.posix || pathMod;
     Object.assign(targetPosix, posixImpl);

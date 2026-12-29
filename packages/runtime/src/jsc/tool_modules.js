@@ -132,11 +132,12 @@
   // Inventory the namespaces this host actually owns, rather than advertising
   // Node's unavailable modules. Prefer bare aliases; retain prefix-only names.
   // https://nodejs.org/api/module.html#modulebuiltinmodules
+  const SCHEME_ONLY_BUILTINS = new Set(['test', 'test/reporters', 'sea', 'sqlite', 'quic']);
   Module.builtinModules = Object.freeze(Object.keys(builtins).filter(function(name) {
     return name.startsWith('node:');
   }).map(function(name) {
     const bare = name.slice(5);
-    if (!isBuiltin(bare)) return name;
+    if (SCHEME_ONLY_BUILTINS.has(bare) || !isBuiltin(bare)) return name;
     const dBare = Object.getOwnPropertyDescriptor(builtins, bare);
     const dName = Object.getOwnPropertyDescriptor(builtins, name);
     if ((dBare && dBare.get) || (dName && dName.get)) return bare;
@@ -144,7 +145,6 @@
   }).sort());
   // Report the Node namespaces actually registered in this host. Missing
   // modules stay absent; Bun-only namespaces are not Node builtins.
-  const SCHEME_ONLY_BUILTINS = new Set(['test', 'sea', 'sqlite', 'quic']);
   Module.isBuiltin = function(request) {
     if (typeof request !== 'string' || request.startsWith('internal/')) return false;
     if (SCHEME_ONLY_BUILTINS.has(request)) return false;

@@ -498,6 +498,7 @@ globalThis.__home_tool_init_crypto_ext = function(deps) {
   }
   function jwkAlgForRsa(algName, hashName) {
     const h = normHashName(hashName);
+    if (h.startsWith('sha3')) return undefined;
     const bits = h === 'sha1' ? '1' : h.replace('sha', '');
     if (algName === 'RSASSA-PKCS1-V1_5') return `RS${bits}`;
     if (algName === 'RSA-PSS') return `PS${bits}`;
@@ -1206,8 +1207,17 @@ globalThis.__home_tool_init_crypto_ext = function(deps) {
   function normalizeWebCryptoHash(hash) {
     const raw = typeof hash === 'string' ? hash : (hash && typeof hash === 'object' ? hash.name : undefined);
     const up = typeof raw === 'string' ? raw.toUpperCase() : '';
-    if (up === 'SHA-1' || up === 'SHA-256' || up === 'SHA-384' || up === 'SHA-512') return up;
+    if (up === 'SHA-1' || up === 'SHA-256' || up === 'SHA-384' || up === 'SHA-512' ||
+        up === 'SHA3-256' || up === 'SHA3-384' || up === 'SHA3-512') return up;
     throw subtleErr(`Unrecognized algorithm name: ${String(raw)}`, 'NotSupportedError');
+  }
+
+  function hmacDefaultBitLength(normHash) {
+    if (normHash === 'SHA-384' || normHash === 'SHA-512') return 1024;
+    if (normHash === 'SHA3-256') return 1088;
+    if (normHash === 'SHA3-384') return 832;
+    if (normHash === 'SHA3-512') return 576;
+    return 512;
   }
 
   function checkKeyUsage(key, usage) {
@@ -1435,7 +1445,7 @@ globalThis.__home_tool_init_crypto_ext = function(deps) {
       const algName = String(algObj.name || '').toUpperCase();
       if (algName === 'HMAC') {
         const normHash = normalizeWebCryptoHash(algObj.hash);
-        const defaultBits = (normHash === 'SHA-384' || normHash === 'SHA-512') ? 1024 : 512;
+        const defaultBits = hmacDefaultBitLength(normHash);
         const bitLen = algObj.length !== undefined ? Number(algObj.length) : defaultBits;
         if (!Number.isInteger(bitLen) || bitLen <= 0) {
           throw subtleErr(`Invalid HMAC key length: ${algObj.length}`, 'OperationError');
@@ -2000,7 +2010,7 @@ globalThis.__home_tool_init_crypto_ext = function(deps) {
         bitLen = null;
       } else if (dAlgName === 'HMAC') {
         const normHash = normalizeWebCryptoHash(dAlg.hash);
-        const defaultHmacBits = (normHash === 'SHA-384' || normHash === 'SHA-512') ? 1024 : 512;
+        const defaultHmacBits = hmacDefaultBitLength(normHash);
         bitLen = dAlg.length !== undefined ? Number(dAlg.length) : defaultHmacBits;
       } else {
         bitLen = Number(dAlg.length || 256);

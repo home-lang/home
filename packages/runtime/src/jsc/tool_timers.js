@@ -139,6 +139,8 @@ globalThis.__home_tool_timers_factory = function(schedule, control, scheduleImme
   let immediateQueue = [];
   let immediateBatchId = 0;
   let immediateBatchRefed = false;
+  let nextImmediateId = 1;
+  const immediateById = new Map();
   function syncImmediateBatch() {
     let anyActive = false;
     let anyRefed = false;
@@ -176,6 +178,7 @@ globalThis.__home_tool_timers_factory = function(schedule, control, scheduleImme
     try {
       for (let i = 0; i < batch.length; i++) {
         const item = batch[i];
+        immediateById.delete(item.state.id);
         if (!item.state.active) continue;
         item.state.active = false;
         item.state.refed = false;
@@ -239,6 +242,7 @@ globalThis.__home_tool_timers_factory = function(schedule, control, scheduleImme
       return this;
     }
     hasRef() { return immediateState(this).refed; }
+    [Symbol.toPrimitive]() { return immediateState(this).id; }
   }
   function setImmediate(callback, ...args) {
     if (typeof callback !== 'function') invalid('Immediate callback must be a function');
@@ -271,14 +275,18 @@ globalThis.__home_tool_timers_factory = function(schedule, control, scheduleImme
       immediateStates.delete(handle);
       throw new Error('Native immediate registration failed');
     }
-    state.id = immediateBatchId;
+    state.id = nextImmediateId++;
+    immediateById.set(state.id, state);
     return handle;
   }
   function clearImmediate(handle) {
-    const state = handle !== null && typeof handle === 'object' ? immediateStates.get(handle) : undefined;
+    const state = typeof handle === 'number'
+      ? immediateById.get(handle)
+      : (handle !== null && typeof handle === 'object' ? immediateStates.get(handle) : undefined);
     if (state && state.active) {
       state.active = false;
       state.refed = false;
+      immediateById.delete(state.id);
       syncImmediateBatch();
     }
   }

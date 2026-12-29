@@ -1724,12 +1724,36 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     return { p, s, algId };
   }
 
+  function pbkdf2HmacFallback(algId, p, s, iterations, keylen) {
+    const out = Buffer.allocUnsafe(keylen);
+    const saltBlock = new Uint8Array(s.byteLength + 4);
+    saltBlock.set(s, 0);
+    let written = 0;
+    for (let block = 1; written < keylen; block++) {
+      saltBlock[s.byteLength] = (block >>> 24) & 0xff;
+      saltBlock[s.byteLength + 1] = (block >>> 16) & 0xff;
+      saltBlock[s.byteLength + 2] = (block >>> 8) & 0xff;
+      saltBlock[s.byteLength + 3] = block & 0xff;
+      let u = computeAnyHmac(algId, p, saltBlock);
+      const t = new Uint8Array(u.length);
+      t.set(u);
+      for (let i = 1; i < iterations; i++) {
+        u = computeAnyHmac(algId, p, u);
+        for (let j = 0; j < t.length; j++) t[j] ^= u[j];
+      }
+      const take = Math.min(t.length, keylen - written);
+      out.set(t.subarray(0, take), written);
+      written += take;
+    }
+    return out;
+  }
+
   cryptoApi.pbkdf2Sync = function pbkdf2Sync(password, salt, iterations, keylen, digest) {
     const { p, s, algId } = validatePbkdf2Args(password, salt, iterations, keylen, digest);
     if (keylen === 0) return Buffer.alloc(0);
     const raw = nativePbkdf2(algId, p, s, iterations, keylen);
-    if (!(raw instanceof Uint8Array)) throw new Error('Native PBKDF2 failed');
-    return Buffer.from(raw);
+    if (raw instanceof Uint8Array) return Buffer.from(raw);
+    return pbkdf2HmacFallback(algId, p, s, iterations, keylen);
   };
 
   function validateHkdfArgs(digest, ikm, salt, info, keylen) {
@@ -3440,8 +3464,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
             out = Buffer.alloc(0);
           } else {
             const raw = nativePbkdf2(algId, p, s, iterations, keylen);
-            if (!(raw instanceof Uint8Array)) throw new Error('Native PBKDF2 failed');
-            out = Buffer.from(raw);
+            out = raw instanceof Uint8Array ? Buffer.from(raw) : pbkdf2HmacFallback(algId, p, s, iterations, keylen);
           }
         } catch (e) { cb(e); return; }
         cb(null, out);
