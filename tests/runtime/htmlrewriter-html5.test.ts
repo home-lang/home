@@ -140,5 +140,22 @@ describe('HTMLRewriter HTML5 tokenizer', () => {
       expect(rewrite(html, el => el.onEndTag((tag: any) => { tag.before('?'); }), 'li')).toBe('<ul><li>a?</ul>z');
       expect(rewrite(html, el => el.setInnerContent('q'), 'li')).toBe('<ul><li>q</ul>z');
     });
+
+    it('refuses an end tag handler where there is no end tag', () => {
+      const seen: string[] = [];
+      const html = '<div/><br><input/><svg><path/><g></g></svg><custom-x/>b</custom-x>';
+      rewrite(html, el => {
+        try { expect(el.onEndTag((tag: any) => { seen.push(`-${tag.name}`); })).toBe(el); }
+        catch (error) { seen.push(`${el.tagName}: ${(error as Error).message}`); }
+      }, '*');
+      expect(seen).toEqual(['br: No end tag.', 'input: No end tag.', 'path: No end tag.', '-g', '-svg', '-custom-x']);
+      expect(() => rewrite('<p>q</p>', el => el.onEndTag('no'), 'p')).toThrow(TypeError);
+    });
+
+    it('keeps the last end tag handler', () => {
+      const seen: string[] = [];
+      rewrite('<p>q</p>', el => { el.onEndTag(() => { seen.push('first'); }); el.onEndTag(() => { seen.push('last'); }); }, 'p');
+      expect(seen).toEqual(['last']);
+    });
   });
 });
