@@ -2059,6 +2059,7 @@ pub const Engine = struct {
                 sf.is_object_type or
                 sf.is_signature or
                 sf.is_tuple or
+                sf.is_mapped or
                 sf.is_intersection;
         }
 

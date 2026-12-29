@@ -36896,7 +36896,8 @@ pub const Checker = struct {
                 }
             }
             if (arg_index == 0 or
-                (self.hir.kindOf(callee_node) != .member_access and !self.callCalleeHasOverloadSet(callee_node)) or
+                (self.hir.kindOf(callee_node) != .member_access and !self.callCalleeHasOverloadSet(callee_node) and
+                    !(call_node != hir_mod.none_node_id and self.hir.kindOf(call_node) == .new_expr)) or
                 self.generic_signature_params.get(sig) == null) break :blk sig;
             var stable_count = arg_index;
             for (args[0..arg_index], 0..) |prior_arg, prior_index| {
@@ -95320,7 +95321,25 @@ pub const Checker = struct {
                 depth + 1,
             );
         }
-        if (flags.is_mapped) return self.containsFreeTypeParameter(t);
+        if (flags.is_mapped) {
+            if (!self.containsFreeTypeParameter(t)) return false;
+            // The mapped type owns its key; the rest follows the same scopes.
+            const mapped = self.interner.mappedPayload(t);
+            var next_bound_len = bound_len;
+            var next_env = env;
+            if (mapped.key_parameter != types.Primitive.none and
+                std.mem.indexOfScalar(TypeId, walk.bound[0..bound_len], mapped.key_parameter) == null)
+            {
+                if (next_bound_len == walk.bound.len) return true;
+                walk.bound[next_bound_len] = mapped.key_parameter;
+                next_bound_len += 1;
+                next_env = walk.childEnv(self.gpa, env, mapped.key_parameter);
+            }
+            return self.containsEscapingContextualTypeParameterInner(mapped.constraint, walk, bound_len, env, depth + 1) or
+                self.containsEscapingContextualTypeParameterInner(mapped.template, walk, next_bound_len, next_env, depth + 1) or
+                (mapped.name_type != types.Primitive.none and
+                    self.containsEscapingContextualTypeParameterInner(mapped.name_type, walk, next_bound_len, next_env, depth + 1));
+        }
         return false;
     }
 
@@ -331710,6 +331729,19 @@ test "checker: await flattens nested promises" {
     const b = try newBoundSetup(
         \\type C<S> = { [K in keyof S]: S[K] extends (...a: infer A) => infer R ? (...a: A) => Promise<Awaited<R>> : never }; declare function mk<S>(): C<S>; const d = mk<{ h(s: string): Promise<string> }>(); type W<R> = (...a: any[]) => Promise<Awaited<R>>; declare const w: W<Promise<string>>; async function f() { (await d.h("a")).length; (await w()).length; }
         \\async function g() { (await d.h("a")).nope; }
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: a generic target types the handler of a Proxy" {
+    const b = try newBoundSetup(
+        \\type C<S> = { [K in keyof S]: S[K] }; function a<T extends object>(t: T): T { return new Proxy(t, { get: (o, k) => o[k as keyof T], set(o, k, v) { o[k as keyof T] = v; return true; } }); } function b<S>(): C<S> { return new Proxy({} as C<S>, { get: (_, p) => p }); }
+        \\function c<T extends object>(t: T) { return new Proxy(t, { get: (o, k) => o.nope }); }
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
