@@ -129,7 +129,7 @@ describe('NODE_EXTRA_CA_CERTS', () => {
     child.stdout.on('data', (chunk) => { output.stdout += chunk })
     child.stderr.on('data', (chunk) => { output.stderr += chunk })
     const code = await new Promise(resolve => child.on('close', resolve))
-    return { code, stdout: output.stdout.trim(), warnings: output.stderr.match(/^Warning: Ignoring extra certs from `extra\.pem`, load failed: /gm)?.length ?? 0 }
+    return { code, stdout: output.stdout.trim(), warnings: output.stderr.match(/^Warning: [Ii]gnoring extra certs from `extra\.pem`, load failed: /gm)?.length ?? 0 }
   }
 
   test('adds the certificates of a good file', async () => {
