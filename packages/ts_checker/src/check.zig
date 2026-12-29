@@ -138226,6 +138226,9 @@ pub const Checker = struct {
                             obj_t < self.interner.pool.typeCount() and
                             self.interner.pool.flagsOf(obj_t).is_object_type)
                         {
+                            if (try self.correlatedWriteType(obj_t, idx_t)) |target_t| {
+                                break :blk try self.optionalChainResult(target_t, element_is_optional_chain);
+                            }
                             if (try self.resolveObjectIndexedAccessType(obj_t, idx_t)) |resolved| {
                                 break :blk try self.optionalChainResult(resolved, element_is_optional_chain);
                             }
@@ -160120,7 +160123,27 @@ pub const Checker = struct {
         const previous = self.checking_element_write_target;
         self.checking_element_write_target = true;
         defer self.checking_element_write_target = previous;
+        if (try self.correlatedWriteType(object_t, index_t)) |target_t| return target_t;
         return try self.resolveObjectIndexedAccessType(object_t, index_t);
+    }
+
+    /// The target of `config[key] = value` for a known `config` and a key
+    /// `K extends keyof Config`: `Config[K]`, which accepts a `Config[K]`.
+    /// Any other value has to fit every property the key can name, which the
+    /// relation reads from the target. Null for a dictionary.
+    fn correlatedWriteType(self: *Checker, object_t: TypeId, index_t: TypeId) CheckError!?TypeId {
+        if (!self.interner.isDirectTypeParameter(index_t) or object_t >= self.interner.pool.typeCount() or
+            self.containsFreeTypeParameter(object_t)) return null;
+        const object = self.resolvedRecursiveInterfaceType(try self.resolveGenericType(object_t));
+        const flags = self.interner.pool.flagsOf(object);
+        if (!flags.is_object_type or flags.is_union or flags.is_intersection or flags.is_mapped or
+            self.interner.objectMembers(object).len == 0 or
+            self.interner.objectStringIndex(object) != types.Primitive.none or
+            self.interner.objectNumberIndex(object) != types.Primitive.none) return null;
+        const keys = self.resolveBaseConstraint(index_t) orelse return null;
+        if (self.typeIsGenericIndexType(keys, 0) or
+            (try self.resolveObjectIndexedAccessType(object, keys)) == null) return null;
+        return self.interner.internIndexedAccess(object_t, index_t) catch return error.OutOfMemory;
     }
 
     fn declaredCheckJsObjectTypeForWrite(self: *Checker, node: NodeId) CheckError!?TypeId {
@@ -219747,7 +219770,9 @@ pub const Checker = struct {
         else
             try self.checkExpression(e.object);
         if (object_t == types.Primitive.none) return null;
-        const object_name = (try self.allocObjectTypeShape(object_t)) orelse
+        const named = self.namedTypeForId(object_t) != null or self.alias_display_names.get(object_t) != null;
+        const object_name = (if (named) try self.allocSimpleTypeName(object_t) else null) orelse
+            (try self.allocObjectTypeShape(object_t)) orelse
             (try self.elementAccessOperandAnnotationName(e.object)) orelse
             (try self.allocAssignmentDiagnosticTypeName(object_t)) orelse
             return null;
@@ -335332,4 +335357,18 @@ test "checker: infer matches two instances of one generic by their arguments" {
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 4);
+}
+
+test "checker: config[key] accepts the value of the same key" {
+    const b = try newBoundSetup(
+        \\interface Config { a?: number; b?: string } interface Full { a: number; b: string } class Store { private c: Config = {}; set<K extends keyof Config>(k: K, v: Config[K]) { this.c[k] = v; } }
+        \\function f<K extends keyof Config>(c: Config, k: K, v: Config[K], r: Required<Config>[K]) { c[k] = v; c[k] = r; c[k] = c[k]; c[k] = undefined; } function g<K extends keyof Full>(c: Full, k: K, v: Full[K]) { c[k] = v; }
+        \\function h<K extends keyof Config>(c: Config, k: K) { c[k] = 1; }
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 3);
 }
