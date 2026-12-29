@@ -36281,6 +36281,14 @@ pub const Checker = struct {
                 const outer = self.enclosingFunctionLike(parent) orelse return null;
                 return try self.declaredOrContextualReturnTypeForFunction(outer);
             },
+            .yield_expr => {
+                const yielded = hir_mod.yieldExprOf(self.hir, parent);
+                if (yielded.expr != expr_node or yielded.type_node != hir_mod.none_node_id) return null;
+                const outer = self.enclosingFunctionLike(parent) orelse return null;
+                const annotation = hir_mod.fnDeclOf(self.hir, outer).return_type;
+                if (annotation == hir_mod.none_node_id) return null;
+                return self.generatorYieldTypeFromAnnotation(annotation);
+            },
             .fn_decl, .fn_expr, .arrow_fn => {
                 const function = hir_mod.fnDeclOf(self.hir, parent);
                 if (function.body != expr_node) return null;
@@ -38018,7 +38026,7 @@ pub const Checker = struct {
                     const target_t = (try self.contextualTargetTypeForFunction(fn_node)) orelse return false;
                     return (try self.contextualParameterTypeForFunctionParam(fn_node, param_node, target_t)) != null;
                 },
-                .return_stmt => return try self.returnedFunctionContextualParameterType(cur, fn_node, param_node) != null,
+                .return_stmt, .yield_expr => return try self.returnedFunctionContextualParameterType(cur, fn_node, param_node) != null,
                 .arrow_fn => {
                     if (hir_mod.fnDeclOf(self.hir, cur).body != prev) return false;
                     const target_t = (try self.contextualTargetTypeForFunction(fn_node)) orelse return false;
@@ -38621,6 +38629,10 @@ pub const Checker = struct {
         returned_fn: NodeId,
         param_node: NodeId,
     ) CheckError!?TypeId {
+        if (self.hir.kindOf(return_node) == .yield_expr) {
+            const yielded_t = (try self.contextualTargetTypeForExpression(returned_fn)) orelse return null;
+            return try self.contextualParameterTypeForFunctionParam(returned_fn, param_node, yielded_t);
+        }
         if (self.hir.kindOf(return_node) != .return_stmt) return null;
         const ret = hir_mod.returnOf(self.hir, return_node);
         if (ret.value != returned_fn) return null;
@@ -43262,7 +43274,8 @@ pub const Checker = struct {
             } else null;
             const returned_function_context_t: ?TypeId = if (!has_anno and !has_jsdoc_param_type and !is_this_param) blk: {
                 const parent = self.hir.parentOf(node);
-                if (parent == hir_mod.none_node_id or self.hir.kindOf(parent) != .return_stmt) break :blk null;
+                if (parent == hir_mod.none_node_id) break :blk null;
+                if (self.hir.kindOf(parent) != .return_stmt and self.hir.kindOf(parent) != .yield_expr) break :blk null;
                 break :blk try self.returnedFunctionContextualParameterType(parent, node, p);
             } else null;
             const contextual_param_t: ?TypeId = if (!has_anno and
@@ -99312,6 +99325,16 @@ pub const Checker = struct {
         });
     }
 
+    /// Points at the property or element of a yielded literal that does not
+    /// fit, like any other literal with an expected type.
+    fn reportYieldedLiteralMismatch(self: *Checker, operand: NodeId, target_t: TypeId) CheckError!bool {
+        return switch (self.hir.kindOf(operand)) {
+            .object_literal => try self.tryReportObjectLiteralPropertyMismatch(operand, target_t),
+            .array_literal => try self.tryReportArrayLiteralTupleElementMismatch(operand, target_t),
+            else => false,
+        };
+    }
+
     fn reportGeneratorYieldTypeNotAssignable(
         self: *Checker,
         yield_node: NodeId,
@@ -99320,7 +99343,7 @@ pub const Checker = struct {
         target_t: TypeId,
     ) CheckError!void {
         const diag_start = self.diagnostics.items.len;
-        const diagnostic_source_t = self.widenLiteralType(source_t);
+        const diagnostic_source_t = if (self.typeCouldHaveTopLevelSingletonTypes(target_t, 0)) source_t else self.widenLiteralType(source_t);
         try self.reportTypeNotAssignable(
             operand_node,
             diagnostic_source_t,
@@ -138282,7 +138305,8 @@ pub const Checker = struct {
                     const generator_object_to_callable = self.generator_type_info.contains(inner_t) and
                         self.firstSignatureType(info.yield_type) != null;
                     if (generator_object_to_callable or
-                        !(self.engine.isAssignableTo(inner_t, info.yield_type) catch true))
+                        (!(self.engine.isAssignableTo(inner_t, info.yield_type) catch true) and
+                            !try self.expressionNodeAssignableToTarget(y.expr, inner_t, info.yield_type)))
                     {
                         // Prefer the more-specific TS2741 wording when
                         // the yield operand is a class instance type
@@ -138293,12 +138317,12 @@ pub const Checker = struct {
                         // but required in type 'Foo'.` over the
                         // generic TS2322 prose. Closes
                         // `generatorTypeCheck18/20`.
-                        const reported = self.tryReportSinglePropertyMissing(
+                        const reported = (self.tryReportSinglePropertyMissing(
                             y.expr,
                             y.expr,
                             inner_t,
                             info.yield_type,
-                        ) catch false;
+                        ) catch false) or try self.reportYieldedLiteralMismatch(y.expr, info.yield_type);
                         if (!reported) {
                             if (generator_object_to_callable) {
                                 try self.reportTypeNotAssignable(y.expr, inner_t, info.yield_type, "Type is not assignable to generator yield type.");
@@ -331540,5 +331564,18 @@ test "checker: a value or callback parameter infers from a plain value" {
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: a yielded literal is typed by the generator" {
+    const b = try newBoundSetup(
+        \\type E = { t: "a" } | { t: "b"; v: number }; function* a(): Generator<E> { yield { t: "a" }; yield { t: "b", v: 1 }; } function* b(): Iterable<"a" | "b"> { yield "a"; yield true ? "a" : "b"; } async function* c(): AsyncGenerator<E> { yield { t: "a" }; } function* d(): Generator<(n: number) => string> { yield n => n.toFixed(); } function* e(): Generator<[string, number]> { yield ["a", 1]; }
+        \\function* f(): Generator<E> { yield { t: "c" }; }
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
 }
