@@ -363,20 +363,24 @@ globalThis.__home_tool_inspect_factory = function(deps) {
         }
         const raw = origGet.call(this);
         if (typeof raw !== 'string') return raw;
+        const hasCustomPrepare = !inPrepare && typeof Error.prepareStackTrace === 'function' && Error.prepareStackTrace !== defaultPrepareStackTrace;
+        if (!hasCustomPrepare && sourceMapByEmittedUrl.size === 0 && !raw.includes('?home-emitted')) {
+          return raw;
+        }
         const rawLines = raw.split('\n');
         const mappedLines = [rawLines[0]];
-        const callSites = [];
+        const callSites = hasCustomPrepare ? [] : null;
         for (let i = 1; i < rawLines.length; i++) {
           const parsed = parseRawStackFrame(rawLines[i]);
           if (parsed) {
             const mapped = mapParsedFrame(parsed);
             mappedLines.push(formatMappedFrame(mapped));
-            callSites.push(makeCallSite(mapped));
+            if (callSites) callSites.push(makeCallSite(mapped));
           } else {
             mappedLines.push(rawLines[i].replace(/\?home-emitted(?=:\d+:\d+|\)|\s|$)/g, ''));
           }
         }
-        if (!inPrepare && typeof Error.prepareStackTrace === 'function' && Error.prepareStackTrace !== defaultPrepareStackTrace) {
+        if (hasCustomPrepare) {
           inPrepare = true;
           try {
             return Error.prepareStackTrace(this, callSites);
@@ -1868,6 +1872,15 @@ globalThis.__home_tool_inspect_factory = function(deps) {
   }
 
   function utilInspect(value, options) {
+    if (options === undefined && typeof value === 'object' && value !== null && !utilDefaultOptions.showHidden && !utilDefaultOptions.colors && !isProxyValue(value)) {
+      if (value instanceof Error && typeof value[CUSTOM_INSPECT] !== 'function' && ObjectKeys(value).length === 0 && !ObjectPrototype.hasOwnProperty.call(value, 'cause')) {
+        const st = value.stack;
+        if (typeof st === 'string' && st.length > 0) {
+          return st.includes('\n') ? formatErrorFrames(st, '') : `[${st}]`;
+        }
+        return `[${value.name || 'Error'}${value.message ? ': ' + value.message : ''}]`;
+      }
+    }
     let opts = utilDefaultOptions;
     if (options && typeof options === 'object') {
       opts = Object.assign({}, utilDefaultOptions, options);

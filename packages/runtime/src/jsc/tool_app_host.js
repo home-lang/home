@@ -309,7 +309,12 @@
         const maxLen = Math.min(length === undefined ? this.byteLength - off : Math.max(0, Math.trunc(Number(length) || 0)), Math.max(0, this.byteLength - off));
         if (maxLen <= 0) return 0;
         const bytes = bufFromStringNative(String(str), code);
-        const n = Math.min(bytes.byteLength, maxLen);
+        let n = Math.min(bytes.byteLength, maxLen);
+        if (code === 0 && n < bytes.byteLength) {
+          while (n > 0 && (bytes[n] & 0xc0) === 0x80) --n;
+        } else if (code === 6) {
+          n &= ~1;
+        }
         this.set(bytes.subarray(0, n), off);
         return n;
       }

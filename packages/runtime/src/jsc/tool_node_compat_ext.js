@@ -2307,6 +2307,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return origBufWrite.apply(target, arguments);
       };
     }
+    const boundBufWrite = Buffer.prototype.write;
     for (const [mName, encName] of [
       ['asciiWrite', 'ascii'], ['latin1Write', 'latin1'], ['utf8Write', 'utf8'],
       ['ucs2Write', 'utf16le'], ['base64Write', 'base64'], ['base64urlWrite', 'base64url'], ['hexWrite', 'hex'],
@@ -2324,7 +2325,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (Number.isNaN(off) || Number.isNaN(len) || off < 0 || len < 0 || off > size || off + len > size) {
           throw nodeErr('ERR_BUFFER_OUT_OF_BOUNDS', 'Attempt to write outside buffer bounds', RangeError);
         }
-        return Buffer.prototype.write.call(this, string, off, len, encName);
+        return boundBufWrite.call(this, string, off, len, encName);
+      };
+    }
+    if (typeof Buffer.prototype.inspect !== 'function') {
+      const customInspectSym = Symbol.for('nodejs.util.inspect.custom');
+      Buffer.prototype.inspect = function inspect() {
+        if (typeof this[customInspectSym] === 'function') return this[customInspectSym]();
+        if (builtins.util && typeof builtins.util.inspect === 'function') return builtins.util.inspect(this);
+        return `<Buffer ${this.toString('hex')}>`;
       };
     }
   }
