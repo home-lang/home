@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-29 08:43 UTC",
+  "generated_at": "2026-12-29 09:13 UTC",
   "git_sha": "484686659",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
@@ -1265,12 +1265,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 179,
+      "passed": 182,
       "skipped": 16,
-      "failed": 70,
-      "pass_rate_pct": 71.89,
-      "coverage_pct": 67.55,
-      "elapsed_sec": 72.9,
+      "failed": 67,
+      "pass_rate_pct": 73.09,
+      "coverage_pct": 68.68,
+      "elapsed_sec": 74.9,
       "categories": {
         "(root)": {
           "passed": 16,
@@ -1353,12 +1353,12 @@
           "coverage_pct": 100.0
         },
         "fs": {
-          "passed": 11,
+          "passed": 14,
           "skipped": 2,
-          "failed": 8,
+          "failed": 5,
           "total": 21,
-          "pass_rate_pct": 57.9,
-          "coverage_pct": 52.4
+          "pass_rate_pct": 73.7,
+          "coverage_pct": 66.7
         },
         "http": {
           "passed": 10,
@@ -1556,7 +1556,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 16
+          "count": 15
         },
         {
           "error": "Error: Failed to spawn process: null",
@@ -1587,15 +1587,11 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 44325273 >= 45531136",
+          "error": "Error: Expected 44279398 >= 45485260",
           "count": 1
         },
         {
-          "error": "Error: Expected { address: '2a00:<line>:c15::71', family: 6 } to equal { address: '2a00:<line>:c15::64', family: 6 }",
-          "count": 1
-        },
-        {
-          "error": "TypeError: (0, __home_cjs_import_2_0.createStatsForIno) is not a function. (In '(0, __home_cjs_import_2_0.createStatsFor",
+          "error": "Error: Expected { address: '2a00:<line>:c17::71', family: 6 } to equal { address: '2a00:<line>:c17::65', family: 6 }",
           "count": 1
         },
         {
@@ -1608,14 +1604,6 @@
         },
         {
           "error": "Error: Expected 'Uncaught uncaughtException: Error: expected readdirSync to throw (symlink loop not triggering error pat",
-          "count": 1
-        },
-        {
-          "error": "Error: Expected 'undefined' to be 'function'",
-          "count": 1
-        },
-        {
-          "error": "TypeError: (0, __home_cjs_import_2_0.translateUVErrorToE) is not a function. (In '(0, __home_cjs_import_2_0.translateUVE",
           "count": 1
         },
         {
@@ -1633,6 +1621,18 @@
         {
           "error": "Uncaught uncaughtException: RangeError: Array buffer allocation failed",
           "count": 1
+        },
+        {
+          "error": "Uncaught uncaughtException: RangeError: Invalid string length",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected 'FAIL: could not find internal handle\\n' to be ''",
+          "count": 1
+        },
+        {
+          "error": "Uncaught uncaughtException: Error: Cannot find package 'ws' from '/root/home-compat/packages/runtime/test/test/js/node/h",
+          "count": 1
         }
       ],
       "title": "Bun Node.js Compat (js/node)",
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2689,
+      "passed": 2688,
       "skipped": 96,
-      "failed": 33,
-      "pass_rate_pct": 98.79,
-      "coverage_pct": 95.42,
-      "elapsed_sec": 260.8,
+      "failed": 34,
+      "pass_rate_pct": 98.75,
+      "coverage_pct": 95.39,
+      "elapsed_sec": 261.7,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -1777,12 +1777,12 @@
           "coverage_pct": 100.0
         },
         "cluster": {
-          "passed": 54,
+          "passed": 53,
           "skipped": 0,
-          "failed": 0,
+          "failed": 1,
           "total": 54,
-          "pass_rate_pct": 100.0,
-          "coverage_pct": 100.0
+          "pass_rate_pct": 98.1,
+          "coverage_pct": 98.1
         },
         "common": {
           "passed": 2,
@@ -2624,7 +2624,7 @@
         },
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 9
+          "count": 10
         },
         {
           "error": "AssertionError: Expected values to be strictly deep-equal:",
@@ -2686,7 +2686,7 @@
       "failed": 2,
       "pass_rate_pct": 94.74,
       "coverage_pct": 72.0,
-      "elapsed_sec": 30.3,
+      "elapsed_sec": 28.7,
       "categories": {
         "buffer": {
           "passed": 0,
