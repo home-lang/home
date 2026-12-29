@@ -112,4 +112,33 @@ describe('HTMLRewriter HTML5 tokenizer', () => {
     expect(text).toBe('Ridge loop');
     expect(comments).toEqual(['note']);
   });
+
+  describe('leaves what no handler changed as it was written', () => {
+    const rewrite = (html: string, element: (el: any) => void, selector = '*') => new HTMLRewriter().on(selector, { element }).transform(html);
+    const link = `<A  HREF='x"y'  b=1 C  d="&amp;" >q</A>`;
+    const cases: Array<[string, string, (el: any) => void, string]> = [
+      ['an untouched tag', link, () => {}, link],
+      ['a new attribute', link, el => el.setAttribute('N', 'v'), `<A HREF='x"y' b=1 C d="&amp;" n="v">q</A>`],
+      ['a changed attribute', link, el => el.setAttribute('href', 'v'), `<A HREF="v" b=1 C d="&amp;">q</A>`],
+      ['a removed attribute', link, el => el.removeAttribute('b'), `<A HREF='x"y' C d="&amp;">q</A>`],
+      ['a missing attribute removed', link, el => el.removeAttribute('zz'), link],
+      ['a new tag name', `<A  HREF='x'>q</A >`, el => { el.tagName = 'i'; }, `<i HREF='x'>q</i>`],
+      ['repeated attributes', '<a B=1 b=2 c>q</a>', el => el.removeAttribute('b'), '<a b=2 c>q</a>'],
+      ['quotes and entities in a value', '<a>q</a>', el => el.setAttribute('g', `"a"&amp;<>'`), `<a g="&quot;a&quot;&amp;<>'">q</a>`],
+      ['self-closing tags', '<br  a  /><svg><path  d=1 /></svg>', () => {}, '<br  a  /><svg><path  d=1 /></svg>'],
+      ['a changed self-closing tag', '<br  a  />', el => el.setAttribute('z', '1'), '<br a z="1" />'],
+      ['a stray end tag', '</p>x</b >', () => {}, '</p>x</b >'],
+      ['content added before an end tag', '<DIV>q</DIV >', el => el.append('!'), '<DIV>q!</DIV >'],
+    ];
+    for (const [name, html, change, expected] of cases) it(name, () => expect(rewrite(html, change)).toBe(expected));
+
+    it('adds no end tags for elements the page left open', () => {
+      const html = '<ul><li>a</ul>z';
+      expect(rewrite('<ul><li>a<li>b</ul>', () => {}, 'li')).toBe('<ul><li>a<li>b</ul>');
+      expect(rewrite(html, el => el.append('!'), 'li')).toBe('<ul><li>a!</ul>z');
+      expect(rewrite(html, el => el.after('!'), 'li')).toBe('<ul><li>a</ul>!z');
+      expect(rewrite(html, el => el.onEndTag((tag: any) => { tag.before('?'); }), 'li')).toBe('<ul><li>a?</ul>z');
+      expect(rewrite(html, el => el.setInnerContent('q'), 'li')).toBe('<ul><li>q</ul>z');
+    });
+  });
 });

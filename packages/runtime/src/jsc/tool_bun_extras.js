@@ -1617,7 +1617,7 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   }
   function escapeHtmlAttr(str) {
-    return String(str).replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+    return String(str).replace(/"/g, '&quot;');
   }
   const VOID_TAGS = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr']);
 
@@ -1723,20 +1723,23 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
       if (isHtmlSpace(ch) || ch === 47 || ch === 62) break; // space, '/', '>'
       i++;
     }
-    const origTag = html.slice(tagStart, i).toLowerCase();
+    const tagText = html.slice(tagStart, i);
+    const origTag = tagText.toLowerCase();
     const attrs = new Map();
+    // Each attribute as written, so editing one leaves the others' text alone.
+    const written = [];
     let selfClosing = false;
     while (i < len) {
       while (i < len && isHtmlSpace(html.charCodeAt(i))) i++;
       if (i >= len) return null;
       const ch = html.charCodeAt(i);
       if (ch === 62) { // '>'
-        return { origTag, attrs, selfClosing, end: i + 1 };
+        return { origTag, tagText, attrs, written, selfClosing, end: i + 1 };
       }
       if (ch === 47) { // '/'
         if (i + 1 < len && html.charCodeAt(i + 1) === 62) {
           selfClosing = true;
-          return { origTag, attrs, selfClosing, end: i + 2 };
+          return { origTag, tagText, attrs, written, selfClosing, end: i + 2 };
         }
         i++;
         continue;
@@ -1747,7 +1750,9 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
         if (isHtmlSpace(nc) || nc === 61 || nc === 62 || nc === 47) break; // space, '=', '>', '/'
         i++;
       }
-      const attrName = html.slice(nameStart, i).toLowerCase();
+      const attrText = html.slice(nameStart, i);
+      const attrName = attrText.toLowerCase();
+      let attrEnd = i;
       while (i < len && isHtmlSpace(html.charCodeAt(i))) i++;
       let attrVal = '';
       if (i < len && html.charCodeAt(i) === 61) { // '='
@@ -1772,9 +1777,11 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
             attrVal = html.slice(valStart, i);
           }
         }
+        attrEnd = i;
       }
-      if (attrName.length > 0 && !attrs.has(attrName)) {
-        attrs.set(attrName, attrVal);
+      if (attrName.length > 0) {
+        written.push({ name: attrName, text: attrText, value: attrVal, raw: html.slice(nameStart, attrEnd) });
+        if (!attrs.has(attrName)) attrs.set(attrName, attrVal);
       }
     }
     return null;
@@ -1982,40 +1989,48 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
             pos = len;
             break;
           }
-          const closeName = html.slice(pos + 2, gt).trim().toLowerCase();
+          const closeText = html.slice(pos, gt + 1);
+          const closeName = closeText.slice(2, -1).match(/^[^\s/]*/)[0].toLowerCase();
           pos = gt + 1;
           let matchIdx = -1;
           for (let i = stack.length - 1; i >= 0; i--) {
             if (stack[i].origTag === closeName) { matchIdx = i; break; }
           }
           if (matchIdx !== -1) {
+            // One end tag closes every element still open inside its own, and
+            // stands for all of them: none gets an end tag the page never had.
+            let shown = false;
+            let before = '';
+            let after = '';
+            let renamed = null;
+            let removed = false;
             while (stack.length - 1 >= matchIdx) {
               const frame = stack.pop();
-              const suppressed = stack.some((f) => f.dropInner);
-              if (!suppressed) {
-                if (frame.endTagHandlers.length > 0 && !frame.removeAll && !frame.keepContentOnly) {
+              if (stack.some((f) => f.dropInner)) continue;
+              shown = true;
+              if (frame.renamed) renamed = frame.tag;
+              if (frame.removeAll) {
+                removed = true;
+              } else {
+                before += frame.append;
+                if (frame.keepContentOnly) {
+                  removed = true;
+                } else {
                   const endTag = {
-                    name: frame.tag,
-                    _before: '',
-                    _after: '',
-                    _removed: false,
-                    before(c, o) { this._before += fmt(c, o); return this; },
-                    after(c, o) { this._after += fmt(c, o); return this; },
-                    remove() { this._removed = true; return this; },
+                    get name() { return renamed === null ? closeName : renamed; },
+                    set name(v) { renamed = String(v); },
+                    before(c, o) { before += fmt(c, o); return this; },
+                    after(c, o) { after += fmt(c, o); return this; },
+                    remove() { removed = true; return this; },
                   };
                   for (const fn of frame.endTagHandlers) fn(endTag);
-                  out += frame.append + endTag._before + (endTag._removed ? '' : `</${endTag.name}>`) + endTag._after + frame.after;
-                } else if (frame.removeAll) {
-                  out += frame.after;
-                } else if (frame.keepContentOnly) {
-                  out += frame.append + frame.after;
-                } else {
-                  out += frame.append + `</${frame.tag}>` + frame.after;
                 }
               }
+              after += frame.after;
             }
+            if (shown) out += before + (removed ? '' : renamed === null ? closeText : `</${renamed}>`) + after;
           } else if (!stack.some((f) => f.dropInner)) {
-            out += `</${closeName}>`;
+            out += closeText;
           }
           continue;
         }
@@ -2028,7 +2043,8 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
           pos = len;
           break;
         }
-        const { origTag, attrs, selfClosing, end } = parsed;
+        const { origTag, tagText, attrs, written, selfClosing, end } = parsed;
+        const openText = html.slice(pos, end);
         pos = end;
         const inForeign = isInForeignContent(stack);
         const isVoid = VOID_TAGS.has(origTag) || (selfClosing && inForeign);
@@ -2043,10 +2059,11 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
           }
         }
 
-        const modifiedAttrs = new Set();
+        let attrsChanged = false;
         const frame = {
           origTag,
           tag: origTag,
+          renamed: false,
           attrs,
           handlers: matched,
           before: '',
@@ -2064,7 +2081,7 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
         if (!suppressed && matched.length > 0) {
           const el = {
             get tagName() { return frame.tag; },
-            set tagName(v) { frame.tag = String(v); },
+            set tagName(v) { frame.tag = String(v); frame.renamed = true; },
             get removed() { return frame.removeAll || frame.keepContentOnly; },
             selfClosing,
             canHaveContent: !isVoid,
@@ -2074,11 +2091,27 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
             hasAttribute(name) { return frame.attrs.has(String(name).toLowerCase()); },
             setAttribute(name, val) {
               const k = String(name).toLowerCase();
-              frame.attrs.set(k, String(val));
-              modifiedAttrs.add(k);
+              const value = String(val);
+              frame.attrs.set(k, value);
+              const old = written.find((a) => a.name === k);
+              const text = old ? old.text : k;
+              const next = { name: k, text, value, raw: `${text}="${escapeHtmlAttr(value)}"` };
+              if (old) written[written.indexOf(old)] = next;
+              else written.push(next);
+              attrsChanged = true;
               return this;
             },
-            removeAttribute(name) { frame.attrs.delete(String(name).toLowerCase()); return this; },
+            removeAttribute(name) {
+              const k = String(name).toLowerCase();
+              const at = written.findIndex((a) => a.name === k);
+              if (at === -1) return this;
+              written.splice(at, 1);
+              frame.attrs.delete(k);
+              const repeated = written.find((a) => a.name === k);
+              if (repeated) frame.attrs.set(k, repeated.value);
+              attrsChanged = true;
+              return this;
+            },
             before(c, o) { frame.before += fmt(c, o); return this; },
             after(c, o) { frame.after += fmt(c, o); return this; },
             prepend(c, o) { frame.prepend += fmt(c, o); return this; },
@@ -2095,12 +2128,9 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
         if (!suppressed) {
           let openHtml = '';
           if (!frame.removeAll && !frame.keepContentOnly) {
-            openHtml = `<${frame.tag}`;
-            for (const [k, v] of frame.attrs.entries()) {
-              const serialized = modifiedAttrs.has(k) ? escapeHtmlAttr(v) : String(v).replace(/"/g, '&quot;');
-              openHtml += ` ${k}="${serialized}"`;
-            }
-            openHtml += selfClosing ? '/>' : '>';
+            openHtml = attrsChanged || frame.renamed
+              ? `<${[frame.renamed ? frame.tag : tagText, ...written.map((a) => a.raw)].join(' ')}${selfClosing ? ' />' : '>'}`
+              : openText;
           }
           out += frame.before + openHtml + frame.prepend;
           if (frame.innerReplacement !== null && !frame.removeAll) {
