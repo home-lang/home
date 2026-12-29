@@ -20,7 +20,9 @@ fn hashNative(
     const object = api.JSValueToObject(c, args[1].?, exception) orelse return api.JSValueMakeNull(c);
     const len = api.JSObjectGetTypedArrayByteLength(c, object, exception);
     const ptr = api.JSObjectGetTypedArrayBytesPtr(c, object, exception);
-    const input: []const u8 = if (len > 0 and ptr != null) @as([*]const u8, @ptrCast(ptr.?))[0..len] else "";
+    // The pointer is to the start of the buffer, whichever part of it the view shows.
+    const offset = api.JSObjectGetTypedArrayByteOffset(c, object, exception);
+    const input: []const u8 = if (len > 0 and ptr != null) @as([*]const u8, @ptrCast(ptr.?))[offset..][0..len] else "";
     const seed = @as(u64, word(c, args[3])) << 32 | word(c, args[2]);
     const value = bun_hash.hash(@truncate(word(c, args[0])), seed, input);
     const halves = [_]?*types.JSValue{
