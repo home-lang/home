@@ -46,6 +46,11 @@ jobs:
           restore-keys: |
             pantry-runtime-${{ runner.os }}-
 
+      - name: Set up Pantry
+        uses: pantry-pm/pantry/packages/action@main
+        with:
+          install: 'false'
+
       - name: Install toolchain and zig-js via Pantry
         run: ./scripts/setup-toolchain.sh
 
