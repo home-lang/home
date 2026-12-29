@@ -229845,7 +229845,8 @@ pub const Checker = struct {
     }
 
     fn checkDiscriminatedUnionExcessProperties(self: *Checker, init_node: NodeId, union_t: TypeId) CheckError!void {
-        const target = (try self.uniqueObjectLiteralCompatibleUnionMember(init_node, union_t)) orelse return;
+        const target = (try self.uniqueObjectLiteralCompatibleUnionMember(init_node, union_t)) orelse
+            return self.checkCallableUnionExcessProperties(init_node, union_t);
         if (try self.objectTargetHasStringIndex(target)) return;
         const has_number_index = try self.objectTargetHasNumberIndex(target);
         const props = hir_mod.objectLiteralProps(self.hir, init_node);
@@ -229859,6 +229860,47 @@ pub const Checker = struct {
             if (has_number_index and self.isNumericPropertyName(prop_name)) continue;
             if (try self.excessPropertyTargetMemberType(target, prop_name) != null) continue;
             try self.reportObjectLiteralExcessProperty(p, prop_name, target);
+        }
+    }
+
+    /// `{ m: 1 }` for `Partial<S> | ((s: S) => Partial<S>)`: the function
+    /// has no `m` either, so a name no object member knows is excess.
+    fn checkCallableUnionExcessProperties(self: *Checker, init_node: NodeId, union_t: TypeId) CheckError!void {
+        const members = try self.gpa.dupe(TypeId, self.interner.unionMembers(union_t));
+        defer self.gpa.free(members);
+        var targets: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer targets.deinit(self.gpa);
+        var saw_function = false;
+        var saw_object = false;
+        for (members) |member| {
+            if (self.isConcretePrimitiveLike(member) or self.isNullishType(member)) continue;
+            if (self.interner.isSignature(member)) {
+                saw_function = true;
+            } else {
+                const flags = self.interner.pool.flagsOf(member);
+                if (!flags.is_object_type or flags.is_intersection or flags.is_type_parameter or flags.is_instantiation or
+                    self.typeIsMappedPayloadType(member) or self.interner.objectMembers(member).len == 0 or
+                    self.pattern_index_signatures.contains(member) or
+                    self.interner.objectStringIndex(member) != types.Primitive.none or
+                    self.interner.objectNumberIndex(member) != types.Primitive.none or
+                    self.interner.objectSymbolIndex(member) != types.Primitive.none) return;
+                saw_object = true;
+            }
+            try targets.append(self.gpa, member);
+        }
+        if (!saw_function or !saw_object) return;
+        const target = self.interner.internUnion(targets.items) catch return error.OutOfMemory;
+        for (hir_mod.objectLiteralProps(self.hir, init_node)) |p| {
+            if (self.hir.kindOf(p) != .object_property) continue;
+            const op = hir_mod.objectPropertyOf(self.hir, p);
+            const prop_name = if (self.hir.kindOf(op.key) == .identifier and !op.is_computed)
+                hir_mod.identifierOf(self.hir, op.key).name
+            else
+                (try self.classMemberNameFromPropertyKey(op.key, op.is_computed)) orelse continue;
+            for (targets.items) |member| {
+                if (!self.interner.isSignature(member) and
+                    (try self.excessPropertyTargetMemberType(member, prop_name)) != null) break;
+            } else return self.reportObjectLiteralExcessProperty(p, prop_name, if (targets.items.len == members.len) union_t else target);
         }
     }
 
@@ -331321,5 +331363,18 @@ test "checker: a loop condition narrows an optional member" {
     try s.checker.checkSourceFile(s.root);
     try T.expect(s.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 2);
+}
+
+test "checker: a union with a function reports unknown properties" {
+    const s = try newSetup(
+        \\type U = { m: number } | ((s: number) => void) | string; declare function set(u: U): void; set({ m: 1 }); set(s => { s.toFixed(); }); type S<T> = Partial<T> | ((s: T) => Partial<T>); declare function st(v: S<{ c: number; d: string }>): void; st({ c: 2 }); st(p => ({ c: p.c + 1 }));
+        \\st({ c: 1, z: 2 });
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expect(s.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.object_literal_excess_property, s.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(s, 2);
 }
