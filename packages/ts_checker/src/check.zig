@@ -179511,9 +179511,25 @@ pub const Checker = struct {
             if (target_t == types.Primitive.none) {
                 target_t = self.checkExpression(a.target) catch types.Primitive.none;
             }
-            return self.memberAccessEffectiveThisType(a.target, target_t) catch null;
+            if (self.memberAccessEffectiveThisType(a.target, target_t) catch null) |this_t| return this_t;
+            return self.assignedFunctionReceiverType(cur, a.target);
         }
         return null;
+    }
+
+    /// `obj.name = function () { this }` and `obj[key] = function () { this }`
+    /// read `this` as `obj`. A function with its own type parameters takes
+    /// nothing from its context.
+    fn assignedFunctionReceiverType(self: *Checker, fn_node: NodeId, target: NodeId) ?TypeId {
+        if (!self.strict_flags.no_implicit_this or self.virtualSectionIsJsLike(fn_node) or
+            hir_mod.fnTypeParams(self.hir, fn_node).len != 0) return null;
+        const receiver = switch (self.hir.kindOf(target)) {
+            .member_access => hir_mod.memberOf(self.hir, target).object,
+            .element_access => hir_mod.elementOf(self.hir, target).object,
+            else => return null,
+        };
+        const receiver_t = self.checkExpression(receiver) catch return null;
+        return if (receiver_t == types.Primitive.none) null else receiver_t;
     }
 
     fn commonJsNamedExportFunctionReceiverType(
@@ -335371,4 +335387,17 @@ test "checker: config[key] accepts the value of the same key" {
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 3);
+}
+
+test "checker: a function assigned to a property has the object as this" {
+    const b = try newBoundSetup(
+        \\class Plug { n = 1; m!: () => number } Plug.prototype.m = function () { return this.n; }; interface Obj { n: number; f?: () => number; g?: (x: number) => number } declare const o: Obj; o.f = function () { return this.n; }; o["g"] = function (x) { return this.n + x; }; declare const list: { items: string[]; last(): string }; list.last = function () { return this.items[this.items.length - 1]; };
+        \\o.f = function () { return this.nope; };
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .no_implicit_this = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
 }
