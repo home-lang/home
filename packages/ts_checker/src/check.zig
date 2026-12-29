@@ -191102,7 +191102,7 @@ pub const Checker = struct {
         var source_sigs: std.ArrayListUnmanaged(TypeId) = .empty;
         defer source_sigs.deinit(self.gpa);
         try self.collectCallSignatures(arg_t, &source_sigs);
-        if (source_sigs.items.len <= 1) return false;
+        if (source_sigs.items.len == 0) return false;
         try self.inferFromPair(param_t, source_sigs.items[source_sigs.items.len - 1], subs);
         return true;
     }
@@ -330918,4 +330918,17 @@ test "checker: a callback parameter hides an outer constant" {
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: a library constructor is a callback" {
+    const s = try newSetup(
+        \\const ns = ["1"].map(Number); ns.map(n => n.toFixed()); [1].map(String).map(s => s.trim()); const bs: boolean[] = [1].map(Boolean); interface F { (x: number): string; extra: 1 } declare const f: F; [1].map(f).map(s => s.trim());
+        \\[1].map(String).map(s => s.nope);
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expect(s.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 2);
 }
