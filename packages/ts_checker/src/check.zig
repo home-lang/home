@@ -34079,6 +34079,7 @@ pub const Checker = struct {
                     } else if (try self.objectBindingElementKeyName(elem, p.name)) |key_name| {
                         prop_t = self.uncheckedDestructuringPropertyType(effective_source_t, key_name) orelse types.Primitive.any;
                     }
+                    prop_t = try self.destructuredPropertyWithDefault(p, prop_t);
                     try self.recordBindingTargetFlow(p.name, hir_mod.none_node_id, prop_t);
                 }
             },
@@ -103457,7 +103458,8 @@ pub const Checker = struct {
             return try self.indexedMemberReadType(member.type, member.is_optional);
         }
         if (try self.propertyNameFromLiteralType(key_t)) |name| {
-            return self.objectPropertyTypeByName(source_t, name);
+            const present_t = self.objectPropertyTypeByName(source_t, name) orelse return null;
+            return self.withUndefinedWhenMissing(source_t, name, present_t);
         }
         if (flags.is_number) {
             if (source_t < self.interner.pool.typeCount()) {
@@ -103585,13 +103587,69 @@ pub const Checker = struct {
         source_t: TypeId,
         key_name: hir_mod.StringId,
     ) ?TypeId {
-        const prop_t = self.objectPropertyTypeByName(source_t, key_name) orelse return null;
+        const present_t = self.objectPropertyTypeByName(source_t, key_name) orelse return null;
+        const prop_t = self.withUndefinedWhenMissing(source_t, key_name, present_t);
         if (!self.strict_flags.no_unchecked_indexed_access or
             self.objectHasExplicitUncheckedIndexProperty(source_t, key_name))
         {
             return prop_t;
         }
         return self.maybeWidenWithUndefined(prop_t);
+    }
+
+    fn withUndefinedWhenMissing(self: *Checker, source_t: TypeId, name: hir_mod.StringId, property_t: TypeId) TypeId {
+        if (!self.strict_flags.strict_null_checks or !self.destructuredPropertyMayBeMissing(source_t, name, 0)) return property_t;
+        return self.unionWithUndefined(property_t) catch property_t;
+    }
+
+    /// The type a destructured property binds once its default fills in for
+    /// undefined. A computed key keeps its expression in the default's place.
+    fn destructuredPropertyWithDefault(self: *Checker, element: hir_mod.ParameterPayload, property_t: TypeId) CheckError!TypeId {
+        if (element.default_value == hir_mod.none_node_id or element.flags.is_computed_binding_key) return property_t;
+        var default_t = self.hir.typeOf(element.default_value);
+        if (default_t == types.Primitive.none) default_t = try self.checkExpression(element.default_value);
+        return self.destructuringSourceWithDefault(property_t, default_t);
+    }
+
+    /// Whether `const { a } = source` can read `a` as undefined: `a?: T`
+    /// declares it so, and so does the `{}` of `options ?? {}`.
+    fn destructuredPropertyMayBeMissing(self: *Checker, source_t: TypeId, name: hir_mod.StringId, depth: u8) bool {
+        if (depth >= 8 or source_t >= self.interner.pool.typeCount()) return false;
+        const flags = self.interner.pool.flagsOf(source_t);
+        if (flags.is_union) {
+            for (self.interner.unionMembers(source_t)) |member| {
+                if (self.destructuredPropertyMayBeMissing(member, name, depth + 1) or self.isEmptyObjectLiteralType(member)) return true;
+            }
+            return false;
+        }
+        if (flags.is_intersection) {
+            // One required declaration is enough to have the property.
+            var may_be_missing = false;
+            for (self.interner.intersectionMembers(source_t)) |member| {
+                if (self.objectPropertyTypeByName(member, name) == null) continue;
+                if (!self.destructuredPropertyMayBeMissing(member, name, depth + 1)) return false;
+                may_be_missing = true;
+            }
+            return may_be_missing;
+        }
+        if (flags.is_type_parameter) {
+            const constraint = self.typeParameterConstraint(source_t) orelse return false;
+            return constraint != source_t and self.destructuredPropertyMayBeMissing(constraint, name, depth + 1);
+        }
+        if (!flags.is_object_type) return false;
+        for (self.interner.objectMembers(source_t)) |member| {
+            if (member.name == name) return member.is_optional;
+        }
+        return false;
+    }
+
+    fn isEmptyObjectLiteralType(self: *Checker, t: TypeId) bool {
+        if (t >= self.interner.pool.typeCount()) return false;
+        const flags = self.interner.pool.flagsOf(t);
+        return flags.is_object_type and !flags.is_union and !flags.is_intersection and
+            self.interner.objectMembers(t).len == 0 and
+            self.interner.objectStringIndex(t) == types.Primitive.none and
+            self.interner.objectNumberIndex(t) == types.Primitive.none;
     }
 
     fn propertyNameFromKeyNode(self: *Checker, key_node: NodeId) ?hir_mod.StringId {
@@ -160612,7 +160670,10 @@ pub const Checker = struct {
     ) CheckError!TypeId {
         if (source_t == types.Primitive.never) return types.Primitive.never;
         return switch (selector) {
-            .property => |name| self.objectPropertyTypeByName(source_t, name) orelse types.Primitive.any,
+            .property => |name| if (self.objectPropertyTypeByName(source_t, name)) |present_t|
+                self.withUndefinedWhenMissing(source_t, name, present_t)
+            else
+                types.Primitive.any,
             .tuple_index => |index| blk: {
                 if (try self.unionTupleElementAccessAt(source_t, index)) |access| break :blk access.value_type;
                 if (self.fixedTupleLength(source_t)) |length| {
@@ -160721,6 +160782,8 @@ pub const Checker = struct {
                 tuple_index += 1;
             };
             if (p.name == hir_mod.none_node_id or p.flags.is_rest or p.flags.is_computed_binding_key) continue;
+            // A default detaches the binding from the member it came from.
+            if (p.default_value != hir_mod.none_node_id or self.hir.kindOf(p.name) == .assignment) continue;
             const target = self.directDependentBindingIdentifier(p.name) orelse continue;
             const name = hir_mod.identifierOf(self.hir, target).name;
             const selector: DependentBindingSelector = if (pattern_kind == .array_pattern)
@@ -161596,7 +161659,9 @@ pub const Checker = struct {
                     } else if (container_t < self.interner.pool.typeCount()) {
                         const container_flags = self.interner.pool.flagsOf(container_t);
                         if (container_flags.is_union or container_flags.is_intersection or container_flags.is_type_parameter) {
-                            member_t = self.objectPropertyTypeByName(container_t, eid.name) orelse member_t;
+                            if (self.objectPropertyTypeByName(container_t, eid.name)) |present_t| {
+                                member_t = self.withUndefinedWhenMissing(container_t, eid.name, present_t);
+                            }
                         } else if (self.interner.objectMemberInfo(container_t, eid.name)) |info| {
                             member_t = info.type;
                             if (info.is_optional) {
@@ -161887,6 +161952,7 @@ pub const Checker = struct {
                     } else if (try self.objectBindingElementKeyName(elem, p.name)) |key_name| {
                         prop_t = self.uncheckedDestructuringPropertyType(source_t, key_name) orelse types.Primitive.any;
                     }
+                    prop_t = try self.destructuredPropertyWithDefault(p, prop_t);
                     if (prop_t == types.Primitive.any or prop_t == types.Primitive.unknown or prop_t == types.Primitive.none) continue;
                     switch (self.hir.kindOf(p.name)) {
                         .identifier => if (hir_mod.identifierOf(self.hir, p.name).name == target_name) break :blk prop_t,
@@ -335535,5 +335601,19 @@ test "checker: a function that can reach its end may return undefined" {
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 3);
+}
+
+test "checker: a destructured optional property may be undefined" {
+    const b = try newBoundSetup(
+        \\declare const o: { x?: number; y: string; z?: { w?: number } }; const { x = 1, y } = o; x.toFixed(); y.length; const { z: { w = 2 } = {} } = o; w.toFixed(); const { x: u } = o; if (u) u.toFixed(); const v: number | undefined = u;
+        \\function f({ x = 1, z }: { x?: number; z?: { w: number } }) { x.toFixed(); z?.w.toFixed(); } const g = ({ x = 1 }: { x?: number } = {}) => x.toFixed(); for (const { x = 1 } of [o]) x.toFixed(); interface M { m?: string } function h({ m = "a", n }: M & { n: number }) { m.length; n.toFixed(); }
+        \\const { x: bad } = o; bad.toFixed();
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.object_possibly_undefined_18048, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 3);
 }
