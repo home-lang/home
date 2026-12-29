@@ -4,7 +4,7 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
   const {
     bunApi, Buffer, inspectMod, cryptoApi, zlibApi, urlApi, posixPath, childProcess,
     timers, isDeepStrictEqual, isDeepEqual, inspectValue, fs, sqliteApi,
-    nativePasswordHash, nativePasswordVerify, nativeBunHash,
+    nativePasswordHash, nativePasswordVerify, nativeBunHash, blobBytes,
   } = deps;
 
   bunApi.version = '1.4.4';
@@ -128,7 +128,8 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
   function hashBytes(input) {
     if (ArrayBuffer.isView(input)) return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
     if (input instanceof ArrayBuffer) return new Uint8Array(input);
-    if (typeof globalThis.Blob === 'function' && input instanceof globalThis.Blob && input._bytes instanceof Uint8Array) return input._bytes;
+    const blob = blobBytes(input);
+    if (blob) return blob;
     if (input === undefined || input === null) throw new TypeError('data must be a string, ArrayBuffer, ArrayBufferView or Blob');
     return Buffer.from(String(input), 'utf8');
   }

@@ -107,6 +107,14 @@
   delete globalThis.__home_tool_sha256;
   const nativeBunHash = globalThis.__home_tool_bun_hash;
   delete globalThis.__home_tool_bun_hash;
+  const nativeBlobBytes = globalThis.__home_tool_blob_bytes;
+  delete globalThis.__home_tool_blob_bytes;
+  // A Blob's bytes for a call that cannot wait for them, null for anything else.
+  function blobBytes(value) {
+    if (value === null || typeof value !== 'object') return null;
+    if (value._bytes instanceof Uint8Array) return value._bytes;
+    return typeof nativeBlobBytes === 'function' ? nativeBlobBytes(value) : null;
+  }
   const nativeDecodeSourceMap = globalThis.__home_tool_source_map_decode;
   delete globalThis.__home_tool_source_map_decode;
   const nativeCryptoHash = globalThis.__home_tool_crypto_hash;
@@ -2458,6 +2466,7 @@
       else this.v8.push(fn);
     },
   };
+  Object.defineProperty(builtins, Symbol.for('home.blobBytes'), { value: blobBytes });
   Object.defineProperty(builtins, kLazyHooks, {
     value: lazyHooks,
     writable: true,
@@ -2582,6 +2591,7 @@
         nativePasswordHash: nativeCryptoPasswordHash,
         nativePasswordVerify: nativeCryptoPasswordVerify,
         nativeBunHash,
+        blobBytes,
       });
     }
     rawBunExtrasSpawn = bunApi.spawn;
