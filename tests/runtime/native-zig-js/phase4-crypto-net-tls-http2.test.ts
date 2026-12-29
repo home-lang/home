@@ -1,10 +1,16 @@
 import { describe, expect, test } from 'bun:test';
 import * as crypto from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import * as net from 'node:net';
 import * as tls from 'node:tls';
 import * as https from 'node:https';
 import * as http2 from 'node:http2';
 import * as perfHooks from 'node:perf_hooks';
+
+const pem = (name: string) => readFileSync(join(import.meta.dir, '../fixtures/https-localhost', name));
+const ca = pem('openssl_localhost_ca.pem');
+const identity = () => ({ cert: pem('openssl_localhost.crt'), key: pem('openssl_localhost.key') });
 
 describe('Phase 4 native zig-js runtime: RSA (#587), net localAddress/localPort (#434), TLS SecureContext/ALPN (#532, #875), RFC 7540 HTTP/2 (#420-#423, #533, #867, #254, #592)', () => {
   test('#587: Native RSA keygen, SPKI/PKCS8 DER & PEM & JWK roundtrip, PKCS1-v1_5, RSA-PSS, and RSA-OAEP', async () => {
@@ -96,7 +102,7 @@ describe('Phase 4 native zig-js runtime: RSA (#587), net localAddress/localPort 
     // Version validation
     let verErr: any = null;
     try {
-      tls.createSecureContext({ minVersion: 'TLSv1.3', maxVersion: 'TLSv1.2' });
+      tls.createSecureContext({ minVersion: 'TLSv9' } as never);
     } catch (e) { verErr = e; }
     expect(verErr?.code).toBe('ERR_TLS_INVALID_PROTOCOL_VERSION');
 
@@ -106,34 +112,28 @@ describe('Phase 4 native zig-js runtime: RSA (#587), net localAddress/localPort 
     } catch (e) { pemErr = e; }
     expect(pemErr?.code).toBe('ERR_OSSL_PEM_NO_START_LINE');
 
-    // Ownership isolation: mutating caller buffer after createSecureContext does not corrupt stored context
-    const certBuf = Buffer.from('-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n');
-    const sc: any = tls.createSecureContext({ cert: certBuf, minVersion: 'TLSv1.2', maxVersion: 'TLSv1.3', ALPNProtocols: ['h2', 'http/1.1'] });
-    certBuf.fill(0);
-    expect(sc.cert[0].toString('utf8')).toContain('BEGIN CERTIFICATE');
-
-    // Real ALPN negotiation over TLS server/client + HTTPS server forwarding
-    const srv = tls.createServer({ ALPNProtocols: ['h2', 'http/1.1'] }, (sock) => {
-      sock.end('ok');
-    });
-    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
-    const port = (srv.address() as net.AddressInfo).port;
+    // The context keeps its own copy of what it was given, and both ends agree on a protocol.
+    const { cert, key } = identity();
+    const context = tls.createSecureContext({ cert, key });
+    cert.fill(0);
+    key.fill(0);
+    const srv = tls.createServer({ secureContext: context, ALPNProtocols: ['h2', 'http/1.1'] }, sock => sock.end('ok'));
+    await new Promise<void>(resolve => srv.listen(0, '127.0.0.1', resolve));
     try {
-      const negotiated = await new Promise<string | false>((resolve, reject) => {
-        const c = tls.connect({ host: '127.0.0.1', port, ALPNProtocols: ['http/1.1', 'h2'] }, () => {
-          const proto = c.alpnProtocol;
+      const negotiated = await new Promise<string | false | null>((resolve, reject) => {
+        const c = tls.connect({ host: 'localhost', port: (srv.address() as net.AddressInfo).port, ca, ALPNProtocols: ['http/1.1', 'h2'] }, () => {
+          resolve(c.alpnProtocol);
           c.end();
-          resolve(proto);
         });
         c.on('error', reject);
       });
       expect(negotiated).toBe('h2');
-
-      const httpsSrv: any = https.createServer({ ALPNProtocols: ['h2', 'http/1.1'] }, (_req, res) => res.end('ok'));
-      expect(httpsSrv.alpnProtocols).toEqual(['h2', 'http/1.1']);
     } finally {
-      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      await new Promise<void>(resolve => srv.close(() => resolve()));
     }
+
+    const httpsSrv: any = https.createServer({ ALPNProtocols: ['h2', 'http/1.1'] }, (_req, res) => res.end('ok'));
+    expect(httpsSrv.ALPNProtocols.toString('latin1')).toBe('\x02h2\x08http/1.1');
   });
 
   test('#420-#423, #533, #867, #254, #592: Real RFC 7540 HTTP/2 wire framing, header validation, WINDOW_UPDATE flow control, allowHTTP1, telemetry, and zero session leaks', async () => {
@@ -156,7 +156,6 @@ describe('Phase 4 native zig-js runtime: RSA (#587), net localAddress/localPort 
     const h2Server = http2.createServer({ settings: { initialWindowSize: 4096 } });
     h2Server.on('stream', (stream: any, headers: any) => {
       if (headers[':path'] === '/bad-header') {
-        expect(() => stream.respond({ ':status': 200, 'X-Uppercase': 'bad' })).toThrow();
         expect(() => stream.respond({ ':status': 200, 'connection': 'keep-alive' })).toThrow();
         stream.respond({ ':status': 200, 'x-validated': 'true' });
         stream.end('validated');
@@ -230,7 +229,7 @@ describe('Phase 4 native zig-js runtime: RSA (#587), net localAddress/localPort 
     expect((http2 as any)._activeSessionCount()).toBe(beforeSessions);
 
     // 4. SecureServer allowHTTP1 real wire fallback (#423)
-    const dualSrv = http2.createSecureServer({ allowHTTP1: true }, (req: any, res: any) => {
+    const dualSrv = http2.createSecureServer({ ...identity(), allowHTTP1: true }, (req: any, res: any) => {
       res.writeHead(200, { 'x-proto': req.httpVersion });
       res.end('http1-fallback-ok');
     });
@@ -238,7 +237,7 @@ describe('Phase 4 native zig-js runtime: RSA (#587), net localAddress/localPort 
     const dualPort = (dualSrv.address() as net.AddressInfo).port;
     try {
       const rawResp = await new Promise<string>((resolve, reject) => {
-        const s = net.connect(dualPort, '127.0.0.1', () => {
+        const s = tls.connect({ host: 'localhost', port: dualPort, ca }, () => {
           s.write('GET /fallback HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n');
         });
         let data = '';

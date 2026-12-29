@@ -184,6 +184,8 @@ describe('Phase 6 native zig-js completion: Audit (#720, #721), JSX build pipeli
     const srv = net.createServer((sock) => {
       let buf = '';
       sock.on('data', (chunk) => {
+        // What follows the request is the client's answer to the close.
+        if (buf.includes('\r\n\r\n')) return;
         buf += chunk.toString('utf8');
         if (!buf.includes('\r\n\r\n')) return;
         const m = buf.match(/Sec-WebSocket-Key:\s*([^\r\n]+)/i);
