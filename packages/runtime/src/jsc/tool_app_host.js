@@ -2744,6 +2744,7 @@
       const netBits = globalThis.__home_tool_net_pump();
       if (netBits & 1) hasActive = true;
       if (netBits & 2) didWork = true;
+      if (netBits & 4) return netBits;
     }
 
     // 1. POSIX signals

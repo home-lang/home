@@ -160,69 +160,78 @@ globalThis.__home_tool_timers_factory = function(schedule, control, scheduleImme
       return;
     }
     if (immediateBatchId === 0) {
-      immediateBatchId = scheduleImmediate(drainImmediateBatch, anyRefed);
+      immediateBatchId = scheduleImmediate(immediateBatchRunner(), anyRefed);
       immediateBatchRefed = anyRefed;
     } else if (immediateBatchRefed !== anyRefed) {
       control(true, immediateBatchId, anyRefed, true);
       immediateBatchRefed = anyRefed;
     }
   }
-  function drainImmediateBatch(uncaught) {
-    const batch = immediateQueue;
-    immediateQueue = [];
-    immediateBatchId = 0;
-    immediateBatchRefed = false;
-    let anyThrew = false;
-    const prevDefer = globalThis.__home_defer_next_ticks;
-    globalThis.__home_defer_next_ticks = true;
-    try {
-      for (let i = 0; i < batch.length; i++) {
-        const item = batch[i];
-        immediateById.delete(item.state.id);
-        if (!item.state.active) continue;
-        item.state.active = false;
-        item.state.refed = false;
-        let threw = false;
-        if (item.ah && item.asyncId > 0) {
-          try {
-            item.ah.runWithScope(item.asyncId, item.triggerId, item.handle, item.context, item.callback, item.handle, item.args);
-          } catch (error) {
-            threw = true;
-            anyThrew = true;
-            uncaught(error);
-          } finally {
-            if (item.vmSyncOut) { try { item.vmSyncOut(); } catch {} }
-            item.emitDestroyed();
-          }
-        } else {
-          let previous;
-          let swapped = false;
-          if (item.hasContext) {
-            try { previous = swapContext(item.context); swapped = true; } catch {}
-          }
-          try {
-            try { Reflect.apply(item.callback, item.handle, item.args); }
-            catch (error) {
+  // The loop runs promise jobs between calls, so an immediate sees those of the
+  // one before it. Returns 1 when a callback threw, plus 2 when more are waiting.
+  function immediateBatchRunner() {
+    let batch = null;
+    let index = 0;
+    return function drainImmediateBatch(uncaught) {
+      if (batch === null) {
+        batch = immediateQueue;
+        immediateQueue = [];
+        immediateBatchId = 0;
+        immediateBatchRefed = false;
+      }
+      let anyThrew = false;
+      const prevDefer = globalThis.__home_defer_next_ticks;
+      globalThis.__home_defer_next_ticks = true;
+      try {
+        while (index < batch.length) {
+          const item = batch[index++];
+          immediateById.delete(item.state.id);
+          if (!item.state.active) continue;
+          item.state.active = false;
+          item.state.refed = false;
+          let threw = false;
+          if (item.ah && item.asyncId > 0) {
+            try {
+              item.ah.runWithScope(item.asyncId, item.triggerId, item.handle, item.context, item.callback, item.handle, item.args);
+            } catch (error) {
               threw = true;
               anyThrew = true;
               uncaught(error);
+            } finally {
+              if (item.vmSyncOut) { try { item.vmSyncOut(); } catch {} }
+              item.emitDestroyed();
             }
-          } finally {
-            if (item.vmSyncOut) { try { item.vmSyncOut(); } catch {} }
-            if (swapped) { try { swapContext(previous); } catch {} }
+          } else {
+            let previous;
+            let swapped = false;
+            if (item.hasContext) {
+              try { previous = swapContext(item.context); swapped = true; } catch {}
+            }
+            try {
+              try { Reflect.apply(item.callback, item.handle, item.args); }
+              catch (error) {
+                threw = true;
+                anyThrew = true;
+                uncaught(error);
+              }
+            } finally {
+              if (item.vmSyncOut) { try { item.vmSyncOut(); } catch {} }
+              if (swapped) { try { swapContext(previous); } catch {} }
+            }
           }
+          if (!threw && typeof globalThis.__home_flush_next_ticks === 'function') {
+            globalThis.__home_flush_next_ticks(uncaught);
+          }
+          if (!anyThrew) break;
         }
-        if (!threw && typeof globalThis.__home_flush_next_ticks === 'function') {
+      } finally {
+        globalThis.__home_defer_next_ticks = prevDefer;
+        if (!prevDefer && typeof globalThis.__home_flush_next_ticks === 'function') {
           globalThis.__home_flush_next_ticks(uncaught);
         }
       }
-    } finally {
-      globalThis.__home_defer_next_ticks = prevDefer;
-      if (!prevDefer && typeof globalThis.__home_flush_next_ticks === 'function') {
-        globalThis.__home_flush_next_ticks(uncaught);
-      }
-    }
-    return anyThrew;
+      return (anyThrew ? 1 : 0) + (index < batch.length ? 2 : 0);
+    };
   }
   class Immediate {
     ref() {
