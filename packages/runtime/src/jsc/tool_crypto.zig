@@ -1107,7 +1107,187 @@ fn bigMod(allocator: std.mem.Allocator, a: *const BigInt, m: *const BigInt) !Big
     return r;
 }
 
+const Limb = std.math.big.Limb;
+const DoubleLimb = std.math.big.DoubleLimb;
+const limb_bits = @bitSizeOf(Limb);
+const MAX_MONT_LIMBS = 128; // up to 8192-bit moduli on 64-bit hosts
+
+fn montMul(out: []Limb, a: []const Limb, b: []const Limb, m: []const Limb, k: usize, n0_inv: Limb) void {
+    var t: [MAX_MONT_LIMBS + 2]Limb = undefined;
+    @memset(t[0 .. k + 2], 0);
+    for (0..k) |i| {
+        const ai: DoubleLimb = a[i];
+        var carry: DoubleLimb = 0;
+        for (0..k) |j| {
+            const prod = ai * @as(DoubleLimb, b[j]) + @as(DoubleLimb, t[j]) + carry;
+            t[j] = @truncate(prod);
+            carry = prod >> limb_bits;
+        }
+        const sum1 = @as(DoubleLimb, t[k]) + carry;
+        t[k] = @truncate(sum1);
+        t[k + 1] = @intCast(sum1 >> limb_bits);
+
+        const u: DoubleLimb = t[0] *% n0_inv;
+        var mcarry: DoubleLimb = (@as(DoubleLimb, t[0]) + u * @as(DoubleLimb, m[0])) >> limb_bits;
+        for (1..k) |j| {
+            const prod = u * @as(DoubleLimb, m[j]) + @as(DoubleLimb, t[j]) + mcarry;
+            t[j - 1] = @truncate(prod);
+            mcarry = prod >> limb_bits;
+        }
+        const sum2 = @as(DoubleLimb, t[k]) + mcarry;
+        t[k - 1] = @truncate(sum2);
+        t[k] = t[k + 1] + @as(Limb, @intCast(sum2 >> limb_bits));
+        t[k + 1] = 0;
+    }
+
+    var ge = t[k] != 0;
+    if (!ge) {
+        var idx = k;
+        while (idx > 0) {
+            idx -= 1;
+            if (t[idx] != m[idx]) {
+                ge = t[idx] > m[idx];
+                break;
+            }
+            if (idx == 0) ge = true;
+        }
+    }
+    if (ge) {
+        var borrow: u1 = 0;
+        for (0..k) |j| {
+            const sub1 = @subWithOverflow(t[j], m[j]);
+            const sub2 = @subWithOverflow(sub1[0], @as(Limb, borrow));
+            out[j] = sub2[0];
+            borrow = sub1[1] | sub2[1];
+        }
+    } else {
+        @memcpy(out[0..k], t[0..k]);
+    }
+}
+
+fn montDoubleMod(x: []Limb, m: []const Limb, k: usize) void {
+    var carry: Limb = 0;
+    for (0..k) |j| {
+        const next_carry = x[j] >> (limb_bits - 1);
+        x[j] = (x[j] << 1) | carry;
+        carry = next_carry;
+    }
+    var ge = carry != 0;
+    if (!ge) {
+        var idx = k;
+        while (idx > 0) {
+            idx -= 1;
+            if (x[idx] != m[idx]) {
+                ge = x[idx] > m[idx];
+                break;
+            }
+            if (idx == 0) ge = true;
+        }
+    }
+    if (ge) {
+        var borrow: u1 = 0;
+        for (0..k) |j| {
+            const sub1 = @subWithOverflow(x[j], m[j]);
+            const sub2 = @subWithOverflow(sub1[0], @as(Limb, borrow));
+            x[j] = sub2[0];
+            borrow = sub1[1] | sub2[1];
+        }
+    }
+}
+
+fn montModPow(allocator: std.mem.Allocator, base_in: *const BigInt, exp_in: *const BigInt, mod: *const BigInt) !BigInt {
+    const mod_c = mod.toConst();
+    const k = mod_c.limbs.len;
+    if (exp_in.eqlZero()) return BigInt.initSet(allocator, 1);
+
+    var m_buf: [MAX_MONT_LIMBS]Limb = undefined;
+    @memcpy(m_buf[0..k], mod_c.limbs);
+    const m = m_buf[0..k];
+
+    // n0_inv = -m[0]^(-1) mod 2^limb_bits via Newton-Raphson
+    var inv: Limb = 1;
+    inline for (0..6) |_| {
+        inv = inv *% (2 -% m[0] *% inv);
+    }
+    const n0_inv: Limb = 0 -% inv;
+
+    // r2 = (2^(k * limb_bits))^2 mod m
+    var r2_big = try BigInt.initSet(allocator, 1);
+    defer r2_big.deinit();
+    try r2_big.shiftLeft(&r2_big, 2 * k * limb_bits);
+    var q_tmp = try BigInt.init(allocator);
+    defer q_tmp.deinit();
+    var r2_mod = try BigInt.init(allocator);
+    defer r2_mod.deinit();
+    try q_tmp.divTrunc(&r2_mod, &r2_big, mod);
+
+    var r2_buf: [MAX_MONT_LIMBS]Limb = undefined;
+    @memset(r2_buf[0..k], 0);
+    const r2_c = r2_mod.toConst();
+    if (!r2_mod.eqlZero()) {
+        @memcpy(r2_buf[0..r2_c.limbs.len], r2_c.limbs);
+    }
+
+    var base_mod = try bigMod(allocator, base_in, mod);
+    defer base_mod.deinit();
+    var base_buf: [MAX_MONT_LIMBS]Limb = undefined;
+    @memset(base_buf[0..k], 0);
+    const base_c = base_mod.toConst();
+    if (!base_mod.eqlZero()) {
+        @memcpy(base_buf[0..base_c.limbs.len], base_c.limbs);
+    }
+
+    var one_buf: [MAX_MONT_LIMBS]Limb = undefined;
+    @memset(one_buf[0..k], 0);
+    one_buf[0] = 1;
+
+    var res_buf: [MAX_MONT_LIMBS]Limb = undefined;
+    var tmp_buf: [MAX_MONT_LIMBS]Limb = undefined;
+    var base_mont: [MAX_MONT_LIMBS]Limb = undefined;
+    montMul(res_buf[0..k], one_buf[0..k], r2_buf[0..k], m, k, n0_inv);
+    const base_is_two = base_c.limbs.len == 1 and base_c.limbs[0] == 2;
+    if (!base_is_two) {
+        montMul(base_mont[0..k], base_buf[0..k], r2_buf[0..k], m, k, n0_inv);
+    }
+
+    const exp_c = exp_in.toConst();
+    var top_limb = exp_c.limbs.len;
+    while (top_limb > 0 and exp_c.limbs[top_limb - 1] == 0) top_limb -= 1;
+    if (top_limb > 0) {
+        const hi = exp_c.limbs[top_limb - 1];
+        const top_bit_in_limb: usize = limb_bits - 1 - @as(usize, @clz(hi));
+        var bit_idx: usize = (top_limb - 1) * limb_bits + top_bit_in_limb + 1;
+        while (bit_idx > 0) {
+            bit_idx -= 1;
+            montMul(tmp_buf[0..k], res_buf[0..k], res_buf[0..k], m, k, n0_inv);
+            const bit = (exp_c.limbs[bit_idx / limb_bits] >> @intCast(bit_idx % limb_bits)) & 1;
+            if (bit != 0) {
+                if (base_is_two) {
+                    montDoubleMod(tmp_buf[0..k], m, k);
+                    @memcpy(res_buf[0..k], tmp_buf[0..k]);
+                } else {
+                    montMul(res_buf[0..k], tmp_buf[0..k], base_mont[0..k], m, k, n0_inv);
+                }
+            } else {
+                @memcpy(res_buf[0..k], tmp_buf[0..k]);
+            }
+        }
+    }
+
+    montMul(tmp_buf[0..k], res_buf[0..k], one_buf[0..k], m, k, n0_inv);
+    var trimmed = k;
+    while (trimmed > 1 and tmp_buf[trimmed - 1] == 0) trimmed -= 1;
+    var out = try BigInt.init(allocator);
+    errdefer out.deinit();
+    try out.copy(.{ .limbs = tmp_buf[0..trimmed], .positive = true });
+    return out;
+}
+
 fn bigModPow(allocator: std.mem.Allocator, base_in: *const BigInt, exp_in: *const BigInt, mod: *const BigInt) !BigInt {
+    const mod_c = mod.toConst();
+    if (mod.isOdd() and mod.isPositive() and mod_c.limbs.len > 0 and mod_c.limbs.len <= MAX_MONT_LIMBS and !mod.eqlZero() and !(mod_c.limbs.len == 1 and mod_c.limbs[0] == 1)) {
+        return montModPow(allocator, base_in, exp_in, mod);
+    }
     var result = try BigInt.initSet(allocator, 1);
     errdefer result.deinit();
     var base = try bigMod(allocator, base_in, mod);
@@ -1169,11 +1349,28 @@ fn bigModInv(allocator: std.mem.Allocator, a_in: *const BigInt, m_in: *const Big
     return try t.clone();
 }
 
-const small_primes = [_]u32{
-    3,   5,   7,   11,  13,  17,  19,  23,  29,  31,  37,  41,  43,  47,  53,  59,
-    61,  67,  71,  73,  79,  83,  89,  97,  101, 103, 107, 109, 113, 127, 131, 137,
-    139, 149, 151, 157, 163, 167, 173, 179, 181, 191, 193, 197, 199, 211, 223, 227,
-    229, 233, 239, 241, 251, 257, 263, 269, 271, 277, 281, 283, 293, 307, 311, 313,
+const small_primes = blk: {
+    @setEvalBranchQuota(200_000);
+    var primes: [512]u32 = undefined;
+    var count: usize = 0;
+    var cand: u32 = 3;
+    while (count < primes.len) : (cand += 2) {
+        var is_p = true;
+        var i: usize = 0;
+        while (i < count) : (i += 1) {
+            const p = primes[i];
+            if (p * p > cand) break;
+            if (cand % p == 0) {
+                is_p = false;
+                break;
+            }
+        }
+        if (is_p) {
+            primes[count] = cand;
+            count += 1;
+        }
+    }
+    break :blk primes;
 };
 
 fn isProbablePrimeCore(allocator: std.mem.Allocator, n: *const BigInt, skip_trial: bool) !bool {
