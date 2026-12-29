@@ -47,6 +47,9 @@ pub const LibCache = struct {
     symbol_proto: TypeId = types.Primitive.none,
     /// `Object` global — `keys / values / entries / assign`. Built
     /// once on first access.
+    /// The generic type a call of `Object.freeze`, `seal` or
+    /// `preventExtensions` last used. The checker builds it.
+    object_call_signature: TypeId = types.Primitive.none,
     object_global: TypeId = types.Primitive.none,
     object_entries_parameter: TypeId = types.Primitive.none,
     object_entries_signature: TypeId = types.Primitive.none,

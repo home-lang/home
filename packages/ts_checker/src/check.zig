@@ -113267,28 +113267,15 @@ pub const Checker = struct {
         }
         if ((kind == .partial or kind == .required or kind == .readonly) and source_t < self.interner.pool.typeCount()) {
             if (self.interner.mappedPayloadOrNull(source_t) != null or self.containsFreeTypeParameter(source_t)) {
-                const key_name = self.string_interner.intern("__home_mapped_key") catch return error.OutOfMemory;
-                const key_tp = self.interner.internFreshTypeParameterWithFlags(
-                    key_name,
-                    try self.propertyKeyUnionType(),
-                    types.Primitive.none,
-                    .bivariant,
-                    false,
-                ) catch return error.OutOfMemory;
-                const constraint = if (self.interner.mappedPayloadOrNull(source_t)) |mapped|
+                const keys = if (self.interner.mappedPayloadOrNull(source_t)) |mapped|
                     mapped.constraint
                 else
                     self.interner.internKeyof(source_t) catch return error.OutOfMemory;
-                const template = self.interner.internIndexedAccess(source_t, key_tp) catch return error.OutOfMemory;
-                const readonly: types.ModifierState = if (kind == .readonly) .add else .none;
-                const optional: types.ModifierState = switch (kind) {
+                return try self.homomorphicModifierType(r.name, source_t, keys, if (kind == .readonly) .add else .none, switch (kind) {
                     .partial => .add,
                     .required => .remove,
                     else => .none,
-                };
-                const mapped_t = self.interner.internMappedWithParameter(constraint, template, key_tp, readonly, optional) catch return error.OutOfMemory;
-                try self.registerAliasDisplayName(mapped_t, r.name, &.{source_t});
-                return mapped_t;
+                });
             }
         }
         if ((kind == .pick or kind == .omit) and source_t < self.interner.pool.typeCount()) {
@@ -133289,6 +133276,7 @@ pub const Checker = struct {
                 // Pick the no-initial-value `reduce` overload before the
                 // callback is contextually typed against the generic one.
                 callee_t = try self.iteratorReduceSignatureForArity(node, callee_t);
+                callee_t = try self.objectFreezeCalleeType(c.callee, callee_t);
                 if (hir_mod.callTypeArgs(self.hir, node).len == 0) {
                     callee_t = try self.bindReceiverTypeParameters(c.callee, callee_t);
                 }
@@ -150955,6 +150943,7 @@ pub const Checker = struct {
         defer sigs.deinit(self.gpa);
         var preserve_intersection_order = false;
         var preserve_interface_order = self.ordered_overload_types.contains(callee_t);
+        var replaces_member = false;
         if (self.hir.kindOf(callee) != .member_access and
             callee_t < self.interner.pool.typeCount())
         {
@@ -150979,7 +150968,10 @@ pub const Checker = struct {
                 self.hir.typeOf(m.object)
             else
                 try self.checkExpression(m.object);
-            if (receiver_t >= types.Primitive.first_dynamic and receiver_t < self.interner.pool.typeCount()) {
+            // `Object.freeze` has type parameters its library member leaves out.
+            replaces_member = self.lib_cache.object_call_signature != types.Primitive.none and
+                callee_t == self.lib_cache.object_call_signature;
+            if (!replaces_member and receiver_t >= types.Primitive.first_dynamic and receiver_t < self.interner.pool.typeCount()) {
                 const rf = self.interner.pool.flagsOf(receiver_t);
                 if (rf.is_object_type and !rf.is_union and !rf.is_intersection and !rf.is_type_parameter and !rf.is_instantiation) {
                     var single_sig: TypeId = types.Primitive.none;
@@ -150999,7 +150991,12 @@ pub const Checker = struct {
                 }
             }
             preserve_interface_order = self.ordered_overload_types.contains(receiver_t);
-            try self.collectNamedMemberSignatures(receiver_t, m.name, &sigs);
+            if (replaces_member) {
+                preserve_intersection_order = true;
+                try self.collectCallSignatures(callee_t, &sigs);
+            } else {
+                try self.collectNamedMemberSignatures(receiver_t, m.name, &sigs);
+            }
             for (sigs.items) |*signature| {
                 signature.* = try self.substitutePolymorphicThisForReceiver(signature.*, receiver_t);
             }
@@ -151016,7 +151013,8 @@ pub const Checker = struct {
         if (preserve_interface_order) self.prioritizeLiteralOverloads(sigs.items);
         if (sigs.items.len == 1) {
             const sig = sigs.items[0];
-            if (!self.containsFreeTypeParameter(sig) or !try self.argumentsContainOverloadedCallable(arg_types)) return null;
+            if (!replaces_member and
+                (!self.containsFreeTypeParameter(sig) or !try self.argumentsContainOverloadedCallable(arg_types))) return null;
             const effective_sig = try self.instantiateSignatureFromArgs(sig, args, arg_types);
             try self.checkArgsAgainstSignature(call_node, args, arg_types, effective_sig);
             const ret = self.interner.signatureReturn(effective_sig) orelse types.Primitive.any;
@@ -152408,7 +152406,7 @@ pub const Checker = struct {
             {
                 continue;
             }
-            const constraint = self.substituteType(raw_constraint, subs) catch raw_constraint;
+            const constraint = try self.indexConstraintAtItsParameters(self.substituteType(raw_constraint, subs) catch raw_constraint, subs);
             const array_literal_satisfies = self.hir.kindOf(args[arg_i]) == .array_literal and
                 try self.arrayLiteralAssignableToTarget(args[arg_i], constraint);
             const object_literal_satisfies = self.hir.kindOf(args[arg_i]) == .object_literal and
@@ -169195,6 +169193,92 @@ pub const Checker = struct {
         defer self.gpa.free(parts);
         for (parts, args) |*part, arg| part.* = try self.widenedEnumMembersOfLiteral(arg, part.*);
         return try self.objectAssignIntersection(parts);
+    }
+
+    /// The library table types `Object.freeze`, `seal` and
+    /// `preventExtensions` as `(o: any) => any`, because it cannot declare
+    /// type parameters. A call on the unshadowed global uses the overloads of
+    /// lib.es5.d.ts.
+    fn objectFreezeCalleeType(self: *Checker, callee: NodeId, callee_t: TypeId) CheckError!TypeId {
+        if (self.hir.kindOf(callee) != .member_access) return callee_t;
+        const member = hir_mod.memberOf(self.hir, callee);
+        const name = self.string_interner.get(member.name);
+        const freezes = std.mem.eql(u8, name, "freeze");
+        if (!freezes and !std.mem.eql(u8, name, "seal") and !std.mem.eql(u8, name, "preventExtensions")) return callee_t;
+        if (self.hir.kindOf(member.object) != .identifier or
+            !std.mem.eql(u8, self.string_interner.get(hir_mod.identifierOf(self.hir, member.object).name), "Object")) return callee_t;
+        const global_object = lib.objectGlobal(&self.lib_cache, self.interner, self.string_interner) catch return error.OutOfMemory;
+        if (self.hir.typeOf(member.object) != global_object) return callee_t;
+
+        const type_name = self.string_interner.intern("T") catch return error.OutOfMemory;
+        const none = types.Primitive.none;
+        const plain_t = self.interner.internTypeParameter(type_name, none, none) catch return error.OutOfMemory;
+        const selected = if (!freezes) blk: {
+            const signature = self.interner.internSignature(&.{plain_t}, plain_t, false) catch return error.OutOfMemory;
+            try self.recordGenericSignatureParams(signature, &.{plain_t});
+            break :blk signature;
+        } else blk: {
+            const function_t = self.lowerBuiltinObjectType("Function") orelse return callee_t;
+            const callable_t = self.interner.internTypeParameter(type_name, function_t, none) catch return error.OutOfMemory;
+            const callable = self.interner.internSignature(&.{callable_t}, callable_t, false) catch return error.OutOfMemory;
+            try self.recordGenericSignatureParams(callable, &.{callable_t});
+            const primitive_t = self.interner.internUnion(&.{
+                types.Primitive.string_t,  types.Primitive.bigint_t, types.Primitive.number_t,
+                types.Primitive.boolean_t, types.Primitive.symbol_t,
+            }) catch return error.OutOfMemory;
+            const value_t = self.interner.internTypeParameter(
+                self.string_interner.intern("U") catch return error.OutOfMemory,
+                primitive_t,
+                none,
+            ) catch return error.OutOfMemory;
+            const index_t = self.interner.internUnion(&.{
+                value_t, types.Primitive.null_t, types.Primitive.undefined_t, types.Primitive.object_t,
+            }) catch return error.OutOfMemory;
+            const record_t = self.interner.internObjectTypeWithIndex(&.{}, index_t, none) catch return error.OutOfMemory;
+            const literal_t = self.interner.internTypeParameter(type_name, record_t, none) catch return error.OutOfMemory;
+            const literal = self.interner.internSignature(&.{literal_t}, try self.readonlyOfTypeParameter(literal_t), false) catch return error.OutOfMemory;
+            try self.recordGenericSignatureParams(literal, &.{ literal_t, value_t });
+            const plain = self.interner.internSignature(&.{plain_t}, try self.readonlyOfTypeParameter(plain_t), false) catch return error.OutOfMemory;
+            try self.recordGenericSignatureParams(plain, &.{plain_t});
+            break :blk self.interner.internIntersection(&.{ callable, literal, plain }) catch return error.OutOfMemory;
+        };
+        self.lib_cache.object_call_signature = selected;
+        self.hir.setType(callee, selected);
+        return selected;
+    }
+
+    fn readonlyOfTypeParameter(self: *Checker, source_t: TypeId) CheckError!TypeId {
+        const keys = self.interner.internKeyof(source_t) catch return error.OutOfMemory;
+        return self.homomorphicModifierType(
+            self.string_interner.intern("Readonly") catch return error.OutOfMemory,
+            source_t,
+            keys,
+            .add,
+            .none,
+        );
+    }
+
+    /// `{ readonly [K in keys]?: source_t[K] }` under the name of a library
+    /// utility.
+    fn homomorphicModifierType(
+        self: *Checker,
+        alias_name: hir_mod.StringId,
+        source_t: TypeId,
+        keys: TypeId,
+        readonly: types.ModifierState,
+        optional: types.ModifierState,
+    ) CheckError!TypeId {
+        const key_tp = self.interner.internFreshTypeParameterWithFlags(
+            self.string_interner.intern("__home_mapped_key") catch return error.OutOfMemory,
+            try self.propertyKeyUnionType(),
+            types.Primitive.none,
+            .bivariant,
+            false,
+        ) catch return error.OutOfMemory;
+        const template = self.interner.internIndexedAccess(source_t, key_tp) catch return error.OutOfMemory;
+        const mapped_t = self.interner.internMappedWithParameter(keys, template, key_tp, readonly, optional) catch return error.OutOfMemory;
+        try self.registerAliasDisplayName(mapped_t, alias_name, &.{source_t});
+        return mapped_t;
     }
 
     /// Evaluate the generic instance methods of a structural Promise at the
@@ -187463,6 +187547,50 @@ pub const Checker = struct {
         return false;
     }
 
+    /// `{ [k: string]: U | null }` with `U` at its constraint, which is what
+    /// TypeScript infers for a parameter that no argument mentions.
+    fn indexConstraintAtItsParameters(
+        self: *Checker,
+        constraint_t: TypeId,
+        inferred: *const std.AutoHashMapUnmanaged(TypeId, TypeId),
+    ) CheckError!TypeId {
+        const index_t = self.interner.objectStringIndex(constraint_t);
+        if (index_t == types.Primitive.none or index_t >= self.interner.pool.typeCount()) return constraint_t;
+        const members: []const TypeId = if (self.interner.pool.flagsOf(index_t).is_union) self.interner.unionMembers(index_t) else &.{index_t};
+        var subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+        defer subs.deinit(self.gpa);
+        for (members) |member| {
+            if (!self.interner.isDirectTypeParameter(member) or inferred.contains(member)) continue;
+            const bound = self.typeParameterConstraint(member) orelse continue;
+            if (!self.containsFreeTypeParameter(bound)) try subs.put(self.gpa, member, bound);
+        }
+        if (subs.count() == 0) return constraint_t;
+        return self.substituteType(constraint_t, &subs);
+    }
+
+    /// Whether a literal keeps its type for `U extends string`, alone or in a
+    /// union: tsc's `isLiteralOfContextualType` for a type variable.
+    fn typeParameterKeepsLiteral(self: *Checker, target: TypeId, value_node: NodeId, value_t: TypeId) bool {
+        if (target >= self.interner.pool.typeCount()) return false;
+        if (self.interner.pool.flagsOf(target).is_union) {
+            for (self.interner.unionMembers(target)) |member| {
+                if (self.typeParameterKeepsLiteral(member, value_node, value_t)) return true;
+            }
+            return false;
+        }
+        switch (self.hir.kindOf(value_node)) {
+            .literal_string, .literal_number, .literal_bool, .literal_bigint, .unary_op => {},
+            else => return false,
+        }
+        if (!self.interner.isDirectTypeParameter(target)) return false;
+        const constraint = self.typeParameterConstraint(target) orelse return false;
+        if (constraint >= self.interner.pool.typeCount()) return false;
+        const wanted = self.interner.pool.flagsOf(constraint);
+        const given = self.interner.pool.flagsOf(value_t);
+        return (wanted.is_string and given.is_string) or (wanted.is_number and given.is_number) or
+            (wanted.is_boolean and given.is_boolean) or (wanted.is_bigint and given.is_bigint);
+    }
+
     fn contextualLiteralizedObjectForConstraint(
         self: *Checker,
         arg_node: NodeId,
@@ -187480,8 +187608,9 @@ pub const Checker = struct {
             var next = am;
             if (self.findObjectLiteralPropValue(arg_node, am.name)) |val_node| {
                 if (try self.contextualObjectLiteralMemberTarget(constraint_t, am.name)) |member_target| {
-                    if (self.typeContainsLiteralUnit(member_target, 0) and
-                        try self.literalExpressionAssignableToTarget(val_node, member_target))
+                    if ((self.typeContainsLiteralUnit(member_target, 0) and
+                        try self.literalExpressionAssignableToTarget(val_node, member_target)) or
+                        self.typeParameterKeepsLiteral(member_target, val_node, am.type))
                     {
                         const lit_t = self.literalizeForAsConst(val_node, am.type) catch am.type;
                         if (lit_t != am.type) {
@@ -188859,7 +188988,8 @@ pub const Checker = struct {
                         const substituted_obj_constraint_t = self.substituteType(raw_obj_constraint_t, subs) catch raw_obj_constraint_t;
                         const obj_constraint_t = (try self.reduceDisplayedAliasInstance(substituted_obj_constraint_t)) orelse substituted_obj_constraint_t;
                         if (try self.contextualLiteralizedObjectForConstraint(arg_node, arg_t, obj_constraint_t)) |lit_obj_t| {
-                            if (self.engine.isAssignableTo(lit_obj_t, obj_constraint_t) catch false) {
+                            const bound_t = try self.indexConstraintAtItsParameters(obj_constraint_t, subs);
+                            if (self.engine.isAssignableTo(lit_obj_t, bound_t) catch false) {
                                 try subs.put(self.gpa, param_t, lit_obj_t);
                                 return;
                             }
@@ -331127,4 +331257,17 @@ test "checker: reduce takes its result from the start value" {
     try T.expect(s.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.property_does_not_exist, s.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(s, 3);
+}
+
+test "checker: Object.freeze keeps the type of its argument" {
+    const s = try newSetup(
+        \\const e = Object.freeze({ A: "a", n: { c: 1 } }); const v: "a" = e.A; e.n.c = 2; Object.freeze([1]).map(x => x.toFixed()); Object.freeze(() => 1)().toFixed(); Object.freeze(new Set([1])).has(1); const s = Object.seal({ a: 1 }); s.a = 2; function w<T extends object>(t: T) { return Object.freeze(t); } w({ q: 1 }).q.toFixed();
+        \\e.A = "a";
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expect(s.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.readonly_property, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 2);
 }
