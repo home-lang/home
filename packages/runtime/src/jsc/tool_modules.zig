@@ -78,6 +78,13 @@ extern fn home_tsc_transpile_esm_source_ex(
     out_ptr: *?[*]u8,
     out_len: *usize,
 ) callconv(.c) c_int;
+extern fn home_tsc_scan_module(
+    src_ptr: [*]const u8,
+    src_len: usize,
+    is_tsx: u8,
+    out_ptr: *?[*]u8,
+    out_len: *usize,
+) callconv(.c) c_int;
 extern fn home_tsc_free_bytes(ptr: ?[*]u8, len: usize) callconv(.c) void;
 
 const JSValue = opaques.JSValue;
@@ -687,6 +694,28 @@ fn transpileBundleModuleNative(
     return @ptrCast(result);
 }
 
+/// `(source, isTsx)` to the JSON of `home_tsc_scan_module`, or null.
+fn scanModuleNative(
+    ctx: ?*JSContextRef,
+    _: ?*JSObject,
+    _: ?*JSObject,
+    count: usize,
+    args: [*c]const ?*JSValue,
+    _: extern_fns.ExceptionRef,
+) callconv(.c) ?*JSValue {
+    const c = ctx orelse return null;
+    if (count < 1 or args[0] == null) return extern_fns.JSValueMakeNull(c);
+    const allocator = std.heap.smp_allocator;
+    const source = valueToOwnedUtf8(c, args[0].?, allocator) orelse return extern_fns.JSValueMakeNull(c);
+    defer allocator.free(source);
+    const is_tsx: u8 = if (count > 1 and args[1] != null and extern_fns.JSValueToBoolean(c, args[1])) 1 else 0;
+    var ptr: ?[*]u8 = null;
+    var len: usize = 0;
+    if (home_tsc_scan_module(source.ptr, source.len, is_tsx, &ptr, &len) != 0) return extern_fns.JSValueMakeNull(c);
+    defer home_tsc_free_bytes(ptr, len);
+    return stringValue(c, (ptr orelse return extern_fns.JSValueMakeNull(c))[0..len]);
+}
+
 const install_glue = @embedFile("tool_modules.js");
 const bundler_glue = @embedFile("tool_bundler.js");
 
@@ -714,6 +743,7 @@ pub fn installWithConditions(allocator: std.mem.Allocator, ctx: *JSContextRef, g
 
 pub fn installWithOptions(allocator: std.mem.Allocator, ctx: *JSContextRef, global: *JSGlobalObject, conditions: []const []const u8, tsconfig_override: ?[]const u8) void {
     callback.registerCallback(ctx, global, "__home_tool_transform_ts", transformTypeScriptNative);
+    callback.registerCallback(ctx, global, "__home_tool_scan_module", scanModuleNative);
     const transpiler = evaluate.evaluateUtf8Detailed(allocator, ctx, @embedFile("tool_transpiler.js"), "home:tool-transpiler-install", 1) catch return;
     defer transpiler.deinit(allocator);
     if (transpiler.exception != null) return;

@@ -4,6 +4,8 @@
   'use strict';
   const transform = globalThis.__home_tool_transform_ts;
   delete globalThis.__home_tool_transform_ts;
+  const nativeScan = globalThis.__home_tool_scan_module;
+  delete globalThis.__home_tool_scan_module;
   const instances = new WeakSet();
   function unsupported(message) {
     const error = new Error(message);
@@ -77,6 +79,16 @@
         throw error;
       }
       return result.source;
+    },
+    enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperty(Transpiler, Symbol.for('home.internal.scanModule'), {
+    value: function(source, isTsx) {
+      const answer = JSON.parse(nativeScan(source, !!isTsx) || 'null');
+      if (answer === null) throw new Error('Home could not scan the module');
+      if (answer.syntax !== undefined) throw syntaxErrorWithPosition(source, `${answer.syntax} (byte ${answer.position})`);
+      return answer;
     },
     enumerable: false,
     configurable: true,

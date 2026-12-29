@@ -578,6 +578,193 @@ fn appendUniqueString(list: *std.ArrayListUnmanaged([]const u8), item: []const u
     try list.append(c_alloc, item);
 }
 
+/// The module's own syntax at its top level: what it imports statically, what
+/// it exports, and what it re-exports whole. Returns whether it is an ES module.
+fn collectModuleSyntax(
+    module: *const ts_driver.Compilation,
+    imports: *std.ArrayListUnmanaged([]const u8),
+    export_names: *std.ArrayListUnmanaged([]const u8),
+    star_exports: *std.ArrayListUnmanaged([]const u8),
+) std.mem.Allocator.Error!bool {
+    var is_esm = false;
+    if (module.root != hir_mod.none_node_id) {
+        for (hir_mod.blockStmts(&module.hir, module.root)) |statement| {
+            const kind = module.hir.kindOf(statement);
+            if (kind == .import_decl) {
+                const imp = hir_mod.importOf(&module.hir, statement);
+                if (imp.is_require_equals) continue;
+                is_esm = true;
+                if (isRuntimeImportDecl(&module.hir, statement)) {
+                    const mod_spec = module.interner.get(imp.module);
+                    try imports.append(c_alloc, mod_spec);
+                }
+            } else if (kind == .export_decl) {
+                const ex = hir_mod.exportOf(&module.hir, statement);
+                if (ex.is_export_equals) continue;
+                is_esm = true;
+                if (ex.is_type_only) continue;
+                const target = module.interner.get(ex.module);
+                if (target.len != 0 and isRuntimeReExportDecl(&module.hir, statement)) try imports.append(c_alloc, target);
+
+                if (ex.is_default) {
+                    try appendUniqueString(export_names, "default");
+                    continue;
+                }
+                if (ex.decl != hir_mod.none_node_id) {
+                    const dk = module.hir.kindOf(ex.decl);
+                    switch (dk) {
+                        .interface_decl, .type_alias_decl => {},
+                        .fn_decl => {
+                            const f = hir_mod.fnDeclOf(&module.hir, ex.decl);
+                            if (f.body != hir_mod.none_node_id and f.name != hir_mod.none_node_id and module.hir.kindOf(f.name) == .identifier) {
+                                try appendUniqueString(export_names, module.interner.get(hir_mod.identifierOf(&module.hir, f.name).name));
+                            }
+                        },
+                        .class_decl => {
+                            const c = hir_mod.classOf(&module.hir, ex.decl);
+                            if (c.name != hir_mod.none_node_id and module.hir.kindOf(c.name) == .identifier) {
+                                try appendUniqueString(export_names, module.interner.get(hir_mod.identifierOf(&module.hir, c.name).name));
+                            }
+                        },
+                        .enum_decl => {
+                            const e = hir_mod.enumOf(&module.hir, ex.decl);
+                            if (!e.is_const and e.name != hir_mod.none_node_id and module.hir.kindOf(e.name) == .identifier) {
+                                try appendUniqueString(export_names, module.interner.get(hir_mod.identifierOf(&module.hir, e.name).name));
+                            }
+                        },
+                        .namespace_decl => {
+                            const ns = hir_mod.namespaceOf(&module.hir, ex.decl);
+                            if (!ns.is_ambient and !ns.is_string_named and ns.name != hir_mod.none_node_id and module.hir.kindOf(ns.name) == .identifier) {
+                                const full = module.interner.get(hir_mod.identifierOf(&module.hir, ns.name).name);
+                                const root_seg = if (std.mem.indexOfScalar(u8, full, '.')) |dot| full[0..dot] else full;
+                                try appendUniqueString(export_names, root_seg);
+                            }
+                        },
+                        .var_decl, .let_decl, .const_decl => {
+                            const v = hir_mod.varDeclOf(&module.hir, ex.decl);
+                            if (!v.is_ambient and v.name != hir_mod.none_node_id) {
+                                try collectBindingExportNames(&module.hir, &module.interner, v.name, export_names);
+                            }
+                        },
+                        else => {},
+                    }
+                    continue;
+                }
+                if (ex.is_namespace) {
+                    const alias = module.interner.get(ex.namespace_alias);
+                    if (alias.len > 0) {
+                        try appendUniqueString(export_names, alias);
+                    } else if (target.len > 0) {
+                        try appendUniqueString(star_exports, target);
+                    }
+                    continue;
+                }
+                for (hir_mod.exportNamed(&module.hir, statement)) |spec| {
+                    if (module.hir.kindOf(spec) != .import_specifier) continue;
+                    const sp = hir_mod.importSpecifierOf(&module.hir, spec);
+                    if (sp.is_type_only) continue;
+                    try appendUniqueString(export_names, module.interner.get(sp.local));
+                }
+            }
+        }
+    }
+    return is_esm;
+}
+
+fn sortedBefore(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.lessThan(u8, a, b);
+}
+
+const ScannedImport = struct {
+    kind: []const u8,
+    path: []const u8,
+};
+
+const ScannedCall = struct {
+    at: u32,
+    import: ScannedImport,
+
+    fn before(_: void, a: ScannedCall, b: ScannedCall) bool {
+        return a.at < b.at;
+    }
+};
+
+/// `import("path")` and `require("path")` anywhere in the module, in the order
+/// they are written.
+fn collectImportCalls(module: *const ts_driver.Compilation, calls: *std.ArrayListUnmanaged(ScannedCall)) std.mem.Allocator.Error!void {
+    for (module.hir.kinds.items, 0..) |kind, index| {
+        if (kind != .call_expr) continue;
+        const node: hir_mod.NodeId = @intCast(index);
+        const call = hir_mod.callOf(&module.hir, node);
+        if (call.is_instantiation or call.is_tagged_template or module.hir.kindOf(call.callee) != .identifier) continue;
+        const callee = module.interner.get(hir_mod.identifierOf(&module.hir, call.callee).name);
+        const dynamic = std.mem.eql(u8, callee, "import");
+        if (!dynamic and !std.mem.eql(u8, callee, "require")) continue;
+        const arguments = hir_mod.callArgs(&module.hir, node);
+        if (arguments.len == 0 or module.hir.kindOf(arguments[0]) != .literal_string) continue;
+        try calls.append(c_alloc, .{
+            .at = module.hir.spanOf(node).start,
+            .import = .{
+                .kind = if (dynamic) "dynamic-import" else "require-call",
+                .path = module.interner.get(hir_mod.literalStringOf(&module.hir, arguments[0]).value),
+            },
+        });
+    }
+    std.mem.sort(ScannedCall, calls.items, {}, ScannedCall.before);
+}
+
+/// Parses a module for `Bun.Transpiler.scan()`. Writes JSON with `imports`, in
+/// the order Bun lists them, and `exports`, sorted, or a syntax error.
+export fn home_tsc_scan_module(
+    src_ptr: [*]const u8,
+    src_len: usize,
+    is_tsx: u8,
+    out_ptr: *?[*]u8,
+    out_len: *usize,
+) callconv(.c) c_int {
+    out_ptr.* = null;
+    out_len.* = 0;
+    const answer = scanModule(src_ptr[0..src_len], is_tsx != 0) catch return 1;
+    out_ptr.* = answer.ptr;
+    out_len.* = answer.len;
+    return 0;
+}
+
+fn scanModule(source: []const u8, tsx: bool) ![]u8 {
+    var compilation = try ts_driver.prepareSource(c_alloc, source, .{
+        .continue_on_error = false,
+        .report_jsdoc_diagnostics = false,
+        .allow_top_level_await = true,
+        .is_tsx = tsx,
+        .jsx_option_present = tsx,
+        .importer_path = if (tsx) "input.tsx" else "input.ts",
+    });
+    defer {
+        compilation.deinit();
+        c_alloc.destroy(compilation);
+    }
+    for (compilation.diagnostics.items) |diagnostic| {
+        if (diagnostic.isSyntactic()) return std.json.Stringify.valueAlloc(c_alloc, .{ .syntax = diagnostic.message, .position = diagnostic.pos }, .{});
+    }
+    var static: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer static.deinit(c_alloc);
+    var exports: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer exports.deinit(c_alloc);
+    var stars: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer stars.deinit(c_alloc);
+    var calls: std.ArrayListUnmanaged(ScannedCall) = .empty;
+    defer calls.deinit(c_alloc);
+    var imports: std.ArrayListUnmanaged(ScannedImport) = .empty;
+    defer imports.deinit(c_alloc);
+
+    _ = try collectModuleSyntax(compilation, &static, &exports, &stars);
+    try collectImportCalls(compilation, &calls);
+    for (static.items) |path| try imports.append(c_alloc, .{ .kind = "import-statement", .path = path });
+    for (calls.items) |call| try imports.append(c_alloc, call.import);
+    std.mem.sort([]const u8, exports.items, {}, sortedBefore);
+    return std.json.Stringify.valueAlloc(c_alloc, .{ .exports = exports.items, .imports = imports.items }, .{});
+}
+
 /// Transpiles one source module for `Bun.build()`, returning CommonJS-lowered
 /// code, exact static imports, exact runtime export names, star re-exports,
 /// and any syntactic diagnostic message.
@@ -638,87 +825,7 @@ export fn home_tsc_transpile_bundle_module(
     var is_esm = std.mem.eql(u8, extension, ".mjs") or std.mem.eql(u8, extension, ".mts") or
         (top_await and !is_explicit_cjs);
 
-    if (compilation.root != hir_mod.none_node_id) {
-        for (hir_mod.blockStmts(&compilation.hir, compilation.root)) |statement| {
-            const kind = compilation.hir.kindOf(statement);
-            if (kind == .import_decl) {
-                const imp = hir_mod.importOf(&compilation.hir, statement);
-                if (imp.is_require_equals) continue;
-                is_esm = true;
-                if (isRuntimeImportDecl(&compilation.hir, statement)) {
-                    const mod_spec = compilation.interner.get(imp.module);
-                    imports.append(c_alloc, mod_spec) catch return 1;
-                }
-            } else if (kind == .export_decl) {
-                const ex = hir_mod.exportOf(&compilation.hir, statement);
-                if (ex.is_export_equals) continue;
-                is_esm = true;
-                if (ex.is_type_only) continue;
-                const target = compilation.interner.get(ex.module);
-                if (target.len != 0 and isRuntimeReExportDecl(&compilation.hir, statement)) imports.append(c_alloc, target) catch return 1;
-
-                if (ex.is_default) {
-                    appendUniqueString(&export_names, "default") catch return 1;
-                    continue;
-                }
-                if (ex.decl != hir_mod.none_node_id) {
-                    const dk = compilation.hir.kindOf(ex.decl);
-                    switch (dk) {
-                        .interface_decl, .type_alias_decl => {},
-                        .fn_decl => {
-                            const f = hir_mod.fnDeclOf(&compilation.hir, ex.decl);
-                            if (f.body != hir_mod.none_node_id and f.name != hir_mod.none_node_id and compilation.hir.kindOf(f.name) == .identifier) {
-                                appendUniqueString(&export_names, compilation.interner.get(hir_mod.identifierOf(&compilation.hir, f.name).name)) catch return 1;
-                            }
-                        },
-                        .class_decl => {
-                            const c = hir_mod.classOf(&compilation.hir, ex.decl);
-                            if (c.name != hir_mod.none_node_id and compilation.hir.kindOf(c.name) == .identifier) {
-                                appendUniqueString(&export_names, compilation.interner.get(hir_mod.identifierOf(&compilation.hir, c.name).name)) catch return 1;
-                            }
-                        },
-                        .enum_decl => {
-                            const e = hir_mod.enumOf(&compilation.hir, ex.decl);
-                            if (!e.is_const and e.name != hir_mod.none_node_id and compilation.hir.kindOf(e.name) == .identifier) {
-                                appendUniqueString(&export_names, compilation.interner.get(hir_mod.identifierOf(&compilation.hir, e.name).name)) catch return 1;
-                            }
-                        },
-                        .namespace_decl => {
-                            const ns = hir_mod.namespaceOf(&compilation.hir, ex.decl);
-                            if (!ns.is_ambient and !ns.is_string_named and ns.name != hir_mod.none_node_id and compilation.hir.kindOf(ns.name) == .identifier) {
-                                const full = compilation.interner.get(hir_mod.identifierOf(&compilation.hir, ns.name).name);
-                                const root_seg = if (std.mem.indexOfScalar(u8, full, '.')) |dot| full[0..dot] else full;
-                                appendUniqueString(&export_names, root_seg) catch return 1;
-                            }
-                        },
-                        .var_decl, .let_decl, .const_decl => {
-                            const v = hir_mod.varDeclOf(&compilation.hir, ex.decl);
-                            if (!v.is_ambient and v.name != hir_mod.none_node_id) {
-                                collectBindingExportNames(&compilation.hir, &compilation.interner, v.name, &export_names) catch return 1;
-                            }
-                        },
-                        else => {},
-                    }
-                    continue;
-                }
-                if (ex.is_namespace) {
-                    const alias = compilation.interner.get(ex.namespace_alias);
-                    if (alias.len > 0) {
-                        appendUniqueString(&export_names, alias) catch return 1;
-                    } else if (target.len > 0) {
-                        appendUniqueString(&star_exports, target) catch return 1;
-                    }
-                    continue;
-                }
-                for (hir_mod.exportNamed(&compilation.hir, statement)) |spec| {
-                    if (compilation.hir.kindOf(spec) != .import_specifier) continue;
-                    const sp = hir_mod.importSpecifierOf(&compilation.hir, spec);
-                    if (sp.is_type_only) continue;
-                    appendUniqueString(&export_names, compilation.interner.get(sp.local)) catch return 1;
-                }
-            }
-        }
-    }
+    if (collectModuleSyntax(compilation, &imports, &export_names, &star_exports) catch return 1) is_esm = true;
 
     var committed = false;
     const static_json = std.json.Stringify.valueAlloc(c_alloc, imports.items, .{}) catch return 1;

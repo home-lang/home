@@ -3239,7 +3239,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (transformEx) {
         try { delete OrigTranspiler[kTransformEx]; } catch {}
       }
+      const kScanModule = Symbol.for('home.internal.scanModule');
+      const scanModule = OrigTranspiler && OrigTranspiler[kScanModule];
+      try { delete OrigTranspiler[kScanModule]; } catch {}
       const VALID_LOADERS = new Set(['js', 'jsx', 'ts', 'tsx']);
+      function scanSource(name, ownLoader, code, loader) {
+        let source = code;
+        if (ArrayBuffer.isView(code)) source = Buffer.from(code.buffer, code.byteOffset, code.byteLength).toString('utf8');
+        else if (code instanceof ArrayBuffer) source = Buffer.from(code).toString('utf8');
+        else if (typeof code !== 'string') throw new TypeError(`Expected code to be a string or Uint8Array for '${name}'.`);
+        const effective = loader === undefined ? ownLoader : loader;
+        if (!VALID_LOADERS.has(effective)) throw new TypeError(`Unsupported Transpiler loader: ${String(effective)}`);
+        return scanModule(source, effective === 'tsx' || effective === 'jsx');
+      }
       return class Transpiler {
         constructor(options = {}) {
           if (options === null || typeof options !== 'object' || Array.isArray(options)) {
@@ -3276,29 +3288,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         async transform(code, loader) {
           return this.transformSync(code, loader);
         }
-        scanImports(code) {
-          const s = String(code);
-          const out = [];
-          const re = /(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]|require\(\s*['"]([^'"]+)['"]\s*\)|import\(\s*['"]([^'"]+)['"]\s*\)/g;
-          let m;
-          while ((m = re.exec(s)) !== null) {
-            if (m[1]) out.push({ path: m[1], kind: 'import-statement' });
-            else if (m[2]) out.push({ path: m[2], kind: 'require-call' });
-            else if (m[3]) out.push({ path: m[3], kind: 'dynamic-import' });
-          }
-          return out;
+        scanImports(code, loader) {
+          return scanSource('scanImports', this._loader, code, loader).imports;
         }
-        scan(code) {
-          const s = typeof code === 'string'
-            ? code
-            : (ArrayBuffer.isView(code) ? Buffer.from(code.buffer, code.byteOffset, code.byteLength).toString('utf8') : String(code));
-          this.transformSync(s);
-          const imports = this.scanImports(s);
-          const exports = [];
-          const expRe = /export\s+(?:async\s+)?(?:function|const|let|var|class)\s+([A-Za-z_$][\w$]*)/g;
-          let m;
-          while ((m = expRe.exec(s)) !== null) exports.push(m[1]);
-          return { imports, exports };
+        scan(code, loader) {
+          const { imports, exports } = scanSource('scan', this._loader, code, loader);
+          // Bun leaves require() to scanImports.
+          return { exports, imports: imports.filter(item => item.kind !== 'require-call') };
         }
       };
     }
