@@ -332,7 +332,16 @@
   // https://nodejs.org/api/process.html#processchdirdirectory
   // Available only in this owner-thread repository tool, with real OS state.
   const originalProcessCwd = process.cwd;
+  let _cachedCwd = null;
+  function fastCwd() {
+    if (process.cwd === originalProcessCwd) {
+      if (_cachedCwd === null) _cachedCwd = originalProcessCwd();
+      return _cachedCwd;
+    }
+    return process.cwd();
+  }
   process.chdir = function(directory) {
+    _cachedCwd = null;
     if (typeof directory !== 'string') nodeArgumentError('ERR_INVALID_ARG_TYPE', 'The directory argument must be a string');
     // Preserve the tool's existing refusal of NUL paths; never silently visit
     // the truncated C-string prefix (Node/Bun differ on this edge case).
@@ -1522,10 +1531,30 @@
       pathString(path);
       if (process.platform === 'win32' || options !== undefined) unsupported('Home pathToFileURL currently supports native POSIX conversion without options');
       if (typeof ProviderURL !== 'function') unsupported('Home pathToFileURL requires the linked provider URL constructor');
-      let resolved = posixPath.resolve(path);
-      if (path.endsWith('/') && !resolved.endsWith('/')) resolved += '/';
+      let resolved;
+      if (path.length > 0 && path.charCodeAt(0) !== 47 && path.indexOf('/') === -1 && path !== '.' && path !== '..') {
+        const cwd = fastCwd();
+        resolved = cwd === '/' ? '/' + path : cwd + '/' + path;
+      } else {
+        resolved = posixPath.resolve(path);
+        if (path.endsWith('/') && !resolved.endsWith('/')) resolved += '/';
+      }
+      let isClean;
+      const nativeClean = globalThis.__home_tool_is_clean_file_url_path;
+      if (typeof nativeClean === 'function') {
+        isClean = nativeClean(resolved);
+      } else {
+        isClean = true;
+        for (let i = 0; i < resolved.length; i++) {
+          const c = resolved.charCodeAt(i);
+          if (c <= 0x20 || c >= 0x7f || c === 0x22 || c === 0x23 || c === 0x25 || c === 0x3c || c === 0x3e || c === 0x3f || c === 0x5b || c === 0x5c || c === 0x5d || c === 0x5e || c === 0x60 || c === 0x7b || c === 0x7c || c === 0x7d || c === 0x7e) {
+            isClean = false;
+            break;
+          }
+        }
+      }
       let encoded;
-      if (!/[\x00-\x20"#%<>?\[\\\]^`{|}~\x7f-\uffff]/.test(resolved)) {
+      if (isClean) {
         encoded = resolved;
       } else {
         encoded = '';

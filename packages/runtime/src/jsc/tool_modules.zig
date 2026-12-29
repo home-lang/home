@@ -673,6 +673,20 @@ fn transpileBundleModuleNative(
 const install_glue = @embedFile("tool_modules.js");
 const bundler_glue = @embedFile("tool_bundler.js");
 
+fn initBundlerNative(
+    ctx: ?*JSContextRef,
+    _: ?*JSObject,
+    _: ?*JSObject,
+    _: usize,
+    _: [*c]const ?*JSValue,
+    _: extern_fns.ExceptionRef,
+) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    const bundler_res = evaluate.evaluateUtf8Detailed(std.heap.page_allocator, cx, bundler_glue, "home:tool-bundler-install", 1) catch return extern_fns.JSValueMakeBoolean(cx, false);
+    defer bundler_res.deinit(std.heap.page_allocator);
+    return extern_fns.JSValueMakeBoolean(cx, bundler_res.exception == null);
+}
+
 pub fn install(allocator: std.mem.Allocator, ctx: *JSContextRef, global: *JSGlobalObject) void {
     installWithOptions(allocator, ctx, global, &.{}, null);
 }
@@ -699,6 +713,8 @@ pub fn installWithOptions(allocator: std.mem.Allocator, ctx: *JSContextRef, glob
         callback.registerCallback(ctx, global, "__home_tool_evaluate_module", evaluateModuleNative);
     const result = evaluate.evaluateUtf8Detailed(allocator, ctx, install_glue, "home:tool-module-install", 1) catch return;
     result.deinit(allocator);
-    const bundler_res = evaluate.evaluateUtf8Detailed(allocator, ctx, bundler_glue, "home:tool-bundler-install", 1) catch return;
+    callback.registerCallback(ctx, global, "__home_tool_init_bundler", initBundlerNative);
+    const lazy_bundler_stub = "if(globalThis.Bun&&typeof globalThis.__home_tool_init_bundler==='function'){globalThis.Bun.build=function build(){const init=globalThis.__home_tool_init_bundler;delete globalThis.__home_tool_init_bundler;if(typeof init==='function')init();return globalThis.Bun.build.apply(this,arguments);};}";
+    const bundler_res = evaluate.evaluateUtf8Detailed(allocator, ctx, lazy_bundler_stub, null, 1) catch return;
     bundler_res.deinit(allocator);
 }

@@ -534,6 +534,35 @@ fn v8SerializePrim(
     return @ptrCast(arr);
 }
 
+fn isCleanFileUrlPath(
+    ctx: ?*types.JSContextRef,
+    _: ?*types.JSObject,
+    _: ?*types.JSObject,
+    count: usize,
+    args: [*c]const ?*types.JSValue,
+    exception: api.ExceptionRef,
+) callconv(.c) ?*types.JSValue {
+    const c = ctx orelse return null;
+    if (count < 1 or args[0] == null) return api.JSValueMakeBoolean(c, false);
+    const js_str = api.JSValueToStringCopy(c, args[0], exception) orelse return api.JSValueMakeBoolean(c, false);
+    defer api.JSStringRelease(js_str);
+    const max_len = api.JSStringGetMaximumUTF8CStringSize(js_str);
+    var stack_buf: [4096]u8 = undefined;
+    const alloc = std.heap.c_allocator;
+    const buf: []u8 = if (max_len <= stack_buf.len) stack_buf[0..max_len] else (alloc.alloc(u8, max_len) catch return api.JSValueMakeBoolean(c, false));
+    defer if (max_len > stack_buf.len) alloc.free(buf);
+    const written = api.JSStringGetUTF8CString(js_str, buf.ptr, buf.len);
+    const len = if (written > 0) written - 1 else 0;
+    for (buf[0..len]) |ch| {
+        if (ch <= 0x20 or ch >= 0x7f) return api.JSValueMakeBoolean(c, false);
+        switch (ch) {
+            '"', '#', '%', '<', '>', '?', '[', '\\', ']', '^', '`', '{', '|', '}', '~' => return api.JSValueMakeBoolean(c, false),
+            else => {},
+        }
+    }
+    return api.JSValueMakeBoolean(c, true);
+}
+
 pub fn install(ctx: *types.JSContextRef, global: *types.JSGlobalObject) void {
     callback.registerCallback(ctx, global, "__home_tool_buf_from_str", bufFromStr);
     callback.registerCallback(ctx, global, "__home_tool_buf_to_str", bufToStr);
@@ -541,4 +570,5 @@ pub fn install(ctx: *types.JSContextRef, global: *types.JSGlobalObject) void {
     callback.registerCallback(ctx, global, "__home_tool_buf_index_of", bufIndexOf);
     callback.registerCallback(ctx, global, "__home_tool_buf_compare", bufCompare);
     callback.registerCallback(ctx, global, "__home_tool_v8_serialize_prim", v8SerializePrim);
+    callback.registerCallback(ctx, global, "__home_tool_is_clean_file_url_path", isCleanFileUrlPath);
 }

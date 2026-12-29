@@ -559,7 +559,8 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
   function buildMatchers(actual, negated) {
     function check(pass, msg) {
       if (negated ? pass : !pass) {
-        const err = new Error(negated ? `Expected NOT: ${msg}` : msg);
+        const text = typeof msg === 'function' ? msg() : msg;
+        const err = new Error(negated ? `Expected NOT: ${text}` : text);
         err.name = 'ExpectError';
         throw err;
       }
@@ -616,27 +617,27 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
           },
         });
       },
-      toBe(expected) { check(Object.is(actual, expected), `Expected ${fmt(actual)} to be ${fmt(expected)}`); },
-      toEqual(expected) { check(matchEqual(actual, expected, false), `Expected ${fmt(actual)} to equal ${fmt(expected)}`); },
-      toStrictEqual(expected) { check(matchEqual(actual, expected, true), `Expected ${fmt(actual)} to strictly equal ${fmt(expected)}`); },
+      toBe(expected) { check(Object.is(actual, expected), () => `Expected ${fmt(actual)} to be ${fmt(expected)}`); },
+      toEqual(expected) { check(matchEqual(actual, expected, false), () => `Expected ${fmt(actual)} to equal ${fmt(expected)}`); },
+      toStrictEqual(expected) { check(matchEqual(actual, expected, true), () => `Expected ${fmt(actual)} to strictly equal ${fmt(expected)}`); },
       toBeDefined() { check(actual !== undefined, `Expected value to be defined, got undefined`); },
-      toBeUndefined() { check(actual === undefined, `Expected ${fmt(actual)} to be undefined`); },
-      toBeNull() { check(actual === null, `Expected ${fmt(actual)} to be null`); },
-      toBeNil() { check(actual === null || actual === undefined, `Expected ${fmt(actual)} to be null or undefined`); },
-      toBeTruthy() { check(Boolean(actual), `Expected ${fmt(actual)} to be truthy`); },
-      toBeFalsy() { check(!actual, `Expected ${fmt(actual)} to be falsy`); },
-      toBeNaN() { check(Number.isNaN(actual), `Expected ${fmt(actual)} to be NaN`); },
-      toBeTrue() { check(actual === true, `Expected ${fmt(actual)} to be true`); },
-      toBeFalse() { check(actual === false, `Expected ${fmt(actual)} to be false`); },
-      toBeGreaterThan(n) { check(actual > n, `Expected ${fmt(actual)} > ${fmt(n)}`); },
-      toBeGreaterThanOrEqual(n) { check(actual >= n, `Expected ${fmt(actual)} >= ${fmt(n)}`); },
-      toBeLessThan(n) { check(actual < n, `Expected ${fmt(actual)} < ${fmt(n)}`); },
-      toBeLessThanOrEqual(n) { check(actual <= n, `Expected ${fmt(actual)} <= ${fmt(n)}`); },
-      toBeWithin(start, end) { check(typeof actual === 'number' && actual >= start && actual < end, `Expected ${fmt(actual)} to be within [${fmt(start)}, ${fmt(end)})`); },
+      toBeUndefined() { check(actual === undefined, () => `Expected ${fmt(actual)} to be undefined`); },
+      toBeNull() { check(actual === null, () => `Expected ${fmt(actual)} to be null`); },
+      toBeNil() { check(actual === null || actual === undefined, () => `Expected ${fmt(actual)} to be null or undefined`); },
+      toBeTruthy() { check(Boolean(actual), () => `Expected ${fmt(actual)} to be truthy`); },
+      toBeFalsy() { check(!actual, () => `Expected ${fmt(actual)} to be falsy`); },
+      toBeNaN() { check(Number.isNaN(actual), () => `Expected ${fmt(actual)} to be NaN`); },
+      toBeTrue() { check(actual === true, () => `Expected ${fmt(actual)} to be true`); },
+      toBeFalse() { check(actual === false, () => `Expected ${fmt(actual)} to be false`); },
+      toBeGreaterThan(n) { check(actual > n, () => `Expected ${fmt(actual)} > ${fmt(n)}`); },
+      toBeGreaterThanOrEqual(n) { check(actual >= n, () => `Expected ${fmt(actual)} >= ${fmt(n)}`); },
+      toBeLessThan(n) { check(actual < n, () => `Expected ${fmt(actual)} < ${fmt(n)}`); },
+      toBeLessThanOrEqual(n) { check(actual <= n, () => `Expected ${fmt(actual)} <= ${fmt(n)}`); },
+      toBeWithin(start, end) { check(typeof actual === 'number' && actual >= start && actual < end, () => `Expected ${fmt(actual)} to be within [${fmt(start)}, ${fmt(end)})`); },
       toBeCloseTo(n, digits = 2) {
         const diff = Math.abs(actual - n);
         const tol = Math.pow(10, -digits) / 2;
-        check(diff < tol, `Expected ${fmt(actual)} to be close to ${fmt(n)} (precision ${digits})`);
+        check(diff < tol, () => `Expected ${fmt(actual)} to be close to ${fmt(n)} (precision ${digits})`);
       },
       toContain(item) {
         const ok = typeof actual === 'string' ? actual.includes(String(item))
@@ -644,11 +645,11 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
           : (actual && typeof actual.has === 'function') ? actual.has(item)
           : (actual && Symbol.iterator in Object(actual)) ? Array.from(actual).includes(item)
           : false;
-        check(ok, `Expected ${fmt(actual)} to contain ${fmt(item)}`);
+        check(ok, () => `Expected ${fmt(actual)} to contain ${fmt(item)}`);
       },
       toContainEqual(item) {
         const arr = actual && Symbol.iterator in Object(actual) ? Array.from(actual) : [];
-        check(arr.some(el => matchEqual(el, item, false)), `Expected ${fmt(actual)} to contain equal ${fmt(item)}`);
+        check(arr.some(el => matchEqual(el, item, false)), () => `Expected ${fmt(actual)} to contain equal ${fmt(item)}`);
       },
       toHaveLength(len) {
         const got = actual != null
@@ -658,37 +659,37 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
       },
       toHaveProperty(path, val) {
         const r = getPath(actual, path);
-        if (arguments.length >= 2) check(r.found && matchEqual(r.value, val, false), `Expected property ${fmt(path)} to equal ${fmt(val)}, got ${fmt(r.value)}`);
-        else check(r.found, `Expected object to have property ${fmt(path)}`);
+        if (arguments.length >= 2) check(r.found && matchEqual(r.value, val, false), () => `Expected property ${fmt(path)} to equal ${fmt(val)}, got ${fmt(r.value)}`);
+        else check(r.found, () => `Expected object to have property ${fmt(path)}`);
       },
       toMatch(pattern) {
         const ok = pattern instanceof RegExp ? pattern.test(String(actual)) : String(actual).includes(String(pattern));
-        check(ok, `Expected ${fmt(actual)} to match ${fmt(pattern)}`);
+        check(ok, () => `Expected ${fmt(actual)} to match ${fmt(pattern)}`);
       },
       toMatchObject(subset) {
-        check(matchSubset(actual, subset), `Expected ${fmt(actual)} to match object ${fmt(subset)}`);
+        check(matchSubset(actual, subset), () => `Expected ${fmt(actual)} to match object ${fmt(subset)}`);
       },
-      toStartWith(prefix) { check(typeof actual === 'string' && actual.startsWith(prefix), `Expected ${fmt(actual)} to start with ${fmt(prefix)}`); },
-      toEndWith(suffix) { check(typeof actual === 'string' && actual.endsWith(suffix), `Expected ${fmt(actual)} to end with ${fmt(suffix)}`); },
-      toInclude(substr) { check(typeof actual === 'string' && actual.includes(substr), `Expected ${fmt(actual)} to include ${fmt(substr)}`); },
-      toBeInstanceOf(ctor) { check(actual instanceof ctor, `Expected ${fmt(actual)} to be instance of ${ctor && ctor.name}`); },
-      toBeArray() { check(Array.isArray(actual), `Expected ${fmt(actual)} to be an array`); },
-      toBeString() { check(typeof actual === 'string', `Expected ${fmt(actual)} to be a string`); },
-      toBeNumber() { check(typeof actual === 'number' && !Number.isNaN(actual), `Expected ${fmt(actual)} to be a number`); },
-      toBeBoolean() { check(typeof actual === 'boolean', `Expected ${fmt(actual)} to be a boolean`); },
-      toBeFunction() { check(typeof actual === 'function', `Expected ${fmt(actual)} to be a function`); },
-      toBeObject() { check(actual !== null && typeof actual === 'object' && !Array.isArray(actual), `Expected ${fmt(actual)} to be an object`); },
-      toBeInteger() { check(Number.isInteger(actual), `Expected ${fmt(actual)} to be an integer`); },
+      toStartWith(prefix) { check(typeof actual === 'string' && actual.startsWith(prefix), () => `Expected ${fmt(actual)} to start with ${fmt(prefix)}`); },
+      toEndWith(suffix) { check(typeof actual === 'string' && actual.endsWith(suffix), () => `Expected ${fmt(actual)} to end with ${fmt(suffix)}`); },
+      toInclude(substr) { check(typeof actual === 'string' && actual.includes(substr), () => `Expected ${fmt(actual)} to include ${fmt(substr)}`); },
+      toBeInstanceOf(ctor) { check(actual instanceof ctor, () => `Expected ${fmt(actual)} to be instance of ${ctor && ctor.name}`); },
+      toBeArray() { check(Array.isArray(actual), () => `Expected ${fmt(actual)} to be an array`); },
+      toBeString() { check(typeof actual === 'string', () => `Expected ${fmt(actual)} to be a string`); },
+      toBeNumber() { check(typeof actual === 'number' && !Number.isNaN(actual), () => `Expected ${fmt(actual)} to be a number`); },
+      toBeBoolean() { check(typeof actual === 'boolean', () => `Expected ${fmt(actual)} to be a boolean`); },
+      toBeFunction() { check(typeof actual === 'function', () => `Expected ${fmt(actual)} to be a function`); },
+      toBeObject() { check(actual !== null && typeof actual === 'object' && !Array.isArray(actual), () => `Expected ${fmt(actual)} to be an object`); },
+      toBeInteger() { check(Number.isInteger(actual), () => `Expected ${fmt(actual)} to be an integer`); },
       toBeEmpty() {
         const empty = typeof actual === 'string' || Array.isArray(actual) ? actual.length === 0
           : actual instanceof Set || actual instanceof Map ? actual.size === 0
           : actual && typeof actual === 'object' ? Object.keys(actual).length === 0 : false;
-        check(empty, `Expected ${fmt(actual)} to be empty`);
+        check(empty, () => `Expected ${fmt(actual)} to be empty`);
       },
       toBeEmptyObject() {
-        check(actual !== null && typeof actual === 'object' && !Array.isArray(actual) && Object.keys(actual).length === 0, `Expected ${fmt(actual)} to be an empty object`);
+        check(actual !== null && typeof actual === 'object' && !Array.isArray(actual) && Object.keys(actual).length === 0, () => `Expected ${fmt(actual)} to be an empty object`);
       },
-      toSatisfy(pred) { check(Boolean(pred(actual)), `Expected ${fmt(actual)} to satisfy predicate`); },
+      toSatisfy(pred) { check(Boolean(pred(actual)), () => `Expected ${fmt(actual)} to satisfy predicate`); },
       pass() { check(true, 'Expected pass'); },
       fail(msg) { check(false, msg !== undefined ? String(msg) : 'expect().fail() called'); },
       toRun(expectedStdout) {
@@ -704,7 +705,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
         const err = proc.stderr ? proc.stderr.toString() : '';
         check(proc.exitCode === 0, `Expected [${args.join(', ')}] to exit 0, got ${proc.exitCode}\nstdout: ${out}\nstderr: ${err}`);
         if (expectedStdout !== undefined) {
-          check(out === expectedStdout, `Expected stdout ${fmt(out)} to equal ${fmt(expectedStdout)}`);
+          check(out === expectedStdout, () => `Expected stdout ${fmt(out)} to equal ${fmt(expectedStdout)}`);
         }
       },
       toThrow(expected) {
@@ -720,7 +721,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
           else if (expected && expected[ASYM]) ok = Boolean(expected.match(err));
           else if (expected instanceof Error) ok = err === expected || (err instanceof expected.constructor && msg === expected.message);
           else if (expected && typeof expected === 'object') ok = matchSubset(err, expected);
-          check(ok, `Expected thrown error (${msg}) to match ${fmt(expected)}`);
+          check(ok, () => `Expected thrown error (${msg}) to match ${fmt(expected)}`);
         };
         let threw = false, err, ret;
         try { ret = actual(); } catch (e) { threw = true; err = e; }
@@ -755,17 +756,17 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
       toBeCalledTimes(n) { return m.toHaveBeenCalledTimes(n); },
       toHaveBeenCalledWith(...expectedArgs) {
         const calls = actual && actual.mock ? actual.mock.calls : [];
-        check(calls.some(args => matchEqual(args, expectedArgs, false)), `Expected mock to have been called with ${fmt(expectedArgs)}`);
+        check(calls.some(args => matchEqual(args, expectedArgs, false)), () => `Expected mock to have been called with ${fmt(expectedArgs)}`);
       },
       toBeCalledWith(...expectedArgs) { return m.toHaveBeenCalledWith(...expectedArgs); },
       toHaveBeenLastCalledWith(...expectedArgs) {
         const last = actual && actual.mock ? actual.mock.lastCall : undefined;
-        check(last !== undefined && matchEqual(last, expectedArgs, false), `Expected last call to match ${fmt(expectedArgs)}, got ${fmt(last)}`);
+        check(last !== undefined && matchEqual(last, expectedArgs, false), () => `Expected last call to match ${fmt(expectedArgs)}, got ${fmt(last)}`);
       },
       lastCalledWith(...expectedArgs) { return m.toHaveBeenLastCalledWith(...expectedArgs); },
       toHaveBeenNthCalledWith(n, ...expectedArgs) {
         const call = actual && actual.mock ? actual.mock.calls[n - 1] : undefined;
-        check(call !== undefined && matchEqual(call, expectedArgs, false), `Expected call #${n} to match ${fmt(expectedArgs)}, got ${fmt(call)}`);
+        check(call !== undefined && matchEqual(call, expectedArgs, false), () => `Expected call #${n} to match ${fmt(expectedArgs)}, got ${fmt(call)}`);
       },
       nthCalledWith(n, ...expectedArgs) { return m.toHaveBeenNthCalledWith(n, ...expectedArgs); },
       toHaveReturned() {
@@ -782,51 +783,51 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
         if (!actual || !actual.mock) throw new Error('Expected value must be a mock function');
         if (arguments.length === 0) throw new Error('toHaveReturnedWith requires an expected value');
         const res = actual.mock.results || [];
-        check(res.some(r => r.type === 'return' && matchEqual(r.value, val, false)), `Expected mock to have returned ${fmt(val)}`);
+        check(res.some(r => r.type === 'return' && matchEqual(r.value, val, false)), () => `Expected mock to have returned ${fmt(val)}`);
       },
       toReturnWith(val) { return m.toHaveReturnedWith(val); },
       toHaveLastReturnedWith(val) {
         const res = actual && actual.mock ? actual.mock.results : [];
         const last = res.length > 0 ? res[res.length - 1] : undefined;
-        check(last && last.type === 'return' && matchEqual(last.value, val, false), `Expected last return to match ${fmt(val)}`);
+        check(last && last.type === 'return' && matchEqual(last.value, val, false), () => `Expected last return to match ${fmt(val)}`);
       },
       toHaveNthReturnedWith(n, val) {
         const res = actual && actual.mock ? actual.mock.results : [];
         const item = res[n - 1];
-        check(item && item.type === 'return' && matchEqual(item.value, val, false), `Expected return #${n} to match ${fmt(val)}`);
+        check(item && item.type === 'return' && matchEqual(item.value, val, false), () => `Expected return #${n} to match ${fmt(val)}`);
       },
       toBeOneOf(list) {
         const arr = Array.isArray(list) ? list : Array.from(list || []);
-        check(arr.some(item => Object.is(actual, item) || matchEqual(actual, item, false)), `Expected ${fmt(actual)} to be one of ${fmt(arr)}`);
+        check(arr.some(item => Object.is(actual, item) || matchEqual(actual, item, false)), () => `Expected ${fmt(actual)} to be one of ${fmt(arr)}`);
       },
-      toBeDate() { check(actual instanceof Date, `Expected ${fmt(actual)} to be a Date`); },
-      toBeValidDate() { check(actual instanceof Date && !Number.isNaN(actual.getTime()), `Expected ${fmt(actual)} to be a valid Date`); },
+      toBeDate() { check(actual instanceof Date, () => `Expected ${fmt(actual)} to be a Date`); },
+      toBeValidDate() { check(actual instanceof Date && !Number.isNaN(actual.getTime()), () => `Expected ${fmt(actual)} to be a valid Date`); },
       toBeEmpty() {
         const empty = actual == null ? false : typeof actual === 'string' || Array.isArray(actual) ? actual.length === 0 : (actual instanceof Set || actual instanceof Map) ? actual.size === 0 : typeof actual === 'object' ? Object.keys(actual).length === 0 : false;
-        check(empty, `Expected ${fmt(actual)} to be empty`);
+        check(empty, () => `Expected ${fmt(actual)} to be empty`);
       },
-      toBeEmptyObject() { check(actual !== null && typeof actual === 'object' && !Array.isArray(actual) && Object.keys(actual).length === 0, `Expected ${fmt(actual)} to be empty object`); },
-      toBeArray() { check(Array.isArray(actual), `Expected ${fmt(actual)} to be an Array`); },
+      toBeEmptyObject() { check(actual !== null && typeof actual === 'object' && !Array.isArray(actual) && Object.keys(actual).length === 0, () => `Expected ${fmt(actual)} to be empty object`); },
+      toBeArray() { check(Array.isArray(actual), () => `Expected ${fmt(actual)} to be an Array`); },
       toBeArrayOfSize(n) { check(Array.isArray(actual) && actual.length === n, `Expected array of size ${n}, got ${Array.isArray(actual) ? actual.length : typeof actual}`); },
-      toBeObject() { check(actual !== null && typeof actual === 'object' && !Array.isArray(actual), `Expected ${fmt(actual)} to be an Object`); },
-      toBeString() { check(typeof actual === 'string', `Expected ${fmt(actual)} to be a string`); },
-      toBeNumber() { check(typeof actual === 'number' && !Number.isNaN(actual), `Expected ${fmt(actual)} to be a number`); },
-      toBeInteger() { check(Number.isInteger(actual), `Expected ${fmt(actual)} to be an integer`); },
-      toBePositive() { check(typeof actual === 'number' && actual > 0 && Number.isFinite(actual), `Expected ${fmt(actual)} to be positive`); },
-      toBeNegative() { check(typeof actual === 'number' && actual < 0 && Number.isFinite(actual), `Expected ${fmt(actual)} to be negative`); },
-      toBeEven() { check(typeof actual === 'number' && actual % 2 === 0, `Expected ${fmt(actual)} to be even`); },
-      toBeOdd() { check(typeof actual === 'number' && Math.abs(actual % 2) === 1, `Expected ${fmt(actual)} to be odd`); },
-      toBeBoolean() { check(typeof actual === 'boolean', `Expected ${fmt(actual)} to be a boolean`); },
-      toBeTrue() { check(actual === true, `Expected ${fmt(actual)} to be true`); },
-      toBeFalse() { check(actual === false, `Expected ${fmt(actual)} to be false`); },
-      toBeFunction() { check(typeof actual === 'function', `Expected ${fmt(actual)} to be a function`); },
-      toBeSymbol() { check(typeof actual === 'symbol', `Expected ${fmt(actual)} to be a symbol`); },
-      toBeNil() { check(actual === null || actual === undefined, `Expected ${fmt(actual)} to be null or undefined`); },
-      toBeTypeOf(expectedType) { check(typeof actual === expectedType, `Expected typeof ${fmt(actual)} to be ${expectedType}, got ${typeof actual}`); },
-      toInclude(sub) { check(typeof actual === 'string' && actual.includes(sub), `Expected ${fmt(actual)} to include ${fmt(sub)}`); },
-      toStartWith(prefix) { check(typeof actual === 'string' && actual.startsWith(prefix), `Expected ${fmt(actual)} to start with ${fmt(prefix)}`); },
-      toEndWith(suffix) { check(typeof actual === 'string' && actual.endsWith(suffix), `Expected ${fmt(actual)} to end with ${fmt(suffix)}`); },
-      toSatisfy(pred) { check(Boolean(pred(actual)), `Expected ${fmt(actual)} to satisfy predicate`); },
+      toBeObject() { check(actual !== null && typeof actual === 'object' && !Array.isArray(actual), () => `Expected ${fmt(actual)} to be an Object`); },
+      toBeString() { check(typeof actual === 'string', () => `Expected ${fmt(actual)} to be a string`); },
+      toBeNumber() { check(typeof actual === 'number' && !Number.isNaN(actual), () => `Expected ${fmt(actual)} to be a number`); },
+      toBeInteger() { check(Number.isInteger(actual), () => `Expected ${fmt(actual)} to be an integer`); },
+      toBePositive() { check(typeof actual === 'number' && actual > 0 && Number.isFinite(actual), () => `Expected ${fmt(actual)} to be positive`); },
+      toBeNegative() { check(typeof actual === 'number' && actual < 0 && Number.isFinite(actual), () => `Expected ${fmt(actual)} to be negative`); },
+      toBeEven() { check(typeof actual === 'number' && actual % 2 === 0, () => `Expected ${fmt(actual)} to be even`); },
+      toBeOdd() { check(typeof actual === 'number' && Math.abs(actual % 2) === 1, () => `Expected ${fmt(actual)} to be odd`); },
+      toBeBoolean() { check(typeof actual === 'boolean', () => `Expected ${fmt(actual)} to be a boolean`); },
+      toBeTrue() { check(actual === true, () => `Expected ${fmt(actual)} to be true`); },
+      toBeFalse() { check(actual === false, () => `Expected ${fmt(actual)} to be false`); },
+      toBeFunction() { check(typeof actual === 'function', () => `Expected ${fmt(actual)} to be a function`); },
+      toBeSymbol() { check(typeof actual === 'symbol', () => `Expected ${fmt(actual)} to be a symbol`); },
+      toBeNil() { check(actual === null || actual === undefined, () => `Expected ${fmt(actual)} to be null or undefined`); },
+      toBeTypeOf(expectedType) { check(typeof actual === expectedType, () => `Expected typeof ${fmt(actual)} to be ${expectedType}, got ${typeof actual}`); },
+      toInclude(sub) { check(typeof actual === 'string' && actual.includes(sub), () => `Expected ${fmt(actual)} to include ${fmt(sub)}`); },
+      toStartWith(prefix) { check(typeof actual === 'string' && actual.startsWith(prefix), () => `Expected ${fmt(actual)} to start with ${fmt(prefix)}`); },
+      toEndWith(suffix) { check(typeof actual === 'string' && actual.endsWith(suffix), () => `Expected ${fmt(actual)} to end with ${fmt(suffix)}`); },
+      toSatisfy(pred) { check(Boolean(pred(actual)), () => `Expected ${fmt(actual)} to satisfy predicate`); },
       pass() { check(true, 'Expected pass'); },
       fail(msg) { check(false, msg !== undefined ? String(msg) : 'expect().fail() called'); },
       toRun(expectedStdout) {
@@ -842,7 +843,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
         const err = proc.stderr ? proc.stderr.toString() : '';
         check(proc.exitCode === 0, `Expected [${args.join(', ')}] to exit 0, got ${proc.exitCode}\nstdout: ${out}\nstderr: ${err}`);
         if (expectedStdout !== undefined) {
-          check(out === expectedStdout, `Expected stdout ${fmt(out)} to equal ${fmt(expectedStdout)}`);
+          check(out === expectedStdout, () => `Expected stdout ${fmt(out)} to equal ${fmt(expectedStdout)}`);
         }
       },
       toMatchSnapshot(propOrHint, maybeHint) {
@@ -855,7 +856,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
           if (typeof maybeHint === 'string') hint = maybeHint;
         }
         if (propMatchers) {
-          check(matchSubset(actual, propMatchers), `Expected ${fmt(actual)} to match snapshot property matchers ${fmt(propMatchers)}`);
+          check(matchSubset(actual, propMatchers), () => `Expected ${fmt(actual)} to match snapshot property matchers ${fmt(propMatchers)}`);
         }
         const testFile = currentTestFilePath || (globalThis.process && Array.isArray(globalThis.process.argv) ? globalThis.process.argv[1] : '');
         const baseName = currentTestSnapBase || 'unknown';

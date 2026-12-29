@@ -119,11 +119,29 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     }
   }
 
-  function addParsedHeader(headers, headersDistinct, rawHeaders, name, value, joinDuplicateHeaders) {
+  function buildDistinctHeaders(raw) {
+    const out = Object.create(null);
+    if (raw) {
+      for (let i = 0; i + 1 < raw.length; i += 2) {
+        const k = String(raw[i]).toLowerCase();
+        const v = raw[i + 1];
+        if (out[k]) out[k].push(v);
+        else out[k] = [v];
+      }
+    }
+    return out;
+  }
+
+  function addParsedHeader(headers, meta, rawHeaders, name, value, joinDuplicateHeaders) {
     rawHeaders.push(name, value);
     const lower = name.toLowerCase();
-    if (!headersDistinct[lower]) headersDistinct[lower] = [];
-    headersDistinct[lower].push(value);
+    if (lower === 'content-length') {
+      if (meta.hasCL) meta.dupCL = true;
+      else meta.hasCL = true;
+    } else if (lower === 'transfer-encoding') {
+      if (meta.teVals) meta.teVals.push(value);
+      else meta.teVals = [value];
+    }
     const hasOwn = Object.prototype.hasOwnProperty.call(headers, lower);
     if (lower === 'set-cookie') {
       if (hasOwn && Array.isArray(headers[lower])) headers[lower].push(value);
@@ -182,7 +200,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
 
   function parseHeaderLines(lines, startIdx, maxHeadersCount, joinDuplicateHeaders, insecureHTTPParser) {
     const headers = {};
-    const headersDistinct = Object.create(null);
+    const meta = { hasCL: false, dupCL: false, teVals: null };
     const rawHeaders = [];
     const limit = (typeof maxHeadersCount === 'number' && maxHeadersCount > 0) ? maxHeadersCount : 0;
     let count = 0;
@@ -199,9 +217,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         if (hasWhitespace(name)) return null;
         if (limit > 0 && count >= limit) continue;
         count++;
-        addParsedHeader(headers, headersDistinct, rawHeaders, name, trimHttpOws(line, idx + 1), joinDuplicateHeaders);
+        addParsedHeader(headers, meta, rawHeaders, name, trimHttpOws(line, idx + 1), joinDuplicateHeaders);
       }
-      return { headers, headersDistinct, rawHeaders };
+      return { headers, rawHeaders, dupCL: meta.dupCL, teVals: meta.teVals };
     }
     const rawEntries = [];
     for (let i = startIdx || 0; i < lines.length; i++) {
@@ -227,9 +245,40 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       rawEntries.push({ name, value: trimHttpOws(line, idx + 1) });
     }
     for (let i = 0; i < rawEntries.length; i++) {
-      addParsedHeader(headers, headersDistinct, rawHeaders, rawEntries[i].name, rawEntries[i].value, joinDuplicateHeaders);
+      addParsedHeader(headers, meta, rawHeaders, rawEntries[i].name, rawEntries[i].value, joinDuplicateHeaders);
     }
-    return { headers, headersDistinct, rawHeaders };
+    return { headers, rawHeaders, dupCL: meta.dupCL, teVals: meta.teVals };
+  }
+
+  function parseHeaderBlockStrict(headText, startPos, maxHeadersCount, joinDuplicateHeaders) {
+    const headers = {};
+    const meta = { hasCL: false, dupCL: false, teVals: null };
+    const rawHeaders = [];
+    const limit = (typeof maxHeadersCount === 'number' && maxHeadersCount > 0) ? maxHeadersCount : 0;
+    let count = 0;
+    let pos = startPos;
+    const len = headText.length;
+    while (pos < len) {
+      let nl = headText.indexOf('\r\n', pos);
+      const end = nl === -1 ? len : nl;
+      if (end > pos) {
+        const line = headText.slice(pos, end);
+        if (line.indexOf('\r') !== -1 || line.indexOf('\n') !== -1) {
+          return { error: makeErr('HPE_LF_EXPECTED', 'Parse Error: Expected LF after CR') };
+        }
+        const idx = line.indexOf(':');
+        if (idx <= 0) return null;
+        const name = line.slice(0, idx);
+        if (hasWhitespace(name)) return null;
+        if (limit === 0 || count < limit) {
+          count++;
+          addParsedHeader(headers, meta, rawHeaders, name, trimHttpOws(line, idx + 1), joinDuplicateHeaders);
+        }
+      }
+      if (nl === -1) break;
+      pos = nl + 2;
+    }
+    return { headers, rawHeaders, dupCL: meta.dupCL, teVals: meta.teVals };
   }
 
   function toBuf(chunk, enc) {
@@ -240,21 +289,20 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     throw makeErr('ERR_INVALID_ARG_TYPE', 'The "chunk" argument must be of type string or an instance of Buffer or Uint8Array.', TypeError);
   }
 
+  const DEFAULT_READABLE_HWM = (globalThis.process && globalThis.process.platform === 'win32') ? 16 * 1024 : 64 * 1024;
+
   // ---- IncomingMessage ----
   class IncomingMessage extends EventEmitter {
     constructor(socket) {
       super();
-      this._isHttpWireStream = true;
       this.socket = socket;
       this.httpVersionMajor = 1;
       this.httpVersionMinor = 1;
       this.httpVersion = '1.1';
       this.complete = false;
       this.headers = {};
-      this.headersDistinct = Object.create(null);
       this.rawHeaders = [];
       this.trailers = {};
-      this.trailersDistinct = Object.create(null);
       this.rawTrailers = [];
       this.aborted = false;
       this.upgrade = false;
@@ -262,25 +310,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       this.method = null;
       this.statusCode = null;
       this.statusMessage = null;
-      this._destroyed = false;
-      this._closed = false;
-      this._errored = null;
-      this._readableEnded = false;
-      this._readableHighWaterMark = (socket && typeof socket.readableHighWaterMark === 'number')
-        ? socket.readableHighWaterMark
-        : ((globalThis.process && globalThis.process.platform === 'win32') ? 16 * 1024 : 64 * 1024);
-      this._didRead = false;
-      this._sawEmptyRead = false;
-      this._needEofReadable = false;
-      this._readableScheduled = false;
-      this._chunks = [];
-      this._encoding = null;
-      this._decoder = null;
-      this._paused = false;
-      this._flowing = false;
-      this._ended = false;
-      this._pipes = [];
-      this._signalController = null;
+      if (socket && typeof socket.readableHighWaterMark === 'number' && socket.readableHighWaterMark !== DEFAULT_READABLE_HWM) {
+        this._readableHighWaterMark = socket.readableHighWaterMark;
+      }
     }
 
     get signal() {
@@ -299,6 +331,16 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       }
     }
 
+    get headersDistinct() {
+      if (!this._headersDistinct) this._headersDistinct = buildDistinctHeaders(this.rawHeaders);
+      return this._headersDistinct;
+    }
+    set headersDistinct(v) { this._headersDistinct = v; }
+    get trailersDistinct() {
+      if (!this._trailersDistinct) this._trailersDistinct = buildDistinctHeaders(this.rawTrailers);
+      return this._trailersDistinct;
+    }
+    set trailersDistinct(v) { this._trailersDistinct = v; }
     get connection() { return this.socket; }
     set connection(val) { this.socket = val; }
     get destroyed() { return this._destroyed; }
@@ -318,6 +360,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     get readable() { return !this._destroyed && !this._readableEnded; }
     get readableAborted() { return Boolean(this.aborted || (this._destroyed && !this.complete)); }
     get readableLength() {
+      if (!this._chunks) return 0;
       let total = 0;
       for (let i = 0; i < this._chunks.length; i++) total += this._chunks[i].byteLength;
       return total;
@@ -373,12 +416,12 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         this.complete = true;
         if (this._flowing && !this._paused) {
           this._flushData();
-        } else if (this._chunks.length === 0) {
+        } else if (!this._chunks || this._chunks.length === 0) {
           if (this._sawEmptyRead && this.listenerCount('readable') > 0) {
             this._scheduleReadable();
           } else if (this._didRead) {
             queueMicrotask(() => {
-              if (!this.destroyed && !this.aborted && !this.readableEnded && this._chunks.length === 0) {
+              if (!this.destroyed && !this.aborted && !this.readableEnded && (!this._chunks || this._chunks.length === 0)) {
                 this._emitEnd();
               }
             });
@@ -392,7 +435,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       }
       if (this.destroyed || this.aborted) return;
       if (buf.byteLength === 0) return;
-      this._chunks.push(buf);
+      (this._chunks || (this._chunks = [])).push(buf);
       if (this._flowing && !this._paused) {
         this._flushData();
       } else if (this.listenerCount('readable') > 0) {
@@ -403,15 +446,15 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     _flushData() {
       if (this._paused || !this._flowing || this.destroyed || this.aborted) return;
       const run = () => {
-        while (this._chunks.length > 0 && !this._paused && !this.destroyed && !this.aborted) {
+        while (this._chunks && this._chunks.length > 0 && !this._paused && !this.destroyed && !this.aborted) {
           const buf = this._chunks.shift();
           const payload = this._decodeBuf(buf);
           if (payload !== '') {
             this.emit('data', payload);
-            for (const entry of this._pipes) entry.dest.write(payload);
+            if (this._pipes) { for (const entry of this._pipes) entry.dest.write(payload); }
           }
         }
-        if (this._ended && this._chunks.length === 0 && !this.readableEnded && !this.destroyed && !this.aborted) {
+        if (this._ended && (!this._chunks || this._chunks.length === 0) && !this.readableEnded && !this.destroyed && !this.aborted) {
           this._emitEnd();
         }
       };
@@ -430,7 +473,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           const tail = this._decoder.end();
           if (tail) {
             this.emit('data', tail);
-            for (const entry of this._pipes) entry.dest.write(tail);
+            if (this._pipes) { for (const entry of this._pipes) entry.dest.write(tail); }
           }
         }
         this.readableEnded = true;
@@ -446,8 +489,10 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           this._onEndCleanup = null;
           fn();
         }
-        for (const entry of this._pipes) {
-          if (entry.end !== false && typeof entry.dest.end === 'function') entry.dest.end();
+        if (this._pipes) {
+          for (const entry of this._pipes) {
+            if (entry.end !== false && typeof entry.dest.end === 'function') entry.dest.end();
+          }
         }
         if (!this._closeEmitted) {
           this._closeEmitted = true;
@@ -476,7 +521,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       } else if (ev === 'readable') {
         this._paused = true;
         this._flowing = false;
-        if (this._chunks.length > 0 || (this._ended && !this.readableEnded)) {
+        if ((this._chunks && this._chunks.length > 0) || (this._ended && !this.readableEnded)) {
           this._scheduleReadable();
         }
       }
@@ -486,7 +531,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     addListener(ev, fn) { return this.on(ev, fn); }
 
     read(size) {
-      if (this._chunks.length === 0) {
+      if (!this._chunks || this._chunks.length === 0) {
         if (this._ended && !this.readableEnded) {
           if (this._needEofReadable && this.listenerCount('readable') > 0) {
             this._needEofReadable = false;
@@ -508,7 +553,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         decoded = this._decodeBuf(out);
       } else {
         this._didRead = true;
-        this._chunks = [];
+        this._chunks = null;
         decoded = this._decodeBuf(all);
         if (this._ended && !this.readableEnded && !this._needEofReadable && this.listenerCount('readable') === 0) {
           queueMicrotask(() => this._emitEnd());
@@ -529,20 +574,20 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     }
     isPaused() { return this._paused; }
     pipe(dest, opts) {
-      this._pipes.push({ dest, end: !(opts && opts.end === false) });
+      (this._pipes || (this._pipes = [])).push({ dest, end: !(opts && opts.end === false) });
       if (typeof dest.emit === 'function') dest.emit('pipe', this);
       this.resume();
       return dest;
     }
     unpipe(dest) {
       if (dest === undefined) {
-        const prev = this._pipes.slice();
-        this._pipes = [];
+        const prev = this._pipes ? this._pipes.slice() : [];
+        this._pipes = null;
         for (const entry of prev) {
           if (typeof entry.dest.emit === 'function') entry.dest.emit('unpipe', this, { hasUnpiped: true });
         }
       } else {
-        this._pipes = this._pipes.filter((entry) => {
+        if (this._pipes) this._pipes = this._pipes.filter((entry) => {
           if (entry.dest === dest) {
             if (typeof entry.dest.emit === 'function') entry.dest.emit('unpipe', this, { hasUnpiped: true });
             return false;
@@ -633,33 +678,45 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     Object.setPrototypeOf(IncomingMessage.prototype, Readable.prototype);
     Object.setPrototypeOf(IncomingMessage, Readable);
   }
+  Object.assign(IncomingMessage.prototype, {
+    _isHttpWireStream: true,
+    _headersDistinct: null,
+    _trailersDistinct: null,
+    _destroyed: false,
+    _closed: false,
+    _errored: null,
+    _readableEnded: false,
+    _readableHighWaterMark: DEFAULT_READABLE_HWM,
+    _didRead: false,
+    _sawEmptyRead: false,
+    _needEofReadable: false,
+    _readableScheduled: false,
+    _chunks: null,
+    _encoding: null,
+    _decoder: null,
+    _paused: false,
+    _flowing: false,
+    _ended: false,
+    _pipes: null,
+    _signalController: null,
+  });
 
   // ---- OutgoingMessage base ----
   class OutgoingMessage extends EventEmitter {
     constructor() {
       super();
-      this._isHttpWireStream = true;
       this.socket = null;
       this.connection = null;
-      this._hdrMap = null; // lazy Map: lower -> { name, value }
-      this._removedHeaders = null;
-      this._trailers = null;
       this.headersSent = false;
-      this._headSentToSocket = false;
-      this._corked = 0;
       this.sendDate = true;
       this.chunkedEncoding = false;
       this.shouldKeepAlive = true;
       this.writableEnded = false;
       this.writableFinished = false;
       this.finished = false;
-      this._destroyed = false;
-      this._closed = false;
-      this._errored = undefined;
       this.writableObjectMode = false;
       this.outputData = [];
       this.outputSize = 0;
-      this._headerSentBytes = false;
     }
 
     get destroyed() { return this._destroyed; }
@@ -1035,6 +1092,21 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     Object.setPrototypeOf(OutgoingMessage.prototype, Stream.prototype);
     Object.setPrototypeOf(OutgoingMessage, Stream);
   }
+  Object.assign(OutgoingMessage.prototype, {
+    _isHttpWireStream: true,
+    _hdrMap: null,
+    _removedHeaders: null,
+    _trailers: null,
+    _headSentToSocket: false,
+    _corked: 0,
+    _destroyed: false,
+    _closed: false,
+    _errored: undefined,
+    _headerSentBytes: false,
+    _onFinished: null,
+    _rejectNonStandardBodyWrites: false,
+    _bytesWritten: 0,
+  });
 
   // ---- ServerResponse ----
   class ServerResponse extends OutgoingMessage {
@@ -1047,14 +1119,12 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       this.statusMessage = undefined;
       this._method = (req && req.method) || 'GET';
       this._httpVersionMinor = (req && typeof req.httpVersionMinor === 'number') ? req.httpVersionMinor : 1;
-      this._onFinished = null;
       this.strictContentLength = false;
-      this._rejectNonStandardBodyWrites = false;
-      this._bytesWritten = 0;
-      const reqConn = req && req.headers ? String(req.headers.connection || '').toLowerCase() : '';
-      this.shouldKeepAlive = req
-        ? (this._httpVersionMinor >= 1 ? reqConn !== 'close' : reqConn === 'keep-alive')
-        : true;
+      if (req) {
+        const rawConn = req.headers && req.headers.connection;
+        const reqConn = rawConn ? String(rawConn).toLowerCase() : '';
+        this.shouldKeepAlive = this._httpVersionMinor >= 1 ? reqConn !== 'close' : reqConn === 'keep-alive';
+      }
     }
 
     writeContinue(cb) {
@@ -1800,7 +1870,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
               return { error: parsed.error };
             }
             msg.trailers = parsed.headers;
-            msg.trailersDistinct = parsed.headersDistinct;
+            msg._trailersDistinct = null;
             msg.rawTrailers = parsed.rawHeaders;
             return finish();
           }
@@ -2093,7 +2163,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             }
           }
         } else if (rawBuf.byteLength > rawOff) {
-          if (socket._writeQueue && socket._writeQueue.length > 0 && !socket.destroyed) {
+          if (socket._writeQueue && socket._writeQueue.length > 0 && (socket._writeQueueBytes || 0) >= 262144 && !socket.destroyed) {
             if (!waitingDrain) {
               waitingDrain = true;
               socket._needDrain = true;
@@ -2236,36 +2306,45 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           }
 
           if (responsePending) {
-            if (!activeDecoder && rawBuf.byteLength > 0) {
-              while (rawBuf.byteLength >= 2 && rawBuf[0] === 0x0d && rawBuf[1] === 0x0a) {
-                rawBuf = rawBuf.byteLength === 2 ? EMPTY_BUF : rawBuf.subarray(2);
-              }
-              if (rawBuf.byteLength === 0) break;
-              const firstByte = rawBuf[0];
-              if (firstByte < 0x41 || firstByte > 0x5a) {
-                if (firstByte !== 0x0d || rawBuf.byteLength > 1) {
-                  const pkt = rawBuf;
-                  rawBuf = EMPTY_BUF;
-                  const badErr = makeErr('HPE_INVALID_METHOD', 'Parse Error: Invalid method encountered');
-                  badErr.bytesParsed = 0;
-                  badErr.rawPacket = pkt;
-                  handleClientError(badErr);
-                  return;
-                }
-              }
-              const nlIdx = rawBuf.indexOf(0x0a);
-              if (nlIdx !== -1) {
-                const peekLine = rawBuf.subarray(0, nlIdx).toString('latin1').replace(/\r$/, '');
-                const peekParts = peekLine.split(' ');
-                if (peekParts.length !== 3 || !peekParts[2].startsWith('HTTP/')) {
-                  handleClientError(makeErr('HPE_INVALID_METHOD', 'Parse Error: Invalid HTTP request line'));
-                  return;
-                }
-              }
+            while (rawBuf.byteLength - rawOff >= 2 && rawBuf[rawOff] === 0x0d && rawBuf[rawOff + 1] === 0x0a) {
+              rawOff += 2;
+            }
+            if (rawOff >= rawBuf.byteLength) {
+              rawBuf = EMPTY_BUF;
+              rawOff = 0;
+              break;
             }
             const canPipeline = !activeDecoder && keepAliveAfter && this.maxRequestsPerSocket <= 0 &&
-              responseQueue.length < 64 && rawBuf.byteLength > 0 && rawBuf.indexOf(CRLF2_BUF) !== -1;
-            if (!canPipeline) break;
+              responseQueue.length < 64 && rawBuf.indexOf(CRLF2_BUF, rawOff) !== -1;
+            if (!canPipeline) {
+              if (!activeDecoder) {
+                const firstByte = rawBuf[rawOff];
+                if (firstByte < 0x41 || firstByte > 0x5a) {
+                  if (firstByte !== 0x0d || (rawBuf.byteLength - rawOff) > 1) {
+                    const pkt = rawOff > 0 ? rawBuf.subarray(rawOff) : rawBuf;
+                    rawBuf = EMPTY_BUF;
+                    rawOff = 0;
+                    const badErr = makeErr('HPE_INVALID_METHOD', 'Parse Error: Invalid method encountered');
+                    badErr.bytesParsed = 0;
+                    badErr.rawPacket = pkt;
+                    handleClientError(badErr);
+                    return;
+                  }
+                }
+                const nlIdx = rawBuf.indexOf(0x0a, rawOff);
+                if (nlIdx !== -1) {
+                  const endPeek = (nlIdx > rawOff && rawBuf[nlIdx - 1] === 0x0d) ? nlIdx - 1 : nlIdx;
+                  const peekLine = rawBuf.toString('latin1', rawOff, endPeek);
+                  const sp1 = peekLine.indexOf(' ');
+                  const sp2 = sp1 !== -1 ? peekLine.indexOf(' ', sp1 + 1) : -1;
+                  if (sp1 <= 0 || sp2 === -1 || peekLine.indexOf(' ', sp2 + 1) !== -1 || !peekLine.startsWith('HTTP/', sp2 + 1)) {
+                    handleClientError(makeErr('HPE_INVALID_METHOD', 'Parse Error: Invalid HTTP request line'));
+                    return;
+                  }
+                }
+              }
+              break;
+            }
           }
           // RFC 7230 §3.5: ignore empty leading CRLF lines before request-line
           if (rawOff > 0 && rawOff >= rawBuf.byteLength) {
@@ -2340,8 +2419,8 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             rawBuf = EMPTY_BUF;
             rawOff = 0;
           }
-          const lines = headText.split('\r\n');
-          const reqLine = lines[0];
+          const firstNl = headText.indexOf('\r\n');
+          const reqLine = firstNl === -1 ? headText : headText.slice(0, firstNl);
           if (reqLine.indexOf('\r') !== -1 || reqLine.indexOf('\n') !== -1) {
             handleClientError(makeErr('HPE_LF_EXPECTED', 'Parse Error: Expected LF after CR'));
             return;
@@ -2376,7 +2455,10 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             }
           }
 
-          const parsed = parseHeaderLines(lines, 1, this.maxHeadersCount === null ? 2000 : this.maxHeadersCount, this.joinDuplicateHeaders, this.insecureHTTPParser);
+          const maxHdrs = this.maxHeadersCount === null ? 2000 : this.maxHeadersCount;
+          const parsed = !this.insecureHTTPParser
+            ? parseHeaderBlockStrict(headText, firstNl === -1 ? headText.length : firstNl + 2, maxHdrs, this.joinDuplicateHeaders)
+            : parseHeaderLines(headText.split('\r\n'), 1, maxHdrs, this.joinDuplicateHeaders, true);
           if (!parsed) {
             handleClientError(makeErr('HPE_INVALID_HEADER_TOKEN', 'Parse Error: Invalid header'));
             return;
@@ -2389,7 +2471,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
             return;
           }
-          if (parsed.headersDistinct['content-length'] && parsed.headersDistinct['content-length'].length > 1) {
+          if (parsed.dupCL) {
             handleClientError(makeErr('HPE_UNEXPECTED_CONTENT_LENGTH', 'Parse Error: Unexpected Content-Length'));
             return;
           }
@@ -2398,7 +2480,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             return;
           }
           if (parsed.headers['transfer-encoding'] !== undefined) {
-            const rawTeVals = parsed.headersDistinct['transfer-encoding'] || [parsed.headers['transfer-encoding']];
+            const rawTeVals = parsed.teVals || [parsed.headers['transfer-encoding']];
             const teTokens = [];
             for (let ti = 0; ti < rawTeVals.length; ti++) {
               const parts = String(rawTeVals[ti]).split(',');
@@ -2444,7 +2526,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           req.httpVersionMinor = minor;
           req.httpVersion = `${major}.${minor}`;
           req.headers = parsed.headers;
-          req.headersDistinct = parsed.headersDistinct;
+          req._headersDistinct = null;
           req.rawHeaders = parsed.rawHeaders;
 
           const isUpgrade = Boolean(req.headers.upgrade) || method === 'CONNECT';
@@ -2458,8 +2540,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             this.emit('connect', req, socket, head);
             return;
           }
-          const hasUpgradeConn = /(\b|^)upgrade(\b|$)/i.test(String(req.headers.connection || ''));
-          if (req.headers.upgrade && hasUpgradeConn && this.listenerCount('upgrade') > 0) {
+          if (req.headers.upgrade && /(\b|^)upgrade(\b|$)/i.test(String(req.headers.connection || '')) && this.listenerCount('upgrade') > 0) {
             req.upgrade = true;
             detached = true;
             const head = rawOff > 0 ? rawBuf.subarray(rawOff) : rawBuf;
@@ -2571,36 +2652,45 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
 
           if (responsePending) {
             if (!requestTimer && activeRes === res) armRequestTimer();
-            if (!activeDecoder && rawBuf.byteLength > 0) {
-              while (rawBuf.byteLength >= 2 && rawBuf[0] === 0x0d && rawBuf[1] === 0x0a) {
-                rawBuf = rawBuf.byteLength === 2 ? EMPTY_BUF : rawBuf.subarray(2);
-              }
-              if (rawBuf.byteLength === 0) break;
-              const firstByte = rawBuf[0];
-              if (firstByte < 0x41 || firstByte > 0x5a) {
-                if (firstByte !== 0x0d || rawBuf.byteLength > 1) {
-                  const pkt = rawBuf;
-                  rawBuf = EMPTY_BUF;
-                  const badErr = makeErr('HPE_INVALID_METHOD', 'Parse Error: Invalid method encountered');
-                  badErr.bytesParsed = 0;
-                  badErr.rawPacket = pkt;
-                  handleClientError(badErr);
-                  return;
-                }
-              }
-              const nlIdx = rawBuf.indexOf(0x0a);
-              if (nlIdx !== -1) {
-                const peekLine = rawBuf.subarray(0, nlIdx).toString('latin1').replace(/\r$/, '');
-                const peekParts = peekLine.split(' ');
-                if (peekParts.length !== 3 || !peekParts[2].startsWith('HTTP/')) {
-                  handleClientError(makeErr('HPE_INVALID_METHOD', 'Parse Error: Invalid HTTP request line'));
-                  return;
-                }
-              }
+            while (rawBuf.byteLength - rawOff >= 2 && rawBuf[rawOff] === 0x0d && rawBuf[rawOff + 1] === 0x0a) {
+              rawOff += 2;
+            }
+            if (rawOff >= rawBuf.byteLength) {
+              rawBuf = EMPTY_BUF;
+              rawOff = 0;
+              break;
             }
             const canPipeline = !activeDecoder && keepAliveAfter && this.maxRequestsPerSocket <= 0 &&
-              responseQueue.length < 64 && rawBuf.byteLength > 0 && rawBuf.indexOf(CRLF2_BUF) !== -1;
-            if (!canPipeline) break;
+              responseQueue.length < 64 && rawBuf.indexOf(CRLF2_BUF, rawOff) !== -1;
+            if (!canPipeline) {
+              if (!activeDecoder) {
+                const firstByte = rawBuf[rawOff];
+                if (firstByte < 0x41 || firstByte > 0x5a) {
+                  if (firstByte !== 0x0d || (rawBuf.byteLength - rawOff) > 1) {
+                    const pkt = rawOff > 0 ? rawBuf.subarray(rawOff) : rawBuf;
+                    rawBuf = EMPTY_BUF;
+                    rawOff = 0;
+                    const badErr = makeErr('HPE_INVALID_METHOD', 'Parse Error: Invalid method encountered');
+                    badErr.bytesParsed = 0;
+                    badErr.rawPacket = pkt;
+                    handleClientError(badErr);
+                    return;
+                  }
+                }
+                const nlIdx = rawBuf.indexOf(0x0a, rawOff);
+                if (nlIdx !== -1) {
+                  const endPeek = (nlIdx > rawOff && rawBuf[nlIdx - 1] === 0x0d) ? nlIdx - 1 : nlIdx;
+                  const peekLine = rawBuf.toString('latin1', rawOff, endPeek);
+                  const sp1 = peekLine.indexOf(' ');
+                  const sp2 = sp1 !== -1 ? peekLine.indexOf(' ', sp1 + 1) : -1;
+                  if (sp1 <= 0 || sp2 === -1 || peekLine.indexOf(' ', sp2 + 1) !== -1 || !peekLine.startsWith('HTTP/', sp2 + 1)) {
+                    handleClientError(makeErr('HPE_INVALID_METHOD', 'Parse Error: Invalid HTTP request line'));
+                    return;
+                  }
+                }
+              }
+              break;
+            }
           }
         }
         } finally {
@@ -3866,7 +3956,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             return;
           }
           const major = Number(m[1]), minor = Number(m[2]), statusCode = Number(m[3]), statusMessage = m[4] || '';
-          const parsed = parseHeaderLines(lines.slice(1), 0, this.maxHeadersCount === null ? 2000 : this.maxHeadersCount, this.joinDuplicateHeaders, this.insecureHTTPParser);
+          const parsed = parseHeaderLines(lines, 1, this.maxHeadersCount === null ? 2000 : this.maxHeadersCount, this.joinDuplicateHeaders, this.insecureHTTPParser);
           if (!parsed) {
             failParse(makeErr('HPE_INVALID_HEADER_TOKEN', 'Parse Error: Invalid header'), packetSnap, statusLine.length + 2, 'Invalid header');
             return;
@@ -3875,7 +3965,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             failParse(parsed.error, packetSnap, statusLine.length + 2, parsed.error.message.replace(/^Parse Error:\s*/, ''));
             return;
           }
-          if (parsed.headersDistinct['content-length'] && parsed.headersDistinct['content-length'].length > 1) {
+          if (parsed.dupCL) {
             failParse(makeErr('HPE_UNEXPECTED_CONTENT_LENGTH', 'Parse Error: Unexpected Content-Length'), packetSnap, headEnd, 'Unexpected Content-Length');
             return;
           }
@@ -3901,7 +3991,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             const res = new IncomingMessage(sock);
             res.httpVersionMajor = major; res.httpVersionMinor = minor; res.httpVersion = `${major}.${minor}`;
             res.statusCode = statusCode; res.statusMessage = statusMessage;
-            res.headers = parsed.headers; res.headersDistinct = parsed.headersDistinct; res.rawHeaders = parsed.rawHeaders;
+            res.headers = parsed.headers; res._headersDistinct = null; res.rawHeaders = parsed.rawHeaders;
             res.upgrade = true;
             const head = rawBuf;
             rawBuf = Buffer.alloc(0);
@@ -3925,7 +4015,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
               const res = new IncomingMessage(sock);
               res.httpVersionMajor = major; res.httpVersionMinor = minor; res.httpVersion = `${major}.${minor}`;
               res.statusCode = statusCode; res.statusMessage = statusMessage;
-              res.headers = parsed.headers; res.headersDistinct = parsed.headersDistinct; res.rawHeaders = parsed.rawHeaders;
+              res.headers = parsed.headers; res._headersDistinct = null; res.rawHeaders = parsed.rawHeaders;
               res.upgrade = true;
               const head = rawBuf;
               rawBuf = Buffer.alloc(0);
@@ -3976,7 +4066,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           res.statusCode = statusCode;
           res.statusMessage = statusMessage;
           res.headers = parsed.headers;
-          res.headersDistinct = parsed.headersDistinct;
+          res._headersDistinct = null;
           res.rawHeaders = parsed.rawHeaders;
           res.req = this;
           res._asyncFrame = this._asyncFrame;
