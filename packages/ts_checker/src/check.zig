@@ -189507,6 +189507,14 @@ pub const Checker = struct {
         defer if (yielded) |known| if (subs.getPtr(known.parameter)) |inferred| {
             if (inferred.* == types.Primitive.any) inferred.* = known.element;
         };
+        // `this` and a type parameter iterate as their constraint does.
+        if (self.interner.isDirectTypeParameter(arg_t) and p_flags.is_object_type) {
+            if (self.thisTypeMarkerConstraint(arg_t) orelse self.resolveBaseConstraint(arg_t)) |constraint| {
+                const constraint_flags = pool.flagsOf(constraint);
+                if (constraint != arg_t and (constraint_flags.is_object_type or constraint_flags.is_intersection))
+                    return self.inferFromPair(param_t, constraint, subs);
+            }
+        }
         if (try self.iterableTargetElement(param_t, arg_t)) |target_element_t| {
             if (self.isIterableLikeType(arg_t)) {
                 const arg_element_t = try self.iterableElementType(arg_t);
@@ -335036,5 +335044,18 @@ test "checker: unions with a primitive and type parameters have the members of O
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: a call infers from what this and type parameters extend" {
+    const b = try newBoundSetup(
+        \\interface Box<T> { v: T; w: T[] } declare function un<T>(b: Box<T>): T; class N implements Box<number> { v = 1; w = [1]; m(): number { return un(this); } } function g<B extends Box<string>>(b: B): string { return un(b); }
+        \\class M implements Box<number> { v = 1; w = [1]; m(): string { return un(this); } }
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
 }
