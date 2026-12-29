@@ -3848,7 +3848,10 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
               }
               if (!authOk) w._bunAuthErrCode = errCode;
               const verifyErr = authOk ? null : Object.assign(new Error(errCode), { code: errCode });
-              queueMicrotask(() => handlers.handshake(w, authOk, verifyErr));
+              queueMicrotask(() => { if (!sock.destroyed) handlers.handshake(w, authOk, verifyErr); });
+              sock.on('_nativeHandshake', () => {
+                if (!sock.destroyed) handlers.handshake(w, authOk, verifyErr);
+              });
             }
             resolve(w);
           });

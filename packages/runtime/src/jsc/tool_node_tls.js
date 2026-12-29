@@ -304,6 +304,13 @@ globalThis.__home_tool_init_tls = function(deps) {
             if (!isServer) streamSock.emit('secureConnect');
           }
         }
+        if (r.renegotiatedCount > 0) {
+          for (let ri = 0; ri < r.renegotiatedCount; ri++) {
+            if (closed || streamSock.destroyed) break;
+            streamSock.emit('_nativeHandshake');
+          }
+          if (closed || streamSock.destroyed) return;
+        }
         if (r.plaintext && r.plaintext.byteLength > 0) {
           streamSock.push(Buffer.from(r.plaintext.buffer, r.plaintext.byteOffset, r.plaintext.byteLength));
         }
@@ -2232,6 +2239,37 @@ globalThis.__home_tool_init_tls = function(deps) {
       }
       let selectedPeerCerts = null;
       const isLocalNetPort = Boolean(isLocal && port > 0 && builtins._localListeningPorts && builtins._localListeningPorts.has(port));
+      const isExternalDuplex = Boolean(
+        opts.socket &&
+        typeof opts.socket.on === 'function' &&
+        typeof opts.socket.write === 'function' &&
+        !(netBase.Socket && opts.socket instanceof netBase.Socket) &&
+        !peerMeta &&
+        !effectiveServerCtx &&
+        tlsServerRegistry.size === 0 &&
+        httpsServerRegistry.size === 0
+      );
+      if (isExternalDuplex) {
+        const rejectUnauth = opts.rejectUnauthorized !== undefined
+          ? Boolean(opts.rejectUnauthorized)
+          : (globalThis.process && globalThis.process.env && globalThis.process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0' ? false : true);
+        const extDupTls = createNativeTlsStream(opts.socket, {
+          isServer: false,
+          secureContext: sc,
+          servername: opts.servername || undefined,
+          alpnProtocols: clientAlpn,
+          ciphers: opts.ciphers,
+          rejectUnauthorized: rejectUnauth,
+          timeout: opts.timeout,
+          ca: opts.ca,
+          cert: opts.cert,
+          key: opts.key,
+        });
+        if (extDupTls) {
+          if (typeof cb === 'function') extDupTls.once('secureConnect', cb);
+          return extDupTls;
+        }
+      }
       if (!peerMeta && !effectiveServerCtx && !isPlainLocalHttp && !isLocalNetPort && !opts.socket && !opts.path && port > 0 && typeof netBase.connect === 'function') {
         const netOpts = { port, host: opts.host || opts.hostname || 'localhost' };
         if (opts.localAddress !== undefined) netOpts.localAddress = opts.localAddress;

@@ -30,8 +30,12 @@ const SSL_ERROR_WANT_WRITE: c_int = 3;
 const SSL_ERROR_ZERO_RETURN: c_int = 6;
 
 const SSL_OP_ALLOW_UNSAFE_LEGACY_RENEGOTIATION: u64 = 0x00040000;
+const SSL_CB_HANDSHAKE_START: c_int = 0x10;
+const SSL_CB_HANDSHAKE_DONE: c_int = 0x20;
+const CLIENT_RENEG_LIMIT: u32 = 3;
 
 const PskServerCallbackFn = *const fn (?*anyopaque, ?[*:0]const u8, [*]u8, c_uint) callconv(.c) c_uint;
+const InfoCallbackFn = *const fn (?*anyopaque, c_int, c_int) callconv(.c) void;
 const AlpnSelectCallbackFn = *const fn (?*anyopaque, *?[*]const u8, *u8, [*]const u8, c_uint, ?*anyopaque) callconv(.c) c_int;
 
 const OpenSslFns = struct {
@@ -45,6 +49,7 @@ const OpenSslFns = struct {
     SSL_CTX_use_psk_identity_hint: *const fn (?*anyopaque, [*:0]const u8) callconv(.c) c_int,
     SSL_CTX_set_psk_server_callback: *const fn (?*anyopaque, ?PskServerCallbackFn) callconv(.c) void,
     SSL_CTX_set_alpn_select_cb: *const fn (?*anyopaque, ?AlpnSelectCallbackFn, ?*anyopaque) callconv(.c) void,
+    SSL_CTX_set_info_callback: ?*const fn (?*anyopaque, ?InfoCallbackFn) callconv(.c) void,
     SSL_CTX_ctrl: *const fn (?*anyopaque, c_int, c_long, ?*anyopaque) callconv(.c) c_long,
     SSL_CTX_set_options: *const fn (?*anyopaque, u64) callconv(.c) u64,
     SSL_CTX_set_security_level: ?*const fn (?*anyopaque, c_int) callconv(.c) void,
@@ -138,6 +143,7 @@ fn ensureOpenSsl() ?*const OpenSslFns {
         .SSL_CTX_use_psk_identity_hint = loadSym(*const fn (?*anyopaque, [*:0]const u8) callconv(.c) c_int, slib, "SSL_CTX_use_psk_identity_hint") orelse return null,
         .SSL_CTX_set_psk_server_callback = loadSym(*const fn (?*anyopaque, ?PskServerCallbackFn) callconv(.c) void, slib, "SSL_CTX_set_psk_server_callback") orelse return null,
         .SSL_CTX_set_alpn_select_cb = loadSym(*const fn (?*anyopaque, ?AlpnSelectCallbackFn, ?*anyopaque) callconv(.c) void, slib, "SSL_CTX_set_alpn_select_cb") orelse return null,
+        .SSL_CTX_set_info_callback = loadSym(*const fn (?*anyopaque, ?InfoCallbackFn) callconv(.c) void, slib, "SSL_CTX_set_info_callback"),
         .SSL_CTX_ctrl = loadSym(*const fn (?*anyopaque, c_int, c_long, ?*anyopaque) callconv(.c) c_long, slib, "SSL_CTX_ctrl") orelse return null,
         .SSL_CTX_set_options = loadSym(*const fn (?*anyopaque, u64) callconv(.c) u64, slib, "SSL_CTX_set_options") orelse return null,
         .SSL_CTX_set_security_level = loadSym(*const fn (?*anyopaque, c_int) callconv(.c) void, slib, "SSL_CTX_set_security_level"),
@@ -190,6 +196,8 @@ const TlsSession = struct {
     wbio: *anyopaque,
     is_server: bool,
     handshake_done: bool = false,
+    reneg_started: u32 = 0,
+    reneg_done_since_step: u32 = 0,
     js_ctx: ?*types.JSContextRef = null,
     psk_cb: ?*types.JSObject = null,
     tls_socket: ?*types.JSObject = null,
@@ -210,6 +218,17 @@ fn sliceFromTypedArray(c: *types.JSContextRef, val: ?*types.JSValue, exception: 
     const off = api.JSObjectGetTypedArrayByteOffset(c, obj, exception);
     const ptr = api.JSObjectGetTypedArrayBytesPtr(c, obj, exception) orelse return null;
     return @as([*]const u8, @ptrCast(ptr))[off .. off + len];
+}
+
+fn infoCallbackTrampoline(_: ?*anyopaque, where: c_int, _: c_int) callconv(.c) void {
+    const sess = g_active_session orelse return;
+    if (!sess.handshake_done) return;
+    if ((where & SSL_CB_HANDSHAKE_START) != 0) {
+        sess.reneg_started +|= 1;
+    }
+    if ((where & SSL_CB_HANDSHAKE_DONE) != 0) {
+        sess.reneg_done_since_step +|= 1;
+    }
 }
 
 fn pskServerTrampoline(
@@ -446,6 +465,7 @@ fn createSessionNative(
 
     if (ossl.SSL_CTX_set_security_level) |set_sec| set_sec(ssl_ctx, 0);
     _ = ossl.SSL_CTX_set_options(ssl_ctx, SSL_OP_ALLOW_UNSAFE_LEGACY_RENEGOTIATION);
+    if (ossl.SSL_CTX_set_info_callback) |set_info| set_info(ssl_ctx, infoCallbackTrampoline);
 
     const reject_unauth = getPropBool(c, opts, "rejectUnauthorized", true);
     if (!is_server) {
@@ -654,8 +674,15 @@ fn stepNative(
     const cipher_out = drainWbio(ossl, sess.wbio);
     defer if (cipher_out) |co| std.heap.c_allocator.free(co);
 
+    if (err_msg == null and !sess.is_server and sess.reneg_started > CLIENT_RENEG_LIMIT) {
+        err_msg = std.heap.c_allocator.dupe(u8, "TLS session renegotiation attack detected") catch null;
+    }
+    const reneg_done = sess.reneg_done_since_step;
+    sess.reneg_done_since_step = 0;
+
     const res = api.JSObjectMake(c, null, null) orelse return api.JSValueMakeNull(c);
     setObjProp(c, res, "handshakeDone", api.JSValueMakeBoolean(c, sess.handshake_done));
+    setObjProp(c, res, "renegotiatedCount", api.JSValueMakeNumber(c, @floatFromInt(reneg_done)));
     setObjProp(c, res, "eof", api.JSValueMakeBoolean(c, eof));
     setObjProp(c, res, "verifyCode", api.JSValueMakeNumber(c, @floatFromInt(ossl.SSL_get_verify_result(sess.ssl))));
     if (err_msg) |em| setObjProp(c, res, "error", makeJsStr(c, em));
