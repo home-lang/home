@@ -123,18 +123,23 @@ globalThis.__home_tool_v8_factory = function(Buffer, isProxy, isPromise) {
     }
     return apply(objToString, v, []) === '[object Error]';
   }
+  const nativeV8Prim = typeof globalThis.__home_tool_v8_serialize_prim === 'function' ? globalThis.__home_tool_v8_serialize_prim : null;
+  const bufProto = Buffer.prototype;
   function serialize(value) {
     if (value === undefined) {
+      if (nativeV8Prim) return nativeV8Prim(bufProto, 0);
       const b = bufferAllocUnsafe(3);
       b[0] = 255; b[1] = 15; b[2] = 95;
       return b;
     }
     if (value === null) {
+      if (nativeV8Prim) return nativeV8Prim(bufProto, 1);
       const b = bufferAllocUnsafe(3);
       b[0] = 255; b[1] = 15; b[2] = 48;
       return b;
     }
     if (typeof value === 'boolean') {
+      if (nativeV8Prim) return nativeV8Prim(bufProto, value ? 2 : 3);
       const b = bufferAllocUnsafe(3);
       b[0] = 255; b[1] = 15; b[2] = value ? 84 : 70;
       return b;
@@ -142,6 +147,7 @@ globalThis.__home_tool_v8_factory = function(Buffer, isProxy, isPromise) {
     if (typeof value === 'string') {
       const len = value.length;
       if (len === 0) {
+        if (nativeV8Prim) return nativeV8Prim(bufProto, 4);
         const b = bufferAllocUnsafe(4);
         b[0] = 255; b[1] = 15; b[2] = 34; b[3] = 0;
         return b;

@@ -125,7 +125,19 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       return chunk.byteOffset > 0 ? new Uint8Array(view) : view;
     }
     if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk);
-    if (typeof chunk === 'string') return Buffer.from(chunk, encoding || 'utf8');
+    if (typeof chunk === 'string') {
+      const fn = globalThis.__home_tool_buf_from_str;
+      if (typeof fn === 'function') {
+        if (!encoding || encoding === 'utf8' || encoding === 'utf-8') {
+          const u8 = fn(chunk, 0);
+          if (u8) return u8;
+        } else if (encoding === 'latin1' || encoding === 'binary') {
+          const u8 = fn(chunk, 5);
+          if (u8) return u8;
+        }
+      }
+      return Buffer.from(chunk, encoding || 'utf8');
+    }
     throw makeNodeError('ERR_INVALID_ARG_TYPE', 'The "chunk" argument must be of type string or an instance of Buffer or Uint8Array.', TypeError);
   }
 
@@ -369,10 +381,12 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       this._handle = (opts && opts.handle) || null;
       this._refd = true;
       this._paused = false;
+      this._explicitResumed = false;
       this._encoding = null;
       this._readChunks = [];
       this._readByteLen = 0;
       this._writeQueue = [];
+      this._writeQueueHead = 0;
       this._writeOffset = 0;
       this._writeQueueBytes = 0;
       this._wantEnd = false;
@@ -723,6 +737,31 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
 
       // 3. Read incoming bytes (unless paused)
       if ((mask & (1 | 8 | 4)) !== 0 && !this._paused && !this.readableEnded) {
+        if (this._explicitResumed && !this._onread && typeof native.discard === 'function' &&
+            this.listenerCount('data') === 0 && this.listenerCount('readable') === 0) {
+          const d = native.discard(this._fd);
+          if (typeof d === 'number') {
+            if (d > 0) {
+              this.bytesRead += d;
+              if (this._timeoutMs > 0 || this._timeoutTimer !== null) this._resetTimeout();
+            } else if (d === 0) {
+              if (this._peerReset) {
+                this.destroy(makeSysError('ECONNRESET', 'read'));
+              } else {
+                this._readableEnded = true;
+                this.emit('end');
+                if (this._writableFinished) {
+                  const closeFn = () => { if (!this._destroyed) this._closeNative(false); };
+                  if (typeof setImmediate === 'function') setImmediate(closeFn);
+                  else queueMicrotask(closeFn);
+                }
+              }
+            } else {
+              this.destroy(makeSysError(d, 'read'));
+            }
+          }
+          return;
+        }
         for (let iter = 0; iter < 16; iter++) {
           if (this.destroyed || this._fd < 0 || this._paused || this.readableEnded) break;
           const res = native.read(this._fd, 65536);
@@ -754,6 +793,11 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
             const rlen = res.byteLength;
             this.bytesRead += rlen;
             if (this._timeoutMs > 0 || this._timeoutTimer !== null) this._resetTimeout();
+            if (this._explicitResumed && !this._onread && this.listenerCount('data') === 0 && this.listenerCount('readable') === 0) {
+              // Flowing mode via resume() with no data/readable listeners discards incoming bytes (Node.js Readable semantics).
+              if (rlen < 65536) break;
+              continue;
+            }
             // res is a freshly allocated exclusive Uint8Array from native.read:
             // wrap it as a Buffer in-place instead of going through Buffer.from().
             Object.setPrototypeOf(res, Buffer.prototype);
@@ -802,12 +846,16 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       try {
         const q = this._writeQueue;
         let flushedAny = false;
-        while (q.length > 0 && !this.destroyed && this._fd >= 0 && !this.connecting && this._corked === 0) {
-          const head = q[0];
+        while (this._writeQueueHead < q.length && !this.destroyed && this._fd >= 0 && !this.connecting && this._corked === 0) {
+          const head = q[this._writeQueueHead];
           const rem = head.buf.byteLength - this._writeOffset;
           if (rem <= 0) {
-            q.shift();
+            q[this._writeQueueHead++] = null;
             this._writeOffset = 0;
+            if (this._writeQueueHead >= q.length) {
+              q.length = 0;
+              this._writeQueueHead = 0;
+            }
             if (typeof head.cb === 'function') head.cb(null);
             continue;
           }
@@ -815,11 +863,13 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           if (n === null) break; // EAGAIN, wait for POLLOUT
           if (n < 0) {
             const err = makeSysError(n, 'write');
-            const cbs = q.splice(0);
+            const cbs = q.slice(this._writeQueueHead);
+            q.length = 0;
+            this._writeQueueHead = 0;
             this._writeOffset = 0;
             this._writeQueueBytes = 0;
             for (const item of cbs) {
-              if (typeof item.cb === 'function') item.cb(err);
+              if (item && typeof item.cb === 'function') item.cb(err);
             }
             this.destroy(err);
             return;
@@ -829,13 +879,24 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           this._writeQueueBytes = Math.max(0, (this._writeQueueBytes || 0) - n);
           if (this._timeoutMs > 0 || this._timeoutTimer !== null) this._resetTimeout();
           if (this._writeOffset >= head.buf.byteLength) {
-            q.shift();
+            q[this._writeQueueHead++] = null;
             this._writeOffset = 0;
             flushedAny = true;
+            if (this._writeQueueHead >= q.length) {
+              q.length = 0;
+              this._writeQueueHead = 0;
+            } else if (this._writeQueueHead >= 256 && this._writeQueueHead * 2 >= q.length) {
+              q.splice(0, this._writeQueueHead);
+              this._writeQueueHead = 0;
+            }
             if (typeof head.cb === 'function') head.cb(null);
           } else {
             break;
           }
+        }
+        if (this._writeQueueHead >= q.length && q.length > 0) {
+          q.length = 0;
+          this._writeQueueHead = 0;
         }
         if (flushedAny && q.length === 0) {
           const shouldDrain = this._needDrain;
@@ -866,7 +927,9 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       this.connecting = false;
       this.pending = true;
       if (Array.isArray(this._writeQueue) && this._writeQueue.length > 0) {
-        const pendingWrites = this._writeQueue.splice(0);
+        const pendingWrites = this._writeQueue.slice(this._writeQueueHead || 0);
+        this._writeQueue.length = 0;
+        this._writeQueueHead = 0;
         this._writeOffset = 0;
         this._writeQueueBytes = 0;
         const writeErr = this._error || (wasConnecting
@@ -1364,7 +1427,9 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
 
     _flushCorkedQueue() {
       if (this._writeQueue.length === 0) return;
-      const queued = this._writeQueue.splice(0);
+      const queued = this._writeQueue.slice(this._writeQueueHead || 0);
+      this._writeQueue.length = 0;
+      this._writeQueueHead = 0;
       this._writeQueueBytes = 0;
       const chunks = queued.map((item) => ({ chunk: item.buf, encoding: 'buffer' }));
       const done = (err) => {
@@ -1790,6 +1855,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
 
     pause() {
       this._paused = true;
+      this._explicitResumed = false;
       if (this._handle) this._handle.reading = false;
       super.pause();
       syncTimerRef();
@@ -1797,6 +1863,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
     }
 
     on(ev, fn) {
+      if (ev === 'readable') this._explicitResumed = false;
       if (ev === 'data' && this._pauseOnConnectLocked) {
         this._inDataListenerAttach = true;
         try { return super.on(ev, fn); }
@@ -1813,11 +1880,17 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       if (this._inDataListenerAttach && this._pauseOnConnectLocked) return this;
       this._pauseOnConnectLocked = false;
       this._paused = false;
+      this._explicitResumed = true;
       if (this._handle) this._handle.reading = true;
       super.resume();
       syncTimerRef();
-      if (this._readChunks.length > 0 && this.listenerCount('data') > 0) {
-        queueMicrotask(() => this._drainReadChunksToData());
+      if (this._readChunks.length > 0) {
+        if (this.listenerCount('data') > 0) {
+          queueMicrotask(() => this._drainReadChunksToData());
+        } else if (this.listenerCount('readable') === 0) {
+          this._readChunks.length = 0;
+          this._readByteLen = 0;
+        }
       }
       scheduleBurst();
       return this;

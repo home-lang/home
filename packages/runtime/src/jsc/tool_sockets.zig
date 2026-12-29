@@ -611,6 +611,41 @@ fn sockRead(
     return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(err)));
 }
 
+fn sockDiscard(
+    ctx: ?*JSContextRef,
+    _: ?*JSObject,
+    _: ?*JSObject,
+    count: usize,
+    args: [*c]const ?*JSValue,
+    _: api.ExceptionRef,
+) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    const fd = argInt(cx, count, args, 0, -1);
+    if (fd < 0) return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(@intFromEnum(c.E.BADF))));
+    var total: usize = 0;
+    var iter: usize = 0;
+    while (iter < 64) : (iter += 1) {
+        const n = c.recv(fd, &sock_read_scratch, sock_read_scratch.len, 0);
+        if (n > 0) {
+            total += @intCast(n);
+            if (@as(usize, @intCast(n)) < sock_read_scratch.len) break;
+            continue;
+        }
+        if (n == 0) {
+            if (total > 0) return api.JSValueMakeNumber(cx, @floatFromInt(total));
+            return api.JSValueMakeNumber(cx, 0);
+        }
+        const err = getErrno();
+        if (isWouldBlock(err)) {
+            if (total > 0) return api.JSValueMakeNumber(cx, @floatFromInt(total));
+            return api.JSValueMakeNull(cx);
+        }
+        if (total > 0) return api.JSValueMakeNumber(cx, @floatFromInt(total));
+        return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(err)));
+    }
+    return api.JSValueMakeNumber(cx, @floatFromInt(total));
+}
+
 fn sockWrite(
     ctx: ?*JSContextRef,
     _: ?*JSObject,
@@ -1434,6 +1469,7 @@ pub fn install(ctx: *JSContextRef, global: *opaques.JSGlobalObject) void {
     setFn(ctx, host_obj, "ipcConnect", ipcConnect);
     setFn(ctx, host_obj, "checkConnect", checkConnect);
     setFn(ctx, host_obj, "read", sockRead);
+    setFn(ctx, host_obj, "discard", sockDiscard);
     setFn(ctx, host_obj, "write", sockWrite);
     setFn(ctx, host_obj, "writeString", sockWriteString);
     setFn(ctx, host_obj, "shutdownWrite", sockShutdownWrite);

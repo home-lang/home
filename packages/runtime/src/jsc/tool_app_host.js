@@ -5158,7 +5158,10 @@
       const sched = typeof globalThis.setImmediate === 'function' ? globalThis.setImmediate : (fn) => setTimeout(fn, 0);
       sched(() => {
         gcRequestNative();
-        sched(() => resolve());
+        sched(() => {
+          resolve();
+          gcRequestNative();
+        });
       });
     });
     bunApi.gc = function gc(forceOrOpts) {

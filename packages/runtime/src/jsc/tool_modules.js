@@ -154,19 +154,25 @@
   };
   Module.Module = Module;
   Module._cache = Object.create(null);
+  const NM_CHARS_REV = [115, 101, 108, 117, 100, 111, 109, 95, 101, 100, 111, 110];
   Module._nodeModulePaths = function(from) {
     if (typeof from !== 'string') {
       const err = new TypeError(`The "from" argument must be of type string. Received ${from === null ? 'null' : typeof from}`);
       err.code = 'ERR_INVALID_ARG_TYPE';
       throw err;
     }
-    const resolved = pathApi.resolve(from);
+    let resolved;
+    if (!isWindows && from.length > 0 && from.charCodeAt(0) === 47 && from.indexOf('/.') === -1 && from.indexOf('//') === -1) {
+      resolved = (from.length > 1 && from.charCodeAt(from.length - 1) === 47) ? from.slice(0, -1) : from;
+    } else {
+      resolved = pathApi.resolve(from);
+    }
     if (!isWindows) {
       if (resolved === '/') return ['/node_modules'];
       const paths = [];
       let p = 0;
       let last = resolved.length;
-      const nmChars = [115, 101, 108, 117, 100, 111, 109, 95, 101, 100, 111, 110];
+      const nmChars = NM_CHARS_REV;
       for (let i = resolved.length - 1; i >= 0; --i) {
         const code = resolved.charCodeAt(i);
         if (code === 47) {

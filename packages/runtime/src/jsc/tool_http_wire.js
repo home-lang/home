@@ -164,12 +164,45 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     return hasInvalidHeaderChar(val);
   }
 
+  function trimHttpOws(line, start) {
+    let s = start;
+    let e = line.length;
+    while (s < e) {
+      const c = line.charCodeAt(s);
+      if (c === 32 || c === 9) s++;
+      else break;
+    }
+    while (e > s) {
+      const c = line.charCodeAt(e - 1);
+      if (c === 32 || c === 9) e--;
+      else break;
+    }
+    return line.slice(s, e);
+  }
+
   function parseHeaderLines(lines, startIdx, maxHeadersCount, joinDuplicateHeaders, insecureHTTPParser) {
     const headers = {};
     const headersDistinct = Object.create(null);
     const rawHeaders = [];
     const limit = (typeof maxHeadersCount === 'number' && maxHeadersCount > 0) ? maxHeadersCount : 0;
     let count = 0;
+    if (!insecureHTTPParser) {
+      for (let i = startIdx || 0; i < lines.length; i++) {
+        const line = lines[i];
+        if (!line) continue;
+        if (line.indexOf('\r') !== -1 || line.indexOf('\n') !== -1) {
+          return { error: makeErr('HPE_LF_EXPECTED', 'Parse Error: Expected LF after CR') };
+        }
+        const idx = line.indexOf(':');
+        if (idx <= 0) return null;
+        const name = line.slice(0, idx);
+        if (hasWhitespace(name)) return null;
+        if (limit > 0 && count >= limit) continue;
+        count++;
+        addParsedHeader(headers, headersDistinct, rawHeaders, name, trimHttpOws(line, idx + 1), joinDuplicateHeaders);
+      }
+      return { headers, headersDistinct, rawHeaders };
+    }
     const rawEntries = [];
     for (let i = startIdx || 0; i < lines.length; i++) {
       const line = lines[i];
@@ -177,8 +210,8 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (line.indexOf('\r') !== -1 || line.indexOf('\n') !== -1) {
         return { error: makeErr('HPE_LF_EXPECTED', 'Parse Error: Expected LF after CR') };
       }
-      if (insecureHTTPParser && (line[0] === ' ' || line[0] === '\t') && rawEntries.length > 0) {
-        const cont = line.replace(/^[ \t]+|[ \t]+$/g, '');
+      if ((line[0] === ' ' || line[0] === '\t') && rawEntries.length > 0) {
+        const cont = trimHttpOws(line, 0);
         if (cont.length > 0) {
           const prev = rawEntries[rawEntries.length - 1];
           prev.value = prev.value ? `${prev.value} ${cont}` : cont;
@@ -191,8 +224,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (hasWhitespace(name)) return null;
       if (limit > 0 && count >= limit) continue;
       count++;
-      const value = line.slice(idx + 1).replace(/^[ \t]+|[ \t]+$/g, '');
-      rawEntries.push({ name, value });
+      rawEntries.push({ name, value: trimHttpOws(line, idx + 1) });
     }
     for (let i = 0; i < rawEntries.length; i++) {
       addParsedHeader(headers, headersDistinct, rawHeaders, rawEntries[i].name, rawEntries[i].value, joinDuplicateHeaders);
@@ -609,7 +641,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       this._isHttpWireStream = true;
       this.socket = null;
       this.connection = null;
-      this._hdrMap = new Map(); // lower -> { name, value }
+      this._hdrMap = null; // lazy Map: lower -> { name, value }
       this._removedHeaders = null;
       this._trailers = null;
       this.headersSent = false;
@@ -786,6 +818,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       validateHeaderValue(name, value);
       const lower = name.toLowerCase();
       if (this._removedHeaders) this._removedHeaders.delete(lower);
+      if (!this._hdrMap) this._hdrMap = new Map();
       this._hdrMap.set(lower, { name, value });
       return this;
     }
@@ -812,7 +845,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
 
     appendHeader(name, value) {
       const lower = String(name).toLowerCase();
-      const existing = this._hdrMap.get(lower);
+      const existing = this._hdrMap ? this._hdrMap.get(lower) : undefined;
       if (!existing) return this.setHeader(name, value);
       const next = Array.isArray(existing.value) ? existing.value.concat(value) : [existing.value].concat(value);
       return this.setHeader(name, next);
@@ -822,29 +855,29 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (typeof name !== 'string') {
         throw makeErr('ERR_INVALID_ARG_TYPE', `The "name" argument must be of type string.${fmtHttpReceived(name)}`, TypeError);
       }
-      const entry = this._hdrMap.get(name.toLowerCase());
+      const entry = this._hdrMap ? this._hdrMap.get(name.toLowerCase()) : undefined;
       return entry ? entry.value : undefined;
     }
 
     getHeaders() {
       const out = Object.create(null);
-      for (const [k, v] of this._hdrMap) out[k] = v.value;
+      if (this._hdrMap) for (const [k, v] of this._hdrMap) out[k] = v.value;
       return out;
     }
 
     getHeaderNames() {
-      return Array.from(this._hdrMap.keys());
+      return this._hdrMap ? Array.from(this._hdrMap.keys()) : [];
     }
 
     getRawHeaderNames() {
-      return Array.from(this._hdrMap.values()).map(v => v.name);
+      return this._hdrMap ? Array.from(this._hdrMap.values()).map(v => v.name) : [];
     }
 
     hasHeader(name) {
       if (typeof name !== 'string') {
         throw makeErr('ERR_INVALID_ARG_TYPE', `The "name" argument must be of type string.${fmtHttpReceived(name)}`, TypeError);
       }
-      return this._hdrMap.has(name.toLowerCase());
+      return this._hdrMap ? this._hdrMap.has(name.toLowerCase()) : false;
     }
 
     removeHeader(name) {
@@ -854,7 +887,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       }
       validateHeaderName(name);
       const lower = name.toLowerCase();
-      this._hdrMap.delete(lower);
+      if (this._hdrMap) this._hdrMap.delete(lower);
       if (!this._removedHeaders) this._removedHeaders = new Set();
       this._removedHeaders.add(lower);
     }
@@ -966,9 +999,10 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         OutgoingMessage._warnedHeaders = true;
         globalThis.process.emitWarning('OutgoingMessage.prototype._headers is deprecated', 'DeprecationWarning', 'DEP0066');
       }
-      this._hdrMap.clear();
+      if (this._hdrMap) this._hdrMap.clear();
       if (val && typeof val === 'object') {
         for (const [k, v] of Object.entries(val)) {
+          if (!this._hdrMap) this._hdrMap = new Map();
           this._hdrMap.set(k.toLowerCase(), { name: k, value: Array.isArray(v) ? v.map(String) : String(v) });
         }
       }
@@ -980,7 +1014,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         globalThis.process.emitWarning('OutgoingMessage.prototype._headerNames is deprecated', 'DeprecationWarning', 'DEP0066');
       }
       const out = Object.create(null);
-      for (const [k, v] of this._hdrMap) out[k] = v.name;
+      if (this._hdrMap) for (const [k, v] of this._hdrMap) out[k] = v.name;
       return out;
     }
 
@@ -991,7 +1025,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       }
       if (val && typeof val === 'object') {
         for (const [k, v] of Object.entries(val)) {
-          const entry = this._hdrMap.get(k.toLowerCase());
+          const entry = this._hdrMap ? this._hdrMap.get(k.toLowerCase()) : undefined;
           if (entry) entry.name = String(v);
         }
       }
@@ -1212,7 +1246,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       const sm = this._lockedStatusCode !== undefined ? this._lockedStatusMessage : this.statusMessage;
       const msg = sm !== undefined ? sm : (STATUS_CODES[sc] || 'unknown');
       if (sc === 200 && msg === 'OK' && typeof knownLength === 'number' && !this._explicitWriteHead &&
-          this._hdrMap.size === 0 && (!this._removedHeaders || this._removedHeaders.size === 0) && this._method !== 'HEAD') {
+          (!this._hdrMap || this._hdrMap.size === 0) && (!this._removedHeaders || this._removedHeaders.size === 0) && this._method !== 'HEAD') {
         this._headSentToSocket = true;
         this.headersSent = true;
         this.chunkedEncoding = false;
@@ -1236,6 +1270,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       }
       this._headSentToSocket = true;
       this.headersSent = true;
+      if (!this._hdrMap) this._hdrMap = new Map();
       const removed = this._removedHeaders;
       if (this.sendDate && !this.hasHeader('date') && (!removed || !removed.has('date'))) {
         this._hdrMap.set('date', { name: 'Date', value: getHttpDateHeader() });
@@ -1264,6 +1299,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           this._hdrMap.set('content-length', { name: 'Content-Length', value: String(knownLength) });
           this.chunkedEncoding = false;
         } else if ((this._httpVersionMinor >= 1 || clientAcceptsChunked) && (!removed || !removed.has('transfer-encoding'))) {
+          if (!this._hdrMap) this._hdrMap = new Map();
           this._hdrMap.set('transfer-encoding', { name: 'Transfer-Encoding', value: 'chunked' });
           this.chunkedEncoding = true;
         } else {
@@ -1499,7 +1535,11 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           throw makeErr('ERR_HTTP_CONTENT_LENGTH_MISMATCH', `Response body's content-length of ${total} byte(s) does not match the content-length of ${expected} byte(s) set in header`);
         }
       }
-      if (typeof cb === 'function') this.once('finish', cb);
+      let directEndCb = null;
+      if (typeof cb === 'function') {
+        if (!this._queued && this.listenerCount('finish') === 0) directEndCb = cb;
+        else this.once('finish', cb);
+      }
       if (this._queued) {
         this.writableEnded = true;
         if (chunkByteLen > 0 && hasBody) this._bytesWritten += chunkByteLen;
@@ -1615,12 +1655,13 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (typeof done === 'function') done();
       queueMicrotask(() => {
         if (!sockAlreadyClosed && !this._closeEmitted && !this.destroyed) {
-          this.emit('finish');
+          if (this.listenerCount('finish') > 0) this.emit('finish');
+          if (directEndCb) directEndCb.call(this);
         }
         if (!this._closeEmitted) {
           this._closeEmitted = true;
           this.closed = true;
-          this.emit('close');
+          if (this.listenerCount('close') > 0) this.emit('close');
         }
       });
       return this;
@@ -1919,6 +1960,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       this._allSockets.add(socket);
       this._idleSockets.add(socket);
       let rawBuf = EMPTY_BUF;
+      let rawOff = 0;
       let activeDecoder = null;
       let activeReq = null;
       let activeRes = null;
@@ -2074,7 +2116,8 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             if (!activeDecoder.isDone()) break;
             activeDecoder = null;
             if (responsePending) {
-            if (!activeDecoder && rawBuf.byteLength > 0) {
+            if (!activeDecoder && rawBuf.byteLength > rawOff) {
+              if (rawOff > 0) { rawBuf = rawBuf.subarray(rawOff); rawOff = 0; }
               while (rawBuf.byteLength >= 2 && rawBuf[0] === 0x0d && rawBuf[1] === 0x0a) {
                 rawBuf = rawBuf.byteLength === 2 ? EMPTY_BUF : rawBuf.subarray(2);
               }
@@ -2091,9 +2134,12 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
                   return;
                 }
               }
+              const canPipelineNow = !activeDecoder && keepAliveAfter && this.maxRequestsPerSocket <= 0 &&
+                responseQueue.length < 64 && rawBuf.byteLength > 0 && rawBuf.indexOf(CRLF2_BUF) !== -1;
+              if (canPipelineNow) continue;
               const nlIdx = rawBuf.indexOf(0x0a);
               if (nlIdx !== -1) {
-                const peekLine = rawBuf.subarray(0, nlIdx).toString('latin1').replace(/\r$/, '');
+                const peekLine = rawBuf.toString('latin1', 0, nlIdx).replace(/\r$/, '');
                 const peekParts = peekLine.split(' ');
                 if (peekParts.length !== 3 || !peekParts[2].startsWith('HTTP/')) {
                   handleClientError(makeErr('HPE_INVALID_METHOD', 'Parse Error: Invalid HTTP request line'));
@@ -2101,9 +2147,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
                 }
               }
             }
-            const canPipeline = !activeDecoder && keepAliveAfter && this.maxRequestsPerSocket <= 0 &&
-              responseQueue.length < 64 && rawBuf.byteLength > 0 && rawBuf.indexOf(CRLF2_BUF) !== -1;
-            if (!canPipeline) break;
+            break;
           } // Wait until current response completes before next pipelined req
             continue;
           }
@@ -2141,26 +2185,40 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             if (!canPipeline) break;
           }
           // RFC 7230 §3.5: ignore empty leading CRLF lines before request-line
-          while (rawBuf.byteLength >= 2 && rawBuf[0] === 0x0d && rawBuf[1] === 0x0a) {
-            rawBuf = rawBuf.byteLength === 2 ? EMPTY_BUF : rawBuf.subarray(2);
+          if (rawOff > 0 && rawOff >= rawBuf.byteLength) {
+            rawBuf = EMPTY_BUF;
+            rawOff = 0;
           }
-          if (rawBuf.byteLength === 0) break;
-          if (rawBuf.byteLength >= 24 && rawBuf[0] === 0x50 && rawBuf[1] === 0x52 && rawBuf[2] === 0x49 && rawBuf[3] === 0x20 && rawBuf.subarray(0, 24).toString('latin1') === 'PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n') {
+          while (rawBuf.byteLength - rawOff >= 2 && rawBuf[rawOff] === 0x0d && rawBuf[rawOff + 1] === 0x0a) {
+            rawOff += 2;
+          }
+          if (rawOff >= rawBuf.byteLength) {
+            rawBuf = EMPTY_BUF;
+            rawOff = 0;
+            break;
+          }
+          if (rawBuf.byteLength - rawOff >= 24 && rawBuf[rawOff] === 0x50 && rawBuf[rawOff + 1] === 0x52 && rawBuf[rawOff + 2] === 0x49 && rawBuf[rawOff + 3] === 0x20 && rawBuf.toString('latin1', rawOff, rawOff + 24) === 'PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n') {
             const h2Err = makeErr('HPE_PAUSED_H2_UPGRADE', 'Parse Error: Pause on PRI/Upgrade');
             h2Err.bytesParsed = 24;
-            h2Err.rawPacket = rawBuf;
+            h2Err.rawPacket = rawOff > 0 ? rawBuf.subarray(rawOff) : rawBuf;
             rawBuf = EMPTY_BUF;
+            rawOff = 0;
             handleClientError(h2Err);
             return;
           }
-          const headEnd = rawBuf.indexOf(CRLF2_BUF);
-          const headerLen = headEnd === -1 ? rawBuf.byteLength : headEnd;
+          const headEnd = rawBuf.indexOf(CRLF2_BUF, rawOff);
+          const headerLen = headEnd === -1 ? (rawBuf.byteLength - rawOff) : (headEnd - rawOff);
           if (headerLen > this.maxHeaderSize) {
             rawBuf = EMPTY_BUF;
+            rawOff = 0;
             handleClientError(makeErr('HPE_HEADER_OVERFLOW', 'Parse Error: Header overflow'));
             return;
           }
           if (headEnd === -1) {
+            if (rawOff > 0) {
+              rawBuf = rawBuf.subarray(rawOff);
+              rawOff = 0;
+            }
             if (rawBuf.byteLength > 0) {
               const firstByte = rawBuf[0];
               if (firstByte < 0x41 || firstByte > 0x5a) {
@@ -2193,20 +2251,31 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             break;
           }
 
-          const headText = rawBuf.subarray(0, headEnd).toString('latin1');
-          rawBuf = headEnd + 4 >= rawBuf.byteLength ? EMPTY_BUF : rawBuf.subarray(headEnd + 4);
+          const headText = rawBuf.toString('latin1', rawOff, headEnd);
+          rawOff = headEnd + 4;
+          if (rawOff >= rawBuf.byteLength) {
+            rawBuf = EMPTY_BUF;
+            rawOff = 0;
+          }
           const lines = headText.split('\r\n');
           const reqLine = lines[0];
           if (reqLine.indexOf('\r') !== -1 || reqLine.indexOf('\n') !== -1) {
             handleClientError(makeErr('HPE_LF_EXPECTED', 'Parse Error: Expected LF after CR'));
             return;
           }
-          const parts = reqLine.split(' ');
-          if (parts.length !== 3 || !parts[2].startsWith('HTTP/')) {
+          const sp1 = reqLine.indexOf(' ');
+          const sp2 = sp1 !== -1 ? reqLine.indexOf(' ', sp1 + 1) : -1;
+          if (sp1 <= 0 || sp2 === -1 || reqLine.indexOf(' ', sp2 + 1) !== -1) {
             handleClientError(makeErr('HPE_INVALID_METHOD', 'Parse Error: Invalid HTTP request line'));
             return;
           }
-          const [method, url, proto] = parts;
+          const method = reqLine.slice(0, sp1);
+          const url = reqLine.slice(sp1 + 1, sp2);
+          const proto = reqLine.slice(sp2 + 1);
+          if (!proto.startsWith('HTTP/')) {
+            handleClientError(makeErr('HPE_INVALID_METHOD', 'Parse Error: Invalid HTTP request line'));
+            return;
+          }
           let major = 1;
           let minor = 1;
           if (proto !== 'HTTP/1.1') {
@@ -2299,8 +2368,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           if (method === 'CONNECT' && this.listenerCount('connect') > 0) {
             req.upgrade = true;
             detached = true;
-            const head = rawBuf;
+            const head = rawOff > 0 ? rawBuf.subarray(rawOff) : rawBuf;
             rawBuf = Buffer.alloc(0);
+            rawOff = 0;
             socket.removeListener('data', onData);
             this.emit('connect', req, socket, head);
             return;
@@ -2309,8 +2379,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           if (req.headers.upgrade && hasUpgradeConn && this.listenerCount('upgrade') > 0) {
             req.upgrade = true;
             detached = true;
-            const head = rawBuf;
+            const head = rawOff > 0 ? rawBuf.subarray(rawOff) : rawBuf;
             rawBuf = Buffer.alloc(0);
+            rawOff = 0;
             socket.removeListener('data', onData);
             this.emit('upgrade', req, socket, head);
             return;
@@ -2435,6 +2506,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
               deferEmptyEnd = true;
             }
           } else {
+            if (rawOff > 0) { rawBuf = rawOff >= rawBuf.byteLength ? EMPTY_BUF : rawBuf.subarray(rawOff); rawOff = 0; }
             const dec = createBodyDecoder(mode, cl, req, null);
             activeDecoder = dec;
             if (rawBuf.byteLength > 0) {
@@ -2516,6 +2588,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           }
         }
         } finally {
+          if (rawOff > 0) { rawBuf = rawOff >= rawBuf.byteLength ? EMPTY_BUF : rawBuf.subarray(rawOff); rawOff = 0; }
           inProcessBuffer = false;
           if (!detached && !socket.destroyed && !responsePending && !activeDecoder && !waitingDrain && rawBuf.byteLength === 0 && keepAliveAfter && this.listening) {
             this._idleSockets.add(socket);
@@ -2678,6 +2751,13 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       }
     }
     return false;
+  }
+
+  function attachAgentRemoveListener(agent, sock, connOpts) {
+    if (!sock._homeAgentRemoveListener) {
+      sock._homeAgentRemoveListener = () => agent.removeSocket(sock, connOpts);
+      sock.once('agentRemove', sock._homeAgentRemoveListener);
+    }
   }
 
   function attachIdleSocketListeners(agent, sock, connOpts, includeTimeoutAndData) {
@@ -3131,9 +3211,11 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         const hdrHost = isV6Host ? `[${bareHost}]` : bareHost;
         const omitPort = this._agent ? (this._port === this._defaultPort) : (this._port === 80 && !opts.createConnection);
         const hostHeader = (this._port && !omitPort) ? `${hdrHost}:${this._port}` : hdrHost;
+        if (!this._hdrMap) this._hdrMap = new Map();
         this._hdrMap.set('host', { name: 'Host', value: hostHeader });
       }
       if (!headersIsArray && opts.auth && !this.hasHeader('authorization')) {
+        if (!this._hdrMap) this._hdrMap = new Map();
         this._hdrMap.set('authorization', { name: 'Authorization', value: 'Basic ' + Buffer.from(opts.auth).toString('base64') });
       }
       this._defaultConnectionHeader = null;
@@ -3191,9 +3273,11 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         this._proxyRequestTarget = `http://${authority}${this._path}`;
         if (!this.hasHeader('proxy-connection')) {
           const useKa = Boolean(this._agent && (this._agent.keepAlive || this._agent.maxSockets < Infinity));
+          if (!this._hdrMap) this._hdrMap = new Map();
           this._hdrMap.set('proxy-connection', { name: 'Proxy-Connection', value: useKa ? 'keep-alive' : 'close' });
         }
         if (activeProxy.auth && !this.hasHeader('proxy-authorization')) {
+          if (!this._hdrMap) this._hdrMap = new Map();
           this._hdrMap.set('proxy-authorization', { name: 'Proxy-Authorization', value: activeProxy.auth });
         }
       }
@@ -3322,12 +3406,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         if (this._agent && this._agentKey) {
           if (!this._agent.sockets[this._agentKey]) this._agent.sockets[this._agentKey] = [];
           if (!this._agent.sockets[this._agentKey].includes(s)) this._agent.sockets[this._agentKey].push(s);
-          if (!s._homeAgentRemoveListener) {
-            const agentRef = this._agent;
-            const optsRef = this._connOpts;
-            s._homeAgentRemoveListener = () => agentRef.removeSocket(s, optsRef);
-            s.once('agentRemove', s._homeAgentRemoveListener);
-          }
+          attachAgentRemoveListener(this._agent, s, this._connOpts);
           if (this._fromDrainQueue) {
             this._fromDrainQueue = false;
             this._agent.emit('free', s, this._connOpts);
@@ -3926,23 +4005,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
               if (this._onSockBaseTimeout && this._sockBaseTimeoutAttached) { sock.removeListener('timeout', this._onSockBaseTimeout); this._sockBaseTimeoutAttached = false; }
               if (this._onSockTimeout && this._sockTimeoutAttached) { sock.removeListener('timeout', this._onSockTimeout); this._sockTimeoutAttached = false; }
               if (this._onResTimeout && this._resTimeoutAttached) { sock.removeListener('timeout', this._onResTimeout); this._resTimeoutAttached = false; }
-              const agent = this._agent;
-              const connOpts = this._connOpts;
-              if (!sock._homeIdleErrListener) {
-                sock._homeIdleErrListener = () => {
-                  agent.removeSocket(sock, connOpts);
-                  if (!sock.destroyed) sock.destroy();
-                };
-                sock.on('error', sock._homeIdleErrListener);
-              }
-              if (!sock._homeIdleCloseListener) {
-                sock._homeIdleCloseListener = () => agent.removeSocket(sock, connOpts);
-                sock.once('close', sock._homeIdleCloseListener);
-              }
-              if (sock.listenerCount('end') === 0 && !sock._homeIdleEndListener) {
-                sock._homeIdleEndListener = () => { if (!sock.destroyed) sock.destroy(); };
-                sock.once('end', sock._homeIdleEndListener);
-              }
+              attachIdleSocketListeners(this._agent, sock, this._connOpts, false);
               this._sockFreeEmitted = true;
               sock.emit('free');
             }
@@ -4073,10 +4136,12 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (this._setDefaultHeaders && !this.hasHeader('content-length') && !this.hasHeader('transfer-encoding')) {
         if (typeof knownLength === 'number') {
           if (knownLength > 0 || (this.method !== 'GET' && this.method !== 'HEAD' && this.method !== 'DELETE' && this.method !== 'OPTIONS' && this.method !== 'TRACE')) {
+            if (!this._hdrMap) this._hdrMap = new Map();
             this._hdrMap.set('content-length', { name: 'Content-Length', value: String(knownLength) });
           }
           this.chunkedEncoding = false;
         } else if (this.method !== 'GET' && this.method !== 'HEAD' && this.method !== 'OPTIONS' && this.method !== 'TRACE' && this.method !== 'CONNECT') {
+          if (!this._hdrMap) this._hdrMap = new Map();
           this._hdrMap.set('transfer-encoding', { name: 'Transfer-Encoding', value: 'chunked' });
           this.chunkedEncoding = true;
         }
@@ -4091,7 +4156,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           head += `${k}: ${v}\r\n`;
           emittedLower.add(k.toLowerCase());
         }
-        for (const [lower, { name, value }] of this._hdrMap.entries()) {
+        if (this._hdrMap) for (const [lower, { name, value }] of this._hdrMap.entries()) {
           if (emittedLower.has(lower)) continue;
           if (Array.isArray(value)) {
             for (const v of value) head += `${name}: ${v}\r\n`;
@@ -4101,7 +4166,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         }
       } else {
         const uniqueSet = this._uniqueHeaders;
-        for (const [lower, { name, value }] of this._hdrMap.entries()) {
+        if (this._hdrMap) for (const [lower, { name, value }] of this._hdrMap.entries()) {
           if (Array.isArray(value)) {
             if (uniqueSet && uniqueSet.has(lower)) {
               head += `${name}: ${value.join(lower === 'cookie' ? '; ' : ', ')}\r\n`;

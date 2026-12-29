@@ -504,10 +504,41 @@ fn bufCompare(
     return api.JSValueMakeNumber(c, res);
 }
 
+fn v8SerializePrim(
+    ctx: ?*types.JSContextRef,
+    _: ?*types.JSObject,
+    _: ?*types.JSObject,
+    count: usize,
+    args: [*c]const ?*types.JSValue,
+    exception: api.ExceptionRef,
+) callconv(.c) ?*types.JSValue {
+    const c = ctx orelse return null;
+    if (count < 2) return api.JSValueMakeNull(c);
+    const kind_f = api.JSValueToNumber(c, args[1], exception);
+    if (!std.math.isFinite(kind_f)) return api.JSValueMakeNull(c);
+    const kind: i32 = @intFromFloat(kind_f);
+    const bytes: []const u8 = switch (kind) {
+        0 => &[_]u8{ 255, 15, 95 },       // undefined
+        1 => &[_]u8{ 255, 15, 48 },       // null
+        2 => &[_]u8{ 255, 15, 84 },       // true
+        3 => &[_]u8{ 255, 15, 70 },       // false
+        4 => &[_]u8{ 255, 15, 34, 0 },    // ""
+        else => return api.JSValueMakeNull(c),
+    };
+    const arr = api.JSObjectMakeTypedArray(c, .kJSTypedArrayTypeUint8Array, bytes.len, exception) orelse return null;
+    const ptr = api.JSObjectGetTypedArrayBytesPtr(c, arr, exception) orelse return null;
+    @memcpy(@as([*]u8, @ptrCast(ptr))[0..bytes.len], bytes);
+    if (args[0] != null) {
+        api.JSObjectSetPrototype(c, arr, args[0]);
+    }
+    return @ptrCast(arr);
+}
+
 pub fn install(ctx: *types.JSContextRef, global: *types.JSGlobalObject) void {
     callback.registerCallback(ctx, global, "__home_tool_buf_from_str", bufFromStr);
     callback.registerCallback(ctx, global, "__home_tool_buf_to_str", bufToStr);
     callback.registerCallback(ctx, global, "__home_tool_buf_utf8_len", bufUtf8Len);
     callback.registerCallback(ctx, global, "__home_tool_buf_index_of", bufIndexOf);
     callback.registerCallback(ctx, global, "__home_tool_buf_compare", bufCompare);
+    callback.registerCallback(ctx, global, "__home_tool_v8_serialize_prim", v8SerializePrim);
 }
