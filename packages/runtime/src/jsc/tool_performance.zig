@@ -15,6 +15,10 @@ const ZJSGCCompactionStatus = enum(c_uint) {
 
 extern "c" fn ZJSContextCompactGarbage(ctx: ?*types.JSContextRef, moved_cells: ?*usize, moved_bytes: ?*usize) ZJSGCCompactionStatus;
 extern "c" fn ZJSContextGetCollectionEpoch(ctx: ?*types.JSContextRef) u64;
+extern "c" fn JSContextGetGroup(ctx: ?*types.JSContextRef) ?*anyopaque;
+extern "c" fn JSC__VM__heapSize(vm_ref: ?*anyopaque) usize;
+extern "c" fn JSC__VM__blockBytesAllocated(vm_ref: ?*anyopaque) usize;
+extern "c" fn JSC__VM__externalMemorySize(vm_ref: ?*anyopaque) usize;
 
 fn setProp(ctx: *types.JSContextRef, obj: *types.JSObject, name: [:0]const u8, val: ?*types.JSValue) void {
     const key = api.JSStringCreateWithUTF8CString(name.ptr) orelse return;
@@ -131,6 +135,16 @@ fn processMemoryUsageNative(ctx: ?*types.JSContextRef, _: ?*types.JSObject, _: ?
     setProp(c, obj, "peakRss", api.JSValueMakeNumber(c, @floatFromInt(s.peak_rss_bytes)));
     setProp(c, obj, "virtualSize", api.JSValueMakeNumber(c, @floatFromInt(s.virtual_bytes)));
     setProp(c, obj, "pageFaults", api.JSValueMakeNumber(c, @floatFromInt(s.page_faults)));
+    if (comptime build_options.use_zig_js) {
+        if (JSContextGetGroup(c)) |vm_ref| {
+            const heap_used = JSC__VM__heapSize(vm_ref);
+            const heap_total = JSC__VM__blockBytesAllocated(vm_ref);
+            const external = JSC__VM__externalMemorySize(vm_ref);
+            if (heap_used > 0) setProp(c, obj, "heapUsed", api.JSValueMakeNumber(c, @floatFromInt(heap_used)));
+            if (heap_total > 0) setProp(c, obj, "heapTotal", api.JSValueMakeNumber(c, @floatFromInt(@max(heap_total, heap_used))));
+            setProp(c, obj, "external", api.JSValueMakeNumber(c, @floatFromInt(external)));
+        }
+    }
     return @ptrCast(obj);
 }
 
@@ -168,11 +182,10 @@ fn processResourceUsageNative(ctx: ?*types.JSContextRef, _: ?*types.JSObject, _:
 
 fn gcRunNative(ctx: ?*types.JSContextRef, _: ?*types.JSObject, _: ?*types.JSObject, _: usize, _: [*c]const ?*types.JSValue, _: api.ExceptionRef) callconv(.c) ?*types.JSValue {
     const c = ctx orelse return null;
-    var moved_cells: usize = 0;
-    var moved_bytes: usize = 0;
+    const moved_cells: usize = 0;
+    const moved_bytes: usize = 0;
     var epoch: u64 = 0;
     if (comptime build_options.use_zig_js) {
-        _ = ZJSContextCompactGarbage(c, &moved_cells, &moved_bytes);
         api.JSGarbageCollect(c);
         epoch = ZJSContextGetCollectionEpoch(c);
     } else {

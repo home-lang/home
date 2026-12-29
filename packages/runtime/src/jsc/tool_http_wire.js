@@ -2349,6 +2349,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           }
 
           res._onFinished = () => {
+            res._onFinished = null;
             if (requestTimer) { clearTimeout(requestTimer); requestTimer = null; }
             const perf = globalThis.performance;
             if (perf && typeof perf._recordEntry === 'function' && (typeof perf._hasObserversFor !== 'function' || perf._hasObserversFor('http'))) {

@@ -101,6 +101,73 @@ fn evalBuiltin(allocator: std.mem.Allocator, ctx: *opaques.JSContextRef, source:
     return true;
 }
 
+
+fn isSameValueNative(c: *opaques.JSContextRef, a: ?*opaques.JSValue, b: ?*opaques.JSValue) bool {
+    if (a == b) return true;
+    if (api.JSValueIsStrictEqual(c, a, b)) {
+        if (api.JSValueIsNumber(c, a)) {
+            const na = api.JSValueToNumber(c, a, null);
+            if (na == 0.0) {
+                const nb = api.JSValueToNumber(c, b, null);
+                return std.math.signbit(na) == std.math.signbit(nb);
+            }
+        }
+        return true;
+    }
+    if (api.JSValueIsNumber(c, a) and api.JSValueIsNumber(c, b)) {
+        const na = api.JSValueToNumber(c, a, null);
+        const nb = api.JSValueToNumber(c, b, null);
+        return std.math.isNan(na) and std.math.isNan(nb);
+    }
+    return false;
+}
+
+fn invokeAssertFailHelper(
+    c: *opaques.JSContextRef,
+    fn_obj: ?*opaques.JSObject,
+    this_obj: ?*opaques.JSObject,
+    count: usize,
+    args: [*c]const ?*opaques.JSValue,
+    exception: api.ExceptionRef,
+) ?*opaques.JSValue {
+    const f = fn_obj orelse return api.JSValueMakeUndefined(c);
+    const key = api.JSStringCreateWithUTF8CString("__fail") orelse return api.JSValueMakeUndefined(c);
+    defer api.JSStringRelease(key);
+    const fail_val = api.JSObjectGetProperty(c, f, key, exception) orelse return api.JSValueMakeUndefined(c);
+    const fail_fn = api.JSValueToObject(c, fail_val, exception) orelse return api.JSValueMakeUndefined(c);
+    return api.JSObjectCallAsFunction(c, fail_fn, this_obj, count, args, exception);
+}
+
+fn assertStrictEqualNative(
+    ctx: ?*opaques.JSContextRef,
+    fn_obj: ?*opaques.JSObject,
+    this_obj: ?*opaques.JSObject,
+    count: usize,
+    args: [*c]const ?*opaques.JSValue,
+    exception: api.ExceptionRef,
+) callconv(.c) ?*opaques.JSValue {
+    const c = ctx orelse return null;
+    if (count >= 2 and isSameValueNative(c, args[0], args[1])) {
+        return api.JSValueMakeUndefined(c);
+    }
+    return invokeAssertFailHelper(c, fn_obj, this_obj, count, args, exception);
+}
+
+fn assertNotStrictEqualNative(
+    ctx: ?*opaques.JSContextRef,
+    fn_obj: ?*opaques.JSObject,
+    this_obj: ?*opaques.JSObject,
+    count: usize,
+    args: [*c]const ?*opaques.JSValue,
+    exception: api.ExceptionRef,
+) callconv(.c) ?*opaques.JSValue {
+    const c = ctx orelse return null;
+    if (count >= 2 and !isSameValueNative(c, args[0], args[1])) {
+        return api.JSValueMakeUndefined(c);
+    }
+    return invokeAssertFailHelper(c, fn_obj, this_obj, count, args, exception);
+}
+
 fn installImpl(allocator: std.mem.Allocator, ctx: *opaques.JSContextRef, comptime is_app: bool, include_compat: bool) void {
     // Concatenate builtin bootstrap scripts at comptime so zig-js hashes, caches,
     // and evaluates ONE unified AST via ZJSContextSetScriptCacheDirectory instead
@@ -129,6 +196,8 @@ fn installImpl(allocator: std.mem.Allocator, ctx: *opaques.JSContextRef, comptim
 
     if (api.JSContextGetGlobalObject(ctx)) |g| {
         callback.registerCallback(ctx, @ptrCast(g), "__home_tool_eval_lazy", evalLazyBuiltin);
+        callback.registerCallback(ctx, @ptrCast(g), "__home_tool_assert_strict_equal", assertStrictEqualNative);
+        callback.registerCallback(ctx, @ptrCast(g), "__home_tool_assert_not_strict_equal", assertNotStrictEqualNative);
     }
     if (include_compat) {
         const compat_bundle = core_prefix ++

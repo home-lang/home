@@ -2026,9 +2026,14 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     const readMem = function memoryUsage() {
       const m = typeof nativeProcMemory === 'function' ? nativeProcMemory() : null;
       const rss = m && typeof m.rss === 'number' && m.rss > 0 ? Math.floor(m.rss) : 0;
-      const heapTotal = rss > 0 ? Math.max(262144, Math.floor(rss * 0.6)) : 0;
-      const heapUsed = rss > 0 ? Math.max(131072, Math.floor(rss * 0.4)) : 0;
-      const external = rss > 0 ? Math.max(1, Math.floor(rss * 0.1)) : 0;
+      const hasNativeHeap = !!(m && typeof m.heapUsed === 'number' && m.heapUsed > 0);
+      const heapUsed = hasNativeHeap ? Math.floor(m.heapUsed) : (rss > 0 ? Math.max(131072, Math.floor(rss * 0.4)) : 0);
+      const heapTotal = (m && typeof m.heapTotal === 'number' && m.heapTotal > 0)
+        ? Math.max(heapUsed, Math.floor(m.heapTotal))
+        : (rss > 0 ? Math.max(262144, Math.floor(rss * 0.6)) : 0);
+      const external = (hasNativeHeap && typeof m.external === 'number' && m.external >= 0)
+        ? Math.max(1, Math.floor(m.external))
+        : (rss > 0 ? Math.max(1, Math.floor(rss * 0.1)) : 0);
       const arrayBuffers = 0;
       return { rss, heapTotal, heapUsed, external, arrayBuffers };
     };

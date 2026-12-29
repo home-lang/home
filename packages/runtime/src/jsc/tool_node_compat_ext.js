@@ -4164,16 +4164,33 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         failWith(value, true, '==', message);
       }
     };
-    a.strictEqual = function strictEqual(actual, expected, message) {
-      if (actual === expected && (actual !== 0 || 1 / actual === 1 / expected) && expected !== undefined) return;
+    const failStrictEqual = function strictEqual(actual, expected, message) {
       if (arguments.length < 2) throw nodeErr('ERR_MISSING_ARGS', 'The "actual" and "expected" arguments must be specified.', TypeError);
       if (!Object.is(actual, expected)) failWith(actual, expected, 'strictEqual', message);
     };
-    a.notStrictEqual = function notStrictEqual(actual, expected, message) {
-      if (actual !== expected && actual === actual && expected !== undefined) return;
+    const failNotStrictEqual = function notStrictEqual(actual, expected, message) {
       if (arguments.length < 2) throw nodeErr('ERR_MISSING_ARGS', 'The "actual" and "expected" arguments must be specified.', TypeError);
       if (Object.is(actual, expected)) failWith(actual, expected, 'notStrictEqual', message);
     };
+    const nativeStrictEqual = globalThis.__home_tool_assert_strict_equal;
+    const nativeNotStrictEqual = globalThis.__home_tool_assert_not_strict_equal;
+    try { delete globalThis.__home_tool_assert_strict_equal; delete globalThis.__home_tool_assert_not_strict_equal; } catch {}
+    if (typeof nativeStrictEqual === 'function') {
+      Object.defineProperty(nativeStrictEqual, '__fail', { value: failStrictEqual, writable: false, enumerable: false, configurable: false });
+      try { Object.defineProperty(nativeStrictEqual, 'name', { value: 'strictEqual', configurable: true }); } catch {}
+      try { Object.defineProperty(nativeStrictEqual, 'length', { value: 3, configurable: true }); } catch {}
+      a.strictEqual = nativeStrictEqual;
+    } else {
+      a.strictEqual = failStrictEqual;
+    }
+    if (typeof nativeNotStrictEqual === 'function') {
+      Object.defineProperty(nativeNotStrictEqual, '__fail', { value: failNotStrictEqual, writable: false, enumerable: false, configurable: false });
+      try { Object.defineProperty(nativeNotStrictEqual, 'name', { value: 'notStrictEqual', configurable: true }); } catch {}
+      try { Object.defineProperty(nativeNotStrictEqual, 'length', { value: 3, configurable: true }); } catch {}
+      a.notStrictEqual = nativeNotStrictEqual;
+    } else {
+      a.notStrictEqual = failNotStrictEqual;
+    }
     const copyOwn = (src, dst) => {
       const descs = Object.getOwnPropertyDescriptors(src);
       for (const key of Reflect.ownKeys(descs)) {

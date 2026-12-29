@@ -5136,7 +5136,24 @@
     bunApi.sleep = function sleep(ms) { return new Promise(r => setTimeout(r, Math.max(0, Number(ms) || 0))); };
   }
   if (typeof gcRequestNative === 'function') {
-    bunApi.gc = function gc(_sync) { gcRequestNative(); };
+    const prevBunGc = typeof bunApi.gc === 'function' ? bunApi.gc : null;
+    bunApi.gc = function gc(forceOrOpts) {
+      if (forceOrOpts && typeof forceOrOpts === 'object' && forceOrOpts.execution === 'async') {
+        return new Promise((resolve) => {
+          const sched = typeof globalThis.setImmediate === 'function' ? globalThis.setImmediate : (fn) => setTimeout(fn, 0);
+          sched(() => {
+            if (prevBunGc) { try { prevBunGc(true); } catch {} }
+            gcRequestNative();
+            sched(() => resolve());
+          });
+        });
+      }
+      if (forceOrOpts !== false && prevBunGc) {
+        try { prevBunGc(true); } catch {}
+      }
+      gcRequestNative();
+    };
+    if (typeof globalThis.gc === 'function') globalThis.gc = bunApi.gc;
   }
   if (!bunApi.version) bunApi.version = '1.2.0-home';
   if (!bunApi.main) bunApi.main = (process.argv && process.argv[1]) || '';

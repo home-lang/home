@@ -978,7 +978,14 @@ fn runSourceImpl(
     if (g_eval_source) |eval_src| {
         const eval_json = try std.json.Stringify.valueAlloc(allocator, eval_src, .{});
         defer allocator.free(eval_json);
-        const eval_js = try std.fmt.allocPrint(allocator, "if (globalThis.process) globalThis.process._eval = {s};", .{eval_json});
+        const eval_js = try std.fmt.allocPrint(
+            allocator,
+            "if (globalThis.process) globalThis.process._eval = {s};" ++
+            "(() => {{ const libs = ['assert','async_hooks','buffer','child_process','cluster','crypto','dgram','diagnostics_channel','dns','domain','events','fs','http','http2','https','inspector','module','net','os','path','perf_hooks','punycode','querystring','readline','repl','stream','string_decoder','timers','tls','trace_events','tty','url','util','v8','vm','worker_threads','zlib'];" ++
+            "for (let i = 0; i < libs.length; i++) {{ const name = libs[i]; if (Object.prototype.hasOwnProperty.call(globalThis, name)) continue;" ++
+            "Object.defineProperty(globalThis, name, {{ configurable: true, enumerable: false, get() {{ const m = typeof globalThis.require === 'function' ? globalThis.require(name) : (globalThis.__home_tool_builtins && globalThis.__home_tool_builtins[name]); Object.defineProperty(globalThis, name, {{ value: m, writable: true, enumerable: true, configurable: true }}); return m; }}, set(v) {{ Object.defineProperty(globalThis, name, {{ value: v, writable: true, enumerable: true, configurable: true }}); }} }}); }} }})();",
+            .{eval_json},
+        );
         defer allocator.free(eval_js);
         const set_eval = try tool_runtime.evaluate.evaluateUtf8Detailed(allocator, ctx, eval_js, "home:tool-process-eval", 1);
         set_eval.deinit(allocator);
