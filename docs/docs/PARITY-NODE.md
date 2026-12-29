@@ -5,9 +5,9 @@ description: Live Node.js compatibility pass rates across the official Node.js t
 
 # Node.js Compatibility
 
-_Automatically updated on 2026-12-29 05:17 UTC against commit `484686659` (`zig-js@0.2.4`) from the official `nodejs/node` (`test/parallel`, `test/sequential`) and Bun `js/node` test suites._
+_Automatically updated on 2026-12-29 05:51 UTC against commit `484686659` (`zig-js@0.2.4`) from the official `nodejs/node` (`test/parallel`, `test/sequential`) and Bun `js/node` test suites._
 
-> **Overall Node.js Test Parity:** **96.2%** runnable pass rate (2,896 / 3,009 runnable tests) · **92.4%** overall 100%-denominator progress (2,896 / 3,133 total, 124 skipped) `█████████░`
+> **Overall Node.js Test Parity:** **96.3%** runnable pass rate (2,897 / 3,009 runnable tests) · **92.5%** overall 100%-denominator progress (2,897 / 3,133 total, 124 skipped) `█████████░`
 >
 > **Core API Export Surface (v26.13.1):** **100.0%** (1,243 / 1,243 core exports across 53 `node:*` modules) `██████████`
 
@@ -17,7 +17,7 @@ See the cross-ecosystem dashboard in [Compatibility & 100% Coverage Roadmap](/do
 
 | Suite | Source | Passed | Skipped | Failed | Total | Runnable Pass % | Overall Progress |
 |---|---|---:|---:|---:|---:|---:|---|
-| **Official Node.js (test/parallel)** | `packages/runtime/test/test/js/node/test/parallel/test-*` | 2,684 | 96 | 38 | 2,818 | **98.6%** | `██████████` **95.2%** |
+| **Official Node.js (test/parallel)** | `packages/runtime/test/test/js/node/test/parallel/test-*` | 2,685 | 96 | 37 | 2,818 | **98.6%** | `██████████` **95.3%** |
 | **Official Node.js (test/sequential)** | `packages/runtime/test/test/js/node/test/sequential/test-*` | 36 | 12 | 2 | 50 | **94.7%** | `███████░░░` **72.0%** |
 | **Bun Node.js Compat (js/node)** | `packages/runtime/test/test/js/node/**/*.test.*` | 176 | 16 | 73 | 265 | **70.7%** | `███████░░░` **66.4%** |
 
@@ -69,7 +69,7 @@ See the cross-ecosystem dashboard in [Compatibility & 100% Coverage Roadmap](/do
 | `node:url` | 🟢 High | **100.0%** (14/14) | 37 / 0 / 38 | 9 / 17 | **92.0%** | `█████████░` | Full WHATWG URL / URLPattern / legacy url edge cases |
 | `node:util` | 🟡 Partial | **100.0%** (35/35) | 16 / 4 / 22 | 11 / 17 | **77.1%** | `████████░░` | util.inspect formatting parity, MIMEType, parseEnv, full util.types |
 | `node:v8` | 🟡 Partial | **100.0%** (25/25) | 4 / 0 / 5 | 1 / 2 | **71.4%** | `███████░░░` | Serializer/Deserializer, heap snapshot/statistics, startup snapshot |
-| `node:vm` | 🟢 High | **100.0%** (10/10) | 93 / 0 / 97 | 2 / 7 | **91.3%** | `█████████░` | Isolated realms/contexts, SourceTextModule, timeout interrupts |
+| `node:vm` | 🟢 High | **100.0%** (10/10) | 94 / 0 / 97 | 2 / 7 | **92.3%** | `█████████░` | Isolated realms/contexts, SourceTextModule, timeout interrupts |
 | `node:wasi` | 🔴 Planned | **100.0%** (1/1) | — | — | — | — | WASI preview1 syscall host bindings |
 | `node:worker_threads` | 🟢 High | **100.0%** (21/21) | 54 / 0 / 55 | 3 / 5 | **95.0%** | `██████████` | Real OS-thread JS isolates, MessageChannel transferables, SharedArrayBuffer |
 | `node:zlib` | 🟢 High | **100.0%** (55/55) | 56 / 0 / 57 | 7 / 9 | **95.5%** | `██████████` | Streaming Deflate/Inflate/Gzip/Gunzip/Brotli/Zstd classes & options |
@@ -89,7 +89,7 @@ See the cross-ecosystem dashboard in [Compatibility & 100% Coverage Roadmap](/do
 | 1 | `PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-https-server-connections-checking-leak.js (` |
 | 1 | `PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-stream2-writable.js (0 pass, 0 skip, 0 todo` |
 | 1 | `-   stack: 'Error: Sample Error\n    at <anonymous> (file:///:<line>)'` |
-| 1 | `Uncaught uncaughtException: TypeError: async context belongs to another active realm` |
+| 1 | `'/root/home-compat/packages/runtime/test/test/js/node/test/fixtures/keys/rsa_cert.crt:2: Expression expected. (TS1109)\n` |
 
 ## Updating Locally
 

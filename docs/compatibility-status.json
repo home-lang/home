@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-29 05:17 UTC",
-  "git_sha": "1fa8d12b2",
+  "generated_at": "2026-12-29 05:51 UTC",
+  "git_sha": "7e508a13a",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1270,7 +1270,7 @@
       "failed": 73,
       "pass_rate_pct": 70.68,
       "coverage_pct": 66.42,
-      "elapsed_sec": 75.3,
+      "elapsed_sec": 72.2,
       "categories": {
         "(root)": {
           "passed": 15,
@@ -1579,7 +1579,7 @@
           "count": 2
         },
         {
-          "error": "Error: Expected 57.25 < 40",
+          "error": "Error: Expected 57.125 < 40",
           "count": 1
         },
         {
@@ -1591,11 +1591,11 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 45377126 >= 46582988",
+          "error": "Error: Expected 44736512 >= 45889945",
           "count": 1
         },
         {
-          "error": "Error: Expected { address: '2a00:<line>:c21::8b', family: 6 } to equal { address: '2a00:<line>:c21::71', family: 6 }",
+          "error": "Error: Expected { address: '2a00:<line>:c0f::8b', family: 6 } to equal { address: '2a00:<line>:c0f::66', family: 6 }",
           "count": 1
         },
         {
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2684,
+      "passed": 2685,
       "skipped": 96,
-      "failed": 38,
-      "pass_rate_pct": 98.6,
-      "coverage_pct": 95.24,
-      "elapsed_sec": 247.4,
+      "failed": 37,
+      "pass_rate_pct": 98.64,
+      "coverage_pct": 95.28,
+      "elapsed_sec": 240.9,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -2545,12 +2545,12 @@
           "coverage_pct": 80.0
         },
         "vm": {
-          "passed": 93,
+          "passed": 94,
           "skipped": 0,
-          "failed": 4,
+          "failed": 3,
           "total": 97,
-          "pass_rate_pct": 95.9,
-          "coverage_pct": 95.9
+          "pass_rate_pct": 96.9,
+          "coverage_pct": 96.9
         },
         "warn": {
           "passed": 1,
@@ -2663,10 +2663,6 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: TypeError: async context belongs to another active realm",
-          "count": 1
-        },
-        {
           "error": "'/root/home-compat/packages/runtime/test/test/js/node/test/fixtures/keys/rsa_cert.crt:2: Expression expected. (TS1109)\\n",
           "count": 1
         },
@@ -2690,7 +2686,7 @@
       "failed": 2,
       "pass_rate_pct": 94.74,
       "coverage_pct": 72.0,
-      "elapsed_sec": 31.5,
+      "elapsed_sec": 31.6,
       "categories": {
         "buffer": {
           "passed": 0,
