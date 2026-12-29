@@ -49,5 +49,15 @@ export function quality(settings?: Settings): string | undefined {
 
 export const version = window.player?.version ?? 0
 
+// `instanceof` narrows to what an annotation of the same name means.
+export function stamp(value: string | Date | (() => Date)): number {
+  if (value instanceof Date) return value.getTime()
+  return value instanceof Function ? value().getTime() : value.length
+}
+
+export function label(value: unknown): string {
+  return value instanceof Function ? value.name : String(value)
+}
+
 // @ts-expect-error `media` may be null
 export const missing: string = document.querySelector('video').poster

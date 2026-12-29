@@ -93200,7 +93200,14 @@ pub const Checker = struct {
         // is in flight. The complete merged declaration has priority.
         if (!declaration.cross_file_merge and self.programGlobalType(name) != null) return null;
         if (self.localImportEqualsDecl(name, anchor) != null or try self.localImportModuleInfo(name, anchor) != null) return null;
-        return self.importedGlobalNamespaceType(anchor, &.{}, name);
+        const resolved = try self.importedGlobalNamespaceType(anchor, &.{}, name);
+        if (resolved) |t| {
+            const text = self.string_interner.get(name);
+            // Narrowing and messages find a built-in type by its name.
+            if (t >= types.Primitive.first_dynamic and builtin_object_type_name_set.has(text) and
+                !self.builtin_object_names.contains(t)) try self.builtin_object_names.put(self.gpa, t, text);
+        }
+        return resolved;
     }
 
     fn crossFileProgramDeclarationReference(self: *Checker, anchor: NodeId, declaration: NodeId) CheckError!?TypeId {
@@ -157242,6 +157249,9 @@ pub const Checker = struct {
             if (std.mem.eql(u8, rhs_name, "Promise")) {
                 return try self.buildStructuralPromise(types.Primitive.any);
             }
+            if (std.mem.eql(u8, rhs_name, "Function")) {
+                if (try self.programFunctionInterface()) |function_t| return function_t;
+            }
             if (std.mem.eql(u8, rhs_name, "Map")) {
                 return try self.builtinMapInstanceType(types.Primitive.any, types.Primitive.any);
             }
@@ -157258,6 +157268,8 @@ pub const Checker = struct {
                 std.mem.eql(u8, rhs_name, "Date") or
                 std.mem.eql(u8, rhs_name, "Error"))
             {
+                // What an annotation of the same name means.
+                if (try self.preparedProgramGlobalTypeReference(rhs, rhs_id.name)) |declared| return declared;
                 return self.lowerBuiltinObjectType(rhs_name) orelse types.Primitive.object_t;
             }
         }
@@ -159336,7 +159348,8 @@ pub const Checker = struct {
             // stay tolerated. Mirrors `narrowFromAnyWithInstanceof.ts`
             // where the `Function` / `Object` branches keep `x.prop`
             // and `x(args)` legal.
-            if (self.typeIsAnyLike(current) and self.hir.kindOf(b.rhs) == .identifier) {
+            // `unknown` does narrow to either.
+            if (self.typeIsAnyLike(current) and current != types.Primitive.unknown and self.hir.kindOf(b.rhs) == .identifier) {
                 const rhs_id = hir_mod.identifierOf(self.hir, b.rhs);
                 const rhs_name = self.string_interner.get(rhs_id.name);
                 if (std.mem.eql(u8, rhs_name, "Function") or std.mem.eql(u8, rhs_name, "Object")) {

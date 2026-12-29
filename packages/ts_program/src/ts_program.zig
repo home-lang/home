@@ -33923,3 +33923,33 @@ test "Program: anything callable is a Function" {
         },
     );
 }
+
+test "Program: instanceof narrows to the global type a constructor names" {
+    try expectDeclarationFileDiagnostics(
+        &.{
+            .{ .path = "/proj/a.ts", .source =
+            \\export function a(x: string | Date) { return x instanceof Date ? x.getTime() : x.length; }
+            \\export function b(x: string | (() => string)) { return x instanceof Function ? x() : x.length; }
+            \\export function c(x: unknown) { return x instanceof Function ? x.name.length : 0; }
+            \\export function d(x: string | Date) { return x instanceof Date ? x.length : 0; }
+            \\export function e(x: unknown) { return x instanceof Function ? x.nope : 0; }
+            },
+            .{ .path = "/proj/lib.d.ts", .source =
+            \\interface Object { toString(): string; }
+            \\interface ObjectConstructor { new (v?: any): Object; }
+            \\declare var Object: ObjectConstructor;
+            \\interface Function { apply(t: any, a?: any): any; call(t: any, ...a: any[]): any; toString(): string; prototype: any; readonly length: number; readonly name: string; }
+            \\interface FunctionConstructor { new (...a: string[]): Function; readonly prototype: Function; }
+            \\declare var Function: FunctionConstructor;
+            \\interface String { readonly length: number; }
+            \\interface Date { getTime(): number; }
+            \\interface DateConstructor { new (): Date; readonly prototype: Date; }
+            \\declare var Date: DateConstructor;
+            },
+        },
+        &.{
+            "a.ts(4,68): TS2339",
+            "a.ts(5,66): TS2339",
+        },
+    );
+}
