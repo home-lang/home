@@ -51,6 +51,13 @@
 #    Gating on it refuses all work on a perfectly healthy machine.
 #    Actual filesystem free space is different: compiler outputs and swap growth
 #    can fill the volume even while the kernel reports available memory.
+#
+# 7. LINUX MEASURES THE SAME QUANTITIES THROUGH /proc.
+#    A process counts its proportional set size plus its share of swap: swapped
+#    pages stay in the number, as compressed ones do on macOS, and a shared page
+#    is split between the processes that map it, so the tree sum needs no second
+#    look. The host check reads MemAvailable, the kernel's own estimate of what
+#    can still be allocated without swapping.
 
 use strict;
 use warnings;
@@ -188,10 +195,40 @@ sub sysctl_num {
     return $out =~ /^-?\d+$/ ? $out + 0 : undef;
 }
 
+sub read_kernel_file {
+    my ($path) = @_;
+    open(my $input, '<', $path) or return undef;
+    local $/;
+    my $contents = <$input>;
+    close($input);
+    return $contents;
+}
+
+sub linux_available_percent {
+    my $info = read_kernel_file('/proc/meminfo');
+    return undef unless defined $info;
+    my ($total) = $info =~ /^MemTotal:\s+(\d+) kB$/m;
+    my ($available) = $info =~ /^MemAvailable:\s+(\d+) kB$/m;
+    return undef unless $total && defined $available;
+    return int(100 * $available / $total);
+}
+
+# undef when the process is gone or cannot be read, never zero.
+sub linux_process_mb {
+    my ($pid) = @_;
+    my $rollup = read_kernel_file("/proc/$pid/smaps_rollup");
+    return undef unless defined $rollup;
+    my ($resident) = $rollup =~ /^Pss:\s+(\d+) kB$/m;
+    return undef unless defined $resident;
+    my ($swapped) = $rollup =~ /^SwapPss:\s+(\d+) kB$/m;
+    return ($resident + ($swapped || 0)) / 1024;
+}
+
 # kern.memorystatus_level is the kernel's own "percent of RAM that is neither
 # wired nor held by the compressor" -- the same figure it uses to decide when to
 # start killing things. vm_pressure_level is 1 normal / 2 warn / 4 critical.
 sub host_state {
+    return (linux_available_percent(), undef) if $^O eq 'linux';
     return (sysctl_num('kern.memorystatus_level'),
             sysctl_num('kern.memorystatus_vm_pressure_level'));
 }
@@ -347,6 +384,8 @@ sub footprint_mb {
 sub unique_tree_footprint_mb {
     my (@pids) = @_;
     return undef unless @pids;
+    # Proportional shares already count every shared page once.
+    return tree_footprint_mb(@pids) if $^O eq 'linux';
     my @args = map { ('-p', $_) } @pids;
     my $snapshot = capture_probe({allow_nonzero => 1}, '/usr/bin/footprint', '--noCategories', @args);
     return undef unless defined $snapshot;
@@ -375,6 +414,16 @@ sub tree_footprint_mb {
     my (@pids) = @_;
     %last_footprint_by_pid = ();
     if (!@pids) { $probe_failure ||= "empty process tree"; return undef }
+    if ($^O eq 'linux') {
+        for my $pid (@pids) {
+            my $mb = linux_process_mb($pid);
+            $last_footprint_by_pid{$pid} = $mb if defined $mb;
+        }
+        my $total = 0;
+        $total += $_ for values %last_footprint_by_pid;
+        $probe_failure = "no process footprint records" unless %last_footprint_by_pid;
+        return %last_footprint_by_pid ? $total : undef;
+    }
     my @args = map { ('-p', $_) } @pids;
     # A pid that exits between the ps snapshot and this call makes footprint
     # print to stderr; that is expected churn in a live tree, not a problem, so
