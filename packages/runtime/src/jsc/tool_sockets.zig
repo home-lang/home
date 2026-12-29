@@ -680,6 +680,55 @@ fn sockWrite(
     return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(err)));
 }
 
+fn sockWritev(
+    ctx: ?*JSContextRef,
+    _: ?*JSObject,
+    _: ?*JSObject,
+    count: usize,
+    args: [*c]const ?*JSValue,
+    _: api.ExceptionRef,
+) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    const fd = argInt(cx, count, args, 0, -1);
+    if (fd < 0 or count < 4 or args[1] == null) {
+        return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(@intFromEnum(c.E.BADF))));
+    }
+    const arr = api.JSValueToObject(cx, args[1], null) orelse return api.JSValueMakeNumber(cx, 0);
+    const start_i = argInt(cx, count, args, 2, 0);
+    const first_off_i = argInt(cx, count, args, 3, 0);
+    const max_i = argInt(cx, count, args, 4, 32);
+    if (start_i < 0 or max_i <= 0) return api.JSValueMakeNumber(cx, 0);
+    const start: u32 = @intCast(start_i);
+    const max_n: usize = @min(@as(usize, @intCast(max_i)), 32);
+    const first_off: usize = if (first_off_i > 0) @intCast(first_off_i) else 0;
+
+    const buf_key = api.JSStringCreateWithUTF8CString("buf") orelse return api.JSValueMakeNumber(cx, 0);
+    defer api.JSStringRelease(buf_key);
+
+    var iovs: [32]std.posix.iovec_const = undefined;
+    var iov_count: usize = 0;
+    var idx: usize = 0;
+    while (idx < max_n) : (idx += 1) {
+        const elem_val = api.JSObjectGetPropertyAtIndex(cx, arr, start + @as(u32, @intCast(idx)), null) orelse break;
+        const elem_obj = api.JSValueToObject(cx, elem_val, null) orelse break;
+        const buf_val = api.JSObjectGetProperty(cx, elem_obj, buf_key, null) orelse break;
+        if (api.JSValueGetTypedArrayType(cx, buf_val, null) == .kJSTypedArrayTypeNone) break;
+        const buf_obj = api.JSValueToObject(cx, buf_val, null) orelse break;
+        const view = typedArrayViewConst(cx, buf_obj) orelse break;
+        const off = if (idx == 0) @min(first_off, view.len) else 0;
+        const rem = view.len - off;
+        if (rem == 0) continue;
+        iovs[iov_count] = .{ .base = view.ptr + off, .len = rem };
+        iov_count += 1;
+    }
+    if (iov_count == 0) return api.JSValueMakeNumber(cx, 0);
+    const n = std.c.writev(fd, &iovs, @intCast(iov_count));
+    if (n >= 0) return api.JSValueMakeNumber(cx, @floatFromInt(n));
+    const err = getErrno();
+    if (isWouldBlock(err)) return api.JSValueMakeNull(cx);
+    return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(err)));
+}
+
 threadlocal var sock_write_str_scratch: [65536]u8 = undefined;
 
 /// Direct JS string -> UTF-8 -> c.send() fast path: zero JS Buffer allocation
@@ -1471,6 +1520,7 @@ pub fn install(ctx: *JSContextRef, global: *opaques.JSGlobalObject) void {
     setFn(ctx, host_obj, "read", sockRead);
     setFn(ctx, host_obj, "discard", sockDiscard);
     setFn(ctx, host_obj, "write", sockWrite);
+    setFn(ctx, host_obj, "writev", sockWritev);
     setFn(ctx, host_obj, "writeString", sockWriteString);
     setFn(ctx, host_obj, "shutdownWrite", sockShutdownWrite);
     setFn(ctx, host_obj, "close", sockClose);

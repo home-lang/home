@@ -2428,6 +2428,19 @@ globalThis.__home_tool_init_http2 = function(deps) {
             return;
           }
         }
+        const maxOutFrame = (this.remoteSettings && this.remoteSettings.maxFrameSize) || 16384;
+        if ((type === FRAME_HEADERS || type === FRAME_PUSH_PROMISE) && body.length > maxOutFrame) {
+          const firstFlags = flags & ~FLAG_END_HEADERS;
+          this._rawWrite(encodeH2Frame(type, firstFlags, streamId, body.subarray(0, maxOutFrame)));
+          let off = maxOutFrame;
+          while (off < body.length) {
+            const end = Math.min(off + maxOutFrame, body.length);
+            const cFlags = end >= body.length ? FLAG_END_HEADERS : 0;
+            this._rawWrite(encodeH2Frame(FRAME_CONTINUATION, cFlags, streamId, body.subarray(off, end)));
+            off = end;
+          }
+          return;
+        }
         this._rawWrite(encodeH2Frame(type, flags, streamId, body));
       }
       _sendWindowUpdate(streamId, increment) {
@@ -2571,6 +2584,27 @@ globalThis.__home_tool_init_http2 = function(deps) {
         }
       }
       _dispatchFrame(type, flags, streamId, payload) {
+        if (this._pendingCont) {
+          if (type !== FRAME_CONTINUATION || streamId !== this._pendingCont.streamId) {
+            this._pendingCont = null;
+            this.goaway(HTTP2_CONSTANTS.NGHTTP2_PROTOCOL_ERROR);
+            return;
+          }
+          const cont = this._pendingCont;
+          cont.totalLen += payload.length;
+          if (cont.totalLen > 4 * 1024 * 1024) {
+            this._pendingCont = null;
+            this.goaway(HTTP2_CONSTANTS.NGHTTP2_ENHANCE_YOUR_CALM);
+            return;
+          }
+          if (payload.length > 0) cont.chunks.push(Buffer.from(payload));
+          if (flags & FLAG_END_HEADERS) {
+            this._pendingCont = null;
+            const fullBlock = cont.chunks.length === 1 ? cont.chunks[0] : Buffer.concat(cont.chunks, cont.totalLen);
+            this._dispatchFrame(cont.type, cont.flags | FLAG_END_HEADERS, cont.streamId, fullBlock);
+          }
+          return;
+        }
         if (type === FRAME_SETTINGS) {
           if (streamId !== 0) {
             this.goaway(HTTP2_CONSTANTS.NGHTTP2_PROTOCOL_ERROR);
@@ -2784,6 +2818,16 @@ globalThis.__home_tool_init_http2 = function(deps) {
               return;
             }
             hdrPayload = hdrPayload.subarray(0, hdrPayload.length - padLen);
+          }
+          if (!(flags & FLAG_END_HEADERS)) {
+            this._pendingCont = {
+              type: FRAME_HEADERS,
+              streamId,
+              flags: flags & ~(0x08 | 0x20),
+              chunks: hdrPayload.length > 0 ? [Buffer.from(hdrPayload)] : [],
+              totalLen: hdrPayload.length,
+            };
+            return;
           }
           let headers;
           try { headers = decodeHeaderBlock(hdrPayload, this._strictFieldWhitespaceValidation !== false); } catch {

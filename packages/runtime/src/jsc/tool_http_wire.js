@@ -1373,7 +1373,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         this._pendingWriteBytes = 0;
         const done = this._onFinished;
         this._onFinished = null;
-        if (typeof done === 'function') done();
+        if (typeof done === 'function') done(this.req, this);
         queueMicrotask(() => {
           if (!sockClosed && !this._closeEmitted && !this.destroyed) {
             this.emit('finish');
@@ -1478,6 +1478,19 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         }
         const afterSockLen = typeof this.socket.writableLength === 'number' ? this.socket.writableLength : 0;
         const unaccounted = Math.max(0, wireLen - Math.max(0, afterSockLen - beforeSockLen));
+        if (!ret) {
+          this._needDrain = true;
+          if (!this._sockDrainAttached && typeof this.socket.once === 'function') {
+            this._sockDrainAttached = true;
+            this.socket.once('drain', () => {
+              this._sockDrainAttached = false;
+              if (this._needDrain && !this.destroyed && !this.writableFinished && this.writableLength < this.writableHighWaterMark) {
+                this._needDrain = false;
+                this.emit('drain');
+              }
+            });
+          }
+        }
         if (unaccounted > 0) {
           this._pendingWriteBytes = (this._pendingWriteBytes || 0) + unaccounted;
           const needsDrain = this.writableLength >= this.writableHighWaterMark;
@@ -1652,7 +1665,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (this.socket && this.socket._httpMessage === this) this.socket._httpMessage = null;
       const done = this._onFinished;
       this._onFinished = null;
-      if (typeof done === 'function') done();
+      if (typeof done === 'function') done(this.req, this);
       queueMicrotask(() => {
         if (!sockAlreadyClosed && !this._closeEmitted && !this.destroyed) {
           if (this.listenerCount('finish') > 0) this.emit('finish');
@@ -2029,6 +2042,76 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           }
         });
       }
+
+      const onResponseFinished = (req, res) => {
+        res._onFinished = null;
+        if (requestTimer) { clearTimeout(requestTimer); requestTimer = null; }
+        const perf = globalThis.performance;
+        if (perf && typeof perf._recordEntry === 'function' && (typeof perf._hasObserversFor !== 'function' || perf._hasObserversFor('http'))) {
+          const st = req._perfStart || 0;
+          const now = typeof perf.now === 'function' ? perf.now() : st;
+          perf._recordEntry({
+            name: 'HttpRequest',
+            entryType: 'http',
+            startTime: st,
+            duration: Math.max(0, now - st),
+            detail: {
+              req: { method: req.method || 'GET', url: req.url || '/', headers: req.headers || {} },
+              res: { statusCode: res.statusCode, statusMessage: res.statusMessage || STATUS_CODES[res.statusCode] || '', headers: res.getHeaders() },
+            },
+          });
+        }
+        responsePending = false;
+        activeReq = null;
+        activeRes = null;
+        if (req && !req._flowing && !req.readableEnded && !req.destroyed && req._ended && req.listenerCount('readable') === 0) {
+          req.resume();
+        }
+        keepAliveAfter = res.shouldKeepAlive;
+        if (responseQueue.length > 0 && keepAliveAfter && !socket.destroyed) {
+          const nextItem = responseQueue.shift();
+          activeReq = nextItem.req;
+          activeRes = nextItem.res;
+          responsePending = true;
+          keepAliveAfter = nextItem.res.shouldKeepAlive;
+          const wasQueuedFinished = nextItem.res._queuedFinished;
+          nextItem.res._flushQueued(socket);
+          if (!wasQueuedFinished && responsePending) armRequestTimer();
+          return;
+        }
+        if (!keepAliveAfter || !this.listening) {
+          if (this.listening && rawBuf.byteLength > rawOff && this.maxRequestsPerSocket > 0 && socketReqCount >= this.maxRequestsPerSocket) {
+            queueMicrotask(processBuffer);
+          } else {
+            socket.end();
+            if (!this.listening) {
+              if (socket._writableFinished) {
+                if (!socket.destroyed) socket.destroy();
+              } else {
+                socket.once('finish', () => { if (!socket.destroyed) socket.destroy(); });
+              }
+            }
+          }
+        } else if (rawBuf.byteLength > rawOff) {
+          if (socket._writeQueue && socket._writeQueue.length > 0 && !socket.destroyed) {
+            if (!waitingDrain) {
+              waitingDrain = true;
+              socket._needDrain = true;
+              socket.once('drain', () => {
+                waitingDrain = false;
+                processBuffer();
+              });
+            }
+          } else if (!inProcessBuffer) {
+            queueMicrotask(processBuffer);
+          }
+        } else if (!inProcessBuffer) {
+          this._idleSockets.add(socket);
+          if (this._unrefed && typeof socket.unref === 'function') socket.unref();
+          armKeepAliveTimer();
+        }
+      
+      };
 
       const onClose = () => {
         clearTimers();
@@ -2420,74 +2503,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             cl = n;
           }
 
-          res._onFinished = () => {
-            res._onFinished = null;
-            if (requestTimer) { clearTimeout(requestTimer); requestTimer = null; }
-            const perf = globalThis.performance;
-            if (perf && typeof perf._recordEntry === 'function' && (typeof perf._hasObserversFor !== 'function' || perf._hasObserversFor('http'))) {
-              const st = req._perfStart || 0;
-              const now = typeof perf.now === 'function' ? perf.now() : st;
-              perf._recordEntry({
-                name: 'HttpRequest',
-                entryType: 'http',
-                startTime: st,
-                duration: Math.max(0, now - st),
-                detail: {
-                  req: { method: req.method || 'GET', url: req.url || '/', headers: req.headers || {} },
-                  res: { statusCode: res.statusCode, statusMessage: res.statusMessage || STATUS_CODES[res.statusCode] || '', headers: res.getHeaders() },
-                },
-              });
-            }
-            responsePending = false;
-            activeReq = null;
-            activeRes = null;
-            if (req && !req._flowing && !req.readableEnded && !req.destroyed && req._ended && req.listenerCount('readable') === 0) {
-              req.resume();
-            }
-            keepAliveAfter = res.shouldKeepAlive;
-            if (responseQueue.length > 0 && keepAliveAfter && !socket.destroyed) {
-              const nextItem = responseQueue.shift();
-              activeReq = nextItem.req;
-              activeRes = nextItem.res;
-              responsePending = true;
-              keepAliveAfter = nextItem.res.shouldKeepAlive;
-              const wasQueuedFinished = nextItem.res._queuedFinished;
-              nextItem.res._flushQueued(socket);
-              if (!wasQueuedFinished && responsePending) armRequestTimer();
-              return;
-            }
-            if (!keepAliveAfter || !this.listening) {
-              if (this.listening && rawBuf.byteLength > 0 && this.maxRequestsPerSocket > 0 && socketReqCount >= this.maxRequestsPerSocket) {
-                queueMicrotask(processBuffer);
-              } else {
-                socket.end();
-                if (!this.listening) {
-                  if (socket._writableFinished) {
-                    if (!socket.destroyed) socket.destroy();
-                  } else {
-                    socket.once('finish', () => { if (!socket.destroyed) socket.destroy(); });
-                  }
-                }
-              }
-            } else if (rawBuf.byteLength > 0) {
-              if (socket._writeQueue && socket._writeQueue.length > 0 && !socket.destroyed) {
-                if (!waitingDrain) {
-                  waitingDrain = true;
-                  socket._needDrain = true;
-                  socket.once('drain', () => {
-                    waitingDrain = false;
-                    processBuffer();
-                  });
-                }
-              } else if (!inProcessBuffer) {
-                queueMicrotask(processBuffer);
-              }
-            } else if (!inProcessBuffer) {
-              this._idleSockets.add(socket);
-              if (this._unrefed && typeof socket.unref === 'function') socket.unref();
-              armKeepAliveTimer();
-            }
-          };
+          res._onFinished = onResponseFinished;
 
           let deferredBodyErr = null;
           let deferEmptyEnd = false;

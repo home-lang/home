@@ -847,6 +847,56 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         const q = this._writeQueue;
         let flushedAny = false;
         while (this._writeQueueHead < q.length && !this.destroyed && this._fd >= 0 && !this.connecting && this._corked === 0) {
+          const queuedCount = q.length - this._writeQueueHead;
+          if (queuedCount >= 2 && typeof native.writev === 'function') {
+            const batch = queuedCount > 32 ? 32 : queuedCount;
+            const n = native.writev(this._fd, q, this._writeQueueHead, this._writeOffset, batch);
+            if (n === null) break;
+            if (n < 0) {
+              const err = makeSysError(n, 'write');
+              const cbs = q.slice(this._writeQueueHead);
+              q.length = 0;
+              this._writeQueueHead = 0;
+              this._writeOffset = 0;
+              this._writeQueueBytes = 0;
+              for (const item of cbs) {
+                if (item && typeof item.cb === 'function') item.cb(err);
+              }
+              this.destroy(err);
+              return;
+            }
+            if (n > 0) {
+              this._bytesWritten += n;
+              this._writeQueueBytes = Math.max(0, (this._writeQueueBytes || 0) - n);
+              if (this._timeoutMs > 0 || this._timeoutTimer !== null) this._resetTimeout();
+              let left = n;
+              const doneCbs = [];
+              while (left > 0 && this._writeQueueHead < q.length) {
+                const cur = q[this._writeQueueHead];
+                const curRem = cur.buf.byteLength - this._writeOffset;
+                if (left >= curRem) {
+                  left -= curRem;
+                  q[this._writeQueueHead++] = null;
+                  this._writeOffset = 0;
+                  flushedAny = true;
+                  if (typeof cur.cb === 'function') doneCbs.push(cur.cb);
+                } else {
+                  this._writeOffset += left;
+                  left = 0;
+                }
+              }
+              if (this._writeQueueHead >= q.length) {
+                q.length = 0;
+                this._writeQueueHead = 0;
+              } else if (this._writeQueueHead >= 256 && this._writeQueueHead * 2 >= q.length) {
+                q.splice(0, this._writeQueueHead);
+                this._writeQueueHead = 0;
+              }
+              for (let ci = 0; ci < doneCbs.length; ci++) doneCbs[ci](null);
+              if (this._writeOffset > 0) break;
+              continue;
+            }
+          }
           const head = q[this._writeQueueHead];
           const rem = head.buf.byteLength - this._writeOffset;
           if (rem <= 0) {
