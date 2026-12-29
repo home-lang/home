@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-29 08:09 UTC",
+  "generated_at": "2026-12-29 08:43 UTC",
   "git_sha": "484686659",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
@@ -1270,15 +1270,15 @@
       "failed": 70,
       "pass_rate_pct": 71.89,
       "coverage_pct": 67.55,
-      "elapsed_sec": 74.0,
+      "elapsed_sec": 72.9,
       "categories": {
         "(root)": {
-          "passed": 15,
+          "passed": 16,
           "skipped": 2,
-          "failed": 4,
+          "failed": 3,
           "total": 21,
-          "pass_rate_pct": 78.9,
-          "coverage_pct": 71.4
+          "pass_rate_pct": 84.2,
+          "coverage_pct": 76.2
         },
         "assert": {
           "passed": 5,
@@ -1337,12 +1337,12 @@
           "coverage_pct": 0.0
         },
         "dns": {
-          "passed": 3,
+          "passed": 2,
           "skipped": 0,
-          "failed": 0,
+          "failed": 1,
           "total": 3,
-          "pass_rate_pct": 100.0,
-          "coverage_pct": 100.0
+          "pass_rate_pct": 66.7,
+          "coverage_pct": 66.7
         },
         "events": {
           "passed": 1,
@@ -1556,7 +1556,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 17
+          "count": 16
         },
         {
           "error": "Error: Failed to spawn process: null",
@@ -1575,10 +1575,6 @@
           "count": 2
         },
         {
-          "error": "Error: Expected 57.125 < 40",
-          "count": 1
-        },
-        {
           "error": "Error: Expected 'Uncaught uncaughtException: TypeError [ERR_INVALID_ARG_TYPE]: The \"encoding\" argument must be of type s",
           "count": 1
         },
@@ -1591,11 +1587,19 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 44215500 >= 45421363",
+          "error": "Error: Expected 44325273 >= 45531136",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected { address: '2a00:<line>:c15::71', family: 6 } to equal { address: '2a00:<line>:c15::64', family: 6 }",
           "count": 1
         },
         {
           "error": "TypeError: (0, __home_cjs_import_2_0.createStatsForIno) is not a function. (In '(0, __home_cjs_import_2_0.createStatsFor",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected thrown error (error:1E08010C:DECODER routines::unsupported) to match 'error:06000066:public key routines",
           "count": 1
         },
         {
@@ -1629,10 +1633,6 @@
         {
           "error": "Uncaught uncaughtException: RangeError: Array buffer allocation failed",
           "count": 1
-        },
-        {
-          "error": "Uncaught uncaughtException: RangeError: Invalid string length",
-          "count": 1
         }
       ],
       "title": "Bun Node.js Compat (js/node)",
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2687,
+      "passed": 2689,
       "skipped": 96,
-      "failed": 35,
-      "pass_rate_pct": 98.71,
-      "coverage_pct": 95.35,
-      "elapsed_sec": 264.2,
+      "failed": 33,
+      "pass_rate_pct": 98.79,
+      "coverage_pct": 95.42,
+      "elapsed_sec": 260.8,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -2009,12 +2009,12 @@
           "coverage_pct": 100.0
         },
         "fs": {
-          "passed": 315,
+          "passed": 316,
           "skipped": 11,
-          "failed": 2,
+          "failed": 1,
           "total": 328,
-          "pass_rate_pct": 99.4,
-          "coverage_pct": 96.0
+          "pass_rate_pct": 99.7,
+          "coverage_pct": 96.3
         },
         "global": {
           "passed": 4,
@@ -2537,12 +2537,12 @@
           "coverage_pct": 72.7
         },
         "v8": {
-          "passed": 4,
+          "passed": 5,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 5,
-          "pass_rate_pct": 80.0,
-          "coverage_pct": 80.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "vm": {
           "passed": 94,
@@ -2624,7 +2624,7 @@
         },
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 11
+          "count": 9
         },
         {
           "error": "AssertionError: Expected values to be strictly deep-equal:",
@@ -2686,7 +2686,7 @@
       "failed": 2,
       "pass_rate_pct": 94.74,
       "coverage_pct": 72.0,
-      "elapsed_sec": 31.4,
+      "elapsed_sec": 30.3,
       "categories": {
         "buffer": {
           "passed": 0,
