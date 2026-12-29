@@ -231640,6 +231640,7 @@ pub const Checker = struct {
         }
         if (self.objectTypeIsWeak(target_t)) return;
         if (try self.assertionRelatesToTypeParameter(source_t, target_t)) return;
+        if (try self.typeParameterAssertionRelates(source_t, target_t)) return;
         if (self.assertionPrimitiveDomainsOverlap(source_t, target_t)) return;
         if (try self.assertionUnionConstituentHasNoOverlap(source_t, target_t)) {
             try self.emitConversionMayBeMistakeAt(node, diagnostic_pos, source_t, target_t);
@@ -231673,6 +231674,27 @@ pub const Checker = struct {
         return self.containsFreeTypeParameter(target_t);
     }
 
+    /// `value as Target` for a `value: T`. The comparison runs both ways, so
+    /// `T` compares with what could be assigned to it, and with a union when
+    /// it compares with one of its members. `{ ...value }` is `T` again.
+    fn typeParameterAssertionRelates(self: *Checker, source_t: TypeId, target_t: TypeId) CheckError!bool {
+        if (target_t >= self.interner.pool.typeCount()) return false;
+        const parameter = self.nonNullableIntersectionBase(source_t) orelse source_t;
+        if (!self.interner.isDirectTypeParameter(parameter)) {
+            return self.interner.objectStringIndex(target_t) != types.Primitive.none and
+                self.typeIsMappedPayloadType(try self.resolveGenericType(source_t));
+        }
+        if (self.interner.pool.flagsOf(target_t).is_union) {
+            const members = try self.gpa.dupe(TypeId, self.interner.unionMembers(target_t));
+            defer self.gpa.free(members);
+            for (members) |member| {
+                if (try self.typeParameterAssertionRelates(source_t, member)) return true;
+            }
+            return false;
+        }
+        return self.assertionRelatesToTypeParameter(target_t, parameter);
+    }
+
     /// An unconstrained `T` compares with any type but another parameter, and
     /// a mapped type with any source that has an index signature. A `T` with a
     /// constraint compares with `{ ...rest, id }` when each part is mapped
@@ -231686,7 +231708,8 @@ pub const Checker = struct {
         const constraint = self.resolveBaseConstraint(target_t) orelse types.Primitive.unknown;
         const source_flags = self.interner.pool.flagsOf(source_t);
         if (constraint == types.Primitive.unknown) return !source_flags.is_type_parameter;
-        if (constraint == types.Primitive.object_t and source_flags.is_object_type and !source_flags.is_union) return true;
+        if (constraint == types.Primitive.object_t and (source_flags.is_object_type or source_flags.is_signature) and
+            !source_flags.is_union) return true;
         if (!source_flags.is_intersection or source_flags.is_union) return false;
         const parts = try self.gpa.dupe(TypeId, self.interner.intersectionMembers(source_t));
         defer self.gpa.free(parts);
@@ -335235,4 +335258,17 @@ test "checker: iterating a generic type reads its constraint" {
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.yield_star_not_iterable, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 3);
+}
+
+test "checker: a type parameter is asserted to what its constraint may be" {
+    const b = try newBoundSetup(
+        \\function f<T extends object>(t: T, m: { [P in keyof T]: T[P] }) { t as Record<string, unknown>; ({ ...t }) as Record<string, unknown>; t as { x: number }; t as { x: number } | string; t as unknown[]; t as () => void; m as Record<string, unknown>; } function g<T>(t: T) { t as Record<string, unknown>; t as { x: number }; t as string[]; t as string; }
+        \\function h<T extends { a: number }>(t: T) { t as { b: string }; }
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.conversion_may_be_mistake, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
 }
