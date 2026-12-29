@@ -1862,11 +1862,37 @@
       return nativeIsProxy(value);
     },
   };
-  const v8Factory = globalThis.__home_tool_v8_factory;
-  delete globalThis.__home_tool_v8_factory;
-  const v8Api = v8Factory(bufferApi.Buffer, nativeIsProxy, nativeIsPromise);
-  builtins.v8 = v8Api;
-  builtins['node:v8'] = v8Api;
+  let v8ModVal = null;
+  const ensureV8 = () => {
+    if (!lazyHooks.v8Loaded) {
+      lazyHooks.v8Loaded = true;
+      delete builtins.v8;
+      delete builtins['node:v8'];
+      if (typeof globalThis.__home_tool_v8_factory !== 'function' && typeof globalThis.__home_tool_eval_lazy === 'function') {
+        globalThis.__home_tool_eval_lazy('v8_base');
+      }
+      const v8Factory = globalThis.__home_tool_v8_factory;
+      delete globalThis.__home_tool_v8_factory;
+      v8ModVal = typeof v8Factory === 'function' ? v8Factory(bufferApi.Buffer, nativeIsProxy, nativeIsPromise) : {};
+      builtins.v8 = v8ModVal;
+      builtins['node:v8'] = v8ModVal;
+      for (let i = 0; i < lazyHooks.v8.length; i++) {
+        lazyHooks.v8[i](builtins);
+      }
+      lazyHooks.v8.length = 0;
+    }
+    return v8ModVal;
+  };
+  const v8Names = ['v8', 'node:v8'];
+  for (let i = 0; i < v8Names.length; i++) {
+    const vn = v8Names[i];
+    Object.defineProperty(builtins, vn, {
+      get: ensureV8,
+      set(v) { lazyHooks.v8Loaded = true; v8ModVal = v; Object.defineProperty(builtins, vn, { value: v, writable: true, enumerable: true, configurable: true }); },
+      enumerable: true,
+      configurable: true,
+    });
+  }
   const vmFactory = globalThis.__home_tool_vm_factory;
   const nativeScript = globalThis.__home_tool_run_script;
   delete globalThis.__home_tool_vm_factory;
@@ -2380,9 +2406,13 @@
     netDgramLoaded: false,
     httpWireLoaded: false,
     wtLoaded: false,
+    fsExtLoaded: false,
+    v8Loaded: false,
     netDgram: [],
     httpWire: [],
     workerThreads: [],
+    fsExt: [],
+    v8: [],
     onNetDgram(fn) {
       if (this.netDgramLoaded) fn(builtins);
       else this.netDgram.push(fn);
@@ -2394,6 +2424,14 @@
     onWorkerThreads(fn) {
       if (this.wtLoaded) fn(builtins.worker_threads);
       else this.workerThreads.push(fn);
+    },
+    onFsExt(fn) {
+      if (this.fsExtLoaded) fn(builtins);
+      else this.fsExt.push(fn);
+    },
+    onV8(fn) {
+      if (this.v8Loaded) fn(builtins);
+      else this.v8.push(fn);
     },
   };
   Object.defineProperty(builtins, kLazyHooks, {
@@ -3116,10 +3154,10 @@
         return 64;
       },
       serialize(val) {
-        return v8Api.serialize(val);
+        return builtins.v8.serialize(val);
       },
       deserialize(buf) {
-        return v8Api.deserialize(buf);
+        return builtins.v8.deserialize(buf);
       },
       callerSourceOrigin() { return ''; },
       jscDescribe(val) {
@@ -3843,37 +3881,7 @@
             }
           }
         }
-        const baseNetApi = builtins.net || {};
-        const baseDgramApi = builtins.dgram;
-        const ensureNetDgram = () => {
-          if (!lazyHooks.netDgramLoaded) {
-            lazyHooks.netDgramLoaded = true;
-            Object.defineProperty(builtins, 'net', { value: baseNetApi, writable: true, enumerable: true, configurable: true });
-            Object.defineProperty(builtins, 'node:net', { value: baseNetApi, writable: true, enumerable: true, configurable: true });
-            Object.defineProperty(builtins, 'dgram', { value: baseDgramApi, writable: true, enumerable: true, configurable: true });
-            Object.defineProperty(builtins, 'node:dgram', { value: baseDgramApi, writable: true, enumerable: true, configurable: true });
-            globalThis.__home_tool_eval_lazy('net_dgram');
-            if (typeof globalThis.__home_tool_install_net_dgram === 'function') {
-              const installNetDgram = globalThis.__home_tool_install_net_dgram;
-              delete globalThis.__home_tool_install_net_dgram;
-              installNetDgram(builtins);
-            }
-            for (let i = 0; i < lazyHooks.netDgram.length; i++) {
-              lazyHooks.netDgram[i](builtins);
-            }
-            lazyHooks.netDgram.length = 0;
-          }
-        };
-        const netNames = ['net', 'node:net', 'dgram', 'node:dgram'];
-        for (let i = 0; i < netNames.length; i++) {
-          const nn = netNames[i];
-          Object.defineProperty(builtins, nn, {
-            get() { ensureNetDgram(); return builtins[nn]; },
-            set(v) { Object.defineProperty(builtins, nn, { value: v, writable: true, enumerable: true, configurable: true }); },
-            enumerable: true,
-            configurable: true,
-          });
-        }
+        const ensureNetDgram = ensureNetDgramShared;
         const origAppListen = bunApi.listen;
         const origAppConnect = bunApi.connect;
         const origAppUdp = bunApi.udpSocket;
@@ -3977,7 +3985,44 @@
     builtins.dns = dnsSyncMod;
     builtins['node:dns'] = dnsSyncMod;
   }
-  if (typeof globalThis.__home_tool_install_net_dgram === 'function') {
+  // Install lazy net/dgram getters BEFORE tool_app_host runs so forked IPC workers
+  // (HOME_IPC_SOCKET) can connect via builtins['node:net'] during app_host init while
+  // normal processes keep tool_net_dgram.js 100% unloaded.
+  const baseNetApiShared = builtins.net || {};
+  const baseDgramApiShared = builtins.dgram;
+  function ensureNetDgramShared() {
+    if (!lazyHooks.netDgramLoaded) {
+      lazyHooks.netDgramLoaded = true;
+      Object.defineProperty(builtins, 'net', { value: baseNetApiShared, writable: true, enumerable: true, configurable: true });
+      Object.defineProperty(builtins, 'node:net', { value: baseNetApiShared, writable: true, enumerable: true, configurable: true });
+      Object.defineProperty(builtins, 'dgram', { value: baseDgramApiShared, writable: true, enumerable: true, configurable: true });
+      Object.defineProperty(builtins, 'node:dgram', { value: baseDgramApiShared, writable: true, enumerable: true, configurable: true });
+      if (typeof globalThis.__home_tool_eval_lazy === 'function') {
+        globalThis.__home_tool_eval_lazy('net_dgram');
+      }
+      if (typeof globalThis.__home_tool_install_net_dgram === 'function') {
+        const installNetDgram = globalThis.__home_tool_install_net_dgram;
+        delete globalThis.__home_tool_install_net_dgram;
+        installNetDgram(builtins);
+      }
+      for (let i = 0; i < lazyHooks.netDgram.length; i++) {
+        lazyHooks.netDgram[i](builtins);
+      }
+      lazyHooks.netDgram.length = 0;
+    }
+  }
+  if (typeof globalThis.__home_tool_eval_lazy === 'function' && globalThis.__home_tool_sockets) {
+    const netNamesPre = ['net', 'node:net', 'dgram', 'node:dgram'];
+    for (let i = 0; i < netNamesPre.length; i++) {
+      const nn = netNamesPre[i];
+      Object.defineProperty(builtins, nn, {
+        get() { ensureNetDgramShared(); return builtins[nn]; },
+        set(v) { Object.defineProperty(builtins, nn, { value: v, writable: true, enumerable: true, configurable: true }); },
+        enumerable: true,
+        configurable: true,
+      });
+    }
+  } else if (typeof globalThis.__home_tool_install_net_dgram === 'function') {
     const installNetDgram = globalThis.__home_tool_install_net_dgram;
     delete globalThis.__home_tool_install_net_dgram;
     if (globalThis.__home_tool_sockets) {

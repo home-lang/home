@@ -65,6 +65,16 @@ fn evalLazyBuiltin(
         minified_js.tool_node_sqlite
     else if (std.mem.eql(u8, name, "node_testing_internals"))
         minified_js.tool_node_testing_internals
+    else if (std.mem.eql(u8, name, "v8_base"))
+        minified_js.tool_v8
+    else if (std.mem.eql(u8, name, "node_v8_ext"))
+        minified_js.tool_node_v8_ext
+    else if (std.mem.eql(u8, name, "node_fs_ext"))
+        minified_js.tool_node_fs_ext
+    else if (std.mem.eql(u8, name, "node_binding"))
+        minified_js.tool_node_binding
+    else if (std.mem.eql(u8, name, "node_qs_puny_dc"))
+        minified_js.tool_node_qs_puny_dc
     else
         null;
     if (src) |s| {
@@ -106,7 +116,6 @@ fn installImpl(allocator: std.mem.Allocator, ctx: *opaques.JSContextRef, comptim
         minified_js.tool_timers ++ "\n;\n" ++
         minified_js.tool_spawn ++ "\n;\n" ++
         minified_js.tool_exec ++ "\n;\n" ++
-        minified_js.tool_v8 ++ "\n;\n" ++
         minified_js.tool_net ++ "\n;\n" ++
         minified_js.tool_dns ++ "\n;\n" ++
         minified_js.tool_path_win32 ++ "\n;\n" ++
