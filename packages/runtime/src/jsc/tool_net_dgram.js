@@ -408,6 +408,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       this._readByteLen = 0;
       this._writeQueue = [];
       this._writeQueueHead = 0;
+      this._hungUp = null;
       this._writeOffset = 0;
       this._writeQueueBytes = 0;
       this._wantEnd = false;
@@ -793,7 +794,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
 
       // 2. Flush pending writes
       if (this._writeQueue.length > 0 || (this._wantEnd && !this._shutdownSent)) {
-        this._flushWrites(true);
+        this._flushWrites();
         if (this.destroyed || this._fd < 0) return;
       }
 
@@ -896,9 +897,14 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       }
     }
 
-    /** `polled` says that nobody up the stack waits for this, so what comes in may be handed out. */
-    _flushWrites(polled = false) {
-      if (this.destroyed || this._fd < 0 || this.connecting || this._corked > 0) return;
+    /** The peer is gone, but it may have said why, and that is still there to be read. */
+    _finishHungUp() {
+      while (!this.destroyed && this._wantsRead() && !this._paused && this._handlePoll(1));
+      if (!this.destroyed) this.destroy(this._hungUp);
+    }
+
+    _flushWrites() {
+      if (this.destroyed || this._fd < 0 || this.connecting || this._corked > 0 || this._hungUp) return;
       if (this._flushingWrites) return;
       this._flushingWrites = true;
       try {
@@ -979,11 +985,13 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
             for (const item of cbs) {
               if (item && typeof item.cb === 'function') item.cb(err);
             }
-            // A peer that is gone may have said why, and that is still there to be read.
-            if (polled && (err.code === 'EPIPE' || err.code === 'ECONNRESET')) {
-              while (this._wantsRead() && !this._paused && this._handlePoll(1));
+            if (err.code === 'EPIPE' || err.code === 'ECONNRESET') {
+              // Not now: whoever writes does not expect to be handed anything.
+              this._hungUp = err;
+              (globalThis.process?.nextTick ?? queueMicrotask)(() => this._finishHungUp());
+            } else {
+              this.destroy(err);
             }
-            this.destroy(err);
             return;
           }
           this._bytesWritten += n;
@@ -1128,6 +1136,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         this._writableFinished = false;
         this._readableEnded = false;
         this._writeQueue = [];
+        this._hungUp = null;
         this._writeOffset = 0;
         this._writeQueueBytes = 0;
         this.bytesRead = 0;
