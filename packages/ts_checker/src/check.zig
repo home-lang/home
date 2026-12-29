@@ -201759,6 +201759,13 @@ pub const Checker = struct {
                 }
             }
         }
+        const arg_text = (try self.simpleDiagnosticTypeName(display_arg_t)) orelse try self.allocSimpleTypeName(display_arg_t);
+        const param_text = (try self.simpleDiagnosticTypeName(param_t)) orelse try self.allocSimpleTypeName(param_t);
+        if (arg_text != null and param_text != null) return try std.fmt.allocPrint(
+            self.diag_arena.allocator(),
+            "Argument of type '{s}' is not assignable to parameter of type '{s}'.",
+            .{ arg_text.?, param_text.? },
+        );
         return try std.fmt.allocPrint(
             self.diag_arena.allocator(),
             "Argument is not assignable to parameter at position {d}.",
@@ -217169,9 +217176,7 @@ pub const Checker = struct {
         // mismatches read precisely.
         if (param_t < types.Primitive.first_dynamic) return true;
         if (param_t >= self.interner.pool.typeCount()) return true;
-        const param_flags = self.interner.pool.flagsOf(param_t);
-        if (param_flags.is_template_literal) return false;
-        return !param_flags.is_literal;
+        return !self.typeCouldHaveTopLevelSingletonTypes(param_t, 0);
     }
 
     /// TypeScript's `typeCouldHaveTopLevelSingletonTypes`: a unit type (a
@@ -217204,6 +217209,10 @@ pub const Checker = struct {
             const constraint = (self.indexedAccessBaseConstraint(t, 0) catch null) orelse return false;
             if (constraint == t) return false;
             return self.typeCouldHaveTopLevelSingletonTypes(constraint, depth + 1);
+        }
+        if (flags.is_keyof or flags.is_conditional or flags.is_instantiation) {
+            const resolved = self.resolveGenericType(t) catch return false;
+            return resolved != t and self.typeCouldHaveTopLevelSingletonTypes(resolved, depth + 1);
         }
         return flags.is_literal or flags.is_enum_literal or flags.is_unique_symbol or
             flags.is_template_literal or flags.is_string_mapping;
@@ -334906,4 +334915,21 @@ test "checker: a promise passed to a generic call keeps its value" {
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: an argument error names both types" {
+    const b = try newBoundSetup(
+        \\interface Props { label: number; size: "s" | "m" } declare function f(p: Props & { id?: string }): void; declare function g(k: keyof { a: 1; b: 2 }): void; g("a"); declare const o: { label: string; size: "m" };
+        \\f(o); g("z");
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.argument_type_mismatch, b.base.checker.diagnostics.items[0].code);
+    try T.expectEqual(@as(usize, 2), b.base.checker.diagnostics.items.len);
+    for ([_][]const u8{
+        "Argument of type '{ label: string; size: \"m\"; }' is not assignable to parameter of type 'Props & { id?: string | undefined; }'.",
+        "Argument of type '\"z\"' is not assignable to parameter of type '\"a\" | \"b\"'.",
+    }, b.base.checker.diagnostics.items) |want, got| try T.expectEqualStrings(want, got.message);
 }
