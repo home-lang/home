@@ -3748,43 +3748,21 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       urlMod.Url = Url;
     }
     if (typeof urlMod.domainToASCII !== 'function') {
-      let idnaLoaded = false;
-      const loadIdna = () => {
-        if (idnaLoaded) return;
-        idnaLoaded = true;
-        delete urlMod.domainToASCII;
-        delete urlMod.domainToUnicode;
-        if (builtins['node:url']) {
-          delete builtins['node:url'].domainToASCII;
-          delete builtins['node:url'].domainToUnicode;
+      urlMod.domainToASCII = function domainToASCII(domain) {
+        if (arguments.length < 1) {
+          throw nodeErr('ERR_MISSING_ARGS', 'The "domain" argument must be specified', TypeError);
         }
-        void builtins.punycode;
-        const origA = urlMod.domainToASCII;
-        const origU = urlMod.domainToUnicode;
-        if (typeof origA === 'function') {
-          urlMod.domainToASCII = function domainToASCII(domain) {
-            if (arguments.length >= 1 && typeof domain === 'string' && domain.includes(':')) return '';
-            return origA.apply(this, arguments);
-          };
-        }
-        if (typeof origU === 'function') {
-          urlMod.domainToUnicode = function domainToUnicode(domain) {
-            if (arguments.length >= 1 && typeof domain === 'string' && domain.includes(':')) return '';
-            return origU.apply(this, arguments);
-          };
-        }
-        if (builtins['node:url']) {
-          builtins['node:url'].domainToASCII = urlMod.domainToASCII;
-          builtins['node:url'].domainToUnicode = urlMod.domainToUnicode;
-        }
+        if (typeof domain === 'string' && domain.includes(':')) return '';
+        const p = builtins.punycode;
+        return p && typeof p._idnaConvert === 'function' ? p._idnaConvert(domain, false) : '';
       };
-      urlMod.domainToASCII = function domainToASCII() {
-        loadIdna();
-        return urlMod.domainToASCII.apply(this, arguments);
-      };
-      urlMod.domainToUnicode = function domainToUnicode() {
-        loadIdna();
-        return urlMod.domainToUnicode.apply(this, arguments);
+      urlMod.domainToUnicode = function domainToUnicode(domain) {
+        if (arguments.length < 1) {
+          throw nodeErr('ERR_MISSING_ARGS', 'The "domain" argument must be specified', TypeError);
+        }
+        if (typeof domain === 'string' && domain.includes(':')) return '';
+        const p = builtins.punycode;
+        return p && typeof p._idnaConvert === 'function' ? p._idnaConvert(domain, true) : '';
       };
       if (builtins['node:url']) {
         builtins['node:url'].domainToASCII = urlMod.domainToASCII;
@@ -15704,9 +15682,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       enumerable: false,
       configurable: true,
     });
-    CompatDate.parse = wrappedDateParse;
-    CompatDate.now = OrigDate.now;
-    CompatDate.UTC = OrigDate.UTC;
+    Object.defineProperties(CompatDate, {
+      parse: { value: wrappedDateParse, writable: true, enumerable: false, configurable: true },
+      now: { value: OrigDate.now, writable: true, enumerable: false, configurable: true },
+      UTC: { value: OrigDate.UTC, writable: true, enumerable: false, configurable: true },
+    });
     globalThis.Date = CompatDate;
   }
 

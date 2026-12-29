@@ -736,6 +736,14 @@ globalThis.__home_tool_init_qs_puny_dc = function(deps) {
         }
         return out.join('.');
       };
+      if (builtins.punycode) {
+        Object.defineProperty(builtins.punycode, '_idnaConvert', {
+          value: idnaConvert,
+          writable: true,
+          enumerable: false,
+          configurable: true,
+        });
+      }
       if (typeof urlApi.domainToASCII !== 'function') {
         urlApi.domainToASCII = function domainToASCII(domain) {
           if (arguments.length < 1) {
