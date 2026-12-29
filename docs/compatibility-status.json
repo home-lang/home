@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-29 04:29 UTC",
-  "git_sha": "484686659",
+  "generated_at": "2026-12-29 05:04 UTC",
+  "git_sha": "0f87a9d8a",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1265,12 +1265,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 177,
+      "passed": 176,
       "skipped": 16,
-      "failed": 72,
-      "pass_rate_pct": 71.08,
-      "coverage_pct": 66.79,
-      "elapsed_sec": 70.7,
+      "failed": 73,
+      "pass_rate_pct": 70.68,
+      "coverage_pct": 66.42,
+      "elapsed_sec": 72.5,
       "categories": {
         "(root)": {
           "passed": 15,
@@ -1337,12 +1337,12 @@
           "coverage_pct": 0.0
         },
         "dns": {
-          "passed": 3,
+          "passed": 2,
           "skipped": 0,
-          "failed": 0,
+          "failed": 1,
           "total": 3,
-          "pass_rate_pct": 100.0,
-          "coverage_pct": 100.0
+          "pass_rate_pct": 66.7,
+          "coverage_pct": 66.7
         },
         "events": {
           "passed": 1,
@@ -1556,7 +1556,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 19
+          "count": 18
         },
         {
           "error": "Error: Failed to spawn process: null",
@@ -1579,7 +1579,7 @@
           "count": 2
         },
         {
-          "error": "Error: Expected 57.25 < 40",
+          "error": "Error: Expected 57.125 < 40",
           "count": 1
         },
         {
@@ -1591,7 +1591,11 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 45210009 >= 46363443",
+          "error": "Error: Expected 45270630 >= 46476492",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected { address: '2a00:<line>:c0f::71', family: 6 } to equal { address: '2a00:<line>:c0f::66', family: 6 }",
           "count": 1
         },
         {
@@ -1629,10 +1633,6 @@
         {
           "error": "Uncaught uncaughtException: RangeError: Array buffer allocation failed",
           "count": 1
-        },
-        {
-          "error": "Uncaught uncaughtException: RangeError: Invalid string length",
-          "count": 1
         }
       ],
       "title": "Bun Node.js Compat (js/node)",
@@ -1641,12 +1641,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 2679,
+      "passed": 2683,
       "skipped": 96,
-      "failed": 43,
-      "pass_rate_pct": 98.42,
-      "coverage_pct": 95.07,
-      "elapsed_sec": 245.8,
+      "failed": 39,
+      "pass_rate_pct": 98.57,
+      "coverage_pct": 95.21,
+      "elapsed_sec": 251.6,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -1777,12 +1777,12 @@
           "coverage_pct": 100.0
         },
         "cluster": {
-          "passed": 53,
+          "passed": 54,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 54,
-          "pass_rate_pct": 98.1,
-          "coverage_pct": 98.1
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "common": {
           "passed": 2,
@@ -2385,12 +2385,12 @@
           "coverage_pct": 100.0
         },
         "sigint": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 1,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "signal": {
           "passed": 4,
@@ -2545,12 +2545,12 @@
           "coverage_pct": 80.0
         },
         "vm": {
-          "passed": 91,
+          "passed": 93,
           "skipped": 0,
-          "failed": 6,
+          "failed": 4,
           "total": 97,
-          "pass_rate_pct": 93.8,
-          "coverage_pct": 93.8
+          "pass_rate_pct": 95.9,
+          "coverage_pct": 95.9
         },
         "warn": {
           "passed": 1,
@@ -2620,11 +2620,11 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 14
+          "count": 13
         },
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
-          "count": 12
+          "count": 11
         },
         {
           "error": "AssertionError: Expected values to be strictly deep-equal:",
@@ -2671,14 +2671,6 @@
           "count": 1
         },
         {
-          "error": "-   code: 'ERR_SCRIPT_EXECUTION_INTERRUPTED',",
-          "count": 1
-        },
-        {
-          "error": "Uncaught uncaughtException: RangeError: evaluation step budget exceeded",
-          "count": 1
-        },
-        {
           "error": "NOTE: The test started as a child_process using these flags: [ '--abort-on-uncaught-exception' ] Use NODE_SKIP_FLAG_CHEC",
           "count": 1
         },
@@ -2702,7 +2694,7 @@
       "failed": 2,
       "pass_rate_pct": 94.74,
       "coverage_pct": 72.0,
-      "elapsed_sec": 30.8,
+      "elapsed_sec": 32.3,
       "categories": {
         "buffer": {
           "passed": 0,
