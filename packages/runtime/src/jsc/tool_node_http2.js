@@ -2262,6 +2262,11 @@ globalThis.__home_tool_init_http2 = function(deps) {
         socket.on('data', (chunk) => this._onSocketData(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
         socket.on('error', (err) => {
           if (!this.destroyed) {
+            // Who said goodbye may hang up as it likes.
+            if (err && (err.code === 'ECONNRESET' || err.code === 'EPIPE') && this._goawayReceived) {
+              this.destroy();
+              return;
+            }
             if (err && err.code === 'EPIPE' && this.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_CLIENT) {
               this._finalizeSession();
               return;
@@ -3065,8 +3070,14 @@ globalThis.__home_tool_init_http2 = function(deps) {
           return;
         }
         if (type === FRAME_GOAWAY) {
-          this._goawayReceived = true;
           const lastStreamId = payload.length >= 4 ? (payload.readUInt32BE(0) & 0x7fffffff) : 0;
+          // It names the last one of our streams that the peer has seen: a client's are odd, a server's are even.
+          if (lastStreamId !== 0 && (lastStreamId % 2 === 1) !== (this.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_CLIENT)) {
+            this.goaway(HTTP2_CONSTANTS.NGHTTP2_PROTOCOL_ERROR);
+            this.destroy(new NghttpError('Protocol error', 'ERR_HTTP2_ERROR'));
+            return;
+          }
+          this._goawayReceived = true;
           const errorCode = payload.length >= 8 ? payload.readUInt32BE(4) : 0;
           const opaqueData = payload.length > 8 ? payload.subarray(8) : Buffer.alloc(0);
           this.emit('goaway', errorCode, lastStreamId, opaqueData);
@@ -3709,6 +3720,7 @@ globalThis.__home_tool_init_http2 = function(deps) {
         buf.writeUInt32BE(Number(code) >>> 0, 4);
         if (extra.length > 0) extra.copy(buf, 8);
         this._sendFrame(FRAME_GOAWAY, 0, 0, buf);
+        this._goawaySent = true;
       }
       _finishClosing() {
         if (this.destroyed) return;
@@ -3801,7 +3813,8 @@ globalThis.__home_tool_init_http2 = function(deps) {
             : undefined;
         }
         this._clientInitiatedDestroy = true;
-        if (code !== HTTP2_CONSTANTS.NGHTTP2_NO_ERROR && !this.closed) {
+        // Also without an error, so that the peer can tell this from a connection that broke.
+        if (code !== HTTP2_CONSTANTS.NGHTTP2_NO_ERROR ? !this.closed : !this._goawaySent && this._rawSocket && !this._rawSocket.destroyed && !this._rawSocket.connecting) {
           try { this.goaway(code); } catch {}
         }
         this.destroyed = true;
@@ -3893,7 +3906,7 @@ globalThis.__home_tool_init_http2 = function(deps) {
                   s._remoteEnded = true;
                   s.emit('end');
                 }
-              } else if (!s._remoteEnded && s._rxFlowing && !this._goawayReceived && !this._clientInitiatedDestroy) {
+              } else if (!s._remoteEnded && s._rxFlowing && !this._clientInitiatedDestroy) {
                 s._remoteEnded = true;
                 s.emit('end');
               } else if (!s._responseReceived && !this._sessErrEmitted && s.listenerCount('error') > 0) {
