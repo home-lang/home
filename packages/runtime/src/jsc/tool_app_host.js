@@ -1690,6 +1690,8 @@
   const activePipes = [];
   const activeWritablePipes = [];
   const activeHttpStreams = [];
+  // A response body is read no further ahead of its client than this.
+  const HTTP_STREAM_HIGH_WATER = 256 * 1024;
   const activeChildren = [];
   const scratchPipeBuf = new Uint8Array(64 * 1024);
 
@@ -2532,6 +2534,7 @@
             let streamDone = false;
             const streamEntry = {
               reqId,
+              resume: null,
               abort() {
                 if (streamDone) return;
                 streamDone = true;
@@ -2555,10 +2558,15 @@
                   return;
                 }
                 const chunk = value instanceof Uint8Array ? value : toUint8(value);
-                if (chunk.byteLength > 0 && !httpStreamChunk(reqId, chunk)) {
+                const unsent = chunk.byteLength > 0 ? httpStreamChunk(reqId, chunk) : 0;
+                if (unsent < 0) {
                   cleanup();
                   reqAbort.abort();
                   try { Promise.resolve(reader.cancel()).catch(() => {}); } catch {}
+                  return;
+                }
+                if (unsent >= HTTP_STREAM_HIGH_WATER) {
+                  streamEntry.resume = pump;
                   return;
                 }
                 pump();
@@ -2998,12 +3006,19 @@
     if (typeof httpStreamOpen === 'function') {
       for (let i = activeHttpStreams.length - 1; i >= 0; i--) {
         const st = activeHttpStreams[i];
-        if (!httpStreamOpen(st.reqId)) {
+        const unsent = httpStreamOpen(st.reqId);
+        if (unsent < 0) {
           activeHttpStreams.splice(i, 1);
           didWork = true;
           st.abort();
         } else {
           hasActive = true;
+          if (st.resume && unsent < HTTP_STREAM_HIGH_WATER) {
+            const resume = st.resume;
+            st.resume = null;
+            didWork = true;
+            resume();
+          }
         }
       }
     }
