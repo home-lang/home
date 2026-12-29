@@ -14,6 +14,7 @@
   const httpStreamChunk = globalThis.__home_app_http_stream_chunk;
   const httpStreamEnd = globalThis.__home_app_http_stream_end;
   const httpStreamOpen = globalThis.__home_app_http_stream_open;
+  const httpDetach = globalThis.__home_app_http_detach;
   const httpStop = globalThis.__home_app_http_stop;
   const tcpListenOpen = globalThis.__home_app_listen_open;
   const tcpListenClose = globalThis.__home_app_listen_close;
@@ -69,7 +70,7 @@
   const internalNames = [
     '__home_app_http_serve', '__home_app_http_serve_raw', '__home_app_http_serve_unix', '__home_app_http_finish', '__home_app_http_finish_raw', '__home_app_http_stream_start',
     '__home_app_http_stream_chunk', '__home_app_http_stream_end', '__home_app_http_stream_open',
-    '__home_app_http_stop', '__home_app_listen_open', '__home_app_listen_close',
+    '__home_app_http_detach', '__home_app_http_stop', '__home_app_listen_open', '__home_app_listen_close',
     '__home_app_fetch_start', '__home_app_fetch_poll',
     '__home_app_spawn_async', '__home_app_spawn_detached', '__home_app_waitpid', '__home_app_kill',
     '__home_app_fd_read_into', '__home_app_fd_write_from', '__home_app_fd_close',
@@ -2370,6 +2371,7 @@
     let errorHandler = typeof options.error === 'function' ? options.error : null;
     const pendingReqs = new Map();
     const reqIpMap = new WeakMap();
+    const reqIds = new WeakMap();
     let serverStopped = false;
     let stopHandle = null;
     const pendingStopResolvers = [];
@@ -2420,6 +2422,7 @@
         body: bodyBytes || null,
         signal: reqAbort.signal,
       });
+      reqIds.set(req, reqId);
       if (typeof remoteAddress === 'string' && remoteAddress.length > 0) {
         reqIpMap.set(req, {
           address: remoteAddress,
@@ -2618,6 +2621,17 @@
         return req && typeof req === 'object' ? (reqIpMap.get(req) || null) : null;
       },
       timeout(_req, _seconds) {},
+      // Hands over a request's connection, for a protocol that replaces HTTP on
+      // it. Whatever the handler returns afterwards has nowhere to go.
+      [Symbol.for('home.serve.detach')](req) {
+        const reqId = reqIds.get(req);
+        if (reqId === undefined || !pendingReqs.has(reqId) || typeof httpDetach !== 'function') return null;
+        const taken = httpDetach(reqId);
+        if (!taken) return null;
+        reqIds.delete(req);
+        finishPending(reqId);
+        return { fd: taken[0], rest: taken[1] };
+      },
       fetch(reqOrUrl, init) {
         const req = (reqOrUrl instanceof HomeRequest || (typeof globalThis.Request === 'function' && reqOrUrl instanceof globalThis.Request))
           ? reqOrUrl
