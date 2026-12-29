@@ -34573,7 +34573,8 @@ pub const Checker = struct {
                 try self.report(node, TsCodes.await_operand_must_be_valid_promise_or_no_callable_then, "Type of 'await' operand must either be a valid promise or must not contain a callable 'then' member.");
                 return .{ .type = t, .invalid_thenable = true };
             },
-            .promised => |promised| return .{ .type = promised },
+            // Awaiting flattens every level: `Promise<Promise<T>>` is `T`.
+            .promised => |promised| return .{ .type = self.evalAwaited(promised) },
         }
     }
 
@@ -34584,7 +34585,8 @@ pub const Checker = struct {
                 try self.report(node, TsCodes.async_generator_yield_operand_must_be_valid_promise_or_no_callable_then, "Type of 'yield' operand in an async generator must either be a valid promise or must not contain a callable 'then' member.");
                 return .{ .type = t, .invalid_thenable = true };
             },
-            .promised => |promised| return .{ .type = promised },
+            // Awaiting flattens every level: `Promise<Promise<T>>` is `T`.
+            .promised => |promised| return .{ .type = self.evalAwaited(promised) },
         }
     }
 
@@ -34595,7 +34597,8 @@ pub const Checker = struct {
                 try self.report(node, TsCodes.async_generator_yield_star_element_must_be_valid_promise_or_no_callable_then, "Type of iterated elements of a 'yield*' operand must either be a valid promise or must not contain a callable 'then' member.");
                 return .{ .type = t, .invalid_thenable = true };
             },
-            .promised => |promised| return .{ .type = promised },
+            // Awaiting flattens every level: `Promise<Promise<T>>` is `T`.
+            .promised => |promised| return .{ .type = self.evalAwaited(promised) },
         }
     }
 
@@ -34614,7 +34617,11 @@ pub const Checker = struct {
             for (members) |*member| member.* = self.evalAwaitedDepth(member.*, depth + 1);
             return self.interner.internUnion(members) catch t;
         }
-        const next = self.promiseAssignablePayload(t) orelse return t;
+        const next = self.promiseAssignablePayload(t) orelse resolved: {
+            if (!self.interner.pool.flagsOf(t).is_instantiation) return t;
+            const expanded = self.resolveGenericType(t) catch return t;
+            break :resolved self.promiseAssignablePayload(expanded) orelse return t;
+        };
         if (next == t) return t;
         return self.evalAwaitedDepth(next, depth + 1);
     }
@@ -331696,5 +331703,18 @@ test "checker: satisfies matches a constant literal with a template" {
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: await flattens nested promises" {
+    const b = try newBoundSetup(
+        \\type C<S> = { [K in keyof S]: S[K] extends (...a: infer A) => infer R ? (...a: A) => Promise<Awaited<R>> : never }; declare function mk<S>(): C<S>; const d = mk<{ h(s: string): Promise<string> }>(); type W<R> = (...a: any[]) => Promise<Awaited<R>>; declare const w: W<Promise<string>>; async function f() { (await d.h("a")).length; (await w()).length; }
+        \\async function g() { (await d.h("a")).nope; }
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
 }
