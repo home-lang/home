@@ -155973,10 +155973,22 @@ pub const Checker = struct {
         if (f.return_type == hir_mod.none_node_id and
             f.body != hir_mod.none_node_id and self.hir.kindOf(f.body) != .block_stmt)
         {
-            const body_t = if (self.hir.typeOf(f.body) != types.Primitive.none)
-                self.hir.typeOf(f.body)
-            else
-                try self.checkExpression(f.body);
+            const body_t = if (self.hir.typeOf(f.body) != types.Primitive.none) self.hir.typeOf(f.body) else blk: {
+                // The parameters hide outer names here too.
+                try self.pushNarrowScope();
+                defer self.popNarrowScope();
+                var index: usize = 0;
+                for (hir_mod.fnParams(self.hir, fn_node)) |param_node| {
+                    if (self.hir.kindOf(param_node) != .parameter or self.isThisParameter(param_node)) continue;
+                    if (index >= param_ts.len) break;
+                    const name = hir_mod.parameterOf(self.hir, param_node).name;
+                    if (name != hir_mod.none_node_id and self.hir.kindOf(name) == .identifier) {
+                        try self.recordNarrow(hir_mod.identifierOf(self.hir, name).name, param_ts[index]);
+                    }
+                    index += 1;
+                }
+                break :blk try self.checkExpression(f.body);
+            };
             if (self.isContextualFunctionExpressionLike(f.body)) {
                 ret_t = try self.functionExpressionInferenceSignature(f.body, body_t, true);
             } else if (preserve_direct_literal_return or self.hir.kindOf(f.body) == .conditional) {
@@ -331762,5 +331774,18 @@ test "checker: flatMap accepts a callback that returns any" {
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: a callback before its argument hides an outer constant" {
+    const b = try newBoundSetup(
+        \\function r<T, U>(f: (m: T) => U, m: T): U { return f(m); } const m = "outer"; const n: number = r(m => m.b, { b: 1 });
+        \\const q: string = r(m => m.b, { b: 1 });
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
 }
