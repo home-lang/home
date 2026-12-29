@@ -134266,7 +134266,7 @@ pub const Checker = struct {
                                     self.functionExpressionHasContextSensitiveParameters(args[i])) continue;
                                 const param_t = param_ts[i];
                                 if (param_t >= self.interner.pool.typeCount()) continue;
-                                if (self.interner.pool.flagsOf(param_t).is_signature) {
+                                if (self.parameterInfersAsCallback(param_t, arg_types.items[i])) {
                                     const param_pred = self.signature_param_predicates.get(.{
                                         .signature = effective_callee_t,
                                         .param_index = @intCast(i),
@@ -134395,7 +134395,7 @@ pub const Checker = struct {
                                     if ((phase == 0) == is_contextual_callback) continue;
                                     const param_t = param_ts[i];
                                     if (param_t >= self.interner.pool.typeCount()) continue;
-                                    if (self.interner.pool.flagsOf(param_t).is_signature) {
+                                    if (self.parameterInfersAsCallback(param_t, arg_types.items[i])) {
                                         const param_pred = self.signature_param_predicates.get(.{
                                             .signature = effective_callee_t,
                                             .param_index = @intCast(i),
@@ -190991,6 +190991,17 @@ pub const Checker = struct {
         try self.inferFromArgument(target, source, argument, subs);
     }
 
+    /// Whether inference reads `param_t` through its signature. The other
+    /// members of `S | (() => S)` take an argument that is not a function.
+    fn parameterInfersAsCallback(self: *Checker, param_t: TypeId, arg_t: TypeId) bool {
+        const flags = self.interner.pool.flagsOf(param_t);
+        if (!flags.is_signature) return false;
+        if (!flags.is_union or arg_t >= self.interner.pool.typeCount()) return true;
+        // `Partial<S>` ranks below the other candidates for `S`.
+        for (self.interner.unionMembers(param_t)) |member| if (self.typeIsMappedPayloadType(member)) return true;
+        return self.interner.pool.flagsOf(arg_t).is_signature or self.firstSignatureType(arg_t) != null;
+    }
+
     fn inferCallSubstitutions(
         self: *Checker,
         sig: TypeId,
@@ -191029,7 +191040,7 @@ pub const Checker = struct {
                 const param_t = param_ts[i];
                 const arg_t = arg_types[i];
                 if (param_t >= self.interner.pool.typeCount() or arg_t >= self.interner.pool.typeCount()) continue;
-                if (self.interner.pool.flagsOf(param_t).is_signature) {
+                if (self.parameterInfersAsCallback(param_t, arg_t)) {
                     const predicate = self.signature_param_predicates.get(.{
                         .signature = sig,
                         .param_index = @intCast(i),
@@ -191094,7 +191105,7 @@ pub const Checker = struct {
                 const param_t = param_ts[i];
                 const arg_t = arg_types[i];
                 if (param_t >= self.interner.pool.typeCount() or arg_t >= self.interner.pool.typeCount()) continue;
-                if (self.interner.pool.flagsOf(param_t).is_signature) {
+                if (self.parameterInfersAsCallback(param_t, arg_t)) {
                     const predicate = self.signature_param_predicates.get(.{
                         .signature = sig,
                         .param_index = @intCast(i),
@@ -331516,5 +331527,18 @@ test "checker: class methods keep every overload" {
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.no_overload_matches, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: a value or callback parameter infers from a plain value" {
+    const b = try newBoundSetup(
+        \\declare function us<S>(i: S | (() => S)): [S, (v: S | ((p: S) => S)) => void]; const [n, set] = us(0); n.toFixed(); set(1); set(p => p + 1); const [s] = us(() => "a"); s.length; const [o] = us({ a: 1 }); o.a.toFixed(); declare function un<T>(v: T | ((x: string) => T), d: T): T; un(1, 2).toFixed();
+        \\n.nope;
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
 }
