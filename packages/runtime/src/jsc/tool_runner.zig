@@ -896,6 +896,7 @@ fn hasEvalModuleSyntax(input: []const u8) bool {
 var g_tsconfig_override: ?[]const u8 = null;
 var g_test_default_utc: bool = false;
 var g_exec_argv: []const []const u8 = &.{};
+var g_eval_source: ?[]const u8 = null;
 
 fn runSourceImpl(
     allocator: std.mem.Allocator,
@@ -974,6 +975,14 @@ fn runSourceImpl(
         enable_app.deinit(allocator);
     }
     tool_runtime.builtins.installWithMode(allocator, ctx, is_app, include_compat);
+    if (g_eval_source) |eval_src| {
+        const eval_json = try std.json.Stringify.valueAlloc(allocator, eval_src, .{});
+        defer allocator.free(eval_json);
+        const eval_js = try std.fmt.allocPrint(allocator, "if (globalThis.process) globalThis.process._eval = {s};", .{eval_json});
+        defer allocator.free(eval_js);
+        const set_eval = try tool_runtime.evaluate.evaluateUtf8Detailed(allocator, ctx, eval_js, "home:tool-process-eval", 1);
+        set_eval.deinit(allocator);
+    }
     var app_host: ?tool_runtime.app_host.Host = if (enable_app_host) tool_runtime.app_host.Host.init(allocator, ctx) else null;
     defer if (app_host) |*h| h.deinit();
     if (app_host) |*h| {
@@ -1438,6 +1447,8 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
         const is_explicit_eval = std.mem.eql(u8, command, "eval");
         const print_flag_cmd = std.mem.eql(u8, command, "-p") or std.mem.eql(u8, command, "--print");
         const input = iterator.next() orelse usage();
+        g_eval_source = input;
+        defer g_eval_source = null;
         var eval_extra_args: std.ArrayListUnmanaged([]const u8) = .empty;
         defer eval_extra_args.deinit(allocator);
         var should_print = print_flag_cmd;

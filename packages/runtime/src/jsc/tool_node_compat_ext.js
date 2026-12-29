@@ -11212,6 +11212,37 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
       };
     }
+    if (!('_eval' in proc)) {
+      proc._eval = undefined;
+    }
+    if (typeof proc._debugProcess !== 'function') {
+      proc._debugProcess = function _debugProcess() {
+        return undefined;
+      };
+    }
+    if (typeof proc._debugEnd !== 'function') {
+      proc._debugEnd = function _debugEnd() {
+        try {
+          if (builtins.inspector && typeof builtins.inspector.close === 'function') {
+            builtins.inspector.close();
+          }
+        } catch {}
+        return undefined;
+      };
+    }
+    let profilerIdleNotifierActive = false;
+    if (typeof proc._startProfilerIdleNotifier !== 'function') {
+      proc._startProfilerIdleNotifier = function _startProfilerIdleNotifier() {
+        profilerIdleNotifierActive = true;
+        return undefined;
+      };
+    }
+    if (typeof proc._stopProfilerIdleNotifier !== 'function') {
+      proc._stopProfilerIdleNotifier = function _stopProfilerIdleNotifier() {
+        profilerIdleNotifierActive = false;
+        return undefined;
+      };
+    }
     if (!proc.allowedNodeEnvironmentFlags) {
       const baseFlags = [
         '--conditions', '-C', '--diagnostic-dir', '--disable-proto', '--dns-result-order',
