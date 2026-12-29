@@ -105,6 +105,9 @@ pub extern "c" fn JSObjectIsConstructor(ctx: ?*JSContextRef, object: ?*JSObject)
 // ---- Typed arrays (TextEncoder/TextDecoder etc.) -----------------------
 // Mirrors <JavaScriptCore/JSTypedArray.h>.
 pub extern "c" fn JSObjectMakeTypedArray(ctx: ?*JSContextRef, array_type: JSTypedArrayType, length: usize, exception: ExceptionRef) ?*JSObject;
+pub extern "c" fn JSObjectMakeTypedArrayWithArrayBufferAndOffset(ctx: ?*JSContextRef, array_type: JSTypedArrayType, buffer: ?*JSObject, byte_offset: usize, length: usize, exception: ExceptionRef) ?*JSObject;
+pub extern "c" fn JSObjectGetTypedArrayBuffer(ctx: ?*JSContextRef, object: ?*JSObject, exception: ExceptionRef) ?*JSObject;
+pub extern "c" fn JSObjectSetPrototype(ctx: ?*JSContextRef, object: ?*JSObject, value: ?*JSValue) void;
 pub extern "c" fn JSObjectGetTypedArrayBytesPtr(ctx: ?*JSContextRef, object: ?*JSObject, exception: ExceptionRef) ?*anyopaque;
 pub extern "c" fn JSObjectGetTypedArrayLength(ctx: ?*JSContextRef, object: ?*JSObject, exception: ExceptionRef) usize;
 pub extern "c" fn JSObjectGetTypedArrayByteLength(ctx: ?*JSContextRef, object: ?*JSObject, exception: ExceptionRef) usize;

@@ -59,6 +59,8 @@
   const bufIndexOfNative = globalThis.__home_app_buf_index_of;
   const bufToStringNative = globalThis.__home_app_buf_to_string;
   const bufFromStringNative = globalThis.__home_app_buf_from_string;
+  const setBufProtoNative = globalThis.__home_app_set_buf_proto;
+  const bufAllocPooledNative = globalThis.__home_app_buf_alloc_pooled;
   const gcRequestNative = globalThis.__home_app_gc;
   const setEventTick = globalThis.__home_app_set_event_tick;
   const quiesceTestLoop = globalThis.__home_app_quiesce_test_loop;
@@ -80,7 +82,7 @@
     '__home_app_fs_fd_fstat', '__home_app_fs_fd_fsync', '__home_app_fs_fd_ftruncate',
     '__home_app_os_loadavg', '__home_app_os_sysinfo', '__home_app_os_network_interfaces',
     '__home_app_process_ppid', '__home_app_process_exec_path', '__home_app_process_execve', '__home_app_buf_index_of',
-    '__home_app_buf_to_string', '__home_app_buf_from_string',
+    '__home_app_buf_to_string', '__home_app_buf_from_string', '__home_app_set_buf_proto', '__home_app_buf_alloc_pooled',
     '__home_app_gc', '__home_app_set_event_tick', '__home_app_quiesce_test_loop', '__home_app_full_mode',
   ];
   for (let i = 0; i < internalNames.length; i++) {
@@ -223,10 +225,15 @@
 
   if (fullAppMode && BufferCtor && BufferCtor !== Uint8Array) {
     const origFrom = BufferCtor.from.bind(BufferCtor);
+    const origAllocUnsafe = typeof BufferCtor.allocUnsafe === 'function' ? BufferCtor.allocUnsafe.bind(BufferCtor) : null;
     const origByteLength = BufferCtor.byteLength.bind(BufferCtor);
     const origToString = BufferCtor.prototype.toString;
     const origWrite = BufferCtor.prototype.write;
     const origIndexOf = BufferCtor.prototype.indexOf;
+
+    if (typeof setBufProtoNative === 'function') {
+      setBufProtoNative(BufferCtor.prototype);
+    }
 
     // enc_code: 0=utf8, 1=hex, 2=base64, 3=base64url, 4=ascii, 5=latin1/binary, 6=utf16le
     function encToCode(enc, forgiving) {
@@ -244,18 +251,25 @@
       }
     }
 
-    function wrapAsBuffer(u8) {
-      Object.setPrototypeOf(u8, BufferCtor.prototype);
-      return u8;
-    }
-
     BufferCtor.from = function from(value, encodingOrOffset, length) {
       if (typeof value === 'string') {
         const code = encToCode(encodingOrOffset, true);
-        if (code >= 0) return wrapAsBuffer(bufFromStringNative(value, code));
+        if (code >= 0) return bufFromStringNative(value, code, true);
       }
       return origFrom(value, encodingOrOffset, length);
     };
+
+    if (origAllocUnsafe && typeof bufAllocPooledNative === 'function') {
+      BufferCtor.allocUnsafe = function allocUnsafe(size, alignment) {
+        if (alignment === undefined && typeof size === 'number' && Number.isInteger(size) && size >= 0) {
+          const ps = typeof BufferCtor.poolSize === 'number' ? BufferCtor.poolSize : 8192;
+          if (size < (ps >>> 1)) {
+            return bufAllocPooledNative(size);
+          }
+        }
+        return origAllocUnsafe(size, alignment);
+      };
+    }
 
     BufferCtor.byteLength = function byteLength(value, enc) {
       if (typeof value === 'string') {

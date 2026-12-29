@@ -291,6 +291,115 @@ fn makeJsUint8Array(ctx: *JSContextRef, bytes: []const u8) ?*JSValue {
     return @ptrCast(arr);
 }
 
+fn makeJsBuffer(ctx: *JSContextRef, bytes: []const u8, use_pool: bool) ?*JSValue {
+    const host = if (active) |h| (if (h.ctx == ctx) h else null) else null;
+    var arr: ?*JSObject = null;
+    var byte_off: usize = 0;
+    if (host) |h| {
+        if (bytes.len == 0) {
+            if (h.buf_zero_ab == null) {
+                if (api.JSObjectMakeTypedArray(ctx, .kJSTypedArrayTypeUint8Array, 0, null)) |tmp| {
+                    if (api.JSObjectGetTypedArrayBuffer(ctx, tmp, null)) |ab| {
+                        api.JSValueProtect(ctx, @ptrCast(ab));
+                        h.buf_zero_ab = ab;
+                    }
+                }
+            }
+            if (h.buf_zero_ab) |zab| {
+                arr = api.JSObjectMakeTypedArrayWithArrayBufferAndOffset(ctx, .kJSTypedArrayTypeUint8Array, zab, 0, 0, null);
+            }
+        } else if (use_pool and bytes.len < 4096) {
+            if (h.buf_pool_ab == null or h.buf_pool_off + bytes.len > 8192) {
+                if (h.buf_pool_ab) |old_ab| {
+                    api.JSValueUnprotect(ctx, @ptrCast(old_ab));
+                    h.buf_pool_ab = null;
+                }
+                if (api.JSObjectMakeTypedArray(ctx, .kJSTypedArrayTypeUint8Array, 8192, null)) |tmp| {
+                    if (api.JSObjectGetTypedArrayBuffer(ctx, tmp, null)) |ab| {
+                        api.JSValueProtect(ctx, @ptrCast(ab));
+                        h.buf_pool_ab = ab;
+                        h.buf_pool_off = 0;
+                    }
+                }
+            }
+            if (h.buf_pool_ab) |pab| {
+                byte_off = h.buf_pool_off;
+                arr = api.JSObjectMakeTypedArrayWithArrayBufferAndOffset(ctx, .kJSTypedArrayTypeUint8Array, pab, byte_off, bytes.len, null);
+                if (arr != null) {
+                    h.buf_pool_off = (byte_off + bytes.len + 7) & ~@as(usize, 7);
+                }
+            }
+        }
+    }
+    if (arr == null) {
+        byte_off = 0;
+        arr = api.JSObjectMakeTypedArray(ctx, .kJSTypedArrayTypeUint8Array, bytes.len, null);
+    }
+    const obj = arr orelse return api.JSValueMakeNull(ctx);
+    if (bytes.len > 0) {
+        if (api.JSObjectGetTypedArrayBytesPtr(ctx, obj, null)) |ptr| {
+            @memcpy(@as([*]u8, @ptrCast(ptr))[byte_off..][0..bytes.len], bytes);
+        }
+    }
+    if (host) |h| {
+        if (h.buf_proto) |bp| {
+            api.JSObjectSetPrototype(ctx, obj, bp);
+        }
+    }
+    return @ptrCast(obj);
+}
+
+fn makeJsPooledEmptyBuffer(ctx: *JSContextRef, len: usize) ?*JSValue {
+    const host = if (active) |h| (if (h.ctx == ctx) h else null) else null;
+    var arr: ?*JSObject = null;
+    if (host) |h| {
+        if (len == 0) {
+            if (h.buf_zero_ab == null) {
+                if (api.JSObjectMakeTypedArray(ctx, .kJSTypedArrayTypeUint8Array, 0, null)) |tmp| {
+                    if (api.JSObjectGetTypedArrayBuffer(ctx, tmp, null)) |ab| {
+                        api.JSValueProtect(ctx, @ptrCast(ab));
+                        h.buf_zero_ab = ab;
+                    }
+                }
+            }
+            if (h.buf_zero_ab) |zab| {
+                arr = api.JSObjectMakeTypedArrayWithArrayBufferAndOffset(ctx, .kJSTypedArrayTypeUint8Array, zab, 0, 0, null);
+            }
+        } else if (len < 4096) {
+            if (h.buf_pool_ab == null or h.buf_pool_off + len > 8192) {
+                if (h.buf_pool_ab) |old_ab| {
+                    api.JSValueUnprotect(ctx, @ptrCast(old_ab));
+                    h.buf_pool_ab = null;
+                }
+                if (api.JSObjectMakeTypedArray(ctx, .kJSTypedArrayTypeUint8Array, 8192, null)) |tmp| {
+                    if (api.JSObjectGetTypedArrayBuffer(ctx, tmp, null)) |ab| {
+                        api.JSValueProtect(ctx, @ptrCast(ab));
+                        h.buf_pool_ab = ab;
+                        h.buf_pool_off = 0;
+                    }
+                }
+            }
+            if (h.buf_pool_ab) |pab| {
+                const off = h.buf_pool_off;
+                arr = api.JSObjectMakeTypedArrayWithArrayBufferAndOffset(ctx, .kJSTypedArrayTypeUint8Array, pab, off, len, null);
+                if (arr != null) {
+                    h.buf_pool_off = (off + len + 7) & ~@as(usize, 7);
+                }
+            }
+        }
+    }
+    if (arr == null) {
+        arr = api.JSObjectMakeTypedArray(ctx, .kJSTypedArrayTypeUint8Array, len, null);
+    }
+    const obj = arr orelse return api.JSValueMakeNull(ctx);
+    if (host) |h| {
+        if (h.buf_proto) |bp| {
+            api.JSObjectSetPrototype(ctx, obj, bp);
+        }
+    }
+    return @ptrCast(obj);
+}
+
 fn getTypedArraySlice(ctx: *JSContextRef, val: ?*JSValue) ?[]u8 {
     const v = val orelse return null;
     const ty = api.JSValueGetTypedArrayType(ctx, v, null);
@@ -931,6 +1040,11 @@ pub const Host = struct {
     next_req_id: u64 = 1,
     // Event-loop tick hook registered by tool_app_host.js
     event_tick_fn: ?*JSObject = null,
+    // Cached Buffer.prototype + 8KB slab pool for fast low-RSS native Buffer creation
+    buf_proto: ?*JSValue = null,
+    buf_pool_ab: ?*JSObject = null,
+    buf_pool_off: usize = 0,
+    buf_zero_ab: ?*JSObject = null,
     // Kernel-polled async child pipe read FDs (zero busy-wait)
     pipe_fds: [MAX_PIPE_FDS]c_int = @splat(-1),
     // Quiescent GC bookkeeping (safe to run between turns when no JS frame is active)
@@ -1034,6 +1148,8 @@ pub const Host = struct {
         callback.registerCallback(self.ctx, global, "__home_app_buf_index_of", bufIndexOfNative);
         callback.registerCallback(self.ctx, global, "__home_app_buf_to_string", bufToStringNative);
         callback.registerCallback(self.ctx, global, "__home_app_buf_from_string", bufFromStringNative);
+        callback.registerCallback(self.ctx, global, "__home_app_set_buf_proto", setBufProtoNative);
+        callback.registerCallback(self.ctx, global, "__home_app_buf_alloc_pooled", bufAllocPooledNative);
         callback.registerCallback(self.ctx, global, "__home_app_gc", gcRequestNative);
         callback.registerCallback(self.ctx, global, "__home_app_set_event_tick", setEventTickNative);
         callback.registerCallback(self.ctx, global, "__home_app_quiesce_test_loop", quiesceTestLoopNative);
@@ -1062,6 +1178,18 @@ pub const Host = struct {
         if (self.event_tick_fn) |fn_obj| {
             api.JSValueUnprotect(self.ctx, @ptrCast(fn_obj));
             self.event_tick_fn = null;
+        }
+        if (self.buf_proto) |bp| {
+            api.JSValueUnprotect(self.ctx, bp);
+            self.buf_proto = null;
+        }
+        if (self.buf_pool_ab) |pab| {
+            api.JSValueUnprotect(self.ctx, @ptrCast(pab));
+            self.buf_pool_ab = null;
+        }
+        if (self.buf_zero_ab) |zab| {
+            api.JSValueUnprotect(self.ctx, @ptrCast(zab));
+            self.buf_zero_ab = null;
         }
         if (active == self) active = self.previous;
     }
@@ -3752,15 +3880,42 @@ fn bufToStringNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: us
 }
 
 /// Native O(N) Buffer.from(str, enc).
+fn setBufProtoNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    if (argc >= 1) {
+        if (active) |h| {
+            if (h.ctx == cx) {
+                if (h.buf_proto) |old| api.JSValueUnprotect(cx, old);
+                if (argv[0]) |p| {
+                    api.JSValueProtect(cx, p);
+                    h.buf_proto = p;
+                } else {
+                    h.buf_proto = null;
+                }
+            }
+        }
+    }
+    return api.JSValueMakeUndefined(cx);
+}
+
+fn bufAllocPooledNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    if (argc < 1) return makeJsPooledEmptyBuffer(cx, 0);
+    const n_f = api.JSValueToNumber(cx, argv[0], null);
+    const len: usize = if (n_f > 0) @intFromFloat(n_f) else 0;
+    return makeJsPooledEmptyBuffer(cx, len);
+}
+
 /// enc_code: 0=utf8, 1=hex, 2=base64, 3=base64url, 4=ascii, 5=latin1/binary, 6=utf16le
 fn bufFromStringNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
     const cx = ctx orelse return null;
-    if (argc < 2) return makeJsUint8Array(cx, &.{});
-    const js_str = api.JSValueToStringCopy(cx, argv[0], null) orelse return makeJsUint8Array(cx, &.{});
+    const as_buffer = argc >= 3 and api.JSValueToBoolean(cx, argv[2]);
+    if (argc < 2) return if (as_buffer) makeJsBuffer(cx, &.{}, true) else makeJsUint8Array(cx, &.{});
+    const js_str = api.JSValueToStringCopy(cx, argv[0], null) orelse return if (as_buffer) makeJsBuffer(cx, &.{}, true) else makeJsUint8Array(cx, &.{});
     defer api.JSStringRelease(js_str);
     const enc_code: i32 = @intFromFloat(api.JSValueToNumber(cx, argv[1], null));
     const len = api.JSStringGetLength(js_str);
-    if (len == 0) return makeJsUint8Array(cx, &.{});
+    if (len == 0) return if (as_buffer) makeJsBuffer(cx, &.{}, true) else makeJsUint8Array(cx, &.{});
 
     const chars = api.JSStringGetCharactersPtr(js_str)[0..len];
     const allocator = std.heap.smp_allocator;
@@ -3769,7 +3924,7 @@ fn bufFromStringNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: 
         0 => {
             var out: std.ArrayListUnmanaged(u8) = .empty;
             defer out.deinit(allocator);
-            out.ensureTotalCapacity(allocator, len) catch return makeJsUint8Array(cx, &.{});
+            out.ensureTotalCapacity(allocator, len) catch return if (as_buffer) makeJsBuffer(cx, &.{}, true) else makeJsUint8Array(cx, &.{});
             var i: usize = 0;
             while (i < len) : (i += 1) {
                 var cp: u21 = chars[i];
@@ -3785,12 +3940,15 @@ fn bufFromStringNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: 
                 }
                 var enc_buf: [4]u8 = undefined;
                 const n = std.unicode.utf8Encode(cp, &enc_buf) catch 0;
-                out.appendSlice(allocator, enc_buf[0..n]) catch return makeJsUint8Array(cx, &.{});
+                out.appendSlice(allocator, enc_buf[0..n]) catch return if (as_buffer) makeJsBuffer(cx, &.{}, true) else makeJsUint8Array(cx, &.{});
             }
-            return makeJsUint8Array(cx, out.items);
+            return if (as_buffer) makeJsBuffer(cx, out.items, true) else makeJsUint8Array(cx, out.items);
         },
         1 => {
-            var out = allocator.alloc(u8, len / 2) catch return makeJsUint8Array(cx, &.{});
+            if (len < 2 or hexVal(chars[0]) < 0 or hexVal(chars[1]) < 0) {
+                return if (as_buffer) makeJsBuffer(cx, &.{}, true) else makeJsUint8Array(cx, &.{});
+            }
+            var out = allocator.alloc(u8, len / 2) catch return if (as_buffer) makeJsBuffer(cx, &.{}, true) else makeJsUint8Array(cx, &.{});
             defer allocator.free(out);
             var n: usize = 0;
             var i: usize = 0;
@@ -3801,10 +3959,10 @@ fn bufFromStringNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: 
                 out[n] = @intCast((hi << 4) | lo);
                 n += 1;
             }
-            return makeJsUint8Array(cx, out[0..n]);
+            return if (as_buffer) makeJsBuffer(cx, out[0..n], true) else makeJsUint8Array(cx, out[0..n]);
         },
         2, 3 => {
-            var out = allocator.alloc(u8, (len * 3) / 4 + 4) catch return makeJsUint8Array(cx, &.{});
+            var out = allocator.alloc(u8, (len * 3) / 4 + 4) catch return if (as_buffer) makeJsBuffer(cx, &.{}, true) else makeJsUint8Array(cx, &.{});
             defer allocator.free(out);
             var n: usize = 0;
             var pending: u32 = 0;
@@ -3822,24 +3980,24 @@ fn bufFromStringNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: 
                     n += 1;
                 }
             }
-            return makeJsUint8Array(cx, out[0..n]);
+            return if (as_buffer) makeJsBuffer(cx, out[0..n], true) else makeJsUint8Array(cx, out[0..n]);
         },
         4, 5 => {
-            const out = allocator.alloc(u8, len) catch return makeJsUint8Array(cx, &.{});
+            const out = allocator.alloc(u8, len) catch return if (as_buffer) makeJsBuffer(cx, &.{}, true) else makeJsUint8Array(cx, &.{});
             defer allocator.free(out);
             for (chars, 0..) |ch, idx| out[idx] = @intCast(ch & 0xff);
-            return makeJsUint8Array(cx, out);
+            return if (as_buffer) makeJsBuffer(cx, out, true) else makeJsUint8Array(cx, out);
         },
         6 => {
-            const out = allocator.alloc(u8, len * 2) catch return makeJsUint8Array(cx, &.{});
+            const out = allocator.alloc(u8, len * 2) catch return if (as_buffer) makeJsBuffer(cx, &.{}, true) else makeJsUint8Array(cx, &.{});
             defer allocator.free(out);
             for (chars, 0..) |ch, idx| {
                 out[idx * 2] = @intCast(ch & 0xff);
                 out[idx * 2 + 1] = @intCast((ch >> 8) & 0xff);
             }
-            return makeJsUint8Array(cx, out);
+            return if (as_buffer) makeJsBuffer(cx, out, true) else makeJsUint8Array(cx, out);
         },
-        else => return makeJsUint8Array(cx, &.{}),
+        else => return if (as_buffer) makeJsBuffer(cx, &.{}, true) else makeJsUint8Array(cx, &.{}),
     }
 }
 

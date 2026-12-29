@@ -118,8 +118,9 @@ fn extractParamPairs(c: *types.JSContextRef, val: ?*types.JSValue, allocator: st
     const obj = api.JSValueToObject(c, v, exception) orelse return null;
     const len = api.JSObjectGetTypedArrayByteLength(c, obj, exception);
     if (len < 8) return null;
+    const byte_off = api.JSObjectGetTypedArrayByteOffset(c, obj, exception);
     const ptr = api.JSObjectGetTypedArrayBytesPtr(c, obj, exception) orelse return null;
-    return allocator.dupe(u8, @as([*]const u8, @ptrCast(ptr))[0..len]) catch null;
+    return allocator.dupe(u8, @as([*]const u8, @ptrCast(ptr))[byte_off .. byte_off + len]) catch null;
 }
 
 fn brotliOneShot(
@@ -147,8 +148,9 @@ fn brotliOneShot(
     const allocator = std.heap.smp_allocator;
     const obj = api.JSValueToObject(c, args[1], exception) orelse return null;
     const length = api.JSObjectGetTypedArrayByteLength(c, obj, exception);
+    const byte_off = if (length != 0) api.JSObjectGetTypedArrayByteOffset(c, obj, exception) else 0;
     const raw = if (length != 0) api.JSObjectGetTypedArrayBytesPtr(c, obj, exception) orelse return null else null;
-    const borrowed: []const u8 = if (raw) |p| @as([*]const u8, @ptrCast(p))[0..length] else &.{};
+    const borrowed: []const u8 = if (raw) |p| @as([*]const u8, @ptrCast(p))[byte_off .. byte_off + length] else &.{};
     const input = allocator.dupe(u8, borrowed) catch return failure(c, error.OutOfMemory);
     defer allocator.free(input);
     const params_raw = if (count >= 4) extractParamPairs(c, args[3], allocator, exception) else null;
@@ -289,10 +291,11 @@ fn brotliDecStep(
     const allocator = std.heap.smp_allocator;
     const obj = api.JSValueToObject(c, args[1], exception) orelse return null;
     const total_len = api.JSObjectGetTypedArrayByteLength(c, obj, exception);
+    const byte_off = if (total_len != 0) api.JSObjectGetTypedArrayByteOffset(c, obj, exception) else 0;
     const start = @min(offset, total_len);
     const slice_len = total_len - start;
     const raw = if (total_len != 0) api.JSObjectGetTypedArrayBytesPtr(c, obj, exception) orelse return null else null;
-    const borrowed: []const u8 = if (raw != null and slice_len > 0) @as([*]const u8, @ptrCast(raw.?))[start .. start + slice_len] else &.{};
+    const borrowed: []const u8 = if (raw != null and slice_len > 0) @as([*]const u8, @ptrCast(raw.?))[byte_off + start .. byte_off + start + slice_len] else &.{};
     const input = allocator.dupe(u8, borrowed) catch return api.JSValueMakeUndefined(c);
     defer allocator.free(input);
 
@@ -701,8 +704,9 @@ fn operation(
     const input_max: usize = if (mode == 6 or mode == 7) zstd_max_bytes else max_bytes + max_bytes / 8 + 1024;
     if (length > input_max) return failure(c, error.LimitExceeded);
     const allocator = std.heap.smp_allocator;
+    const byte_off = if (length != 0) api.JSObjectGetTypedArrayByteOffset(c, object, exception) else 0;
     const raw = if (length != 0) api.JSObjectGetTypedArrayBytesPtr(c, object, exception) orelse return null else null;
-    const borrowed: []const u8 = if (raw) |p| @as([*]const u8, @ptrCast(p))[0..length] else &.{};
+    const borrowed: []const u8 = if (raw) |p| @as([*]const u8, @ptrCast(p))[byte_off .. byte_off + length] else &.{};
     // The managed view can relocate when the result is allocated. Copy it
     // before any further JS allocation and never retain a borrowed pointer.
     const input = allocator.dupe(u8, borrowed) catch return failure(c, error.OutOfMemory);
