@@ -10997,6 +10997,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         let origLine = 0;
         let origCol = 0;
         let nameIdx = 0;
+        let hasSeenName = false;
         let i = 0;
         const len = mappings.length;
         const readVLQ = () => {
@@ -11040,6 +11041,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             originalColumn = origCol;
             if (i < len && mappings.charCodeAt(i) !== 44 && mappings.charCodeAt(i) !== 59) {
               nameIdx += readVLQ();
+              hasSeenName = true;
+              name = names[nameIdx];
+            } else if (hasSeenName) {
               name = names[nameIdx];
             }
           }

@@ -3657,6 +3657,24 @@
       if (ipcCount > 1) {
         throw makeCpErr('ERR_IPC_ONE_PIPE', 'Child process can have only one IPC pipe', Error);
       }
+      if (fs && typeof fs.fstatSync === 'function') {
+        for (let i = 0; i < opts.stdio.length; i++) {
+          const s = opts.stdio[i];
+          if (typeof s === 'number' && Number.isInteger(s) && s > 2) {
+            try {
+              fs.fstatSync(s);
+            } catch (fdErr) {
+              if (fdErr && fdErr.code === 'EBADF') {
+                const e = new Error('spawn EBADF');
+                e.code = 'EBADF';
+                e.errno = -9;
+                e.syscall = 'spawn';
+                throw e;
+              }
+            }
+          }
+        }
+      }
     }
     return { command, args: normArgs, opts };
   }
@@ -3995,7 +4013,7 @@
         while (ee.stdio.length <= pair.index) ee.stdio.push(null);
         if (netMod && typeof netMod.Socket === 'function') {
           try {
-            const s = new netMod.Socket({ fd: pair.parentFd });
+            const s = new netMod.Socket({ fd: pair.parentFd, readable: true, writable: true });
             if (typeof s.unref === 'function') s.unref();
             ee.stdio[pair.index] = s;
             extraParentSockets.push(s);

@@ -1176,7 +1176,7 @@ const small_primes = [_]u32{
     229, 233, 239, 241, 251, 257, 263, 269, 271, 277, 281, 283, 293, 307, 311, 313,
 };
 
-fn isProbablePrime(allocator: std.mem.Allocator, n: *const BigInt) !bool {
+fn isProbablePrimeCore(allocator: std.mem.Allocator, n: *const BigInt, skip_trial: bool) !bool {
     var two = try BigInt.initSet(allocator, 2);
     defer two.deinit();
     if (n.order(two) == .lt) return false;
@@ -1186,13 +1186,15 @@ fn isProbablePrime(allocator: std.mem.Allocator, n: *const BigInt) !bool {
     defer q.deinit();
     var r = try BigInt.init(allocator);
     defer r.deinit();
-    var p_big = try BigInt.init(allocator);
-    defer p_big.deinit();
-    for (small_primes) |sp| {
-        try p_big.set(sp);
-        if (n.order(p_big) == .eq) return true;
-        try q.divTrunc(&r, n, &p_big);
-        if (r.eqlZero()) return false;
+    if (!skip_trial) {
+        var p_big = try BigInt.init(allocator);
+        defer p_big.deinit();
+        for (small_primes) |sp| {
+            try p_big.set(sp);
+            if (n.order(p_big) == .eq) return true;
+            try q.divTrunc(&r, n, &p_big);
+            if (r.eqlZero()) return false;
+        }
     }
 
     var n_minus_1 = try BigInt.init(allocator);
@@ -1209,7 +1211,7 @@ fn isProbablePrime(allocator: std.mem.Allocator, n: *const BigInt) !bool {
         s += 1;
     }
 
-    const witnesses = [_]u32{ 2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37 };
+    const witnesses = [_]u32{ 2, 3, 5, 7, 11, 13, 17, 19 };
     var a = try BigInt.init(allocator);
     defer a.deinit();
     var tmp = try BigInt.init(allocator);
@@ -1237,7 +1239,24 @@ fn isProbablePrime(allocator: std.mem.Allocator, n: *const BigInt) !bool {
     return true;
 }
 
-fn generatePrime(allocator: std.mem.Allocator, bits: usize) !BigInt {
+fn isProbablePrime(allocator: std.mem.Allocator, n: *const BigInt) !bool {
+    return isProbablePrimeCore(allocator, n, false);
+}
+
+fn bigModU64(n: *const BigInt, m: u64) u64 {
+    // Compute n mod m directly from little-endian limbs without allocating.
+    const c = n.toConst();
+    var rem: u128 = 0;
+    var i: usize = c.limbs.len;
+    while (i > 0) {
+        i -= 1;
+        const limb: u128 = c.limbs[i];
+        rem = ((rem << @bitSizeOf(std.math.big.Limb)) | limb) % @as(u128, m);
+    }
+    return @intCast(rem);
+}
+
+fn generatePrimeForExponent(allocator: std.mem.Allocator, bits: usize, pub_exp: u64) !BigInt {
     const byte_len = (bits + 7) / 8;
     const raw = try allocator.alloc(u8, byte_len);
     defer allocator.free(raw);
@@ -1248,8 +1267,11 @@ fn generatePrime(allocator: std.mem.Allocator, bits: usize) !BigInt {
 
     var candidate = try BigInt.init(allocator);
     errdefer candidate.deinit();
-    var two = try BigInt.initSet(allocator, 2);
-    defer two.deinit();
+    var step_big = try BigInt.init(allocator);
+    defer step_big.deinit();
+    var rems: [small_primes.len]u32 = undefined;
+    const use_sieve = bits > 16;
+    const check_exp = use_sieve and pub_exp >= 3 and (pub_exp & 1) == 1 and pub_exp <= 0xFFFF_FFFF;
 
     while (true) {
         try io.randomSecure(raw);
@@ -1261,14 +1283,56 @@ fn generatePrime(allocator: std.mem.Allocator, bits: usize) !BigInt {
             hex_buf[i * 2 + 1] = hex_chars[b & 0x0F];
         }
         try candidate.setString(16, hex_buf);
+        if (use_sieve) {
+            for (small_primes, 0..) |sp, idx| {
+                rems[idx] = @intCast(bigModU64(&candidate, sp));
+            }
+        }
+        var rem_e: u64 = if (check_exp) bigModU64(&candidate, pub_exp) else 0;
+
+        var pending_delta: u64 = 0;
         var steps: usize = 0;
         while (steps < 2048) : (steps += 1) {
-            if (try isProbablePrime(allocator, &candidate)) {
-                return candidate;
+            var divisible = false;
+            if (use_sieve) {
+                if (check_exp and rem_e == 1) {
+                    divisible = true;
+                } else {
+                    for (rems) |rm| {
+                        if (rm == 0) {
+                            divisible = true;
+                            break;
+                        }
+                    }
+                }
             }
-            try candidate.add(&candidate, &two);
+            if (!divisible) {
+                if (pending_delta > 0) {
+                    try step_big.set(pending_delta);
+                    try candidate.add(&candidate, &step_big);
+                    pending_delta = 0;
+                }
+                if (try isProbablePrimeCore(allocator, &candidate, use_sieve)) {
+                    return candidate;
+                }
+            }
+            pending_delta += 2;
+            if (use_sieve) {
+                for (small_primes, 0..) |sp, idx| {
+                    const nr = rems[idx] + 2;
+                    rems[idx] = if (nr >= sp) nr - sp else nr;
+                }
+                if (check_exp) {
+                    const ne = rem_e + 2;
+                    rem_e = if (ne >= pub_exp) ne - pub_exp else ne;
+                }
+            }
         }
     }
+}
+
+fn generatePrime(allocator: std.mem.Allocator, bits: usize) !BigInt {
+    return generatePrimeForExponent(allocator, bits, 0);
 }
 
 fn cryptoRsa(
@@ -1303,10 +1367,10 @@ fn cryptoRsa(
         defer one.deinit();
 
         var attempts: usize = 0;
-        while (attempts < 16) : (attempts += 1) {
-            var p = generatePrime(allocator, half_bits) catch return api.JSValueMakeNull(c);
+        while (attempts < 64) : (attempts += 1) {
+            var p = generatePrimeForExponent(allocator, half_bits, pub_exp) catch return api.JSValueMakeNull(c);
             defer p.deinit();
-            var q = generatePrime(allocator, mod_bits - half_bits) catch return api.JSValueMakeNull(c);
+            var q = generatePrimeForExponent(allocator, mod_bits - half_bits, pub_exp) catch return api.JSValueMakeNull(c);
             defer q.deinit();
             if (p.order(q) == .eq) continue;
             if (p.order(q) == .lt) p.swap(&q);
