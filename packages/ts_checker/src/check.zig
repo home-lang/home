@@ -152416,6 +152416,7 @@ pub const Checker = struct {
                 (self.objectLiteralAssignableToTarget(args[arg_i], arg_types[arg_i], constraint) catch false);
             const satisfies = !self.strictNullishInferenceExcludedByConstraint(candidate, constraint) and
                 ((try self.literalSatisfiesRecursiveTemplatePathConstraint(raw_constraint, candidate, subs)) or
+                    (try self.literalFitsTemplateConstraint(candidate, constraint)) or
                     array_literal_satisfies or
                     object_literal_satisfies or
                     self.functionObjectTargetAcceptsArgument(candidate, constraint, 0) or
@@ -187780,6 +187781,15 @@ pub const Checker = struct {
         return false;
     }
 
+    /// `P extends Path<Config>` spells its deeper paths as templates over
+    /// `Path<Config[K]>`, which only the checker can resolve.
+    fn literalFitsTemplateConstraint(self: *Checker, literal_t: TypeId, constraint_t: TypeId) CheckError!bool {
+        return self.stringLiteralValueFromType(literal_t) != null and
+            self.containsTemplateLiteralType(constraint_t) and
+            !self.containsFreeTypeParameter(constraint_t) and
+            try self.checkerAssignableTo(literal_t, constraint_t);
+    }
+
     fn literalSatisfiesRecursiveTemplatePathConstraint(
         self: *Checker,
         raw_constraint_t: TypeId,
@@ -189001,6 +189011,7 @@ pub const Checker = struct {
                             !((self.typeIsKeyofLikeLiteralConstraint(constraint_t) and (self.interner.pool.flagsOf(constraint_t).is_keyof or
                                 try self.literalTypeAssignableToLiteralConstraint(inferred, constraint_t))) or
                                 (self.engine.isAssignableTo(inferred, constraint_t) catch false) or
+                                try self.literalFitsTemplateConstraint(inferred, constraint_t) or
                                 try self.literalSatisfiesRecursiveTemplatePathConstraint(raw_constraint_t, inferred, subs)))
                         {
                             return;
@@ -196903,6 +196914,7 @@ pub const Checker = struct {
                     continue;
                 }
                 if (try self.literalSatisfiesRecursiveTemplatePathConstraint(raw_constraint, candidate_t, subs)) continue;
+                if (try self.literalFitsTemplateConstraint(candidate_t, constraint)) continue;
                 if (self.functionObjectTargetAcceptsArgument(candidate_t, constraint, 0)) continue;
                 if ((try self.constructSignatureArgumentAssignableToParam(candidate_t, constraint)) orelse false) continue;
                 if (!self.builtinFunctionSourceCannotSatisfyCallTarget(candidate_t, constraint) and
@@ -196928,6 +196940,10 @@ pub const Checker = struct {
                 continue;
             }
             if (arg_t == types.Primitive.any or arg_t == types.Primitive.unknown or arg_t == types.Primitive.never) continue;
+            if (arg_t == types.Primitive.string_t and self.containsTemplateLiteralType(constraint)) {
+                // The message names the literal that no template accepts.
+                arg_t = self.literalizeForAsConst(args[i], arg_t) catch arg_t;
+            }
             if (self.functionObjectTargetAcceptsArgument(arg_t, constraint, 0)) continue;
             if ((try self.constructSignatureArgumentAssignableToParam(arg_t, constraint)) orelse false) continue;
             if (!self.builtinFunctionSourceCannotSatisfyCallTarget(arg_t, constraint) and
@@ -331376,5 +331392,18 @@ test "checker: a union with a function reports unknown properties" {
     try s.checker.checkSourceFile(s.root);
     try T.expect(s.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.object_literal_excess_property, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 2);
+}
+
+test "checker: a path argument is checked against its template" {
+    const s = try newSetup(
+        \\type Path<T> = T extends object ? { [K in keyof T & string]: K | `${K}.${Path<T[K]>}` }[keyof T & string] : never; interface C { db: { host: string; port: { n: number } }; name: string } declare function get<P extends Path<C>>(p: P): P; get("db.host"); get("db.port.n"); get("name"); const p: "db" = get("db");
+        \\get("db.nope");
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expect(s.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.argument_type_mismatch, s.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(s, 2);
 }
