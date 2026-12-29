@@ -55,10 +55,10 @@ pub const SourceMap = struct {
     gen_scan_offset: usize = 0,
     gen_scan_line: u32 = 0,
     gen_scan_col: u32 = 0,
-    /// Cached line-start byte offsets for the most recent `source` slice.
+    /// Known positions in the most recent `source` slice, in order.
     src_cached_ptr: ?[*]const u8 = null,
     src_cached_len: usize = 0,
-    src_line_starts: std.ArrayListUnmanaged(u32) = .empty,
+    src_checkpoints: std.ArrayListUnmanaged(Checkpoint) = .empty,
 
     pub fn init(gpa: std.mem.Allocator, file: []const u8) SourceMap {
         return .{
@@ -76,7 +76,7 @@ pub const SourceMap = struct {
         self.sources_content.deinit(self.gpa);
         self.names.deinit(self.gpa);
         self.mappings.deinit(self.gpa);
-        self.src_line_starts.deinit(self.gpa);
+        self.src_checkpoints.deinit(self.gpa);
     }
 
     /// Add a source file; returns its index.
@@ -141,31 +141,36 @@ pub const SourceMap = struct {
         self.gen_scan_line = gen.line;
         self.gen_scan_col = gen.col;
 
-        // Build/reuse cached source line-starts table for O(log N) source position lookup.
-        try self.ensureSrcLineStarts(source);
+        // Build/reuse the checkpoint table for O(log N) source position lookup.
+        try self.ensureSrcCheckpoints(source);
         const src = self.lookupSrcPosition(source, source_offset);
         try self.addMapping(.{ .gen_line = gen.line, .gen_col = gen.col, .src_idx = source_index, .src_line = src.line, .src_col = src.col, .name_idx = null });
     }
 
-    fn ensureSrcLineStarts(self: *SourceMap, source: []const u8) !void {
-        if (self.src_cached_ptr == source.ptr and self.src_cached_len == source.len and self.src_line_starts.items.len > 0) {
+    const Checkpoint = struct { offset: u32, line: u32, col: u32 };
+
+    /// How far a lookup may have to read on from a checkpoint. Line starts alone
+    /// are not enough: minified packages put a whole file on one line, and
+    /// rescanning that line for every mapping took seconds.
+    const checkpoint_distance = 256;
+
+    fn ensureSrcCheckpoints(self: *SourceMap, source: []const u8) !void {
+        if (self.src_cached_ptr == source.ptr and self.src_cached_len == source.len and self.src_checkpoints.items.len > 0) {
             return;
         }
         // Clear cached identity before rebuilding so OOM never marks a partial table valid.
         self.src_cached_ptr = null;
         self.src_cached_len = 0;
-        self.src_line_starts.clearRetainingCapacity();
-        try self.src_line_starts.append(self.gpa, 0);
-        var i: usize = 0;
-        while (i < source.len) {
-            if (source[i] == '\n' or source[i] == '\r') {
-                const cr = source[i] == '\r';
-                i += 1;
-                if (cr and i < source.len and source[i] == '\n') i += 1;
-                try self.src_line_starts.append(self.gpa, @intCast(i));
-            } else {
-                i += 1;
-            }
+        self.src_checkpoints.clearRetainingCapacity();
+        var at: Checkpoint = .{ .offset = 0, .line = 0, .col = 0 };
+        try self.src_checkpoints.append(self.gpa, at);
+        while (at.offset < source.len) {
+            // Stop on a character, not inside one, and never inside a CRLF.
+            var end = @min(@as(usize, at.offset) + checkpoint_distance, source.len);
+            while (end < source.len and (source[end] & 0xc0 == 0x80 or (source[end] == '\n' and source[end - 1] == '\r'))) end += 1;
+            const next = advanceTextPosition(source, at.offset, end, at.line, at.col);
+            at = .{ .offset = @intCast(end), .line = next.line, .col = next.col };
+            try self.src_checkpoints.append(self.gpa, at);
         }
         self.src_cached_ptr = source.ptr;
         self.src_cached_len = source.len;
@@ -175,21 +180,21 @@ pub const SourceMap = struct {
 
     fn lookupSrcPosition(self: *const SourceMap, source: []const u8, offset: usize) LineCol {
         const limit = @min(offset, source.len);
-        const starts = self.src_line_starts.items;
-        if (starts.len == 0) return textPosition(source, limit);
-        // Binary search for largest line index whose start <= limit.
+        const checkpoints = self.src_checkpoints.items;
+        if (checkpoints.len == 0) return textPosition(source, limit);
+        // Binary search for the last checkpoint at or before limit.
         var lo: usize = 0;
-        var hi: usize = starts.len;
+        var hi: usize = checkpoints.len;
         while (lo + 1 < hi) {
             const mid = lo + (hi - lo) / 2;
-            if (starts[mid] <= limit) {
+            if (checkpoints[mid].offset <= limit) {
                 lo = mid;
             } else {
                 hi = mid;
             }
         }
-        const line_start = starts[lo];
-        return advanceTextPosition(source, line_start, limit, @intCast(lo), 0);
+        const from = checkpoints[lo];
+        return advanceTextPosition(source, from.offset, limit, from.line, from.col);
     }
 
     fn advanceTextPosition(text: []const u8, start: usize, limit: usize, init_line: u32, init_col: u32) LineCol {
@@ -555,6 +560,31 @@ test "SourceMap: multi-segment mapping with names" {
     // Second segment: ΔgenCol=13, ΔsrcIdx=0, ΔsrcLine=0, ΔsrcCol=13, Δname=1
     //   13 → "a", 0 → "A", 0 → "A", 13 → "a", 1 → "C" → "aAAaC"
     try T.expect(std.mem.indexOf(u8, json, "\"mappings\":\"AAAAA,aAAaC\"") != null);
+}
+
+test "SourceMap: a lookup matches a scan from the start, without rereading a long line" {
+    // A minified file: one long line with wide characters, then every kind of
+    // line break, and a run of stray continuation bytes.
+    var source: std.ArrayListUnmanaged(u8) = .empty;
+    defer source.deinit(T.allocator);
+    for (0..400) |n| try source.appendSlice(T.allocator, if (n % 3 == 0) "a=\u{1f600};" else "\u{e9}(b);");
+    try source.appendSlice(T.allocator, "\r\nx\ny\rz\r\n\r\n");
+    for (0..300) |_| try source.appendSlice(T.allocator, "\r\n");
+    try source.appendNTimes(T.allocator, 0x80, 600);
+    try source.appendSlice(T.allocator, "\nlast line");
+
+    var sm = SourceMap.init(T.allocator, "out.js");
+    defer sm.deinit();
+    try sm.ensureSrcCheckpoints(source.items);
+    for (0..source.items.len + 2) |offset|
+        try T.expectEqual(SourceMap.textPosition(source.items, offset), sm.lookupSrcPosition(source.items, offset));
+
+    const checkpoints = sm.src_checkpoints.items;
+    for (checkpoints[1..], checkpoints[0 .. checkpoints.len - 1]) |next, previous|
+        try T.expect(next.offset > previous.offset);
+    // Only malformed text may stretch the distance.
+    for (checkpoints[1..8], checkpoints[0..7]) |next, previous|
+        try T.expect(next.offset - previous.offset <= SourceMap.checkpoint_distance + 4);
 }
 
 test "SourceMap: multi-line mappings" {
