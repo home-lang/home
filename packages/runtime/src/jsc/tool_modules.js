@@ -117,6 +117,7 @@
     return load(moduleId(request), this, false);
   };
   Module.prototype._compile = function(content, filename) {
+    if (new.target) throw new TypeError('_compile is not a constructor');
     const src = String(content);
     const fname = typeof filename === 'string' && filename.length > 0 ? filename : (this.filename || '');
     const dirname = fname ? pathApi.dirname(fname) : '.';
@@ -160,6 +161,26 @@
       throw err;
     }
     const resolved = pathApi.resolve(from);
+    if (!isWindows) {
+      if (resolved === '/') return ['/node_modules'];
+      const paths = [];
+      let p = 0;
+      let last = resolved.length;
+      const nmChars = [115, 101, 108, 117, 100, 111, 109, 95, 101, 100, 111, 110];
+      for (let i = resolved.length - 1; i >= 0; --i) {
+        const code = resolved.charCodeAt(i);
+        if (code === 47) {
+          if (p !== 12) paths.push(resolved.slice(0, last) + '/node_modules');
+          last = i;
+          p = 0;
+        } else if (p !== -1) {
+          if (nmChars[p] === code) ++p;
+          else p = -1;
+        }
+      }
+      paths.push('/node_modules');
+      return paths;
+    }
     const paths = [];
     let current = resolved;
     while (true) {
@@ -324,6 +345,7 @@
   // Keep Node's hook signature; this host has no main-only symlink policy.
   // eslint-disable-next-line pickier/no-unused-vars
   Module._resolveFilename = function(request, parent, isMain, options) {
+    if (new.target) throw new TypeError('_resolveFilename is not a constructor');
     moduleId(request, 'request');
     if (isCompatMode() && options !== undefined && options !== null) {
       if (typeof options !== 'object') {
@@ -823,48 +845,6 @@
         throw moduleError('ERR_MODULE_NOT_FOUND', `cannot resolve module ${specifier} from ${basePath}`);
       }
       return fileURL(resolved.path) + urlSuffix;
-    };
-    metadata.resolveSync = function resolveSync(specifier, parent) {
-      let request = moduleId(specifier);
-      if (isBuiltin(request)) {
-        if (request.startsWith('node:') || request.startsWith('bun:')) return request;
-        return isBuiltin(`node:${request}`) ? `node:${request}` : request;
-      }
-      let basePath = payload.path;
-      if (parent !== undefined) {
-        const parentStr = `${parent}`;
-        if (parentStr.slice(0, 5).toLowerCase() === 'file:') {
-          const urlApi = builtins['node:url'];
-          if (urlApi && typeof urlApi.fileURLToPath === 'function') {
-            basePath = urlApi.fileURLToPath(parentStr);
-          } else {
-            basePath = decodeURIComponent(parentStr.slice(7));
-          }
-        } else if (parentStr.length > 0) {
-          basePath = parentStr;
-        }
-      }
-      if (request.slice(0, 5).toLowerCase() === 'file:') {
-        const urlApi = builtins['node:url'];
-        if (urlApi && typeof urlApi.URL === 'function' && typeof urlApi.fileURLToPath === 'function') {
-          const parsed = new urlApi.URL(request);
-          parsed.search = '';
-          parsed.hash = '';
-          request = urlApi.fileURLToPath(parsed.href);
-        } else {
-          request = decodeURIComponent(request.slice(7));
-        }
-      } else if (isPathRequest(request) && (request.includes('?') || request.includes('#'))) {
-        const qIdx = request.indexOf('?');
-        const hIdx = request.indexOf('#');
-        const cut = qIdx === -1 ? hIdx : (hIdx === -1 ? qIdx : Math.min(qIdx, hIdx));
-        request = request.slice(0, cut);
-      }
-      const resolved = resolveNative(request, basePath, true, true);
-      if (resolved === null) {
-        throw moduleError('ERR_MODULE_NOT_FOUND', `cannot resolve module ${specifier} from ${basePath}`);
-      }
-      return resolved.path;
     };
     function staticImport(request) {
       const edge = record.dependencies.find(function(candidate) {

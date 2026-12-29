@@ -310,6 +310,7 @@
     EROFS: 'read-only file system',
     ELOOP: 'too many symbolic links encountered',
     ENAMETOOLONG: 'file name too long',
+    ENOMEM: 'not enough memory',
   };
   function fsOperation(operation, path, recursive, force, mode) {
     path = filePath(path);
@@ -318,9 +319,10 @@
     if (result.error) {
       const desc = FS_ERRNO_DESC[result.error];
       const prefix = desc ? `${result.error}: ${desc}, ` : `${result.error}: `;
-      const error = new Error(`${prefix}${operation} '${path}'${result.detail ? ` (${result.detail})` : ''}`);
+      const syscallName = result.syscall || operation;
+      const error = new Error(`${prefix}${syscallName} '${path}'${result.detail ? ` (${result.detail})` : ''}`);
       error.code = result.error;
-      error.syscall = result.syscall || operation;
+      error.syscall = syscallName;
       if (result.errno !== undefined) error.errno = result.errno;
       error.path = path;
       throw error;

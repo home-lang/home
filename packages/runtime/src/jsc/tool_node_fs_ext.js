@@ -73,16 +73,39 @@ globalThis.__home_tool_init_fs_ext = function(deps) {
       }
       return sig;
     };
+    const makeFsNoMemError = () => {
+      const err = new Error('ENOMEM: not enough memory, read');
+      err.code = 'ENOMEM';
+      err.errno = -12;
+      err.syscall = 'read';
+      return err;
+    };
     const readAllFromFdSync = (fd) => {
       if (typeof fs.readSync !== 'function') {
         throw nodeErr('ERR_HOME_UNSUPPORTED', 'fs.readSync unavailable');
       }
+      const allocLimit = (typeof globalThis.__home_fs_alloc_limit === 'number' && globalThis.__home_fs_alloc_limit > 0)
+        ? globalThis.__home_fs_alloc_limit
+        : 512 * 1024 * 1024;
+      if (typeof fs.fstatSync === 'function') {
+        try {
+          const st = fs.fstatSync(fd);
+          if (st && typeof st.isFile === 'function' && st.isFile() && typeof st.size === 'number' && st.size > allocLimit) {
+            throw makeFsNoMemError();
+          }
+        } catch (err) {
+          if (err && err.code === 'ENOMEM') throw err;
+        }
+      }
       const chunks = [];
       const bufSize = 8192;
+      let total = 0;
       while (true) {
         const chunk = Buffer.allocUnsafe(bufSize);
         const n = fs.readSync(fd, chunk, 0, bufSize, null);
         if (!n || n <= 0) break;
+        total += n;
+        if (total > allocLimit) throw makeFsNoMemError();
         chunks.push(n === bufSize ? chunk : chunk.subarray(0, n));
       }
       return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);

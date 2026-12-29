@@ -328,6 +328,55 @@ const OwnedWatches = struct {
     }
 };
 
+var g_synthetic_alloc_limit: usize = 0;
+
+fn fsSetAllocLimit(
+    ctx: ?*types.JSContextRef,
+    _: ?*types.JSObject,
+    _: ?*types.JSObject,
+    count: usize,
+    args: [*c]const ?*types.JSValue,
+    _: api.ExceptionRef,
+) callconv(.c) ?*types.JSValue {
+    const c = ctx orelse return null;
+    if (count >= 1 and args[0] != null and api.JSValueIsNumber(c, args[0])) {
+        const v = api.JSValueToNumber(c, args[0], null);
+        if (std.math.isFinite(v) and v > 0 and v <= @as(f64, @floatFromInt(std.math.maxInt(usize)))) {
+            g_synthetic_alloc_limit = @intFromFloat(v);
+            return api.JSValueMakeUndefined(c);
+        }
+    }
+    g_synthetic_alloc_limit = 0;
+    return api.JSValueMakeUndefined(c);
+}
+
+fn fsMemfdCreate(
+    ctx: ?*types.JSContextRef,
+    _: ?*types.JSObject,
+    _: ?*types.JSObject,
+    count: usize,
+    args: [*c]const ?*types.JSValue,
+    _: api.ExceptionRef,
+) callconv(.c) ?*types.JSValue {
+    const c = ctx orelse return null;
+    if (comptime builtin.os.tag != .linux) return api.JSValueMakeUndefined(c);
+    const host = active orelse return api.JSValueMakeUndefined(c);
+    const raw_rc = std.os.linux.syscall2(.memfd_create, @intFromPtr(@as([*:0]const u8, "home-memfd")), 0);
+    if (std.os.linux.errno(raw_rc) != .SUCCESS) return api.JSValueMakeNumber(c, -1);
+    const fd: c_int = @intCast(raw_rc);
+    if (count >= 1 and args[0] != null and api.JSValueIsNumber(c, args[0])) {
+        const sz_f = api.JSValueToNumber(c, args[0], null);
+        if (std.math.isFinite(sz_f) and sz_f > 0) {
+            const PosixFtrunc = struct {
+                extern "c" fn ftruncate(fd_arg: c_int, length: std.c.off_t) c_int;
+            };
+            _ = PosixFtrunc.ftruncate(fd, @intFromFloat(sz_f));
+        }
+    }
+    host.owned.adopt(fd) catch return api.JSValueMakeNumber(c, -1);
+    return api.JSValueMakeNumber(c, @floatFromInt(fd));
+}
+
 // Per owner thread and scoped to runSource, like the timer queue. Callbacks
 // verify their context before accessing descriptor ownership; no shared state.
 threadlocal var active: ?*Host = null;
@@ -360,6 +409,8 @@ pub const Host = struct {
         callback.registerCallback(self.ctx, global, "__home_tool_fs_readdir_raw", readdirRaw);
         callback.registerCallback(self.ctx, global, "__home_tool_fs_fd_count", fsFdCount);
         callback.registerCallback(self.ctx, global, "__home_tool_fs_fd_valid", fsFdValid);
+        callback.registerCallback(self.ctx, global, "__home_tool_fs_set_alloc_limit", fsSetAllocLimit);
+        callback.registerCallback(self.ctx, global, "__home_tool_fs_memfd_create", fsMemfdCreate);
         callback.registerCallback(self.ctx, global, "__home_tool_watch_open", watchOpen);
         callback.registerCallback(self.ctx, global, "__home_tool_watch_poll", watchPoll);
         callback.registerCallback(self.ctx, global, "__home_tool_watch_close", watchClose);
@@ -778,7 +829,13 @@ fn operation(
         if (result != 0) return nativeFailure(c, object, std.posix.errno(result), "rename");
     } else if (std.mem.eql(u8, op, "readFile") or std.mem.eql(u8, op, "readToolFile") or std.mem.eql(u8, op, "readToolTextFile")) {
         const bounded = !std.mem.eql(u8, op, "readFile");
-        const contents = (if (bounded) readToolFile(.cwd(), path, allocator) else std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .unlimited)) catch |err| return failure(c, object, err);
+        const read_limit: usize = if (g_synthetic_alloc_limit > 0) g_synthetic_alloc_limit else 512 * 1024 * 1024;
+        const contents = (if (bounded) readToolFile(.cwd(), path, allocator) else std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(read_limit))) catch |err| {
+            if (!bounded and (err == error.StreamTooLong or err == error.OutOfMemory)) {
+                return nativeFailure(c, object, .NOMEM, "read");
+            }
+            return failure(c, object, err);
+        };
         defer allocator.free(contents);
         set(c, object, "byteLength", api.JSValueMakeNumber(c, @floatFromInt(contents.len)));
         if (std.mem.eql(u8, op, "readToolTextFile")) {
