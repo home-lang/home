@@ -228680,6 +228680,7 @@ pub const Checker = struct {
             return;
         }
         if (self.objectTypeIsWeak(target_t)) return;
+        if (try self.assertionRelatesToTypeParameter(source_t, target_t)) return;
         if (self.assertionPrimitiveDomainsOverlap(source_t, target_t)) return;
         if (try self.assertionUnionConstituentHasNoOverlap(source_t, target_t)) {
             try self.emitConversionMayBeMistakeAt(node, diagnostic_pos, source_t, target_t);
@@ -228699,6 +228700,32 @@ pub const Checker = struct {
         }
         if (try self.typesHaveComparableOverlap(source_t, target_t)) return;
         try self.emitConversionMayBeMistakeAt(node, diagnostic_pos, source_t, target_t);
+    }
+
+    /// An unconstrained `T` compares with any type but another parameter, and
+    /// a mapped type with any source that has an index signature. A `T` with a
+    /// constraint compares with `{ ...rest, id }` when each part is mapped
+    /// over `T` or accepts the constraint.
+    fn assertionRelatesToTypeParameter(self: *Checker, source_t: TypeId, target_t: TypeId) CheckError!bool {
+        if (source_t >= self.interner.pool.typeCount() or target_t >= self.interner.pool.typeCount()) return false;
+        const resolved_target = try self.resolveGenericType(target_t);
+        const indexed_source = self.interner.objectStringIndex(source_t) != types.Primitive.none;
+        if (indexed_source and self.typeIsMappedPayloadType(resolved_target)) return true;
+        if (!self.interner.isDirectTypeParameter(target_t) or self.isThisTypeParameter(target_t)) return false;
+        const constraint = self.resolveBaseConstraint(target_t) orelse types.Primitive.unknown;
+        const source_flags = self.interner.pool.flagsOf(source_t);
+        if (constraint == types.Primitive.unknown) return !source_flags.is_type_parameter;
+        if (constraint == types.Primitive.object_t and source_flags.is_object_type and !source_flags.is_union) return true;
+        if (!source_flags.is_intersection or source_flags.is_union) return false;
+        const parts = try self.gpa.dupe(TypeId, self.interner.intersectionMembers(source_t));
+        defer self.gpa.free(parts);
+        for (parts) |part| {
+            const resolved_part = try self.resolveGenericType(part);
+            if (self.typeIsMappedPayloadType(resolved_part) and
+                try self.containsTypeParameterMatching(resolved_part, false, &.{target_t}, null)) continue;
+            if (!try self.checkerAssignableTo(constraint, part)) return false;
+        }
+        return true;
     }
 
     fn assertionHasValidThisTypeTarget(self: *Checker, node: NodeId) bool {
@@ -331643,5 +331670,18 @@ test "checker: an enum key reads the properties it names" {
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: an assertion to a type parameter compares with its constraint" {
+    const b = try newBoundSetup(
+        \\function a<S>() { return {} as S; } class Q<S = {}> { constructor(private s: S = {} as S) {} } function b<S>(o: string[]) { return o as S; } function c<T extends { id: string }>(t: Omit<T, "id">) { return { ...t, id: "a" } as T; } function d<T, K extends keyof T>(o: { [k: string]: T[K] }) { return o as Pick<T, K>; } function e<T>(o: Record<string, unknown>) { return o as Partial<T>; } function f<T extends object>(o: Record<string, unknown>) { return o as T; }
+        \\function g<S extends { a: number }>() { return { b: 1 } as S; }
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.conversion_may_be_mistake, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
 }
