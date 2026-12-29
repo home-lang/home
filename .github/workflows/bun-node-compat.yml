@@ -1,119 +1,67 @@
 name: Bun & Node.js runtime compatibility
-
+# Scratch branch: try unreleased engine changes in a real build. Never merged.
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'packages/runtime/**'
-      - 'packages/ts_*/**'
-      - 'packages/binder/**'
-      - 'packages/d_hm/**'
-      - 'packages/hir/**'
-      - 'packages/string_interner/**'
-      - 'packages/tsconfig/**'
-      - 'packages/lsp/**'
-      - 'src/**'
-      - 'tests/compat/**'
-      - 'tests/runtime/**'
-      - 'build.zig'
-      - 'build-support/**'
-      - 'pantry.json'
-      - 'pantry.lock'
-      - 'scripts/build-zig-js.sh'
-      - 'scripts/run-bounded.pl'
-      - 'scripts/run-bun-node-compat.py'
-      - 'scripts/setup-toolchain.sh'
-      - '.github/workflows/bun-node-compat.yml'
-  pull_request:
-    branches: [main]
-    paths:
-      - 'packages/runtime/**'
-      - 'packages/ts_*/**'
-      - 'packages/binder/**'
-      - 'packages/d_hm/**'
-      - 'packages/hir/**'
-      - 'packages/string_interner/**'
-      - 'packages/tsconfig/**'
-      - 'packages/lsp/**'
-      - 'src/**'
-      - 'tests/compat/**'
-      - 'tests/runtime/**'
-      - 'build.zig'
-      - 'build-support/**'
-      - 'pantry.json'
-      - 'pantry.lock'
-      - 'scripts/build-zig-js.sh'
-      - 'scripts/run-bounded.pl'
-      - 'scripts/run-bun-node-compat.py'
-      - 'scripts/setup-toolchain.sh'
-      - '.github/workflows/bun-node-compat.yml'
   workflow_dispatch:
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.ref }}
-  cancel-in-progress: true
-
 permissions:
   contents: read
-
+  actions: read
 jobs:
-  bun-node-compat:
+  build:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        include:
+          - { os: ubuntu-latest, mode: ReleaseFast, slim: 'true -Dintl=true -Dtemporal=true -Dlegacy-encodings=true', target: x86_64-linux-gnu.2.31, zig: x86_64-linux-gnu.2.31 }
+          - { os: macos-latest, mode: ReleaseFast, slim: 'true -Dintl=true -Dtemporal=true -Dlegacy-encodings=true', target: aarch64-macos.13.0, zig: aarch64-macos.13.0 }
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v6
       - uses: oven-sh/setup-bun@v2
-
-      - name: Use cached pantry toolchain and zig-js
-        uses: actions/cache@v5
+      - uses: actions/checkout@v6
         with:
-          path: |
-            pantry
-            .pantry-zig-018
-          key: pantry-runtime-${{ runner.os }}-${{ hashFiles('pantry.lock', 'pantry.json') }}
-          restore-keys: |
-            pantry-runtime-${{ runner.os }}-
-
-      - name: Set up Pantry
-        uses: pantry-pm/pantry/packages/action@main
+          repository: zig-utils/zig-js
+          ref: 02ad67ab643f975a905f53aaed035d3ee621bc27
+          path: deps/zig-js
+      - uses: actions/checkout@v6
         with:
-          install: 'false'
-
-      - name: Install toolchain and zig-js via Pantry
-        run: ./scripts/setup-toolchain.sh
-
-      - name: Build zig-js static library from Pantry package
-        run: ./scripts/build-zig-js.sh
-
-      # The build takes 14 minutes, and home-tsc-cli alone 6 GB, so the guard keeps its
-      # default ceiling here; its check of the host is what protects the machine.
-      - name: Build unified home binary against Pantry zig-js
-        run: perl scripts/run-bounded.pl 1800 ./pantry/.bin/zig build home -Doptimize=ReleaseSafe -j2 --summary all
-
-      - name: Keep the home binary
-        uses: actions/upload-artifact@v4
+          repository: zig-utils/zig-tls
+          ref: cc37e6c61ff9279188d88d65b189885841155f4c
+          path: pantry/zig-tls
+      - uses: mlugg/setup-zig@v2
         with:
-          name: home-runtime-${{ runner.os }}-${{ runner.arch }}
+          version: '0.18.0-dev.146+35accc06e'
+      - name: Build engine
+        run: |
+          cd deps/zig-js
+          zig build home-tool-bootstrap -Dtarget=${{ matrix.zig }} -Doptimize=${{ matrix.mode }} -Dslim=${{ matrix.slim }}
+          ls -la zig-out/lib
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: '0.17.0-dev.2163+89ff10d56'
+      - name: Build home
+        run: |
+          FLAGS=(-Dtarget=${{ matrix.target }} -Doptimize=${{ matrix.mode }} -Denable_jsc=false -Dtool-js-engine=zig-js -Dzig-js-root=deps/zig-js)
+          if [[ "${{ matrix.mode }}" == ReleaseSmall ]]; then FLAGS+=(-Dstrip=true); fi
+          if [[ "$RUNNER_OS" == macOS ]]; then FLAGS+=(--search-prefix "$(xcrun --show-sdk-path)/usr"); fi
+          zig build home "${FLAGS[@]}"
+          ls -la zig-out/bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: home-${{ matrix.os }}-${{ matrix.mode }}
           path: zig-out/bin/home
           retention-days: 7
-
-      - name: Run home unified JS/TS runtime & AOT smoke suites
-        env:
-          HOME_RUN_MAX_MB: '3840'
-        run: |
-          perl scripts/run-bounded.pl 600 ./pantry/.bin/zig build \
-            home-runtime-smoke \
-            home-aot-rt-smoke \
-            home-tool-rejections-smoke \
-            home-tool-async-context-smoke \
-            home-tool-file-url-smoke \
-            -Doptimize=ReleaseSafe -j2 --summary all
-
-      - name: Run Bun & Node.js compatibility suites (first-party + curated upstream)
-        env:
-          HOME_RUN_MAX_MB: '3840'
-        run: perl scripts/run-bounded.pl 600 python3 scripts/run-bun-node-compat.py --home zig-out/bin/home
+  compat:
+    needs: build
+    if: always()
+    strategy:
+      fail-fast: false
+      matrix: { os: [ubuntu-latest, macos-latest] }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/download-artifact@v4
+        with: { name: 'home-${{ matrix.os }}-ReleaseFast', path: zig-out/bin }
+      - run: chmod +x zig-out/bin/home && python3 scripts/run-bun-node-compat.py --home zig-out/bin/home
