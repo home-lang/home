@@ -183,15 +183,20 @@ globalThis.__home_tool_async_hooks_factory = function(getContext, swapContext) {
       }
     }
     static snapshot() {
-      const captured = getContext();
+      let captured;
+      let hasCaptured = false;
+      try { captured = getContext(); hasCaptured = true; } catch {}
       return function runInSnapshot(fn, ...args) {
         callable(fn);
-        const previous = swapContext(captured);
+        if (!hasCaptured) return Reflect.apply(fn, this, args);
+        let previous;
+        let swapped = false;
+        try { previous = swapContext(captured); swapped = true; } catch {}
         try {
           return Reflect.apply(fn, this, args);
         }
         finally {
-          swapContext(previous);
+          if (swapped) { try { swapContext(previous); } catch {} }
         }
       };
     }
@@ -334,7 +339,7 @@ globalThis.__home_tool_async_hooks_factory = function(getContext, swapContext) {
       emitHook('destroy', id);
     },
     captureFrame() {
-      return getContext();
+      try { return getContext(); } catch { return undefined; }
     },
     swapFrame(frame) {
       try { return swapContext(frame); } catch { return undefined; }

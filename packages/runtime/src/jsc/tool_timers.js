@@ -60,7 +60,11 @@ globalThis.__home_tool_timers_factory = function(schedule, control, scheduleImme
     const milliseconds = duration(after);
     const handle = new Timeout();
     const hasContext = typeof getContext === 'function' && typeof swapContext === 'function';
-    const context = hasContext ? getContext() : undefined;
+    let context;
+    let hasCapturedContext = false;
+    if (hasContext) {
+      try { context = getContext(); hasCapturedContext = true; } catch {}
+    }
     const vmSyncOut = typeof globalThis.__home_vm_active_sync_out === 'function' ? globalThis.__home_vm_active_sync_out : null;
     const ah = globalThis.__home_async_hooks_internal;
     const asyncId = ah ? ah.allocId() : 0;
@@ -89,7 +93,7 @@ globalThis.__home_tool_timers_factory = function(schedule, control, scheduleImme
       }
       let previous;
       let swapped = false;
-      if (hasContext) {
+      if (hasCapturedContext) {
         try { previous = swapContext(context); swapped = true; } catch {}
       }
       try {
@@ -242,7 +246,11 @@ globalThis.__home_tool_timers_factory = function(schedule, control, scheduleImme
     const state = { id: 0, active: true, refed: true };
     immediateStates.set(handle, state);
     const hasContext = typeof getContext === 'function' && typeof swapContext === 'function';
-    const context = hasContext ? getContext() : undefined;
+    let context;
+    let hasCapturedContext = false;
+    if (hasContext) {
+      try { context = getContext(); hasCapturedContext = true; } catch {}
+    }
     const vmSyncOut = typeof globalThis.__home_vm_active_sync_out === 'function' ? globalThis.__home_vm_active_sync_out : null;
     const ah = globalThis.__home_async_hooks_internal;
     const asyncId = ah ? ah.allocId() : 0;
@@ -256,7 +264,7 @@ globalThis.__home_tool_timers_factory = function(schedule, control, scheduleImme
       }
     };
     state.emitDestroyed = emitDestroyed;
-    immediateQueue.push({ handle, state, callback, args, hasContext, context, vmSyncOut, ah, asyncId, triggerId, emitDestroyed });
+    immediateQueue.push({ handle, state, callback, args, hasContext: hasCapturedContext, context, vmSyncOut, ah, asyncId, triggerId, emitDestroyed });
     syncImmediateBatch();
     if (!(immediateBatchId > 0)) {
       state.active = false;

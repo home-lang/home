@@ -75,6 +75,8 @@ fn evalLazyBuiltin(
         minified_js.tool_node_binding
     else if (std.mem.eql(u8, name, "node_qs_puny_dc"))
         minified_js.tool_node_qs_puny_dc
+    else if (std.mem.eql(u8, name, "node_stream_ext"))
+        minified_js.tool_node_stream_ext
     else
         null;
     if (src) |s| {
