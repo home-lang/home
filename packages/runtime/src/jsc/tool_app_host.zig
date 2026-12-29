@@ -1206,6 +1206,11 @@ fn runFetchJob(allocator: std.mem.Allocator, slot: *FetchSlot) !void {
         .keep_alive = keep_alive,
     });
     defer req.deinit();
+    // This client makes one request, so there is nothing to save the connection for. To be able to, `deinit` would
+    // read whatever is left of the answer, which after a 204 lasts until the server hangs up.
+    defer if (req.connection) |conn| {
+        conn.closing = true;
+    };
     req.accept_encoding[@backingInt(std.http.ContentEncoding.zstd)] = true;
     defer slot.clearConnection();
     if (req.connection) |conn| try slot.setConnection(conn.stream_reader.stream.socket.handle);
