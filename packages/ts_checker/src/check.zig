@@ -156402,6 +156402,99 @@ pub const Checker = struct {
         return candidate_t;
     }
 
+    /// `a === b` narrows each side to what the other can be, as
+    /// `narrowTypeByEquality` does for a value that is not a constant.
+    fn applyReferenceEqualityGuard(self: *Checker, lhs: NodeId, rhs: NodeId, op: hir_mod.BinOp) CheckError!void {
+        for ([_]NodeId{ lhs, rhs }) |side| {
+            if (self.nodeIsNullLiteralish(side) or self.nodeIsUndefinedLiteralish(side)) return;
+        }
+        const types_of = [2]TypeId{ try self.comparedReferenceType(lhs), try self.comparedReferenceType(rhs) };
+        for ([_]NodeId{ lhs, rhs }, 0..) |side, i| {
+            const current = types_of[i];
+            const other = types_of[1 - i];
+            if (current == types.Primitive.none or other == types.Primitive.none) return;
+            // `x.k === y.k` picks the members of `x` whose `k` can match.
+            if (self.hir.kindOf(side) == .member_access and self.isUnitDiscriminantType(other)) {
+                try self.applyDiscriminatedNarrowWithLiteralType(side, other, true, other == types.Primitive.undefined_t);
+            }
+            const narrowed = try self.typeEqualTo(current, other, op == .eq or op == .neq);
+            if (narrowed == current) continue;
+            switch (self.hir.kindOf(side)) {
+                .identifier => try self.recordNarrow(hir_mod.identifierOf(self.hir, side).name, narrowed),
+                .member_access => if (self.identifierRootedMemberKey(side)) |key| try self.recordMemberNarrow(key, narrowed),
+                else => {},
+            }
+        }
+    }
+
+    /// The type a compared operand has here, `none` when it is not known.
+    fn comparedReferenceType(self: *Checker, node: NodeId) CheckError!TypeId {
+        switch (self.hir.kindOf(node)) {
+            .identifier => return self.lookupNarrow(hir_mod.identifierOf(self.hir, node).name) orelse self.typeOfIdentifier(node),
+            .member_access => {
+                if (self.identifierRootedMemberKey(node)) |key| if (self.lookupMemberNarrow(key)) |narrowed| return narrowed;
+                const member = hir_mod.memberOf(self.hir, node);
+                if (self.hir.kindOf(member.object) == .identifier) {
+                    const object_t = try self.comparedReferenceType(member.object);
+                    if (object_t < self.interner.pool.typeCount()) {
+                        if (self.objectPropertyTypeByName(object_t, member.name)) |t| {
+                            if (!self.strict_flags.strict_null_checks or !self.objectMemberAccessIsOptional(object_t, member.name)) return t;
+                            return self.interner.internUnion(&.{ t, types.Primitive.undefined_t }) catch return error.OutOfMemory;
+                        }
+                    }
+                }
+                return self.hir.typeOf(node);
+            },
+            else => return self.hir.typeOf(node),
+        }
+    }
+
+    fn typeEqualTo(self: *Checker, declared: TypeId, other: TypeId, loose: bool) CheckError!TypeId {
+        const current = try self.splitEnumsForMember(declared, other);
+        const count = self.interner.pool.typeCount();
+        if (current >= count or other >= count) return current;
+        if (self.typeIsAnyLike(current) or self.typeIsAnyLike(other)) return current;
+        if (current == types.Primitive.unknown or other == types.Primitive.unknown) return current;
+        if (self.containsFreeTypeParameter(current) or self.containsFreeTypeParameter(other)) return current;
+        const others: []const TypeId = if (self.interner.pool.flagsOf(other).is_union)
+            try self.gpa.dupe(TypeId, self.interner.unionMembers(other))
+        else
+            try self.gpa.dupe(TypeId, &.{other});
+        defer self.gpa.free(others);
+        const members: []const TypeId = if (self.interner.pool.flagsOf(current).is_union)
+            try self.gpa.dupe(TypeId, self.interner.unionMembers(current))
+        else
+            try self.gpa.dupe(TypeId, &.{current});
+        defer self.gpa.free(members);
+        var kept: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer kept.deinit(self.gpa);
+        for (members) |member| {
+            var possible = false;
+            var literals: std.ArrayListUnmanaged(TypeId) = .empty;
+            defer literals.deinit(self.gpa);
+            for (others) |candidate| {
+                const comparable = if (self.isNullishType(member) or self.isNullishType(candidate))
+                    member == candidate
+                else
+                    try self.typesHaveComparableOverlap(member, candidate) or
+                        (loose and self.isConcretePrimitiveLike(member) and self.isConcretePrimitiveLike(candidate));
+                if (!comparable) continue;
+                possible = true;
+                // `string` compared with `"a" | "b"` can only be one of them.
+                if ((member == types.Primitive.string_t or member == types.Primitive.number_t) and
+                    self.interner.pool.flagsOf(candidate).is_literal)
+                {
+                    try literals.append(self.gpa, candidate);
+                } else {
+                    try literals.append(self.gpa, member);
+                }
+            }
+            if (possible) try kept.appendSlice(self.gpa, literals.items);
+        }
+        if (kept.items.len == 0) return declared;
+        return self.interner.internUnion(kept.items) catch return error.OutOfMemory;
+    }
+
     fn applyUnknownEqualityGuard(
         self: *Checker,
         unknown_node: NodeId,
@@ -156990,6 +157083,7 @@ pub const Checker = struct {
             }
             return;
         }
+        if (positive) try self.applyReferenceEqualityGuard(b.lhs, b.rhs, b.op);
         // X === null / X !== null / X == null / X != null
         if (self.hir.kindOf(b.lhs) == .identifier and
             self.nodeIsNullLiteralish(b.rhs))
@@ -330930,5 +331024,18 @@ test "checker: a library constructor is a callback" {
     try s.checker.checkSourceFile(s.root);
     try T.expect(s.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.property_does_not_exist, s.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(s, 2);
+}
+
+test "checker: comparing two values narrows both" {
+    const s = try newSetup(
+        \\function f(a: string | number, b: string | boolean) { if (a === b) { a.trim(); b.trim(); } } function g(a: string[] | null, b: string[]) { while (a !== b) { a = b; } a.length; } function h(a: "x" | "y", b: string) { if (b === a) { const x: "x" | "y" = b; } } function i(p: { q?: string }, s: string) { if (p.q === s) p.q.length; }
+        \\function j(a: string | null, b: string | null) { if (a === b) { const x: string = a; } }
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expect(s.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(s, 2);
 }
