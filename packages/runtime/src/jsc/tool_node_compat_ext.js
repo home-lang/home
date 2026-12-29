@@ -733,7 +733,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         debug: false,
         uv: true,
         ipv6: true,
-        openssl_is_boringssl: false,
+        openssl_is_boringssl: true,
         tls_alpn: true,
         tls_sni: true,
         tls_ocsp: false,
@@ -748,7 +748,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         debug: false,
         uv: true,
         ipv6: true,
-        openssl_is_boringssl: false,
+        openssl_is_boringssl: true,
         tls_alpn: true,
         tls_sni: true,
         tls_ocsp: false,
@@ -11881,18 +11881,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         configurable: true,
       });
     }
-    builtins._registerBunTlsServer = function registerBunTlsServer(port, tlsOpt) {
-      ensureTlsLoaded();
-      return builtins._registerBunTlsServer(port, tlsOpt);
-    };
-    builtins._unregisterBunTlsServer = function unregisterBunTlsServer(port) {
-      if (!tlsLoaded) return;
-      return builtins._unregisterBunTlsServer(port);
-    };
-    builtins._hasBunTlsServer = function hasBunTlsServer(port) {
-      if (!tlsLoaded) return false;
-      return builtins._hasBunTlsServer(port);
-    };
   }
   // Lazy-loaded RFC 7540 HTTP/2 wire framing over node:net
   defineLazyBuiltin(['http2', 'node:http2'], () => {

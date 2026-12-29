@@ -441,6 +441,50 @@ fn linkBunNative(b: *std.Build, m: *std.Build.Module, target: std.Build.Resolved
     return true;
 }
 
+/// The TLS sessions of zig-tls, with its assembly: what tool_tls_engine.zig builds on.
+fn createZigTls(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const home_dir = b.graph.environ_map.get("HOME") orelse "";
+    const root = for ([_][]const u8{
+        b.option([]const u8, "zig-tls-root", "Path to the zig-tls checkout (defaults to HOME_ZIG_TLS_ROOT, pantry/zig-tls or $HOME/Code/Libraries/zig-tls)") orelse "",
+        b.graph.environ_map.get("HOME_ZIG_TLS_ROOT") orelse "",
+        "pantry/zig-tls",
+        b.pathJoin(&.{ home_dir, "Code", "Libraries", "zig-tls" }),
+    }) |candidate| {
+        if (candidate.len == 0) continue;
+        if (std.Io.Dir.cwd().access(io, b.pathJoin(&.{ candidate, "src", "session.zig" }), .{})) |_| break candidate else |_| {}
+    } else "pantry/zig-tls"; // `pantry install` puts it there. Steps without the runtime do without.
+    const file = struct {
+        fn file(owner: *std.Build, base: []const u8, sub_path: []const u8) std.Build.LazyPath {
+            return .{ .cwd_relative = owner.pathJoin(&.{ base, "src", sub_path }) };
+        }
+    }.file;
+
+    const arch = target.result.cpu.arch;
+    const os = target.result.os.tag;
+    const has_assembly = (arch == .aarch64 and (os == .macos or os == .linux)) or (arch == .x86_64 and os == .linux);
+    const options = b.addOptions();
+    // On Intel Macs zig-tls has no use for it either.
+    options.addOption(bool, "hw_crypto_asm", !(arch == .x86_64 and os == .macos));
+    options.addOption(bool, "bedrock_c_mul_base", false);
+    const module = b.createModule(.{ .root_source_file = file(b, root, "session.zig"), .target = target, .optimize = optimize, .link_libc = true });
+    module.addOptions("build_options", options);
+    if (!has_assembly) return module;
+    const suffix = if (os == .macos) "apple" else "linux";
+    if (arch == .aarch64) {
+        module.addIncludePath(file(b, root, "crypto/aarch64/include"));
+        for ([_][]const u8{ "aesv8-gcm-armv8", "ghashv8-armv8", "aesv8-armv8", "p256-armv8-asm" }) |name|
+            module.addAssemblyFile(file(b, root, b.fmt("crypto/aarch64/{s}-{s}.S", .{ name, suffix })));
+    } else {
+        module.addIncludePath(file(b, root, "crypto/x86_64/include"));
+        for ([_][]const u8{ "aes-gcm-avx2-x86_64", "aesni-x86_64", "p256-x86_64-asm" }) |name|
+            module.addAssemblyFile(file(b, root, b.fmt("crypto/x86_64/{s}-{s}.S", .{ name, suffix })));
+        for ([_][]const u8{ "fiat_p256_adx_mul", "fiat_p256_adx_sqr" }) |name|
+            module.addAssemblyFile(file(b, root, b.fmt("crypto/x86_64/{s}.S", .{name})));
+    }
+    return module;
+}
+
 fn linkZigJs(b: *std.Build, m: *std.Build.Module, root: []const u8) void {
     const io = std.Io.Threaded.global_single_threaded.io();
     const candidates = [_][]const u8{
@@ -923,6 +967,7 @@ pub fn build(b: *std.Build) void {
             tool_runtime_pkg.linkSystemLibrary("advapi32", .{});
         }
         tool_runtime_pkg.addImport("bun", tool_compat_pkg);
+        if (target.result.os.tag != .windows) tool_runtime_pkg.addImport("zig_tls", createZigTls(b, target, optimize));
         tool_runtime_pkg.addImport("tool_glob_matcher", tool_glob_matcher_pkg);
         tool_runtime_pkg.addImport("tool_markdown_parser", tool_markdown_parser_pkg);
         tool_runtime_pkg.addImport("build_options", tool_build_options_module);

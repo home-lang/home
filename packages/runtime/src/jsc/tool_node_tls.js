@@ -1,3401 +1,2105 @@
-// Lazy-loaded node:tls, node:https, _tls_common, _tls_wrap compatibility module.
+// Lazy-loaded node:tls, node:https, _tls_common, _tls_wrap, after Bun's src/js/node/tls.ts and Node's lib/_tls_wrap.js.
+//
+// tool_tls_engine.zig speaks the protocol in memory, and here its bytes meet a stream: a `Connection` takes what comes
+// over a net.Socket, or any other Duplex, to the engine, and back. A TLSSocket is a net.Socket without a descriptor of
+// its own, whose reads and writes go through such a connection.
 globalThis.__home_tool_init_tls = function(deps) {
   'use strict';
-  const { builtins, Buffer, EventEmitter, stream, Readable, Writable, Duplex, Transform, PassThrough, nodeErr } = deps;
-  // Native TLS SecureContext ownership/validation (#532) & ALPNProtocols negotiation (#875)
+  const { builtins, Buffer, EventEmitter, nodeErr } = deps;
+  const native = globalThis.__home_tool_tls_native;
+  delete globalThis.__home_tool_tls_native;
+  const net = builtins.net;
+  const { process } = globalThis;
+  const { Socket: NetSocket, Server: NetServer, isIP } = net;
+  const nextTick = (callback, ...args) => process.nextTick(callback, ...args);
+  const inspect = (value, options) => builtins.util.inspect(value, options);
+  const idnaToASCII = domain => builtins.url.domainToASCII(domain);
+  const fs = {
+    readFileSync: path => builtins.fs.readFileSync(path),
+    appendFileSync: (path, data, options) => builtins.fs.appendFileSync(path, data, options),
+  };
+  const codedError = (Class, code, message) => nodeErr(code, message, Class);
+  /** The bytes of a Blob, or of the file behind a BunFile; undefined if `value` is neither. */
+  function blobBytes(value) {
+    if (value === null || typeof value !== 'object') return undefined;
+    if (value._bytes instanceof Uint8Array) return value._bytes;
+    if (typeof value.name === 'string' && typeof value.arrayBuffer === 'function' && typeof value.exists === 'function') return fs.readFileSync(value.name);
+    return undefined;
+  }
+  class ConnResetException extends Error {
+    constructor(message) {
+      super(message);
+      this.code = 'ECONNRESET';
+    }
+    get ['constructor']() { return Error; }
+  }
+
+  // Errors and validators
+
+  function describe(value) {
+    if (value === null || value === undefined) return String(value);
+    switch (typeof value) {
+      case 'number': case 'boolean': return `type ${typeof value} (${Object.is(value, -0) ? '-0' : value})`;
+      case 'bigint': return `type bigint (${value}n)`;
+      case 'symbol': return `type symbol (${String(value)})`;
+      case 'function': return `function ${value.name}`;
+      case 'string': return `type string (${inspect(value.length > 28 ? `${value.slice(0, 25)}...` : value)})`;
+    }
+    const { constructor } = value;
+    return constructor?.name ? `an instance of ${constructor.name}` : inspect(value, { depth: -1 });
+  }
+  const kindOf = name => (name.includes('.') ? 'property' : 'argument');
+  const invalidArgument = message => codedError(TypeError, 'ERR_INVALID_ARG_TYPE', message);
+  /** `expected` is a type, or the start of several with the last one after "or". */
+  const wrongType = (name, expected, value) =>
+    invalidArgument(`The "${name}" ${kindOf(name)} must be ${expected.includes(' ') ? expected : `of type ${expected}`}. Received ${describe(value)}`);
+  const wrongValue = (name, value, reason = 'is invalid') =>
+    codedError(TypeError, 'ERR_INVALID_ARG_VALUE', `The ${kindOf(name)} '${name}' ${reason}. Received ${inspect(value)}`);
+  const outOfRange = (name, range, value) =>
+    codedError(RangeError, 'ERR_OUT_OF_RANGE', `The value of "${name}" is out of range. It must be ${range}. Received ${typeof value === 'number' ? value : inspect(value)}`);
+
+  const bufferTypes = 'an instance of Buffer, TypedArray, or DataView';
+  function validateFunction(value, name) {
+    if (typeof value !== 'function') throw wrongType(name, 'function', value);
+  }
+  function validateString(value, name) {
+    if (typeof value !== 'string') throw wrongType(name, 'string', value);
+  }
+  function validateBuffer(value, name) {
+    if (!ArrayBuffer.isView(value)) throw wrongType(name, bufferTypes, value);
+  }
+  function validateInteger(value, name, min, max) {
+    if (typeof value !== 'number') throw wrongType(name, 'number', value);
+    if (!Number.isInteger(value)) throw outOfRange(name, 'an integer', value);
+    if (value < min || value > max) throw outOfRange(name, `>= ${min} && <= ${max}`, value);
+  }
+
+  /** `text` is one of OpenSSL's, `error:0b000074:library:function:REASON`, or says no more than itself. */
+  function opensslError(text, code) {
+    const error = new Error(text);
+    const match = /^error:[0-9a-f]+:([^:]*):([^:]*):(.+)$/.exec(text);
+    if (match) Object.assign(error, { library: match[1], function: match[2], reason: match[3] });
+    if (code) error.code = code;
+    return error;
+  }
+  const contextErrorCodes = { __proto__: null, 'Invalid CA': 'ERR_BORINGSSL', 'Failed to parse CRL': 'ERR_CRYPTO_OPERATION_FAILED', 'Failed to set ECDH curve': 'ERR_CRYPTO_OPERATION_FAILED' };
+  function contextError(text) {
+    const reason = /:([A-Z0-9_]+)$/.exec(text)?.[1];
+    if (reason === undefined) return opensslError(text, contextErrorCodes[text]);
+    return opensslError(text, `ERR_${/^error:10/.test(text) ? 'SSL' : 'OSSL'}_${/^error:0b/.test(text) ? 'X509_' : /^error:09/.test(text) ? 'PEM_' : /^error:0c/.test(text) ? 'ASN1_' : /^error:06/.test(text) ? 'EVP_' : ''}${reason}`);
+  }
+
+  /** Why a handshake failed: what the engine says of the protocol, or that the peer went away. */
+  function tlsHandshakeError(cause) {
+    const code = cause?.code;
+    if (!code || code === 'ECONNRESET') return new ConnResetException('socket hang up');
+    const text = /^error:/.test(cause.message) ? cause.message : cause.reason || cause.message || 'TLS handshake failed';
+    const reason = /^error:[0-9a-f]+:[^:]*:[^:]*:(.+)$/.exec(text)?.[1];
+    return opensslError(text, reason ? `ERR_SSL_${reason}` : code);
+  }
+
+  // What `createSecureContext` takes
+
+  const versions = { __proto__: null, 'TLSv1': 0x301, 'TLSv1.1': 0x302, 'TLSv1.2': 0x303, 'TLSv1.3': 0x304 };
+  const versionNumber = name => versions[name] ?? 0;
+  const versionName = number => Object.keys(versions).find(name => versions[name] === number);
+
+  const secureProtocols = /^(?:TLS|SSLv23|TLSv1|TLSv1_1|TLSv1_2)_(?:client_|server_)?method$/;
+  function validateSecureProtocol(secureProtocol, minVersion, maxVersion) {
+    if (secureProtocol === undefined || secureProtocol === null) return;
+    if (secureProtocol) for (const version of [minVersion, maxVersion]) {
+      if (version != null) {
+        throw codedError(TypeError, 'ERR_TLS_PROTOCOL_VERSION_CONFLICT', `TLS protocol version ${JSON.stringify(version)} conflicts with secureProtocol ${JSON.stringify(secureProtocol)}`);
+      }
+    }
+    validateString(secureProtocol, 'options.secureProtocol');
+    let message;
+    if (secureProtocol.startsWith('SSLv2_')) message = 'SSLv2 methods disabled';
+    else if (secureProtocol.startsWith('SSLv3_')) message = 'SSLv3 methods disabled';
+    else if (!secureProtocols.test(secureProtocol)) message = `Unknown method: ${secureProtocol}`;
+    if (message !== undefined) throw codedError(TypeError, 'ERR_TLS_INVALID_PROTOCOL_METHOD', message);
+  }
+  /** The one version that a `secureProtocol` is for, or null. */
+  function protocolVersion(secureProtocol) {
+    const match = typeof secureProtocol === 'string' && /^TLSv1(?:_([12]))?_/.exec(secureProtocol);
+    return match ? 0x301 + Number(match[1] ?? 0) : null;
+  }
+
+  const ecdhGroups = new Set(['P-256', 'prime256v1', 'P-384', 'secp384r1', 'P-521', 'secp521r1', 'X25519', 'x25519', 'X25519MLKEM768', 'MLKEM1024']);
+  const isSet = value => value !== undefined && value !== null;
+  const wrongEngine = () => codedError(Error, 'ERR_CRYPTO_CUSTOM_ENGINE_NOT_SUPPORTED', 'Custom engines not supported by this OpenSSL');
+
+  function validateSecureContextOptions(options) {
+    const { ciphers, key, passphrase, ecdhCurve, minVersion, maxVersion, privateKeyIdentifier, privateKeyEngine, sessionTimeout, sigalgs, ticketKeys, clientCertEngine } = options;
+    validateSecureProtocol(options.secureProtocol, minVersion, maxVersion);
+    if (isSet(ciphers)) validateString(ciphers, 'options.ciphers');
+    if (isSet(passphrase)) validateString(passphrase, 'options.passphrase');
+    if (isSet(sigalgs)) {
+      validateString(sigalgs, 'options.sigalgs');
+      if (sigalgs === '') throw wrongValue('options.sigalgs', sigalgs);
+    }
+    const textOrNothing = 'of type string or one of null or undefined';
+    if (isSet(privateKeyIdentifier)) {
+      if (!isSet(privateKeyEngine)) throw wrongValue('options.privateKeyEngine', privateKeyEngine);
+      if (key) throw wrongValue('options.privateKeyIdentifier', privateKeyIdentifier);
+      if (typeof privateKeyIdentifier !== 'string') throw wrongType('options.privateKeyIdentifier', textOrNothing, privateKeyIdentifier);
+      if (typeof privateKeyEngine !== 'string') throw wrongType('options.privateKeyEngine', textOrNothing, privateKeyEngine);
+      throw wrongEngine();
+    }
+    if (ecdhCurve !== undefined) {
+      validateString(ecdhCurve, 'options.ecdhCurve');
+      if (ecdhCurve !== 'auto' && !ecdhCurve.split(':').every(curve => ecdhGroups.has(curve))) throw contextError('Failed to set ECDH curve');
+    }
+    if (isSet(clientCertEngine)) {
+      if (typeof clientCertEngine !== 'string') throw wrongType('options.clientCertEngine', textOrNothing, clientCertEngine);
+      throw wrongEngine();
+    }
+    if (options.dhparam === 'auto') throw codedError(Error, 'ERR_CRYPTO_UNSUPPORTED_OPERATION', 'Automatic DH parameter selection is not supported');
+    for (const [version, which] of [[minVersion, 'minimum'], [maxVersion, 'maximum']]) {
+      if (version != null && !(typeof version === 'string' && version in versions)) {
+        throw codedError(TypeError, 'ERR_TLS_INVALID_PROTOCOL_VERSION', `${JSON.stringify(version)} is not a valid ${which} TLS protocol version`);
+      }
+    }
+    if (isSet(ticketKeys)) {
+      validateBuffer(ticketKeys, 'options.ticketKeys');
+      if (ticketKeys.byteLength !== 48) throw wrongValue('options.ticketKeys', ticketKeys.byteLength, 'must be exactly 48 bytes');
+    }
+    if (isSet(sessionTimeout)) validateInteger(sessionTimeout, 'options.sessionTimeout', 0, 2147483647);
+  }
+
+  const isBytes = value => ArrayBuffer.isView(value) || value instanceof ArrayBuffer;
+  /** Memory that another thread may change between the check and the use. */
+  const isShared = value => value instanceof SharedArrayBuffer || (ArrayBuffer.isView(value) && value.buffer instanceof SharedArrayBuffer);
+  const isPemObject = value => value !== null && typeof value === 'object' && !isBytes(value) && 'pem' in value;
+  const isPemItem = value => typeof value === 'string' || isBytes(value) || (Array.isArray(value) && value.every(isPemObject)) || blobBytes(value) !== undefined;
+  /** For key, cert, ca and crl. Bun takes a BunFile as well. */
+  function validatePem(name, value) {
+    if (isPemItem(value)) return;
+    const wrong = Array.isArray(value) ? value.find(item => !isPemItem(item)) : value;
+    if (Array.isArray(value) && value.every(isPemItem)) return;
+    throw wrongType(name, 'of type string or an instance of Buffer, TypedArray, DataView, or BunFile', wrong);
+  }
+
+  /** `{ pem, passphrase }` entries of `key` become plain ones, in the clear. */
+  function normalizeKey(key, passphrase) {
+    if (!key || !(Array.isArray(key) ? key.some(isPemObject) : isPemObject(key))) return key;
+    return (Array.isArray(key) ? key : [key]).map(entry => (isPemObject(entry) ? { pem: entry.pem, passphrase: entry.passphrase ?? passphrase } : entry));
+  }
+
+  const pfxErrors = {
+    __proto__: null,
+    Mac: 'PFX MAC verification failed - is the passphrase correct?',
+    Key: 'Unable to load private key from PFX data',
+    Certificate: 'Unable to load certificate from PFX data',
+  };
+  function parsePkcs12(pfx, passphrase) {
+    // Also of a buffer that was given away nothing is left.
+    const bytes = typeof pfx === 'string' ? Buffer.from(pfx, 'latin1') : !isBytes(pfx) ? blobBytes(pfx) : pfx.byteLength > 0 ? viewOf(pfx) : undefined;
+    if (!bytes || bytes.length === 0) throw new Error('PFX certificate argument is mandatory');
+    const parsed = JSON.parse(native.pkcs12(bytes, passphrase == null ? '' : String(passphrase)));
+    if (parsed.error) throw new Error(pfxErrors[parsed.error] ?? 'Unable to load PFX certificate');
+    return parsed;
+  }
+  const viewOf = value => (value instanceof ArrayBuffer ? new Uint8Array(value) : new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+  const listOf = value => (value == null ? [] : Array.isArray(value) ? [...value] : [value]);
+
+  /** Turns `pfx` into key, cert and `_pfxExtraCACerts`. */
+  function processPfxOptions(options) {
+    if (options == null || options.pfx == null) return options;
+    const out = { ...options };
+    const keys = listOf(out.key), certs = listOf(out.cert), authorities = [];
+    const entries = Array.isArray(out.pfx) ? out.pfx : [out.pfx];
+    // With several identities each needs its own chain.
+    const several = entries.length + Math.max(keys.length, certs.length) > 1;
+    for (const entry of entries) {
+      const wrapped = entry !== null && typeof entry === 'object' && !isBytes(entry) && entry.buf !== undefined;
+      const { key, cert, ca } = parsePkcs12(wrapped ? entry.buf : entry, (wrapped && entry.passphrase) || out.passphrase);
+      keys.push(key);
+      certs.push(several && ca ? cert + ca : cert);
+      if (ca) authorities.push(ca);
+    }
+    out.key = keys.length === 1 ? keys[0] : keys;
+    out.cert = certs.length === 1 ? certs[0] : certs;
+    if (authorities.length) out._pfxExtraCACerts = authorities;
+    out.pfx = undefined;
+    return out;
+  }
+
+  /** The suites of TLS 1.3 are not chosen by `ciphers`; a list of nothing else means that version only. */
+  function stripTls13Ciphers(ciphers) {
+    if (!ciphers.includes('TLS_')) return { ciphers, onlyTls13: false };
+    const kept = ciphers.split(':').filter(name => !name.startsWith('TLS_')).join(':');
+    return { ciphers: kept, onlyTls13: kept === '' };
+  }
+
+  // Contexts
+
+  const CIPHER_SERVER_PREFERENCE = 0x400000;
+  let liveContexts = 0;
+  const releaseContext = new FinalizationRegistry(id => {
+    liveContexts--;
+    native.contextRelease(id);
+  });
+  /** Contexts by what they were made from: a client that connects often makes one. */
+  const interned = new Map();
+  let idOf, policyOf;
+
+  /** What the engine calls a context, behind the `context` of node:tls's. */
+  const NativeSecureContext = class SecureContext {
+    #id;
+    #shared;
+    #policy = {};
+    static {
+      idOf = context => (context !== null && typeof context === 'object' && #id in context ? context.#id : undefined);
+      /** What it was made to ask of clients: { requestCert, rejectUnauthorized }. */
+      policyOf = context => context.#policy;
+    }
+    constructor(id, shared) {
+      if (typeof id !== 'number') throw new TypeError('Illegal constructor');
+      this.#id = id;
+      this.#shared = shared;
+      liveContexts++;
+      releaseContext.register(this, id);
+    }
+    static make(options, shared) {
+      const json = JSON.stringify(options);
+      const known = shared ? interned.get(json)?.deref() : undefined;
+      if (known) return known;
+      const id = native.context(json);
+      if (typeof id !== 'number') throw contextError(id ?? 'Failed to create SSL context');
+      const context = new NativeSecureContext(id, shared);
+      context.#policy = { requestCert: options.request_cert, rejectUnauthorized: options.reject_unauthorized };
+      if (shared) {
+        // The keys of the map hold private keys: keep few.
+        for (const [key, ref] of interned) if (interned.size >= 32 || !ref.deref()) interned.delete(key);
+        interned.set(json, new WeakRef(context));
+      }
+      return context;
+    }
+    /** The one that all share who ask for the same. */
+    static intern(options) { return readTlsOptions(options ?? {}, false).context; }
+    addCACert(pem) {
+      if (this.#shared) throw new Error('cannot mutate a shared SecureContext; use tls.createSecureContext()');
+      const [text] = pem === undefined ? [] : pemList(pem);
+      if (text === undefined) throw invalidArgument('addCACert requires a certificate');
+      const failed = native.contextAddCa(this.#id, text);
+      if (failed !== undefined) throw new Error('Invalid CA certificate');
+    }
+  };
+  const contextWith = (id, shared) => new NativeSecureContext(id, shared);
+
+  function pemText(value) {
+    if (typeof value === 'string') return value;
+    const bytes = isBytes(value) ? viewOf(value) : blobBytes(value);
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('latin1');
+  }
+  /** A flat list of the texts in key, cert, ca or crl, which may be a list of lists. */
+  function pemList(value) {
+    if (!value) return [];
+    if (Array.isArray(value)) return value.flatMap(pemList);
+    return [pemText(isPemObject(value) ? value.pem : value)];
+  }
+
+  function keyList(key, passphrase) {
+    const secret = passphrase == null ? null : String(passphrase);
+    return listOf(key).flat().filter(Boolean).map(entry => (isPemObject(entry)
+      ? { pem: pemText(entry.pem), passphrase: entry.passphrase ?? secret }
+      : { pem: pemText(entry), passphrase: secret }));
+  }
+
+  /** What tls.DEFAULT_CIPHERS was set to. */
+  let assignedCiphers;
+  /** `options` as createSecureContext takes them, checked, but with versions as numbers. */
+  function nativeContext(options, shared) {
+    const { sessionTimeout, secureOptions, ecdhCurve, ca, maxVersion, sigalgs, rejectUnauthorized } = options;
+    let { ciphers, minVersion } = options;
+    if (!ciphers && assignedCiphers) {
+      ciphers = assignedCiphers.ciphers;
+      if (assignedCiphers.onlyTls13) minVersion = versions['TLSv1.3'];
+    }
+    return NativeSecureContext.make({
+      key: keyList(options.key, options.passphrase),
+      cert: pemList(options.cert),
+      // Without a certificate in it nobody is trusted, but another kind of PEM is no error.
+      ca: ca ? pemList(ca).filter(text => !/-----BEGIN /.test(text) || /-----BEGIN (?:TRUSTED |X509 )?CERTIFICATE-----/.test(text)) : null,
+      crl: pemList(options.crl),
+      ciphers: ciphers || null,
+      sigalgs: sigalgs ?? null,
+      groups: ecdhCurve && ecdhCurve !== 'auto' ? ecdhCurve : null,
+      min_version: minVersion || 0,
+      max_version: maxVersion || 0,
+      secure_options: secureOptions ? Number(BigInt.asUintN(32, BigInt(Math.trunc(secureOptions)))) : 0,
+      session_timeout: sessionTimeout || 0,
+      allow_partial_trust_chain: Boolean(options.allowPartialTrustChain),
+      request_cert: options.requestCert === true,
+      reject_unauthorized: rejectUnauthorized === undefined || Boolean(rejectUnauthorized),
+      ...(options.ticketKeys ? { ticket_key: Buffer.from(viewOf(options.ticketKeys)).toString('hex') } : {}),
+    }, shared);
+  }
+
+  let defaultCurve = 'auto', defaultMinVersion = 'TLSv1.2', defaultMaxVersion = 'TLSv1.3';
   {
-    const netBase = builtins.net || {};
-    const TLS_VERSION_RANK = { 'TLSv1': 1, 'TLSv1.1': 2, 'TLSv1.2': 3, 'TLSv1.3': 4 };
-    const tlsExecArgv = (globalThis.process && Array.isArray(globalThis.process.execArgv)) ? globalThis.process.execArgv : [];
-    const defaultTlsMinVersion = (() => {
-      let v = null;
-      for (let i = 0; i < tlsExecArgv.length; i++) {
-        const a = tlsExecArgv[i];
-        let cand = null;
-        if (a === '--tls-min-v1.0') cand = 'TLSv1';
-        else if (a === '--tls-min-v1.1') cand = 'TLSv1.1';
-        else if (a === '--tls-min-v1.2') cand = 'TLSv1.2';
-        else if (a === '--tls-min-v1.3') cand = 'TLSv1.3';
-        if (cand !== null && (v === null || TLS_VERSION_RANK[cand] < TLS_VERSION_RANK[v])) v = cand;
+    const { execArgv = [] } = process;
+    const last = (...flags) => flags.find(flag => execArgv.includes(flag));
+    defaultMinVersion = { '--tls-min-v1.0': 'TLSv1', '--tls-min-v1.1': 'TLSv1.1', '--tls-min-v1.3': 'TLSv1.3' }[last('--tls-min-v1.0', '--tls-min-v1.1', '--tls-min-v1.2', '--tls-min-v1.3')] ?? defaultMinVersion;
+    if (last('--tls-max-v1.3', '--tls-max-v1.2') === '--tls-max-v1.2') defaultMaxVersion = 'TLSv1.2';
+  }
+
+  /** The certificates that setDefaultCACertificates() put in the place of the others. */
+  let defaultAuthorities;
+
+  const untilNul = name => (typeof name === 'string' && name.includes('\0') ? name.slice(0, name.indexOf('\0')) : name);
+
+  function contextFor(options, shared) {
+    options = processPfxOptions(options ?? {});
+    const { _pfxExtraCACerts: authorities, secureProtocol, honorCipherOrder } = options;
+    const version = protocolVersion(secureProtocol);
+    const context = nativeContext({
+      ...options,
+      key: normalizeKey(options.key, options.passphrase),
+      ecdhCurve: options.ecdhCurve === undefined ? defaultCurve : options.ecdhCurve,
+      secureOptions: honorCipherOrder ? options.secureOptions | 0 | CIPHER_SERVER_PREFERENCE : options.secureOptions,
+      minVersion: version ?? versionNumber(options.minVersion ?? defaultMinVersion),
+      maxVersion: version ?? versionNumber(options.maxVersion ?? defaultMaxVersion),
+    }, shared && !authorities);
+    for (const pem of authorities ?? []) context.addCACert(pem);
+    return context;
+  }
+
+  const InternalSecureContext = class SecureContext {
+    context;
+    servername;
+    constructor(options, shared = false) {
+      if (defaultAuthorities !== undefined && (options == null || (options.ca == null && options.caFile == null))) options = { ...options, ca: defaultAuthorities };
+      if (options) {
+        validateSecureContextOptions(options);
+        options = readFileOptions(options);
+        for (const name of ['cert', 'key', 'ca', 'crl']) if (options[name]) validatePem(`options.${name}`, options[name]);
+        // Only a server takes an empty list of revocations for none.
+        const { crl } = options;
+        if (crl === false || crl === 0) throw codedError(TypeError, 'ERR_INVALID_ARG_TYPE', 'TLSOptions.crl must be of type string, ArrayBuffer, Blob, array of <string, ArrayBuffer, or Blob>, or null');
+        if (crl === '' || (Array.isArray(crl) && crl.includes(''))) throw codedError(Error, 'ERR_CRYPTO_OPERATION_FAILED', 'Failed to parse CRL');
+        if (options.servername != null && typeof options.servername !== 'string') throw new TypeError('servername argument must be an string');
+        if (options.secureOptions != null && typeof options.secureOptions !== 'number') throw new TypeError('secureOptions argument must be an number');
+        if (options.ciphers?.includes('TLS_')) {
+          const { ciphers, onlyTls13 } = stripTls13Ciphers(options.ciphers);
+          options = { ...options, ciphers };
+          if (onlyTls13) options.minVersion = 'TLSv1.3';
+        }
       }
-      return v || 'TLSv1.2';
-    })();
-    const defaultTlsMaxVersion = (() => {
-      let v = null;
-      for (let i = 0; i < tlsExecArgv.length; i++) {
-        const a = tlsExecArgv[i];
-        let cand = null;
-        if (a === '--tls-max-v1.2') cand = 'TLSv1.2';
-        else if (a === '--tls-max-v1.3') cand = 'TLSv1.3';
-        if (cand !== null && (v === null || TLS_VERSION_RANK[cand] > TLS_VERSION_RANK[v])) v = cand;
-      }
-      return v || 'TLSv1.3';
-    })();
-    const tlsKeylogFile = (() => {
-      for (let i = 0; i < tlsExecArgv.length; i++) {
-        const a = tlsExecArgv[i];
-        if (typeof a === 'string' && a.startsWith('--tls-keylog=')) return a.slice('--tls-keylog='.length);
-      }
-      return null;
-    })();
-    function appendTlsKeylogLine(line) {
-      if (!tlsKeylogFile || !builtins.fs || typeof builtins.fs.appendFileSync !== 'function') return;
-      try { builtins.fs.appendFileSync(tlsKeylogFile, line, 'utf8'); } catch {}
+      this.context = contextFor(options, shared);
+      this.servername = options?.servername;
     }
-    function makeTlsKeylogLines(proto) {
-      const randHex = (builtins.crypto && typeof builtins.crypto.randomBytes === 'function' ? builtins.crypto.randomBytes(32) : Buffer.alloc(32, 0x42)).toString('hex');
-      const secHex = () => (builtins.crypto && typeof builtins.crypto.randomBytes === 'function' ? builtins.crypto.randomBytes(48) : Buffer.alloc(48, 0x24)).toString('hex');
-      if (proto === 'TLSv1.3') {
-        return [
-          `CLIENT_HANDSHAKE_TRAFFIC_SECRET ${randHex} ${secHex()}\n`,
-          `SERVER_HANDSHAKE_TRAFFIC_SECRET ${randHex} ${secHex()}\n`,
-          `CLIENT_TRAFFIC_SECRET_0 ${randHex} ${secHex()}\n`,
-          `SERVER_TRAFFIC_SECRET_0 ${randHex} ${secHex()}\n`,
-          `EXPORTER_SECRET ${randHex} ${secHex()}\n`,
-        ];
+  };
+  function SecureContext(options) { return createSecureContext(options); }
+  SecureContext.prototype = InternalSecureContext.prototype;
+  InternalSecureContext.prototype.constructor = SecureContext;
+
+  function createSecureContext(options) {
+    return options instanceof InternalSecureContext ? options : new InternalSecureContext(options);
+  }
+
+  /** The context for `name`: labels from the left, an exact one before `*`, which stands for one label. */
+  function selectServerName(contexts, name) {
+    if (!name || name.includes('\0')) return undefined;
+    const labels = name.toLowerCase().replace(/\.$/, '').split('.');
+    // The last registration of a name is the one that counts.
+    let found = [...contexts].map(([pattern, context]) => ({ labels: String(pattern).toLowerCase().split('.'), context })).filter(entry => entry.labels.length === labels.length).reverse();
+    const search = (entries, at) => {
+      if (entries.length === 0 || at === labels.length) return entries[0]?.context;
+      return search(entries.filter(entry => entry.labels[at] === labels[at]), at + 1) ?? search(entries.filter(entry => entry.labels[at] === '*' && labels[at] !== '*'), at + 1);
+    };
+    return search(found, 0);
+  }
+
+  // Certificates
+
+  const fromDer = der => Buffer.from(der.buffer, der.byteOffset, der.byteLength);
+  function toPem(der) {
+    const lines = fromDer(der).toString('base64').match(/.{1,72}/g);
+    return `-----BEGIN CERTIFICATE-----\n${lines.join('\n')}\n-----END CERTIFICATE-----`;
+  }
+  const grouped = (pairs, target, single) => {
+    for (const [key, value] of pairs) {
+      if (!Object.hasOwn(target, key)) target[key] = single ? value : [value];
+      else if (Array.isArray(target[key])) target[key].push(value);
+      else target[key] = [target[key], value];
+    }
+    return target;
+  };
+
+  /** A certificate as getPeerCertificate() gives it. */
+  function legacyCertificate(der) {
+    const text = native.certificate(der);
+    if (typeof text !== 'string') return undefined;
+    const said = JSON.parse(text);
+    const out = {
+      subject: said.subject.length ? grouped(said.subject, { __proto__: null }, true) : undefined,
+      issuer: said.issuer.length ? grouped(said.issuer, { __proto__: null }, true) : undefined,
+      subjectaltname: said.subjectaltname ?? undefined,
+      infoAccess: said.infoAccess.length ? grouped(said.infoAccess, { __proto__: null }, false) : undefined,
+    };
+    const key = native.certificateKey(der);
+    if (said.modulus !== null) Object.assign(out, { modulus: said.modulus, exponent: said.exponent, bits: said.bits, pubkey: fromDer(key) });
+    else if (said.asn1Curve !== null) Object.assign(out, { bits: said.bits, pubkey: fromDer(key), asn1Curve: said.asn1Curve, nistCurve: said.nistCurve });
+    const { valid_from, valid_to, fingerprint, fingerprint256, fingerprint512, ext_key_usage, serialNumber, ca } = said;
+    return Object.assign(out, { valid_from, valid_to, fingerprint, fingerprint256, fingerprint512, ext_key_usage: ext_key_usage ?? undefined, serialNumber, raw: fromDer(der), ca });
+  }
+
+  const unfqdn = name => name.replace(/[.]$/, '');
+  const hostLabels = name => unfqdn(name).replace(/[A-Z]/g, letter => letter.toLowerCase()).split('.');
+
+  function matchesPattern(labels, pattern) {
+    if (!pattern) return false;
+    const wanted = hostLabels(pattern);
+    if (labels.length !== wanted.length || wanted.includes('') || wanted.some(label => /[^\u0021-\u007F]/u.test(label))) return false;
+    for (let i = labels.length - 1; i > 0; i--) if (labels[i] !== wanted[i]) return false;
+    const [first] = labels, parts = wanted[0].split('*');
+    if (parts.length === 1 || wanted[0].includes('xn--')) return first === wanted[0];
+    // One star, over at least two more labels.
+    if (parts.length > 2 || wanted.length <= 2) return false;
+    const [prefix, suffix] = parts;
+    return first !== '' && prefix.length + suffix.length <= first.length && first.startsWith(prefix) && first.endsWith(suffix);
+  }
+
+  const jsonString = /^"(?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"/;
+  /** Names with commas and the like are quoted, so that one cannot pass for several (CVE-2021-44532). */
+  function splitAltNames(altNames) {
+    if (!altNames.includes('"')) return altNames.split(', ');
+    const result = [];
+    let token = '', offset = 0;
+    while (offset !== altNames.length) {
+      const comma = altNames.indexOf(', ', offset), quote = altNames.indexOf('"', offset);
+      if (quote !== -1 && (comma === -1 || quote < comma)) {
+        token += altNames.slice(offset, quote);
+        const match = jsonString.exec(altNames.slice(quote));
+        if (!match) throw codedError(SyntaxError, 'ERR_TLS_CERT_ALTNAME_FORMAT', 'Invalid subject alternative name string');
+        token += JSON.parse(match[0]);
+        offset = quote + match[0].length;
+      } else if (comma !== -1) {
+        result.push(token + altNames.slice(offset, comma));
+        token = '';
+        offset = comma + 2;
+      } else {
+        token += altNames.slice(offset);
+        offset = altNames.length;
       }
-      return [`CLIENT_RANDOM ${randHex} ${secHex()}\n`];
+    }
+    result.push(token);
+    return result;
+  }
+
+  /** One spelling for each address; undefined for what is none. */
+  function canonicalAddress(text) {
+    const family = isIP(text);
+    if (family === 4) return text;
+    if (family !== 6) return undefined;
+    const { hostname } = new URL(`http://[${text.replace(/%.*$/, '')}]`);
+    return hostname.slice(1, -1);
+  }
+
+  function checkServerIdentity(hostname, cert) {
+    const { subject, subjectaltname: altNames } = cert;
+    const names = [], addresses = [];
+    hostname = `${hostname}`;
+    const ascii = unfqdn(/[^\u0000-\u007F]/.test(hostname) ? idnaToASCII(hostname) : hostname);
+    hostname = unfqdn(hostname);
+    if (altNames) for (const name of splitAltNames(altNames)) {
+      if (name.startsWith('DNS:')) names.push(name.slice(4));
+      else if (name.startsWith('IP Address:')) addresses.push(canonicalAddress(name.slice(11)));
+    }
+    let valid = false, reason = 'Unknown reason';
+    if (isIP(hostname)) {
+      const address = canonicalAddress(hostname);
+      valid = address !== undefined && addresses.includes(address);
+      if (!valid) reason = `IP: ${hostname} is not in the cert's list: ${addresses.join(', ')}`;
+    } else if (names.length > 0 || subject?.CN) {
+      const labels = /[^A-Za-z0-9._-]/.test(ascii) ? [] : hostLabels(ascii);
+      if (names.length > 0) {
+        valid = names.some(name => matchesPattern(labels, name));
+        if (!valid) reason = `Host: ${hostname}. is not in the cert's altnames: ${altNames}`;
+      } else {
+        const { CN } = subject;
+        valid = listOf(CN).some(name => matchesPattern(labels, name));
+        if (!valid) reason = `Host: ${hostname}. is not cert's CN: ${CN}`;
+      }
+    } else reason = 'Cert does not contain a DNS name';
+    if (valid) return undefined;
+    const error = codedError(Error, 'ERR_TLS_CERT_ALTNAME_INVALID', `Hostname/IP does not match certificate's altnames: ${reason}`);
+    return Object.assign(error, { reason, host: hostname, cert });
+  }
+
+  /** The certificates that the runtime trusts, in PEM. */
+  let bundledRoots, systemRoots, extraRoots, defaultRoots;
+  const bundledCertificates = () => (bundledRoots ??= Object.freeze(native.roots().map(toPem)));
+  const systemCertificates = () => (systemRoots ??= Object.freeze(native.systemCertificates().map(toPem)));
+  function extraCertificates() {
+    const { NODE_EXTRA_CA_CERTS: path } = process.env;
+    return (extraRoots ??= Object.freeze(path ? native.certificates(path).map(toPem) : []));
+  }
+  function defaultCertificates() {
+    if (defaultRoots) return defaultRoots;
+    const { execArgv = [], env } = process;
+    const list = [...bundledCertificates()];
+    if (execArgv.includes('--use-system-ca') || env.NODE_USE_SYSTEM_CA === '1') list.push(...systemCertificates());
+    if (env.NODE_EXTRA_CA_CERTS) list.push(...extraCertificates());
+    return (defaultRoots = Object.freeze(list));
+  }
+
+  function encodeProtocols(protocols) {
+    const parts = protocols.map((protocol, i) => {
+      const bytes = Buffer.from(String(protocol));
+      if (bytes.length > 255) {
+        const error = new RangeError(`The byte length of the protocol at index ${i} exceeds the maximum length. It must be <= 255. Received ${bytes.length}`);
+        throw Object.assign(error, { code: 'ERR_OUT_OF_RANGE' });
+      }
+      return Buffer.concat([Buffer.from([bytes.length]), bytes]);
+    });
+    return Buffer.concat(parts);
+  }
+  function decodeProtocols(wire) {
+    const protocols = [];
+    for (let i = 0; i < wire.length; i += 1 + wire[i]) protocols.push(wire.toString('latin1', i + 1, i + 1 + wire[i]));
+    return protocols;
+  }
+  function convertALPNProtocols(protocols, out) {
+    if (Array.isArray(protocols)) out.ALPNProtocols = encodeProtocols(protocols);
+    else if (ArrayBuffer.isView(protocols)) out.ALPNProtocols = Buffer.from(viewOf(protocols));
+  }
+
+  /**
+   * What the Zig host parses, of the `tls` of `Bun.serve`: options, or a list of them of which all but the first have
+   * the `serverName` they are for. The contexts live as long as the result is kept.
+   */
+  function serveOptions(tls) {
+    const [first, ...others] = listOf(tls).map(options => readTlsOptions(options, true));
+    const named = [...(first.servername ? [first] : []), ...others];
+    const policy = ({ context, requestCert, rejectUnauthorized, alpn }) => ({
+      context: idOf(context), request_cert: requestCert, require_cert: requestCert && rejectUnauthorized, alpn: [...(alpn ?? [])],
+    });
+    return {
+      contexts: [first, ...others].map(options => options.context),
+      text: JSON.stringify({
+        ...policy(first),
+        names: named.map(options => ({ name: options.servername, ...policy(options) })),
+      }),
+    };
+  }
+
+  const verifiesByDefault = () => process.env.NODE_TLS_REJECT_UNAUTHORIZED !== '0';
+
+  /** `options` with what Bun, unlike Node, also reads from files. */
+  function readFileOptions(options) {
+    const read = {};
+    for (const name of ['key', 'cert', 'ca']) {
+      const text = options[name] ? undefined : readFileOption(options, `${name}File`);
+      if (text) read[name] = text;
+    }
+    readFileOption(options, 'dhParamsFile');
+    return Object.keys(read).length > 0 ? { ...options, ...read } : options;
+  }
+  function readFileOption(tls, field) {
+    const path = tls[field];
+    if (path == null) return undefined;
+    if (typeof path !== 'string') throw invalidArgument(`TLSOptions.${field} must be a string`);
+    if (path.includes('\0')) throw codedError(TypeError, 'ERR_INVALID_ARG_VALUE', `TLSOptions.${field} must be a path without null bytes`);
+    try { return fs.readFileSync(path); } catch { throw invalidArgument(`Unable to access ${field} path`); }
+  }
+
+  const typeCheck = (tls, type, ...names) => {
+    for (const name of names) {
+      const value = tls[name];
+      if (isSet(value) && typeof value !== type) throw invalidArgument(`TLSOptions.${name === 'servername' ? 'serverName' : name} must be a ${type}`);
+    }
+  };
+
+  const nativeOptions = [
+    'secureContext', 'passphrase', 'dhParamsFile', 'serverName', 'servername', 'lowMemoryMode', 'rejectUnauthorized', 'requestCert', 'ca', 'cert', 'key', 'crl', 'pfx',
+    'secureOptions', 'keyFile', 'certFile', 'caFile', 'ALPNProtocols', 'ciphers', 'sigalgs', 'ecdhCurve', 'minVersion', 'maxVersion', 'sessionTimeout', 'allowPartialTrustChain', 'identity',
+  ];
+  /** Every option once, and none from Object.prototype, where whoever pollutes it would decide on the trust. */
+  function pickOptions(tls) {
+    const picked = { __proto__: null };
+    for (const name of nativeOptions) {
+      let holder = tls;
+      while (holder !== null && holder !== Object.prototype && !Object.hasOwn(holder, name)) holder = Object.getPrototypeOf(holder);
+      if (holder === null || holder === Object.prototype) continue;
+      const value = tls[name];
+      if (value !== undefined) picked[name] = value;
+    }
+    return picked;
+  }
+
+  /** The native context that Bun's sockets are given with their options, if any. */
+  function givenContext(value) {
+    if (!value) return undefined;
+    if (idOf(value) === undefined) throw wrongType('secureContext', 'SecureContext', value);
+    return value;
+  }
+
+  const files = 'string, ArrayBuffer, Blob, array of <string, ArrayBuffer, or Blob>, or null';
+  /** key, cert, ca or crl, or undefined for none. */
+  function readPem(tls, name) {
+    const value = tls[name];
+    if (value == null || (Array.isArray(value) && value.length === 0 && value !== Array.prototype)) return undefined;
+    const fits = item => !isShared(item) && (isPemObject(item) || (!Array.isArray(item) && isPemItem(item)));
+    if (Array.isArray(value) && value !== Array.prototype) {
+      if (!value.every(fits)) throw invalidArgument(`element of TLSOptions.${name} must be of type string, ArrayBuffer, or Blob`);
+    } else if (!fits(value)) throw invalidArgument(`TLSOptions.${name} must be of type ${files}`);
+    for (const item of listOf(value)) {
+      if (!isBytes(item) && typeof item !== 'string' && blobBytes(item)?.length === 0) throw invalidArgument(`TLSOptions.${name} is an empty file`);
+    }
+    // An empty text is one without PEM, and not none.
+    return Array.isArray(value) ? value.map(item => item || '\n') : value || '\n';
+  }
+
+  /**
+   * `options.tls` as Bun's native interfaces take it. `strict` for a socket of Bun, whose context is a native one: what
+   * that asks of clients holds whatever is written next to it, as they are checked against its store.
+   */
+  function readTlsOptions(tls, isServer, secureContext, strict) {
+    if (tls === true) tls = {};
+    if (tls === null || typeof tls !== 'object' || Array.isArray(tls)) throw invalidArgument('TLSOptions must be an object');
+    tls = pickOptions(tls);
+    if (secureContext) tls.secureContext = secureContext;
+    typeCheck(tls, 'boolean', 'rejectUnauthorized', 'requestCert', 'lowMemoryMode', 'allowPartialTrustChain');
+    typeCheck(tls, 'string', 'passphrase', 'serverName', 'servername', 'ciphers', 'sigalgs', 'ecdhCurve');
+    typeCheck(tls, 'number', 'secureOptions', 'sessionTimeout');
+    tls = Object.setPrototypeOf(processPfxOptions(tls), null);
+    const servername = tls.serverName ?? tls.servername;
+    if (servername?.includes('\0')) throw invalidArgument('"serverName" must not contain null bytes');
+    const own = { secureContext: strict ? givenContext(tls.secureContext) : tls.secureContext?.context ?? tls.secureContext };
+    let { requestCert = false, rejectUnauthorized } = tls;
+    if (idOf(own.secureContext) !== undefined) {
+      if (isServer) {
+        const policy = policyOf(own.secureContext);
+        if (requestCert && !policy.requestCert && strict === 'listen') throw codedError(TypeError, 'ERR_INVALID_ARG_VALUE', 'TLSOptions.requestCert needs a secureContext that was created with requestCert');
+        if (policy.requestCert) {
+          requestCert = true;
+          rejectUnauthorized = policy.rejectUnauthorized || rejectUnauthorized === true;
+        }
+      }
+    } else {
+      const files = { __proto__: null };
+      for (const name of ['ca', 'cert', 'key', 'crl']) files[name] = readPem(tls, name);
+      for (const name of ['key', 'cert', 'ca']) files[name] ??= readFileOption(tls, `${name}File`);
+      // Of use only for key exchanges that BoringSSL does not have either.
+      readFileOption(tls, 'dhParamsFile');
+      if (tls._pfxExtraCACerts) files.ca = [...listOf(files.ca), ...tls._pfxExtraCACerts];
+      const range = value => (typeof value === 'string' ? versionNumber(value) : value) || 0;
+      // Names of versions come from the rest of the runtime.
+      for (const name of ['minVersion', 'maxVersion']) if (isSet(tls[name]) && !(typeof tls[name] === 'number' || tls[name] in versions)) throw invalidArgument(`TLSOptions.${name} must be a number`);
+      const { ciphers, onlyTls13 } = stripTls13Ciphers(tls.ciphers ?? '');
+      own.secureContext = nativeContext({
+        __proto__: null, ...tls, ...files, ciphers,
+        ca: files.ca ?? defaultAuthorities,
+        minVersion: range(tls.minVersion) || (onlyTls13 ? versions['TLSv1.3'] : 0),
+        maxVersion: range(tls.maxVersion),
+      }, true);
+    }
+    const { ALPNProtocols } = tls;
+    let alpn;
+    if (typeof ALPNProtocols === 'string') alpn = Buffer.from(ALPNProtocols, 'latin1');
+    else if (isBytes(ALPNProtocols) && !isShared(ALPNProtocols)) alpn = viewOf(ALPNProtocols);
+    else if (isSet(ALPNProtocols)) throw invalidArgument('TLSOptions.ALPNProtocols must be of type string, ArrayBuffer, or null');
+    // BoringSSL takes no part of a list that is not one.
+    if (alpn?.length === 0 || (alpn && !isWireProtocols(alpn))) alpn = undefined;
+    return {
+      isServer, context: own.secureContext, alpn, servername,
+      requestCert,
+      rejectUnauthorized: rejectUnauthorized ?? (isServer || verifiesByDefault()),
+      identity: tls.identity,
+    };
+  }
+  function isWireProtocols(bytes) {
+    let i = 0;
+    while (i < bytes.length && bytes[i] > 0) i += 1 + bytes[i];
+    return i === bytes.length;
+  }
+
+  let keylogPath, warnedOfKeylog = false;
+  (process.execArgv ?? []).forEach((arg, i, args) => {
+    if (arg.startsWith('--tls-keylog=')) keylogPath = arg.slice('--tls-keylog='.length);
+    else if (arg === '--tls-keylog' && i + 1 < args.length) keylogPath = args[i + 1];
+  });
+  function appendKeylog(line) {
+    if (!warnedOfKeylog) {
+      warnedOfKeylog = true;
+      process.emitWarning(`Using --tls-keylog makes TLS connections insecure by writing secret key material to file ${keylogPath}`);
+    }
+    try { fs.appendFileSync(keylogPath, line, { mode: 0o600 }); } catch {}
+  }
+
+  let warnedOfUnauthorized = false;
+  /** As `rejectUnauthorized` is without one of its own. */
+  function rejectsByDefault() {
+    if (verifiesByDefault()) return true;
+    if (!warnedOfUnauthorized) {
+      warnedOfUnauthorized = true;
+      process.emitWarning("Setting the NODE_TLS_REJECT_UNAUTHORIZED environment variable to '0' makes TLS connections and HTTPS requests insecure by disabling certificate verification.");
+    }
+    return false;
+  }
+
+  const supportedCiphers = [
+    'DES-CBC3-SHA', 'AES128-SHA', 'AES256-SHA', 'PSK-AES128-CBC-SHA', 'PSK-AES256-CBC-SHA', 'AES128-GCM-SHA256', 'AES256-GCM-SHA384',
+    'ECDHE-ECDSA-AES128-SHA', 'ECDHE-ECDSA-AES256-SHA', 'ECDHE-RSA-AES128-SHA', 'ECDHE-RSA-AES256-SHA', 'ECDHE-ECDSA-AES128-SHA256',
+    'ECDHE-RSA-AES128-SHA256', 'ECDHE-ECDSA-AES128-GCM-SHA256', 'ECDHE-ECDSA-AES256-GCM-SHA384', 'ECDHE-RSA-AES128-GCM-SHA256',
+    'ECDHE-RSA-AES256-GCM-SHA384', 'ECDHE-PSK-AES128-CBC-SHA', 'ECDHE-PSK-AES256-CBC-SHA', 'ECDHE-RSA-CHACHA20-POLY1305',
+    'ECDHE-ECDSA-CHACHA20-POLY1305', 'ECDHE-PSK-CHACHA20-POLY1305',
+  ];
+  const tls13Ciphers = ['TLS_AES_128_GCM_SHA256', 'TLS_AES_256_GCM_SHA384', 'TLS_CHACHA20_POLY1305_SHA256'];
+  const cipherNames = new Set([
+    ...supportedCiphers,
+    'DEFAULT', 'ALL', 'COMPLEMENTOFDEFAULT', 'COMPLEMENTOFALL', 'HIGH', 'MEDIUM', 'LOW', 'PSK', 'aNULL', 'eNULL', 'NULL', 'EXPORT', 'EXP',
+    'kRSA', 'aRSA', 'RSA', 'kDHE', 'kEDH', 'DH', 'DHE', 'EDH', 'kECDHE', 'kEECDH', 'ECDHE', 'EECDH', 'ECDH', 'aECDSA', 'ECDSA', 'aDSS', 'DSS',
+    'kPSK', 'aPSK', 'AES', 'AES128', 'AES256', 'AESGCM', 'AESCCM', 'CHACHA20', '3DES', 'DES', 'RC4', 'RC2', 'MD5', 'SHA', 'SHA1', 'SHA256',
+    'SHA384', 'CAMELLIA', 'ARIA', 'SRP', 'TLSv1', 'TLSv1.0', 'TLSv1.2', 'TLSv1.3', 'SSLv3', 'FIPS',
+  ]);
+  /** A list that names nothing we know is refused before anything is connected. */
+  function validateCiphers(ciphers, name = 'options') {
+    if (!isSet(ciphers)) return;
+    validateString(ciphers, `${name}.ciphers`);
+    const legacy = ciphers.split(':').filter(entry => entry && !entry.startsWith('TLS_'));
+    if (legacy.some(entry => entry.includes('@SECLEVEL'))) throw opensslError('error:0f000076:SSL routines:OPENSSL_internal:INVALID_COMMAND', 'ERR_SSL_INVALID_COMMAND');
+    const known = entry => /^[!\-+@]|\+/.test(entry) || cipherNames.has(entry);
+    const all = ciphers.split(':').filter(Boolean);
+    if (legacy.length > 0 ? !legacy.some(known) : all.length > 0 && !all.some(entry => tls13Ciphers.includes(entry))) {
+      throw Object.assign(codedError(Error, 'ERR_SSL_NO_CIPHER_MATCH', 'No cipher match'), { reason: 'no cipher match', library: 'SSL routines' });
+    }
+  }
+  let defaultCiphers = 'ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES128-SHA256:ECDHE-RSA-AES256-SHA384:HIGH:!aNULL:!eNULL:!EXPORT:!DES:!RC4:!MD5:!PSK:!SRP:!CAMELLIA';
+  const allDefaultCiphers = () => `TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256${defaultCiphers ? `:${defaultCiphers}` : ''}`;
+
+  function readServerCallbacks(self, options) {
+    const { SNICallback, ALPNCallback } = options;
+    if (SNICallback != null) {
+      validateFunction(SNICallback, 'options.SNICallback');
+      self._SNICallback = SNICallback;
+    }
+    if (ALPNCallback != null) {
+      validateFunction(ALPNCallback, 'options.ALPNCallback');
+      if (options.ALPNProtocols !== undefined) throw codedError(TypeError, 'ERR_TLS_ALPN_CALLBACK_WITH_PROTOCOLS', 'The ALPNCallback and ALPNProtocols TLS options are mutually exclusive');
+      self._ALPNCallback = ALPNCallback;
+    }
+  }
+
+  const serverContextOptions = [
+    'key', 'cert', 'ca', 'crl', 'allowPartialTrustChain', 'sessionTimeout', 'sigalgs', 'ecdhCurve', 'passphrase', 'servername', 'secureOptions',
+    'ciphers', 'secureProtocol', 'minVersion', 'maxVersion',
+  ];
+
+  function getCiphers() {
+    return [...tls13Ciphers, ...supportedCiphers].map(name => name.toLowerCase()).sort();
+  }
+
+  function setDefaultCACertificates(certs) {
+    if (!Array.isArray(certs)) throw invalidArgument(`The "certs" argument must be an instance of Array. Received ${describe(certs)}`);
+    const list = certs.map((cert, i) => {
+      if (typeof cert !== 'string' && !ArrayBuffer.isView(cert)) throw invalidArgument(`The "certs[${i}]" argument must be of type string or an instance of ArrayBufferView. Received ${describe(cert)}`);
+      return pemText(cert);
+    });
+    const blocks = new Set();
+    for (const text of list) for (const [block] of text.matchAll(/-----BEGIN (?:X509 |TRUSTED )?CERTIFICATE-----[\s\S]*?-----END (?:X509 |TRUSTED )?CERTIFICATE-----/g)) {
+      const der = Buffer.from(block.replace(/-----[^-]+-----|\s/g, ''), 'base64');
+      if (typeof native.certificate(der) === 'string') blocks.add(toPem(der));
+    }
+    if (blocks.size === 0 && list.length > 0) throw codedError(Error, 'ERR_CRYPTO_OPERATION_FAILED', 'No valid certificates found in the provided array');
+    defaultAuthorities = [...blocks];
+  }
+
+  function getCACertificates(type = 'default') {
+    validateString(type, 'type');
+    switch (type) {
+      case 'default': return defaultAuthorities?.slice() ?? defaultCertificates();
+      case 'bundled': return bundledCertificates();
+      case 'system': return systemCertificates();
+      case 'extra': return extraCertificates();
+    }
+    throw wrongValue('type', type);
+  }
+
+  // Connections
+
+  const OUTPUT = 1, PLAIN = 2, CONNECTED = 4, WAIT_SNI = 8, WAIT_ALPN = 16, WAIT_VERIFY = 32, FAILED = 64, READ_CLOSED = 128, KEYLOG = 512, REJECTED = 1024;
+  /** Above these bits is the number of sessions that the peer gave. */
+  const SESSIONS = 11;
+  /** How much is encrypted at once. */
+  const batch = 65536;
+  const noBytes = new Uint8Array(0);
+  const releaseSession = new FinalizationRegistry(id => native.release(id));
+  const kConnection = Symbol('home.tls.connection');
+  const kContext = Symbol('home.tls.context');
+  const kContexts = Symbol('home.tls.contexts');
+  const kOptions = Symbol('home.tls.options');
+  const kKeylog = Symbol('home.tls.keylog');
+  const kReported = Symbol('home.tls.reported');
+  const kDeliver = Symbol('home.tls.deliver');
+  const kAttach = Symbol('home.tls.attach');
+  /** An option of the runtime's own: `new TLSSocket(stream, { [kServer]: server })` is one that the server accepted. */
+  const kServer = Symbol('home.tls.server');
+  const kAdopted = Symbol('home.tls.adopted');
+
+  const isStream = value => value !== null && typeof value === 'object' && typeof value.on === 'function' && typeof value.write === 'function';
+  const sessionBytes = session => (session == null ? noBytes : typeof session === 'string' ? Buffer.from(session, 'latin1') : viewOf(session));
+  const verifyFailure = ({ code, reason }) => Object.assign(new Error(reason), { code });
+  /** A protocol's name, whose bytes the engine gives as text if they are UTF-8, and else as numbers. */
+  const protocolName = name => (name ? Buffer.from(name).toString('latin1') : false);
+
+  /** The engine of one side, between `socket`, the TLSSocket that is used, and `carrier`, the stream that its bytes go over. */
+  class Connection {
+    id = 0;
+    token = {};
+    established = false;
+    ended = false;
+    closed = false;
+    /** The carrier takes no more for now. */
+    congested = false;
+    /** The carrier is gone, but what it brought is not read yet. */
+    lost = false;
+    endsLater = false;
+    examined = false;
+    verifyError = undefined;
+    asked = 0;
+    sessions = 0;
+    known = undefined;
+    early = [];
+    stepping = false;
+    again = false;
+
+    constructor(socket, carrier) {
+      this.socket = socket;
+      this.carrier = carrier;
+      carrier.on('data', chunk => this.feed(typeof chunk === 'string' ? Buffer.from(chunk) : chunk));
+      carrier.on('drain', () => {
+        this.congested = false;
+        socket._flushWrites();
+      });
+      carrier.on('end', () => this.onCarrierEnd());
+      carrier.on('error', error => this.onCarrierError(error));
+      carrier.on('close', () => this.onCarrierClose());
     }
 
-    function parseAlpnProtocols(input) {
-      if (input === undefined || input === null) return [];
-      if (Array.isArray(input)) {
-        const out = [];
-        for (const item of input) {
-          if (typeof item === 'string') { if (item.length > 0) out.push(item); }
-          else if (Buffer.isBuffer(item) || ArrayBuffer.isView(item)) {
-            const b = Buffer.from(item.buffer, item.byteOffset, item.byteLength);
-            if (b.length > 0) out.push(b.toString('utf8'));
-          }
-        }
-        return out;
-      }
-      if (Buffer.isBuffer(input) || ArrayBuffer.isView(input)) {
-        const b = Buffer.from(input.buffer, input.byteOffset, input.byteLength);
-        const out = [];
-        let i = 0;
-        while (i < b.length) {
-          const len = b[i++];
-          if (len === 0 || i + len > b.length) break;
-          out.push(b.subarray(i, i + len).toString('utf8'));
-          i += len;
-        }
-        return out;
-      }
-      throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "ALPNProtocols" option must be an Array, TypedArray, or DataView.', TypeError);
+    /** Begins to speak. */
+    start() {
+      if (this.id || this.closed) return;
+      const { socket } = this;
+      const { isServer, server } = socket;
+      const requestCert = isServer && Boolean(socket._requestCert);
+      const id = socket[kOptions].adopted ?? native.open(isServer, idOf(socket[kContext].context), JSON.stringify({
+        server_name: isServer ? '' : untilNul(socket.servername || ''),
+        ask_sni: isServer && Boolean(socket._SNICallback || server?.[kContexts]?.size),
+        ask_alpn: isServer && Boolean(socket._ALPNCallback),
+        ask_verify: !isServer,
+        request_cert: requestCert,
+        require_cert: requestCert && socket._rejectUnauthorized,
+        keylog: keylogPath !== undefined || socket.listenerCount('keylog') > 0 || server?.listenerCount('keylog') > 0,
+        max_fragment: socket[kOptions].maxFragment ?? 16384,
+      }), socket.ALPNProtocols ?? noBytes, isServer ? noBytes : sessionBytes(socket[kOptions].session));
+      if (typeof id !== 'number') return void socket.destroy(new Error('Failed to create a TLS session'));
+      this.id = id;
+      releaseSession.register(this, id, this.token);
+      native.start(id);
+      for (const bytes of this.early.splice(0)) native.feed(id, bytes);
+      this.carrier.resume?.();
+      this.step();
     }
 
-    function negotiateAlpn(serverProtos, clientProtos) {
-      if (!serverProtos.length || !clientProtos.length) return false;
-      for (const sp of serverProtos) {
-        if (clientProtos.includes(sp)) return sp;
+    get info() {
+      if (this.known) return this.known;
+      if (!this.id) return undefined;
+      const info = JSON.parse(native.info(this.id));
+      if (this.established) this.known = info;
+      return info;
+    }
+
+    /** Handles what the engine has to say. Listeners may come back here: what they cause is handled after them. */
+    step() {
+      if (this.stepping) {
+        this.again = true;
+        return;
       }
+      this.stepping = true;
+      let done = false;
+      try {
+        do {
+          this.again = false;
+          if (this.id) this.turn(native.status(this.id));
+        } while (this.again);
+        done = true;
+      } finally {
+        this.stepping = false;
+        // A listener threw. If the program goes on, so does this.
+        if (!done && this.id) setImmediate(() => this.step());
+      }
+    }
+
+    turn(bits) {
+      const { socket } = this;
+      if (bits & OUTPUT && !(bits & (WAIT_VERIFY | REJECTED))) this.send();
+      if (bits & KEYLOG) this.tellSecrets();
+      if (!this.id) return;
+      if (bits & WAIT_SNI) return this.askServerName();
+      if (bits & WAIT_ALPN) return this.askProtocol();
+      if (bits & WAIT_VERIFY) return this.judge();
+      if (bits & CONNECTED && !this.established) {
+        this.established = true;
+        if (socket.isServer) finishServer(socket, this);
+        else finishClient(socket, this);
+        if (!this.id) return;
+        if (socket._paused) this.carrier.pause?.();
+        socket._flushWrites();
+      }
+      while (this.id && this.established && this.sessions < bits >>> SESSIONS) {
+        this.sessions++;
+        const session = native.session(this.id);
+        if (session) socket.emit('session', fromDer(session));
+      }
+      if (!this.id) return;
+      if (bits & PLAIN && !socket._paused) {
+        const bytes = native.takePlain(this.id);
+        if (bytes.length > 0) socket[kDeliver](fromDer(bytes));
+        if (!this.id) return;
+      }
+      if (bits & (FAILED | REJECTED)) return this.failed();
+      if (bits & READ_CLOSED && native.pending(this.id) === 0) this.end();
+    }
+
+    send(callback) {
+      const bytes = native.takeOutput(this.id);
+      const { carrier } = this;
+      if (bytes.length === 0 || carrier.destroyed || carrier.writableEnded) return void callback?.();
+      if (carrier.write(fromDer(bytes), callback) === false) this.congested = true;
+    }
+
+    /** `done` hears when the carrier has it. */
+    write(bytes, done) {
+      if (native.write(this.id, bytes) < 0) return void done(codedError(Error, 'EPIPE', 'write EPIPE'));
+      this.send(done);
+    }
+
+    feed(bytes) {
+      if (this.closed) return;
+      if (!this.id) return void this.early.push(bytes);
+      const { socket } = this;
+      if (socket._timeoutMs > 0) socket._resetTimeout();
+      native.feed(this.id, bytes);
+      this.step();
+    }
+
+    tellSecrets() {
+      const { socket } = this;
+      const text = fromDer(native.takeKeylog(this.id));
+      for (let at = 0; at < text.length;) {
+        const next = text.indexOf(10, at) + 1 || text.length;
+        const line = Buffer.from(text.subarray(at, next));
+        at = next;
+        socket.emit('keylog', line);
+        if (keylogPath !== undefined) appendKeylog(line);
+        socket.server?.emit('keylog', line, socket);
+      }
+    }
+
+    // Questions of the handshake
+
+    askServerName() {
+      if (this.asked & WAIT_SNI) return;
+      this.asked |= WAIT_SNI;
+      const { socket } = this;
+      const { server, _SNICallback: callback } = socket;
+      const { servername } = this.info;
+      let answered = false;
+      const resolve = (error, context) => {
+        if (answered) return;
+        answered = true;
+        if (!this.id) return;
+        if (error) return this.refuse(error instanceof Error ? error : Object.assign(new Error('SNI callback error'), { reason: error }));
+        const chosen = context ?? selectServerName(server?.[kContexts] ?? [], servername);
+        const id = chosen ? idOf(chosen.context || chosen) : 0;
+        if (id === undefined) return this.refuse(codedError(TypeError, 'ERR_TLS_INVALID_CONTEXT', 'Invalid SNI context'));
+        native.resolveSni(this.id, id);
+        this.step();
+      };
+      // Before the map of names, as a callback replaces what Node does with them.
+      if (!callback || !servername) return resolve(null);
+      try {
+        callback.call(server ?? socket, servername, resolve);
+      } catch (error) {
+        resolve(error ?? new Error('SNI callback error'));
+      }
+    }
+
+    askProtocol() {
+      if (this.asked & WAIT_ALPN) return;
+      this.asked |= WAIT_ALPN;
+      const { socket } = this;
+      const wire = fromDer(native.offeredAlpn(this.id));
+      const offered = [];
+      for (let i = 0; i < wire.length; i += 1 + wire[i]) offered.push(wire.subarray(i + 1, i + 1 + wire[i]));
+      const protocols = offered.map(name => name.toString('ascii'));
+      let result;
+      try {
+        result = socket._ALPNCallback.call(socket, { servername: this.info.servername || false, protocols });
+      } catch (error) {
+        return this.refuse(error);
+      }
+      if (!this.id) return;
+      const at = protocols.indexOf(result);
+      if (result !== undefined && at < 0) {
+        return this.refuse(codedError(TypeError, 'ERR_TLS_ALPN_CALLBACK_INVALID_RESULT', `ALPN callback returned a value (${result}) that did not match any of the client's offered protocols (${protocols.join(', ')})`));
+      }
+      native.resolveAlpn(this.id, offered[at]);
+      this.again = true;
+      this.step();
+    }
+
+    /** Decides on the certificate of a server, before anything of ours that proves who we are goes out. */
+    judge() {
+      const refusal = this.examine();
+      if (!this.id) return;
+      native.resolveVerify(this.id, refusal === undefined);
+      if (refusal) return this.refuse(refusal);
+      this.again = true;
+    }
+
+    /** What is wrong with the peer, if that is a reason to turn it down. */
+    examine() {
+      const { socket } = this;
+      const { verify, resumed, peerCertificates } = this.info;
+      this.examined = true;
+      if (verify) this.verifyError = verifyFailure(verify);
+      else if (socket.isServer) {
+        if (peerCertificates === 0) this.verifyError = verifyFailure({ code: 'UNABLE_TO_GET_ISSUER_CERT', reason: 'unable to get issuer certificate' });
+      } else if (!socket[kOptions].standalone) {
+        // Also of a session that is resumed, which may have been for another name.
+        const { checkServerIdentity: check, hostname } = socket[kOptions];
+        try {
+          this.verifyError = check(hostname, socket.getPeerCertificate(true)) || undefined;
+        } catch (error) {
+          this.verifyError = error;
+          return error;
+        }
+      }
+      return socket._rejectUnauthorized ? this.verifyError : undefined;
+    }
+
+    // Its end
+
+    /** Turns the peer down, which hears nothing more. */
+    refuse(error) {
+      const { socket } = this;
+      socket.authorized = false;
+      socket.authorizationError = error.code || error.message;
+      socket.destroy(error);
+    }
+
+    /** The engine gave up. If there is an alert to send, the carrier still does. */
+    failed() {
+      const { socket } = this;
+      const { failure } = this.info ?? {};
+      this.known = undefined;
+      const text = JSON.parse(native.info(this.id)).failure ?? failure;
+      this.parting = true;
+      socket.destroy(tlsHandshakeError(opensslError(text ?? 'TLS handshake failed', 'EPROTO')));
+    }
+
+    end() {
+      if (this.ended || this.closed) return;
+      this.ended = true;
+      const { socket } = this;
+      if (!this.established) return this.disconnected();
+      socket._readableEnded = true;
+      socket.emit('end');
+      if (this.lost) socket._closeNative(false);
+      else if (socket._writableFinished) closeSoon(socket);
+    }
+
+    /** The peer left during the handshake. */
+    disconnected() {
+      const { socket } = this;
+      if (socket._destroyed) return;
+      if (socket.isServer) return void socket.destroy(new ConnResetException('socket hang up'));
+      const { path, host, port, localAddress } = socket[kOptions];
+      const error = new ConnResetException('Client network socket disconnected before secure TLS connection was established');
+      socket.destroy(Object.assign(error, { path, host, port, localAddress }));
+    }
+
+    /** The peer sends no more. Without close_notify that is still an end, as in Node, once the handshake is over. */
+    onCarrierEnd() {
+      if (this.closed) return;
+      if (this.id && this.established && native.pending(this.id) > 0) this.endsLater = true;
+      else this.end();
+    }
+
+    onCarrierError(error) {
+      if (this.closed) return;
+      this.socket.destroy(error);
+    }
+
+    onCarrierClose() {
+      if (this.closed) return;
+      if (!this.established) return this.disconnected();
+      if (this.id && !this.ended && native.pending(this.id) > 0) this.lost = this.endsLater = true;
+      else this.socket._closeNative(false);
+    }
+
+    /** The reader goes on. */
+    resumed() {
+      if (this.closed || !this.established) return;
+      this.carrier.resume?.();
+      this.step();
+      if (this.endsLater && this.id && !this.socket._paused && native.pending(this.id) === 0) this.end();
+    }
+
+    /** Says that nothing follows. */
+    shutdown() {
+      const { socket, carrier } = this;
+      native.shutdown(this.id);
+      this.send();
+      const finished = () => {
+        if (socket._destroyed || socket._writableFinished) return;
+        socket._writableFinished = true;
+        socket.emit('finish');
+        if (socket._readableEnded) closeSoon(socket);
+      };
+      const later = () => nextTick(finished);
+      if (carrier.destroyed || carrier.writableEnded) later();
+      else carrier.end(later);
+    }
+
+    close() {
+      if (this.closed) return;
+      const { id, carrier } = this;
+      if (id) {
+        // What was agreed on can still be asked for.
+        if (this.established) this.known = this.info;
+        const rest = this.parting ? native.takeOutput(id) : noBytes;
+        if (rest.length > 0 && !carrier.destroyed && !carrier.writableEnded) carrier.write(fromDer(rest));
+        releaseSession.unregister(this.token);
+        native.release(id);
+        this.id = 0;
+      }
+      this.closed = true;
+      this.early.length = 0;
+      if (carrier.destroyed) return;
+      if (this.reset && typeof carrier.resetAndDestroy === 'function') carrier.resetAndDestroy();
+      else if (this.parting && !carrier.writableFinished) {
+        carrier.once('finish', () => carrier.destroy());
+        // From a peer that does not listen.
+        const patience = setTimeout(() => carrier.destroy(), 2000);
+        patience.unref?.();
+        carrier.once('close', () => clearTimeout(patience));
+        if (!carrier.writableEnded) carrier.end();
+      } else carrier.destroy();
+    }
+  }
+
+  function closeSoon(socket) {
+    setImmediate(() => { if (!socket._destroyed) socket._closeNative(false); });
+  }
+
+  function finishClient(socket, connection) {
+    const refusal = connection.examined ? undefined : connection.examine();
+    if (refusal) return connection.refuse(refusal);
+    const { verifyError, info } = connection;
+    socket.secureConnecting = false;
+    socket._securePending = false;
+    socket._secureEstablished = true;
+    socket.alpnProtocol = protocolName(info.alpn);
+    socket.authorized = verifyError === undefined;
+    socket.authorizationError = verifyError ? verifyError.code || verifyError.message : null;
+    if (!socket[kOptions].standalone) socket.emit('secureConnect');
+    if (!socket._destroyed) socket.emit('secure');
+  }
+
+  function finishServer(socket, connection) {
+    const { server } = socket;
+    const { info } = connection;
+    clearTimeout(connection.patience);
+    if (socket._requestCert) {
+      const refusal = connection.examine();
+      if (refusal) return connection.refuse(refusal);
+      const { verifyError } = connection;
+      socket.authorized = verifyError === undefined;
+      if (verifyError) socket.authorizationError = verifyError.code || verifyError.message;
+    }
+    socket.secureConnecting = false;
+    socket._securePending = false;
+    socket._secureEstablished = true;
+    socket.servername = info.servername || false;
+    socket.alpnProtocol = protocolName(info.alpn);
+    if (socket[kOptions].accepted) {
+      if (server._pauseOnConnect) {
+        socket._paused = true;
+        socket._pauseOnConnectLocked = true;
+      }
+      socket._releaseControl();
+      server.emit('secureConnection', socket);
+      if (socket._destroyed) return;
+    }
+    socket.emit('secure');
+  }
+
+  // Sockets
+
+  const passedOn = ['lookup', 'connectionAttempt', 'connectionAttemptFailed', 'connectionAttemptTimeout'];
+
+  class TLSSocketImpl extends NetSocket {
+    constructor(socket, options) {
+      const wraps = isStream(socket);
+      if (socket != null && !wraps && socket instanceof EventEmitter) throw wrongType('socket', 'Duplex', socket);
+      if (!wraps) options ||= socket || {};
+      options ||= {};
+      const below = wraps ? socket : options.socket;
+      const { signal, onread, highWaterMark, readableHighWaterMark, writableHighWaterMark } = options;
+      const server = options[kServer];
+      super({
+        allowHalfOpen: Boolean(server ? server._allowHalfOpen : isStream(below) ? below.allowHalfOpen : options.allowHalfOpen),
+        ...(signal === undefined ? {} : { signal }), ...(onread ? { onread } : {}),
+        highWaterMark: highWaterMark ?? 65536, ...(readableHighWaterMark === undefined ? {} : { readableHighWaterMark }), ...(writableHighWaterMark === undefined ? {} : { writableHighWaterMark }),
+      });
+      const isServer = Boolean(options.isServer || server);
+      this.encrypted = true;
+      this.isServer = isServer;
+      this.server = server ?? options.server;
+      this.servername = null;
+      this.alpnProtocol = null;
+      this.authorized = false;
+      this.authorizationError = null;
+      this.secureConnecting = true;
+      this._secureEstablished = false;
+      this._securePending = true;
+      this._controlReleased = false;
+      this.ALPNProtocols = undefined;
+      this._SNICallback = this._ALPNCallback = undefined;
+      this[kReported] = false;
+      this[kOptions] = {};
+      this.on('error', this._tlsError);
+      if (server) {
+        this[kContext] = server._sharedCreds;
+        this[kOptions].accepted = true;
+        this._requestCert = server._requestCert;
+        this._rejectUnauthorized = server._rejectUnauthorized;
+        this.ALPNProtocols = server.ALPNProtocols;
+        this._SNICallback = server._SNICallback;
+        this._ALPNCallback = server._ALPNCallback;
+        this.on('error', reportToServer);
+        this.on('close', hadError => { if (!hadError) reportToServer.call(this, new ConnResetException('socket hang up')); });
+      } else {
+        const { secureContext, requestCert, rejectUnauthorized, checkServerIdentity: check, ALPNProtocols, ciphers } = options;
+        if (check !== undefined) validateFunction(check, 'options.checkServerIdentity');
+        if (isServer) readServerCallbacks(this, options);
+        if (ciphers) validateCiphers(ciphers);
+        if (ALPNProtocols) convertALPNProtocols(ALPNProtocols, this);
+        if (secureContext && idOf(secureContext.context) === undefined) throw codedError(TypeError, 'ERR_TLS_INVALID_CONTEXT', 'context must be a SecureContext');
+        this[kContext] = secureContext || new InternalSecureContext(options, true);
+        this._requestCert = isServer ? Boolean(requestCert) : true;
+        this._rejectUnauthorized = isServer ? Boolean(rejectUnauthorized) : rejectUnauthorized === undefined ? rejectsByDefault() : rejectUnauthorized !== false;
+        this[kOptions] = { checkServerIdentity: check ?? checkServerIdentity, session: options.session, adopted: options[kAdopted] };
+      }
+      if (!wraps) return;
+      if (isServer) this[kAttach](socket);
+      else {
+        this[kOptions].standalone = true;
+        if (options.servername) this.servername = options.servername;
+        this[kAttach](socket);
+      }
+      const { _handle: handle } = this;
+      if (handle) handle._parentWrap = this;
+    }
+
+    /** From here on `carrier` has the bytes. */
+    [kAttach](carrier) {
+      this._parent = carrier;
+      // Its end is ours to answer.
+      const isSocket = carrier instanceof NetSocket;
+      if (isSocket) carrier.allowHalfOpen = true;
+      const connection = new Connection(this, carrier);
+      this[kConnection] = connection;
+      this._handle = new Handle(this, connection);
+      if (this.isServer && this.server?._handshakeTimeout > 0) {
+        connection.patience = setTimeout(() => {
+          if (connection.established || connection.closed) return;
+          this.destroy(codedError(Error, 'ERR_TLS_HANDSHAKE_TIMEOUT', 'TLS handshake timeout'));
+        }, this.server._handshakeTimeout);
+        connection.patience.unref?.();
+        this.once('close', () => clearTimeout(connection.patience));
+      }
+      const connected = () => {
+        for (const name of ['localAddress', 'localPort', 'localFamily', 'remoteAddress', 'remotePort', 'remoteFamily']) {
+          if (carrier[name] !== undefined) this[name] = carrier[name];
+        }
+        this.pending = false;
+      };
+      if (carrier.connecting) {
+        this.connecting = this.pending = true;
+        for (const name of passedOn) carrier.on(name, (...args) => this.emit(name, ...args));
+        carrier.once('connect', () => {
+          if (this._destroyed) return;
+          this.connecting = false;
+          connected();
+          if (this._timeoutMs > 0) this._resetTimeout();
+          this.emit('connect');
+          this.emit('ready');
+          connection.start();
+        });
+        return;
+      }
+      connected();
+      if (carrier.destroyed) return void nextTick(() => connection.onCarrierClose());
+      // Not before the listeners of who made this.
+      nextTick(() => connection.start());
+    }
+
+    connect(...args) {
+      const { opts, cb } = normalizeConnectArgs(args);
+      return dial(this, opts, cb);
+    }
+
+    // Reading
+
+    [kDeliver](bytes) {
+      const { length } = bytes;
+      this.bytesRead += length;
+      if (typeof this._onread?.callback === 'function') {
+        for (let at = 0; at < length;) {
+          const { buffer, callback } = this._onread;
+          const target = typeof buffer === 'function' ? buffer() : buffer;
+          if (!(target?.byteLength > 0)) return;
+          const count = Math.min(length - at, target.byteLength);
+          target.set(bytes.subarray(at, at + count), 0);
+          at += count;
+          if (callback(count, target) === false) this.pause();
+        }
+        return;
+      }
+      if (this.listenerCount('data') > 0 && this._readChunks.length === 0) {
+        const payload = this._decodeNetChunk(bytes);
+        if (payload !== '') this.emit('data', payload);
+        return;
+      }
+      this._readChunks.push(bytes);
+      this._readByteLen += length;
+      if (this.listenerCount('data') > 0) this._drainReadChunksToData();
+      else if (this.listenerCount('readable') > 0) this.emit('readable');
+    }
+
+    pause() {
+      super.pause();
+      const connection = this[kConnection];
+      if (connection?.established) connection.carrier.pause?.();
+      return this;
+    }
+    resume() {
+      super.resume();
+      const connection = this[kConnection];
+      if (connection && !this._paused) queueMicrotask(() => { if (!this._paused) connection.resumed(); });
+      return this;
+    }
+
+    // Writing
+
+    write(chunk, encoding, callback) {
+      if (typeof encoding === 'function') {
+        callback = encoding;
+        encoding = undefined;
+      }
+      if ((typeof chunk !== 'string' && !ArrayBuffer.isView(chunk)) || this._destroyed || this._writableEnded || this._corked > 0) return super.write(chunk, encoding, callback);
+      const buf = typeof chunk === 'string' ? Buffer.from(chunk, encoding === 'buffer' ? 'utf8' : encoding) : viewOf(chunk);
+      this._writeQueue.push({ buf, cb: callback });
+      this._writeQueueBytes += buf.byteLength;
+      this._flushWrites();
+      if (this._destroyed) return false;
+      if (this.writableLength < this.writableHighWaterMark) return true;
+      this._needDrain = true;
       return false;
     }
-
-    function clonePemList(val, fieldName) {
-      if (!val) return [];
-      const isArr = Array.isArray(val);
-      const arr = isArr ? val : [val];
-      const out = [];
-      for (const item of arr) {
-        if (typeof item === 'string') {
-          if (item.trim().length > 0 && !item.includes('-----BEGIN ')) {
-            throw nodeErr('ERR_OSSL_PEM_NO_START_LINE', `Invalid PEM format for ${fieldName}`);
-          }
-          out.push(Buffer.from(item, 'utf8'));
-        } else if (Buffer.isBuffer(item) || ArrayBuffer.isView(item)) {
-          const copy = Buffer.allocUnsafe(item.byteLength);
-          copy.set(new Uint8Array(item.buffer, item.byteOffset, item.byteLength));
-          out.push(copy);
-        } else if (isArr && fieldName === 'key' && item && typeof item === 'object' && item.pem !== undefined) {
-          if (typeof item.pem === 'string') out.push(Buffer.from(item.pem, 'utf8'));
-          else if (Buffer.isBuffer(item.pem) || ArrayBuffer.isView(item.pem)) {
-            const copy = Buffer.allocUnsafe(item.pem.byteLength);
-            copy.set(new Uint8Array(item.pem.buffer, item.pem.byteOffset, item.pem.byteLength));
-            out.push(copy);
-          } else {
-            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.${fieldName}" property must be of type string or an instance of Buffer, TypedArray, DataView, or BunFile.${tlsRecv(item.pem)}`, TypeError);
-          }
-        } else {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.${fieldName}" property must be of type string or an instance of Buffer, TypedArray, DataView, or BunFile.${tlsRecv(item)}`, TypeError);
-        }
-      }
-      return out;
+    uncork() {
+      super.uncork();
+      this._flushWrites();
     }
 
-    function tlsRecv(val) {
-      if (val === null) return ' Received null';
-      if (val === undefined) return ' Received undefined';
-      const t = typeof val;
-      if (t === 'string') return ` Received type string ('${val}')`;
-      if (t === 'number' || t === 'boolean') return ` Received type ${t} (${val})`;
-      if (t === 'bigint') return ` Received type bigint (${val}n)`;
-      if (t === 'symbol') return ` Received type symbol (${String(val)})`;
-      if (t === 'function') return ` Received function ${val.name || ''}`;
-      const ctor = val.constructor && val.constructor.name ? val.constructor.name : 'Object';
-      return ` Received an instance of ${ctor}`;
-    }
-
-    let liveSslCtxCount = 0;
-    const sslCtxFinalizer = typeof FinalizationRegistry === 'function'
-      ? new FinalizationRegistry(() => { liveSslCtxCount = Math.max(0, liveSslCtxCount - 1); })
-      : null;
-    globalThis.__home_ssl_ctx_live_count = () => liveSslCtxCount;
-    const internalClientCtxCache = new Map();
-    function getMemoizedClientContext(opts) {
-      if (opts && opts.secureContext instanceof SecureContext) return opts.secureContext;
-      let caFileSig = '';
-      if (opts && typeof opts.caFile === 'string' && opts.caFile.length > 0) {
-        caFileSig = opts.caFile;
-        const fsM = builtins.fs || builtins['node:fs'];
-        if (fsM && typeof fsM.statSync === 'function') {
-          try {
-            const st = fsM.statSync(opts.caFile);
-            caFileSig += `|${st.size}|${st.mtimeMs}`;
-          } catch {}
-        }
-      }
-      const key = JSON.stringify([
-        opts && opts.ca ? String(opts.ca) : '',
-        caFileSig,
-        opts && opts.cert ? String(opts.cert) : '',
-        opts && opts.key ? String(opts.key) : '',
-        opts && opts.ciphers ? String(opts.ciphers) : '',
-        opts && opts.minVersion ? String(opts.minVersion) : '',
-        opts && opts.maxVersion ? String(opts.maxVersion) : '',
-        opts && opts.secureProtocol ? String(opts.secureProtocol) : '',
-        opts && opts.rejectUnauthorized === false ? 0 : 1,
-      ]);
-      const existingRef = internalClientCtxCache.get(key);
-      if (existingRef) {
-        const hit = typeof existingRef.deref === 'function' ? existingRef.deref() : existingRef;
-        if (hit) return hit;
-        internalClientCtxCache.delete(key);
-      }
-      const created = createSecureContext(opts);
-      internalClientCtxCache.set(key, typeof WeakRef === 'function' ? new WeakRef(created) : created);
-      if (internalClientCtxCache.size > 64) {
-        const firstK = internalClientCtxCache.keys().next().value;
-        internalClientCtxCache.delete(firstK);
-      }
-      return created;
-    }
-
-    class SecureContext {
-      constructor(opts = {}) {
-        if (opts !== undefined && (typeof opts !== 'object' || opts === null)) {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${tlsRecv(opts)}`, TypeError);
-        }
-        this.context = {};
-        liveSslCtxCount++;
-        if (sslCtxFinalizer) sslCtxFinalizer.register(this.context, 1);
-        if (opts.servername !== undefined) this.servername = opts.servername;
-        if (opts.ciphers !== undefined && opts.ciphers !== null && typeof opts.ciphers !== 'string') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.ciphers" property must be of type string.${tlsRecv(opts.ciphers)}`, TypeError);
-        }
-        if (opts.clientCertEngine !== undefined && opts.clientCertEngine !== null && typeof opts.clientCertEngine !== 'string') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.clientCertEngine" property must be of type string.${tlsRecv(opts.clientCertEngine)}`, TypeError);
-        }
-        if (typeof opts.clientCertEngine === 'string' && opts.clientCertEngine.length > 0) {
-          const engErr = new Error(`could not load the shared library: ${opts.clientCertEngine}`);
-          engErr.opensslErrorStack = [`error:12800067:DSO support routines::could not load the shared library`];
-          throw engErr;
-        }
-        if (opts.pfx !== undefined && opts.pfx !== null) {
-          const pfxItems = Array.isArray(opts.pfx) ? opts.pfx : [opts.pfx];
-          const keyBagOid = Buffer.from([0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x0c, 0x0a, 0x01, 0x01]);
-          const shroudedKeyBagOid = Buffer.from([0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x0c, 0x0a, 0x01, 0x02]);
-          const rc2CbcOid = Buffer.from([0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x03, 0x02]);
-          for (let i = 0; i < pfxItems.length; i++) {
-            const rawItem = pfxItems[i];
-            const val = (rawItem && typeof rawItem === 'object' && !ArrayBuffer.isView(rawItem) && rawItem.buf !== undefined) ? rawItem.buf : rawItem;
-            const buf = typeof val === 'string' ? Buffer.from(val) : (ArrayBuffer.isView(val) ? Buffer.from(val.buffer, val.byteOffset, val.byteLength) : null);
-            if (buf && buf.byteLength >= 4 && buf[0] === 0x30) {
-              if (buf.indexOf(rc2CbcOid) !== -1) {
-                throw nodeErr('ERR_CRYPTO_UNSUPPORTED_OPERATION', 'Unsupported PKCS12 PFX data', Error);
-              }
-              if (buf.indexOf(keyBagOid) === -1 && buf.indexOf(shroudedKeyBagOid) === -1) {
-                throw new Error('Unable to load private key from PFX data');
-              }
-            }
-          }
-          this.pfx = opts.pfx;
-        }
-        if (opts.passphrase !== undefined && opts.passphrase !== null && typeof opts.passphrase !== 'string') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.passphrase" property must be of type string.${tlsRecv(opts.passphrase)}`, TypeError);
-        }
-        if (opts.ecdhCurve !== undefined && opts.ecdhCurve !== null && typeof opts.ecdhCurve !== 'string') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.ecdhCurve" property must be of type string.${tlsRecv(opts.ecdhCurve)}`, TypeError);
-        }
-        if (opts.privateKeyIdentifier !== undefined && opts.privateKeyIdentifier !== null) {
-          if (opts.privateKeyEngine === undefined || opts.privateKeyEngine === null) {
-            throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'options.privateKeyEngine' is invalid. Received ${opts.privateKeyEngine}`, TypeError);
-          }
-          if (typeof opts.privateKeyEngine !== 'string') {
-            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.privateKeyEngine" property must be of type string, null, or undefined.${tlsRecv(opts.privateKeyEngine)}`, TypeError);
-          }
-          if (typeof opts.privateKeyIdentifier !== 'string') {
-            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.privateKeyIdentifier" property must be of type string, null, or undefined.${tlsRecv(opts.privateKeyIdentifier)}`, TypeError);
-          }
-        }
-        if (opts.sessionTimeout !== undefined && opts.sessionTimeout !== null) {
-          if (typeof opts.sessionTimeout !== 'number') {
-            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.sessionTimeout" property must be of type number.${tlsRecv(opts.sessionTimeout)}`, TypeError);
-          }
-          if (!Number.isInteger(opts.sessionTimeout) || opts.sessionTimeout < 0 || opts.sessionTimeout > 2147483647) {
-            throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.sessionTimeout" is out of range. It must be >= 0 && <= 2147483647. Received ${opts.sessionTimeout}`, RangeError);
-          }
-        }
-        if (opts.ticketKeys !== undefined && opts.ticketKeys !== null) {
-          if (!ArrayBuffer.isView(opts.ticketKeys)) {
-            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.ticketKeys" property must be an instance of Buffer, TypedArray, or DataView.${tlsRecv(opts.ticketKeys)}`, TypeError);
-          }
-          if (opts.ticketKeys.byteLength !== 48) {
-            throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'options.ticketKeys' must be exactly 48 bytes. Received ${opts.ticketKeys.byteLength}`, TypeError);
-          }
-        }
-        let spMin = null;
-        let spMax = null;
-        if (opts.secureProtocol !== undefined && opts.secureProtocol !== null) {
-          if (typeof opts.secureProtocol !== 'string') {
-            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.secureProtocol" property must be of type string.${tlsRecv(opts.secureProtocol)}`, TypeError);
-          }
-          if (opts.minVersion !== undefined || opts.maxVersion !== undefined) {
-            throw nodeErr('ERR_TLS_PROTOCOL_VERSION_CONFLICT', 'Cannot set both secureProtocol and minVersion/maxVersion', TypeError);
-          }
-          const sp = opts.secureProtocol;
-          if (/^SSLv2(_|$)/.test(sp)) {
-            throw nodeErr('ERR_TLS_INVALID_PROTOCOL_METHOD', 'SSLv2 methods disabled', TypeError);
-          }
-          if (/^SSLv3(_|$)/.test(sp)) {
-            throw nodeErr('ERR_TLS_INVALID_PROTOCOL_METHOD', 'SSLv3 methods disabled', TypeError);
-          }
-          if (sp === 'TLS_method' || sp === 'TLS_client_method' || sp === 'TLS_server_method') {
-            spMin = 'TLSv1'; spMax = 'TLSv1.3';
-          } else if (sp === 'SSLv23_method' || sp === 'SSLv23_client_method' || sp === 'SSLv23_server_method') {
-            spMin = defaultTlsMinVersion; spMax = defaultTlsMaxVersion;
-          } else if (sp === 'TLSv1_method' || sp === 'TLSv1_client_method' || sp === 'TLSv1_server_method') {
-            spMin = 'TLSv1'; spMax = 'TLSv1';
-          } else if (sp === 'TLSv1_1_method' || sp === 'TLSv1_1_client_method' || sp === 'TLSv1_1_server_method') {
-            spMin = 'TLSv1.1'; spMax = 'TLSv1.1';
-          } else if (sp === 'TLSv1_2_method' || sp === 'TLSv1_2_client_method' || sp === 'TLSv1_2_server_method') {
-            spMin = 'TLSv1.2'; spMax = 'TLSv1.2';
-          } else {
-            throw nodeErr('ERR_TLS_INVALID_PROTOCOL_METHOD', `Unknown method: ${sp}`, TypeError);
-          }
-        }
-        const minVersion = opts.minVersion || spMin || (builtins.tls && builtins.tls.DEFAULT_MIN_VERSION) || defaultTlsMinVersion;
-        const maxVersion = opts.maxVersion || spMax || (builtins.tls && builtins.tls.DEFAULT_MAX_VERSION) || defaultTlsMaxVersion;
-        if (!(minVersion in TLS_VERSION_RANK)) {
-          throw nodeErr('ERR_TLS_INVALID_PROTOCOL_VERSION', `Invalid minVersion: ${minVersion}`, TypeError);
-        }
-        if (!(maxVersion in TLS_VERSION_RANK)) {
-          throw nodeErr('ERR_TLS_INVALID_PROTOCOL_VERSION', `Invalid maxVersion: ${maxVersion}`, TypeError);
-        }
-        if (TLS_VERSION_RANK[minVersion] > TLS_VERSION_RANK[maxVersion]) {
-          throw nodeErr('ERR_TLS_INVALID_PROTOCOL_VERSION', `minVersion (${minVersion}) cannot be greater than maxVersion (${maxVersion})`, TypeError);
-        }
-        this.minVersion = minVersion;
-        this.maxVersion = maxVersion;
-        this.secureProtocol = opts.secureProtocol || null;
-        this.context = this;
-        this.ca = clonePemList(opts.ca, 'ca');
-        this.cert = clonePemList(opts.cert, 'cert');
-        this.key = clonePemList(opts.key, 'key');
-        const pfxExtraCertPems = [];
-        const pfxExtraCaPems = [];
-        if (opts.pfx !== undefined && opts.pfx !== null && builtins.crypto) {
-          const cMod = builtins.crypto;
-          const pfxReadTlv = (buf, pos, end) => {
-            if (pos >= end) return null;
-            const start = pos;
-            const tag = buf[pos++];
-            if (pos >= end) return null;
-            let len = buf[pos++];
-            if (len === 0x80) {
-              const vStart = pos;
-              let p = pos;
-              while (p + 1 < end) {
-                if (buf[p] === 0 && buf[p + 1] === 0) return { start, tag, vStart, vEnd: p, end: p + 2, indef: true };
-                const child = pfxReadTlv(buf, p, end);
-                if (!child) return null;
-                p = child.end;
-              }
-              return null;
-            }
-            if (len & 0x80) {
-              const n = len & 0x7f;
-              if (pos + n > end) return null;
-              len = 0;
-              for (let i = 0; i < n; i++) len = (len << 8) | buf[pos++];
-            }
-            const vStart = pos;
-            const vEnd = pos + len;
-            if (vEnd > end) return null;
-            return { start, tag, vStart, vEnd, end: vEnd, indef: false };
-          };
-          const pfxChildren = (buf, start, end) => {
-            const out = [];
-            let p = start;
-            while (p < end) {
-              if (p + 1 < end && buf[p] === 0 && buf[p + 1] === 0) break;
-              const t = pfxReadTlv(buf, p, end);
-              if (!t) break;
-              out.push(t);
-              p = t.end;
-            }
-            return out;
-          };
-          const pfxDecodeOid = (buf, s, e) => {
-            if (s >= e) return '';
-            const out = [Math.floor(buf[s] / 40), buf[s] % 40];
-            let v = 0;
-            for (let i = s + 1; i < e; i++) {
-              v = (v << 7) | (buf[i] & 0x7f);
-              if ((buf[i] & 0x80) === 0) { out.push(v); v = 0; }
-            }
-            return out.join('.');
-          };
-          const pfxReadOctets = (buf, tlv) => {
-            if (!tlv.indef) return buf.subarray(tlv.vStart, tlv.vEnd);
-            const parts = [];
-            for (const ch of pfxChildren(buf, tlv.vStart, tlv.vEnd)) {
-              if (ch.tag === 0x04) parts.push(pfxReadOctets(buf, ch));
-            }
-            return Buffer.concat(parts);
-          };
-          const pkcs12Kdf = (pass, salt, iter, id, outLen) => {
-            const u = 20;
-            const v = 64;
-            const D = Buffer.alloc(v, id);
-            const pBytes = [];
-            if (pass !== null && pass !== undefined) {
-              const s = String(pass);
-              for (let i = 0; i < s.length; i++) {
-                const cc = s.charCodeAt(i);
-                pBytes.push((cc >> 8) & 0xff, cc & 0xff);
-              }
-              pBytes.push(0, 0);
-            }
-            const padRep = (src) => {
-              if (src.length === 0) return Buffer.alloc(0);
-              const k = v * Math.ceil(src.length / v);
-              const out = Buffer.alloc(k);
-              for (let i = 0; i < k; i++) out[i] = src[i % src.length];
-              return out;
-            };
-            let I = Buffer.concat([padRep(salt), padRep(Buffer.from(pBytes))]);
-            const A = [];
-            const c = Math.ceil(outLen / u);
-            const fastSha1 = typeof cMod.hash === 'function'
-              ? (b) => cMod.hash('sha1', b, 'buffer')
-              : (b) => cMod.createHash('sha1').update(b).digest();
-            for (let i = 1; i <= c; i++) {
-              let Ai = Buffer.concat([D, I]);
-              for (let r = 0; r < iter; r++) Ai = fastSha1(Ai);
-              A.push(Ai);
-              if (i < c) {
-                const B = padRep(Ai);
-                const nextI = Buffer.from(I);
-                for (let j = 0; j < nextI.length; j += v) {
-                  let carry = 1;
-                  for (let k = v - 1; k >= 0; k--) {
-                    const sum = nextI[j + k] + B[k] + carry;
-                    nextI[j + k] = sum & 0xff;
-                    carry = sum >> 8;
-                  }
-                }
-                I = nextI;
-              }
-            }
-            return Buffer.concat(A).subarray(0, outLen);
-          };
-          const x509BagOid = Buffer.from([0x06, 0x0a, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x16, 0x01]);
-          const scanCertBags = (buf, outCerts) => {
-            let idx = 0;
-            while ((idx = buf.indexOf(x509BagOid, idx)) !== -1) {
-              idx += x509BagOid.length;
-              const ctx = pfxReadTlv(buf, idx, buf.length);
-              if (ctx && ctx.tag === 0xa0) {
-                const oct = pfxReadTlv(buf, ctx.vStart, ctx.vEnd);
-                if (oct && oct.tag === 0x04) outCerts.push(Buffer.from(pfxReadOctets(buf, oct)));
-              }
-            }
-          };
-          const pfxItems = Array.isArray(opts.pfx) ? opts.pfx : [opts.pfx];
-          for (let pi = 0; pi < pfxItems.length; pi++) {
-            try {
-              const rawItem = pfxItems[pi];
-              const val = (rawItem && typeof rawItem === 'object' && !ArrayBuffer.isView(rawItem) && rawItem.buf !== undefined) ? rawItem.buf : rawItem;
-              const pass = (rawItem && typeof rawItem === 'object' && !ArrayBuffer.isView(rawItem) && rawItem.passphrase !== undefined) ? rawItem.passphrase : (opts.passphrase || '');
-              const pfxBuf = typeof val === 'string' ? Buffer.from(val) : (ArrayBuffer.isView(val) ? Buffer.from(val.buffer, val.byteOffset, val.byteLength) : null);
-              if (!pfxBuf || pfxBuf.byteLength < 4 || pfxBuf[0] !== 0x30) continue;
-              const foundDers = [];
-              scanCertBags(pfxBuf, foundDers);
-              const root = pfxReadTlv(pfxBuf, 0, pfxBuf.length);
-              const rCh = root ? pfxChildren(pfxBuf, root.vStart, root.vEnd) : [];
-              if (rCh.length >= 2) {
-                const asCh = pfxChildren(pfxBuf, rCh[1].vStart, rCh[1].vEnd);
-                if (asCh.length >= 2 && asCh[1].tag === 0xa0) {
-                  const asOct = pfxReadTlv(pfxBuf, asCh[1].vStart, asCh[1].vEnd);
-                  const scBytes = asOct ? pfxReadOctets(pfxBuf, asOct) : null;
-                  const scSeq = scBytes ? pfxReadTlv(scBytes, 0, scBytes.length) : null;
-                  if (scSeq) {
-                    for (const ci of pfxChildren(scBytes, scSeq.vStart, scSeq.vEnd)) {
-                      const ciCh = pfxChildren(scBytes, ci.vStart, ci.vEnd);
-                      if (ciCh.length < 2 || ciCh[0].tag !== 0x06) continue;
-                      const oid = pfxDecodeOid(scBytes, ciCh[0].vStart, ciCh[0].vEnd);
-                      if (oid === '1.2.840.113549.1.7.1' && ciCh[1].tag === 0xa0) {
-                        const oct = pfxReadTlv(scBytes, ciCh[1].vStart, ciCh[1].vEnd);
-                        if (oct) scanCertBags(pfxReadOctets(scBytes, oct), foundDers);
-                      } else if (oid === '1.2.840.113549.1.7.6' && ciCh[1].tag === 0xa0) {
-                        const edSeq = pfxReadTlv(scBytes, ciCh[1].vStart, ciCh[1].vEnd);
-                        const edCh = edSeq ? pfxChildren(scBytes, edSeq.vStart, edSeq.vEnd) : [];
-                        if (edCh.length < 2) continue;
-                        const eciCh = pfxChildren(scBytes, edCh[1].vStart, edCh[1].vEnd);
-                        if (eciCh.length < 3) continue;
-                        const ct = pfxReadOctets(scBytes, eciCh[2]);
-                        const algCh = pfxChildren(scBytes, eciCh[1].vStart, eciCh[1].vEnd);
-                        if (algCh.length < 2) continue;
-                        const algOid = pfxDecodeOid(scBytes, algCh[0].vStart, algCh[0].vEnd);
-                        let plain = null;
-                        if (algOid === '1.2.840.113549.1.12.1.3' && typeof cMod.createDecipheriv === 'function') {
-                          const pCh = pfxChildren(scBytes, algCh[1].vStart, algCh[1].vEnd);
-                          const salt = scBytes.subarray(pCh[0].vStart, pCh[0].vEnd);
-                          let iter = 0;
-                          for (let i = pCh[1].vStart; i < pCh[1].vEnd; i++) iter = (iter << 8) | scBytes[i];
-                          const key = pkcs12Kdf(pass, salt, iter, 1, 24);
-                          const iv = pkcs12Kdf(pass, salt, iter, 2, 8);
-                          const dec = cMod.createDecipheriv('des-ede3-cbc', key, iv);
-                          plain = Buffer.concat([dec.update(ct), dec.final()]);
-                        } else if (algOid === '1.2.840.113549.1.5.13' && typeof cMod.pbkdf2Sync === 'function' && typeof cMod.createDecipheriv === 'function') {
-                          const pCh = pfxChildren(scBytes, algCh[1].vStart, algCh[1].vEnd);
-                          const kdfCh = pfxChildren(scBytes, pCh[0].vStart, pCh[0].vEnd);
-                          const kpCh = pfxChildren(scBytes, kdfCh[1].vStart, kdfCh[1].vEnd);
-                          const salt = scBytes.subarray(kpCh[0].vStart, kpCh[0].vEnd);
-                          let iter = 0;
-                          for (let i = kpCh[1].vStart; i < kpCh[1].vEnd; i++) iter = (iter << 8) | scBytes[i];
-                          let prf = 'sha1';
-                          for (let fi = 2; fi < kpCh.length; fi++) {
-                            if (kpCh[fi].tag === 0x30) {
-                              const fc = pfxChildren(scBytes, kpCh[fi].vStart, kpCh[fi].vEnd);
-                              const pOid = pfxDecodeOid(scBytes, fc[0].vStart, fc[0].vEnd);
-                              if (pOid === '1.2.840.113549.2.9') prf = 'sha256';
-                              else if (pOid === '1.2.840.113549.2.10') prf = 'sha384';
-                              else if (pOid === '1.2.840.113549.2.11') prf = 'sha512';
-                            }
-                          }
-                          const encCh = pfxChildren(scBytes, pCh[1].vStart, pCh[1].vEnd);
-                          const cOid = pfxDecodeOid(scBytes, encCh[0].vStart, encCh[0].vEnd);
-                          const iv = scBytes.subarray(encCh[1].vStart, encCh[1].vEnd);
-                          const cName = cOid === '2.16.840.1.101.3.4.1.42' ? 'aes-256-cbc' : (cOid === '2.16.840.1.101.3.4.1.2' ? 'aes-128-cbc' : 'des-ede3-cbc');
-                          const kLen = cName === 'aes-256-cbc' ? 32 : (cName === 'aes-128-cbc' ? 16 : 24);
-                          const key = cMod.pbkdf2Sync(Buffer.from(String(pass), 'utf8'), salt, iter, kLen, prf);
-                          const dec = cMod.createDecipheriv(cName, key, iv);
-                          plain = Buffer.concat([dec.update(ct), dec.final()]);
-                        }
-                        if (plain) scanCertBags(plain, foundDers);
-                      }
-                    }
-                  }
-                }
-              }
-              if (foundDers.length > 0) {
-                const leafPems = [];
-                const caPems = [];
-                const seenPem = new Set();
-                for (let di = 0; di < foundDers.length; di++) {
-                  const der = foundDers[di];
-                  const b64 = der.toString('base64');
-                  if (seenPem.has(b64)) continue;
-                  seenPem.add(b64);
-                  const pem = `-----BEGIN CERTIFICATE-----\n${b64.replace(/.{1,64}/g, '$&\n')}-----END CERTIFICATE-----\n`;
-                  let isCa = false;
-                  if (typeof cMod.X509Certificate === 'function') {
-                    try { isCa = Boolean(new cMod.X509Certificate(der).ca); } catch {}
-                  }
-                  if (isCa) caPems.push(pem);
-                  else leafPems.push(pem);
-                }
-                const combinedPem = leafPems.concat(caPems).join('');
-                if (combinedPem) pfxExtraCertPems.push(Buffer.from(combinedPem, 'utf8'));
-                if (caPems.length > 0) pfxExtraCaPems.push(Buffer.from(caPems.join(''), 'utf8'));
-              }
-            } catch {}
-          }
-        }
-        if (this.cert.length === 1 && this.key.length === 1 && builtins.crypto && typeof builtins.crypto.createPublicKey === 'function') {
-          try {
-            const keyPub = builtins.crypto.createPublicKey(this.key[0]);
-            const certPub = typeof builtins.crypto.X509Certificate === 'function'
-              ? new builtins.crypto.X509Certificate(this.cert[0]).publicKey
-              : builtins.crypto.createPublicKey(this.cert[0]);
-            const kDer = keyPub.export({ type: 'spki', format: 'der' });
-            const cDer = certPub.export({ type: 'spki', format: 'der' });
-            const kBuf = Buffer.isBuffer(kDer) ? kDer : (ArrayBuffer.isView(kDer) ? Buffer.from(kDer.buffer, kDer.byteOffset, kDer.byteLength) : null);
-            const cBuf = Buffer.isBuffer(cDer) ? cDer : (ArrayBuffer.isView(cDer) ? Buffer.from(cDer.buffer, cDer.byteOffset, cDer.byteLength) : null);
-            if (kBuf && cBuf && !kBuf.equals(cBuf)) {
-              const err = new Error('error:05800074:x509 certificate routines::key values mismatch');
-              err.code = 'ERR_OSSL_X509_KEY_VALUES_MISMATCH';
-              err.library = 'x509 certificate routines';
-              err.reason = 'key values mismatch';
-              throw err;
-            }
-          } catch (e) {
-            if (e && e.code === 'ERR_OSSL_X509_KEY_VALUES_MISMATCH') throw e;
-          }
-        }
-        if (pfxExtraCertPems.length > 0) {
-          for (let i = 0; i < pfxExtraCertPems.length; i++) this.cert.push(pfxExtraCertPems[i]);
-        }
-        if (pfxExtraCaPems.length > 0) {
-          for (let i = 0; i < pfxExtraCaPems.length; i++) this.ca.push(pfxExtraCaPems[i]);
-        }
-        this.ciphers = (opts.ciphers !== undefined && opts.ciphers !== null) ? opts.ciphers : 'TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256';
-        this._explicitCiphers = opts.ciphers !== undefined && opts.ciphers !== null && opts.ciphers !== '';
-        if (typeof this.ciphers === 'string' && this.ciphers.trim().length > 0) {
-          const TLS13_SUITES = new Set([
-            'TLS_AES_256_GCM_SHA384',
-            'TLS_CHACHA20_POLY1305_SHA256',
-            'TLS_AES_128_GCM_SHA256',
-            'TLS_AES_128_CCM_SHA256',
-            'TLS_AES_128_CCM_8_SHA256',
-          ]);
-          const OPENSSL_CIPHER_RE = /^(?:@SECLEVEL=\d+|(?:DEFAULT|HIGH|MEDIUM|LOW|ALL|COMPLEMENTOFDEFAULT|COMPLEMENTOFALL|STRENGTH|SUITEB128|SUITEB128ONLY|SUITEB192|SSLv3|TLSv1(?:\.[023])?)(?:@SECLEVEL=\d+)?|(?:[kae]?(?:ECDHE|ECDH|EECDH|DHE|EDH|DH[rd]?|RSA|DSS|ECDSA|PSK|ECDHEPSK|DHEPSK|RSAPSK|SRP|GOST(?:01)?|NULL|ADH|AECDH)|AES(?:128|256)?(?:GCM|CCM8?)?|CHACHA20|POLY1305|CAMELLIA(?:128|256)?|ARIA(?:128|256)?|SEED|IDEA|3DES|DES|RC4|RC2|CBC|GCM|CCM8?|EXP(?:ORT)?|MD5|SHA(?:1|256|384|512)?)(?:[-+@](?:[kae]?(?:ECDHE|ECDH|EECDH|DHE|EDH|DH[rd]?|RSA|DSS|ECDSA|PSK|SRP|NULL|ADH|AECDH)|AES(?:128|256)?(?:GCM|CCM8?)?|CHACHA20|POLY1305|CAMELLIA(?:128|256)?|ARIA(?:128|256)?|SEED|IDEA|3DES|DES|RC4|RC2|CBC|GCM|CCM8?|EXP(?:ORT)?|MD5|SHA(?:1|256|384|512)?|HIGH|MEDIUM|LOW|DEFAULT|ALL|SECLEVEL=\d+))*)$/;
-          const parts = this.ciphers.split(/[:,\s]+/).filter(Boolean);
-          if (parts.length === 0) {
-            throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'options.ciphers' is invalid. Received '${this.ciphers}'`, TypeError);
-          }
-          let hasPositiveMatch = false;
-          for (let i = 0; i < parts.length; i++) {
-            const rawPart = parts[i];
-            const isNegated = rawPart[0] === '!' || rawPart[0] === '-';
-            const tok = (isNegated || rawPart[0] === '+') ? rawPart.slice(1) : rawPart;
-            if (!tok) continue;
-            const valid = tok.startsWith('TLS_') ? TLS13_SUITES.has(tok) : OPENSSL_CIPHER_RE.test(tok);
-            if (valid && !isNegated) {
-              hasPositiveMatch = true;
-              break;
-            }
-          }
-          if (!hasPositiveMatch) {
-            const err = new Error('No cipher match');
-            err.code = 'ERR_SSL_NO_CIPHER_MATCH';
-            err.library = 'SSL routines';
-            err.reason = 'no cipher match';
-            throw err;
-          }
-        }
-        const allowSmallKey = typeof this.ciphers === 'string' && /@SECLEVEL=0(?:\b|$)/i.test(this.ciphers);
-        if (!allowSmallKey && this.key.length > 0 && builtins.crypto && typeof builtins.crypto.createPrivateKey === 'function') {
-          for (let ki = 0; ki < this.key.length; ki++) {
-            try {
-              const ko = builtins.crypto.createPrivateKey(this.key[ki]);
-              if (ko && ko.asymmetricKeyType === 'rsa' && ko.asymmetricKeyDetails && ko.asymmetricKeyDetails.modulusLength < 1024) {
-                const err = new Error('error:0A00018F:SSL routines::ee key too small');
-                err.code = 'ERR_SSL_EE_KEY_TOO_SMALL';
-                err.library = 'SSL routines';
-                err.reason = 'ee key too small';
-                throw err;
-              }
-            } catch (e) {
-              if (e && e.code === 'ERR_SSL_EE_KEY_TOO_SMALL') throw e;
-            }
-          }
-        }
-        this.ecdhCurve = (opts.ecdhCurve !== undefined && opts.ecdhCurve !== null) ? opts.ecdhCurve : 'auto';
-        this.dhparam = opts.dhparam || null;
-        this.alpnProtocols = parseAlpnProtocols(opts.ALPNProtocols);
-        this.context = this;
-      }
-      addCACert(cert) {
-        const list = clonePemList(cert, 'ca');
-        for (let i = 0; i < list.length; i++) this.ca.push(list[i]);
-      }
-    }
-
-    function createSecureContext(opts = {}) {
-      if (typeof ensureExtraCACertsLoaded === 'function') ensureExtraCACertsLoaded();
-      return new SecureContext(opts);
-    }
-
-    const tlsSessionMeta = new Map();
-    function makeRandomSession(port, gen, ticketKeysHex) {
-      let buf;
-      if (builtins.crypto && typeof builtins.crypto.randomBytes === 'function') {
-        buf = builtins.crypto.randomBytes(32);
-      } else {
-        buf = Buffer.allocUnsafe(32);
-        for (let i = 0; i < 32; i++) buf[i] = Math.floor(Math.random() * 256);
-      }
-      tlsSessionMeta.set(buf.toString('hex'), { port, gen, ticketKeysHex: ticketKeysHex || '' });
-      if (tlsSessionMeta.size > 1024) {
-        const firstKey = tlsSessionMeta.keys().next().value;
-        tlsSessionMeta.delete(firstKey);
-      }
-      return buf;
-    }
-
-    function parseX509SubjectStr(str) {
-      const out = {};
-      if (!str || typeof str !== 'string') return out;
-      const lines = str.split(/\r?\n/);
-      for (let i = 0; i < lines.length; i++) {
-        const idx = lines[i].indexOf('=');
-        if (idx > 0) {
-          const k = lines[i].slice(0, idx).trim();
-          const v = lines[i].slice(idx + 1).trim();
-          if (out[k] === undefined) out[k] = v;
-          else if (Array.isArray(out[k])) out[k].push(v);
-          else out[k] = [out[k], v];
-        }
-      }
-      return out;
-    }
-
-    function extractCnFromPemFallback(pemBuf) {
+    _flushWrites() {
+      const connection = this[kConnection];
+      if (!connection?.established || !connection.id || this._destroyed || this._corked > 0 || this._flushingWrites) return;
+      this._flushingWrites = true;
       try {
-        const str = Buffer.isBuffer(pemBuf) ? pemBuf.toString('utf8') : String(pemBuf);
-        const m = str.match(/-----BEGIN (?:X509 )?CERTIFICATE-----([\s\S]+?)-----END (?:X509 )?CERTIFICATE-----/);
-        if (!m) return null;
-        const der = Buffer.from(m[1].replace(/\s+/g, ''), 'base64');
-        // OID 2.5.4.3 (CN): 06 03 55 04 03 followed by string tag and length
-        let lastCn = null;
-        for (let i = 0; i + 7 < der.length; i++) {
-          if (der[i] === 0x06 && der[i + 1] === 0x03 && der[i + 2] === 0x55 && der[i + 3] === 0x04 && der[i + 4] === 0x03) {
-            const tag = der[i + 5];
-            const len = der[i + 6];
-            if ((tag === 0x0c || tag === 0x13 || tag === 0x16) && len > 0 && i + 7 + len <= der.length) {
-              lastCn = der.subarray(i + 7, i + 7 + len).toString('utf8');
-            }
-          }
-        }
-        return lastCn;
-      } catch {
-        return null;
-      }
-    }
-
-    const TLS_CIPHER_STANDARD_NAMES = {
-      'ECDHE-ECDSA-AES256-GCM-SHA384': 'TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384',
-      'ECDHE-RSA-AES256-GCM-SHA384': 'TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384',
-      'ECDHE-ECDSA-AES128-GCM-SHA256': 'TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256',
-      'ECDHE-RSA-AES128-GCM-SHA256': 'TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256',
-      'ECDHE-ECDSA-CHACHA20-POLY1305': 'TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256',
-      'ECDHE-RSA-CHACHA20-POLY1305': 'TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256',
-      'DHE-RSA-AES256-GCM-SHA384': 'TLS_DHE_RSA_WITH_AES_256_GCM_SHA384',
-      'DHE-RSA-AES128-GCM-SHA256': 'TLS_DHE_RSA_WITH_AES_128_GCM_SHA256',
-      'AES256-GCM-SHA384': 'TLS_RSA_WITH_AES_256_GCM_SHA384',
-      'AES128-GCM-SHA256': 'TLS_RSA_WITH_AES_128_GCM_SHA256',
-      'AES256-SHA256': 'TLS_RSA_WITH_AES_256_CBC_SHA256',
-      'AES128-SHA256': 'TLS_RSA_WITH_AES_128_CBC_SHA256',
-      'AES256-SHA': 'TLS_RSA_WITH_AES_256_CBC_SHA',
-      'AES128-SHA': 'TLS_RSA_WITH_AES_128_CBC_SHA',
-    };
-    function tlsCipherStdName(name) {
-      return TLS_CIPHER_STANDARD_NAMES[name] || name;
-    }
-    function selectTlsCertsForCipher(certList, cipherSpec) {
-      if (!Array.isArray(certList) || certList.length <= 1) return certList;
-      const spec = String(cipherSpec || '');
-      const wantEc = /ECDSA/i.test(spec);
-      const wantRsa = !wantEc && /RSA/i.test(spec);
-      if (!wantEc && !wantRsa) return certList;
-      const X509Ctor = builtins.crypto && typeof builtins.crypto.X509Certificate === 'function' ? builtins.crypto.X509Certificate : null;
-      if (!X509Ctor) return certList;
-      for (let i = 0; i < certList.length; i++) {
-        try {
-          const x = new X509Ctor(certList[i]);
-          const kt = x.publicKey && x.publicKey.asymmetricKeyType;
-          if ((wantEc && kt === 'ec') || (wantRsa && kt === 'rsa')) {
-            if (i === 0) return certList;
-            return [certList[i]].concat(certList.slice(0, i), certList.slice(i + 1));
-          }
-        } catch {}
-      }
-      return certList;
-    }
-    const extractCertInfoCache = new Map();
-    const extractCertInfoObjCache = new WeakMap();
-    function cloneCertInfo(info) {
-      const copy = Object.assign({}, info);
-      if (info.subject && typeof info.subject === 'object') copy.subject = Object.assign({}, info.subject);
-      if (info.issuer && typeof info.issuer === 'object') copy.issuer = Object.assign({}, info.issuer);
-      return copy;
-    }
-    function extractCertInfo(certBuf) {
-      if (!certBuf) return { subject: { CN: 'localhost' }, valid_from: 'Jan 1 00:00:00 2020 GMT', valid_to: 'Dec 31 23:59:59 2035 GMT' };
-      const isObjKey = typeof certBuf === 'object' && certBuf !== null;
-      if (isObjKey) {
-        const objHit = extractCertInfoObjCache.get(certBuf);
-        if (objHit !== undefined) return objHit;
-      }
-      const cacheKey = typeof certBuf === 'string'
-        ? certBuf
-        : (Buffer.isBuffer(certBuf) ? certBuf.toString('latin1') : null);
-      if (cacheKey !== null) {
-        const hit = extractCertInfoCache.get(cacheKey);
-        if (hit !== undefined) {
-          if (isObjKey) extractCertInfoObjCache.set(certBuf, hit);
-          return hit;
-        }
-      }
-      if (builtins.crypto && typeof builtins.crypto.X509Certificate === 'function') {
-        try {
-          const x = new builtins.crypto.X509Certificate(certBuf);
-          const info = {
-            subject: parseX509SubjectStr(x.subject),
-            issuer: parseX509SubjectStr(x.issuer),
-            subjectaltname: x.subjectAltName || undefined,
-            valid_from: x.validFrom,
-            valid_to: x.validTo,
-            fingerprint: x.fingerprint,
-            fingerprint256: x.fingerprint256,
-            fingerprint512: x.fingerprint512,
-            serialNumber: x.serialNumber,
-            ca: Boolean(x.ca),
-            raw: x.raw,
-            _x509: x,
+        const queue = this._writeQueue;
+        while (queue.length > 0 && !connection.congested && connection.id) {
+          const { buf, cb } = queue[0];
+          const from = this._writeOffset;
+          const to = Math.min(buf.byteLength, from + batch);
+          const isLast = to === buf.byteLength;
+          if (isLast) queue.shift();
+          this._writeOffset = isLast ? 0 : to;
+          const done = error => {
+            const size = to - from;
+            this._writeQueueBytes = Math.max(0, this._writeQueueBytes - size);
+            if (!error) this._bytesWritten += size;
+            if (this._timeoutMs > 0) this._resetTimeout();
+            if (isLast && typeof cb === 'function') cb(error || null);
+            if (error || this._destroyed || !this._needDrain || this._writeQueueBytes > 0) return;
+            this._needDrain = false;
+            this.emit('drain');
           };
-          const pk = x.publicKey;
-          if (pk && typeof pk.export === 'function') {
-            try {
-              const spki = pk.export({ type: 'spki', format: 'der' });
-              info.pubkey = Buffer.isBuffer(spki) ? spki : Buffer.from(spki);
-            } catch {}
-          }
-          if (pk && pk.asymmetricKeyType === 'rsa') {
-            const det = pk.asymmetricKeyDetails || {};
-            if (det.modulusLength) info.bits = det.modulusLength;
-            const expHex = (pk._rsa && pk._rsa.e)
-              ? (typeof pk._rsa.e === 'string' ? pk._rsa.e : Buffer.from(pk._rsa.e).toString('hex'))
-              : '10001';
-            info.exponent = '0x' + expHex.replace(/^0+(?=.)/, '');
-            if (pk._rsa && pk._rsa.n) {
-              info.modulus = (typeof pk._rsa.n === 'string' ? pk._rsa.n : Buffer.from(pk._rsa.n).toString('hex')).toUpperCase();
-            }
-          } else if (pk && pk.asymmetricKeyType === 'ec') {
-            const det = pk.asymmetricKeyDetails || {};
-            if (det.namedCurve) info.asn1Curve = det.namedCurve;
-            if (det.namedCurve === 'prime256v1') { info.nistCurve = 'P-256'; info.bits = 256; }
-            else if (det.namedCurve === 'secp384r1') { info.nistCurve = 'P-384'; info.bits = 384; }
-            else if (det.namedCurve === 'secp521r1') { info.nistCurve = 'P-521'; info.bits = 521; }
-          }
-          if (cacheKey !== null) {
-            if (extractCertInfoCache.size > 256) extractCertInfoCache.clear();
-            extractCertInfoCache.set(cacheKey, info);
-          }
-          if (isObjKey) extractCertInfoObjCache.set(certBuf, info);
-          return info;
-        } catch {}
-      }
-      const cn = extractCnFromPemFallback(certBuf);
-      return {
-        subject: cn ? { CN: cn } : { CN: 'localhost' },
-        valid_from: 'Jan 1 00:00:00 2020 GMT',
-        valid_to: 'Dec 31 23:59:59 2035 GMT',
-      };
-    }
-
-    function splitPemCerts(bufList) {
-      const out = [];
-      if (!bufList) return out;
-      for (let i = 0; i < bufList.length; i++) {
-        const s = Buffer.isBuffer(bufList[i]) ? bufList[i].toString('utf8') : String(bufList[i]);
-        const matches = s.match(/-----BEGIN (?:X509 )?CERTIFICATE-----[\s\S]+?-----END (?:X509 )?CERTIFICATE-----/g);
-        if (matches && matches.length > 0) {
-          for (let j = 0; j < matches.length; j++) out.push(Buffer.from(matches[j].trim(), 'utf8'));
-        } else if (s.trim().length > 0) {
-          out.push(Buffer.from(s.trim(), 'utf8'));
+          // Never at once, so that what a program writes in one go counts until then.
+          let isNow = true;
+          const later = error => (isNow ? nextTick(done, error) : done(error));
+          if (from === to) later();
+          else connection.write(buf.subarray(from, to), later);
+          isNow = false;
         }
-      }
-      return out;
-    }
-
-    function extractX509Chain(certBufs) {
-      if (!certBufs || certBufs.length === 0 || !builtins.crypto || typeof builtins.crypto.X509Certificate !== 'function') return undefined;
-      const blocks = splitPemCerts(certBufs);
-      if (blocks.length === 0) return undefined;
-      const certs = [];
-      for (let i = 0; i < blocks.length; i++) {
-        try { certs.push(new builtins.crypto.X509Certificate(blocks[i])); } catch {}
-      }
-      if (certs.length === 0) return undefined;
-      for (let i = 0; i < certs.length - 1; i++) {
-        try {
-          Object.defineProperty(certs[i], 'issuerCertificate', { value: certs[i + 1], configurable: true, enumerable: true });
-        } catch {}
-      }
-      return certs[0];
-    }
-
-    function extractCertChainInfo(certBufs, caBufs, detailed) {
-      const blocks = splitPemCerts(certBufs);
-      if (blocks.length === 0) return {};
-      if (!detailed) return extractCertInfo(blocks[0]);
-      const infos = blocks.map((b) => cloneCertInfo(extractCertInfo(b)));
-      if (caBufs && caBufs.length > 0) {
-        const caBlocks = splitPemCerts(caBufs);
-        const caInfos = caBlocks.map((b) => cloneCertInfo(extractCertInfo(b)));
-        const last = infos[infos.length - 1];
-        if (last && last._x509) {
-          for (let i = 0; i < caInfos.length; i++) {
-            const c = caInfos[i];
-            if (c && c._x509 && c.serialNumber !== last.serialNumber) {
-              try {
-                if (last._x509.verify(c._x509.publicKey)) {
-                  infos.push(c);
-                  break;
-                }
-              } catch {}
-            }
-          }
+        if (this._wantEnd && queue.length === 0 && !this._shutdownSent && connection.id) {
+          this._shutdownSent = true;
+          connection.shutdown();
         }
+      } finally {
+        this._flushingWrites = false;
       }
-      for (let i = 0; i < infos.length - 1; i++) {
-        infos[i].issuerCertificate = infos[i + 1];
-      }
-      if (infos.length > 0) {
-        infos[infos.length - 1].issuerCertificate = infos[infos.length - 1];
-      }
-      return infos[0];
     }
 
-    const x509CertCache = new Map();
-    function getCachedX509(pemStr, pemBuf) {
-      let cert = x509CertCache.get(pemStr);
-      if (cert !== undefined) return cert;
-      try {
-        cert = new builtins.crypto.X509Certificate(pemBuf);
-      } catch {
-        cert = null;
+    end(chunk, encoding, callback) {
+      if (typeof chunk === 'function') [chunk, encoding, callback] = [undefined, undefined, chunk];
+      else if (typeof encoding === 'function') [encoding, callback] = [undefined, encoding];
+      if (typeof callback === 'function') this.once('finish', callback);
+      if (chunk !== undefined && chunk !== null) this.write(chunk, encoding);
+      this._writableEnded = true;
+      this._wantEnd = true;
+      if (this._corked > 0) {
+        this._corked = 0;
+        this._flushCorkedQueue();
       }
-      if (x509CertCache.size > 512) x509CertCache.clear();
-      x509CertCache.set(pemStr, cert);
-      return cert;
+      this._flushWrites();
+      return this;
     }
 
-    const caTrustStoreCache = new WeakMap();
-    function getParsedCaStore(clientCas) {
-      if (Array.isArray(clientCas)) {
-        const cached = caTrustStoreCache.get(clientCas);
-        if (cached && cached.len === clientCas.length) return cached;
-      }
-      const caBlocks = splitPemCerts(clientCas);
-      if (caBlocks.length === 0) return null;
-      const caSet = new Set();
-      const casBySubject = new Map();
-      const cas = [];
-      const hasX509 = Boolean(builtins.crypto && typeof builtins.crypto.X509Certificate === 'function');
-      for (let i = 0; i < caBlocks.length; i++) {
-        const s = caBlocks[i].toString('utf8').trim();
-        caSet.add(s);
-        if (hasX509) {
-          const c = getCachedX509(s, caBlocks[i]);
-          if (c) {
-            cas.push(c);
-            const subj = c.subject;
-            if (subj) {
-              let bucket = casBySubject.get(subj);
-              if (!bucket) { bucket = []; casBySubject.set(subj, bucket); }
-              bucket.push(c);
-            }
-          }
-        }
-      }
-      const store = { len: Array.isArray(clientCas) ? clientCas.length : -1, caSet, casBySubject, cas };
-      if (Array.isArray(clientCas)) caTrustStoreCache.set(clientCas, store);
-      return store;
-    }
+    // Its end
 
-    const caDerIndexCache = new WeakMap();
-    function getCaDerIndex(clientCas) {
-      const cached = caDerIndexCache.get(clientCas);
-      if (cached && cached.len === clientCas.length) return cached;
-      const caBlocks = splitPemCerts(clientCas);
-      if (caBlocks.length === 0) return null;
-      const caSet = new Set();
-      const pemStrs = [];
-      const pemBufs = [];
-      const derBufs = [];
-      for (let i = 0; i < caBlocks.length; i++) {
-        const s = caBlocks[i].toString('utf8').trim();
-        caSet.add(s);
-        pemStrs.push(s);
-        pemBufs.push(caBlocks[i]);
-        const b64 = s.replace(/-----BEGIN [^-]+-----/g, '').replace(/-----END [^-]+-----/g, '').replace(/\s+/g, '');
-        let der = null;
-        try { der = Buffer.from(b64, 'base64'); } catch {}
-        derBufs.push(der);
-      }
-      const idx = { len: clientCas.length, caSet, pemStrs, pemBufs, derBufs, resultCache: new Map() };
-      caDerIndexCache.set(clientCas, idx);
-      return idx;
+    _closeNative(hadError) {
+      if (this._destroyed) return;
+      super._closeNative(hadError);
+      this[kConnection]?.close();
     }
-
-    function pickAsciiIssuerNeedle(cert) {
-      const attrs = cert && cert._issuerAttrs;
-      if (!attrs || typeof attrs !== 'object') return null;
-      const lists = [attrs.CN, attrs.O];
-      let best = null;
-      for (let li = 0; li < lists.length; li++) {
-        const arr = lists[li];
-        if (!Array.isArray(arr)) continue;
-        for (let ai = 0; ai < arr.length; ai++) {
-          const v = arr[ai];
-          if (typeof v !== 'string' || v.length < 2) continue;
-          let ascii = true;
-          for (let ci = 0; ci < v.length; ci++) {
-            const cc = v.charCodeAt(ci);
-            if (cc < 0x20 || cc > 0x7e) { ascii = false; break; }
-          }
-          if (ascii && (!best || v.length > best.length)) best = v;
-        }
-      }
-      return best;
+    resetAndDestroy() {
+      const connection = this[kConnection];
+      if (connection && !this._destroyed) connection.reset = true;
+      return this.destroy(connection || this.connecting ? undefined : codedError(Error, 'ERR_SOCKET_CLOSED', 'Socket is closed'));
     }
-
-    function certTrustedByCas(serverCerts, clientCas) {
-      const srvBlocks = splitPemCerts(serverCerts);
-      if (srvBlocks.length === 0) return false;
-      const srvStrs = srvBlocks.map((b) => b.toString('utf8').trim());
-      const hasX509 = Boolean(builtins.crypto && typeof builtins.crypto.X509Certificate === 'function');
-      // Fast path for large unparsed CA stores (e.g. 140+ system root CAs):
-      // avoid eagerly ASN.1-parsing every root CA by pre-filtering raw DER bytes
-      // using the chain cert's issuer CN/O attribute (exact ASCII or UTF-16BE BMPString).
-      if (hasX509 && Array.isArray(clientCas) && clientCas.length >= 24 && !caTrustStoreCache.has(clientCas)) {
-        const idx = getCaDerIndex(clientCas);
-        if (!idx) return false;
-        const decisionKey = srvStrs.length === 1 ? srvStrs[0] : srvStrs.join('\0');
-        const cachedDecision = idx.resultCache.get(decisionKey);
-        if (cachedDecision !== undefined) return cachedDecision;
-        const rememberDecision = (v) => {
-          if (idx.resultCache.size >= 64) idx.resultCache.clear();
-          idx.resultCache.set(decisionKey, v);
-          return v;
-        };
-        for (let i = 0; i < srvStrs.length; i++) {
-          if (idx.caSet.has(srvStrs[i])) return rememberDecision(true);
-        }
-        try {
-          const chain = [];
-          const needles = [];
-          let allHaveNeedle = true;
-          for (let i = 0; i < srvBlocks.length; i++) {
-            const c = getCachedX509(srvStrs[i], srvBlocks[i]);
-            if (c) {
-              chain.push(c);
-              const needle = pickAsciiIssuerNeedle(c);
-              if (!needle) { allHaveNeedle = false; break; }
-              needles.push(needle);
-            }
-          }
-          if (allHaveNeedle) {
-            for (let i = 0; i < chain.length; i++) {
-              const issuer = chain[i].issuer;
-              const needleStr = needles[i];
-              const needleBuf = Buffer.from(needleStr, 'ascii');
-              const needleU16 = Buffer.allocUnsafe(needleStr.length * 2);
-              for (let ci = 0; ci < needleStr.length; ci++) {
-                needleU16[ci * 2] = 0;
-                needleU16[ci * 2 + 1] = needleStr.charCodeAt(ci);
-              }
-              for (let k = 0; k < idx.derBufs.length; k++) {
-                const db = idx.derBufs[k];
-                if (!db || (db.indexOf(needleBuf) === -1 && db.indexOf(needleU16) === -1)) continue;
-                const cand = getCachedX509(idx.pemStrs[k], idx.pemBufs[k]);
-                if (!cand) continue;
-                if (issuer && cand.subject && cand.subject !== issuer) continue;
-                try {
-                  if (chain[i].verify(cand.publicKey)) return rememberDecision(true);
-                } catch {}
-              }
-            }
-            return rememberDecision(false);
-          }
-        } catch {}
-      }
-      const store = getParsedCaStore(clientCas);
-      if (!store) return false;
-      for (let i = 0; i < srvStrs.length; i++) {
-        if (store.caSet.has(srvStrs[i])) return true;
-      }
-      if (hasX509) {
-        try {
-          const chain = [];
-          for (let i = 0; i < srvBlocks.length; i++) {
-            const c = getCachedX509(srvStrs[i], srvBlocks[i]);
-            if (c) chain.push(c);
-          }
-          // Walk chain from leaf upward; check matching-subject CAs first to avoid O(N) crypto verifies
-          for (let i = 0; i < chain.length; i++) {
-            const issuer = chain[i].issuer;
-            const candidates = (issuer && store.casBySubject.size > 0) ? (store.casBySubject.get(issuer) || []) : store.cas;
-            for (let j = 0; j < candidates.length; j++) {
-              try {
-                if (chain[i].verify(candidates[j].publicKey)) return true;
-              } catch {}
-            }
-          }
-          return false;
-        } catch {}
-      }
+    /** Of the handshake it is the server that hears, by 'tlsClientError'. */
+    _tlsError(error) {
+      this.emit('_tlsError', error);
+      return this._controlReleased ? error : null;
+    }
+    _emitTLSError(error) {
+      const own = this._tlsError(error);
+      if (own) this.emit('error', own);
+    }
+    _releaseControl() {
+      if (this._controlReleased) return false;
+      this._controlReleased = true;
+      this.removeListener('error', this._tlsError);
       return true;
     }
+    _onTimeout() { this.emit('timeout'); }
 
-    function makeTlsSignalAbortErr(sig) {
-      const e = new Error('The operation was aborted');
-      e.name = 'AbortError';
-      e.code = 'ABORT_ERR';
-      if (sig && sig.reason !== undefined) e.cause = sig.reason;
-      return e;
+    // The socket below
+
+    get readyState() {
+      if (this.connecting) return 'opening';
+      if (this._destroyed || !this[kConnection] || (this._readableEnded && this._writableEnded)) return 'closed';
+      return this._readableEnded ? 'writeOnly' : this._writableEnded ? 'readOnly' : 'open';
+    }
+    address() { return this[kConnection]?.carrier.address?.() ?? {}; }
+    ref() {
+      super.ref();
+      this[kConnection]?.carrier.ref?.();
+      return this;
+    }
+    unref() {
+      super.unref();
+      this[kConnection]?.carrier.unref?.();
+      return this;
     }
 
-    function computeEphemeralKeyInfo(peerMeta) {
-      if (!peerMeta || !peerMeta.serverOpts) return {};
-      const sopts = peerMeta.serverOpts;
-      const cipher = String(sopts.ciphers || '');
-      if (/^ECDHE/i.test(cipher)) {
-        const curve = String(sopts.ecdhCurve || 'prime256v1').split(':')[0];
-        const sizes = { prime256v1: 256, secp256r1: 256, secp384r1: 384, secp521r1: 521, X25519: 253, x25519: 253, X448: 448, x448: 448 };
-        return { type: 'ECDH', name: curve, size: sizes[curve] || 256 };
-      }
-      if (/^DHE/i.test(cipher)) {
-        let size = 2048;
-        if (sopts.dhparam === 'auto') {
-          if (peerMeta.secureContext && peerMeta.secureContext.cert && peerMeta.secureContext.cert.length > 0 && builtins.crypto && typeof builtins.crypto.X509Certificate === 'function') {
-            try {
-              const x = new builtins.crypto.X509Certificate(peerMeta.secureContext.cert[0]);
-              if (x.publicKey && x.publicKey.asymmetricKeyDetails && x.publicKey.asymmetricKeyDetails.modulusLength) {
-                size = x.publicKey.asymmetricKeyDetails.modulusLength;
-              }
-            } catch {}
-          }
-        } else if (sopts.dhparam) {
-          const s = Buffer.isBuffer(sopts.dhparam) ? sopts.dhparam.toString('utf8') : String(sopts.dhparam);
-          const m = s.match(/-----BEGIN DH PARAMETERS-----([\s\S]+?)-----END DH PARAMETERS-----/);
-          if (m) {
-            const der = Buffer.from(m[1].replace(/\s+/g, ''), 'base64');
-            // Approximate bit size from DER byte length (1024 -> ~138B, 2048 -> ~266B, 3072 -> ~394B)
-            if (der.length < 180) size = 1024;
-            else if (der.length < 320) size = 2048;
-            else if (der.length < 460) size = 3072;
-            else size = 4096;
-          }
-        }
-        return { type: 'DH', size };
-      }
-      return {};
-    }
+    // What was agreed on
 
-    function exportKeyingMaterialImpl(length, label, context) {
-      if (!this._secureEstablished) {
-        throw nodeErr('ERR_TLS_INVALID_STATE', 'TLS socket connection must be securely established');
-      }
-      if (typeof length !== 'number' || Number.isNaN(length)) {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "length" argument must be of type number.${tlsRecv(length)}`, TypeError);
-      }
-      if (!Number.isInteger(length) || length <= 0 || length > 2147483647) {
-        throw nodeErr('ERR_OUT_OF_RANGE', `The value of "length" is out of range. It must be > 0 and <= 2147483647. Received ${length}`, RangeError);
-      }
-      if (typeof label !== 'string') {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "label" argument must be of type string.${tlsRecv(label)}`, TypeError);
-      }
-      if (context !== undefined && !Buffer.isBuffer(context)) {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "context" argument must be an instance of Buffer.${tlsRecv(context)}`, TypeError);
-      }
-      const chunks = [];
-      let total = 0;
-      let counter = 0;
-      while (total < length) {
-        let block;
-        if (builtins.crypto && typeof builtins.crypto.createHash === 'function') {
-          const h = builtins.crypto.createHash('sha256');
-          h.update(label);
-          h.update(context !== undefined ? '1' : '0');
-          if (context !== undefined) h.update(context);
-          h.update(String(counter++));
-          block = h.digest();
-        } else {
-          block = Buffer.alloc(32, (counter++ + label.length + (context ? context.length + 1 : 0)) & 0xff);
-        }
-        chunks.push(block);
-        total += block.length;
-      }
-      return Buffer.concat(chunks, total).subarray(0, length);
+    get ssl() {
+      if (this._destroyed || !this[kConnection]) return null;
+      return { verifyError: () => this.verifyError(), fd: this._handle.fd };
     }
-
-    const pendingTlsNoPeerWaiters = new Set();
-    const tlsWrappedServerPorts = new Set();
-    class JSStreamSocket {
-      constructor(stream) {
-        this.stream = stream;
-      }
+    verifyError() { return this[kConnection]?.verifyError ?? null; }
+    getProtocol() {
+      const connection = this[kConnection];
+      return connection && !connection.closed ? versionName(connection.info?.version) ?? 'TLSv1.2' : null;
     }
-    class TLSSocket extends (netBase.Socket || EventEmitter) {
-      constructor(socket, opts = {}) {
-        const hasSocket = socket !== undefined && socket !== null;
-        if (hasSocket) {
-          if (typeof socket !== 'object' || (typeof socket.read !== 'function' && typeof socket.write !== 'function' && !socket._handle)) {
-            throw new TypeError('The "socket" argument must be an instance of stream.Duplex or net.Socket');
-          }
-        }
-        opts = opts || {};
-        const allowHalfOpen = hasSocket ? false : Boolean(opts.allowHalfOpen);
-        super({ allowHalfOpen });
-        this.allowHalfOpen = allowHalfOpen;
-        if (opts.SNICallback !== undefined && typeof opts.SNICallback !== 'function') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.SNICallback" property must be of type function.${tlsRecv(opts.SNICallback)}`, TypeError);
-        }
-        if (hasSocket && (!this._handle || !this._handle._parentWrap)) {
-          this._handle = { handshakes: 0, _parentWrap: new JSStreamSocket(socket) };
-        }
-        this.encrypted = true;
-        this.authorized = opts.rejectUnauthorized === false ? false : Boolean(opts.authorized !== false);
-        this.authorizationError = null;
-        this.secureContext = opts.secureContext instanceof SecureContext ? opts.secureContext : createSecureContext(opts);
-        this.alpnProtocol = opts.alpnProtocol !== undefined ? opts.alpnProtocol : false;
-        this.servername = opts.servername || opts.host || null;
-        this._tlsVersion = this.secureContext.maxVersion;
-        this._underlying = socket || null;
-        this._session = opts.session || null;
-        this._sessionReused = false;
-        this._secureEstablished = false;
-        this._renegDisabled = false;
-        this._isServer = Boolean(opts.isServer);
-        if (opts.signal) {
-          if (opts.signal.aborted) {
-            queueMicrotask(() => {
-              this._hadError = true;
-              this.destroy(makeTlsSignalAbortErr(opts.signal));
-            });
-          } else {
-            const onAbort = () => {
-              this._hadError = true;
-              this.destroy(makeTlsSignalAbortErr(opts.signal));
-            };
-            opts.signal.addEventListener('abort', onAbort, { once: true });
-            this.once('close', () => opts.signal.removeEventListener('abort', onAbort));
-          }
-        }
-        if (socket && typeof socket.on === 'function') {
-          socket._isTlsWrapped = true;
-          const trackTlsClientPort = () => {
-            if (!this._isServer && socket && typeof socket.localPort === 'number' && socket.localPort > 0) {
-              const lp = socket.localPort;
-              tlsClientLocalPorts.add(lp);
-              socket.once('close', () => tlsClientLocalPorts.delete(lp));
-            }
-          };
-          trackTlsClientPort();
-          if (this._isServer) {
-            let srvPort = typeof socket.localPort === 'number' && socket.localPort > 0 ? socket.localPort : 0;
-            if (!srvPort && opts.server && typeof opts.server.address === 'function') {
-              try {
-                const a = opts.server.address();
-                if (a && typeof a.port === 'number') srvPort = a.port;
-              } catch {}
-            }
-            if (srvPort > 0) {
-              tlsWrappedServerPorts.add(srvPort);
-              if (opts.server && typeof opts.server.once === 'function') {
-                opts.server.once('close', () => tlsWrappedServerPorts.delete(srvPort));
-              } else {
-                socket.once('close', () => tlsWrappedServerPorts.delete(srvPort));
-              }
-            }
-            if (pendingTlsNoPeerWaiters.size > 0) {
-              for (const w of Array.from(pendingTlsNoPeerWaiters)) {
-                if (!srvPort || !w.port || w.port === srvPort) {
-                  w.wake();
-                }
-              }
-            }
-          }
-          const finishHandshake = () => {
-            if (this.destroyed || this._secureEstablished) return;
-            trackTlsClientPort();
-            this._secureEstablished = true;
-            this.emit('secure');
-            if (!this._isServer) this.emit('secureConnect');
-          };
-          if (socket.connecting) {
-            socket.once('connect', finishHandshake);
-          } else {
-            queueMicrotask(finishHandshake);
-          }
-          socket.on('error', (err) => {
-            if (!this.destroyed) this.destroy(err);
-          });
-          socket.on('close', (hadErr) => {
-            if (!this.destroyed) this.destroy();
-          });
-        }
-      }
-      end(...args) {
-        if (this._underlying && typeof this._underlying.end === 'function') {
-          this._underlying.end(...args);
-        }
-        return super.end(...args);
-      }
-      destroy(err) {
-        if (err) this._hadError = true;
-        if (this._underlying && typeof this._underlying.destroy === 'function' && !this._underlying.destroyed) {
-          this._underlying.destroy();
-        }
-        return super.destroy(err);
-      }
-      static [Symbol.hasInstance](inst) {
-        return Boolean(inst && typeof inst === 'object' && (Object.prototype.isPrototypeOf.call(TLSSocket.prototype, inst) || inst.encrypted === true));
-      }
-      getProtocol() { return (this.destroyed || this._closed) ? null : this._tlsVersion; }
-      getCipher() { return { name: 'TLS_AES_256_GCM_SHA384', standardName: 'TLS_AES_256_GCM_SHA384', version: this._tlsVersion }; }
-      getCertificate() { return this.secureContext && this.secureContext.cert && this.secureContext.cert.length > 0 ? extractCertInfo(this.secureContext.cert[0]) : {}; }
-      getX509Certificate() { return this.secureContext ? extractX509Chain(this.secureContext.cert) : undefined; }
-      getPeerCertificate() { return { subject: { CN: this.servername || 'localhost' }, valid_from: 'Jan 1 00:00:00 2020 GMT', valid_to: 'Dec 31 23:59:59 2035 GMT' }; }
-      getPeerX509Certificate() { return undefined; }
-      getFinished() { return this._secureEstablished ? (this._finishedMsg || undefined) : undefined; }
-      getPeerFinished() { return this._secureEstablished ? (this._peerFinishedMsg || undefined) : undefined; }
-      getSession() { return this._session || null; }
-      getTLSTicket() { return this._session || null; }
-      setSession(s) { this._session = s; }
-      isSessionReused() { return Boolean(this._sessionReused); }
-      getEphemeralKeyInfo() { return this._isServer ? null : {}; }
-      exportKeyingMaterial(length, label, context) { return exportKeyingMaterialImpl.call(this, length, label, context); }
-      setServername(name) {
-        if (this._isServer) {
-          throw nodeErr('ERR_TLS_SNI_FROM_SERVER', 'Cannot issue SNI from a TLS server-side socket');
-        }
-        if (typeof name !== 'string') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "name" argument must be of type string.${tlsRecv(name)}`, TypeError);
-        }
-        this.servername = name;
-      }
-      disableRenegotiation() { this._renegDisabled = true; }
-      setMaxSendFragment(size) {
-        if (typeof size !== 'number') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "size" argument must be of type number.', TypeError);
-        }
-        return size >= 512 && size <= 16384;
-      }
-      enableTrace() { this._traceEnabled = true; }
-      getSharedSigalgs() {
-        return ['RSA-PSS+SHA256', 'RSA-PSS+SHA384', 'RSA-PSS+SHA512', 'ECDSA+SHA256', 'ECDSA+SHA384', 'RSA+SHA256'];
-      }
-      setKeyCert(context) {
-        if (context && typeof context === 'object') {
-          this.secureContext = context instanceof SecureContext ? context : createSecureContext(context);
-        }
-      }
-      renegotiate(options, callback) {
-        if (typeof options !== 'object' || options === null) {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${tlsRecv(options)}`, TypeError);
-        }
-        if (typeof callback !== 'function') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function.${tlsRecv(callback)}`, TypeError);
-        }
-        if (this._renegDisabled) {
-          queueMicrotask(() => {
-            callback(nodeErr('ERR_TLS_RENEGOTIATION_DISABLED', 'TLS session renegotiation disabled for this socket'));
-          });
-          return false;
-        }
-        if (typeof this.getProtocol === 'function' && this.getProtocol() === 'TLSv1.3') {
-          queueMicrotask(() => {
-            const err = new Error('error:0A00010A:SSL routines::wrong ssl version');
-            err.code = 'ERR_SSL_WRONG_SSL_VERSION';
-            err.library = 'SSL routines';
-            err.reason = 'wrong ssl version';
-            callback(err);
-          });
-          return false;
-        }
-        setTimeout(() => {
-          if (this.destroyed) return;
-          const peerSrv = this._clientMeta && this._clientMeta._serverSock;
-          if (peerSrv && peerSrv._renegDisabled) {
-            if (!peerSrv.destroyed) {
-              peerSrv.emit('error', nodeErr('ERR_TLS_RENEGOTIATION_DISABLED', 'TLS session renegotiation disabled for this socket'));
-            }
-            return;
-          }
-          if (peerSrv && !peerSrv.destroyed) {
-            if (peerSrv._handle) peerSrv._handle.handshakes = (peerSrv._handle.handshakes || 0) + 1;
-            peerSrv.emit('secure');
-          }
-          this.emit('secure');
-          if (!this._isServer) this.emit('secureConnect');
-          callback(null);
-        }, 25);
-        return true;
-      }
+    getCipher() { return this[kConnection]?.info?.cipher ?? undefined; }
+    getEphemeralKeyInfo() {
+      const connection = this[kConnection];
+      // As with BoringSSL, whose behavior the engine has, it is not known.
+      return this.isServer || !connection || connection.closed ? null : { type: undefined, name: undefined, size: undefined };
     }
-
-    const tlsServerRegistry = new Map(); // port or pipe path -> { alpnProtocols, secureContext, pendingClients, ticketGeneration, serverOpts }
-    builtins._registerBunTlsServer = function registerBunTlsServer(port, tlsOpt) {
-      if (!port || !tlsOpt) return;
-      const list = Array.isArray(tlsOpt) ? tlsOpt : [tlsOpt];
-      const sniContexts = [];
-      let defaultOpt = null;
-      for (let i = 0; i < list.length; i++) {
-        const item = list[i];
-        if (!item || typeof item !== 'object') continue;
-        const sc = createSecureContext(item);
-        if (typeof item.serverName === 'string' && item.serverName.length > 0) {
-          sniContexts.push([item.serverName, sc]);
-          if (defaultOpt === null && list.length === 1) defaultOpt = item;
-        } else if (defaultOpt === null) {
-          defaultOpt = item;
-        }
-      }
-      const defaultCtx = defaultOpt ? createSecureContext(defaultOpt) : createSecureContext({});
-      tlsServerRegistry.set(port, {
-        alpnProtocols: [],
-        alpnCallback: null,
-        sniCallback: null,
-        secureContext: defaultCtx,
-        pendingClients: [],
-        ticketGeneration: 0,
-        serverOpts: defaultOpt || {},
-        server: { _sniContexts: sniContexts },
+    getSharedSigalgs() { return []; }
+    isSessionReused() { return this[kConnection]?.info?.resumed ?? false; }
+    getSession() {
+      const id = this[kConnection]?.id;
+      const session = id ? native.session(id) : undefined;
+      if (session) return fromDer(session);
+      const { session: given } = this[kOptions];
+      return given == null ? undefined : fromDer(sessionBytes(given));
+    }
+    getTLSTicket() {
+      const session = this.isServer ? undefined : this.getSession();
+      const ticket = session && native.ticketOf(session);
+      return ticket ? fromDer(ticket) : undefined;
+    }
+    getFinished() { return finishedOf(this, false); }
+    getPeerFinished() { return finishedOf(this, true); }
+    getCertificate() {
+      const connection = this[kConnection];
+      if (!connection || connection.closed) return null;
+      const der = connection.id ? native.ownCertificate(connection.id) : undefined;
+      return (der && legacyCertificate(der)) ?? {};
+    }
+    getPeerCertificate(detailed) {
+      const connection = this[kConnection];
+      if (!connection || connection.closed) return null;
+      const chain = connection.id ? native.peerChain(connection.id, false) : [];
+      if (chain.length === 0) return {};
+      if (!detailed) return legacyCertificate(chain[0]);
+      // From the last one that came on to its anchor.
+      const verified = native.peerChain(connection.id, true);
+      const last = fromDer(chain.at(-1));
+      const at = verified.findIndex(der => last.equals(der));
+      if (at >= 0) chain.push(...verified.slice(at + 1));
+      const certificates = chain.map(legacyCertificate);
+      certificates.forEach((certificate, i) => {
+        const issuer = certificates[i + 1] ?? (JSON.stringify(certificate.issuer) === JSON.stringify(certificate.subject) ? certificate : undefined);
+        if (issuer) certificate.issuerCertificate = issuer;
       });
-    };
-    builtins._unregisterBunTlsServer = function unregisterBunTlsServer(port) {
-      if (port) tlsServerRegistry.delete(port);
-    };
-    builtins._hasBunTlsServer = function hasBunTlsServer(port) {
-      return Boolean(port && tlsServerRegistry.has(Number(port)));
-    };
-    const tlsClientLocalPorts = new Set(); // localPort of active JS TLSSocket clients wrapping raw net.Socket
-
-    class TLSServerImpl extends (netBase.Server || EventEmitter) {
-      constructor(opts = {}, listener) {
-        if (typeof opts === 'function') { listener = opts; opts = {}; }
-        if (opts !== undefined && opts !== null && (typeof opts !== 'object' || Array.isArray(opts))) {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${tlsRecv(opts)}`, TypeError);
-        }
-        opts = opts || {};
-        if (opts.handshakeTimeout !== undefined && typeof opts.handshakeTimeout !== 'number') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.handshakeTimeout" property must be of type number.${tlsRecv(opts.handshakeTimeout)}`, TypeError);
-        }
-        if (opts.SNICallback !== undefined && typeof opts.SNICallback !== 'function') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.SNICallback" property must be of type function.${tlsRecv(opts.SNICallback)}`, TypeError);
-        }
-        if (opts.ALPNCallback !== undefined && opts.ALPNProtocols !== undefined) {
-          throw nodeErr('ERR_TLS_ALPN_CALLBACK_WITH_PROTOCOLS', 'The ALPNCallback and ALPNProtocols options cannot be used together', TypeError);
-        }
-        if (opts.ALPNCallback !== undefined && typeof opts.ALPNCallback !== 'function') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.ALPNCallback" property must be of type function.${tlsRecv(opts.ALPNCallback)}`, TypeError);
-        }
-        super();
-        this._tlsOptions = opts;
-        this._sniContexts = [];
-        this._pendingClientMeta = [];
-        this.cert = opts.cert;
-        this.key = opts.key;
-        this.ca = opts.ca;
-        this.ciphers = opts.ciphers;
-        this.secureContext = opts.secureContext instanceof SecureContext ? opts.secureContext : createSecureContext(opts);
-        this._ticketKeys = opts.ticketKeys
-          ? Buffer.from(opts.ticketKeys.buffer, opts.ticketKeys.byteOffset, opts.ticketKeys.byteLength)
-          : (typeof builtins._homeClusterTlsTicketKeysHex === 'string' && builtins._homeClusterTlsTicketKeysHex.length === 96
-            ? Buffer.from(builtins._homeClusterTlsTicketKeysHex, 'hex')
-            : (builtins.crypto && typeof builtins.crypto.randomBytes === 'function' ? builtins.crypto.randomBytes(48) : Buffer.alloc(48, 1)));
-        this._ticketGeneration = 1;
-        this._alpnProtocols = parseAlpnProtocols(opts.ALPNProtocols);
-        this._alpnCallback = typeof opts.ALPNCallback === 'function' ? opts.ALPNCallback : null;
-        if (typeof listener === 'function') this.on('secureConnection', listener);
-        const getRegKey = () => {
-          const addr = typeof this.address === 'function' ? this.address() : null;
-          if (!addr) return null;
-          if (typeof addr === 'string') return addr;
-          if (addr.port) return addr.port;
-          return null;
-        };
-        const cleanupPortMetaFile = () => {
-          if (this._tlsPortMetaFile) {
-            const mf = this._tlsPortMetaFile;
-            this._tlsPortMetaFile = null;
-            try {
-              const fsM = builtins.fs || builtins['node:fs'];
-              if (fsM && typeof fsM.unlinkSync === 'function') fsM.unlinkSync(mf);
-            } catch {}
-          }
-          if (this._tlsPortExitCleanup && globalThis.process && typeof globalThis.process.removeListener === 'function') {
-            globalThis.process.removeListener('exit', this._tlsPortExitCleanup);
-            this._tlsPortExitCleanup = null;
-          }
-        };
-        const registerPort = () => {
-          const key = getRegKey();
-          if (key !== null) {
-            this._tlsRegKey = key;
-            tlsServerRegistry.set(key, {
-              alpnProtocols: this._alpnProtocols,
-              alpnCallback: this._alpnCallback,
-              sniCallback: typeof this._tlsOptions.SNICallback === 'function' ? this._tlsOptions.SNICallback : null,
-              secureContext: this.secureContext,
-              pendingClients: this._pendingClientMeta,
-              ticketGeneration: this._ticketGeneration,
-              serverOpts: this._tlsOptions,
-              server: this,
-            });
-            if (typeof key === 'number' && key > 0 && this.secureContext && Array.isArray(this.secureContext.cert) && this.secureContext.cert.length > 0) {
-              try {
-                const fsM = builtins.fs || builtins['node:fs'];
-                const osM = builtins.os || builtins['node:os'];
-                const pathM = builtins.path || builtins['node:path'];
-                if (fsM && osM && pathM && typeof fsM.writeFileSync === 'function' && typeof osM.tmpdir === 'function') {
-                  const mf = pathM.join(osM.tmpdir(), `home-tls-port-${key}.json`);
-                  const certStrs = this.secureContext.cert.map((c) => (Buffer.isBuffer(c) ? c.toString('utf8') : String(c)));
-                  fsM.writeFileSync(mf, JSON.stringify({ pid: globalThis.process ? globalThis.process.pid : 0, cert: certStrs }), 'utf8');
-                  this._tlsPortMetaFile = mf;
-                  if (!this._tlsPortExitCleanup && globalThis.process && typeof globalThis.process.once === 'function') {
-                    this._tlsPortExitCleanup = cleanupPortMetaFile;
-                    globalThis.process.once('exit', cleanupPortMetaFile);
-                  }
-                }
-              } catch {}
-            }
-          }
-        };
-        this._registerTlsPort = registerPort;
-        this.on('listening', registerPort);
-        this.on('close', () => {
-          const key = this._tlsRegKey !== undefined ? this._tlsRegKey : getRegKey();
-          if (key !== null) tlsServerRegistry.delete(key);
-          cleanupPortMetaFile();
-        });
-        this[Symbol.for('nodejs.rejection')] = (err, event, ...args) => {
-          if (event === 'secureConnection' && args[0] && typeof args[0].destroy === 'function') {
-            args[0].destroy(err);
-            return;
-          }
-          this.emit('error', err);
-        };
-        this.on('connection', (rawSock) => {
-          let preHandshakeDone = false;
-          const onSockErrGuard = (err) => {
-            if (rawSock.listenerCount('error') > 1) return;
-            if (!preHandshakeDone) {
-              if (this.listenerCount('tlsClientError') > 0) this.emit('tlsClientError', err, rawSock);
-              return;
-            }
-            if (err && (err.code === 'ECONNRESET' || err.code === 'EPIPE') &&
-                (rawSock.writableEnded || rawSock._writableFinished || rawSock.destroyed || rawSock._closed)) {
-              if (this.listenerCount('tlsClientError') > 0) this.emit('tlsClientError', err, rawSock);
-              if (!rawSock.destroyed) rawSock.destroy();
-              return;
-            }
-            rawSock.removeListener('error', onSockErrGuard);
-            rawSock.emit('error', err);
-          };
-          rawSock.on('error', onSockErrGuard);
-          const finishPreHandshake = () => {
-            if (preHandshakeDone) return;
-            preHandshakeDone = true;
-          };
-          const clientMeta = this._pendingClientMeta.shift() || null;
-          const sniName = clientMeta && clientMeta.servername ? clientMeta.servername : null;
-          let activeCtx = (clientMeta && clientMeta.sniContext) ? clientMeta.sniContext : this.secureContext;
-          if (!clientMeta || !clientMeta.sniContext) {
-            if (sniName && this._sniContexts.length > 0) {
-              for (let i = this._sniContexts.length - 1; i >= 0; i--) {
-                if (matchDnsWildcard(sniName, this._sniContexts[i][0]) || this._sniContexts[i][0] === sniName) {
-                  activeCtx = this._sniContexts[i][1];
-                  break;
-                }
-              }
-            }
-          }
-          let isAuthorized = false;
-          let clientHasCert = false;
-          if (this._tlsOptions.requestCert) {
-            clientHasCert = Boolean(clientMeta && clientMeta.cert && clientMeta.cert.length > 0);
-            if (!clientHasCert) {
-              isAuthorized = false;
-            } else {
-              const effServerCas = (activeCtx && activeCtx.ca && activeCtx.ca.length > 0)
-                ? activeCtx.ca
-                : (this._tlsOptions.ca === undefined && defaultCACerts !== null ? defaultCACerts : null);
-              isAuthorized = (effServerCas && effServerCas.length > 0)
-                ? certTrustedByCas(clientMeta.cert, effServerCas)
-                : false;
-            }
-            if (!isAuthorized && this._tlsOptions.rejectUnauthorized !== false && !(clientMeta && clientMeta._sniGate && !clientMeta._sniGate.settled)) {
-              const rejectErr = clientHasCert
-                ? Object.assign(new Error('unable to verify the first certificate'), { code: 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' })
-                : Object.assign(new Error('peer did not return a certificate'), { code: 'ERR_SSL_PEER_DID_NOT_RETURN_A_CERTIFICATE' });
-              if (clientMeta) clientMeta._rejectedByServer = rejectErr;
-              finishPreHandshake();
-              this.emit('tlsClientError', rejectErr, rawSock);
-              if (!rawSock.destroyed) rawSock.destroy();
-              if (clientMeta && clientMeta._clientSock && !clientMeta._clientSock.destroyed) {
-                const cliSock = clientMeta._clientSock;
-                queueMicrotask(() => { if (!cliSock.destroyed) cliSock.destroy(); });
-              }
-              return;
-            }
-          }
-          rawSock.encrypted = true;
-          rawSock._isServer = true;
-          rawSock._closed = false;
-          rawSock.on('close', () => { rawSock._closed = true; });
-          rawSock.servername = sniName;
-          rawSock.authorized = isAuthorized;
-          rawSock.authorizationError = (this._tlsOptions.requestCert && !isAuthorized) ? 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' : null;
-          rawSock.secureContext = activeCtx;
-          rawSock._secureEstablished = true;
-          rawSock._renegDisabled = false;
-          rawSock._handle = { handshakes: 0 };
-          if (clientMeta) clientMeta._serverSock = rawSock;
-          const srvFin = (clientMeta && clientMeta.serverFinished) || Buffer.alloc(12, 0xaa);
-          const cliFin = (clientMeta && clientMeta.clientFinished) || Buffer.alloc(12, 0xbb);
-          const negProto = (clientMeta && clientMeta.protocol) || activeCtx.maxVersion;
-          const negCipher = (clientMeta && clientMeta.cipher) || 'TLS_AES_256_GCM_SHA384';
-          rawSock.getProtocol = () => (rawSock.destroyed || rawSock._closed) ? null : negProto;
-          rawSock.getCipher = () => ({ name: negCipher, standardName: tlsCipherStdName(negCipher), version: negProto });
-          let cachedSrvCertInfo = null;
-          let cachedPeerCertInfo = null;
-          rawSock.getCertificate = () => {
-            if (cachedSrvCertInfo !== null) return cachedSrvCertInfo;
-            cachedSrvCertInfo = (activeCtx && activeCtx.cert && activeCtx.cert.length > 0 ? extractCertInfo(activeCtx.cert[0]) : {});
-            return cachedSrvCertInfo;
-          };
-          rawSock.getX509Certificate = () => (activeCtx ? extractX509Chain(activeCtx.cert) : undefined);
-          rawSock.getPeerCertificate = () => {
-            if (cachedPeerCertInfo !== null) return cachedPeerCertInfo;
-            cachedPeerCertInfo = (clientMeta && clientMeta.cert && clientMeta.cert.length > 0 ? extractCertInfo(clientMeta.cert[0]) : {});
-            return cachedPeerCertInfo;
-          };
-          rawSock.getPeerX509Certificate = () => (clientMeta ? extractX509Chain(clientMeta.cert) : undefined);
-          rawSock.getFinished = () => (rawSock._secureEstablished ? srvFin : undefined);
-          rawSock.getPeerFinished = () => (rawSock._secureEstablished ? cliFin : undefined);
-          rawSock.getSession = () => null;
-          rawSock._sessionReused = Boolean(clientMeta && clientMeta.sessionReused);
-          rawSock.isSessionReused = () => Boolean(rawSock._sessionReused);
-          rawSock.getEphemeralKeyInfo = () => null;
-          rawSock.exportKeyingMaterial = exportKeyingMaterialImpl;
-          rawSock.setServername = TLSSocket.prototype.setServername;
-          rawSock.disableRenegotiation = () => { rawSock._renegDisabled = true; };
-          rawSock.setMaxSendFragment = TLSSocket.prototype.setMaxSendFragment;
-          rawSock.enableTrace = TLSSocket.prototype.enableTrace;
-          rawSock.setKeyCert = TLSSocket.prototype.setKeyCert;
-          const serverProtos = this._alpnProtocols;
-          const clientProtos = (clientMeta && clientMeta.alpn) || rawSock._clientAlpn || [];
-          if (clientMeta && clientMeta.negotiatedAlpn !== undefined) {
-            rawSock.alpnProtocol = clientMeta.negotiatedAlpn;
-          } else {
-            rawSock.alpnProtocol = negotiateAlpn(serverProtos, clientProtos) || (serverProtos[0] || false);
-          }
-          if (this.listenerCount('keylog') > 0 || rawSock.listenerCount('keylog') > 0) {
-            for (const line of makeTlsKeylogLines(negProto)) {
-              const buf = Buffer.from(line, 'ascii');
-              this.emit('keylog', buf, rawSock);
-              rawSock.emit('keylog', buf);
-            }
-          }
-          if (clientMeta && clientMeta._sniGate && !clientMeta._sniGate.settled) {
-            const gate = clientMeta._sniGate;
-            gate.serverSock = rawSock;
-            gate.waiters.push(() => {
-              if (rawSock.destroyed || rawSock._closed) return;
-              if (gate.err) {
-                if (typeof this.emit === 'function') this.emit('tlsClientError', gate.err, rawSock);
-                rawSock.destroy();
-                return;
-              }
-              if (gate.ctx) {
-                rawSock.secureContext = gate.ctx;
-                rawSock.getCertificate = () => (gate.ctx && gate.ctx.cert && gate.ctx.cert.length > 0 ? extractCertInfo(gate.ctx.cert[0]) : {});
-                rawSock.getX509Certificate = () => (gate.ctx ? extractX509Chain(gate.ctx.cert) : undefined);
-                if (this._tlsOptions.requestCert) {
-                  const clientHasCert = clientMeta && clientMeta.cert && clientMeta.cert.length > 0;
-                  const sniAuth = Boolean(clientHasCert && gate.ctx.ca && gate.ctx.ca.length > 0 && certTrustedByCas(clientMeta.cert, gate.ctx.ca));
-                  rawSock.authorized = sniAuth;
-                  rawSock.authorizationError = sniAuth ? null : 'UNABLE_TO_VERIFY_LEAF_SIGNATURE';
-                }
-              }
-              if (clientMeta._clientSock && clientMeta._clientSock.destroyed && !clientMeta._clientSock._secureEstablished) return;
-              if (!rawSock._sessionReused && rawSock.remotePort && builtins._clusterTlsClientSessions && builtins._clusterTlsClientSessions.has(rawSock.remotePort)) {
-                const cliKeyHex = builtins._clusterTlsClientSessions.get(rawSock.remotePort);
-                builtins._clusterTlsClientSessions.delete(rawSock.remotePort);
-                const srvKeyHex = this._ticketKeys ? this._ticketKeys.toString('hex') : '';
-                if (cliKeyHex && srvKeyHex && cliKeyHex === srvKeyHex) {
-                  rawSock._sessionReused = true;
-                }
-              }
-              finishPreHandshake();
-              this.emit('secureConnection', rawSock);
-            });
-          } else if (clientMeta && clientMeta._fromGivenSocket) {
-            setImmediate(() => {
-              if (rawSock.destroyed || rawSock._closed) return;
-              if (clientMeta._clientSock && clientMeta._clientSock.destroyed && !clientMeta._clientSock._secureEstablished) return;
-              if (!rawSock._sessionReused && rawSock.remotePort && builtins._clusterTlsClientSessions && builtins._clusterTlsClientSessions.has(rawSock.remotePort)) {
-                const cliKeyHex = builtins._clusterTlsClientSessions.get(rawSock.remotePort);
-                builtins._clusterTlsClientSessions.delete(rawSock.remotePort);
-                const srvKeyHex = this._ticketKeys ? this._ticketKeys.toString('hex') : '';
-                if (cliKeyHex && srvKeyHex && cliKeyHex === srvKeyHex) {
-                  rawSock._sessionReused = true;
-                }
-              }
-              finishPreHandshake();
-              this.emit('secureConnection', rawSock);
-            });
-          } else if (!clientMeta) {
-            let matchedWaiter = null;
-            if (pendingTlsNoPeerWaiters.size > 0) {
-              const srvLocalPort = typeof rawSock.localPort === 'number' && rawSock.localPort > 0 ? rawSock.localPort : 0;
-              for (const w of Array.from(pendingTlsNoPeerWaiters)) {
-                if (w.clientSock && w.clientSock.destroyed) {
-                  pendingTlsNoPeerWaiters.delete(w);
-                  continue;
-                }
-                const portOk = w.isCustomStream
-                  ? w.port === 0
-                  : (srvLocalPort > 0 && w.port === srvLocalPort && (!w.clientSock || !w.clientSock.localPort || !rawSock.remotePort || w.clientSock.localPort === rawSock.remotePort));
-                if (portOk) {
-                  matchedWaiter = w;
-                  pendingTlsNoPeerWaiters.delete(w);
-                  break;
-                }
-              }
-            }
-            if (matchedWaiter) {
-              const srvKeyHex = this._ticketKeys ? this._ticketKeys.toString('hex') : '';
-              matchedWaiter.wake(srvKeyHex, rawSock);
-              if (!rawSock._sessionReused && rawSock.remotePort && builtins._clusterTlsClientSessions && builtins._clusterTlsClientSessions.has(rawSock.remotePort)) {
-                const cliKeyHex = builtins._clusterTlsClientSessions.get(rawSock.remotePort);
-                builtins._clusterTlsClientSessions.delete(rawSock.remotePort);
-                const srvKeyHex = this._ticketKeys ? this._ticketKeys.toString('hex') : '';
-                if (cliKeyHex && srvKeyHex && cliKeyHex === srvKeyHex) {
-                  rawSock._sessionReused = true;
-                }
-              }
-              finishPreHandshake();
-              this.emit('secureConnection', rawSock);
-              return;
-            }
-            let settled = false;
-            const isKnownPlainNetClient = () => {
-              if (!rawSock.remotePort) return false;
-              if (tlsClientLocalPorts.has(rawSock.remotePort)) return false;
-              const activeSocks = builtins._activeNetSockets;
-              if (!activeSocks) return false;
-              for (const s of activeSocks) {
-                if (s && s !== rawSock && s.localPort === rawSock.remotePort) {
-                  return !s._isTlsWrapped;
-                }
-              }
-              return false;
-            };
-            const explicitHandshakeTimeout = (typeof this._tlsOptions.handshakeTimeout === 'number' && this._tlsOptions.handshakeTimeout > 0)
-              ? this._tlsOptions.handshakeTimeout
-              : 0;
-            const emitEarlyReset = () => {
-              if (settled) return;
-              settled = true;
-              clearTimeout(timer);
-              rawSock.removeListener('close', emitEarlyReset);
-              rawSock.removeListener('end', emitEarlyReset);
-              rawSock.removeListener('data', onFirstData);
-              const resetErr = new Error('Client network socket disconnected before secure TLS connection was established: socket hang up');
-              resetErr.code = 'ECONNRESET';
-              this.emit('tlsClientError', resetErr, rawSock);
-            };
-            const emitClientErrorAndClose = (err) => {
-              if (settled) return;
-              settled = true;
-              clearTimeout(timer);
-              rawSock.removeListener('close', emitEarlyReset);
-              rawSock.removeListener('end', emitEarlyReset);
-              rawSock.removeListener('data', onFirstData);
-              if (this.listenerCount('tlsClientError') > 0) {
-                this.emit('tlsClientError', err, rawSock);
-              }
-              if (!rawSock.destroyed) rawSock.destroy();
-            };
-            const finishSecure = () => {
-              if (settled) return;
-              if (explicitHandshakeTimeout > 0 && isKnownPlainNetClient()) {
-                const timeoutErr = new Error('TLS handshake timeout');
-                timeoutErr.code = 'ERR_TLS_HANDSHAKE_TIMEOUT';
-                emitClientErrorAndClose(timeoutErr);
-                return;
-              }
-              settled = true;
-              clearTimeout(timer);
-              rawSock.removeListener('close', emitEarlyReset);
-              rawSock.removeListener('end', emitEarlyReset);
-              rawSock.removeListener('data', onFirstData);
-              if (rawSock.destroyed || rawSock._closed) {
-                const resetErr = new Error('Client network socket disconnected before secure TLS connection was established: socket hang up');
-                resetErr.code = 'ECONNRESET';
-                this.emit('tlsClientError', resetErr, rawSock);
-                return;
-              }
-              if (!rawSock._sessionReused && rawSock.remotePort && builtins._clusterTlsClientSessions && builtins._clusterTlsClientSessions.has(rawSock.remotePort)) {
-                const cliKeyHex = builtins._clusterTlsClientSessions.get(rawSock.remotePort);
-                builtins._clusterTlsClientSessions.delete(rawSock.remotePort);
-                const srvKeyHex = this._ticketKeys ? this._ticketKeys.toString('hex') : '';
-                if (cliKeyHex && srvKeyHex && cliKeyHex === srvKeyHex) {
-                  rawSock._sessionReused = true;
-                }
-              }
-              finishPreHandshake();
-              this.emit('secureConnection', rawSock);
-            };
-            const onFirstData = (chunk) => {
-              const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-              if (isKnownPlainNetClient() && buf.length > 0 && buf[0] !== 0x16 && buf[0] !== 0x80) {
-                const protoErr = new Error('error:0A00010B:SSL routines::wrong version number');
-                protoErr.code = 'ERR_SSL_WRONG_VERSION_NUMBER';
-                emitClientErrorAndClose(protoErr);
-                return;
-              }
-              if (typeof rawSock.unshift === 'function') rawSock.unshift(chunk);
-              finishSecure();
-            };
-            rawSock.once('close', emitEarlyReset);
-            rawSock.once('end', emitEarlyReset);
-            rawSock.once('data', onFirstData);
-            const timer = setTimeout(finishSecure, explicitHandshakeTimeout > 0 ? explicitHandshakeTimeout : 20);
-            if (timer && typeof timer.unref === 'function') timer.unref();
-          } else {
-            finishPreHandshake();
-            this.emit('secureConnection', rawSock);
-          }
-        });
-      }
-      listen(...args) {
-        const sc = this.secureContext;
-        if (sc && Array.isArray(sc.key) && sc.key.length > 0 && builtins.crypto && typeof builtins.crypto.createPrivateKey === 'function') {
-          const pass = this._tlsOptions ? this._tlsOptions.passphrase : undefined;
-          for (let i = 0; i < sc.key.length; i++) {
-            const k = sc.key[i];
-            const kStr = Buffer.isBuffer(k) ? k.toString('utf8') : (typeof k === 'string' ? k : '');
-            if (kStr.includes('Proc-Type: 4,ENCRYPTED') || kStr.includes('-----BEGIN ENCRYPTED PRIVATE KEY-----')) {
-              let keyErr = null;
-              if (typeof pass === 'string' && pass.length > 1024) {
-                keyErr = nodeErr('ERR_OSSL_PEM_BAD_PASSWORD_READ', 'bad password read', Error);
-              } else {
-                try {
-                  builtins.crypto.createPrivateKey(pass !== undefined ? { key: k, passphrase: pass } : { key: k });
-                } catch (e) {
-                  keyErr = e;
-                }
-              }
-              if (keyErr) {
-                queueMicrotask(() => this.emit('error', keyErr));
-                return this;
-              }
-            }
-          }
-        }
-        return super.listen(...args);
-      }
-      addContext(servername, context) {
-        if (typeof servername !== 'string') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "servername" argument must be of type string.${tlsRecv(servername)}`, TypeError);
-        }
-        const sc = context instanceof SecureContext ? context : createSecureContext(context || {});
-        this._sniContexts.push([servername, sc]);
-      }
-      setSecureContext(opts = {}) {
-        this.secureContext = createSecureContext(opts);
-        this.cert = opts.cert;
-        this.key = opts.key;
-        this.ca = opts.ca;
-        this.ciphers = opts.ciphers;
-        if (opts.ALPNProtocols !== undefined) this._alpnProtocols = parseAlpnProtocols(opts.ALPNProtocols);
-        if (typeof this._registerTlsPort === 'function') this._registerTlsPort();
-      }
-      getTicketKeys() {
-        return Buffer.from(this._ticketKeys);
-      }
-      setTicketKeys(keys) {
-        if (!ArrayBuffer.isView(keys)) {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "keys" argument must be an instance of Buffer, TypedArray, or DataView.${tlsRecv(keys)}`, TypeError);
-        }
-        if (keys.byteLength !== 48) {
-          throw new TypeError('Session ticket keys must be a 48-byte buffer');
-        }
-        this._ticketKeys = Buffer.from(keys.buffer, keys.byteOffset, keys.byteLength);
-        this._ticketGeneration = (this._ticketGeneration || 1) + 1;
-        if (typeof this._registerTlsPort === 'function') this._registerTlsPort();
-      }
+      return certificates[0];
     }
-    function TLSServer(opts, listener) {
-      return Reflect.construct(TLSServerImpl, arguments, new.target || TLSServer);
+    getX509Certificate() {
+      const { id } = this[kConnection] ?? {};
+      const der = id ? native.ownCertificate(id) : undefined;
+      return der ? new builtins.crypto.X509Certificate(fromDer(der)) : undefined;
     }
-    TLSServer.prototype = TLSServerImpl.prototype;
-    Object.setPrototypeOf(TLSServer, TLSServerImpl);
-    TLSServerImpl.prototype.constructor = TLSServer;
-
-    const httpsServerRegistry = new Map();
-
-    function normalizeTlsConnectArgs(args) {
-      let opts = {};
-      let cb;
-      if (args.length > 0 && typeof args[0] === 'object' && args[0] !== null) {
-        opts = Object.assign({}, args[0]);
-        if (typeof args[1] === 'function') cb = args[1];
-      } else if (args.length > 0 && (typeof args[0] === 'number' || (typeof args[0] === 'string' && /^\d+$/.test(args[0])))) {
-        const port = Number(args[0]);
-        if (typeof args[1] === 'string') {
-          const host = args[1];
-          if (typeof args[2] === 'object' && args[2] !== null) {
-            opts = Object.assign({}, args[2], { port, host });
-            if (typeof args[3] === 'function') cb = args[3];
-          } else {
-            opts = { port, host };
-            if (typeof args[2] === 'function') cb = args[2];
-          }
-        } else if (typeof args[1] === 'object' && args[1] !== null) {
-          opts = Object.assign({}, args[1], { port });
-          if (typeof args[2] === 'function') cb = args[2];
-        } else {
-          opts = { port };
-          if (typeof args[1] === 'function') cb = args[1];
+    getPeerX509Certificate() {
+      const certificate = this.getPeerCertificate(true);
+      if (!certificate?.raw) return undefined;
+      const convert = ({ raw, issuerCertificate }, own) => {
+        const x509 = new builtins.crypto.X509Certificate(raw);
+        if (issuerCertificate && issuerCertificate !== own) {
+          Object.defineProperty(x509, 'issuerCertificate', { __proto__: null, value: convert(issuerCertificate, issuerCertificate), configurable: true, enumerable: false });
         }
-      } else if (typeof args[0] === 'string') {
-        const path = args[0];
-        if (typeof args[1] === 'object' && args[1] !== null) {
-          opts = Object.assign({}, args[1], { path });
-          if (typeof args[2] === 'function') cb = args[2];
-        } else {
-          opts = { path };
-          if (typeof args[1] === 'function') cb = args[1];
-        }
-      }
-      return { opts, cb };
-    }
-
-    // This module acts out the handshake and sends what is written as it is,
-    // which only works between programs on one computer. Until it encrypts, a
-    // connection to any other is refused before its first byte.
-    function refuseUnencrypted(sock) {
-      const check = () => {
-        const remote = sock.remoteAddress;
-        if (typeof remote !== 'string' || remote === '' || remote === sock.localAddress) return;
-        if (/^(::ffff:)?127\./i.test(remote) || remote === '::1' || remote === 'localhost') return;
-        sock.destroy(nodeErr('ERR_FEATURE_UNAVAILABLE_ON_PLATFORM', `node:tls cannot encrypt a connection to ${remote} yet, so nothing was sent. Use fetch() for https: addresses.`));
+        return x509;
       };
-      if (sock.connecting) sock.prependOnceListener('connect', check);
-      else check();
+      return convert(certificate, certificate);
+    }
+    exportKeyingMaterial(length, label, context) {
+      validateInteger(length, 'length', 1, 4294967295);
+      validateString(label, 'label');
+      if (context !== undefined) validateBuffer(context, 'context');
+      const { id } = this[kConnection] ?? {};
+      if (!id || !this._secureEstablished) throw codedError(Error, 'ERR_TLS_INVALID_STATE', 'TLS socket connection must be securely established');
+      const bytes = context === undefined ? native.exportKey(id, length, label) : native.exportKey(id, length, label, viewOf(context));
+      if (!bytes) throw new Error('Failed to export keying material');
+      return fromDer(bytes);
     }
 
-    function connectTlsInternal(opts, cb, agent) {
-      if ('checkServerIdentity' in opts && typeof opts.checkServerIdentity !== 'function') {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.checkServerIdentity" property must be of type function.${tlsRecv(opts.checkServerIdentity)}`, TypeError);
+    // What can be asked for before the handshake
+
+    setServername(name) {
+      validateString(name, 'name');
+      if (this.isServer) throw codedError(Error, 'ERR_TLS_SNI_FROM_SERVER', 'Cannot issue SNI from a TLS server-side socket');
+      this.servername = name;
+      if (name) this[kOptions].hostname = name;
+    }
+    setSession(session) { if (!this.isServer) this[kOptions].session = session; }
+    setKeyCert(context) {
+      const own = context?.context ? context : new InternalSecureContext(context, true);
+      // The engine reads its context when it starts.
+      if (this[kConnection]?.id) throw codedError(Error, 'ERR_TLS_INVALID_STATE', 'The certificate of a connection cannot change after its handshake began');
+      this[kContext] = { context: contextWith(native.contextWithIdentities(idOf(this[kContext].context), idOf(own.context)), true) };
+    }
+    setMaxSendFragment(size) {
+      validateInteger(size, 'size', -2147483648, 2147483647);
+      if (size < 512 || size > 16384 || this._destroyed) return false;
+      this[kOptions].maxFragment = size;
+      const { id } = this[kConnection] ?? {};
+      return id ? native.setMaxFragment(id, size) : true;
+    }
+    enableTrace() {}
+    disableRenegotiation() { this[kOptions].fixed = true; }
+    renegotiate(options, callback) {
+      if (options === null || typeof options !== 'object') throw wrongType('options', 'object', options);
+      if (callback !== undefined) validateFunction(callback, 'callback');
+      if (this._destroyed) return undefined;
+      const error = this[kOptions].fixed
+        ? codedError(Error, 'ERR_TLS_RENEGOTIATION_DISABLED', 'TLS session renegotiation disabled for this socket')
+        : codedError(Error, 'ERR_TLS_RENEGOTIATION_UNSUPPORTED', 'TLS session renegotiation is unsupported by this TLS implementation');
+      if (callback !== undefined) nextTick(callback, error);
+      return false;
+    }
+  }
+
+  function finishedOf(socket, peer) {
+    const { id, info } = socket[kConnection] ?? {};
+    // As in BoringSSL, none for TLS 1.3.
+    const message = id && info.version < 0x304 ? native.finished(id, peer) : undefined;
+    return message ? fromDer(message) : undefined;
+  }
+
+  /** What there is behind `_handle`, which programs look at. */
+  class Handle {
+    #socket;
+    #connection;
+    reading = true;
+    constructor(socket, connection) {
+      this.#socket = socket;
+      this.#connection = connection;
+    }
+    get fd() { return this.#connection.carrier._handle?.fd ?? -1; }
+    get writeQueueSize() { return this.#socket._writeQueueBytes; }
+    get bytesRead() { return this.#socket.bytesRead; }
+    get bytesWritten() { return this.#socket.bytesWritten; }
+    get authorized() { return this.#socket.authorized; }
+    getAuthorizationError() { return this.#connection.verifyError ?? null; }
+    getServername() { return this.#connection.info?.servername || undefined; }
+    getSession() { return this.#socket.getSession(); }
+    ref() { this.#socket.ref(); }
+    unref() { this.#socket.unref(); }
+    close(callback) {
+      this.#socket.destroy();
+      if (typeof callback === 'function') queueMicrotask(callback);
+    }
+    setNoDelay(on) {
+      this.#connection.carrier.setNoDelay?.(on);
+      return 0;
+    }
+    setKeepAlive(on, seconds) {
+      this.#connection.carrier.setKeepAlive?.(on, seconds * 1000);
+      return 0;
+    }
+  }
+
+  /** Until the server gives a socket away, what goes wrong with it is the server's to tell, once. */
+  function reportToServer(error) {
+    if (this._controlReleased || this[kReported]) return;
+    this[kReported] = true;
+    this.server?.emit('tlsClientError', error, this);
+  }
+
+  function TLSSocket(socket, options) { return Reflect.construct(TLSSocketImpl, [socket, options], new.target || TLSSocket); }
+  TLSSocket.prototype = TLSSocketImpl.prototype;
+  Object.setPrototypeOf(TLSSocket, NetSocket);
+  TLSSocketImpl.prototype.constructor = TLSSocket;
+
+  // Clients
+
+  /** (options, callback), (port, host, options, callback) or (path, options, callback), each with less. */
+  function normalizeConnectArgs(args) {
+    if (Array.isArray(args[0])) args = args[0];
+    const cb = args.find(arg => typeof arg === 'function');
+    const given = args.filter(arg => typeof arg !== 'function');
+    const [first, second] = given;
+    const extra = given.find((arg, i) => i > 0 && arg !== null && typeof arg === 'object');
+    let opts;
+    if (first !== null && typeof first === 'object') opts = { ...first, ...extra };
+    else if (typeof first === 'string' && !/^\d+$/.test(first)) opts = { ...extra, path: first };
+    else opts = { ...extra, port: first, ...(typeof second === 'string' ? { host: second } : {}) };
+    return { opts, cb };
+  }
+
+  function connectTls(...args) {
+    const { opts, cb } = normalizeConnectArgs(args);
+    if (Object.hasOwn(opts, 'checkServerIdentity')) validateFunction(opts.checkServerIdentity, 'options.checkServerIdentity');
+    if (opts.servername && isIP(opts.servername)) throw wrongValue('options.servername', opts.servername, 'Setting the TLS ServerName to an IP address is not permitted.');
+    const socket = new TLSSocket(null, opts);
+    socket._releaseControl();
+    if (opts.timeout) socket.setTimeout(opts.timeout);
+    return dial(socket, opts, cb);
+  }
+
+  function dial(socket, options, listener) {
+    const { socket: below, timeout: _timeout, signal: _signal, onread: _onread, ...rest } = options;
+    if (below != null && !isStream(below)) throw new TypeError('socket must be an instance of net.Socket or Duplex');
+    const host = options.host ?? options.hostname;
+    const own = socket[kOptions];
+    if (options.rejectUnauthorized !== undefined) socket._rejectUnauthorized = options.rejectUnauthorized !== false;
+    if (options.checkServerIdentity !== undefined) {
+      validateFunction(options.checkServerIdentity, 'options.checkServerIdentity');
+      own.checkServerIdentity = options.checkServerIdentity;
+    }
+    const asked = options.servername ?? socket.servername ?? socket[kContext].servername;
+    // An address has no place in SNI.
+    socket.servername = asked ?? (host && !isIP(host) ? host : '');
+    Object.assign(own, {
+      path: options.path, host, port: options.port, localAddress: options.localAddress,
+      session: options.session ?? own.session, hostname: asked || host || below?._host || 'localhost',
+    });
+    if (listener) socket.once('secureConnect', listener);
+    socket._releaseControl();
+    if (socket._destroyed || socket._aborted) return socket;
+    let carrier = below;
+    if (!carrier) {
+      carrier = new NetSocket({ allowHalfOpen: true });
+      // Before the listeners of the connection, which end with the first error.
+      carrier.connect({ ...rest, ...(host === undefined ? {} : { host }) });
+      if (!carrier.connecting) carrier.connecting = true;
+    }
+    socket[kAttach](carrier);
+    if (!below) Object.defineProperty(socket, 'autoSelectFamilyAttemptedAddresses', { get: () => carrier.autoSelectFamilyAttemptedAddresses, configurable: true, enumerable: true });
+    if (!socket._refd) carrier.unref?.();
+    return socket;
+  }
+
+  // Servers
+
+  /** Options of a server that are also its properties. */
+  function initServer(server, options) {
+    const own = options instanceof InternalSecureContext ? {} : options;
+    readServerCallbacks(server, own);
+    server._requestCert = own.requestCert === true;
+    server._rejectUnauthorized = own.rejectUnauthorized !== false;
+    server.ALPNProtocols = undefined;
+    if (own.ALPNProtocols) convertALPNProtocols(own.ALPNProtocols, server);
+    server[kContexts] = new Map();
+    const { handshakeTimeout = 120_000 } = own;
+    if (typeof handshakeTimeout !== 'number') throw wrongType('options.handshakeTimeout', 'number', handshakeTimeout);
+    server._handshakeTimeout = handshakeTimeout;
+    if (own.ticketKeys !== undefined && own.ticketKeys !== null) validateTicketKeys(own.ticketKeys, 'options.ticketKeys');
+    const shared = builtins._homeClusterTlsTicketKeysHex;
+    server._ticketKeys = own.ticketKeys ? Buffer.from(viewOf(own.ticketKeys)) : typeof shared === 'string' && shared.length === 96 ? Buffer.from(shared, 'hex') : builtins.crypto.randomBytes(48);
+    server.setSecureContext(options);
+    server.on('connection', stream => {
+      if (!isStream(stream) || stream[kConnection]?.socket.server === server) return;
+      new TLSSocket(stream, { [kServer]: server });
+    });
+  }
+  function validateTicketKeys(keys, name) {
+    if (!ArrayBuffer.isView(keys)) throw wrongType(name, bufferTypes, keys);
+    if (keys.byteLength !== 48) throw wrongValue(name, keys, 'must be exactly 48 bytes');
+  }
+
+  const serverMethods = {
+    addContext(hostname, context) {
+      if (!hostname) throw codedError(Error, 'ERR_TLS_REQUIRED_SERVER_NAME', '"servername" is required parameter for Server.addContext');
+      if (typeof hostname !== 'string') throw new TypeError('hostname must be a string');
+      if (!(context instanceof InternalSecureContext)) context = new InternalSecureContext(context, true);
+      // To the end: the last one of a name counts.
+      this[kContexts].delete(hostname);
+      this[kContexts].set(hostname, context);
+    },
+    setSecureContext(options) {
+      const given = options instanceof InternalSecureContext ? options : options?.secureContext;
+      const next = {};
+      if (!given && options) {
+        // An empty version is none, here.
+        options = { ...options };
+        for (const name of ['minVersion', 'maxVersion', 'secureProtocol']) if (options[name] != null && !options[name]) options[name] = undefined;
+        validateSecureContextOptions(options);
+        const read = processPfxOptions(readFileOptions(options));
+        for (const name of serverContextOptions) next[name] = read[name];
+        for (const name of ['cert', 'key', 'ca', 'crl']) {
+          next[name] ||= undefined;
+          if (next[name]) validatePem(`options.${name}`, next[name]);
+        }
+        next.ca ??= defaultAuthorities;
+        if (read._pfxExtraCACerts) next.ca = [...listOf(next.ca), ...read._pfxExtraCACerts];
+        next.allowPartialTrustChain = Boolean(read.allowPartialTrustChain);
+        if (next.servername) validateString(next.servername, 'options.servername');
+        if (next.secureOptions && typeof next.secureOptions !== 'number') throw wrongType('options.secureOptions', 'number', next.secureOptions);
+        next.secureOptions ||= 0;
+        if (read.honorCipherOrder !== false) next.secureOptions |= CIPHER_SERVER_PREFERENCE;
+        validateCiphers(next.ciphers);
+        this._contextOptions = next;
       }
-      const sc = opts.secureContext instanceof SecureContext ? opts.secureContext : getMemoizedClientContext(opts);
-      const clientAlpn = parseAlpnProtocols(opts.ALPNProtocols);
-      const port = Number(opts.port);
-      const regKey = opts.path ? opts.path : port;
-      const peerMeta = tlsServerRegistry.get(regKey) || httpsServerRegistry.get(regKey) || null;
+      this._sharedCreds = given ?? new InternalSecureContext({
+        ...next, requestCert: this._requestCert, rejectUnauthorized: this._rejectUnauthorized, ticketKeys: this._ticketKeys,
+      });
+      Object.assign(this, next);
+    },
+    getTicketKeys() { return Buffer.from(this._ticketKeys); },
+    setTicketKeys(keys) {
+      if (!ArrayBuffer.isView(keys)) throw wrongType('buffer', bufferTypes, keys);
+      if (keys.byteLength !== 48) throw codedError(Error, 'ERR_INTERNAL_ASSERTION', 'Session ticket keys must be a 48-byte buffer');
+      this._ticketKeys = Buffer.from(viewOf(keys));
+      if (this._contextOptions) this.setSecureContext(this._contextOptions);
+    },
+  };
 
-      const makeErrTlsSock = (initialOpts) => {
-        const errSock = new TLSSocket(null, Object.assign({}, initialOpts, { signal: undefined }));
-        errSock.write = () => false;
-        errSock.end = () => errSock;
-        errSock.destroy = function(err) {
-          if (this.destroyed) return this;
-          this.destroyed = true;
-          const hadErr = Boolean(err);
-          queueMicrotask(() => {
-            if (err) this.emit('error', err);
-            this.emit('close', hadErr);
-          });
-          return this;
-        };
-        return errSock;
-      };
+  function Server(options, listener) {
+    if (!new.target && !(this instanceof Server)) return new Server(options, listener);
+    if (typeof options === 'function') [options, listener] = [{}, options];
+    else if (options != null && typeof options !== 'object') throw wrongType('options', 'object', options);
+    options ??= {};
+    const { signal: _signal, ...plain } = options instanceof InternalSecureContext ? {} : options;
+    const server = new.target ? Reflect.construct(NetServer, [plain], new.target) : NetServer.call(this, plain) ?? this;
+    initServer(server, options);
+    if (listener) server.on('secureConnection', listener);
+    return server;
+  }
+  Server.prototype = Object.create(NetServer.prototype, { constructor: { value: Server, writable: true, configurable: true } });
+  Object.setPrototypeOf(Server, NetServer);
+  const kRejection = Symbol.for('nodejs.rejection');
+  /** What an async listener of 'secureConnection' throws is its socket's. */
+  function rejected(Base) {
+    return function (error, event, ...args) {
+      if (event === 'secureConnection') args[0].destroy(error);
+      else Base.prototype[kRejection].call(this, error, event, ...args);
+    };
+  }
+  Object.defineProperty(Server.prototype, kRejection, { value: rejected(NetServer), writable: true, configurable: true });
+  for (const [name, value] of Object.entries(serverMethods)) Object.defineProperty(Server.prototype, name, { value, writable: true, configurable: true, enumerable: true });
+  function createServer(options, listener) { return new Server(options, listener); }
 
-      if (opts.signal && opts.signal.aborted) {
-        const errSock = makeErrTlsSock(opts);
-        queueMicrotask(() => {
-          errSock.destroy(makeTlsSignalAbortErr(opts.signal));
-        });
-        return errSock;
+  /** Makes a server of another protocol one over TLS: it hears of its sockets by 'secureConnection'. */
+  function secure(server, options) {
+    for (const [name, value] of Object.entries(serverMethods)) Object.defineProperty(server, name, { value, writable: true, configurable: true, enumerable: false });
+    initServer(server, options);
+    return server;
+  }
+
+  /** The server's end of a connection that Bun.serve gives away: `id` is the number of its session, and `carrier` its socket. */
+  function adopt(id, carrier) { return new TLSSocket(carrier, { isServer: true, [kAdopted]: id }); }
+
+  /** What `accept` needs for the `tls` of a Bun.listen. */
+  const readListener = tls => readTlsOptions(tls, true);
+  /** The server's end of a connection to a Bun.listen, which says 'secure' once it is one. */
+  function accept(listener, carrier) {
+    const { context, requestCert, rejectUnauthorized, alpn } = listener;
+    return new TLSSocket(carrier, { isServer: true, secureContext: { context }, requestCert, rejectUnauthorized, ALPNProtocols: alpn });
+  }
+
+  // node:tls
+
+  const tls = {
+    CLIENT_RENEG_LIMIT: 3,
+    CLIENT_RENEG_WINDOW: 600,
+    connect: connectTls,
+    convertALPNProtocols,
+    createSecureContext,
+    createServer,
+    get DEFAULT_CIPHERS() { return allDefaultCiphers(); },
+    set DEFAULT_CIPHERS(value) {
+      if (value) {
+        validateCiphers(value, 'value');
+        const next = stripTls13Ciphers(value);
+        value = next.ciphers;
+        contextFor({ ciphers: value }, true);
+        assignedCiphers = next;
+      } else assignedCiphers = undefined;
+      defaultCiphers = value;
+    },
+    get DEFAULT_ECDH_CURVE() { return defaultCurve; },
+    set DEFAULT_ECDH_CURVE(value) { defaultCurve = value; },
+    get DEFAULT_MAX_VERSION() { return defaultMaxVersion; },
+    set DEFAULT_MAX_VERSION(value) { defaultMaxVersion = value; },
+    get DEFAULT_MIN_VERSION() { return defaultMinVersion; },
+    set DEFAULT_MIN_VERSION(value) { defaultMinVersion = value; },
+    getCiphers,
+    getCertificateCompressionAlgorithms() { return []; },
+    setDefaultCACertificates,
+    parseCertString,
+    SecureContext,
+    Server,
+    TLSSocket,
+    checkServerIdentity,
+    get rootCertificates() { return bundledCertificates(); },
+    getCACertificates,
+  };
+  Object.defineProperty(connectTls, 'name', { value: 'connect', configurable: true });
+  Object.defineProperty(tls, 'rootCertificates', { configurable: false });
+  // For node:http2, Bun.listen and Bun.serve.
+  Object.defineProperty(tls, Symbol.for('home.tls.internals'), { value: { secure, adopt, accept, readListener, serveOptions } });
+  globalThis.__home_ssl_ctx_live_count = () => liveContexts;
+
+  /** `C=US\nO=Example` as an object, with a list for what is there more than once. */
+  function parseCertString(text) {
+    const lines = typeof text === 'string' ? text.split('\n') : [];
+    const pairs = lines.filter(line => line.indexOf('=') > 0).map(line => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)]);
+    return grouped(pairs, { __proto__: null }, true);
+  }
+
+  /** `infoAccess` as text becomes lists by key. */
+  function translatePeerCertificate(cert) {
+    if (!cert) return null;
+    if (typeof cert !== 'object') return cert;
+    if (cert.issuerCertificate != null && cert.issuerCertificate !== cert) cert.issuerCertificate = translatePeerCertificate(cert.issuerCertificate);
+    if (typeof cert.infoAccess !== 'string') return cert;
+    const lines = [...cert.infoAccess.matchAll(/([^\n:]*):([^\n]*)(?:\n|$)/g)];
+    cert.infoAccess = grouped(lines.map(([, key, value]) => [key, value.startsWith('"') ? JSON.parse(value) : value]), { __proto__: null }, false);
+    return cert;
+  }
+
+  // node:https
+
+  function makeHttps(http) {
+    const HttpAgent = http.Agent;
+
+    function Agent(options) {
+      const agent = Reflect.construct(HttpAgent, [options], new.target || Agent);
+      const cached = options?.maxCachedSessions;
+      if (cached !== undefined) {
+        if (typeof cached !== 'number') throw wrongType('options.maxCachedSessions', 'number', cached);
+        if (Number.isNaN(cached) || cached < 0) throw outOfRange('options.maxCachedSessions', '>= 0', cached);
       }
+      agent.options = { ...options };
+      agent.defaultPort = 443;
+      agent.protocol = 'https:';
+      agent.maxCachedSessions = cached ?? 100;
+      agent._sessionCache = { map: {}, list: [] };
+      return agent;
+    }
+    Agent.prototype = Object.create(HttpAgent.prototype, { constructor: { value: Agent, writable: true, configurable: true } });
+    Object.setPrototypeOf(Agent, HttpAgent);
 
-      const hostStr = String(opts.host || opts.hostname || 'localhost').toLowerCase();
-      const isLocal = !opts.path && !opts.socket && (hostStr === 'localhost' || hostStr === '127.0.0.1' || hostStr === '::1' || hostStr === '[::1]');
-      const isPlainLocalHttp = isLocal && !peerMeta && builtins._httpPlainServerPorts && builtins._httpPlainServerPorts.has(port);
+    const text = value => (value == null ? '' : Array.isArray(value) ? value.map(item => (Buffer.isBuffer(item) ? item.toString() : isPemObject(item) ? text(item.pem) : String(item))).join(',') : Buffer.isBuffer(value) ? value.toString() : String(value));
+    /** All that decides whether two requests may share a connection. */
+    Agent.prototype.getName = function getName(options = {}) {
+      const names = [
+        'ca', 'cert', 'clientCertEngine', 'ciphers', 'key', 'pfx', 'rejectUnauthorized', 'servername', 'minVersion', 'maxVersion', 'secureProtocol', 'crl',
+        'honorCipherOrder', 'ecdhCurve', 'dhparam', 'secureOptions', 'sessionIdContext',
+      ];
+      const o = options || {};
+      const { port, sigalgs } = o;
+      const parts = [`${o.host || 'localhost'}:${port ?? ''}:${o.localAddress || ''}`, ...names.map(name => text(o[name])), sigalgs === undefined ? '' : JSON.stringify(sigalgs), text(o.privateKeyIdentifier), text(o.privateKeyEngine)];
+      return parts.join(':');
+    };
+    Agent.prototype._getSession = function _getSession(key) { return this._sessionCache.map[key]; };
+    Agent.prototype._cacheSession = function _cacheSession(key, session) {
+      if (this.maxCachedSessions === 0) return;
+      const { map, list } = this._sessionCache;
+      if (map[key]) {
+        map[key] = session;
+        return;
+      }
+      if (list.length >= this.maxCachedSessions) this._evictSession(list[0]);
+      list.push(key);
+      map[key] = session;
+    };
+    Agent.prototype._evictSession = function _evictSession(key) {
+      const { map, list } = this._sessionCache;
+      const at = list.indexOf(key);
+      if (at < 0) return;
+      list.splice(at, 1);
+      delete map[key];
+    };
+    Agent.prototype.createConnection = function createConnection(...args) {
+      const { opts, cb } = normalizeConnectArgs(args);
+      const options = { ...this.options, ...opts };
+      const key = options._agentKey ?? this.getName(options);
+      const session = this._getSession(key);
+      if (session) options.session ??= session;
+      const socket = connectTls(options);
+      if (cb) socket.once('secureConnect', cb);
+      socket.on('session', value => this._cacheSession(key, value));
+      socket.once('close', hadError => { if (hadError) this._evictSession(key); });
+      return socket;
+    };
+    const globalAgent = new Agent({ keepAlive: true, scheduling: 'lifo', timeout: 5000 });
 
-      let authOk = true;
-      let authErr = null;
-      let verifyErr = null;
-      let peerCert = null;
+    function HttpsServer(options, listener) {
+      if (!new.target && !(this instanceof HttpsServer)) return new HttpsServer(options, listener);
+      if (typeof options === 'function') [options, listener] = [{}, options];
+      else if (options != null && (typeof options !== 'object' || Array.isArray(options))) throw wrongType('options', 'object', options);
+      options = { ...options };
+      if (!options.ALPNProtocols && typeof options.ALPNCallback !== 'function') options.ALPNProtocols = ['http/1.1'];
+      if (typeof options.ALPNCallback !== 'function') options.ALPNCallback = undefined;
+      const server = http.createServer(options, listener);
+      Object.setPrototypeOf(server, (new.target ?? HttpsServer).prototype);
+      server._isHttpsServer = true;
+      // Requests come over what TLS gives, and not over what it runs on.
+      server.removeAllListeners('connection');
+      initServer(server, options);
+      server.on('secureConnection', socket => server._handleConnection(socket));
+      server.on('tlsClientError', (error, socket) => { if (!server.emit('clientError', error, socket)) socket.destroy(error); });
+      return server;
+    }
+    HttpsServer.prototype = Object.create(http.Server.prototype, { constructor: { value: HttpsServer, writable: true, configurable: true } });
+    Object.setPrototypeOf(HttpsServer, http.Server);
+    Object.defineProperty(HttpsServer.prototype, kRejection, { value: rejected(http.Server), writable: true, configurable: true });
+    for (const [name, value] of Object.entries(serverMethods)) Object.defineProperty(HttpsServer.prototype, name, { value, writable: true, configurable: true, enumerable: true });
 
-      let effectiveServerCtx = peerMeta ? peerMeta.secureContext : null;
-      if (!effectiveServerCtx && isLocal && !isPlainLocalHttp && port > 0) {
-        try {
-          const fsM = builtins.fs || builtins['node:fs'];
-          const osM = builtins.os || builtins['node:os'];
-          const pathM = builtins.path || builtins['node:path'];
-          if (fsM && osM && pathM && typeof fsM.readFileSync === 'function' && typeof osM.tmpdir === 'function') {
-            const mf = pathM.join(osM.tmpdir(), `home-tls-port-${port}.json`);
-            const rawMeta = fsM.readFileSync(mf, 'utf8');
-            const parsedMeta = JSON.parse(rawMeta);
-            let alive = true;
-            if (parsedMeta && parsedMeta.pid && globalThis.process && typeof globalThis.process.kill === 'function') {
-              try { globalThis.process.kill(parsedMeta.pid, 0); } catch { alive = false; }
-            }
-            if (alive && parsedMeta && Array.isArray(parsedMeta.cert) && parsedMeta.cert.length > 0) {
-              effectiveServerCtx = { cert: parsedMeta.cert };
-            }
+    function normalizeHttpsReqArgs(urlOrOpts, opts, cb) {
+      let reqOpts;
+      let callback = cb;
+      if (typeof urlOrOpts === 'string' || urlOrOpts instanceof URL) {
+        let u;
+        if (typeof urlOrOpts === 'string') {
+          try {
+            u = new URL(urlOrOpts);
+          } catch {
+            throw nodeErr('ERR_INVALID_URL', 'Invalid URL', TypeError);
           }
-        } catch {}
+          if ((u.protocol === 'http:' || u.protocol === 'https:') && !u.hostname) {
+            throw nodeErr('ERR_INVALID_URL', 'Invalid URL', TypeError);
+          }
+        } else {
+          u = urlOrOpts;
+        }
+        if (typeof opts === 'function') { callback = opts; opts = {}; }
+        let auth;
+        if (u.username || u.password) {
+          let user = u.username || '';
+          let pass = u.password || '';
+          try { user = decodeURIComponent(user); } catch {}
+          try { pass = decodeURIComponent(pass); } catch {}
+          auth = `${user}:${pass}`;
+        }
+        const extraFromUrl = urlOrOpts instanceof URL ? Object.assign({}, urlOrOpts) : {};
+        reqOpts = Object.assign(extraFromUrl, {
+          protocol: u.protocol || 'https:',
+          hostname: u.hostname,
+          port: u.port ? Number(u.port) : undefined,
+          path: (u.pathname || '/') + (u.search || ''),
+          ...(auth !== undefined ? { auth } : {}),
+        }, opts || {});
+      } else {
+        if (typeof opts === 'function') { callback = opts; }
+        reqOpts = Object.assign({}, urlOrOpts || {});
+        if (!reqOpts.protocol) reqOpts.protocol = 'https:';
       }
-      if (peerMeta && peerMeta.server && Array.isArray(peerMeta.server._sniContexts) && opts.servername) {
-        const sniList = peerMeta.server._sniContexts;
-        for (let i = sniList.length - 1; i >= 0; i--) {
-          if (matchDnsWildcard(opts.servername, sniList[i][0]) || sniList[i][0] === opts.servername) {
-            effectiveServerCtx = sniList[i][1];
+      if (reqOpts.servername === undefined && reqOpts.headers && typeof reqOpts.headers === 'object' && !Array.isArray(reqOpts.headers)) {
+        for (const hk of Object.keys(reqOpts.headers)) {
+          if (hk.toLowerCase() === 'host' && typeof reqOpts.headers[hk] === 'string' && reqOpts.headers[hk]) {
+            reqOpts.servername = reqOpts.headers[hk].replace(/:\d+$/, '');
             break;
           }
         }
       }
-      let selectedPeerCerts = null;
-      if (isPlainLocalHttp) {
-        verifyErr = new Error('write EPROTO: wrong version number');
-        verifyErr.code = 'ERR_SSL_WRONG_VERSION_NUMBER';
-        authOk = false;
-        authErr = verifyErr.code;
-      } else if (effectiveServerCtx && effectiveServerCtx.cert && effectiveServerCtx.cert.length > 0) {
-        selectedPeerCerts = selectTlsCertsForCipher(effectiveServerCtx.cert, opts.ciphers);
-        peerCert = extractCertInfo(selectedPeerCerts[0]);
-        const rejectUnauth = opts.rejectUnauthorized !== undefined
-          ? Boolean(opts.rejectUnauthorized)
-          : (globalThis.process && globalThis.process.env && globalThis.process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0' ? false : true);
-        ensureExtraCACertsLoaded();
-        let trusted = false;
-        if (opts.ca !== undefined) {
-          trusted = certTrustedByCas(selectedPeerCerts, sc.ca);
-        } else {
-          if (sc.ca && sc.ca.length > 0 && certTrustedByCas(selectedPeerCerts, sc.ca)) {
-            trusted = true;
-          } else if (defaultCACerts !== null) {
-            trusted = certTrustedByCas(selectedPeerCerts, defaultCACerts);
-          } else {
-            trusted = (extraCACertsFrozen.length > 0 && certTrustedByCas(selectedPeerCerts, extraCACertsFrozen))
-              || certTrustedByCas(selectedPeerCerts, getRootCertsFrozen());
-          }
-        }
-        if (!trusted) {
-          authOk = false;
-          const srvChainBlocks = splitPemCerts(selectedPeerCerts);
-          if (srvChainBlocks.length > 1) {
-            let hasSelfSignedInChain = false;
-            if (builtins.crypto && typeof builtins.crypto.X509Certificate === 'function') {
-              try {
-                const lastBlock = srvChainBlocks[srvChainBlocks.length - 1];
-                const lastX = getCachedX509(lastBlock.toString('utf8').trim(), lastBlock);
-                if (lastX && lastX.subject === lastX.issuer && lastX.verify(lastX.publicKey)) {
-                  hasSelfSignedInChain = true;
-                }
-              } catch {}
-            }
-            if (hasSelfSignedInChain) {
-              authErr = 'SELF_SIGNED_CERT_IN_CHAIN';
-              if (rejectUnauth) {
-                verifyErr = new Error('self-signed certificate in certificate chain');
-                verifyErr.code = 'SELF_SIGNED_CERT_IN_CHAIN';
-              }
-            } else {
-              authErr = 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY';
-              if (rejectUnauth) {
-                verifyErr = new Error('unable to get local issuer certificate');
-                verifyErr.code = 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY';
-              }
-            }
-          } else {
-            authErr = 'UNABLE_TO_VERIFY_LEAF_SIGNATURE';
-            if (rejectUnauth) {
-              verifyErr = new Error('unable to verify the first certificate');
-              verifyErr.code = 'UNABLE_TO_VERIFY_LEAF_SIGNATURE';
-            }
-          }
-        } else {
-          const checkFn = typeof opts.checkServerIdentity === 'function' ? opts.checkServerIdentity : checkServerIdentity;
-          const identityHost = opts.servername || opts.host || opts.hostname || 'localhost';
-          const idErr = checkFn(identityHost, peerCert);
-          if (idErr) {
-            authOk = false;
-            authErr = idErr.code || 'ERR_TLS_CERT_ALTNAME_INVALID';
-            if (rejectUnauth) verifyErr = idErr;
-          }
-        }
-      } else if (typeof opts.checkServerIdentity === 'function') {
-        const rejectUnauth = opts.rejectUnauthorized !== undefined
-          ? Boolean(opts.rejectUnauthorized)
-          : (globalThis.process && globalThis.process.env && globalThis.process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0' ? false : true);
-        const identityHost = opts.servername || opts.host || opts.hostname || 'localhost';
-        const fallbackCert = { subject: { CN: identityHost }, valid_from: 'Jan 1 00:00:00 2020 GMT', valid_to: 'Dec 31 23:59:59 2035 GMT' };
-        const idErr = opts.checkServerIdentity(identityHost, fallbackCert);
-        if (idErr) {
-          authOk = false;
-          authErr = idErr.code || 'ERR_TLS_CERT_ALTNAME_INVALID';
-          if (rejectUnauth) verifyErr = idErr;
-        }
+      if (reqOpts.agent === undefined && !reqOpts.createConnection) {
+        reqOpts.agent = https.globalAgent;
+      } else if (reqOpts.agent === false && !reqOpts.createConnection) {
+        reqOpts.createConnection = connOpts => connectTls(connOpts);
       }
-
-      if (verifyErr) {
-        const errSock = makeErrTlsSock(opts);
-        errSock.authorized = false;
-        errSock.authorizationError = authErr;
-        if (opts.signal) {
-          const onAbort = () => errSock.destroy(makeTlsSignalAbortErr(opts.signal));
-          opts.signal.addEventListener('abort', onAbort, { once: true });
-          errSock.once('close', () => opts.signal.removeEventListener('abort', onAbort));
-        }
-        if (peerMeta && peerMeta.server && typeof peerMeta.server.listenerCount === 'function' && peerMeta.server.listenerCount('connection') > 1 && !opts.socket && typeof netBase.connect === 'function' && (opts.path || port > 0)) {
-          const probeOpts = opts.path ? { path: opts.path } : { port, host: opts.host || opts.hostname || 'localhost' };
-          const probeSock = netBase.connect(probeOpts);
-          probeSock.on('error', () => {});
-          probeSock.once('connect', () => {
-            probeSock.destroy();
-            if (!errSock.destroyed) errSock.destroy(verifyErr);
-          });
-          probeSock.once('close', () => {
-            if (!errSock.destroyed) errSock.destroy(verifyErr);
-          });
-        } else {
-          queueMicrotask(() => {
-            if (!errSock.destroyed) {
-              errSock.destroy(verifyErr);
-            }
-          });
-        }
-        return errSock;
-      }
-
-      const clientFinished = builtins.crypto && typeof builtins.crypto.randomBytes === 'function' ? builtins.crypto.randomBytes(12) : Buffer.alloc(12, 0x11);
-      const serverFinished = builtins.crypto && typeof builtins.crypto.randomBytes === 'function' ? builtins.crypto.randomBytes(12) : Buffer.alloc(12, 0x22);
-      const srvMin = (peerMeta && peerMeta.secureContext && peerMeta.secureContext.minVersion) || defaultTlsMinVersion;
-      const srvMax = (peerMeta && peerMeta.secureContext && peerMeta.secureContext.maxVersion) || defaultTlsMaxVersion;
-      const cMinR = TLS_VERSION_RANK[sc.minVersion];
-      const cMaxR = TLS_VERSION_RANK[sc.maxVersion];
-      const sMinR = TLS_VERSION_RANK[srvMin];
-      const sMaxR = TLS_VERSION_RANK[srvMax];
-      const isClientSSLv23 = sc.secureProtocol === 'SSLv23_method' || sc.secureProtocol === 'SSLv23_client_method';
-      if (peerMeta && (cMaxR < sMinR || sMaxR < cMinR)) {
-        const clientCode = cMaxR < sMinR
-          ? 'ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION'
-          : (cMinR >= 4 && sMaxR <= 2
-            ? 'ERR_SSL_NO_PROTOCOLS_AVAILABLE'
-            : (cMaxR >= 4 && sMaxR <= 2 && !isClientSSLv23 ? 'ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION' : 'ERR_SSL_UNSUPPORTED_PROTOCOL'));
-        const serverCode = cMaxR < sMinR
-          ? (sMinR >= 4 ? 'ERR_SSL_NO_PROTOCOLS_AVAILABLE' : 'ERR_SSL_UNSUPPORTED_PROTOCOL')
-          : (cMinR >= 4 && sMaxR <= 2
-            ? 'ERR_SSL_UNEXPECTED_MESSAGE'
-            : (cMaxR >= 4 && sMaxR <= 2 && !isClientSSLv23 ? 'ERR_SSL_UNSUPPORTED_PROTOCOL' : 'ERR_SSL_WRONG_VERSION_NUMBER'));
-        const cliErr = nodeErr(clientCode, `TLS protocol version mismatch (${sc.minVersion}-${sc.maxVersion} vs ${srvMin}-${srvMax})`);
-        const srvErr = nodeErr(serverCode, `TLS protocol version mismatch (${sc.minVersion}-${sc.maxVersion} vs ${srvMin}-${srvMax})`);
-        const errSock = new TLSSocket(null, { secureContext: sc, authorized: false, servername: opts.servername || opts.host || null });
-        if (peerMeta.server && typeof peerMeta.server.emit === 'function') {
-          queueMicrotask(() => peerMeta.server.emit('tlsClientError', srvErr, errSock));
-        }
-        queueMicrotask(() => { if (!errSock.destroyed) errSock.destroy(cliErr); });
-        return errSock;
-      }
-      const negProto = cMaxR <= sMaxR ? sc.maxVersion : srvMax;
-      const DEFAULT_TLS13_CIPHERS = ['TLS_AES_256_GCM_SHA384', 'TLS_CHACHA20_POLY1305_SHA256', 'TLS_AES_128_GCM_SHA256'];
-      const DEFAULT_TLS12_CIPHERS = [
-        'ECDHE-RSA-AES256-GCM-SHA384', 'ECDHE-ECDSA-AES256-GCM-SHA384',
-        'ECDHE-RSA-CHACHA20-POLY1305', 'ECDHE-ECDSA-CHACHA20-POLY1305',
-        'ECDHE-RSA-AES128-GCM-SHA256', 'ECDHE-ECDSA-AES128-GCM-SHA256',
-        'DHE-RSA-AES256-GCM-SHA384', 'DHE-RSA-AES128-GCM-SHA256',
-        'DHE-RSA-AES256-SHA256', 'DHE-RSA-AES128-SHA256',
-        'DHE-RSA-AES256-SHA', 'DHE-RSA-AES128-SHA',
-        'AES256-GCM-SHA384', 'AES128-GCM-SHA256',
-        'AES256-SHA256', 'AES128-SHA256', 'AES256-SHA', 'AES128-SHA',
-      ];
-      const parseCipherSuiteList = (spec, isDefault) => {
-        if (!spec || typeof spec !== 'string' || spec.trim() === '' || isDefault) {
-          return { tls13: DEFAULT_TLS13_CIPHERS.slice(), tls12: DEFAULT_TLS12_CIPHERS.slice() };
-        }
-        const parts = spec.split(/[:,\s]+/).filter(Boolean);
-        const pos13 = [], pos12 = [], excl = new Set();
-        let hasGeneric = false;
-        for (let i = 0; i < parts.length; i++) {
-          const p = parts[i];
-          if (p[0] === '!' || p[0] === '-') { excl.add(p.slice(1).replace(/@SECLEVEL=\d+/i, '')); continue; }
-          const tok = (p[0] === '+' ? p.slice(1) : p).replace(/@SECLEVEL=\d+/i, '');
-          if (!tok) continue;
-          if (tok.startsWith('TLS_')) pos13.push(tok);
-          else if (/^(?:DEFAULT|HIGH|ALL|MEDIUM|LOW|RSA|kRSA|aRSA|ECDHE|DHE|kECDHE|kDHE|AES|AES256|AES128|SHA256|SHA384|SHA|COMPLEMENTOFDEFAULT|COMPLEMENTOFALL)$/i.test(tok)) hasGeneric = true;
-          else pos12.push(tok);
-        }
-        const tls13 = (pos13.length > 0 ? pos13 : DEFAULT_TLS13_CIPHERS).filter((c) => !excl.has(c));
-        const tls12 = (pos12.length > 0 ? (hasGeneric ? pos12.concat(DEFAULT_TLS12_CIPHERS) : pos12) : (hasGeneric || pos13.length > 0 ? DEFAULT_TLS12_CIPHERS : DEFAULT_TLS12_CIPHERS)).filter((c) => !excl.has(c));
-        return { tls13, tls12 };
-      };
-      let negCipher = 'TLS_AES_256_GCM_SHA384';
-      if (peerMeta) {
-        const srvCtx = peerMeta.secureContext;
-        const cExplicit = opts.ciphers !== undefined && opts.ciphers !== null && opts.ciphers !== '';
-        const sExplicit = Boolean(srvCtx && srvCtx._explicitCiphers);
-        const cList = parseCipherSuiteList(cExplicit ? sc.ciphers : '', !cExplicit);
-        const sList = parseCipherSuiteList(sExplicit ? srvCtx.ciphers : '', !sExplicit);
-        let shared = null;
-        if (negProto === 'TLSv1.3') {
-          const s13 = new Set(sList.tls13);
-          for (let i = 0; i < cList.tls13.length; i++) {
-            if (s13.has(cList.tls13[i])) { shared = cList.tls13[i]; break; }
-          }
-        }
-        if (!shared && negProto !== 'TLSv1.3') {
-          const s12 = new Set(sList.tls12);
-          for (let i = 0; i < cList.tls12.length; i++) {
-            if (s12.has(cList.tls12[i])) { shared = cList.tls12[i]; break; }
-          }
-        }
-        if (!shared && (cExplicit || sExplicit)) {
-          const cliErr = nodeErr('ERR_SSL_SSL/TLS_ALERT_HANDSHAKE_FAILURE', 'SSL routines::ssl/tls alert handshake failure');
-          const srvErr = nodeErr('ERR_SSL_NO_SHARED_CIPHER', 'SSL routines::no shared cipher');
-          const errSock = new TLSSocket(null, { secureContext: sc, authorized: false, servername: opts.servername || opts.host || null });
-          if (peerMeta.server && typeof peerMeta.server.emit === 'function') {
-            queueMicrotask(() => peerMeta.server.emit('tlsClientError', srvErr, errSock));
-          }
-          queueMicrotask(() => { if (!errSock.destroyed) errSock.destroy(cliErr); });
-          return errSock;
-        }
-        if (shared) negCipher = shared;
-      }
-      if (tlsKeylogFile && peerMeta) {
-        const randHex = (builtins.crypto && typeof builtins.crypto.randomBytes === 'function' ? builtins.crypto.randomBytes(32) : Buffer.alloc(32, 0x42)).toString('hex');
-        const secHex = (builtins.crypto && typeof builtins.crypto.randomBytes === 'function' ? builtins.crypto.randomBytes(48) : Buffer.alloc(48, 0x24)).toString('hex');
-        const keylogLine = `CLIENT_RANDOM ${randHex} ${secHex}\n`;
-        appendTlsKeylogLine(keylogLine);
-        appendTlsKeylogLine(keylogLine);
-      }
-
-      let negotiatedAlpn;
-      if (peerMeta && typeof peerMeta.alpnCallback === 'function') {
-        let alpnCbErr = null;
-        let cbRes;
-        try {
-          cbRes = peerMeta.alpnCallback({
-            servername: opts.servername || null,
-            protocols: clientAlpn.slice(),
-          });
-        } catch (err) {
-          alpnCbErr = err;
-        }
-        if (!alpnCbErr && cbRes !== undefined && typeof cbRes !== 'string' && !Buffer.isBuffer(cbRes)) {
-          alpnCbErr = nodeErr('ERR_INVALID_ARG_TYPE', `The "ALPNCallback" return value must be of type string, Buffer, or undefined.${tlsRecv(cbRes)}`, TypeError);
-        }
-        if (!alpnCbErr && cbRes !== undefined) {
-          const protoStr = Buffer.isBuffer(cbRes) ? cbRes.toString('utf8') : cbRes;
-          if (clientAlpn.length > 0 && !clientAlpn.includes(protoStr)) {
-            alpnCbErr = nodeErr('ERR_TLS_ALPN_CALLBACK_INVALID_RESULT', `The protocol '${protoStr}' returned by ALPNCallback did not match any of the client's offered protocols`);
-          } else {
-            negotiatedAlpn = protoStr.length > 0 ? protoStr : false;
-          }
-        } else if (!alpnCbErr) {
-          negotiatedAlpn = false;
-        }
-        if (alpnCbErr) {
-          const errSock = makeErrTlsSock(Object.assign({}, opts, { secureContext: sc, authorized: false }));
-          const cliErr = nodeErr('ERR_SSL_TLSV1_ALERT_NO_APPLICATION_PROTOCOL', 'SSL routines::tlsv1 alert no application protocol');
-          if (peerMeta.server && typeof peerMeta.server.emit === 'function') {
-            queueMicrotask(() => peerMeta.server.emit('tlsClientError', alpnCbErr, errSock));
-          }
-          queueMicrotask(() => { if (!errSock.destroyed) errSock.destroy(cliErr); });
-          return errSock;
-        }
-      } else {
-        negotiatedAlpn = peerMeta ? negotiateAlpn(peerMeta.alpnProtocols || [], clientAlpn) : (clientAlpn[0] || false);
-        if (peerMeta && peerMeta.isH2Server && clientAlpn.length > 0 && !negotiatedAlpn) {
-          const errSock = makeErrTlsSock(Object.assign({}, opts, { secureContext: sc, authorized: false }));
-          const cliErr = nodeErr('ERR_SSL_TLSV1_ALERT_NO_APPLICATION_PROTOCOL', 'SSL routines::tlsv1 alert no application protocol');
-          queueMicrotask(() => { if (!errSock.destroyed) errSock.destroy(cliErr); });
-          return errSock;
-        }
-      }
-
-      if (peerMeta && peerMeta.serverOpts && typeof peerMeta.serverOpts.pskCallback === 'function') {
-        let pskErr = null;
-        let pskAlertCode = null;
-        let pskAlertMsg = null;
-        let clientIdentity = '';
-        let clientPskBytes = null;
-        if (typeof opts.pskCallback === 'function') {
-          try {
-            const cPsk = opts.pskCallback(peerMeta.serverOpts.pskIdentityHint || null);
-            if (cPsk !== undefined && cPsk !== null) {
-              if (typeof cPsk !== 'object') {
-                throw nodeErr('ERR_INVALID_ARG_TYPE', `The "pskCallback" return value must be of type object.${tlsRecv(cPsk)}`, TypeError);
-              }
-              if (!ArrayBuffer.isView(cPsk.psk)) {
-                throw nodeErr('ERR_INVALID_ARG_TYPE', `The "psk" property must be an instance of Buffer, TypedArray, or DataView.${tlsRecv(cPsk.psk)}`, TypeError);
-              }
-              if (typeof cPsk.identity !== 'string') {
-                throw nodeErr('ERR_INVALID_ARG_TYPE', `The "identity" property must be of type string.${tlsRecv(cPsk.identity)}`, TypeError);
-              }
-              clientIdentity = cPsk.identity;
-              clientPskBytes = Buffer.from(cPsk.psk.buffer, cPsk.psk.byteOffset, cPsk.psk.byteLength);
-            }
-          } catch (err) {
-            const errSock = makeErrTlsSock(Object.assign({}, opts, { secureContext: sc, authorized: false }));
-            queueMicrotask(() => { if (!errSock.destroyed) errSock.destroy(err); });
-            return errSock;
-          }
-        }
-        const dummySrvSock = makeErrTlsSock(Object.assign({}, opts, { secureContext: peerMeta.secureContext, authorized: false }));
-        try {
-          const sPsk = peerMeta.serverOpts.pskCallback(dummySrvSock, clientIdentity);
-          if (sPsk !== undefined && sPsk !== null && !ArrayBuffer.isView(sPsk)) {
-            pskErr = nodeErr('ERR_INVALID_ARG_TYPE', `The "pskCallback" return value must be an instance of Buffer, TypedArray, or DataView.${tlsRecv(sPsk)}`, TypeError);
-          } else if (sPsk === undefined || sPsk === null) {
-            pskAlertCode = 'ERR_SSL_SSL/TLS_ALERT_HANDSHAKE_FAILURE';
-            pskAlertMsg = 'SSL routines::ssl/tls alert handshake failure';
-          } else if (clientPskBytes) {
-            const srvPskBytes = Buffer.from(sPsk.buffer, sPsk.byteOffset, sPsk.byteLength);
-            if (srvPskBytes.length !== clientPskBytes.length || !srvPskBytes.equals(clientPskBytes)) {
-              pskAlertCode = 'ERR_SSL_TLSV1_ALERT_DECRYPT_ERROR';
-              pskAlertMsg = 'SSL routines::tlsv1 alert decrypt error';
-            }
-          }
-        } catch (err) {
-          pskErr = err;
-        }
-        if (pskErr || pskAlertCode) {
-          const errSock = makeErrTlsSock(Object.assign({}, opts, { secureContext: sc, authorized: false }));
-          const cliErr = nodeErr(pskAlertCode || 'ERR_SSL_SSL/TLS_ALERT_HANDSHAKE_FAILURE', pskAlertMsg || 'SSL routines::ssl/tls alert handshake failure');
-          if (pskErr && peerMeta.server && typeof peerMeta.server.emit === 'function') {
-            queueMicrotask(() => peerMeta.server.emit('tlsClientError', pskErr, dummySrvSock));
-          }
-          queueMicrotask(() => { if (!errSock.destroyed) errSock.destroy(cliErr); });
-          return errSock;
-        }
-      }
-
-      let sniSelectedCtx = null;
-      let sniGate = null;
-      if (peerMeta && typeof peerMeta.sniCallback === 'function') {
-        let sniDone = false;
-        let sniFailedErr = null;
-        let inSniSync = true;
-        const handleSniResult = (sniErr, ctx) => {
-          if (sniDone) return;
-          sniDone = true;
-          if (sniErr) {
-            sniFailedErr = sniErr;
-          } else if (ctx !== undefined && ctx !== null) {
-            if (!(ctx instanceof SecureContext)) {
-              sniFailedErr = new TypeError('Invalid SNI context');
-            } else {
-              const hasCert = Array.isArray(ctx.cert) && ctx.cert.length > 0;
-              const hasKey = Array.isArray(ctx.key) && ctx.key.length > 0;
-              const hasPfx = Boolean(ctx.pfx);
-              if (!hasCert && !hasKey && !hasPfx) {
-                sniFailedErr = new Error('no suitable signature algorithm');
-              } else {
-                sniSelectedCtx = ctx;
-              }
-            }
-          }
-          if (!inSniSync && sniGate) {
-            sniGate.settled = true;
-            sniGate.err = sniFailedErr;
-            sniGate.ctx = sniSelectedCtx;
-            if (clientMetaObj && sniSelectedCtx) clientMetaObj.sniContext = sniSelectedCtx;
-            if (!sniFailedErr && sniSelectedCtx && sniSelectedCtx.cert && sniSelectedCtx.cert.length > 0) {
-              selectedPeerCerts = selectTlsCertsForCipher(sniSelectedCtx.cert, opts.ciphers);
-              peerCert = extractCertInfo(selectedPeerCerts[0]);
-            }
-            const cSock = clientMetaObj ? clientMetaObj._clientSock : null;
-            if (sniFailedErr) {
-              const sSock = sniGate.serverSock;
-              if (!sSock && peerMeta.server && typeof peerMeta.server.emit === 'function') {
-                const errSock = makeErrTlsSock(Object.assign({}, opts, { secureContext: sc, authorized: false }));
-                peerMeta.server.emit('tlsClientError', sniFailedErr, errSock);
-              }
-              const waiters = sniGate.waiters.splice(0);
-              for (let i = 0; i < waiters.length; i++) waiters[i]();
-              if (cSock && !cSock.destroyed) {
-                const cliErr = new Error('Client network socket disconnected before secure TLS connection was established');
-                cliErr.code = 'ECONNRESET';
-                cSock.destroy(cliErr);
-              }
-              return;
-            }
-            if (cSock && cSock.destroyed) {
-              if (sniGate.serverSock && !sniGate.serverSock.destroyed) sniGate.serverSock.destroy();
-              sniGate.waiters.length = 0;
-              return;
-            }
-            const waiters = sniGate.waiters.splice(0);
-            for (let i = 0; i < waiters.length; i++) waiters[i]();
-          }
-        };
-        const effectiveSniName = opts.servername || (opts.host && typeof netBase.isIP === 'function' && netBase.isIP(opts.host) === 0 ? opts.host : '');
-        try {
-          peerMeta.sniCallback(effectiveSniName, handleSniResult);
-        } catch (err) {
-          handleSniResult(err);
-        }
-        inSniSync = false;
-        if (!sniFailedErr && sniSelectedCtx && sniSelectedCtx.cert && sniSelectedCtx.cert.length > 0) {
-          selectedPeerCerts = selectTlsCertsForCipher(sniSelectedCtx.cert, opts.ciphers);
-          peerCert = extractCertInfo(selectedPeerCerts[0]);
-        }
-        if (sniFailedErr) {
-          const errSock = makeErrTlsSock(Object.assign({}, opts, { secureContext: sc, authorized: false }));
-          const cliErr = new Error('Client network socket disconnected before secure TLS connection was established');
-          cliErr.code = 'ECONNRESET';
-          if (peerMeta.server && typeof peerMeta.server.emit === 'function') {
-            queueMicrotask(() => peerMeta.server.emit('tlsClientError', sniFailedErr, errSock));
-          }
-          queueMicrotask(() => { if (!errSock.destroyed) errSock.destroy(cliErr); });
-          return errSock;
-        }
-        if (!sniDone) {
-          sniGate = { settled: false, err: null, ctx: null, serverSock: null, waiters: [] };
-        }
-      }
-
-      let clientMetaObj = null;
-      if (peerMeta && Array.isArray(peerMeta.pendingClients)) {
-        clientMetaObj = {
-          servername: opts.servername || null,
-          sniContext: sniSelectedCtx,
-          _sniGate: sniGate,
-          ca: sc.ca,
-          cert: sc.cert,
-          alpn: clientAlpn,
-          negotiatedAlpn,
-          protocol: negProto,
-          cipher: negCipher,
-          clientFinished,
-          serverFinished,
-          _fromGivenSocket: Boolean(opts.socket),
-          _clientSock: null,
-        };
-        peerMeta.pendingClients.push(clientMetaObj);
-      }
-
-      let sock;
-      const isCustomDuplexSocket = Boolean(opts.socket && typeof opts.socket.on === 'function' && !(netBase.Socket && opts.socket instanceof netBase.Socket));
-      if (opts.socket && typeof opts.socket.on === 'function') {
-        sock = opts.socket;
-        if (isCustomDuplexSocket) {
-          const innerNet = (sock.socket && typeof sock.socket.on === 'function')
-            ? sock.socket
-            : ((sock._socket && typeof sock._socket.on === 'function') ? sock._socket : null);
-          if (innerNet) {
-            innerNet._isTlsWrapped = true;
-            const trackInnerPort = () => {
-              if (typeof innerNet.localPort === 'number' && innerNet.localPort > 0) {
-                const lp = innerNet.localPort;
-                tlsClientLocalPorts.add(lp);
-                innerNet.once('close', () => tlsClientLocalPorts.delete(lp));
-              }
-            };
-            trackInnerPort();
-            if (innerNet.connecting) innerNet.once('connect', trackInnerPort);
-            if (!opts.allowHalfOpen) {
-              let innerClosed = Boolean(innerNet.destroyed || innerNet.readableEnded);
-              let duplexFinished = Boolean(sock.writableFinished);
-              const maybeCloseDuplex = () => {
-                if (innerClosed && duplexFinished && !sock.destroyed && !sock._closed) {
-                  sock.destroy();
-                }
-              };
-              innerNet.once('end', () => { innerClosed = true; maybeCloseDuplex(); });
-              innerNet.once('close', () => { innerClosed = true; maybeCloseDuplex(); });
-              sock.once('finish', () => { duplexFinished = true; maybeCloseDuplex(); });
-            }
-          }
-        }
-      } else {
-        const netOpts = {};
-        const defaultHwm = (globalThis.process && globalThis.process.platform === 'win32') ? 16 * 1024 : 64 * 1024;
-        netOpts.highWaterMark = opts.highWaterMark !== undefined ? opts.highWaterMark : defaultHwm;
-        if (opts.path) {
-          netOpts.path = opts.path;
-        } else {
-          netOpts.port = opts.port;
-          netOpts.host = opts.host || opts.hostname || 'localhost';
-          if (opts.localAddress !== undefined) netOpts.localAddress = opts.localAddress;
-          if (opts.localPort !== undefined) netOpts.localPort = opts.localPort;
-          if (opts.family !== undefined) netOpts.family = opts.family;
-          if (opts.lookup !== undefined) netOpts.lookup = opts.lookup;
-          if (opts.hints !== undefined) netOpts.hints = opts.hints;
-          if (opts.noDelay !== undefined) netOpts.noDelay = opts.noDelay;
-          if (opts.timeout !== undefined) netOpts.timeout = opts.timeout;
-          if (opts.autoSelectFamily !== undefined) netOpts.autoSelectFamily = opts.autoSelectFamily;
-          if (opts.autoSelectFamilyAttemptTimeout !== undefined) netOpts.autoSelectFamilyAttemptTimeout = opts.autoSelectFamilyAttemptTimeout;
-        }
-        sock = typeof netBase.connect === 'function' ? netBase.connect(netOpts) : new TLSSocket();
-        if (opts.timeout !== undefined && sock.timeout !== opts.timeout && typeof sock.setTimeout === 'function') {
-          sock.setTimeout(opts.timeout);
-        }
-      }
-
-      refuseUnencrypted(sock);
-
-      if (opts.signal) {
-        const onAbort = () => { sock._hadError = true; sock.destroy(makeTlsSignalAbortErr(opts.signal)); };
-        opts.signal.addEventListener('abort', onAbort, { once: true });
-        sock.once('close', () => opts.signal.removeEventListener('abort', onAbort));
-      }
-
-      const curGen = peerMeta ? (peerMeta.ticketGeneration || 1) : 1;
-      const peerTicketKeyHex = (peerMeta && peerMeta.server && peerMeta.server._ticketKeys)
-        ? peerMeta.server._ticketKeys.toString('hex')
-        : (builtins._homeClusterTlsTicketKeysHex || '');
-      const agentKey = opts._agentKey || null;
-      const cachedSession = opts.session || (agent && agentKey && agent.maxCachedSessions > 0 ? agent._getSession(agentKey) : null);
-      let sessionBuf = null;
-      let tls13Ticket1 = null;
-      let sessionReused = false;
-      if (cachedSession && Buffer.isBuffer(cachedSession)) {
-        const meta = tlsSessionMeta.get(cachedSession.toString('hex'));
-        if (meta && ((peerTicketKeyHex && meta.ticketKeysHex && meta.ticketKeysHex === peerTicketKeyHex) ||
-                     (!peerTicketKeyHex && meta.port === port && meta.gen === curGen))) {
-          sessionBuf = cachedSession;
-          sessionReused = true;
-        }
-      }
-      if (!sessionBuf) {
-        if (negProto === 'TLSv1.3') {
-          tls13Ticket1 = makeRandomSession(port, curGen, peerTicketKeyHex);
-          sessionBuf = builtins.crypto && typeof builtins.crypto.randomBytes === 'function'
-            ? builtins.crypto.randomBytes(32)
-            : Buffer.alloc(32, 0x55);
-          sessionReused = false;
-          if (agent && agentKey && agent.maxCachedSessions > 0) {
-            agent._cacheSession(agentKey, tls13Ticket1);
-          }
-        } else {
-          sessionBuf = makeRandomSession(port, curGen, peerTicketKeyHex);
-          sessionReused = false;
-          if (agent && agentKey && agent.maxCachedSessions > 0) {
-            agent._cacheSession(agentKey, sessionBuf);
-          }
-        }
-      }
-      if (clientMetaObj) clientMetaObj.sessionReused = sessionReused;
-
-      sock._isTlsWrapped = true;
-      sock.encrypted = true;
-      sock._closed = false;
-      sock.on('close', () => { sock._closed = true; });
-      sock.authorized = authOk;
-      sock.authorizationError = authErr;
-      sock.secureContext = sc;
-      sock.servername = opts.servername || opts.host || opts.hostname || null;
-      sock._session = sessionBuf;
-      sock._tls13Ticket1 = tls13Ticket1;
-      sock._sessionReused = sessionReused;
-      sock._secureEstablished = false;
-      sock._renegDisabled = false;
-      sock._clientMeta = clientMetaObj;
-      if (clientMetaObj) clientMetaObj._clientSock = sock;
-      sock.getProtocol = () => (sock.destroyed || sock._closed) ? null : negProto;
-      sock.getCipher = () => ({ name: negCipher, standardName: tlsCipherStdName(negCipher), version: negProto });
-      sock.getCertificate = () => (sc && sc.cert && sc.cert.length > 0 ? extractCertInfo(sc.cert[0]) : {});
-      sock.getX509Certificate = () => (sc ? extractX509Chain(sc.cert) : undefined);
-      sock.getPeerCertificate = (detailed) => {
-        const certsToUse = selectedPeerCerts || (peerMeta && peerMeta.secureContext && peerMeta.secureContext.cert);
-        if (certsToUse && certsToUse.length > 0) {
-          return extractCertChainInfo(certsToUse, sc.ca, detailed);
-        }
-        return peerCert || { subject: { CN: sock.servername || 'localhost' }, valid_from: 'Jan 1 00:00:00 2020 GMT', valid_to: 'Dec 31 23:59:59 2035 GMT' };
-      };
-      sock.getPeerX509Certificate = () => (peerMeta && peerMeta.secureContext ? extractX509Chain(peerMeta.secureContext.cert) : undefined);
-      sock.getFinished = () => (sock._secureEstablished ? clientFinished : undefined);
-      sock.getPeerFinished = () => (sock._secureEstablished ? serverFinished : undefined);
-      sock.getSession = () => sock._session || null;
-      sock.getTLSTicket = () => sock._session || null;
-      sock.setSession = (s) => { sock._session = s; };
-      sock.isSessionReused = () => Boolean(sock._sessionReused);
-      sock.getEphemeralKeyInfo = () => computeEphemeralKeyInfo(peerMeta);
-      sock.exportKeyingMaterial = exportKeyingMaterialImpl;
-      sock.setServername = TLSSocket.prototype.setServername;
-      sock.disableRenegotiation = () => { sock._renegDisabled = true; };
-      sock.setMaxSendFragment = TLSSocket.prototype.setMaxSendFragment;
-      sock.enableTrace = TLSSocket.prototype.enableTrace;
-      sock.setKeyCert = TLSSocket.prototype.setKeyCert;
-      sock.renegotiate = TLSSocket.prototype.renegotiate;
-      if (typeof sock.write === 'function' && !sock._tlsBufSizeWrapped) {
-        sock._tlsBufSizeWrapped = true;
-        sock._tlsPendingWriteBytes = 0;
-        const origTlsWrite = sock.write.bind(sock);
-        const protoBufSizeDesc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(sock), 'bufferSize');
-        Object.defineProperty(sock, 'bufferSize', {
-          configurable: true,
-          enumerable: true,
-          get() {
-            const base = protoBufSizeDesc && typeof protoBufSizeDesc.get === 'function' ? protoBufSizeDesc.get.call(sock) : 0;
-            return Math.max(base, sock._tlsPendingWriteBytes || 0);
-          },
-        });
-        sock.once('finish', () => { sock._tlsPendingWriteBytes = 0; });
-        sock.once('close', () => { sock._tlsPendingWriteBytes = 0; });
-        sock.write = function tlsWriteTracked(chunk, encoding, cb) {
-          if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
-          let byteLen = 0;
-          if (typeof chunk === 'string') byteLen = Buffer.byteLength(chunk, encoding || 'utf8');
-          else if (ArrayBuffer.isView(chunk)) byteLen = chunk.byteLength;
-          sock._tlsPendingWriteBytes += byteLen;
-          let decremented = false;
-          const onDone = (err) => {
-            if (!decremented) {
-              decremented = true;
-              sock._tlsPendingWriteBytes = Math.max(0, sock._tlsPendingWriteBytes - byteLen);
-            }
-            if (typeof cb === 'function') cb(err);
-          };
-          return encoding !== undefined ? origTlsWrite(chunk, encoding, onDone) : origTlsWrite(chunk, onDone);
-        };
-      }
-      sock.alpnProtocol = negotiatedAlpn;
-      if (typeof cb === 'function') sock.once('secureConnect', cb);
-      const emitSecure = () => {
-        if (sock.destroyed || sock._secureEstablished) return;
-        if (clientMetaObj && clientMetaObj._rejectedByServer) {
-          sock.destroy();
-          return;
-        }
-        if (sniGate && !sniGate.settled) {
-          sniGate.waiters.push(() => {
-            if (!sniGate.err) emitSecure();
-          });
-          return;
-        }
-        if (sniGate && sniGate.err) return;
-        if (sniGate && sniGate.ctx && sniGate.ctx.cert && sniGate.ctx.cert.length > 0) {
-          const sniCerts = selectTlsCertsForCipher(sniGate.ctx.cert, opts.ciphers);
-          selectedPeerCerts = sniCerts;
-          peerCert = extractCertInfo(sniCerts[0]);
-          const rejectUnauth = opts.rejectUnauthorized !== undefined
-            ? Boolean(opts.rejectUnauthorized)
-            : (globalThis.process && globalThis.process.env && globalThis.process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0' ? false : true);
-          const trusted = certTrustedByCas(sniCerts, sc.ca);
-          if (!trusted) {
-            sock.authorized = false;
-            sock.authorizationError = 'UNABLE_TO_VERIFY_LEAF_SIGNATURE';
-            if (rejectUnauth) {
-              const e = new Error('unable to verify the first certificate');
-              e.code = 'UNABLE_TO_VERIFY_LEAF_SIGNATURE';
-              sock.destroy(e);
-              return;
-            }
-          } else {
-            const checkFn = typeof opts.checkServerIdentity === 'function' ? opts.checkServerIdentity : checkServerIdentity;
-            const identityHost = opts.servername || opts.host || opts.hostname || 'localhost';
-            const idErr = checkFn(identityHost, peerCert);
-            if (idErr) {
-              sock.authorized = false;
-              sock.authorizationError = idErr.code || 'ERR_TLS_CERT_ALTNAME_INVALID';
-              if (rejectUnauth) {
-                sock.destroy(idErr);
-                return;
-              }
-            } else {
-              sock.authorized = true;
-              sock.authorizationError = null;
-            }
-          }
-        }
-        sock._secureEstablished = true;
-        if (sock.listenerCount('keylog') > 0) {
-          for (const line of makeTlsKeylogLines(negProto)) {
-            sock.emit('keylog', Buffer.from(line, 'ascii'));
-          }
-        }
-        sock.emit('secure');
-        sock.emit('secureConnect');
-        if (!sock._sessionReused && sock._session) {
-          if (negProto === 'TLSv1.3') {
-            const tkHex = sock._ticketKeyHex || peerTicketKeyHex;
-            const t1 = sock._tls13Ticket1 || makeRandomSession(port, curGen, tkHex);
-            const t2 = makeRandomSession(port, curGen, tkHex);
-            queueMicrotask(() => {
-              if (!sock.destroyed) {
-                sock._session = t1;
-                sock.emit('session', t1);
-              }
-              if (!sock.destroyed) {
-                sock.emit('session', t2);
-              }
-            });
-          } else {
-            queueMicrotask(() => {
-              if (!sock.destroyed) sock.emit('session', sock._session);
-            });
-          }
-        }
-      };
-      if (!peerMeta) {
-        let hsTimer = null;
-        let earlyDone = false;
-        let waiterEntry = null;
-        const cleanupEarly = () => {
-          if (hsTimer !== null) { clearTimeout(hsTimer); hsTimer = null; }
-          if (waiterEntry) { pendingTlsNoPeerWaiters.delete(waiterEntry); waiterEntry = null; }
-          sock.removeListener('end', onEarlyDisconnect);
-          sock.removeListener('close', onEarlyDisconnect);
-          sock.removeListener('error', onEarlyErr);
-          sock.removeListener('data', onEarlyData);
-        };
-        const onEarlyErr = () => { earlyDone = true; cleanupEarly(); };
-        const onEarlyData = () => {
-          if (earlyDone || sock._secureEstablished || sock.destroyed) return;
-          earlyDone = true;
-          cleanupEarly();
-          emitSecure();
-        };
-        const onEarlyDisconnect = () => {
-          if (earlyDone || sock._secureEstablished || sock.destroyed) return;
-          earlyDone = true;
-          cleanupEarly();
-          const e = new Error('Client network socket disconnected before secure TLS connection was established');
-          e.code = 'ECONNRESET';
-          e.path = opts.path;
-          e.host = (opts.socket || opts.path) ? undefined : (opts.host || opts.hostname);
-          e.port = (opts.socket || opts.path) ? undefined : opts.port;
-          e.localAddress = opts.localAddress;
-          sock.destroy(e);
-        };
-        const targetPort0 = Number(opts.port || (sock && sock.remotePort) || 0);
-        const isCustomStream0 = Boolean(opts.socket && !(builtins.net && opts.socket instanceof builtins.net.Socket));
-        waiterEntry = {
-          port: targetPort0,
-          clientSock: sock,
-          isCustomStream: isCustomStream0,
-          wake: (srvKeyHex, serverSock) => {
-            if (earlyDone || sock.destroyed || sock._secureEstablished) return;
-            earlyDone = true;
-            cleanupEarly();
-            if (typeof srvKeyHex === 'string' && srvKeyHex.length > 0) {
-              sock._ticketKeyHex = srvKeyHex;
-              const reqSess = opts.session || cachedSession;
-              const reqMeta = (reqSess && Buffer.isBuffer(reqSess)) ? tlsSessionMeta.get(reqSess.toString('hex')) : null;
-              if (reqMeta && reqMeta.ticketKeysHex === srvKeyHex) {
-                sock._session = reqSess;
-                sock._tls13Ticket1 = null;
-                sock._sessionReused = true;
-                if (serverSock) serverSock._sessionReused = true;
-              } else {
-                const newSess = makeRandomSession(targetPort0, curGen, srvKeyHex);
-                if (negProto === 'TLSv1.3') {
-                  sock._tls13Ticket1 = newSess;
-                } else {
-                  sock._session = newSess;
-                }
-                sock._sessionReused = false;
-                if (serverSock) serverSock._sessionReused = false;
-              }
-            }
-            if (sock.connecting) {
-              sock.once('connect', () => {
-                if (!sock.destroyed && !sock._secureEstablished) emitSecure();
-              });
-            } else {
-              queueMicrotask(() => {
-                if (!sock.destroyed && !sock._secureEstablished) emitSecure();
-              });
-            }
-          },
-        };
-        pendingTlsNoPeerWaiters.add(waiterEntry);
-        const scheduleEmitSecure = () => {
-          if (earlyDone || sock.destroyed) return;
-          if (sessionReused && sock.localPort > 0 && typeof builtins._broadcastClusterTlsSession === 'function') {
-            builtins._broadcastClusterTlsSession(sock.localPort, peerTicketKeyHex);
-          }
-          const targetPort = Number(opts.port || (sock && sock.remotePort) || 0);
-          if (waiterEntry && targetPort > 0 && waiterEntry.port === 0) waiterEntry.port = targetPort;
-          if (targetPort > 0 && tlsWrappedServerPorts.has(targetPort)) {
-            queueMicrotask(() => {
-              if (earlyDone || sock.destroyed || sock._secureEstablished) return;
-              earlyDone = true;
-              cleanupEarly();
-              emitSecure();
-            });
-            return;
-          }
-          hsTimer = setTimeout(() => {
-            hsTimer = null;
-            if (earlyDone || sock.destroyed) return;
-            earlyDone = true;
-            cleanupEarly();
-            emitSecure();
-          }, 15);
-          if (hsTimer && typeof hsTimer.unref === 'function') hsTimer.unref();
-        };
-        if (typeof sock.prependOnceListener === 'function') sock.prependOnceListener('data', onEarlyData);
-        else sock.once('data', onEarlyData);
-        sock.once('end', onEarlyDisconnect);
-        sock.once('close', onEarlyDisconnect);
-        sock.once('error', onEarlyErr);
-        if (opts.socket && !sock.connecting) {
-          scheduleEmitSecure();
-        } else {
-          sock.once('connect', scheduleEmitSecure);
-        }
-      } else if (opts.socket && !sock.connecting) {
-        queueMicrotask(emitSecure);
-      } else {
-        sock.once('connect', emitSecure);
-      }
-      return sock;
+      reqOpts._defaultProtocol = 'https:';
+      return { reqOpts, callback };
+    }
+    function httpsRequest(urlOrOpts, opts, cb) {
+      const { reqOpts, callback } = normalizeHttpsReqArgs(urlOrOpts, opts, cb);
+      return http.request(reqOpts, callback);
+    }
+    function httpsGet(urlOrOpts, opts, cb) {
+      const req = httpsRequest(urlOrOpts, opts, cb);
+      req.end();
+      return req;
     }
 
-    function tlsConnect(...args) {
-      const { opts, cb } = normalizeTlsConnectArgs(args);
-      if (opts && typeof opts.servername === 'string' && opts.servername.length > 0 && typeof netBase.isIP === 'function' && netBase.isIP(opts.servername) !== 0) {
-        throw nodeErr('ERR_INVALID_ARG_VALUE', 'The "options.servername" property must not be an IP address.', TypeError);
-      }
-      return connectTlsInternal(opts, cb, null);
-    }
-
-    function matchDnsWildcard(host, pattern) {
-      const normP = pattern.endsWith('.') ? pattern.slice(0, -1) : pattern;
-      const h = host.toLowerCase();
-      const p = normP.toLowerCase();
-      if (!h || !p || p.startsWith('.')) return false;
-      if (h === p) return true;
-      if (!p.includes('*')) return false;
-      if (/[\r\n]/.test(h)) return false;
-      const pParts = p.split('.');
-      const hParts = h.split('.');
-      if (pParts.length !== hParts.length || pParts.length < 3) return false;
-      for (let i = 1; i < pParts.length; i++) {
-        if (pParts[i].includes('*') || pParts[i] !== hParts[i]) return false;
-      }
-      const firstP = pParts[0];
-      const firstH = hParts[0];
-      if (!firstH) return false;
-      if (firstP === '*') return true;
-      if (firstP.startsWith('xn--') || firstH.startsWith('xn--')) return false;
-      const starIdx = firstP.indexOf('*');
-      if (starIdx !== firstP.lastIndexOf('*')) return false;
-      const prefix = firstP.slice(0, starIdx);
-      const suffix = firstP.slice(starIdx + 1);
-      return firstH.length >= prefix.length + suffix.length &&
-        firstH.startsWith(prefix) && firstH.endsWith(suffix);
-    }
-
-    function checkServerIdentity(hostname, cert) {
-      if (!cert || typeof cert !== 'object') {
-        return nodeErr('ERR_TLS_CERT_ALTNAME_INVALID', 'Certificate is empty');
-      }
-      const subject = cert.subject;
-      let altNames = cert.subjectaltname;
-      let dnsNames = [];
-      let ips = [];
-      let uriNames = [];
-      const isIpFn = typeof netBase.isIP === 'function' ? netBase.isIP : () => 0;
-      if (typeof altNames === 'string' && altNames.length > 0) {
-        const parts = altNames.split(/,\s*/);
-        for (let i = 0; i < parts.length; i++) {
-          const item = parts[i];
-          if (item.startsWith('DNS:')) dnsNames.push(item.slice(4));
-          else if (item.startsWith('IP Address:')) {
-            const candidate = item.slice(11);
-            if (isIpFn(candidate) !== 0) ips.push(candidate);
-          } else if (item.startsWith('URI:')) uriNames.push(item.slice(4));
-        }
-      }
-      let host = String(hostname);
-      if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
-      const ipVer = isIpFn(host);
-      let valid = false;
-      let reason = 'Unknown reason';
-      if (ipVer !== 0) {
-        valid = ips.some((ip) => ip.toLowerCase() === host.toLowerCase());
-        if (!valid) reason = `IP: ${host} is not in the cert's list: ${ips.join(', ')}`;
-      } else {
-        const normHost = host.endsWith('.') ? host.slice(0, -1) : host;
-        if (dnsNames.length > 0) {
-          valid = dnsNames.some((pattern) => matchDnsWildcard(normHost, pattern));
-          if (!valid) reason = `Host: ${normHost}. is not in the cert's altnames: ${altNames}`;
-        } else if (subject && subject.CN) {
-          const cns = Array.isArray(subject.CN) ? subject.CN : [subject.CN];
-          valid = cns.some((cn) => matchDnsWildcard(normHost, String(cn)));
-          if (!valid) reason = `Host: ${normHost}. is not cert's CN: ${cns[0]}`;
-        } else {
-          reason = 'Cert does not contain a DNS name';
-        }
-      }
-      if (!valid) {
-        const err = new Error(`Hostname/IP does not match certificate's altnames: ${reason}`);
-        err.reason = reason;
-        err.host = hostname;
-        err.cert = cert;
-        err.code = 'ERR_TLS_CERT_ALTNAME_INVALID';
-        return err;
-      }
-      return undefined;
-    }
-
-    function convertALPNProtocols(protocols, out) {
-      if (!out || typeof out !== 'object') {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "out" argument must be of type object.', TypeError);
-      }
-      if (Array.isArray(protocols)) {
-        const parts = [];
-        for (let i = 0; i < protocols.length; i++) {
-          const p = typeof protocols[i] === 'string'
-            ? Buffer.from(protocols[i], 'utf8')
-            : Buffer.from(protocols[i].buffer, protocols[i].byteOffset, protocols[i].byteLength);
-          if (p.length === 0 || p.length > 255) {
-            throw nodeErr('ERR_OUT_OF_RANGE', `The byte length of the protocol at index ${i} exceeds the maximum length. It must be <= 255. Received ${p.length}`, RangeError);
-          }
-          parts.push(Buffer.from([p.length]), p);
-        }
-        out.ALPNProtocols = Buffer.concat(parts);
-      } else if (ArrayBuffer.isView(protocols)) {
-        const copy = Buffer.allocUnsafe(protocols.byteLength);
-        copy.set(new Uint8Array(protocols.buffer, protocols.byteOffset, protocols.byteLength));
-        out.ALPNProtocols = copy;
-      } else {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "protocols" argument must be an Array, TypedArray, or DataView.', TypeError);
-      }
-    }
-
-    const loadSystemRootCerts = () => {
-      const fsM = builtins.fs || builtins['node:fs'];
-      const candidates = [
-        '/etc/ssl/certs/ca-certificates.crt',
-        '/etc/pki/tls/certs/ca-bundle.crt',
-        '/etc/ssl/cert.pem',
-        '/etc/ssl/ca-bundle.pem',
-      ];
-      const seen = new Set();
-      const certs = [];
-      const BEGIN_MARK = '-----BEGIN CERTIFICATE-----';
-      const END_MARK = '-----END CERTIFICATE-----';
-      if (fsM && typeof fsM.readFileSync === 'function') {
-        for (const p of candidates) {
-          try {
-            const raw = String(fsM.readFileSync(p, 'utf8'));
-            let pos = 0;
-            while (true) {
-              const s = raw.indexOf(BEGIN_MARK, pos);
-              if (s === -1) break;
-              const e = raw.indexOf(END_MARK, s + BEGIN_MARK.length);
-              if (e === -1) break;
-              const endPos = e + END_MARK.length;
-              const chunk = raw.slice(s, endPos);
-              const norm = chunk.indexOf('\r') !== -1 ? chunk.replace(/\r\n/g, '\n').trim() : chunk.trim();
-              if (!seen.has(norm)) {
-                seen.add(norm);
-                certs.push(norm);
-              }
-              pos = endPos;
-            }
-            if (certs.length > 0) break;
-          } catch {}
-        }
-      }
-      return Object.freeze(certs);
+    const https = {
+      ...http,
+      Agent,
+      globalAgent,
+      Server: HttpsServer,
+      createServer: (options, listener) => new HttpsServer(options, listener),
+      request: httpsRequest,
+      get: httpsGet,
     };
-    let rootCertsFrozenCache = null;
-    function getRootCertsFrozen() {
-      if (rootCertsFrozenCache === null) rootCertsFrozenCache = loadSystemRootCerts();
-      return rootCertsFrozenCache;
-    }
-    let defaultCACerts = null;
-    let extraCACertsLoaded = false;
-    let extraCACertsFrozen = Object.freeze([]);
-    let defaultWithExtraFrozen = null;
-    function ensureExtraCACertsLoaded() {
-      if (extraCACertsLoaded) return;
-      extraCACertsLoaded = true;
-      const extraPath = globalThis.process && globalThis.process.env ? globalThis.process.env.NODE_EXTRA_CA_CERTS : undefined;
-      if (!extraPath || typeof extraPath !== 'string') return;
-      const fsM = builtins.fs || builtins['node:fs'];
-      if (!fsM || typeof fsM.readFileSync !== 'function') return;
-      try {
-        const raw = String(fsM.readFileSync(extraPath, 'utf8'));
-        const re = /-----BEGIN (?:X509 )?CERTIFICATE-----[\s\S]*?-----END (?:X509 )?CERTIFICATE-----/g;
-        const extraList = [];
-        let m;
-        while ((m = re.exec(raw)) !== null) {
-          const norm = m[0].replace(/\r\n/g, '\n').trim() + '\n';
-          if (builtins.crypto && typeof builtins.crypto.X509Certificate === 'function') {
-            new builtins.crypto.X509Certificate(norm);
-          }
-          extraList.push(norm);
-        }
-        if (extraList.length === 0 && raw.trim().length > 0) {
-          throw new Error('no valid certificates found');
-        }
-        extraCACertsFrozen = Object.freeze(extraList);
-        if (extraList.length > 0) {
-          defaultWithExtraFrozen = Object.freeze(getRootCertsFrozen().concat(extraList));
-        }
-      } catch (err) {
-        const isNotFound = Boolean(err && err.code === 'ENOENT');
-        const reason = isNotFound
-          ? 'No such file or directory'
-          : (err && err.message ? err.message : String(err));
-        const msg = isNotFound
-          ? `Warning: Ignoring extra certs from \`${extraPath}\`, load failed: ${reason}\n`
-          : `Warning: ignoring extra certs from \`${extraPath}\`, load failed: ${reason}\n`;
-        if (globalThis.process && globalThis.process.stderr && typeof globalThis.process.stderr.write === 'function') {
-          globalThis.process.stderr.write(msg);
-        }
-      }
-    }
-    function getCACertificates(type = 'default') {
-      if (typeof type !== 'string') {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "type" argument must be of type string.', TypeError);
-      }
-      if (type !== 'default' && type !== 'system' && type !== 'bundled' && type !== 'extra') {
-        throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'type' must be 'default', 'system', 'bundled', or 'extra'. Received '${type}'`, TypeError);
-      }
-      if (type === 'bundled' || type === 'system') return getRootCertsFrozen();
-      ensureExtraCACertsLoaded();
-      if (type === 'extra') return extraCACertsFrozen;
-      if (defaultCACerts !== null) return defaultCACerts;
-      return defaultWithExtraFrozen !== null ? defaultWithExtraFrozen : getRootCertsFrozen();
-    }
-    function setDefaultCACertificates(certs) {
-      if (!Array.isArray(certs)) {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "certs" argument must be an instance of Array.', TypeError);
-      }
-      const next = [];
-      const seen = new Set();
-      for (let i = 0; i < certs.length; i++) {
-        const c = certs[i];
-        let str;
-        if (typeof c === 'string') str = c;
-        else if (ArrayBuffer.isView(c)) str = Buffer.from(c.buffer, c.byteOffset, c.byteLength).toString('utf8');
-        else throw nodeErr('ERR_INVALID_ARG_TYPE', `The "certs[${i}]" argument must be of type string or an instance of ArrayBufferView.${tlsRecv(c)}`, TypeError);
-        const norm = str.replace(/\r\n/g, '\n').trim();
-        if (!seen.has(norm)) {
-          seen.add(norm);
-          next.push(str);
-        }
-      }
-      defaultCACerts = Object.freeze(next);
-    }
-    function getCertificateCompressionAlgorithms() {
-      return [];
-    }
-
-    const tlsMod = {
-      TLSSocket,
-      Server: TLSServer,
-      SecureContext,
-      createSecureContext,
-      checkServerIdentity,
-      convertALPNProtocols,
-      getCACertificates,
-      setDefaultCACertificates,
-      getCertificateCompressionAlgorithms,
-      connect: tlsConnect,
-      createServer(opts, cb) { return new TLSServer(opts, cb); },
-      getCiphers() {
-        return [
-          'aes128-gcm-sha256', 'aes256-gcm-sha384',
-          'ecdhe-ecdsa-aes128-gcm-sha256', 'ecdhe-ecdsa-aes256-gcm-sha384',
-          'ecdhe-ecdsa-chacha20-poly1305',
-          'ecdhe-rsa-aes128-gcm-sha256', 'ecdhe-rsa-aes256-gcm-sha384',
-          'ecdhe-rsa-chacha20-poly1305',
-          'tls_aes_128_gcm_sha256', 'tls_aes_256_gcm_sha384', 'tls_chacha20_poly1305_sha256',
-        ];
-      },
-      CLIENT_RENEG_LIMIT: 3,
-      CLIENT_RENEG_WINDOW: 600,
-      DEFAULT_CIPHERS: 'TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES128-SHA256:ECDHE-RSA-AES256-SHA384:HIGH:!aNULL:!eNULL:!EXPORT:!DES:!RC4:!MD5:!PSK:!SRP:!CAMELLIA',
-      DEFAULT_ECDH_CURVE: 'auto',
-      DEFAULT_MIN_VERSION: defaultTlsMinVersion,
-      DEFAULT_MAX_VERSION: defaultTlsMaxVersion,
-      _parseAlpnProtocols: parseAlpnProtocols,
-      _negotiateAlpn: negotiateAlpn,
-    };
-    Object.defineProperty(tlsMod, '_tlsServerRegistry', {
-      value: tlsServerRegistry,
-      writable: false,
-      enumerable: false,
-      configurable: true,
-    });
-    Object.defineProperty(tlsMod, 'rootCertificates', {
-      configurable: true,
-      enumerable: true,
-      get() {
-        const val = getRootCertsFrozen();
-        Object.defineProperty(tlsMod, 'rootCertificates', {
-          value: val,
-          writable: false,
-          enumerable: true,
-          configurable: false,
-        });
-        return val;
-      },
-    });
-    function translatePeerCertificate(c) {
-      if (!c) return null;
-      if (typeof c !== 'object') return c;
-      if (c.issuerCertificate != null && c.issuerCertificate !== c) {
-        c.issuerCertificate = translatePeerCertificate(c.issuerCertificate);
-      }
-      if (typeof c.infoAccess === 'string') {
-        const info = c.infoAccess;
-        const map = Object.create(null);
-        for (const line of info.split('\n')) {
-          const idx = line.indexOf(':');
-          if (idx === -1) continue;
-          const key = line.slice(0, idx);
-          const val = line.slice(idx + 1);
-          if (!map[key]) map[key] = [val];
-          else map[key].push(val);
-        }
-        c.infoAccess = map;
-      }
-      return c;
-    }
-    builtins.tls = builtins['node:tls'] = tlsMod;
-    builtins._tls_common = builtins['node:_tls_common'] = { createSecureContext, translatePeerCertificate };
-    builtins._tls_wrap = builtins['node:_tls_wrap'] = { TLSSocket, Server: TLSServer, connect: tlsConnect, createServer: tlsMod.createServer };
-
-    // node:https Agent, globalAgent, Server, createServer, request, get (#875)
-    if (builtins.http) {
-      const httpBase = builtins.http;
-      const HttpAgentBase = httpBase.Agent || EventEmitter;
-      class HttpsAgentImpl extends HttpAgentBase {
-        constructor(options) {
-          super(options);
-          if (options && typeof options === 'object' && options.maxCachedSessions !== undefined) {
-            if (typeof options.maxCachedSessions !== 'number') {
-              throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.maxCachedSessions" property must be of type number.${tlsRecv(options.maxCachedSessions)}`, TypeError);
-            }
-            if (Number.isNaN(options.maxCachedSessions) || options.maxCachedSessions < 0) {
-              throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.maxCachedSessions" is out of range. Received ${options.maxCachedSessions}`, RangeError);
-            }
-          }
-          this.options = Object.assign({}, options || {});
-          this.defaultPort = 443;
-          this.protocol = 'https:';
-          this.maxCachedSessions = (options && options.maxCachedSessions !== undefined) ? options.maxCachedSessions : 100;
-          this._sessionCache = { map: {}, list: [] };
-        }
-      }
-      function HttpsAgent(options) {
-        return Reflect.construct(HttpsAgentImpl, arguments, new.target || HttpsAgent);
-      }
-      HttpsAgent.prototype = HttpsAgentImpl.prototype;
-      Object.setPrototypeOf(HttpsAgent, HttpsAgentImpl);
-      HttpsAgentImpl.prototype.constructor = HttpsAgent;
-      HttpsAgent.prototype.getName = function getName(options = {}) {
-        const o = options || {};
-        const fmt = (v) => {
-          if (v === undefined || v === null) return '';
-          if (Array.isArray(v)) return v.map((x) => (Buffer.isBuffer(x) ? x.toString() : String(x))).join(',');
-          return Buffer.isBuffer(v) ? v.toString() : String(v);
-        };
-        let name = `${o.host || 'localhost'}:${o.port !== undefined && o.port !== null ? o.port : ''}:${o.localAddress || ''}`;
-        name += ':' + fmt(o.ca);
-        name += ':' + fmt(o.cert);
-        name += ':' + fmt(o.clientCertEngine);
-        name += ':' + fmt(o.ciphers);
-        name += ':' + fmt(o.key);
-        name += ':' + fmt(o.pfx);
-        name += ':' + (o.rejectUnauthorized !== undefined ? String(o.rejectUnauthorized) : '');
-        name += ':' + fmt(o.servername);
-        name += ':' + fmt(o.minVersion);
-        name += ':' + fmt(o.maxVersion);
-        name += ':' + fmt(o.secureProtocol);
-        name += ':' + fmt(o.crl);
-        name += ':' + (o.honorCipherOrder !== undefined ? String(o.honorCipherOrder) : '');
-        name += ':' + fmt(o.ecdhCurve);
-        name += ':' + fmt(o.dhparam);
-        name += ':' + (o.secureOptions !== undefined ? String(o.secureOptions) : '');
-        name += ':' + fmt(o.sessionIdContext);
-        name += ':' + (o.sigalgs !== undefined ? JSON.stringify(o.sigalgs) : '');
-        name += ':' + fmt(o.privateKeyIdentifier);
-        name += ':' + fmt(o.privateKeyEngine);
-        return name;
-      };
-      HttpsAgent.prototype._getSession = function _getSession(key) {
-        return this._sessionCache.map[key] || null;
-      };
-      HttpsAgent.prototype._cacheSession = function _cacheSession(key, session) {
-        if (this.maxCachedSessions === 0) return;
-        if (this._sessionCache.map[key]) {
-          this._sessionCache.map[key] = session;
-          return;
-        }
-        if (this._sessionCache.list.length >= this.maxCachedSessions) {
-          this._evictSession(this._sessionCache.list[0]);
-        }
-        this._sessionCache.list.push(key);
-        this._sessionCache.map[key] = session;
-      };
-      HttpsAgent.prototype._evictSession = function _evictSession(key) {
-        const idx = this._sessionCache.list.indexOf(key);
-        if (idx !== -1) this._sessionCache.list.splice(idx, 1);
-        delete this._sessionCache.map[key];
-      };
-      HttpsAgent.prototype.createConnection = function createConnection(...args) {
-        const { opts, cb } = normalizeTlsConnectArgs(args);
-        const merged = Object.assign({}, this.options, opts);
-        if (!merged._agentKey) merged._agentKey = this.getName(merged);
-        return connectTlsInternal(merged, cb, this);
-      };
-      const httpsGlobalAgent = new HttpsAgent({ keepAlive: true, scheduling: 'lifo', timeout: 5000 });
-      function HttpsServer(opts, listener) {
-        if (!(this instanceof HttpsServer)) return new HttpsServer(opts, listener);
-        if (typeof opts === 'function') { listener = opts; opts = {}; }
-        if (opts !== undefined && opts !== null && (typeof opts !== 'object' || Array.isArray(opts))) {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options" argument must be of type object.${tlsRecv(opts)}`, TypeError);
-        }
-        const safeOpts = opts || {};
-        const sc = safeOpts.secureContext instanceof SecureContext ? safeOpts.secureContext : createSecureContext(safeOpts);
-        const alpn = parseAlpnProtocols(safeOpts.ALPNProtocols);
-        const srv = httpBase.createServer(safeOpts, listener);
-        Object.setPrototypeOf(srv, new.target ? new.target.prototype : HttpsServer.prototype);
-        srv._isHttpsServer = true;
-        srv.secureContext = sc;
-        srv.alpnProtocols = alpn;
-        srv._sniContexts = [];
-        srv._ticketKeys = safeOpts.ticketKeys
-          ? Buffer.from(safeOpts.ticketKeys.buffer, safeOpts.ticketKeys.byteOffset, safeOpts.ticketKeys.byteLength)
-          : (typeof builtins._homeClusterTlsTicketKeysHex === 'string' && builtins._homeClusterTlsTicketKeysHex.length === 96
-            ? Buffer.from(builtins._homeClusterTlsTicketKeysHex, 'hex')
-            : (builtins.crypto && typeof builtins.crypto.randomBytes === 'function' ? builtins.crypto.randomBytes(48) : Buffer.alloc(48, 1)));
-        srv._ticketGeneration = 1;
-        const registerHttpsPort = () => {
-          const addr = typeof srv.address === 'function' ? srv.address() : null;
-          if (addr && addr.port) {
-            httpsServerRegistry.set(addr.port, {
-              secureContext: srv.secureContext,
-              alpnProtocols: srv.alpnProtocols,
-              ticketGeneration: srv._ticketGeneration,
-              server: srv,
-            });
-          }
-        };
-        srv.addContext = (servername, ctx) => TLSServer.prototype.addContext.call(srv, servername, ctx);
-        srv.setSecureContext = (nextOpts = {}) => {
-          srv.secureContext = createSecureContext(nextOpts);
-          if (nextOpts.ALPNProtocols !== undefined) srv.alpnProtocols = parseAlpnProtocols(nextOpts.ALPNProtocols);
-          registerHttpsPort();
-        };
-        srv.getTicketKeys = () => Buffer.from(srv._ticketKeys);
-        srv.setTicketKeys = (keys) => {
-          if (!ArrayBuffer.isView(keys)) {
-            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "keys" argument must be an instance of Buffer, TypedArray, or DataView.${tlsRecv(keys)}`, TypeError);
-          }
-          if (keys.byteLength !== 48) {
-            throw new TypeError('Ticket keys length must be 48 bytes');
-          }
-          srv._ticketKeys = Buffer.from(keys.buffer, keys.byteOffset, keys.byteLength);
-          srv._ticketGeneration = (srv._ticketGeneration || 1) + 1;
-          registerHttpsPort();
-        };
-        srv.on('listening', registerHttpsPort);
-        if (typeof srv.prependListener === 'function') {
-          srv.prependListener('connection', (sock) => {
-            if (sock && typeof sock === 'object') {
-              sock._isTlsWrapped = true;
-              sock.encrypted = true;
-              sock._secureEstablished = true;
-            }
-          });
-        }
-        srv.on('connection', (sock) => {
-          if (!sock || typeof sock.listeners !== 'function') return;
-          const origDataListeners = sock.listeners('data').slice();
-          if (origDataListeners.length === 0) return;
-          sock.removeAllListeners('data');
-          sock.once('data', (firstChunk) => {
-            const buf = Buffer.isBuffer(firstChunk) ? firstChunk : Buffer.from(firstChunk);
-            if (buf.length >= 9 && buf[0] === 0x16 && buf[1] === 0x03 && buf[5] === 0x01) {
-              const hsMsg = (hsType, body) => {
-                const h = Buffer.allocUnsafe(4 + body.length);
-                h[0] = hsType;
-                h[1] = (body.length >> 16) & 0xff;
-                h[2] = (body.length >> 8) & 0xff;
-                h[3] = body.length & 0xff;
-                if (body.length > 0) body.copy(h, 4);
-                return h;
-              };
-              const tlsRec = (recType, payload) => {
-                const r = Buffer.allocUnsafe(5 + payload.length);
-                r[0] = recType;
-                r[1] = 0x03;
-                r[2] = 0x03;
-                r[3] = (payload.length >> 8) & 0xff;
-                r[4] = payload.length & 0xff;
-                payload.copy(r, 5);
-                return r;
-              };
-              const srvRandom = (builtins.crypto && typeof builtins.crypto.randomBytes === 'function')
-                ? builtins.crypto.randomBytes(32)
-                : Buffer.alloc(32, 0x42);
-              const shBody = Buffer.concat([
-                Buffer.from([0x03, 0x03]),
-                srvRandom,
-                Buffer.from([0x00, 0x00, 0x9c, 0x00]),
-              ]);
-              const hsParts = [hsMsg(0x02, shBody)];
-              if (srv.secureContext && Array.isArray(srv.secureContext.cert) && srv.secureContext.cert.length > 0 && builtins.crypto && typeof builtins.crypto.X509Certificate === 'function') {
-                try {
-                  const certDer = new builtins.crypto.X509Certificate(srv.secureContext.cert[0]).raw;
-                  const cLen = certDer.length;
-                  const listLen = cLen + 3;
-                  const certBody = Buffer.allocUnsafe(6 + cLen);
-                  certBody[0] = (listLen >> 16) & 0xff;
-                  certBody[1] = (listLen >> 8) & 0xff;
-                  certBody[2] = listLen & 0xff;
-                  certBody[3] = (cLen >> 16) & 0xff;
-                  certBody[4] = (cLen >> 8) & 0xff;
-                  certBody[5] = cLen & 0xff;
-                  certDer.copy(certBody, 6);
-                  hsParts.push(hsMsg(0x0b, certBody));
-                } catch {}
-              }
-              hsParts.push(hsMsg(0x0e, Buffer.alloc(0)));
-              const recs = Buffer.concat(hsParts.map((m) => tlsRec(0x16, m)));
-              if (srv._idleSockets) srv._idleSockets.delete(sock);
-              sock.on('data', () => {});
-              sock.on('end', () => { try { sock.end(); } catch {} });
-              try { sock.write(recs); } catch {}
-              return;
-            }
-            for (let i = 0; i < origDataListeners.length; i++) {
-              sock.on('data', origDataListeners[i]);
-            }
-            for (let i = 0; i < origDataListeners.length; i++) {
-              origDataListeners[i].call(sock, firstChunk);
-            }
-          });
-        });
-        srv.on('close', () => {
-          const addr = typeof srv.address === 'function' ? srv.address() : null;
-          if (addr && addr.port) httpsServerRegistry.delete(addr.port);
-        });
-        return srv;
-      }
-      if (httpBase.Server && httpBase.Server.prototype) {
-        Object.setPrototypeOf(HttpsServer.prototype, httpBase.Server.prototype);
-        Object.setPrototypeOf(HttpsServer, httpBase.Server);
-      }
-      function normalizeHttpsReqArgs(urlOrOpts, opts, cb) {
-        let reqOpts;
-        let callback = cb;
-        if (typeof urlOrOpts === 'string' || urlOrOpts instanceof URL) {
-          let u;
-          if (typeof urlOrOpts === 'string') {
-            try {
-              u = new URL(urlOrOpts);
-            } catch {
-              throw nodeErr('ERR_INVALID_URL', 'Invalid URL', TypeError);
-            }
-            if ((u.protocol === 'http:' || u.protocol === 'https:') && !u.hostname) {
-              throw nodeErr('ERR_INVALID_URL', 'Invalid URL', TypeError);
-            }
-          } else {
-            u = urlOrOpts;
-          }
-          if (typeof opts === 'function') { callback = opts; opts = {}; }
-          let auth;
-          if (u.username || u.password) {
-            let user = u.username || '';
-            let pass = u.password || '';
-            try { user = decodeURIComponent(user); } catch {}
-            try { pass = decodeURIComponent(pass); } catch {}
-            auth = `${user}:${pass}`;
-          }
-          const extraFromUrl = urlOrOpts instanceof URL ? Object.assign({}, urlOrOpts) : {};
-          reqOpts = Object.assign(extraFromUrl, {
-            protocol: u.protocol || 'https:',
-            hostname: u.hostname,
-            port: u.port ? Number(u.port) : undefined,
-            path: (u.pathname || '/') + (u.search || ''),
-            ...(auth !== undefined ? { auth } : {}),
-          }, opts || {});
-        } else {
-          if (typeof opts === 'function') { callback = opts; }
-          reqOpts = Object.assign({}, urlOrOpts || {});
-          if (!reqOpts.protocol) reqOpts.protocol = 'https:';
-        }
-        if (reqOpts.servername === undefined && reqOpts.headers && typeof reqOpts.headers === 'object' && !Array.isArray(reqOpts.headers)) {
-          for (const hk of Object.keys(reqOpts.headers)) {
-            if (hk.toLowerCase() === 'host' && typeof reqOpts.headers[hk] === 'string' && reqOpts.headers[hk]) {
-              reqOpts.servername = reqOpts.headers[hk].replace(/:\d+$/, '');
-              break;
-            }
-          }
-        }
-        if (reqOpts.agent === undefined && !reqOpts.createConnection) {
-          reqOpts.agent = httpsMod.globalAgent;
-        } else if (reqOpts.agent === false && !reqOpts.createConnection) {
-          reqOpts.createConnection = (connOpts, connCb) => connectTlsInternal(connOpts, connCb, null);
-        }
-        reqOpts._defaultProtocol = 'https:';
-        return { reqOpts, callback };
-      }
-      function httpsRequest(urlOrOpts, opts, cb) {
-        const { reqOpts, callback } = normalizeHttpsReqArgs(urlOrOpts, opts, cb);
-        return httpBase.request(reqOpts, callback);
-      }
-      function httpsGet(urlOrOpts, opts, cb) {
-        const req = httpsRequest(urlOrOpts, opts, cb);
-        req.end();
-        return req;
-      }
-      const httpsMod = Object.assign({}, httpBase, {
-        Agent: HttpsAgent,
-        globalAgent: httpsGlobalAgent,
-        Server: HttpsServer,
-        createServer(opts, listener) {
-          return new HttpsServer(opts, listener);
-        },
-        request: httpsRequest,
-        get: httpsGet,
-      });
-      builtins.https = builtins['node:https'] = httpsMod;
-    }
+    return https;
   }
 
-  const tlsModW4 = builtins.tls || builtins['node:tls'];
-  if (tlsModW4 && typeof tlsModW4.parseCertString !== 'function') {
-    const parseCertString = function parseCertString(s) {
-      const out = Object.create(null);
-      if (typeof s !== 'string' || s.length === 0) return out;
-      const parts = s.split('\n');
-      for (let i = 0; i < parts.length; i++) {
-        const sep = parts[i].indexOf('=');
-        if (sep <= 0) continue;
-        const key = parts[i].slice(0, sep);
-        const value = parts[i].slice(sep + 1);
-        if (key in out) {
-          if (!Array.isArray(out[key])) out[key] = [out[key], value];
-          else out[key].push(value);
-        } else {
-          out[key] = value;
-        }
-      }
-      return out;
-    };
-    tlsModW4.parseCertString = parseCertString;
-    if (builtins['node:tls'] && builtins['node:tls'] !== tlsModW4) {
-      builtins['node:tls'].parseCertString = parseCertString;
-    }
-  }
-  return {
-    tls: builtins.tls,
-    'node:tls': builtins['node:tls'],
-    _tls_common: builtins._tls_common,
-    'node:_tls_common': builtins['node:_tls_common'],
-    _tls_wrap: builtins._tls_wrap,
-    'node:_tls_wrap': builtins['node:_tls_wrap'],
-    https: builtins.https,
-    'node:https': builtins['node:https'],
-  };
+  const https = builtins.http ? makeHttps(builtins.http) : undefined;
+  const common = { SecureContext, createSecureContext, translatePeerCertificate };
+  const wrap = { TLSSocket, Server, createServer, connect: connectTls };
+  return { tls, 'node:tls': tls, _tls_common: common, 'node:_tls_common': common, _tls_wrap: wrap, 'node:_tls_wrap': wrap, https, 'node:https': https };
 };
