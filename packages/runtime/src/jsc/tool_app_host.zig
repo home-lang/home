@@ -906,6 +906,7 @@ fn runFetchJob(allocator: std.mem.Allocator, slot: *FetchSlot) !void {
         .keep_alive = keep_alive,
     });
     defer req.deinit();
+    req.accept_encoding[@backingInt(std.http.ContentEncoding.zstd)] = true;
 
     if (method.requestHasBody()) {
         const payload = slot.req_body orelse &[_]u8{};
@@ -968,7 +969,7 @@ fn runFetchJob(allocator: std.mem.Allocator, slot: *FetchSlot) !void {
     const reader = if (slot.decompress) blk: {
         const decompress_buf: []u8 = switch (response.head.content_encoding) {
             .identity => &.{},
-            .zstd => try arena.alloc(u8, std.compress.zstd.default_window_len),
+            .zstd => try arena.alloc(u8, std.compress.zstd.default_window_len + std.compress.zstd.block_size_max),
             .deflate, .gzip => try arena.alloc(u8, std.compress.flate.max_window_len),
             .compress => return error.UnsupportedCompressionMethod,
         };

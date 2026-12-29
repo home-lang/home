@@ -2755,12 +2755,14 @@
                   try {
                     if (ceVal === 'br' && zlibMod && typeof zlibMod.brotliDecompressSync === 'function') {
                       finalBody = zlibMod.brotliDecompressSync(finalBody, decOpts);
+                    } else if (ceVal === 'zstd' && zlibMod && typeof zlibMod.zstdDecompressSync === 'function') {
+                      finalBody = zlibMod.zstdDecompressSync(finalBody, decOpts);
                     } else if (ceVal === 'gzip' && zlibMod && typeof zlibMod.gunzipSync === 'function') {
                       finalBody = zlibMod.gunzipSync(finalBody, decOpts);
                     } else if (ceVal === 'deflate' && zlibMod && typeof zlibMod.inflateSync === 'function') {
                       finalBody = zlibMod.inflateSync(finalBody, decOpts);
                     }
-                    if (ceVal === 'br' || ceVal === 'gzip' || ceVal === 'deflate') {
+                    if (ceVal === 'br' || ceVal === 'zstd' || ceVal === 'gzip' || ceVal === 'deflate') {
                       hdrs = hdrs.filter(([k]) => k.toLowerCase() !== 'content-encoding' && k.toLowerCase() !== 'content-length');
                     }
                   } catch (decErr) {
