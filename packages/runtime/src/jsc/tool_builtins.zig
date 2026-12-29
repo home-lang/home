@@ -31,6 +31,16 @@ fn evalLazyBuiltin(
         minified_js.tool_node_wasi
     else if (std.mem.eql(u8, name, "node_stream_iter"))
         minified_js.tool_node_stream_iter
+    else if (std.mem.eql(u8, name, "node_crypto_ext"))
+        minified_js.tool_node_crypto_ext
+    else if (std.mem.eql(u8, name, "node_vm"))
+        minified_js.tool_node_vm
+    else if (std.mem.eql(u8, name, "node_readline"))
+        minified_js.tool_node_readline
+    else if (std.mem.eql(u8, name, "node_dns"))
+        minified_js.tool_node_dns
+    else if (std.mem.eql(u8, name, "node_cluster"))
+        minified_js.tool_node_cluster
     else
         null;
     if (src) |s| {
