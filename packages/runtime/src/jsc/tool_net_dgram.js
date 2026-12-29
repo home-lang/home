@@ -153,6 +153,15 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
     }
   }
 
+  // Fills in what to wait for: bit 0 for room to write, bit 1 when nothing may be read. An entry that waits for
+  // nothing is left out, since the poll would keep reporting what nobody takes.
+  function setInterest(idx, entry) {
+    const out = entry.wantOut();
+    const into = entry.wantIn === undefined || entry.wantIn();
+    pollFds[idx] = into || out ? entry.fd : -1;
+    pollWantOut[idx] = (out ? 1 : 0) | (into ? 0 : 2);
+  }
+
   function syncHostFds(force) {
     if (typeof native.syncHostPoll !== 'function') return;
     const n = registry.size;
@@ -167,11 +176,9 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
     let idx = 0;
     let changed = hostFdsDirty || n !== lastSyncedCount;
     for (const entry of registry.values()) {
-      const fd = entry.fd;
-      const wo = entry.wantOut() ? 1 : 0;
+      const fd = pollFds[idx], wo = pollWantOut[idx];
+      setInterest(idx, entry);
       if (pollFds[idx] !== fd || pollWantOut[idx] !== wo) changed = true;
-      pollFds[idx] = fd;
-      pollWantOut[idx] = wo;
       idx++;
     }
     if (changed) {
@@ -261,8 +268,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
     let idx = 0;
     for (const entry of registry.values()) {
       pollEntries[idx] = entry;
-      pollFds[idx] = entry.fd;
-      pollWantOut[idx] = entry.wantOut() ? 1 : 0;
+      setInterest(idx, entry);
       idx++;
     }
     const revents = native.poll(pollFds, pollWantOut, 0, pollRevents, n);
@@ -369,6 +375,9 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       this._refd = true;
       this._paused = false;
       this._encoding = null;
+      this._startedReading = false;
+      this._endPending = false;
+      this._handleClosed = false;
       this._readChunks = [];
       this._readByteLen = 0;
       this._writeQueue = [];
@@ -603,7 +612,13 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         get writeQueueSize() {
           return self._writeQueueBytes || 0;
         },
-        close(cb) { self._closeNative(false); if (typeof cb === 'function') queueMicrotask(cb); },
+        close(cb) {
+          self._closeNative(false);
+          // The next write finds out.
+          self._handleClosed = true;
+          self._handle = this;
+          if (typeof cb === 'function') queueMicrotask(cb);
+        },
         ref() { self.ref(); },
         unref() { self.unref(); },
         setNoDelay(v) {
@@ -643,12 +658,46 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         fd,
         kind: 'tcp',
         get refd() {
-          return self._refd && (!self._paused || self.connecting || self._writeQueue.length > 0 || (self._wantEnd && !self._shutdownSent));
+          return self._refd && (!self._paused || self._wantsRead() || self.connecting || self._writeQueue.length > 0 || (self._wantEnd && !self._shutdownSent));
         },
         wantOut: () => self.connecting || self._writeQueue.length > 0 || (self._wantEnd && !self._shutdownSent),
+        wantIn: () => self.connecting || self._wantsRead(),
         onPoll: (mask) => self._handlePoll(mask),
       });
+      if (!this.connecting) this._startReading();
       this._resetTimeout();
+    }
+
+    /** Reading starts with the connection, unless it is paused by then. */
+    _startReading() {
+      if (!this._paused) this._startedReading = true;
+    }
+
+    /** As in Node, a pause stops what is handed out. The socket is still read, until as much waits as it may hold. */
+    _wantsRead() {
+      if (this._readableEnded || this._endPending) return false;
+      if (!this._paused) return true;
+      return this._startedReading && !this._pauseOnConnectLocked && !this._isStdioFd && !this._onread && this._readByteLen < this._readableHighWaterMark;
+    }
+
+    _finishReading() {
+      this._readableEnded = true;
+      this.emit('end');
+      if (this._writableFinished) {
+        const closeFn = () => { if (!this._destroyed) this._closeNative(false); };
+        if (typeof setImmediate === 'function') setImmediate(closeFn);
+        else queueMicrotask(closeFn);
+      }
+    }
+
+    /** The peer has ended, and what it sent before has now been taken. */
+    _endAfterReading() {
+      if (!this._endPending || this._readChunks.length > 0) return;
+      (globalThis.process?.nextTick ?? queueMicrotask)(() => {
+        if (!this._endPending || this._destroyed || this._readChunks.length > 0) return;
+        this._endPending = false;
+        this._finishReading();
+      });
     }
 
     _handlePoll(mask) {
@@ -711,6 +760,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         this._recordNetConnectPerf();
         this.emit('connect');
         this.emit('ready');
+        this._startReading();
       }
 
       // 2. Flush pending writes
@@ -719,8 +769,8 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         if (this.destroyed || this._fd < 0) return;
       }
 
-      // 3. Read incoming bytes (unless paused)
-      if ((mask & (1 | 8 | 4)) !== 0 && !this._paused && !this.readableEnded) {
+      // 3. Read incoming bytes
+      if ((mask & (1 | 8 | 4)) !== 0 && this._wantsRead()) {
         do {
           const res = native.read(this._fd, 65536);
           if (res === null) break; // EAGAIN
@@ -730,13 +780,9 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
                 this.destroy(makeSysError('ECONNRESET', 'read'));
                 break;
               }
-              this._readableEnded = true;
-              this.emit('end');
-              if (this._writableFinished) {
-                const closeFn = () => { if (!this._destroyed) this._closeNative(false); };
-                if (typeof setImmediate === 'function') setImmediate(closeFn);
-                else queueMicrotask(closeFn);
-              }
+              hostFdsDirty = true;
+              if (this._paused && this._readChunks.length > 0) this._endPending = true;
+              else this._finishReading();
               break;
             } else {
               // Negative errno
@@ -770,9 +816,13 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
                 }
               }
             } else {
-              const hasDataListener = this.listenerCount('data') > 0;
+              const hasDataListener = !this._paused && this.listenerCount('data') > 0;
               const hasReadableListener = this.listenerCount('readable') > 0;
-              if (hasDataListener) {
+              if (hasDataListener && this._readChunks.length > 0) {
+                this._readChunks.push(buf);
+                this._readByteLen += rlen;
+                this._drainReadChunksToData();
+              } else if (hasDataListener) {
                 const payload = this._encoding ? (this._decoder ? this._decoder.write(buf) : buf.toString(this._encoding)) : buf;
                 if (payload !== '') this.emit('data', payload);
               } else if (hasReadableListener) {
@@ -787,7 +837,8 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
             }
             // A short read has emptied the socket. After a full one, come back
             // for the rest once this chunk's promise jobs have run.
-            return rlen === 65536 && !this.destroyed && this._fd >= 0 && !this._paused && !this.readableEnded;
+            if (this._paused) hostFdsDirty = true;
+            return rlen === 65536 && !this.destroyed && this._fd >= 0 && this._wantsRead();
           }
         } while (false);
       }
@@ -974,6 +1025,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
             if (!this.destroyed) {
               this.emit('connect');
               this.emit('ready');
+              this._startReading();
               this._flushWrites();
             }
           });
@@ -1148,6 +1200,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
               this._recordNetConnectPerf();
               this.emit('connect');
               this.emit('ready');
+              this._startReading();
               this._flushWrites();
               scheduleBurst();
             }
@@ -1272,17 +1325,14 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
 
     _drainReadChunksToData() {
       if (this._paused || this._readChunks.length === 0) return;
-      const chunks = this._readChunks.splice(0);
-      this._readByteLen = 0;
-      for (const buf of chunks) {
-        if (this._paused) {
-          this._readChunks.unshift(buf);
-          this._readByteLen += buf.byteLength;
-          break;
-        }
+      // A listener may pause, or put something back.
+      while (!this._paused && this._readChunks.length > 0) {
+        const buf = this._readChunks.shift();
+        this._readByteLen -= buf.byteLength;
         const payload = this._decodeNetChunk(buf);
         if (payload !== '') this.emit('data', payload);
       }
+      this._endAfterReading();
     }
 
     read(size) {
@@ -1297,6 +1347,8 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       }
       this._readChunks = [];
       this._readByteLen = 0;
+      if (this._endPending) this._endAfterReading();
+      else if (this._paused && this._fd >= 0) scheduleBurst();
       return this._decodeNetChunk(combined);
     }
 
@@ -1383,10 +1435,16 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       const onEnd = () => {
         if (endOnFinish && typeof dest.end === 'function') dest.end();
       };
-      const entry = { dest, onData, onDrain, onEnd };
+      // What has finished or closed takes no more.
+      const onGone = () => this.unpipe(dest);
+      const entry = { dest, onData, onDrain, onEnd, onGone };
       this._pipes.push(entry);
       this.on('data', onData);
-      if (typeof dest.on === 'function') dest.on('drain', onDrain);
+      if (typeof dest.on === 'function') {
+        dest.on('drain', onDrain);
+        dest.on('finish', onGone);
+        dest.on('close', onGone);
+      }
       if (endOnFinish) this.once('end', onEnd);
       if (typeof dest.emit === 'function') dest.emit('pipe', this);
       this.resume();
@@ -1397,17 +1455,18 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       const detach = (entry) => {
         this.removeListener('data', entry.onData);
         this.removeListener('end', entry.onEnd);
-        if (typeof entry.dest.removeListener === 'function') entry.dest.removeListener('drain', entry.onDrain);
+        if (typeof entry.dest.removeListener === 'function') {
+          entry.dest.removeListener('drain', entry.onDrain);
+          entry.dest.removeListener('finish', entry.onGone);
+          entry.dest.removeListener('close', entry.onGone);
+        }
         if (typeof entry.dest.emit === 'function') entry.dest.emit('unpipe', this, { hasUnpiped: true });
       };
-      if (dest === undefined) {
-        for (const entry of this._pipes.splice(0)) detach(entry);
-      } else {
-        this._pipes = this._pipes.filter((entry) => {
-          if (entry.dest === dest) { detach(entry); return false; }
-          return true;
-        });
-      }
+      const gone = dest === undefined ? this._pipes : this._pipes.filter((entry) => entry.dest === dest);
+      if (dest !== undefined && gone.length === 0) return this;
+      this._pipes = this._pipes.filter((entry) => !gone.includes(entry));
+      if (this._pipes.length === 0) this.pause();
+      for (const entry of gone) detach(entry);
       return this;
     }
 
@@ -1460,10 +1519,21 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       if (typeof chunk !== 'string' && !ArrayBuffer.isView(chunk)) {
         throw makeNodeError('ERR_INVALID_ARG_TYPE', `The "chunk" argument must be of type string, Buffer, TypedArray, or DataView.${fmtNetReceived(chunk)}`, TypeError);
       }
+      if (this._handleClosed) {
+        this._handleClosed = false;
+        const err = this._handle ? makeSysError('EBADF', 'write') : makeNodeError('ERR_SOCKET_CLOSED', 'Socket is closed');
+        globalThis.process.nextTick(() => {
+          if (typeof cb === 'function') cb(err);
+          this.emit('error', err);
+        });
+        return false;
+      }
       if (this.destroyed) {
-        const err = makeNodeError('ERR_STREAM_DESTROYED', 'Cannot call write after a stream was destroyed');
-        if (typeof cb === 'function') queueMicrotask(() => cb(err));
-        else queueMicrotask(() => this.emit('error', err));
+        // Who asked hears of it. The socket has closed, and says nothing more.
+        const err = this._readableEnded && this._writableEnded
+          ? Object.assign(new Error('This socket has been ended by the other party'), { code: 'EPIPE' })
+          : makeNodeError('ERR_STREAM_DESTROYED', 'Cannot call write after a stream was destroyed');
+        if (typeof cb === 'function') (globalThis.process?.nextTick ?? queueMicrotask)(cb, err);
         return false;
       }
       if (this.writableEnded) {
@@ -1763,6 +1833,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       this._paused = true;
       if (this._handle) this._handle.reading = false;
       super.pause();
+      hostFdsDirty = true;
       syncTimerRef();
       return this;
     }
@@ -1784,6 +1855,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       if (this._inDataListenerAttach && this._pauseOnConnectLocked) return this;
       this._pauseOnConnectLocked = false;
       this._paused = false;
+      this._startedReading = true;
       if (this._handle) this._handle.reading = true;
       super.resume();
       syncTimerRef();
