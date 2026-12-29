@@ -410,7 +410,7 @@
   };
   globalThis.clearInterval = globalThis.clearTimeout;
   globalThis.setImmediate = function setImmediate(fn, ...args) {
-    return globalThis.setTimeout(fn, 0, ...args);
+    return Reflect.apply(globalThis.setTimeout, undefined, [fn, 0].concat(args));
   };
   globalThis.clearImmediate = globalThis.clearTimeout;
   if (typeof globalThis.queueMicrotask !== 'function') {
