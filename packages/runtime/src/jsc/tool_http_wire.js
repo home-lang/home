@@ -3371,9 +3371,11 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           }
         }
       }
+      // Through a proxy, HTTPS always goes into a tunnel; fetch can ask for one for HTTP as well.
+      const tunnels = isHttpsReq || opts._proxyTunnel === true;
       this._activeProxy = activeProxy;
       this._proxyRequestTarget = null;
-      if (activeProxy && !isHttpsReq) {
+      if (activeProxy && !tunnels) {
         const hdrHost = bareHost.includes(':') ? `[${bareHost}]` : bareHost;
         const authority = (this._port && this._port !== 80) ? `${hdrHost}:${this._port}` : hdrHost;
         this._proxyRequestTarget = `http://${authority}${this._path}`;
@@ -3391,7 +3393,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       const connOpts = Object.create(null);
       if (this._socketPath) {
         connOpts.path = this._socketPath;
-      } else if (activeProxy && !isHttpsReq) {
+      } else if (activeProxy && !tunnels) {
         connOpts.host = activeProxy.hostname;
         connOpts.port = activeProxy.port;
         connOpts.noDelay = opts.noDelay !== undefined ? Boolean(opts.noDelay) : true;
@@ -3425,7 +3427,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       this.strictContentLength = Boolean(opts.strictContentLength);
       this._bytesWritten = 0;
       this._connOpts = connOpts;
-      const agentNameOpts = (activeProxy && !isHttpsReq)
+      const agentNameOpts = (activeProxy && !tunnels)
         ? Object.assign({}, connOpts, { host: this.host, port: this._port })
         : connOpts;
       this._agentKey = this._agent ? this._agent.getName(agentNameOpts) : null;
@@ -3570,7 +3572,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       this._attachQueuedSocket = attachSocket;
       this._openNewSocket = () => {
         if (this.destroyed || this.socket) return;
-        if (this._activeProxy && isHttpsReq) {
+        if (this._activeProxy && tunnels) {
           const px = this._activeProxy;
           const hdrHost = bareHost.includes(':') ? `[${bareHost}]` : bareHost;
           const targetAuthority = `${hdrHost}:${this._port}`;
@@ -3664,29 +3666,26 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
               this.destroy();
               return;
             }
-            const rejectUnauth = connOpts.rejectUnauthorized !== undefined
-              ? Boolean(connOpts.rejectUnauthorized)
-              : !(globalThis.process && globalThis.process.env && globalThis.process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0');
-            const hasExtraCa = Boolean(connOpts.ca || (globalThis.process && globalThis.process.env && globalThis.process.env.NODE_EXTRA_CA_CERTS));
-            const targetHostLower = String(this.host || '').toLowerCase();
-            const isLoopbackTarget = targetHostLower === 'localhost' || targetHostLower === '127.0.0.1' || targetHostLower === '::1' || targetHostLower === '[::1]';
-            if (rejectUnauth && !hasExtraCa && isLoopbackTarget) {
-              const certErr = new Error('unable to verify the first certificate');
-              certErr.code = 'UNABLE_TO_VERIFY_LEAF_SIGNATURE';
-              try { pxSock.destroy(); } catch {}
-              if (!this._errorEmitted && !this.destroyed) {
-                this._errorEmitted = true;
-                this.emit('error', certErr);
-              }
-              this.destroy();
-              return;
+            const rest = pxBuf.subarray(endIdx + CRLF2_BUF.length);
+            if (rest.length > 0) pxSock.unshift(rest);
+            if (!isHttpsReq) return attachSocket(pxSock);
+            // The proxy sees only what TLS makes of the request.
+            const inner = { ...connOpts, socket: pxSock };
+            let secured;
+            try {
+              secured = typeof this._agent?._cacheSession === 'function' ? this._agent.createConnection(inner) : tlsMod.connect(inner);
+            } catch (error) {
+              pxSock.destroy();
+              return this.destroy(error);
             }
-            attachSocket(pxSock);
+            // Nobody is left to take leave of, once the proxy hangs up on a connection that waits for its next request.
+            pxSock.once('end', () => { if (!secured._httpMessage && !secured.destroyed) secured.destroy(); });
+            attachSocket(secured);
           };
           pxSock.on('data', onPxData);
           return;
         }
-        if (this._activeProxy && !isHttpsReq && this._activeProxy.protocol === 'https:' && builtins.tls && typeof builtins.tls.connect === 'function') {
+        if (this._activeProxy && this._activeProxy.protocol === 'https:' && builtins.tls && typeof builtins.tls.connect === 'function') {
           const pxSock = builtins.tls.connect(connOpts);
           if (pxSock && typeof pxSock.on === 'function') attachSocket(pxSock);
           return;
