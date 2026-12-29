@@ -170,6 +170,35 @@ fn envNative(
     return @ptrCast(object);
 }
 
+/// The zone Date and Intl use from now on. An empty name returns to the one the
+/// process started in; one that is not a time zone changes nothing.
+fn setTimeZoneNative(
+    ctx: ?*JSContextRef,
+    function: ?*JSObject,
+    this_object: ?*JSObject,
+    argument_count: usize,
+    arguments: [*c]const ?*JSValue,
+    exception: extern_fns.ExceptionRef,
+) callconv(.c) ?*JSValue {
+    _ = function;
+    _ = this_object;
+    _ = exception;
+    const c = ctx orelse return null;
+    const result = extern_fns.JSValueMakeUndefined(c);
+    if (argument_count == 0) return result;
+    const string = extern_fns.JSValueToStringCopy(c, arguments[0] orelse return result, null) orelse return result;
+    defer extern_fns.JSStringRelease(string);
+    var buf: [128]u8 = undefined;
+    if (extern_fns.JSStringGetLength(string) * 4 >= buf.len) return result;
+    const written = extern_fns.JSStringGetUTF8CString(string, &buf, buf.len);
+    const name: ZigString = .{ .ptr = &buf, .len = written -| 1 };
+    if (comptime @hasDecl(build_options, "use_zig_js") and build_options.use_zig_js) _ = JSGlobalObject__setTimeZone(c, &name);
+    return result;
+}
+
+const ZigString = extern struct { ptr: [*]const u8, len: usize };
+extern fn JSGlobalObject__setTimeZone(global: *JSContextRef, time_zone: *const ZigString) callconv(.c) bool;
+
 fn staticInfoNative(
     ctx: ?*JSContextRef,
     function: ?*JSObject,
@@ -417,6 +446,7 @@ const install_glue =
     \\  var cpuFn = globalThis.__home_process_cpu_usage;
     \\  var killFn = globalThis.__home_process_kill;
     \\  var umaskFn = globalThis.__home_process_umask;
+    \\  var setTimeZone = globalThis.__home_process_set_time_zone;
     \\  // Signals whose numbers are identical across Linux and macOS/BSD.
     \\  var SIGNALS = { SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGILL: 4, SIGTRAP: 5, SIGABRT: 6, SIGFPE: 8, SIGKILL: 9, SIGSEGV: 11, SIGPIPE: 13, SIGALRM: 14, SIGTERM: 15 };
     \\  var info = infoFn();
@@ -547,9 +577,36 @@ const install_glue =
     \\      }
     \\    } finally { exitFn(code); }
     \\  }
+    \\  // Variables are text, whatever is assigned, and TZ moves Date and Intl.
+    \\  function environment(values) {
+    \\    function store(target, key, value) {
+    \\      if (typeof key === "symbol") throw new TypeError("Cannot convert a symbol to a string");
+    \\      value = `${value}`;
+    \\      target[key] = value;
+    \\      if (key === "TZ") setTimeZone(value);
+    \\    }
+    \\    return new Proxy(values, {
+    \\      set: function(target, key, value, receiver) {
+    \\        if (receiver !== env) return Reflect.set(target, key, value, receiver);
+    \\        store(target, key, value);
+    \\        return true;
+    \\      },
+    \\      defineProperty: function(target, key, descriptor) {
+    \\        if (!("value" in descriptor)) return Reflect.defineProperty(target, key, descriptor);
+    \\        store(target, key, descriptor.value);
+    \\        return true;
+    \\      },
+    \\      deleteProperty: function(target, key) {
+    \\        delete target[key];
+    \\        if (key === "TZ") setTimeZone("");
+    \\        return true;
+    \\      },
+    \\    });
+    \\  }
+    \\  var env = environment(envFn());
     \\  globalThis.process = {
     \\    argv: argvFn(),
-    \\    env: envFn(),
+    \\    env: env,
     \\    platform: info.platform,
     \\    arch: info.arch,
     \\    version: info.version,
@@ -653,6 +710,7 @@ const install_glue =
     \\  delete globalThis.__home_process_cpu_usage;
     \\  delete globalThis.__home_process_kill;
     \\  delete globalThis.__home_process_umask;
+    \\  delete globalThis.__home_process_set_time_zone;
     \\  return uncaughtTick;
     \\})();
 ;
@@ -692,6 +750,7 @@ pub fn installWithUncaughtHandler(allocator: std.mem.Allocator, ctx: *JSContextR
     callback.registerCallback(ctx, global, "__home_process_cpu_usage", cpuUsageNative);
     callback.registerCallback(ctx, global, "__home_process_kill", killNative);
     callback.registerCallback(ctx, global, "__home_process_umask", umaskNative);
+    callback.registerCallback(ctx, global, "__home_process_set_time_zone", setTimeZoneNative);
 
     const result = evaluate.evaluateUtf8Detailed(allocator, ctx, install_glue, "home:process-install", 1) catch return null;
     defer result.deinit(allocator);

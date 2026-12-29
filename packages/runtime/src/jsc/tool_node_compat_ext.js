@@ -3613,6 +3613,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (value && typeof value === 'object' && typeof value.__homeFilePath === 'string' && globalThis.Bun && typeof globalThis.Bun.file === 'function') {
           return globalThis.Bun.file(value.__homeFilePath);
         }
+        // The environment turns what is assigned to it into text, so it is a proxy.
+        if (value !== undefined && value === globalThis.process?.env) value = { ...value };
         const transfer = options && typeof options === 'object' ? options.transfer : undefined;
         if (transfer !== undefined || isBrandedFh(value)) {
           return transferClone(value, transfer).cloned;
