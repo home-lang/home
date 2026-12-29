@@ -104622,7 +104622,13 @@ pub const Checker = struct {
             const flow_t = contextual_array_flow_t orelse try self.flowTypeForAssignmentValue(v.init, init_type);
             const mutable_unannotated_decl = v.type_annotation == hir_mod.none_node_id and
                 self.hir.kindOf(node) != .const_decl;
-            const record_t = if (straight_line_decl)
+            // An annotated `const` reads as its declared type too: with
+            // `const mode: string = "dev"`, `mode === "prod"` can be true.
+            const annotated_const_decl = declared_type != types.Primitive.none and
+                contextual_array_flow_t == null and
+                self.hir.kindOf(node) == .const_decl and
+                v.type_annotation != hir_mod.none_node_id;
+            const record_t = if (straight_line_decl or annotated_const_decl)
                 try self.reduceAssignedFlow(v.name, final_type, flow_t)
             else if (mutable_unannotated_decl)
                 final_type
@@ -331781,6 +331787,19 @@ test "checker: a callback before its argument hides an outer constant" {
     const b = try newBoundSetup(
         \\function r<T, U>(f: (m: T) => U, m: T): U { return f(m); } const m = "outer"; const n: number = r(m => m.b, { b: 1 });
         \\const q: string = r(m => m.b, { b: 1 });
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: an annotated constant compares by its declared type" {
+    const b = try newBoundSetup(
+        \\const s: string = "a"; if (s === "b") s.length; switch (s) { case "c": break; } const t: number = 1; if (t === 2) t.toFixed(); const o = { a: s }; const p: { a: string } = o; p.a = "b";
+        \\const z: "b" = s;
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
