@@ -213,6 +213,7 @@ describe('hermetic Linux JS/TS runtime release artifacts (#791)', () => {
     expect(workflow).not.toContain('ship-js-runtime')
     expect(workflow.match(/zig-js-target: \S+-\S+/g)).toHaveLength(6)
     expect(workflow).toContain('-Dtool-js-engine=zig-js')
+    expect(workflow).toContain('repository: zig-utils/zig-tls')
     expect(workflow).toContain('target: aarch64-macos.13.0')
     expect(workflow).toContain('build-home-aot-rt-archives')
     expect(workflow).toContain('libhome-aot-rt-linux-x64.tar.gz')
