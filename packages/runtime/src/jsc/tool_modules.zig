@@ -303,6 +303,16 @@ fn resolvePackage(allocator: std.mem.Allocator, specifier: []const u8, parent_di
     defer allocator.free(subpath);
     var search_dir = try std.fs.path.resolve(allocator, &.{parent_dir});
     defer allocator.free(search_dir);
+    // Bun allows resolving `<pkg>/package.json` even when `exports` omits it;
+    // keep strict Node mode (no "bun" condition) and other unexported subpaths unchanged.
+    var is_bun_compat = false;
+    for (conditions) |cond| {
+        if (std.mem.eql(u8, cond, "bun")) {
+            is_bun_compat = true;
+            break;
+        }
+    }
+    const allow_unexported_pkg_json = is_bun_compat and std.mem.eql(u8, subpath, "./package.json");
     // PACKAGE_SELF_RESOLVE uses only the nearest package scope and only when
     // its name matches and exports exists. It cannot inherit a parent's name.
     var scope = try allocator.dupe(u8, search_dir);
@@ -311,7 +321,13 @@ fn resolvePackage(allocator: std.mem.Allocator, specifier: []const u8, parent_di
         const manifest = try std.fs.path.join(allocator, &.{ scope, "package.json" });
         defer allocator.free(manifest);
         if (isFile(manifest)) {
-            switch (try packageExport(allocator, scope, subpath, mode, conditions, name)) {
+            const self_export = packageExport(allocator, scope, subpath, mode, conditions, name) catch |err| {
+                if (allow_unexported_pkg_json and err == error.PackagePathNotExported) {
+                    if (resolvedFile(allocator, manifest)) |path| return path;
+                }
+                return err;
+            };
+            switch (self_export) {
                 .path => |path| return path,
                 .absent => break,
             }
@@ -326,7 +342,15 @@ fn resolvePackage(allocator: std.mem.Allocator, specifier: []const u8, parent_di
         const directory = try std.fs.path.join(allocator, &.{ search_dir, "node_modules", name });
         defer allocator.free(directory);
         if (isDirectory(directory)) {
-            switch (try packageExport(allocator, directory, subpath, mode, conditions, null)) {
+            const dep_export = packageExport(allocator, directory, subpath, mode, conditions, null) catch |err| {
+                if (allow_unexported_pkg_json and err == error.PackagePathNotExported) {
+                    const manifest = try std.fs.path.join(allocator, &.{ directory, "package.json" });
+                    defer allocator.free(manifest);
+                    if (resolvedFile(allocator, manifest)) |path| return path;
+                }
+                return err;
+            };
+            switch (dep_export) {
                 .path => |path| return path,
                 .absent => {
                     const candidate = try std.fs.path.join(allocator, &.{ search_dir, "node_modules", specifier });
