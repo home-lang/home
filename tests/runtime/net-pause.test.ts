@@ -77,6 +77,21 @@ describe('a paused socket', () => {
     expect(ended).toBe(true)
   }))
 
+  test('drops what waits and ends when it goes on with nobody listening', () => pair(async (here, there) => {
+    let ended = false
+    const ignore = () => {}
+    here.on('data', ignore).on('end', () => ended = true)
+    await sleep(10)
+    here.pause()
+    there.end('nobody wants this')
+    await sleep(30)
+    here.removeListener('data', ignore)
+    expect(ended).toBe(false)
+    here.resume()
+    await sleep(20)
+    expect(ended).toBe(true)
+  }))
+
   test('holds back a peer that sends more than fits, at no cost', () => pair(async (here, there) => {
     here.on('data', () => {})
     await sleep(10)

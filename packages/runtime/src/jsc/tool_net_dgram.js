@@ -1859,8 +1859,12 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       if (this._handle) this._handle.reading = true;
       super.resume();
       syncTimerRef();
-      if (this._readChunks.length > 0 && this.listenerCount('data') > 0) {
-        queueMicrotask(() => this._drainReadChunksToData());
+      if (this._readChunks.length > 0) {
+        if (this.listenerCount('data') > 0) queueMicrotask(() => this._drainReadChunksToData());
+        // With nobody to take it, what waits is dropped, so that the end behind it gets through.
+        else (globalThis.process?.nextTick ?? queueMicrotask)(() => {
+          if (this.listenerCount('readable') === 0) this._drainReadChunksToData();
+        });
       }
       scheduleBurst();
       return this;
