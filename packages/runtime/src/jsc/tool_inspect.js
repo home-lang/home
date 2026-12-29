@@ -980,13 +980,27 @@ globalThis.__home_tool_inspect_factory = function(deps) {
     }
 
     if (isURLSearchParamsValue(val)) {
-      const pairs = [];
+      const grouped = new Map();
       try {
         for (const [k, v] of val.entries()) {
-          pairs.push(`${nextIndent}${bunStylize(formatBunString(k, maxStringLength), 'string', colors)}: ${bunStylize(formatBunString(v, maxStringLength), 'string', colors)},`);
+          if (grouped.has(k)) {
+            const prev = grouped.get(k);
+            if (Array.isArray(prev)) prev.push(v);
+            else grouped.set(k, [prev, v]);
+          } else {
+            grouped.set(k, v);
+          }
         }
       } catch {}
-      if (pairs.length === 0) return 'URLSearchParams {}';
+      if (grouped.size === 0) return 'URLSearchParams {}';
+      const pairs = [];
+      for (const [k, v] of grouped.entries()) {
+        const keyStr = bunStylize(formatBunString(k, maxStringLength), 'string', colors);
+        const valStr = Array.isArray(v)
+          ? `[ ${v.map(item => bunStylize(formatBunString(item, maxStringLength), 'string', colors)).join(', ')} ]`
+          : bunStylize(formatBunString(v, maxStringLength), 'string', colors);
+        pairs.push(`${nextIndent}${keyStr}: ${valStr},`);
+      }
       return `URLSearchParams {\n${pairs.join('\n')}\n${indentStr}}`;
     }
 

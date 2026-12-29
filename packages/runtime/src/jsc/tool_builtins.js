@@ -2316,12 +2316,15 @@
     globalThis.File = File;
   }
   function serializeSimpleFormDataSync(fd) {
-    const boundary = '----HomeFormBoundary' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+    let hex = '';
+    for (let i = 0; i < 32; i++) hex += ((Math.random() * 16) | 0).toString(16);
+    const boundary = '----WebKitFormBoundary' + hex;
+    const escParam = (s) => String(s).replace(/\r/g, '%0D').replace(/\n/g, '%0A').replace(/"/g, '%22');
     const chunks = [];
     for (const [key, val] of fd.entries()) {
-      const escName = String(key).replace(/["\r\n]/g, '_');
+      const escName = escParam(key);
       if (val && typeof val === 'object' && typeof val.name === 'string') {
-        const escFile = String(val.name).replace(/["\r\n]/g, '_');
+        const escFile = escParam(val.name);
         const ct = val.type || 'application/octet-stream';
         chunks.push(`--${boundary}\r\nContent-Disposition: form-data; name="${escName}"; filename="${escFile}"\r\nContent-Type: ${ct}\r\n\r\n\r\n`);
       } else {

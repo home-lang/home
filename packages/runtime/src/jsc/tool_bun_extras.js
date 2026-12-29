@@ -1921,9 +1921,17 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
           if (gt === -1 && !final) return;
           const raw = gt === -1 ? html.slice(pos) : html.slice(pos, gt + 1);
           pos = gt === -1 ? len : gt + 1;
-          const dt = { name: 'html', publicId: null, systemId: null };
+          const nameMatch = /^<!doctype\s+([^\s>]+)/i.exec(raw);
+          let dtRemoved = false;
+          const dt = {
+            name: nameMatch ? nameMatch[1].toLowerCase() : 'html',
+            publicId: null,
+            systemId: null,
+            get removed() { return dtRemoved; },
+            remove() { dtRemoved = true; return this; },
+          };
           for (const dh of docHandlers) if (typeof dh.doctype === 'function') dh.doctype(dt);
-          out += raw;
+          if (!dtRemoved) out += raw;
           continue;
         }
 

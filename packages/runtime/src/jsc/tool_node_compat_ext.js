@@ -1225,8 +1225,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             try {
               out = entry[1]()(Buffer.concat(chunks));
             } catch (err) {
+              if (key === 'brotli' && err && typeof err === 'object' && (!err.code || String(err.code).startsWith('ERR_BROTLI_'))) {
+                err.code = 'ERR__ERROR_FORMAT_PADDING_2';
+              }
               const te = new TypeError(err && err.message ? err.message : 'Decompression failed');
               if (err && err.code) te.code = err.code;
+              if (err !== undefined) te.cause = err;
               throw te;
             }
             controller.enqueue(new Uint8Array(out.buffer, out.byteOffset, out.byteLength));
@@ -4843,15 +4847,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     // with an ASCII-letter-leading final label so IPv4/numeric/punycode hosts still
     // go through the full WHATWG parser, valid u16 port, safe ASCII path/query/hash).
     const fastHttpUrlRe = /^https?:\/\/(?:[A-Za-z0-9]+\.)+[A-Za-z][A-Za-z0-9]*(?::(?:[0-9]{1,4}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?:\/[A-Za-z0-9._~!$&'()*+,;=:@\/-]*)?(?:\?[A-Za-z0-9._~!$&'()*+,;=:@\/?-]*)?(?:#[A-Za-z0-9._~!$&'()*+,;=:@\/?-]*)?$/;
-    globalThis.URL.canParse = function canParse(input, base) {
+    globalThis.URL.canParse = function canParse(input, base = undefined) {
       if (arguments.length < 1) {
         throw nodeErr('ERR_MISSING_ARGS', 'The "input" argument must be specified', TypeError);
       }
       if (base === undefined && typeof input === 'string' && fastHttpUrlRe.test(input)) {
         return true;
       }
-      if (origCanParse) {
-        return arguments.length >= 2 ? origCanParse(input, base) : origCanParse(input);
+      if (origCanParse && (base === undefined || (input !== undefined && /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(String(base))))) {
+        return arguments.length >= 2 && base !== undefined ? origCanParse(input, base) : origCanParse(input);
       }
       try {
         // eslint-disable-next-line no-new
@@ -10172,6 +10176,38 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       validIterators.add(wrapped);
       return wrapped;
     };
+
+    if (!Object.getOwnPropertyDescriptor(uspProto, 'length')) {
+      Object.defineProperty(uspProto, 'length', {
+        get() {
+          checkUspThis(this, 'length');
+          return this.size;
+        },
+        enumerable: false,
+        configurable: true,
+      });
+    }
+    if (typeof uspProto.toJSON !== 'function') {
+      Object.defineProperty(uspProto, 'toJSON', {
+        value: function toJSON() {
+          checkUspThis(this, 'toJSON');
+          const out = {};
+          for (const [k, v] of this.entries()) {
+            if (Object.prototype.hasOwnProperty.call(out, k)) {
+              const prev = out[k];
+              if (Array.isArray(prev)) prev.push(v);
+              else out[k] = [prev, v];
+            } else {
+              out[k] = v;
+            }
+          }
+          return out;
+        },
+        writable: true,
+        enumerable: false,
+        configurable: true,
+      });
+    }
 
     const origAppend = uspProto.append;
     if (typeof origAppend === 'function') {

@@ -989,7 +989,13 @@
   }
 
   function makeFormDataBoundary() {
-    return '----HomeFormBoundary' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+    let hex = '';
+    for (let i = 0; i < 32; i++) hex += ((Math.random() * 16) | 0).toString(16);
+    return '----WebKitFormBoundary' + hex;
+  }
+
+  function escapeMultipartParam(s) {
+    return String(s).replace(/\r/g, '%0D').replace(/\n/g, '%0A').replace(/"/g, '%22');
   }
 
   function snapshotFormDataEntries(fd) {
@@ -1003,9 +1009,9 @@
     const chunks = [];
     for (let i = 0; i < entries.length; i++) {
       const [k, v] = entries[i];
-      const safeName = String(k).replace(/"/g, '%22');
+      const safeName = escapeMultipartParam(k);
       if (v && typeof v === 'object' && (v._bytes instanceof Uint8Array || typeof v.arrayBuffer === 'function')) {
-        const fname = String(v.name || 'blob').replace(/"/g, '%22');
+        const fname = escapeMultipartParam(v.name || 'blob');
         const ctype = v.type || 'application/octet-stream';
         const data = v._bytes instanceof Uint8Array ? v._bytes : new Uint8Array(await v.arrayBuffer());
         chunks.push(encodeUtf8(`--${b}\r\nContent-Disposition: form-data; name="${safeName}"; filename="${fname}"\r\nContent-Type: ${ctype}\r\n\r\n`));
