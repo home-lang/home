@@ -811,7 +811,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof content !== 'string') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "content" argument must be of type string.', TypeError);
         }
-        const out = {};
+        const out = Object.create(null);
         const text = content.replace(/\r\n?/g, '\n');
         let i = 0;
         const len = text.length;

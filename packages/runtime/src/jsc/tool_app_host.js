@@ -5860,18 +5860,332 @@
         return { _id: id, [Symbol.toPrimitive]() { return id; }, unref() { return this; }, ref() { return this; } };
       };
     }
+    // RESP2/RESP3 TCP/TLS RedisClient implementation for Bun.RedisClient and `bun` module.
+    const makeRedisClientClass = () => {
+      const RESP_ERR_TAG = Symbol('home.redisRespError');
+      const encodeArg = (arg) => {
+        if (BufferCtor && BufferCtor.isBuffer(arg)) return arg;
+        if (ArrayBuffer.isView(arg)) return BufferCtor.from(arg.buffer, arg.byteOffset, arg.byteLength);
+        if (arg instanceof ArrayBuffer) return BufferCtor.from(arg);
+        return BufferCtor.from(String(arg), 'utf8');
+      };
+      const encodeCommand = (parts) => {
+        const chunks = [BufferCtor.from(`*${parts.length}\r\n`, 'utf8')];
+        for (let i = 0; i < parts.length; i++) {
+          const b = encodeArg(parts[i]);
+          chunks.push(BufferCtor.from(`$${b.length}\r\n`, 'utf8'), b, BufferCtor.from('\r\n', 'utf8'));
+        }
+        return BufferCtor.concat(chunks);
+      };
+      const findCrlf = (buf, start) => {
+        for (let i = start; i + 1 < buf.length; i++) {
+          if (buf[i] === 13 && buf[i + 1] === 10) return i;
+        }
+        return -1;
+      };
+      const makeRespError = (msg) => {
+        const err = new Error(msg);
+        err.name = 'RedisError';
+        err.code = 'ERR_REDIS_ERROR';
+        return { [RESP_ERR_TAG]: err };
+      };
+      const parseRespFrame = (buf, offset) => {
+        if (offset >= buf.length) return null;
+        const prefix = buf[offset];
+        const lineEnd = findCrlf(buf, offset + 1);
+        if (lineEnd === -1) return null;
+        const line = buf.subarray(offset + 1, lineEnd).toString('utf8');
+        const next = lineEnd + 2;
+        if (prefix === 43) return { value: line, nextOffset: next }; // '+'
+        if (prefix === 45) return { value: makeRespError(line), nextOffset: next }; // '-'
+        if (prefix === 58) { // ':'
+          const n = Number(line);
+          return { value: Number.isSafeInteger(n) ? n : BigInt(line), nextOffset: next };
+        }
+        if (prefix === 95) return { value: null, nextOffset: next }; // '_'
+        if (prefix === 35) return { value: line === 't', nextOffset: next }; // '#'
+        if (prefix === 44) { // ','
+          const v = line === 'inf' ? Infinity : (line === '-inf' ? -Infinity : (line === 'nan' ? NaN : Number(line)));
+          return { value: v, nextOffset: next };
+        }
+        if (prefix === 40) return { value: BigInt(line), nextOffset: next }; // '('
+        if (prefix === 36 || prefix === 33 || prefix === 61) { // '$', '!', '='
+          const len = parseInt(line, 10);
+          if (len < 0) return { value: null, nextOffset: next };
+          if (next + len + 2 > buf.length) return null;
+          const body = buf.subarray(next, next + len).toString('utf8');
+          const after = next + len + 2;
+          if (prefix === 33) return { value: makeRespError(body), nextOffset: after };
+          if (prefix === 61) return { value: body.length >= 4 && body[3] === ':' ? body.slice(4) : body, nextOffset: after };
+          return { value: body, nextOffset: after };
+        }
+        if (prefix === 42 || prefix === 126 || prefix === 62) { // '*', '~', '>'
+          const count = parseInt(line, 10);
+          if (count < 0) return { value: null, nextOffset: next };
+          const arr = new Array(count);
+          let cur = next;
+          for (let i = 0; i < count; i++) {
+            const elem = parseRespFrame(buf, cur);
+            if (!elem) return null;
+            arr[i] = elem.value && typeof elem.value === 'object' && elem.value[RESP_ERR_TAG]
+              ? elem.value[RESP_ERR_TAG]
+              : elem.value;
+            cur = elem.nextOffset;
+          }
+          return { value: arr, nextOffset: cur, isPush: prefix === 62 };
+        }
+        if (prefix === 37) { // '%'
+          const count = parseInt(line, 10);
+          if (count < 0) return { value: null, nextOffset: next };
+          const mapObj = {};
+          let cur = next;
+          for (let i = 0; i < count; i++) {
+            const kFrame = parseRespFrame(buf, cur);
+            if (!kFrame) return null;
+            const vFrame = parseRespFrame(buf, kFrame.nextOffset);
+            if (!vFrame) return null;
+            const k = kFrame.value === null ? 'null' : String(kFrame.value);
+            mapObj[k] = vFrame.value && typeof vFrame.value === 'object' && vFrame.value[RESP_ERR_TAG]
+              ? vFrame.value[RESP_ERR_TAG]
+              : vFrame.value;
+            cur = vFrame.nextOffset;
+          }
+          return { value: mapObj, nextOffset: cur };
+        }
+        return { value: makeRespError(`Invalid RESP prefix byte: ${prefix}`), nextOffset: next };
+      };
+      const parseRedisUrl = (rawUrl, options) => {
+        const opts = options && typeof options === 'object' ? options : {};
+        const fallback = (globalThis.process && globalThis.process.env && (globalThis.process.env.VALKEY_URL || globalThis.process.env.REDIS_URL)) || 'redis://localhost:6379';
+        const urlStr = rawUrl === undefined || rawUrl === null || rawUrl === '' ? fallback : String(rawUrl);
+        let parsed;
+        try { parsed = new globalThis.URL(urlStr); } catch {
+          throw new TypeError(`Invalid Redis URL: ${urlStr}`);
+        }
+        const proto = parsed.protocol.toLowerCase();
+        const isUnix = proto === 'redis+unix:' || proto === 'valkey+unix:';
+        const useTls = proto === 'rediss:' || proto === 'valkeys:' || proto === 'redis+tls:' || proto === 'valkey+tls:' || Boolean(opts.tls);
+        const host = parsed.hostname || '127.0.0.1';
+        const port = parsed.port ? Number(parsed.port) : 6379;
+        const username = parsed.username ? decodeURIComponent(parsed.username) : '';
+        const password = parsed.password ? decodeURIComponent(parsed.password) : '';
+        const dbMatch = !isUnix && parsed.pathname ? /^\/(\d+)$/.exec(parsed.pathname) : null;
+        const db = dbMatch ? parseInt(dbMatch[1], 10) : 0;
+        const socketPath = isUnix ? decodeURIComponent(parsed.pathname) : null;
+        return { host, port, username, password, db, useTls, socketPath, opts };
+      };
+      return class RedisClient {
+        constructor(url, options) {
+          this._cfg = parseRedisUrl(url, options);
+          this._socket = null;
+          this._connected = false;
+          this._closed = false;
+          this._connectPromise = null;
+          this._recvBuf = BufferCtor.alloc(0);
+          this._inFlight = [];
+          this._offlineQueue = [];
+          this.onconnect = null;
+          this.onclose = null;
+        }
+        get connected() { return this._connected; }
+        get bufferedAmount() { return this._socket && typeof this._socket.writableLength === 'number' ? this._socket.writableLength : 0; }
+        connect() {
+          if (this._connected && this._socket && !this._socket.destroyed) return Promise.resolve();
+          if (this._connectPromise) return this._connectPromise;
+          this._closed = false;
+          this._connectPromise = new Promise((resolve, reject) => {
+            const netMod = builtins.net || builtins['node:net'];
+            const tlsMod = builtins.tls || builtins['node:tls'];
+            const cfg = this._cfg;
+            let sock;
+            const onConn = () => {
+              this._connected = true;
+              const helloArgs = ['HELLO', '3'];
+              if (cfg.password) {
+                helloArgs.push('AUTH', cfg.username || 'default', cfg.password);
+              }
+              const handshake = this._sendRaw(helloArgs, true).catch(() => {
+                if (cfg.password) {
+                  const authArgs = cfg.username ? ['AUTH', cfg.username, cfg.password] : ['AUTH', cfg.password];
+                  return this._sendRaw(authArgs, true);
+                }
+                return null;
+              }).then(() => {
+                if (cfg.db > 0) return this._sendRaw(['SELECT', String(cfg.db)], true);
+                return null;
+              });
+              handshake.then(() => {
+                this._connectPromise = null;
+                this._flushOfflineQueue();
+                if (typeof this.onconnect === 'function') {
+                  try { this.onconnect(); } catch {}
+                }
+                resolve();
+              }, (err) => {
+                this._connectPromise = null;
+                this._failAll(err);
+                reject(err);
+              });
+            };
+            try {
+              if (cfg.useTls && tlsMod && typeof tlsMod.connect === 'function') {
+                const tlsOpts = typeof cfg.opts.tls === 'object' && cfg.opts.tls !== null ? Object.assign({}, cfg.opts.tls) : {};
+                tlsOpts.host = cfg.host;
+                tlsOpts.port = cfg.port;
+                sock = tlsMod.connect(tlsOpts, onConn);
+              } else if (cfg.socketPath) {
+                sock = netMod.createConnection({ path: cfg.socketPath }, onConn);
+              } else {
+                sock = netMod.createConnection({ host: cfg.host, port: cfg.port }, onConn);
+              }
+            } catch (err) {
+              this._connectPromise = null;
+              reject(err);
+              return;
+            }
+            this._socket = sock;
+            sock.on('data', (chunk) => this._onData(chunk));
+            sock.on('error', (err) => {
+              if (this._connectPromise) {
+                this._connectPromise = null;
+                reject(err);
+              }
+              this._failAll(err);
+            });
+            sock.on('close', () => {
+              const wasConnected = this._connected;
+              this._connected = false;
+              this._socket = null;
+              const closeErr = new Error('Connection closed');
+              closeErr.code = 'ERR_REDIS_CONNECTION_CLOSED';
+              if (this._connectPromise) {
+                this._connectPromise = null;
+                reject(closeErr);
+              }
+              this._failAll(closeErr);
+              if (wasConnected && typeof this.onclose === 'function') {
+                try { this.onclose(closeErr); } catch {}
+              }
+            });
+          });
+          return this._connectPromise;
+        }
+        _onData(chunk) {
+          const buf = BufferCtor.isBuffer(chunk) ? chunk : BufferCtor.from(chunk);
+          this._recvBuf = this._recvBuf.length > 0 ? BufferCtor.concat([this._recvBuf, buf]) : buf;
+          let offset = 0;
+          while (offset < this._recvBuf.length) {
+            const parsed = parseRespFrame(this._recvBuf, offset);
+            if (!parsed) break;
+            offset = parsed.nextOffset;
+            if (parsed.isPush) continue;
+            const pending = this._inFlight.shift();
+            if (!pending) continue;
+            if (parsed.value && typeof parsed.value === 'object' && parsed.value[RESP_ERR_TAG]) {
+              pending.reject(parsed.value[RESP_ERR_TAG]);
+            } else {
+              pending.resolve(parsed.value);
+            }
+          }
+          if (offset > 0) {
+            this._recvBuf = offset < this._recvBuf.length ? this._recvBuf.subarray(offset) : BufferCtor.alloc(0);
+          }
+        }
+        _failAll(err) {
+          while (this._inFlight.length > 0) {
+            this._inFlight.shift().reject(err);
+          }
+          while (this._offlineQueue.length > 0) {
+            this._offlineQueue.shift().reject(err);
+          }
+        }
+        _flushOfflineQueue() {
+          while (this._offlineQueue.length > 0 && this._socket && !this._socket.destroyed) {
+            const item = this._offlineQueue.shift();
+            this._inFlight.push({ resolve: item.resolve, reject: item.reject });
+            this._socket.write(item.payload);
+          }
+        }
+        _sendRaw(parts, immediate) {
+          const payload = encodeCommand(parts);
+          return new Promise((resolve, reject) => {
+            if (immediate && this._socket && !this._socket.destroyed) {
+              this._inFlight.push({ resolve, reject });
+              this._socket.write(payload);
+              return;
+            }
+            if (this._connected && !this._connectPromise && this._socket && !this._socket.destroyed) {
+              this._inFlight.push({ resolve, reject });
+              this._socket.write(payload);
+              return;
+            }
+            this._offlineQueue.push({ payload, resolve, reject });
+            this.connect().catch(() => {});
+          });
+        }
+        send(command, args) {
+          if (this._closed) {
+            const err = new Error('Connection closed');
+            err.code = 'ERR_REDIS_CONNECTION_CLOSED';
+            return Promise.reject(err);
+          }
+          const parts = [String(command)];
+          if (Array.isArray(args)) {
+            for (let i = 0; i < args.length; i++) parts.push(args[i]);
+          }
+          return this._sendRaw(parts, false);
+        }
+        ping(msg) { return this.send('PING', msg !== undefined ? [msg] : []); }
+        get(key) { return this.send('GET', [key]); }
+        set(key, value, ...rest) { return this.send('SET', [key, value, ...rest]); }
+        del(...keys) { return this.send('DEL', keys); }
+        exists(key) { return this.send('EXISTS', [key]).then((n) => Boolean(n)); }
+        incr(key) { return this.send('INCR', [key]); }
+        decr(key) { return this.send('DECR', [key]); }
+        expire(key, seconds) { return this.send('EXPIRE', [key, seconds]); }
+        ttl(key) { return this.send('TTL', [key]); }
+        hget(key, field) { return this.send('HGET', [key, field]); }
+        hset(key, ...pairs) { return this.send('HSET', [key, ...pairs]); }
+        hmget(key, fields) { return this.send('HMGET', [key, ...(Array.isArray(fields) ? fields : [fields])]); }
+        hmset(key, fields) { return this.send('HMSET', [key, ...(Array.isArray(fields) ? fields : [fields])]); }
+        hdel(key, ...fields) { return this.send('HDEL', [key, ...fields]); }
+        hgetall(key) { return this.send('HGETALL', [key]); }
+        sadd(key, ...members) { return this.send('SADD', [key, ...members]); }
+        srem(key, ...members) { return this.send('SREM', [key, ...members]); }
+        smembers(key) { return this.send('SMEMBERS', [key]); }
+        sismember(key, member) { return this.send('SISMEMBER', [key, member]).then((n) => Boolean(n)); }
+        lpush(key, ...values) { return this.send('LPUSH', [key, ...values]); }
+        rpush(key, ...values) { return this.send('RPUSH', [key, ...values]); }
+        lpop(key) { return this.send('LPOP', [key]); }
+        rpop(key) { return this.send('RPOP', [key]); }
+        lrange(key, start, stop) { return this.send('LRANGE', [key, start, stop]); }
+        publish(channel, message) { return this.send('PUBLISH', [channel, message]); }
+        close() {
+          this._closed = true;
+          this._connected = false;
+          const sock = this._socket;
+          this._socket = null;
+          const err = new Error('Connection closed');
+          err.code = 'ERR_REDIS_CONNECTION_CLOSED';
+          this._failAll(err);
+          if (sock) {
+            try { sock.destroy(); } catch {}
+          }
+        }
+      };
+    };
+    const RedisClientCtor = makeRedisClientClass();
+    if (typeof bunApi.RedisClient !== 'function') {
+      bunApi.RedisClient = RedisClientCtor;
+    }
     if (builtins.bun === undefined) {
       builtins.bun = {
         ...bunApi,
         default: bunApi,
-        RedisClient: class RedisClient {
-          constructor() { throw new Error('RedisClient is not available in slim home-app runtime'); }
-        },
+        RedisClient: RedisClientCtor,
       };
     } else if (!builtins.bun.RedisClient) {
-      builtins.bun.RedisClient = class RedisClient {
-        constructor() { throw new Error('RedisClient is not available in slim home-app runtime'); }
-      };
+      builtins.bun.RedisClient = RedisClientCtor;
     }
     const ensureBuiltin = (name, mod) => {
       if (!Object.getOwnPropertyDescriptor(builtins, 'node:' + name) && !Object.getOwnPropertyDescriptor(builtins, name)) {

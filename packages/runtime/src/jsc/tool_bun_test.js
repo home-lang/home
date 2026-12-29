@@ -75,54 +75,40 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     };
   }
 
-  function makeTestFn(defaults, isVariant) {
+  function makeTestFn(defaults) {
+    const base = defaults || {};
     function fn(name, body, _timeout) {
       if (typeof body === 'object' && body !== null && typeof _timeout === 'function') {
         const o = body;
         addTest(name, _timeout, {
-          ...(defaults || {}),
-          skip: Boolean(o.skip),
-          todo: Boolean(o.todo),
-          only: Boolean(o.only),
+          ...base,
+          skip: Boolean(base.skip || o.skip),
+          todo: Boolean(base.todo || o.todo),
+          only: Boolean(base.only || o.only),
           timeout: resolveDeclaredTimeout(o),
         });
         return;
       }
-      if (typeof body !== 'function' && !(defaults && defaults.todo)) {
-        addTest(name, null, { ...(defaults || {}), todo: true });
+      if (typeof body !== 'function' && !base.todo) {
+        addTest(name, null, { ...base, todo: true });
         return;
       }
-      addTest(name, body, { ...(defaults || {}), timeout: resolveDeclaredTimeout(_timeout) });
+      addTest(name, body, { ...base, timeout: resolveDeclaredTimeout(_timeout) });
     }
-    const skipFn = function(name, body, _timeout) { addTest(name, body, { ...(defaults || {}), skip: true, timeout: resolveDeclaredTimeout(_timeout) }); };
-    const onlyFn = function(name, body, _timeout) { addTest(name, body, { ...(defaults || {}), only: true, timeout: resolveDeclaredTimeout(_timeout) }); };
-    const todoFn = function(name, body) { addTest(name, body, { ...(defaults || {}), todo: true }); };
-    const failingFn = function(name, body, _timeout) { addTest(name, body, { ...(defaults || {}), failing: true, timeout: resolveDeclaredTimeout(_timeout) }); };
-    skipFn.each = makeEach(skipFn);
-    onlyFn.each = makeEach(onlyFn);
-    todoFn.each = makeEach(todoFn);
-    failingFn.each = makeEach(failingFn);
-    fn.skip = skipFn;
-    fn.only = onlyFn;
-    fn.todo = todoFn;
-    fn.failing = failingFn;
-    if (!isVariant) {
-      const concFn = makeTestFn({ ...(defaults || {}), concurrent: true }, true);
-      const serFn = makeTestFn({ ...(defaults || {}), concurrent: false }, true);
-      concFn.concurrent = concFn;
-      concFn.serial = serFn;
-      serFn.concurrent = concFn;
-      serFn.serial = serFn;
-      fn.concurrent = concFn;
-      fn.serial = serFn;
-    } else {
-      fn.concurrent = fn;
-      fn.serial = fn;
-    }
-    fn.if = function(cond) { return cond ? fn : skipFn; };
-    fn.skipIf = function(cond) { return cond ? skipFn : fn; };
-    fn.todoIf = function(cond) { return cond ? todoFn : fn; };
-    fn.failingIf = function(cond) { return cond ? failingFn : fn; };
+    const derive = (extra) => makeTestFn({ ...base, ...extra });
+    let skipFn, onlyFn, todoFn, failingFn, concFn, serFn;
+    Object.defineProperties(fn, {
+      skip: { get() { return skipFn || (skipFn = derive({ skip: true })); }, configurable: true },
+      only: { get() { return onlyFn || (onlyFn = derive({ only: true })); }, configurable: true },
+      todo: { get() { return todoFn || (todoFn = derive({ todo: true })); }, configurable: true },
+      failing: { get() { return failingFn || (failingFn = derive({ failing: true })); }, configurable: true },
+      concurrent: { get() { return concFn || (concFn = derive({ concurrent: true })); }, configurable: true },
+      serial: { get() { return serFn || (serFn = derive({ concurrent: false })); }, configurable: true },
+    });
+    fn.if = function(cond) { return cond ? fn : fn.skip; };
+    fn.skipIf = function(cond) { return cond ? fn.skip : fn; };
+    fn.todoIf = function(cond) { return cond ? fn.todo : fn; };
+    fn.failingIf = function(cond) { return cond ? fn.failing : fn; };
     fn.each = makeEach(fn);
     return fn;
   }
@@ -139,7 +125,8 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     }
   }
 
-  function makeDescribe(defaults, isVariant) {
+  function makeDescribe(defaults) {
+    const base = defaults || {};
     function desc(name, body) {
       const suite = {
         name: String(name),
@@ -149,12 +136,13 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
         afterAll: [],
         beforeEach: [],
         afterEach: [],
-        only: Boolean(defaults && defaults.only),
-        skip: Boolean(defaults && defaults.skip),
-        concurrent: (defaults && defaults.concurrent !== undefined) ? Boolean(defaults.concurrent) : undefined,
+        only: Boolean(base.only),
+        skip: Boolean(base.skip || base.todo),
+        concurrent: base.concurrent !== undefined ? Boolean(base.concurrent) : undefined,
       };
       if (suite.only) hasOnly = true;
       currentSuite.suites.push(suite);
+      if (base.todo) return;
       const prev = currentSuite;
       currentSuite = suite;
       suiteNameStack.push(suite.name);
@@ -165,28 +153,17 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
         currentSuite = prev;
       }
     }
-    const skipDesc = function(name, body) { makeDescribe({ ...(defaults || {}), skip: true }, true)(name, body); };
-    const onlyDesc = function(name, body) { makeDescribe({ ...(defaults || {}), only: true }, true)(name, body); };
-    skipDesc.each = makeEach(skipDesc);
-    onlyDesc.each = makeEach(onlyDesc);
-    desc.skip = skipDesc;
-    desc.only = onlyDesc;
-    desc.todo = function(name) { makeDescribe({ ...(defaults || {}), skip: true }, true)(name, () => {}); };
-    if (!isVariant) {
-      const concDesc = makeDescribe({ ...(defaults || {}), concurrent: true }, true);
-      const serDesc = makeDescribe({ ...(defaults || {}), concurrent: false }, true);
-      concDesc.concurrent = concDesc;
-      concDesc.serial = serDesc;
-      serDesc.concurrent = concDesc;
-      serDesc.serial = serDesc;
-      desc.concurrent = concDesc;
-      desc.serial = serDesc;
-    } else {
-      desc.concurrent = desc;
-      desc.serial = desc;
-    }
-    desc.if = function(cond) { return cond ? desc : skipDesc; };
-    desc.skipIf = function(cond) { return cond ? skipDesc : desc; };
+    const derive = (extra) => makeDescribe({ ...base, ...extra });
+    let skipDesc, onlyDesc, todoDesc, concDesc, serDesc;
+    Object.defineProperties(desc, {
+      skip: { get() { return skipDesc || (skipDesc = derive({ skip: true })); }, configurable: true },
+      only: { get() { return onlyDesc || (onlyDesc = derive({ only: true })); }, configurable: true },
+      todo: { get() { return todoDesc || (todoDesc = derive({ skip: true, todo: true })); }, configurable: true },
+      concurrent: { get() { return concDesc || (concDesc = derive({ concurrent: true })); }, configurable: true },
+      serial: { get() { return serDesc || (serDesc = derive({ concurrent: false })); }, configurable: true },
+    });
+    desc.if = function(cond) { return cond ? desc : desc.skip; };
+    desc.skipIf = function(cond) { return cond ? desc.skip : desc; };
     desc.todoIf = function(cond) { return cond ? desc.todo : desc; };
     desc.each = makeEach(desc);
     return desc;
