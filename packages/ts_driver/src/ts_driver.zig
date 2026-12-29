@@ -460,6 +460,10 @@ pub const CompileOptions = struct {
     /// for callers that read types afterwards, as declaration emit does.
     /// Each file holds its own copy of the library types it touches.
     release_checked_types: bool = false,
+    /// Where the declarations start whose checked types somebody reads, in a
+    /// declaration file whose semantic diagnostics are skipped. Like tsc, check
+    /// no others, and nothing at all when the list is empty. Null checks all.
+    declaration_reads: ?[]const u32 = null,
     /// Canonical directory exposed by the compiler host for bundled
     /// `lib.*.d.ts` files. Empty lets Program discover project-installed
     /// TypeScript libraries, with local ancestor lookup for standalone fixtures.
@@ -3188,6 +3192,14 @@ pub fn checkPreparedSource(c: *Compilation, options: CompileOptions) CompileErro
         c.check_state = .unchecked;
         return;
     }
+    if (options.declaration_reads) |reads| if (reads.len == 0) {
+        std.debug.assert(options.skip_lib_check and c.is_declaration_file and options.no_emit);
+        try emitPreparedJavaScript(c, options);
+        sortDiagnosticsBySourceOrder(c.diagnostics.items);
+        deduplicateSortedDiagnostics(gpa, &c.diagnostics);
+        c.check_state = .unchecked;
+        return;
+    };
     // Declaration emit still needs Home's checked metadata. This inference
     // pass does not establish semantic validation when noCheck is enabled.
     // ------ Type check ------
@@ -3198,6 +3210,7 @@ pub fn checkPreparedSource(c: *Compilation, options: CompileOptions) CompileErro
     checker.setTsx(options.is_tsx);
     checker.setIsDeclarationFile(c.is_declaration_file);
     checker.setSkipDeclarationValidation(options.skip_lib_check and c.is_declaration_file);
+    checker.setDeclarationReads(options.declaration_reads);
     // tsc/tsgo suppress every grammar diagnostic (`grammarErrorOnNode`)
     // once the source file has any parse error. Mirror that by telling
     // the checker whether the parser produced a true syntactic diagnostic.

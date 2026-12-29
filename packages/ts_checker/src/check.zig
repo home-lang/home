@@ -4894,6 +4894,12 @@ const KeyofInferenceCandidate = struct {
     kind: KeyofInferenceKind = .literal,
 };
 
+const InferenceBinders = struct {
+    parameters: ?[]const TypeId = null,
+    /// Types already searched for `parameters` without finding one.
+    closed: std.AutoHashMapUnmanaged(TypeId, void) = .empty,
+};
+
 const KeyofInferenceContext = struct {
     binders: []const TypeId,
     candidates: *std.ArrayListUnmanaged(KeyofInferenceCandidate),
@@ -6243,6 +6249,10 @@ pub const Checker = struct {
     /// prevents an unrelated call's type parameters from receiving them.
     implied_rest_arity: ?ImpliedRestArity = null,
     keyof_inference_context: ?*KeyofInferenceContext = null,
+    /// Type parameters of the signature whose call is being inferred, when it
+    /// declares any. Like tsc's `getInferenceInfoForType`, inference fixes only
+    /// these. A type that mentions none of them is not searched, however large.
+    inference_binders: InferenceBinders = .{},
     /// Which members of an object-literal argument take part in inference.
     /// A call with several arguments reads the plain members of every one
     /// before any callback whose parameters still need a type parameter.
@@ -6477,6 +6487,9 @@ pub const Checker = struct {
     /// Declaration type shapes are still resolved, but diagnostic-only
     /// relation checks need not run when the caller requests skipLibCheck.
     skip_declaration_validation: bool = false,
+    /// With `skip_declaration_validation`, where the only declarations start
+    /// whose types the caller reads. Null when it reads them all.
+    declaration_reads: ?[]const u32 = null,
     /// True when the parser produced at least one syntactic diagnostic
     /// for this source file. tsc/tsgo gate every grammar error
     /// (`grammarErrorOnNode` → `hasParseDiagnostics`) on the file being
@@ -7233,6 +7246,39 @@ pub const Checker = struct {
         self.skip_declaration_validation = enabled;
     }
 
+    pub fn setDeclarationReads(self: *Checker, positions: ?[]const u32) void {
+        self.declaration_reads = positions;
+    }
+
+    /// Whether a top-level statement of a skipped declaration file has to be
+    /// checked. The types it names are resolved when it mentions them.
+    /// Overloads of a read function count, because they decide how it is read.
+    /// So do imports, which bind those names, and namespaces, whose types have
+    /// no name to resolve them by.
+    fn declarationStatementIsRead(self: *Checker, stmts: []const NodeId, statement: NodeId) bool {
+        const reads = self.declaration_reads orelse return true;
+        const declaration = self.unwrapExportDecl(statement);
+        switch (self.hir.kindOf(declaration)) {
+            .import_decl, .namespace_decl, .module_decl => return true,
+            else => {},
+        }
+        if (self.statementContainsPosition(statement, reads)) return true;
+        if (self.hir.kindOf(declaration) != .fn_decl) return false;
+        const name = self.declarationName(declaration) orelse return false;
+        for (stmts) |other| {
+            const candidate = self.unwrapExportDecl(other);
+            if (self.hir.kindOf(candidate) != .fn_decl or self.declarationName(candidate) != name) continue;
+            if (self.statementContainsPosition(other, reads)) return true;
+        }
+        return false;
+    }
+
+    fn statementContainsPosition(self: *Checker, statement: NodeId, positions: []const u32) bool {
+        const span = self.hir.spanOf(statement);
+        for (positions) |position| if (position >= span.start and position < span.end) return true;
+        return false;
+    }
+
     /// Record whether the parser emitted any syntactic diagnostic for
     /// this file. When true, grammar checks that mirror tsc's
     /// `grammarErrorOnNode` are suppressed (tsc skips them whenever the
@@ -7587,6 +7633,9 @@ pub const Checker = struct {
             for (params) |parameter| try receiver_subs.put(self.gpa, parameter, parameter);
             body = try self.substituteTypeWithFreshMemo(body, &receiver_subs);
         }
+        // Reading variance expands method parameters, and one that names this
+        // interface again needs the merged body.
+        try self.merged_program_generics.put(self.gpa, binding.name, body);
         // Each file inferred variance from its own members. A file that never
         // mentions `T` calls it bivariant; the merged members decide.
         if (binding.generic_declarations.len > 1 and !first.is_type_alias) for (params) |param| {
@@ -7599,7 +7648,6 @@ pub const Checker = struct {
             try self.declaration_this_types.put(self.gpa, body, shared);
             self.interner.pool.type_parameter_payloads.items[self.interner.pool.payloadOf(shared)].constraint = body;
         };
-        try self.merged_program_generics.put(self.gpa, binding.name, body);
         return .{ .params = params, .body = body };
     }
 
@@ -7949,6 +7997,7 @@ pub const Checker = struct {
         self.active_inference_pairs.deinit(self.gpa);
         self.active_inference_stack.deinit(self.gpa);
         self.active_inference_origin_expansions.deinit(self.gpa);
+        self.inference_binders.closed.deinit(self.gpa);
         self.inference_source_stack.deinit(self.gpa);
         self.unmatched_string_index_targets.deinit(self.gpa);
         self.inference_target_stack.deinit(self.gpa);
@@ -8947,6 +8996,7 @@ pub const Checker = struct {
             try self.pushNarrowScope();
             defer self.popNarrowScope();
             for (stmts) |s| {
+                if (!self.declarationStatementIsRead(stmts, s)) continue;
                 try self.checkStatement(s);
                 try self.applyAssertionFlow(s);
                 try self.applyLogicalAssignmentFlow(s);
@@ -8956,7 +9006,8 @@ pub const Checker = struct {
         try self.reportLegacyImportOptionAssertions(root);
         try self.checkCommonJsWholeExportDeclarationPrivacy();
         try self.anchorJsDocValueUsedAsTypeDiagnostics();
-        try self.recheckDeferredVarianceAnnotations(stmts);
+        // The aliases of a declaration file read only in part are not measured.
+        if (self.declaration_reads == null) try self.recheckDeferredVarianceAnnotations(stmts);
         try self.checkUniqueSymbolPositionsGlobal();
         try self.checkNoLibRequiredGlobalTypes(root, stmts);
         try self.checkVerbatimCommonJsExportModifier(stmts);
@@ -25395,6 +25446,7 @@ pub const Checker = struct {
         function_body_depth: u32,
         declared_identifier_lookup: bool,
         in_computed_property_name: bool,
+        inference_binders: ?[]const TypeId,
         is_top_level: bool,
     };
 
@@ -25410,6 +25462,7 @@ pub const Checker = struct {
             .function_body_depth = self.function_body_depth,
             .declared_identifier_lookup = self.declared_identifier_lookup,
             .in_computed_property_name = self.in_computed_property_name,
+            .inference_binders = self.enterInference(null),
             .is_top_level = !self.fnDeclHasEnclosingFunctionOrClass(decl),
         };
         self.diagnostics = .empty;
@@ -25437,6 +25490,7 @@ pub const Checker = struct {
         self.diagnostics = scope.diagnostics;
         self.declared_identifier_lookup = scope.declared_identifier_lookup;
         self.in_computed_property_name = scope.in_computed_property_name;
+        _ = self.enterInference(scope.inference_binders);
         self.narrow_lookup_floor = scope.narrow_lookup_floor;
         self.function_body_depth = scope.function_body_depth;
         if (!scope.is_top_level) return;
@@ -37806,6 +37860,8 @@ pub const Checker = struct {
             raw_return != types.Primitive.none)
         {
             const present_t = try self.nonNullishAccessType(target_t);
+            const previous_binders = self.enterInference(type_params);
+            defer _ = self.enterInference(previous_binders);
             try self.inferFromPair(try self.resolveGenericType(raw_return), try self.resolveGenericType(present_t), &inferred);
             if (inferred.count() != 0) try self.normalizeCallInferenceSubstitutions(sig, &inferred);
         }
@@ -37845,6 +37901,8 @@ pub const Checker = struct {
             raw_return != types.Primitive.none)
         {
             const present_t = try self.nonNullishAccessType(target_t);
+            const previous_binders = self.enterInference(owned_params);
+            defer _ = self.enterInference(previous_binders);
             try self.inferFromPair(raw_return, present_t, &inferred);
             if (inferred.count() != 0) try self.normalizeCallInferenceSubstitutions(sig, &inferred);
         }
@@ -37886,6 +37944,8 @@ pub const Checker = struct {
         args: []const NodeId,
         arg_index: usize,
     ) CheckError!?TypeId {
+        const enclosing_binders = self.enterInference(null);
+        defer _ = self.enterInference(enclosing_binders);
         const receiver_sig = if (try self.memberCallReceiverType(callee_node)) |receiver|
             try self.substitutePolymorphicThisForReceiver(raw_sig, receiver)
         else
@@ -38444,6 +38504,8 @@ pub const Checker = struct {
         rest_index: usize,
         rest_count: usize,
     ) CheckError!TypeId {
+        const enclosing_binders = self.enterInference(null);
+        defer _ = self.enterInference(enclosing_binders);
         if (!self.containsFreeTypeParameter(target_t)) return target_t;
         var variadic_index: ?usize = null;
         var suffix_len: usize = 0;
@@ -38671,6 +38733,8 @@ pub const Checker = struct {
         fn_node: NodeId,
         array_node: NodeId,
     ) CheckError!?TypeId {
+        const enclosing_binders = self.enterInference(null);
+        defer _ = self.enterInference(enclosing_binders);
         if (array_node == hir_mod.none_node_id or self.hir.kindOf(array_node) != .array_literal) return null;
         var element_index: ?usize = null;
         const elements = hir_mod.arrayLiteralElements(self.hir, array_node);
@@ -46012,6 +46076,8 @@ pub const Checker = struct {
     }
 
     fn checkLegacyClassDecoratorTargetAssignable(self: *Checker, decorator_node: NodeId, dec_t: TypeId, target_class: NodeId) CheckError!void {
+        const enclosing_binders = self.enterInference(null);
+        defer _ = self.enterInference(enclosing_binders);
         if (!self.sourceUsesLegacyDecorators()) return;
         if (target_class == hir_mod.none_node_id) return;
         if (dec_t >= self.interner.pool.typeCount()) return;
@@ -46051,6 +46117,8 @@ pub const Checker = struct {
         class_arg_t: TypeId,
         subs: *std.AutoHashMapUnmanaged(TypeId, TypeId),
     ) CheckError!void {
+        const enclosing_binders = self.enterInference(null);
+        defer _ = self.enterInference(enclosing_binders);
         if (param_t >= self.interner.pool.typeCount() or class_arg_t >= self.interner.pool.typeCount()) return;
         const param_flags = self.interner.pool.flagsOf(param_t);
         const class_flags = self.interner.pool.flagsOf(class_arg_t);
@@ -133579,12 +133647,13 @@ pub const Checker = struct {
 
         const base_args = try self.gpa.alloc(TypeId, base.parameters.len);
         defer self.gpa.free(base_args);
+        @memset(base_args, types.Primitive.unknown);
         for (reference.arguments, base_args[0..reference.arguments.len]) |argument, *out| {
             out.* = try self.lowerProgramExpression(argument, owner, owner_args);
         }
         for (base.parameters[reference.arguments.len..], reference.arguments.len..) |parameter, index| {
             const default = parameter.default orelse return error.UnsupportedProgramType;
-            base_args[index] = try self.lowerProgramExpression(default, base, base_args[0..index]);
+            base_args[index] = try self.lowerProgramExpression(default, base, base_args);
         }
         const constructors = base.constructors orelse return error.UnsupportedProgramType;
         return switch (constructors.*) {
@@ -133901,10 +133970,20 @@ pub const Checker = struct {
                 continue;
             }
             const base = part.reference.declaration;
-            const base_args = try self.gpa.alloc(TypeId, part.reference.arguments.len);
+            const base_args = try self.gpa.alloc(TypeId, base.parameters.len);
             defer self.gpa.free(base_args);
-            for (part.reference.arguments, base_args) |argument, *base_arg| {
+            @memset(base_args, types.Primitive.any);
+            const supplied = @min(part.reference.arguments.len, base_args.len);
+            for (part.reference.arguments[0..supplied], base_args[0..supplied]) |argument, *base_arg| {
                 base_arg.* = self.lowerProgramExpression(argument, declaration, args) catch |err| switch (err) {
+                    error.UnsupportedProgramType => types.Primitive.any,
+                    error.OutOfMemory => return error.OutOfMemory,
+                };
+            }
+            // The heritage clause may leave out arguments that have defaults.
+            for (base.parameters[supplied..], base_args[supplied..]) |parameter, *base_arg| {
+                const default = parameter.default orelse continue;
+                base_arg.* = self.lowerProgramExpression(default, base, base_args) catch |err| switch (err) {
                     error.UnsupportedProgramType => types.Primitive.any,
                     error.OutOfMemory => return error.OutOfMemory,
                 };
@@ -137963,6 +138042,11 @@ pub const Checker = struct {
                         };
                         var call_subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
                         defer call_subs.deinit(self.gpa);
+                        // Checking an argument can record the signature again.
+                        const binders = if (self.generic_signature_params.get(effective_callee_t)) |own| try self.gpa.dupe(TypeId, own) else null;
+                        defer if (binders) |own| self.gpa.free(own);
+                        const previous_binders = self.enterInference(binders);
+                        defer _ = self.enterInference(previous_binders);
                         try self.checkConstructConstrainedArgsBeforeInference(node, args, arg_types.items, effective_callee_t);
                         const previous_rest_arity = self.implied_rest_arity;
                         self.implied_rest_arity = self.impliedRestArity(effective_callee_t, param_ts, args);
@@ -142533,6 +142617,8 @@ pub const Checker = struct {
     }
 
     fn checkJsxElement(self: *Checker, node: NodeId) CheckError!TypeId {
+        const enclosing_binders = self.enterInference(null);
+        defer _ = self.enterInference(enclosing_binders);
         try self.reportMissingJsxOption(node);
         try self.reportMissingJsxElementGlobal(node);
         const el = hir_mod.jsxElementOf(self.hir, node);
@@ -144631,6 +144717,8 @@ pub const Checker = struct {
         attrs: []const NodeId,
         target: TypeId,
     ) CheckError!TypeId {
+        const enclosing_binders = self.enterInference(null);
+        defer _ = self.enterInference(enclosing_binders);
         if (!self.containsFreeTypeParameter(target)) return target;
 
         var subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
@@ -145057,6 +145145,8 @@ pub const Checker = struct {
         has_generic_spread: bool,
         explicit_attrs_t: TypeId,
     ) CheckError!bool {
+        const enclosing_binders = self.enterInference(null);
+        defer _ = self.enterInference(enclosing_binders);
         for (sigs) |sig| {
             const params = self.interner.signatureParams(sig);
             if (params.len == 0) {
@@ -145182,6 +145272,8 @@ pub const Checker = struct {
         has_generic_spread: bool,
         explicit_attrs_t: TypeId,
     ) CheckError!bool {
+        const enclosing_binders = self.enterInference(null);
+        defer _ = self.enterInference(enclosing_binders);
         const overloads = self.jsxTagVisibleOverloads(tag) orelse return false;
         for (overloads) |sig| {
             const params = self.interner.signatureParams(sig);
@@ -155309,6 +155401,8 @@ pub const Checker = struct {
     /// callbacks are contextually typed. Parameters that `this` does not
     /// mention stay generic and are inferred from the arguments.
     fn bindReceiverTypeParameters(self: *Checker, callee: NodeId, callee_t: TypeId) CheckError!TypeId {
+        const enclosing_binders = self.enterInference(null);
+        defer _ = self.enterInference(enclosing_binders);
         if (!self.interner.isSignature(callee_t)) return callee_t;
         const recorded = self.generic_signature_params.get(callee_t) orelse return callee_t;
         const this_t = try self.resolveGenericType(self.signatureThisParam(callee_t) orelse return callee_t);
@@ -156540,6 +156634,8 @@ pub const Checker = struct {
             const prior_keeps_literals = self.inference_keeps_literals;
             defer self.inference_keeps_literals = prior_keeps_literals;
             self.inference_keeps_literals = true;
+            const previous_binders = self.enterInference(params);
+            defer _ = self.enterInference(previous_binders);
             try self.inferFromPairPreserveLiteral(try self.resolveGenericType(return_t), try self.resolveGenericType(target_t), &candidates);
         }
         var trial = try subs.clone(self.gpa);
@@ -156697,11 +156793,15 @@ pub const Checker = struct {
         if (target_t == types.Primitive.never) return;
         var inferred: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
         defer inferred.deinit(self.gpa);
-        try self.inferFromPairPreserveLiteral(
-            try self.resolveGenericType(try self.nonNullishAccessType(return_t)),
-            try self.resolveGenericType(target_t),
-            &inferred,
-        );
+        {
+            const previous_binders = self.enterInference(params);
+            defer _ = self.enterInference(previous_binders);
+            try self.inferFromPairPreserveLiteral(
+                try self.resolveGenericType(try self.nonNullishAccessType(return_t)),
+                try self.resolveGenericType(target_t),
+                &inferred,
+            );
+        }
         if (inferred.count() == 0) return;
         for (params) |param| {
             if (subs.contains(param) or !self.typeParameterHasDefault(param)) continue;
@@ -159885,6 +159985,8 @@ pub const Checker = struct {
         predicate_target: TypeId,
         subs: *std.AutoHashMapUnmanaged(TypeId, TypeId),
     ) !void {
+        const enclosing_binders = self.enterInference(null);
+        defer _ = self.enterInference(enclosing_binders);
         if (!self.interner.isSignature(sig)) return;
         const param_ts = try self.gpa.dupe(TypeId, self.interner.signatureParams(sig));
         defer self.gpa.free(param_ts);
@@ -160087,6 +160189,9 @@ pub const Checker = struct {
         contextual_target: ?TypeId,
     ) CheckError!TypeId {
         if (!self.isContextualFunctionExpressionLike(arg_node)) return fallback;
+        // The callback's own type parameters are inferred here.
+        const enclosing_binders = self.enterInference(null);
+        defer _ = self.enterInference(enclosing_binders);
         const f = hir_mod.fnDeclOf(self.hir, arg_node);
         if (f.type_params_len != 0) {
             if (contextual_target) |target| {
@@ -183533,7 +183638,11 @@ pub const Checker = struct {
 
         var subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
         defer subs.deinit(self.gpa);
-        try self.inferFromPair(return_t, expected_t, &subs);
+        {
+            const previous_binders = self.enterInference(binders);
+            defer _ = self.enterInference(previous_binders);
+            try self.inferFromPair(return_t, expected_t, &subs);
+        }
         if (subs.count() == 0) return null;
         const result_t = try self.substituteType(return_t, &subs);
         if (try self.containsTypeParameterMatching(result_t, false, binders, null) or
@@ -183577,7 +183686,11 @@ pub const Checker = struct {
         if (info.params.len == 0) return null;
         var subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
         defer subs.deinit(self.gpa);
-        try self.inferFromPair(info.body, expected_t, &subs);
+        {
+            const previous_binders = self.enterInference(info.params);
+            defer _ = self.enterInference(previous_binders);
+            try self.inferFromPair(info.body, expected_t, &subs);
+        }
         for (info.params) |param| {
             if (subs.contains(param)) break;
         } else return null;
@@ -183800,6 +183913,8 @@ pub const Checker = struct {
     }
 
     fn checkContextualGenericCallFunctionArgsMode(self: *Checker, node: NodeId, source_t: TypeId, target_t: TypeId, recheck_resolved_context: bool, resolved_out: ?*TypeId) CheckError!void {
+        const enclosing_binders = self.enterInference(null);
+        defer _ = self.enterInference(enclosing_binders);
         if (node == hir_mod.none_node_id or self.hir.kindOf(node) != .call_expr) return;
         if (hir_mod.callTypeArgs(self.hir, node).len > 0) return;
         if (target_t == types.Primitive.none or target_t == types.Primitive.any or target_t == types.Primitive.unknown) return;
@@ -186811,6 +186926,8 @@ pub const Checker = struct {
         target_t: TypeId,
         init_node: NodeId,
     ) CheckError!?[]const u8 {
+        const enclosing_binders = self.enterInference(null);
+        defer _ = self.enterInference(enclosing_binders);
         if (init_node == hir_mod.none_node_id or self.hir.kindOf(init_node) != .object_literal) return null;
         const display = self.alias_display_names.get(target_t) orelse return null;
         const lt = std.mem.indexOfScalar(u8, display, '<') orelse return null;
@@ -191043,6 +191160,8 @@ pub const Checker = struct {
         const previous_keyof_context = self.keyof_inference_context;
         self.keyof_inference_context = &keyof_context;
         defer self.keyof_inference_context = previous_keyof_context;
+        const previous_binders = self.enterInference(parameters);
+        defer _ = self.enterInference(previous_binders);
 
         const n = @min(param_ts.len, arg_ts.len);
         for (0..n) |i| {
@@ -191444,6 +191563,29 @@ pub const Checker = struct {
         return true;
     }
 
+    /// Make `parameters` the only type parameters inference may fix, or lift
+    /// the limit with null. Returns the previous ones, to restore.
+    fn enterInference(self: *Checker, parameters: ?[]const TypeId) ?[]const TypeId {
+        const previous = self.inference_binders.parameters;
+        if (parameters == null and previous == null) return null;
+        self.inference_binders.parameters = parameters;
+        self.inference_binders.closed.clearRetainingCapacity();
+        return previous;
+    }
+
+    /// Whether inference into `t` can fix a type parameter of the current call.
+    /// The parameters of enclosing declarations and of generic methods inside
+    /// `t` are free in the graph but belong to someone else.
+    fn mentionsInferenceBinder(self: *Checker, t: TypeId) CheckError!bool {
+        const binders = self.inference_binders.parameters orelse return true;
+        if (self.inference_binders.closed.contains(t)) return false;
+        if (try self.containsTypeParameterMatching(t, false, binders, null)) return true;
+        // The completed walk visited everything `t` reaches.
+        var closed = self.free_type_parameter_visited.keyIterator();
+        while (closed.next()) |visited| try self.inference_binders.closed.put(self.gpa, visited.*, {});
+        return false;
+    }
+
     /// Recursively infer type-parameter substitutions by walking the
     /// parameter and argument shapes in parallel. Bare parameters, array
     /// elements, signatures, object members and compound types contribute
@@ -191463,6 +191605,7 @@ pub const Checker = struct {
         // tsc's `couldContainTypeVariables` reads a reference's arguments, so
         // a closed instance is never searched through its generic methods.
         if (!try self.containsInferableTypeParameter(param_t, null)) return;
+        if (!try self.mentionsInferenceBinder(param_t)) return;
         const reduced_arg_t = try self.reduceNeverIntersectionsForAssignability(arg_t);
         if (reduced_arg_t != arg_t) return try self.inferFromPair(param_t, reduced_arg_t, subs);
         const p_flags = pool.flagsOf(param_t);
@@ -192014,6 +192157,8 @@ pub const Checker = struct {
             if (source_binders != null and self.compoundParameterMentions(actual_param, source_binders.?)) {
                 const context_param = self.substituteType(pp[i], subs) catch pp[i];
                 if (!self.containsFreeTypeParameter(context_param)) {
+                    const previous_binders = self.enterInference(source_binders);
+                    defer _ = self.enterInference(previous_binders);
                     try self.inferFromPair(actual_param, context_param, &source_subs);
                     continue;
                 }
@@ -196139,6 +196284,8 @@ pub const Checker = struct {
         const previous_rest_arity = self.implied_rest_arity;
         self.implied_rest_arity = self.impliedRestArity(sig, param_ts, args);
         defer self.implied_rest_arity = previous_rest_arity;
+        const previous_binders = self.enterInference(self.generic_signature_params.get(sig));
+        defer _ = self.enterInference(previous_binders);
         if (self.rest_signatures.contains(sig) and param_ts.len > 0) {
             const fixed_count: usize = param_ts.len - 1;
             const n = @min(fixed_count, arg_types.len);
@@ -211454,6 +211601,8 @@ pub const Checker = struct {
     }
 
     fn instantiateGenericSignatureInContextOf(self: *Checker, source_sig: TypeId, target_sig: TypeId) CheckError!TypeId {
+        const enclosing_binders = self.enterInference(null);
+        defer _ = self.enterInference(enclosing_binders);
         const type_params = self.generic_signature_params.get(source_sig) orelse return source_sig;
         var subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
         defer subs.deinit(self.gpa);
@@ -214441,6 +214590,8 @@ pub const Checker = struct {
         arg_node: NodeId,
         param_t: TypeId,
     ) CheckError!?bool {
+        const enclosing_binders = self.enterInference(null);
+        defer _ = self.enterInference(enclosing_binders);
         if (self.hir.kindOf(arg_node) != .identifier) return null;
         if (param_t >= self.interner.pool.typeCount()) return null;
         if (!self.interner.pool.flagsOf(param_t).is_signature) return null;
@@ -216496,6 +216647,8 @@ pub const Checker = struct {
     }
 
     fn contextualCallReturnAssignableToParam(self: *Checker, arg_node: NodeId, param_t: TypeId) !bool {
+        const enclosing_binders = self.enterInference(null);
+        defer _ = self.enterInference(enclosing_binders);
         if (self.hir.kindOf(arg_node) != .call_expr) return false;
         if (param_t >= types.Primitive.first_dynamic and param_t < self.interner.pool.typeCount()) {
             const param_flags = self.interner.pool.flagsOf(param_t);
@@ -217397,6 +217550,8 @@ pub const Checker = struct {
     }
 
     fn sourceAssignableToInferredGenericTarget(self: *Checker, source_t: TypeId, target_t: TypeId) CheckError!bool {
+        const enclosing_binders = self.enterInference(null);
+        defer _ = self.enterInference(enclosing_binders);
         if (source_t >= self.interner.pool.typeCount() or target_t >= self.interner.pool.typeCount()) return false;
         if (!self.containsFreeTypeParameter(target_t)) return false;
         var subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
@@ -335347,6 +335502,67 @@ test "checker: Record<K, T> parameters infer K from keys and T from property typ
     try T.expectEqual(@as(usize, 1), s.checker.diagnostics.items.len);
 }
 
+test "checker: calls infer only the type parameters of the called signature" {
+    const s = try newSetup(
+        \\type Options<T> = { [P in keyof T]?: T[P] };
+        \\function declared<T>() {
+        \\    function f<U>(a: Options<T>, b: U): T { return null!; }
+        \\    const r: T = f({}, 1);
+        \\}
+        \\function callback<T>(f: <U>(a: U, b: (x: T) => void) => T) {
+        \\    const r: T = f(1, (x: unknown) => {});
+        \\}
+        \\class Holder<T> {
+        \\    m<U>(a: Options<T>, b: U): T { return null!; }
+        \\    n() { const r: T = this.m({}, 1); }
+        \\}
+        \\function overloaded<T>(o: { m<U>(a: Options<T>, b: U): T; m(a: string): T }) {
+        \\    const r: T = o.m({}, 1);
+        \\}
+        \\function own<T>(f: <U>(a: Options<T>, b: U) => U) {
+        \\    const good: number = f({}, 1);
+        \\    const bad: string = f({}, 1);
+        \\}
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.type_not_assignable));
+    try T.expectEqual(@as(usize, 1), s.checker.diagnostics.items.len);
+}
+
+test "checker: a function read early infers apart from the call that reads it" {
+    const s = try newSetup(
+        \\function apply<T, R>(v: T, f: (x: T) => R): R { return f(v); }
+        \\const good: string = apply(1, (x) => later(x));
+        \\const bad: number = apply(1, (x) => later(x));
+        \\function later(n: number) { return wrap(n, (v) => "" + v); }
+        \\function wrap<V, W>(v: V, f: (v: V) => W): W { return f(v); }
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.type_not_assignable));
+    try T.expectEqual(@as(usize, 1), s.checker.diagnostics.items.len);
+}
+
+test "checker: looking for infer parameters visits shared types once" {
+    // Each layer mentions the one below twice, so a walk that revisits types
+    // takes 2^48 steps. The generic method makes the check type look for them.
+    comptime var layers: []const u8 = "interface D0 { v<K>(key: K): K }\n";
+    inline for (1..49) |i| layers = layers ++ std.fmt.comptimePrint("interface D{d} {{ a: D{d}; b: D{d} }}\n", .{ i, i - 1, i - 1 });
+    const s = try newSetup(layers ++
+        \\type Value<T> = T extends { v: infer U } ? U : never;
+        \\type Read<T> = T extends D48 ? "deep" : Value<T>;
+        \\const wrong: Read<{ v: string }> = 1;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 1), s.checker.diagnostics.items.len);
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.type_not_assignable));
+}
+
 test "checker: instanceof drops structural-only members when a constituent derives from the class" {
     const s = try newSetup(
         \\class E { x: string | undefined }
@@ -336579,6 +336795,47 @@ test "checker: variance of a global generic comes from every declaration" {
     try T.expectEqual(first, merged.params[0]);
     try T.expectEqual(first, checker.interner.objectMember(merged.body, buffer.name).?);
     try T.expectEqual(types.Variance.covariant, checker.typeParameterVariance(first));
+}
+
+test "checker: a merged generic whose method takes itself is measured once" {
+    const s = try newSetup("export {};");
+    defer destroySetup(s);
+    try s.checker.checkSourceFile(s.root);
+    const checker = &s.checker;
+    const name = try checker.string_interner.intern("T");
+    const none = types.Primitive.none;
+    // `interface Pair<T> {}` in one file, and in the next
+    // `interface Pair<T> { read(): T; join(other: Pair<T>): void }`.
+    const first = try checker.interner.internFreshTypeParameterWithFlags(name, none, none, .bivariant, false);
+    const second = try checker.interner.internFreshTypeParameterWithFlags(name, none, none, .bivariant, false);
+    try checker.inferred_variance.put(checker.gpa, first, .bivariant);
+    const pair = try checker.string_interner.intern("Pair");
+    var members = [_]types.ObjectMember{
+        .{ .name = try checker.string_interner.intern("read"), .type = try checker.interner.internSignature(&.{}, second, false), .is_optional = false, .is_readonly = false, .is_method = true },
+        .{ .name = try checker.string_interner.intern("join"), .type = types.Primitive.any, .is_optional = false, .is_readonly = false, .is_method = true },
+    };
+    const other = try checker.interner.internObjectType(&members);
+    try checker.registerResolvedGenericDisplayName(other, pair, &.{second});
+    members[1].type = try checker.interner.internSignature(&.{other}, types.Primitive.void_t, false);
+    const bodies = [_]TypeId{ try checker.interner.internObjectType(&.{}), try checker.interner.internObjectType(&members) };
+    const binding: ProgramGlobalBinding = .{
+        .name = pair,
+        .type = bodies[1],
+        .generic_declarations = &.{
+            .{ .parameters = &.{first}, .defaults = &.{none}, .body = bodies[0] },
+            .{ .parameters = &.{second}, .defaults = &.{none}, .body = bodies[1] },
+        },
+    };
+    checker.program_global_types = &.{binding};
+    defer checker.program_global_types = &.{};
+    const merged = try checker.mergedProgramGenericDeclaration(binding);
+    try T.expectEqual(@as(usize, 2), checker.interner.objectMembers(merged.body).len);
+    try T.expect(checker.typeParameterVariance(first) != .bivariant);
+    // Every substitution makes new signatures, so measuring the interface from
+    // inside its own measurement never reached a type it had seen.
+    const count = checker.interner.pool.typeCount();
+    try T.expectEqual(merged.body, (try checker.mergedProgramGenericDeclaration(binding)).body);
+    try T.expectEqual(count, checker.interner.pool.typeCount());
 }
 
 test "checker: an optional parameter can be cleared" {

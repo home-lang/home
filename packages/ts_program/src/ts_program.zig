@@ -775,6 +775,9 @@ pub const File = struct {
     /// declarations (so removing a `declare global`/`declare module` still
     /// triggers a full program recheck).
     affected_program_scope: bool = false,
+    /// In a skipped declaration file, the declarations whose checked types
+    /// somebody reads. Borrowed for one `compileAllParallel`; null is all.
+    declaration_reads: ?[]const u32 = null,
     /// Monotonic identity of this file's invalidated compilation. Watch
     /// metadata dependencies from an unchanged revision remain valid when
     /// another source is incrementally recompiled.
@@ -1115,6 +1118,9 @@ pub const BoundGlobals = struct {
     contributor_files: std.AutoHashMapUnmanaged(*const File, void) = .empty,
     contributor_keys: std.AutoHashMapUnmanaged(*const File, std.ArrayListUnmanaged(Key)) = .empty,
     declared_type_dep_keys: std.ArrayListUnmanaged(Key) = .empty,
+    /// Contributors with a name other files can write. `declare module "m"`
+    /// binds one that only an import reaches, through its projected exports.
+    type_owner_files: std.AutoHashMapUnmanaged(*const File, void) = .empty,
     implicit_root_keys: std.AutoHashMapUnmanaged(Key, ImplicitRootMask) = .empty,
 
     fn deinit(self: *BoundGlobals, gpa: std.mem.Allocator) void {
@@ -1125,6 +1131,7 @@ pub const BoundGlobals = struct {
         while (ckit.next()) |list| list.deinit(gpa);
         self.contributor_keys.deinit(gpa);
         self.declared_type_dep_keys.deinit(gpa);
+        self.type_owner_files.deinit(gpa);
         self.implicit_root_keys.deinit(gpa);
     }
 
@@ -1996,13 +2003,15 @@ pub const Program = struct {
         if (f.compilation) |compilation| self.owners.forgetTarget(&compilation.type_interner);
     }
 
-    /// Free the types of a checked module that no other file imports from.
-    /// Files that contribute globals are the owners of what others import.
+    /// Free the types of a checked file once its exports are projected.
+    /// Importers read those schemas; they import a file's own types again only
+    /// when it declares globals.
     fn releaseCheckedFile(self: *Program, f: *File, options: ts_driver.CompileOptions, globals: ?*const BoundGlobals) void {
         if (!options.release_checked_types) return;
         const index = globals orelse return;
         const c = f.compilation orelse return;
-        if (!c.checked_types_ready or c.is_declaration_file or fileContributesGlobals(index, f)) return;
+        if (c.types_released or index.type_owner_files.contains(f)) return;
+        if (c.check_state != .checked and c.check_state != .unchecked) return;
         self.unregisterOwner(f);
         c.releaseCheckedTypes();
     }
@@ -2087,6 +2096,7 @@ pub const Program = struct {
             const c = f.compilation orelse continue;
             const external_module = boundSourceIsExternalModule(c);
             var file_contributed = false;
+            var file_owns_types = false;
             // Binder insertion order is deterministic within each file, even
             // when files were prepared in parallel. All merged declarations
             // remain reachable through their original symbol and source.
@@ -2120,9 +2130,11 @@ pub const Program = struct {
                         try index.declared_type_dep_keys.append(self.gpa, key);
                     }
                     file_contributed = true;
+                    if (!file_owns_types) file_owns_types = !symbolIsOnlyQuotedModules(c, symbol);
                 }
             }
             if (file_contributed) try index.contributor_files.put(self.gpa, f, {});
+            if (file_owns_types) try index.type_owner_files.put(self.gpa, f, {});
         }
         return index;
     }
@@ -2149,6 +2161,14 @@ pub const Program = struct {
         // the namespace keyword and does not augment the program scope.
         return std.mem.eql(u8, c.interner.get(name), "global") and
             c.hir.spanOf(node).start == c.hir.spanOf(namespace.name).start;
+    }
+
+    fn symbolIsOnlyQuotedModules(c: *const ts_driver.Compilation, symbol: *const binder.Symbol) bool {
+        for (symbol.decls.items) |decl| {
+            if (c.hir.kindOf(decl) != .namespace_decl) return false;
+            if (!hir_mod_ns.namespaceOf(&c.hir, decl).is_string_named) return false;
+        }
+        return symbol.decls.items.len != 0;
     }
 
     fn fileContributesGlobals(globals: *const BoundGlobals, file: *const File) bool {
@@ -3397,9 +3417,14 @@ pub const Program = struct {
         options: ts_driver.CompileOptions,
         globals: *const BoundGlobals,
     ) ProgramError!void {
-        var imported = try self.importProgramGlobals(file, globals);
-        defer imported.deinit();
         var per_file = options;
+        per_file.declaration_reads = file.declaration_reads;
+        const unread = if (file.declaration_reads) |reads| reads.len == 0 else false;
+        var imported: ImportedProgramGlobals = if (unread)
+            .{ .gpa = self.gpa, .metadata_arena = std.heap.ArenaAllocator.init(self.gpa) }
+        else
+            try self.importProgramGlobals(file, globals);
+        defer imported.deinit();
         per_file.program_global_value_types = imported.values.items;
         per_file.program_global_types = imported.types.items;
         per_file.program_checked_types = imported.checked.items;
@@ -4968,6 +4993,39 @@ pub const Program = struct {
         }
     }
 
+    /// With `skipLibCheck`, tsc resolves a declaration file's types only where
+    /// something asks for them. Importers here read most exports from syntax,
+    /// so check only the exports whose syntax has no schema. A file is checked
+    /// whole if a global, or a member whose type is inferred, depends on it.
+    fn findDeclarationReads(
+        self: *Program,
+        options: ts_driver.CompileOptions,
+        globals: *const BoundGlobals,
+        declarations: *declaration_graph.Graph,
+        exported_classes: []const ts_driver.ProgramExportedClass,
+        commonjs_exports: []const ts_driver.ProgramCommonJsExport,
+    ) ProgramError!void {
+        for (self.files.items) |file| {
+            file.declaration_reads = null;
+        }
+        if (!options.release_checked_types) return;
+        const values = try self.ensureCheckedValuesByPath(declarations);
+        const class_sites = inferredSitesOf(exported_classes);
+        for (self.files.items) |file| {
+            if (fileContributesGlobals(globals, file) or declarations.inferred.contains(file.path)) continue;
+            if (class_sites) |sites| if (sites.contains(file.path)) continue;
+            if (!options.no_emit or !self.skipDeclarationDiagnostics(file, options)) continue;
+            const routes = values.get(file.path) orelse &.{};
+            const reads = try declarations.arena.allocator().alloc(u32, routes.len);
+            for (routes, reads) |route, *position| position.* = declarations.values[route].declaration.?.position;
+            file.declaration_reads = reads;
+        }
+        for (commonjs_exports) |exported| {
+            const id = self.by_path.getContext(exported.module_path, self.file_name_context) orelse continue;
+            self.files.items[id].declaration_reads = null;
+        }
+    }
+
     fn supplyInferredMembers(
         self: *Program,
         file: *const File,
@@ -5008,6 +5066,43 @@ pub const Program = struct {
         const typ = compilation.hir.typeOf(node);
         return typ >= ts_driver.Primitive.first_dynamic and typ < compilation.type_interner.pool.typeCount() and
             compilation.type_interner.pool.flagsOf(typ).is_object_type and insideNamespace(&compilation.hir, node);
+    }
+
+    const CheckedProjection = union(enum) {
+        type: ts_driver.TypeId,
+        generic_signature: struct { type: ts_driver.TypeId, declaration: *const ts_driver.ProgramClassSchema.Declaration },
+        overloads: []const ts_driver.TypeId,
+
+        fn lower(
+            self: CheckedProjection,
+            arena: std.mem.Allocator,
+            file: *const File,
+            declared: *const checked_schema.Declared,
+        ) !*const ts_driver.ProgramClassSchema.Expression {
+            const compilation = file.compilation.?;
+            return switch (self) {
+                .type => |t| checked_schema.lowerTypeInArena(arena, file.path, compilation, t, declared),
+                .generic_signature => |g| checked_schema.lowerGenericSignatureInArena(arena, file.path, compilation, g.type, g.declaration, declared),
+                .overloads => |signatures| checked_schema.lowerVisibleOverloadsInArena(arena, file.path, compilation, signatures, declared),
+            };
+        }
+    };
+
+    /// Null when importers cannot use the projection. That shows only once the
+    /// whole graph is lowered, which for a DOM type is megabytes, so try it
+    /// outside the arena that lives as long as the program.
+    fn projectCheckedType(
+        self: *Program,
+        declarations: *declaration_graph.Graph,
+        file: *const File,
+        checked: CheckedProjection,
+        declared: *const checked_schema.Declared,
+    ) ProgramError!?*const ts_driver.ProgramClassSchema.Expression {
+        var scratch = std.heap.ArenaAllocator.init(self.gpa);
+        defer scratch.deinit();
+        const trial = checked.lower(scratch.allocator(), file, declared) catch return error.OutOfMemory;
+        if (!(ts_driver.ProgramClassSchema.Schema.expressionSupported(trial, self.gpa) catch return error.OutOfMemory)) return null;
+        return checked.lower(declarations.arena.allocator(), file, declared) catch return error.OutOfMemory;
     }
 
     fn populateCheckedExportSchemas(
@@ -5056,14 +5151,7 @@ pub const Program = struct {
             const checked_type = compilation.hir.typeOf(owner_node);
             if (checked_type == ts_driver.Primitive.none) continue;
             if (route.expression_origin) {
-                const body = checked_schema.lowerTypeInArena(
-                    declarations.arena.allocator(),
-                    file.path,
-                    compilation,
-                    checked_type,
-                    declared,
-                ) catch return error.OutOfMemory;
-                if (!(ts_driver.ProgramClassSchema.Schema.expressionSupported(body, self.gpa) catch return error.OutOfMemory)) continue;
+                const body = try self.projectCheckedType(declarations, file, .{ .type = checked_type }, declared) orelse continue;
                 @constCast(declaration).body = body;
                 route.projection_only = false;
                 continue;
@@ -5072,19 +5160,13 @@ pub const Program = struct {
                 // Only a route whose syntactic projection failed; an exact
                 // syntactic schema stays as it is.
                 if (!route.projection_only) continue;
-                const body = switch (route.kind) {
+                const checked: CheckedProjection = switch (route.kind) {
                     .variable => blk: {
                         switch (compilation.hir.kindOf(owner_node)) {
                             .var_decl, .let_decl, .const_decl => {},
                             else => continue,
                         }
-                        break :blk checked_schema.lowerTypeInArena(
-                            declarations.arena.allocator(),
-                            file.path,
-                            compilation,
-                            checked_type,
-                            declared,
-                        ) catch return error.OutOfMemory;
+                        break :blk .{ .type = checked_type };
                     },
                     // A function with an inferred return type (#1016). An
                     // overloaded name is skipped: its checked type is the
@@ -5097,27 +5179,13 @@ pub const Program = struct {
                         if (compilation.checked_types.overloads.get(name)) |overloads| {
                             if (overloads.items.len > 1) continue;
                         }
-                        break :blk (if (declaration.parameters.len > 0 and
+                        if (declaration.parameters.len > 0 and
                             compilation.checked_types.generic_signature_params.contains(checked_type))
-                            checked_schema.lowerGenericSignatureInArena(
-                                declarations.arena.allocator(),
-                                file.path,
-                                compilation,
-                                checked_type,
-                                declaration,
-                                declared,
-                            )
-                        else
-                            checked_schema.lowerTypeInArena(
-                                declarations.arena.allocator(),
-                                file.path,
-                                compilation,
-                                checked_type,
-                                declared,
-                            )) catch return error.OutOfMemory;
+                            break :blk .{ .generic_signature = .{ .type = checked_type, .declaration = declaration } };
+                        break :blk .{ .type = checked_type };
                     },
                 };
-                if (!(ts_driver.ProgramClassSchema.Schema.expressionSupported(body, self.gpa) catch return error.OutOfMemory)) continue;
+                const body = try self.projectCheckedType(declarations, file, checked, declared) orelse continue;
                 @constCast(declaration).body = body;
                 route.projection_only = false;
                 continue;
@@ -5162,38 +5230,19 @@ pub const Program = struct {
                         compilation.checked_types.builtin_generic_kinds.get(checked_type) == null) continue;
                 },
             }
-            const body = (if (visible_overloads) |overloads|
-                checked_schema.lowerVisibleOverloadsInArena(
-                    declarations.arena.allocator(),
-                    file.path,
-                    compilation,
-                    overloads,
-                    declared,
-                )
+            const checked: CheckedProjection = if (visible_overloads) |overloads|
+                .{ .overloads = overloads }
             else if (route.kind == .function and declaration.parameters.len > 0 and
                 compilation.checked_types.generic_signature_params.contains(checked_type))
-                checked_schema.lowerGenericSignatureInArena(
-                    declarations.arena.allocator(),
-                    file.path,
-                    compilation,
-                    checked_type,
-                    declaration,
-                    declared,
-                )
+                .{ .generic_signature = .{ .type = checked_type, .declaration = declaration } }
             else
-                checked_schema.lowerTypeInArena(
-                    declarations.arena.allocator(),
-                    file.path,
-                    compilation,
-                    checked_type,
-                    declared,
-                )) catch return error.OutOfMemory;
-            if (!(ts_driver.ProgramClassSchema.Schema.expressionSupported(body, self.gpa) catch return error.OutOfMemory)) {
+                .{ .type = checked_type };
+            const body = try self.projectCheckedType(declarations, file, checked, declared) orelse {
                 // Never expose the implementation's broad signature when a
                 // declared public overload cannot be transferred exactly.
                 if (visible_overloads != null) route.projection_only = true;
                 continue;
-            }
+            };
             @constCast(declaration).body = body;
             route.projection_only = false;
         }
@@ -6618,6 +6667,10 @@ pub const Program = struct {
             self.global_interface_uses = null;
             interface_uses.deinit();
         }
+        try self.findDeclarationReads(shared_options, &globals, &declarations, program_exported_classes, program_commonjs_exports);
+        defer for (self.files.items) |file| {
+            file.declaration_reads = null;
+        };
         const needed = try self.computeNeededFiles(&globals);
         defer if (needed) |mask| self.gpa.free(mask);
         const provider_order = try self.globalProviderOrder(&globals, program_commonjs_exports, needed);
@@ -6656,6 +6709,7 @@ pub const Program = struct {
                     try self.populateCheckedExportSchemas(f, &declarations, program_exported_classes);
                     try self.populateCheckedJavaScriptClassMethods(f, program_exported_classes);
                 }
+                self.releaseCheckedFile(f, shared_options, &globals);
             }
         }
         if (self.programCommonJsExportsNeedDependencyChecking(program_commonjs_exports) or
@@ -6675,6 +6729,14 @@ pub const Program = struct {
 
         try self.appendProgramDiagnostics(options, &globals);
     }
+
+    /// Exports are read after the workers join, so a batch bounds how many
+    /// files hold their types at once.
+    fn checkBatch(options: ts_driver.CompileOptions, ready: []const usize, start: usize) []const usize {
+        return ready[start..if (options.release_checked_types) @min(ready.len, start + check_batch_len) else ready.len];
+    }
+
+    const check_batch_len = 16;
 
     fn compileProvidersInWaves(
         self: *Program,
@@ -6729,6 +6791,7 @@ pub const Program = struct {
                     try self.populateCheckedExportSchemas(head_file, declarations, program_exported_classes);
                     try self.populateCheckedJavaScriptClassMethods(head_file, program_exported_classes);
                 }
+                self.releaseCheckedFile(head_file, options, globals);
                 completed[head_idx] = true;
                 pos += 1;
                 continue;
@@ -6761,12 +6824,18 @@ pub const Program = struct {
             if (ready.items.len == 0) {
                 try ready.append(self.gpa, head_idx);
             }
-            try self.compileFileIndicesParallelWithCjs(options, workers, ready.items, globals, false, program_commonjs_exports);
-            for (ready.items) |idx| {
-                const f = self.files.items[idx];
-                completed[idx] = true;
-                try self.populateCheckedExportSchemas(f, declarations, program_exported_classes);
-                try self.populateCheckedJavaScriptClassMethods(f, program_exported_classes);
+            var checked: usize = 0;
+            while (checked < ready.items.len) {
+                const batch = checkBatch(options, ready.items, checked);
+                checked += batch.len;
+                try self.compileFileIndicesParallelWithCjs(options, workers, batch, globals, false, program_commonjs_exports);
+                for (batch) |idx| {
+                    const f = self.files.items[idx];
+                    completed[idx] = true;
+                    try self.populateCheckedExportSchemas(f, declarations, program_exported_classes);
+                    try self.populateCheckedJavaScriptClassMethods(f, program_exported_classes);
+                    self.releaseCheckedFile(f, options, globals);
+                }
             }
         }
     }
@@ -6812,12 +6881,10 @@ pub const Program = struct {
                 }
             }
 
-            // Exports are read after the workers join, so a batch also bounds
-            // how many files hold their types at once.
-            const batch_len = if (options.release_checked_types) 16 else ready.items.len;
-            var start: usize = 0;
-            while (start < ready.items.len) : (start += batch_len) {
-                const batch = ready.items[start..@min(ready.items.len, start + batch_len)];
+            var checked: usize = 0;
+            while (checked < ready.items.len) {
+                const batch = checkBatch(options, ready.items, checked);
+                checked += batch.len;
                 try self.compileFileIndicesParallel(options, workers, batch, globals);
                 for (batch) |index| {
                     completed[index] = true;
@@ -6969,6 +7036,9 @@ pub const Program = struct {
                             continue;
                         };
                     }
+                    // Another worker may still be importing the types of a
+                    // file that declares globals.
+                    if (global_index) |index| if (fileContributesGlobals(index, f)) continue;
                     prog.releaseCheckedFile(f, opts, global_index);
                 }
             }
@@ -12061,6 +12131,36 @@ test "Program: an imported class keeps every member form" {
     };
     try T.expectEqual(@as(usize, 1), mismatched);
     try T.expectEqual(@as(usize, 1), no_overload);
+}
+
+test "Program: inherited members use the defaults of omitted type arguments" {
+    // The iterator's type has no schema, so Leaf is projected member by member.
+    const lib =
+        \\export class Base<T> { constructor(public v: T) {} read(): T { return this.v; } }
+        \\export class Middle<A, B = A> extends Base<B> { first(a: A): B { return this.v; } }
+        \\export class Leaf extends Middle<number> { [Symbol.iterator]() { return [1][Symbol.iterator](); } }
+    ;
+    const main =
+        \\import { Leaf } from "./lib";
+        \\declare const leaf: Leaf;
+        \\leaf.read().toFixed(); leaf.first(1).toFixed();
+        \\const read: string = leaf.read();
+        \\const first: string = leaf.first(1);
+    ;
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    try vfs.addFile("/lib.ts", lib);
+    try vfs.addFile("/main.ts", main);
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+    defer resolver.deinit();
+    var program = Program.init(T.allocator, &resolver);
+    defer program.deinit();
+    _ = try program.add("/lib.ts", lib);
+    const main_id = try program.add("/main.ts", main);
+    try compileWithSourceExports(&program, &resolver);
+    const diagnostics = program.fileById(main_id).compilation.?.diagnostics.items;
+    try T.expectEqual(@as(usize, 2), diagnostics.len);
+    for (diagnostics) |diagnostic| try T.expectEqual(@as(u32, 2322), diagnostic.code);
 }
 
 test "Program: named imports read the members of an export= target" {
@@ -19739,6 +19839,113 @@ test "Program: compileAllParallel produces same output as serial" {
     // Interface + type alias erase to empty JS; the rest emit
     // non-empty output. We expect at least 6 of 8.
     try T.expect(emitted >= 6);
+}
+
+test "Program: one-shot checks leave unread declaration files unchecked" {
+    const declared =
+        \\export interface Options { limit: number }
+        \\export declare function run(options: Options): Promise<string>;
+        \\export declare class Runner { constructor(options: Options); start(): this; }
+        \\export type Broken = Missing;
+    ;
+    const ambient = "declare global { interface Shared { id: number } }\nexport {};";
+    const main =
+        \\import { run, Runner, type Options } from "./declared";
+        \\const options: Options = { limit: "1" };
+        \\const result: number = new Runner({ limit: 1 }).start();
+        \\const shared: Shared = { id: "1" };
+        \\run({});
+    ;
+    var expected: [3]usize = undefined;
+    for ([_]bool{ false, true }) |release| {
+        var vfs = ts_resolver.VirtualFs.init(T.allocator);
+        defer vfs.deinit();
+        try vfs.addFile("/declared.d.ts", declared);
+        try vfs.addFile("/ambient.d.ts", ambient);
+        try vfs.addFile("/main.ts", main);
+        var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+        defer resolver.deinit();
+        var checker_resolver = SourceExportResolver{ .resolver = &resolver, .arena = std.heap.ArenaAllocator.init(T.allocator) };
+        defer checker_resolver.arena.deinit();
+        var program = Program.init(T.allocator, &resolver);
+        defer program.deinit();
+        const declared_id = try program.add("/declared.d.ts", declared);
+        const ambient_id = try program.add("/ambient.d.ts", ambient);
+        const main_id = try program.add("/main.ts", main);
+        const options: ts_driver.CompileOptions = .{ .strict = true, .no_emit = true, .skip_lib_check = true, .release_checked_types = release, .external_resolver = .{ .ptr = &checker_resolver, .vtable = &SourceExportResolver.vtable } };
+        try program.compileAllParallel(options, 2);
+        try T.expectEqual(release, program.fileById(declared_id).compilation.?.check_state == .unchecked);
+        try T.expect(program.fileById(ambient_id).compilation.?.check_state == .checked);
+        for ([_]FileId{ declared_id, ambient_id, main_id }, 0..) |id, i| {
+            const found = program.fileById(id).compilation.?.diagnostics.items.len;
+            if (release) try T.expectEqual(expected[i], found) else expected[i] = found;
+        }
+        try T.expectEqual(@as(usize, 4), expected[2]);
+    }
+}
+
+test "Program: releasing checked types keeps diagnostics and bounds live pools" {
+    const globals = "interface Shared { id: number }\ndeclare const shared: Shared;";
+    const owner =
+        \\export const inferred = { id: 1, tags: ["a"] };
+        \\export function make() { return { value: shared.id }; }
+        \\export class Box<T> { constructor(public item: T) {} read() { return this.item; } }
+    ;
+    const ambient = "declare module \"tools\" { interface Tool { size: number } export function tool(): Tool; }";
+    // More modules than one batch, so the later ones are checked after types
+    // of the earlier batch are gone.
+    const count = Program.check_batch_len + 6;
+    var expected: ?[]const usize = null;
+    defer if (expected) |counts| T.allocator.free(counts);
+    for ([_]bool{ false, true }) |release| {
+        var vfs = ts_resolver.VirtualFs.init(T.allocator);
+        defer vfs.deinit();
+        var sources = std.heap.ArenaAllocator.init(T.allocator);
+        defer sources.deinit();
+        try vfs.addFile("/globals.d.ts", globals);
+        try vfs.addFile("/owner.ts", owner);
+        try vfs.addFile("/ambient.d.ts", ambient);
+        var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+        defer resolver.deinit();
+        var checker_resolver = SourceExportResolver{ .resolver = &resolver, .arena = std.heap.ArenaAllocator.init(T.allocator) };
+        defer checker_resolver.arena.deinit();
+        var program = Program.init(T.allocator, &resolver);
+        defer program.deinit();
+        const globals_id = try program.add("/globals.d.ts", globals);
+        _ = try program.add("/owner.ts", owner);
+        _ = try program.add("/ambient.d.ts", ambient);
+        for (0..count) |i| {
+            const path = try std.fmt.allocPrint(sources.allocator(), "/m{d}.ts", .{i});
+            const source = try std.fmt.allocPrint(sources.allocator(),
+                \\import {{ inferred, make, Box }} from "./owner";
+                \\import {{ tool }} from "tools";
+                \\const size: string = tool().size;
+                \\const good: number = make().value + inferred.id + shared.id;
+                \\const bad: string = make().value;
+                \\const wrong: number = new Box("x").read();
+                \\export const own = {{ step: {d}, good, bad, wrong, size }};
+            , .{i});
+            try vfs.addFile(path, source);
+            _ = try program.add(path, source);
+        }
+        const options: ts_driver.CompileOptions = .{ .strict = true, .no_emit = true, .release_checked_types = release, .external_resolver = .{ .ptr = &checker_resolver, .vtable = &SourceExportResolver.vtable } };
+        try program.compileAllParallel(options, 2);
+        const counts = try T.allocator.alloc(usize, program.files.items.len);
+        for (program.files.items, counts, 0..) |file, *found, id| {
+            const compilation = file.compilation.?;
+            found.* = compilation.diagnostics.items.len;
+            // Only a file that declares globals is imported again later. A
+            // quoted module is not one: importers read its projected exports.
+            try T.expectEqual(release and id != globals_id, compilation.types_released);
+        }
+        for (counts[3..]) |found| try T.expectEqual(@as(usize, 3), found);
+        if (expected) |previous| {
+            defer T.allocator.free(counts);
+            try T.expectEqualSlices(usize, previous, counts);
+            // The import tables of a released pool go with it.
+            try T.expect(program.owners.target_types.count() <= 1);
+        } else expected = counts;
+    }
 }
 
 test "Program: source markers match exact byte searches" {
