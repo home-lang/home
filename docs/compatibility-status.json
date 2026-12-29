@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-29 09:13 UTC",
-  "git_sha": "484686659",
+  "generated_at": "2026-12-29 09:41 UTC",
+  "git_sha": "e100f06ae",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 0,
@@ -1265,12 +1265,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 182,
+      "passed": 183,
       "skipped": 16,
-      "failed": 67,
-      "pass_rate_pct": 73.09,
-      "coverage_pct": 68.68,
-      "elapsed_sec": 74.9,
+      "failed": 66,
+      "pass_rate_pct": 73.49,
+      "coverage_pct": 69.06,
+      "elapsed_sec": 74.3,
       "categories": {
         "(root)": {
           "passed": 16,
@@ -1505,12 +1505,12 @@
           "coverage_pct": 52.9
         },
         "util": {
-          "passed": 11,
+          "passed": 12,
           "skipped": 0,
-          "failed": 6,
+          "failed": 5,
           "total": 17,
-          "pass_rate_pct": 64.7,
-          "coverage_pct": 64.7
+          "pass_rate_pct": 70.6,
+          "coverage_pct": 70.6
         },
         "v8": {
           "passed": 1,
@@ -1556,7 +1556,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 15
+          "count": 16
         },
         {
           "error": "Error: Failed to spawn process: null",
@@ -1587,15 +1587,11 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 44279398 >= 45485260",
+          "error": "Error: Expected 44713574 >= 45919436",
           "count": 1
         },
         {
-          "error": "Error: Expected { address: '2a00:<line>:c17::71', family: 6 } to equal { address: '2a00:<line>:c17::65', family: 6 }",
-          "count": 1
-        },
-        {
-          "error": "Error: Expected thrown error (error:1E08010C:DECODER routines::unsupported) to match 'error:06000066:public key routines",
+          "error": "Error: Expected { address: '2a00:<line>:c15::8a', family: 6 } to equal { address: '2a00:<line>:c15::66', family: 6 }",
           "count": 1
         },
         {
@@ -1611,11 +1607,11 @@
           "count": 1
         },
         {
-          "error": "Error: Cannot find package 'node-fetch' from '/root/home-compat/packages/runtime/test/test/js/node/http/node-fetch-primo",
+          "error": "Uncaught uncaughtException: Error: Cannot find package '@vercel/fetch' from '/root/home-compat/packages/runtime/test/tes",
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: Cannot find package '@vercel/fetch' from '/root/home-compat/packages/runtime/test/tes",
+          "error": "Error: Cannot find package 'node-fetch' from '/root/home-compat/packages/runtime/test/test/js/node/http/node-fetch-primo",
           "count": 1
         },
         {
@@ -1623,15 +1619,19 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: RangeError: Invalid string length",
-          "count": 1
-        },
-        {
           "error": "Error: Expected 'FAIL: could not find internal handle\\n' to be ''",
           "count": 1
         },
         {
+          "error": "Uncaught uncaughtException: RangeError: Invalid string length",
+          "count": 1
+        },
+        {
           "error": "Uncaught uncaughtException: Error: Cannot find package 'ws' from '/root/home-compat/packages/runtime/test/test/js/node/h",
+          "count": 1
+        },
+        {
+          "error": "TypeError: The \"path\" argument must be of type string.",
           "count": 1
         }
       ],
@@ -1646,7 +1646,7 @@
       "failed": 34,
       "pass_rate_pct": 98.75,
       "coverage_pct": 95.39,
-      "elapsed_sec": 261.7,
+      "elapsed_sec": 266.3,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -2620,11 +2620,11 @@
       "top_errors": [
         {
           "error": "at NodeAssertionError (<anonymous>:<line>)",
-          "count": 11
+          "count": 12
         },
         {
           "error": "TIMEOUT (6.0s)",
-          "count": 10
+          "count": 9
         },
         {
           "error": "AssertionError: Expected values to be strictly deep-equal:",
@@ -2686,7 +2686,7 @@
       "failed": 2,
       "pass_rate_pct": 94.74,
       "coverage_pct": 72.0,
-      "elapsed_sec": 28.7,
+      "elapsed_sec": 28.8,
       "categories": {
         "buffer": {
           "passed": 0,

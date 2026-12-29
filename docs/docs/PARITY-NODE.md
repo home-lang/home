@@ -5,9 +5,9 @@ description: Live Node.js compatibility pass rates across the official Node.js t
 
 # Node.js Compatibility
 
-_Automatically updated on 2026-12-29 09:13 UTC against commit `484686659` (`zig-js@0.2.4`) from the official `nodejs/node` (`test/parallel`, `test/sequential`) and Bun `js/node` test suites._
+_Automatically updated on 2026-12-29 09:41 UTC against commit `e100f06ae` (`zig-js@0.2.4`) from the official `nodejs/node` (`test/parallel`, `test/sequential`) and Bun `js/node` test suites._
 
-> **Overall Node.js Test Parity:** **96.6%** runnable pass rate (2,906 / 3,009 runnable tests) · **92.8%** overall 100%-denominator progress (2,906 / 3,133 total, 124 skipped) `█████████░`
+> **Overall Node.js Test Parity:** **96.6%** runnable pass rate (2,907 / 3,009 runnable tests) · **92.8%** overall 100%-denominator progress (2,907 / 3,133 total, 124 skipped) `█████████░`
 >
 > **Core API Export Surface (v26.13.1):** **100.0%** (1,243 / 1,243 core exports across 53 `node:*` modules) `██████████`
 
@@ -19,7 +19,7 @@ See the cross-ecosystem dashboard in [Compatibility & 100% Coverage Roadmap](/do
 |---|---|---:|---:|---:|---:|---:|---|
 | **Official Node.js (test/parallel)** | `packages/runtime/test/test/js/node/test/parallel/test-*` | 2,688 | 96 | 34 | 2,818 | **98.8%** | `██████████` **95.4%** |
 | **Official Node.js (test/sequential)** | `packages/runtime/test/test/js/node/test/sequential/test-*` | 36 | 12 | 2 | 50 | **94.7%** | `███████░░░` **72.0%** |
-| **Bun Node.js Compat (js/node)** | `packages/runtime/test/test/js/node/**/*.test.*` | 182 | 16 | 67 | 265 | **73.1%** | `███████░░░` **68.7%** |
+| **Bun Node.js Compat (js/node)** | `packages/runtime/test/test/js/node/**/*.test.*` | 183 | 16 | 66 | 265 | **73.5%** | `███████░░░` **69.1%** |
 
 ## Core Built-in Modules (48 Modules)
 
@@ -67,7 +67,7 @@ See the cross-ecosystem dashboard in [Compatibility & 100% Coverage Roadmap](/do
 | `node:trace_events` | 🔴 Planned | **100.0%** (2/2) | — | — | — | — | V8/runtime trace category recording |
 | `node:tty` | 🟢 High | **100.0%** (3/3) | 3 / 0 / 3 | — | **100.0%** | `██████████` | ReadStream raw mode, WriteStream resize events |
 | `node:url` | 🟢 High | **100.0%** (14/14) | 37 / 0 / 38 | 9 / 17 | **92.0%** | `█████████░` | Full WHATWG URL / URLPattern / legacy url edge cases |
-| `node:util` | 🟡 Partial | **100.0%** (35/35) | 16 / 4 / 22 | 11 / 17 | **77.1%** | `████████░░` | util.inspect formatting parity, MIMEType, parseEnv, full util.types |
+| `node:util` | 🟡 Partial | **100.0%** (35/35) | 16 / 4 / 22 | 12 / 17 | **80.0%** | `████████░░` | util.inspect formatting parity, MIMEType, parseEnv, full util.types |
 | `node:v8` | 🟡 Partial | **100.0%** (25/25) | 5 / 0 / 5 | 1 / 2 | **85.7%** | `█████████░` | Serializer/Deserializer, heap snapshot/statistics, startup snapshot |
 | `node:vm` | 🟢 High | **100.0%** (10/10) | 94 / 0 / 97 | 2 / 7 | **92.3%** | `█████████░` | Isolated realms/contexts, SourceTextModule, timeout interrupts |
 | `node:wasi` | 🔴 Planned | **100.0%** (1/1) | — | — | — | — | WASI preview1 syscall host bindings |
@@ -78,8 +78,8 @@ See the cross-ecosystem dashboard in [Compatibility & 100% Coverage Roadmap](/do
 
 | Count | Top Error |
 |---:|---|
-| 11 | `at NodeAssertionError (<anonymous>:<line>)` |
-| 10 | `TIMEOUT (6.0s)` |
+| 12 | `at NodeAssertionError (<anonymous>:<line>)` |
+| 9 | `TIMEOUT (6.0s)` |
 | 2 | `AssertionError: Expected values to be strictly deep-equal:` |
 | 1 | `'RangeError: Invalid string length'` |
 | 1 | `PASS /root/home-compat/packages/runtime/test/test/js/node/test/parallel/test-common-gc.js (0 pass, 0 skip, 0 todo)` |
