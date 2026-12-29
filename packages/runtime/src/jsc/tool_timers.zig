@@ -290,7 +290,7 @@ pub const Loop = struct {
         if (self.noop_fn) |nf| return nf;
         var exc: ?*types.JSValue = null;
         const src = "(function(){})";
-        const val = api.ZJSEvaluateScriptUTF8(self.ctx, src.ptr, src.len, null, null, 1, &exc) orelse return null;
+        const val = (evaluate.evaluateUtf8(self.allocator, self.ctx, src, null, 1, &exc) catch return null) orelse return null;
         const obj = api.JSValueToObject(self.ctx, val, null) orelse return null;
         api.JSValueProtect(self.ctx, @ptrCast(obj));
         self.noop_fn = obj;
@@ -301,7 +301,7 @@ pub const Loop = struct {
         if (self.flush_next_ticks_fn) |ff| return ff;
         var exc: ?*types.JSValue = null;
         const src = "(function(){ if (typeof globalThis.__home_post_microtask_flush === 'function') globalThis.__home_post_microtask_flush(); })";
-        const val = api.ZJSEvaluateScriptUTF8(self.ctx, src.ptr, src.len, null, null, 1, &exc) orelse return null;
+        const val = (evaluate.evaluateUtf8(self.allocator, self.ctx, src, null, 1, &exc) catch return null) orelse return null;
         const obj = api.JSValueToObject(self.ctx, val, null) orelse return null;
         api.JSValueProtect(self.ctx, @ptrCast(obj));
         self.flush_next_ticks_fn = obj;
