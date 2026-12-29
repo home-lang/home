@@ -31299,6 +31299,7 @@ pub const Checker = struct {
         instance_members: *std.ArrayListUnmanaged(types.ObjectMember),
     ) CheckError!void {
         const class_name = self.declarationName(class_node) orelse return;
+        const class_type_params_len = hir_mod.classOf(self.hir, class_node).type_params_len;
         const root = self.rootBlockFor(class_node);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return;
         const iface_candidates: []const NodeId = if (self.hir_index_root == root)
@@ -31311,7 +31312,9 @@ pub const Checker = struct {
             const it = hir_mod.interfaceOf(self.hir, decl);
             if (it.name == hir_mod.none_node_id or self.hir.kindOf(it.name) != .identifier) continue;
             if (hir_mod.identifierOf(self.hir, it.name).name != class_name) continue;
-            if (it.type_params_len > 0) continue;
+            // Merged declarations share their type parameters' names, so the
+            // members read the class's own parameters.
+            if (it.type_params_len != class_type_params_len) continue;
             for (hir_mod.interfaceMembers(self.hir, decl)) |m| {
                 if (self.hir.kindOf(m) != .interface_member) continue;
                 const im = hir_mod.interfaceMemberOf(self.hir, m);
@@ -48820,7 +48823,8 @@ pub const Checker = struct {
         self: *Checker,
         class_node: NodeId,
         class_name: hir_mod.StringId,
-    ) ?TypeId {
+        class_params: []const TypeId,
+    ) CheckError!?TypeId {
         const iface_node = self.last_iface_decl_for_name.get(class_name) orelse return null;
         if (!self.declarationsShareNamespacePath(class_node, iface_node) or
             self.nearestDeclarationScope(class_node) != self.nearestDeclarationScope(iface_node))
@@ -48833,7 +48837,25 @@ pub const Checker = struct {
         {
             return null;
         }
-        return iface_t;
+        if (class_params.len == 0) return iface_t;
+        const info = self.generic_interfaces_by_decl.get(iface_node) orelse return iface_t;
+        if (info.params.len != class_params.len) return iface_t;
+        var subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+        defer subs.deinit(self.gpa);
+        for (info.params, class_params) |iface_param, class_param| {
+            if (iface_param != class_param) try subs.put(self.gpa, iface_param, class_param);
+        }
+        return if (subs.count() == 0) iface_t else try self.substituteType(iface_t, &subs);
+    }
+
+    /// Whether the generic class that `interface_node` merges with has been
+    /// checked. Its instance already has the interface's members, so the name
+    /// keeps standing for the class.
+    fn mergedGenericClassIsComplete(self: *Checker, interface_node: NodeId, name: hir_mod.StringId) bool {
+        if (!self.interfaceMergesWithClass(interface_node) or self.class_open_definitions.contains(name)) return false;
+        const info = self.generic_aliases.get(name) orelse return false;
+        const instance_t = self.class_instance_types.get(name) orelse return false;
+        return info.body == instance_t;
     }
 
     fn intersectionMemberVisibility(left: types.MemberVisibility, right: types.MemberVisibility) types.MemberVisibility {
@@ -49887,7 +49909,12 @@ pub const Checker = struct {
             try self.class_instance_types.put(self.gpa, cid.name, partial_instance_t);
             try self.class_name_by_static.put(self.gpa, partial_static_t, cid.name);
             try self.class_static_types.put(self.gpa, cid.name, partial_static_t);
-            if (class_param_ids.items.len > 0 and !self.generic_aliases.contains(cid.name)) {
+            const merges_generic_interface = if (self.last_iface_decl_for_name.get(cid.name)) |iface_node|
+                self.nearestDeclarationScope(node) == self.nearestDeclarationScope(iface_node) and
+                    !self.class_open_definitions.contains(cid.name)
+            else
+                false;
+            if (class_param_ids.items.len > 0 and (merges_generic_interface or !self.generic_aliases.contains(cid.name))) {
                 const definition = try self.interner.reserveGenericDefinition();
                 self.interner.setGenericDefinitionName(definition, cid.name);
                 self.engine.type_resolver = .{ .context = self, .resolve = resolveGenericTypeForEngine };
@@ -49895,11 +49922,11 @@ pub const Checker = struct {
                 try self.class_open_definitions.put(self.gpa, cid.name, definition);
                 open_definition = definition;
                 const partial_params = try self.gpa.dupe(TypeId, class_param_ids.items);
-                try self.generic_aliases.put(self.gpa, cid.name, .{
+                if (try self.generic_aliases.fetchPut(self.gpa, cid.name, .{
                     .params = partial_params,
                     .body = partial_instance_t,
                     .body_node = hir_mod.none_node_id,
-                });
+                })) |old| self.gpa.free(old.value.params);
             }
             try self.recordNarrow(cid.name, partial_static_t);
         }
@@ -51863,7 +51890,7 @@ pub const Checker = struct {
                     try self.decl_single_base.put(self.gpa, instance_t, pt);
                 }
             }
-            const merged_iface_t = self.mergedInterfaceTypeForClass(node, cid.name);
+            const merged_iface_t = try self.mergedInterfaceTypeForClass(node, cid.name, class_param_ids.items);
             const final_instance_t = if (merged_iface_t) |iface_t|
                 self.mergeInterfaceDeclarationTypePreservingIndexes(iface_t, instance_t) catch instance_t
             else
@@ -52806,7 +52833,8 @@ pub const Checker = struct {
             instance_t = self.interner.internObjectTypeWithIndexAndSymbol(refined_members.items, string_idx, number_idx, symbol_idx) catch return error.OutOfMemory;
             if (c.name != hir_mod.none_node_id and self.hir.kindOf(c.name) == .identifier) {
                 const cid = hir_mod.identifierOf(self.hir, c.name);
-                if (self.mergedInterfaceTypeForClass(node, cid.name)) |iface_t| {
+                const class_params = if (self.generic_aliases.get(cid.name)) |info| info.params else &.{};
+                if (try self.mergedInterfaceTypeForClass(node, cid.name, class_params)) |iface_t| {
                     instance_t = self.mergeInterfaceDeclarationTypePreservingIndexes(iface_t, instance_t) catch instance_t;
                 }
             }
@@ -76292,7 +76320,8 @@ pub const Checker = struct {
                 self.interner.pool.type_parameter_payloads.items[self.interner.pool.payloadOf(this_type)].constraint = final_t;
             }
             if (readonly_domains.any()) try self.readonly_index_types.put(self.gpa, final_t, readonly_domains);
-            try self.putTypeName(id.name, final_t);
+            const class_owns_name = param_ids.items.len > 0 and self.mergedGenericClassIsComplete(node, id.name);
+            if (!class_owns_name) try self.putTypeName(id.name, final_t);
             for (extends) |extends_node| {
                 if (self.hir.kindOf(extends_node) != .type_ref) continue;
                 if (hir_mod.typeRefOf(self.hir, extends_node).qualifier_len != 1) continue;
@@ -76321,7 +76350,9 @@ pub const Checker = struct {
             {
                 try self.last_iface_decl_for_name.put(self.gpa, id.name, node);
             }
-            if (param_ids.items.len > 0) {
+            if (class_owns_name) {
+                try self.recordGenericInterfaceDecl(node, param_ids.items, final_t);
+            } else if (param_ids.items.len > 0) {
                 if (keep_first_params and self.generic_aliases.get(id.name) != null) {
                     // Keep the first declaration's type parameters — the
                     // unified merge above rewrote this declaration's
@@ -335747,5 +335778,19 @@ test "checker: a conditional on a keyed lookup waits for the key" {
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.expected_n_arguments, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 3);
+}
+
+test "checker: a generic interface merges into the generic class of its name" {
+    const b = try newBoundSetup(
+        \\class A<T> { on(v: T): T { return v; } self(): A<T> { return this; } more() { return this.extra; } } interface A<T> { extra?: T; twice(v: T): void } declare const a: A<string>; a.on("a").length; a.twice("a"); a.self().twice("a"); const x: string | undefined = a.more();
+        \\interface D<T> { v: T } class D<T> { get() { return this.v; } me(): D<T> { return this; } } declare const d: D<number>; d.v.toFixed(); d.get().toFixed(); d.me().v.toFixed();
+        \\a.twice(1);
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.argument_type_mismatch, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 3);
 }
