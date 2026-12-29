@@ -34,6 +34,44 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     return e;
   }
 
+  function defineLazyBuiltin(names, initFn) {
+    let loaded = false;
+    let value;
+    const ensure = () => {
+      if (!loaded) {
+        loaded = true;
+        value = initFn();
+        for (let i = 0; i < names.length; i++) {
+          Object.defineProperty(builtins, names[i], {
+            value,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+        }
+      }
+      return value;
+    };
+    for (let i = 0; i < names.length; i++) {
+      Object.defineProperty(builtins, names[i], {
+        get: ensure,
+        set(v) {
+          loaded = true;
+          value = v;
+          Object.defineProperty(builtins, names[i], {
+            value: v,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+        },
+        enumerable: true,
+        configurable: true,
+      });
+    }
+    return ensure;
+  }
+
   // ---- 1. Timers: refresh(), [Symbol.dispose](), hasRef(), arg validation ----
   {
     const origSetTimeout = globalThis.setTimeout;
@@ -1206,15 +1244,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       return ((s2 << 16) | s1) >>> 0;
     }
-    const crc32Table = new Uint32Array(256);
-    for (let ci = 0; ci < 256; ci++) {
-      let c = ci;
-      for (let cj = 0; cj < 8; cj++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
-      crc32Table[ci] = c >>> 0;
-    }
+    let crc32Table = null;
+    const getZlibCrc32Table = () => {
+      if (!crc32Table) {
+        crc32Table = new Uint32Array(256);
+        for (let ci = 0; ci < 256; ci++) {
+          let c = ci;
+          for (let cj = 0; cj < 8; cj++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+          crc32Table[ci] = c >>> 0;
+        }
+      }
+      return crc32Table;
+    };
     const updateCrc32 = (crc, buf) => {
+      const tbl = getZlibCrc32Table();
       let c = (crc ^ 0xffffffff) >>> 0;
-      for (let i = 0; i < buf.byteLength; i++) c = crc32Table[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+      for (let i = 0; i < buf.byteLength; i++) c = tbl[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
       return (c ^ 0xffffffff) >>> 0;
     };
 
@@ -2480,12 +2525,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     Object.defineProperty(zlib, 'codes', { value: zlibCodes, writable: false, configurable: false, enumerable: true });
 
     // IEEE 802.3 CRC-32 (Node 22+ zlib.crc32)
-    const crcTable = new Uint32Array(256);
-    for (let i = 0; i < 256; i++) {
-      let c = i;
-      for (let j = 0; j < 8; j++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
-      crcTable[i] = c >>> 0;
-    }
     zlib.crc32 = function crc32(data, value = 0) {
       if (typeof data !== 'string' && !ArrayBuffer.isView(data)) {
         throw nodeErr('ERR_INVALID_ARG_TYPE', `The "data" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received ${fmtZlibReceived(data)}`, TypeError);
@@ -2496,10 +2535,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) {
         throw nodeErr('ERR_OUT_OF_RANGE', `The value of "value" is out of range. It must be >= 0 and <= 4294967295. Received ${value}`, RangeError);
       }
+      const tbl = getZlibCrc32Table();
       const buf = typeof data === 'string' ? Buffer.from(data, 'utf8') : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
       let crc = (value ^ 0xffffffff) >>> 0;
       for (let i = 0; i < buf.byteLength; i++) {
-        crc = (crcTable[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8)) >>> 0;
+        crc = (tbl[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8)) >>> 0;
       }
       return (crc ^ 0xffffffff) >>> 0;
     };
@@ -22734,18 +22774,24 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
       }
     }
-    let defaultServers = ['127.0.0.1'];
-    try {
-      if (builtins.fs && typeof builtins.fs.readFileSync === 'function') {
-        const resolvText = builtins.fs.readFileSync('/etc/resolv.conf', 'utf8');
-        const found = [];
-        for (const line of resolvText.split(/\r?\n/)) {
-          const m = /^\s*nameserver\s+([^\s#;]+)/.exec(line);
-          if (m && m[1]) found.push(m[1]);
-        }
-        if (found.length > 0) defaultServers = found;
+    let defaultServers = null;
+    function getDefaultServers() {
+      if (defaultServers === null) {
+        defaultServers = ['127.0.0.1'];
+        try {
+          if (builtins.fs && typeof builtins.fs.readFileSync === 'function') {
+            const resolvText = builtins.fs.readFileSync('/etc/resolv.conf', 'utf8');
+            const found = [];
+            for (const line of resolvText.split(/\r?\n/)) {
+              const m = /^\s*nameserver\s+([^\s#;]+)/.exec(line);
+              if (m && m[1]) found.push(m[1]);
+            }
+            if (found.length > 0) defaultServers = found;
+          }
+        } catch {}
       }
-    } catch {}
+      return defaultServers;
+    }
     let emittedDep0118 = false;
 
     function normalizeServers(servers) {
@@ -23159,7 +23205,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     dnsMod.getDefaultResultOrder = function getDefaultResultOrder() { return defaultOrder; };
     dnsPromises.setDefaultResultOrder = dnsMod.setDefaultResultOrder;
     dnsPromises.getDefaultResultOrder = dnsMod.getDefaultResultOrder;
-    dnsMod.getServers = function getServers() { return defaultServers.slice(); };
+    dnsMod.getServers = function getServers() { return getDefaultServers().slice(); };
     let defaultResolver = null;
     let defaultPromResolver = null;
     dnsMod.setServers = function setServers(servers) {
@@ -23399,7 +23445,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const o = validateResolverOpts(options);
         this._timeout = o.timeout;
         this._tries = o.tries;
-        this._servers = defaultServers.slice();
+        this._servers = getDefaultServers().slice();
         this._pending = new Set();
         this._cancelled = false;
         this._handle = {
@@ -23724,12 +23770,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   // 23f. node:querystring.escape Node-exact surrogate handling + ERR_INVALID_URI
   if (builtins.querystring) {
     const qsMod = builtins.querystring;
-    const hexTable = new Array(256);
-    for (let i = 0; i < 256; i++) hexTable[i] = '%' + (i < 16 ? '0' : '') + i.toString(16).toUpperCase();
+    let hexTable = null;
     const isSafeQs = (c) =>
       (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || (c >= 0x30 && c <= 0x39) ||
       c === 0x21 || c === 0x27 || c === 0x28 || c === 0x29 || c === 0x2a || c === 0x2d || c === 0x2e || c === 0x5f || c === 0x7e;
     qsMod.escape = function escape(str) {
+      if (!hexTable) {
+        hexTable = new Array(256);
+        for (let i = 0; i < 256; i++) hexTable[i] = '%' + (i < 16 ? '0' : '') + i.toString(16).toUpperCase();
+      }
       if (typeof str !== 'string') {
         if (typeof str === 'object') str = `${str}`;
         else str += '';
@@ -31782,7 +31831,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   }
 
   // Real RFC 7540 HTTP/2 wire framing over node:net (#420, #421, #422, #423, #533, #867, #254, #592)
-  {
+  defineLazyBuiltin(['http2', 'node:http2'], () => {
     const netMod = builtins.net;
     const HTTP2_PREFACE = Buffer.from('PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n', 'ascii');
     class NghttpError extends Error {
@@ -36691,9 +36740,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       },
       connect: connectHttp2,
       _activeSessionCount() { return activeH2Sessions.size; },
+      performServerHandshake(socket, options = {}) {
+        if (!socket || typeof socket !== 'object') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "socket" argument must be an instance of net.Socket.', TypeError);
+        }
+        if (socket._http2Bound) {
+          throw nodeErr('ERR_HTTP2_SOCKET_BOUND', 'The socket is already bound to an Http2Session');
+        }
+        socket._http2Bound = true;
+        return new Http2Session(0, socket, options);
+      },
     };
-    builtins.http2 = builtins['node:http2'] = http2Mod;
-  }
+    return http2Mod;
+  });
   // Native zig-js node:inspector & node:inspector/promises (#428, #888)
   {
     const inspConnect = globalThis.__home_tool_inspector_connect;
@@ -39732,6 +39791,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
   // node:wasi (WASI preview1 host bindings)
   if (!builtins.wasi) {
+    defineLazyBuiltin(['wasi', 'node:wasi'], () => {
     const WASI_ESUCCESS = 0;
     const WASI_EBADF = 8;
     const WASI_EINVAL = 28;
@@ -40050,9 +40110,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
       }
     }
-    const wasiMod = { WASI };
-    builtins.wasi = wasiMod;
-    builtins['node:wasi'] = wasiMod;
+    return { WASI };
+    });
   }
 
   // node:test/reporters (prefix-only module: tap, spec, dot, junit, lcov)
@@ -40243,32 +40302,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     builtins.net.BoundSocket = BoundSocket;
     if (builtins['node:net'] && builtins['node:net'] !== builtins.net) builtins['node:net'].BoundSocket = BoundSocket;
   }
-  if (builtins.http2 && typeof builtins.http2.performServerHandshake !== 'function') {
-    builtins.http2.performServerHandshake = function performServerHandshake(socket, options = {}) {
-      if (!socket || typeof socket !== 'object') {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "socket" argument must be an instance of net.Socket.', TypeError);
-      }
-      if (socket._http2Bound) {
-        throw nodeErr('ERR_HTTP2_SOCKET_BOUND', 'The socket is already bound to an Http2Session');
-      }
-      socket._http2Bound = true;
-      const SessionCtor = builtins.http2.Http2Session;
-      if (typeof SessionCtor === 'function') {
-        return new SessionCtor(0, socket, options);
-      }
-      const ee = new EventEmitter();
-      ee.socket = socket;
-      ee.type = 0;
-      ee.destroyed = false;
-      ee.closed = false;
-      ee.close = (cb) => { ee.closed = true; ee.emit('close'); if (typeof cb === 'function') queueMicrotask(cb); };
-      ee.destroy = () => { ee.destroyed = true; ee.emit('close'); };
-      return ee;
-    };
-    if (builtins['node:http2'] && builtins['node:http2'] !== builtins.http2) {
-      builtins['node:http2'].performServerHandshake = builtins.http2.performServerHandshake;
-    }
-  }
 
   // inspector Network / NetworkResources / DOMStorage (Node 22+/24+)
   if (builtins.inspector) {
@@ -40453,7 +40486,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
   // ---- Wave F85: node:stream/iter & node:zlib/iter (pull/push/broadcast/share/duplex/consumers) ----
   {
-    const toStreamable = Symbol.for('Stream.toStreamable');
+    const hasStreamIterFlag2 = Boolean(
+      typeof globalThis.process !== 'undefined' &&
+      Array.isArray(globalThis.process.execArgv) &&
+      globalThis.process.execArgv.some((a) => a === '--experimental-stream-iter' || a === '--experimental-stream-iter=true')
+    );
+    let siLoaded = false;
+    let siMods = null;
+    function ensureStreamIterMods() {
+      if (siLoaded) return siMods;
+      siLoaded = true;
+      const toStreamable = Symbol.for('Stream.toStreamable');
     const toAsyncStreamable = Symbol.for('Stream.toAsyncStreamable');
     const broadcastProtocol = Symbol.for('Stream.broadcastProtocol');
     const shareProtocol = Symbol.for('Stream.shareProtocol');
@@ -42920,32 +42963,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     });
 
     const streamIterMod = Object.assign({ Stream: StreamNamespace }, StreamNamespace);
-    globalThis.__home_stream_iter_internal = streamIterMod;
-    if (hasStreamIterFlag2) {
-      let streamIterWarned = false;
-      const getStreamIterWithWarn = () => {
-        if (!streamIterWarned) {
-          streamIterWarned = true;
-          if (globalThis.process && typeof globalThis.process.emitWarning === 'function') {
-            try {
-              globalThis.process.emitWarning('The stream/iter API is an experimental feature and might change at any time', 'ExperimentalWarning');
-            } catch {}
-          }
-        }
-        return streamIterMod;
-      };
-      Object.defineProperty(builtins, 'stream/iter', {
-        get: getStreamIterWithWarn,
-        configurable: true,
-        enumerable: true,
-      });
-      Object.defineProperty(builtins, 'node:stream/iter', {
-        get: getStreamIterWithWarn,
-        configurable: true,
-        enumerable: true,
-      });
-    }
-
+    let zlibIterMod = null;
     // node:zlib/iter transforms backed by node:zlib
     if (builtins.zlib) {
       const zMod = builtins.zlib;
@@ -43096,7 +43114,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           },
         };
       };
-      const zlibIterMod = {
+      zlibIterMod = {
         compressGzip: makeZlibIterTransform('gzipSync'),
         compressGzipSync: makeZlibIterTransform('gzipSync'),
         decompressGzip: makeZlibIterTransform('gunzipSync'),
@@ -43118,7 +43136,32 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         decompressZstd: makeZlibIterTransform('zstdDecompressSync'),
         decompressZstdSync: makeZlibIterTransform('zstdDecompressSync'),
       };
-      builtins['zlib/iter'] = builtins['node:zlib/iter'] = zlibIterMod;
+    }
+      siMods = { streamIterMod, zlibIterMod };
+      return siMods;
+    }
+    Object.defineProperty(globalThis, '__home_stream_iter_internal', {
+      get() { return ensureStreamIterMods().streamIterMod; },
+      configurable: true,
+    });
+    if (hasStreamIterFlag2) {
+      let streamIterWarned = false;
+      const getStreamIterWithWarn = () => {
+        if (!streamIterWarned) {
+          streamIterWarned = true;
+          if (globalThis.process && typeof globalThis.process.emitWarning === 'function') {
+            try {
+              globalThis.process.emitWarning('The stream/iter API is an experimental feature and might change at any time', 'ExperimentalWarning');
+            } catch {}
+          }
+        }
+        return ensureStreamIterMods().streamIterMod;
+      };
+      Object.defineProperty(builtins, 'stream/iter', { get: getStreamIterWithWarn, configurable: true, enumerable: true });
+      Object.defineProperty(builtins, 'node:stream/iter', { get: getStreamIterWithWarn, configurable: true, enumerable: true });
+    }
+    if (builtins.zlib) {
+      defineLazyBuiltin(['zlib/iter', 'node:zlib/iter'], () => ensureStreamIterMods().zlibIterMod);
     }
   }
 
@@ -43576,9 +43619,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   }
   {
     const target = builtins['bun:internal-for-testing'] || (builtins['bun:internal-for-testing'] = {});
-    const exposed = target.exposedInternals || Object.create(null);
-    const kSocketSym = Symbol.for('::bunhttp2socket::');
-    const h2 = builtins.http2 || {};
+    let exposedBuilt = false;
+    let exposedVal = target.exposedInternals || null;
+    function ensureExposedInternals() {
+      if (exposedBuilt) return exposedVal;
+      exposedBuilt = true;
+      const exposed = exposedVal || Object.create(null);
+      const kSocketSym = Symbol.for('::bunhttp2socket::');
+      const h2 = builtins.http2 || {};
     if (h2.Http2Session && h2.Http2Session.prototype && !Object.getOwnPropertyDescriptor(h2.Http2Session.prototype, kSocketSym)) {
       Object.defineProperty(h2.Http2Session.prototype, kSocketSym, {
         configurable: true,
@@ -43986,7 +44034,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     exposed['internal/util'] = builtins.util || {};
     exposed['internal/util/types'] = (builtins.util && builtins.util.types) || {};
     exposed['internal/buffer'] = builtins.buffer || {};
-    target.exposedInternals = exposed;
+      exposedVal = exposed;
+      return exposedVal;
+    }
+    Object.defineProperty(target, 'exposedInternals', {
+      get: ensureExposedInternals,
+      set(v) { exposedBuilt = true; exposedVal = v; },
+      configurable: true,
+      enumerable: true,
+    });
     if (!target.timerInternals) {
       target.timerInternals = {
         timerClockMs() {

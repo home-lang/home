@@ -1962,17 +1962,22 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   };
 
   // ---- node:querystring ----
-  const qsNoEscape = new Int8Array(128);
-  for (let i = 0; i < 128; i++) {
-    // Unescaped in Node querystring.escape: A-Z a-z 0-9 - _ . ! ~ * ' ( )
-    if (
-      (i >= 0x30 && i <= 0x39) || (i >= 0x41 && i <= 0x5a) || (i >= 0x61 && i <= 0x7a) ||
-      i === 0x21 || i === 0x27 || i === 0x28 || i === 0x29 || i === 0x2a ||
-      i === 0x2d || i === 0x2e || i === 0x5f || i === 0x7e
-    ) qsNoEscape[i] = 1;
+  let qsNoEscape = null;
+  let qsHexTable = null;
+  function ensureQsTables() {
+    if (qsNoEscape) return;
+    qsNoEscape = new Int8Array(128);
+    for (let i = 0; i < 128; i++) {
+      // Unescaped in Node querystring.escape: A-Z a-z 0-9 - _ . ! ~ * ' ( )
+      if (
+        (i >= 0x30 && i <= 0x39) || (i >= 0x41 && i <= 0x5a) || (i >= 0x61 && i <= 0x7a) ||
+        i === 0x21 || i === 0x27 || i === 0x28 || i === 0x29 || i === 0x2a ||
+        i === 0x2d || i === 0x2e || i === 0x5f || i === 0x7e
+      ) qsNoEscape[i] = 1;
+    }
+    qsHexTable = new Array(256);
+    for (let i = 0; i < 256; i++) qsHexTable[i] = '%' + (i < 16 ? '0' : '') + i.toString(16).toUpperCase();
   }
-  const qsHexTable = new Array(256);
-  for (let i = 0; i < 256; i++) qsHexTable[i] = '%' + (i < 16 ? '0' : '') + i.toString(16).toUpperCase();
 
   function qsEscape(str) {
     if (typeof str !== 'string') {
@@ -1981,6 +1986,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     }
     const len = str.length;
     if (len === 0) return '';
+    ensureQsTables();
     let out = '';
     let lastPos = 0;
     for (let i = 0; i < len; i++) {
@@ -12552,10 +12558,16 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     const osMod = builtins['node:os'] || builtins.os;
     const plat = process.platform === 'darwin' ? 'MacIntel'
       : (process.platform === 'win32' ? 'Win32' : `Linux ${process.arch === 'arm64' ? 'aarch64' : 'x86_64'}`);
-    const cpuCount = (osMod && typeof osMod.cpus === 'function') ? Math.max(1, osMod.cpus().length) : 1;
+    let cachedCpuCount = 0;
+    function getCpuCount() {
+      if (cachedCpuCount === 0) {
+        cachedCpuCount = (osMod && typeof osMod.cpus === 'function') ? Math.max(1, osMod.cpus().length) : 1;
+      }
+      return cachedCpuCount;
+    }
     class Navigator {}
     Object.defineProperties(Navigator.prototype, {
-      hardwareConcurrency: { get() { return cpuCount; }, enumerable: true, configurable: true },
+      hardwareConcurrency: { get() { return getCpuCount(); }, enumerable: true, configurable: true },
       userAgent: { get() { return 'Home/1.0 (Bun/1.4.3 compatible)'; }, enumerable: true, configurable: true },
       platform: { get() { return plat; }, enumerable: true, configurable: true },
       onLine: { get() { return true; }, enumerable: true, configurable: true },

@@ -126,11 +126,17 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
   };
 
   // Fast non-cryptographic hashes (CRC32, Adler32, FNV-1a, Wyhash-style 64-bit)
-  const crcTable = new Uint32Array(256);
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
-    crcTable[n] = c >>> 0;
+  let crcTable = null;
+  function getCrcTable() {
+    if (!crcTable) {
+      crcTable = new Uint32Array(256);
+      for (let n = 0; n < 256; n++) {
+        let c = n;
+        for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+        crcTable[n] = c >>> 0;
+      }
+    }
+    return crcTable;
   }
   function hashBytes(input) {
     if (typeof input === 'string') return Buffer.from(input, 'utf8');
@@ -139,9 +145,10 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     throw new TypeError('Bun.hash expects a string, ArrayBuffer, or TypedArray');
   }
   function crc32(input) {
+    const tbl = getCrcTable();
     const bytes = hashBytes(input);
     let c = 0xffffffff;
-    for (let i = 0; i < bytes.length; i++) c = crcTable[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+    for (let i = 0; i < bytes.length; i++) c = tbl[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
     return (c ^ 0xffffffff) >>> 0;
   }
   function adler32(input) {
@@ -2900,15 +2907,10 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
   // Native Bun.Image (#593) — real binary image header inspection, PNG codec
   // (using native Zig zlib deflate/inflate + IEEE CRC32), resize, crop, flip
   // =========================================================================
-  const CRC32_TABLE = new Uint32Array(256);
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
-    CRC32_TABLE[n] = c >>> 0;
-  }
   function crc32Bytes(buf, start = 0, end = buf.length) {
+    const tbl = getCrcTable();
     let c = 0xffffffff;
-    for (let i = start; i < end; i++) c = CRC32_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+    for (let i = start; i < end; i++) c = tbl[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
     return (c ^ 0xffffffff) >>> 0;
   }
   function paethPredictor(a, b, c) {
