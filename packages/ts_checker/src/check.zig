@@ -37568,6 +37568,14 @@ pub const Checker = struct {
         return subs.count() != 0;
     }
 
+    /// `on("click", e => {})` with `h: Handler<K>`: only the earlier
+    /// arguments say which branch of the conditional is the callback's type.
+    fn signatureParameterIsConditional(self: *Checker, sig: TypeId, index: usize) bool {
+        const params = self.interner.signatureParams(sig);
+        if (index >= params.len or params[index] >= self.interner.pool.typeCount()) return false;
+        return self.interner.pool.flagsOf(params[index]).is_conditional;
+    }
+
     fn contextualCallArgumentType(
         self: *Checker,
         raw_sig: TypeId,
@@ -37629,6 +37637,7 @@ pub const Checker = struct {
             }
             if (arg_index == 0 or
                 (self.hir.kindOf(callee_node) != .member_access and !self.callCalleeHasOverloadSet(callee_node) and
+                    !self.signatureParameterIsConditional(sig, arg_index) and
                     !(call_node != hir_mod.none_node_id and self.hir.kindOf(call_node) == .new_expr)) or
                 self.generic_signature_params.get(sig) == null) break :blk sig;
             var stable_count = arg_index;
@@ -335409,6 +335418,19 @@ test "checker: a union member that takes too few parameters gives a callback no 
     const b = try newBoundSetup(
         \\type Handler = (() => void) | ((e: { x: number }) => void); const a: Handler = e => { e.x.toFixed(); }; const b: Handler = () => {}; declare function listen(h: Handler): void; listen(e => { e.x.toFixed(); }); interface Props { onChange?: (() => void) | ((v: string) => void) } const p: Props = { onChange: v => { v.length; } };
         \\listen(e => { e.nope; });
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: earlier arguments pick the branch of a conditional callback type" {
+    const b = try newBoundSetup(
+        \\type On<K> = K extends "a" ? (e: { n: number }) => void : (e: { s: string }) => void; declare function on<K extends "a" | "b">(k: K, h: On<K>): void; on("a", e => { e.n.toFixed(); }); on("b", e => { e.s.length; }); type One<T> = [T] extends [string] ? (e: T) => void : (e: boolean) => void; declare function one<T>(t: T, h: One<T>): void; one(true, e => { const b: boolean = e; });
+        \\on("b", e => { e.n; });
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
