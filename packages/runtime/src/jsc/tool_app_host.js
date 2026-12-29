@@ -558,7 +558,8 @@
       const v = String(value);
       if (k === 'set-cookie') { this._cookies.push(v); return; }
       const ex = this._map.get(k);
-      this._map.set(k, ex === undefined ? v : ex + ', ' + v);
+      const sep = k === 'cookie' ? '; ' : ', ';
+      this._map.set(k, ex === undefined ? v : ex + sep + v);
     }
     set(name, value) {
       const k = String(name).toLowerCase();
@@ -597,7 +598,52 @@
     values() { return this._pairs().map(p => p[1])[Symbol.iterator](); }
     [Symbol.iterator]() { return this.entries(); }
   }
-  if (typeof globalThis.Headers !== 'function') globalThis.Headers = HomeHeaders;
+  if (typeof globalThis.Headers !== 'function') {
+    globalThis.Headers = HomeHeaders;
+  } else if (globalThis.Headers.prototype && typeof globalThis.Headers.prototype.append === 'function' && !globalThis.Headers.prototype.__homeCookieAppendWrapped) {
+    const OrigHeaders = globalThis.Headers;
+    const origAppend = OrigHeaders.prototype.append;
+    OrigHeaders.prototype.append = function append(name, value) {
+      if (String(name).toLowerCase() === 'cookie' && this.has('cookie')) {
+        this.set('cookie', this.get('cookie') + '; ' + String(value));
+        return;
+      }
+      return origAppend.call(this, name, value);
+    };
+    Object.defineProperty(OrigHeaders.prototype, '__homeCookieAppendWrapped', { value: true, configurable: true });
+    const WrappedHeaders = function Headers(init) {
+      if (!new.target) throw new TypeError("Class constructor Headers cannot be invoked without 'new'");
+      if (Array.isArray(init)) {
+        let cookieCount = 0;
+        for (let i = 0; i < init.length; i++) {
+          if (Array.isArray(init[i]) && init[i].length >= 2 && String(init[i][0]).toLowerCase() === 'cookie') {
+            cookieCount++;
+          }
+        }
+        if (cookieCount > 1) {
+          const inst = new OrigHeaders();
+          for (let i = 0; i < init.length; i++) {
+            const pair = init[i];
+            if (!Array.isArray(pair) || pair.length !== 2) return new OrigHeaders(init);
+            inst.append(pair[0], pair[1]);
+          }
+          if (new.target !== WrappedHeaders && new.target.prototype && Object.getPrototypeOf(inst) !== new.target.prototype) {
+            Object.setPrototypeOf(inst, new.target.prototype);
+          }
+          return inst;
+        }
+      }
+      const inst = init === undefined ? new OrigHeaders() : new OrigHeaders(init);
+      if (new.target !== WrappedHeaders && new.target.prototype && Object.getPrototypeOf(inst) !== new.target.prototype) {
+        Object.setPrototypeOf(inst, new.target.prototype);
+      }
+      return inst;
+    };
+    WrappedHeaders.prototype = OrigHeaders.prototype;
+    Object.defineProperty(WrappedHeaders.prototype, 'constructor', { value: WrappedHeaders, writable: true, enumerable: false, configurable: true });
+    Object.setPrototypeOf(WrappedHeaders, OrigHeaders);
+    globalThis.Headers = WrappedHeaders;
+  }
   const HeadersCtor = globalThis.Headers;
 
   function headersToPairs(h) {
@@ -1887,7 +1933,7 @@
   // Native Non-blocking fetch()
   // -------------------------------------------------------------------------
 
-  globalThis.fetch = function fetch(input, init) {
+  globalThis.fetch = function fetch(input, init = undefined) {
     return new Promise((resolve, reject) => {
       let url;
       let method = 'GET';
@@ -5181,17 +5227,25 @@
       try { return fs.statSync(s.path).isFile(); } catch { return false; }
     };
     BunFile.prototype.bytes = async function bytes() {
+      const s = getBunFileState(this);
+      if (s.pendingWrite) await s.pendingWrite;
       const b = readBunFileSlice(this);
       return new Uint8Array(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength));
     };
     BunFile.prototype.arrayBuffer = async function arrayBuffer() {
+      const s = getBunFileState(this);
+      if (s.pendingWrite) await s.pendingWrite;
       const b = readBunFileSlice(this);
       return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
     };
     BunFile.prototype.text = async function text() {
+      const s = getBunFileState(this);
+      if (s.pendingWrite) await s.pendingWrite;
       return readBunFileText(this);
     };
     BunFile.prototype.json = async function json() {
+      const s = getBunFileState(this);
+      if (s.pendingWrite) await s.pendingWrite;
       return JSON.parse(readBunFileText(this));
     };
     BunFile.prototype.slice = function slice(start, end, contentType) {
@@ -5204,9 +5258,73 @@
     };
     BunFile.prototype.delete = async function deleteFile() {
       const s = getBunFileState(this);
+      if (s.pendingWrite) await s.pendingWrite;
       fs.unlinkSync(s.path);
     };
     BunFile.prototype.unlink = BunFile.prototype.delete;
+    BunFile.prototype.write = function writeFile(data) {
+      const s = getBunFileState(this);
+      const p = bunApi.write(this, data);
+      s.pendingWrite = p;
+      p.then(
+        () => { if (s.pendingWrite === p) s.pendingWrite = null; },
+        () => { if (s.pendingWrite === p) s.pendingWrite = null; },
+      );
+      return p;
+    };
+    BunFile.prototype.stat = async function statFile() {
+      const s = getBunFileState(this);
+      if (s.pendingWrite) await s.pendingWrite;
+      return fs.statSync(s.path);
+    };
+    BunFile.prototype.writer = function fileWriter() {
+      const s = getBunFileState(this);
+      const chunks = [];
+      let ended = false;
+      const flushSync = () => {
+        const total = chunks.reduce((acc, b) => acc + b.byteLength, 0);
+        if (chunks.length > 0 || !ended) {
+          const out = chunks.length > 0 ? concatUint8(chunks) : new Uint8Array(0);
+          fs.writeFileSync(s.path, BufferCtor.from(out.buffer, out.byteOffset, out.byteLength));
+          chunks.length = 0;
+        }
+        return total;
+      };
+      return {
+        write(chunk) {
+          if (chunk === undefined || chunk === null) return 0;
+          const b = toUint8(chunk);
+          chunks.push(b);
+          return b.byteLength;
+        },
+        flush() { return flushSync(); },
+        end() {
+          const n = flushSync();
+          ended = true;
+          return Promise.resolve(n);
+        },
+        ref() {},
+        unref() {},
+      };
+    };
+    if (typeof globalThis.Blob === 'function' && globalThis.Blob.prototype) {
+      const readOnlyErr = () => new Error('Cannot write to a Blob backed by bytes, which are always read-only');
+      if (typeof globalThis.Blob.prototype.write !== 'function') {
+        globalThis.Blob.prototype.write = function write() { throw readOnlyErr(); };
+      }
+      if (typeof globalThis.Blob.prototype.unlink !== 'function') {
+        globalThis.Blob.prototype.unlink = function unlink() { throw readOnlyErr(); };
+      }
+      if (typeof globalThis.Blob.prototype.delete !== 'function') {
+        globalThis.Blob.prototype.delete = function deleteBlob() { throw readOnlyErr(); };
+      }
+      if (typeof globalThis.Blob.prototype.writer !== 'function') {
+        globalThis.Blob.prototype.writer = function writer() { throw readOnlyErr(); };
+      }
+      if (typeof globalThis.Blob.prototype.stat !== 'function') {
+        globalThis.Blob.prototype.stat = async function stat() { return undefined; };
+      }
+    }
     BunFile.prototype.stream = function stream() {
       return makeFileBackingStream(getBunFileState(this).path, false);
     };

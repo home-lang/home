@@ -3569,6 +3569,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (typeof globalThis.structuredClone === 'function') {
       const origSC = globalThis.structuredClone;
       globalThis.structuredClone = function structuredClone(value, options) {
+        if (value && typeof value === 'object' && typeof value.__homeFilePath === 'string' && globalThis.Bun && typeof globalThis.Bun.file === 'function') {
+          return globalThis.Bun.file(value.__homeFilePath);
+        }
         const transfer = options && typeof options === 'object' ? options.transfer : undefined;
         if (transfer !== undefined || isBrandedFh(value)) {
           return transferClone(value, transfer).cloned;

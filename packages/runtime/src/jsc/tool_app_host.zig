@@ -847,6 +847,7 @@ fn runFetchJob(allocator: std.mem.Allocator, slot: *FetchSlot) !void {
     var std_headers: std.http.Client.Request.Headers = .{
         .user_agent = .{ .override = "Home/1.0" },
     };
+    var keep_alive = true;
     var extra_headers: std.ArrayListUnmanaged(std.http.Header) = .empty;
     if (slot.req_headers_json.len > 2) {
         if (std.json.parseFromSlice(std.json.Value, arena, slot.req_headers_json, .{})) |parsed| {
@@ -855,7 +856,12 @@ fn runFetchJob(allocator: std.mem.Allocator, slot: *FetchSlot) !void {
                     if (pair != .array or pair.array.items.len < 2) continue;
                     const k = if (pair.array.items[0] == .string) pair.array.items[0].string else continue;
                     const v = if (pair.array.items[1] == .string) pair.array.items[1].string else continue;
-                    if (std.ascii.eqlIgnoreCase(k, "content-length") or std.ascii.eqlIgnoreCase(k, "connection")) continue;
+                    if (std.ascii.eqlIgnoreCase(k, "content-length")) continue;
+                    if (std.ascii.eqlIgnoreCase(k, "connection")) {
+                        std_headers.connection = .{ .override = v };
+                        if (std.ascii.eqlIgnoreCase(v, "close")) keep_alive = false;
+                        continue;
+                    }
                     if (std.ascii.eqlIgnoreCase(k, "host")) {
                         std_headers.host = .{ .override = v };
                         continue;
@@ -897,7 +903,7 @@ fn runFetchJob(allocator: std.mem.Allocator, slot: *FetchSlot) !void {
         .redirect_behavior = redirect_behavior,
         .headers = std_headers,
         .extra_headers = extra_headers.items,
-        .keep_alive = false,
+        .keep_alive = keep_alive,
     });
     defer req.deinit();
 
