@@ -100331,6 +100331,15 @@ pub const Checker = struct {
                         }
                     }
                 }
+                // The binder has no scope for a callback inside some
+                // expressions, and its parameter still hides an outer name.
+                if (current != hir_mod.none_node_id) switch (self.hir.kindOf(current)) {
+                    .fn_decl, .fn_expr, .arrow_fn => for (hir_mod.fnParams(self.hir, current)) |param| {
+                        if (self.hir.kindOf(param) == .parameter and
+                            self.bindingPatternDeclaresName(hir_mod.parameterOf(self.hir, param).name, name)) return param;
+                    },
+                    else => {},
+                };
                 if (current == hir_mod.none_node_id) break;
             }
             return null;
@@ -330896,4 +330905,17 @@ test "checker: a type that takes a string apart recurses fully" {
     try T.expect(s.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(s, 4);
+}
+
+test "checker: a callback parameter hides an outer constant" {
+    const b = try newBoundSetup(
+        \\const m = "a"; [1].map(m => m.toFixed()); function f() { const d = { a: 1 }; return [new Date()].map(function (d) { return d.getTime(); }); } const k = { a: 1 }; [{ k: { b: 1 } }].forEach(({ k }) => k.b.toFixed());
+        \\[1].map(m => m.trim());
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
 }
