@@ -2,23 +2,61 @@
 globalThis.__home_tool_init_ws = function(deps) {
   'use strict';
   const { builtins, Buffer } = deps;
+  const blobBytes = builtins[Symbol.for('home.blobBytes')] || (() => null);
+  // XOR with a four byte mask, a word at a time. Returns a copy.
+  function maskedCopy(bytes, mask) {
+    const words = new Uint32Array((bytes.byteLength + 3) >> 2);
+    const out = new Uint8Array(words.buffer);
+    out.set(bytes);
+    const key = new Uint32Array(new Uint8Array([mask[0], mask[1], mask[2], mask[3]]).buffer)[0];
+    for (let i = 0; i < words.length; i++) words[i] ^= key;
+    return Buffer.from(out.buffer, 0, bytes.byteLength);
+  }
+
   // ---- 9. RFC 6455 WebSocket client, Bun.cron.parse, node:tls/http2/inspector ----
   if (typeof globalThis.WebSocket !== 'function' && builtins.net && builtins.crypto) {
     const net = builtins.net;
     const crypto = builtins.crypto;
     const wsStates = new WeakMap();
+    const KINDS = ['open', 'message', 'error', 'close', 'ping', 'pong'];
+    const BINARY_TYPES = ['nodebuffer', 'arraybuffer', 'blob'];
+    const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
     function getWsState(ws) {
       const s = wsStates.get(ws);
       if (!s) throw new TypeError('Invalid WebSocket receiver');
       return s;
     }
+    function syntaxError(message) { return new DOMException(message, 'SyntaxError'); }
+
+    function socketAddress(input) {
+      let u;
+      try { u = new URL(String(input)); } catch { throw syntaxError(`Invalid url for WebSocket ${input}`); }
+      if (u.protocol === 'http:') u.protocol = 'ws:';
+      else if (u.protocol === 'https:') u.protocol = 'wss:';
+      if (u.protocol !== 'ws:' && u.protocol !== 'wss:') throw syntaxError(`Wrong url scheme for WebSocket ${u.href}`);
+      if (u.hash || u.href.endsWith('#')) throw syntaxError(`URL has fragment component ${u.href}`);
+      return u;
+    }
+
+    function protocolList(input) {
+      const list = input === undefined || input === null ? [] : Array.isArray(input) ? input.map(String) : [String(input)];
+      const seen = new Set();
+      for (const name of list) {
+        if (!TOKEN.test(name)) throw syntaxError(`Wrong protocol for WebSocket '${name}'`);
+        if (seen.has(name)) throw syntaxError(`WebSocket protocols contain duplicates: '${name}'`);
+        seen.add(name);
+      }
+      return list;
+    }
+
     class WebSocket extends EventTarget {
-      constructor(url, protocols) {
+      constructor(url, options = undefined) {
         super();
-        const u = new URL(String(url));
-        if (u.protocol !== 'ws:' && u.protocol !== 'wss:') {
-          throw new SyntaxError(`The URL's scheme must be either 'ws' or 'wss'. '${u.protocol}' is not allowed.`);
-        }
+        const u = socketAddress(url);
+        const settings = options && typeof options === 'object' && !Array.isArray(options) ? options : { protocols: options };
+        const protocols = protocolList(settings.protocols);
+        // Headers refuses a value that would start another header line.
+        const headers = new Headers(settings.headers || {});
 
         const ah = globalThis.__home_async_hooks_internal;
         const alsCtor = builtins.async_hooks && builtins.async_hooks.AsyncLocalStorage;
@@ -37,24 +75,52 @@ globalThis.__home_tool_init_ws = function(deps) {
           return wsAlsRun ? wsAlsRun(runBody) : runBody();
         };
 
-        const port = Number(u.port) || (u.protocol === 'wss:' ? 443 : 80);
-        const host = u.hostname || '127.0.0.1';
+        const secure = u.protocol === 'wss:';
+        const port = Number(u.port) || (secure ? 443 : 80);
+        const host = u.hostname.replace(/^\[|\]$/g, '');
         const key = crypto.randomBytes(16).toString('base64');
-        const sock = net.connect(port, host);
+        const tls = builtins.tls || builtins['node:tls'];
+        if (secure && !(tls && typeof tls.connect === 'function')) throw new Error('This build of Home cannot open a wss: connection');
+        const sock = secure
+          ? tls.connect({ ...(net.isIP(host) ? {} : { servername: host }), ...(settings.tls && typeof settings.tls === 'object' ? settings.tls : {}), host, port })
+          : net.connect(port, host);
+
+        // Each event is a task of its own, as in a browser, so a listener added
+        // after `await`ing one event is there for the next. The first of a run
+        // is already in a task: the one that read the socket.
+        const tasks = [];
+        let running = false;
+        const runTask = () => {
+          const task = tasks.shift();
+          if (task === undefined) {
+            running = false;
+            return;
+          }
+          // Also after the last one: what the same read brings next has to wait.
+          setImmediate(runTask);
+          runInWsScope(task);
+        };
+        const enqueue = (task, later) => {
+          tasks.push(task);
+          if (running) return;
+          running = true;
+          if (later) setImmediate(runTask);
+          else runTask();
+        };
+
         const state = {
           url: u.href,
+          origin: `${u.protocol}//${u.host}`,
           protocol: '',
           extensions: '',
-          bufferedAmount: 0,
-          binaryType: 'blob',
+          binaryType: 'nodebuffer',
           readyState: 0, // CONNECTING
-          onopen: null,
-          onmessage: null,
-          onerror: null,
-          onclose: null,
-          runInWsScope,
-          wsAsyncId,
+          handlers: Object.create(null),
+          enqueue,
           sock,
+          // The close event is on its way, so nothing more is read or sent.
+          ending: false,
+          destroyed: () => { if (ah && wsAsyncId > 0) ah.emitDestroy(wsAsyncId); },
         };
         wsStates.set(this, state);
         let upgraded = false;
@@ -93,34 +159,22 @@ globalThis.__home_tool_init_ws = function(deps) {
           }
         };
 
-        sock.on('connect', () => {
-          const path = (u.pathname || '/') + (u.search || '');
-          let req = `GET ${path} HTTP/1.1\r\nHost: ${u.host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n`;
-          if (protocols) {
-            if (typeof protocols === 'string') {
-              req += `Sec-WebSocket-Protocol: ${protocols}\r\n`;
-            } else if (Array.isArray(protocols)) {
-              if (protocols.length > 0) req += `Sec-WebSocket-Protocol: ${protocols.join(', ')}\r\n`;
-            } else if (typeof protocols === 'object') {
-              if (protocols.protocols) {
-                const p = protocols.protocols;
-                req += `Sec-WebSocket-Protocol: ${Array.isArray(p) ? p.join(', ') : String(p)}\r\n`;
-              }
-              if (protocols.headers && typeof protocols.headers === 'object') {
-                const h = protocols.headers;
-                const pairs = typeof h.forEach === 'function'
-                  ? (() => { const a = []; h.forEach((v, k) => a.push([k, v])); return a; })()
-                  : Object.entries(h);
-                for (let i = 0; i < pairs.length; i++) {
-                  const hk = String(pairs[i][0]);
-                  const hv = pairs[i][1];
-                  if (hv !== undefined && hv !== null) req += `${hk}: ${String(hv)}\r\n`;
-                }
-              }
-            }
+        sock.on(secure ? 'secureConnect' : 'connect', () => {
+          if (state.ending) return;
+          const lines = [`GET ${(u.pathname || '/') + (u.search || '')} HTTP/1.1`];
+          if (!headers.has('host')) lines.push(`Host: ${u.host}`);
+          lines.push('Upgrade: websocket', 'Connection: Upgrade', `Sec-WebSocket-Key: ${key}`, 'Sec-WebSocket-Version: 13');
+          if (protocols.length > 0) lines.push(`Sec-WebSocket-Protocol: ${protocols.join(', ')}`);
+          if ((u.username || u.password) && !headers.has('authorization')) {
+            lines.push(`Authorization: Basic ${Buffer.from(`${decodeURIComponent(u.username)}:${decodeURIComponent(u.password)}`).toString('base64')}`);
           }
-          req += '\r\n';
-          sock.write(req);
+          headers.forEach((value, name) => {
+            // These belong to the handshake itself.
+            if (/^(?:upgrade|connection|sec-websocket-(?:key|version|accept|extensions))$/i.test(name)) return;
+            if (protocols.length > 0 && name.toLowerCase() === 'sec-websocket-protocol') return;
+            lines.push(`${name}: ${value}`);
+          });
+          sock.write(lines.join('\r\n') + '\r\n\r\n');
         });
 
         let fragOpcode = 0;
@@ -128,6 +182,7 @@ globalThis.__home_tool_init_ws = function(deps) {
         const expectedAccept = crypto.createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
 
         sock.on('data', (chunk) => {
+          if (state.ending) return;
           const piece = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
           if (piece.byteLength > 0) {
             rxChunks.push(piece);
@@ -139,8 +194,9 @@ globalThis.__home_tool_init_ws = function(deps) {
             if (idx === -1) return;
             const head = buf.subarray(0, idx).toString('utf8');
             consumeRx(idx + 4);
-            if (!head.startsWith('HTTP/1.1 101')) {
-              runInWsScope(() => this._fail(new Error('WebSocket handshake failed'), 1002));
+            const status = /^HTTP\/1\.1 (\d{3})/.exec(head);
+            if (!status || status[1] !== '101') {
+              this._fail(`Expected 101 status code${status ? `: ${status[1]}` : ''}`);
               return;
             }
             const hdrLines = head.split('\r\n').slice(1);
@@ -155,19 +211,18 @@ globalThis.__home_tool_init_ws = function(deps) {
               else if (hk === 'sec-websocket-extensions') state.extensions = hv;
             }
             if (gotAccept !== expectedAccept) {
-              runInWsScope(() => this._fail(new Error('Invalid Sec-WebSocket-Accept header'), 1002));
+              this._fail('Mismatch websocket accept header');
               return;
             }
             upgraded = true;
-            state.readyState = 1; // OPEN
-            const ev = new Event('open');
-            runInWsScope(() => {
-              if (typeof state.onopen === 'function') state.onopen.call(this, ev);
-              this.dispatchEvent(ev);
+            enqueue(() => {
+              if (state.readyState !== 0) return;
+              state.readyState = 1; // OPEN
+              this.dispatchEvent(new Event('open'));
             });
           }
           // Parse RFC 6455 frames in O(N) by only compacting once a complete frame has arrived
-          while (rxLen >= 2) {
+          while (!state.ending && rxLen >= 2) {
             const b0 = peekRxByte(0), b1 = peekRxByte(1);
             const fin = (b0 & 0x80) !== 0;
             const opcode = b0 & 0x0f;
@@ -189,26 +244,20 @@ globalThis.__home_tool_init_ws = function(deps) {
             const frameTotal = off + maskLen + len;
             if (rxLen < frameTotal) break;
             const buf = compactRx();
-            let payload = buf.subarray(off + maskLen, frameTotal);
-            if (masked) {
-              const mask = buf.subarray(off, off + 4);
-              const unmasked = Buffer.allocUnsafe(len);
-              for (let i = 0; i < len; i++) unmasked[i] = payload[i] ^ mask[i & 3];
-              payload = unmasked;
-            } else {
-              payload = Buffer.from(payload);
-            }
+            const body = buf.subarray(off + maskLen, frameTotal);
+            const payload = masked ? maskedCopy(body, buf.subarray(off, off + 4)) : Buffer.from(body);
             consumeRx(frameTotal);
             if (opcode === 0x8) {
               const code = payload.byteLength >= 2 ? ((payload[0] << 8) | payload[1]) : 1005;
               const reason = payload.byteLength > 2 ? payload.subarray(2).toString('utf8') : '';
-              runInWsScope(() => this._finishClose(code, reason, true));
-              if (ah && wsAsyncId > 0) ah.emitDestroy(wsAsyncId);
-              return;
+              // The peer waits for its own frame back before it hangs up.
+              if (!state.ending) this._sendFrame(0x8, payload.subarray(0, 2));
+              this._finishClose(code, reason, true);
             } else if (opcode === 0x9) {
-              this._sendFrame(0xA, payload); // pong
+              this._sendFrame(0xA, payload);
+              enqueue(() => { this.dispatchEvent(new MessageEvent('ping', { data: payload, origin: state.origin })); });
             } else if (opcode === 0xA) {
-              // pong received
+              enqueue(() => { this.dispatchEvent(new MessageEvent('pong', { data: payload, origin: state.origin })); });
             } else if (opcode === 0x1 || opcode === 0x2 || opcode === 0x0) {
               let finalOpcode = opcode;
               let finalPayload = payload;
@@ -224,48 +273,38 @@ globalThis.__home_tool_init_ws = function(deps) {
                 fragOpcode = 0;
                 fragChunks = [];
               }
-              const data = finalOpcode === 0x1
-                ? finalPayload.toString('utf8')
-                : (state.binaryType === 'arraybuffer'
-                    ? finalPayload.buffer.slice(finalPayload.byteOffset, finalPayload.byteOffset + finalPayload.byteLength)
-                    : (state.binaryType === 'nodebuffer' ? finalPayload : new Blob([finalPayload])));
-              const ev = new MessageEvent('message', { data });
-              runInWsScope(() => {
-                if (typeof state.onmessage === 'function') state.onmessage.call(this, ev);
-                this.dispatchEvent(ev);
+              enqueue(() => {
+                if (state.readyState !== 1) return;
+                const data = finalOpcode === 0x1
+                  ? finalPayload.toString('utf8')
+                  : (state.binaryType === 'arraybuffer'
+                      ? finalPayload.buffer.slice(finalPayload.byteOffset, finalPayload.byteOffset + finalPayload.byteLength)
+                      : (state.binaryType === 'nodebuffer' ? finalPayload : new Blob([finalPayload])));
+                this.dispatchEvent(new MessageEvent('message', { data, origin: state.origin }));
               });
             }
           }
         });
 
-        sock.on('error', (err) => runInWsScope(() => this._fail(err, 1006)));
+        sock.on('error', (err) => { this._fail(upgraded ? 'Connection ended' : 'Failed to connect', err); });
         sock.on('close', () => {
-          if (state.readyState !== 3) {
-            runInWsScope(() => this._finishClose(1006, '', false));
-          }
-          if (ah && wsAsyncId > 0) ah.emitDestroy(wsAsyncId);
+          if (upgraded) this._finishClose(1006, '', false);
+          else this._fail('Connection ended');
         });
       }
 
       get url() { return getWsState(this).url; }
       get protocol() { return getWsState(this).protocol; }
       get extensions() { return getWsState(this).extensions; }
-      get bufferedAmount() { return getWsState(this).bufferedAmount; }
+      get bufferedAmount() { return getWsState(this).sock.writableLength || 0; }
       get readyState() { return getWsState(this).readyState; }
       get binaryType() { return getWsState(this).binaryType; }
-      set binaryType(val) { getWsState(this).binaryType = String(val); }
-      get onopen() { return getWsState(this).onopen; }
-      set onopen(fn) { getWsState(this).onopen = typeof fn === 'function' ? fn : null; }
-      get onmessage() { return getWsState(this).onmessage; }
-      set onmessage(fn) { getWsState(this).onmessage = typeof fn === 'function' ? fn : null; }
-      get onerror() { return getWsState(this).onerror; }
-      set onerror(fn) { getWsState(this).onerror = typeof fn === 'function' ? fn : null; }
-      get onclose() { return getWsState(this).onclose; }
-      set onclose(fn) { getWsState(this).onclose = typeof fn === 'function' ? fn : null; }
+      // As in a browser, a type it does not know changes nothing.
+      set binaryType(val) { if (BINARY_TYPES.includes(String(val))) getWsState(this).binaryType = String(val); }
 
       _sendFrame(opcode, payloadBuf) {
         const state = getWsState(this);
-        if (!state.sock || (state.readyState !== 1 && !(opcode === 0x8 && state.readyState === 2))) return;
+        if (state.ending || state.sock.destroyed) return;
         const len = payloadBuf.byteLength;
         const mask = crypto.randomBytes(4);
         let header;
@@ -279,77 +318,110 @@ globalThis.__home_tool_init_ws = function(deps) {
           header[1] = 0x80 | 127;
           header.writeBigUInt64BE(BigInt(len), 2);
         }
-        const masked = Buffer.allocUnsafe(len);
-        for (let i = 0; i < len; i++) masked[i] = payloadBuf[i] ^ mask[i & 3];
-        state.sock.write(Buffer.concat([header, mask, masked]));
+        state.sock.write(Buffer.concat([header, mask, maskedCopy(payloadBuf, mask)]));
       }
 
-      send(data) {
+      _sendData(textOpcode, data) {
         const state = getWsState(this);
-        if (state.readyState === 0) throw new DOMException('WebSocket is still in CONNECTING state.', 'InvalidStateError');
+        if (state.readyState === 0) throw new DOMException('The object is in an invalid state.', 'InvalidStateError');
         if (state.readyState !== 1) return;
-        if (typeof data === 'string') {
-          this._sendFrame(0x1, Buffer.from(data, 'utf8'));
-        } else if (ArrayBuffer.isView(data)) {
-          this._sendFrame(0x2, Buffer.from(data.buffer, data.byteOffset, data.byteLength));
-        } else if (data instanceof ArrayBuffer) {
-          this._sendFrame(0x2, Buffer.from(data));
-        } else {
-          this._sendFrame(0x1, Buffer.from(String(data), 'utf8'));
-        }
+        const bytes = ArrayBuffer.isView(data)
+          ? Buffer.from(data.buffer, data.byteOffset, data.byteLength)
+          : data instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && data instanceof SharedArrayBuffer)
+            ? Buffer.from(data)
+            : blobBytes(data);
+        if (bytes) this._sendFrame(textOpcode === 0x1 ? 0x2 : textOpcode, bytes);
+        else this._sendFrame(textOpcode, Buffer.from(String(data), 'utf8'));
       }
+
+      send(data) { this._sendData(0x1, data); }
+      ping(data = '') { this._sendData(0x9, data); }
+      pong(data = '') { this._sendData(0xA, data); }
 
       close(code, reason = '') {
         const state = getWsState(this);
-        if (state.readyState >= 2) return;
-        const wasOpen = state.readyState === 1;
-        state.readyState = 2;
-        if (wasOpen) {
-          const rBuf = Buffer.from(String(reason), 'utf8');
-          // Without a code the frame is empty, and both ends report 1005.
-          const payload = Buffer.alloc(code === undefined ? 0 : 2 + rBuf.byteLength);
-          if (code !== undefined) {
-            payload.writeUInt16BE(code, 0);
-            rBuf.copy(payload, 2);
-          }
-          try { this._sendFrame(0x8, payload); } catch {}
+        const rBuf = Buffer.from(String(reason), 'utf8');
+        if (rBuf.byteLength > 123) throw syntaxError(`The close reason must not be greater than 123 UTF-8 bytes. Received ${rBuf.byteLength} bytes.`);
+        if (state.readyState >= 2 || state.ending) return;
+        if (state.readyState === 0) {
+          state.readyState = 2;
+          this._fail('WebSocket is closed before the connection is established');
+          return;
         }
-        this._finishClose(code === undefined ? 1005 : code, String(reason), true);
+        state.readyState = 2;
+        // Without a code the frame is empty, and both ends report 1005.
+        const payload = Buffer.alloc(code === undefined ? 0 : 2 + rBuf.byteLength);
+        if (code !== undefined) {
+          payload.writeUInt16BE(code, 0);
+          rBuf.copy(payload, 2);
+        }
+        this._sendFrame(0x8, payload);
+        this._finishClose(code === undefined ? 1005 : code, code === undefined ? '' : String(reason), true);
       }
 
-      _fail(err, closeCode = 1006) {
+      terminate() {
         const state = getWsState(this);
-        const ev = new Event('error');
-        ev.error = err;
-        ev.message = err && err.message || '';
-        if (typeof state.onerror === 'function') state.onerror.call(this, ev);
-        this.dispatchEvent(ev);
-        this._finishClose(closeCode, '', false);
+        if (state.readyState === 0) { this.close(); return; }
+        if (state.readyState >= 2) return;
+        state.readyState = 2;
+        this._finishClose(1006, '', false);
+      }
+
+      _fail(why, cause) {
+        const state = getWsState(this);
+        if (state.ending) return;
+        const message = `WebSocket connection to '${state.url}' failed: ${why}`;
+        state.enqueue(() => {
+          state.readyState = 3;
+          this.dispatchEvent(new ErrorEvent('error', { message, error: cause || new Error(message) }));
+        }, true);
+        this._finishClose(1006, '', false);
       }
 
       _finishClose(code, reason, wasClean) {
         const state = getWsState(this);
-        if (state.readyState === 3) return;
-        state.readyState = 3;
-        if (state.sock && !state.sock.destroyed) {
-          if (wasClean) {
-            try { state.sock.end(); } catch { state.sock.destroy(); }
-          } else {
-            state.sock.destroy();
-          }
+        if (state.ending) return;
+        state.ending = true;
+        if (wasClean) {
+          try { state.sock.end(); } catch { state.sock.destroy(); }
+        } else {
+          state.sock.destroy();
         }
-        const ev = new Event('close');
-        ev.code = code;
-        ev.reason = reason;
-        ev.wasClean = wasClean;
-        if (typeof state.onclose === 'function') state.onclose.call(this, ev);
-        this.dispatchEvent(ev);
+        state.enqueue(() => {
+          state.readyState = 3;
+          try {
+            this.dispatchEvent(new CloseEvent('close', { code, reason, wasClean }));
+          } finally {
+            state.destroyed();
+          }
+        }, true);
       }
     }
-    WebSocket.CONNECTING = 0;
-    WebSocket.OPEN = 1;
-    WebSocket.CLOSING = 2;
-    WebSocket.CLOSED = 3;
+    // `onmessage = fn` takes its turn among the listeners, from when it was first set.
+    for (const kind of KINDS.slice(0, 4)) {
+      Object.defineProperty(WebSocket.prototype, `on${kind}`, {
+        configurable: true,
+        enumerable: true,
+        get() { const entry = getWsState(this).handlers[kind]; return entry ? entry.fn : null; },
+        set(fn) {
+          const { handlers } = getWsState(this);
+          const entry = handlers[kind];
+          if (typeof fn !== 'function') {
+            if (entry) this.removeEventListener(kind, entry.listener);
+            delete handlers[kind];
+          } else if (entry) {
+            entry.fn = fn;
+          } else {
+            const added = handlers[kind] = { fn, listener: event => added.fn.call(this, event) };
+            this.addEventListener(kind, added.listener);
+          }
+        },
+      });
+    }
+    ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED'].forEach((name, value) => {
+      for (const holder of [WebSocket, WebSocket.prototype]) Object.defineProperty(holder, name, { value, enumerable: true });
+    });
+    Object.defineProperty(WebSocket.prototype, Symbol.toStringTag, { value: 'WebSocket', configurable: true });
     globalThis.WebSocket = WebSocket;
   }
 
@@ -422,11 +494,13 @@ globalThis.__home_tool_init_ws = function(deps) {
         } catch {}
       };
       const bytesOf = (data) => {
+        const blob = blobBytes(data);
+        if (blob) return Buffer.from(blob.buffer, blob.byteOffset, blob.byteLength);
         if (data instanceof ArrayBuffer) return Buffer.from(data);
         if (ArrayBuffer.isView(data)) return Buffer.from(data.buffer, data.byteOffset, data.byteLength);
         return Buffer.from(String(data), 'utf8');
       };
-      const isBinary = (data) => data instanceof ArrayBuffer || ArrayBuffer.isView(data);
+      const isBinary = (data) => data !== null && typeof data === 'object' && (data instanceof ArrayBuffer || ArrayBuffer.isView(data) || blobBytes(data) !== null);
 
       function publish(topic, data, sender) {
         const members = topics.get(String(topic));
@@ -465,6 +539,8 @@ globalThis.__home_tool_init_ws = function(deps) {
         const joined = new Set();
         let closed = false;
         let blocked = false;
+        let waiting = false;
+        let hungUp = false;
         let buf = Buffer.from(taken.rest);
         let fragOpcode = 0;
         let fragChunks = [];
@@ -569,10 +645,8 @@ globalThis.__home_tool_init_ws = function(deps) {
             }
             const start = off + (masked ? 4 : 0);
             if (buf.byteLength < start + len) return;
-            const payload = Buffer.from(buf.subarray(start, start + len));
-            if (masked) {
-              for (let i = 0; i < len; i++) payload[i] ^= buf[off + (i & 3)];
-            }
+            const body = buf.subarray(start, start + len);
+            const payload = masked ? maskedCopy(body, buf.subarray(off, start)) : Buffer.from(body);
             buf = buf.subarray(start + len);
 
             if (opcode === 0x8) {
@@ -597,12 +671,27 @@ globalThis.__home_tool_init_ws = function(deps) {
               const whole = fragChunks.length === 1 ? payload : Buffer.concat(fragChunks);
               fragChunks = [];
               call('message', ws, fragOpcode === 0x1 ? whole.toString('utf8') : typed(whole));
+              // Bun runs the promise jobs of one message before the next one.
+              if (!closed && buf.byteLength >= 2) {
+                waiting = true;
+                setImmediate(() => {
+                  waiting = false;
+                  readFrames();
+                  if (hungUp && !waiting) finishClose(1006, '');
+                });
+                return;
+              }
             }
           }
         }
 
-        sock.on('close', () => finishClose(1006, ''));
-        sock.on('error', () => finishClose(1006, ''));
+        // What arrived before the peer hung up is still delivered.
+        const lost = () => {
+          hungUp = true;
+          if (!waiting) finishClose(1006, '');
+        };
+        sock.on('close', lost);
+        sock.on('error', lost);
         sock.on('drain', () => {
           if (!blocked || closed) return;
           blocked = false;
@@ -613,7 +702,7 @@ globalThis.__home_tool_init_ws = function(deps) {
         call('open', ws);
         sock.on('data', (chunk) => {
           buf = buf.byteLength > 0 ? Buffer.concat([buf, chunk]) : Buffer.from(chunk);
-          readFrames();
+          if (!waiting) readFrames();
         });
         if (buf.byteLength > 0) queueMicrotask(readFrames);
         return true;
