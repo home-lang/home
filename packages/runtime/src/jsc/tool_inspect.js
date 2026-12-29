@@ -4,6 +4,7 @@ globalThis.__home_tool_inspect_factory = function(deps) {
   const BufferCtor = deps.Buffer;
   const nativeIsPromise = deps.nativeIsPromise;
   const nativeIsProxy = deps.nativeIsProxy;
+  const nativeDecodeSourceMap = deps.nativeDecodeSourceMap;
 
   // Capture intrinsics at install time so user code poisoning globals does not
   // break console or inspect formatting.
@@ -47,66 +48,21 @@ globalThis.__home_tool_inspect_factory = function(deps) {
   // =========================================================================
   // 0. V3 VLQ Source-Map Registry, Error.stack & Error.prepareStackTrace (#1147)
   // =========================================================================
-  const VLQ_TABLE = new Int8Array(128).fill(-1);
-  {
-    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-    for (let i = 0; i < alphabet.length; i++) VLQ_TABLE[alphabet.charCodeAt(i)] = i;
-  }
-
-  function decodeVlqMappings(mappings) {
-    const lines = [];
-    if (!mappings || typeof mappings !== 'string') return lines;
-    let curLine = [];
-    let genCol = 0;
-    let srcIdx = 0;
-    let srcLine = 0;
-    let srcCol = 0;
-    let i = 0;
-    const len = mappings.length;
-
-    function readVlq() {
-      let result = 0;
-      let shift = 0;
-      while (i < len) {
-        const ch = mappings.charCodeAt(i++);
-        const digit = ch < 128 ? VLQ_TABLE[ch] : -1;
-        if (digit < 0) return 0;
-        const cont = digit & 32;
-        result += (digit & 31) << shift;
-        shift += 5;
-        if (!cont) break;
-      }
-      const neg = (result & 1) === 1;
-      const val = result >>> 1;
-      return neg ? -val : val;
+  // See tool_source_map.zig for how the table is laid out.
+  function findSegment(table, line, column) {
+    const first = 2 + table[0];
+    let low = table[1 + line];
+    let high = table[2 + line];
+    const start = low;
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      if (table[first + middle * 3] <= column) low = middle + 1;
+      else high = middle;
     }
-
-    while (i < len) {
-      const c = mappings.charCodeAt(i);
-      if (c === 59) { // ';'
-        lines.push(curLine);
-        curLine = [];
-        genCol = 0;
-        i++;
-        continue;
-      }
-      if (c === 44) { // ','
-        i++;
-        continue;
-      }
-      genCol += readVlq();
-      if (i < len && mappings.charCodeAt(i) !== 44 && mappings.charCodeAt(i) !== 59) {
-        srcIdx += readVlq();
-        srcLine += readVlq();
-        srcCol += readVlq();
-        if (i < len && mappings.charCodeAt(i) !== 44 && mappings.charCodeAt(i) !== 59) {
-          readVlq(); // optional nameIdx
-        }
-        curLine.push([genCol, srcLine, srcCol]);
-      }
-    }
-    lines.push(curLine);
-    return lines;
+    // A position before the first segment belongs to that one, and a line with
+    // none belongs to the last segment above it.
+    const found = low > start || table[2 + line] === start ? low - 1 : start;
+    return found < 0 ? null : { line: table[first + found * 3 + 1], column: table[first + found * 3 + 2] };
   }
 
   const sourceMapByEmittedUrl = new Map();
@@ -147,34 +103,17 @@ globalThis.__home_tool_inspect_factory = function(deps) {
       }
       return null;
     }
-    if (!entry.decoded) entry.decoded = decodeVlqMappings(entry.mappings);
-    const targetLine = genLine1 - 1 - entry.lineOffset;
-    const targetCol = Math.max(0, genCol1 - 1);
-    const decoded = entry.decoded;
-
-    let best = null;
-    if (targetLine >= 0 && targetLine < decoded.length) {
-      const segs = decoded[targetLine];
-      for (let i = 0; i < segs.length; i++) {
-        if (segs[i][0] <= targetCol) best = segs[i];
-        else break;
-      }
-      if (!best && segs.length > 0) best = segs[0];
+    if (!entry.decoded) {
+      entry.decoded = nativeDecodeSourceMap(entry.mappings) || new Int32Array([1, 0, 0]);
+      entry.mappings = '';
     }
-    if (!best && decoded.length > 0) {
-      const start = Math.min(Math.max(0, targetLine), decoded.length - 1);
-      for (let l = start; l >= 0; l--) {
-        if (decoded[l].length > 0) {
-          best = decoded[l][decoded[l].length - 1];
-          break;
-        }
-      }
-    }
+    const line = Math.min(Math.max(0, genLine1 - 1 - entry.lineOffset), entry.decoded[0] - 1);
+    const best = findSegment(entry.decoded, line, Math.max(0, genCol1 - 1));
     if (best) {
       return {
         file: entry.originalPath || entry.originalUrl || rawFile.replace(/\?home-emitted$/, ''),
-        line: best[1] + 1,
-        column: best[2] + 1,
+        line: best.line + 1,
+        column: best.column + 1,
       };
     }
     return {
