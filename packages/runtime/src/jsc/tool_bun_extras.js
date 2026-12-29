@@ -2085,7 +2085,12 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
             replace(c, o) { frame.before += fmt(c, o); frame.removeAll = true; frame.dropInner = true; return this; },
             remove() { frame.removeAll = true; frame.dropInner = true; return this; },
             removeAndKeepContent() { frame.keepContentOnly = true; return this; },
-            onEndTag(cb) { if (typeof cb === 'function') frame.endTagHandlers.push(cb); },
+            onEndTag(cb) {
+              if (typeof cb !== 'function') throw new TypeError('Expected a function');
+              if (isVoid) throw new Error('No end tag.');
+              frame.endTagHandlers = [cb];
+              return this;
+            },
           };
           for (const h of matched) if (typeof h.element === 'function') h.element(el);
         }
