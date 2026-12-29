@@ -1185,11 +1185,14 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         }
         return null;
       };
-      if (typeof opts.lookup === 'function') {
+      const isHostIpOrLocal = host === 'localhost' || checkIsIP(host) !== 0;
+      const lookup = typeof opts.lookup === 'function' ? opts.lookup : isHostIpOrLocal ? undefined : builtins.dns?.lookup;
+      if (lookup) {
         this.connecting = true;
-        const lookupOpts = { family: rawFamily, hints: opts.hints || 0 };
+        const lookupOpts = { family: lookup === opts.lookup ? rawFamily : family, hints: opts.hints || 0 };
+        // Of every family, as the first may be one that the network does not have.
         if (useAutoSelect && family === 0) lookupOpts.all = true;
-        opts.lookup(String(host), lookupOpts, (err, address, resolvedFamily) => {
+        lookup(String(host), lookupOpts, (err, address, resolvedFamily) => {
           if (this._destroyed || this._aborted) return;
           if (err) {
             this.connecting = false;
@@ -1239,25 +1242,6 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           this.emit('lookup', null, resolvedAddr, resolvedFam, 'localhost');
           if (this._destroyed || this._aborted) return;
           doTcpConnect('localhost', family, null, null);
-        });
-        return this;
-      }
-
-      const isHostIpOrLocal = host === 'localhost' || host === '127.0.0.1' || host === '::1' || checkIsIP(host) !== 0;
-      if (!isHostIpOrLocal && builtins.dns && typeof builtins.dns.lookup === 'function') {
-        this.connecting = true;
-        const lookupOpts = { family, hints: opts.hints || 0 };
-        builtins.dns.lookup(String(host), lookupOpts, (err, address, resolvedFamily) => {
-          if (this._destroyed || this._aborted) return;
-          if (err) {
-            this.connecting = false;
-            this.emit('lookup', err, undefined, undefined, String(host));
-            this.destroy(err);
-            return;
-          }
-          this.emit('lookup', null, address, resolvedFamily || family, String(host));
-          if (this._destroyed || this._aborted) return;
-          doTcpConnect(address || host, resolvedFamily || family, null, null);
         });
         return this;
       }
@@ -3621,17 +3605,26 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
     globalThis.Bun.listen = function bunListen(opts) {
       if (!opts || typeof opts !== 'object') throw new TypeError('Bun.listen requires an options object');
       let handlers = opts.socket || {};
+      const secure = opts.tls ? builtins.tls[Symbol.for('home.tls.internals')] : undefined;
+      const secureOptions = secure && secure.readListener(opts.tls);
       const srv = new NetServer();
       const listenOpts = opts.unix ? { path: opts.unix } : { host: opts.hostname || '0.0.0.0', port: opts.port ?? 0 };
       srv.listen(listenOpts);
       srv.on('connection', (sock) => {
+        if (secure) {
+          const secureSock = secure.accept(secureOptions, sock);
+          const w = wrapBunTcpSocket(secureSock, handlers, opts.data);
+          secureSock.once('secure', () => {
+            if (typeof handlers.open === 'function') handlers.open(w);
+            const failure = secureOptions.requestCert && !secureSock.authorized ? w.getAuthorizationError() : null;
+            if (typeof handlers.handshake === 'function') handlers.handshake(w, !failure, failure);
+          });
+          return;
+        }
         const w = wrapBunTcpSocket(sock, handlers, opts.data);
         if (typeof handlers.open === 'function') handlers.open(w);
       });
       const addr = srv.address();
-      if (opts.tls && addr && typeof addr === 'object' && addr.port && typeof builtins._registerBunTlsServer === 'function') {
-        try { builtins._registerBunTlsServer(addr.port, opts.tls); } catch {}
-      }
       return {
         get hostname() { return typeof addr === 'object' && addr ? addr.address : (opts.hostname || '0.0.0.0'); },
         get port() { return typeof addr === 'object' && addr ? addr.port : 0; },
@@ -3655,7 +3648,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       return new Promise((resolve, reject) => {
         if (!opts || typeof opts !== 'object') { reject(new TypeError('Bun.connect requires an options object')); return; }
         const handlers = opts.socket || {};
-        if (opts.tls && builtins.tls && typeof builtins.tls.connect === 'function') {
+        if (opts.tls) {
           const tlsOpts = (typeof opts.tls === 'object' && opts.tls !== null) ? Object.assign({}, opts.tls) : {};
           const hasHandshake = typeof handlers.handshake === 'function';
           const connectOpts = Object.assign({}, tlsOpts, {
@@ -3710,18 +3703,6 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         let settled = false;
         sock.once('connect', () => {
           settled = true;
-          if (opts.tls && typeof handlers.handshake === 'function') {
-            const tlsOpts = typeof opts.tls === 'object' ? opts.tls : {};
-            const rejectUnauth = tlsOpts.rejectUnauthorized !== false;
-            const hasCustomCa = Boolean(tlsOpts.ca);
-            if (rejectUnauth && !hasCustomCa) {
-              const hsErr = new Error('self-signed certificate');
-              hsErr.code = 'DEPTH_ZERO_SELF_SIGNED_CERT';
-              queueMicrotask(() => handlers.handshake(w, false, hsErr));
-            } else {
-              queueMicrotask(() => handlers.handshake(w, true, null));
-            }
-          }
           if (typeof handlers.open === 'function') handlers.open(w);
           resolve(w);
         });
