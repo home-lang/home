@@ -2454,6 +2454,8 @@
         if (!hasCt && rs && rs.implicitContentType) {
           hdrPairs.push(['content-type', rs.implicitContentType]);
         }
+        // A connection that stays open would keep a stopped server busy.
+        if (serverStopped && !hdrPairs.some(p => p[0].toLowerCase() === 'connection')) hdrPairs.push(['connection', 'close']);
         const hdrJson = JSON.stringify(hdrPairs);
 
         const filePath = rs ? rs.homeFilePath : resp.__homeFilePath;
@@ -2515,7 +2517,7 @@
                 pump();
               }, () => {
                 cleanup();
-                httpStreamEnd(reqId);
+                httpStreamEnd(reqId, true);
               });
             };
             pump();
