@@ -907,10 +907,8 @@ pub const Parser = struct {
                     .line = raw.line,
                 };
             },
-            else => {
-                try self.report("expected ", what);
-                return error.UnexpectedToken;
-            },
+            // Reports TS1005 `'>' expected.` like every other missing closer.
+            else => return try self.expect(.greater_than, what),
         }
     }
 
@@ -930,10 +928,21 @@ pub const Parser = struct {
             else => {
                 const anchor = if (tok.kind == .eof and self.cursor > 0) self.tokens[self.cursor - 1] else tok;
                 const pos = if (tok.kind == .eof and self.cursor > 0) anchor.span.end else anchor.span.start;
+                if (tok.kind == .eof and self.lastSyntaxErrorIsAt(pos)) return false;
                 try self.reportCodeAt(pos, anchor.line, 1005, "'>' expected.");
                 return false;
             },
         }
+    }
+
+    /// tsc keeps only the first syntax error at any one position. Callers
+    /// use this at end of file, where every enclosing construct would
+    /// otherwise add its own missing-closer error at the same spot.
+    fn lastSyntaxErrorIsAt(self: *const Parser, pos: u32) bool {
+        const items = self.diagnostics.items;
+        if (items.len == 0) return false;
+        const last = items[items.len - 1];
+        return last.is_parse_error and last.pos == pos;
     }
 
     fn match(self: *Parser, kind: TokenKind) bool {
@@ -8998,7 +9007,8 @@ pub const Parser = struct {
         else blk: {
             const at = self.peek();
             const suppress_after_unterminated_type_args = self.shouldSuppressMissingCloseAfterUnterminatedTypeArgs(at);
-            if (!suppress_after_unterminated_type_args) {
+            const already_reported = at.kind == .eof and self.lastSyntaxErrorIsAt(at.span.start);
+            if (!suppress_after_unterminated_type_args and !already_reported) {
                 try self.reportCodeAtWithMatchedPair(
                     at.span.start,
                     at.line,
@@ -14184,6 +14194,7 @@ pub const Parser = struct {
                 members.items,
             );
         }
+        if (self.peek().kind == .eof and self.lastSyntaxErrorIsAt(self.peek().span.start)) return error.UnexpectedToken;
         const close = try self.expectClosingMatch(.close_brace, "'}' to close object type", open.span.start, "{", "}");
         return try self.builder.addObjectType(
             .{ .start = open.span.start, .end = close.span.end },
@@ -14350,6 +14361,10 @@ pub const Parser = struct {
                     continue;
                 }
                 // Not an index signature or supported computed key.
+                if (self.typeMemberBracketRunsToEof()) {
+                    try self.recoverUnclosedTypeMemberBracket();
+                    continue;
+                }
                 try self.reportMalformedTypeMemberBracket(t);
                 try self.skipUntilTypeMemberSeparator();
                 continue;
@@ -14895,6 +14910,44 @@ pub const Parser = struct {
             name_kind == .number_literal or
             name_kind.isKeyword()) and
             self.peekAt(2).kind == .open_paren;
+    }
+
+    /// True for a computed member name whose `[` has no `]` or `}` after it
+    /// (`{ [k = (`), as happens while the member is still being typed. The
+    /// index-signature spellings tsc commits to on sight (`[...k`,
+    /// `[public k`, `[k,`) keep their own diagnostics.
+    fn typeMemberBracketRunsToEof(self: *const Parser) bool {
+        const first = self.peekAt(1).kind;
+        if (first == .dot_dot_dot or isAccessibilityModifier(first)) return false;
+        if (self.peekAt(2).kind == .comma) return false;
+        for (self.tokens[self.cursor + 1 ..]) |tok| {
+            switch (tok.kind) {
+                .close_bracket, .close_brace => return false,
+                .eof => return true,
+                else => {},
+            }
+        }
+        return true;
+    }
+
+    /// Parse the name of an unclosed computed member for its diagnostics,
+    /// then skip the rest of the member. tsc reports where the expression
+    /// breaks off (`{ [k = (` is TS1109 at end of file), not a guess at the
+    /// index signature it might have become.
+    fn recoverUnclosedTypeMemberBracket(self: *Parser) ParseError!void {
+        const open = self.advance();
+        if (self.parseExpression()) |_| {
+            if (!self.lastSyntaxErrorIsAt(self.peek().span.start)) {
+                _ = self.expectClosingMatch(.close_bracket, "']' to close computed member name", open.span.start, "[", "]") catch |err| switch (err) {
+                    error.UnexpectedToken => {},
+                    else => return err,
+                };
+            }
+        } else |err| switch (err) {
+            error.UnexpectedToken => {},
+            else => return err,
+        }
+        try self.skipUntilTypeMemberSeparator();
     }
 
     fn reportMalformedTypeMemberBracket(self: *Parser, start: Token) ParseError!void {
@@ -15708,12 +15761,15 @@ pub const Parser = struct {
         var depth: i32 = 0;
         while (true) {
             const t = self.peek();
+            // `advance` never moves past end of file, so an unclosed
+            // bracket must stop here whatever the depth.
+            if (t.kind == .eof) return;
             if (depth == 0) {
                 if (t.kind == .semicolon or t.kind == .comma) {
                     _ = self.advance();
                     return;
                 }
-                if (t.kind == .close_brace or t.kind == .eof) return;
+                if (t.kind == .close_brace) return;
             }
             switch (t.kind) {
                 .open_brace, .open_paren, .open_bracket, .less_than => depth += 1,
@@ -39065,4 +39121,78 @@ test "parser: a for header may declare a variable named of" {
     _ = try empty.parser.parseSourceFile();
     try T.expect(empty.parser.diagnostics.items.len > 0);
     try T.expectEqual(@as(u32, 1123), empty.parser.diagnostics.items[0].code);
+}
+
+test "parser: unclosed brackets in type members stop at end of file" {
+    // Each source gets one error, with TypeScript 7.0.2's code and column.
+    const Case = struct { source: []const u8, code: u32, message: []const u8 };
+    const cases = [_]Case{
+        .{ .source = "type T = { [k = (", .code = 1109, .message = "Expression expected." },
+        .{ .source = "type T = { [k = [", .code = 1005, .message = "']' expected." },
+        .{ .source = "type T = { [k = {", .code = 1005, .message = "'}' expected." },
+        .{ .source = "type T = { [k = <", .code = 1110, .message = "Type expected." },
+        .{ .source = "type T = { readonly [k = (", .code = 1109, .message = "Expression expected." },
+        .{ .source = "type T = { [", .code = 1109, .message = "Expression expected." },
+        .{ .source = "type T = { [k", .code = 1005, .message = "']' expected." },
+        .{ .source = "interface I { [k = (", .code = 1109, .message = "Expression expected." },
+        .{ .source = "interface I { [k = [", .code = 1005, .message = "']' expected." },
+        .{ .source = "interface I { [k = {", .code = 1005, .message = "'}' expected." },
+        .{ .source = "interface I { [k = <", .code = 1110, .message = "Type expected." },
+        .{ .source = "type T = { a: [", .code = 1005, .message = "']' expected." },
+        .{ .source = "type T = { a: {", .code = 1005, .message = "'}' expected." },
+        .{ .source = "type T = { a: X<", .code = 1005, .message = "'>' expected." },
+        .{ .source = "type T = { m<", .code = 1005, .message = "'>' expected." },
+        .{ .source = "type T = { <", .code = 1005, .message = "'>' expected." },
+    };
+    for (cases) |case| {
+        var s = try newTestSetup(case.source);
+        defer destroyTestSetup(s);
+        _ = s.parser.parseSourceFile() catch |err| try T.expectEqual(error.UnexpectedToken, err);
+        errdefer std.debug.print("source: {s}\n", .{case.source});
+        try T.expectEqual(@as(usize, 1), s.parser.diagnostics.items.len);
+        const diagnostic = s.parser.diagnostics.items[0];
+        try T.expectEqual(case.code, diagnostic.code);
+        try T.expectEqualStrings(case.message, diagnostic.message);
+        try T.expectEqual(@as(u32, @intCast(case.source.len)), diagnostic.pos);
+    }
+}
+
+test "parser: unclosed bracket recovery stops at end of file at any depth" {
+    // Several of these never returned when `skipUntilTypeMemberSeparator`
+    // only stopped at end of file outside brackets. They reach it through
+    // each of its callers: a malformed index signature, a malformed call
+    // signature, and a misplaced `var` / `function` class member.
+    for ([_][]const u8{
+        "type T = { [...k(",
+        "type T = { [public k[",
+        "type T = { [k, {",
+        "type T = { [k = ( }",
+        "type T = { [k = (\n b: string }\nconst x = 1;",
+        "type T = { <T>[(",
+        "type T = { <T>{",
+        "interface I { [...k<",
+        "class C { var [",
+        "class C { var x = (",
+        "class C { var x = {",
+        "class C { var x = <",
+    }) |source| {
+        var s = try newTestSetup(source);
+        defer destroyTestSetup(s);
+        _ = s.parser.parseSourceFile() catch |err| try T.expectEqual(error.UnexpectedToken, err);
+        errdefer std.debug.print("source: {s}\n", .{source});
+        try T.expect(s.parser.diagnostics.items.len > 0);
+        for (s.parser.diagnostics.items) |diagnostic| try T.expect(diagnostic.code != 0);
+    }
+}
+
+test "parser: member after an unclosed computed name still parses" {
+    var s = try newTestSetup("type T = { [k = (; b: string");
+    defer destroyTestSetup(s);
+    _ = s.parser.parseSourceFile() catch |err| try T.expectEqual(error.UnexpectedToken, err);
+    const items = s.parser.diagnostics.items;
+    try T.expectEqual(@as(usize, 2), items.len);
+    try T.expectEqual(@as(u32, 1109), items[0].code);
+    try T.expectEqual(@as(u32, 17), items[0].pos);
+    try T.expectEqual(@as(u32, 1005), items[1].code);
+    try T.expectEqual(@as(u32, 28), items[1].pos);
 }
