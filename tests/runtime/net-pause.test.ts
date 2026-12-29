@@ -92,6 +92,20 @@ describe('a paused socket', () => {
     expect(ended).toBe(true)
   }))
 
+  test('skips what comes while nobody listens, then hands out the rest and ends', () => pair(async (here, there) => {
+    const skipped = 3 * 1024 * 1024
+    let text = ''
+    const ended = new Promise<void>(resolve => here.on('end', () => resolve()))
+    here.resume()
+    await new Promise<void>(resolve => there.write(Buffer.alloc(skipped, 1), () => resolve()))
+    while (here.bytesRead < skipped) await sleep(5)
+    here.on('data', chunk => text += chunk)
+    there.end('for whoever listens now')
+    await ended
+    expect(text.slice(0, 60)).toBe('for whoever listens now')
+    expect(here.bytesRead).toBe(skipped + text.length)
+  }))
+
   test('holds back a peer that sends more than fits, at no cost', () => pair(async (here, there) => {
     here.on('data', () => {})
     await sleep(10)
