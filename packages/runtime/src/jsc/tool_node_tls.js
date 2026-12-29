@@ -1711,6 +1711,12 @@ globalThis.__home_tool_init_tls = function(deps) {
     return { opts, cb };
   }
 
+  /** `listener` as it would run now, with the stores of every AsyncLocalStorage. */
+  function inCurrentContext(listener) {
+    const storage = builtins.async_hooks?.AsyncLocalStorage;
+    return storage?._hasActiveContext?.() ? storage.bind(listener) : listener;
+  }
+
   function connectTls(...args) {
     const { opts, cb } = normalizeConnectArgs(args);
     if (Object.hasOwn(opts, 'checkServerIdentity')) validateFunction(opts.checkServerIdentity, 'options.checkServerIdentity');
@@ -1738,7 +1744,7 @@ globalThis.__home_tool_init_tls = function(deps) {
       path: options.path, host, port: options.port, localAddress: options.localAddress,
       session: options.session ?? own.session, hostname: asked || host || below?._host || 'localhost',
     });
-    if (listener) socket.once('secureConnect', listener);
+    if (listener) socket.once('secureConnect', inCurrentContext(listener));
     socket._releaseControl();
     if (socket._destroyed || socket._aborted) return socket;
     let carrier = below;
@@ -1872,6 +1878,26 @@ globalThis.__home_tool_init_tls = function(deps) {
     return new TLSSocket(carrier, { isServer: true, secureContext: { context }, requestCert, rejectUnauthorized, ALPNProtocols: alpn });
   }
 
+  /** Two streams of one session: what is written to `cleartext` can be read from `encrypted`, and the other way round. */
+  class SecurePair extends EventEmitter {
+    constructor(secureContext = createSecureContext(), isServer = false, requestCert = !isServer, rejectUnauthorized = false, options = {}) {
+      super();
+      const [encrypted, carrier] = builtins.stream.duplexPair();
+      this.server = options.server;
+      this.credentials = secureContext;
+      this.encrypted = encrypted;
+      this.cleartext = new TLSSocket(carrier, { secureContext, isServer, requestCert, rejectUnauthorized, ...options });
+      this.cleartext.once('secure', () => this.emit('secure'));
+    }
+
+    destroy() {
+      this.cleartext.destroy();
+      this.encrypted.destroy();
+    }
+  }
+
+  function createSecurePair(...args) { return new SecurePair(...args); }
+
   // node:tls
 
   const tls = {
@@ -1880,6 +1906,7 @@ globalThis.__home_tool_init_tls = function(deps) {
     connect: connectTls,
     convertALPNProtocols,
     createSecureContext,
+    createSecurePair,
     createServer,
     get DEFAULT_CIPHERS() { return allDefaultCiphers(); },
     set DEFAULT_CIPHERS(value) {
