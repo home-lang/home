@@ -25227,6 +25227,17 @@ pub const Checker = struct {
     }
 
     /// Whether nothing of `true_t` is left when `expr` is false.
+    fn falseGuardNarrowsToOtherObject(self: *Checker, true_t: TypeId, false_t: TypeId) CheckError!bool {
+        if (false_t == true_t or false_t >= self.interner.pool.typeCount()) return false;
+        const flags = self.interner.pool.flagsOf(false_t);
+        if (flags.is_union or flags.is_literal or (!flags.is_object_type and !flags.is_intersection)) return false;
+        const value_t = try self.subtractNullUndefined(true_t);
+        if (value_t == types.Primitive.never) return false;
+        if (value_t < self.interner.pool.typeCount() and self.interner.pool.flagsOf(value_t).is_union and
+            std.mem.indexOfScalar(TypeId, self.interner.unionMembers(value_t), false_t) != null) return false;
+        return value_t != false_t;
+    }
+
     fn falseGuardExcludes(
         self: *Checker,
         expr: NodeId,
@@ -25236,6 +25247,8 @@ pub const Checker = struct {
     ) CheckError!bool {
         const false_t = try self.guardedParameterType(expr, name, true_t, false);
         if (false_t == types.Primitive.never) return true;
+        // `!(x instanceof Q)` can fail for an `O`: a value can be both.
+        if (try self.falseGuardNarrowsToOtherObject(true_t, false_t)) return false;
         // A guard that cannot fail leaves a single constituent as it is, or
         // reads it as the value it is compared with. Read its outcome from the
         // declared union instead.
@@ -123582,6 +123595,7 @@ pub const Checker = struct {
     fn narrowTypeByDirectInstanceof(self: *Checker, current: TypeId, target: TypeId) CheckError!TypeId {
         if (current == target or self.typeIsAnyLike(current)) return target;
         if (self.typeIsAnyLike(target)) return current;
+        if (current == types.Primitive.null_t or current == types.Primitive.undefined_t) return types.Primitive.never;
         const target_class = self.classNameForInstanceType(target);
         const current_flags = self.interner.pool.flagsOf(current);
         if (current_flags.is_union) {
@@ -123677,14 +123691,77 @@ pub const Checker = struct {
         return current;
     }
 
+    /// Whether every value of `member` is an instance of `target`, as in
+    /// `isTypeDerivedFrom`. A base class of `target` is not: a `Shape` that is
+    /// no `Square` is still a `Shape`.
     fn directInstanceofMemberMatches(self: *Checker, member: TypeId, target: TypeId, target_class: ?hir_mod.StringId) bool {
         if (member == target) return true;
         if (self.typeParameterConstraintMatchesInstanceofTarget(member, target)) return true;
-        if (target_class != null and self.classNameForInstanceType(member) == target_class) return true;
+        if (target_class) |target_name| {
+            if (self.classNameForInstanceType(member)) |member_name| {
+                return member_name == target_name or self.classExtendsClass(member_name, target_name);
+            }
+        }
         if (target_class == null and
             self.promisePayloadType(target) != null and
             self.promisePayloadType(member) != null) return true;
-        return self.directInstanceofTargetExtendsMember(member, target_class);
+        return self.directInstanceofBuiltinMatches(member, target);
+    }
+
+    /// `Date` is a `Date`, `Map<string, number>` is a `Map<any, any>`, and a
+    /// class that extends `Error` is an `Error`.
+    fn directInstanceofBuiltinMatches(self: *Checker, member: TypeId, target: TypeId) bool {
+        if (self.isConcretePrimitiveLike(member) or
+            member >= self.interner.pool.typeCount() or target >= self.interner.pool.typeCount()) return false;
+        const member_flags = self.interner.pool.flagsOf(member);
+        if (!member_flags.is_object_type or member_flags.is_union or member_flags.is_intersection or
+            self.classNameForInstanceType(target) != null) return false;
+        const target_display = self.builtin_object_names.get(target) orelse
+            self.knownTypeDisplayName(target) orelse return false;
+        const target_name = genericDisplayBaseName(target_display);
+        if (self.classNameForInstanceType(member)) |member_class| {
+            const target_id = self.string_interner.lookup(target_name) orelse return false;
+            return self.classExtendsBuiltin(member_class, target_id);
+        }
+        const member_display = self.builtin_object_names.get(member) orelse
+            self.knownTypeDisplayName(member) orelse return false;
+        return std.mem.eql(u8, genericDisplayBaseName(member_display), target_name);
+    }
+
+    fn classExtendsBuiltin(self: *Checker, class_name: hir_mod.StringId, builtin: hir_mod.StringId) bool {
+        var root = class_name;
+        var depth: u8 = 0;
+        while (self.class_parent.get(root)) |parent| : (depth += 1) {
+            if (depth >= 32) return false;
+            root = parent;
+        }
+        const instance_t = self.class_instance_types.get(root) orelse return false;
+        const decl = self.class_decl_by_instance.get(instance_t) orelse return false;
+        const extends = hir_mod.classOf(self.hir, decl).extends;
+        if (extends == hir_mod.none_node_id) return false;
+        const base = self.classExtendsName(extends) orelse return false;
+        return base == builtin or
+            (std.mem.eql(u8, self.string_interner.get(builtin), "Error") and isErrorSubclassName(self.string_interner.get(base)));
+    }
+
+    fn isErrorSubclassName(name: []const u8) bool {
+        const subclasses = std.StaticStringMap(void).initComptime(.{
+            .{"TypeError"}, .{"RangeError"}, .{"SyntaxError"},    .{"ReferenceError"},
+            .{"EvalError"}, .{"URIError"},   .{"AggregateError"},
+        });
+        return subclasses.has(name);
+    }
+
+    /// `x instanceof TypeError`. The built-in errors share the type of `Error`,
+    /// so an `Error` that is no `TypeError` must stay on the false side.
+    fn instanceofRhsIsErrorSubclass(self: *Checker, rhs: NodeId) bool {
+        if (self.hir.kindOf(rhs) != .identifier) return false;
+        const name = hir_mod.identifierOf(self.hir, rhs).name;
+        return !self.class_instance_types.contains(name) and isErrorSubclassName(self.string_interner.get(name));
+    }
+
+    fn genericDisplayBaseName(display: []const u8) []const u8 {
+        return display[0 .. std.mem.indexOfScalar(u8, display, '<') orelse display.len];
     }
 
     fn typeParameterConstraintMatchesInstanceofTarget(self: *Checker, t: TypeId, target: TypeId) bool {
@@ -123694,25 +123771,6 @@ pub const Checker = struct {
             return self.engine.isAssignableTo(constraint, target) catch false;
         const target_class = self.classNameForInstanceType(target) orelse return false;
         return constraint_class == target_class or self.classExtendsClass(constraint_class, target_class);
-    }
-
-    fn instanceofFalseBranchPreservesClassUnion(self: *Checker, current: TypeId, target: TypeId) bool {
-        if (self.classNameForInstanceType(target) == null or target >= self.interner.pool.typeCount()) return false;
-        if (!self.interner.pool.flagsOf(target).is_object_type) return false;
-        if (current < self.interner.pool.typeCount()) {
-            const current_flags = self.interner.pool.flagsOf(current);
-            if (current_flags.is_type_parameter and self.typeParameterConstraintMatchesInstanceofTarget(current, target)) return false;
-            if (current_flags.is_union) {
-                for (self.interner.unionMembers(current)) |member| {
-                    if (self.typeParameterConstraintMatchesInstanceofTarget(member, target)) return false;
-                }
-            }
-        }
-        for (self.interner.objectMembers(target)) |member| {
-            if (self.syntheticSignatureMemberName(member.name) or member.is_optional) continue;
-            return true;
-        }
-        return false;
     }
 
     fn directInstanceofTargetExtendsMember(self: *Checker, member: TypeId, target_class: ?hir_mod.StringId) bool {
@@ -135893,9 +135951,7 @@ pub const Checker = struct {
                     if (self.diagnosticExists(node, TsCodes.generic_type_requires_args)) {
                         break :blk types.Primitive.any;
                     }
-                    if (try self.instanceofFalseBranchDisplayForMember(node, m.object)) |target_text| {
-                        try self.reportPropertyDoesNotExistOnTypeText(node, m.name, target_text);
-                    } else if (try self.instanceofGenericNarrowDisplayForMember(node, m.object)) |target_text| {
+                    if (try self.instanceofGenericNarrowDisplayForMember(node, m.object)) |target_text| {
                         try self.reportPropertyDoesNotExistOnTypeText(node, m.name, target_text);
                     } else if (self.importedCommonJsExportAssignmentClassName(m.object)) |class_name| {
                         try self.reportPropertyDoesNotExistOnTypeText(node, m.name, class_name);
@@ -155091,7 +155147,10 @@ pub const Checker = struct {
         if (assigned_t == types.Primitive.none) assigned_t = try self.checkExpression(value_node);
         if (assigned_t == types.Primitive.none or assigned_t == types.Primitive.any or assigned_t == types.Primitive.unknown) return;
         const current = self.lookupNarrowAt(binary.lhs, id.name) orelse self.typeOfIdentifierDeclared(binary.lhs);
-        const false_t = try self.subtractTypeByDirectInstanceof(current, target);
+        const false_t = if (self.instanceofRhsIsErrorSubclass(binary.rhs))
+            current
+        else
+            try self.subtractTypeByDirectInstanceof(current, target);
         const narrowed = if (false_t == assigned_t or
             (self.engine.isIdenticalTo(false_t, assigned_t) catch false))
             assigned_t
@@ -157159,14 +157218,12 @@ pub const Checker = struct {
 
         if (b.op == .instanceof and self.nodeIsThisReference(b.lhs)) {
             const target = (try self.directInstanceofTargetType(b.rhs)) orelse return;
-            const rhs_is_union = try self.instanceofRhsHasUnionType(b.rhs);
+            const rhs_is_union = self.instanceofRhsIsErrorSubclass(b.rhs) or try self.instanceofRhsHasUnionType(b.rhs);
             const this_id = self.string_interner.intern("this") catch return error.OutOfMemory;
             const current = self.currentThisType() orelse (try self.checkExpression(b.lhs));
             const narrowed = if (when_true)
                 try self.narrowTypeByDirectInstanceof(current, target)
             else if (rhs_is_union)
-                current
-            else if (self.instanceofFalseBranchPreservesClassUnion(current, target))
                 current
             else
                 self.subtractTypeByDirectInstanceof(current, target) catch current;
@@ -157181,7 +157238,7 @@ pub const Checker = struct {
             const id = hir_mod.identifierOf(self.hir, b.lhs);
             const direct_target = try self.directInstanceofTargetType(b.rhs);
             const target = direct_target orelse types.Primitive.object_t;
-            const rhs_is_union = try self.instanceofRhsHasUnionType(b.rhs);
+            const rhs_is_union = self.instanceofRhsIsErrorSubclass(b.rhs) or try self.instanceofRhsHasUnionType(b.rhs);
             var rhs_is_array = false;
             if (self.hir.kindOf(b.rhs) == .identifier) {
                 const rhs_id = hir_mod.identifierOf(self.hir, b.rhs);
@@ -157256,7 +157313,7 @@ pub const Checker = struct {
                     const narrowed = try self.narrowTypeByDirectInstanceof(current, target);
                     try self.recordNarrow(id.name, narrowed);
                 } else {
-                    const narrowed = if (rhs_is_union or self.instanceofFalseBranchPreservesClassUnion(current, target))
+                    const narrowed = if (rhs_is_union)
                         current
                     else
                         self.subtractTypeByDirectInstanceof(current, target) catch current;
@@ -181228,46 +181285,6 @@ pub const Checker = struct {
         return null;
     }
 
-    fn instanceofFalseBranchDisplayForMember(
-        self: *Checker,
-        node: NodeId,
-        receiver: NodeId,
-    ) CheckError!?[]const u8 {
-        if (receiver == hir_mod.none_node_id or self.hir.kindOf(receiver) != .identifier) return null;
-        const annotation_node = self.visibleAnnotatedIdentifierTypeNode(receiver) orelse return null;
-        if (self.hir.kindOf(annotation_node) != .union_type) return null;
-        const receiver_name = hir_mod.identifierOf(self.hir, receiver).name;
-        var cur = self.hir.parentOf(node);
-        while (cur != hir_mod.none_node_id) : (cur = self.hir.parentOf(cur)) {
-            if (self.hir.kindOf(cur) != .if_stmt) continue;
-            const statement = hir_mod.ifOf(self.hir, cur);
-            if (statement.else_branch == hir_mod.none_node_id or
-                !self.nodeIsAncestorOf(statement.else_branch, node)) continue;
-            if (!try self.falseInstanceofConditionPreservesClassUnion(statement.cond, receiver_name)) continue;
-            return try self.canonicalNamedUnionAnnotationText(annotation_node);
-        }
-        return null;
-    }
-
-    fn falseInstanceofConditionPreservesClassUnion(
-        self: *Checker,
-        condition: NodeId,
-        receiver_name: hir_mod.StringId,
-    ) CheckError!bool {
-        if (self.hir.kindOf(condition) == .binary_op) {
-            const binary = hir_mod.binopOf(self.hir, condition);
-            if (binary.op != .instanceof or self.hir.kindOf(binary.lhs) != .identifier) return false;
-            if (hir_mod.identifierOf(self.hir, binary.lhs).name != receiver_name) return false;
-            const target = (try self.directInstanceofTargetType(binary.rhs)) orelse return false;
-            return self.classNameForInstanceType(target) != null;
-        }
-        if (self.hir.kindOf(condition) != .logical_op) return false;
-        const logical = hir_mod.logicalOf(self.hir, condition);
-        if (logical.op != .@"or") return false;
-        return try self.falseInstanceofConditionPreservesClassUnion(logical.lhs, receiver_name) and
-            try self.falseInstanceofConditionPreservesClassUnion(logical.rhs, receiver_name);
-    }
-
     fn canonicalNamedUnionAnnotationText(self: *Checker, annotation: NodeId) CheckError![]const u8 {
         return self.canonicalNamedUnionAnnotationTextInner(annotation, false);
     }
@@ -181464,10 +181481,6 @@ pub const Checker = struct {
             }
             if (try self.requireBindingCommonJsModuleNamespaceDisplay(member.object)) |module_name| {
                 try self.reportPropertyDoesNotExistOnTypeText(node, name, module_name);
-                return;
-            }
-            if (try self.instanceofFalseBranchDisplayForMember(node, member.object)) |target_text| {
-                try self.reportPropertyDoesNotExistOnTypeText(node, name, target_text);
                 return;
             }
             if (try self.instanceofGenericNarrowDisplayForMember(node, member.object)) |target_text| {
@@ -236399,7 +236412,7 @@ test "checker: instanceof false branch subtracts object constituents" {
     }
 }
 
-test "checker: instanceof false class branch preserves open class unions" {
+test "checker: instanceof false class branch drops the tested classes" {
     const s = try newSetup(
         \\class C1 { p1: string = ""; }
         \\class C2 { p2: number = 0; }
@@ -236420,7 +236433,7 @@ test "checker: instanceof false class branch preserves open class unions" {
     );
     defer destroySetup(s);
     try s.checker.checkSourceFile(s.root);
-    try T.expect(hasDiagnosticCodeMessage(s, TsCodes.property_does_not_exist, "Property 'p3' does not exist on type 'C1 | C2 | C3'."));
+    try T.expectEqual(@as(usize, 0), s.checker.diagnostics.items.len);
 }
 
 test "checker: parity 1551 negated instanceof preserves values for union constructors" {
@@ -331806,5 +331819,18 @@ test "checker: an annotated constant compares by its declared type" {
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: instanceof keeps the types a value can still have" {
+    const b = try newBoundSetup(
+        \\class Q { q = 1 } class O { o = 1 } class S { s = "" } class E1 extends Error { code = 1 } function f(x: Q | O | S) { if (x instanceof Q) return x.q; if (x instanceof O) return x.o; return x.s.length; } function g(x: string | Date) { if (x instanceof Date) return x.getTime(); return x.length; } function h(x: Error | string) { if (x instanceof TypeError) return x.message; return typeof x === "string" ? x.length : x.message; } function i(x: E1 | string) { if (x instanceof Error) return x.message; return x.length; } declare const xs: (Q | O)[]; const n: number = xs.filter(x => x instanceof Q)[0].q;
+        \\function j(x: Q | O) { if (x instanceof Q) return; x.q; }
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.property_does_not_exist, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 2);
 }
