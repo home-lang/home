@@ -6226,6 +6226,10 @@ pub const Checker = struct {
     inference_source_expanding: bool = false,
     inference_target_expanding: bool = false,
     inference_depth: u16 = 0,
+    /// The substitutions of the outermost `inferFromPair`, and the string
+    /// index types it found no candidate for.
+    inference_root_subs: ?*const std.AutoHashMapUnmanaged(TypeId, TypeId) = null,
+    unmatched_string_index_targets: std.ArrayListUnmanaged(TypeId) = .empty,
     /// The enclosing call owns these low-priority candidates. Recursive
     /// inference reaches nested arrays and object members, while this scope
     /// prevents an unrelated call's type parameters from receiving them.
@@ -7900,6 +7904,7 @@ pub const Checker = struct {
         self.active_inference_stack.deinit(self.gpa);
         self.active_inference_origin_expansions.deinit(self.gpa);
         self.inference_source_stack.deinit(self.gpa);
+        self.unmatched_string_index_targets.deinit(self.gpa);
         self.inference_target_stack.deinit(self.gpa);
         self.clearProgramExportedValuesIndex();
         self.program_exported_values_by_path.deinit(self.gpa);
@@ -189273,6 +189278,19 @@ pub const Checker = struct {
             try self.collectFreeTypeParamDiagnosticFallbacks(param_t, false, subs, &visited);
             return;
         }
+        if (self.inference_root_subs == null) {
+            self.inference_root_subs = subs;
+            defer {
+                self.inference_root_subs = null;
+                self.unmatched_string_index_targets.clearRetainingCapacity();
+            }
+            try self.inferFromPair(param_t, arg_t, subs);
+            for (self.unmatched_string_index_targets.items) |target_t| {
+                if (self.interner.isDirectTypeParameter(target_t) and !subs.contains(target_t))
+                    try subs.put(self.gpa, target_t, types.Primitive.unknown);
+            }
+            return;
+        }
         const is_root = self.inference_depth == 0;
         defer if (is_root) {
             self.active_inference_pairs.clearRetainingCapacity();
@@ -189652,7 +189670,13 @@ pub const Checker = struct {
                 try self.inferFromPairPreserveLiteral(p_num, a_str, subs);
             }
             if (p_str != types.Primitive.none and a_str == types.Primitive.none and a_num != types.Primitive.none) {
-                try self.inferFromPair(p_str, types.Primitive.unknown, subs);
+                // A number index says nothing about a string index, so any
+                // other candidate wins: `Object.values(array)` infers
+                // through `ArrayLike<T>`.
+                if (self.inference_root_subs == subs)
+                    try self.unmatched_string_index_targets.append(self.gpa, p_str)
+                else
+                    try self.inferFromPair(p_str, types.Primitive.unknown, subs);
             }
             return;
         }
@@ -335116,6 +335140,19 @@ test "checker: a conditional type infers from every member of a union" {
     const b = try newBoundSetup(
         \\type R<T, E> = { ok: true; value: T } | { ok: false; error: E }; type V<X> = [X] extends [R<infer V, unknown>] ? V : never; const a: V<R<number, never>> = 1; declare function all<T extends readonly unknown[]>(t: T): { [K in keyof T]: T[K] extends R<infer V, unknown> ? V : never }; declare const p: [R<number, string>, R<string, string>]; const [b, c] = all(p); const d: number = b; const e: string = c; type W<X> = [X] extends [{ a: infer V } | { b: infer V }] ? V : 0; const f: W<{ a: 1 } | { b: 2 }> = 2; const g: W<{ a: 1 } | { c: 2 }> = 0;
         \\const h: V<R<number, never>> = "a";
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 2);
+}
+
+test "checker: an array leaves a string index parameter to its other form" {
+    const b = try newBoundSetup(
+        \\interface Like<T> { readonly length: number; readonly [n: number]: T } declare function values<T>(o: { [s: string]: T } | Like<T>): T[]; declare const u: number[] | { [k: string]: number }; const a = values(u); a[0].toFixed(); declare const v: number[] | { a: number }; const b = values(v); b[0].toFixed(); const c = values([1]); c[0].toFixed();
+        \\const d: string[] = values(u);
     );
     defer destroyBoundSetup(b);
     b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });

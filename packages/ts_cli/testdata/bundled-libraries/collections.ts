@@ -86,3 +86,16 @@ export class Leaf {
 // Imported by imports.ts, which has to see the inferred arguments.
 export const inferredCounts = new Map([['ready', 1]])
 export const inferredNames = new Set(['a'])
+
+// An array and a dictionary in one union have the elements of both.
+type Json = string | number | null | Json[] | { [key: string]: Json }
+export function leaves(tree: Json[] | { [key: string]: Json }): string[] {
+  return Object.entries(tree).flatMap(([key, value]) =>
+    typeof value === 'object' && value !== null ? leaves(value) : [`${key}=${value}`])
+}
+
+export class Bag extends Set<number> {
+  total(): number {
+    return Array.from(this).reduce((sum, value) => sum + value, 0)
+  }
+}
