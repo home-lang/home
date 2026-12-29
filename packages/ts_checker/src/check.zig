@@ -42412,8 +42412,17 @@ pub const Checker = struct {
     }
 
     /// What iterating `lists[k]` with a generic key reads: the constraint of
-    /// the lookup.
+    /// the lookup. A type parameter and a deferred conditional type read
+    /// their constraints the same way.
     fn iterableLookupConstraint(self: *Checker, t: TypeId) ?TypeId {
+        if (t >= self.interner.pool.typeCount()) return null;
+        if (self.interner.isDirectTypeParameter(t)) return self.resolveBaseConstraint(t);
+        if (self.interner.conditionalPayloadOrNull(t)) |conditional| {
+            const reduced = self.reduceConditionalSourceOverConstraint(t, conditional) catch null;
+            if (reduced) |reduced_t| if (self.interner.conditionalPayloadOrNull(reduced_t) == null) return reduced_t;
+            return self.interner.internUnion(&.{ conditional.true_branch, conditional.false_branch }) catch null;
+        }
+        if (self.nonNullableIntersectionBase(t) != null) return self.nonNullableIntersectionConstraint(t) catch null;
         if (self.indexedAccessPayloadOrNull(t) == null) return null;
         const constraint = (self.indexedAccessBaseConstraint(t, 0) catch null) orelse return null;
         return if (constraint == t) null else constraint;
@@ -42588,6 +42597,9 @@ pub const Checker = struct {
             return try self.iterableElementType(constraint);
         }
         if (try self.concreteLookupReceiver(t)) |receiver| return self.iterableElementType(receiver);
+        if (self.interner.conditionalPayloadOrNull(t) != null or self.nonNullableIntersectionBase(t) != null) {
+            if (self.iterableLookupConstraint(t)) |constraint| return self.iterableElementType(constraint);
+        }
         if (flags.is_union) {
             var elems: std.ArrayListUnmanaged(TypeId) = .empty;
             defer elems.deinit(self.gpa);
@@ -335208,5 +335220,19 @@ test "checker: an optional keyed lookup reads as its value once it is there" {
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expect(b.base.checker.diagnostics.items.len > 0);
     try T.expectEqual(TsCodes.type_not_assignable, b.base.checker.diagnostics.items[0].code);
+    try expectOnlyDiagnosticOnLine(b.base, 3);
+}
+
+test "checker: iterating a generic type reads its constraint" {
+    const b = try newBoundSetup(
+        \\interface Lists { a?: number[]; b?: number[] } declare const lists: Lists; function f<K extends "a" | "b">(k: K) { for (const x of lists[k] ?? []) x.toFixed(); for (const x of lists[k]!) x.toFixed(); const all = [...(lists[k] ?? [])]; all[0].toFixed(); }
+        \\function g<T extends unknown[]>(...[a, b]: T) {} type Args<K> = K extends "a" ? [x: number] : [y: string, z: string]; function h<K extends "a" | "b">(k: K, ...[p]: Args<K>) {} function i<T>(t: T extends string ? string[] : number[]) { for (const x of t) x; const [y] = t; }
+        \\function j<T extends { a: 1 }>(t: T) { for (const x of t) x; }
+    );
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expect(b.base.checker.diagnostics.items.len > 0);
+    try T.expectEqual(TsCodes.yield_star_not_iterable, b.base.checker.diagnostics.items[0].code);
     try expectOnlyDiagnosticOnLine(b.base, 3);
 }
