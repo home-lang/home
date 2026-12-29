@@ -2262,9 +2262,9 @@ globalThis.__home_tool_init_http2 = function(deps) {
         socket.on('data', (chunk) => this._onSocketData(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
         socket.on('error', (err) => {
           if (!this.destroyed) {
-            // Who said goodbye may hang up as it likes.
+            // Who said goodbye may hang up as it likes. That is still the peer's doing, so requests end and are not canceled.
             if (err && (err.code === 'ECONNRESET' || err.code === 'EPIPE') && this._goawayReceived) {
-              this.destroy();
+              this._finalizeSession();
               return;
             }
             if (err && err.code === 'EPIPE' && this.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_CLIENT) {
